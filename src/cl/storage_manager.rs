@@ -1,9 +1,8 @@
 //! StorageManager: fixed-depth linked-list storage with per-thread
-//! head/tail pointers, converted from `storage_manager_cl.py`
-//! (`StorageManagerCfg` + `StorageManagerCL`).
+//! head/tail pointers, converted from `storage_manager_cl.py`.
 //!
 //! A global free list and one singly-linked list per thread share the
-//! `state_nxt_ptr` link array; list membership determines ownership, so
+//! `nxt_ptr` link array; list membership determines ownership, so
 //! there are no per-entry valid bits. Allocation pops the free-list
 //! head, squash splices a whole chain back onto the free list in O(1),
 //! and release/pop/clear/reset push freed entries onto the free-list
@@ -27,14 +26,19 @@
 //!
 //! Parameterization: the source cfg is runtime values plus an entry
 //! factory. Ratchet storage is fixed-size, so depth, thread count, the
-//! two mode booleans, and every per-cycle cap are const generics, the
-//! payload is a generic `T: FreshEntry` (the trait's `FRESH` const is
-//! the entry factory's fresh entry), and `StorageManagerCfg` is kept
-//! as a plain
-//! config record that `construct` checks against the const generics.
-//! Both modes are implemented: squash-at-index (insert/squash, count
-//! not maintained) and FTQ mode (count maintained), with or without
-//! the request-cursor peek port.
+//! two mode booleans, and every per-cycle cap are const generics, and
+//! the payload is a generic `T: FreshEntry` (the trait's `FRESH` const
+//! is the entry factory's fresh entry). Both modes are implemented:
+//! squash-at-index (insert/squash, count not maintained) and FTQ mode
+//! (count maintained), with or without the request-cursor peek port.
+//!
+//! Indices are `Option<usize>` everywhere (user ruling, 2026-12-22),
+//! replacing the source's `INVALID = -1` sentinel: `None` links are
+//! list ends, a `None` insert anchor inserts at the head, a stale
+//! anchor is a no-op, and `push_back` returns `None` on failure for
+//! direct callers that bypass readiness. The peek cursor is the
+//! `PeekCursor` enum (`Unseated` names the head, `Parked` names
+//! nothing).
 //!
 //! Ordering: alloc/insert/push-back reservations peek each other's
 //! pending batches, so their relative order is a design decision, not
@@ -49,107 +53,64 @@
 //! whose occupancy is control state, so derived `rdy()` includes
 //! each operation's per-cycle cap, and the alloc/insert/push-back
 //! guards add free capacity net of all three batches' reservations
-//! (`state_free_count > alloc.len() + insert.len() + push.len()`).
+//! (`free_count > alloc.len() + insert.len() + push.len()`).
 //! `try_call` is therefore `None` exactly at cap or capacity
 //! exhaustion, with no side effects; mode guards remain exact too
 //! (`insert_after`/`squash_to` ready only in squash-at-index mode).
 //! Bodies keep the source's defensive behavior for direct callers
-//! that bypass readiness (panic on alloc/insert overflow,
-//! `INVALID` from `push_back`), and `is_full`/`count` report
-//! pending reservations combinationally.
+//! that bypass readiness (panic on alloc/insert overflow, `None`
+//! from `push_back`), and `is_full`/`count` report pending
+//! reservations combinationally.
 //!
 //! Excluded, deliberately: the source's VAND-PAIR instrumentation
 //! (`pair_tag`, pair call log, pair snapshot hand-off) is verification
 //! apparatus with no functional effect and no in-tree user enabling
-//! it, so it is not ported. Debug/trace reads that are part of the
-//! interface (`count_entries`, `is_reachable`, `free_head`) are kept.
+//! it, so it is not ported. The `count_entries`/`is_reachable`/
+//! `free_head` reads are functional interface (BPU squash logic
+//! consumes them), not debug apparatus, and are kept. Request and
+//! payload types derive `ClTrace` so FST waveforms flatten.
 
-use ratchet::{cl_component, cl_impl, CompHandle, PendingBatch, Sim};
-
-/// Sentinel for empty linked-list pointers, as in the source.
-pub const INVALID: i32 = -1;
-
-/// Configuration record mirroring the source `StorageManagerCfg`.
-/// The authoritative values are the const generics on
-/// [`StorageManager`]; `construct` asserts this record matches them,
-/// so a call site states its configuration in both forms and cannot
-/// silently drift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StorageManagerCfg {
-    pub depth: usize,
-    pub num_threads: usize,
-    pub support_squash_at_idx: bool,
-    pub max_allocs_per_cycle: usize,
-    pub max_inserts_per_cycle: usize,
-    pub max_squashes_per_cycle: usize,
-    pub max_releases_per_cycle: usize,
-    pub max_pops_per_cycle: usize,
-    pub max_clears_per_cycle: usize,
-    pub max_resets_per_cycle: usize,
-    pub max_write_entries_per_cycle: usize,
-    pub enable_peek_port: bool,
-    pub max_peek_advances: usize,
-}
-
-impl Default for StorageManagerCfg {
-    fn default() -> Self {
-        StorageManagerCfg {
-            depth: 8,
-            num_threads: 1,
-            support_squash_at_idx: true,
-            max_allocs_per_cycle: 1,
-            max_inserts_per_cycle: 1,
-            max_squashes_per_cycle: 1,
-            max_releases_per_cycle: 1,
-            max_pops_per_cycle: 1,
-            max_clears_per_cycle: 1,
-            max_resets_per_cycle: 1,
-            max_write_entries_per_cycle: 1,
-            enable_peek_port: false,
-            max_peek_advances: 1,
-        }
-    }
-}
+use ratchet::{cl_component, cl_impl, ClTrace, CompHandle, PendingBatch, Sim, TraceValue};
 
 /// One pending alloc/push-back request. `idx` is reserved at call time.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, ClTrace)]
 pub struct AllocReq<T: Copy> {
     tid: usize,
-    idx: i32,
+    idx: usize,
     data: Option<T>,
 }
 
 /// One pending insert-after request. `idx` is reserved at call time.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, ClTrace)]
 pub struct InsertReq<T: Copy> {
     tid: usize,
-    anchor: i32,
-    idx: i32,
+    anchor: Option<usize>,
+    idx: usize,
     data: Option<T>,
 }
 
 /// One pending write-entry request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, ClTrace)]
 pub struct WriteReq<T: Copy> {
-    idx: i32,
+    idx: usize,
     data: T,
 }
 
 /// One pending squash-to request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, ClTrace)]
 pub struct SquashReq {
     tid: usize,
-    anchor: i32,
+    anchor: Option<usize>,
 }
 
 /// One pending per-thread request (release/pop/clear/peek ops).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, ClTrace)]
 pub struct TidReq {
     tid: usize,
 }
 
 /// One pending reset request; `None` resets all threads.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, ClTrace)]
 pub struct ResetReq {
     tid: Option<usize>,
 }
@@ -157,7 +118,7 @@ pub struct ResetReq {
 /// Payload fresh-entry value: the source entry factory, as a const.
 /// Payload types implement this with their default entry; primitive
 /// integer/bool payloads are covered below.
-pub trait FreshEntry: Copy + 'static {
+pub trait FreshEntry: Copy + TraceValue + 'static {
     const FRESH: Self;
 }
 
@@ -173,12 +134,15 @@ impl FreshEntry for bool {
     const FRESH: Self = false;
 }
 
-#[ratchet::cl_pure]
-pub mod pure {
-    /// A fresh default entry (the source entry factory).
-    pub fn fresh<T: super::FreshEntry>() -> T {
-        T::FRESH
-    }
+/// Request-cursor (peek port) position per thread. `Unseated`
+/// names the head; `Parked` (advanced past the tail) names nothing.
+/// Struct-variant form: payload-variant construction is a call in
+/// CL bodies and rejected by purity checking.
+#[derive(Clone, Copy, PartialEq, Eq, ClTrace)]
+pub enum PeekCursor {
+    Unseated,
+    At { idx: usize },
+    Parked,
 }
 
 #[cl_component]
@@ -198,99 +162,61 @@ pub struct StorageManager<
     const MAX_WRITE_ENTRIES: usize,
     const MAX_PEEK_ADVANCES: usize,
 > {
-    /// Payload SRAM. Fresh entries are `T::default()`.
+    /// Payload SRAM.
     #[state(default = [T::FRESH; DEPTH])]
-    pub state_data: [T; DEPTH],
+    data: [T; DEPTH],
     /// Link SRAM, shared by per-thread lists and the free list.
-    /// Reset value is all-INVALID; `construct` and the first COMMIT
+    /// Reset value is all-`None`; `construct` and the first COMMIT
     /// after a reset tick install the initial free-list links
     /// (0 -> 1 -> ... -> DEPTH-1), which no state default can spell
     /// for generic DEPTH.
-    #[state(default = [INVALID; DEPTH])]
-    pub state_nxt_ptr: [i32; DEPTH],
+    #[state(default = [None; DEPTH])]
+    nxt_ptr: [Option<usize>; DEPTH],
     /// True only between a reset tick and the next COMMIT, which
     /// installs the initial free list. Construction clears it.
     #[state(default = true)]
-    pub state_boot: bool,
-    #[state(default = [INVALID; NUM_THREADS])]
-    pub state_head: [i32; NUM_THREADS],
-    #[state(default = [INVALID; NUM_THREADS])]
-    pub state_tail: [i32; NUM_THREADS],
+    boot: bool,
+    #[state(default = [None; NUM_THREADS])]
+    head: [Option<usize>; NUM_THREADS],
+    #[state(default = [None; NUM_THREADS])]
+    tail: [Option<usize>; NUM_THREADS],
     /// Entry count per thread; maintained only when
     /// `SUPPORT_SQUASH_AT_IDX` is false (FTQ mode).
     #[state(default = [0; NUM_THREADS])]
-    pub state_count: [usize; NUM_THREADS],
-    #[state(default = 0)]
-    pub state_free_head: i32,
+    count: [usize; NUM_THREADS],
+    // Reset value `None`; the boot COMMIT installs `Some(0)`
+    // (a `Some(..)` call is not a spellable state default).
+    #[state(default = None)]
+    free_head: Option<usize>,
     #[state(default = DEPTH)]
-    pub state_free_count: usize,
+    free_count: usize,
     /// Request-cursor (peek port) position per thread.
-    #[state(default = [INVALID; NUM_THREADS])]
-    pub state_peek_head: [i32; NUM_THREADS],
-    /// Cursor parked past the tail: names nothing, distinct from
-    /// never-seated (`INVALID` and not parked), which names the head.
-    #[state(default = [false; NUM_THREADS])]
-    pub state_peek_parked: [bool; NUM_THREADS],
+    #[state(default = [PeekCursor::Unseated; NUM_THREADS])]
+    peek_cursor: [PeekCursor; NUM_THREADS],
 
     #[pending]
-    pub alloc_req: PendingBatch<AllocReq<T>, MAX_ALLOCS>,
+    alloc_req: PendingBatch<AllocReq<T>, MAX_ALLOCS>,
     #[pending]
-    pub push_req: PendingBatch<AllocReq<T>, MAX_ALLOCS>,
+    push_req: PendingBatch<AllocReq<T>, MAX_ALLOCS>,
     #[pending]
-    pub insert_req: PendingBatch<InsertReq<T>, MAX_INSERTS>,
+    insert_req: PendingBatch<InsertReq<T>, MAX_INSERTS>,
     #[pending(vis = bypass)]
-    pub write_req: PendingBatch<WriteReq<T>, MAX_WRITE_ENTRIES>,
+    write_req: PendingBatch<WriteReq<T>, MAX_WRITE_ENTRIES>,
     #[pending(vis = bypass)]
-    pub squash_req: PendingBatch<SquashReq, MAX_SQUASHES>,
+    squash_req: PendingBatch<SquashReq, MAX_SQUASHES>,
     #[pending(vis = bypass)]
-    pub release_req: PendingBatch<TidReq, MAX_RELEASES>,
+    release_req: PendingBatch<TidReq, MAX_RELEASES>,
     #[pending(vis = bypass)]
-    pub pop_req: PendingBatch<TidReq, MAX_POPS>,
+    pop_req: PendingBatch<TidReq, MAX_POPS>,
     #[pending(vis = bypass)]
-    pub clear_req: PendingBatch<TidReq, MAX_CLEARS>,
+    clear_req: PendingBatch<TidReq, MAX_CLEARS>,
     #[pending(vis = bypass)]
-    pub reset_req: PendingBatch<ResetReq, MAX_RESETS>,
+    reset_req: PendingBatch<ResetReq, MAX_RESETS>,
     #[pending(vis = bypass)]
-    pub peek_advance_req: PendingBatch<TidReq, MAX_PEEK_ADVANCES>,
+    peek_advance_req: PendingBatch<TidReq, MAX_PEEK_ADVANCES>,
     #[pending(vis = bypass)]
-    pub peek_reset_req: PendingBatch<TidReq, MAX_PEEK_ADVANCES>,
-
-    /// Configuration record, checked against the const generics.
-    pub cfg: StorageManagerCfg,
+    peek_reset_req: PendingBatch<TidReq, MAX_PEEK_ADVANCES>,
 }
-
-/// Source-name alias.
-pub type StorageManagerCL<
-    T,
-    const DEPTH: usize,
-    const NUM_THREADS: usize,
-    const SUPPORT_SQUASH_AT_IDX: bool,
-    const ENABLE_PEEK_PORT: bool,
-    const MAX_ALLOCS: usize,
-    const MAX_INSERTS: usize,
-    const MAX_SQUASHES: usize,
-    const MAX_RELEASES: usize,
-    const MAX_POPS: usize,
-    const MAX_CLEARS: usize,
-    const MAX_RESETS: usize,
-    const MAX_WRITE_ENTRIES: usize,
-    const MAX_PEEK_ADVANCES: usize,
-> = StorageManager<
-    T,
-    DEPTH,
-    NUM_THREADS,
-    SUPPORT_SQUASH_AT_IDX,
-    ENABLE_PEEK_PORT,
-    MAX_ALLOCS,
-    MAX_INSERTS,
-    MAX_SQUASHES,
-    MAX_RELEASES,
-    MAX_POPS,
-    MAX_CLEARS,
-    MAX_RESETS,
-    MAX_WRITE_ENTRIES,
-    MAX_PEEK_ADVANCES,
->;
 
 impl<
         T: FreshEntry,
@@ -325,7 +251,7 @@ impl<
         MAX_PEEK_ADVANCES,
     >
 {
-    pub fn construct(cfg: StorageManagerCfg) -> Self {
+    pub fn construct() -> Self {
         assert!(
             DEPTH.is_power_of_two(),
             "StorageManager depth must be a power of 2, got {DEPTH}"
@@ -341,35 +267,14 @@ impl<
             "max_write_entries_per_cycle must be >= 1"
         );
         assert!(MAX_PEEK_ADVANCES >= 1, "max_peek_advances must be >= 1");
-        assert_eq!(cfg.depth, DEPTH, "cfg.depth must match DEPTH");
-        assert_eq!(
-            cfg.num_threads, NUM_THREADS,
-            "cfg.num_threads must match NUM_THREADS"
-        );
-        assert_eq!(
-            cfg.support_squash_at_idx, SUPPORT_SQUASH_AT_IDX,
-            "cfg.support_squash_at_idx must match SUPPORT_SQUASH_AT_IDX"
-        );
-        assert_eq!(
-            cfg.enable_peek_port, ENABLE_PEEK_PORT,
-            "cfg.enable_peek_port must match ENABLE_PEEK_PORT"
-        );
-        assert_eq!(cfg.max_allocs_per_cycle, MAX_ALLOCS);
-        assert_eq!(cfg.max_inserts_per_cycle, MAX_INSERTS);
-        assert_eq!(cfg.max_squashes_per_cycle, MAX_SQUASHES);
-        assert_eq!(cfg.max_releases_per_cycle, MAX_RELEASES);
-        assert_eq!(cfg.max_pops_per_cycle, MAX_POPS);
-        assert_eq!(cfg.max_clears_per_cycle, MAX_CLEARS);
-        assert_eq!(cfg.max_resets_per_cycle, MAX_RESETS);
-        assert_eq!(cfg.max_write_entries_per_cycle, MAX_WRITE_ENTRIES);
-        assert_eq!(cfg.max_peek_advances, MAX_PEEK_ADVANCES);
-        let mut s = Self::cl_new(cfg);
+        let mut s = Self::cl_new();
         let mut i = 0;
         while i + 1 < DEPTH {
-            s.state_nxt_ptr[i] = (i + 1) as i32;
+            s.nxt_ptr[i] = Some(i + 1);
             i += 1;
         }
-        s.state_boot = false;
+        s.free_head = Some(0);
+        s.boot = false;
         s
     }
 
@@ -424,70 +329,69 @@ impl<
 {
     // ---- pure helpers (state reads only) ----
 
-    fn reachable(&self, tid: usize, idx: i32) -> bool {
-        let mut curr = self.state_head[tid];
+    fn reachable(&self, tid: usize, idx: usize) -> bool {
+        let mut curr = self.head[tid];
         let mut steps = 0;
         while steps < DEPTH {
-            if curr == INVALID {
-                return false;
+            match curr {
+                None => return false,
+                Some(c) if c == idx => return true,
+                Some(c) => curr = self.nxt_ptr[c],
             }
-            if curr == idx {
-                return true;
-            }
-            curr = self.state_nxt_ptr[curr as usize];
             steps += 1;
         }
         false
     }
 
-    /// First non-reserved free-list entry, or `INVALID`. Reservation
+    /// Head entry data, shared by `get_oldest`/`peek_front`.
+    fn oldest(&self, tid: usize) -> Option<T> {
+        match self.head[tid] {
+            None => None,
+            Some(idx) => Some(self.data[idx]),
+        }
+    }
+
+    /// First non-reserved free-list entry, or `None`. Reservation
     /// batches are read via `as_slice()` (entry reads are body-only).
-    fn find_free(&self) -> i32 {
-        let mut curr = self.state_free_head;
+    fn find_free(&self) -> Option<usize> {
+        let mut curr = self.free_head;
         let mut steps = 0;
         while steps < DEPTH {
-            if curr == INVALID {
-                return INVALID;
-            }
+            let idx = curr?;
             let mut reserved = false;
             for req in self.alloc_req.as_slice() {
-                if req.idx == curr {
+                if req.idx == idx {
                     reserved = true;
                 }
             }
             for req in self.insert_req.as_slice() {
-                if req.idx == curr {
+                if req.idx == idx {
                     reserved = true;
                 }
             }
             for req in self.push_req.as_slice() {
-                if req.idx == curr {
+                if req.idx == idx {
                     reserved = true;
                 }
             }
             if !reserved {
-                return curr;
+                return Some(idx);
             }
-            curr = self.state_nxt_ptr[curr as usize];
+            curr = self.nxt_ptr[idx];
             steps += 1;
         }
-        INVALID
+        None
     }
 
     // ---- read interfaces (combinational, committed state) ----
 
     #[callee]
     pub fn get_oldest(&self, tid: usize) -> Option<T> {
-        let idx = self.state_head[tid];
-        if idx == INVALID {
-            None
-        } else {
-            Some(self.state_data[idx as usize])
-        }
+        self.oldest(tid)
     }
 
     #[callee]
-    pub fn get_by_index(&self, idx: i32) -> T {
+    pub fn get_by_index(&self, idx: usize) -> T {
         // Same-cycle visibility of pending alloc/insert data.
         for req in self.alloc_req.as_slice() {
             if req.idx == idx && req.data.is_some() {
@@ -499,43 +403,38 @@ impl<
                 return req.data.unwrap();
             }
         }
-        self.state_data[idx as usize]
+        self.data[idx]
     }
 
     #[callee]
     pub fn is_full(&self) -> bool {
         let reserved = self.alloc_req.len() + self.insert_req.len() + self.push_req.len();
-        self.state_free_count <= reserved
+        self.free_count <= reserved
     }
 
     #[callee]
     pub fn is_empty(&self, tid: usize) -> bool {
-        self.state_head[tid] == INVALID
+        self.head[tid].is_none()
     }
 
     #[callee]
-    pub fn head(&self, tid: usize) -> i32 {
-        self.state_head[tid]
+    pub fn head(&self, tid: usize) -> Option<usize> {
+        self.head[tid]
     }
 
     #[callee]
-    pub fn next_ptr(&self, idx: i32) -> i32 {
-        self.state_nxt_ptr[idx as usize]
+    pub fn next_ptr(&self, idx: usize) -> Option<usize> {
+        self.nxt_ptr[idx]
     }
 
     #[callee]
-    pub fn tail(&self, tid: usize) -> i32 {
-        self.state_tail[tid]
+    pub fn tail(&self, tid: usize) -> Option<usize> {
+        self.tail[tid]
     }
 
     #[callee]
-    pub fn free_head(&self) -> i32 {
-        self.state_free_head
-    }
-
-    #[callee]
-    pub fn depth(&self) -> usize {
-        DEPTH
+    pub fn free_head(&self) -> Option<usize> {
+        self.free_head
     }
 
     /// FTQ mode only; includes pending alloc/push-back reservations.
@@ -544,7 +443,7 @@ impl<
         assert!(
             !SUPPORT_SQUASH_AT_IDX,
             "count is not available when support_squash_at_idx is true \
-             (BPU mode); use count_entries for debug/trace"
+             (BPU mode); use count_entries"
         );
         let mut pending = 0;
         for req in self.alloc_req.as_slice() {
@@ -557,39 +456,38 @@ impl<
                 pending += 1;
             }
         }
-        self.state_count[tid] + pending
+        self.count[tid] + pending
     }
 
-    /// Debug/trace entry count by list walk.
+    /// Entry count by list walk (functional: BPU squash logic
+    /// consumes this in squash-at-index mode, where `count` is not
+    /// maintained).
     #[callee]
     pub fn count_entries(&self, tid: usize) -> usize {
         let mut cnt = 0;
-        let mut curr = self.state_head[tid];
+        let mut curr = self.head[tid];
         let mut steps = 0;
         while steps < DEPTH {
-            if curr == INVALID {
-                break;
+            match curr {
+                None => break,
+                Some(c) => {
+                    cnt += 1;
+                    curr = self.nxt_ptr[c];
+                }
             }
-            cnt += 1;
-            curr = self.state_nxt_ptr[curr as usize];
             steps += 1;
         }
         cnt
     }
 
     #[callee]
-    pub fn is_reachable(&self, tid: usize, idx: i32) -> bool {
+    pub fn is_reachable(&self, tid: usize, idx: usize) -> bool {
         self.reachable(tid, idx)
     }
 
     #[callee]
     pub fn peek_front(&self, tid: usize) -> Option<T> {
-        let idx = self.state_head[tid];
-        if idx == INVALID {
-            None
-        } else {
-            Some(self.state_data[idx as usize])
-        }
+        self.oldest(tid)
     }
 
     /// Request-cursor read: a parked cursor names nothing; a
@@ -599,17 +497,12 @@ impl<
         if !ENABLE_PEEK_PORT {
             return None;
         }
-        if self.state_peek_parked[tid] {
-            return None;
-        }
-        let mut idx = self.state_peek_head[tid];
-        if idx == INVALID {
-            idx = self.state_head[tid];
-            if idx == INVALID {
-                return None;
-            }
-        }
-        Some(self.state_data[idx as usize])
+        let idx = match self.peek_cursor[tid] {
+            PeekCursor::Parked => return None,
+            PeekCursor::At { idx } => Some(idx),
+            PeekCursor::Unseated => self.head[tid],
+        }?;
+        Some(self.data[idx])
     }
 
     // ---- write interfaces (buffered; applied at COMMIT) ----
@@ -618,15 +511,13 @@ impl<
     /// Ready only below the per-cycle cap (derived) and with free
     /// capacity net of alloc/insert/push-back reservations (guard).
     /// Panics if called with no free entry, as in the source.
-    #[callee(rdy = self.alloc_req.len() < MAX_ALLOCS
-                   && self.state_free_count
+    #[callee(rdy = self.free_count
                    > self.alloc_req.len() + self.insert_req.len() + self.push_req.len())]
-    pub fn alloc(&mut self, tid: usize, data: Option<T>) -> i32 {
-        let free_idx = self.find_free();
-        assert!(
-            free_idx != INVALID,
-            "StorageManager: no free entries (depth={DEPTH})"
-        );
+    pub fn alloc(&mut self, tid: usize, data: Option<T>) -> usize {
+        let free_idx = match self.find_free() {
+            Some(idx) => idx,
+            None => panic!("StorageManager: no free entries (depth={DEPTH})"),
+        };
         self.alloc_req.push(AllocReq {
             tid,
             idx: free_idx,
@@ -636,23 +527,21 @@ impl<
     }
 
     /// Reserve a free entry and splice it after `anchor`
-    /// (`INVALID` anchor inserts at the head). BPU mode only.
+    /// (`None` anchor inserts at the head). BPU mode only.
     /// Ready only in squash-at-index mode, below the per-cycle cap
     /// (derived), and with free capacity net of reservations.
     #[callee(rdy = SUPPORT_SQUASH_AT_IDX
-                   && self.insert_req.len() < MAX_INSERTS
-                   && self.state_free_count
+                   && self.free_count
                    > self.alloc_req.len() + self.insert_req.len() + self.push_req.len())]
-    pub fn insert_after(&mut self, tid: usize, anchor: i32, data: Option<T>) -> i32 {
+    pub fn insert_after(&mut self, tid: usize, anchor: Option<usize>, data: Option<T>) -> usize {
         assert!(
             SUPPORT_SQUASH_AT_IDX,
             "insert_after is only available when support_squash_at_idx is true"
         );
-        let free_idx = self.find_free();
-        assert!(
-            free_idx != INVALID,
-            "StorageManager: no free entries (depth={DEPTH})"
-        );
+        let free_idx = match self.find_free() {
+            Some(idx) => idx,
+            None => panic!("StorageManager: no free entries (depth={DEPTH})"),
+        };
         self.insert_req.push(InsertReq {
             tid,
             anchor,
@@ -665,26 +554,22 @@ impl<
     /// Allocate at tid's tail without data (write via `write_entry`).
     /// Ready only below the per-cycle cap (derived) and with free
     /// capacity net of reservations (guard), so a readiness-respecting
-    /// caller never sees failure; the body still returns `INVALID`
+    /// caller never sees failure; the body still returns `None`
     /// if called with no free entry, preserving the source behavior
     /// for direct callers.
-    #[callee(rdy = self.push_req.len() < MAX_ALLOCS
-                   && self.state_free_count
+    #[callee(rdy = self.free_count
                    > self.alloc_req.len() + self.insert_req.len() + self.push_req.len())]
-    pub fn push_back(&mut self, tid: usize) -> i32 {
-        let free_idx = self.find_free();
-        if free_idx == INVALID {
-            return INVALID;
-        }
+    pub fn push_back(&mut self, tid: usize) -> Option<usize> {
+        let free_idx = self.find_free()?;
         self.push_req.push(AllocReq {
             tid,
             idx: free_idx,
             data: None,
         });
-        free_idx
+        Some(free_idx)
     }
 
-    #[callee(rdy = self.release_req.len() < MAX_RELEASES)]
+    #[callee]
     pub fn release_head(&mut self, tid: usize) {
         self.release_req.push(TidReq { tid });
     }
@@ -692,8 +577,8 @@ impl<
     /// Free every entry younger than `anchor`. BPU mode only.
     /// A stale in-range anchor is a no-op; an out-of-range anchor
     /// panics at COMMIT, as in the source.
-    #[callee(rdy = SUPPORT_SQUASH_AT_IDX && self.squash_req.len() < MAX_SQUASHES)]
-    pub fn squash_to(&mut self, tid: usize, anchor: i32) {
+    #[callee(rdy = SUPPORT_SQUASH_AT_IDX)]
+    pub fn squash_to(&mut self, tid: usize, anchor: Option<usize>) {
         assert!(
             SUPPORT_SQUASH_AT_IDX,
             "squash_to is only available when support_squash_at_idx is true"
@@ -702,29 +587,29 @@ impl<
     }
 
     /// Buffer a reset of one thread, or all threads for `None`.
-    #[callee(rdy = self.reset_req.len() < MAX_RESETS)]
+    #[callee]
     pub fn reset_storage(&mut self, tid: Option<usize>) {
         self.reset_req.push(ResetReq { tid });
     }
 
-    #[callee(rdy = self.write_req.len() < MAX_WRITE_ENTRIES)]
-    pub fn write_entry(&mut self, idx: i32, data: T) {
+    #[callee]
+    pub fn write_entry(&mut self, idx: usize, data: T) {
         self.write_req.push(WriteReq { idx, data });
     }
 
-    #[callee(rdy = self.pop_req.len() < MAX_POPS)]
+    #[callee]
     pub fn pop_front(&mut self, tid: usize) {
         self.pop_req.push(TidReq { tid });
     }
 
-    #[callee(rdy = self.peek_advance_req.len() < MAX_PEEK_ADVANCES)]
+    #[callee]
     pub fn peek_advance(&mut self, tid: usize) {
         self.peek_advance_req.push(TidReq { tid });
     }
 
     /// Re-seat the cursor on the head. Idempotent per thread: a
     /// duplicate request in the same cycle is dropped, not stacked.
-    #[callee(rdy = self.peek_reset_req.len() < MAX_PEEK_ADVANCES)]
+    #[callee]
     pub fn peek_reset(&mut self, tid: usize) {
         for req in self.peek_reset_req.as_slice() {
             if req.tid == tid {
@@ -734,7 +619,7 @@ impl<
         self.peek_reset_req.push(TidReq { tid });
     }
 
-    #[callee(rdy = self.clear_req.len() < MAX_CLEARS)]
+    #[callee]
     pub fn clear(&mut self, tid: usize) {
         self.clear_req.push(TidReq { tid });
     }
@@ -742,37 +627,34 @@ impl<
     // ---- COMMIT: apply pending batches in the source's fixed order ----
 
     #[commit]
-    pub fn up_commit(&mut self) {
-        if self.state_boot {
+    pub fn commit(&mut self) {
+        if self.boot {
             // First COMMIT after a reset tick: install the initial
             // free list (state defaults cannot spell it generically).
             let mut i = 0;
             while i < DEPTH {
-                self.state_nxt_ptr[i] = if i + 1 < DEPTH {
-                    (i + 1) as i32
-                } else {
-                    INVALID
-                };
-                self.state_data[i] = pure::fresh::<T>();
+                self.nxt_ptr[i] = if i + 1 < DEPTH { Some(i + 1) } else { None };
+                self.data[i] = T::FRESH;
                 i += 1;
             }
             let mut t = 0;
             while t < NUM_THREADS {
-                self.state_head[t] = INVALID;
-                self.state_tail[t] = INVALID;
-                self.state_count[t] = 0;
-                self.state_peek_head[t] = INVALID;
-                self.state_peek_parked[t] = false;
+                self.head[t] = None;
+                self.tail[t] = None;
+                self.count[t] = 0;
+                self.peek_cursor[t] = PeekCursor::Unseated;
                 t += 1;
             }
-            self.state_free_head = 0;
-            self.state_free_count = DEPTH;
-            self.state_boot = false;
+            self.free_head = Some(0);
+            self.free_count = DEPTH;
+            self.boot = false;
         }
-        // Drain every batch up front into fixed arrays; the steps
-        // below apply them in the source's fixed order and cross-read
-        // each other's requests (squash cancels push-backs, alloc and
-        // insert skip each other's reservations).
+        // The alloc/push/insert/squash batches cross-read each
+        // other's requests (squash cancels push-backs, alloc and
+        // insert skip each other's reservations), so those four
+        // drain up front into fixed arrays. The remaining batches
+        // drain directly at their step below; no callee runs during
+        // COMMIT, so drain timing is unobservable.
         let mut alloc_reqs = [None; MAX_ALLOCS];
         let mut alloc_count = 0;
         for req in self.alloc_req.drain() {
@@ -791,53 +673,11 @@ impl<
             insert_reqs[insert_count] = Some(req);
             insert_count += 1;
         }
-        let mut write_reqs = [None; MAX_WRITE_ENTRIES];
-        let mut write_count = 0;
-        for req in self.write_req.drain() {
-            write_reqs[write_count] = Some(req);
-            write_count += 1;
-        }
         let mut squash_reqs = [None; MAX_SQUASHES];
         let mut squash_count = 0;
         for req in self.squash_req.drain() {
             squash_reqs[squash_count] = Some(req);
             squash_count += 1;
-        }
-        let mut release_reqs = [None; MAX_RELEASES];
-        let mut release_count = 0;
-        for req in self.release_req.drain() {
-            release_reqs[release_count] = Some(req);
-            release_count += 1;
-        }
-        let mut pop_reqs = [None; MAX_POPS];
-        let mut pop_count = 0;
-        for req in self.pop_req.drain() {
-            pop_reqs[pop_count] = Some(req);
-            pop_count += 1;
-        }
-        let mut peek_advance_reqs = [None; MAX_PEEK_ADVANCES];
-        let mut peek_advance_count = 0;
-        for req in self.peek_advance_req.drain() {
-            peek_advance_reqs[peek_advance_count] = Some(req);
-            peek_advance_count += 1;
-        }
-        let mut peek_reset_reqs = [None; MAX_PEEK_ADVANCES];
-        let mut peek_reset_count = 0;
-        for req in self.peek_reset_req.drain() {
-            peek_reset_reqs[peek_reset_count] = Some(req);
-            peek_reset_count += 1;
-        }
-        let mut clear_reqs = [None; MAX_CLEARS];
-        let mut clear_count = 0;
-        for req in self.clear_req.drain() {
-            clear_reqs[clear_count] = Some(req);
-            clear_count += 1;
-        }
-        let mut reset_reqs = [None; MAX_RESETS];
-        let mut reset_count = 0;
-        for req in self.reset_req.drain() {
-            reset_reqs[reset_count] = Some(req);
-            reset_count += 1;
         }
 
         // Step 0a: cancel pending push-backs for squashed threads.
@@ -863,13 +703,13 @@ impl<
             // so the popped entry matches the reservation.
             let mut steps = 0;
             while steps < DEPTH {
-                if self.state_free_head == INVALID {
+                let Some(free_idx) = self.free_head else {
                     break;
-                }
+                };
                 let mut reserved_by_insert = false;
                 let mut j = 0;
                 while j < insert_count {
-                    if insert_reqs[j].unwrap().idx == self.state_free_head {
+                    if insert_reqs[j].unwrap().idx == free_idx {
                         reserved_by_insert = true;
                     }
                     j += 1;
@@ -877,34 +717,31 @@ impl<
                 if !reserved_by_insert {
                     break;
                 }
-                self.state_free_head = self.state_nxt_ptr[self.state_free_head as usize];
+                self.free_head = self.nxt_ptr[free_idx];
                 steps += 1;
             }
             assert!(
-                req.idx == self.state_free_head,
-                "alloc: expected free_head={}, got {}",
-                self.state_free_head,
+                Some(req.idx) == self.free_head,
+                "alloc: expected free_head={:?}, got {}",
+                self.free_head,
                 req.idx
             );
-            self.state_free_head = self.state_nxt_ptr[req.idx as usize];
-            self.state_free_count -= 1;
+            self.free_head = self.nxt_ptr[req.idx];
+            self.free_count -= 1;
             if req.data.is_some() {
-                self.state_data[req.idx as usize] = req.data.unwrap();
+                self.data[req.idx] = req.data.unwrap();
             }
-            self.state_nxt_ptr[req.idx as usize] = INVALID;
-            if self.state_head[req.tid] != INVALID {
-                let tail = self.state_tail[req.tid];
-                self.state_nxt_ptr[tail as usize] = req.idx;
-            } else {
-                self.state_head[req.tid] = req.idx;
+            self.nxt_ptr[req.idx] = None;
+            match self.tail[req.tid] {
+                Some(tail) => self.nxt_ptr[tail] = Some(req.idx),
+                None => self.head[req.tid] = Some(req.idx),
             }
-            self.state_tail[req.tid] = req.idx;
-            if ENABLE_PEEK_PORT && self.state_peek_parked[req.tid] {
-                self.state_peek_head[req.tid] = req.idx;
-                self.state_peek_parked[req.tid] = false;
+            self.tail[req.tid] = Some(req.idx);
+            if ENABLE_PEEK_PORT && self.peek_cursor[req.tid] == PeekCursor::Parked {
+                self.peek_cursor[req.tid] = PeekCursor::At { idx: req.idx };
             }
             if !SUPPORT_SQUASH_AT_IDX {
-                self.state_count[req.tid] += 1;
+                self.count[req.tid] += 1;
             }
             i += 1;
         }
@@ -915,37 +752,34 @@ impl<
             if push_reqs[i].is_some() {
                 let req = push_reqs[i].unwrap();
                 assert!(
-                    req.idx == self.state_free_head,
-                    "push_back: expected free_head={}, got {}",
-                    self.state_free_head,
+                    Some(req.idx) == self.free_head,
+                    "push_back: expected free_head={:?}, got {}",
+                    self.free_head,
                     req.idx
                 );
-                self.state_free_head = self.state_nxt_ptr[req.idx as usize];
-                self.state_free_count -= 1;
+                self.free_head = self.nxt_ptr[req.idx];
+                self.free_count -= 1;
                 if req.data.is_some() {
-                    self.state_data[req.idx as usize] = req.data.unwrap();
+                    self.data[req.idx] = req.data.unwrap();
                 }
-                self.state_nxt_ptr[req.idx as usize] = INVALID;
-                if self.state_head[req.tid] != INVALID {
-                    let tail = self.state_tail[req.tid];
-                    self.state_nxt_ptr[tail as usize] = req.idx;
-                } else {
-                    self.state_head[req.tid] = req.idx;
+                self.nxt_ptr[req.idx] = None;
+                match self.tail[req.tid] {
+                    Some(tail) => self.nxt_ptr[tail] = Some(req.idx),
+                    None => self.head[req.tid] = Some(req.idx),
                 }
-                self.state_tail[req.tid] = req.idx;
-                if ENABLE_PEEK_PORT && self.state_peek_parked[req.tid] {
-                    self.state_peek_head[req.tid] = req.idx;
-                    self.state_peek_parked[req.tid] = false;
+                self.tail[req.tid] = Some(req.idx);
+                if ENABLE_PEEK_PORT && self.peek_cursor[req.tid] == PeekCursor::Parked {
+                    self.peek_cursor[req.tid] = PeekCursor::At { idx: req.idx };
                 }
                 if !SUPPORT_SQUASH_AT_IDX {
-                    self.state_count[req.tid] += 1;
+                    self.count[req.tid] += 1;
                 }
             }
             i += 1;
         }
 
-        // Step 2: inserts (splice after anchor; tolerant anchor
-        // inserts at the head).
+        // Step 2: inserts (splice after anchor; `None` or stale
+        // anchor inserts at the head).
         let mut i = 0;
         while i < insert_count {
             let req = insert_reqs[i].unwrap();
@@ -953,99 +787,87 @@ impl<
             // chain; skip them so this reservation matches the head.
             let mut j = 0;
             while j < insert_count {
-                if j > i && insert_reqs[j].unwrap().idx == self.state_free_head {
-                    self.state_free_head = self.state_nxt_ptr[self.state_free_head as usize];
+                if j > i && Some(insert_reqs[j].unwrap().idx) == self.free_head {
+                    let free_idx = self.free_head.unwrap();
+                    self.free_head = self.nxt_ptr[free_idx];
                 }
                 j += 1;
             }
             // Pop from the free list only if still the head; an alloc
             // processed above may already have skipped past it.
-            if self.state_free_head == req.idx {
-                self.state_free_head = self.state_nxt_ptr[req.idx as usize];
+            if self.free_head == Some(req.idx) {
+                self.free_head = self.nxt_ptr[req.idx];
             }
-            self.state_free_count -= 1;
+            self.free_count -= 1;
             if req.data.is_some() {
-                self.state_data[req.idx as usize] = req.data.unwrap();
+                self.data[req.idx] = req.data.unwrap();
             }
-            let mut anchor_ok = false;
-            if req.anchor != INVALID && self.state_head[req.tid] != INVALID {
-                let mut curr = self.state_head[req.tid];
-                let mut steps = 0;
-                while steps < DEPTH {
-                    if curr == INVALID {
-                        break;
-                    }
-                    if curr == req.anchor {
-                        anchor_ok = true;
-                        break;
-                    }
-                    curr = self.state_nxt_ptr[curr as usize];
-                    steps += 1;
-                }
-            }
+            let anchor_ok = match req.anchor {
+                Some(anchor) => self.reachable(req.tid, anchor),
+                None => false,
+            };
             if !anchor_ok {
-                let old_head = self.state_head[req.tid];
-                self.state_nxt_ptr[req.idx as usize] = old_head;
-                self.state_head[req.tid] = req.idx;
-                if self.state_tail[req.tid] == INVALID {
-                    self.state_tail[req.tid] = req.idx;
+                self.nxt_ptr[req.idx] = self.head[req.tid];
+                self.head[req.tid] = Some(req.idx);
+                if self.tail[req.tid].is_none() {
+                    self.tail[req.tid] = Some(req.idx);
                 }
             } else {
-                let old_next = self.state_nxt_ptr[req.anchor as usize];
-                self.state_nxt_ptr[req.idx as usize] = old_next;
-                self.state_nxt_ptr[req.anchor as usize] = req.idx;
-                if self.state_tail[req.tid] == req.anchor {
-                    self.state_tail[req.tid] = req.idx;
+                let anchor = req.anchor.unwrap();
+                self.nxt_ptr[req.idx] = self.nxt_ptr[anchor];
+                self.nxt_ptr[anchor] = Some(req.idx);
+                if self.tail[req.tid] == Some(anchor) {
+                    self.tail[req.tid] = Some(req.idx);
                 }
             }
             if !SUPPORT_SQUASH_AT_IDX {
-                self.state_count[req.tid] += 1;
+                self.count[req.tid] += 1;
             }
             i += 1;
         }
 
         // Step 2b: write-entries.
-        let mut i = 0;
-        while i < write_count {
-            let req = write_reqs[i].unwrap();
-            self.state_data[req.idx as usize] = req.data;
-            i += 1;
+        for req in self.write_req.drain() {
+            self.data[req.idx] = req.data;
         }
 
         // Step 3: squashes (free everything younger than the anchor).
         let mut i = 0;
         while i < squash_count {
             let req = squash_reqs[i].unwrap();
-            if self.state_head[req.tid] != INVALID && req.anchor != INVALID {
-                if req.anchor < 0 || req.anchor >= DEPTH as i32 {
+            if self.head[req.tid].is_some() && req.anchor.is_some() {
+                let anchor = req.anchor.unwrap();
+                if anchor >= DEPTH {
                     assert!(
-                        self.reachable(req.tid, req.anchor),
-                        "squash_to: anchor_idx={} not reachable from head[{}]={}",
-                        req.anchor,
+                        self.reachable(req.tid, anchor),
+                        "squash_to: anchor_idx={} not reachable from head[{}]={:?}",
+                        anchor,
                         req.tid,
-                        self.state_head[req.tid]
+                        self.head[req.tid]
                     );
-                } else if self.reachable(req.tid, req.anchor) {
-                    let saved_next = self.state_nxt_ptr[req.anchor as usize];
-                    if saved_next != INVALID {
-                        let old_tail = self.state_tail[req.tid];
+                } else if self.reachable(req.tid, anchor) {
+                    let saved_next = self.nxt_ptr[anchor];
+                    if saved_next.is_some() {
+                        let old_tail = self.tail[req.tid].unwrap();
                         // Count the freed chain for free_count.
                         let mut freed = 0;
                         let mut curr = saved_next;
                         let mut steps = 0;
                         while steps < DEPTH {
-                            if curr == INVALID {
-                                break;
+                            match curr {
+                                None => break,
+                                Some(c) => {
+                                    freed += 1;
+                                    curr = self.nxt_ptr[c];
+                                }
                             }
-                            freed += 1;
-                            curr = self.state_nxt_ptr[curr as usize];
                             steps += 1;
                         }
-                        self.state_tail[req.tid] = req.anchor;
-                        self.state_nxt_ptr[req.anchor as usize] = INVALID;
-                        self.state_nxt_ptr[old_tail as usize] = self.state_free_head;
-                        self.state_free_head = saved_next;
-                        self.state_free_count += freed;
+                        self.tail[req.tid] = Some(anchor);
+                        self.nxt_ptr[anchor] = None;
+                        self.nxt_ptr[old_tail] = self.free_head;
+                        self.free_head = saved_next;
+                        self.free_count += freed;
                     }
                 }
             }
@@ -1053,153 +875,144 @@ impl<
         }
 
         // Step 4: release-heads.
-        let mut i = 0;
-        while i < release_count {
-            let tid = release_reqs[i].unwrap().tid;
-            if self.state_head[tid] != INVALID {
-                let old = self.state_head[tid];
-                self.state_head[tid] = self.state_nxt_ptr[old as usize];
-                self.state_nxt_ptr[old as usize] = self.state_free_head;
-                self.state_free_head = old;
-                self.state_free_count += 1;
-                self.state_data[old as usize] = pure::fresh::<T>();
-                if self.state_head[tid] == INVALID {
-                    self.state_tail[tid] = INVALID;
+        for req in self.release_req.drain() {
+            let tid = req.tid;
+            if let Some(old) = self.head[tid] {
+                self.head[tid] = self.nxt_ptr[old];
+                self.nxt_ptr[old] = self.free_head;
+                self.free_head = Some(old);
+                self.free_count += 1;
+                self.data[old] = T::FRESH;
+                if self.head[tid].is_none() {
+                    self.tail[tid] = None;
                 }
                 if !SUPPORT_SQUASH_AT_IDX {
-                    self.state_count[tid] -= 1;
+                    self.count[tid] -= 1;
                 }
             }
-            i += 1;
         }
 
         // Step 5: pop-fronts. The pop is not coupled to the request
         // cursor; a cursor sitting on the popped entry follows it to
         // the new head and suppresses a same-cycle advance.
         let mut pop_reseat = [false; NUM_THREADS];
-        let mut i = 0;
-        while i < pop_count {
-            let tid = pop_reqs[i].unwrap().tid;
-            if self.state_head[tid] != INVALID {
-                let idx = self.state_head[tid];
-                self.state_head[tid] = self.state_nxt_ptr[idx as usize];
-                if self.state_head[tid] == INVALID {
-                    self.state_tail[tid] = INVALID;
+        for req in self.pop_req.drain() {
+            let tid = req.tid;
+            if let Some(idx) = self.head[tid] {
+                self.head[tid] = self.nxt_ptr[idx];
+                if self.head[tid].is_none() {
+                    self.tail[tid] = None;
                 }
-                self.state_nxt_ptr[idx as usize] = self.state_free_head;
-                self.state_free_head = idx;
-                self.state_free_count += 1;
-                self.state_data[idx as usize] = pure::fresh::<T>();
+                self.nxt_ptr[idx] = self.free_head;
+                self.free_head = Some(idx);
+                self.free_count += 1;
+                self.data[idx] = T::FRESH;
                 if !SUPPORT_SQUASH_AT_IDX {
-                    self.state_count[tid] -= 1;
+                    self.count[tid] -= 1;
                 }
-                if ENABLE_PEEK_PORT && self.state_peek_head[tid] == idx {
-                    self.state_peek_head[tid] = self.state_head[tid];
-                    self.state_peek_parked[tid] = false;
+                let cursor_on_popped = match self.peek_cursor[tid] {
+                    PeekCursor::At { idx: cur } => cur == idx,
+                    _ => false,
+                };
+                if ENABLE_PEEK_PORT && cursor_on_popped {
+                    self.peek_cursor[tid] = match self.head[tid] {
+                        Some(head) => PeekCursor::At { idx: head },
+                        None => PeekCursor::Unseated,
+                    };
                     pop_reseat[tid] = true;
                 }
             }
-            i += 1;
         }
 
         // Step 5b: peek-advances.
         if ENABLE_PEEK_PORT {
-            let mut i = 0;
-            while i < peek_advance_count {
-                let tid = peek_advance_reqs[i].unwrap().tid;
-                if !pop_reseat[tid] && !self.state_peek_parked[tid] {
-                    if self.state_peek_head[tid] == INVALID {
-                        let h = self.state_head[tid];
-                        if h != INVALID {
-                            self.state_peek_head[tid] = self.state_nxt_ptr[h as usize];
-                        }
-                    } else {
-                        let cur = self.state_peek_head[tid];
-                        self.state_peek_head[tid] = self.state_nxt_ptr[cur as usize];
-                    }
-                    if self.state_peek_head[tid] == INVALID {
-                        self.state_peek_parked[tid] = true;
+            for req in self.peek_advance_req.drain() {
+                let tid = req.tid;
+                if !pop_reseat[tid] {
+                    let next = match self.peek_cursor[tid] {
+                        PeekCursor::Parked => None,
+                        PeekCursor::Unseated => match self.head[tid] {
+                            Some(head) => Some(self.nxt_ptr[head]),
+                            None => Some(None),
+                        },
+                        PeekCursor::At { idx: cur } => Some(self.nxt_ptr[cur]),
+                    };
+                    if let Some(next) = next {
+                        self.peek_cursor[tid] = match next {
+                            Some(idx) => PeekCursor::At { idx },
+                            None => PeekCursor::Parked,
+                        };
                     }
                 }
-                i += 1;
             }
         }
 
         // Step 5c: peek-resets (re-seat on the head).
         if ENABLE_PEEK_PORT {
-            let mut i = 0;
-            while i < peek_reset_count {
-                let tid = peek_reset_reqs[i].unwrap().tid;
-                self.state_peek_head[tid] = self.state_head[tid];
-                self.state_peek_parked[tid] = false;
-                i += 1;
+            for req in self.peek_reset_req.drain() {
+                let tid = req.tid;
+                self.peek_cursor[tid] = match self.head[tid] {
+                    Some(head) => PeekCursor::At { idx: head },
+                    None => PeekCursor::Unseated,
+                };
             }
         }
 
         // Step 6: clears (free the whole per-thread list).
-        let mut i = 0;
-        while i < clear_count {
-            let tid = clear_reqs[i].unwrap().tid;
-            let mut idx = self.state_head[tid];
+        for req in self.clear_req.drain() {
+            let tid = req.tid;
+            let mut idx = self.head[tid];
             let mut steps = 0;
             while steps < DEPTH {
-                if idx == INVALID {
+                let Some(entry) = idx else {
                     break;
-                }
-                let next_idx = self.state_nxt_ptr[idx as usize];
-                self.state_nxt_ptr[idx as usize] = self.state_free_head;
-                self.state_free_head = idx;
-                self.state_free_count += 1;
-                self.state_data[idx as usize] = pure::fresh::<T>();
-                idx = next_idx;
+                };
+                idx = self.nxt_ptr[entry];
+                self.nxt_ptr[entry] = self.free_head;
+                self.free_head = Some(entry);
+                self.free_count += 1;
+                self.data[entry] = T::FRESH;
                 steps += 1;
             }
-            self.state_head[tid] = INVALID;
-            self.state_tail[tid] = INVALID;
+            self.head[tid] = None;
+            self.tail[tid] = None;
             if !SUPPORT_SQUASH_AT_IDX {
-                self.state_count[tid] = 0;
+                self.count[tid] = 0;
             }
             if ENABLE_PEEK_PORT {
-                self.state_peek_head[tid] = INVALID;
-                self.state_peek_parked[tid] = false;
+                self.peek_cursor[tid] = PeekCursor::Unseated;
             }
-            i += 1;
         }
 
         // Step 7: resets (one thread, or all for None).
-        let mut i = 0;
-        while i < reset_count {
-            let req = reset_reqs[i].unwrap();
+        for req in self.reset_req.drain() {
             let mut t = 0;
             while t < NUM_THREADS {
                 if req.tid.is_none() || req.tid.unwrap() == t {
-                    let mut curr = self.state_head[t];
+                    let mut curr = self.head[t];
                     let mut steps = 0;
                     while steps < DEPTH {
-                        if curr == INVALID {
+                        let Some(entry) = curr else {
                             break;
-                        }
-                        let next_curr = self.state_nxt_ptr[curr as usize];
-                        self.state_nxt_ptr[curr as usize] = self.state_free_head;
-                        self.state_free_head = curr;
-                        self.state_free_count += 1;
-                        self.state_data[curr as usize] = pure::fresh::<T>();
-                        curr = next_curr;
+                        };
+                        curr = self.nxt_ptr[entry];
+                        self.nxt_ptr[entry] = self.free_head;
+                        self.free_head = Some(entry);
+                        self.free_count += 1;
+                        self.data[entry] = T::FRESH;
                         steps += 1;
                     }
-                    self.state_head[t] = INVALID;
-                    self.state_tail[t] = INVALID;
+                    self.head[t] = None;
+                    self.tail[t] = None;
                     if !SUPPORT_SQUASH_AT_IDX {
-                        self.state_count[t] = 0;
+                        self.count[t] = 0;
                     }
                     if ENABLE_PEEK_PORT {
-                        self.state_peek_head[t] = INVALID;
-                        self.state_peek_parked[t] = false;
+                        self.peek_cursor[t] = PeekCursor::Unseated;
                     }
                 }
                 t += 1;
             }
-            i += 1;
         }
     }
 }

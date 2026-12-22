@@ -9,10 +9,10 @@
 //! closure, so per-cycle caps and reservation behavior are exercised
 //! as written.
 
-use nova::cl::storage_manager::{FreshEntry, StorageManager, StorageManagerCfg, INVALID};
-use ratchet::{bind, Caller, CompHandle, ExternalId, Sim};
+use nova::cl::storage_manager::{FreshEntry, StorageManager};
+use ratchet::{bind, Caller, ClTrace, CompHandle, ExternalId, Sim};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 struct Entry {
     valid: bool,
     tid: u64,
@@ -46,53 +46,52 @@ fn entry_tid(tid: u64, ghr: u64) -> Entry {
 /// Caller handles for every StorageManager interface.
 #[derive(Clone)]
 struct Io {
-    alloc: Caller<(usize, Option<Entry>), i32>,
-    insert_after: Caller<(usize, i32, Option<Entry>), i32>,
-    push_back: Caller<usize, i32>,
+    alloc: Caller<(usize, Option<Entry>), usize>,
+    insert_after: Caller<(usize, Option<usize>, Option<Entry>), usize>,
+    push_back: Caller<usize, Option<usize>>,
     release_head: Caller<usize, ()>,
-    squash_to: Caller<(usize, i32), ()>,
+    squash_to: Caller<(usize, Option<usize>), ()>,
     reset_storage: Caller<Option<usize>, ()>,
-    write_entry: Caller<(i32, Entry), ()>,
+    write_entry: Caller<(usize, Entry), ()>,
     pop_front: Caller<usize, ()>,
     peek_advance: Caller<usize, ()>,
     peek_reset: Caller<usize, ()>,
     clear: Caller<usize, ()>,
     get_oldest: Caller<usize, Option<Entry>>,
-    get_by_index: Caller<i32, Entry>,
+    get_by_index: Caller<usize, Entry>,
     is_full: Caller<(), bool>,
     is_empty: Caller<usize, bool>,
-    head: Caller<usize, i32>,
-    next_ptr: Caller<i32, i32>,
-    tail: Caller<usize, i32>,
-    free_head: Caller<(), i32>,
-    depth: Caller<(), usize>,
+    head: Caller<usize, Option<usize>>,
+    next_ptr: Caller<usize, Option<usize>>,
+    tail: Caller<usize, Option<usize>>,
+    free_head: Caller<(), Option<usize>>,
     count: Caller<usize, usize>,
     count_entries: Caller<usize, usize>,
-    is_reachable: Caller<(usize, i32), bool>,
+    is_reachable: Caller<(usize, usize), bool>,
     peek_front: Caller<usize, Option<Entry>>,
     peek_peek: Caller<usize, Option<Entry>>,
 }
 
 impl Io {
-    fn alloc(&self, tid: usize, data: Option<Entry>) -> i32 {
+    fn alloc(&self, tid: usize, data: Option<Entry>) -> usize {
         self.alloc.call((tid, data))
     }
-    fn insert_after(&self, tid: usize, anchor: i32, data: Option<Entry>) -> i32 {
+    fn insert_after(&self, tid: usize, anchor: Option<usize>, data: Option<Entry>) -> usize {
         self.insert_after.call((tid, anchor, data))
     }
-    fn push_back(&self, tid: usize) -> i32 {
+    fn push_back(&self, tid: usize) -> Option<usize> {
         self.push_back.call(tid)
     }
     fn release_head(&self, tid: usize) {
         self.release_head.call(tid)
     }
-    fn squash_to(&self, tid: usize, anchor: i32) {
+    fn squash_to(&self, tid: usize, anchor: Option<usize>) {
         self.squash_to.call((tid, anchor))
     }
     fn reset_storage(&self, tid: Option<usize>) {
         self.reset_storage.call(tid)
     }
-    fn write_entry(&self, idx: i32, data: Entry) {
+    fn write_entry(&self, idx: usize, data: Entry) {
         self.write_entry.call((idx, data))
     }
     fn pop_front(&self, tid: usize) {
@@ -116,7 +115,7 @@ impl Io {
     fn get_oldest(&self, tid: usize) -> Option<Entry> {
         self.get_oldest.call(tid)
     }
-    fn get_by_index(&self, idx: i32) -> Entry {
+    fn get_by_index(&self, idx: usize) -> Entry {
         self.get_by_index.call(idx)
     }
     fn is_full(&self) -> bool {
@@ -125,20 +124,17 @@ impl Io {
     fn is_empty(&self, tid: usize) -> bool {
         self.is_empty.call(tid)
     }
-    fn head(&self, tid: usize) -> i32 {
+    fn head(&self, tid: usize) -> Option<usize> {
         self.head.call(tid)
     }
-    fn next_ptr(&self, idx: i32) -> i32 {
+    fn next_ptr(&self, idx: usize) -> Option<usize> {
         self.next_ptr.call(idx)
     }
-    fn tail(&self, tid: usize) -> i32 {
+    fn tail(&self, tid: usize) -> Option<usize> {
         self.tail.call(tid)
     }
-    fn free_head(&self) -> i32 {
+    fn free_head(&self) -> Option<usize> {
         self.free_head.call(())
-    }
-    fn depth(&self) -> usize {
-        self.depth.call(())
     }
     fn count(&self, tid: usize) -> usize {
         self.count.call(tid)
@@ -146,7 +142,7 @@ impl Io {
     fn count_entries(&self, tid: usize) -> usize {
         self.count_entries.call(tid)
     }
-    fn is_reachable(&self, tid: usize, idx: i32) -> bool {
+    fn is_reachable(&self, tid: usize, idx: usize) -> bool {
         self.is_reachable.call((tid, idx))
     }
     fn peek_front(&self, tid: usize) -> Option<Entry> {
@@ -258,40 +254,28 @@ impl<
     >
 {
     fn new(seed: Option<u64>) -> Self {
-        let cfg = StorageManagerCfg {
-            depth: D,
-            num_threads: NT,
-            support_squash_at_idx: SQUASH,
-            max_allocs_per_cycle: ALLOCS,
-            max_inserts_per_cycle: INSERTS,
-            max_squashes_per_cycle: SQUASHES,
-            max_releases_per_cycle: RELEASES,
-            max_pops_per_cycle: POPS,
-            max_clears_per_cycle: CLEARS,
-            max_resets_per_cycle: RESETS,
-            max_write_entries_per_cycle: WRITES,
-            enable_peek_port: PEEK,
-            max_peek_advances: PEEK_ADV,
-        };
         let mut sim = Sim::new();
         if let Some(s) = seed {
             sim.set_sched_seed(s);
         }
-        let handle = sim.add(Sm::<
-            D,
-            NT,
-            SQUASH,
-            PEEK,
-            ALLOCS,
-            INSERTS,
-            SQUASHES,
-            RELEASES,
-            POPS,
-            CLEARS,
-            RESETS,
-            WRITES,
-            PEEK_ADV,
-        >::construct(cfg));
+        let handle = sim.add_named(
+            "sm",
+            Sm::<
+                D,
+                NT,
+                SQUASH,
+                PEEK,
+                ALLOCS,
+                INSERTS,
+                SQUASHES,
+                RELEASES,
+                POPS,
+                CLEARS,
+                RESETS,
+                WRITES,
+                PEEK_ADV,
+            >::construct(),
+        );
         type S<
             const D: usize,
             const NT: usize,
@@ -341,7 +325,6 @@ impl<
             next_ptr: Caller::unbound(),
             tail: Caller::unbound(),
             free_head: Caller::unbound(),
-            depth: Caller::unbound(),
             count: Caller::unbound(),
             count_entries: Caller::unbound(),
             is_reachable: Caller::unbound(),
@@ -710,25 +693,6 @@ impl<
             >::free_head_ref(),
         );
         bind(
-            &mut io.depth,
-            &handle,
-            S::<
-                D,
-                NT,
-                SQUASH,
-                PEEK,
-                ALLOCS,
-                INSERTS,
-                SQUASHES,
-                RELEASES,
-                POPS,
-                CLEARS,
-                RESETS,
-                WRITES,
-                PEEK_ADV,
-            >::depth_ref(),
-        );
-        bind(
             &mut io.count,
             &handle,
             S::<
@@ -843,7 +807,6 @@ impl<
             sim.declare_external(&io.next_ptr),
             sim.declare_external(&io.tail),
             sim.declare_external(&io.free_head),
-            sim.declare_external(&io.depth),
             sim.declare_external(&io.count),
             sim.declare_external(&io.count_entries),
             sim.declare_external(&io.is_reachable),
@@ -926,11 +889,10 @@ fn make_peek() -> Harness<8, 1, true, true, 1, 1, 1, 1, 1, 1, 1, 1, 1> {
 #[test]
 fn test_alloc_returns_index() {
     let mut sm = make::<64, 1>();
-    let mut idx = INVALID;
+    let mut idx = 0;
     sm.cycle(|io| idx = io.alloc(0, None));
     sm.cycle(|io| {
-        assert!(idx >= 0);
-        assert_ne!(io.head(0), INVALID);
+        assert_ne!(io.head(0), None);
     });
 }
 
@@ -939,9 +901,8 @@ fn test_alloc_returns_index() {
 fn test_alloc_until_full() {
     let mut sm = make::<4, 1>();
     for _ in 0..4 {
-        let mut idx = INVALID;
+        let mut idx = 0;
         sm.cycle(|io| idx = io.alloc(0, None));
-        assert!(idx >= 0);
     }
     sm.cycle(|io| {
         io.alloc(0, None);
@@ -958,11 +919,11 @@ fn test_release_head_fifo() {
         io.alloc(0, None);
     });
     sm.cycle(|io| {
-        assert_ne!(io.head(0), INVALID);
+        assert_ne!(io.head(0), None);
         io.release_head(0);
         io.release_head(0);
     });
-    sm.cycle(|io| assert_eq!(io.head(0), INVALID));
+    sm.cycle(|io| assert_eq!(io.head(0), None));
 }
 
 #[test]
@@ -1000,7 +961,7 @@ fn test_get_oldest_returns_head() {
 #[test]
 fn test_get_by_index() {
     let mut sm = make::<4, 1>();
-    let mut idx = INVALID;
+    let mut idx = 0;
     sm.cycle(|io| idx = io.alloc(0, Some(entry(77))));
     sm.cycle(|io| assert_eq!(io.get_by_index(idx).ghr, 77));
 }
@@ -1012,16 +973,15 @@ fn test_squash_to_bulk() {
     let mut sm = make_squash2::<8, 1>();
     let mut indices = Vec::new();
     for i in 0..5 {
-        let mut idx = INVALID;
+        let mut idx = 0;
         sm.cycle(|io| idx = io.alloc(0, Some(entry(i))));
-        assert!(idx >= 0);
         indices.push(idx);
     }
-    sm.cycle(|io| io.squash_to(0, indices[2]));
+    sm.cycle(|io| io.squash_to(0, Some(indices[2])));
     sm.cycle(|io| {
         assert_eq!(io.get_oldest(0).expect("oldest").ghr, 0);
-        assert_eq!(io.tail(0), indices[2]);
-        assert_ne!(io.free_head(), INVALID);
+        assert_eq!(io.tail(0), Some(indices[2]));
+        assert_ne!(io.free_head(), None);
     });
 }
 
@@ -1030,12 +990,12 @@ fn test_squash_to_head_keeps_all() {
     let mut sm = make::<4, 1>();
     let mut indices = Vec::new();
     for _ in 0..3 {
-        let mut idx = INVALID;
+        let mut idx = 0;
         sm.cycle(|io| idx = io.alloc(0, None));
         indices.push(idx);
     }
-    sm.cycle(|io| io.squash_to(0, indices[2]));
-    sm.cycle(|io| assert_eq!(io.tail(0), indices[2]));
+    sm.cycle(|io| io.squash_to(0, Some(indices[2])));
+    sm.cycle(|io| assert_eq!(io.tail(0), Some(indices[2])));
 }
 
 #[test]
@@ -1046,7 +1006,7 @@ fn test_squash_to_invalid_anchor_asserts() {
         io.alloc(0, None);
     });
     // Anchor 99 is out of range; the assertion is deferred to COMMIT.
-    sm.cycle(|io| io.squash_to(0, 99));
+    sm.cycle(|io| io.squash_to(0, Some(99)));
     sm.tick();
 }
 
@@ -1065,8 +1025,8 @@ fn test_multi_thread_isolation() {
         io.alloc(1, None);
     });
     sm.cycle(|io| {
-        assert_ne!(io.head(0), INVALID);
-        assert_ne!(io.head(1), INVALID);
+        assert_ne!(io.head(0), None);
+        assert_ne!(io.head(1), None);
     });
 }
 
@@ -1096,8 +1056,8 @@ fn test_thread_reset_isolated() {
     });
     sm.cycle(|io| io.reset_storage(Some(0)));
     sm.cycle(|io| {
-        assert_eq!(io.head(0), INVALID);
-        assert_ne!(io.head(1), INVALID);
+        assert_eq!(io.head(0), None);
+        assert_ne!(io.head(1), None);
     });
 }
 
@@ -1114,8 +1074,8 @@ fn test_reset_clears_all() {
     });
     sm.cycle(|io| io.reset_storage(None));
     sm.cycle(|io| {
-        assert_eq!(io.head(0), INVALID);
-        assert_eq!(io.head(1), INVALID);
+        assert_eq!(io.head(0), None);
+        assert_eq!(io.head(1), None);
     });
 }
 
@@ -1126,7 +1086,7 @@ fn test_reset_tid_none() {
         io.alloc(0, None);
     });
     sm.cycle(|io| io.reset_storage(None));
-    sm.cycle(|io| assert_eq!(io.head(0), INVALID));
+    sm.cycle(|io| assert_eq!(io.head(0), None));
 }
 
 // ---- Power-of-two constraint ----
@@ -1134,17 +1094,15 @@ fn test_reset_tid_none() {
 #[test]
 #[should_panic(expected = "power of 2")]
 fn test_non_power_of_two_raises() {
-    let cfg = StorageManagerCfg {
-        depth: 3,
-        ..StorageManagerCfg::default()
-    };
-    let _sm = StorageManager::<Entry, 3, 1, true, false, 1, 1, 1, 1, 1, 1, 1, 1, 1>::construct(cfg);
+    let _sm = StorageManager::<Entry, 3, 1, true, false, 1, 1, 1, 1, 1, 1, 1, 1, 1>::construct();
 }
 
 #[test]
 fn test_power_of_two_ok() {
+    // Depth is the DEPTH const generic; construction succeeding at
+    // depth 8 (and the pow2 assert above) is the check.
     let mut sm = make::<8, 1>();
-    sm.cycle(|io| assert_eq!(io.depth(), 8));
+    sm.cycle(|io| assert!(io.is_empty(0)));
 }
 
 // ---- Pending allocs ----
@@ -1152,17 +1110,17 @@ fn test_power_of_two_ok() {
 #[test]
 fn test_alloc_reserves_but_does_not_write() {
     let mut sm = make::<4, 1>();
-    let mut idx = INVALID;
+    let mut idx = 0;
     sm.cycle(|io| {
         idx = io.alloc(0, Some(entry(42)));
         // Reserved but not yet in the linked list; the pending data
         // is same-cycle visible by index (replaces the source's
         // private _is_reserved check).
-        assert_eq!(io.head(0), INVALID);
+        assert_eq!(io.head(0), None);
         assert_eq!(io.get_by_index(idx).ghr, 42);
     });
     sm.cycle(|io| {
-        assert_ne!(io.head(0), INVALID);
+        assert_ne!(io.head(0), None);
         assert_eq!(io.get_by_index(idx).ghr, 42);
     });
 }
@@ -1170,14 +1128,14 @@ fn test_alloc_reserves_but_does_not_write() {
 #[test]
 fn test_alloc_prevents_double_reservation() {
     let mut sm = make_alloc2::<4, 1>();
-    let mut idx0 = INVALID;
-    let mut idx1 = INVALID;
+    let mut idx0 = 0;
+    let mut idx1 = 0;
     sm.cycle(|io| {
         idx0 = io.alloc(0, None);
         idx1 = io.alloc(0, None);
         assert_ne!(idx0, idx1);
     });
-    sm.cycle(|io| assert_ne!(io.head(0), INVALID));
+    sm.cycle(|io| assert_ne!(io.head(0), None));
 }
 
 #[test]
@@ -1201,7 +1159,7 @@ fn test_reset_clears_pending() {
     });
     // Replaces the source's private _pending_pa_count check.
     sm.cycle(|io| {
-        assert_eq!(io.head(0), INVALID);
+        assert_eq!(io.head(0), None);
         assert!(io.is_empty(0));
     });
 }
@@ -1211,23 +1169,23 @@ fn test_reset_clears_pending() {
 #[test]
 fn test_insert_after_mid_list() {
     let mut sm = make::<8, 1>();
-    let mut idx_a = INVALID;
-    let mut idx_b = INVALID;
-    let mut idx_new = INVALID;
+    let mut idx_a = 0;
+    let mut idx_b = 0;
+    let mut idx_new = 0;
     sm.cycle(|io| idx_a = io.alloc(0, Some(entry(1))));
     sm.cycle(|io| idx_b = io.alloc(0, Some(entry(3))));
     sm.cycle(|io| {
-        assert_eq!(io.head(0), idx_a);
-        assert_eq!(io.tail(0), idx_b);
-        assert_eq!(io.next_ptr(idx_a), idx_b);
-        assert_eq!(io.next_ptr(idx_b), INVALID);
-        idx_new = io.insert_after(0, idx_a, Some(entry(2)));
+        assert_eq!(io.head(0), Some(idx_a));
+        assert_eq!(io.tail(0), Some(idx_b));
+        assert_eq!(io.next_ptr(idx_a), Some(idx_b));
+        assert_eq!(io.next_ptr(idx_b), None);
+        idx_new = io.insert_after(0, Some(idx_a), Some(entry(2)));
     });
     sm.cycle(|io| {
-        assert_eq!(io.next_ptr(idx_a), idx_new);
-        assert_eq!(io.next_ptr(idx_new), idx_b);
-        assert_eq!(io.next_ptr(idx_b), INVALID);
-        assert_eq!(io.tail(0), idx_b);
+        assert_eq!(io.next_ptr(idx_a), Some(idx_new));
+        assert_eq!(io.next_ptr(idx_new), Some(idx_b));
+        assert_eq!(io.next_ptr(idx_b), None);
+        assert_eq!(io.tail(0), Some(idx_b));
         assert_eq!(io.get_oldest(0).expect("oldest").ghr, 1);
         assert_eq!(io.get_by_index(idx_new).ghr, 2);
         assert_eq!(io.get_by_index(idx_b).ghr, 3);
@@ -1237,31 +1195,31 @@ fn test_insert_after_mid_list() {
 #[test]
 fn test_insert_after_tail() {
     let mut sm = make::<8, 1>();
-    let mut idx_a = INVALID;
-    let mut idx_b = INVALID;
-    let mut idx_new = INVALID;
+    let mut idx_a = 0;
+    let mut idx_b = 0;
+    let mut idx_new = 0;
     sm.cycle(|io| idx_a = io.alloc(0, Some(entry(1))));
     sm.cycle(|io| idx_b = io.alloc(0, Some(entry(2))));
-    sm.cycle(|io| idx_new = io.insert_after(0, idx_b, Some(entry(3))));
+    sm.cycle(|io| idx_new = io.insert_after(0, Some(idx_b), Some(entry(3))));
     sm.cycle(|io| {
-        assert_eq!(io.next_ptr(idx_a), idx_b);
-        assert_eq!(io.next_ptr(idx_b), idx_new);
-        assert_eq!(io.next_ptr(idx_new), INVALID);
-        assert_eq!(io.tail(0), idx_new);
+        assert_eq!(io.next_ptr(idx_a), Some(idx_b));
+        assert_eq!(io.next_ptr(idx_b), Some(idx_new));
+        assert_eq!(io.next_ptr(idx_new), None);
+        assert_eq!(io.tail(0), Some(idx_new));
     });
 }
 
 #[test]
 fn test_insert_after_head_as_new_head() {
     let mut sm = make::<8, 1>();
-    let mut idx_existing = INVALID;
-    let mut idx_new = INVALID;
+    let mut idx_existing = 0;
+    let mut idx_new = 0;
     sm.cycle(|io| idx_existing = io.alloc(0, Some(entry(2))));
-    sm.cycle(|io| idx_new = io.insert_after(0, INVALID, Some(entry(1))));
+    sm.cycle(|io| idx_new = io.insert_after(0, None, Some(entry(1))));
     sm.cycle(|io| {
-        assert_eq!(io.head(0), idx_new);
-        assert_eq!(io.next_ptr(idx_new), idx_existing);
-        assert_eq!(io.next_ptr(idx_existing), INVALID);
+        assert_eq!(io.head(0), Some(idx_new));
+        assert_eq!(io.next_ptr(idx_new), Some(idx_existing));
+        assert_eq!(io.next_ptr(idx_existing), None);
         assert_eq!(io.get_oldest(0).expect("oldest").ghr, 1);
     });
 }
@@ -1269,15 +1227,15 @@ fn test_insert_after_head_as_new_head() {
 #[test]
 fn test_insert_after_empty_list() {
     let mut sm = make::<8, 1>();
-    let mut idx_new = INVALID;
+    let mut idx_new = 0;
     sm.cycle(|io| {
-        assert_eq!(io.head(0), INVALID);
-        idx_new = io.insert_after(0, INVALID, Some(entry(42)));
+        assert_eq!(io.head(0), None);
+        idx_new = io.insert_after(0, None, Some(entry(42)));
     });
     sm.cycle(|io| {
-        assert_eq!(io.head(0), idx_new);
-        assert_eq!(io.tail(0), idx_new);
-        assert_eq!(io.next_ptr(idx_new), INVALID);
+        assert_eq!(io.head(0), Some(idx_new));
+        assert_eq!(io.tail(0), Some(idx_new));
+        assert_eq!(io.next_ptr(idx_new), None);
         assert_eq!(io.get_oldest(0).expect("oldest").ghr, 42);
     });
 }
@@ -1285,18 +1243,18 @@ fn test_insert_after_empty_list() {
 #[test]
 fn test_insert_after_preserves_other_thread() {
     let mut sm = make::<8, 2>();
-    let mut idx_t0 = INVALID;
-    let mut idx_t1 = INVALID;
-    let mut idx_new = INVALID;
+    let mut idx_t0 = 0;
+    let mut idx_t1 = 0;
+    let mut idx_new = 0;
     sm.cycle(|io| idx_t0 = io.alloc(0, Some(entry_tid(0, 10))));
     sm.cycle(|io| idx_t1 = io.alloc(1, Some(entry_tid(1, 20))));
-    sm.cycle(|io| idx_new = io.insert_after(0, idx_t0, Some(entry_tid(0, 15))));
+    sm.cycle(|io| idx_new = io.insert_after(0, Some(idx_t0), Some(entry_tid(0, 15))));
     sm.cycle(|io| {
-        assert_ne!(io.head(0), INVALID);
-        assert_ne!(io.head(1), INVALID);
-        assert_eq!(io.next_ptr(idx_t0), idx_new);
-        assert_eq!(io.next_ptr(idx_t1), INVALID);
-        assert_eq!(io.tail(1), idx_t1);
+        assert_ne!(io.head(0), None);
+        assert_ne!(io.head(1), None);
+        assert_eq!(io.next_ptr(idx_t0), Some(idx_new));
+        assert_eq!(io.next_ptr(idx_t1), None);
+        assert_eq!(io.tail(1), Some(idx_t1));
     });
 }
 
@@ -1304,33 +1262,33 @@ fn test_insert_after_preserves_other_thread() {
 #[should_panic(expected = "rdy() == false")] // exact guard fires before body assert
 fn test_insert_after_no_capacity() {
     let mut sm = make::<2, 1>();
-    let mut idx_a = INVALID;
+    let mut idx_a = 0;
     sm.cycle(|io| idx_a = io.alloc(0, None));
     sm.cycle(|io| {
         io.alloc(0, None);
     });
     sm.cycle(|io| {
         assert!(io.is_full());
-        io.insert_after(0, idx_a, None);
+        io.insert_after(0, Some(idx_a), None);
     });
 }
 
 #[test]
 fn test_insert_after_reserves_but_does_not_write() {
     let mut sm = make::<4, 1>();
-    let mut idx_a = INVALID;
-    let mut idx_new = INVALID;
+    let mut idx_a = 0;
+    let mut idx_new = 0;
     sm.cycle(|io| idx_a = io.alloc(0, Some(entry(1))));
     sm.cycle(|io| {
-        idx_new = io.insert_after(0, idx_a, Some(entry(99)));
+        idx_new = io.insert_after(0, Some(idx_a), Some(entry(99)));
         // Reserved but not in the list yet; pending data is
         // same-cycle visible by index (replaces _is_reserved).
-        assert_eq!(io.next_ptr(idx_a), INVALID);
+        assert_eq!(io.next_ptr(idx_a), None);
         assert_eq!(io.get_by_index(idx_new).ghr, 99);
     });
     sm.cycle(|io| {
-        assert_eq!(io.next_ptr(idx_a), idx_new);
-        assert_eq!(io.next_ptr(idx_new), INVALID);
+        assert_eq!(io.next_ptr(idx_a), Some(idx_new));
+        assert_eq!(io.next_ptr(idx_new), None);
         assert_eq!(io.get_by_index(idx_new).ghr, 99);
     });
 }
@@ -1338,25 +1296,25 @@ fn test_insert_after_reserves_but_does_not_write() {
 #[test]
 fn test_insert_after_combined_with_alloc() {
     let mut sm = make::<8, 1>();
-    let mut idx_a = INVALID;
-    let mut idx_c = INVALID;
-    let mut idx_d = INVALID;
-    let mut idx_b = INVALID;
+    let mut idx_a = 0;
+    let mut idx_c = 0;
+    let mut idx_d = 0;
+    let mut idx_b = 0;
     sm.cycle(|io| idx_a = io.alloc(0, Some(entry(1))));
     sm.cycle(|io| idx_c = io.alloc(0, Some(entry(3))));
     sm.cycle(|io| {
-        assert_eq!(io.next_ptr(idx_a), idx_c);
+        assert_eq!(io.next_ptr(idx_a), Some(idx_c));
         idx_d = io.alloc(0, Some(entry(4)));
-        idx_b = io.insert_after(0, idx_a, Some(entry(2)));
+        idx_b = io.insert_after(0, Some(idx_a), Some(entry(2)));
     });
     sm.cycle(|io| {
         // A -> B -> C -> D
-        assert_eq!(io.head(0), idx_a);
-        assert_eq!(io.tail(0), idx_d);
-        assert_eq!(io.next_ptr(idx_a), idx_b);
-        assert_eq!(io.next_ptr(idx_b), idx_c);
-        assert_eq!(io.next_ptr(idx_c), idx_d);
-        assert_eq!(io.next_ptr(idx_d), INVALID);
+        assert_eq!(io.head(0), Some(idx_a));
+        assert_eq!(io.tail(0), Some(idx_d));
+        assert_eq!(io.next_ptr(idx_a), Some(idx_b));
+        assert_eq!(io.next_ptr(idx_b), Some(idx_c));
+        assert_eq!(io.next_ptr(idx_c), Some(idx_d));
+        assert_eq!(io.next_ptr(idx_d), None);
         assert_eq!(io.get_oldest(0).expect("oldest").ghr, 1);
         assert_eq!(io.get_by_index(idx_b).ghr, 2);
         assert_eq!(io.get_by_index(idx_c).ghr, 3);
@@ -1365,15 +1323,14 @@ fn test_insert_after_combined_with_alloc() {
 
 // ---- Request cursor (peek port) ----
 
-fn chain(sm: &mut Harness<8, 1, true, true, 1, 1, 1, 1, 1, 1, 1, 1, 1>, n: u64) -> Vec<i32> {
+fn chain(sm: &mut Harness<8, 1, true, true, 1, 1, 1, 1, 1, 1, 1, 1, 1>, n: u64) -> Vec<usize> {
     let mut idxs = Vec::new();
     for k in 0..n {
-        let mut idx = INVALID;
+        let mut idx = 0;
         sm.cycle(|io| {
-            idx = io.push_back(0);
+            idx = io.push_back(0).expect("push_back index");
             io.write_entry(idx, entry(k + 1));
         });
-        assert_ne!(idx, INVALID);
         idxs.push(idx);
     }
     idxs
@@ -1387,11 +1344,11 @@ fn test_a_pop_whose_entry_is_the_cursor_fires() {
     sm.cycle(|io| io.peek_reset(0));
     sm.cycle(|io| {
         assert!(io.peek_peek(0).is_some());
-        assert_eq!(io.head(0), a);
+        assert_eq!(io.head(0), Some(a));
         assert!(io.pop_front_rdy());
         io.pop_front(0);
     });
-    sm.cycle(|io| assert_eq!(io.head(0), b, "the pop was dropped"));
+    sm.cycle(|io| assert_eq!(io.head(0), Some(b), "the pop was dropped"));
 }
 
 #[test]
@@ -1405,7 +1362,7 @@ fn test_the_cursor_follows_a_pop_that_takes_it() {
         io.pop_front(0);
     });
     sm.cycle(|io| {
-        assert_eq!(io.head(0), b);
+        assert_eq!(io.head(0), Some(b));
         assert_eq!(io.peek_peek(0).expect("cursor").ghr, 2);
         io.peek_advance(0);
     });
@@ -1453,7 +1410,7 @@ fn test_a_peek_reset_seats_the_cursor_on_the_head() {
         io.peek_reset(0);
     });
     sm.cycle(|io| {
-        assert_eq!(io.head(0), a);
+        assert_eq!(io.head(0), Some(a));
         assert_eq!(io.peek_peek(0), io.peek_front(0));
         assert_eq!(io.peek_peek(0).expect("cursor").ghr, 1);
     });
@@ -1466,26 +1423,26 @@ fn test_schedule_seed_invariance() {
     fn run(seed: Option<u64>) -> Vec<i64> {
         let mut sm: Harness<8, 1, true, false, 1, 1, 1, 1, 1, 1, 1, 1, 1> = Harness::new(seed);
         let mut trace = Vec::new();
-        let mut a = INVALID;
-        let mut c = INVALID;
+        let mut a = 0;
+        let mut c = 0;
         sm.cycle(|io| a = io.alloc(0, Some(entry(1))));
         sm.cycle(|io| c = io.alloc(0, Some(entry(3))));
-        let mut b = INVALID;
-        sm.cycle(|io| b = io.insert_after(0, a, Some(entry(2))));
+        let mut b = 0;
+        sm.cycle(|io| b = io.insert_after(0, Some(a), Some(entry(2))));
         sm.cycle(|io| {
-            trace.push(io.head(0) as i64);
-            trace.push(io.next_ptr(a) as i64);
-            trace.push(io.next_ptr(b) as i64);
-            trace.push(io.tail(0) as i64);
+            trace.push(io.head(0).map(|i| i as i64).unwrap_or(-1));
+            trace.push(io.next_ptr(a).map(|i| i as i64).unwrap_or(-1));
+            trace.push(io.next_ptr(b).map(|i| i as i64).unwrap_or(-1));
+            trace.push(io.tail(0).map(|i| i as i64).unwrap_or(-1));
             trace.push(io.get_by_index(b).ghr as i64);
             trace.push(io.count_entries(0) as i64);
             assert!(io.is_reachable(0, c));
-            io.squash_to(0, b);
+            io.squash_to(0, Some(b));
         });
         sm.cycle(|io| {
-            trace.push(io.tail(0) as i64);
+            trace.push(io.tail(0).map(|i| i as i64).unwrap_or(-1));
             trace.push(io.count_entries(0) as i64);
-            trace.push(io.free_head() as i64);
+            trace.push(io.free_head().map(|i| i as i64).unwrap_or(-1));
         });
         trace
     }
@@ -1499,16 +1456,16 @@ fn test_reset_and_rerun() {
     sm.cycle(|io| {
         io.alloc(0, Some(entry(42)));
     });
-    sm.cycle(|io| assert_ne!(io.head(0), INVALID));
+    sm.cycle(|io| assert_ne!(io.head(0), None));
     sm.tick_reset();
-    let mut idx = INVALID;
+    let mut idx = 0;
     sm.cycle(|io| {
-        assert_eq!(io.head(0), INVALID);
+        assert_eq!(io.head(0), None);
         idx = io.alloc(0, Some(entry(42)));
         assert_eq!(idx, 0, "free list reinstalled by reset");
     });
     sm.cycle(|io| {
-        assert_eq!(io.head(0), 0);
+        assert_eq!(io.head(0), Some(0));
         assert_eq!(io.get_oldest(0).expect("oldest").ghr, 42);
     });
 }
@@ -1519,15 +1476,15 @@ fn test_ftq_mode_count_and_clear() {
     // maintained), peek port on, write cap 2. Not in the source
     // suite, which exercises push/pop only in squash mode.
     let mut sm: Harness<8, 1, false, true, 1, 1, 1, 1, 1, 1, 1, 2, 1> = Harness::new(None);
-    let mut a = INVALID;
-    let mut b = INVALID;
+    let mut a = 0;
+    let mut b = 0;
     sm.cycle(|io| {
-        a = io.push_back(0);
+        a = io.push_back(0).expect("push_back index");
         io.write_entry(a, entry(1));
         assert_eq!(io.count(0), 1, "count includes pending push-back");
     });
     sm.cycle(|io| {
-        b = io.push_back(0);
+        b = io.push_back(0).expect("push_back index");
         io.write_entry(b, entry(2));
     });
     sm.cycle(|io| {
@@ -1537,7 +1494,7 @@ fn test_ftq_mode_count_and_clear() {
     });
     sm.cycle(|io| {
         assert_eq!(io.count(0), 1);
-        assert_eq!(io.head(0), b);
+        assert_eq!(io.head(0), Some(b));
         assert_eq!(io.peek_front(0).expect("front").ghr, 2);
         io.clear(0);
     });
@@ -1571,7 +1528,7 @@ fn test_alloc_cap_eight_same_cycle() {
 #[test]
 fn test_write_entries_cap_two_last_wins() {
     let mut sm: Harness<8, 1, true, false, 1, 1, 1, 1, 1, 1, 1, 2, 1> = Harness::new(None);
-    let mut idx = INVALID;
+    let mut idx = 0;
     sm.cycle(|io| idx = io.alloc(0, Some(entry(1))));
     sm.cycle(|io| {
         io.write_entry(idx, entry(2));
@@ -1612,10 +1569,10 @@ fn test_rdy_false_when_reservations_exhaust_free_capacity() {
     // entries, so alloc rdy falls on capacity (batch len 1 < cap 2),
     // as do insert_after and push_back.
     let mut sm = make_alloc2::<2, 1>();
-    let mut idx = INVALID;
+    let mut idx = 0;
     sm.cycle(|io| {
         idx = io.alloc(0, None);
-        io.insert_after(0, idx, None);
+        io.insert_after(0, Some(idx), None);
         assert!(io.is_full());
         assert!(!io.alloc.rdy(), "capacity exhausted by reservations");
         assert!(!io.insert_after.rdy());
@@ -1649,4 +1606,26 @@ fn test_rdy_true_again_after_tick_drains_cap() {
         assert!(!io.alloc.rdy());
     });
     sm.cycle(|io| assert_eq!(io.count_entries(0), 2));
+}
+
+#[test]
+fn test_fst_trace_smoke() {
+    // FST waveform dumping (Ratchet skill §10): state, batch
+    // entries, and interface signals flatten via ClTrace derives.
+    let mut sm = make::<8, 1>();
+    let path = std::env::temp_dir().join("nova_storage_manager_trace.fst");
+    sm.sim.trace_fst(&path).expect("trace starts");
+    sm.cycle(|io| {
+        io.alloc(0, Some(entry(42)));
+    });
+    sm.cycle(|io| {
+        assert_eq!(io.get_oldest(0).expect("oldest").ghr, 42);
+    });
+    sm.sim.trace_finish().expect("trace finish");
+    let bytes = std::fs::read(&path).expect("fst file readable");
+    assert!(bytes.len() > 100, "fst non-trivial: {} bytes", bytes.len());
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("sm"), "component scope in fst");
+    assert!(text.contains("alloc"), "interface signals in fst");
+    let _ = std::fs::remove_file(&path);
 }
