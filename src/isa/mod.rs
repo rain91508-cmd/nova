@@ -7,7 +7,15 @@
 //! Admitted slice: P1 nine int/control categories (166 classes) plus
 //! P2 ten LSU/AMO/LR-SC/CSR/SYSTEM categories (103 classes: 98
 //! admissible; `mnret` and the four Zcf RV32 FP forms return
-//! `Fault::Uncovered`, as do `cm.jt`/`cm.jalt`). Memory is two-phase:
+//! `Fault::Uncovered`, as do `cm.jt`/`cm.jalt`) plus P3 seven
+//! scalar FP categories (114 classes: F/D plus Zfh half and Zfa
+//! forms; Zfbfmin is config-off and no BF16 class is admitted).
+//! `compute_fpu_*` takes the [`SysState`] snapshot for frm/
+//! fflags/FS and returns `result_0` (raw destination bits, H/S
+//! NaN-boxed), the raised `flags`, and the post-state `delta`
+//! (fflags accrued, FS dirtied on F-register writes); SoftFloat
+//! arithmetic lowers to the exact FP runtime re-exported as
+//! `pure::riscv_*` (see `tools/sail-rust/README.md`). Memory is two-phase:
 //! `compute_lsu_*` checks legality/EA/effective privilege against a
 //! [`SysState`] snapshot and returns a typed effect
 //! ([`LoadRequest`]/[`StoreWrite`]/[`AmoEffect`]/[`LrScEffect`]);
@@ -40,7 +48,10 @@ pub mod runtime;
 pub use gen::phased::pure::{
     AccessKind, AmoEffect, AmoOp, AmoResult, Category, CboKind,
     CsrEffect, DecodeStatus, Decoded, Enables, ExtSet, Fault,
-    FenceEffect, GuestFault, InvalBarrierEffect, LoadRequest,
+    FenceEffect, FpuCompareResult, FpuFliResult,
+    FpuFloatToIntResult, FpuFmaResult, FpuIntToFloatResult,
+    FpuRiResult, FpuRrResult, GuestFault, InvalBarrierEffect,
+    LoadRequest,
     LrScEffect, Priv, ReturnEffect, StoreWrite, SysState, SystemEffect,
     Tag, TlbEffect, TlbScope,
 };

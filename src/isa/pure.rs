@@ -9,7 +9,10 @@ pub use crate::isa::gen::phased::pure::{
     compute_int_alu_ri, compute_int_alu_rr, compute_jump_cj,
     compute_jump_cjr, compute_jump_jal, compute_jump_jalr,
     compute_lsu_atomic, compute_lsu_float_load, compute_lsu_float_store,
-    compute_lsu_int_load, compute_lsu_int_store, compute_lsu_lr_sc,
+    compute_fpu_compare, compute_fpu_fli, compute_fpu_float_to_int,
+    compute_fpu_fma, compute_fpu_int_to_float, compute_fpu_ri,
+    compute_fpu_rr, compute_lsu_int_load, compute_lsu_int_store,
+    compute_lsu_lr_sc,
     compute_lui_auipc, compute_system_fence, compute_system_fence_i,
     compute_system_priv, decode, decode_snapshot, fault_cause,
     load_result, nova_enables,
@@ -18,7 +21,11 @@ pub use crate::isa::gen::phased::pure::{
     AccessKind, AmoEffect, AmoOp, AmoResult, BranchOperands,
     BranchResult, Category, CboKind, Counteren, Counterin, CsrEffect,
     CsrOperands, DecodeStatus, Decoded, Enables, ExtSet, Fault, Fcsr,
-    FenceEffect, GuestFault, HEnvcfg, Hstateen0, Hstateen1, Hstateen2,
+    FenceEffect, FpuCompareOperands, FpuCompareResult, FpuFliOperands,
+    FpuFliResult, FpuFloatToIntOperands, FpuFloatToIntResult,
+    FpuFmaOperands, FpuFmaResult, FpuIntToFloatOperands,
+    FpuIntToFloatResult, FpuRiOperands, FpuRiResult, FpuRrOperands,
+    FpuRrResult, GuestFault, HEnvcfg, Hstateen0, Hstateen1, Hstateen2,
     Hstateen3, Hstatus, InvalBarrierEffect, IntAluCmMvOperands,
     IntAluCmMvResult, IntAluRiOperands, IntAluRiResult,
     IntAluRrOperands, IntAluRrResult, JumpCjOperands, JumpCjResult,
@@ -33,4 +40,111 @@ pub use crate::isa::gen::phased::pure::{
     SysState, SystemEffect, SystemFenceIOperands, SystemFenceOperands,
     SystemPrivOperands, Tag, TControl, TDisabled, TExtra, TInfo,
     TlbEffect, TlbScope, Trigger, Vcsr, Vtype,
+};
+/// Exact FP runtime (P3): the SoftFloat vals of
+/// `sail/model/core/softfloat_interface.sail`, lowered by the
+/// sail-rust backend to `crate::isa::pure::riscv_*` calls from
+/// the generated phased code. Implemented in
+/// `crate::isa::runtime::pure` (a `#[ratchet::cl_pure]`
+/// module) and re-exported here under the
+/// `pure` path, the same
+/// convention as the generated functions above. Signatures are
+/// listed in the generated-code header and
+/// `tools/sail-rust/README.md`; `riscv_f32ToBF16` is not
+/// admitted (Zfbfmin config-off).
+pub use crate::isa::runtime::pure::{
+    riscv_f16_add, riscv_f16_sub, riscv_f16_mul, riscv_f16_div,
+    riscv_f32_add, riscv_f32_sub, riscv_f32_mul, riscv_f32_div,
+    riscv_f64_add, riscv_f64_sub, riscv_f64_mul, riscv_f64_div,
+    riscv_f16_mul_add, riscv_f32_mul_add, riscv_f64_mul_add, riscv_f16_sqrt,
+    riscv_f32_sqrt, riscv_f64_sqrt, riscv_f16_to_i32, riscv_f16_to_ui32,
+    riscv_i32_to_f16, riscv_ui32_to_f16, riscv_f16_to_i64, riscv_f16_to_ui64,
+    riscv_i64_to_f16, riscv_ui64_to_f16, riscv_f32_to_i32, riscv_f32_to_ui32,
+    riscv_i32_to_f32, riscv_ui32_to_f32, riscv_f32_to_i64, riscv_f32_to_ui64,
+    riscv_i64_to_f32, riscv_ui64_to_f32, riscv_f64_to_i32, riscv_f64_to_ui32,
+    riscv_i32_to_f64, riscv_ui32_to_f64, riscv_f64_to_i64, riscv_f64_to_ui64,
+    riscv_i64_to_f64, riscv_ui64_to_f64, riscv_f16_to_f32, riscv_f16_to_f64,
+    riscv_f32_to_f64, riscv_f32_to_f16, riscv_f64_to_f16, riscv_f64_to_f32,
+    riscv_f16_lt, riscv_f16_lt_quiet, riscv_f16_le, riscv_f16_le_quiet,
+    riscv_f16_eq, riscv_f32_lt, riscv_f32_lt_quiet, riscv_f32_le,
+    riscv_f32_le_quiet, riscv_f32_eq, riscv_f64_lt, riscv_f64_lt_quiet,
+    riscv_f64_le, riscv_f64_le_quiet, riscv_f64_eq, riscv_f16_round_to_int,
+    riscv_f32_round_to_int, riscv_f64_round_to_int,
+};
+
+/// `#[cl_pure]` summary descriptors for the FP runtime above.
+/// The generated phased code calls `crate::isa::pure::riscv_*`
+/// from inside its own `#[cl_pure]` module, so the macro-emitted
+/// call-site summary lookup resolves to
+/// `crate::isa::pure::__cl_summary_riscv_*`; re-export the
+/// descriptors from `crate::isa::runtime::pure` (where the
+/// checked bodies live) under that path.
+#[doc(hidden)]
+pub use crate::isa::runtime::pure::{
+    __cl_summary_riscv_f16_add,
+    __cl_summary_riscv_f16_sub,
+    __cl_summary_riscv_f16_mul,
+    __cl_summary_riscv_f16_div,
+    __cl_summary_riscv_f32_add,
+    __cl_summary_riscv_f32_sub,
+    __cl_summary_riscv_f32_mul,
+    __cl_summary_riscv_f32_div,
+    __cl_summary_riscv_f64_add,
+    __cl_summary_riscv_f64_sub,
+    __cl_summary_riscv_f64_mul,
+    __cl_summary_riscv_f64_div,
+    __cl_summary_riscv_f16_mul_add,
+    __cl_summary_riscv_f32_mul_add,
+    __cl_summary_riscv_f64_mul_add,
+    __cl_summary_riscv_f16_sqrt,
+    __cl_summary_riscv_f32_sqrt,
+    __cl_summary_riscv_f64_sqrt,
+    __cl_summary_riscv_f16_to_i32,
+    __cl_summary_riscv_f16_to_ui32,
+    __cl_summary_riscv_i32_to_f16,
+    __cl_summary_riscv_ui32_to_f16,
+    __cl_summary_riscv_f16_to_i64,
+    __cl_summary_riscv_f16_to_ui64,
+    __cl_summary_riscv_i64_to_f16,
+    __cl_summary_riscv_ui64_to_f16,
+    __cl_summary_riscv_f32_to_i32,
+    __cl_summary_riscv_f32_to_ui32,
+    __cl_summary_riscv_i32_to_f32,
+    __cl_summary_riscv_ui32_to_f32,
+    __cl_summary_riscv_f32_to_i64,
+    __cl_summary_riscv_f32_to_ui64,
+    __cl_summary_riscv_i64_to_f32,
+    __cl_summary_riscv_ui64_to_f32,
+    __cl_summary_riscv_f64_to_i32,
+    __cl_summary_riscv_f64_to_ui32,
+    __cl_summary_riscv_i32_to_f64,
+    __cl_summary_riscv_ui32_to_f64,
+    __cl_summary_riscv_f64_to_i64,
+    __cl_summary_riscv_f64_to_ui64,
+    __cl_summary_riscv_i64_to_f64,
+    __cl_summary_riscv_ui64_to_f64,
+    __cl_summary_riscv_f16_to_f32,
+    __cl_summary_riscv_f16_to_f64,
+    __cl_summary_riscv_f32_to_f64,
+    __cl_summary_riscv_f32_to_f16,
+    __cl_summary_riscv_f64_to_f16,
+    __cl_summary_riscv_f64_to_f32,
+    __cl_summary_riscv_f16_lt,
+    __cl_summary_riscv_f16_lt_quiet,
+    __cl_summary_riscv_f16_le,
+    __cl_summary_riscv_f16_le_quiet,
+    __cl_summary_riscv_f16_eq,
+    __cl_summary_riscv_f32_lt,
+    __cl_summary_riscv_f32_lt_quiet,
+    __cl_summary_riscv_f32_le,
+    __cl_summary_riscv_f32_le_quiet,
+    __cl_summary_riscv_f32_eq,
+    __cl_summary_riscv_f64_lt,
+    __cl_summary_riscv_f64_lt_quiet,
+    __cl_summary_riscv_f64_le,
+    __cl_summary_riscv_f64_le_quiet,
+    __cl_summary_riscv_f64_eq,
+    __cl_summary_riscv_f16_round_to_int,
+    __cl_summary_riscv_f32_round_to_int,
+    __cl_summary_riscv_f64_round_to_int,
 };
