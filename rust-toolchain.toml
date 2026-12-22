@@ -1,0 +1,6 @@
+# Base toolchain: latest stable release, pinned by exact version.
+# Bump deliberately to the then-latest stable, re-running the full
+# suite and driver checks in the same change.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"

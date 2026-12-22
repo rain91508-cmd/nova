@@ -1,0 +1,13 @@
+[package]
+name = "nova"
+version = "0.1.0"
+edition = "2021"
+description = "Cycle-level hardware models in Ratchet, converted block by block from a PyMTL3 CL model"
+
+[dependencies]
+ratchet = { git = "https://github.com/rain91508-cmd/ratchet.git", rev = "112c524e455bae3bde8dbe1edad33bfc3f96c840" }
+
+# The Ratchet proc macros emit inert driver markers under this cfg;
+# declare it so stable builds stay warning-free.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
