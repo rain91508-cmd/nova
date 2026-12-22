@@ -1104,6 +1104,109 @@ fn admitted_tag(class: &str) -> Option<Tag> {
         "C_j" => Some(Tag::TagCJ),
         "Cm_jt" => Some(Tag::TagCmJt),
         "C_jr" => Some(Tag::TagCJr),
+        "Amoadd_d" => Some(Tag::TagAmoaddD),
+        "Amoadd_w" => Some(Tag::TagAmoaddW),
+        "Amoand_d" => Some(Tag::TagAmoandD),
+        "Amoand_w" => Some(Tag::TagAmoandW),
+        "Amomax_d" => Some(Tag::TagAmomaxD),
+        "Amomax_w" => Some(Tag::TagAmomaxW),
+        "Amomaxu_d" => Some(Tag::TagAmomaxuD),
+        "Amomaxu_w" => Some(Tag::TagAmomaxuW),
+        "Amomin_d" => Some(Tag::TagAmominD),
+        "Amomin_w" => Some(Tag::TagAmominW),
+        "Amominu_d" => Some(Tag::TagAmominuD),
+        "Amominu_w" => Some(Tag::TagAmominuW),
+        "Amoor_d" => Some(Tag::TagAmoorD),
+        "Amoor_w" => Some(Tag::TagAmoorW),
+        "Amoswap_d" => Some(Tag::TagAmoswapD),
+        "Amoswap_w" => Some(Tag::TagAmoswapW),
+        "Amoxor_d" => Some(Tag::TagAmoxorD),
+        "Amoxor_w" => Some(Tag::TagAmoxorW),
+        "C_ebreak" => Some(Tag::TagCEbreak),
+        "C_fld" => Some(Tag::TagCFld),
+        "C_fldsp" => Some(Tag::TagCFldsp),
+        "C_flw" => Some(Tag::TagCFlw),
+        "C_flwsp" => Some(Tag::TagCFlwsp),
+        "C_fsd" => Some(Tag::TagCFsd),
+        "C_fsdsp" => Some(Tag::TagCFsdsp),
+        "C_fsw" => Some(Tag::TagCFsw),
+        "C_fswsp" => Some(Tag::TagCFswsp),
+        "C_lbu" => Some(Tag::TagCLbu),
+        "C_ld" => Some(Tag::TagCLd),
+        "C_ldsp" => Some(Tag::TagCLdsp),
+        "C_lh" => Some(Tag::TagCLh),
+        "C_lhu" => Some(Tag::TagCLhu),
+        "C_lw" => Some(Tag::TagCLw),
+        "C_lwsp" => Some(Tag::TagCLwsp),
+        "C_sb" => Some(Tag::TagCSb),
+        "C_sd" => Some(Tag::TagCSd),
+        "C_sdsp" => Some(Tag::TagCSdsp),
+        "C_sh" => Some(Tag::TagCSh),
+        "C_sw" => Some(Tag::TagCSw),
+        "C_swsp" => Some(Tag::TagCSwsp),
+        "Cbo_clean" => Some(Tag::TagCboClean),
+        "Cbo_flush" => Some(Tag::TagCboFlush),
+        "Cbo_inval" => Some(Tag::TagCboInval),
+        "Cbo_zero" => Some(Tag::TagCboZero),
+        "Csrrc" => Some(Tag::TagCsrrc),
+        "Csrrci" => Some(Tag::TagCsrrci),
+        "Csrrs" => Some(Tag::TagCsrrs),
+        "Csrrsi" => Some(Tag::TagCsrrsi),
+        "Csrrw" => Some(Tag::TagCsrrw),
+        "Csrrwi" => Some(Tag::TagCsrrwi),
+        "Ebreak" => Some(Tag::TagEbreak),
+        "Ecall" => Some(Tag::TagEcall),
+        "Fence" => Some(Tag::TagFence),
+        "Fence_i" => Some(Tag::TagFenceI),
+        "Fld" => Some(Tag::TagFld),
+        "Flh" => Some(Tag::TagFlh),
+        "Flw" => Some(Tag::TagFlw),
+        "Fsd" => Some(Tag::TagFsd),
+        "Fsh" => Some(Tag::TagFsh),
+        "Fsw" => Some(Tag::TagFsw),
+        "Hfence_gvma" => Some(Tag::TagHfenceGvma),
+        "Hfence_vvma" => Some(Tag::TagHfenceVvma),
+        "Hinval_gvma" => Some(Tag::TagHinvalGvma),
+        "Hinval_vvma" => Some(Tag::TagHinvalVvma),
+        "Hlv_b" => Some(Tag::TagHlvB),
+        "Hlv_bu" => Some(Tag::TagHlvBu),
+        "Hlv_d" => Some(Tag::TagHlvD),
+        "Hlv_h" => Some(Tag::TagHlvH),
+        "Hlv_hu" => Some(Tag::TagHlvHu),
+        "Hlv_w" => Some(Tag::TagHlvW),
+        "Hlv_wu" => Some(Tag::TagHlvWu),
+        "Hlvx_hu" => Some(Tag::TagHlvxHu),
+        "Hlvx_wu" => Some(Tag::TagHlvxWu),
+        "Hsv_b" => Some(Tag::TagHsvB),
+        "Hsv_d" => Some(Tag::TagHsvD),
+        "Hsv_h" => Some(Tag::TagHsvH),
+        "Hsv_w" => Some(Tag::TagHsvW),
+        "Lb" => Some(Tag::TagLb),
+        "Lbu" => Some(Tag::TagLbu),
+        "Ld" => Some(Tag::TagLd),
+        "Lh" => Some(Tag::TagLh),
+        "Lhu" => Some(Tag::TagLhu),
+        "Lr_d" => Some(Tag::TagLrD),
+        "Lr_w" => Some(Tag::TagLrW),
+        "Lw" => Some(Tag::TagLw),
+        "Lwu" => Some(Tag::TagLwu),
+        "Mnret" => Some(Tag::TagMnret),
+        "Mret" => Some(Tag::TagMret),
+        "Prefetch_i" => Some(Tag::TagPrefetchI),
+        "Prefetch_r" => Some(Tag::TagPrefetchR),
+        "Prefetch_w" => Some(Tag::TagPrefetchW),
+        "Sb" => Some(Tag::TagSb),
+        "Sc_d" => Some(Tag::TagScD),
+        "Sc_w" => Some(Tag::TagScW),
+        "Sd" => Some(Tag::TagSd),
+        "Sfence_inval_ir" => Some(Tag::TagSfenceInvalIr),
+        "Sfence_vma" => Some(Tag::TagSfenceVma),
+        "Sfence_w_inval" => Some(Tag::TagSfenceWInval),
+        "Sh" => Some(Tag::TagSh),
+        "Sinval_vvma" => Some(Tag::TagSinvalVma),
+        "Sret" => Some(Tag::TagSret),
+        "Sw" => Some(Tag::TagSw),
+        "Wfi" => Some(Tag::TagWfi),
         _ => None,
     }
 }
@@ -1216,4 +1319,43 @@ fn decode_differential() {
     }
     assert!(genuine.is_empty(),
         "genuine decode mismatches:\n{}", genuine.join("\n"));
+}
+
+#[test]
+fn p2_decode_directed() {
+    // mnret: absent from Sail, exact-word decode to Uncovered tag.
+    let d = decode(0x7020_0073, 1, true);
+    assert_eq!(d.status, DecodeStatus::DecodeAdmitted);
+    assert_eq!(d.tag, Tag::TagMnret);
+    assert_eq!(d.category, Category::CatSystemPriv);
+    // Zabha/Zacas off: amoadd.b and amocas.w are illegal.
+    let amoadd_b = (0b0000000 << 25) | (11 << 20) | (10 << 15)
+        | (0b000 << 12) | (10 << 7) | 0b0101111;
+    assert_eq!(decode(amoadd_b, 1, true).status,
+               DecodeStatus::DecodeIllegal);
+    let amocas_w = (0b0010100 << 25) | (11 << 20) | (10 << 15)
+        | (0b010 << 12) | (10 << 7) | 0b0101111;
+    assert_eq!(decode(amocas_w, 1, true).status,
+               DecodeStatus::DecodeIllegal);
+    // fence.tso maps to the fence tag with the tso flag.
+    let d = decode(0x8330_000f, 1, true);
+    assert_eq!(d.tag, Tag::TagFence);
+    assert!(d.tso);
+    // cbo.zero: mem_size is the 64-byte block size.
+    let cbo_zero = (0b000000000100 << 20) | (10 << 15)
+        | (0b010 << 12) | 0b0001111;
+    let d = decode(cbo_zero, 1, true);
+    assert_eq!(d.tag, Tag::TagCboZero);
+    assert_eq!(d.mem_size, 64);
+    // amoadd.w aq/rl decode.
+    let amo = (0b0000011 << 25) | (11 << 20) | (10 << 15)
+        | (0b010 << 12) | (12 << 7) | 0b0101111;
+    let d = decode(amo, 1, true);
+    assert_eq!(d.tag, Tag::TagAmoaddW);
+    assert!(d.aq && d.rl);
+    assert_eq!(d.mem_size, 4);
+    // Zcf c.flw under RV32+zcd decodes to the Uncovered tag.
+    let d = decode(0x6108, 0, true);
+    assert_eq!(d.tag, Tag::TagCFlw);
+    assert_eq!(d.mem_size, 4);
 }

@@ -250,7 +250,7 @@ fn compute(cat: &str, tag: Tag, word: u32, ops: &[u64]) -> Outcome {
                 Ok(v) => Outcome::Fields($f(v)),
                 Err(Fault::IllegalInst) => Outcome::Illegal,
                 Err(Fault::Uncovered { value: _ }) => Outcome::Uncovered,
-                Err(Fault::Breakpoint) => panic!("breakpoint fault"),
+                Err(f) => panic!("unexpected fault {f:?}"),
             }
         };
     }
@@ -499,4 +499,280 @@ fn bench_scalar_compute() {
             npc_val: 0x8000_0004, imm: 16, zca_enabled: true, word: 0 })
             .unwrap().new_npc
     }));
+}
+
+// ---- P2 directed tests ----
+
+use nova::isa::runtime::sys_state_zero;
+
+fn ctx_m() -> SysState {
+    sys_state_zero(nova_enables(1, true), Priv::PrivM)
+}
+
+#[test]
+fn p2_lsu_effects() {
+    let ctx = ctx_m();
+    // EA wrap, size/signed, misaligned flag only (no fault).
+    let r = compute_lsu_int_load(Tag::TagLw, LsuIntLoadOperands {
+        src_val_0: u64::MAX - 1, imm: 4, word: 0 }, ctx).unwrap();
+    assert_eq!(r.vaddr, 2);
+    assert_eq!(r.size, 4);
+    assert!(r.signed && r.misaligned && !r.suppress_fault);
+    assert_eq!(r.kind, AccessKind::KindLoad);
+    // Store data truncated to width.
+    let r = compute_lsu_int_store(Tag::TagSh, LsuIntStoreOperands {
+        src_val_0: 0x1000, src_val_1: 0xdead_beef_1234_5678,
+        imm: 2, word: 0 }, ctx).unwrap();
+    assert_eq!(r.data, 0x5678);
+    assert_eq!(r.vaddr, 0x1002);
+    // Prefetch suppresses faults.
+    let r = compute_lsu_int_load(Tag::TagPrefetchR, LsuIntLoadOperands {
+        src_val_0: 0x1000, imm: 0, word: 0 }, ctx).unwrap();
+    assert!(r.suppress_fault);
+    assert_eq!(r.kind, AccessKind::KindPrefetchR);
+    // HLV gates: U without HU illegal, U with HU force-virt VU,
+    // virtual mode is a virtual-instruction fault.
+    let mut u = sys_state_zero(nova_enables(1, true), Priv::PrivU);
+    assert_eq!(compute_lsu_int_load(Tag::TagHlvB, LsuIntLoadOperands {
+        src_val_0: 0, imm: 0, word: 0 }, u),
+        Err(Fault::IllegalInst));
+    u.hstatus.bits = 1 << 9; // HU
+    let r = compute_lsu_int_load(Tag::TagHlvxHu, LsuIntLoadOperands {
+        src_val_0: 0x2000, imm: 0, word: 0 }, u).unwrap();
+    assert!(r.force_virt);
+    assert_eq!(r.eff_priv, Priv::PrivVu);
+    assert_eq!(r.kind, AccessKind::KindLoadExecute);
+    let vs = sys_state_zero(nova_enables(1, true), Priv::PrivVs);
+    assert_eq!(compute_lsu_int_load(Tag::TagHlvB, LsuIntLoadOperands {
+        src_val_0: 0, imm: 0, word: 0 }, vs),
+        Err(Fault::VirtualInst));
+    // MPRV effective privilege.
+    let mut m = ctx_m();
+    m.mstatus.bits = (1 << 17) | (1 << 11); // MPRV, MPP=S
+    let r = compute_lsu_int_load(Tag::TagLd, LsuIntLoadOperands {
+        src_val_0: 0, imm: 0, word: 0 }, m).unwrap();
+    assert_eq!(r.eff_priv, Priv::PrivS);
+    // CBO envcfg gates + inval downgrade to flush.
+    let mut sctx = sys_state_zero(nova_enables(1, true), Priv::PrivS);
+    assert_eq!(compute_lsu_int_store(Tag::TagCboZero,
+        LsuIntStoreOperands { src_val_0: 0, src_val_1: 0, imm: 0,
+                              word: 0 }, sctx),
+        Err(Fault::IllegalInst));
+    sctx.menvcfg.bits = 1 << 7; // CBZE
+    let r = compute_lsu_int_store(Tag::TagCboZero, LsuIntStoreOperands {
+        src_val_0: 0x1000, src_val_1: 0, imm: 0, word: 0 }, sctx)
+        .unwrap();
+    assert_eq!(r.size, 64);
+    assert_eq!(r.cbo, CboKind::CboZeroK);
+    sctx.menvcfg.bits = 0b01 << 4; // CBIE=flush-only
+    let r = compute_lsu_int_store(Tag::TagCboInval, LsuIntStoreOperands {
+        src_val_0: 0x1000, src_val_1: 0, imm: 0, word: 0 }, sctx)
+        .unwrap();
+    assert_eq!(r.cbo, CboKind::CboFlushK);
+    sctx.menvcfg.bits = 0; // CBIE=illegal
+    assert_eq!(compute_lsu_int_store(Tag::TagCboInval,
+        LsuIntStoreOperands { src_val_0: 0, src_val_1: 0, imm: 0,
+                              word: 0 }, sctx),
+        Err(Fault::IllegalInst));
+    // FP FS gate and Zcf Uncovered.
+    assert_eq!(compute_lsu_float_load(Tag::TagFld,
+        LsuFloatLoadOperands { src_val_0: 0, imm: 0, word: 0 }, ctx),
+        Err(Fault::IllegalInst));
+    let mut fctx = ctx_m();
+    fctx.mstatus.bits = 1 << 13; // FS=Initial
+    let r = compute_lsu_float_load(Tag::TagFld, LsuFloatLoadOperands {
+        src_val_0: 0x1000, imm: 8, word: 0 }, fctx).unwrap();
+    assert_eq!(r.size, 8);
+    assert_eq!(compute_lsu_float_load(Tag::TagCFlw,
+        LsuFloatLoadOperands { src_val_0: 0, imm: 0, word: 0 }, fctx),
+        Err(Fault::Uncovered { value: Tag::TagCFlw }));
+}
+
+#[test]
+fn p2_amo_lrsc_and_results() {
+    let ctx = ctx_m();
+    let r = compute_lsu_atomic(Tag::TagAmoaddW, LsuAtomicOperands {
+        src_val_0: 0x1002, src_val_1: 0x1_0000_0005, aq: true,
+        rl: false, word: 0 }, ctx).unwrap();
+    assert_eq!(r.size, 4);
+    assert_eq!(r.operand, 5);
+    assert!(r.aq && !r.rl && r.misaligned);
+    // amo_result signed compare at operand width.
+    let r = amo_result(AmoOp::AmoMin, 4, 0x8000_0000, 0x7fff_ffff)
+        .unwrap();
+    assert_eq!(r.mem_val, 0x8000_0000);
+    assert_eq!(r.rd_val, 0xffff_ffff_8000_0000);
+    let r = amo_result(AmoOp::AmoMaxu, 4, 0x8000_0000, 0x7fff_ffff)
+        .unwrap();
+    assert_eq!(r.mem_val, 0x8000_0000);
+    let r = amo_result(AmoOp::AmoAdd, 8, u64::MAX, 2).unwrap();
+    assert_eq!(r.mem_val, 1);
+    assert_eq!(r.rd_val, u64::MAX);
+    // load_result extend + NaN-box.
+    assert_eq!(load_result(Tag::TagLb, 1, true, 0x80).unwrap().result_0,
+               u64::MAX - 0x7f);
+    assert_eq!(load_result(Tag::TagLbu, 1, false, 0x80).unwrap().result_0,
+               0x80);
+    assert_eq!(load_result(Tag::TagFlw, 4, false, 0x3f80_0000)
+               .unwrap().result_0, 0xffff_ffff_3f80_0000);
+    assert_eq!(load_result(Tag::TagFlh, 2, false, 0x3c00)
+               .unwrap().result_0, 0xffff_ffff_ffff_3c00);
+    // LR/SC misaligned is a phased access fault, tval=EA.
+    assert_eq!(compute_lsu_lr_sc(Tag::TagLrW, LsuLrScOperands {
+        src_val_0: 0x1002, src_val_1: 0, aq: true, rl: false, word: 0 },
+        ctx), Err(Fault::LoadAccess { value: 0x1002 }));
+    assert_eq!(compute_lsu_lr_sc(Tag::TagScD, LsuLrScOperands {
+        src_val_0: 0x1004, src_val_1: 0, aq: false, rl: true, word: 0 },
+        ctx), Err(Fault::StoreAccess { value: 0x1004 }));
+    match compute_lsu_lr_sc(Tag::TagScW, LsuLrScOperands {
+        src_val_0: 0x1000, src_val_1: 0x1_2345_6789, aq: false,
+        rl: true, word: 0 }, ctx).unwrap() {
+        LrScEffect::ScReq { value: w } => {
+            assert_eq!(w.data, 0x2345_6789);
+            assert_eq!(w.kind, AccessKind::KindStoreConditional);
+        }
+        other => panic!("expected ScReq, got {other:?}"),
+    }
+    // fault_cause mapping spot cells.
+    assert_eq!(fault_cause(Fault::VirtualInst).unwrap().result_0, 22);
+    assert_eq!(fault_cause(Fault::EnvCall { value: Priv::PrivVs })
+               .unwrap().result_0, 10);
+    assert_eq!(fault_cause(Fault::LoadGuestPage {
+        value: GuestFault { tval: 0, tval2: 0 } }).unwrap().result_0,
+        21);
+}
+
+#[test]
+fn p2_csr_legality() {
+    // mstatus read/write in M; delta carries the post-state.
+    let ctx = ctx_m();
+    let r = compute_csr(Tag::TagCsrrw, CsrOperands {
+        src_val_0: 1 << 3, csr: 0x300, rd_is_x0: false,
+        rs1_imm_is_zero: false, word: 0 }, ctx).unwrap();
+    assert_eq!(r.dest_val, 0);
+    assert!(r.read && r.write);
+    assert_eq!(r.delta.mstatus.bits & (1 << 3), 1 << 3);
+    // Pure write skips the read.
+    let r = compute_csr(Tag::TagCsrrw, CsrOperands {
+        src_val_0: 0, csr: 0x300, rd_is_x0: true,
+        rs1_imm_is_zero: false, word: 0 }, ctx).unwrap();
+    assert!(!r.read && r.write);
+    // U-mode mstatus access is illegal; sstatus in VS is virtual
+    // only when delegated, otherwise illegal/virtual per model --
+    // spot-check the U cell and a read-only CSR write.
+    let u = sys_state_zero(nova_enables(1, true), Priv::PrivU);
+    assert_eq!(compute_csr(Tag::TagCsrrs, CsrOperands {
+        src_val_0: 0, csr: 0x300, rd_is_x0: false,
+        rs1_imm_is_zero: true, word: 0 }, u),
+        Err(Fault::IllegalInst));
+    assert_eq!(compute_csr(Tag::TagCsrrw, CsrOperands {
+        src_val_0: 0, csr: 0xf14, rd_is_x0: true,
+        rs1_imm_is_zero: false, word: 0 }, ctx),
+        Err(Fault::IllegalInst)); // mhartid is read-only
+    // mip dest_val includes platform pending; RMW base does not.
+    let mut pctx = ctx_m();
+    pctx.platform_pending = 1 << 11; // MEIP
+    let r = compute_csr(Tag::TagCsrrs, CsrOperands {
+        src_val_0: 0, csr: 0x344, rd_is_x0: false,
+        rs1_imm_is_zero: true, word: 0 }, pctx).unwrap();
+    assert_eq!(r.dest_val & (1 << 11), 1 << 11);
+    // seed CSR: write-form read in M returns ES16 opst=0b10 + entropy.
+    let mut sctx = ctx_m();
+    sctx.seed_entropy = 0x1234;
+    let r = compute_csr(Tag::TagCsrrw, CsrOperands {
+        src_val_0: 0, csr: 0x015, rd_is_x0: false,
+        rs1_imm_is_zero: true, word: 0 }, sctx).unwrap();
+    assert_eq!(r.dest_val, (0b10 << 30) | 0x1234);
+    // Sdtrig/Stateen CSRs illegal while the extensions are off.
+    assert_eq!(compute_csr(Tag::TagCsrrs, CsrOperands {
+        src_val_0: 0, csr: 0x7a0, rd_is_x0: false,
+        rs1_imm_is_zero: true, word: 0 }, ctx),
+        Err(Fault::IllegalInst)); // tselect
+    assert_eq!(compute_csr(Tag::TagCsrrs, CsrOperands {
+        src_val_0: 0, csr: 0x30c, rd_is_x0: false,
+        rs1_imm_is_zero: true, word: 0 }, ctx),
+        Err(Fault::IllegalInst)); // mstateen0
+}
+
+#[test]
+fn p2_system_effects() {
+    let ctx = ctx_m();
+    // ecall/ebreak/mnret.
+    assert_eq!(compute_system_priv(Tag::TagEcall, SystemPrivOperands {
+        src_val_0: 0, src_val_1: 0, rs1_is_x0: true, rs2_is_x0: true,
+        pc_val: 0x8000, word: 0 }, ctx),
+        Err(Fault::EnvCall { value: Priv::PrivM }));
+    assert_eq!(compute_system_priv(Tag::TagEbreak, SystemPrivOperands {
+        src_val_0: 0, src_val_1: 0, rs1_is_x0: true, rs2_is_x0: true,
+        pc_val: 0x8000, word: 0 }, ctx),
+        Err(Fault::Breakpoint { value: 0x8000 }));
+    assert_eq!(compute_system_priv(Tag::TagMnret, SystemPrivOperands {
+        src_val_0: 0, src_val_1: 0, rs1_is_x0: true, rs2_is_x0: true,
+        pc_val: 0, word: 0 }, ctx),
+        Err(Fault::Uncovered { value: Tag::TagMnret }));
+    // mret to S: target mepc, MIE<-MPIE, MPIE=1, MPP=U.
+    let mut m = ctx_m();
+    m.mepc = 0x8000_1000;
+    m.mstatus.bits = (1 << 7) | (1 << 11); // MPIE, MPP=S
+    match compute_system_priv(Tag::TagMret, SystemPrivOperands {
+        src_val_0: 0, src_val_1: 0, rs1_is_x0: true, rs2_is_x0: true,
+        pc_val: 0, word: 0 }, m).unwrap() {
+        SystemEffect::SysReturn { value: r } => {
+            assert_eq!(r.target, 0x8000_1000);
+            assert_eq!(r.new_priv, Priv::PrivS);
+            assert_eq!(r.delta.priv_, Priv::PrivS);
+            assert_eq!(r.delta.mstatus.bits & (1 << 3), 1 << 3);
+            assert_eq!(r.delta.mstatus.bits & (0b11 << 11), 0);
+        }
+        other => panic!("expected SysReturn, got {other:?}"),
+    }
+    // wfi gates: U illegal, VU+TW illegal, VU virtual, M waits.
+    let u = sys_state_zero(nova_enables(1, true), Priv::PrivU);
+    let ops = SystemPrivOperands { src_val_0: 0, src_val_1: 0,
+        rs1_is_x0: true, rs2_is_x0: true, pc_val: 0, word: 0 };
+    assert_eq!(compute_system_priv(Tag::TagWfi, ops, u),
+               Err(Fault::IllegalInst));
+    let vu = sys_state_zero(nova_enables(1, true), Priv::PrivVu);
+    assert_eq!(compute_system_priv(Tag::TagWfi, ops, vu),
+               Err(Fault::VirtualInst));
+    assert_eq!(compute_system_priv(Tag::TagWfi, ops, ctx).unwrap(),
+               SystemEffect::SysWait);
+    // sfence.vma operands carried; U illegal, S+TVM illegal.
+    match compute_system_priv(Tag::TagSfenceVma, SystemPrivOperands {
+        src_val_0: 0x4000, src_val_1: 0x12345, rs1_is_x0: false,
+        rs2_is_x0: false, pc_val: 0, word: 0 }, ctx).unwrap() {
+        SystemEffect::SysTlbFlush { value: t } => {
+            assert_eq!(t.scope, TlbScope::TlbS);
+            assert!(t.addr_valid && t.asid_valid);
+            assert_eq!(t.addr, 0x4000);
+            assert_eq!(t.asid, 0x2345);
+        }
+        other => panic!("expected SysTlbFlush, got {other:?}"),
+    }
+    let mut sctx = sys_state_zero(nova_enables(1, true), Priv::PrivS);
+    sctx.mstatus.bits = 1 << 20; // TVM
+    assert_eq!(compute_system_priv(Tag::TagSfenceVma, ops, sctx),
+               Err(Fault::IllegalInst));
+    // hinval.vvma is a VS-scope inval flush (Sail semantics).
+    match compute_system_priv(Tag::TagHinvalVvma, ops, ctx).unwrap() {
+        SystemEffect::SysTlbFlush { value: t } => {
+            assert_eq!(t.scope, TlbScope::TlbVs);
+            assert!(t.inval);
+        }
+        other => panic!("expected SysTlbFlush, got {other:?}"),
+    }
+    // fence FIOM expansion: I/O bits imply R/W bits.
+    let mut fctx = sys_state_zero(nova_enables(1, true), Priv::PrivS);
+    fctx.menvcfg.bits = 1; // FIOM
+    match compute_system_fence(Tag::TagFence, SystemFenceOperands {
+        pred: 0b1100, succ: 0b0000, fm: 0, tso: false, word: 0 },
+        fctx).unwrap() {
+        SystemEffect::SysFence { value: f } => assert_eq!(f.pred, 0b1111),
+        other => panic!("expected SysFence, got {other:?}"),
+    }
+    match compute_system_fence_i(Tag::TagFenceI,
+        SystemFenceIOperands { word: 0 }, ctx).unwrap() {
+        SystemEffect::SysFenceI => {}
+        other => panic!("expected SysFenceI, got {other:?}"),
+    }
 }
