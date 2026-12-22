@@ -1,4 +1,4 @@
-(* Sail -> Rust backend plugin (Nova P1).
+(* Sail -> Rust backend plugin (Nova P1+P2).
    Subset: bits(n<=128)->u8/u16/u32/u64/u128, bounded int/range->usize,
    int->i128, vector(n,T)->[T;n] (literal reversed: Sail vector literals
    are indexed high-to-low), struct->struct, union/enum->enum,
@@ -44,10 +44,76 @@ let primitives =
     "in32BitMode"; "virtual_memory_supported"; "zicfiss_xSSE"; "validDoubleRegs";
     "reverse_bits"; "eq_vec"; "neq_vec"; "add_bits"; "sub_bits"; "mul_bits";
     "reserved_behavior"; "neq_anything"; "__id"; "not"; "to_bits_truncate";
-    "dec_str"; "undefined_Privilege"; "update_subrange_bits"; "getbyte" ]
+    "dec_str"; "undefined_Privilege"; "update_subrange_bits"; "getbyte";
+    (* P2 cuts: callbacks are no-ops, platform pending / seed entropy
+       are SysState snapshot inputs, csr_name_map is naming only. *)
+    "csr_read_callback"; "csr_write_callback"; "long_csr_write_callback";
+    "event_csr_write_callback"; "event_callback"; "csr_name_map";
+    "get_16_random_bits"; "external_interrupts_pending";
+    "supervisor_software_interrupt_pending";
+    "machine_software_interrupt_pending";
+    "guest_external_interrupts_pending"; "sail_barrier";
+    "bool_bit_backwards"; "access_vec"; "subrange_bits";
+    "vector_subrange"; "concat"; "equal"; "vector_update_subrange";
+    "(operator ==>)";
+    (* Generic helpers + naming/string cuts + Sdtrig list-config cuts.
+       Strings in the sliced closure are names/messages only, lowered
+       to u64 0. The Sdtrig trigger list is config-pinned (4 configs,
+       tselects 0..7); find_trigger_config_at/info_at_index are cut to
+       that pinned config, documented in sail/PATCHES.md. *)
+    "neq_int"; "min_int"; "max_int"; "quot_positive_round_zero";
+    "rem_positive_round_zero"; "concat_str"; "sail_mask"; "trunc"; "to_bits_checked";
+    "lowest_index_of"; "least_significant_zero"; "highest_index_of";
+    "least_significant_one"; "most_significant_zero";
+    "most_significant_one"; "hex_bits_backwards";
+    "hex_bits_backwards_matches"; "print_log"; "print_endline";
+    "bits_str"; "hex_bits_str"; "idx_is_member"; "collect_info";
+    "info_at_index"; "find_trigger_config_at"; "tselects_of_config";
+    "configured_triggers" ]
 let outcome_ctor : (string, string) Hashtbl.t = Hashtbl.create 32
 let outcome_type : (string, string) Hashtbl.t = Hashtbl.create 32
 let needs_enables : (string, unit) Hashtbl.t = Hashtbl.create 64
+let needs_state : (string, unit) Hashtbl.t = Hashtbl.create 64
+(* Scattered function clauses grouped by name, in model order:
+   (pattern, guard, body). Dispatch is emitted at SD_end. *)
+let scattered_clauses = Hashtbl.create 16
+let scattered_sig : (string, typ) Hashtbl.t = Hashtbl.create 16
+(* Phased helpers taking an explicit ctx: SysState parameter: calls
+   pass the threaded __ctx there instead of an extra state argument,
+   and enables comes from ctx.enables inside. *)
+let ctx_param_fns : (string, unit) Hashtbl.t = Hashtbl.create 16
+(* Emission context: current function has a threaded __ctx snapshot,
+   and its Sail `return` must return (value, __ctx). *)
+let cur_has_ctx = ref false
+let cur_ret_tuple = ref false
+(* SysState fields that are same-named Sail registers (phased.sail).
+   Register reads/writes in sliced code cut to these snapshot fields;
+   writes thread through __ctx and surface in the effect delta. *)
+let sysstate_fields =
+  [ "misa"; "mstatus"; "hstatus"; "vsstatus"; "menvcfg"; "senvcfg";
+    "henvcfg"; "mseccfg"; "mie"; "mip"; "hvip"; "medeleg"; "mideleg";
+    "hedeleg"; "hideleg"; "hgeie"; "vsie"; "vsip"; "mcounteren";
+    "scounteren"; "hcounteren"; "mcountinhibit"; "satp"; "vsatp";
+    "hgatp"; "fcsr"; "vcsr"; "vstart"; "vl"; "vtype"; "mcycle";
+    "minstret"; "minstret_increment"; "mhpmcounter"; "mhpmevent";
+    "pmpaddr_n"; "pmpcfg_n"; "mscratch"; "sscratch"; "vsscratch";
+    "mepc"; "sepc"; "vsepc"; "mcause"; "scause"; "vscause"; "mtval";
+    "stval"; "vstval"; "mtval2"; "htval"; "mtinst"; "htinst"; "mtvec";
+    "stvec"; "vstvec"; "mvendorid"; "marchid"; "mimpid"; "mhartid";
+    "mconfigptr"; "htimedelta"; "stimecmp"; "vstimecmp"; "mstateen0";
+    "mstateen1"; "mstateen2"; "mstateen3"; "hstateen0"; "hstateen1";
+    "hstateen2"; "hstateen3"; "sstateen0"; "sstateen1"; "sstateen2";
+    "sstateen3"; "miselect"; "siselect"; "vsiselect"; "mcyclecfg";
+    "minstretcfg"; "tselect"; "tcontrol"; "mcontext"; "scontext";
+    "triggers"; "tinfos"; "ssp"; "elp"; "cur_inst"; "mtime";
+    "mtimecmp" ]
+(* Registers owned outside the snapshot: reads are platform inputs or
+   fixed, writes are discarded. Documented in sail/PATCHES.md. *)
+let cut_registers =
+  [ "written_event_index"; "written_trigger_index"; "msip";
+    "sig_msip"; "sig_meip"; "sig_seip"; "sig_ssip"; "sig_hgeip";
+    "htif_tohost"; "htif_done"; "htif_exit_code"; "htif_cmd_write";
+    "htif_payload_writes"; "htif_tohost_base"; "pc_reset_address" ]
 let scattered_ctors : (string * (string * string)) list ref = ref []
 let variant_fields n =
   if n = 1 then [ "value" ] else List.init n (fun i -> "f" ^ string_of_int i)
@@ -55,21 +121,49 @@ let type_names : (string, unit) Hashtbl.t = Hashtbl.create 64
 
 let rust_ident s =
   match s with
-  | "type" | "match" | "ref" | "move" | "box" | "loop" | "where" | "async" | "await" | "dyn" | "impl" | "trait" | "in" | "mut" | "pub" | "fn" | "let" | "self" | "Self" | "super" | "crate" | "mod" | "use" | "const" | "static" | "unsafe" | "extern" | "true" | "false" -> s ^ "_"
+  | "priv" | "type" | "match" | "ref" | "move" | "box" | "loop" | "where" | "async" | "await" | "dyn" | "impl" | "trait" | "in" | "mut" | "pub" | "fn" | "let" | "self" | "Self" | "super" | "crate" | "mod" | "use" | "const" | "static" | "unsafe" | "extern" | "true" | "false" | "as" | "break" | "continue" | "do" | "else" | "enum" | "for" | "if" | "return" | "struct" | "while" | "yield" | "abstract" | "become" | "final" | "macro" | "override" | "typeof" | "unsized" | "virtual" | "try" | "gen" -> s ^ "_"
   | _ ->
       let s = if String.starts_with ~prefix:"(operator " s then String.sub s 10 (String.length s - 11) else s in
       let s = match s with "<_s" -> "lt_signed_op" | ">_s" -> "gt_signed_op" | "<=_s" -> "le_signed_op" | ">=_s" -> "ge_signed_op" | "<_u" -> "lt_unsigned_op" | ">_u" -> "gt_unsigned_op" | "<=_u" -> "le_unsigned_op" | ">=_u" -> "ge_unsigned_op" | _ -> s in
-      String.map (fun c -> if c = '\'' || c = '.' || c = '-' || c = '#' || c = ' ' then '_' else c) s
+      let s = String.map (fun c -> if c = '\'' || c = '.' || c = '-' || c = '#' || c = ' ' then '_' else c) s in
+      if String.exists (fun c -> not (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c = '_')) s
+      then "op_" ^ String.concat "_" (List.map (fun c ->
+             match c with
+             | '=' -> "eq" | '<' -> "lt" | '>' -> "gt" | '!' -> "bang"
+             | '&' -> "and" | '|' -> "or" | '^' -> "xor" | '+' -> "plus"
+             | '*' -> "star" | '/' -> "slash" | '%' -> "pct" | '@' -> "at"
+             | ':' -> "colon" | '~' -> "tilde"
+             | c -> String.make 1 c) (List.of_seq (String.to_seq s)))
+      else s
 
 (* Type names are PascalCased: the cl_pure macro only recognises
    Type::Variant paths with a capitalised type segment. *)
+let type_rust_name : (string, string) Hashtbl.t = Hashtbl.create 64
+let type_rust_used : (string, string) Hashtbl.t = Hashtbl.create 64
 let rust_type_ident s =
-  let s = rust_ident s in
-  String.concat "" (List.map (fun part ->
-    if part = "" then "" else
-    String.make 1 (Char.uppercase_ascii part.[0])
-    ^ String.sub part 1 (String.length part - 1))
-    (String.split_on_char '_' s))
+  match Hashtbl.find_opt type_rust_name s with
+  | Some r -> r
+  | None ->
+      let base =
+        let s = rust_ident s in
+        String.concat "" (List.map (fun part ->
+          if part = "" then "" else
+          String.make 1 (Char.uppercase_ascii part.[0])
+          ^ String.sub part 1 (String.length part - 1))
+          (String.split_on_char '_' s)) in
+      (* PascalCasing is many-to-one (ext_status vs ExtStatus):
+         first registration keeps the base name, later collisions
+         get a numeric suffix, consistently at every use site. *)
+      let rec fresh n =
+        let cand = if n = 1 then base else base ^ string_of_int n in
+        match Hashtbl.find_opt type_rust_used cand with
+        | None -> cand
+        | Some other when other = s -> cand
+        | Some _ -> fresh (n + 1) in
+      let r = fresh 1 in
+      Hashtbl.replace type_rust_name s r;
+      Hashtbl.replace type_rust_used r s;
+      r
 
 let rec nexp_const loc nexp = match nexp with
   | Nexp_aux (Nexp_constant n, _) -> Some (Z.to_int n)
@@ -83,6 +177,12 @@ let rec nexp_const loc nexp = match nexp with
        | "vlen" -> Some 128 | "elen" -> Some 64
        | "regidx_bit_width" -> Some 5 | "physaddr_bits" -> Some 56
        | "geilen" -> Some 63 | "miselectlen" -> Some 12 | "siselectlen" -> Some 12
+       | "num_triggers" -> Some 8 | "vlen_exp" -> Some 7 | "elen_exp" -> Some 6
+       | "cache_block_size_exp" -> Some 6 | "reservation_set_size_exp" -> Some 3
+       | "asidlen" -> Some 16 | "vmidlen" -> Some 14
+       | "num_pmp_entries" -> Some 16 | "pmp_grain" -> Some 0
+       | "hpmcounter_width" -> Some 64 | "hpmevent_width" -> Some 56
+       | "max_num_triggers" -> Some 128
        | s -> err loc ("non-constant nexp id " ^ s); None)
   | Nexp_aux (Nexp_exp n, _) -> Option.map (fun x -> 1 lsl x) (nexp_const loc n)
   | Nexp_aux (Nexp_neg n, _) -> Option.map (fun x -> -x) (nexp_const loc n)
@@ -99,13 +199,13 @@ let rec nexp_const loc nexp = match nexp with
 
 let bits_rust n = if n <= 8 then "u8" else if n <= 16 then "u16" else if n <= 32 then "u32" else if n <= 64 then "u64" else "u128"
 let signed_rust n = if n <= 8 then "i8" else if n <= 16 then "i16" else if n <= 32 then "i32" else if n <= 64 then "i64" else "i128"
-let mask n = if n >= 128 then "u128::MAX" else if n >= 64 then "0xffffffffffffffffu128" else Printf.sprintf "0x%Lxu128" (Int64.pred (Int64.shift_left 1L n))
+let mask n = if n >= 128 then "0xffffffffffffffffffffffffffffffffu128" else if n >= 64 then "0xffffffffffffffffu128" else Printf.sprintf "0x%Lxu128" (Int64.pred (Int64.shift_left 1L n))
 
 let rec rust_typ loc = function
   | Typ_aux (Typ_id id, _) -> (
       match string_of_id id with
       | "bool" -> "bool" | "unit" -> "()" | "int" -> "i128" | "nat" -> "i128" | "atom" -> "i128"
-      | "string" -> err loc "string type excluded"; "()"
+      | "string" -> "u64" (* naming only *)
       | "real" -> err loc "real type excluded"; "()"
       | s -> (match Hashtbl.find_opt outcome_type s with
               | Some payload -> "Result<" ^ payload ^ ", Fault>"
@@ -121,7 +221,9 @@ let rec rust_typ loc = function
       | "bool", _ -> "bool"
       | "atom_bool", _ -> "bool"
       | "option", [ A_aux (A_typ t, _) ] -> Printf.sprintf "Option<%s>" (rust_typ loc t)
-      | "list", _ -> err loc "list type excluded"; "()"
+      | "result", [ A_aux (A_typ t, _); A_aux (A_typ e, _) ] ->
+          Printf.sprintf "Result<%s, %s>" (rust_typ loc t) (rust_typ loc e)
+      | "list", _ -> "u64" (* config list cut, see Sdtrig cuts *)
       | s, _ -> err loc ("unsupported type application " ^ s); rust_type_ident s)
   | Typ_aux (Typ_tuple ts, _) -> "(" ^ String.concat ", " (List.map (rust_typ loc) ts) ^ ")"
   | Typ_aux (Typ_exist (_, _, t), _) -> rust_typ loc t
@@ -149,14 +251,14 @@ let lit_rust loc = function
       let d = function Bin_0 -> '0' | Bin_1 -> '1' in
       let s = String.concat "" (List.map (fun (Non_empty (h, t)) -> String.of_seq (List.to_seq (List.map d (h :: t)))) digits) in
       "0b" ^ s
-  | L_aux (L_string _, l) -> err loc "string literal excluded"; ignore l; "()"
+  | L_aux (L_string _, l) -> ignore l; "0" (* naming/message only *)
   | L_aux (L_real _, _) -> err loc "real literal excluded"; "()"
 
 let rec pat_rust = function
   | P_aux (P_id id, _) ->
       let n = string_of_id id in
       (match Hashtbl.find_opt ctor_type n with
-       | Some "option" -> rust_ident n
+       | Some ("option" | "result") -> rust_ident n
        | Some t -> rust_type_ident t ^ "::" ^ rust_ident n
        | None -> rust_ident n)
   | P_aux (P_wild, _) -> "_"
@@ -167,7 +269,7 @@ let rec pat_rust = function
       let qual = match Hashtbl.find_opt outcome_ctor c with
         | Some k -> k
         | None -> (match Hashtbl.find_opt ctor_type c with
-                   | Some "option" -> rust_ident c
+                   | Some ("option" | "result") -> rust_ident c
                    | Some t -> rust_type_ident t ^ "::" ^ rust_ident c
                    | None -> rust_ident c) in
       ignore loc;
@@ -175,7 +277,12 @@ let rec pat_rust = function
         | [ P_aux (P_tuple ps', _) ] -> ps'
         | _ -> ps in
       (match ps with
+       | [] when qual = "Some" || qual = "Ok" || qual = "Err" ->
+           qual ^ "(_)"
        | [] -> qual
+       | [ P_aux (P_lit (L_aux (L_unit, _)), _) ]
+         when qual = "Some" || qual = "Ok" || qual = "Err" ->
+           qual ^ "(_)"
        | [ P_aux (P_lit (L_aux (L_unit, _)), _) ] -> qual
        | [ p ] when qual = "Some" || qual = "Ok" || qual = "Err" ->
            qual ^ "(" ^ pat_rust p ^ ")"
@@ -268,21 +375,539 @@ let rec concat_pat scrut w segs =
   (decls @ List.rev !pre, List.rev !conds, List.rev !post @ shadows)
 
 
+(* Config pins: scalar leaves of sail/config/nova_rv64_v128_e64.json,
+   baked at generation time. Unknown paths are lint errors, never a
+   silent default. Formatting follows the Sail type at the use site. *)
+let config_pins =
+  [ ("base.xlen", "64");
+    ("base.E", "false");
+    ("base.misa.implemented", "true");
+    ("base.misa.has_non_standard_extensions", "false");
+    ("base.writable_fiom", "true");
+    ("base.writable_hpm_counters", "0xFFFFFFFF");
+    ("base.hpmcounter_width_bits", "64");
+    ("base.hpmevent_width_bits", "56");
+    ("base.hpmcounter_increments_in_self_hpmevent_write", "false");
+    ("base.scounteren_writable_bits", "0xFFFFFFFF");
+    ("base.mcounteren_writable_bits", "0xFFFFFFFF");
+    ("base.hcounteren_writable_bits", "0xFFFFFFFF");
+    ("base.mcountinhibit.supported", "true");
+    ("base.mcountinhibit.writable_bits", "0xFFFFFFFD");
+    ("base.mtvec.direct.supported", "true");
+    ("base.mtvec.direct.base_alignment", "2");
+    ("base.mtvec.vectored.supported", "true");
+    ("base.mtvec.vectored.base_alignment", "2");
+    ("base.stvec.direct.supported", "true");
+    ("base.stvec.vectored.supported", "true");
+    ("base.stvec.vectored.base_alignment", "2");
+    ("base.vstvec.direct.supported", "true");
+    ("base.vstvec.vectored.supported", "true");
+    ("base.vstvec.vectored.base_alignment", "2");
+    ("base.medeleg.delegatable_bits", "0x0000000000fcb7FF");
+    ("base.mideleg.delegatable_bits", "0x0000000000002222");
+    ("base.mideleg.read_only_one_bits", "0x0000000000000000");
+    ("base.xtval_nonzero.illegal_instruction", "true");
+    ("base.xtval_nonzero.virtual_instruction", "true");
+    ("base.xtval_nonzero.software_breakpoint", "true");
+    ("base.xtval_nonzero.hardware_breakpoint", "true");
+    ("base.xtval_nonzero.load_address_misaligned", "true");
+    ("base.xtval_nonzero.load_access_fault", "true");
+    ("base.xtval_nonzero.load_page_fault", "true");
+    ("base.xtval_nonzero.load_guest_page_fault", "true");
+    ("base.xtval_nonzero.samo_address_misaligned", "true");
+    ("base.xtval_nonzero.samo_access_fault", "true");
+    ("base.xtval_nonzero.samo_page_fault", "true");
+    ("base.xtval_nonzero.samo_guest_page_fault", "true");
+    ("base.xtval_nonzero.fetch_address_misaligned", "true");
+    ("base.xtval_nonzero.fetch_access_fault", "true");
+    ("base.xtval_nonzero.fetch_page_fault", "true");
+    ("base.xtval_nonzero.fetch_guest_page_fault", "true");
+    ("base.xtval_nonzero.hardware_error", "true");
+    ("base.xtval_nonzero.reserved_exceptions", "false");
+    ("base.reserved_behavior.amocas_odd_register", "AMOCAS_Illegal");
+    ("base.reserved_behavior.fcsr_rm", "Fcsr_RM_Illegal");
+    ("base.reserved_behavior.pmpcfg_write_only", "PMP_ClearPermissions");
+    ("base.reserved_behavior.xenvcfg_cbie", "Xenvcfg_ClearPermissions");
+    ("base.reserved_behavior.xtvec_mode", "Xtvec_Ignore");
+    ("base.reserved_behavior.illegal_privilege", "IllegalPriv_Lowest");
+    ("base.reserved_behavior.rv32zdinx_odd_register", "Zdinx_Illegal");
+    ("base.mstatus.fs_legal_states", "ExtContext_FourState");
+    ("base.mstatus.vs_legal_states", "ExtContext_FourState");
+    ("base.envcfg.menvcfg_legal_cbie", "CBIE_AllowFlushAndInval");
+    ("base.envcfg.senvcfg_legal_cbie", "CBIE_AllowFlushAndInval");
+    ("base.envcfg.henvcfg_legal_cbie", "CBIE_AllowFlushAndInval");
+    ("base.privileged_isa_version", "Privileged_ISA_1_13");
+    ("memory.physaddr_bits", "56");
+    ("memory.asidlen", "16");
+    ("memory.vmidlen", "14");
+    ("memory.pmp.grain", "0");
+    ("memory.pmp.count", "16");
+    ("memory.pmp.usable_count", "16");
+    ("memory.pmp.tor_supported", "true");
+    ("memory.pmp.na4_supported", "true");
+    ("memory.pmp.napot_supported", "true");
+    ("memory.misaligned.exceptions.lrsc.Some", "AccessFault");
+    ("memory.misaligned.order_decreasing", "false");
+    ("memory.misaligned.default_allowed_within_exp", "0");
+    ("memory.misaligned.byte_by_byte", "false");
+    ("memory.dtb_address", "0x1000");
+    ("memory.regions.0.base", "0x1000");
+    ("memory.regions.0.size", "0x1000");
+    ("memory.regions.0.attributes.mem_type", "IOMemory");
+    ("memory.regions.0.attributes.cacheable", "true");
+    ("memory.regions.0.attributes.coherent", "false");
+    ("memory.regions.0.attributes.executable", "false");
+    ("memory.regions.0.attributes.readable", "true");
+    ("memory.regions.0.attributes.writable", "false");
+    ("memory.regions.0.attributes.read_idempotent", "true");
+    ("memory.regions.0.attributes.write_idempotent", "true");
+    ("memory.regions.0.attributes.misaligned_exceptions.amo", "AccessFault");
+    ("memory.regions.0.attributes.misaligned_exceptions.lrsc", "AccessFault");
+    ("memory.regions.0.attributes.atomic_support", "AMONone");
+    ("memory.regions.0.attributes.misaligned_atomicity_granule_size_exp", "0");
+    ("memory.regions.0.attributes.vector_misaligned_atomicity_granule_size_exp", "0");
+    ("memory.regions.0.attributes.reservability", "RsrvNone");
+    ("memory.regions.0.attributes.supports_cbo_zero", "false");
+    ("memory.regions.0.attributes.supports_pte_read", "false");
+    ("memory.regions.0.attributes.supports_pte_write", "false");
+    ("memory.regions.0.include_in_device_tree", "false");
+    ("memory.regions.1.base", "0x2000000");
+    ("memory.regions.1.size", "0x10000000");
+    ("memory.regions.1.attributes.mem_type", "IOMemory");
+    ("memory.regions.1.attributes.cacheable", "false");
+    ("memory.regions.1.attributes.coherent", "true");
+    ("memory.regions.1.attributes.executable", "false");
+    ("memory.regions.1.attributes.readable", "true");
+    ("memory.regions.1.attributes.writable", "true");
+    ("memory.regions.1.attributes.read_idempotent", "false");
+    ("memory.regions.1.attributes.write_idempotent", "false");
+    ("memory.regions.1.attributes.misaligned_exceptions.amo", "AccessFault");
+    ("memory.regions.1.attributes.misaligned_exceptions.lrsc", "AccessFault");
+    ("memory.regions.1.attributes.atomic_support", "AMONone");
+    ("memory.regions.1.attributes.misaligned_atomicity_granule_size_exp", "0");
+    ("memory.regions.1.attributes.vector_misaligned_atomicity_granule_size_exp", "0");
+    ("memory.regions.1.attributes.reservability", "RsrvNone");
+    ("memory.regions.1.attributes.supports_cbo_zero", "false");
+    ("memory.regions.1.attributes.supports_pte_read", "false");
+    ("memory.regions.1.attributes.supports_pte_write", "false");
+    ("memory.regions.1.include_in_device_tree", "false");
+    ("memory.regions.2.base", "0x80000000");
+    ("memory.regions.2.size", "0x80000000");
+    ("memory.regions.2.attributes.mem_type", "MainMemory");
+    ("memory.regions.2.attributes.cacheable", "true");
+    ("memory.regions.2.attributes.coherent", "true");
+    ("memory.regions.2.attributes.executable", "true");
+    ("memory.regions.2.attributes.readable", "true");
+    ("memory.regions.2.attributes.writable", "true");
+    ("memory.regions.2.attributes.read_idempotent", "true");
+    ("memory.regions.2.attributes.write_idempotent", "true");
+    ("memory.regions.2.attributes.misaligned_exceptions.amo", "AccessFault");
+    ("memory.regions.2.attributes.misaligned_exceptions.lrsc", "AccessFault");
+    ("memory.regions.2.attributes.atomic_support", "AMOCASQ");
+    ("memory.regions.2.attributes.misaligned_atomicity_granule_size_exp", "4");
+    ("memory.regions.2.attributes.vector_misaligned_atomicity_granule_size_exp", "4");
+    ("memory.regions.2.attributes.reservability", "RsrvEventual");
+    ("memory.regions.2.attributes.supports_cbo_zero", "true");
+    ("memory.regions.2.attributes.supports_pte_read", "true");
+    ("memory.regions.2.attributes.supports_pte_write", "true");
+    ("memory.regions.2.include_in_device_tree", "true");
+    ("platform.vendorid", "0");
+    ("platform.archid", "0");
+    ("platform.impid", "0");
+    ("platform.hartid", "0");
+    ("platform.cache_block_size_exp", "6");
+    ("platform.reservation.reservation_set_size_exp", "3");
+    ("platform.reservation.require_exact_reservation_addr", "false");
+    ("platform.reservation.invalidate_on_same_hart_store", "false");
+    ("platform.reservation.invalidate_on_xret", "false");
+    ("platform.interrupts.machine.software.supported", "true");
+    ("platform.interrupts.machine.external.supported", "true");
+    ("platform.interrupts.machine.timer.supported", "true");
+    ("platform.clint.supported", "true");
+    ("platform.clint.base", "33554432");
+    ("platform.clint.size", "49152");
+    ("platform.simple_interrupt_generator.supported", "true");
+    ("platform.simple_interrupt_generator.base", "201326592");
+    ("platform.clock_frequency", "1000000000");
+    ("platform.instructions_per_tick", "2");
+    ("platform.wfi_is_nop", "false");
+    ("platform.wfi_available_to_user_mode", "false");
+    ("platform.max_time_to_wait", "10");
+    ("platform.event_selectors.0.event", "EV_FENCE");
+    ("platform.event_selectors.0.selector", "0x1");
+    ("platform.event_selectors.1.event", "EV_MISALIGNED_LOAD_EXCEPTION");
+    ("platform.event_selectors.1.selector", "0x2");
+    ("platform.event_selectors.2.event", "EV_MISALIGNED_STORE_EXCEPTION");
+    ("platform.event_selectors.2.selector", "0x3");
+    ("extensions.M.supported", "true");
+    ("extensions.M.mutable_misa", "true");
+    ("extensions.A.supported", "true");
+    ("extensions.A.mutable_misa", "true");
+    ("extensions.F.supported", "true");
+    ("extensions.F.mutable_misa", "true");
+    ("extensions.F.fflags_dirty_policy", "Fflags_Dirty_Precise");
+    ("extensions.D.supported", "true");
+    ("extensions.D.mutable_misa", "true");
+    ("extensions.C.mutable_misa", "true");
+    ("extensions.V.support_level", "Full");
+    ("extensions.V.mutable_misa", "true");
+    ("extensions.V.vlen_exp", "7");
+    ("extensions.V.elen_exp", "6");
+    ("extensions.V.reserved_behavior.illegal_vtype", "IllegalVtype_SetVill");
+    ("extensions.V.reserved_behavior.vstart_out_of_bounds", "Vstart_Illegal");
+    ("extensions.V.vl_use_ceil", "false");
+    ("extensions.V.max_index_eew_exp", "6");
+    ("extensions.V.vstart.zero_required.arith", "true");
+    ("extensions.V.vstart.zero_required.scalar_move", "true");
+    ("extensions.B.supported", "true");
+    ("extensions.B.mutable_misa", "true");
+    ("extensions.S.supported", "true");
+    ("extensions.S.mutable_misa", "true");
+    ("extensions.S.interrupts.software.supported", "true");
+    ("extensions.S.interrupts.external.supported", "true");
+    ("extensions.S.interrupts.timer.supported", "true");
+    ("extensions.U.supported", "true");
+    ("extensions.U.mutable_misa", "true");
+    ("extensions.H.supported", "true");
+    ("extensions.H.mutable_misa", "true");
+    ("extensions.H.geilen", "63");
+    ("extensions.H.hedeleg_zero_writable", "true");
+    ("extensions.H.implicit_vs_pte_access_sets_gstage_d", "false");
+    ("extensions.H.transformed_instruction.load_address_misaligned", "true");
+    ("extensions.H.transformed_instruction.load_access_fault", "true");
+    ("extensions.H.transformed_instruction.load_page_fault", "true");
+    ("extensions.H.transformed_instruction.load_guest_page_fault", "true");
+    ("extensions.H.transformed_instruction.samo_address_misaligned", "true");
+    ("extensions.H.transformed_instruction.samo_access_fault", "true");
+    ("extensions.H.transformed_instruction.samo_page_fault", "true");
+    ("extensions.H.transformed_instruction.samo_guest_page_fault", "true");
+    ("extensions.H.guest_page_fault_writes_htval", "true");
+    ("extensions.H.hgatp_modes.Sv32x4", "false");
+    ("extensions.H.hgatp_modes.Sv39x4", "true");
+    ("extensions.H.hgatp_modes.Sv48x4", "true");
+    ("extensions.H.hgatp_modes.Sv57x4", "true");
+    ("extensions.H.vsatp_modes.Sv32", "false");
+    ("extensions.H.vsatp_modes.Sv39", "true");
+    ("extensions.H.vsatp_modes.Sv48", "true");
+    ("extensions.H.vsatp_modes.Sv57", "true");
+    ("extensions.Zibi.supported", "false");
+    ("extensions.Zic64b.supported", "true");
+    ("extensions.Zicbom.supported", "true");
+    ("extensions.Zicbop.supported", "true");
+    ("extensions.Zicboz.supported", "true");
+    ("extensions.Ziccamoa.supported", "true");
+    ("extensions.Ziccamoc.supported", "true");
+    ("extensions.Ziccif.supported", "true");
+    ("extensions.Zicclsm.supported", "true");
+    ("extensions.Ziccrse.supported", "true");
+    ("extensions.Zicfilp.supported", "false");
+    ("extensions.Zicfiss.supported", "false");
+    ("extensions.Zicond.supported", "true");
+    ("extensions.Zicntr.supported", "false");
+    ("extensions.Zicsr.supported", "true");
+    ("extensions.Zifencei.supported", "true");
+    ("extensions.Zihintntl.supported", "false");
+    ("extensions.Zihintpause.supported", "false");
+    ("extensions.Zihpm.supported", "false");
+    ("extensions.Zilx.supported", "false");
+    ("extensions.Zimop.supported", "true");
+    ("extensions.Zmmul.supported", "false");
+    ("extensions.Zaamo.supported", "false");
+    ("extensions.Zabha.supported", "false");
+    ("extensions.Zacas.supported", "false");
+    ("extensions.Zalrsc.supported", "false");
+    ("extensions.Zama16b.supported", "true");
+    ("extensions.Zawrs.supported", "false");
+    ("extensions.Zawrs.nto.is_nop", "false");
+    ("extensions.Zawrs.sto.is_nop", "false");
+    ("extensions.Zfa.supported", "true");
+    ("extensions.Zfbfmin.supported", "false");
+    ("extensions.Zfh.supported", "true");
+    ("extensions.Zfhmin.supported", "true");
+    ("extensions.Zfinx.supported", "false");
+    ("extensions.Zdinx.supported", "false");
+    ("extensions.Zca.supported", "true");
+    ("extensions.Zcf.supported", "false");
+    ("extensions.Zcd.supported", "true");
+    ("extensions.Zcb.supported", "true");
+    ("extensions.Zcmop.supported", "true");
+    ("extensions.Zba.supported", "false");
+    ("extensions.Zbb.supported", "false");
+    ("extensions.Zbs.supported", "false");
+    ("extensions.Zbc.supported", "true");
+    ("extensions.Zbkb.supported", "true");
+    ("extensions.Zbkc.supported", "true");
+    ("extensions.Zbkx.supported", "true");
+    ("extensions.Zknd.supported", "true");
+    ("extensions.Zkne.supported", "true");
+    ("extensions.Zknh.supported", "true");
+    ("extensions.Zkr.supported", "true");
+    ("extensions.Zkr.sseed_reset_value", "false");
+    ("extensions.Zkr.useed_reset_value", "false");
+    ("extensions.Zkr.sseed_read_only_zero", "false");
+    ("extensions.Zkr.useed_read_only_zero", "false");
+    ("extensions.Zksed.supported", "true");
+    ("extensions.Zksh.supported", "true");
+    ("extensions.Zkt.supported", "true");
+    ("extensions.Zhinx.supported", "false");
+    ("extensions.Zhinxmin.supported", "false");
+    ("extensions.Zvabd.supported", "false");
+    ("extensions.Zvfbfmin.supported", "false");
+    ("extensions.Zvfbfwma.supported", "false");
+    ("extensions.Zvfh.supported", "true");
+    ("extensions.Zvfhmin.supported", "true");
+    ("extensions.Zvbb.supported", "false");
+    ("extensions.Zvbc.supported", "false");
+    ("extensions.Zvkb.supported", "false");
+    ("extensions.Zvkg.supported", "false");
+    ("extensions.Zvkned.supported", "false");
+    ("extensions.Zvknha.supported", "false");
+    ("extensions.Zvknhb.supported", "false");
+    ("extensions.Zvksed.supported", "false");
+    ("extensions.Zvksh.supported", "false");
+    ("extensions.Zvkt.supported", "false");
+    ("extensions.Ssccptr.supported", "true");
+    ("extensions.Sdtrig.supported", "false");
+    ("extensions.Sdtrig.num_triggers", "8");
+    ("extensions.Sdtrig.breakpoint_reentrancy", "Use_interrupt_enables");
+    ("extensions.Sdtrig.tcontrol.supported", "false");
+    ("extensions.Sdtrig.mcontext.supported", "true");
+    ("extensions.Sdtrig.hcontext.supported", "true");
+    ("extensions.Sdtrig.hcontext.width", "14");
+    ("extensions.Sdtrig.scontext.supported", "true");
+    ("extensions.Sdtrig.scontext.width", "32");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.maskmax6", "63");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.address_select_matches_all_addresses", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_address_access_sizes.bits8", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_address_access_sizes.bits16", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_address_access_sizes.bits32", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_address_access_sizes.bits48", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_address_access_sizes.bits64", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_address_access_sizes.bits128", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_data_access_sizes.bits8", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_data_access_sizes.bits16", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_data_access_sizes.bits32", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_data_access_sizes.bits48", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.supported_data_access_sizes.bits64", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.allowed_modes.m", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.allowed_modes.s", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.allowed_modes.u", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.allowed_modes.vs", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.allowed_modes.vu", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.allowed_accesses", "Allow_All");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.allow_chain", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.textra_cfg.Some.mhselect.mcontext_match", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.textra_cfg.Some.mhselect.vmid_match", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.textra_cfg.Some.sselect.scontext_match", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.textra_cfg.Some.sselect.asid_match", "true");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.0", "0");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.1", "1");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.2", "2");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.3", "3");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.4", "4");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.5", "5");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.6", "6");
+    ("extensions.Sdtrig.triggers.0.mcontrol6.tselects.7", "7");
+    ("extensions.Sdtrig.triggers.1.icount.count_is_hardwired_one", "false");
+    ("extensions.Sdtrig.triggers.1.icount.self_write_sets_pending", "true");
+    ("extensions.Sdtrig.triggers.1.icount.allowed_modes.m", "true");
+    ("extensions.Sdtrig.triggers.1.icount.allowed_modes.s", "true");
+    ("extensions.Sdtrig.triggers.1.icount.allowed_modes.u", "true");
+    ("extensions.Sdtrig.triggers.1.icount.allowed_modes.vs", "true");
+    ("extensions.Sdtrig.triggers.1.icount.allowed_modes.vu", "true");
+    ("extensions.Sdtrig.triggers.1.icount.textra_cfg.Some.mhselect.mcontext_match", "true");
+    ("extensions.Sdtrig.triggers.1.icount.textra_cfg.Some.mhselect.vmid_match", "true");
+    ("extensions.Sdtrig.triggers.1.icount.textra_cfg.Some.sselect.scontext_match", "true");
+    ("extensions.Sdtrig.triggers.1.icount.textra_cfg.Some.sselect.asid_match", "true");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.0", "0");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.1", "1");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.2", "2");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.3", "3");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.4", "4");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.5", "5");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.6", "6");
+    ("extensions.Sdtrig.triggers.1.icount.tselects.7", "7");
+    ("extensions.Sdtrig.triggers.2.itrigger.supported_interrupts", "0x0000000000003eee");
+    ("extensions.Sdtrig.triggers.2.itrigger.allowed_modes.m", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.allowed_modes.s", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.allowed_modes.u", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.allowed_modes.vs", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.allowed_modes.vu", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.textra_cfg.Some.mhselect.mcontext_match", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.textra_cfg.Some.mhselect.vmid_match", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.textra_cfg.Some.sselect.scontext_match", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.textra_cfg.Some.sselect.asid_match", "true");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.0", "0");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.1", "1");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.2", "2");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.3", "3");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.4", "4");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.5", "5");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.6", "6");
+    ("extensions.Sdtrig.triggers.2.itrigger.tselects.7", "7");
+    ("extensions.Sdtrig.triggers.3.etrigger.supported_exceptions", "0x0000000000fdbfff");
+    ("extensions.Sdtrig.triggers.3.etrigger.allowed_modes.m", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.allowed_modes.s", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.allowed_modes.u", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.allowed_modes.vs", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.allowed_modes.vu", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.textra_cfg.Some.mhselect.mcontext_match", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.textra_cfg.Some.mhselect.vmid_match", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.textra_cfg.Some.sselect.scontext_match", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.textra_cfg.Some.sselect.asid_match", "true");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.0", "0");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.1", "1");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.2", "2");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.3", "3");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.4", "4");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.5", "5");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.6", "6");
+    ("extensions.Sdtrig.triggers.3.etrigger.tselects.7", "7");
+    ("extensions.Sdtrig.mcontrol6.max_chain_length", "4");
+    ("extensions.Sdtrig.textra.supported", "true");
+    ("extensions.Sdtrig.textra.mhvalue_len", "13");
+    ("extensions.Sdtrig.textra.svalue_len", "32");
+    ("extensions.Ssccfg.supported", "false");
+    ("extensions.Sscofpmf.supported", "false");
+    ("extensions.Sha.supported", "false");
+    ("extensions.Shcounterenw.supported", "true");
+    ("extensions.Sscounterenw.supported", "true");
+    ("extensions.Shvsatpa.supported", "true");
+    ("extensions.Shvstvala.supported", "true");
+    ("extensions.Shvstvecd.supported", "true");
+    ("extensions.Ssstrict.supported", "true");
+    ("extensions.Sstc.supported", "false");
+    ("extensions.Shgatpa.supported", "true");
+    ("extensions.Shlcofideleg.supported", "false");
+    ("extensions.Shtvala.supported", "true");
+    ("extensions.Sstvala.supported", "true");
+    ("extensions.Sstvecd.supported", "true");
+    ("extensions.Svade.supported", "true");
+    ("extensions.Svadu.supported", "true");
+    ("extensions.Svinval.supported", "true");
+    ("extensions.Svrsw60t59b.supported", "true");
+    ("extensions.Svnapot.supported", "true");
+    ("extensions.Svukte.supported", "true");
+    ("extensions.Ssnpm.supported", "false");
+    ("extensions.Ssnpm.supported_pmlen_7", "true");
+    ("extensions.Ssnpm.supported_pmlen_16", "true");
+    ("extensions.Smnpm.supported", "false");
+    ("extensions.Smnpm.supported_pmlen_7", "true");
+    ("extensions.Smnpm.supported_pmlen_16", "true");
+    ("extensions.Smmpm.supported", "false");
+    ("extensions.Smmpm.supported_pmlen_7", "true");
+    ("extensions.Smmpm.supported_pmlen_16", "true");
+    ("extensions.Smcdeleg.supported", "false");
+    ("extensions.Smcntrpmf.supported", "false");
+    ("extensions.Smdbltrp.supported", "false");
+    ("extensions.Ssdbltrp.supported", "false");
+    ("extensions.Svbare.supported", "true");
+    ("extensions.Svbare.sfence_vma_illegal_if_svbare_only", "true");
+    ("extensions.Sv32.supported", "false");
+    ("extensions.Sv39.supported", "true");
+    ("extensions.Sv48.supported", "true");
+    ("extensions.Sv57.supported", "true");
+    ("extensions.Stateen.Smstateen.supported", "false");
+    ("extensions.Stateen.Ssstateen.supported", "false");
+    ("extensions.Stateen.mstateen0.SE0", "CSRBit_Writable");
+    ("extensions.Stateen.mstateen0.ENVCFG", "CSRBit_Writable");
+    ("extensions.Stateen.mstateen0.CSRIND", "CSRBit_Writable");
+    ("extensions.Stateen.mstateen0.CONTEXT", "CSRBit_Writable");
+    ("extensions.Stateen.mstateen0.P1P13", "CSRBit_ReadOnlyZero");
+    ("extensions.Stateen.mstateen0.SRMCFG", "CSRBit_Writable");
+    ("extensions.Stateen.mstateen0.FCSR", "CSRBit_ReadOnlyZero");
+    ("extensions.Stateen.mstateen0.C", "CSRBit_ReadOnlyZero");
+    ("extensions.Stateen.mstateen1.SE1", "CSRBit_Writable");
+    ("extensions.Stateen.mstateen2.SE2", "CSRBit_Writable");
+    ("extensions.Stateen.mstateen3.SE3", "CSRBit_Writable");
+    ("extensions.Stateen.hstateen0.ENVCFG", "CSRBit_Writable");
+    ("extensions.Stateen.hstateen0.CSRIND", "CSRBit_Writable");
+    ("extensions.Stateen.hstateen0.CONTEXT", "CSRBit_Writable");
+    ("extensions.Stateen.hstateen0.FCSR", "CSRBit_ReadOnlyZero");
+    ("extensions.Stateen.hstateen0.C", "CSRBit_ReadOnlyZero");
+    ("extensions.Stateen.sstateen0.FCSR", "CSRBit_ReadOnlyZero");
+    ("extensions.Stateen.sstateen0.C", "CSRBit_ReadOnlyZero");
+    ("extensions.Ssqosid.supported", "false");
+    ("extensions.Ssqosid.rcid_length", "12");
+    ("extensions.Ssqosid.mcid_length", "12");
+    ("extensions.Svpbmt.supported", "true");
+    ("extensions.Svvptc.supported", "true");
+    ("extensions.Sscsrind.supported", "false");
+    ("extensions.Sscsrind.siselectlen", "12");
+    ("extensions.Smcsrind.supported", "false");
+    ("extensions.Smcsrind.miselectlen", "12") ]
+
+let config_pin loc whole key =
+  let path = String.concat "." key in
+  match List.assoc_opt path config_pins with
+  | None -> err loc ("unknown config path in pin table: " ^ path); "0"
+  | Some v ->
+      (match exp_typ whole with
+       | Some (Typ_aux (Typ_id id, _)) ->
+           (match string_of_id id with
+            | "bool" -> v
+            | "int" | "nat" | "atom" -> v ^ "i128"
+            | t -> rust_type_ident t ^ "::" ^ rust_ident v)
+       | Some (Typ_aux (Typ_app (id, _), _)) ->
+           (match string_of_id id with
+            | "range" | "int" | "atom" -> v ^ "i128"
+            | "bits" | "bitvector" -> v
+            | _ -> v)
+       | _ -> v)
+
+let misa_rebuild =
+  "Misa { bits: (((enables.cur.c as u64).wrapping_shl(2)) | ((enables.cur.f as u64).wrapping_shl(5)) | ((enables.cur.d as u64).wrapping_shl(3)) | ((enables.cur.m as u64).wrapping_shl(12)) | ((enables.cur.a as u64).wrapping_shl(0)) | ((enables.cur.s as u64).wrapping_shl(18)) | ((enables.cur.u as u64).wrapping_shl(20)) | ((enables.cur.h as u64).wrapping_shl(7)) | ((enables.cur.v as u64).wrapping_shl(21)) | ((enables.cur.b as u64).wrapping_shl(1)) | (1u64.wrapping_shl(8))) }"
+
+(* Register cut: reads from the SysState snapshot threaded as __ctx.
+   Without a snapshot (decode slice) cur_privilege pins to Machine and
+   misa rebuilds from Enables, as in P1; any other register read
+   without a snapshot is a lint error. *)
+let reg_read loc name =
+  match name with
+  | "cur_privilege" ->
+      if !cur_has_ctx then "priv_to_sail(__ctx.priv_)"
+      else "Privilege::Machine"
+  | "misa" -> if !cur_has_ctx then "__ctx.misa" else misa_rebuild
+  | "PC" -> "__ctx.pc"
+  | "nextPC" -> "__ctx.next_pc"
+  | "written_event_index" | "written_trigger_index" -> "None"
+  | "sig_msip" -> "((__ctx.platform_pending.wrapping_shr(3)) & 1) as u8"
+  | "sig_meip" -> "((__ctx.platform_pending.wrapping_shr(11)) & 1) as u8"
+  | "sig_seip" -> "((__ctx.platform_pending.wrapping_shr(9)) & 1) as u8"
+  | "sig_ssip" -> "((__ctx.platform_pending.wrapping_shr(1)) & 1) as u8"
+  | "sig_hgeip" -> "__ctx.guest_external"
+  | "msip" -> "((__ctx.platform_pending.wrapping_shr(3)) & 1) as u32"
+  | "htif_tohost" | "htif_exit_code" | "pc_reset_address" -> "0"
+  | "htif_done" -> "false"
+  | "htif_cmd_write" | "htif_payload_writes" -> "0"
+  | "htif_tohost_base" -> "None"
+  | _ when List.mem name sysstate_fields ->
+      if not !cur_has_ctx then
+        err loc ("register read without SysState snapshot: " ^ name);
+      "__ctx." ^ rust_ident name
+  | _ -> err loc ("register read excluded: " ^ name); "0"
+
+let reg_lvalue loc name =
+  match name with
+  | "PC" -> "__ctx.pc"
+  | "nextPC" -> "__ctx.next_pc"
+  | _ when List.mem name sysstate_fields -> "__ctx." ^ rust_ident name
+  | _ -> err loc ("register write excluded: " ^ name); "_"
+
 let rec exp_rust e =
   let E_aux (aux, (loc, _)) = e in
   match aux with
   | E_id id ->
       let s = string_of_id id in
-      if Hashtbl.mem register_names s && s <> "cur_privilege" && s <> "misa"
-      then err loc ("register read excluded: " ^ s);
-      (match s with
+      if Hashtbl.mem register_names s then reg_read loc s
+      else (match s with
        | "xlen" -> "enables.xlen"
        | "log2_xlen" -> "(if enables.xlen == 32 { 5i128 } else { 6i128 })"
        | "xlen_bytes" -> "(if enables.xlen == 32 { 4i128 } else { 8i128 })"
        | "base_E_enabled" -> "false"
        | "max_index_eew_exp" -> "6i128"
-       | "cur_privilege" -> "Privilege::Machine"
-       | "misa" -> "Misa { bits: (((enables.c as u64).wrapping_shl(2)) | ((enables.f as u64).wrapping_shl(5)) | ((enables.d as u64).wrapping_shl(3)) | ((enables.m as u64).wrapping_shl(12)) | ((enables.a as u64).wrapping_shl(0)) | ((enables.s as u64).wrapping_shl(18)) | ((enables.u as u64).wrapping_shl(20)) | ((enables.h as u64).wrapping_shl(7)) | ((enables.v as u64).wrapping_shl(21)) | ((enables.b as u64).wrapping_shl(1)) | (1u64.wrapping_shl(8))) }"
+       | "configured_triggers" -> "0"
+       | "max_num_triggers" -> "128i128"
        | _ -> (match Hashtbl.find_opt outcome_ctor s with
                | Some k -> k
                | None -> (match Hashtbl.find_opt ctor_type s with
@@ -292,13 +917,37 @@ let rec exp_rust e =
   | E_lit lit -> lit_rust loc lit
   | E_typ (_, e) -> exp_rust e
   | E_tuple es -> "(" ^ String.concat ", " (List.map exp_rust es) ^ ")"
-  | E_vector es -> "[" ^ String.concat ", " (List.map exp_rust (List.rev es)) ^ "]"
+  | E_vector es ->
+      (match Option.bind (exp_typ e) typ_width with
+       | Some w ->
+           (* Bitvector literal: fold high-to-low. *)
+           let parts = List.map exp_rust es in
+           let folded = List.fold_left (fun acc x ->
+             Printf.sprintf "(((%s) << 1) | ((%s) as u128))" acc x)
+             "0u128" parts in
+           Printf.sprintf "((%s) as %s)" folded (bits_rust w)
+       | None ->
+           "[" ^ String.concat ", " (List.map exp_rust (List.rev es)) ^ "]")
   | E_field (e, id) -> Printf.sprintf "(%s).%s" (exp_rust e) (rust_ident (string_of_id id))
   | E_struct (_, fexps) ->
       (* struct name from result type annotation *)
       let name = match exp_typ e with Some (Typ_aux (Typ_id id, _)) -> rust_type_ident (string_of_id id) | _ -> (err loc "anonymous struct literal"; "UnknownStruct") in
-      name ^ " { " ^ String.concat ", " (List.map (fun (FE_aux (FE_fexp (id, fe), _)) -> rust_ident (string_of_id id) ^ ": " ^ exp_rust fe) fexps) ^ " }"
-  | E_if (c, t, f) -> Printf.sprintf "(if %s { %s } else { %s })" (exp_rust c) (exp_rust t) (exp_rust f)
+      name ^ " { " ^ String.concat ", " (List.map (fun (FE_aux (FE_fexp (id, fe), _)) ->
+        (* Backend convention: `delta = ctx` in an effect struct is
+           the threaded post-state snapshot, not the input. *)
+        let v = match (string_of_id id, fe) with
+          | "delta", E_aux (E_id cid, _) when string_of_id cid = "ctx" && !cur_has_ctx -> "__ctx"
+          | _ -> exp_rust fe in
+        rust_ident (string_of_id id) ^ ": " ^ v) fexps) ^ " }"
+  | E_if (c, t, f) ->
+      (match Option.bind (exp_typ e) typ_width with
+       | Some w ->
+           Printf.sprintf "(if %s { (%s) as %s } else { (%s) as %s })"
+             (exp_rust c) (exp_rust t) (bits_rust w)
+             (exp_rust f) (bits_rust w)
+       | None ->
+           Printf.sprintf "(if %s { %s } else { %s })"
+             (exp_rust c) (exp_rust t) (exp_rust f))
   | E_match (scrut, pexps) ->
       let has_concat = List.exists (fun (Pat_aux (pe, _)) ->
         match pe with
@@ -367,7 +1016,7 @@ let rec exp_rust e =
       (match List.rev es with
        | [] -> "()"
        | last :: rest -> "{ " ^ String.concat " " (List.map (fun s -> stmt_rust s ^ ";") (List.rev rest)) ^ " " ^ exp_rust last ^ " }")
-  | E_assign (lexp, v) -> lexp_rust lexp ^ " = " ^ exp_rust v
+  | E_assign (lexp, v) -> assign_rust loc lexp v
   | E_var (lexp, v, body) ->
       (match lexp with
        | LE_aux (LE_id id, _) ->
@@ -386,18 +1035,35 @@ let rec exp_rust e =
            Printf.sprintf
              "{ let mut %s: i128 = (%s) as i128; while %s >= ((%s) as i128) { %s; if %s == ((%s) as i128) { break; } %s = %s.wrapping_sub((%s) as i128); } }"
              v (exp_rust lo) v (exp_rust hi) (exp_rust body) v (exp_rust hi) v v (exp_rust step))
-  | E_return e -> "return " ^ exp_rust e
+  | E_return e ->
+      if !cur_ret_tuple then "return (" ^ exp_rust e ^ ", __ctx)"
+      else "return " ^ exp_rust e
   | E_assert (c, _) -> Printf.sprintf "{ assert!(%s); () }" (exp_rust c)
   | E_sizeof n -> (match nexp_const loc n with Some v -> string_of_int v | None -> "0")
   | E_app (id, args) -> app_rust loc e (string_of_id id) args
   | E_vector_append (a, b) -> app_rust loc e "append_bits" [ a; b ]
-  | E_list _ -> err loc "list excluded"; "()"
-  | E_cons _ -> err loc "list cons excluded"; "()"
+  | E_list _ -> "0"
+  | E_cons _ -> "0"
   | E_throw _ -> err loc "exception throw excluded"; "()"
   | E_try _ -> err loc "try excluded"; "()"
-  | E_undef -> err loc "undefined excluded"; "()"
-  | E_ref id -> err loc ("register/ref read excluded: " ^ string_of_id id); "()"
-  | E_config _ -> err loc "config access excluded (pin at generation)"; "()"
+  | E_undef ->
+      (* undefined_<bitfield> helpers: zero bits. Sail undefined is
+         arbitrary; zero is the documented choice (PATCHES.md). *)
+      (match exp_typ e with
+       | Some (Typ_aux (Typ_id id, _)) ->
+           (match string_of_id id with
+            | "bool" -> "false" | "unit" -> "()"
+            | "int" | "nat" | "atom" | "string" -> "0"
+            | t -> rust_type_ident t ^ " { bits: 0 }")
+       | Some (Typ_aux (Typ_app (id, _), _)) ->
+           (match string_of_id id with
+            | "option" -> "None" | _ -> "0")
+       | _ -> "0")
+  | E_ref id ->
+      let s = string_of_id id in
+      if Hashtbl.mem register_names s then reg_read loc s
+      else (err loc ("ref read excluded: " ^ s); "()")
+  | E_config key -> config_pin loc e key
   | E_exit _ -> err loc "exit excluded"; "()"
   | E_loop _ -> err loc "while/until loop not in subset yet"; "()"
   | E_struct_update (e, fexps) ->
@@ -405,7 +1071,9 @@ let rec exp_rust e =
         (String.concat " " (List.map (fun (FE_aux (FE_fexp (id, fe), _)) ->
            Printf.sprintf "__s.%s = %s;" (rust_ident (string_of_id id)) (exp_rust fe)) fexps))
   | E_internal_plet (p, v, body) -> Printf.sprintf "{ let %s = %s; %s }" (pat_rust p) (exp_rust v) (exp_rust body)
-  | E_internal_return e -> "return " ^ exp_rust e
+  | E_internal_return e ->
+      if !cur_ret_tuple then "return (" ^ exp_rust e ^ ", __ctx)"
+      else "return " ^ exp_rust e
   | E_internal_value _ -> err loc "internal value excluded"; "()"
   | E_internal_assume (_, e) -> exp_rust e
   | E_constraint _ -> "()"
@@ -415,17 +1083,69 @@ and stmt_rust e =
   | E_aux (E_assign _, _) | E_aux (E_for _, _) | E_aux (E_assert _, _) -> exp_rust e
   | _ -> exp_rust e
 
+and lexp_typ (LE_aux (_, (_, tannot))) =
+  match Type_check.destruct_tannot tannot with Some (_, t) -> Some t | None -> None
+
 and lexp_rust = function
-  | LE_aux (LE_id id, _) -> rust_ident (string_of_id id)
+  | LE_aux (LE_id id, (loc, _)) ->
+      let s = string_of_id id in
+      if Hashtbl.mem register_names s then reg_lvalue loc s
+      else rust_ident s
   | LE_aux (LE_typ (_, id), _) -> rust_ident (string_of_id id)
   | LE_aux (LE_field (le, id), _) -> lexp_rust le ^ "." ^ rust_ident (string_of_id id)
   | LE_aux (LE_vector (le, idx), _) -> Printf.sprintf "%s[%s as usize]" (lexp_rust le) (exp_rust idx)
-  | LE_aux (_, (loc, _)) -> err loc "unsupported lexp (register write?)"; "_"
+  | LE_aux (LE_deref (E_aux (E_ref id, _)), (loc, _)) ->
+      reg_lvalue loc (string_of_id id)
+  | LE_aux (_, (loc, _)) -> err loc "unsupported lexp"; "_"
+
+and assign_rust loc lexp v =
+  match lexp with
+  | LE_aux (LE_id id, _) when List.mem (string_of_id id) cut_registers ->
+      Printf.sprintf "{ let _ = %s; () }" (exp_rust v)
+  | LE_aux (LE_id id, _) when string_of_id id = "cur_privilege" ->
+      Printf.sprintf "__ctx.priv_ = sail_to_priv(%s)" (exp_rust v)
+  | LE_aux (LE_vector_range (le, hi, lo), _) ->
+      let base = lexp_rust le in
+      let cast = match lexp_typ le with
+        | Some t -> " as " ^ rust_typ loc t | None -> "" in
+      Printf.sprintf "{ %s = (update_subrange_bits((%s) as u64, %s, %s, (%s) as u64)%s); () }"
+        base base (exp_rust hi) (exp_rust lo) (exp_rust v) cast
+  | LE_aux (LE_tuple les, _) ->
+      Printf.sprintf "{ let __t = %s; %s () }" (exp_rust v)
+        (String.concat " " (List.mapi (fun i le ->
+           Printf.sprintf "%s = __t.%d;" (lexp_rust le) i) les))
+  | LE_aux (LE_vector_concat les, _) ->
+      let widths = List.map (fun le ->
+        Option.bind (lexp_typ le) typ_width |> Option.value ~default:0) les in
+      let total = List.fold_left ( + ) 0 widths in
+      let shift = ref total in
+      let parts = List.map2 (fun le w ->
+        shift := !shift - w;
+        let cast = match lexp_typ le with
+          | Some t -> " as " ^ rust_typ loc t | None -> "" in
+        Printf.sprintf "%s = (((__v.wrapping_shr(%d)) & %s)%s);"
+          (lexp_rust le) !shift (mask w) cast) les widths in
+      Printf.sprintf "{ let __v = (%s) as u128; %s () }"
+        (exp_rust v) (String.concat " " parts)
+  | LE_aux (LE_vector (LE_aux (LE_id id, _), idx), _)
+    when string_of_id id = "pmpcfg_n" ->
+      Printf.sprintf "__ctx.pmpcfg_n[%s as usize] = (%s).bits"
+        (exp_rust idx) (exp_rust v)
+  | LE_aux (LE_deref (E_aux (E_ref id, _)), _) ->
+      assign_rust loc (LE_aux (LE_id id, (loc, Type_check.empty_tannot))) v
+  | _ -> lexp_rust lexp ^ " = " ^ exp_rust v
 
 and app_rust loc whole name args =
   let name = if String.starts_with ~prefix:"(operator " name then String.sub name 10 (String.length name - 11) else name in
-  let a = if List.mem name [ "internal_error"; "reserved_behavior"; "dec_str" ]
-          then [] else List.map exp_rust args in
+  let is_cut =
+    List.mem name [ "internal_error"; "reserved_behavior"; "dec_str";
+                    "csr_name_map"; "sail_barrier"; "get_16_random_bits";
+                    "external_interrupts_pending";
+                    "supervisor_software_interrupt_pending";
+                    "machine_software_interrupt_pending";
+                    "guest_external_interrupts_pending" ]
+    || String.ends_with ~suffix:"_callback" name in
+  let a = if is_cut then [] else List.map exp_rust args in
   let bin op = match a with [ x; y ] -> Printf.sprintf "(%s %s %s)" x op y | _ -> err loc (name ^ " arity"); "()" in
   let meth m = match a with [ x; y ] -> Printf.sprintf "(%s).%s(%s)" x m y | _ -> err loc (name ^ " arity"); "()" in
   match name with
@@ -448,10 +1168,30 @@ and app_rust loc whole name args =
        | _ -> "()")
   | "eq_vec" | "eq_bits" | "equal" | "eq_anything" | "eq_bool" -> bin "=="
   | "neq_vec" | "neq_bits" -> bin "!="
-  | "lt_signed" | "<_s" -> (match a with [ x; y ] -> Printf.sprintf "((%s as i64) < (%s as i64))" x y | _ -> "()")
-  | "le_signed" | "<=_s" -> (match a with [ x; y ] -> Printf.sprintf "((%s as i64) <= (%s as i64))" x y | _ -> "()")
-  | "gt_signed" | ">_s" -> (match a with [ x; y ] -> Printf.sprintf "((%s as i64) > (%s as i64))" x y | _ -> "()")
-  | "ge_signed" | ">=_s" -> (match a with [ x; y ] -> Printf.sprintf "((%s as i64) >= (%s as i64))" x y | _ -> "()")
+  | "lt_signed" | "<_s" ->
+      (match (a, args) with
+       | [ x; y ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "((%s as %s) < (%s as %s))" x (signed_rust w) y (signed_rust w)
+       | _ -> "()")
+  | "le_signed" | "<=_s" ->
+      (match (a, args) with
+       | [ x; y ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "((%s as %s) <= (%s as %s))" x (signed_rust w) y (signed_rust w)
+       | _ -> "()")
+  | "gt_signed" | ">_s" ->
+      (match (a, args) with
+       | [ x; y ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "((%s as %s) > (%s as %s))" x (signed_rust w) y (signed_rust w)
+       | _ -> "()")
+  | "ge_signed" | ">=_s" ->
+      (match (a, args) with
+       | [ x; y ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "((%s as %s) >= (%s as %s))" x (signed_rust w) y (signed_rust w)
+       | _ -> "()")
   | "lt_unsigned" | "<_u" -> bin "<"
   | "le_unsigned" | "<=_u" -> bin "<="
   | "gt_unsigned" | ">_u" -> bin ">"
@@ -460,8 +1200,8 @@ and app_rust loc whole name args =
   | "mult_int" | "mult_atom" -> meth "wrapping_mul"
   | "negate" | "negate_atom" -> (match a with [ x ] -> Printf.sprintf "(((%s) as i128).wrapping_neg())" x | _ -> "()")
   | "pow2" -> (match a with [ x ] -> Printf.sprintf "(1i128.wrapping_shl((%s) as u32))" x | _ -> "()")
-  | "quot_round_zero" | "tdiv_int" -> (match a with [ x; y ] -> Printf.sprintf "((%s).wrapping_div(%s))" x y | _ -> "()")
-  | "rem_round_zero" | "tmod_int" -> (match a with [ x; y ] -> Printf.sprintf "((%s).wrapping_rem(%s))" x y | _ -> "()")
+  | "quot_round_zero" | "tdiv_int" | "quot_positive_round_zero" -> (match a with [ x; y ] -> Printf.sprintf "((%s).wrapping_div(%s))" x y | _ -> "()")
+  | "rem_round_zero" | "tmod_int" | "rem_positive_round_zero" -> (match a with [ x; y ] -> Printf.sprintf "((%s).wrapping_rem(%s))" x y | _ -> "()")
   | "to_bits_truncate" ->
       (match List.rev a with
        | x :: _ ->
@@ -485,14 +1225,23 @@ and app_rust loc whole name args =
   | "bool_to_bit" | "bool_bit_forwards" -> (match a with [ x ] -> Printf.sprintf "(if %s { 1 } else { 0 })" x | _ -> "()")
   | "bit_to_bool" | "bool_bit_backwards" -> (match a with [ x ] -> Printf.sprintf "(%s != 0)" x | _ -> "()")
   | "zeros" | "sail_zeros" -> "0"
-  | "ones" | "sail_ones" -> (match Option.bind (exp_typ whole) typ_width with Some w -> Printf.sprintf "(%s as %s)" (mask w) (bits_rust w) | None -> "u64::MAX")
+  | "ones" | "sail_ones" -> (match Option.bind (exp_typ whole) typ_width with Some w -> Printf.sprintf "(%s as %s)" (mask w) (bits_rust w) | None -> "0xffffffffffffffffu64")
   | "sign_extend" | "sail_sign_extend" ->
       (match (List.rev a, List.rev args) with
        | x :: _, arg :: _ ->
            let wi = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
            let wo = Option.bind (exp_typ whole) typ_width |> Option.value ~default:64 in
+           (* Shift within the Rust storage width, not the Sail
+              width: sign_extend to bits(63) stored in u64 must put
+              the sign bit at 63, then mask back to 63 bits. *)
+           let rw = if wo <= 8 then 8 else if wo <= 16 then 16
+                    else if wo <= 32 then 32 else if wo <= 64 then 64
+                    else 128 in
            if wi >= wo then x
-           else Printf.sprintf "(((((%s as %s).wrapping_shl(%d)) as %s).wrapping_shr(%d)) as %s)" x (bits_rust wo) (wo - wi) (signed_rust wo) (wo - wi) (bits_rust wo)
+           else if wo >= rw then
+             Printf.sprintf "(((((%s as %s).wrapping_shl(%d)) as %s).wrapping_shr(%d)) as %s)" x (bits_rust wo) (rw - wi) (signed_rust wo) (rw - wi) (bits_rust wo)
+           else
+             Printf.sprintf "((((((%s as %s).wrapping_shl(%d)) as %s).wrapping_shr(%d)) as %s) & (%s as %s))" x (bits_rust wo) (rw - wi) (signed_rust wo) (rw - wi) (bits_rust wo) (mask wo) (bits_rust wo)
        | _ -> "()")
   | "zero_extend" | "sail_zero_extend" ->
       (match List.rev a with
@@ -502,6 +1251,9 @@ and app_rust loc whole name args =
        | _ -> "()")
   | "vector_access" | "access_vec" | "bitvector_access" | "plain_vector_access" ->
       (match (a, args) with
+       | [ _v; i ], [ E_aux (E_id rid, _); _ ]
+         when string_of_id rid = "pmpcfg_n" ->
+           Printf.sprintf "PmpcfgEnt { bits: __ctx.pmpcfg_n[%s as usize] }" i
        | [ v; i ], [ arg; _ ] ->
            let is_bits = match exp_typ arg with
              | Some (Typ_aux (Typ_app (id, _), _)) -> string_of_id id = "bits" || string_of_id id = "bitvector"
@@ -513,7 +1265,7 @@ and app_rust loc whole name args =
       (match a with
        | [ x; hi; lo ] ->
            let w = Option.bind (exp_typ whole) typ_width |> Option.value ~default:64 in
-           Printf.sprintf "(((((%s) as u128).wrapping_shr((%s) as u32)) & ((1u128.wrapping_shl((((%s).wrapping_sub(%s)).wrapping_add(1i128)) as u32)).wrapping_sub(1))) as %s)" x lo hi lo (bits_rust w)
+           Printf.sprintf "(((((%s) as u128).wrapping_shr((%s) as u32)) & (if (((%s).wrapping_sub(%s)).wrapping_add(1i128)) >= 128i128 { 0xffffffffffffffffffffffffffffffffu128 } else { (1u128.wrapping_shl((((%s).wrapping_sub(%s)).wrapping_add(1i128)) as u32)).wrapping_sub(1) })) as %s)" x lo hi lo hi lo (bits_rust w)
        | _ -> "()")
   | "append_bits" | "concat" | "bitvector_concat" ->
       (match (a, args) with
@@ -527,7 +1279,8 @@ and app_rust loc whole name args =
       (match (List.rev a, List.rev args) with
        | x :: _, arg :: _ ->
            let wi = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
-           Printf.sprintf "((((%s as %s).wrapping_shl(%d)) as i64).wrapping_shr(%d)) as i128" x (bits_rust 64) (64 - wi) (64 - wi)
+           if wi >= 128 then Printf.sprintf "((%s) as i128)" x
+           else Printf.sprintf "((((%s as u128).wrapping_shl(%d)) as i128).wrapping_shr(%d))" x (128 - wi) (128 - wi)
        | _ -> "()")
   | "rotate_bits_left" | "rotatel" ->
       (match a with [ x; y ] -> Printf.sprintf "(%s).rotate_left((%s) as u32)" x y | _ -> "()")
@@ -548,21 +1301,100 @@ and app_rust loc whole name args =
        | _ -> "()")
   | "internal_error" -> "panic!(\"sail internal_error\")"
   | "reserved_behavior" -> "panic!(\"sail reserved_behavior\")"
-  | "dec_str" -> "\"\""
+  | "dec_str" | "bits_str" | "hex_bits_str" | "hex_bits_backwards"
+  | "concat_str" -> "0"
+  | "hex_bits_backwards_matches" -> "false"
+  | "print_log" | "print_endline" -> "()"
+  | "neq_int" -> bin "!="
+  | "min_int" -> (match a with [ x; y ] -> Printf.sprintf "(if %s < %s { %s } else { %s })" x y x y | _ -> "()")
+  | "max_int" -> (match a with [ x; y ] -> Printf.sprintf "(if %s > %s { %s } else { %s })" x y x y | _ -> "()")
+  | "==>" -> (match a with [ x; y ] -> Printf.sprintf "((!%s) || %s)" x y | _ -> "()")
+  | "sail_mask" | "trunc" | "to_bits_checked" ->
+      (match List.rev a with
+       | x :: _ ->
+           let wo = Option.bind (exp_typ whole) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "((%s) as %s)" x (bits_rust wo)
+       | _ -> "()")
+  | "lowest_index_of" ->
+      (match (a, args) with
+       | [ x; b ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "lowest_index_of64((%s) as u128, (%s) as u128, %d)" x b w
+       | _ -> "None")
+  | "least_significant_zero" ->
+      (match (a, args) with
+       | [ x ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "lowest_index_of64((%s) as u128, 0, %d)" x w
+       | _ -> "None")
+  | "least_significant_one" ->
+      (match (a, args) with
+       | [ x ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "lowest_index_of64((%s) as u128, 1, %d)" x w
+       | _ -> "None")
+  | "highest_index_of" ->
+      (match (a, args) with
+       | [ x; b ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "highest_index_of64((%s) as u128, (%s) as u128, %d)" x b w
+       | _ -> "None")
+  | "most_significant_zero" ->
+      (match (a, args) with
+       | [ x ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "highest_index_of64((%s) as u128, 0, %d)" x w
+       | _ -> "None")
+  | "most_significant_one" ->
+      (match (a, args) with
+       | [ x ], arg :: _ ->
+           let w = Option.bind (exp_typ arg) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "highest_index_of64((%s) as u128, 1, %d)" x w
+       | _ -> "None")
+  | "idx_is_member" -> "true" (* config tselects are 0..7 for every type *)
+  | "info_at_index" -> "32888u16" (* disabled|icount|itrigger|etrigger|mcontrol6 *)
+  | "collect_info" -> (match a with [ _; _; info ] -> info | _ -> "0")
+  | "tselects_of_config" -> "0"
+  | "find_trigger_config_at" ->
+      (match a with
+       | tt :: _ ->
+           let modes = "TriggerPrivilegeModes { m: true, s: true, u: true, vs: true, vu: true }" in
+           let textra = "Some(TextraConfig { mhselect: MhselectConfig { mcontext_match: true, vmid_match: true }, sselect: SselectConfig { scontext_match: true, asid_match: true } })" in
+           Printf.sprintf
+             "(match %s { TrigType::TT_mcontrol6 => Some(TriggerConfig::mcontrol6 { value: Mcontrol6Config { maskmax6: 63i128, address_select_matches_all_addresses: true, supported_address_access_sizes: SupportedAddressAccessSizes { bits8: true, bits16: true, bits32: true, bits48: true, bits64: true, bits128: true }, supported_data_access_sizes: SupportedDataAccessSizes { bits8: true, bits16: true, bits32: true, bits48: true, bits64: true }, allowed_modes: %s, allowed_accesses: AllowedAccesses::Allow_All, allow_chain: true, textra_cfg: %s, tselects: 0 } }), TrigType::TT_icount => Some(TriggerConfig::icount { value: IcountConfig { count_is_hardwired_one: false, self_write_sets_pending: true, allowed_modes: %s, textra_cfg: %s, tselects: 0 } }), TrigType::TT_itrigger => Some(TriggerConfig::itrigger { value: ItriggerConfig { supported_interrupts: 0x3eee, allowed_modes: %s, textra_cfg: %s, tselects: 0 } }), TrigType::TT_etrigger => Some(TriggerConfig::etrigger { value: EtriggerConfig { supported_exceptions: 0xfdbfff, allowed_modes: %s, textra_cfg: %s, tselects: 0 } }), _ => None })"
+             tt modes textra modes textra modes textra modes textra
+       | _ -> "None")
   | "undefined_Privilege" -> "Privilege::Machine"
   | "getbyte" -> (match a with [ x; i ] -> Printf.sprintf "getbyte(%s, %s)" x i | _ -> "()")
-  | "update_subrange_bits" ->
+  | "update_subrange_bits" | "vector_update_subrange" ->
       (match a with
        | [ v; hi; lo; x ] ->
-           Printf.sprintf "update_subrange_bits(%s, %s, %s, %s)" v hi lo x
+           let wo = Option.bind (exp_typ whole) typ_width |> Option.value ~default:64 in
+           Printf.sprintf "(update_subrange_bits((%s) as u64, %s, %s, (%s) as u64) as %s)"
+             v hi lo x (bits_rust wo)
        | _ -> "()")
+  | _ when String.ends_with ~suffix:"_callback" name -> "()"
+  | "csr_name_map" -> "0"
+  | "sail_barrier" -> "()"
+  | "get_16_random_bits" -> "__ctx.seed_entropy"
+  | "external_interrupts_pending" ->
+      (* SIG external set only: MEI/SEI/SGEI/VSEI.  MSIP/SSIP in
+         platform_pending are software inputs, not external;
+         read_mip adds SSI separately and MSIP only via
+         update_mip, so they must not leak into the mip dest. *)
+      "Minterrupts { bits: __ctx.platform_pending & 0x1e00 }"
+  | "supervisor_software_interrupt_pending" ->
+      "((__ctx.platform_pending.wrapping_shr(1)) & 1) != 0"
+  | "machine_software_interrupt_pending" ->
+      "((__ctx.platform_pending.wrapping_shr(3)) & 1) != 0"
+  | "guest_external_interrupts_pending" -> "__ctx.guest_external"
   | "neq_anything" -> bin "!="
   | "__id" -> (match a with [ x ] -> x | _ -> "()")
   | "get_sew" -> "enables.sew"
   | "in32BitMode" -> "(enables.xlen == 32)"
   | "virtual_memory_supported" -> "enables.vm"
-  | "zicfiss_xSSE" -> "enables.zicfiss"
-  | "validDoubleRegs" -> "(!(enables.zdinx && enables.xlen == 32))"
+  | "zicfiss_xSSE" -> "enables.cur.zicfiss"
+  | "validDoubleRegs" -> "(!(enables.cur.zdinx && enables.xlen == 32))"
   | "currentlyEnabled" | "hartSupports" ->
       (match args with
        | [ E_aux (E_id id, _) ] ->
@@ -570,15 +1402,15 @@ and app_rust loc whole name args =
            let field = String.lowercase_ascii
              (if String.starts_with ~prefix:"Ext_" ext
               then String.sub ext 4 (String.length ext - 4) else ext) in
-           let known = [ "m"; "a"; "f"; "d"; "c"; "b"; "v"; "s"; "u"; "h";
-             "zca"; "zcb"; "zcd"; "zcf"; "zcmop"; "zba"; "zbb"; "zbc"; "zbs";
-             "zbkb"; "zbkc"; "zbkx"; "zkne"; "zknd"; "zknh"; "zksed"; "zksh";
-             "zicond"; "zicsr"; "zifencei"; "zimop"; "zfa"; "zfh"; "zfhmin";
-             "zfbfmin"; "zicbom"; "zicbop"; "zicboz"; "zicfilp"; "zicfiss";
-             "zmmul"; "zalrsc"; "svinval"; "zve32x"; "zvfh"; "zfinx";
-             "zdinx"; "zhinx"; "zhinxmin" ] in
-           "enables." ^ (if List.mem field known then field else "other")
-       | _ -> err loc (name ^ " cut needs a literal extension"); "enables.other")
+           let known = [ "m"; "a"; "f"; "d"; "c"; "b"; "v"; "s"; "u"; "h"; "zca"; "zcb"; "zcd"; "zcf"; "zcmop"; "zba"; "zbb"; "zbc"; "zbs"; "zbkb"; "zbkc"; "zbkx"; "zkne"; "zknd"; "zknh"; "zksed"; "zksh"; "zicond"; "zicsr"; "zifencei"; "zimop"; "zfa"; "zfh"; "zfhmin"; "zfbfmin"; "zfinx"; "zdinx"; "zhinx"; "zhinxmin"; "zicbom"; "zicbop"; "zicboz"; "zicfilp"; "zicfiss"; "zmmul"; "zaamo"; "zabha"; "zacas"; "zalrsc"; "za64rs"; "za128rs"; "zama16b"; "ziccamoa"; "ziccamoc"; "ziccrse"; "ziccif"; "zicclsm"; "zic64b"; "zkt"; "zkr"; "sdtrig"; "smstateen"; "ssstateen"; "smcsrind"; "sscsrind"; "sha"; "shcounterenw"; "shgatpa"; "shlcofideleg"; "shtvala"; "shvsatpa"; "shvstvala"; "shvstvecd"; "smcdeleg"; "smcntrpmf"; "smdbltrp"; "smmpm"; "smnpm"; "ss1p12"; "ss1p13"; "ssccfg"; "ssccptr"; "sscofpmf"; "sscounterenw"; "ssdbltrp"; "ssnpm"; "sspm"; "ssqosid"; "ssstrict"; "sstc"; "sstvala"; "sstvecd"; "ssu64xl"; "supm"; "sv32"; "sv39"; "sv48"; "sv57"; "svade"; "svadu"; "svbare"; "svinval"; "svnapot"; "svpbmt"; "svrsw60t59b"; "svukte"; "svvptc"; "zawrs"; "zibi"; "zicntr"; "zihintntl"; "zihintpause"; "zihpm"; "zilx"; "zve32f"; "zve32x"; "zve64d"; "zve64f"; "zve64x"; "zvfh"; "zvfhmin"; "zvbb"; "zvbc"; "zvkb"; "zvkg"; "zvkn"; "zvknc"; "zvkned"; "zvkng"; "zvknha"; "zvknhb"; "zvks"; "zvksc"; "zvksed"; "zvksg"; "zvksh"; "zvkt"; "zvabd"; "zvfbfmin"; "zvfbfwma"; "zvl32b"; "zvl64b"; "zvl128b"; "zvl256b"; "zvl512b"; "zvl1024b"; "zvl2048b"; "zvl4096b"; "zvl8192b"; "zvl16384b"; "zvl32768b"; "zvl65536b" ] in
+           if List.mem field known then
+             "enables." ^ (if name = "hartSupports" then "hs." else "cur.") ^ field
+           else begin
+             err loc ("unknown extension in Enables cut: " ^ ext
+                      ^ " (add a field to ExtSet; no silent default)");
+             "enables.cur.m"
+           end
+       | _ -> err loc (name ^ " cut needs a literal extension"); "enables.cur.m")
   | _ ->
       (match Hashtbl.find_opt outcome_ctor name with
        | Some k ->
@@ -589,12 +1421,35 @@ and app_rust loc whole name args =
            let a = match args with
              | [ E_aux (E_tuple es, _) ] -> List.map exp_rust es
              | _ -> a in
-           let qual = if t = "option" then rust_ident name
+           let a =
+             (* Ok/Some/Err payload width coercion (xlen clauses). *)
+             let payload_w =
+               match (name, exp_typ whole) with
+               | ("Ok", Some (Typ_aux (Typ_app (id, [ A_aux (A_typ t, _); _ ]), _)))
+                 when string_of_id id = "result" -> typ_width t
+               | ("Err", Some (Typ_aux (Typ_app (id, [ _; A_aux (A_typ t, _) ]), _)))
+                 when string_of_id id = "result" -> typ_width t
+               | ("Some", Some (Typ_aux (Typ_app (id, [ A_aux (A_typ t, _) ]), _)))
+                 when string_of_id id = "option" -> typ_width t
+               | _ -> None in
+             match (payload_w, a) with
+             | Some w, [ x ] -> [ Printf.sprintf "((%s) as %s)" x (bits_rust w) ]
+             | _ -> a in
+           let qual = if t = "option" || t = "result" then rust_ident name
                       else rust_type_ident t ^ "::" ^ rust_ident name in
            (match args with
+            | [] when qual = "Some" || qual = "Ok" || qual = "Err" ->
+                qual ^ "(())"
             | [] -> qual
+            | [ E_aux (E_lit (L_aux (L_unit, _)), _) ]
+              when qual = "Some" || qual = "Ok" || qual = "Err" ->
+                qual ^ "(())"
             | [ E_aux (E_lit (L_aux (L_unit, _)), _) ] -> qual
-            | _ when qual = "Some" -> qual ^ "(" ^ String.concat ", " a ^ ")"
+            | [ E_aux (E_tuple _, _) ]
+              when qual = "Some" || qual = "Ok" || qual = "Err" ->
+                qual ^ "((" ^ String.concat ", " a ^ "))"
+            | _ when qual = "Some" || qual = "Ok" || qual = "Err" ->
+                qual ^ "(" ^ String.concat ", " a ^ ")"
             | _ -> qual ^ " { " ^ String.concat ", "
                      (List.map2 (fun f x -> f ^ ": " ^ x)
                         (variant_fields (List.length a)) a) ^ " }")
@@ -603,9 +1458,59 @@ and app_rust loc whole name args =
            let a = match args with
              | [ E_aux (E_lit (L_aux (L_unit, _)), _) ] -> []
              | _ -> a in
-           let extra = if Hashtbl.mem needs_enables name then
-               (if a = [] then "enables" else ", enables") else "" in
-           rust_ident name ^ "(" ^ String.concat ", " a ^ extra ^ ")"))
+           (* Cast arguments to declared parameter widths: Sail
+              width coercions (xlen-guarded clauses, symbolic
+              subranges) otherwise leak u32/u128 into u64 slots. *)
+           let a =
+             match Hashtbl.find_opt valspec_ty name with
+             | Some (_, Typ_aux (Typ_fn (ats, _), _)) ->
+                 List.mapi (fun i x ->
+                   match List.nth_opt ats i with
+                   | Some t ->
+                       (match typ_width t with
+                        | Some w -> Printf.sprintf "((%s) as %s)" x (bits_rust w)
+                        | None ->
+                            (match t with
+                             | Typ_aux (Typ_id id, _)
+                               when List.mem (string_of_id id)
+                                      [ "int"; "nat"; "atom" ] ->
+                                 Printf.sprintf "((%s) as i128)" x
+                             | Typ_aux (Typ_app (id, _), _)
+                               when List.mem (string_of_id id)
+                                      [ "range"; "int"; "atom" ] ->
+                                 Printf.sprintf "((%s) as i128)" x
+                             | _ -> x))
+                   | None -> x) a
+             | _ -> a in
+           let a =
+             if Hashtbl.mem ctx_param_fns name && !cur_has_ctx then
+               List.map2 (fun arg x -> match arg with
+                 | E_aux (E_id id, _) when string_of_id id = "ctx" ->
+                     "__ctx"
+                 | _ -> x) args a
+             else a in
+           let extra =
+             (if Hashtbl.mem needs_enables name
+                 && not (Hashtbl.mem ctx_param_fns name)
+              then [ "enables" ] else [])
+             @ (if Hashtbl.mem needs_state name
+                   && not (Hashtbl.mem ctx_param_fns name)
+                then [ "__ctx" ] else []) in
+           (* A misa write changes currentlyEnabled for the CSR
+              updates that follow it in the same instruction; the
+              snapshot enables are pre-write, so re-derive them
+              from the threaded post-write state. *)
+           let extra =
+             if name = "update_csrs_for_misa" then
+               [ "rederive_enables(enables, __ctx)"; "__ctx" ]
+             else extra in
+           let call = rust_ident name ^ "("
+                      ^ String.concat ", " (a @ extra) ^ ")" in
+           if Hashtbl.mem needs_state name then begin
+             if not !cur_has_ctx then
+               err loc ("stateful call without SysState snapshot: " ^ name);
+             Printf.sprintf "{ let (__r, __c) = %s; __ctx = __c; __r }" call
+           end else call))
 
 let attr_string annot =
   List.map (fun (_, name, data) ->
@@ -619,10 +1524,12 @@ let collect_ctors defs =
     match aux with
     | DEF_type (TD_aux (TD_variant (id, _, unions, _), _)) ->
         Hashtbl.replace type_names (string_of_id id) ();
+        ignore (rust_type_ident (string_of_id id));
         List.iter (fun (Tu_aux (Tu_ty_id (_, cid), _)) -> Hashtbl.replace ctor_type (string_of_id cid) (string_of_id id)) unions;
         (match unions with
          | [ Tu_aux (Tu_ty_id (t1, c1), _); Tu_aux (Tu_ty_id (t2, c2), _) ]
-           when String.starts_with ~prefix:"Ok" (string_of_id c1)
+           when string_of_id id <> "result"
+             && String.starts_with ~prefix:"Ok" (string_of_id c1)
              && String.starts_with ~prefix:"Err" (string_of_id c2) ->
              Hashtbl.replace outcome_ctor (string_of_id c1) "Ok";
              Hashtbl.replace outcome_ctor (string_of_id c2) "Err";
@@ -635,8 +1542,16 @@ let collect_ctors defs =
          | _ -> ())
     | DEF_type (TD_aux (TD_enum (id, ctors, _), _)) ->
         Hashtbl.replace type_names (string_of_id id) ();
+        ignore (rust_type_ident (string_of_id id));
         List.iter (fun (cid, _) -> Hashtbl.replace ctor_type (string_of_id cid) (string_of_id id)) ctors
-    | DEF_type (TD_aux (TD_record (id, _, _, _), _)) -> Hashtbl.replace type_names (string_of_id id) ()
+    | DEF_type (TD_aux (TD_record (id, _, _, _), _)) ->
+        Hashtbl.replace type_names (string_of_id id) ();
+        ignore (rust_type_ident (string_of_id id))
+    | DEF_type (TD_aux (TD_bitfield (id, _, _), _)) ->
+        Hashtbl.replace type_names (string_of_id id) ();
+        ignore (rust_type_ident (string_of_id id))
+    | DEF_type (TD_aux (TD_abbrev (id, _, _), _)) ->
+        ignore (rust_type_ident (string_of_id id))
     | DEF_scattered (SD_aux (SD_unioncl (uid, Tu_aux (Tu_ty_id (t, cid), _)), _)) ->
         Hashtbl.replace ctor_type (string_of_id cid) (string_of_id uid);
         scattered_ctors := (string_of_id uid,
@@ -652,7 +1567,200 @@ let collect_ctors defs =
         scattered_ctors := (string_of_id tid, (string_of_id cid, "")) :: !scattered_ctors
     | DEF_register (DEC_aux (DEC_reg (_, id, _), _)) ->
         Hashtbl.replace register_names (string_of_id id) ()
+    | DEF_scattered (SD_aux (SD_function (id, tannot), _)) ->
+        (match tannot with
+         | Typ_annot_opt_aux (Typ_annot_opt_some (_, t), _) ->
+             Hashtbl.replace scattered_sig (string_of_id id) t
+         | _ -> ())
+    | DEF_fundef (FD_aux (FD_function (_, _, funcls), _)) ->
+        (match funcls with
+         | FCL_aux (FCL_funcl (fid, Pat_aux (Pat_exp (pat, _), _)), _) :: _ ->
+             let params = match pat with
+               | P_aux (P_tuple ps, _) -> ps | p -> [ p ] in
+             if List.exists (fun p -> match p with
+                  | P_aux (P_id id, _) -> string_of_id id = "ctx"
+                  | P_aux (P_typ (_, P_aux (P_id id, _)), _) ->
+                      string_of_id id = "ctx"
+                  | _ -> false) params
+             then Hashtbl.replace ctx_param_fns (string_of_id fid) ()
+         | _ -> ());
+        if List.length funcls > 1 then
+        List.iter (fun (FCL_aux (FCL_funcl (id, pexp), _)) ->
+          let name = string_of_id id in
+          let clause = match pexp with
+            | Pat_aux (Pat_exp (pat, body), _) -> (pat, None, body)
+            | Pat_aux (Pat_when (pat, guard, body), _) ->
+                (pat, Some guard, body) in
+          let prev = Option.value (Hashtbl.find_opt scattered_clauses name)
+                       ~default:[] in
+          Hashtbl.replace scattered_clauses name (prev @ [ clause ])) funcls
+    | DEF_scattered (SD_aux (SD_funcl (FCL_aux (FCL_funcl (id, pexp), _)), _)) ->
+        let name = string_of_id id in
+        if not (List.mem name [ "currentlyEnabled"; "hartSupports" ]) then begin
+          let clause = match pexp with
+            | Pat_aux (Pat_exp (pat, body), _) -> (pat, None, body)
+            | Pat_aux (Pat_when (pat, guard, body), _) ->
+                (pat, Some guard, body) in
+          let prev = Option.value (Hashtbl.find_opt scattered_clauses name)
+                       ~default:[] in
+          Hashtbl.replace scattered_clauses name (prev @ [ clause ])
+        end
     | _ -> ()) defs
+
+(* Scattered-clause pattern compiler: (pre-bindings, conditions,
+   post-bindings) against a scrutinee expression. Concat patterns
+   (e.g. 0b0011001 @ index in CSR clauses) reuse concat_pat. *)
+let rec clause_pat loc scrut pat =
+  let merge xs =
+    (List.concat_map (fun (a, _, _) -> a) xs,
+     List.concat_map (fun (_, c, _) -> c) xs,
+     List.concat_map (fun (_, _, b) -> b) xs) in
+  match pat with
+  | P_aux (P_wild, _) -> ([], [], [])
+  | P_aux (P_id id, _) ->
+      let n = string_of_id id in
+      (match Hashtbl.find_opt ctor_type n with
+       | Some _ -> ([], [ Printf.sprintf "(%s == %s)" scrut (pat_rust pat) ], [])
+       | None -> ([ Printf.sprintf "let %s = %s;" (rust_ident n) scrut ], [], []))
+  | P_aux (P_lit lit, (lloc, _)) ->
+      ([], [ Printf.sprintf "(%s == %s)" scrut (lit_rust lloc lit) ], [])
+  | P_aux (P_tuple ps, _) ->
+      merge (List.mapi (fun i sub ->
+        clause_pat loc (Printf.sprintf "%s.%d" scrut i) sub) ps)
+  | P_aux (P_vector_concat segs, _) ->
+      let w = Option.value (pat_width pat) ~default:32 in
+      concat_pat scrut w segs
+  | P_aux (P_typ (_, inner), _) -> clause_pat loc scrut inner
+  | P_aux (P_as (inner, id), _) ->
+      let (a, c, b) = clause_pat loc scrut inner in
+      (Printf.sprintf "let %s = %s;" (rust_ident (string_of_id id)) scrut :: a, c, b)
+  | P_aux (P_struct (_, fields, _), _) ->
+      merge (List.map (fun (fid, sub) ->
+        clause_pat loc (Printf.sprintf "(%s).%s" scrut (rust_ident (string_of_id fid))) sub)
+        fields)
+  | P_aux (P_vector ps, _) ->
+      merge (List.mapi (fun i sub ->
+        clause_pat loc (Printf.sprintf "%s[%d]" scrut i) sub) ps)
+  | P_aux (P_app (id, ps), _) ->
+      let c = string_of_id id in
+      let qual = match Hashtbl.find_opt outcome_ctor c with
+        | Some k -> k
+        | None -> (match Hashtbl.find_opt ctor_type c with
+                   | Some ("option" | "result") -> rust_ident c
+                   | Some t -> rust_type_ident t ^ "::" ^ rust_ident c
+                   | None -> rust_ident c) in
+      let ps = match ps with
+        | [ P_aux (P_tuple ps', _) ] -> ps'
+        | _ -> ps in
+      (match ps with
+       | [] | [ P_aux (P_lit (L_aux (L_unit, _)), _) ] ->
+           if qual = "Some" || qual = "Ok" || qual = "Err" then
+             ([], [ Printf.sprintf "(match %s { %s(_) => true, _ => false })"
+                      scrut qual ], [])
+           else
+             ([], [ Printf.sprintf "(%s == %s)" scrut qual ], [])
+       | _ ->
+           let fields = variant_fields (List.length ps) in
+           let pat_str =
+             if qual = "Some" || qual = "Ok" || qual = "Err"
+             then qual ^ "(_)"
+             else qual ^ " { .. }" in
+           let cond = Printf.sprintf
+             "(match %s { %s => true, _ => false })" scrut pat_str in
+           let subs = List.map2 (fun f sub ->
+             let extract =
+               if qual = "Some" || qual = "Ok" || qual = "Err"
+               then Printf.sprintf
+                      "(match %s { %s(__v) => __v, _ => panic!(\"clause extract\") })"
+                      scrut qual
+               else Printf.sprintf
+                      "(match %s { %s { %s: __v, .. } => __v, _ => panic!(\"clause extract\") })"
+                      scrut qual f in
+             clause_pat loc extract sub) fields ps in
+           let (a, c2, b) = merge subs in
+           (a, cond :: c2, b))
+  | P_aux (_, (ploc, _)) ->
+      err ploc "unsupported scattered clause pattern"; ([], [ "false" ], [])
+
+(* Cast a body to the declared return width (bits / Result<bits> /
+   Option<bits>): xlen-guarded clauses return bits(32) where the
+   signature says xlenbits, pinned to u64 here. *)
+let ret_cast ret_ty body =
+  let bits_cast t x =
+    match typ_width t with
+    | Some w -> Printf.sprintf "((%s) as %s)" x (bits_rust w)
+    | None -> x in
+  match ret_ty with
+  | Typ_aux (Typ_app (id, [ A_aux (A_typ t, _); A_aux (A_typ et, _) ]), _)
+    when string_of_id id = "result" ->
+      Printf.sprintf
+        "({ let __m: Result<%s, %s> = { %s }; match __m { Ok(__v) => Ok(%s), Err(__e) => Err(__e) } })"
+        (rust_typ_of t) (rust_typ_of et) body (bits_cast t "__v")
+  | Typ_aux (Typ_app (id, [ A_aux (A_typ t, _) ]), _)
+    when string_of_id id = "option" ->
+      Printf.sprintf
+        "({ let __m: Option<%s> = { %s }; match __m { Some(__v) => Some(%s), None => None } })"
+        (rust_typ_of t) body (bits_cast t "__v")
+  | t -> bits_cast t (Printf.sprintf "{ %s }" body)
+
+let emit_scattered buf loc name =
+  match Hashtbl.find_opt scattered_clauses name with
+  | None -> ()
+  | Some clauses ->
+      bump "scattered-dispatch";
+      let arg_tys, ret_ty =
+        match Hashtbl.find_opt valspec_ty name with
+        | Some (_, Typ_aux (Typ_fn (ats, rt), _)) -> (ats, rt)
+        | _ -> (match Hashtbl.find_opt scattered_sig name with
+                | Some (Typ_aux (Typ_fn (ats, rt), _)) -> (ats, rt)
+                | Some rt -> ([], rt)
+                | None -> err loc ("scattered fn without signature: " ^ name);
+                          ([], Typ_aux (Typ_id (mk_id "unit"), loc))) in
+      let params = List.mapi (fun i t ->
+        Printf.sprintf "__a%d: %s" i (rust_typ loc t)) arg_tys in
+      let params = params
+        @ (if Hashtbl.mem needs_enables name then [ "enables: Enables" ] else [])
+        @ (if Hashtbl.mem needs_state name then [ "ctx: SysState" ] else []) in
+      let scrut = match arg_tys with
+        | [ _ ] -> "__a0"
+        | _ -> "(" ^ String.concat ", "
+                 (List.mapi (fun i _ -> "__a" ^ string_of_int i) arg_tys) ^ ")" in
+      let prev_ctx = !cur_has_ctx and prev_ret = !cur_ret_tuple in
+      cur_has_ctx := Hashtbl.mem needs_state name;
+      cur_ret_tuple := Hashtbl.mem needs_state name;
+      current_def := name;
+      let arm (pat, guard, body) =
+        let (pre, conds, post) = clause_pat loc scrut pat in
+        let conds = match guard with
+          | Some g -> conds @ [ "(" ^ exp_rust g ^ ")" ]
+          | None -> conds in
+        let cond = if conds = [] then "true"
+                   else String.concat " && " conds in
+        (String.concat " " pre, cond,
+         String.concat " " post ^ " " ^ ret_cast ret_ty (exp_rust body)) in
+      let arms = List.map arm clauses in
+      (* Flat early-return dispatch: nested if/else chains make
+         rustfmt (and rustc) pathological at 100+ clauses. *)
+      let stateful = Hashtbl.mem needs_state name in
+      let chain =
+        String.concat "\n" (List.map (fun (pre, cond, body) ->
+          if stateful then
+            Printf.sprintf "{ %s if %s { let __ret = { %s }; return (__ret, __ctx); } }"
+              pre cond body
+          else
+            Printf.sprintf "{ %s if %s { return { %s }; } }"
+              pre cond body) arms)
+        ^ Printf.sprintf "\n panic!(\"scattered clause fallthrough: %s\")" name in
+      cur_has_ctx := prev_ctx; cur_ret_tuple := prev_ret;
+      let ret = if Hashtbl.mem needs_state name
+                then "(" ^ rust_typ loc ret_ty ^ ", SysState)"
+                else rust_typ loc ret_ty in
+      let body = if Hashtbl.mem needs_state name
+                 then "{ let mut __ctx = ctx; let __ret = { " ^ chain
+                      ^ " }; (__ret, __ctx) }"
+                 else chain in
+      Printf.bprintf buf "pub fn %s(%s) -> %s {\n    %s\n}\n\n"
+        (rust_ident name) (String.concat ", " params) ret body
 
 let def_rust buf (DEF_aux (aux, annot)) =
   let loc = annot.Coq_def_annot.loc in
@@ -675,7 +1783,7 @@ let def_rust buf (DEF_aux (aux, annot)) =
       List.iter (fun ((fid, t), _) -> Printf.bprintf buf "    pub %s: %s,\n" (rust_ident (string_of_id fid)) (rust_typ loc t)) fields;
       Printf.bprintf buf "}\n\n"
   | DEF_type (TD_aux (TD_variant (id, _, unions, _), _)) ->
-      if List.mem (string_of_id id) [ "option"; "exception" ] then begin
+      if List.mem (string_of_id id) [ "option"; "exception"; "result" ] then begin
         bump "union-builtin-skipped";
         Printf.bprintf buf "// %s is the Rust builtin / excluded throw type\n\n"
           (string_of_id id)
@@ -711,14 +1819,23 @@ let def_rust buf (DEF_aux (aux, annot)) =
                            (* config-pinned constants, values in nexp_const *)
                            "base_E_enabled"; "regidx_bit_width"; "physaddr_bits";
                            "geilen"; "miselectlen"; "siselectlen";
-                           "nfields_range"; "nfields_range_pow2" ]) then
+                           "nfields_range"; "nfields_range_pow2";
+                           "num_triggers"; "vlen_exp"; "elen_exp";
+                           "cache_block_size_exp";
+                           "reservation_set_size_exp"; "asidlen";
+                           "vmidlen"; "num_pmp_entries"; "pmp_grain";
+                           "hpmcounter_width"; "hpmevent_width"; "max_num_triggers" ]) then
         err loc ("abbrev not in subset: " ^ n);
       Printf.bprintf buf "// skipped abbrev %s (non-type rhs)\n" n
   | DEF_type (TD_aux (TD_abstract (id, _, _), _)) ->
       bump "abstract-skipped"; err loc ("abstract type not in subset: " ^ string_of_id id);
       Printf.bprintf buf "// skipped abstract type %s\n" (string_of_id id)
-  | DEF_type (TD_aux (TD_bitfield (id, _, _), _)) ->
-      bump "bitfield-skipped"; err loc ("bitfield type not in subset: " ^ string_of_id id)
+  | DEF_type (TD_aux (TD_bitfield (id, t, _), _)) ->
+      bump "bitfield";
+      let w = Option.value (typ_width t) ~default:64 in
+      Printf.bprintf buf
+        "#[derive(Clone, Copy, PartialEq, Eq, Debug)]\npub struct %s { pub bits: %s }\n\n"
+        (rust_type_ident (string_of_id id)) (bits_rust w)
   | DEF_fundef (FD_aux (FD_function (_, tannot, funcls), _)) ->
       let fname = match funcls with FCL_aux (FCL_funcl (fid, _), _) :: _ -> string_of_id fid | [] -> "?" in
       let generic = match Hashtbl.find_opt valspec_ty fname with Some (q, _) -> q <> [] | None -> false in
@@ -758,13 +1875,43 @@ let def_rust buf (DEF_aux (aux, annot)) =
               && not (List.exists (fun (_, n, _) -> n = "nova")
                         (Ast_util.get_def_attributes annot)) then
              err loc ("entry function missing $[nova {...}] metadata: " ^ fname);
+           let is_entry = List.mem fname !entries in
+           let has_ctx_param =
+             List.exists (fun p -> String.starts_with ~prefix:"ctx:" p) sig_params in
+           let stateful = Hashtbl.mem needs_state fname && not is_entry in
            let sig_params =
              if Hashtbl.mem needs_enables fname
                 && not (List.exists (fun p -> String.starts_with ~prefix:"enables:" p) sig_params)
+                && not has_ctx_param
              then sig_params @ [ "enables: Enables" ] else sig_params in
-           Printf.bprintf buf "pub fn %s(%s) -> %s {\n    %s\n}\n\n"
-             (rust_ident (string_of_id fid)) (String.concat ", " sig_params) (rust_typ loc ret_ty) (exp_rust body)
-       | _ -> bump "fundef-multiclause"; err loc "multi-clause function not in subset yet (scattered clauses need clause dispatch)")
+           let sig_params =
+             if stateful && not has_ctx_param
+             then sig_params @ [ "ctx: SysState" ] else sig_params in
+           let prev_ctx = !cur_has_ctx and prev_ret = !cur_ret_tuple in
+           cur_has_ctx := stateful || has_ctx_param;
+           cur_ret_tuple := stateful;
+           let body_str = ret_cast ret_ty (exp_rust body) in
+           cur_has_ctx := prev_ctx; cur_ret_tuple := prev_ret;
+           let body_str =
+             if stateful then
+               "{ let mut __ctx = ctx; "
+               ^ (if has_ctx_param && Hashtbl.mem needs_enables fname
+                  then "let enables = ctx.enables; " else "")
+               ^ "let __ret = { " ^ body_str
+               ^ " }; (__ret, __ctx) }"
+             else if is_entry && has_ctx_param then
+               "{ let mut __ctx = ctx; let enables = ctx.enables; "
+               ^ body_str ^ " }"
+             else body_str in
+           let ret_str = if stateful
+                         then "(" ^ rust_typ loc ret_ty ^ ", SysState)"
+                         else rust_typ loc ret_ty in
+           Printf.bprintf buf "pub %sfn %s(%s) -> %s {\n    %s\n}\n\n"
+             (if fname = "privileged_isa_version_ge"
+                 || fname = "num_of_Privileged_ISA_Version"
+              then "const " else "")
+             (rust_ident (string_of_id fid)) (String.concat ", " sig_params) ret_str body_str
+       | _ -> bump "fundef-multiclause"; emit_scattered buf loc fname)
       end
   | DEF_val (VS_aux (VS_val_spec (TypSchm_aux (TypSchm_ts (quant, t), _), id, extern), _)) ->
       Hashtbl.replace valspec_ty (string_of_id id) (quant, t);
@@ -774,22 +1921,81 @@ let def_rust buf (DEF_aux (aux, annot)) =
       bump "letdef";
       (match pat with
        | P_aux (P_id id, _) when List.mem (string_of_id id)
-           [ "xlen"; "log2_xlen"; "xlen_bytes"; "platform_event_selectors" ] ->
+           [ "xlen"; "log2_xlen"; "xlen_bytes"; "platform_event_selectors";
+             "configured_triggers"; "max_num_triggers" ] ->
            Printf.bprintf buf "// %s lowered to enables field\n" (string_of_id id)
        | P_aux (P_typ (t, P_aux (P_id id, _)), _) ->
-           Printf.bprintf buf "pub const %s: %s = %s;\n\n"
-             (rust_ident (string_of_id id)) (rust_typ loc t) (exp_rust e)
+           let body = exp_rust e in
+           let body =
+             (* Enum equality in a const: PartialEq is not const,
+                matches! is. *)
+             match rust_typ loc t with
+             | "bool" ->
+                 (try
+                    let i = Str.search_forward
+                      (Str.regexp " == ") body 0 in
+                    let lhs = String.sub body 0 i in
+                    let rhs = String.sub body (i + 4)
+                      (String.length body - i - 4) in
+                    let strip s =
+                      let s = String.trim s in
+                      let s = if String.length s >= 1 && s.[0] = '('
+                              then String.sub s 1 (String.length s - 1)
+                              else s in
+                      if String.length s >= 1
+                         && s.[String.length s - 1] = ')'
+                      then String.sub s 0 (String.length s - 1) else s in
+                    Printf.sprintf "(match %s { %s => true, _ => false })"
+                      (strip lhs) (strip rhs)
+                  with Not_found -> body)
+             | _ -> body in
+           if String.length body >= 7
+              && (try ignore (Str.search_forward
+                        (Str.regexp "\\benables\\b") body 0); true
+                  with Not_found -> false)
+           then Printf.bprintf buf
+                  "pub fn %s(enables: Enables) -> %s { %s }\n\n"
+                  (rust_ident (string_of_id id)) (rust_typ loc t) body
+           else Printf.bprintf buf "pub const %s: %s = %s;\n\n"
+                  (rust_ident (string_of_id id)) (rust_typ loc t) body
        | P_aux (P_id id, _) ->
            (match exp_typ e with
-            | Some t -> Printf.bprintf buf "pub const %s: %s = %s;\n\n"
-                          (rust_ident (string_of_id id)) (rust_typ loc t) (exp_rust e)
+            | Some t ->
+                let body = exp_rust e in
+                let body =
+                  match rust_typ loc t with
+                  | "bool" ->
+                      (try
+                         let i = Str.search_forward
+                           (Str.regexp " == ") body 0 in
+                         let lhs = String.sub body 0 i in
+                         let rhs = String.sub body (i + 4)
+                           (String.length body - i - 4) in
+                         let strip s =
+                           let s = String.trim s in
+                           let s = if String.length s >= 1 && s.[0] = '('
+                                   then String.sub s 1
+                                          (String.length s - 1)
+                                   else s in
+                           if String.length s >= 1
+                              && s.[String.length s - 1] = ')'
+                           then String.sub s 0 (String.length s - 1)
+                           else s in
+                         Printf.sprintf "(match %s { %s => true, _ => false })"
+                           (strip lhs) (strip rhs)
+                       with Not_found -> body)
+                  | _ -> body in
+                Printf.bprintf buf "pub const %s: %s = %s;\n\n"
+                  (rust_ident (string_of_id id)) (rust_typ loc t) body
             | None -> err loc ("let without type: " ^ string_of_id id))
        | _ -> err loc "unsupported let pattern")
   | DEF_register (DEC_aux (DEC_reg (_, id, _), _)) ->
       bump "register";
-      if not (List.mem (string_of_id id) [ "misa"; "cur_privilege" ]) then
-        err loc ("register excluded: " ^ string_of_id id);
-      Printf.bprintf buf "// register cut to enables snapshot: %s\n" (string_of_id id)
+      let n = string_of_id id in
+      if not (List.mem n ([ "cur_privilege"; "PC"; "nextPC" ]
+                          @ sysstate_fields @ cut_registers)) then
+        err loc ("register excluded (no SysState field / cut): " ^ n);
+      Printf.bprintf buf "// register cut to SysState snapshot: %s\n" n
   | DEF_scattered (SD_aux (sd, _)) ->
       bump "scattered-skipped";
       let what = match sd with
@@ -805,13 +2011,16 @@ let def_rust buf (DEF_aux (aux, annot)) =
         | SD_internal_unioncl_record (id, _, _, _) -> "internal union record " ^ string_of_id id
       in
       (match sd with
-       | SD_unioncl _ | SD_enumcl _ | SD_end _ | SD_variant _ | SD_enum _ -> ()
+       | SD_unioncl _ | SD_enumcl _ | SD_variant _ | SD_enum _ -> ()
+       | SD_end id -> emit_scattered buf loc (string_of_id id)
        | SD_funcl (FCL_aux (FCL_funcl (id, _), _))
-         when List.mem (string_of_id id) [ "currentlyEnabled"; "hartSupports" ] -> ()
+         when Hashtbl.mem scattered_clauses (string_of_id id)
+           || List.mem (string_of_id id) [ "currentlyEnabled"; "hartSupports" ] -> ()
        | SD_function (id, _)
-         when List.mem (string_of_id id) [ "currentlyEnabled"; "hartSupports" ] -> ()
+         when Hashtbl.mem scattered_clauses (string_of_id id)
+           || List.mem (string_of_id id) [ "currentlyEnabled"; "hartSupports" ] -> ()
        | _ -> err loc ("scattered definition not in subset: " ^ what));
-      Printf.bprintf buf "// scattered (not emitted): %s\n" what
+      Printf.bprintf buf "// scattered: %s\n" what
   | DEF_mapdef (MD_aux (MD_mapping (id, _, _), _)) ->
       bump "mapdef-skipped";
       err loc ("mapping not realized/not in subset: " ^ string_of_id id);
@@ -849,27 +2058,58 @@ let action out_prefix (istate : Interactive.State.istate) =
       match aux with
       | DEF_fundef (FD_aux (FD_function (_, _, funcls), _)) ->
           (match funcls with
-           | FCL_aux (FCL_funcl (fid, Pat_aux (Pat_exp (_, body), _)), _) :: _ ->
-               Some (string_of_id fid, Ast_util.string_of_exp body)
-           | FCL_aux (FCL_funcl (fid, Pat_aux (Pat_when (_, _, body), _)), _) :: _ ->
-               Some (string_of_id fid, Ast_util.string_of_exp body)
+           | FCL_aux (FCL_funcl (fid, _), _) :: _ ->
+               let bodies = List.map (fun (FCL_aux (FCL_funcl (_, pexp), _)) ->
+                 match pexp with
+                 | Pat_aux (Pat_exp (_, body), _) -> Ast_util.string_of_exp body
+                 | Pat_aux (Pat_when (_, guard, body), _) ->
+                     Ast_util.string_of_exp guard ^ " "
+                     ^ Ast_util.string_of_exp body) funcls in
+               Some (string_of_id fid, String.concat " " bodies)
            | _ -> None)
-      | _ -> None) ast.defs in
+      | _ -> None) ast.defs
+    @ Hashtbl.fold (fun name clauses acc ->
+        let bodies = List.map (fun (_, guard, body) ->
+          (match guard with Some g -> Ast_util.string_of_exp g ^ " " | None -> "")
+          ^ Ast_util.string_of_exp body) clauses in
+        (name, String.concat " " bodies) :: acc) scattered_clauses [] in
   let cut_ids = [ "currentlyEnabled"; "hartSupports"; "get_sew";
                   "in32BitMode"; "virtual_memory_supported"; "zicfiss_xSSE";
                   "validDoubleRegs"; "xlen"; "log2_xlen"; "xlen_bytes" ] in
+  (* State threading: a function needs the SysState snapshot if it
+     mentions a snapshot register / cur_privilege / a platform-input
+     cut, or calls a function that does. misa alone does not seed
+     state (decode encdec guards read it; there it rebuilds from
+     Enables), but CSR-path readers get __ctx.misa via propagation. *)
+  let state_seed_ids =
+    "cur_privilege" :: "PC" :: "nextPC"
+    :: [ "get_16_random_bits"; "external_interrupts_pending";
+         "supervisor_software_interrupt_pending";
+         "machine_software_interrupt_pending";
+         "guest_external_interrupts_pending" ]
+    @ List.filter (fun n -> n <> "misa") sysstate_fields
+    @ cut_registers in
+  let mentions def_str id =
+    try ignore (Str.search_forward
+                  (Str.regexp ("\\b" ^ Str.quote id ^ "\\b")) def_str 0); true
+    with Not_found -> false in
   let rec fixpoint () =
     let changed = ref false in
     List.iter (fun (name, def_str) ->
-      if not (Hashtbl.mem needs_enables name)
-         && not (List.mem name primitives) then begin
-        let hit id =
-          (List.mem id cut_ids || Hashtbl.mem needs_enables id)
-          && (try ignore (Str.search_forward
-                     (Str.regexp ("\\b" ^ Str.quote id ^ "\\b")) def_str 0); true
-              with Not_found -> false) in
-        if List.exists hit (cut_ids @ List.map fst fundefs) then begin
+      if not (List.mem name primitives) then begin
+        if not (Hashtbl.mem needs_enables name)
+           && List.exists (fun id ->
+                (List.mem id cut_ids || Hashtbl.mem needs_enables id)
+                && mentions def_str id)
+                (cut_ids @ List.map fst fundefs) then begin
           Hashtbl.replace needs_enables name (); changed := true
+        end;
+        if not (Hashtbl.mem needs_state name)
+           && List.exists (fun id ->
+                (List.mem id state_seed_ids || Hashtbl.mem needs_state id)
+                && mentions def_str id)
+                (state_seed_ids @ List.map fst fundefs) then begin
+          Hashtbl.replace needs_state name (); changed := true
         end
       end) fundefs;
     if !changed then fixpoint () in
@@ -877,10 +2117,20 @@ let action out_prefix (istate : Interactive.State.istate) =
   Hashtbl.remove needs_enables "decode_snapshot";
   Hashtbl.remove needs_enables "decode";
   Hashtbl.remove needs_enables "nova_enables";
-  Hashtbl.iter (fun name () ->
-    if String.starts_with ~prefix:"compute_" name then
-      errors := ("compute entry must not need enables: " ^ name) :: !errors)
-    needs_enables;
+  Hashtbl.remove needs_state "decode_snapshot";
+  Hashtbl.remove needs_state "decode";
+  Hashtbl.remove needs_state "nova_enables";
+  (* Decode-path mapping functions read cur_privilege/misa only as
+     encdec guards; there the Machine pin / Enables misa rebuild
+     applies (P1 behaviour), so they must not thread SysState. *)
+  Hashtbl.filter_map_inplace (fun name () ->
+    if List.mem name [ "snapshot_word"; "snapshot_compressed";
+                       "encdec"; "encdec_compressed" ]
+       || String.ends_with ~suffix:"_backwards" name
+       || String.ends_with ~suffix:"_backwards_matches" name
+       || String.ends_with ~suffix:"_forwards" name
+       || String.ends_with ~suffix:"_forwards_matches" name
+    then None else Some ()) needs_state;
   List.iter (fun (DEF_aux (aux, _)) -> match aux with
     | DEF_val (VS_aux (VS_val_spec (TypSchm_aux (TypSchm_ts (quant, t), _), id, _), _)) ->
         Hashtbl.replace valspec_ty (string_of_id id) (quant, t)
@@ -890,7 +2140,7 @@ let action out_prefix (istate : Interactive.State.istate) =
     "// Generated by sail-rust plugin from the Sail phased layer. Do not edit.\n\
      // Regenerate with tools/sail-rust/regen.sh; byte-identity is gated.\n\n\
      #[ratchet::cl_pure]
-     #[allow(dead_code, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_variables, unused_mut, unused_braces, unused_parens, unreachable_patterns, clippy::all)]\n\
+     #[allow(dead_code, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_variables, unused_mut, unused_braces, unused_parens, unreachable_patterns, unreachable_code, clippy::all)]\n\
      pub mod pure {\n\
      #[allow(dead_code)]\n\
      fn carryless_mul(a: u64, b: u64) -> u128 {\n\
@@ -922,14 +2172,98 @@ let action out_prefix (istate : Interactive.State.istate) =
      #[allow(dead_code)]\n\
      fn brev8(x: u64) -> u64 { reverse_bits64(x).swap_bytes() }\n\
      #[allow(dead_code)]\n\
-     fn update_subrange_bits(v: u64, hi: i128, lo: i128, x: u8) -> u64 {\n\
+     fn update_subrange_bits(v: u64, hi: i128, lo: i128, x: u64) -> u64 {\n\
      \x20   let mask = (((1u128.wrapping_shl((hi as u32).wrapping_add(1))).wrapping_sub(1))\n\
      \x20       ^ ((1u128.wrapping_shl(lo as u32)).wrapping_sub(1))) as u64;\n\
-     \x20   (v & !mask) | ((x as u64).wrapping_shl(lo as u32))\n\
+     \x20   (v & !mask) | (x.wrapping_shl(lo as u32) & mask)\n\
      }\n\
      #[allow(dead_code)]\n\
      fn getbyte(x: u64, i: i128) -> u8 {\n\
      \x20   ((x.wrapping_shr(((8i128).wrapping_mul(i)) as u32)) & 0xff) as u8\n\
+     }\n\     #[allow(dead_code)]\n\
+     fn rederive_enables(enables: Enables, ctx: SysState) -> Enables {\n\
+     \x20   // currentlyEnabled re-derived from post-misa-write state\n\
+     \x20   // (misa / FS / VS / menvcfg.DTE), mirroring the Sail\n\
+     \x20   // currentlyEnabled clauses for the fields they gate.\n\
+     \x20   let mut en = enables;\n\
+     \x20   let hs = en.hs;\n\
+     \x20   let misa = ctx.misa.bits;\n\
+     \x20   let virt = ctx.priv_ == Priv::PrivVu || ctx.priv_ == Priv::PrivVs;\n\
+     \x20   let fs_on = (ctx.mstatus.bits.wrapping_shr(13)) & 3 != 0\n\
+     \x20       && (!virt || (ctx.vsstatus.bits.wrapping_shr(13)) & 3 != 0);\n\
+     \x20   let vs_on = (ctx.mstatus.bits.wrapping_shr(9)) & 3 != 0\n\
+     \x20       && (!virt || (ctx.vsstatus.bits.wrapping_shr(9)) & 3 != 0);\n\
+     \x20   let c = &mut en.cur;\n\
+     \x20   c.a = hs.a && ((misa.wrapping_shr(0)) & 1 == 1); c.b = hs.b && ((misa.wrapping_shr(1)) & 1 == 1);\n\
+     \x20   c.c = hs.c && ((misa.wrapping_shr(2)) & 1 == 1); c.m = hs.m && ((misa.wrapping_shr(12)) & 1 == 1);\n\
+     \x20   c.s = hs.s && ((misa.wrapping_shr(18)) & 1 == 1) && c.zicsr;\n\
+     \x20   c.u = hs.u && ((misa.wrapping_shr(20)) & 1 == 1) && c.zicsr;\n\
+     \x20   c.f = hs.f && ((misa.wrapping_shr(5)) & 1 == 1) && c.zicsr && fs_on;\n\
+     \x20   c.d = hs.d && ((misa.wrapping_shr(3)) & 1 == 1) && c.f;\n\
+     \x20   c.zfh = hs.zfh && c.f;\n\
+     \x20   c.zfhmin = (hs.zfhmin && c.f) || c.zfh;\n\
+     \x20   c.zfa = hs.zfa && c.f;\n\
+     \x20   c.zca = hs.zca && (c.c || !hs.c);\n\
+     \x20   c.zcb = hs.zcb && c.zca;\n\
+     \x20   c.zcd = hs.zcd && c.d && c.zca && (c.c || !hs.c);\n\
+     \x20   c.zcf = hs.zcf && c.f && c.zca && (c.c || !hs.c);\n\
+     \x20   c.zcmop = hs.zcmop && c.zca;\n\
+     \x20   c.zba = hs.zba || c.b; c.zbb = hs.zbb || c.b;\n\
+     \x20   c.zbs = hs.zbs || c.b; c.zmmul = hs.zmmul || c.m;\n\
+     \x20   c.zaamo = hs.zaamo || c.a; c.zalrsc = hs.zalrsc || c.a;\n\
+     \x20   c.zabha = hs.zabha && c.zaamo;\n\
+     \x20   c.zacas = hs.zacas && c.zaamo;\n\
+     \x20   c.ziccamoa = hs.ziccamoa && c.zaamo;\n\
+     \x20   c.ziccamoc = hs.ziccamoc && c.zacas;\n\
+     \x20   c.svbare = hs.svbare && c.s; c.sv39 = hs.sv39 && c.s;\n\
+     \x20   c.sv48 = hs.sv48 && c.s; c.sv57 = hs.sv57 && c.s;\n\
+     \x20   c.svnapot = hs.svnapot && c.sv39;\n\
+     \x20   c.svpbmt = hs.svpbmt && c.sv39;\n\
+     \x20   c.svrsw60t59b = hs.svrsw60t59b && c.sv39;\n\
+     \x20   c.svukte = hs.svukte && c.sv39;\n\
+     \x20   c.ssccptr = hs.ssccptr && c.sv39;\n\
+     \x20   c.svvptc = hs.svvptc && c.sv39;\n\
+     \x20   c.h = hs.h && ((misa.wrapping_shr(7)) & 1 == 1) && ((misa.wrapping_shr(8)) & 1 == 1) && c.s && c.sv39;\n\
+     \x20   c.shcounterenw = hs.shcounterenw && c.h;\n\
+     \x20   c.shgatpa = hs.shgatpa && c.h;\n\
+     \x20   c.shtvala = hs.shtvala && c.h;\n\
+     \x20   c.shvsatpa = hs.shvsatpa && c.h;\n\
+     \x20   c.shvstvala = hs.shvstvala && c.h;\n\
+     \x20   c.shvstvecd = hs.shvstvecd && c.h;\n\
+     \x20   c.sscounterenw = hs.sscounterenw && c.s;\n\
+     \x20   c.sstvala = hs.sstvala && c.s;\n\
+     \x20   c.sstvecd = hs.sstvecd && c.s;\n\
+     \x20   c.ssu64xl = hs.ssu64xl && c.s;\n\
+     \x20   c.ssstrict = hs.ssstrict && c.s;\n\
+     \x20   c.ssdbltrp = hs.ssdbltrp && c.s\n\
+     \x20       && (ctx.menvcfg.bits.wrapping_shr(59)) & 1 == 1;\n\
+     \x20   c.zve32x = hs.zve32x && c.zvl32b && c.zicsr && vs_on;\n\
+     \x20   c.zve32f = hs.zve32f && c.zve32x && c.f;\n\
+     \x20   c.zve64x = hs.zve64x && c.zve32x;\n\
+     \x20   c.zve64f = hs.zve64f && c.zve64x && c.zve32f;\n\
+     \x20   c.zve64d = hs.zve64d && c.zve64f && c.d;\n\
+     \x20   c.v = hs.v && ((misa.wrapping_shr(21)) & 1 == 1) && c.zvl128b && c.zve64d;\n\
+     \x20   c.zvfhmin = (hs.zvfhmin && c.zve32f) || c.zvfh;\n\
+     \x20   en.vm = c.sv32 || c.sv39 || c.sv48 || c.sv57;\n\
+     \x20   en\n\
+     }\n\
+     #[allow(dead_code)]\n\
+     fn lowest_index_of64(x: u128, b: u128, n: i128) -> Option<i128> {\n\
+     \x20   let mut i: i128 = 0;\n\
+     \x20   while i < n {\n\
+     \x20       if ((x.wrapping_shr(i as u32)) & 1) == b { return Some(i); }\n\
+     \x20       i = i.wrapping_add(1);\n\
+     \x20   }\n\
+     \x20   None\n\
+     }\n\
+     #[allow(dead_code)]\n\
+     fn highest_index_of64(x: u128, b: u128, n: i128) -> Option<i128> {\n\
+     \x20   let mut i: i128 = n.wrapping_sub(1);\n\
+     \x20   while i >= 0 {\n\
+     \x20       if ((x.wrapping_shr(i as u32)) & 1) == b { return Some(i); }\n\
+     \x20       i = i.wrapping_sub(1);\n\
+     \x20   }\n\
+     \x20   None\n\
      }\n\n";
   (* Scattered unions/enums (instruction, extension, ...) as Rust enums. *)
   let scattered_types =

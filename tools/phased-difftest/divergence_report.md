@@ -410,3 +410,35 @@ Driver wall time: 3.31 s for 3936 driven vectors (full model reset per vector).
 
 - `extension_absent_upstream_zcmt` — Cm_jalt: 24
 - `extension_absent_upstream_zcmt` — Cm_jt: 24
+
+## P2 categories (LSU / CSR / system) — pyisa secondary
+
+2,472 vectors across LSU_INT_LOAD/STORE, LSU_FLOAT_LOAD/STORE,
+LSU_ATOMIC, LSU_LR_SC, CSR, SYSTEM_FENCE, SYSTEM_FENCE_I,
+SYSTEM_PRIV. Agree 1,580; classified 892; genuine 0. Buckets:
+
+- `pyisa_noncanonical_encoding` (405): vector encodings randomize
+  reserved fields (rd of system forms, rs2 of LR, rd=x0 compressed
+  sp forms, garbage funct bits on HLV/HSV). Sail decode rejects
+  them; pyisa compute ignores the reserved fields.
+- `non_rv64_zcd_combo` (228): RV32 / Zcmp-space combos, not Nova
+  target behaviour.
+- `pyisa_csr_numbering` (144): all CSR vectors use csr_num 0
+  (pyisa fflags) with encoding CSR field 0x000, unimplemented in
+  Sail (fflags is 0x001); phased illegal agrees with upstream
+  execute.
+- `pyisa_fault_phased_ok` (91): pyisa faults misaligned AMO and
+  similar EA forms the Sail config allows (misaligned=None);
+  phased returns the effect with the misaligned flag set.
+- `pyisa_exc_None` (18) and `hinval_pyisa_stub` (3): pyisa stubs
+  hinval.gvma/vvma (unimplemented warning / no effect); phased
+  implements Sail semantics. `sinval.vma` is pyisa `sinval_vvma`
+  (naming only).
+- `phased_fault_pyisa_ok` (3): remaining trap-form differences,
+  ledgered per vector in the gate summary.
+- `mnret` and the four Zcf forms are Uncovered in phased; most of
+  their vectors fall in the noncanonical/non-RV64 buckets above.
+- Pyisa `mem_size` metadata anomalies (C_sw/C_fsw/Fsh/Fsw/HLV/HSV/
+  prefetch recorded as 8, AMO/LR/SC as 0, CBO as 64) are not
+  compared; size agreement is proven against upstream execute in
+  the directed gate instead.

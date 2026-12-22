@@ -3,7 +3,6 @@
 # Discovery (env vars, all optional):
 #   SAIL      sail binary            (default: sail from PATH)
 #   DUNE      dune binary            (default: dune from PATH)
-#   RUSTFMT   rustfmt binary         (default: rustfmt from PATH)
 #   SAIL_MEMO_Z3_PATH  z3 memo cache (default: <repo>/sail/model/sail_smt_cache)
 #   OUT       output .rs path        (default: <repo>/src/isa/gen/phased.rs)
 # z3 must be on PATH for Sail typechecking.
@@ -11,10 +10,9 @@ set -eu
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 SAIL=${SAIL:-sail}
 DUNE=${DUNE:-dune}
-RUSTFMT=${RUSTFMT:-rustfmt}
 OUT=${OUT:-"$REPO/src/isa/gen/phased.rs"}
 MEMO=${SAIL_MEMO_Z3_PATH:-"$REPO/sail/model/sail_smt_cache"}
-ENTRIES=compute_int_alu_rr,compute_int_alu_ri,compute_lui_auipc,compute_int_alu_cm_mv,compute_branch,compute_jump_jal,compute_jump_jalr,compute_jump_cj,compute_jump_cjr,decode_snapshot,decode,nova_enables
+ENTRIES=compute_int_alu_rr,compute_int_alu_ri,compute_lui_auipc,compute_int_alu_cm_mv,compute_branch,compute_jump_jal,compute_jump_jalr,compute_jump_cj,compute_jump_cjr,compute_lsu_int_load,compute_lsu_int_store,compute_lsu_float_load,compute_lsu_float_store,compute_lsu_atomic,compute_lsu_lr_sc,compute_csr,compute_system_fence,compute_system_fence_i,compute_system_priv,amo_result,load_result,fault_cause,decode_snapshot,decode,nova_enables
 (cd "$REPO/tools/sail-rust/plugin" && "$DUNE" build sail_rust.cmxs)
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -25,7 +23,10 @@ trap 'rm -rf "$TMP"' EXIT
   --project riscv.sail_project --all-modules \
   --plugin "$REPO/tools/sail-rust/plugin/_build/default/sail_rust.cmxs" \
   --rust --rust-entry "$ENTRIES" -o "$TMP/phased")
-"$RUSTFMT" --edition 2021 "$TMP/phased.rs"
+# No rustfmt pass: rustfmt is pathological (minutes) on the huge
+# dispatch/mapping functions in the P2 slice, and cl_pure rejects
+# #[rustfmt::skip]. The backend output is the checked-in form;
+# byte-identity is gated by check-regen.sh.
 mkdir -p "$(dirname -- "$OUT")"
 cp "$TMP/phased.rs" "$OUT"
 echo "wrote $OUT"

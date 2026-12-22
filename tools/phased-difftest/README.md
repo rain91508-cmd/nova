@@ -158,3 +158,67 @@ pyisa computes).
   pyisa width semantics, not Nova target behaviour.
 
 Nova-authored; no licence claim (Nova licence unchosen).
+
+## P2 harness (LSU / CSR / system)
+
+`drive_p2.cpp` + `build_p2.sh` (upstream side), `run_p2.py`
+(orchestrator/comparator), and `tests/isa_p2_harness.rs` (phased
+side: P2 compute functions + a test MMU/PMP/PMA/reservation model
+that applies the returned effects) implement the P2 pillar-1
+differential. Both sides consume the same job protocol (reset +
+injected priv/CSR/register/memory state + one or more instruction
+words) and emit the same JSON outcome shape; comparison is exact
+on step kind/cause/tval/tval2/excinst/gva/next-PC/post-step priv,
+register writes, memory-write byte effects, and the full final
+architectural state. CSR read/write *callback* streams are
+ledgered as notes, not compared exact: upstream callbacks include
+tracing extras (trap entry writes, read callback only on pure
+reads), and final-state exactness is the stronger criterion.
+
+Gates (`run_p2.py directed|seq|csr|pyisa|pillar1a|all`):
+
+- `directed`: class x priv {U,S,M,VU,VS} matrix over the 103 P2
+  classes plus gate variants (FS/TVM/VTVM/TSR/VTSR/TW/VTW/HU,
+  envcfg CBO bits, MPRV/SPVP, delegation), misalign offsets,
+  cross-page, IO/no-region EAs, aq/rl, register aliasing,
+  config-off encodings (amo.b/h, amocas, lr.b, sc.h illegal in
+  both), and directed Sv39/Sv48 + G-stage page/access/guest
+  faults (leaf variants, SUM/MXR, A/D update, PBMT, superpage,
+  PMP, implicit VS-stage PTW guest faults).
+- `seq`: effect-replay sequences (directed LR/SC, AMO, CSR RMW,
+  ecall/xret, fence/sfence, CBO + seeded-random streams) replayed
+  phased-effects + test MMU vs upstream whole-hart execute
+  stepping. Execute-only both sides: PC is tracked but does not
+  fetch/select the next instruction; a sequence is an instruction
+  stream applied in order. Fetch, interrupt dispatch, triggers
+  and minstret increment are not modelled on either side.
+- `csr`: 0..4095 x priv5 x {Read,Write,ReadWrite} = 61,440 cells
+  with full dest/final-state comparison, targeted profiles (TVM,
+  VTVM, FS/VS off, misa bits cleared, mseccfg seed bits,
+  counteren, platform/guest-external pending inputs), and a value
+  differential over the live CSRs.
+- `pyisa`: P2 categories vs `tests/isa_vectors`, divergences
+  classified (see the P2 section of `divergence_report.md`).
+- `pillar1a`: pruned-vs-upstream program differential under the
+  P2 config when both simulators are supplied
+  (`PRUNED_SIM`/`UPSTREAM_SIM`).
+
+Classified boundaries (counted, not hidden):
+
+- FS-dirty on FP load retire is a commit obligation of the owner:
+  `LoadRequest` carries no delta, so the harness applies
+  FS=Dirty/SD (and vsstatus when virtual) and flags it
+  (`fs_dirty_commit_obligation`). FP stores do not dirty.
+- `mnret` and the four Zcf forms are Uncovered/non-admitted;
+  agreement is upstream-illegal vs phased-uncovered.
+- envcfg CBIE=2 is reserved and unreachable through CSR
+  legalization; injecting it makes upstream execute hit
+  `internal_error`, so it is excluded from the matrix. The phased
+  transcription treats it as flush.
+- Enables are an owner-derived snapshot per call: `cur` from
+  misa/FS/VS/priv/envcfg (including the VS-gated zve chain and
+  `enables.vm`), SGEI/VSEI in `platform_pending` from
+  guest-external + hgeie/VGEIN. After a misa write the backend
+  re-derives enables for the CSR updates in the same instruction;
+  `delta.enables` remains the pre-write snapshot echo and the
+  owner re-derives on the next call.
