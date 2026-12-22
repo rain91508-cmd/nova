@@ -1442,7 +1442,19 @@ and app_rust loc whole name args =
        | x :: _ -> let wo = Option.bind (exp_typ whole) typ_width |> Option.value ~default:64 in
                    Printf.sprintf "((%s) as %s)" x (bits_rust wo)
        | _ -> "()")
-  | "internal_error" -> "panic!(\"sail internal_error\")"
+  | "internal_error" ->
+      (* Thread a literal message into the panic (P4-lite vector
+         stubs name their category); non-literal messages (string
+         concatenation) keep the generic text. Escape for Rust. *)
+      let msg = match args with
+        | [ _; _; E_aux (E_lit (L_aux (L_string m, _)), _) ] -> m
+        | _ -> "sail internal_error" in
+      let esc = String.concat "" (List.map (function
+        | '"' -> "\\\"" | '\\' -> "\\\\"
+        | '\n' -> "\\n" | '\r' -> "\\r" | '\t' -> "\\t"
+        | c when Char.code c < 32 || Char.code c = 127 -> " "
+        | c -> String.make 1 c) (List.of_seq (String.to_seq msg))) in
+      Printf.sprintf "panic!(\"%s\")" esc
   | "reserved_behavior" -> "panic!(\"sail reserved_behavior\")"
   | "dec_str" | "bits_str" | "hex_bits_str" | "hex_bits_backwards"
   | "concat_str" -> "0"
