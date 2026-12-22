@@ -252,3 +252,61 @@ Results are recorded in the P0 report; re-run after any prune/refactor.
   Width fixes: signed compares and `signed()` are width-aware, the
   subrange mask is full-width safe, and full-width masks are
   literals (`cl_pure` rejects `u128::MAX` paths).
+
+## P3 phased layer (scalar FP F/D/Zfh/Zfa; additive)
+
+- Admitted: seven FPU categories, 114 classes (FPU_RR 34,
+  FPU_RI 15, FPU_FMA 12, FPU_COMPARE 15, FPU_FLOAT_TO_INT 20,
+  FPU_INT_TO_FLOAT 15, FPU_FLI 3), cross-checked against the
+  919-class universe in `tests/isa_vectors/classes.json`. The
+  config has F, D, Zfh, Zfhmin and Zfa on and Zfbfmin off, so
+  the slice includes half-precision and the Zfa forms
+  (fli/fminm/fmaxm/fround/froundnx/fleq/fltq/fcvtmod.w.d/
+  fmvh.x.d/fmvp.d.x) and no BF16. FP loads/stores were
+  admitted in P2. Decode admission rises 269 -> 383 classes;
+  `Decoded` gains `rs3` (FMA third source, zero elsewhere) and
+  FP `imm` carries the rm field, or the fli constant index.
+- Shapes mirror the pyisa FPU dataclasses plus `word` and the
+  SysState snapshot in place of the pyisa frm field:
+  `compute_fpu_*(tag, ops, ctx)` reads frm/fflags/FS from the
+  snapshot and returns `result_0` (raw destination bits, H/S
+  NaN-boxed, W sign-extended), `flags` raised by the
+  instruction, and `delta`, the threaded post-state. The
+  model's own `accrue_fflags` (config precise FS-dirty policy)
+  and `dirty_fd_context` are reused through the backend
+  register cut, so delta dirties FS/SD exactly when execute
+  writes an F register (X-destination forms dirty only via
+  fflags accrual). Execute clauses are untouched.
+- Legality order: tag outside the category is Uncovered;
+  enables legality mirrors the encdec guard after cut
+  substitution (cur.f/d/zfh/zfhmin/zfa, xlen for RV64-only L
+  forms and fmv.x.d/fmv.d.x and RV32-only fmvh.x.d/fmvp.d.x,
+  hs.zvfh in the fli.h guard as Sail writes it); then the P2
+  FS gate (mstatus.FS=0 illegal, virtual vsstatus.FS=0
+  virtual-instruction); then rounding-mode legality
+  (instruction rm 101/110, or rm=dyn with frm in {101,110,111}
+  under the config's Fcsr_RM_Illegal, is illegal). Zfinx/
+  Zdinx/Zhinx register-file variants are not admitted
+  (config-off): legality requires the F/D/Zfh path, as in P2.
+  NaN-boxing follows the model (invalid H/S box unboxes to the
+  canonical NaN; fmv.x.w/h and fmvh.x.d read raw bits).
+- Transcriptions that remain, by necessity: fclass one-hot
+  over the model's f_is_* predicates (the Sail-builtin
+  float_classify is outside the backend subset), the fli
+  constant tables, fmin/fmax/fminm/fmaxm and fsgnj over the
+  model's fle_*/fsplit/fmake helpers, and rounding-mode
+  selection over the snapshot frm. fcvtmod.w.d reuses
+  fcvtmod_helper.
+- Backend SoftFloat cut: 66 of the 67 vals in
+  `core/softfloat_interface.sail` are reachable from the
+  admitted slice (add/sub/mul/div/muladd/sqrt, int<->FP and
+  FP<->FP conversions, eq/lt/le plus quiet lt/le, roundToInt,
+  per H/S/D); each lowers to an exact-runtime call
+  `crate::isa::pure::riscv_<snake_case>` (contract and
+  signatures in the generated header and
+  `tools/sail-rust/README.md`). The remaining val,
+  `riscv_f32ToBF16`, is reachable from no admitted class
+  (Zfbfmin config-off, bfloat16 module pruned) and is a named
+  backend lint error if called; no SoftFloat val is
+  vector-only (the vector FP modules use a 54-val subset of
+  the same 66, so P4 needs no new runtime entry points).

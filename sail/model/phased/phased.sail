@@ -87,7 +87,36 @@ enum Tag = {
   /* SYSTEM_PRIV (15); mnret Uncovered, sinval_vvma is Sail SINVAL_VMA */
   TagCEbreak, TagEbreak, TagEcall, TagHfenceGvma, TagHfenceVvma,
   TagHinvalGvma, TagHinvalVvma, TagMnret, TagMret, TagSfenceInvalIr,
-  TagSfenceVma, TagSfenceWInval, TagSinvalVma, TagSret, TagWfi
+  TagSfenceVma, TagSfenceWInval, TagSinvalVma, TagSret, TagWfi,
+  /* FPU_RR (34) */
+  TagFaddH, TagFsubH, TagFmulH, TagFdivH, TagFaddS, TagFsubS,
+  TagFmulS, TagFdivS, TagFaddD, TagFsubD, TagFmulD, TagFdivD,
+  TagFsgnjH, TagFsgnjnH, TagFsgnjxH, TagFminH, TagFmaxH, TagFsgnjS,
+  TagFsgnjnS, TagFsgnjxS, TagFminS, TagFmaxS, TagFsgnjD, TagFsgnjnD,
+  TagFsgnjxD, TagFminD, TagFmaxD, TagFminmH, TagFmaxmH, TagFminmS,
+  TagFmaxmS, TagFminmD, TagFmaxmD, TagFmvpDX,
+  /* FPU_RI (15) */
+  TagFsqrtH, TagFsqrtS, TagFsqrtD, TagFcvtDH, TagFcvtDS, TagFcvtHD,
+  TagFcvtHS, TagFcvtSD, TagFcvtSH, TagFroundH, TagFroundnxH, TagFroundS,
+  TagFroundnxS, TagFroundD, TagFroundnxD,
+  /* FPU_FMA (12) */
+  TagFmaddH, TagFmsubH, TagFnmaddH, TagFnmsubH, TagFmaddS, TagFmsubS,
+  TagFnmaddS, TagFnmsubS, TagFmaddD, TagFmsubD, TagFnmaddD, TagFnmsubD,
+  /* FPU_COMPARE (15) */
+  TagFeqH, TagFltH, TagFleH, TagFeqS, TagFltS, TagFleS,
+  TagFeqD, TagFltD, TagFleD, TagFleqH, TagFltqH, TagFleqS,
+  TagFltqS, TagFleqD, TagFltqD,
+  /* FPU_FLOAT_TO_INT (20) */
+  TagFclassH, TagFclassS, TagFclassD, TagFcvtWH, TagFcvtWuH, TagFcvtLH,
+  TagFcvtLuH, TagFcvtWS, TagFcvtWuS, TagFcvtLS, TagFcvtLuS, TagFcvtWD,
+  TagFcvtWuD, TagFcvtLD, TagFcvtLuD, TagFcvtmodWD, TagFmvXD, TagFmvXH,
+  TagFmvXW, TagFmvhXD,
+  /* FPU_INT_TO_FLOAT (15) */
+  TagFcvtHW, TagFcvtHWu, TagFcvtHL, TagFcvtHLu, TagFcvtSW, TagFcvtSWu,
+  TagFcvtSL, TagFcvtSLu, TagFcvtDW, TagFcvtDWu, TagFcvtDL, TagFcvtDLu,
+  TagFmvDX, TagFmvHX, TagFmvWX,
+  /* FPU_FLI (3) */
+  TagFliD, TagFliH, TagFliS
 }
 
 enum Category = {
@@ -95,7 +124,9 @@ enum Category = {
   CatJumpJal, CatJumpJalr, CatJumpCj, CatJumpCjr,
   CatLsuIntLoad, CatLsuIntStore, CatLsuFloatLoad, CatLsuFloatStore,
   CatLsuAtomic, CatLsuLrSc, CatCsr, CatSystemFence, CatSystemFenceI,
-  CatSystemPriv, CatUnknown
+  CatSystemPriv,
+  CatFpuRr, CatFpuRi, CatFpuFma, CatFpuCompare, CatFpuFloatToInt,
+  CatFpuIntToFloat, CatFpuFli, CatUnknown
 }
 
 enum Priv = { PrivU, PrivS, PrivM, PrivVu, PrivVs }
@@ -169,6 +200,7 @@ struct Decoded = {
   tag : Tag, category : Category, status : DecodeStatus,
   imm : bits(64),
   rs1 : range(0, 31), rs2 : range(0, 31), rd : range(0, 31),
+  rs3 : range(0, 31),
   mem_size : bits(8), is_compressed : bool,
   aq : bool, rl : bool, tso : bool
 }
@@ -1422,6 +1454,869 @@ function compute_csr(tag : Tag, ops : CsrOperands,
             dest_val = dest_val, delta = ctx, csr = ops.csr,
             read = access != CSRWrite, write = true })
         }
+      }
+    }
+  }
+}
+
+/* ================= P3: scalar FP (F/D/Zfh/Zfa) =================
+   Seven FPU categories, 114 classes (FPU_RR 34, FPU_RI 15,
+   FPU_FMA 12, FPU_COMPARE 15, FPU_FLOAT_TO_INT 20,
+   FPU_INT_TO_FLOAT 15, FPU_FLI 3): F and D plus Zfh half and the
+   Zfa forms, matching the Nova config (Zfh/Zfhmin/Zfa on,
+   Zfbfmin off; no BF16 classes in the 919-class universe, and
+   riscv_f32ToBF16 is the one SoftFloat val no admitted class
+   reaches). FP loads/stores were admitted in P2. Zfinx/Zdinx/
+   Zhinx register-file variants are not admitted (config-off):
+   legality requires the F/D/Zfh currentlyEnabled path, exactly
+   as the P2 FP load/store entries check enables.cur.
+
+   Operand/result shapes mirror the pyisa FPU dataclasses
+   (src_val_* are raw 64-bit register values, H/S NaN-boxed;
+   result_0 is the raw 64-bit destination value, H/S results
+   NaN-boxed, W results sign-extended) plus `word` (the rm field
+   is read from word[14..12] where the encoding has one; the tag
+   selects the operation) and, in place of the pyisa frm field,
+   the SysState snapshot: frm/fflags/FS come from ctx (fcsr,
+   mstatus/vsstatus FS), following the P2 CSR pattern. The
+   result carries `flags` (fflags raised by this instruction)
+   and `delta`, the threaded post-state snapshot (backend
+   convention delta = ctx): fflags accrued via the model's own
+   accrue_fflags (precise FS-dirty policy from config) and FS/SD
+   dirtied via dirty_fd_context exactly when execute writes an
+   F register (all FPU_RR/RI/FMA/INT_TO_FLOAT/FLI results;
+   X-destination categories dirty only through accrue_fflags).
+   The owner applies delta (or flags) at commit; result_0 goes
+   to the destination register the decode snapshot names.
+
+   Legality, in order: tag outside the category is
+   Fault::Uncovered; enables legality mirrors the encdec guard
+   after primitive-cut substitution (cur.f/d/zfh/zfhmin/zfa,
+   xlen for the RV64-only L forms and fmv.x.d/fmv.d.x and the
+   RV32-only fmvh.x.d/fmvp.d.x, hs.zvfh in the fli.h guard as
+   Sail writes it) and faults IllegalInst; then the P2 FS gate
+   (mstatus.FS=0 IllegalInst, virtual vsstatus.FS=0
+   VirtualInst); then rounding-mode legality: an instruction rm
+   of 101/110 (no encdec clause) or rm=dyn with frm in
+   {101,110,111} (config Fcsr_RM_Illegal) faults IllegalInst.
+   NaN-boxing follows the model: H/S sources unbox to the
+   canonical NaN when the box is invalid, except the transfer
+   forms (fmv.x.w/h, fmvh.x.d read raw low/high bits); H/S
+   results box with ones. SoftFloat vals are called by their
+   Sail names; the backend lowers each to the exact FP runtime
+   (see tools/sail-rust/README.md for the runtime contract).
+   fmin/fmax/fminm/fmaxm and fsgnj reuse the model's fle and
+   fsplit/fmake helpers; fclass transcribes float_classify's
+   one-hot encoding over the model's f_is_* predicates (the
+   Sail-builtin classifier is outside the backend subset);
+   fcvtmod.w.d reuses fcvtmod_helper; the fli constant tables
+   are transcribed from the execute clauses. */
+
+struct FpuRrOperands = { src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32) }
+struct FpuRiOperands = { src_val_0 : bits(64), word : bits(32) }
+struct FpuFmaOperands = { src_val_0 : bits(64), src_val_1 : bits(64), src_val_2 : bits(64), word : bits(32) }
+struct FpuCompareOperands = { src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32) }
+struct FpuFloatToIntOperands = { src_val_0 : bits(64), word : bits(32) }
+struct FpuIntToFloatOperands = { src_val_0 : bits(64), word : bits(32) }
+struct FpuFliOperands = { imm : bits(64), word : bits(32) }
+
+struct FpuRrResult = { result_0 : bits(64), flags : bits(5), delta : SysState }
+union FpuRrOutcome = { OkFpuRr : FpuRrResult, ErrFpuRr : Fault }
+struct FpuRiResult = { result_0 : bits(64), flags : bits(5), delta : SysState }
+union FpuRiOutcome = { OkFpuRi : FpuRiResult, ErrFpuRi : Fault }
+struct FpuFmaResult = { result_0 : bits(64), flags : bits(5), delta : SysState }
+union FpuFmaOutcome = { OkFpuFma : FpuFmaResult, ErrFpuFma : Fault }
+struct FpuCompareResult = { result_0 : bits(64), flags : bits(5), delta : SysState }
+union FpuCompareOutcome = { OkFpuCompare : FpuCompareResult, ErrFpuCompare : Fault }
+struct FpuFloatToIntResult = { result_0 : bits(64), flags : bits(5), delta : SysState }
+union FpuFloatToIntOutcome = { OkFpuFloatToInt : FpuFloatToIntResult, ErrFpuFloatToInt : Fault }
+struct FpuIntToFloatResult = { result_0 : bits(64), flags : bits(5), delta : SysState }
+union FpuIntToFloatOutcome = { OkFpuIntToFloat : FpuIntToFloatResult, ErrFpuIntToFloat : Fault }
+struct FpuFliResult = { result_0 : bits(64), flags : bits(5), delta : SysState }
+union FpuFliOutcome = { OkFpuFli : FpuFliResult, ErrFpuFli : Fault }
+
+function fp_unbox_h(x : bits(64)) -> bits(16) =
+  if x[63..16] == ones() then x[15..0] else 0x7e00
+function fp_unbox_s(x : bits(64)) -> bits(32) =
+  if x[63..32] == ones() then x[31..0] else 0x7fc00000
+function fp_box_h(x : bits(16)) -> bits(64) = ones(48) @ x
+function fp_box_s(x : bits(32)) -> bits(64) = ones(32) @ x
+
+/* Rounding-mode selection (select_instr_or_fcsr_rm over the
+   snapshot frm; config pins the reserved-frm behavior to
+   illegal). None() is an illegal instruction. */
+function fp_select_rm(word : bits(32), frm : bits(3)) -> option(bits(3)) = {
+  let irm = word[14..12];
+  if irm == 0b111
+  then if valid_rounding_mode(frm) & frm != 0b111 then Some(frm) else None()
+  else if valid_rounding_mode(irm) then Some(irm)
+  else None()
+}
+
+function fp_sgnj_h(a : bits(16), b : bits(16), mode : int) -> bits(16) = {
+  let (s1, e1, m1) = fsplit_H(a);
+  let (s2, _, _) = fsplit_H(b);
+  fmake_H(match mode { 0 => s2, 1 => 0b1 ^ s2, _ => s1 ^ s2 }, e1, m1)
+}
+function fp_sgnj_s(a : bits(32), b : bits(32), mode : int) -> bits(32) = {
+  let (s1, e1, m1) = fsplit_S(a);
+  let (s2, _, _) = fsplit_S(b);
+  fmake_S(match mode { 0 => s2, 1 => 0b1 ^ s2, _ => s1 ^ s2 }, e1, m1)
+}
+function fp_sgnj_d(a : bits(64), b : bits(64), mode : int) -> bits(64) = {
+  let (s1, e1, m1) = fsplit_D(a);
+  let (s2, _, _) = fsplit_D(b);
+  fmake_D(match mode { 0 => s2, 1 => 0b1 ^ s2, _ => s1 ^ s2 }, e1, m1)
+}
+
+/* fmin/fmax (is_m = false) and Zfa fminm/fmaxm (is_m = true:
+   either NaN gives the canonical NaN), transcribed from the
+   execute clauses over the model's fle_* helpers. */
+function fp_min_h(a : bits(16), b : bits(16), is_m : bool) -> (bits(5), bits(16)) = {
+  let (le, fflags) = fle_H(a, b, true);
+  let r = if (is_m & (f_is_NaN_H(a) | f_is_NaN_H(b))) |
+             (f_is_NaN_H(a) & f_is_NaN_H(b)) then 0x7e00
+          else if f_is_NaN_H(a) then b
+          else if f_is_NaN_H(b) then a
+          else if f_is_neg_zero_H(a) & f_is_pos_zero_H(b) then a
+          else if f_is_neg_zero_H(b) & f_is_pos_zero_H(a) then b
+          else if le then a else b;
+  (fflags, r)
+}
+function fp_max_h(a : bits(16), b : bits(16), is_m : bool) -> (bits(5), bits(16)) = {
+  let (le, fflags) = fle_H(b, a, true);
+  let r = if (is_m & (f_is_NaN_H(a) | f_is_NaN_H(b))) |
+             (f_is_NaN_H(a) & f_is_NaN_H(b)) then 0x7e00
+          else if f_is_NaN_H(a) then b
+          else if f_is_NaN_H(b) then a
+          else if f_is_neg_zero_H(a) & f_is_pos_zero_H(b) then b
+          else if f_is_neg_zero_H(b) & f_is_pos_zero_H(a) then a
+          else if le then a else b;
+  (fflags, r)
+}
+function fp_min_s(a : bits(32), b : bits(32), is_m : bool) -> (bits(5), bits(32)) = {
+  let (le, fflags) = fle_S(a, b, true);
+  let r = if (is_m & (f_is_NaN_S(a) | f_is_NaN_S(b))) |
+             (f_is_NaN_S(a) & f_is_NaN_S(b)) then 0x7fc00000
+          else if f_is_NaN_S(a) then b
+          else if f_is_NaN_S(b) then a
+          else if f_is_neg_zero_S(a) & f_is_pos_zero_S(b) then a
+          else if f_is_neg_zero_S(b) & f_is_pos_zero_S(a) then b
+          else if le then a else b;
+  (fflags, r)
+}
+function fp_max_s(a : bits(32), b : bits(32), is_m : bool) -> (bits(5), bits(32)) = {
+  let (le, fflags) = fle_S(b, a, true);
+  let r = if (is_m & (f_is_NaN_S(a) | f_is_NaN_S(b))) |
+             (f_is_NaN_S(a) & f_is_NaN_S(b)) then 0x7fc00000
+          else if f_is_NaN_S(a) then b
+          else if f_is_NaN_S(b) then a
+          else if f_is_neg_zero_S(a) & f_is_pos_zero_S(b) then b
+          else if f_is_neg_zero_S(b) & f_is_pos_zero_S(a) then a
+          else if le then a else b;
+  (fflags, r)
+}
+function fp_min_d(a : bits(64), b : bits(64), is_m : bool) -> (bits(5), bits(64)) = {
+  let (le, fflags) = fle_D(a, b, true);
+  let r = if (is_m & (f_is_NaN_D(a) | f_is_NaN_D(b))) |
+             (f_is_NaN_D(a) & f_is_NaN_D(b)) then 0x7ff8000000000000
+          else if f_is_NaN_D(a) then b
+          else if f_is_NaN_D(b) then a
+          else if f_is_neg_zero_D(a) & f_is_pos_zero_D(b) then a
+          else if f_is_neg_zero_D(b) & f_is_pos_zero_D(a) then b
+          else if le then a else b;
+  (fflags, r)
+}
+function fp_max_d(a : bits(64), b : bits(64), is_m : bool) -> (bits(5), bits(64)) = {
+  let (le, fflags) = fle_D(b, a, true);
+  let r = if (is_m & (f_is_NaN_D(a) | f_is_NaN_D(b))) |
+             (f_is_NaN_D(a) & f_is_NaN_D(b)) then 0x7ff8000000000000
+          else if f_is_NaN_D(a) then b
+          else if f_is_NaN_D(b) then a
+          else if f_is_neg_zero_D(a) & f_is_pos_zero_D(b) then b
+          else if f_is_neg_zero_D(b) & f_is_pos_zero_D(a) then a
+          else if le then a else b;
+  (fflags, r)
+}
+
+/* fclass one-hot (float_class_onehot_bits order) over the
+   model's f_is_* predicates. */
+function fp_class_h(x : bits(16)) -> bits(64) = zero_extend(
+  if f_is_neg_inf_H(x) then 0b0000000001
+  else if f_is_neg_norm_H(x) then 0b0000000010
+  else if f_is_neg_subnorm_H(x) then 0b0000000100
+  else if f_is_neg_zero_H(x) then 0b0000001000
+  else if f_is_pos_zero_H(x) then 0b0000010000
+  else if f_is_pos_subnorm_H(x) then 0b0000100000
+  else if f_is_pos_norm_H(x) then 0b0001000000
+  else if f_is_pos_inf_H(x) then 0b0010000000
+  else if f_is_SNaN_H(x) then 0b0100000000
+  else 0b1000000000)
+function fp_class_s(x : bits(32)) -> bits(64) = zero_extend(
+  if f_is_neg_inf_S(x) then 0b0000000001
+  else if f_is_neg_norm_S(x) then 0b0000000010
+  else if f_is_neg_subnorm_S(x) then 0b0000000100
+  else if f_is_neg_zero_S(x) then 0b0000001000
+  else if f_is_pos_zero_S(x) then 0b0000010000
+  else if f_is_pos_subnorm_S(x) then 0b0000100000
+  else if f_is_pos_norm_S(x) then 0b0001000000
+  else if f_is_pos_inf_S(x) then 0b0010000000
+  else if f_is_SNaN_S(x) then 0b0100000000
+  else 0b1000000000)
+function fp_class_d(x : bits(64)) -> bits(64) = zero_extend(
+  if f_is_neg_inf_D(x) then 0b0000000001
+  else if f_is_neg_norm_D(x) then 0b0000000010
+  else if f_is_neg_subnorm_D(x) then 0b0000000100
+  else if f_is_neg_zero_D(x) then 0b0000001000
+  else if f_is_pos_zero_D(x) then 0b0000010000
+  else if f_is_pos_subnorm_D(x) then 0b0000100000
+  else if f_is_pos_norm_D(x) then 0b0001000000
+  else if f_is_pos_inf_D(x) then 0b0010000000
+  else if f_is_SNaN_D(x) then 0b0100000000
+  else 0b1000000000)
+
+/* fli constant tables, transcribed from the Zfa execute clauses. */
+function fp_fli_h(idx : bits(5)) -> bits(16) = match idx {
+  0b00000 => 0xbc00, 0b00001 => 0x0400, 0b00010 => 0x0100, 0b00011 => 0x0200,
+  0b00100 => 0x1c00, 0b00101 => 0x2000, 0b00110 => 0x2c00, 0b00111 => 0x3000,
+  0b01000 => 0x3400, 0b01001 => 0x3500, 0b01010 => 0x3600, 0b01011 => 0x3700,
+  0b01100 => 0x3800, 0b01101 => 0x3900, 0b01110 => 0x3a00, 0b01111 => 0x3b00,
+  0b10000 => 0x3c00, 0b10001 => 0x3d00, 0b10010 => 0x3e00, 0b10011 => 0x3f00,
+  0b10100 => 0x4000, 0b10101 => 0x4100, 0b10110 => 0x4200, 0b10111 => 0x4400,
+  0b11000 => 0x4800, 0b11001 => 0x4c00, 0b11010 => 0x5800, 0b11011 => 0x5c00,
+  0b11100 => 0x7800, 0b11101 => 0x7c00, 0b11110 => 0x7c00, 0b11111 => 0x7e00
+}
+function fp_fli_s(idx : bits(5)) -> bits(32) = match idx {
+  0b00000 => 0xbf800000, 0b00001 => 0x00800000, 0b00010 => 0x37800000, 0b00011 => 0x38000000,
+  0b00100 => 0x3b800000, 0b00101 => 0x3c000000, 0b00110 => 0x3d800000, 0b00111 => 0x3e000000,
+  0b01000 => 0x3e800000, 0b01001 => 0x3ea00000, 0b01010 => 0x3ec00000, 0b01011 => 0x3ee00000,
+  0b01100 => 0x3f000000, 0b01101 => 0x3f200000, 0b01110 => 0x3f400000, 0b01111 => 0x3f600000,
+  0b10000 => 0x3f800000, 0b10001 => 0x3fa00000, 0b10010 => 0x3fc00000, 0b10011 => 0x3fe00000,
+  0b10100 => 0x40000000, 0b10101 => 0x40200000, 0b10110 => 0x40400000, 0b10111 => 0x40800000,
+  0b11000 => 0x41000000, 0b11001 => 0x41800000, 0b11010 => 0x43000000, 0b11011 => 0x43800000,
+  0b11100 => 0x47000000, 0b11101 => 0x47800000, 0b11110 => 0x7f800000, 0b11111 => 0x7fc00000
+}
+function fp_fli_d(idx : bits(5)) -> bits(64) = match idx {
+  0b00000 => 0xbff0000000000000, 0b00001 => 0x0010000000000000,
+  0b00010 => 0x3ef0000000000000, 0b00011 => 0x3f00000000000000,
+  0b00100 => 0x3f70000000000000, 0b00101 => 0x3f80000000000000,
+  0b00110 => 0x3fb0000000000000, 0b00111 => 0x3fc0000000000000,
+  0b01000 => 0x3fd0000000000000, 0b01001 => 0x3fd4000000000000,
+  0b01010 => 0x3fd8000000000000, 0b01011 => 0x3fdc000000000000,
+  0b01100 => 0x3fe0000000000000, 0b01101 => 0x3fe4000000000000,
+  0b01110 => 0x3fe8000000000000, 0b01111 => 0x3fec000000000000,
+  0b10000 => 0x3ff0000000000000, 0b10001 => 0x3ff4000000000000,
+  0b10010 => 0x3ff8000000000000, 0b10011 => 0x3ffc000000000000,
+  0b10100 => 0x4000000000000000, 0b10101 => 0x4004000000000000,
+  0b10110 => 0x4008000000000000, 0b10111 => 0x4010000000000000,
+  0b11000 => 0x4020000000000000, 0b11001 => 0x4030000000000000,
+  0b11010 => 0x4060000000000000, 0b11011 => 0x4070000000000000,
+  0b11100 => 0x40e0000000000000, 0b11101 => 0x40f0000000000000,
+  0b11110 => 0x7ff0000000000000, 0b11111 => 0x7ff8000000000000
+}
+
+function fp_category_of(tag : Tag) -> Category = match tag {
+    TagFaddH => CatFpuRr,
+    TagFsubH => CatFpuRr,
+    TagFmulH => CatFpuRr,
+    TagFdivH => CatFpuRr,
+    TagFaddS => CatFpuRr,
+    TagFsubS => CatFpuRr,
+    TagFmulS => CatFpuRr,
+    TagFdivS => CatFpuRr,
+    TagFaddD => CatFpuRr,
+    TagFsubD => CatFpuRr,
+    TagFmulD => CatFpuRr,
+    TagFdivD => CatFpuRr,
+    TagFsgnjH => CatFpuRr,
+    TagFsgnjnH => CatFpuRr,
+    TagFsgnjxH => CatFpuRr,
+    TagFminH => CatFpuRr,
+    TagFmaxH => CatFpuRr,
+    TagFsgnjS => CatFpuRr,
+    TagFsgnjnS => CatFpuRr,
+    TagFsgnjxS => CatFpuRr,
+    TagFminS => CatFpuRr,
+    TagFmaxS => CatFpuRr,
+    TagFsgnjD => CatFpuRr,
+    TagFsgnjnD => CatFpuRr,
+    TagFsgnjxD => CatFpuRr,
+    TagFminD => CatFpuRr,
+    TagFmaxD => CatFpuRr,
+    TagFminmH => CatFpuRr,
+    TagFmaxmH => CatFpuRr,
+    TagFminmS => CatFpuRr,
+    TagFmaxmS => CatFpuRr,
+    TagFminmD => CatFpuRr,
+    TagFmaxmD => CatFpuRr,
+    TagFmvpDX => CatFpuRr,
+    TagFsqrtH => CatFpuRi,
+    TagFsqrtS => CatFpuRi,
+    TagFsqrtD => CatFpuRi,
+    TagFcvtDH => CatFpuRi,
+    TagFcvtDS => CatFpuRi,
+    TagFcvtHD => CatFpuRi,
+    TagFcvtHS => CatFpuRi,
+    TagFcvtSD => CatFpuRi,
+    TagFcvtSH => CatFpuRi,
+    TagFroundH => CatFpuRi,
+    TagFroundnxH => CatFpuRi,
+    TagFroundS => CatFpuRi,
+    TagFroundnxS => CatFpuRi,
+    TagFroundD => CatFpuRi,
+    TagFroundnxD => CatFpuRi,
+    TagFmaddH => CatFpuFma,
+    TagFmsubH => CatFpuFma,
+    TagFnmaddH => CatFpuFma,
+    TagFnmsubH => CatFpuFma,
+    TagFmaddS => CatFpuFma,
+    TagFmsubS => CatFpuFma,
+    TagFnmaddS => CatFpuFma,
+    TagFnmsubS => CatFpuFma,
+    TagFmaddD => CatFpuFma,
+    TagFmsubD => CatFpuFma,
+    TagFnmaddD => CatFpuFma,
+    TagFnmsubD => CatFpuFma,
+    TagFeqH => CatFpuCompare,
+    TagFltH => CatFpuCompare,
+    TagFleH => CatFpuCompare,
+    TagFeqS => CatFpuCompare,
+    TagFltS => CatFpuCompare,
+    TagFleS => CatFpuCompare,
+    TagFeqD => CatFpuCompare,
+    TagFltD => CatFpuCompare,
+    TagFleD => CatFpuCompare,
+    TagFleqH => CatFpuCompare,
+    TagFltqH => CatFpuCompare,
+    TagFleqS => CatFpuCompare,
+    TagFltqS => CatFpuCompare,
+    TagFleqD => CatFpuCompare,
+    TagFltqD => CatFpuCompare,
+    TagFclassH => CatFpuFloatToInt,
+    TagFclassS => CatFpuFloatToInt,
+    TagFclassD => CatFpuFloatToInt,
+    TagFcvtWH => CatFpuFloatToInt,
+    TagFcvtWuH => CatFpuFloatToInt,
+    TagFcvtLH => CatFpuFloatToInt,
+    TagFcvtLuH => CatFpuFloatToInt,
+    TagFcvtWS => CatFpuFloatToInt,
+    TagFcvtWuS => CatFpuFloatToInt,
+    TagFcvtLS => CatFpuFloatToInt,
+    TagFcvtLuS => CatFpuFloatToInt,
+    TagFcvtWD => CatFpuFloatToInt,
+    TagFcvtWuD => CatFpuFloatToInt,
+    TagFcvtLD => CatFpuFloatToInt,
+    TagFcvtLuD => CatFpuFloatToInt,
+    TagFcvtmodWD => CatFpuFloatToInt,
+    TagFmvXD => CatFpuFloatToInt,
+    TagFmvXH => CatFpuFloatToInt,
+    TagFmvXW => CatFpuFloatToInt,
+    TagFmvhXD => CatFpuFloatToInt,
+    TagFcvtHW => CatFpuIntToFloat,
+    TagFcvtHWu => CatFpuIntToFloat,
+    TagFcvtHL => CatFpuIntToFloat,
+    TagFcvtHLu => CatFpuIntToFloat,
+    TagFcvtSW => CatFpuIntToFloat,
+    TagFcvtSWu => CatFpuIntToFloat,
+    TagFcvtSL => CatFpuIntToFloat,
+    TagFcvtSLu => CatFpuIntToFloat,
+    TagFcvtDW => CatFpuIntToFloat,
+    TagFcvtDWu => CatFpuIntToFloat,
+    TagFcvtDL => CatFpuIntToFloat,
+    TagFcvtDLu => CatFpuIntToFloat,
+    TagFmvDX => CatFpuIntToFloat,
+    TagFmvHX => CatFpuIntToFloat,
+    TagFmvWX => CatFpuIntToFloat,
+    TagFliD => CatFpuFli,
+    TagFliH => CatFpuFli,
+    TagFliS => CatFpuFli,
+    _ => CatUnknown
+  }
+
+function fp_enabled(tag : Tag, cur : ExtSet, hs : ExtSet, xlen : range(32, 64)) -> bool = match tag {
+    TagFaddH => cur.zfh,
+    TagFsubH => cur.zfh,
+    TagFmulH => cur.zfh,
+    TagFdivH => cur.zfh,
+    TagFaddS => cur.f,
+    TagFsubS => cur.f,
+    TagFmulS => cur.f,
+    TagFdivS => cur.f,
+    TagFaddD => cur.d,
+    TagFsubD => cur.d,
+    TagFmulD => cur.d,
+    TagFdivD => cur.d,
+    TagFsgnjH => cur.zfh,
+    TagFsgnjnH => cur.zfh,
+    TagFsgnjxH => cur.zfh,
+    TagFminH => cur.zfh,
+    TagFmaxH => cur.zfh,
+    TagFsgnjS => cur.f,
+    TagFsgnjnS => cur.f,
+    TagFsgnjxS => cur.f,
+    TagFminS => cur.f,
+    TagFmaxS => cur.f,
+    TagFsgnjD => cur.d,
+    TagFsgnjnD => cur.d,
+    TagFsgnjxD => cur.d,
+    TagFminD => cur.d,
+    TagFmaxD => cur.d,
+    TagFminmH => cur.zfh & cur.zfa,
+    TagFmaxmH => cur.zfh & cur.zfa,
+    TagFminmS => cur.zfa,
+    TagFmaxmS => cur.zfa,
+    TagFminmD => cur.d & cur.zfa,
+    TagFmaxmD => cur.d & cur.zfa,
+    TagFmvpDX => cur.d & cur.zfa & xlen == 32,
+    TagFsqrtH => cur.zfh,
+    TagFsqrtS => cur.f,
+    TagFsqrtD => cur.d,
+    TagFcvtDH => cur.zfhmin & cur.d,
+    TagFcvtDS => cur.d,
+    TagFcvtHD => cur.zfhmin & cur.d,
+    TagFcvtHS => cur.zfhmin,
+    TagFcvtSD => cur.d,
+    TagFcvtSH => cur.zfhmin,
+    TagFroundH => cur.zfh & cur.zfa,
+    TagFroundnxH => cur.zfh & cur.zfa,
+    TagFroundS => cur.zfa,
+    TagFroundnxS => cur.zfa,
+    TagFroundD => cur.d & cur.zfa,
+    TagFroundnxD => cur.d & cur.zfa,
+    TagFmaddH => cur.zfh,
+    TagFmsubH => cur.zfh,
+    TagFnmaddH => cur.zfh,
+    TagFnmsubH => cur.zfh,
+    TagFmaddS => cur.f,
+    TagFmsubS => cur.f,
+    TagFnmaddS => cur.f,
+    TagFnmsubS => cur.f,
+    TagFmaddD => cur.d,
+    TagFmsubD => cur.d,
+    TagFnmaddD => cur.d,
+    TagFnmsubD => cur.d,
+    TagFeqH => cur.zfh,
+    TagFltH => cur.zfh,
+    TagFleH => cur.zfh,
+    TagFeqS => cur.f,
+    TagFltS => cur.f,
+    TagFleS => cur.f,
+    TagFeqD => cur.d,
+    TagFltD => cur.d,
+    TagFleD => cur.d,
+    TagFleqH => cur.zfh & cur.zfa,
+    TagFltqH => cur.zfh & cur.zfa,
+    TagFleqS => cur.zfa,
+    TagFltqS => cur.zfa,
+    TagFleqD => cur.d & cur.zfa,
+    TagFltqD => cur.d & cur.zfa,
+    TagFclassH => cur.zfh,
+    TagFclassS => cur.f,
+    TagFclassD => cur.d,
+    TagFcvtWH => cur.zfh,
+    TagFcvtWuH => cur.zfh,
+    TagFcvtLH => cur.zfh & xlen == 64,
+    TagFcvtLuH => cur.zfh & xlen == 64,
+    TagFcvtWS => cur.f,
+    TagFcvtWuS => cur.f,
+    TagFcvtLS => cur.f & xlen == 64,
+    TagFcvtLuS => cur.f & xlen == 64,
+    TagFcvtWD => cur.d,
+    TagFcvtWuD => cur.d,
+    TagFcvtLD => cur.d & xlen == 64,
+    TagFcvtLuD => cur.d & xlen == 64,
+    TagFcvtmodWD => cur.d & cur.zfa,
+    TagFmvXD => cur.d & xlen == 64,
+    TagFmvXH => cur.zfhmin | cur.zfbfmin,
+    TagFmvXW => cur.f,
+    TagFmvhXD => cur.d & cur.zfa & xlen == 32,
+    TagFcvtHW => cur.zfh,
+    TagFcvtHWu => cur.zfh,
+    TagFcvtHL => cur.zfh & xlen == 64,
+    TagFcvtHLu => cur.zfh & xlen == 64,
+    TagFcvtSW => cur.f,
+    TagFcvtSWu => cur.f,
+    TagFcvtSL => cur.f & xlen == 64,
+    TagFcvtSLu => cur.f & xlen == 64,
+    TagFcvtDW => cur.d,
+    TagFcvtDWu => cur.d,
+    TagFcvtDL => cur.d & xlen == 64,
+    TagFcvtDLu => cur.d & xlen == 64,
+    TagFmvDX => cur.d & xlen == 64,
+    TagFmvHX => cur.zfhmin | cur.zfbfmin,
+    TagFmvWX => cur.f,
+    TagFliD => cur.d & cur.zfa,
+    TagFliH => (cur.zfh | hs.zvfh) & cur.zfa,
+    TagFliS => cur.zfa,
+    _ => false
+  }
+
+function fp_needs_rm(tag : Tag) -> bool = match tag {
+    TagFaddH => true,
+    TagFsubH => true,
+    TagFmulH => true,
+    TagFdivH => true,
+    TagFaddS => true,
+    TagFsubS => true,
+    TagFmulS => true,
+    TagFdivS => true,
+    TagFaddD => true,
+    TagFsubD => true,
+    TagFmulD => true,
+    TagFdivD => true,
+    TagFsqrtH => true,
+    TagFsqrtS => true,
+    TagFsqrtD => true,
+    TagFcvtDH => true,
+    TagFcvtDS => true,
+    TagFcvtHD => true,
+    TagFcvtHS => true,
+    TagFcvtSD => true,
+    TagFcvtSH => true,
+    TagFroundH => true,
+    TagFroundnxH => true,
+    TagFroundS => true,
+    TagFroundnxS => true,
+    TagFroundD => true,
+    TagFroundnxD => true,
+    TagFmaddH => true,
+    TagFmsubH => true,
+    TagFnmaddH => true,
+    TagFnmsubH => true,
+    TagFmaddS => true,
+    TagFmsubS => true,
+    TagFnmaddS => true,
+    TagFnmsubS => true,
+    TagFmaddD => true,
+    TagFmsubD => true,
+    TagFnmaddD => true,
+    TagFnmsubD => true,
+    TagFcvtWH => true,
+    TagFcvtWuH => true,
+    TagFcvtLH => true,
+    TagFcvtLuH => true,
+    TagFcvtWS => true,
+    TagFcvtWuS => true,
+    TagFcvtLS => true,
+    TagFcvtLuS => true,
+    TagFcvtWD => true,
+    TagFcvtWuD => true,
+    TagFcvtLD => true,
+    TagFcvtLuD => true,
+    TagFcvtHW => true,
+    TagFcvtHWu => true,
+    TagFcvtHL => true,
+    TagFcvtHLu => true,
+    TagFcvtSW => true,
+    TagFcvtSWu => true,
+    TagFcvtSL => true,
+    TagFcvtSLu => true,
+    TagFcvtDW => true,
+    TagFcvtDWu => true,
+    TagFcvtDL => true,
+    TagFcvtDLu => true,
+    _ => false
+  }
+
+$[nova {"category" = "FPU_RR", "classes" = 34}]
+function compute_fpu_rr(tag : Tag, ops : FpuRrOperands, ctx : SysState) -> FpuRrOutcome = {
+  let a = ops.src_val_0;
+  let a_h = fp_unbox_h(a);
+  let a_s = fp_unbox_s(a);
+  let b = ops.src_val_1;
+  let b_h = fp_unbox_h(b);
+  let b_s = fp_unbox_s(b);
+  if fp_category_of(tag) != CatFpuRr then ErrFpuRr(Uncovered(tag))
+  else if not(fp_enabled(tag, ctx.enables.cur, ctx.enables.hs, ctx.enables.xlen))
+  then ErrFpuRr(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrFpuRr(f),
+    None() => match if fp_needs_rm(tag)
+                    then fp_select_rm(ops.word, ctx.fcsr.bits[7..5])
+                    else Some(0b000) {
+      None() => ErrFpuRr(IllegalInst()),
+      Some(rm) => {
+        let (flags, result) : (bits(5), bits(64)) = match tag {
+    TagFaddH => { let (f, r) = riscv_f16Add(rm, a_h, b_h); (f, fp_box_h(r)) },
+    TagFsubH => { let (f, r) = riscv_f16Sub(rm, a_h, b_h); (f, fp_box_h(r)) },
+    TagFmulH => { let (f, r) = riscv_f16Mul(rm, a_h, b_h); (f, fp_box_h(r)) },
+    TagFdivH => { let (f, r) = riscv_f16Div(rm, a_h, b_h); (f, fp_box_h(r)) },
+    TagFaddS => { let (f, r) = riscv_f32Add(rm, a_s, b_s); (f, fp_box_s(r)) },
+    TagFsubS => { let (f, r) = riscv_f32Sub(rm, a_s, b_s); (f, fp_box_s(r)) },
+    TagFmulS => { let (f, r) = riscv_f32Mul(rm, a_s, b_s); (f, fp_box_s(r)) },
+    TagFdivS => { let (f, r) = riscv_f32Div(rm, a_s, b_s); (f, fp_box_s(r)) },
+    TagFaddD => { let (f, r) = riscv_f64Add(rm, a, b); (f, r) },
+    TagFsubD => { let (f, r) = riscv_f64Sub(rm, a, b); (f, r) },
+    TagFmulD => { let (f, r) = riscv_f64Mul(rm, a, b); (f, r) },
+    TagFdivD => { let (f, r) = riscv_f64Div(rm, a, b); (f, r) },
+    TagFsgnjH => (zeros(), fp_box_h(fp_sgnj_h(a_h, b_h, 0))),
+    TagFsgnjnH => (zeros(), fp_box_h(fp_sgnj_h(a_h, b_h, 1))),
+    TagFsgnjxH => (zeros(), fp_box_h(fp_sgnj_h(a_h, b_h, 2))),
+    TagFminH => { let (f, r) = fp_min_h(a_h, b_h, false); (f, fp_box_h(r)) },
+    TagFmaxH => { let (f, r) = fp_max_h(a_h, b_h, false); (f, fp_box_h(r)) },
+    TagFsgnjS => (zeros(), fp_box_s(fp_sgnj_s(a_s, b_s, 0))),
+    TagFsgnjnS => (zeros(), fp_box_s(fp_sgnj_s(a_s, b_s, 1))),
+    TagFsgnjxS => (zeros(), fp_box_s(fp_sgnj_s(a_s, b_s, 2))),
+    TagFminS => { let (f, r) = fp_min_s(a_s, b_s, false); (f, fp_box_s(r)) },
+    TagFmaxS => { let (f, r) = fp_max_s(a_s, b_s, false); (f, fp_box_s(r)) },
+    TagFsgnjD => (zeros(), fp_sgnj_d(a, b, 0)),
+    TagFsgnjnD => (zeros(), fp_sgnj_d(a, b, 1)),
+    TagFsgnjxD => (zeros(), fp_sgnj_d(a, b, 2)),
+    TagFminD => { let (f, r) = fp_min_d(a, b, false); (f, r) },
+    TagFmaxD => { let (f, r) = fp_max_d(a, b, false); (f, r) },
+    TagFminmH => { let (f, r) = fp_min_h(a_h, b_h, true); (f, fp_box_h(r)) },
+    TagFmaxmH => { let (f, r) = fp_max_h(a_h, b_h, true); (f, fp_box_h(r)) },
+    TagFminmS => { let (f, r) = fp_min_s(a_s, b_s, true); (f, fp_box_s(r)) },
+    TagFmaxmS => { let (f, r) = fp_max_s(a_s, b_s, true); (f, fp_box_s(r)) },
+    TagFminmD => { let (f, r) = fp_min_d(a, b, true); (f, r) },
+    TagFmaxmD => { let (f, r) = fp_max_d(a, b, true); (f, r) },
+    TagFmvpDX => (zeros(), b[31..0] @ a[31..0]),
+          _ => (zeros(), zeros())
+        };
+        accrue_fflags(flags);
+      dirty_fd_context();
+        OkFpuRr(struct { result_0 = result, flags = flags, delta = ctx })
+      }
+    }
+  }
+}
+
+$[nova {"category" = "FPU_RI", "classes" = 15}]
+function compute_fpu_ri(tag : Tag, ops : FpuRiOperands, ctx : SysState) -> FpuRiOutcome = {
+  let a = ops.src_val_0;
+  let a_h = fp_unbox_h(a);
+  let a_s = fp_unbox_s(a);
+  if fp_category_of(tag) != CatFpuRi then ErrFpuRi(Uncovered(tag))
+  else if not(fp_enabled(tag, ctx.enables.cur, ctx.enables.hs, ctx.enables.xlen))
+  then ErrFpuRi(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrFpuRi(f),
+    None() => match if fp_needs_rm(tag)
+                    then fp_select_rm(ops.word, ctx.fcsr.bits[7..5])
+                    else Some(0b000) {
+      None() => ErrFpuRi(IllegalInst()),
+      Some(rm) => {
+        let (flags, result) : (bits(5), bits(64)) = match tag {
+    TagFsqrtH => { let (f, r) = riscv_f16Sqrt(rm, a_h); (f, fp_box_h(r)) },
+    TagFsqrtS => { let (f, r) = riscv_f32Sqrt(rm, a_s); (f, fp_box_s(r)) },
+    TagFsqrtD => { let (f, r) = riscv_f64Sqrt(rm, a); (f, r) },
+    TagFcvtDH => { let (f, r) = riscv_f16ToF64(rm, a_h); (f, r) },
+    TagFcvtDS => { let (f, r) = riscv_f32ToF64(rm, a_s); (f, r) },
+    TagFcvtHD => { let (f, r) = riscv_f64ToF16(rm, a); (f, fp_box_h(r)) },
+    TagFcvtHS => { let (f, r) = riscv_f32ToF16(rm, a_s); (f, fp_box_h(r)) },
+    TagFcvtSD => { let (f, r) = riscv_f64ToF32(rm, a); (f, fp_box_s(r)) },
+    TagFcvtSH => { let (f, r) = riscv_f16ToF32(rm, a_h); (f, fp_box_s(r)) },
+    TagFroundH => { let (f, r) = riscv_f16roundToInt(rm, a_h, false); (f, fp_box_h(r)) },
+    TagFroundnxH => { let (f, r) = riscv_f16roundToInt(rm, a_h, true); (f, fp_box_h(r)) },
+    TagFroundS => { let (f, r) = riscv_f32roundToInt(rm, a_s, false); (f, fp_box_s(r)) },
+    TagFroundnxS => { let (f, r) = riscv_f32roundToInt(rm, a_s, true); (f, fp_box_s(r)) },
+    TagFroundD => { let (f, r) = riscv_f64roundToInt(rm, a, false); (f, r) },
+    TagFroundnxD => { let (f, r) = riscv_f64roundToInt(rm, a, true); (f, r) },
+          _ => (zeros(), zeros())
+        };
+        accrue_fflags(flags);
+      dirty_fd_context();
+        OkFpuRi(struct { result_0 = result, flags = flags, delta = ctx })
+      }
+    }
+  }
+}
+
+$[nova {"category" = "FPU_FMA", "classes" = 12}]
+function compute_fpu_fma(tag : Tag, ops : FpuFmaOperands, ctx : SysState) -> FpuFmaOutcome = {
+  let a = ops.src_val_0;
+  let a_h = fp_unbox_h(a);
+  let a_s = fp_unbox_s(a);
+  let b = ops.src_val_1;
+  let b_h = fp_unbox_h(b);
+  let b_s = fp_unbox_s(b);
+  let c = ops.src_val_2;
+  let c_h = fp_unbox_h(c);
+  let c_s = fp_unbox_s(c);
+  if fp_category_of(tag) != CatFpuFma then ErrFpuFma(Uncovered(tag))
+  else if not(fp_enabled(tag, ctx.enables.cur, ctx.enables.hs, ctx.enables.xlen))
+  then ErrFpuFma(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrFpuFma(f),
+    None() => match if fp_needs_rm(tag)
+                    then fp_select_rm(ops.word, ctx.fcsr.bits[7..5])
+                    else Some(0b000) {
+      None() => ErrFpuFma(IllegalInst()),
+      Some(rm) => {
+        let (flags, result) : (bits(5), bits(64)) = match tag {
+    TagFmaddH => { let (f, r) = riscv_f16MulAdd(rm, a_h, b_h, c_h); (f, fp_box_h(r)) },
+    TagFmsubH => { let (f, r) = riscv_f16MulAdd(rm, a_h, b_h, negate_H(c_h)); (f, fp_box_h(r)) },
+    TagFnmaddH => { let (f, r) = riscv_f16MulAdd(rm, negate_H(a_h), b_h, negate_H(c_h)); (f, fp_box_h(r)) },
+    TagFnmsubH => { let (f, r) = riscv_f16MulAdd(rm, negate_H(a_h), b_h, c_h); (f, fp_box_h(r)) },
+    TagFmaddS => { let (f, r) = riscv_f32MulAdd(rm, a_s, b_s, c_s); (f, fp_box_s(r)) },
+    TagFmsubS => { let (f, r) = riscv_f32MulAdd(rm, a_s, b_s, negate_S(c_s)); (f, fp_box_s(r)) },
+    TagFnmaddS => { let (f, r) = riscv_f32MulAdd(rm, negate_S(a_s), b_s, negate_S(c_s)); (f, fp_box_s(r)) },
+    TagFnmsubS => { let (f, r) = riscv_f32MulAdd(rm, negate_S(a_s), b_s, c_s); (f, fp_box_s(r)) },
+    TagFmaddD => { let (f, r) = riscv_f64MulAdd(rm, a, b, c); (f, r) },
+    TagFmsubD => { let (f, r) = riscv_f64MulAdd(rm, a, b, negate_D(c)); (f, r) },
+    TagFnmaddD => { let (f, r) = riscv_f64MulAdd(rm, negate_D(a), b, negate_D(c)); (f, r) },
+    TagFnmsubD => { let (f, r) = riscv_f64MulAdd(rm, negate_D(a), b, c); (f, r) },
+          _ => (zeros(), zeros())
+        };
+        accrue_fflags(flags);
+      dirty_fd_context();
+        OkFpuFma(struct { result_0 = result, flags = flags, delta = ctx })
+      }
+    }
+  }
+}
+
+$[nova {"category" = "FPU_COMPARE", "classes" = 15}]
+function compute_fpu_compare(tag : Tag, ops : FpuCompareOperands, ctx : SysState) -> FpuCompareOutcome = {
+  let a = ops.src_val_0;
+  let a_h = fp_unbox_h(a);
+  let a_s = fp_unbox_s(a);
+  let b = ops.src_val_1;
+  let b_h = fp_unbox_h(b);
+  let b_s = fp_unbox_s(b);
+  if fp_category_of(tag) != CatFpuCompare then ErrFpuCompare(Uncovered(tag))
+  else if not(fp_enabled(tag, ctx.enables.cur, ctx.enables.hs, ctx.enables.xlen))
+  then ErrFpuCompare(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrFpuCompare(f),
+    None() => match if fp_needs_rm(tag)
+                    then fp_select_rm(ops.word, ctx.fcsr.bits[7..5])
+                    else Some(0b000) {
+      None() => ErrFpuCompare(IllegalInst()),
+      Some(_) => {
+        let (flags, result) : (bits(5), bits(64)) = match tag {
+    TagFeqH => { let (f, r) = riscv_f16Eq(a_h, b_h); (f, zero_extend(bool_to_bit(r))) },
+    TagFltH => { let (f, r) = riscv_f16Lt(a_h, b_h); (f, zero_extend(bool_to_bit(r))) },
+    TagFleH => { let (f, r) = riscv_f16Le(a_h, b_h); (f, zero_extend(bool_to_bit(r))) },
+    TagFeqS => { let (f, r) = riscv_f32Eq(a_s, b_s); (f, zero_extend(bool_to_bit(r))) },
+    TagFltS => { let (f, r) = riscv_f32Lt(a_s, b_s); (f, zero_extend(bool_to_bit(r))) },
+    TagFleS => { let (f, r) = riscv_f32Le(a_s, b_s); (f, zero_extend(bool_to_bit(r))) },
+    TagFeqD => { let (f, r) = riscv_f64Eq(a, b); (f, zero_extend(bool_to_bit(r))) },
+    TagFltD => { let (f, r) = riscv_f64Lt(a, b); (f, zero_extend(bool_to_bit(r))) },
+    TagFleD => { let (f, r) = riscv_f64Le(a, b); (f, zero_extend(bool_to_bit(r))) },
+    TagFleqH => { let (f, r) = riscv_f16Le_quiet(a_h, b_h); (f, zero_extend(bool_to_bit(r))) },
+    TagFltqH => { let (f, r) = riscv_f16Lt_quiet(a_h, b_h); (f, zero_extend(bool_to_bit(r))) },
+    TagFleqS => { let (f, r) = riscv_f32Le_quiet(a_s, b_s); (f, zero_extend(bool_to_bit(r))) },
+    TagFltqS => { let (f, r) = riscv_f32Lt_quiet(a_s, b_s); (f, zero_extend(bool_to_bit(r))) },
+    TagFleqD => { let (f, r) = riscv_f64Le_quiet(a, b); (f, zero_extend(bool_to_bit(r))) },
+    TagFltqD => { let (f, r) = riscv_f64Lt_quiet(a, b); (f, zero_extend(bool_to_bit(r))) },
+          _ => (zeros(), zeros())
+        };
+        accrue_fflags(flags);
+        OkFpuCompare(struct { result_0 = result, flags = flags, delta = ctx })
+      }
+    }
+  }
+}
+
+$[nova {"category" = "FPU_FLOAT_TO_INT", "classes" = 20}]
+function compute_fpu_float_to_int(tag : Tag, ops : FpuFloatToIntOperands, ctx : SysState) -> FpuFloatToIntOutcome = {
+  let a = ops.src_val_0;
+  let a_h = fp_unbox_h(a);
+  let a_s = fp_unbox_s(a);
+  if fp_category_of(tag) != CatFpuFloatToInt then ErrFpuFloatToInt(Uncovered(tag))
+  else if not(fp_enabled(tag, ctx.enables.cur, ctx.enables.hs, ctx.enables.xlen))
+  then ErrFpuFloatToInt(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrFpuFloatToInt(f),
+    None() => match if fp_needs_rm(tag)
+                    then fp_select_rm(ops.word, ctx.fcsr.bits[7..5])
+                    else Some(0b000) {
+      None() => ErrFpuFloatToInt(IllegalInst()),
+      Some(rm) => {
+        let (flags, result) : (bits(5), bits(64)) = match tag {
+    TagFclassH => (zeros(), fp_class_h(a_h)),
+    TagFclassS => (zeros(), fp_class_s(a_s)),
+    TagFclassD => (zeros(), fp_class_d(a)),
+    TagFcvtWH => { let (f, r) = riscv_f16ToI32(rm, a_h); (f, sign_extend(r)) },
+    TagFcvtWuH => { let (f, r) = riscv_f16ToUi32(rm, a_h); (f, sign_extend(r)) },
+    TagFcvtLH => { let (f, r) = riscv_f16ToI64(rm, a_h); (f, r) },
+    TagFcvtLuH => { let (f, r) = riscv_f16ToUi64(rm, a_h); (f, r) },
+    TagFcvtWS => { let (f, r) = riscv_f32ToI32(rm, a_s); (f, sign_extend(r)) },
+    TagFcvtWuS => { let (f, r) = riscv_f32ToUi32(rm, a_s); (f, sign_extend(r)) },
+    TagFcvtLS => { let (f, r) = riscv_f32ToI64(rm, a_s); (f, r) },
+    TagFcvtLuS => { let (f, r) = riscv_f32ToUi64(rm, a_s); (f, r) },
+    TagFcvtWD => { let (f, r) = riscv_f64ToI32(rm, a); (f, sign_extend(r)) },
+    TagFcvtWuD => { let (f, r) = riscv_f64ToUi32(rm, a); (f, sign_extend(r)) },
+    TagFcvtLD => { let (f, r) = riscv_f64ToI64(rm, a); (f, r) },
+    TagFcvtLuD => { let (f, r) = riscv_f64ToUi64(rm, a); (f, r) },
+    TagFcvtmodWD => { let (f, r) = fcvtmod_helper(a); (f, sign_extend(r)) },
+    TagFmvXD => (zeros(), a),
+    TagFmvXH => (zeros(), sign_extend(a[15..0])),
+    TagFmvXW => (zeros(), sign_extend(a[31..0])),
+    TagFmvhXD => (zeros(), sign_extend(a[63..32])),
+          _ => (zeros(), zeros())
+        };
+        accrue_fflags(flags);
+        OkFpuFloatToInt(struct { result_0 = result, flags = flags, delta = ctx })
+      }
+    }
+  }
+}
+
+$[nova {"category" = "FPU_INT_TO_FLOAT", "classes" = 15}]
+function compute_fpu_int_to_float(tag : Tag, ops : FpuIntToFloatOperands, ctx : SysState) -> FpuIntToFloatOutcome = {
+  let a = ops.src_val_0;
+  let a_h = fp_unbox_h(a);
+  let a_s = fp_unbox_s(a);
+  if fp_category_of(tag) != CatFpuIntToFloat then ErrFpuIntToFloat(Uncovered(tag))
+  else if not(fp_enabled(tag, ctx.enables.cur, ctx.enables.hs, ctx.enables.xlen))
+  then ErrFpuIntToFloat(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrFpuIntToFloat(f),
+    None() => match if fp_needs_rm(tag)
+                    then fp_select_rm(ops.word, ctx.fcsr.bits[7..5])
+                    else Some(0b000) {
+      None() => ErrFpuIntToFloat(IllegalInst()),
+      Some(rm) => {
+        let (flags, result) : (bits(5), bits(64)) = match tag {
+    TagFcvtHW => { let (f, r) = riscv_i32ToF16(rm, a[31..0]); (f, fp_box_h(r)) },
+    TagFcvtHWu => { let (f, r) = riscv_ui32ToF16(rm, a[31..0]); (f, fp_box_h(r)) },
+    TagFcvtHL => { let (f, r) = riscv_i64ToF16(rm, a); (f, fp_box_h(r)) },
+    TagFcvtHLu => { let (f, r) = riscv_ui64ToF16(rm, a); (f, fp_box_h(r)) },
+    TagFcvtSW => { let (f, r) = riscv_i32ToF32(rm, a[31..0]); (f, fp_box_s(r)) },
+    TagFcvtSWu => { let (f, r) = riscv_ui32ToF32(rm, a[31..0]); (f, fp_box_s(r)) },
+    TagFcvtSL => { let (f, r) = riscv_i64ToF32(rm, a); (f, fp_box_s(r)) },
+    TagFcvtSLu => { let (f, r) = riscv_ui64ToF32(rm, a); (f, fp_box_s(r)) },
+    TagFcvtDW => { let (f, r) = riscv_i32ToF64(rm, a[31..0]); (f, r) },
+    TagFcvtDWu => { let (f, r) = riscv_ui32ToF64(rm, a[31..0]); (f, r) },
+    TagFcvtDL => { let (f, r) = riscv_i64ToF64(rm, a); (f, r) },
+    TagFcvtDLu => { let (f, r) = riscv_ui64ToF64(rm, a); (f, r) },
+    TagFmvDX => (zeros(), a),
+    TagFmvHX => (zeros(), fp_box_h(a[15..0])),
+    TagFmvWX => (zeros(), fp_box_s(a[31..0])),
+          _ => (zeros(), zeros())
+        };
+        accrue_fflags(flags);
+      dirty_fd_context();
+        OkFpuIntToFloat(struct { result_0 = result, flags = flags, delta = ctx })
+      }
+    }
+  }
+}
+
+$[nova {"category" = "FPU_FLI", "classes" = 3}]
+function compute_fpu_fli(tag : Tag, ops : FpuFliOperands, ctx : SysState) -> FpuFliOutcome = {
+  if fp_category_of(tag) != CatFpuFli then ErrFpuFli(Uncovered(tag))
+  else if not(fp_enabled(tag, ctx.enables.cur, ctx.enables.hs, ctx.enables.xlen))
+  then ErrFpuFli(IllegalInst())
+  else if ops.imm[63..5] != zeros() then ErrFpuFli(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrFpuFli(f),
+    None() => match if fp_needs_rm(tag)
+                    then fp_select_rm(ops.word, ctx.fcsr.bits[7..5])
+                    else Some(0b000) {
+      None() => ErrFpuFli(IllegalInst()),
+      Some(_) => {
+        let (flags, result) : (bits(5), bits(64)) = match tag {
+    TagFliD => (zeros(), fp_fli_d(ops.imm[4..0])),
+    TagFliH => (zeros(), fp_box_h(fp_fli_h(ops.imm[4..0]))),
+    TagFliS => (zeros(), fp_box_s(fp_fli_s(ops.imm[4..0]))),
+          _ => (zeros(), zeros())
+        };
+        accrue_fflags(flags);
+      dirty_fd_context();
+        OkFpuFli(struct { result_0 = result, flags = flags, delta = ctx })
       }
     }
   }

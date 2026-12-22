@@ -27,7 +27,7 @@ function mk_decoded(tag : Tag, category : Category, imm : bits(64),
                     rd : range(0, 31), is_compressed : bool) -> Decoded =
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = imm, rs1 = rs1, rs2 = rs2, rd = rd,
-           mem_size = zeros(), is_compressed = is_compressed,
+           mem_size = zeros(), is_compressed = is_compressed, rs3 = 0,
            aq = false, rl = false, tso = false }
 
 function mk_mem(tag : Tag, category : Category, imm : bits(64),
@@ -36,7 +36,7 @@ function mk_mem(tag : Tag, category : Category, imm : bits(64),
                 is_compressed : bool) -> Decoded =
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = imm, rs1 = rs1, rs2 = rs2, rd = rd,
-           mem_size = mem_size, is_compressed = is_compressed,
+           mem_size = mem_size, is_compressed = is_compressed, rs3 = 0,
            aq = false, rl = false, tso = false }
 
 function mk_mem_aqrl(tag : Tag, category : Category,
@@ -45,8 +45,31 @@ function mk_mem_aqrl(tag : Tag, category : Category,
                      aq : bool, rl : bool) -> Decoded =
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = zeros(), rs1 = rs1, rs2 = rs2, rd = rd,
-           mem_size = mem_size, is_compressed = false,
+           mem_size = mem_size, is_compressed = false, rs3 = 0,
            aq = aq, rl = rl, tso = false }
+
+
+/* FP decode: imm carries the rm field (zero-extended) where the
+   encoding has one, the fli constant index for FLI_*, else zero;
+   rs3 is the FMA third source. Register slots are freg numbers
+   for FP sources/destinations, xreg numbers where the encoding
+   names an integer register. */
+function mk_fpu(tag : Tag, category : Category, imm : bits(64),
+                rs1 : range(0, 31), rs2 : range(0, 31),
+                rd : range(0, 31)) -> Decoded =
+  struct { tag = tag, category = category, status = DecodeAdmitted,
+           imm = imm, rs1 = rs1, rs2 = rs2, rd = rd, rs3 = 0,
+           mem_size = zeros(), is_compressed = false,
+           aq = false, rl = false, tso = false }
+
+function mk_fma(tag : Tag, rm : rounding_mode,
+                rs1 : range(0, 31), rs2 : range(0, 31),
+                rs3 : range(0, 31), rd : range(0, 31)) -> Decoded =
+  struct { tag = tag, category = CatFpuFma, status = DecodeAdmitted,
+           imm = zero_extend(encdec_rounding_mode(rm)),
+           rs1 = rs1, rs2 = rs2, rd = rd, rs3 = rs3,
+           mem_size = zeros(), is_compressed = false,
+           aq = false, rl = false, tso = false }
 
 function width_bits(w : int) -> bits(8) = match w {
   1 => 0x01, 2 => 0x02, 4 => 0x04, 8 => 0x08, _ => 0x00
@@ -104,14 +127,14 @@ function non_admitted(is_compressed : bool) -> Decoded =
   struct { tag = TagUnknown, category = CatUnknown,
            status = DecodeNonAdmitted, imm = zeros(),
            rs1 = 0, rs2 = 0, rd = 0, mem_size = zeros(),
-           is_compressed = is_compressed,
+           is_compressed = is_compressed, rs3 = 0,
            aq = false, rl = false, tso = false }
 
 function illegal_decoded(is_compressed : bool) -> Decoded =
   struct { tag = TagUnknown, category = CatUnknown,
            status = DecodeIllegal, imm = zeros(),
            rs1 = 0, rs2 = 0, rd = 0, mem_size = zeros(),
-           is_compressed = is_compressed,
+           is_compressed = is_compressed, rs3 = 0,
            aq = false, rl = false, tso = false }
 
 function snapshot_compressed(half : bits(16)) -> Decoded =
@@ -494,13 +517,13 @@ function snapshot_word(word : bits(32)) -> Decoded =
       status = DecodeAdmitted,
       imm = zero_extend(fm @ pred @ succ),
       rs1 = regidx_num(rs1), rs2 = 0, rd = regidx_num(rd),
-      mem_size = zeros(), is_compressed = false,
+      mem_size = zeros(), is_compressed = false, rs3 = 0,
       aq = false, rl = false, tso = false },
     FENCE_TSO() => struct {
       tag = TagFence, category = CatSystemFence,
       status = DecodeAdmitted, imm = zero_extend(0x833),
       rs1 = 0, rs2 = 0, rd = 0, mem_size = zeros(),
-      is_compressed = false, aq = false, rl = false, tso = true },
+      is_compressed = false, rs3 = 0, aq = false, rl = false, tso = true },
     FENCEI(imm, rs1, rd) => mk_decoded(TagFenceI, CatSystemFenceI,
       sign_extend(imm), regidx_num(rs1), 0, regidx_num(rd), false),
     ECALL() => mk_decoded(TagEcall, CatSystemPriv, zeros(), 0, 0, 0, false),
@@ -524,11 +547,140 @@ function snapshot_word(word : bits(32)) -> Decoded =
       zeros(), 0, 0, 0, false),
     SFENCE_INVAL_IR() => mk_decoded(TagSfenceInvalIr, CatSystemPriv,
       zeros(), 0, 0, 0, false),
+    F_MADD_TYPE_S(rs3, rs2, rs1, rm, rd, op) => mk_fma(
+      match op { FMADD_S => TagFmaddS, FMSUB_S => TagFmsubS, FNMSUB_S => TagFnmsubS, FNMADD_S => TagFnmaddS }, rm,
+      fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rs3), fregidx_num(rd)),
+    F_BIN_RM_TYPE_S(rs2, rs1, rm, rd, op) => mk_fpu(
+      match op { FADD_S => TagFaddS, FSUB_S => TagFsubS, FMUL_S => TagFmulS, FDIV_S => TagFdivS }, CatFpuRr,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    F_BIN_TYPE_F_S(rs2, rs1, rd, op) => mk_fpu(
+      match op { FSGNJ_S => TagFsgnjS, FSGNJN_S => TagFsgnjnS, FSGNJX_S => TagFsgnjxS, FMIN_S => TagFminS, FMAX_S => TagFmaxS }, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    F_BIN_TYPE_X_S(rs2, rs1, rd, op) => mk_fpu(
+      match op { FEQ_S => TagFeqS, FLT_S => TagFltS, FLE_S => TagFleS }, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    F_UN_RM_FF_TYPE_S(rs1, rm, rd, op) => mk_fpu(
+      match op { FSQRT_S => TagFsqrtS }, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    F_UN_RM_FX_TYPE_S(rs1, rm, rd, op) => mk_fpu(
+      match op { FCVT_W_S => TagFcvtWS, FCVT_WU_S => TagFcvtWuS, FCVT_L_S => TagFcvtLS, FCVT_LU_S => TagFcvtLuS }, CatFpuFloatToInt,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, regidx_num(rd)),
+    F_UN_RM_XF_TYPE_S(rs1, rm, rd, op) => mk_fpu(
+      match op { FCVT_S_W => TagFcvtSW, FCVT_S_WU => TagFcvtSWu, FCVT_S_L => TagFcvtSL, FCVT_S_LU => TagFcvtSLu }, CatFpuIntToFloat,
+      zero_extend(encdec_rounding_mode(rm)), regidx_num(rs1), 0, fregidx_num(rd)),
+    F_UN_TYPE_X_S(rs1, rd, op) => mk_fpu(
+      match op { FCLASS_S => TagFclassS, FMV_X_W => TagFmvXW }, CatFpuFloatToInt,
+      zeros(), fregidx_num(rs1), 0, regidx_num(rd)),
+    F_UN_TYPE_F_S(rs1, rd, op) => mk_fpu(
+      match op { FMV_W_X => TagFmvWX }, CatFpuIntToFloat,
+      zeros(), regidx_num(rs1), 0, fregidx_num(rd)),
+    F_MADD_TYPE_D(rs3, rs2, rs1, rm, rd, op) => mk_fma(
+      match op { FMADD_D => TagFmaddD, FMSUB_D => TagFmsubD, FNMSUB_D => TagFnmsubD, FNMADD_D => TagFnmaddD }, rm,
+      fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rs3), fregidx_num(rd)),
+    F_BIN_RM_TYPE_D(rs2, rs1, rm, rd, op) => mk_fpu(
+      match op { FADD_D => TagFaddD, FSUB_D => TagFsubD, FMUL_D => TagFmulD, FDIV_D => TagFdivD }, CatFpuRr,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    F_BIN_F_TYPE_D(rs2, rs1, rd, op) => mk_fpu(
+      match op { FSGNJ_D => TagFsgnjD, FSGNJN_D => TagFsgnjnD, FSGNJX_D => TagFsgnjxD, FMIN_D => TagFminD, FMAX_D => TagFmaxD }, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    F_BIN_X_TYPE_D(rs2, rs1, rd, op) => mk_fpu(
+      match op { FEQ_D => TagFeqD, FLT_D => TagFltD, FLE_D => TagFleD }, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    F_UN_RM_FF_TYPE_D(rs1, rm, rd, op) => mk_fpu(
+      match op { FSQRT_D => TagFsqrtD, FCVT_S_D => TagFcvtSD, FCVT_D_S => TagFcvtDS }, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    F_UN_RM_FX_TYPE_D(rs1, rm, rd, op) => mk_fpu(
+      match op { FCVT_W_D => TagFcvtWD, FCVT_WU_D => TagFcvtWuD, FCVT_L_D => TagFcvtLD, FCVT_LU_D => TagFcvtLuD }, CatFpuFloatToInt,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, regidx_num(rd)),
+    F_UN_RM_XF_TYPE_D(rs1, rm, rd, op) => mk_fpu(
+      match op { FCVT_D_W => TagFcvtDW, FCVT_D_WU => TagFcvtDWu, FCVT_D_L => TagFcvtDL, FCVT_D_LU => TagFcvtDLu }, CatFpuIntToFloat,
+      zero_extend(encdec_rounding_mode(rm)), regidx_num(rs1), 0, fregidx_num(rd)),
+    F_UN_X_TYPE_D(rs1, rd, op) => mk_fpu(
+      match op { FCLASS_D => TagFclassD, FMV_X_D => TagFmvXD }, CatFpuFloatToInt,
+      zeros(), fregidx_num(rs1), 0, regidx_num(rd)),
+    F_UN_F_TYPE_D(rs1, rd, op) => mk_fpu(
+      match op { FMV_D_X => TagFmvDX }, CatFpuIntToFloat,
+      zeros(), regidx_num(rs1), 0, fregidx_num(rd)),
+    F_MADD_TYPE_H(rs3, rs2, rs1, rm, rd, op) => mk_fma(
+      match op { FMADD_H => TagFmaddH, FMSUB_H => TagFmsubH, FNMSUB_H => TagFnmsubH, FNMADD_H => TagFnmaddH }, rm,
+      fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rs3), fregidx_num(rd)),
+    F_BIN_RM_TYPE_H(rs2, rs1, rm, rd, op) => mk_fpu(
+      match op { FADD_H => TagFaddH, FSUB_H => TagFsubH, FMUL_H => TagFmulH, FDIV_H => TagFdivH }, CatFpuRr,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    F_BIN_F_TYPE_H(rs2, rs1, rd, op) => mk_fpu(
+      match op { FSGNJ_H => TagFsgnjH, FSGNJN_H => TagFsgnjnH, FSGNJX_H => TagFsgnjxH, FMIN_H => TagFminH, FMAX_H => TagFmaxH }, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    F_BIN_X_TYPE_H(rs2, rs1, rd, op) => mk_fpu(
+      match op { FEQ_H => TagFeqH, FLT_H => TagFltH, FLE_H => TagFleH }, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    F_UN_RM_FF_TYPE_H(rs1, rm, rd, op) => mk_fpu(
+      match op { FSQRT_H => TagFsqrtH, FCVT_H_S => TagFcvtHS, FCVT_H_D => TagFcvtHD, FCVT_S_H => TagFcvtSH, FCVT_D_H => TagFcvtDH }, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    F_UN_RM_FX_TYPE_H(rs1, rm, rd, op) => mk_fpu(
+      match op { FCVT_W_H => TagFcvtWH, FCVT_WU_H => TagFcvtWuH, FCVT_L_H => TagFcvtLH, FCVT_LU_H => TagFcvtLuH }, CatFpuFloatToInt,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, regidx_num(rd)),
+    F_UN_RM_XF_TYPE_H(rs1, rm, rd, op) => mk_fpu(
+      match op { FCVT_H_W => TagFcvtHW, FCVT_H_WU => TagFcvtHWu, FCVT_H_L => TagFcvtHL, FCVT_H_LU => TagFcvtHLu }, CatFpuIntToFloat,
+      zero_extend(encdec_rounding_mode(rm)), regidx_num(rs1), 0, fregidx_num(rd)),
+    F_UN_X_TYPE_H(rs1, rd, op) => mk_fpu(
+      match op { FCLASS_H => TagFclassH, FMV_X_H => TagFmvXH }, CatFpuFloatToInt,
+      zeros(), fregidx_num(rs1), 0, regidx_num(rd)),
+    F_UN_F_TYPE_H(rs1, rd, op) => mk_fpu(
+      match op { FMV_H_X => TagFmvHX }, CatFpuIntToFloat,
+      zeros(), regidx_num(rs1), 0, fregidx_num(rd)),
+    FLI_H(constantidx, rd) => mk_fpu(TagFliH, CatFpuFli,
+      zero_extend(constantidx), 0, 0, fregidx_num(rd)),
+    FMINM_H(rs2, rs1, rd) => mk_fpu(TagFminmH, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    FMAXM_H(rs2, rs1, rd) => mk_fpu(TagFmaxmH, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    FROUND_H(rs1, rm, rd) => mk_fpu(TagFroundH, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    FROUNDNX_H(rs1, rm, rd) => mk_fpu(TagFroundnxH, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    FLEQ_H(rs2, rs1, rd) => mk_fpu(TagFleqH, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    FLTQ_H(rs2, rs1, rd) => mk_fpu(TagFltqH, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    FLI_S(constantidx, rd) => mk_fpu(TagFliS, CatFpuFli,
+      zero_extend(constantidx), 0, 0, fregidx_num(rd)),
+    FMINM_S(rs2, rs1, rd) => mk_fpu(TagFminmS, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    FMAXM_S(rs2, rs1, rd) => mk_fpu(TagFmaxmS, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    FROUND_S(rs1, rm, rd) => mk_fpu(TagFroundS, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    FROUNDNX_S(rs1, rm, rd) => mk_fpu(TagFroundnxS, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    FLEQ_S(rs2, rs1, rd) => mk_fpu(TagFleqS, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    FLTQ_S(rs2, rs1, rd) => mk_fpu(TagFltqS, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    FLI_D(constantidx, rd) => mk_fpu(TagFliD, CatFpuFli,
+      zero_extend(constantidx), 0, 0, fregidx_num(rd)),
+    FMINM_D(rs2, rs1, rd) => mk_fpu(TagFminmD, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    FMAXM_D(rs2, rs1, rd) => mk_fpu(TagFmaxmD, CatFpuRr,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), fregidx_num(rd)),
+    FROUND_D(rs1, rm, rd) => mk_fpu(TagFroundD, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    FROUNDNX_D(rs1, rm, rd) => mk_fpu(TagFroundnxD, CatFpuRi,
+      zero_extend(encdec_rounding_mode(rm)), fregidx_num(rs1), 0, fregidx_num(rd)),
+    FLEQ_D(rs2, rs1, rd) => mk_fpu(TagFleqD, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    FLTQ_D(rs2, rs1, rd) => mk_fpu(TagFltqD, CatFpuCompare,
+      zeros(), fregidx_num(rs1), fregidx_num(rs2), regidx_num(rd)),
+    FMVH_X_D(rs1, rd) => mk_fpu(TagFmvhXD, CatFpuFloatToInt,
+      zeros(), fregidx_num(rs1), 0, regidx_num(rd)),
+    FMVP_D_X(rs2, rs1, rd) => mk_fpu(TagFmvpDX, CatFpuRr,
+      zeros(), regidx_num(rs1), regidx_num(rs2), fregidx_num(rd)),
+    FCVTMOD_W_D(rs1, rd) => mk_fpu(TagFcvtmodWD, CatFpuFloatToInt,
+      zeros(), fregidx_num(rs1), 0, regidx_num(rd)),
     ILLEGAL(_) => illegal_decoded(false),
     _ => non_admitted(false)
   }
 
-$[nova {"category" = "DECODE", "classes" = 269}]
+$[nova {"category" = "DECODE", "classes" = 383}]
 function decode_snapshot(word : bits(32), rv_type : bits(8),
                          enable_zcd : bool, enables : Enables) -> Decoded =
   if word[1..0] != 0b11
@@ -631,7 +783,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
     }
   }
 
-$[nova {"category" = "DECODE", "classes" = 269}]
+$[nova {"category" = "DECODE", "classes" = 383}]
 function decode(word : bits(32), rv_type : bits(8),
                 enable_zcd : bool) -> Decoded =
   decode_snapshot(word, rv_type, enable_zcd,
