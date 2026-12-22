@@ -1,1 +1,3 @@
 /target
+_build/
+sail_smt_cache

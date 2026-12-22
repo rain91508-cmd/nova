@@ -1,0 +1,5600 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "base": {
+      "type": "object",
+      "properties": {
+        "E": { "type": "boolean" },
+        "envcfg": {
+          "type": "object",
+          "properties": {
+            "henvcfg_legal_cbie": {
+              "description": "core/platform_config.sail:186.39-186.76",
+              "type": "string",
+              "enum": [
+                "CBIE_AllowFlush", "CBIE_AllowFlushAndInval",
+                "CBIE_AllowInval", "CBIE_None"
+              ]
+            },
+            "menvcfg_legal_cbie": {
+              "description": "core/platform_config.sail:184.39-184.76",
+              "type": "string",
+              "enum": [
+                "CBIE_AllowFlush", "CBIE_AllowFlushAndInval",
+                "CBIE_AllowInval", "CBIE_None"
+              ]
+            },
+            "senvcfg_legal_cbie": {
+              "description": "core/platform_config.sail:185.39-185.76",
+              "type": "string",
+              "enum": [
+                "CBIE_AllowFlush", "CBIE_AllowFlushAndInval",
+                "CBIE_AllowInval", "CBIE_None"
+              ]
+            }
+          },
+          "required": [
+            "henvcfg_legal_cbie", "menvcfg_legal_cbie", "senvcfg_legal_cbie"
+          ]
+        },
+        "hcounteren_writable_bits": {
+          "description": "core/sys_regs.sail:943.46-943.82",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "type": "boolean" },
+              "minItems": 32,
+              "maxItems": 32
+            },
+            {
+              "type": "object",
+              "properties": {
+                "len": { "type": "integer", "const": 32 },
+                "value": {
+                  "oneOf": [
+                    { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                    { "type": "string", "pattern": "^0b[0-1_]+$" },
+                    { "type": "string", "pattern": "^[0-9_]+$" }
+                  ]
+                }
+              },
+              "required": [ "len", "value" ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "hpmcounter_increments_in_self_hpmevent_write": {
+          "description": "core/platform_config.sail:172.63-172.119",
+          "type": "boolean"
+        },
+        "hpmcounter_width_bits": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "hpmevent_width_bits": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "mcounteren_writable_bits": {
+          "description": "core/sys_regs.sail:956.46-956.82",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "type": "boolean" },
+              "minItems": 32,
+              "maxItems": 32
+            },
+            {
+              "type": "object",
+              "properties": {
+                "len": { "type": "integer", "const": 32 },
+                "value": {
+                  "oneOf": [
+                    { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                    { "type": "string", "pattern": "^0b[0-1_]+$" },
+                    { "type": "string", "pattern": "^[0-9_]+$" }
+                  ]
+                }
+              },
+              "required": [ "len", "value" ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "mcountinhibit": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:17.37-17.72",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1201.57-1201.92",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:997.6-997.41",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "writable_bits": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:18.50-18.89",
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": { "type": "boolean" },
+                      "minItems": 32,
+                      "maxItems": 32
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "len": { "type": "integer", "const": 32 },
+                        "value": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^0x[0-9a-fA-F_]+$"
+                            },
+                            { "type": "string", "pattern": "^0b[0-1_]+$" },
+                            { "type": "string", "pattern": "^[0-9_]+$" }
+                          ]
+                        }
+                      },
+                      "required": [ "len", "value" ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                {
+                  "description": "postlude/validate_config.sail:998.42-998.81",
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": { "type": "boolean" },
+                      "minItems": 32,
+                      "maxItems": 32
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "len": { "type": "integer", "const": 32 },
+                        "value": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^0x[0-9a-fA-F_]+$"
+                            },
+                            { "type": "string", "pattern": "^0b[0-1_]+$" },
+                            { "type": "string", "pattern": "^[0-9_]+$" }
+                          ]
+                        }
+                      },
+                      "required": [ "len", "value" ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "required": [ "supported", "writable_bits" ]
+        },
+        "medeleg": {
+          "type": "object",
+          "properties": {
+            "delegatable_bits": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:38.47-38.83",
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": { "type": "boolean" },
+                      "minItems": 64,
+                      "maxItems": 64
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "len": { "type": "integer", "const": 64 },
+                        "value": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^0x[0-9a-fA-F_]+$"
+                            },
+                            { "type": "string", "pattern": "^0b[0-1_]+$" },
+                            { "type": "string", "pattern": "^[0-9_]+$" }
+                          ]
+                        }
+                      },
+                      "required": [ "len", "value" ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                {
+                  "description": "postlude/validate_config.sail:1230.36-1230.72",
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": { "type": "boolean" },
+                      "minItems": 64,
+                      "maxItems": 64
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "len": { "type": "integer", "const": 64 },
+                        "value": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^0x[0-9a-fA-F_]+$"
+                            },
+                            { "type": "string", "pattern": "^0b[0-1_]+$" },
+                            { "type": "string", "pattern": "^[0-9_]+$" }
+                          ]
+                        }
+                      },
+                      "required": [ "len", "value" ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                {
+                  "description": "postlude/validate_config.sail:1298.34-1298.70",
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": { "type": "boolean" },
+                      "minItems": 64,
+                      "maxItems": 64
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "len": { "type": "integer", "const": 64 },
+                        "value": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^0x[0-9a-fA-F_]+$"
+                            },
+                            { "type": "string", "pattern": "^0b[0-1_]+$" },
+                            { "type": "string", "pattern": "^[0-9_]+$" }
+                          ]
+                        }
+                      },
+                      "required": [ "len", "value" ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "required": [ "delegatable_bits" ]
+        },
+        "mideleg": {
+          "type": "object",
+          "properties": {
+            "delegatable_bits": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:39.47-39.83",
+                  "type": "object",
+                  "properties": {
+                    "len": { "type": "string", "const": "xlen" },
+                    "value": {
+                      "oneOf": [
+                        { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                        { "type": "string", "pattern": "^0b[0-1_]+$" },
+                        { "type": "string", "pattern": "^[0-9_]+$" }
+                      ]
+                    }
+                  },
+                  "required": [ "len", "value" ],
+                  "additionalProperties": false
+                },
+                {
+                  "description": "postlude/validate_config.sail:1320.38-1320.74",
+                  "type": "object",
+                  "properties": {
+                    "len": { "type": "string", "const": "xlen" },
+                    "value": {
+                      "oneOf": [
+                        { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                        { "type": "string", "pattern": "^0b[0-1_]+$" },
+                        { "type": "string", "pattern": "^[0-9_]+$" }
+                      ]
+                    }
+                  },
+                  "required": [ "len", "value" ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "read_only_one_bits": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:42.49-42.87",
+                  "type": "object",
+                  "properties": {
+                    "len": { "type": "string", "const": "xlen" },
+                    "value": {
+                      "oneOf": [
+                        { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                        { "type": "string", "pattern": "^0b[0-1_]+$" },
+                        { "type": "string", "pattern": "^[0-9_]+$" }
+                      ]
+                    }
+                  },
+                  "required": [ "len", "value" ],
+                  "additionalProperties": false
+                },
+                {
+                  "description": "postlude/validate_config.sail:1328.40-1328.78",
+                  "type": "object",
+                  "properties": {
+                    "len": { "type": "string", "const": "xlen" },
+                    "value": {
+                      "oneOf": [
+                        { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                        { "type": "string", "pattern": "^0b[0-1_]+$" },
+                        { "type": "string", "pattern": "^[0-9_]+$" }
+                      ]
+                    }
+                  },
+                  "required": [ "len", "value" ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "required": [ "delegatable_bits", "read_only_one_bits" ]
+        },
+        "misa": {
+          "type": "object",
+          "properties": {
+            "has_non_standard_extensions": {
+              "description": "core/platform_config.sail:14.46-14.90",
+              "type": "boolean"
+            },
+            "implemented": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:12.34-12.62",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:59.9-59.37",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "has_non_standard_extensions", "implemented" ]
+        },
+        "mstatus": {
+          "type": "object",
+          "properties": {
+            "fs_legal_states": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:157.47-157.82",
+                  "type": "string",
+                  "enum": [
+                    "ExtContext_FourState", "ExtContext_Off",
+                    "ExtContext_TwoState"
+                  ]
+                },
+                {
+                  "description": "postlude/validate_config.sail:1467.36-1467.71",
+                  "type": "string",
+                  "enum": [
+                    "ExtContext_FourState", "ExtContext_Off",
+                    "ExtContext_TwoState"
+                  ]
+                }
+              ]
+            },
+            "vs_legal_states": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:158.47-158.82",
+                  "type": "string",
+                  "enum": [
+                    "ExtContext_FourState", "ExtContext_Off",
+                    "ExtContext_TwoState"
+                  ]
+                },
+                {
+                  "description": "postlude/validate_config.sail:1485.36-1485.71",
+                  "type": "string",
+                  "enum": [
+                    "ExtContext_FourState", "ExtContext_Off",
+                    "ExtContext_TwoState"
+                  ]
+                }
+              ]
+            }
+          },
+          "required": [ "fs_legal_states", "vs_legal_states" ]
+        },
+        "mtvec": {
+          "type": "object",
+          "properties": {
+            "direct": {
+              "type": "object",
+              "properties": {
+                "base_alignment": {
+                  "description": "core/platform_config.sail:32.62-32.101",
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 24
+                },
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:21.46-21.80",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:21.9-21.43",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "base_alignment", "supported" ]
+            },
+            "vectored": {
+              "type": "object",
+              "properties": {
+                "base_alignment": {
+                  "description": "core/platform_config.sail:33.62-33.103",
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 24
+                },
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:22.48-22.84",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:21.58-21.94",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "base_alignment", "supported" ]
+            }
+          },
+          "required": [ "direct", "vectored" ]
+        },
+        "privileged_isa_version": {
+          "description": "core/isa_version.sail:50.48-50.82",
+          "type": "string",
+          "enum": [
+            "Privileged_ISA_1_11", "Privileged_ISA_1_12",
+            "Privileged_ISA_1_13"
+          ]
+        },
+        "reserved_behavior": {
+          "type": "object",
+          "properties": {
+            "amocas_odd_register": {
+              "description": "core/platform_config.sail:325.80-325.129",
+              "type": "string",
+              "enum": [ "AMOCAS_Fatal", "AMOCAS_Illegal" ]
+            },
+            "fcsr_rm": {
+              "description": "core/platform_config.sail:326.57-326.94",
+              "type": "string",
+              "enum": [ "Fcsr_RM_Fatal", "Fcsr_RM_Illegal" ]
+            },
+            "illegal_privilege": {
+              "description": "core/platform_config.sail:330.77-330.124",
+              "type": "string",
+              "enum": [ "IllegalPriv_Ignore", "IllegalPriv_Lowest" ]
+            },
+            "pmpcfg_write_only": {
+              "description": "core/platform_config.sail:327.70-327.117",
+              "type": "string",
+              "enum": [ "PMP_ClearPermissions", "PMP_Fatal", "PMP_Ignore" ]
+            },
+            "rv32zdinx_odd_register": {
+              "description": "core/platform_config.sail:331.86-331.138",
+              "type": "string",
+              "enum": [ "Zdinx_Fatal", "Zdinx_Illegal" ]
+            },
+            "xenvcfg_cbie": {
+              "description": "core/platform_config.sail:328.67-328.109",
+              "type": "string",
+              "enum": [
+                "Xenvcfg_ClearPermissions", "Xenvcfg_Fatal", "Xenvcfg_Ignore"
+              ]
+            },
+            "xtvec_mode": {
+              "description": "core/platform_config.sail:329.63-329.103",
+              "type": "string",
+              "enum": [ "Xtvec_Fatal", "Xtvec_Ignore" ]
+            }
+          },
+          "required": [
+            "amocas_odd_register", "fcsr_rm", "illegal_privilege",
+            "pmpcfg_write_only", "rv32zdinx_odd_register", "xenvcfg_cbie",
+            "xtvec_mode"
+          ]
+        },
+        "scounteren_writable_bits": {
+          "description": "core/sys_regs.sail:930.46-930.82",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "type": "boolean" },
+              "minItems": 32,
+              "maxItems": 32
+            },
+            {
+              "type": "object",
+              "properties": {
+                "len": { "type": "integer", "const": 32 },
+                "value": {
+                  "oneOf": [
+                    { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                    { "type": "string", "pattern": "^0b[0-1_]+$" },
+                    { "type": "string", "pattern": "^[0-9_]+$" }
+                  ]
+                }
+              },
+              "required": [ "len", "value" ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "stvec": {
+          "type": "object",
+          "properties": {
+            "direct": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:24.46-24.80",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:26.50-26.84",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:968.11-968.45",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "supported" ]
+            },
+            "vectored": {
+              "type": "object",
+              "properties": {
+                "base_alignment": {
+                  "description": "core/platform_config.sail:34.62-34.103",
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 24
+                },
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:25.48-25.84",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:26.99-26.135",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "base_alignment", "supported" ]
+            }
+          },
+          "required": [ "direct", "vectored" ]
+        },
+        "vstvec": {
+          "type": "object",
+          "properties": {
+            "direct": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:27.47-27.82",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:31.50-31.85",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1123.11-1123.46",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "supported" ]
+            },
+            "vectored": {
+              "type": "object",
+              "properties": {
+                "base_alignment": {
+                  "description": "core/platform_config.sail:35.63-35.105",
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 24
+                },
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:28.49-28.86",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:31.100-31.137",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "base_alignment", "supported" ]
+            }
+          },
+          "required": [ "direct", "vectored" ]
+        },
+        "writable_fiom": {
+          "description": "core/sys_regs.sail:86.38-86.63",
+          "type": "boolean"
+        },
+        "writable_hpm_counters": {
+          "description": "core/sys_regs.sail:123.43-123.76",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "type": "boolean" },
+              "minItems": 32,
+              "maxItems": 32
+            },
+            {
+              "type": "object",
+              "properties": {
+                "len": { "type": "integer", "const": 32 },
+                "value": {
+                  "oneOf": [
+                    { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                    { "type": "string", "pattern": "^0b[0-1_]+$" },
+                    { "type": "string", "pattern": "^[0-9_]+$" }
+                  ]
+                }
+              },
+              "required": [ "len", "value" ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "xlen": {
+          "anyOf": [
+            { "type": "integer", "const": 32 },
+            { "type": "integer", "const": 64 }
+          ]
+        },
+        "xtval_nonzero": {
+          "type": "object",
+          "properties": {
+            "fetch_access_fault": {
+              "description": "core/platform_config.sail:232.45-232.89",
+              "type": "boolean"
+            },
+            "fetch_address_misaligned": {
+              "description": "core/platform_config.sail:231.43-231.93",
+              "type": "boolean"
+            },
+            "fetch_guest_page_fault": {
+              "description": "core/platform_config.sail:234.49-234.97",
+              "type": "boolean"
+            },
+            "fetch_page_fault": {
+              "description": "core/platform_config.sail:233.43-233.85",
+              "type": "boolean"
+            },
+            "hardware_breakpoint": {
+              "description": "core/platform_config.sail:222.46-222.91",
+              "type": "boolean"
+            },
+            "hardware_error": {
+              "description": "core/platform_config.sail:235.51-235.91",
+              "type": "boolean"
+            },
+            "illegal_instruction": {
+              "description": "core/platform_config.sail:219.46-219.91",
+              "type": "boolean"
+            },
+            "load_access_fault": {
+              "description": "core/platform_config.sail:224.44-224.87",
+              "type": "boolean"
+            },
+            "load_address_misaligned": {
+              "description": "core/platform_config.sail:223.42-223.91",
+              "type": "boolean"
+            },
+            "load_guest_page_fault": {
+              "description": "core/platform_config.sail:226.48-226.95",
+              "type": "boolean"
+            },
+            "load_page_fault": {
+              "description": "core/platform_config.sail:225.42-225.83",
+              "type": "boolean"
+            },
+            "reserved_exceptions": {
+              "description": "core/platform_config.sail:236.45-236.90",
+              "type": "boolean"
+            },
+            "samo_access_fault": {
+              "description": "core/platform_config.sail:228.44-228.87",
+              "type": "boolean"
+            },
+            "samo_address_misaligned": {
+              "description": "core/platform_config.sail:227.42-227.91",
+              "type": "boolean"
+            },
+            "samo_guest_page_fault": {
+              "description": "core/platform_config.sail:230.48-230.95",
+              "type": "boolean"
+            },
+            "samo_page_fault": {
+              "description": "core/platform_config.sail:229.42-229.83",
+              "type": "boolean"
+            },
+            "software_breakpoint": {
+              "description": "core/platform_config.sail:221.46-221.91",
+              "type": "boolean"
+            },
+            "virtual_instruction": {
+              "description": "core/platform_config.sail:220.46-220.91",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "fetch_access_fault", "fetch_address_misaligned",
+            "fetch_guest_page_fault", "fetch_page_fault",
+            "hardware_breakpoint", "hardware_error", "illegal_instruction",
+            "load_access_fault", "load_address_misaligned",
+            "load_guest_page_fault", "load_page_fault",
+            "reserved_exceptions", "samo_access_fault",
+            "samo_address_misaligned", "samo_guest_page_fault",
+            "samo_page_fault", "software_breakpoint", "virtual_instruction"
+          ]
+        }
+      },
+      "required": [
+        "E", "envcfg", "hcounteren_writable_bits",
+        "hpmcounter_increments_in_self_hpmevent_write",
+        "hpmcounter_width_bits", "hpmevent_width_bits",
+        "mcounteren_writable_bits", "mcountinhibit", "medeleg", "mideleg",
+        "misa", "mstatus", "mtvec", "privileged_isa_version",
+        "reserved_behavior", "scounteren_writable_bits", "stvec", "vstvec",
+        "writable_fiom", "writable_hpm_counters", "xlen", "xtval_nonzero"
+      ]
+    },
+    "extensions": {
+      "type": "object",
+      "properties": {
+        "A": {
+          "type": "object",
+          "properties": {
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:137.43-137.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:60.59-60.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:214.126-214.155",
+                  "type": "boolean"
+                },
+                {
+                  "description": "core/extensions.sail:211.125-211.154",
+                  "type": "boolean"
+                },
+                {
+                  "description": "core/extensions.sail:41.38-41.67",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:899.193-899.222",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:858.103-858.132",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:854.100-854.129",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:850.100-850.129",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1281.7-1281.36",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "mutable_misa", "supported" ]
+        },
+        "B": {
+          "type": "object",
+          "properties": {
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:138.43-138.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:61.59-61.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "description": "core/extensions.sail:55.38-55.67",
+              "type": "boolean"
+            }
+          },
+          "required": [ "mutable_misa", "supported" ]
+        },
+        "C": {
+          "type": "object",
+          "properties": {
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:139.43-139.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:62.59-62.91",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "mutable_misa" ]
+        },
+        "D": {
+          "type": "object",
+          "properties": {
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:142.54-142.86",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:81.6-81.38",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:75.33-75.65",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:63.59-63.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": { "type": "boolean" }
+          },
+          "required": [ "mutable_misa", "supported" ]
+        },
+        "F": {
+          "type": "object",
+          "properties": {
+            "fflags_dirty_policy": {
+              "description": "core/platform_config.sail:344.46-344.85",
+              "type": "string",
+              "enum": [
+                "Fflags_Dirty_Flag", "Fflags_Dirty_Instruction",
+                "Fflags_Dirty_Precise"
+              ]
+            },
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:141.43-141.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:74.6-74.38",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:64.59-64.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:45.38-45.67",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:329.48-329.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:866.6-866.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:804.9-804.38",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:800.6-800.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:796.39-796.68",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1473.13-1473.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "fflags_dirty_policy", "mutable_misa", "supported" ]
+        },
+        "H": {
+          "type": "object",
+          "properties": {
+            "geilen": { "type": "integer" },
+            "guest_page_fault_writes_htval": {
+              "description": "core/sys_regs.sail:117.47-117.96",
+              "type": "boolean"
+            },
+            "hedeleg_zero_writable": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:46.40-46.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1376.9-1376.50",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "hgatp_modes": {
+              "type": "object",
+              "properties": {
+                "Sv32x4": {
+                  "description": "core/sys_regs.sail:91.40-91.78",
+                  "type": "boolean"
+                },
+                "Sv39x4": {
+                  "description": "core/sys_regs.sail:92.40-92.78",
+                  "type": "boolean"
+                },
+                "Sv48x4": {
+                  "description": "core/sys_regs.sail:93.40-93.78",
+                  "type": "boolean"
+                },
+                "Sv57x4": {
+                  "description": "core/sys_regs.sail:94.40-94.78",
+                  "type": "boolean"
+                }
+              },
+              "required": [ "Sv32x4", "Sv39x4", "Sv48x4", "Sv57x4" ]
+            },
+            "implicit_vs_pte_access_sets_gstage_d": {
+              "description": "core/sys_regs.sail:120.54-120.110",
+              "type": "boolean"
+            },
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:147.65-147.97",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:93.94-93.126",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:88.52-88.84",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:65.59-65.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:71.38-71.67",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:31.6-31.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:93.50-93.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:88.8-88.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:275.6-275.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:176.8-176.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:212.8-212.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:620.5-620.34",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:636.48-636.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1220.66-1220.95",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1144.47-1144.76",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1131.11-1131.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1119.11-1119.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1109.11-1109.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1097.11-1097.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1087.11-1087.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1055.6-1055.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:988.11-988.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:947.11-947.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:932.8-932.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1376.62-1376.91",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1355.6-1355.35",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "transformed_instruction": {
+              "type": "object",
+              "properties": {
+                "load_access_fault": {
+                  "description": "core/sys_regs.sail:106.48-106.109",
+                  "type": "boolean"
+                },
+                "load_address_misaligned": {
+                  "description": "core/sys_regs.sail:105.46-105.113",
+                  "type": "boolean"
+                },
+                "load_guest_page_fault": {
+                  "description": "core/sys_regs.sail:108.52-108.117",
+                  "type": "boolean"
+                },
+                "load_page_fault": {
+                  "description": "core/sys_regs.sail:107.46-107.105",
+                  "type": "boolean"
+                },
+                "samo_access_fault": {
+                  "description": "core/sys_regs.sail:110.48-110.109",
+                  "type": "boolean"
+                },
+                "samo_address_misaligned": {
+                  "description": "core/sys_regs.sail:109.46-109.113",
+                  "type": "boolean"
+                },
+                "samo_guest_page_fault": {
+                  "description": "core/sys_regs.sail:112.52-112.117",
+                  "type": "boolean"
+                },
+                "samo_page_fault": {
+                  "description": "core/sys_regs.sail:111.46-111.105",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "load_access_fault", "load_address_misaligned",
+                "load_guest_page_fault", "load_page_fault",
+                "samo_access_fault", "samo_address_misaligned",
+                "samo_guest_page_fault", "samo_page_fault"
+              ]
+            },
+            "vsatp_modes": {
+              "type": "object",
+              "properties": {
+                "Sv32": {
+                  "description": "core/sys_regs.sail:99.38-99.74",
+                  "type": "boolean"
+                },
+                "Sv39": {
+                  "description": "core/sys_regs.sail:100.38-100.74",
+                  "type": "boolean"
+                },
+                "Sv48": {
+                  "description": "core/sys_regs.sail:101.38-101.74",
+                  "type": "boolean"
+                },
+                "Sv57": {
+                  "description": "core/sys_regs.sail:102.38-102.74",
+                  "type": "boolean"
+                }
+              },
+              "required": [ "Sv32", "Sv39", "Sv48", "Sv57" ]
+            }
+          },
+          "required": [
+            "geilen", "guest_page_fault_writes_htval",
+            "hedeleg_zero_writable", "hgatp_modes",
+            "implicit_vs_pte_access_sets_gstage_d", "mutable_misa",
+            "supported", "transformed_instruction", "vsatp_modes"
+          ]
+        },
+        "M": {
+          "type": "object",
+          "properties": {
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:140.43-140.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:66.59-66.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "description": "core/extensions.sail:37.38-37.67",
+              "type": "boolean"
+            }
+          },
+          "required": [ "mutable_misa", "supported" ]
+        },
+        "S": {
+          "type": "object",
+          "properties": {
+            "interrupts": {
+              "type": "object",
+              "properties": {
+                "external": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "description": "core/platform_config.sail:216.26-216.75",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [ "supported" ]
+                },
+                "software": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "description": "core/platform_config.sail:214.26-214.75",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [ "supported" ]
+                },
+                "timer": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "allOf": [
+                        {
+                          "description": "core/platform_config.sail:215.26-215.72",
+                          "type": "boolean"
+                        },
+                        {
+                          "description": "postlude/validate_config.sail:1349.13-1349.59",
+                          "type": "boolean"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [ "supported" ]
+                }
+              },
+              "required": [ "external", "software", "timer" ]
+            },
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:146.54-146.86",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:93.6-93.38",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:87.52-87.84",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:67.59-67.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:63.38-63.67",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:10.6-10.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:26.6-26.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:87.8-87.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:269.6-269.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:152.8-152.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:145.11-145.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:202.8-202.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:197.11-197.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:645.47-645.76",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:641.15-641.44",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1193.55-1193.84",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1162.11-1162.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1153.57-1153.86",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1060.11-1060.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1051.66-1051.95",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1047.57-1047.86",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1008.63-1008.92",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:978.11-978.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:964.11-964.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:912.11-912.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1297.6-1297.35",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1491.16-1491.45",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1478.16-1478.45",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "interrupts", "mutable_misa", "supported" ]
+        },
+        "Sdtrig": {
+          "type": "object",
+          "properties": {
+            "breakpoint_reentrancy": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:269.66-269.112",
+                  "type": "string",
+                  "enum": [
+                    "No_reentrancy_support", "Use_interrupt_enables",
+                    "Use_tcontrol"
+                  ]
+                },
+                {
+                  "description": "postlude/validate_config.sail:1229.8-1229.54",
+                  "type": "string",
+                  "enum": [
+                    "No_reentrancy_support", "Use_interrupt_enables",
+                    "Use_tcontrol"
+                  ]
+                }
+              ]
+            },
+            "hcontext": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:244.33-244.76",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1224.8-1224.51",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1220.8-1220.51",
+                      "type": "boolean"
+                    }
+                  ]
+                },
+                "width": {
+                  "description": "extensions/Sdtrig/sdtrig_regs.sail:134.43-134.82",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 14
+                }
+              },
+              "required": [ "supported", "width" ]
+            },
+            "mcontext": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:243.33-243.76",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:632.52-632.95",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1224.66-1224.109",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "supported" ]
+            },
+            "mcontrol6": {
+              "type": "object",
+              "properties": {
+                "max_chain_length": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:240.35-240.86",
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1263.29-1263.80",
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  ]
+                }
+              },
+              "required": [ "max_chain_length" ]
+            },
+            "num_triggers": { "type": "integer" },
+            "scontext": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:245.33-245.76",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:641.59-641.102",
+                      "type": "boolean"
+                    }
+                  ]
+                },
+                "width": {
+                  "description": "extensions/Sdtrig/sdtrig_regs.sail:121.43-121.82",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 32
+                }
+              },
+              "required": [ "supported", "width" ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:571.43-571.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1209.6-1209.40",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "tcontrol": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:272.33-272.76",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1235.13-1235.56",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "supported" ]
+            },
+            "textra": {
+              "type": "object",
+              "properties": {
+                "mhvalue_len": {
+                  "description": "extensions/Sdtrig/sdtrig_types.sail:34.40-34.83",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 13
+                },
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/platform_config.sail:246.33-246.74",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1241.11-1241.52",
+                      "type": "boolean"
+                    }
+                  ]
+                },
+                "svalue_len": {
+                  "description": "extensions/Sdtrig/sdtrig_types.sail:35.40-35.82",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 32
+                }
+              },
+              "required": [ "mhvalue_len", "supported", "svalue_len" ]
+            },
+            "triggers": {
+              "description": "extensions/Sdtrig/sdtrig_config_types.sail:99.49-99.82",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "mcontrol6": {
+                    "type": "object",
+                    "properties": {
+                      "maskmax6": { "type": "integer", "minimum": 0 },
+                      "address_select_matches_all_addresses": {
+                        "type": "boolean"
+                      },
+                      "supported_address_access_sizes": {
+                        "type": "object",
+                        "properties": {
+                          "bits8": { "type": "boolean" },
+                          "bits16": { "type": "boolean" },
+                          "bits32": { "type": "boolean" },
+                          "bits48": { "type": "boolean" },
+                          "bits64": { "type": "boolean" },
+                          "bits128": { "type": "boolean" }
+                        },
+                        "required": [
+                          "bits8", "bits16", "bits32", "bits48", "bits64",
+                          "bits128"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "supported_data_access_sizes": {
+                        "type": "object",
+                        "properties": {
+                          "bits8": { "type": "boolean" },
+                          "bits16": { "type": "boolean" },
+                          "bits32": { "type": "boolean" },
+                          "bits48": { "type": "boolean" },
+                          "bits64": { "type": "boolean" }
+                        },
+                        "required": [
+                          "bits8", "bits16", "bits32", "bits48", "bits64"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "allowed_modes": {
+                        "type": "object",
+                        "properties": {
+                          "m": { "type": "boolean" },
+                          "s": { "type": "boolean" },
+                          "u": { "type": "boolean" },
+                          "vs": { "type": "boolean" },
+                          "vu": { "type": "boolean" }
+                        },
+                        "required": [ "m", "s", "u", "vs", "vu" ],
+                        "additionalProperties": false
+                      },
+                      "allowed_accesses": {
+                        "type": "string",
+                        "enum": [
+                          "Allow_All", "Allow_Any_One", "Allow_Any_Two",
+                          "Allow_Only_R", "Allow_Only_RW", "Allow_Only_RX",
+                          "Allow_Only_W", "Allow_Only_WX", "Allow_Only_X"
+                        ]
+                      },
+                      "allow_chain": { "type": "boolean" },
+                      "textra_cfg": {
+                        "type": "object",
+                        "properties": {
+                          "Some": {
+                            "type": "object",
+                            "properties": {
+                              "mhselect": {
+                                "type": "object",
+                                "properties": {
+                                  "mcontext_match": { "type": "boolean" },
+                                  "vmid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "mcontext_match", "vmid_match"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "sselect": {
+                                "type": "object",
+                                "properties": {
+                                  "scontext_match": { "type": "boolean" },
+                                  "asid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "scontext_match", "asid_match"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [ "mhselect", "sselect" ],
+                            "additionalProperties": false
+                          },
+                          "None": { "type": "null" }
+                        },
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "additionalProperties": false
+                      },
+                      "tselects": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 127
+                        }
+                      }
+                    },
+                    "required": [
+                      "maskmax6", "address_select_matches_all_addresses",
+                      "supported_address_access_sizes",
+                      "supported_data_access_sizes", "allowed_modes",
+                      "allowed_accesses", "allow_chain", "textra_cfg",
+                      "tselects"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "icount": {
+                    "type": "object",
+                    "properties": {
+                      "count_is_hardwired_one": { "type": "boolean" },
+                      "self_write_sets_pending": { "type": "boolean" },
+                      "allowed_modes": {
+                        "type": "object",
+                        "properties": {
+                          "m": { "type": "boolean" },
+                          "s": { "type": "boolean" },
+                          "u": { "type": "boolean" },
+                          "vs": { "type": "boolean" },
+                          "vu": { "type": "boolean" }
+                        },
+                        "required": [ "m", "s", "u", "vs", "vu" ],
+                        "additionalProperties": false
+                      },
+                      "textra_cfg": {
+                        "type": "object",
+                        "properties": {
+                          "Some": {
+                            "type": "object",
+                            "properties": {
+                              "mhselect": {
+                                "type": "object",
+                                "properties": {
+                                  "mcontext_match": { "type": "boolean" },
+                                  "vmid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "mcontext_match", "vmid_match"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "sselect": {
+                                "type": "object",
+                                "properties": {
+                                  "scontext_match": { "type": "boolean" },
+                                  "asid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "scontext_match", "asid_match"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [ "mhselect", "sselect" ],
+                            "additionalProperties": false
+                          },
+                          "None": { "type": "null" }
+                        },
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "additionalProperties": false
+                      },
+                      "tselects": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 127
+                        }
+                      }
+                    },
+                    "required": [
+                      "count_is_hardwired_one", "self_write_sets_pending",
+                      "allowed_modes", "textra_cfg", "tselects"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "itrigger": {
+                    "type": "object",
+                    "properties": {
+                      "supported_interrupts": {
+                        "type": "object",
+                        "properties": {
+                          "len": { "type": "string", "const": "xlen" },
+                          "value": {
+                            "oneOf": [
+                              {
+                                "type": "string",
+                                "pattern": "^0x[0-9a-fA-F_]+$"
+                              },
+                              { "type": "string", "pattern": "^0b[0-1_]+$" },
+                              { "type": "string", "pattern": "^[0-9_]+$" }
+                            ]
+                          }
+                        },
+                        "required": [ "len", "value" ],
+                        "additionalProperties": false
+                      },
+                      "allowed_modes": {
+                        "type": "object",
+                        "properties": {
+                          "m": { "type": "boolean" },
+                          "s": { "type": "boolean" },
+                          "u": { "type": "boolean" },
+                          "vs": { "type": "boolean" },
+                          "vu": { "type": "boolean" }
+                        },
+                        "required": [ "m", "s", "u", "vs", "vu" ],
+                        "additionalProperties": false
+                      },
+                      "textra_cfg": {
+                        "type": "object",
+                        "properties": {
+                          "Some": {
+                            "type": "object",
+                            "properties": {
+                              "mhselect": {
+                                "type": "object",
+                                "properties": {
+                                  "mcontext_match": { "type": "boolean" },
+                                  "vmid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "mcontext_match", "vmid_match"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "sselect": {
+                                "type": "object",
+                                "properties": {
+                                  "scontext_match": { "type": "boolean" },
+                                  "asid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "scontext_match", "asid_match"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [ "mhselect", "sselect" ],
+                            "additionalProperties": false
+                          },
+                          "None": { "type": "null" }
+                        },
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "additionalProperties": false
+                      },
+                      "tselects": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 127
+                        }
+                      }
+                    },
+                    "required": [
+                      "supported_interrupts", "allowed_modes", "textra_cfg",
+                      "tselects"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "etrigger": {
+                    "type": "object",
+                    "properties": {
+                      "supported_exceptions": {
+                        "type": "object",
+                        "properties": {
+                          "len": { "type": "string", "const": "xlen" },
+                          "value": {
+                            "oneOf": [
+                              {
+                                "type": "string",
+                                "pattern": "^0x[0-9a-fA-F_]+$"
+                              },
+                              { "type": "string", "pattern": "^0b[0-1_]+$" },
+                              { "type": "string", "pattern": "^[0-9_]+$" }
+                            ]
+                          }
+                        },
+                        "required": [ "len", "value" ],
+                        "additionalProperties": false
+                      },
+                      "allowed_modes": {
+                        "type": "object",
+                        "properties": {
+                          "m": { "type": "boolean" },
+                          "s": { "type": "boolean" },
+                          "u": { "type": "boolean" },
+                          "vs": { "type": "boolean" },
+                          "vu": { "type": "boolean" }
+                        },
+                        "required": [ "m", "s", "u", "vs", "vu" ],
+                        "additionalProperties": false
+                      },
+                      "textra_cfg": {
+                        "type": "object",
+                        "properties": {
+                          "Some": {
+                            "type": "object",
+                            "properties": {
+                              "mhselect": {
+                                "type": "object",
+                                "properties": {
+                                  "mcontext_match": { "type": "boolean" },
+                                  "vmid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "mcontext_match", "vmid_match"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "sselect": {
+                                "type": "object",
+                                "properties": {
+                                  "scontext_match": { "type": "boolean" },
+                                  "asid_match": { "type": "boolean" }
+                                },
+                                "required": [
+                                  "scontext_match", "asid_match"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [ "mhselect", "sselect" ],
+                            "additionalProperties": false
+                          },
+                          "None": { "type": "null" }
+                        },
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "additionalProperties": false
+                      },
+                      "tselects": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 127
+                        }
+                      }
+                    },
+                    "required": [
+                      "supported_exceptions", "allowed_modes", "textra_cfg",
+                      "tselects"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "minProperties": 1,
+                "maxProperties": 1,
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "breakpoint_reentrancy", "hcontext", "mcontext", "mcontrol6",
+            "num_triggers", "scontext", "supported", "tcontrol", "textra",
+            "triggers"
+          ]
+        },
+        "Sha": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:75.40-75.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1143.6-1143.37",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Shcounterenw": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:79.49-79.89",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1146.58-1146.98",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:987.6-987.46",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Shgatpa": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:85.44-85.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1147.53-1147.88",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1086.6-1086.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Shlcofideleg": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:90.49-90.89",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1096.6-1096.46",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Shtvala": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:94.44-94.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1148.53-1148.88",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1108.6-1108.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Shvsatpa": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:99.45-99.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1149.54-1149.90",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1130.6-1130.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Shvstvala": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:104.46-104.83",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1150.55-1150.92",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:946.6-946.43",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Shvstvecd": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:110.46-110.83",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1151.55-1151.92",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1118.6-1118.43",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Smcdeleg": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:664.45-664.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1201.6-1201.42",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1197.6-1197.42",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1189.55-1189.91",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1185.6-1185.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Smcntrpmf": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:668.46-668.83",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1205.6-1205.43",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Smcsrind": {
+          "type": "object",
+          "properties": {
+            "miselectlen": { "type": "integer" },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:672.45-672.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1178.54-1178.90",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1167.6-1167.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "miselectlen", "supported" ]
+        },
+        "Smdbltrp": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:676.45-676.81",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Smmpm": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:681.42-681.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1004.51-1004.84",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1024.33-1024.66",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1036.33-1036.66",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported_pmlen_16": {
+              "allOf": [
+                {
+                  "description": "extensions/pointer_masking/pm_types.sail:36.30-36.72",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1036.78-1036.120",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported_pmlen_7": {
+              "allOf": [
+                {
+                  "description": "extensions/pointer_masking/pm_types.sail:35.30-35.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1024.78-1024.119",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [
+            "supported", "supported_pmlen_16", "supported_pmlen_7"
+          ]
+        },
+        "Smnpm": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:686.42-686.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1004.96-1004.129",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1011.15-1011.48",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1023.33-1023.66",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1035.33-1035.66",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported_pmlen_16": {
+              "allOf": [
+                {
+                  "description": "extensions/pointer_masking/pm_types.sail:39.30-39.72",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1035.78-1035.120",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported_pmlen_7": {
+              "allOf": [
+                {
+                  "description": "extensions/pointer_masking/pm_types.sail:38.30-38.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1023.78-1023.119",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [
+            "supported", "supported_pmlen_16", "supported_pmlen_7"
+          ]
+        },
+        "Ssccfg": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:536.43-536.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1193.6-1193.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1189.6-1189.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1185.57-1185.91",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Ssccptr": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:532.44-532.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:229.6-229.41",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:562.17-562.52",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sscofpmf": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:540.45-540.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1101.11-1101.47",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1066.6-1066.42",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1069.16-1069.52",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1342.42-1342.78",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sscounterenw": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:544.49-544.89",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:977.6-977.46",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sscsrind": {
+          "type": "object",
+          "properties": {
+            "siselectlen": { "type": "integer" },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:548.45-548.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1197.57-1197.93",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1178.6-1178.42",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1157.6-1157.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "siselectlen", "supported" ]
+        },
+        "Ssdbltrp": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:552.45-552.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1153.6-1153.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Ssnpm": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:556.42-556.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1004.6-1004.39",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1008.15-1008.48",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1022.79-1022.112",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1034.79-1034.112",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported_pmlen_16": {
+              "allOf": [
+                {
+                  "description": "extensions/pointer_masking/pm_types.sail:33.30-33.72",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1034.124-1034.166",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported_pmlen_7": {
+              "allOf": [
+                {
+                  "description": "extensions/pointer_masking/pm_types.sail:32.30-32.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1022.124-1022.165",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [
+            "supported", "supported_pmlen_16", "supported_pmlen_7"
+          ]
+        },
+        "Ssqosid": {
+          "type": "object",
+          "properties": {
+            "mcid_length": {
+              "description": "core/pruned_extension_stubs.sail:43.29-43.66",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12
+            },
+            "rcid_length": {
+              "description": "core/pruned_extension_stubs.sail:42.29-42.66",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:696.44-696.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:973.6-973.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "mcid_length", "rcid_length", "supported" ]
+        },
+        "Ssstrict": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:565.45-565.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1047.6-1047.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sstc": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:594.41-594.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1348.8-1348.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sstvala": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:598.44-598.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:911.6-911.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sstvecd": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:604.44-604.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:963.6-963.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Stateen": {
+          "type": "object",
+          "properties": {
+            "Smstateen": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/extensions.sail:691.46-691.91",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1394.9-1394.54",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "supported" ]
+            },
+            "Ssstateen": {
+              "type": "object",
+              "properties": {
+                "supported": {
+                  "allOf": [
+                    {
+                      "description": "core/extensions.sail:561.46-561.91",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1145.55-1145.100",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1051.6-1051.51",
+                      "type": "boolean"
+                    },
+                    {
+                      "description": "postlude/validate_config.sail:1394.69-1394.114",
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [ "supported" ]
+            },
+            "hstateen0": {
+              "type": "object",
+              "properties": {
+                "C": {
+                  "description": "core/platform_config.sail:145.39-145.76",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "CONTEXT": {
+                  "description": "core/platform_config.sail:143.39-143.82",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "CSRIND": {
+                  "description": "core/platform_config.sail:142.39-142.81",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "ENVCFG": {
+                  "description": "core/platform_config.sail:141.39-141.81",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "FCSR": {
+                  "description": "core/platform_config.sail:144.39-144.79",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                }
+              },
+              "required": [ "C", "CONTEXT", "CSRIND", "ENVCFG", "FCSR" ]
+            },
+            "mstateen0": {
+              "type": "object",
+              "properties": {
+                "C": {
+                  "description": "core/platform_config.sail:135.39-135.76",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "CONTEXT": {
+                  "description": "core/platform_config.sail:131.39-131.82",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "CSRIND": {
+                  "description": "core/platform_config.sail:130.39-130.81",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "ENVCFG": {
+                  "description": "core/platform_config.sail:129.39-129.81",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "FCSR": {
+                  "description": "core/platform_config.sail:134.39-134.79",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "P1P13": {
+                  "description": "core/platform_config.sail:132.39-132.80",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "SE0": {
+                  "description": "core/platform_config.sail:128.39-128.78",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "SRMCFG": {
+                  "description": "core/platform_config.sail:133.39-133.81",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                }
+              },
+              "required": [
+                "C", "CONTEXT", "CSRIND", "ENVCFG", "FCSR", "P1P13", "SE0",
+                "SRMCFG"
+              ]
+            },
+            "mstateen1": {
+              "type": "object",
+              "properties": {
+                "SE1": {
+                  "description": "core/platform_config.sail:137.39-137.78",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                }
+              },
+              "required": [ "SE1" ]
+            },
+            "mstateen2": {
+              "type": "object",
+              "properties": {
+                "SE2": {
+                  "description": "core/platform_config.sail:138.39-138.78",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                }
+              },
+              "required": [ "SE2" ]
+            },
+            "mstateen3": {
+              "type": "object",
+              "properties": {
+                "SE3": {
+                  "description": "core/platform_config.sail:139.39-139.78",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                }
+              },
+              "required": [ "SE3" ]
+            },
+            "sstateen0": {
+              "type": "object",
+              "properties": {
+                "C": {
+                  "description": "core/platform_config.sail:148.39-148.76",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                },
+                "FCSR": {
+                  "description": "core/platform_config.sail:147.39-147.79",
+                  "type": "string",
+                  "enum": [
+                    "CSRBit_ReadOnlyOne", "CSRBit_ReadOnlyZero",
+                    "CSRBit_Writable"
+                  ]
+                }
+              },
+              "required": [ "C", "FCSR" ]
+            }
+          },
+          "required": [
+            "Smstateen", "Ssstateen", "hstateen0", "mstateen0", "mstateen1",
+            "mstateen2", "mstateen3", "sstateen0"
+          ]
+        },
+        "Sv32": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:617.41-617.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:40.9-40.41",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:168.8-168.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:202.99-202.131",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:197.52-197.84",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1135.49-1135.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1091.48-1091.80",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1371.26-1371.58",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1509.54-1509.86",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sv39": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:620.41-620.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:103.9-103.41",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:163.55-163.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:153.57-153.89",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:145.141-145.173",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:207.8-207.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1136.49-1136.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1092.48-1092.80",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1367.21-1367.53",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sv48": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:623.41-623.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:163.8-163.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:158.55-158.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:153.101-153.133",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:145.97-145.129",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:207.52-207.84",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1137.49-1137.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1093.48-1093.80",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Sv57": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:626.41-626.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:158.8-158.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:153.145-153.177",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:145.53-145.85",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:207.97-207.129",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1138.49-1138.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1094.48-1094.80",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Svade": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:631.42-631.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:232.6-232.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Svadu": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:635.42-635.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:235.6-235.39",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:563.17-563.50",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Svbare": {
+          "type": "object",
+          "properties": {
+            "sfence_vma_illegal_if_svbare_only": {
+              "allOf": [
+                {
+                  "description": "extensions/I/base_insts.sail:773.40-773.98",
+                  "type": "boolean"
+                },
+                {
+                  "description": "extensions/I/base_insts.sail:773.40-773.98",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:614.43-614.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:153.11-153.45",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:202.53-202.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1022.33-1022.67",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1034.33-1034.67",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "sfence_vma_illegal_if_svbare_only", "supported" ]
+        },
+        "Svinval": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:639.44-639.79",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Svnapot": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:643.44-643.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:247.6-247.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Svpbmt": {
+          "type": "object",
+          "properties": {
+            "io_overrides": {
+              "description": "sys/pma.sail:115.52-115.89",
+              "type": "object",
+              "properties": {
+                "Some": {
+                  "type": "object",
+                  "properties": {
+                    "coherent": { "type": "boolean" },
+                    "executable": { "type": "boolean" },
+                    "readable": { "type": "boolean" },
+                    "writable": { "type": "boolean" },
+                    "misaligned_exceptions": {
+                      "type": "object",
+                      "properties": {
+                        "load_store": {
+                          "type": "object",
+                          "properties": {
+                            "Some": {
+                              "type": "string",
+                              "enum": [ "AccessFault", "AlignmentException" ]
+                            },
+                            "None": { "type": "null" }
+                          },
+                          "minProperties": 1,
+                          "maxProperties": 1,
+                          "additionalProperties": false
+                        },
+                        "vector": {
+                          "type": "object",
+                          "properties": {
+                            "Some": {
+                              "type": "string",
+                              "enum": [ "AccessFault", "AlignmentException" ]
+                            },
+                            "None": { "type": "null" }
+                          },
+                          "minProperties": 1,
+                          "maxProperties": 1,
+                          "additionalProperties": false
+                        },
+                        "amo": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "lrsc": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        }
+                      },
+                      "required": [ "load_store", "vector", "amo", "lrsc" ],
+                      "additionalProperties": false
+                    },
+                    "atomic_support": {
+                      "type": "string",
+                      "enum": [
+                        "AMOArithmetic", "AMOCASD", "AMOCASQ", "AMOCASW",
+                        "AMOLogical", "AMONone", "AMOSwap"
+                      ]
+                    },
+                    "reservability": {
+                      "type": "string",
+                      "enum": [
+                        "RsrvEventual", "RsrvNonEventual", "RsrvNone"
+                      ]
+                    },
+                    "supports_cbo_zero": { "type": "boolean" },
+                    "supports_pte_read": { "type": "boolean" },
+                    "supports_pte_write": { "type": "boolean" },
+                    "misaligned_atomicity_granule_size_exp": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 12
+                    },
+                    "vector_misaligned_atomicity_granule_size_exp": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 12
+                    }
+                  },
+                  "required": [
+                    "coherent", "executable", "readable", "writable",
+                    "misaligned_exceptions", "atomic_support",
+                    "reservability", "supports_cbo_zero",
+                    "supports_pte_read", "supports_pte_write",
+                    "misaligned_atomicity_granule_size_exp",
+                    "vector_misaligned_atomicity_granule_size_exp"
+                  ],
+                  "additionalProperties": false
+                },
+                "None": { "type": "null" }
+              },
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": false
+            },
+            "nc_overrides": {
+              "description": "sys/pma.sail:114.52-114.89",
+              "type": "object",
+              "properties": {
+                "Some": {
+                  "type": "object",
+                  "properties": {
+                    "coherent": { "type": "boolean" },
+                    "executable": { "type": "boolean" },
+                    "readable": { "type": "boolean" },
+                    "writable": { "type": "boolean" },
+                    "misaligned_exceptions": {
+                      "type": "object",
+                      "properties": {
+                        "load_store": {
+                          "type": "object",
+                          "properties": {
+                            "Some": {
+                              "type": "string",
+                              "enum": [ "AccessFault", "AlignmentException" ]
+                            },
+                            "None": { "type": "null" }
+                          },
+                          "minProperties": 1,
+                          "maxProperties": 1,
+                          "additionalProperties": false
+                        },
+                        "vector": {
+                          "type": "object",
+                          "properties": {
+                            "Some": {
+                              "type": "string",
+                              "enum": [ "AccessFault", "AlignmentException" ]
+                            },
+                            "None": { "type": "null" }
+                          },
+                          "minProperties": 1,
+                          "maxProperties": 1,
+                          "additionalProperties": false
+                        },
+                        "amo": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "lrsc": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        }
+                      },
+                      "required": [ "load_store", "vector", "amo", "lrsc" ],
+                      "additionalProperties": false
+                    },
+                    "atomic_support": {
+                      "type": "string",
+                      "enum": [
+                        "AMOArithmetic", "AMOCASD", "AMOCASQ", "AMOCASW",
+                        "AMOLogical", "AMONone", "AMOSwap"
+                      ]
+                    },
+                    "reservability": {
+                      "type": "string",
+                      "enum": [
+                        "RsrvEventual", "RsrvNonEventual", "RsrvNone"
+                      ]
+                    },
+                    "supports_cbo_zero": { "type": "boolean" },
+                    "supports_pte_read": { "type": "boolean" },
+                    "supports_pte_write": { "type": "boolean" },
+                    "misaligned_atomicity_granule_size_exp": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 12
+                    },
+                    "vector_misaligned_atomicity_granule_size_exp": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 12
+                    }
+                  },
+                  "required": [
+                    "coherent", "executable", "readable", "writable",
+                    "misaligned_exceptions", "atomic_support",
+                    "reservability", "supports_cbo_zero",
+                    "supports_pte_read", "supports_pte_write",
+                    "misaligned_atomicity_granule_size_exp",
+                    "vector_misaligned_atomicity_granule_size_exp"
+                  ],
+                  "additionalProperties": false
+                },
+                "None": { "type": "null" }
+              },
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": false
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:647.43-647.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:238.6-238.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "io_overrides", "nc_overrides", "supported" ]
+        },
+        "Svrsw60t59b": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:651.48-651.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:220.6-220.45",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Svukte": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:655.82-655.116",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:256.6-256.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Svvptc": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:659.43-659.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:265.6-265.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "U": {
+          "type": "object",
+          "properties": {
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:145.43-145.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:86.6-86.38",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:68.59-68.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:67.38-67.67",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:10.50-10.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1011.63-1011.92",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "mutable_misa", "supported" ]
+        },
+        "V": {
+          "type": "object",
+          "properties": {
+            "elen_exp": { "type": "integer" },
+            "max_index_eew_exp": {
+              "allOf": [
+                {
+                  "description": "extensions/V/vext_control.sail:35.30-35.67",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "description": "postlude/validate_config.sail:321.22-321.59",
+                  "type": "integer",
+                  "minimum": 0
+                }
+              ]
+            },
+            "mutable_misa": {
+              "allOf": [
+                {
+                  "description": "core/sys_regs.sail:144.65-144.97",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:81.75-81.107",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:76.33-76.65",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:69.59-69.91",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "reserved_behavior": {
+              "type": "object",
+              "properties": {
+                "illegal_vtype": {
+                  "description": "core/platform_config.sail:332.69-332.120",
+                  "type": "string",
+                  "enum": [
+                    "IllegalVtype_Fatal", "IllegalVtype_Illegal",
+                    "IllegalVtype_SetVill"
+                  ]
+                },
+                "vstart_out_of_bounds": {
+                  "description": "core/platform_config.sail:333.59-333.117",
+                  "type": "string",
+                  "enum": [ "Vstart_Ignore", "Vstart_Illegal" ]
+                }
+              },
+              "required": [ "illegal_vtype", "vstart_out_of_bounds" ]
+            },
+            "support_level": {
+              "description": "core/vlen.sail:18.44-18.77",
+              "type": "string",
+              "enum": [
+                "Disabled", "Float_double", "Float_single", "Full", "Integer"
+              ]
+            },
+            "vl_use_ceil": {
+              "description": "extensions/V/vext_vset_insts.sail:80.25-80.56",
+              "type": "boolean"
+            },
+            "vlen_exp": { "type": "integer", "minimum": 3, "maximum": 16 },
+            "vstart": {
+              "type": "object",
+              "properties": {
+                "zero_required": {
+                  "type": "object",
+                  "properties": {
+                    "arith": {
+                      "description": "extensions/V/vext_utils_insts.sail:19.40-19.86",
+                      "type": "boolean"
+                    },
+                    "scalar_move": {
+                      "description": "extensions/V/vext_utils_insts.sail:20.46-20.98",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [ "arith", "scalar_move" ]
+                }
+              },
+              "required": [ "zero_required" ]
+            }
+          },
+          "required": [
+            "elen_exp", "max_index_eew_exp", "mutable_misa",
+            "reserved_behavior", "support_level", "vl_use_ceil", "vlen_exp",
+            "vstart"
+          ]
+        },
+        "Zaamo": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:186.42-186.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:899.148-899.181",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:858.58-858.91",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:854.55-854.88",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:850.55-850.88",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zabha": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:190.42-190.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:850.6-850.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zacas": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:194.42-194.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:862.57-862.90",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:854.6-854.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zalrsc": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:214.82-214.116",
+                  "type": "boolean"
+                },
+                {
+                  "description": "core/extensions.sail:211.81-211.115",
+                  "type": "boolean"
+                },
+                {
+                  "description": "core/extensions.sail:198.43-198.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1281.48-1281.82",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zama16b": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:202.44-202.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:556.17-556.52",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zawrs": {
+          "type": "object",
+          "properties": {
+            "nto": {
+              "type": "object",
+              "properties": {
+                "is_nop": {
+                  "description": "postlude/step.sail:242.20-242.54",
+                  "type": "boolean"
+                }
+              },
+              "required": [ "is_nop" ]
+            },
+            "sto": {
+              "type": "object",
+              "properties": {
+                "is_nop": {
+                  "description": "postlude/step.sail:241.20-241.54",
+                  "type": "boolean"
+                }
+              },
+              "required": [ "is_nop" ]
+            },
+            "supported": {
+              "description": "core/extensions.sail:207.42-207.75",
+              "type": "boolean"
+            }
+          },
+          "required": [ "nto", "sto", "supported" ]
+        },
+        "Zba": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:274.40-274.71",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zbb": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:278.40-278.71",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zbc": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:282.40-282.71",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zbkb": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:286.41-286.73",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zbkc": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:290.41-290.73",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zbkx": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:294.41-294.73",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zbs": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:298.40-298.71",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zca": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:245.40-245.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:830.9-830.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1376.106-1376.137",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zcb": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:249.40-249.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:831.8-831.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zcd": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:253.40-253.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:835.8-835.39",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:826.6-826.37",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zcf": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:257.40-257.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:839.8-839.39",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:821.8-821.39",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:791.6-791.37",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zcmop": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zdinx": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:240.42-240.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:882.6-882.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zfa": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:219.40-219.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:805.8-805.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zfbfmin": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:223.44-223.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:907.58-907.93",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:817.8-817.43",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zfh": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:227.40-227.71",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:809.8-809.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zfhmin": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:231.43-231.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:363.86-363.120",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:813.8-813.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zfinx": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:235.42-235.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:890.57-890.90",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:886.54-886.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:882.54-882.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:878.6-878.39",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:800.47-800.80",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1403.7-1403.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1468.6-1468.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zhinx": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:356.42-356.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:886.6-886.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zhinxmin": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:360.45-360.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:890.6-890.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zibi": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:115.80-115.112",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zic64b": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:119.43-119.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1276.6-1276.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicbom": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:124.43-124.77",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicbop": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:128.43-128.77",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicboz": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:132.43-132.77",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Ziccamoa": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:303.45-303.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:557.17-557.53",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:858.6-858.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Ziccamoc": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:307.45-307.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:558.17-558.53",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:862.6-862.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Ziccif": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:311.43-311.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:559.17-559.51",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicclsm": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:316.44-316.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:560.17-560.52",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1287.6-1287.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Ziccrse": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:321.44-321.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:561.17-561.52",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicfilp": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:136.44-136.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:894.6-894.41",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1307.140-1307.175",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicfiss": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:140.44-140.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:899.6-899.41",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1307.90-1307.125",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicntr": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:144.43-144.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1205.58-1205.92",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:870.6-870.40",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1446.6-1446.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicond": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:148.43-148.77",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zicsr": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:152.42-152.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:343.36-343.69",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1168.11-1168.44",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1158.11-1158.44",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:973.56-973.89",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:899.57-899.90",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:894.56-894.89",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:878.54-878.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:874.54-874.87",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:870.55-870.88",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:866.50-866.83",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zifencei": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:156.45-156.81",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zihintntl": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:160.46-160.83",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zihintpause": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:164.48-164.87",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zihpm": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:168.42-168.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:874.6-874.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zilx": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:172.80-172.112",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zimop": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:176.42-176.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:899.102-899.135",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zknd": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:326.41-326.73",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zkne": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:330.41-330.73",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zknh": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:334.41-334.73",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zkr": {
+          "type": "object",
+          "properties": {
+            "sseed_read_only_zero": {
+              "description": "core/sys_regs.sail:477.7-477.49",
+              "type": "boolean"
+            },
+            "sseed_reset_value": {
+              "description": "sys/sys_control.sail:598.31-598.70",
+              "type": "boolean"
+            },
+            "supported": {
+              "description": "core/extensions.sail:338.40-338.71",
+              "type": "boolean"
+            },
+            "useed_read_only_zero": {
+              "description": "core/sys_regs.sail:481.7-481.49",
+              "type": "boolean"
+            },
+            "useed_reset_value": {
+              "description": "sys/sys_control.sail:599.31-599.70",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "sseed_read_only_zero", "sseed_reset_value", "supported",
+            "useed_read_only_zero", "useed_reset_value"
+          ]
+        },
+        "Zksed": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:342.42-342.75",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zksh": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:346.41-346.73",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zkt": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:350.40-350.71",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zmmul": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "description": "core/extensions.sail:181.42-181.75",
+              "type": "boolean"
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvabd": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:419.81-419.114",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:408.6-408.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvbb": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:440.41-440.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:368.6-368.38",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvbc": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:444.41-444.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:372.6-372.38",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvfbfmin": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:423.45-423.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:907.108-907.144",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:903.6-903.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvfbfwma": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:427.45-427.81",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:907.6-907.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvfh": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:431.41-431.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:363.6-363.38",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvfhmin": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:435.44-435.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:359.6-359.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvkb": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:448.41-448.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:376.6-376.38",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvkg": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:452.41-452.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:380.6-380.38",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvkned": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:456.43-456.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:384.6-384.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvknha": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:460.43-460.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:388.6-388.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvknhb": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:464.43-464.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:392.6-392.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvksed": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:468.43-468.77",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:396.6-396.40",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvksh": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:472.42-472.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:400.6-400.39",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+        "Zvkt": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:476.41-476.73",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:404.6-404.38",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        }
+      },
+      "required": [
+        "A", "B", "C", "D", "F", "H", "M", "S", "Sdtrig", "Sha",
+        "Shcounterenw", "Shgatpa", "Shlcofideleg", "Shtvala", "Shvsatpa",
+        "Shvstvala", "Shvstvecd", "Smcdeleg", "Smcntrpmf", "Smcsrind",
+        "Smdbltrp", "Smmpm", "Smnpm", "Ssccfg", "Ssccptr", "Sscofpmf",
+        "Sscounterenw", "Sscsrind", "Ssdbltrp", "Ssnpm", "Ssqosid",
+        "Ssstrict", "Sstc", "Sstvala", "Sstvecd", "Stateen", "Sv32", "Sv39",
+        "Sv48", "Sv57", "Svade", "Svadu", "Svbare", "Svinval", "Svnapot",
+        "Svpbmt", "Svrsw60t59b", "Svukte", "Svvptc", "U", "V", "Zaamo",
+        "Zabha", "Zacas", "Zalrsc", "Zama16b", "Zawrs", "Zba", "Zbb", "Zbc",
+        "Zbkb", "Zbkc", "Zbkx", "Zbs", "Zca", "Zcb", "Zcd", "Zcf", "Zcmop",
+        "Zdinx", "Zfa", "Zfbfmin", "Zfh", "Zfhmin", "Zfinx", "Zhinx",
+        "Zhinxmin", "Zibi", "Zic64b", "Zicbom", "Zicbop", "Zicboz",
+        "Ziccamoa", "Ziccamoc", "Ziccif", "Zicclsm", "Ziccrse", "Zicfilp",
+        "Zicfiss", "Zicntr", "Zicond", "Zicsr", "Zifencei", "Zihintntl",
+        "Zihintpause", "Zihpm", "Zilx", "Zimop", "Zknd", "Zkne", "Zknh",
+        "Zkr", "Zksed", "Zksh", "Zkt", "Zmmul", "Zvabd", "Zvbb", "Zvbc",
+        "Zvfbfmin", "Zvfbfwma", "Zvfh", "Zvfhmin", "Zvkb", "Zvkg", "Zvkned",
+        "Zvknha", "Zvknhb", "Zvksed", "Zvksh", "Zvkt"
+      ]
+    },
+    "memory": {
+      "type": "object",
+      "properties": {
+        "asidlen": { "type": "integer" },
+        "dtb_address": {
+          "description": "postlude/model.sail:40.23-40.48",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "type": "boolean" },
+              "minItems": 64,
+              "maxItems": 64
+            },
+            {
+              "type": "object",
+              "properties": {
+                "len": { "type": "integer", "const": 64 },
+                "value": {
+                  "oneOf": [
+                    { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                    { "type": "string", "pattern": "^0b[0-1_]+$" },
+                    { "type": "string", "pattern": "^[0-9_]+$" }
+                  ]
+                }
+              },
+              "required": [ "len", "value" ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "invalid_physical_address": {
+          "allOf": [
+            {
+              "description": "core/platform_config.sail:199.55-199.93",
+              "type": "object",
+              "properties": {
+                "Some": {
+                  "type": "object",
+                  "properties": {
+                    "len": { "type": "string", "const": "xlen" },
+                    "value": {
+                      "oneOf": [
+                        { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                        { "type": "string", "pattern": "^0b[0-1_]+$" },
+                        { "type": "string", "pattern": "^[0-9_]+$" }
+                      ]
+                    }
+                  },
+                  "required": [ "len", "value" ],
+                  "additionalProperties": false
+                },
+                "None": { "type": "null" }
+              },
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": false
+            },
+            {
+              "description": "postlude/validate_config.sail:582.13-582.51",
+              "type": "object",
+              "properties": {
+                "Some": {
+                  "type": "object",
+                  "properties": {
+                    "len": { "type": "string", "const": "xlen" },
+                    "value": {
+                      "oneOf": [
+                        { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                        { "type": "string", "pattern": "^0b[0-1_]+$" },
+                        { "type": "string", "pattern": "^[0-9_]+$" }
+                      ]
+                    }
+                  },
+                  "required": [ "len", "value" ],
+                  "additionalProperties": false
+                },
+                "None": { "type": "null" }
+              },
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": false
+            },
+            {
+              "description": "postlude/validate_config.sail:1014.18-1014.56",
+              "type": "object",
+              "properties": {
+                "Some": {
+                  "type": "object",
+                  "properties": {
+                    "len": { "type": "string", "const": "xlen" },
+                    "value": {
+                      "oneOf": [
+                        { "type": "string", "pattern": "^0x[0-9a-fA-F_]+$" },
+                        { "type": "string", "pattern": "^0b[0-1_]+$" },
+                        { "type": "string", "pattern": "^[0-9_]+$" }
+                      ]
+                    }
+                  },
+                  "required": [ "len", "value" ],
+                  "additionalProperties": false
+                },
+                "None": { "type": "null" }
+              },
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": false
+            }
+          ]
+        },
+        "misaligned": {
+          "type": "object",
+          "properties": {
+            "byte_by_byte": {
+              "description": "sys/split_access_utils.sail:70.41-70.78",
+              "type": "boolean"
+            },
+            "default_allowed_within_exp": {
+              "description": "sys/split_access_utils.sail:38.55-38.106",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12
+            },
+            "exceptions": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:109.58-109.93",
+                  "type": "object",
+                  "properties": {
+                    "load_store": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "vector": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "amo": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "lrsc": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [ "load_store", "vector", "amo", "lrsc" ],
+                  "additionalProperties": false
+                },
+                {
+                  "description": "postlude/validate_config.sail:1292.45-1292.80",
+                  "type": "object",
+                  "properties": {
+                    "load_store": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "vector": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "amo": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "lrsc": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [ "load_store", "vector", "amo", "lrsc" ],
+                  "additionalProperties": false
+                },
+                {
+                  "description": "postlude/validate_config.sail:1288.45-1288.80",
+                  "type": "object",
+                  "properties": {
+                    "load_store": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "vector": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "amo": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    },
+                    "lrsc": {
+                      "type": "object",
+                      "properties": {
+                        "Some": {
+                          "type": "string",
+                          "enum": [ "AccessFault", "AlignmentException" ]
+                        },
+                        "None": { "type": "null" }
+                      },
+                      "minProperties": 1,
+                      "maxProperties": 1,
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [ "load_store", "vector", "amo", "lrsc" ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "order_decreasing": {
+              "description": "sys/split_access_utils.sail:42.45-42.86",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "byte_by_byte", "default_allowed_within_exp", "exceptions",
+            "order_decreasing"
+          ]
+        },
+        "physaddr_bits": { "type": "integer" },
+        "pmp": {
+          "type": "object",
+          "properties": {
+            "count": {
+              "description": "pmp/pmp_regs.sail:12.34-12.57",
+              "anyOf": [
+                { "type": "integer", "const": 0 },
+                { "type": "integer", "const": 16 },
+                { "type": "integer", "const": 64 }
+              ]
+            },
+            "grain": {
+              "description": "pmp/pmp_regs.sail:21.35-21.58",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 63
+            },
+            "na4_supported": {
+              "allOf": [
+                {
+                  "description": "pmp/pmp_regs.sail:123.16-123.47",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:597.6-597.37",
+                  "type": "boolean"
+                }
+              ]
+            },
+            "napot_supported": {
+              "description": "pmp/pmp_regs.sail:124.15-124.48",
+              "type": "boolean"
+            },
+            "tor_supported": {
+              "description": "pmp/pmp_regs.sail:121.15-121.46",
+              "type": "boolean"
+            },
+            "usable_count": {
+              "description": "pmp/pmp_regs.sail:17.42-17.72",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            }
+          },
+          "required": [
+            "count", "grain", "na4_supported", "napot_supported",
+            "tor_supported", "usable_count"
+          ]
+        },
+        "regions": {
+          "description": "sys/pma.sail:375.42-375.63",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "base": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": { "type": "boolean" },
+                    "minItems": 64,
+                    "maxItems": 64
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "len": { "type": "integer", "const": 64 },
+                      "value": {
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^0x[0-9a-fA-F_]+$"
+                          },
+                          { "type": "string", "pattern": "^0b[0-1_]+$" },
+                          { "type": "string", "pattern": "^[0-9_]+$" }
+                        ]
+                      }
+                    },
+                    "required": [ "len", "value" ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "size": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": { "type": "boolean" },
+                    "minItems": 64,
+                    "maxItems": 64
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "len": { "type": "integer", "const": 64 },
+                      "value": {
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^0x[0-9a-fA-F_]+$"
+                          },
+                          { "type": "string", "pattern": "^0b[0-1_]+$" },
+                          { "type": "string", "pattern": "^[0-9_]+$" }
+                        ]
+                      }
+                    },
+                    "required": [ "len", "value" ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "attributes": {
+                "type": "object",
+                "properties": {
+                  "mem_type": {
+                    "type": "string",
+                    "enum": [ "IOMemory", "MainMemory" ]
+                  },
+                  "cacheable": { "type": "boolean" },
+                  "coherent": { "type": "boolean" },
+                  "executable": { "type": "boolean" },
+                  "readable": { "type": "boolean" },
+                  "writable": { "type": "boolean" },
+                  "read_idempotent": { "type": "boolean" },
+                  "write_idempotent": { "type": "boolean" },
+                  "misaligned_exceptions": {
+                    "type": "object",
+                    "properties": {
+                      "load_store": {
+                        "type": "object",
+                        "properties": {
+                          "Some": {
+                            "type": "string",
+                            "enum": [ "AccessFault", "AlignmentException" ]
+                          },
+                          "None": { "type": "null" }
+                        },
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "additionalProperties": false
+                      },
+                      "vector": {
+                        "type": "object",
+                        "properties": {
+                          "Some": {
+                            "type": "string",
+                            "enum": [ "AccessFault", "AlignmentException" ]
+                          },
+                          "None": { "type": "null" }
+                        },
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "additionalProperties": false
+                      },
+                      "amo": {
+                        "type": "string",
+                        "enum": [ "AccessFault", "AlignmentException" ]
+                      },
+                      "lrsc": {
+                        "type": "string",
+                        "enum": [ "AccessFault", "AlignmentException" ]
+                      }
+                    },
+                    "required": [ "load_store", "vector", "amo", "lrsc" ],
+                    "additionalProperties": false
+                  },
+                  "atomic_support": {
+                    "type": "string",
+                    "enum": [
+                      "AMOArithmetic", "AMOCASD", "AMOCASQ", "AMOCASW",
+                      "AMOLogical", "AMONone", "AMOSwap"
+                    ]
+                  },
+                  "reservability": {
+                    "type": "string",
+                    "enum": [ "RsrvEventual", "RsrvNonEventual", "RsrvNone" ]
+                  },
+                  "supports_cbo_zero": { "type": "boolean" },
+                  "supports_pte_read": { "type": "boolean" },
+                  "supports_pte_write": { "type": "boolean" },
+                  "misaligned_atomicity_granule_size_exp": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 12
+                  },
+                  "vector_misaligned_atomicity_granule_size_exp": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 12
+                  }
+                },
+                "required": [
+                  "mem_type", "cacheable", "coherent", "executable",
+                  "readable", "writable", "read_idempotent",
+                  "write_idempotent", "misaligned_exceptions",
+                  "atomic_support", "reservability", "supports_cbo_zero",
+                  "supports_pte_read", "supports_pte_write",
+                  "misaligned_atomicity_granule_size_exp",
+                  "vector_misaligned_atomicity_granule_size_exp"
+                ],
+                "additionalProperties": false
+              },
+              "include_in_device_tree": { "type": "boolean" }
+            },
+            "required": [
+              "base", "size", "attributes", "include_in_device_tree"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "vmidlen": { "type": "integer" }
+      },
+      "required": [
+        "asidlen", "dtb_address", "invalid_physical_address", "misaligned",
+        "physaddr_bits", "pmp", "regions", "vmidlen"
+      ]
+    },
+    "platform": {
+      "type": "object",
+      "properties": {
+        "archid": {
+          "description": "core/sys_regs.sail:1018.48-1018.70",
+          "type": "integer"
+        },
+        "cache_block_size_exp": {
+          "description": "core/platform_config.sail:51.47-51.83",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 12
+        },
+        "clint": {
+          "type": "object",
+          "properties": {
+            "base": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:190.53-190.79",
+                  "type": "integer"
+                },
+                {
+                  "description": "postlude/validate_config.sail:569.64-569.90",
+                  "type": "integer"
+                }
+              ]
+            },
+            "size": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:191.53-191.79",
+                  "type": "integer"
+                },
+                {
+                  "description": "postlude/validate_config.sail:570.64-570.90",
+                  "type": "integer"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:189.29-189.60",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:566.33-566.64",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1453.6-1453.37",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1448.11-1448.42",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "base", "size", "supported" ]
+        },
+        "clock_frequency": {
+          "description": "postlude/device_tree.sail:188.25-188.56",
+          "type": "integer",
+          "minimum": 0
+        },
+        "event_selectors": {
+          "description": "core/events.sail:50.54-50.85",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "event": {
+                "type": "string",
+                "enum": [
+                  "EV_FENCE", "EV_MISALIGNED_LOAD_EXCEPTION",
+                  "EV_MISALIGNED_STORE_EXCEPTION", "EV_TLB_MISS"
+                ]
+              },
+              "selector": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": { "type": "boolean" },
+                    "minItems": 64,
+                    "maxItems": 64
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "len": { "type": "integer", "const": 64 },
+                      "value": {
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^0x[0-9a-fA-F_]+$"
+                          },
+                          { "type": "string", "pattern": "^0b[0-1_]+$" },
+                          { "type": "string", "pattern": "^[0-9_]+$" }
+                        ]
+                      }
+                    },
+                    "required": [ "len", "value" ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "required": [ "event", "selector" ],
+            "additionalProperties": false
+          }
+        },
+        "hartid": {
+          "allOf": [
+            {
+              "description": "core/sys_regs.sail:1019.48-1019.70",
+              "type": "integer"
+            },
+            {
+              "description": "postlude/validate_config.sail:1454.23-1454.45",
+              "type": "integer"
+            }
+          ]
+        },
+        "impid": {
+          "description": "core/sys_regs.sail:1017.48-1017.69",
+          "type": "integer"
+        },
+        "instructions_per_tick": {
+          "description": "core/platform_config.sail:201.33-201.70",
+          "type": "integer",
+          "exclusiveMinimum": 0
+        },
+        "interrupts": {
+          "type": "object",
+          "properties": {
+            "machine": {
+              "type": "object",
+              "properties": {
+                "external": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "description": "core/platform_config.sail:213.26-213.79",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [ "supported" ]
+                },
+                "software": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "description": "core/platform_config.sail:211.26-211.79",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [ "supported" ]
+                },
+                "timer": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "description": "core/platform_config.sail:212.26-212.76",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [ "supported" ]
+                }
+              },
+              "required": [ "external", "software", "timer" ]
+            }
+          },
+          "required": [ "machine" ]
+        },
+        "max_time_to_wait": {
+          "description": "core/platform_config.sail:208.26-208.58",
+          "type": "integer",
+          "minimum": 0
+        },
+        "reservation": {
+          "type": "object",
+          "properties": {
+            "invalidate_on_same_hart_store": {
+              "description": "core/platform_config.sail:73.60-73.117",
+              "type": "boolean"
+            },
+            "invalidate_on_xret": {
+              "description": "core/platform_config.sail:67.49-67.95",
+              "type": "boolean"
+            },
+            "require_exact_reservation_addr": {
+              "description": "core/platform_config.sail:72.55-72.113",
+              "type": "boolean"
+            },
+            "reservation_set_size_exp": {
+              "description": "core/platform_config.sail:64.51-64.103",
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 12
+            }
+          },
+          "required": [
+            "invalidate_on_same_hart_store", "invalidate_on_xret",
+            "require_exact_reservation_addr", "reservation_set_size_exp"
+          ]
+        },
+        "simple_interrupt_generator": {
+          "type": "object",
+          "properties": {
+            "base": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:195.51-195.98",
+                  "type": "integer"
+                },
+                {
+                  "description": "postlude/validate_config.sail:574.64-574.111",
+                  "type": "integer"
+                }
+              ]
+            },
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/platform_config.sail:194.27-194.79",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:571.31-571.83",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:1442.6-1442.58",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "base", "supported" ]
+        },
+        "vendorid": {
+          "description": "core/sys_regs.sail:1016.48-1016.72",
+          "type": "integer"
+        },
+        "wfi_available_to_user_mode": {
+          "description": "core/platform_config.sail:204.44-204.86",
+          "type": "boolean"
+        },
+        "wfi_is_nop": {
+          "description": "postlude/step.sail:240.20-240.46",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "archid", "cache_block_size_exp", "clint", "clock_frequency",
+        "event_selectors", "hartid", "impid", "instructions_per_tick",
+        "interrupts", "max_time_to_wait", "reservation",
+        "simple_interrupt_generator", "vendorid",
+        "wfi_available_to_user_mode", "wfi_is_nop"
+      ]
+    }
+  },
+  "required": [ "base", "extensions", "memory", "platform" ]
+}
