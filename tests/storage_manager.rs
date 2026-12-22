@@ -935,7 +935,7 @@ fn test_alloc_returns_index() {
 }
 
 #[test]
-#[should_panic(expected = "no free entries")]
+#[should_panic(expected = "rdy() == false")] // exact guard fires before body assert
 fn test_alloc_until_full() {
     let mut sm = make::<4, 1>();
     for _ in 0..4 {
@@ -1301,7 +1301,7 @@ fn test_insert_after_preserves_other_thread() {
 }
 
 #[test]
-#[should_panic(expected = "no free entries")]
+#[should_panic(expected = "rdy() == false")] // exact guard fires before body assert
 fn test_insert_after_no_capacity() {
     let mut sm = make::<2, 1>();
     let mut idx_a = INVALID;
@@ -1583,4 +1583,70 @@ fn test_write_entries_cap_two_last_wins() {
         );
     });
     sm.cycle(|io| assert_eq!(io.get_by_index(idx).ghr, 3));
+}
+
+// ---- PendingBatch readiness exactness (Ratchet ruling A) ----
+
+#[test]
+fn test_rdy_false_at_alloc_cap_try_call_no_side_effect() {
+    // Alloc cap 2: after two same-cycle allocs, rdy falls and
+    // try_call is None with no side effect (no third reservation).
+    let mut sm = make_alloc2::<8, 1>();
+    sm.cycle(|io| {
+        assert!(io.alloc.rdy());
+        io.alloc(0, None);
+        assert!(io.alloc.rdy());
+        io.alloc(0, None);
+        assert!(!io.alloc.rdy(), "rdy false at per-cycle alloc cap");
+        assert_eq!(io.alloc.try_call((0, None)), None);
+    });
+    sm.cycle(|io| {
+        assert_eq!(io.count_entries(0), 2, "try_call at cap reserved nothing");
+        assert!(io.alloc.rdy(), "rdy true again after COMMIT drains");
+    });
+}
+
+#[test]
+fn test_rdy_false_when_reservations_exhaust_free_capacity() {
+    // Depth 2, alloc cap 2: one alloc + one insert reserve both
+    // entries, so alloc rdy falls on capacity (batch len 1 < cap 2),
+    // as do insert_after and push_back.
+    let mut sm = make_alloc2::<2, 1>();
+    let mut idx = INVALID;
+    sm.cycle(|io| {
+        idx = io.alloc(0, None);
+        io.insert_after(0, idx, None);
+        assert!(io.is_full());
+        assert!(!io.alloc.rdy(), "capacity exhausted by reservations");
+        assert!(!io.insert_after.rdy());
+        assert!(!io.push_back.rdy());
+        assert_eq!(io.alloc.try_call((0, None)), None);
+        assert_eq!(io.push_back.try_call(0), None);
+    });
+    sm.cycle(|io| {
+        assert_eq!(io.count_entries(0), 2, "no extra reservation landed");
+        assert!(!io.alloc.rdy(), "still full after drain: committed full");
+        io.release_head(0);
+    });
+    sm.cycle(|io| {
+        assert!(io.alloc.rdy(), "capacity back after release applies");
+    });
+}
+
+#[test]
+fn test_rdy_true_again_after_tick_drains_cap() {
+    // Alloc cap 1: second same-cycle alloc is not ready; after the
+    // tick drains the batch, readiness returns.
+    let mut sm = make::<8, 1>();
+    sm.cycle(|io| {
+        io.alloc(0, None);
+        assert!(!io.alloc.rdy());
+        assert_eq!(io.alloc.try_call((0, None)), None);
+    });
+    sm.cycle(|io| {
+        assert!(io.alloc.rdy());
+        io.alloc(0, None);
+        assert!(!io.alloc.rdy());
+    });
+    sm.cycle(|io| assert_eq!(io.count_entries(0), 2));
 }
