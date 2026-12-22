@@ -28,7 +28,7 @@ function mk_decoded(tag : Tag, category : Category, imm : bits(64),
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = imm, rs1 = rs1, rs2 = rs2, rd = rd,
            mem_size = zeros(), is_compressed = is_compressed, rs3 = 0,
-           aq = false, rl = false, tso = false }
+           aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
 
 function mk_mem(tag : Tag, category : Category, imm : bits(64),
                 rs1 : range(0, 31), rs2 : range(0, 31),
@@ -37,7 +37,7 @@ function mk_mem(tag : Tag, category : Category, imm : bits(64),
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = imm, rs1 = rs1, rs2 = rs2, rd = rd,
            mem_size = mem_size, is_compressed = is_compressed, rs3 = 0,
-           aq = false, rl = false, tso = false }
+           aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
 
 function mk_mem_aqrl(tag : Tag, category : Category,
                      rs1 : range(0, 31), rs2 : range(0, 31),
@@ -46,7 +46,7 @@ function mk_mem_aqrl(tag : Tag, category : Category,
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = zeros(), rs1 = rs1, rs2 = rs2, rd = rd,
            mem_size = mem_size, is_compressed = false, rs3 = 0,
-           aq = aq, rl = rl, tso = false }
+           aq = aq, rl = rl, tso = false, vm = true, nf = 0x00 }
 
 
 /* FP decode: imm carries the rm field (zero-extended) where the
@@ -60,7 +60,7 @@ function mk_fpu(tag : Tag, category : Category, imm : bits(64),
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = imm, rs1 = rs1, rs2 = rs2, rd = rd, rs3 = 0,
            mem_size = zeros(), is_compressed = false,
-           aq = false, rl = false, tso = false }
+           aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
 
 function mk_fma(tag : Tag, rm : rounding_mode,
                 rs1 : range(0, 31), rs2 : range(0, 31),
@@ -69,7 +69,43 @@ function mk_fma(tag : Tag, rm : rounding_mode,
            imm = zero_extend(encdec_rounding_mode(rm)),
            rs1 = rs1, rs2 = rs2, rd = rd, rs3 = rs3,
            mem_size = zeros(), is_compressed = false,
-           aq = false, rl = false, tso = false }
+           aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
+
+/* ---- P4-lite vector decode helpers ----
+   Slot convention: rs1 = vs1 / x-rs1 / fs1 source (0 for imm
+   forms; the simm/uimm rides imm, sign-extended for simm5,
+   zero-extended for uimm5; vsetivli uimm rides rs1 as a raw
+   0..31 value and imm is the raw zimm), rs2 = vs2 (stride
+   x-register for strided segment forms, rs2 for vsetvl),
+   rd = vd / x-rd / f-rd, rs3 = vs3 for stores else 0.
+   imm: simm5 sign-extended, uimm5 zero-extended, vset zimm raw
+   (11 bits vsetvli, 10 bits vsetivli), nreg for vmv<nr>r.v,
+   else zero. mem_size is the EEW in bytes for vector memory
+   forms (1 for vlm/vsm, whose EEW is 8; 0 for vsre, which has
+   no EEW field, and for non-memory forms). vm is the encoding
+   mask bit where one exists, else its fixed encoding value
+   (merge/carry-mask forms false, move/mask-logical/whole-reg
+   true); nf is the field count for memory forms (1 for
+   vlm/vsm), 0 elsewhere. Decode is SEW-faithful: encdec guards
+   read enables.sew, so the owner stamps enables.sew from the
+   current vtype before decode_snapshot; the decode() wrapper
+   keeps the nova_enables sew=64 default. */
+function vregidx_num(Vregidx(i) : vregidx) -> range(0, 31) = unsigned(i)
+
+function nf_bits(nf : int) -> bits(8) = to_bits_truncate(8, nf)
+
+function vlewidth_bytes(w : vlewidth) -> bits(8) = match w {
+  VLE8 => 0x01, VLE16 => 0x02, VLE32 => 0x04, VLE64 => 0x08
+}
+
+function mk_vec(tag : Tag, category : Category, imm : bits(64),
+                rs1 : range(0, 31), rs2 : range(0, 31),
+                rd : range(0, 31), rs3 : range(0, 31),
+                mem_size : bits(8), vm : bool, nf : bits(8)) -> Decoded =
+  struct { tag = tag, category = category, status = DecodeAdmitted,
+           imm = imm, rs1 = rs1, rs2 = rs2, rd = rd, rs3 = rs3,
+           mem_size = mem_size, is_compressed = false,
+           aq = false, rl = false, tso = false, vm = vm, nf = nf }
 
 function width_bits(w : int) -> bits(8) = match w {
   1 => 0x01, 2 => 0x02, 4 => 0x04, 8 => 0x08, _ => 0x00
@@ -128,14 +164,14 @@ function non_admitted(is_compressed : bool) -> Decoded =
            status = DecodeNonAdmitted, imm = zeros(),
            rs1 = 0, rs2 = 0, rd = 0, mem_size = zeros(),
            is_compressed = is_compressed, rs3 = 0,
-           aq = false, rl = false, tso = false }
+           aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
 
 function illegal_decoded(is_compressed : bool) -> Decoded =
   struct { tag = TagUnknown, category = CatUnknown,
            status = DecodeIllegal, imm = zeros(),
            rs1 = 0, rs2 = 0, rd = 0, mem_size = zeros(),
            is_compressed = is_compressed, rs3 = 0,
-           aq = false, rl = false, tso = false }
+           aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
 
 function snapshot_compressed(half : bits(16)) -> Decoded =
   match encdec_compressed(half) {
@@ -518,12 +554,12 @@ function snapshot_word(word : bits(32)) -> Decoded =
       imm = zero_extend(fm @ pred @ succ),
       rs1 = regidx_num(rs1), rs2 = 0, rd = regidx_num(rd),
       mem_size = zeros(), is_compressed = false, rs3 = 0,
-      aq = false, rl = false, tso = false },
+      aq = false, rl = false, tso = false, vm = true, nf = 0x00 },
     FENCE_TSO() => struct {
       tag = TagFence, category = CatSystemFence,
       status = DecodeAdmitted, imm = zero_extend(0x833),
       rs1 = 0, rs2 = 0, rd = 0, mem_size = zeros(),
-      is_compressed = false, rs3 = 0, aq = false, rl = false, tso = true },
+      is_compressed = false, rs3 = 0, aq = false, rl = false, tso = true, vm = true, nf = 0x00 },
     FENCEI(imm, rs1, rd) => mk_decoded(TagFenceI, CatSystemFenceI,
       sign_extend(imm), regidx_num(rs1), 0, regidx_num(rd), false),
     ECALL() => mk_decoded(TagEcall, CatSystemPriv, zeros(), 0, 0, 0, false),
@@ -676,11 +712,193 @@ function snapshot_word(word : bits(32)) -> Decoded =
       zeros(), regidx_num(rs1), regidx_num(rs2), fregidx_num(rd)),
     FCVTMOD_W_D(rs1, rd) => mk_fpu(TagFcvtmodWD, CatFpuFloatToInt,
       zeros(), fregidx_num(rs1), 0, regidx_num(rd)),
+    VVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { VV_VADD => TagVaddVv, VV_VSUB => TagVsubVv, VV_VMINU => TagVminuVv, VV_VMIN => TagVminVv, VV_VMAXU => TagVmaxuVv, VV_VMAX => TagVmaxVv, VV_VAND => TagVandVv, VV_VOR => TagVorVv, VV_VXOR => TagVxorVv, VV_VRGATHER => TagVrgatherVv, VV_VRGATHEREI16 => TagVrgatherei16Vv, VV_VSADDU => TagVsadduVv, VV_VSADD => TagVsaddVv, VV_VSSUBU => TagVssubuVv, VV_VSSUB => TagVssubVv, VV_VSLL => TagVsllVv, VV_VSMUL => TagVsmulVv, VV_VSRL => TagVsrlVv, VV_VSRA => TagVsraVv, VV_VSSRL => TagVssrlVv, VV_VSSRA => TagVssraVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    NVSTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { NVS_VNSRL => TagVnsrlWv, NVS_VNSRA => TagVnsraWv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    NVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { NV_VNCLIPU => TagVnclipuWv, NV_VNCLIP => TagVnclipWv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    MASKTYPEV(vs2, vs1, vd) => mk_vec(TagVmergeVvm, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    MOVETYPEV(vs1, vd) => mk_vec(TagVmvVv, CatVecCompute,
+      zeros(), vregidx_num(vs1), 0, vregidx_num(vd), 0, zeros(), true, 0x00),
+    VXTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { VX_VADD => TagVaddVx, VX_VSUB => TagVsubVx, VX_VRSUB => TagVrsubVx, VX_VMINU => TagVminuVx, VX_VMIN => TagVminVx, VX_VMAXU => TagVmaxuVx, VX_VMAX => TagVmaxVx, VX_VAND => TagVandVx, VX_VOR => TagVorVx, VX_VXOR => TagVxorVx, VX_VSADDU => TagVsadduVx, VX_VSADD => TagVsaddVx, VX_VSSUBU => TagVssubuVx, VX_VSSUB => TagVssubVx, VX_VSLL => TagVsllVx, VX_VSMUL => TagVsmulVx, VX_VSRL => TagVsrlVx, VX_VSRA => TagVsraVx, VX_VSSRL => TagVssrlVx, VX_VSSRA => TagVssraVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    NXSTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { NXS_VNSRL => TagVnsrlWx, NXS_VNSRA => TagVnsraWx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    NXTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { NX_VNCLIPU => TagVnclipuWx, NX_VNCLIP => TagVnclipWx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VXSG(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { VX_VSLIDEUP => TagVslideupVx, VX_VSLIDEDOWN => TagVslidedownVx, VX_VRGATHER => TagVrgatherVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    MASKTYPEX(vs2, rs1, vd) => mk_vec(TagVmergeVxm, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    MOVETYPEX(rs1, vd) => mk_vec(TagVmvVx, CatVecCompute,
+      zeros(), regidx_num(rs1), 0, vregidx_num(vd), 0, zeros(), true, 0x00),
+    VITYPE(funct6, vm, vs2, simm, vd) => mk_vec(match funct6 { VI_VADD => TagVaddVi, VI_VRSUB => TagVrsubVi, VI_VAND => TagVandVi, VI_VOR => TagVorVi, VI_VXOR => TagVxorVi, VI_VSADDU => TagVsadduVi, VI_VSADD => TagVsaddVi, VI_VSLL => TagVsllVi, VI_VSRL => TagVsrlVi, VI_VSRA => TagVsraVi, VI_VSSRL => TagVssrlVi, VI_VSSRA => TagVssraVi }, CatVecCompute,
+      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    NISTYPE(funct6, vm, vs2, uimm, vd) => mk_vec(match funct6 { NIS_VNSRL => TagVnsrlWi, NIS_VNSRA => TagVnsraWi }, CatVecCompute,
+      zero_extend(uimm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    NITYPE(funct6, vm, vs2, uimm, vd) => mk_vec(match funct6 { NI_VNCLIPU => TagVnclipuWi, NI_VNCLIP => TagVnclipWi }, CatVecCompute,
+      zero_extend(uimm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VISG(funct6, vm, vs2, simm, vd) => mk_vec(match funct6 { VI_VSLIDEUP => TagVslideupVi, VI_VSLIDEDOWN => TagVslidedownVi, VI_VRGATHER => TagVrgatherVi }, CatVecCompute,
+      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    MASKTYPEI(vs2, simm, vd) => mk_vec(TagVmergeVim, CatVecCompute,
+      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    MOVETYPEI(vd, simm) => mk_vec(TagVmvVi, CatVecCompute,
+      sign_extend(simm), 0, 0, vregidx_num(vd), 0, zeros(), true, 0x00),
+    VMVRTYPE(vs2, nreg, vd) => mk_vec(TagVmvNrV, CatVecCompute,
+      to_bits_truncate(64, nreg), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), true, 0x00),
+    MVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { MVV_VAADDU => TagVaadduVv, MVV_VAADD => TagVaaddVv, MVV_VASUBU => TagVasubuVv, MVV_VASUB => TagVasubVv, MVV_VMUL => TagVmulVv, MVV_VMULH => TagVmulhVv, MVV_VMULHU => TagVmulhuVv, MVV_VMULHSU => TagVmulhsuVv, MVV_VDIVU => TagVdivuVv, MVV_VDIV => TagVdivVv, MVV_VREMU => TagVremuVv, MVV_VREM => TagVremVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    MVVMATYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { MVV_VMACC => TagVmaccVv, MVV_VNMSAC => TagVnmsacVv, MVV_VMADD => TagVmaddVv, MVV_VNMSUB => TagVnmsubVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    WVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { WVV_VADD => TagVwaddVv, WVV_VSUB => TagVwsubVv, WVV_VADDU => TagVwadduVv, WVV_VSUBU => TagVwsubuVv, WVV_VWMUL => TagVwmulVv, WVV_VWMULU => TagVwmuluVv, WVV_VWMULSU => TagVwmulsuVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    WVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { WV_VADD => TagVwaddWv, WV_VSUB => TagVwsubWv, WV_VADDU => TagVwadduWv, WV_VSUBU => TagVwsubuWv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    WMVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { WMVV_VWMACCU => TagVwmaccuVv, WMVV_VWMACC => TagVwmaccVv, WMVV_VWMACCSU => TagVwmaccsuVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VEXTTYPE(funct6, vm, vs2, vd) => mk_vec(match funct6 { VEXT2_ZVF2 => TagVzextVf2, VEXT2_SVF2 => TagVsextVf2, VEXT4_ZVF4 => TagVzextVf4, VEXT4_SVF4 => TagVsextVf4, VEXT8_ZVF8 => TagVzextVf8, VEXT8_SVF8 => TagVsextVf8 }, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VMVXS(vs2, rd) => mk_vec(TagVmvXs, CatVecExtract,
+      zeros(), 0, vregidx_num(vs2), regidx_num(rd), 0, zeros(), true, 0x00),
+    MVVCOMPRESS(vs2, vs1, vd) => mk_vec(TagVcompressVm, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), true, 0x00),
+    MVXTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { MVX_VAADDU => TagVaadduVx, MVX_VAADD => TagVaaddVx, MVX_VASUBU => TagVasubuVx, MVX_VASUB => TagVasubVx, MVX_VSLIDE1UP => TagVslide1upVx, MVX_VSLIDE1DOWN => TagVslide1downVx, MVX_VMUL => TagVmulVx, MVX_VMULH => TagVmulhVx, MVX_VMULHU => TagVmulhuVx, MVX_VMULHSU => TagVmulhsuVx, MVX_VDIVU => TagVdivuVx, MVX_VDIV => TagVdivVx, MVX_VREMU => TagVremuVx, MVX_VREM => TagVremVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    MVXMATYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { MVX_VMACC => TagVmaccVx, MVX_VNMSAC => TagVnmsacVx, MVX_VMADD => TagVmaddVx, MVX_VNMSUB => TagVnmsubVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    WVXTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { WVX_VADD => TagVwaddVx, WVX_VSUB => TagVwsubVx, WVX_VADDU => TagVwadduVx, WVX_VSUBU => TagVwsubuVx, WVX_VWMUL => TagVwmulVx, WVX_VWMULU => TagVwmuluVx, WVX_VWMULSU => TagVwmulsuVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    WXTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { WX_VADD => TagVwaddWx, WX_VSUB => TagVwsubWx, WX_VADDU => TagVwadduWx, WX_VSUBU => TagVwsubuWx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    WMVXTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { WMVX_VWMACCU => TagVwmaccuVx, WMVX_VWMACC => TagVwmaccVx, WMVX_VWMACCUS => TagVwmaccusVx, WMVX_VWMACCSU => TagVwmaccsuVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VMVSX(rs1, vd) => mk_vec(TagVmvSx, CatVecCompute,
+      zeros(), regidx_num(rs1), 0, vregidx_num(vd), 0, zeros(), true, 0x00),
+    FVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { FVV_VADD => TagVfaddVv, FVV_VSUB => TagVfsubVv, FVV_VMIN => TagVfminVv, FVV_VMAX => TagVfmaxVv, FVV_VSGNJ => TagVfsgnjVv, FVV_VSGNJN => TagVfsgnjnVv, FVV_VSGNJX => TagVfsgnjxVv, FVV_VDIV => TagVfdivVv, FVV_VMUL => TagVfmulVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FVVMATYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { FVV_VMADD => TagVfmaddVv, FVV_VNMADD => TagVfnmaddVv, FVV_VMSUB => TagVfmsubVv, FVV_VNMSUB => TagVfnmsubVv, FVV_VMACC => TagVfmaccVv, FVV_VNMACC => TagVfnmaccVv, FVV_VMSAC => TagVfmsacVv, FVV_VNMSAC => TagVfnmsacVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FWVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { FWVV_VADD => TagVfwaddVv, FWVV_VSUB => TagVfwsubVv, FWVV_VMUL => TagVfwmulVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FWVVMATYPE(funct6, vm, vs1, vs2, vd) => mk_vec(match funct6 { FWVV_VMACC => TagVfwmaccVv, FWVV_VNMACC => TagVfwnmaccVv, FWVV_VMSAC => TagVfwmsacVv, FWVV_VNMSAC => TagVfwnmsacVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FWVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { FWV_VADD => TagVfwaddWv, FWV_VSUB => TagVfwsubWv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VFUNARY0(vm, vs2, vfunary0, vd) => mk_vec(match vfunary0 { FV_CVT_XU_F => TagVfcvtXuFV, FV_CVT_X_F => TagVfcvtXFV, FV_CVT_F_XU => TagVfcvtFXuV, FV_CVT_F_X => TagVfcvtFXV, FV_CVT_RTZ_XU_F => TagVfcvtRtzXuFV, FV_CVT_RTZ_X_F => TagVfcvtRtzXFV }, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VFWUNARY0(vm, vs2, vfwunary0, vd) => mk_vec(match vfwunary0 { FWV_CVT_XU_F => TagVfwcvtXuFV, FWV_CVT_X_F => TagVfwcvtXFV, FWV_CVT_F_XU => TagVfwcvtFXuV, FWV_CVT_F_X => TagVfwcvtFXV, FWV_CVT_F_F => TagVfwcvtFFV, FWV_CVT_RTZ_XU_F => TagVfwcvtRtzXuFV, FWV_CVT_RTZ_X_F => TagVfwcvtRtzXFV }, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VFNUNARY0(vm, vs2, vfnunary0, vd) => mk_vec(match vfnunary0 { FNV_CVT_XU_F => TagVfncvtXuFV, FNV_CVT_X_F => TagVfncvtXFV, FNV_CVT_F_XU => TagVfncvtFXuV, FNV_CVT_F_X => TagVfncvtFXV, FNV_CVT_F_F => TagVfncvtFFV, FNV_CVT_ROD_F_F => TagVfncvtRodFFV, FNV_CVT_RTZ_XU_F => TagVfncvtRtzXuFV, FNV_CVT_RTZ_X_F => TagVfncvtRtzXFV }, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VFUNARY1(vm, vs2, vfunary1, vd) => mk_vec(match vfunary1 { FVV_VSQRT => TagVfsqrtV, FVV_VRSQRT7 => TagVfrsqrt7V, FVV_VREC7 => TagVfrec7V, FVV_VCLASS => TagVfclassV }, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VFMVFS(vs2, rd) => mk_vec(TagVfmvFs, CatVecExtract,
+      zeros(), 0, vregidx_num(vs2), fregidx_num(rd), 0, zeros(), true, 0x00),
+    FVFTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { VF_VADD => TagVfaddVf, VF_VSUB => TagVfsubVf, VF_VMIN => TagVfminVf, VF_VMAX => TagVfmaxVf, VF_VSGNJ => TagVfsgnjVf, VF_VSGNJN => TagVfsgnjnVf, VF_VSGNJX => TagVfsgnjxVf, VF_VDIV => TagVfdivVf, VF_VRDIV => TagVfrdivVf, VF_VMUL => TagVfmulVf, VF_VRSUB => TagVfrsubVf, VF_VSLIDE1UP => TagVfslide1upVf, VF_VSLIDE1DOWN => TagVfslide1downVf }, CatVecCompute,
+      zeros(), fregidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FVFMATYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { VF_VMADD => TagVfmaddVf, VF_VNMADD => TagVfnmaddVf, VF_VMSUB => TagVfmsubVf, VF_VNMSUB => TagVfnmsubVf, VF_VMACC => TagVfmaccVf, VF_VNMACC => TagVfnmaccVf, VF_VMSAC => TagVfmsacVf, VF_VNMSAC => TagVfnmsacVf }, CatVecCompute,
+      zeros(), fregidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FWVFTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { FWVF_VADD => TagVfwaddVf, FWVF_VSUB => TagVfwsubVf, FWVF_VMUL => TagVfwmulVf }, CatVecCompute,
+      zeros(), fregidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FWVFMATYPE(funct6, vm, rs1, vs2, vd) => mk_vec(match funct6 { FWVF_VMACC => TagVfwmaccVf, FWVF_VNMACC => TagVfwnmaccVf, FWVF_VMSAC => TagVfwmsacVf, FWVF_VNMSAC => TagVfwnmsacVf }, CatVecCompute,
+      zeros(), fregidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FWFTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { FWF_VADD => TagVfwaddWf, FWF_VSUB => TagVfwsubWf }, CatVecCompute,
+      zeros(), fregidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VFMERGE(vs2, rs1, vd) => mk_vec(TagVfmergeVfm, CatVecCompute,
+      zeros(), fregidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    VFMV(rs1, vd) => mk_vec(TagVfmvVf, CatVecCompute,
+      zeros(), fregidx_num(rs1), 0, vregidx_num(vd), 0, zeros(), true, 0x00),
+    VFMVSF(rs1, vd) => mk_vec(TagVfmvSf, CatVecCompute,
+      zeros(), fregidx_num(rs1), 0, vregidx_num(vd), 0, zeros(), true, 0x00),
+    RFVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { FVV_VFREDOSUM => TagVfredosumVs, FVV_VFREDUSUM => TagVfredusumVs, FVV_VFREDMAX => TagVfredmaxVs, FVV_VFREDMIN => TagVfredminVs }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    RFWVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { FVV_VFWREDOSUM => TagVfwredosumVs, FVV_VFWREDUSUM => TagVfwredusumVs }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FVVMTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { FVVM_VMFEQ => TagVmfeqVv, FVVM_VMFLE => TagVmfleVv, FVVM_VMFLT => TagVmfltVv, FVVM_VMFNE => TagVmfneVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    FVFMTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { VFM_VMFEQ => TagVmfeqVf, VFM_VMFLE => TagVmfleVf, VFM_VMFLT => TagVmfltVf, VFM_VMFNE => TagVmfneVf, VFM_VMFGT => TagVmfgtVf, VFM_VMFGE => TagVmfgeVf }, CatVecCompute,
+      zeros(), fregidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    MMTYPE(funct6, vs2, vs1, vd) => mk_vec(match funct6 { MM_VMAND => TagVmandMm, MM_VMNAND => TagVmnandMm, MM_VMANDN => TagVmandnMm, MM_VMXOR => TagVmxorMm, MM_VMOR => TagVmorMm, MM_VMNOR => TagVmnorMm, MM_VMORN => TagVmornMm, MM_VMXNOR => TagVmxnorMm }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), true, 0x00),
+    VCPOP_M(vm, vs2, rd) => mk_vec(TagVcpopM, CatVecExtract,
+      zeros(), 0, vregidx_num(vs2), regidx_num(rd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VFIRST_M(vm, vs2, rd) => mk_vec(TagVfirstM, CatVecExtract,
+      zeros(), 0, vregidx_num(vs2), regidx_num(rd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VMSBF_M(vm, vs2, vd) => mk_vec(TagVmsbfM, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VMSIF_M(vm, vs2, vd) => mk_vec(TagVmsifM, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VMSOF_M(vm, vs2, vd) => mk_vec(TagVmsofM, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VIOTA_M(vm, vs2, vd) => mk_vec(TagViotaM, CatVecCompute,
+      zeros(), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VID_V(vm, vd) => mk_vec(TagVidV, CatVecCompute,
+      zeros(), 0, 0, vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VLSEGTYPE(nf, vm, rs1, width, vd) => mk_vec(TagVlseg, CatVecLoad,
+      zeros(), regidx_num(rs1), 0, vregidx_num(vd), 0, vlewidth_bytes(width), bit_to_bool(vm), nf_bits(nf)),
+    VLSEGFFTYPE(nf, vm, rs1, width, vd) => mk_vec(TagVlsegff, CatVecLoad,
+      zeros(), regidx_num(rs1), 0, vregidx_num(vd), 0, vlewidth_bytes(width), bit_to_bool(vm), nf_bits(nf)),
+    VSSEGTYPE(nf, vm, rs1, width, vs3) => mk_vec(TagVsseg, CatVecStore,
+      zeros(), regidx_num(rs1), 0, 0, vregidx_num(vs3), vlewidth_bytes(width), bit_to_bool(vm), nf_bits(nf)),
+    VLSSEGTYPE(nf, vm, rs2, rs1, width, vd) => mk_vec(TagVlsseg, CatVecLoad,
+      zeros(), regidx_num(rs1), regidx_num(rs2), vregidx_num(vd), 0, vlewidth_bytes(width), bit_to_bool(vm), nf_bits(nf)),
+    VSSSEGTYPE(nf, vm, rs2, rs1, width, vs3) => mk_vec(TagVssseg, CatVecStore,
+      zeros(), regidx_num(rs1), regidx_num(rs2), 0, vregidx_num(vs3), vlewidth_bytes(width), bit_to_bool(vm), nf_bits(nf)),
+    VLXSEGTYPE(nf, vm, vs2, rs1, width, vd, mop) => mk_vec(match mop { INDEXED_UNORDERED => TagVluxseg, INDEXED_ORDERED => TagVloxseg }, CatVecLoad,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, vlewidth_bytes(width), bit_to_bool(vm), nf_bits(nf)),
+    VSXSEGTYPE(nf, vm, vs2, rs1, width, vs3, mop) => mk_vec(match mop { INDEXED_UNORDERED => TagVsuxseg, INDEXED_ORDERED => TagVsoxseg }, CatVecStore,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), 0, vregidx_num(vs3), vlewidth_bytes(width), bit_to_bool(vm), nf_bits(nf)),
+    VLRETYPE(nf, rs1, width, vd) => mk_vec(TagVlre, CatVecLoad,
+      zeros(), regidx_num(rs1), 0, vregidx_num(vd), 0, vlewidth_bytes(width), true, nf_bits(nf)),
+    VSRETYPE(nf, rs1, vs3) => mk_vec(TagVsre, CatVecStore,
+      zeros(), regidx_num(rs1), 0, 0, vregidx_num(vs3), zeros(), true, nf_bits(nf)),
+    VMTYPE(rs1, vd_or_vs3, VLM) => mk_vec(TagVlm, CatVecLoad,
+      zeros(), regidx_num(rs1), 0, vregidx_num(vd_or_vs3), 0,
+      0x01, true, 0x01),
+    VMTYPE(rs1, vd_or_vs3, VSM) => mk_vec(TagVsm, CatVecStore,
+      zeros(), regidx_num(rs1), 0, 0, vregidx_num(vd_or_vs3),
+      0x01, true, 0x01),
+    RIVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { IVV_VWREDSUMU => TagVwredsumuVs, IVV_VWREDSUM => TagVwredsumVs }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    RMVVTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { MVV_VREDSUM => TagVredsumVs, MVV_VREDAND => TagVredandVs, MVV_VREDOR => TagVredorVs, MVV_VREDXOR => TagVredxorVs, MVV_VREDMINU => TagVredminuVs, MVV_VREDMIN => TagVredminVs, MVV_VREDMAXU => TagVredmaxuVs, MVV_VREDMAX => TagVredmaxVs }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VVMTYPE(funct6, vs2, vs1, vd) => mk_vec(match funct6 { VVM_VMADC => TagVmadcVvm, VVM_VMSBC => TagVmsbcVvm }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    VVMCTYPE(funct6, vs2, vs1, vd) => mk_vec(match funct6 { VVMC_VMADC => TagVmadcVv, VVMC_VMSBC => TagVmsbcVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), true, 0x00),
+    VVMSTYPE(funct6, vs2, vs1, vd) => mk_vec(match funct6 { VVMS_VADC => TagVadcVvm, VVMS_VSBC => TagVsbcVvm }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    VVCMPTYPE(funct6, vm, vs2, vs1, vd) => mk_vec(match funct6 { VVCMP_VMSEQ => TagVmseqVv, VVCMP_VMSNE => TagVmsneVv, VVCMP_VMSLTU => TagVmsltuVv, VVCMP_VMSLT => TagVmsltVv, VVCMP_VMSLEU => TagVmsleuVv, VVCMP_VMSLE => TagVmsleVv }, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VXMTYPE(funct6, vs2, rs1, vd) => mk_vec(match funct6 { VXM_VMADC => TagVmadcVxm, VXM_VMSBC => TagVmsbcVxm }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    VXMCTYPE(funct6, vs2, rs1, vd) => mk_vec(match funct6 { VXMC_VMADC => TagVmadcVx, VXMC_VMSBC => TagVmsbcVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), true, 0x00),
+    VXMSTYPE(funct6, vs2, rs1, vd) => mk_vec(match funct6 { VXMS_VADC => TagVadcVxm, VXMS_VSBC => TagVsbcVxm }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    VXCMPTYPE(funct6, vm, vs2, rs1, vd) => mk_vec(match funct6 { VXCMP_VMSEQ => TagVmseqVx, VXCMP_VMSNE => TagVmsneVx, VXCMP_VMSLTU => TagVmsltuVx, VXCMP_VMSLT => TagVmsltVx, VXCMP_VMSLEU => TagVmsleuVx, VXCMP_VMSLE => TagVmsleVx, VXCMP_VMSGTU => TagVmsgtuVx, VXCMP_VMSGT => TagVmsgtVx }, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VIMTYPE(funct6, vs2, simm, vd) => mk_vec(match funct6 { VIM_VMADC => TagVmadcVim }, CatVecCompute,
+      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    VIMCTYPE(funct6, vs2, simm, vd) => mk_vec(match funct6 { VIMC_VMADC => TagVmadcVi }, CatVecCompute,
+      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), true, 0x00),
+    VIMSTYPE(funct6, vs2, simm, vd) => mk_vec(match funct6 { VIMS_VADC => TagVadcVim }, CatVecCompute,
+      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
+    VICMPTYPE(funct6, vm, vs2, simm, vd) => mk_vec(match funct6 { VICMP_VMSEQ => TagVmseqVi, VICMP_VMSNE => TagVmsneVi, VICMP_VMSLEU => TagVmsleuVi, VICMP_VMSLE => TagVmsleVi, VICMP_VMSGTU => TagVmsgtuVi, VICMP_VMSGT => TagVmsgtVi }, CatVecCompute,
+      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VSETVLI(vtr, ma, ta, sew, lmul, rs1, rd) => mk_vec(TagVsetvli, CatVecConfig,
+      zero_extend(0b0 @ vtr @ ma @ ta @ sew @ lmul), regidx_num(rs1), 0, regidx_num(rd), 0, zeros(), true, 0x00),
+    VSETVL(rs2, rs1, rd) => mk_vec(TagVsetvl, CatVecConfig,
+      zeros(), regidx_num(rs1), regidx_num(rs2), regidx_num(rd), 0, zeros(), true, 0x00),
+    VSETIVLI(vtr, ma, ta, sew, lmul, uimm, rd) => mk_vec(TagVsetivli, CatVecConfig,
+      zero_extend(vtr[1..0] @ ma @ ta @ sew @ lmul), unsigned(uimm), 0, regidx_num(rd), 0, zeros(), true, 0x00),
     ILLEGAL(_) => illegal_decoded(false),
     _ => non_admitted(false)
   }
 
-$[nova {"category" = "DECODE", "classes" = 383}]
+$[nova {"category" = "DECODE", "classes" = 710}]
 function decode_snapshot(word : bits(32), rv_type : bits(8),
                          enable_zcd : bool, enables : Enables) -> Decoded =
   if word[1..0] != 0b11
@@ -783,7 +1001,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
     }
   }
 
-$[nova {"category" = "DECODE", "classes" = 383}]
+$[nova {"category" = "DECODE", "classes" = 710}]
 function decode(word : bits(32), rv_type : bits(8),
                 enable_zcd : bool) -> Decoded =
   decode_snapshot(word, rv_type, enable_zcd,

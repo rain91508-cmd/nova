@@ -116,7 +116,69 @@ enum Tag = {
   TagFcvtSL, TagFcvtSLu, TagFcvtDW, TagFcvtDWu, TagFcvtDL, TagFcvtDLu,
   TagFmvDX, TagFmvHX, TagFmvWX,
   /* FPU_FLI (3) */
-  TagFliD, TagFliH, TagFliS
+  TagFliD, TagFliH, TagFliS,
+  /* CatVecCompute (307) */
+  TagVaddVv, TagVsubVv, TagVminuVv, TagVminVv, TagVmaxuVv, TagVmaxVv,
+  TagVandVv, TagVorVv, TagVxorVv, TagVrgatherVv, TagVrgatherei16Vv, TagVsadduVv,
+  TagVsaddVv, TagVssubuVv, TagVssubVv, TagVsllVv, TagVsmulVv, TagVsrlVv,
+  TagVsraVv, TagVssrlVv, TagVssraVv, TagVnsrlWv, TagVnsraWv, TagVnclipuWv,
+  TagVnclipWv, TagVmergeVvm, TagVmvVv, TagVaddVx, TagVsubVx, TagVrsubVx,
+  TagVminuVx, TagVminVx, TagVmaxuVx, TagVmaxVx, TagVandVx, TagVorVx,
+  TagVxorVx, TagVsadduVx, TagVsaddVx, TagVssubuVx, TagVssubVx, TagVsllVx,
+  TagVsmulVx, TagVsrlVx, TagVsraVx, TagVssrlVx, TagVssraVx, TagVnsrlWx,
+  TagVnsraWx, TagVnclipuWx, TagVnclipWx, TagVslideupVx, TagVslidedownVx, TagVrgatherVx,
+  TagVmergeVxm, TagVmvVx, TagVaddVi, TagVrsubVi, TagVandVi, TagVorVi,
+  TagVxorVi, TagVsadduVi, TagVsaddVi, TagVsllVi, TagVsrlVi, TagVsraVi,
+  TagVssrlVi, TagVssraVi, TagVnsrlWi, TagVnsraWi, TagVnclipuWi, TagVnclipWi,
+  TagVslideupVi, TagVslidedownVi, TagVrgatherVi, TagVmergeVim, TagVmvVi, TagVmvNrV,
+  TagVaadduVv, TagVaaddVv, TagVasubuVv, TagVasubVv, TagVmulVv, TagVmulhVv,
+  TagVmulhuVv, TagVmulhsuVv, TagVdivuVv, TagVdivVv, TagVremuVv, TagVremVv,
+  TagVmaccVv, TagVnmsacVv, TagVmaddVv, TagVnmsubVv, TagVwaddVv, TagVwsubVv,
+  TagVwadduVv, TagVwsubuVv, TagVwmulVv, TagVwmuluVv, TagVwmulsuVv, TagVwaddWv,
+  TagVwsubWv, TagVwadduWv, TagVwsubuWv, TagVwmaccuVv, TagVwmaccVv, TagVwmaccsuVv,
+  TagVzextVf2, TagVsextVf2, TagVzextVf4, TagVsextVf4, TagVzextVf8, TagVsextVf8,
+  TagVcompressVm, TagVaadduVx, TagVaaddVx, TagVasubuVx, TagVasubVx, TagVslide1upVx,
+  TagVslide1downVx, TagVmulVx, TagVmulhVx, TagVmulhuVx, TagVmulhsuVx, TagVdivuVx,
+  TagVdivVx, TagVremuVx, TagVremVx, TagVmaccVx, TagVnmsacVx, TagVmaddVx,
+  TagVnmsubVx, TagVwaddVx, TagVwsubVx, TagVwadduVx, TagVwsubuVx, TagVwmulVx,
+  TagVwmuluVx, TagVwmulsuVx, TagVwaddWx, TagVwsubWx, TagVwadduWx, TagVwsubuWx,
+  TagVwmaccuVx, TagVwmaccVx, TagVwmaccusVx, TagVwmaccsuVx, TagVmvSx, TagVfaddVv,
+  TagVfsubVv, TagVfminVv, TagVfmaxVv, TagVfsgnjVv, TagVfsgnjnVv, TagVfsgnjxVv,
+  TagVfdivVv, TagVfmulVv, TagVfmaddVv, TagVfnmaddVv, TagVfmsubVv, TagVfnmsubVv,
+  TagVfmaccVv, TagVfnmaccVv, TagVfmsacVv, TagVfnmsacVv, TagVfwaddVv, TagVfwsubVv,
+  TagVfwmulVv, TagVfwmaccVv, TagVfwnmaccVv, TagVfwmsacVv, TagVfwnmsacVv, TagVfwaddWv,
+  TagVfwsubWv, TagVfcvtXuFV, TagVfcvtXFV, TagVfcvtFXuV, TagVfcvtFXV, TagVfcvtRtzXuFV,
+  TagVfcvtRtzXFV, TagVfwcvtXuFV, TagVfwcvtXFV, TagVfwcvtFXuV, TagVfwcvtFXV, TagVfwcvtFFV,
+  TagVfwcvtRtzXuFV, TagVfwcvtRtzXFV, TagVfncvtXuFV, TagVfncvtXFV, TagVfncvtFXuV, TagVfncvtFXV,
+  TagVfncvtFFV, TagVfncvtRodFFV, TagVfncvtRtzXuFV, TagVfncvtRtzXFV, TagVfsqrtV, TagVfrsqrt7V,
+  TagVfrec7V, TagVfclassV, TagVfaddVf, TagVfsubVf, TagVfminVf, TagVfmaxVf,
+  TagVfsgnjVf, TagVfsgnjnVf, TagVfsgnjxVf, TagVfdivVf, TagVfrdivVf, TagVfmulVf,
+  TagVfrsubVf, TagVfslide1upVf, TagVfslide1downVf, TagVfmaddVf, TagVfnmaddVf, TagVfmsubVf,
+  TagVfnmsubVf, TagVfmaccVf, TagVfnmaccVf, TagVfmsacVf, TagVfnmsacVf, TagVfwaddVf,
+  TagVfwsubVf, TagVfwmulVf, TagVfwmaccVf, TagVfwnmaccVf, TagVfwmsacVf, TagVfwnmsacVf,
+  TagVfwaddWf, TagVfwsubWf, TagVfmergeVfm, TagVfmvVf, TagVfmvSf, TagVfredosumVs,
+  TagVfredusumVs, TagVfredmaxVs, TagVfredminVs, TagVfwredosumVs, TagVfwredusumVs, TagVmfeqVv,
+  TagVmfleVv, TagVmfltVv, TagVmfneVv, TagVmfeqVf, TagVmfleVf, TagVmfltVf,
+  TagVmfneVf, TagVmfgtVf, TagVmfgeVf, TagVmandMm, TagVmnandMm, TagVmandnMm,
+  TagVmxorMm, TagVmorMm, TagVmnorMm, TagVmornMm, TagVmxnorMm, TagVmsbfM,
+  TagVmsifM, TagVmsofM, TagViotaM, TagVidV, TagVwredsumuVs, TagVwredsumVs,
+  TagVredsumVs, TagVredandVs, TagVredorVs, TagVredxorVs, TagVredminuVs, TagVredminVs,
+  TagVredmaxuVs, TagVredmaxVs, TagVmadcVvm, TagVmsbcVvm, TagVmadcVv, TagVmsbcVv,
+  TagVadcVvm, TagVsbcVvm, TagVmseqVv, TagVmsneVv, TagVmsltuVv, TagVmsltVv,
+  TagVmsleuVv, TagVmsleVv, TagVmadcVxm, TagVmsbcVxm, TagVmadcVx, TagVmsbcVx,
+  TagVadcVxm, TagVsbcVxm, TagVmseqVx, TagVmsneVx, TagVmsltuVx, TagVmsltVx,
+  TagVmsleuVx, TagVmsleVx, TagVmsgtuVx, TagVmsgtVx, TagVmadcVim, TagVmadcVi,
+  TagVadcVim, TagVmseqVi, TagVmsneVi, TagVmsleuVi, TagVmsleVi, TagVmsgtuVi,
+  TagVmsgtVi,
+  /* CatVecExtract (4) */
+  TagVmvXs, TagVfmvFs, TagVcpopM, TagVfirstM,
+  /* CatVecLoad (7) */
+  TagVlseg, TagVlsegff, TagVlsseg, TagVluxseg, TagVloxseg, TagVlre,
+  TagVlm,
+  /* CatVecStore (6) */
+  TagVsseg, TagVssseg, TagVsuxseg, TagVsoxseg, TagVsre, TagVsm,
+  /* CatVecConfig (3) */
+  TagVsetvli, TagVsetvl, TagVsetivli
 }
 
 enum Category = {
@@ -126,7 +188,9 @@ enum Category = {
   CatLsuAtomic, CatLsuLrSc, CatCsr, CatSystemFence, CatSystemFenceI,
   CatSystemPriv,
   CatFpuRr, CatFpuRi, CatFpuFma, CatFpuCompare, CatFpuFloatToInt,
-  CatFpuIntToFloat, CatFpuFli, CatUnknown
+  CatFpuIntToFloat, CatFpuFli,
+  CatVecCompute, CatVecExtract, CatVecLoad, CatVecStore,
+  CatVecConfig, CatUnknown
 }
 
 enum Priv = { PrivU, PrivS, PrivM, PrivVu, PrivVs }
@@ -202,7 +266,12 @@ struct Decoded = {
   rs1 : range(0, 31), rs2 : range(0, 31), rd : range(0, 31),
   rs3 : range(0, 31),
   mem_size : bits(8), is_compressed : bool,
-  aq : bool, rl : bool, tso : bool
+  aq : bool, rl : bool, tso : bool,
+  /* P4-lite vector: vm is the encoding mask bit (true =
+     unmasked; true also where no mask bit exists, incl.
+     non-vector), nf the memory field count (1..8; 0 =
+     not a vector memory form). */
+  vm : bool, nf : bits(8)
 }
 
 struct IntAluRrOperands = { src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32) }
@@ -2321,3 +2390,313 @@ function compute_fpu_fli(tag : Tag, ops : FpuFliOperands, ctx : SysState) -> Fpu
     }
   }
 }
+
+/* ================= P4-lite: vector interface stubs =================
+   User rulings: vector is integration-compatible interfaces with
+   assert-fail bodies; the Sail phased partition and the decode
+   partition are in, vector semantics are out; no pyisa comparison
+   for vector. Partition is PER-REGISTER (uop split for LMUL>1):
+   Sail execute works on whole register groups, so the uop split
+   is a Nova phased partition on top of it. The phased compute
+   unit is one destination register chunk (VLEN=128, ELEN=64).
+   Dispatch (owner side) decodes, checks group legality once
+   (register-group alignment, overlap rules, illegal vstart
+   policy, reserved encodings: none of these is rechecked
+   per-uop), calls vec_uop_plan, and stamps one operand bundle
+   per uop: uop_idx, the element range [elem_lo, elem_hi) this
+   chunk covers (already intersected with [vstart, vl); compute
+   trusts it), the mask chunk for that range, source chunks at
+   their EMUL offsets, and the old_vd chunk (tail/mask-undisturbed
+   and inactive-element policy read it). Result is the vd chunk
+   plus flags (fflags/vxrm accrual bits, layout owned by the
+   full P4 bodies) and the threaded SysState delta (vl/vtype/
+   vstart/vcsr live in SysState; config results also return
+   new_vl/new_vtype explicitly for commit-ordered update).
+
+   EMUL mapping (uop_idx is the destination chunk index):
+   - elementwise EMUL=LMUL: source chunk index = uop_idx.
+   - widening (dest EMUL=2*LMUL, dest SEW=2*SEW): source chunk
+     = uop_idx/2, element half selected by uop_idx%2.
+   - narrowing (source EMUL=2*LMUL): uop_idx is the dest chunk;
+     the widened source chunk is uop_idx, taking the half the
+     encoding selects. Extension (vzext/vsext) is the inverse:
+     source EMUL=LMUL/2, source chunk = uop_idx/2.
+   - fractional LMUL<1: single uop, elements in the low part of
+     the chunk; elems_per_uop scales down with LMUL.
+   - mask-destination ops: dest LMUL=1, single uop (SplitNoSplit),
+     elems_per_uop = vl (mask bits are per-element).
+   - reductions (SplitAccumulator): uop per source chunk, acc
+     carries the running accumulator chunk in/out; the final
+     uop's result is written to vd (element 0), earlier uops
+     only thread acc. vs1 chunk is the seed on uop 0 (dispatch
+     stamps acc from vs1 element 0 there).
+   - permute/gather/slide/compress (SplitWholeGroup): sources
+     cross chunk boundaries, so the exception bundle carries
+     whole groups (vector(8, bits(128))) and one uop covers
+     [vstart, vl); old_vd stays a chunk (dest chunk uop_idx=0
+     only in this shape; dispatch writes the group result).
+   - segment load/store: uop per (field, register chunk),
+     uop_idx = field * dest_regs + chunk, field in the bundle;
+     nf is the field count. Whole-register load/store/move:
+     per-register clean, nf = nreg, vl/vtype ignored.
+   - vsetvl/vsetvli/vsetivli: no split (SplitNoSplit).
+
+   Memory is two-phase like the scalar LSU: compute_vec_load /
+   compute_vec_store return a per-uop effect (up to 16 element
+   addresses/data slots: VLEN/EEW8), vec_load_result owns the
+   completion transform. fault_elem/vstart_restart are the
+   partial-progress contract: on a memory fault at element e
+   the owner records vstart_restart = e (the element to restart
+   from, architecturally written to vstart) and fault_elem = e;
+   elements below e are complete. The effect shape is
+   provisional until the full P4 memory bodies land.
+
+   Every compute body below is an assert-fail skeleton
+   (internal_error, lowered to a panic naming the category):
+   calling one is a dispatch bug until full P4 replaces the
+   bodies. vec_uop_plan is real: it depends only on the tag
+   class and the vtype/vl/vstart/nf snapshot. */
+
+type VecGroup = vector(8, bits(128))
+
+struct VecComputeOperands = {
+  vs1 : bits(128), vs2 : bits(128), vs3 : bits(128),
+  mask : bits(128), old_vd : bits(128), acc : bits(128),
+  scalar : bits(64), fscalar : bits(64), imm : bits(64),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  vm : bool, nf : bits(8), word : bits(32)
+}
+type VecExtractOperands = VecComputeOperands
+struct VecComputeResult = {
+  result : bits(128), flags : bits(8), delta : SysState
+}
+union VecComputeOutcome = {
+  OkVecCompute : VecComputeResult, ErrVecCompute : Fault
+}
+struct VecExtractResult = {
+  result_0 : bits(64), flags : bits(8), delta : SysState
+}
+union VecExtractOutcome = {
+  OkVecExtract : VecExtractResult, ErrVecExtract : Fault
+}
+
+/* Whole-group exception bundle (SplitWholeGroup only). */
+struct VecComputeGroupOperands = {
+  vs1 : VecGroup, vs2 : VecGroup, vs3 : VecGroup,
+  mask : bits(128), old_vd : bits(128), acc : bits(128),
+  scalar : bits(64), fscalar : bits(64), imm : bits(64),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  vm : bool, nf : bits(8), word : bits(32)
+}
+
+struct VecLoadOperands = {
+  base : bits(64), stride : bits(64), index : bits(128),
+  mask : bits(128), old_vd : bits(128),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  field : bits(8), imm : bits(64), vm : bool, nf : bits(8),
+  eew : bits(8), word : bits(32)
+}
+struct VecMemEffect = {
+  addrs : vector(16, bits(64)), count : bits(8),
+  elem_size : bits(8), field : bits(8), uop_idx : bits(8),
+  elem_lo : bits(16), elem_hi : bits(16), mask : bits(128),
+  old_vd : bits(128), misaligned : bool, fault_elem : bits(16),
+  vstart_restart : bits(16), nf : bits(8), vm : bool
+}
+union VecLoadOutcome = { OkVecLoad : VecMemEffect, ErrVecLoad : Fault }
+
+struct VecStoreOperands = {
+  base : bits(64), stride : bits(64), index : bits(128),
+  data : bits(128), mask : bits(128),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  field : bits(8), imm : bits(64), vm : bool, nf : bits(8),
+  eew : bits(8), word : bits(32)
+}
+struct VecStoreEffect = {
+  addrs : vector(16, bits(64)), data : vector(16, bits(64)),
+  count : bits(8), elem_size : bits(8), field : bits(8),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  mask : bits(128), misaligned : bool, fault_elem : bits(16),
+  vstart_restart : bits(16), nf : bits(8), vm : bool
+}
+union VecStoreOutcome = {
+  OkVecStore : VecStoreEffect, ErrVecStore : Fault
+}
+
+struct VecConfigOperands = {
+  src_val_0 : bits(64), src_val_1 : bits(64), imm : bits(64),
+  word : bits(32)
+}
+struct VecConfigResult = {
+  new_vl : bits(64), new_vtype : bits(64), delta : SysState
+}
+union VecConfigOutcome = {
+  OkVecConfig : VecConfigResult, ErrVecConfig : Fault
+}
+
+enum VecSplitKind = {
+  SplitClean, SplitAccumulator, SplitWholeGroup, SplitNoSplit
+}
+struct VecUopPlan = {
+  uop_count : bits(8), elems_per_uop : bits(16),
+  split_kind : VecSplitKind
+}
+union VecUopPlanOutcome = {
+  OkVecUopPlan : VecUopPlan, ErrVecUopPlan : Fault
+}
+
+function vec_split_kind(tag : Tag) -> VecSplitKind = match tag {
+  TagVrgatherVv => SplitWholeGroup, TagVrgatherei16Vv => SplitWholeGroup, TagVslideupVx => SplitWholeGroup, TagVslidedownVx => SplitWholeGroup, TagVrgatherVx => SplitWholeGroup, TagVslideupVi => SplitWholeGroup, TagVslidedownVi => SplitWholeGroup, TagVrgatherVi => SplitWholeGroup, TagVcompressVm => SplitWholeGroup, TagVslide1upVx => SplitWholeGroup, TagVslide1downVx => SplitWholeGroup, TagVfslide1upVf => SplitWholeGroup, TagVfslide1downVf => SplitWholeGroup, TagVredsumVs => SplitAccumulator, TagVredandVs => SplitAccumulator, TagVredorVs => SplitAccumulator, TagVredxorVs => SplitAccumulator, TagVredminuVs => SplitAccumulator, TagVredminVs => SplitAccumulator, TagVredmaxuVs => SplitAccumulator, TagVredmaxVs => SplitAccumulator, TagVwredsumuVs => SplitAccumulator, TagVwredsumVs => SplitAccumulator, TagVfredosumVs => SplitAccumulator, TagVfredusumVs => SplitAccumulator, TagVfredmaxVs => SplitAccumulator, TagVfredminVs => SplitAccumulator, TagVfwredosumVs => SplitAccumulator, TagVfwredusumVs => SplitAccumulator, TagVmseqVv => SplitNoSplit, TagVmsneVv => SplitNoSplit, TagVmsltuVv => SplitNoSplit, TagVmsltVv => SplitNoSplit, TagVmsleuVv => SplitNoSplit, TagVmsleVv => SplitNoSplit, TagVmseqVx => SplitNoSplit, TagVmsneVx => SplitNoSplit, TagVmsltuVx => SplitNoSplit, TagVmsltVx => SplitNoSplit, TagVmsleuVx => SplitNoSplit, TagVmsleVx => SplitNoSplit, TagVmsgtuVx => SplitNoSplit, TagVmsgtVx => SplitNoSplit, TagVmseqVi => SplitNoSplit, TagVmsneVi => SplitNoSplit, TagVmsleuVi => SplitNoSplit, TagVmsleVi => SplitNoSplit, TagVmsgtuVi => SplitNoSplit, TagVmsgtVi => SplitNoSplit, TagVmfeqVv => SplitNoSplit, TagVmfleVv => SplitNoSplit, TagVmfltVv => SplitNoSplit, TagVmfneVv => SplitNoSplit, TagVmfeqVf => SplitNoSplit, TagVmfleVf => SplitNoSplit, TagVmfltVf => SplitNoSplit, TagVmfneVf => SplitNoSplit, TagVmfgtVf => SplitNoSplit, TagVmfgeVf => SplitNoSplit, TagVmadcVv => SplitNoSplit, TagVmsbcVv => SplitNoSplit, TagVmadcVx => SplitNoSplit, TagVmsbcVx => SplitNoSplit, TagVmadcVi => SplitNoSplit, TagVmandMm => SplitNoSplit, TagVmnandMm => SplitNoSplit, TagVmandnMm => SplitNoSplit, TagVmxorMm => SplitNoSplit, TagVmorMm => SplitNoSplit, TagVmnorMm => SplitNoSplit, TagVmornMm => SplitNoSplit, TagVmxnorMm => SplitNoSplit, TagVmsbfM => SplitNoSplit, TagVmsifM => SplitNoSplit, TagVmsofM => SplitNoSplit, TagVsetvli => SplitNoSplit, TagVsetvl => SplitNoSplit, TagVsetivli => SplitNoSplit, TagVmvXs => SplitNoSplit, TagVfmvFs => SplitNoSplit, TagVcpopM => SplitNoSplit, TagVfirstM => SplitNoSplit, TagVlm => SplitNoSplit, TagVsm => SplitNoSplit, _ => SplitClean
+}
+
+function vec_is_widening(tag : Tag) -> bool = match tag {
+  TagVwaddVv => true, TagVwsubVv => true, TagVwadduVv => true, TagVwsubuVv => true, TagVwmulVv => true, TagVwmuluVv => true, TagVwmulsuVv => true, TagVwaddWv => true, TagVwsubWv => true, TagVwadduWv => true, TagVwsubuWv => true, TagVwaddVx => true, TagVwsubVx => true, TagVwadduVx => true, TagVwsubuVx => true, TagVwmulVx => true, TagVwmuluVx => true, TagVwmulsuVx => true, TagVwaddWx => true, TagVwsubWx => true, TagVwadduWx => true, TagVwsubuWx => true, TagVwmaccuVv => true, TagVwmaccVv => true, TagVwmaccsuVv => true, TagVwmaccuVx => true, TagVwmaccVx => true, TagVwmaccusVx => true, TagVwmaccsuVx => true, TagVfwaddVv => true, TagVfwsubVv => true, TagVfwmulVv => true, TagVfwaddWv => true, TagVfwsubWv => true, TagVfwaddVf => true, TagVfwsubVf => true, TagVfwmulVf => true, TagVfwaddWf => true, TagVfwsubWf => true, TagVfwmaccVv => true, TagVfwnmaccVv => true, TagVfwmsacVv => true, TagVfwnmsacVv => true, TagVfwmaccVf => true, TagVfwnmaccVf => true, TagVfwmsacVf => true, TagVfwnmsacVf => true, TagVfwcvtXuFV => true, TagVfwcvtXFV => true, TagVfwcvtFXuV => true, TagVfwcvtFXV => true, TagVfwcvtFFV => true, TagVfwcvtRtzXuFV => true, TagVfwcvtRtzXFV => true, _ => false
+}
+
+function vec_is_narrowing(tag : Tag) -> bool = match tag {
+  TagVnclipuWv => true, TagVnclipWv => true, TagVnsrlWv => true, TagVnsraWv => true, TagVnclipuWx => true, TagVnclipWx => true, TagVnsrlWx => true, TagVnsraWx => true, TagVnclipuWi => true, TagVnclipWi => true, TagVnsrlWi => true, TagVnsraWi => true, TagVfncvtXuFV => true, TagVfncvtXFV => true, TagVfncvtFXuV => true, TagVfncvtFXV => true, TagVfncvtFFV => true, TagVfncvtRodFFV => true, TagVfncvtRtzXuFV => true, TagVfncvtRtzXFV => true, _ => false
+}
+
+function vec_is_mem_segment(tag : Tag) -> bool = match tag {
+  TagVlseg => true, TagVlsegff => true, TagVsseg => true, TagVlsseg => true, TagVssseg => true, TagVluxseg => true, TagVloxseg => true, TagVsuxseg => true, TagVsoxseg => true, _ => false
+}
+
+function vec_is_whole_reg(tag : Tag) -> bool = match tag {
+  TagVlre => true, TagVsre => true, TagVmvNrV => true, _ => false
+}
+
+function vec_is_config(tag : Tag) -> bool = match tag {
+  TagVsetvli => true, TagVsetvl => true, TagVsetivli => true, _ => false
+}
+
+function vec_is_extract(tag : Tag) -> bool = match tag {
+  TagVmvXs => true, TagVfmvFs => true, TagVcpopM => true, TagVfirstM => true, _ => false
+}
+
+function vec_mandatory_vstart(tag : Tag) -> bool = match tag {
+  TagVredsumVs => true, TagVredandVs => true, TagVredorVs => true, TagVredxorVs => true, TagVredminuVs => true, TagVredminVs => true, TagVredmaxuVs => true, TagVredmaxVs => true, TagVwredsumuVs => true, TagVwredsumVs => true, TagVfredosumVs => true, TagVfredusumVs => true, TagVfredmaxVs => true, TagVfredminVs => true, TagVfwredosumVs => true, TagVfwredusumVs => true, TagVcompressVm => true, TagVmsbfM => true, TagVmsifM => true, TagVmsofM => true, TagViotaM => true, TagVcpopM => true, TagVfirstM => true, _ => false
+}
+
+/* Real uop plan. Precondition: tag is a vector tag (dispatch
+   gates on Decoded.category). Legality here is snapshot
+   coherence only: vill (except config and whole-register
+   forms, which ignore vtype), reserved vsew/vlmul encodings,
+   vl above VLMAX, widening/narrowing past EMUL=8 or SEW=64,
+   nf outside 1..8 for segment/whole-register forms, and
+   nonzero vstart for the mandatory-trap classes (reductions,
+   vcompress, mask-prefix, viota, vcpop/vfirst). Alignment,
+   overlap and the configurable arithmetic vstart policy are
+   dispatch checks (they need register numbers / config this
+   helper does not take). elems_per_uop is the nominal element
+   span of one uop in destination elements (source elements
+   for accumulator uops, vl for no-split/whole-group, 0 where
+   not applicable: config and whole-register). For memory
+   uops it is the SEW-element span of the chunk; EEW scaling
+   of elem_lo/elem_hi is dispatch work (eew rides the bundle).
+   vstart does not change the plan shape: dispatch intersects
+   [elem_lo, elem_hi) with [vstart, vl) per uop. */
+$[nova {"category" = "VEC_UOP_PLAN", "classes" = 327}]
+function vec_uop_plan(tag : Tag, vtype_val : bits(64), vl_val : bits(16),
+                      vstart_val : bits(16), nf_val : bits(8))
+                      -> VecUopPlanOutcome = {
+  let kind = vec_split_kind(tag);
+  if vec_is_config(tag)
+  then OkVecUopPlan(struct { uop_count = 0x01, elems_per_uop = zeros(),
+                             split_kind = SplitNoSplit })
+  else if vec_is_whole_reg(tag)
+  then if nf_val == zeros() | unsigned(nf_val) > 8
+       then ErrVecUopPlan(IllegalInst())
+       else OkVecUopPlan(struct { uop_count = nf_val, elems_per_uop = zeros(),
+                                  split_kind = SplitClean })
+  else {
+    let vill = bit_to_bool(vtype_val[63]);
+    let sew : int = match vtype_val[5..3] {
+      0b000 => 8, 0b001 => 16, 0b010 => 32, 0b011 => 64, _ => 0
+    };
+    /* LMUL * 8, so fractional LMUL stays integral. */
+    let lmul_x8 : int = match vtype_val[2..0] {
+      0b000 => 8, 0b001 => 16, 0b010 => 32, 0b011 => 64,
+      0b101 => 1, 0b110 => 2, 0b111 => 4, _ => 0
+    };
+    if vill | sew == 0 | lmul_x8 == 0
+       | (vec_mandatory_vstart(tag) & vstart_val != zeros())
+       | ((vec_is_widening(tag) | vec_is_narrowing(tag))
+          & (lmul_x8 > 32 | sew > 32))
+       | (vec_is_mem_segment(tag)
+          & (nf_val == zeros() | unsigned(nf_val) > 8))
+    then ErrVecUopPlan(IllegalInst())
+    else {
+      let regs = if lmul_x8 < 8 then 1 else quot_round_zero(lmul_x8, 8);
+      let chunk_elems = if lmul_x8 < 8
+        then quot_round_zero(quot_round_zero(128, sew) * lmul_x8, 8)
+        else quot_round_zero(128, sew);
+      if unsigned(vl_val) > chunk_elems * regs
+      then ErrVecUopPlan(IllegalInst())
+      else {
+        let count : int = match kind {
+          SplitNoSplit => 1,
+          SplitWholeGroup => 1,
+          SplitAccumulator => regs,
+          SplitClean =>
+            if vec_is_mem_segment(tag) then unsigned(nf_val) * regs
+            else if vec_is_widening(tag)
+            then if lmul_x8 < 4 then 1 else quot_round_zero(lmul_x8, 4)
+            else regs
+        };
+        let elems : int = match kind {
+          SplitNoSplit =>
+            if tag == TagVmvXs | tag == TagVfmvFs then 1
+            else unsigned(vl_val),
+          SplitWholeGroup => unsigned(vl_val),
+          SplitAccumulator => chunk_elems,
+          SplitClean =>
+            if vec_is_widening(tag) & lmul_x8 >= 8
+            then quot_round_zero(chunk_elems, 2)
+            else chunk_elems
+        };
+        OkVecUopPlan(struct {
+          uop_count = to_bits_truncate(8, count),
+          elems_per_uop = to_bits_truncate(16, elems),
+          split_kind = kind })
+      }
+    }
+  }
+}
+
+$[nova {"category" = "VEC_COMPUTE", "classes" = 294}]
+function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
+                             ctx : SysState) -> VecComputeOutcome =
+  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")
+
+$[nova {"category" = "VEC_COMPUTE_GROUP", "classes" = 13}]
+function compute_vec_group(tag : Tag, ops : VecComputeGroupOperands,
+                           ctx : SysState) -> VecComputeOutcome =
+  internal_error(__FILE__, __LINE__,
+                 "vector not implemented: VEC_COMPUTE_GROUP")
+
+$[nova {"category" = "VEC_EXTRACT", "classes" = 4}]
+function compute_vec_extract(tag : Tag, ops : VecExtractOperands,
+                             ctx : SysState) -> VecExtractOutcome =
+  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_EXTRACT")
+
+$[nova {"category" = "VEC_LOAD", "classes" = 7}]
+function compute_vec_load(tag : Tag, ops : VecLoadOperands,
+                          ctx : SysState) -> VecLoadOutcome =
+  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_LOAD")
+
+$[nova {"category" = "VEC_LOAD_RESULT", "classes" = 7}]
+function vec_load_result(tag : Tag, data : vector(16, bits(64)),
+                         count : bits(8), old_vd : bits(128),
+                         ctx : SysState) -> VecComputeOutcome =
+  internal_error(__FILE__, __LINE__,
+                 "vector not implemented: VEC_LOAD_RESULT")
+
+$[nova {"category" = "VEC_STORE", "classes" = 6}]
+function compute_vec_store(tag : Tag, ops : VecStoreOperands,
+                           ctx : SysState) -> VecStoreOutcome =
+  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_STORE")
+
+$[nova {"category" = "VEC_CONFIG", "classes" = 3}]
+function compute_vec_config(tag : Tag, ops : VecConfigOperands,
+                            ctx : SysState) -> VecConfigOutcome =
+  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_CONFIG")

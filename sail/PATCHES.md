@@ -310,3 +310,36 @@ Results are recorded in the P0 report; re-run after any prune/refactor.
   backend lint error if called; no SoftFloat val is
   vector-only (the vector FP modules use a 54-val subset of
   the same 66, so P4 needs no new runtime entry points).
+
+## P4-lite phased layer (vector interface stubs; additive)
+
+- Decode partition in, semantics out (user rulings: vector is
+  integration-compatible interfaces with assert-fail bodies;
+  no pyisa comparison for vector; partition phased vector
+  per-register, uop split for LMUL>1 — Sail execute is
+  whole-group, the uop split is a Nova phased partition on
+  top). 89 vector constructors expand to 327 funct-expanded
+  tags in five categories (VEC_COMPUTE 307, VEC_EXTRACT 4,
+  VEC_LOAD 7, VEC_STORE 6, VEC_CONFIG 3); decode admission
+  rises 383 -> 710. Memory nf/width ride Decoded.nf/mem_size,
+  not the tag; indexed ordered/unordered split (distinct op
+  forms). Decoded gains vm (encoding mask bit or its fixed
+  value) and nf (field count, 0 = not vector memory).
+  Decode is SEW-faithful via enables.sew; the decode()
+  wrapper keeps sew=64. Zvbb/Zvbc/Zvk are pruned, so vector
+  crypto encodings decode illegal.
+- Interface: per-register uop bundles (bits(128) chunks,
+  uop_idx/elem_lo/elem_hi, mask/old_vd/acc chunks), whole-
+  group exception bundle for permute/gather/slide/compress
+  (13 tags), accumulator threading for reductions (16),
+  two-phase memory effects (16 element slots, field,
+  fault_elem/vstart_restart partial-progress fields;
+  provisional shape). compute_vec_* / vec_load_result bodies
+  are internal_error skeletons; vec_uop_plan is real
+  (tag class + vtype/vl/vstart/nf snapshot coherence,
+  IllegalInst as data). Group alignment/overlap/vstart
+  policy are dispatch checks, not per-uop.
+- Backend: a literal internal_error message now threads
+  into the generated panic! (Rust-escaped; concatenated
+  messages keep the generic text), so stub panics name
+  their category. No other backend change.
