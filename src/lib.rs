@@ -4,3 +4,4 @@
 //! The CL model lives in [`cl`], flat, one file per source block.
 
 pub mod cl;
+pub mod isa;
