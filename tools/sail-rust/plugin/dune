@@ -1,0 +1,4 @@
+(library
+ (name sail_rust)
+ (wrapped false)
+ (libraries libsail))
