@@ -14,8 +14,12 @@ pub use crate::isa::gen::phased::pure::{
     compute_fpu_rr, compute_lsu_int_load, compute_lsu_int_store,
     compute_lsu_lr_sc,
     compute_lui_auipc, compute_system_fence, compute_system_fence_i,
-    compute_system_priv, decode, decode_snapshot, fault_cause,
-    load_result, nova_enables,
+    compute_system_priv, compute_vec_compute,
+    compute_vec_config, compute_vec_extract,
+    compute_vec_group, compute_vec_load, compute_vec_store,
+    decode, decode_snapshot, fault_cause,
+    load_result, nova_enables, vec_load_result,
+    vec_uop_plan,
 };
 pub use crate::isa::gen::phased::pure::{
     AccessKind, AmoEffect, AmoOp, AmoResult, BranchOperands,
@@ -39,7 +43,11 @@ pub use crate::isa::gen::phased::pure::{
     Seccfg, Sstateen0, Sstateen1, Sstateen2, Sstateen3, StoreWrite,
     SysState, SystemEffect, SystemFenceIOperands, SystemFenceOperands,
     SystemPrivOperands, Tag, TControl, TDisabled, TExtra, TInfo,
-    TlbEffect, TlbScope, Trigger, Vcsr, Vtype,
+    TlbEffect, TlbScope, Trigger, Vcsr, VecComputeGroupOperands,
+    VecComputeOperands, VecComputeResult, VecConfigOperands,
+    VecConfigResult, VecExtractOperands, VecExtractResult,
+    VecGroup, VecLoadOperands, VecMemEffect, VecSplitKind,
+    VecStoreEffect, VecStoreOperands, VecUopPlan, Vtype,
 };
 /// Exact FP runtime (P3): the SoftFloat vals of
 /// `sail/model/core/softfloat_interface.sail`, lowered by the

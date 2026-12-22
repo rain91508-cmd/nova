@@ -1,0 +1,397 @@
+//! P4-lite vector interface stubs: decode partition (327 tags,
+//! 5 categories), assert-fail compute skeletons, per-register
+//! uop plan. No vector semantics and no pyisa comparison (user
+//! ruling); legality oracle is Sail encdec itself, reached via
+//! `encdec_backwards` in the generated module.
+
+use nova::isa::gen::phased::pure::{encdec_backwards, Instruction};
+use nova::isa::pure::*;
+use nova::isa::runtime::sys_state_zero;
+
+const OP_V: u32 = 0b1010111;
+const OP_LOAD: u32 = 0b0000111;
+const OP_STORE: u32 = 0b0100111;
+
+fn enables_sew(sew: i128) -> Enables {
+    let mut e = nova_enables(1, true);
+    e.sew = sew;
+    e
+}
+fn dec(word: u32, sew: i128) -> Decoded {
+    decode_snapshot(word, 1, true, enables_sew(sew))
+}
+/// OP-V arith word: funct6, vm, vs2/rs2-field, vs1/rs1/imm-field,
+/// funct3, vd/rd-field.
+fn arith(f6: u32, vm: u32, f2: u32, f1: u32, f3: u32, fd: u32) -> u32 {
+    (f6 << 26) | (vm << 25) | (f2 << 20) | (f1 << 15) | (f3 << 12)
+        | (fd << 7) | OP_V
+}
+/// Vector memory word: nf-1, mop, vm, rs2/vs2/lumop field, rs1,
+/// width, vd/vs3, opcode.
+fn mem(nf: u32, mop: u32, vm: u32, f2: u32, rs1: u32, width: u32,
+       fd: u32, op: u32) -> u32 {
+    ((nf - 1) << 29) | (mop << 26) | (vm << 25) | (f2 << 20)
+        | (rs1 << 15) | (width << 12) | (fd << 7) | op
+}
+const W8: u32 = 0b000;
+const W16: u32 = 0b101;
+const W32: u32 = 0b110;
+const W64: u32 = 0b111;
+
+#[test]
+fn vec_decode_directed() {
+    // Compute: vadd.vv / .vx / .vi across vm and SEW.
+    for sew in [8, 16, 32, 64] {
+        for vm in [0, 1] {
+            let d = dec(arith(0b000000, vm, 3, 4, 0b000, 5), sew);
+            assert_eq!(d.status, DecodeStatus::DecodeAdmitted);
+            assert_eq!(d.tag, Tag::TagVaddVv);
+            assert_eq!(d.category, Category::CatVecCompute);
+            assert_eq!(d.vm, vm == 1);
+            assert_eq!(d.nf, 0);
+            assert_eq!((d.rs1, d.rs2, d.rd, d.rs3), (4, 3, 5, 0));
+            assert_eq!(d.mem_size, 0);
+        }
+    }
+    let d = dec(arith(0b000000, 1, 3, 10, 0b100, 5), 32); // vadd.vx
+    assert_eq!(d.tag, Tag::TagVaddVx);
+    assert_eq!((d.rs1, d.rs2, d.rd), (10, 3, 5));
+    let d = dec(arith(0b000000, 0, 3, 0b11101, 0b011, 5), 32); // vadd.vi -3
+    assert_eq!(d.tag, Tag::TagVaddVi);
+    assert_eq!(d.imm, (-3i64) as u64);
+    assert!(!d.vm);
+    // Widening vwadd.vv: SEW<=32 admitted, SEW=64 illegal.
+    let w = arith(0b110001, 1, 3, 4, 0b010, 6);
+    assert_eq!(dec(w, 32).tag, Tag::TagVwaddVv);
+    assert_eq!(dec(w, 64).status, DecodeStatus::DecodeIllegal);
+    // FP vfadd.vv: SEW 16 (Zvfh) / 32 (Zve32f) / 64 (Zve64d)
+    // admitted, SEW=8 illegal.
+    let w = arith(0b000000, 1, 3, 4, 0b001, 5);
+    assert_eq!(dec(w, 16).tag, Tag::TagVfaddVv);
+    assert_eq!(dec(w, 32).tag, Tag::TagVfaddVv);
+    assert_eq!(dec(w, 64).tag, Tag::TagVfaddVv);
+    assert_eq!(dec(w, 8).status, DecodeStatus::DecodeIllegal);
+    // vmerge.vvm stamps vm=false; vmv.v.v stamps vm=true.
+    let d = dec(arith(0b010111, 0, 3, 4, 0b000, 5), 32);
+    assert_eq!(d.tag, Tag::TagVmergeVvm);
+    assert!(!d.vm);
+    let d = dec(arith(0b010111, 1, 0, 4, 0b000, 5), 32);
+    assert_eq!(d.tag, Tag::TagVmvVv);
+    assert!(d.vm && d.rs1 == 4 && d.rs2 == 0);
+    // vredsum.vs (accumulator class) and vrgather.vv (whole-group).
+    assert_eq!(dec(arith(0b000000, 1, 3, 4, 0b010, 5), 32).tag,
+               Tag::TagVredsumVs);
+    assert_eq!(dec(arith(0b001100, 1, 3, 4, 0b000, 5), 32).tag,
+               Tag::TagVrgatherVv);
+    // vmv<nr>r.v: imm = nreg (unary field 00111 -> 8), nf stays 0 at decode.
+    let d = dec(arith(0b100111, 1, 3, 0b00111, 0b011, 8), 32);
+    assert_eq!(d.tag, Tag::TagVmvNrV);
+    assert_eq!(d.imm, 8);
+    assert_eq!((d.rs2, d.rd), (3, 8));
+
+    // Extract: vmv.x.s, vfmv.f.s, vcpop.m, vfirst.m.
+    let d = dec(arith(0b010000, 1, 3, 0, 0b010, 10), 32);
+    assert_eq!(d.tag, Tag::TagVmvXs);
+    assert_eq!(d.category, Category::CatVecExtract);
+    assert_eq!((d.rs2, d.rd), (3, 10));
+    let d = dec(arith(0b010000, 1, 3, 0, 0b001, 10), 32);
+    assert_eq!(d.tag, Tag::TagVfmvFs);
+    let d = dec(arith(0b010000, 0, 3, 0b10000, 0b010, 10), 32);
+    assert_eq!(d.tag, Tag::TagVcpopM);
+    assert!(!d.vm);
+    let d = dec(arith(0b010000, 1, 3, 0b10001, 0b010, 10), 32);
+    assert_eq!(d.tag, Tag::TagVfirstM);
+
+    // Load: vle32 (nf=1), vlseg3e16, vlsegff, strided, indexed
+    // unordered/ordered, whole-register, mask load.
+    let d = dec(mem(1, 0, 1, 0, 10, W32, 5, OP_LOAD), 32);
+    assert_eq!(d.tag, Tag::TagVlseg);
+    assert_eq!(d.category, Category::CatVecLoad);
+    assert_eq!((d.nf, d.mem_size, d.rs1, d.rd), (1, 4, 10, 5));
+    let d = dec(mem(3, 0, 0, 0, 10, W16, 6, OP_LOAD), 32);
+    assert_eq!((d.tag, d.nf, d.mem_size, d.vm), (Tag::TagVlseg, 3, 2, false));
+    let d = dec(mem(2, 0, 1, 0b10000, 10, W8, 6, OP_LOAD), 32);
+    assert_eq!((d.tag, d.nf, d.mem_size), (Tag::TagVlsegff, 2, 1));
+    let d = dec(mem(2, 0b10, 1, 11, 10, W64, 6, OP_LOAD), 32);
+    assert_eq!(d.tag, Tag::TagVlsseg);
+    assert_eq!((d.rs1, d.rs2, d.mem_size), (10, 11, 8)); // rs2 = stride reg
+    let d = dec(mem(1, 0b01, 1, 3, 10, W32, 6, OP_LOAD), 32);
+    assert_eq!(d.tag, Tag::TagVluxseg);
+    assert_eq!(d.rs2, 3); // index vs2
+    let d = dec(mem(4, 0b11, 0, 3, 10, W16, 8, OP_LOAD), 32);
+    assert_eq!((d.tag, d.nf), (Tag::TagVloxseg, 4));
+    let d = dec(mem(4, 0, 1, 0b01000, 10, W8, 8, OP_LOAD), 32);
+    assert_eq!((d.tag, d.nf, d.mem_size), (Tag::TagVlre, 4, 1));
+    let d = dec(mem(1, 0, 1, 0b01011, 10, W8, 5, OP_LOAD), 32);
+    assert_eq!((d.tag, d.nf, d.mem_size), (Tag::TagVlm, 1, 1));
+
+    // Store: vse16, vsseg2, strided, indexed, whole-reg, mask.
+    let d = dec(mem(1, 0, 1, 0, 10, W16, 5, OP_STORE), 32);
+    assert_eq!(d.tag, Tag::TagVsseg);
+    assert_eq!(d.category, Category::CatVecStore);
+    assert_eq!((d.rs1, d.rd, d.rs3, d.mem_size), (10, 0, 5, 2));
+    let d = dec(mem(2, 0b10, 0, 11, 10, W32, 6, OP_STORE), 32);
+    assert_eq!((d.tag, d.rs2, d.rs3, d.vm), (Tag::TagVssseg, 11, 6, false));
+    let d = dec(mem(1, 0b01, 1, 3, 10, W32, 6, OP_STORE), 32);
+    assert_eq!(d.tag, Tag::TagVsuxseg);
+    let d = dec(mem(1, 0b11, 1, 3, 10, W32, 6, OP_STORE), 32);
+    assert_eq!(d.tag, Tag::TagVsoxseg);
+    let d = dec(mem(8, 0, 1, 0b01000, 10, W8, 8, OP_STORE), 32);
+    assert_eq!((d.tag, d.nf, d.mem_size, d.rs3), (Tag::TagVsre, 8, 0, 8));
+    let d = dec(mem(1, 0, 1, 0b01011, 10, W8, 5, OP_STORE), 32);
+    assert_eq!((d.tag, d.nf, d.mem_size, d.rs3), (Tag::TagVsm, 1, 1, 5));
+
+    // Config: vsetvli (imm = raw zimm11), vsetivli (imm = raw
+    // zimm10, rs1 = uimm), vsetvl.
+    let zimm = (2 << 3) | 1; // sew code 2, lmul code 1 in low bits
+    let w = (zimm << 20) | (10 << 15) | (0b111 << 12) | (11 << 7) | OP_V;
+    let d = dec(w, 64);
+    assert_eq!(d.tag, Tag::TagVsetvli);
+    assert_eq!(d.category, Category::CatVecConfig);
+    assert_eq!((d.imm, d.rs1, d.rd), (zimm as u64, 10, 11));
+    let w = (0b11 << 30) | (zimm << 20) | (7 << 15) | (0b111 << 12)
+        | (11 << 7) | OP_V;
+    let d = dec(w, 64);
+    assert_eq!(d.tag, Tag::TagVsetivli);
+    assert_eq!((d.imm, d.rs1, d.rd), (zimm as u64, 7, 11));
+    let w = (0b1000000 << 25) | (12 << 20) | (10 << 15) | (0b111 << 12)
+        | (11 << 7) | OP_V;
+    let d = dec(w, 64);
+    assert_eq!(d.tag, Tag::TagVsetvl);
+    assert_eq!((d.rs1, d.rs2, d.rd), (10, 12, 11));
+}
+
+fn is_vec_category(c: Category) -> bool {
+    matches!(c, Category::CatVecCompute | Category::CatVecExtract
+             | Category::CatVecLoad | Category::CatVecStore
+             | Category::CatVecConfig)
+}
+
+#[test]
+fn vec_decode_random_vs_encdec() {
+    // Random words in the three vector opcode spaces, SEW sweep:
+    // encdec ILLEGAL <=> DecodeIllegal; a vector constructor <=>
+    // Admitted with a vector category. (Non-vector constructors
+    // cannot appear in these opcode spaces except scalar FP /
+    // CSR-adjacent encodings sharing OP-V funct3=111 space is
+    // vset only; any admitted non-vector tag is a failure.)
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (mut checked, mut admitted, mut illegal, mut scalar_fp) =
+        (0usize, 0usize, 0usize, 0usize);
+    for sew in [8, 16, 32, 64] {
+        let e = enables_sew(sew);
+        for _ in 0..30_000 {
+            let op = [OP_V, OP_LOAD, OP_STORE][(next() % 3) as usize];
+            let word = ((next() as u32) & !0x7f) | op;
+            let inst = encdec_backwards(word, e);
+            let d = decode_snapshot(word, 1, true, e);
+            checked += 1;
+            match inst {
+                Instruction::ILLEGAL { .. } => {
+                    illegal += 1;
+                    assert_eq!(d.status, DecodeStatus::DecodeIllegal,
+                               "word {word:#010x} sew {sew}");
+                }
+                _ => {
+                    admitted += 1;
+                    assert_eq!(d.status, DecodeStatus::DecodeAdmitted,
+                               "word {word:#010x} sew {sew} tag {:?}",
+                               d.tag);
+                    if is_vec_category(d.category) {
+                        // vector constructor admitted as vector
+                    } else {
+                        scalar_fp += 1;
+                        assert!(matches!(d.category,
+                                         Category::CatLsuFloatLoad
+                                         | Category::CatLsuFloatStore),
+                                "word {word:#010x} sew {sew} cat {:?}",
+                                d.category);
+                    }
+                    assert_ne!(d.tag, Tag::TagUnknown);
+                }
+            }
+        }
+    }
+    println!("vec random differential: checked={checked} \
+              admitted={admitted} illegal={illegal} \
+              scalar_fp={scalar_fp}");
+    assert!(admitted > 10_000 && illegal > 10_000);
+}
+
+fn ctx() -> SysState {
+    sys_state_zero(nova_enables(1, true), Priv::PrivM)
+}
+fn compute_ops() -> VecComputeOperands {
+    VecComputeOperands {
+        vs1: 0, vs2: 0, vs3: 0, mask: u128::MAX, old_vd: 0, acc: 0,
+        scalar: 0, fscalar: 0, imm: 0, uop_idx: 0, elem_lo: 0,
+        elem_hi: 4, vm: true, nf: 0, word: 0,
+    }
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_COMPUTE")]
+fn vec_compute_stub_panics() {
+    let _ = compute_vec_compute(Tag::TagVaddVv, compute_ops(), ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_COMPUTE_GROUP")]
+fn vec_group_stub_panics() {
+    let ops = VecComputeGroupOperands {
+        vs1: [0; 8], vs2: [0; 8], vs3: [0; 8], mask: u128::MAX,
+        old_vd: 0, acc: 0, scalar: 0, fscalar: 0, imm: 0, uop_idx: 0,
+        elem_lo: 0, elem_hi: 4, vm: true, nf: 0, word: 0,
+    };
+    let _ = compute_vec_group(Tag::TagVrgatherVv, ops, ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_EXTRACT")]
+fn vec_extract_stub_panics() {
+    let _ = compute_vec_extract(Tag::TagVmvXs, compute_ops(), ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_LOAD")]
+fn vec_load_stub_panics() {
+    let ops = VecLoadOperands {
+        base: 0x1000, stride: 0, index: 0, mask: u128::MAX, old_vd: 0,
+        uop_idx: 0, elem_lo: 0, elem_hi: 4, field: 0, imm: 0,
+        vm: true, nf: 1, eew: 4, word: 0,
+    };
+    let _ = compute_vec_load(Tag::TagVlseg, ops, ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_LOAD_RESULT")]
+fn vec_load_result_stub_panics() {
+    let _ = vec_load_result(Tag::TagVlseg, [0; 16], 4, 0, ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_STORE")]
+fn vec_store_stub_panics() {
+    let ops = VecStoreOperands {
+        base: 0x1000, stride: 0, index: 0, data: 0, mask: u128::MAX,
+        uop_idx: 0, elem_lo: 0, elem_hi: 4, field: 0, imm: 0,
+        vm: true, nf: 1, eew: 4, word: 0,
+    };
+    let _ = compute_vec_store(Tag::TagVsseg, ops, ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_CONFIG")]
+fn vec_config_stub_panics() {
+    let ops = VecConfigOperands {
+        src_val_0: 16, src_val_1: 0, imm: 0, word: 0,
+    };
+    let _ = compute_vec_config(Tag::TagVsetvli, ops, ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_COMPUTE")]
+fn vec_dispatch_integration_reaches_stub() {
+    // Same-path dispatch proof: decode a vadd.vv word at SEW=32,
+    // match its category, build the per-register bundle from the
+    // Decoded fields, and dispatch. Reaching the stub panic is
+    // the expected outcome until full P4 bodies land.
+    let word = arith(0b000000, 1, 3, 4, 0b000, 5);
+    let d = dec(word, 32);
+    assert_eq!(d.status, DecodeStatus::DecodeAdmitted);
+    let mut e = nova_enables(1, true);
+    e.sew = 32;
+    let plan = vec_uop_plan(d.tag, (2 << 3) | 1, 4, 0, d.nf).unwrap();
+    assert_eq!(plan.split_kind, VecSplitKind::SplitClean);
+    match d.category {
+        Category::CatVecCompute => {
+            let ops = VecComputeOperands {
+                imm: d.imm, vm: d.vm, nf: d.nf, word,
+                elem_hi: plan.elems_per_uop, ..compute_ops()
+            };
+            let _ = compute_vec_compute(d.tag, ops,
+                                        sys_state_zero(e, Priv::PrivM));
+        }
+        other => panic!("unexpected category {other:?}"),
+    }
+}
+
+/// vtype bits for (sew, lmul_code): vsew in [5:3], vlmul in [2:0].
+fn vtype(sew: u64, lmul_code: u64) -> u64 {
+    let vsew = match sew { 8 => 0, 16 => 1, 32 => 2, 64 => 3, _ => 9 };
+    (vsew << 3) | lmul_code
+}
+
+#[test]
+fn vec_uop_plan_table() {
+    // LMUL {1,2,4,8} x SEW {8,16,32,64}, vl = VLMAX, vstart = 0.
+    for (lmul, code) in [(1u64, 0u64), (2, 1), (4, 2), (8, 3)] {
+        for sew in [8u64, 16, 32, 64] {
+            let vlmax = (128 / sew * lmul) as u16;
+            let vt = vtype(sew, code);
+            // Clean elementwise: one uop per dest register.
+            let p = vec_uop_plan(Tag::TagVaddVv, vt, vlmax, 0, 0).unwrap();
+            assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                       (lmul as u8, (128 / sew) as u16,
+                        VecSplitKind::SplitClean), "vadd lmul{lmul} sew{sew}");
+            // Reduction: accumulator uop per source chunk.
+            let p = vec_uop_plan(Tag::TagVredsumVs, vt, vlmax, 0, 0).unwrap();
+            assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                       (lmul as u8, (128 / sew) as u16,
+                        VecSplitKind::SplitAccumulator));
+            // Gather: whole-group exception, single uop over vl.
+            let p = vec_uop_plan(Tag::TagVrgatherVv, vt, vlmax, 0, 0).unwrap();
+            assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                       (1, vlmax, VecSplitKind::SplitWholeGroup));
+            // Segment load nf=3: uop per (field, chunk).
+            let p = vec_uop_plan(Tag::TagVlseg, vt, vlmax, 0, 3).unwrap();
+            assert_eq!((p.uop_count, p.split_kind),
+                       ((3 * lmul) as u8, VecSplitKind::SplitClean));
+            // Mask logical: LMUL=1 dest, no split, elems = vl.
+            let p = vec_uop_plan(Tag::TagVmandMm, vt, vlmax, 0, 0).unwrap();
+            assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                       (1, vlmax, VecSplitKind::SplitNoSplit));
+            // vsetvl: no split regardless of vtype/vl.
+            let p = vec_uop_plan(Tag::TagVsetvl, vt, vlmax, 0, 0).unwrap();
+            assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                       (1, 0, VecSplitKind::SplitNoSplit));
+        }
+    }
+    // Fractional LMUL: single uop, scaled elems.
+    let p = vec_uop_plan(Tag::TagVaddVv, vtype(32, 0b111), 2, 0, 0).unwrap();
+    assert_eq!((p.uop_count, p.elems_per_uop), (1, 2)); // LMUL=1/2
+    let p = vec_uop_plan(Tag::TagVaddVv, vtype(8, 0b101), 2, 0, 0).unwrap();
+    assert_eq!((p.uop_count, p.elems_per_uop), (1, 2)); // LMUL=1/8
+    // Widening: dest regs = 2*LMUL, dest elems halved.
+    let p = vec_uop_plan(Tag::TagVwaddVv, vtype(16, 1), 16, 0, 0).unwrap();
+    assert_eq!((p.uop_count, p.elems_per_uop), (4, 4));
+    // vstart > 0: plan shape unchanged for arithmetic; mandatory
+    // classes (reduction) fault.
+    let p = vec_uop_plan(Tag::TagVaddVv, vtype(32, 1), 8, 3, 0).unwrap();
+    assert_eq!((p.uop_count, p.elems_per_uop), (2, 4));
+    assert_eq!(vec_uop_plan(Tag::TagVredsumVs, vtype(32, 1), 8, 3, 0),
+               Err(Fault::IllegalInst));
+    // Snapshot incoherence: vill, reserved vlmul, vl > VLMAX,
+    // widening at LMUL=8, segment nf=0.
+    assert_eq!(vec_uop_plan(Tag::TagVaddVv, vtype(32, 0) | (1 << 63),
+                            4, 0, 0),
+               Err(Fault::IllegalInst));
+    assert_eq!(vec_uop_plan(Tag::TagVaddVv, vtype(32, 0b100), 4, 0, 0),
+               Err(Fault::IllegalInst));
+    assert_eq!(vec_uop_plan(Tag::TagVaddVv, vtype(32, 0), 5, 0, 0),
+               Err(Fault::IllegalInst));
+    assert_eq!(vec_uop_plan(Tag::TagVwaddVv, vtype(16, 3), 64, 0, 0),
+               Err(Fault::IllegalInst));
+    assert_eq!(vec_uop_plan(Tag::TagVlseg, vtype(32, 0), 4, 0, 0),
+               Err(Fault::IllegalInst));
+    // Whole-register: vtype ignored (vill set), count = nf.
+    let p = vec_uop_plan(Tag::TagVlre, 1 << 63, 0, 0, 4).unwrap();
+    assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+               (4, 0, VecSplitKind::SplitClean));
+}

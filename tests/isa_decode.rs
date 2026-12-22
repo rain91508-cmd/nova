@@ -1374,6 +1374,20 @@ fn decode_differential() {
                 let bump = |counts: &mut BTreeMap<String, usize>, s: &str| {
                     *counts.entry(key(s)).or_default() += 1;
                 };
+                // P4-lite vector admissions are exempt from the
+                // pyisa comparison (user ruling: no pyisa
+                // comparison for vector; Sail encdec is the
+                // legality oracle, differentially checked in
+                // tests/isa_vector.rs). Count and skip.
+                if matches!(d.category,
+                            Category::CatVecCompute
+                            | Category::CatVecExtract
+                            | Category::CatVecLoad
+                            | Category::CatVecStore
+                            | Category::CatVecConfig) {
+                    bump(&mut counts, "vector_admitted_exempt_pyisa");
+                    continue;
+                }
                 match (admitted_tag(pyisa), d.status) {
                     (Some(tag), DecodeStatus::DecodeAdmitted) => {
                         if d.tag == tag {

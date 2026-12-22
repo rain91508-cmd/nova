@@ -31,6 +31,23 @@
 //! obligations (`Enables::cur` is the dynamic currentlyEnabled set
 //! the owner derives per call).
 //!
+//! P4-lite vector: decode partition plus per-register uop
+//! interface stubs (327 tags in five categories:
+//! `CatVecCompute` 307, `CatVecExtract` 4, `CatVecLoad` 7,
+//! `CatVecStore` 6, `CatVecConfig` 3; decode admission
+//! 383 -> 710). Compute bodies are assert-fail skeletons
+//! (`compute_vec_*` / `vec_load_result` panic naming the
+//! category) until full P4; `vec_uop_plan` is real and
+//! splits LMUL>1 work into per-register uops
+//! ([`VecComputeOperands`] chunk bundles, whole-group
+//! exception bundle for permute/gather/slide/compress,
+//! accumulator threading for reductions). `Decoded`
+//! gains `vm`/`nf`; vector decode is SEW-faithful (the
+//! owner stamps `enables.sew` from vtype before
+//! `decode_snapshot`; `decode` keeps sew=64). No pyisa
+//! comparison for vector (user ruling). See
+//! docs/sail-p4-gate.md.
+//!
 //! Operand shapes mirror the pyisa phase dataclasses plus documented
 //! additions: `word` (encoding word), `zca_enabled` on control
 //! categories, and the per-category `imm` convention documented in
@@ -53,5 +70,8 @@ pub use gen::phased::pure::{
     FpuRiResult, FpuRrResult, GuestFault, InvalBarrierEffect,
     LoadRequest,
     LrScEffect, Priv, ReturnEffect, StoreWrite, SysState, SystemEffect,
-    Tag, TlbEffect, TlbScope,
+    Tag, TlbEffect, TlbScope, VecComputeOperands,
+    VecComputeResult, VecConfigResult, VecExtractResult,
+    VecGroup, VecMemEffect, VecSplitKind, VecStoreEffect,
+    VecUopPlan,
 };
