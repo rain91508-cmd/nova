@@ -446,7 +446,7 @@
       "supported": true
     },
     "Ziccamoc": {
-      "supported": true
+      "supported": false
     },
     "Ziccif": {
       "supported": true
@@ -497,10 +497,10 @@
       "supported": false
     },
     "Zabha": {
-      "supported": true
+      "supported": false
     },
     "Zacas": {
-      "supported": true
+      "supported": false
     },
     "Zalrsc": {
       "supported": false

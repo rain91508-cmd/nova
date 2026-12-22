@@ -33,7 +33,11 @@ Zvfbfwma, Zvabd, Smcsrind, Sscsrind, Ssnpm, Smnpm, Smmpm, Zilx, Zawrs,
 Zibi, Zihintntl, Zihintpause, Smcdeleg, Sstc, Sscofpmf, Smcntrpmf,
 Ssqosid, Zicntr, Zihpm — plus config dependents the validator forced off:
 Shlcofideleg (requires Sscofpmf), Ssccfg (requires Smcdeleg), Sha
-(requires Ssstateen).
+(requires Ssstateen). P2 additionally turns OFF Zabha, Zacas and Ziccamoc (the config
+validator requires Zacas for Ziccamoc) to
+match the 919-class pyisa universe: `amo.b`/`amo.h`/`amocas.*` are
+then illegal in both the phased layer and the original model under
+this config (decode differential covers the encodings).
 
 ## Physical prune (module selection + deletion)
 
@@ -166,3 +170,85 @@ Results are recorded in the P0 report; re-run after any prune/refactor.
   zero genuine mismatches (divergences classified as
   enables/guard/pyisa-mask); regen byte-identical; cargo test and
   the Ratchet driver pass on the generated code.
+
+## P2 phased layer (LSU/AMO/LR-SC/CSR/SYSTEM; additive)
+
+- Admitted: ten categories, 103 classes (LSU_INT_LOAD 26,
+  LSU_INT_STORE 18, LSU_FLOAT_LOAD 7, LSU_FLOAT_STORE 7,
+  LSU_ATOMIC 18, LSU_LR_SC 4, CSR 6, SYSTEM_FENCE 1,
+  SYSTEM_FENCE_I 1, SYSTEM_PRIV 15). 98 admissible; Uncovered:
+  `mnret` (absent from Sail; exact-word decode `0x70200073` to the
+  tag, compute returns `Fault::Uncovered`) and the four Zcf RV32 FP
+  forms `c.flw`/`c.flwsp`/`c.fsw`/`c.fswsp` (decode tags them under
+  RV32+zcd via the `cur.zcf` selector; compute returns Uncovered).
+  `sinval.vma` is pyisa `sinval_vvma`; `hinval.gvma`/`hinval.vvma`
+  take Sail semantics (pyisa stubs them; ledgered divergence).
+- Two-phase memory: `compute_lsu_*` returns a typed effect
+  (`LoadRequest`/`StoreWrite`/`AmoEffect`/`LrScEffect`) after
+  encoding/enables/EA/size/signed/aq-rl/cbo/prefetch/force-virt/
+  effective-privilege (MPRV/MPV/SPVP) and FS/HU/virtual gates;
+  `load_result` (extend + FP NaN-box) and `amo_result` (width-exact
+  signed compares) own completion semantics. Phased does not fault
+  load/store/AMO misalignment (`misaligned` flag only; MMU/PMA
+  decides), generates no translation/PMP/page faults (the MMU
+  produces those `Fault` variants; `fault_cause` maps causes), and
+  does not decide reservation/SC success/AMO atomicity (LSQ/cache),
+  fence/TLB execution (CL; sfence operands are carried in the
+  effect), or trap entry (Commit). LR/SC misalignment is raised
+  phased-side as an access fault (config-pinned; cause 5/7,
+  tval=EA). Prefetch size is 1; CBO size is the 64-byte block.
+  Decode fills `mem_size` (real HLV/HSV/compressed sizes, CBO=64;
+  pyisa's 8 for HLV/prefetch is not followed), `aq`/`rl`, `tso`
+  (`fence.tso` = fence tag + flag), sfence rs1/rs2, and FP fd/fs2
+  in the rd/rs2 slots. CSR decode puts the CSR number in `imm`
+  (rs1 slot = register or unsigned imm5); fence decode packs
+  fm/pred/succ into `imm`.
+- CSR is fully functionalized additively: `compute_csr` reuses
+  `check_CSR_result` + the scattered `read_CSR`/`write_CSR` clauses
+  (execute untouched, no transcription), including the doCSR
+  mip/sip platform-inclusive `dest_val` vs read_CSR RMW base.
+  Transcriptions that remain, by necessity: the CBO inval CBIE
+  check/downgrade (`cbop_priv_check` is private to the execute
+  module), xRET status transforms, `feature_enabled_for_priv` and
+  FIOM expansion over snapshot envcfg bits. FS gate: mstatus.FS=0
+  illegal, virtual-mode vsstatus.FS=0 virtual-instruction (Sail
+  encdec would illegal some of these encodings; the spec choice is
+  ledgered).
+- Enables: widened to `ExtSet` (152 extension fields) split into
+  `cur` (currentlyEnabled) and `hs` (hartSupports), because
+  legality distinguishes them (e.g. Zaamo/Zalrsc/Zba currently
+  enabled through A/B while config-off; Ziccamoc requires Zacas).
+  `cur` is a dynamic snapshot the owner derives per call from
+  misa/FS/VS/envcfg; `nova_enables` builds the config-default set.
+  An extension missing from `ExtSet` is a backend lint error, never
+  a silent default (the P1 `other` field is gone).
+- Backend register cut: sliced register reads lower to `SysState`
+  snapshot fields, writes thread through `__ctx` and surface in the
+  effect `delta` (backend convention: `delta = ctx` in an effect
+  struct means the threaded post-state). `cur_privilege` reads the
+  snapshot privilege for P2 entries (decode-path mapping functions
+  keep the P1 Machine pin / Enables misa rebuild); `misa` reads the
+  snapshot on the CSR path. Vector registers lower to arrays;
+  `pmpcfg_n` is raw bytes in the snapshot (the `Pmpcfg_ent`
+  bitfield type is outside the phased module's requirements) and
+  converts at the cut. Scattered and multi-clause functions
+  dispatch in clause order with guards; bitfields lower to
+  `{bits}` structs; `result` lowers to Rust `Result`.
+- Backend cuts that are not model semantics: callbacks are no-ops
+  (arguments not evaluated; observed arguments are pure
+  reads/names), `csr_name_map`/string values lower to 0 (names and
+  messages only), platform interrupt pending and seed entropy are
+  snapshot inputs (`platform_pending` carries external-pending
+  Minterrupts-shaped bits including SGEI, `guest_external` the
+  hgeip-shaped bits), `internal_error` is a panic, Sail
+  `undefined` lowers to zero bits, and the Sdtrig trigger list is
+  config-pinned (4 configs, tselects 0..7) via
+  `find_trigger_config_at`/`info_at_index` cuts. Registers owned
+  outside the snapshot (`written_event_index`,
+  `written_trigger_index`, `msip`, `sig_*`, htif, `pc_reset_address`)
+  read as platform inputs/fixed and discard writes. Config reads
+  lower to a pin table baked from `nova_rv64_v128_e64.json` in the
+  backend; changing the config requires updating that table.
+  Width fixes: signed compares and `signed()` are width-aware, the
+  subrange mask is full-width safe, and full-width masks are
+  literals (`cl_pure` rejects `u128::MAX` paths).

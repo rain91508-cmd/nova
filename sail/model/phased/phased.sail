@@ -59,46 +59,118 @@ enum Tag = {
   /* JUMP_CJ (2) */
   TagCJ, TagCmJt,
   /* JUMP_CJR (1) */
-  TagCJr
+  TagCJr,
+  /* LSU_INT_LOAD (26) */
+  TagCLbu, TagCLd, TagCLdsp, TagCLh, TagCLhu, TagCLw, TagCLwsp,
+  TagHlvB, TagHlvBu, TagHlvD, TagHlvH, TagHlvHu, TagHlvW, TagHlvWu,
+  TagHlvxHu, TagHlvxWu, TagLb, TagLbu, TagLd, TagLh, TagLhu, TagLw,
+  TagLwu, TagPrefetchI, TagPrefetchR, TagPrefetchW,
+  /* LSU_INT_STORE (18) */
+  TagCSb, TagCSd, TagCSdsp, TagCSh, TagCSw, TagCSwsp,
+  TagCboClean, TagCboFlush, TagCboInval, TagCboZero,
+  TagHsvB, TagHsvD, TagHsvH, TagHsvW, TagSb, TagSd, TagSh, TagSw,
+  /* LSU_FLOAT_LOAD (7); c.flw/c.flwsp are Zcf Uncovered */
+  TagCFld, TagCFldsp, TagCFlw, TagCFlwsp, TagFld, TagFlh, TagFlw,
+  /* LSU_FLOAT_STORE (7); c.fsw/c.fswsp are Zcf Uncovered */
+  TagCFsd, TagCFsdsp, TagCFsw, TagCFswsp, TagFsd, TagFsh, TagFsw,
+  /* LSU_ATOMIC (18) */
+  TagAmoaddD, TagAmoaddW, TagAmoandD, TagAmoandW, TagAmomaxD, TagAmomaxW,
+  TagAmomaxuD, TagAmomaxuW, TagAmominD, TagAmominW, TagAmominuD,
+  TagAmominuW, TagAmoorD, TagAmoorW, TagAmoswapD, TagAmoswapW,
+  TagAmoxorD, TagAmoxorW,
+  /* LSU_LR_SC (4) */
+  TagLrD, TagLrW, TagScD, TagScW,
+  /* CSR (6) */
+  TagCsrrc, TagCsrrci, TagCsrrs, TagCsrrsi, TagCsrrw, TagCsrrwi,
+  /* SYSTEM_FENCE (1), SYSTEM_FENCE_I (1) */
+  TagFence, TagFenceI,
+  /* SYSTEM_PRIV (15); mnret Uncovered, sinval_vvma is Sail SINVAL_VMA */
+  TagCEbreak, TagEbreak, TagEcall, TagHfenceGvma, TagHfenceVvma,
+  TagHinvalGvma, TagHinvalVvma, TagMnret, TagMret, TagSfenceInvalIr,
+  TagSfenceVma, TagSfenceWInval, TagSinvalVma, TagSret, TagWfi
 }
 
 enum Category = {
   CatIntAluRr, CatIntAluRi, CatLuiAuipc, CatIntAluCmMv, CatBranch,
-  CatJumpJal, CatJumpJalr, CatJumpCj, CatJumpCjr, CatUnknown
+  CatJumpJal, CatJumpJalr, CatJumpCj, CatJumpCjr,
+  CatLsuIntLoad, CatLsuIntStore, CatLsuFloatLoad, CatLsuFloatStore,
+  CatLsuAtomic, CatLsuLrSc, CatCsr, CatSystemFence, CatSystemFenceI,
+  CatSystemPriv, CatUnknown
 }
 
-union Fault = { IllegalInst : unit, Breakpoint : unit, Uncovered : Tag }
+enum Priv = { PrivU, PrivS, PrivM, PrivVu, PrivVs }
+
+struct GuestFault = { tval : bits(64), tval2 : bits(64) }
+
+union Fault = {
+  IllegalInst : unit,
+  VirtualInst : unit,
+  Breakpoint : bits(64),
+  EnvCall : Priv,
+  LoadMisaligned : bits(64), LoadAccess : bits(64),
+  LoadPage : bits(64), LoadGuestPage : GuestFault,
+  StoreMisaligned : bits(64), StoreAccess : bits(64),
+  StorePage : bits(64), StoreGuestPage : GuestFault,
+  SamoMisaligned : bits(64), SamoAccess : bits(64),
+  SamoPage : bits(64), SamoGuestPage : GuestFault,
+  Uncovered : Tag
+}
 
 enum DecodeStatus = { DecodeAdmitted, DecodeNonAdmitted, DecodeIllegal }
 
-/* Extension-enable snapshot for decode: every currentlyEnabled /
-   hartSupports query in the sliced encdec is lowered by the sail-rust
-   backend to a field of this struct (primitive-cut substitution), and
-   xlen reads are lowered to `xlen`. Field defaults for the Nova config
-   are provided by the hand-written Rust seam. `zcd`/`zcmp_space` encode
-   the pyisa enable_zcd switch; see phased_decode.sail. */
+/* Extension-enable snapshot: every currentlyEnabled query in sliced
+   code is lowered by the sail-rust backend to `enables.cur.<ext>` and
+   every hartSupports query to `enables.hs.<ext>` (primitive-cut
+   substitution); an extension with no field here is a backend lint
+   error, never a silent default. `cur` is the dynamic currentlyEnabled
+   snapshot: the owner derives it per call from misa / mstatus.FS /
+   mstatus.VS / envcfg state (an extension can be hart-supported yet
+   currently disabled). `hs` is the static hartSupports (config) set.
+   The two are split because CSR legality distinguishes them (e.g.
+   Zaamo/Zalrsc/Zba are currentlyEnabled via A/B while hartSupports is
+   config-off; Ziccamoc requires Zacas). xlen/sew/vm are decode
+   parameters carried alongside. `zcd`/`zcf` encode the pyisa
+   enable_zcd switch; see phased_decode.sail. */
+struct ExtSet = {
+  m : bool, a : bool, f : bool, d : bool, c : bool, b : bool,
+  v : bool, s : bool, u : bool, h : bool, zca : bool, zcb : bool,
+  zcd : bool, zcf : bool, zcmop : bool, zba : bool, zbb : bool, zbc : bool,
+  zbs : bool, zbkb : bool, zbkc : bool, zbkx : bool, zkne : bool, zknd : bool,
+  zknh : bool, zksed : bool, zksh : bool, zicond : bool, zicsr : bool, zifencei : bool,
+  zimop : bool, zfa : bool, zfh : bool, zfhmin : bool, zfbfmin : bool, zfinx : bool, zdinx : bool,
+  zhinx : bool, zhinxmin : bool, zicbom : bool,
+  zicbop : bool, zicboz : bool, zicfilp : bool, zicfiss : bool, zmmul : bool, zaamo : bool,
+  zabha : bool, zacas : bool, zalrsc : bool, za64rs : bool, za128rs : bool, zama16b : bool,
+  ziccamoa : bool, ziccamoc : bool, ziccrse : bool, ziccif : bool, zicclsm : bool, zic64b : bool,
+  zkt : bool, zkr : bool, sdtrig : bool, smstateen : bool, ssstateen : bool, smcsrind : bool,
+  sscsrind : bool, sha : bool, shcounterenw : bool, shgatpa : bool, shlcofideleg : bool, shtvala : bool,
+  shvsatpa : bool, shvstvala : bool, shvstvecd : bool, smcdeleg : bool, smcntrpmf : bool, smdbltrp : bool,
+  smmpm : bool, smnpm : bool, ss1p12 : bool, ss1p13 : bool, ssccfg : bool, ssccptr : bool,
+  sscofpmf : bool, sscounterenw : bool, ssdbltrp : bool, ssnpm : bool, sspm : bool, ssqosid : bool,
+  ssstrict : bool, sstc : bool, sstvala : bool, sstvecd : bool, ssu64xl : bool, supm : bool,
+  sv32 : bool, sv39 : bool, sv48 : bool, sv57 : bool, svade : bool, svadu : bool,
+  svbare : bool, svinval : bool, svnapot : bool, svpbmt : bool, svrsw60t59b : bool, svukte : bool,
+  svvptc : bool, zawrs : bool, zibi : bool, zicntr : bool, zihintntl : bool, zihintpause : bool,
+  zihpm : bool, zilx : bool, zve32f : bool, zve32x : bool, zve64d : bool, zve64f : bool,
+  zve64x : bool, zvfh : bool, zvfhmin : bool, zvbb : bool, zvbc : bool, zvkb : bool,
+  zvkg : bool, zvkn : bool, zvknc : bool, zvkned : bool, zvkng : bool, zvknha : bool,
+  zvknhb : bool, zvks : bool, zvksc : bool, zvksed : bool, zvksg : bool, zvksh : bool,
+  zvkt : bool, zvabd : bool, zvfbfmin : bool, zvfbfwma : bool, zvl32b : bool, zvl64b : bool,
+  zvl128b : bool, zvl256b : bool, zvl512b : bool, zvl1024b : bool, zvl2048b : bool, zvl4096b : bool,
+  zvl8192b : bool, zvl16384b : bool, zvl32768b : bool, zvl65536b : bool
+}
+
 struct Enables = {
-  xlen : range(32, 64), sew : range(8, 64),
-  m : bool, a : bool, f : bool, d : bool, c : bool, b : bool, v : bool,
-  s : bool, u : bool, h : bool,
-  zca : bool, zcb : bool, zcd : bool, zcf : bool, zcmop : bool,
-  zba : bool, zbb : bool, zbc : bool, zbs : bool,
-  zbkb : bool, zbkc : bool, zbkx : bool,
-  zkne : bool, zknd : bool, zknh : bool, zksed : bool, zksh : bool,
-  zicond : bool, zicsr : bool, zifencei : bool, zimop : bool,
-  zfa : bool, zfh : bool, zfhmin : bool, zfbfmin : bool,
-  zicbom : bool, zicbop : bool, zicboz : bool,
-  zicfilp : bool, zicfiss : bool, zmmul : bool,
-  zalrsc : bool, svinval : bool, zve32x : bool, zvfh : bool,
-  zfinx : bool, zdinx : bool, zhinx : bool, zhinxmin : bool,
-  vm : bool, other : bool
+  xlen : range(32, 64), sew : range(8, 64), vm : bool,
+  cur : ExtSet, hs : ExtSet
 }
 
 struct Decoded = {
   tag : Tag, category : Category, status : DecodeStatus,
   imm : bits(64),
   rs1 : range(0, 31), rs2 : range(0, 31), rd : range(0, 31),
-  mem_size : bits(8), is_compressed : bool
+  mem_size : bits(8), is_compressed : bool,
+  aq : bool, rl : bool, tso : bool
 }
 
 struct IntAluRrOperands = { src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32) }
@@ -534,5 +606,823 @@ function compute_jump_cjr(tag : Tag, ops : JumpCjrOperands) -> JumpCjrOutcome = 
               then ErrJumpCjr(IllegalInst())
               else OkJumpCjr(struct { new_npc = target }),
     _ => ErrJumpCjr(Uncovered(tag))
+  }
+}
+
+/* ================= P2: LSU/AMO/LR-SC/CSR/SYSTEM effects =================
+   Two-phase memory: the request phase (compute_*) checks encoding /
+   enables / EA / size / signed / aq-rl / cbo / prefetch / force-virt /
+   effective privilege (MPRV/MPV/SPVP) / FS / TVM / TSR / TW / HU /
+   virtual gates and returns a typed effect; the completion transform
+   (load_result / amo_result) owns data semantics. Phased does NOT
+   fault load/store/AMO misalignment (misaligned flag only; MMU/PMA
+   decides), does no translation/PMP/page-fault generation (the MMU
+   produces those Fault variants), and does not decide reservation /
+   SC success / AMO atomicity (LSQ/cache), fence/TLB execution (CL),
+   or trap entry (Commit). LR/SC misalignment is the one exception:
+   config pins it to an access fault, raised here (cause 5/7, tval=EA).
+   CSR compute reuses check_CSR_result + read_CSR/write_CSR scattered
+   clauses additively; the backend register-cuts register reads to
+   SysState snapshot fields and writes to the threaded delta. */
+
+struct SysState = {
+  priv : Priv, enables : Enables,
+  pc : bits(64), next_pc : bits(64), cur_inst : bits(64),
+  misa : Misa, mstatus : Mstatus, hstatus : Hstatus, vsstatus : Mstatus,
+  menvcfg : MEnvcfg, senvcfg : SEnvcfg, henvcfg : HEnvcfg,
+  mseccfg : Seccfg,
+  mie : Minterrupts, mip : Minterrupts, hvip : Minterrupts,
+  medeleg : Medeleg, mideleg : Minterrupts,
+  hedeleg : Medeleg, hideleg : Minterrupts,
+  hgeie : bits(64), vsie : bits(64), vsip : bits(64),
+  mcounteren : Counteren, scounteren : Counteren, hcounteren : Counteren,
+  mcountinhibit : Counterin,
+  satp : bits(64), vsatp : bits(64), hgatp : bits(64),
+  fcsr : Fcsr, vcsr : Vcsr, vstart : bits(7), vl : bits(8), vtype : Vtype,
+  mcycle : bits(64), minstret : bits(64), minstret_increment : bool,
+  mhpmcounter : vector(32, bits(64)), mhpmevent : vector(32, bits(64)),
+  pmpaddr_n : vector(64, bits(64)), pmpcfg_n : vector(64, bits(8)),
+  mscratch : bits(64), sscratch : bits(64), vsscratch : bits(64),
+  mepc : bits(64), sepc : bits(64), vsepc : bits(64),
+  mcause : Mcause, scause : Mcause, vscause : Mcause,
+  mtval : bits(64), stval : bits(64), vstval : bits(64),
+  mtval2 : bits(64), htval : bits(64), mtinst : bits(64), htinst : bits(64),
+  mtvec : Mtvec, stvec : Mtvec, vstvec : Mtvec,
+  mvendorid : bits(32), marchid : bits(64), mimpid : bits(64),
+  mhartid : bits(64), mconfigptr : bits(64),
+  htimedelta : bits(64), stimecmp : bits(64), vstimecmp : bits(64),
+  mstateen0 : Mstateen0, mstateen1 : Mstateen1,
+  mstateen2 : Mstateen2, mstateen3 : Mstateen3,
+  hstateen0 : Hstateen0, hstateen1 : Hstateen1,
+  hstateen2 : Hstateen2, hstateen3 : Hstateen3,
+  sstateen0 : Sstateen0, sstateen1 : Sstateen1,
+  sstateen2 : Sstateen2, sstateen3 : Sstateen3,
+  miselect : bits(64), siselect : bits(64), vsiselect : bits(64),
+  mcyclecfg : CountSmcntrpmf, minstretcfg : CountSmcntrpmf,
+  tselect : bits(64), tcontrol : TControl,
+  mcontext : MContext, scontext : SContext,
+  triggers : vector(8, Trigger), tinfos : vector(8, TInfo),
+  ssp : bits(64), elp : bits(1),
+  platform_pending : bits(64), guest_external : bits(64),
+  seed_entropy : bits(16), vmid : bits(14),
+  mtime : bits(64), mtimecmp : bits(64)
+}
+
+enum AccessKind = {
+  KindLoad, KindStore, KindLoadExecute, KindAtomic,
+  KindLoadReserved, KindStoreConditional, KindCbo,
+  KindPrefetchI, KindPrefetchR, KindPrefetchW
+}
+
+enum CboKind = { CboNone, CboCleanK, CboFlushK, CboInvalK, CboZeroK }
+
+struct LoadRequest = {
+  vaddr : bits(64), size : bits(8), signed : bool, kind : AccessKind,
+  aq : bool, rl : bool, force_virt : bool, eff_priv : Priv,
+  suppress_fault : bool, misaligned : bool
+}
+
+struct StoreWrite = {
+  vaddr : bits(64), size : bits(8), data : bits(64), kind : AccessKind,
+  aq : bool, rl : bool, force_virt : bool, eff_priv : Priv,
+  suppress_fault : bool, misaligned : bool, cbo : CboKind
+}
+
+enum AmoOp = {
+  AmoSwap, AmoAdd, AmoXor, AmoAnd, AmoOr, AmoMin, AmoMax, AmoMinu, AmoMaxu
+}
+
+struct AmoEffect = {
+  vaddr : bits(64), size : bits(8), op : AmoOp, operand : bits(64),
+  aq : bool, rl : bool, eff_priv : Priv, misaligned : bool
+}
+
+struct AmoResult = { rd_val : bits(64), mem_val : bits(64) }
+
+union LrScEffect = { LrReq : LoadRequest, ScReq : StoreWrite }
+
+struct CsrEffect = {
+  dest_val : bits(64), delta : SysState, csr : bits(12),
+  read : bool, write : bool
+}
+
+struct FenceEffect = {
+  pred : bits(4), succ : bits(4), fm : bits(4), tso : bool
+}
+
+enum TlbScope = { TlbS, TlbVs, TlbG }
+
+struct TlbEffect = {
+  scope : TlbScope, addr_valid : bool, addr : bits(64),
+  asid_valid : bool, asid : bits(16),
+  vmid_valid : bool, vmid : bits(14), inval : bool
+}
+
+struct ReturnEffect = {
+  target : bits(64), new_priv : Priv, delta : SysState
+}
+
+struct InvalBarrierEffect = { ir : bool }
+
+union SystemEffect = {
+  SysFence : FenceEffect, SysFenceI : unit, SysTlbFlush : TlbEffect,
+  SysReturn : ReturnEffect, SysWait : unit,
+  SysInvalBarrier : InvalBarrierEffect, SysNop : unit
+}
+
+struct LsuIntLoadOperands = { src_val_0 : bits(64), imm : bits(64), word : bits(32) }
+union LsuIntLoadOutcome = { OkLsuIntLoad : LoadRequest, ErrLsuIntLoad : Fault }
+struct LsuIntStoreOperands = { src_val_0 : bits(64), src_val_1 : bits(64), imm : bits(64), word : bits(32) }
+union LsuIntStoreOutcome = { OkLsuIntStore : StoreWrite, ErrLsuIntStore : Fault }
+struct LsuFloatLoadOperands = { src_val_0 : bits(64), imm : bits(64), word : bits(32) }
+union LsuFloatLoadOutcome = { OkLsuFloatLoad : LoadRequest, ErrLsuFloatLoad : Fault }
+struct LsuFloatStoreOperands = { src_val_0 : bits(64), src_val_1 : bits(64), imm : bits(64), word : bits(32) }
+union LsuFloatStoreOutcome = { OkLsuFloatStore : StoreWrite, ErrLsuFloatStore : Fault }
+struct LsuAtomicOperands = { src_val_0 : bits(64), src_val_1 : bits(64), aq : bool, rl : bool, word : bits(32) }
+union LsuAtomicOutcome = { OkLsuAtomic : AmoEffect, ErrLsuAtomic : Fault }
+struct LsuLrScOperands = { src_val_0 : bits(64), src_val_1 : bits(64), aq : bool, rl : bool, word : bits(32) }
+union LsuLrScOutcome = { OkLsuLrSc : LrScEffect, ErrLsuLrSc : Fault }
+struct CsrOperands = {
+  src_val_0 : bits(64), csr : bits(12),
+  rd_is_x0 : bool, rs1_imm_is_zero : bool, word : bits(32)
+}
+union CsrOutcome = { OkCsr : CsrEffect, ErrCsr : Fault }
+struct SystemFenceOperands = { pred : bits(4), succ : bits(4), fm : bits(4), tso : bool, word : bits(32) }
+union SystemFenceOutcome = { OkSystemFence : SystemEffect, ErrSystemFence : Fault }
+struct SystemFenceIOperands = { word : bits(32) }
+union SystemFenceIOutcome = { OkSystemFenceI : SystemEffect, ErrSystemFenceI : Fault }
+struct SystemPrivOperands = {
+  src_val_0 : bits(64), src_val_1 : bits(64),
+  rs1_is_x0 : bool, rs2_is_x0 : bool, pc_val : bits(64), word : bits(32)
+}
+union SystemPrivOutcome = { OkSystemPriv : SystemEffect, ErrSystemPriv : Fault }
+union AmoResultOutcome = { OkAmoResult : AmoResult, ErrAmoResult : Fault }
+struct LoadResultVal = { result_0 : bits(64) }
+union LoadResultOutcome = { OkLoadResult : LoadResultVal, ErrLoadResult : Fault }
+struct FaultCauseVal = { result_0 : bits(64) }
+union FaultCauseOutcome = { OkFaultCause : FaultCauseVal, ErrFaultCause : Fault }
+
+function priv_is_virtual(p : Priv) -> bool = p == PrivVu | p == PrivVs
+
+function priv_to_sail(p : Priv) -> Privilege = match p {
+  PrivU => User, PrivS => Supervisor, PrivM => Machine,
+  PrivVu => VirtualUser, PrivVs => VirtualSupervisor
+}
+
+function sail_to_priv(p : Privilege) -> Priv = match p {
+  User => PrivU, Supervisor => PrivS, Machine => PrivM,
+  VirtualUser => PrivVu, VirtualSupervisor => PrivVs
+}
+
+/* Nominal privilege bits + virtual bit to Priv (privLevel_bits). */
+function priv_of_bits(nom : bits(2), virt : bool) -> Priv =
+  match (nom, virt) {
+    (0b00, false) => PrivU, (0b00, true) => PrivVu,
+    (0b01, false) => PrivS, (0b01, true) => PrivVs,
+    (0b11, _) => PrivM,
+    _ => PrivU
+  }
+
+function bit_at(x : bits(64), n : range(0, 63)) -> bool = x[n] == 0b1
+
+function set_bit(x : bits(64), n : range(0, 63), v : bool) -> bits(64) =
+  if v then x | (zero_extend(0b1) << n)
+  else x & ~(zero_extend(0b1) << n)
+
+/* Effective privilege for a data access: MPRV/MPV when in M-mode
+   (effectivePrivilege in sys_control.sail; MPV ignored when MPP=3). */
+function eff_priv_of(ctx : SysState) -> Priv =
+  if ctx.priv == PrivM & bit_at(ctx.mstatus.bits, 17)
+  then priv_of_bits(ctx.mstatus.bits[12..11],
+                    ctx.mstatus.bits[12..11] != 0b11 &
+                    bit_at(ctx.mstatus.bits, 39))
+  else ctx.priv
+
+function misaligned_of(vaddr : bits(64), size : bits(8)) -> bool =
+  match size {
+    0x01 => false,
+    0x02 => bit_at(vaddr, 0),
+    0x04 => vaddr[1..0] != 0b00,
+    0x08 => vaddr[2..0] != 0b000,
+    _ => false
+  }
+
+/* FS gate: mstatus.FS=0 illegal; in virtual mode vsstatus.FS=0 is a
+   virtual-instruction fault. Enables.cur.f is owner-derived from FS,
+   this checks the snapshot fields directly. */
+function fs_fault(ctx : SysState) -> option(Fault) =
+  if ctx.mstatus.bits[14..13] == 0b00 then Some(IllegalInst())
+  else if priv_is_virtual(ctx.priv) & ctx.vsstatus.bits[14..13] == 0b00
+  then Some(VirtualInst())
+  else None()
+
+/* feature_enabled_for_priv (sys_regs.sail) over snapshot envcfg bits. */
+function feature_fault(ctx : SysState, m_bit : bool, s_bit : bool,
+                       h_bit : bool) -> option(Fault) =
+  match ctx.priv {
+    PrivM => None(),
+    PrivS => if m_bit then None() else Some(IllegalInst()),
+    PrivU => if m_bit & (not(ctx.enables.cur.s) | s_bit)
+             then None() else Some(IllegalInst()),
+    PrivVs => if not(m_bit) then Some(IllegalInst())
+              else if not(h_bit) then Some(VirtualInst())
+              else None(),
+    PrivVu => if not(m_bit) then Some(IllegalInst())
+              else if not(h_bit) | not(s_bit) then Some(VirtualInst())
+              else None()
+  }
+
+function envcfg_bit(x : bits(64), n : range(0, 63)) -> bool = bit_at(x, n)
+
+/* (size, signed) for integer loads; size 0 = not an int-load tag. */
+function int_load_info(tag : Tag) -> (bits(8), bool) = match tag {
+  TagLb => (0x01, true), TagLbu => (0x01, false),
+  TagLh => (0x02, true), TagLhu => (0x02, false),
+  TagLw => (0x04, true), TagLwu => (0x04, false),
+  TagLd => (0x08, true),
+  TagCLbu => (0x01, false), TagCLh => (0x02, true),
+  TagCLhu => (0x02, false), TagCLw => (0x04, true),
+  TagCLwsp => (0x04, true), TagCLd => (0x08, true),
+  TagCLdsp => (0x08, true),
+  TagHlvB => (0x01, true), TagHlvBu => (0x01, false),
+  TagHlvH => (0x02, true), TagHlvHu => (0x02, false),
+  TagHlvW => (0x04, true), TagHlvWu => (0x04, false),
+  TagHlvD => (0x08, true),
+  TagHlvxHu => (0x02, false), TagHlvxWu => (0x04, false),
+  TagPrefetchI => (0x01, false), TagPrefetchR => (0x01, false),
+  TagPrefetchW => (0x01, false),
+  _ => (0x00, false)
+}
+
+function is_hlv(tag : Tag) -> bool = match tag {
+  TagHlvB => true, TagHlvBu => true, TagHlvH => true, TagHlvHu => true,
+  TagHlvW => true, TagHlvWu => true, TagHlvD => true,
+  TagHlvxHu => true, TagHlvxWu => true, _ => false
+}
+
+function is_hlvx(tag : Tag) -> bool =
+  tag == TagHlvxHu | tag == TagHlvxWu
+
+function is_hsv(tag : Tag) -> bool = match tag {
+  TagHsvB => true, TagHsvH => true, TagHsvW => true, TagHsvD => true,
+  _ => false
+}
+
+/* HLV/HSV gate (hext_insts.sail): virtual mode is a virtual fault,
+   U-mode without hstatus.HU is illegal. */
+function hlv_hsv_fault(ctx : SysState) -> option(Fault) =
+  if priv_is_virtual(ctx.priv) then Some(VirtualInst())
+  else if ctx.priv == PrivU & not(bit_at(ctx.hstatus.bits, 9))
+  then Some(IllegalInst())
+  else None()
+
+function hlv_eff_priv(ctx : SysState) -> Priv =
+  if bit_at(ctx.hstatus.bits, 8) then PrivVs else PrivVu
+
+$[nova {"category" = "LSU_INT_LOAD", "classes" = 26}]
+function compute_lsu_int_load(tag : Tag, ops : LsuIntLoadOperands,
+                              ctx : SysState) -> LsuIntLoadOutcome = {
+  let (size, is_signed) = int_load_info(tag);
+  let en = ctx.enables.cur;
+  let enabled : bool = match tag {
+    TagCLbu => en.zcb, TagCLh => en.zcb, TagCLhu => en.zcb,
+    TagCLw => en.zca, TagCLwsp => en.zca, TagCLd => en.zca,
+    TagCLdsp => en.zca,
+    TagPrefetchI => en.zicbop, TagPrefetchR => en.zicbop,
+    TagPrefetchW => en.zicbop,
+    _ => if is_hlv(tag) then en.h else size != 0x00
+  };
+  let vaddr = ops.src_val_0 + ops.imm;
+  if size == 0x00 then ErrLsuIntLoad(Uncovered(tag))
+  else if not(enabled) then ErrLsuIntLoad(IllegalInst())
+  else if is_hlv(tag) then
+    match hlv_hsv_fault(ctx) {
+      Some(f) => ErrLsuIntLoad(f),
+      None() => OkLsuIntLoad(struct {
+        vaddr = vaddr, size = size, signed = is_signed,
+        kind = if is_hlvx(tag) then KindLoadExecute else KindLoad,
+        aq = false, rl = false, force_virt = true,
+        eff_priv = hlv_eff_priv(ctx), suppress_fault = false,
+        misaligned = misaligned_of(vaddr, size) })
+    }
+  else OkLsuIntLoad(struct {
+    vaddr = vaddr, size = size, signed = is_signed,
+    kind = match tag {
+      TagPrefetchI => KindPrefetchI, TagPrefetchR => KindPrefetchR,
+      TagPrefetchW => KindPrefetchW, _ => KindLoad },
+    aq = false, rl = false, force_virt = false,
+    eff_priv = eff_priv_of(ctx),
+    suppress_fault = match tag {
+      TagPrefetchI => true, TagPrefetchR => true,
+      TagPrefetchW => true, _ => false },
+    misaligned = misaligned_of(vaddr, size) })
+}
+
+function int_store_size(tag : Tag) -> bits(8) = match tag {
+  TagSb => 0x01, TagSh => 0x02, TagSw => 0x04, TagSd => 0x08,
+  TagCSb => 0x01, TagCSh => 0x02, TagCSw => 0x04, TagCSwsp => 0x04,
+  TagCSd => 0x08, TagCSdsp => 0x08,
+  TagHsvB => 0x01, TagHsvH => 0x02, TagHsvW => 0x04, TagHsvD => 0x08,
+  TagCboClean => 0x40, TagCboFlush => 0x40,
+  TagCboInval => 0x40, TagCboZero => 0x40,
+  _ => 0x00
+}
+
+function trunc_data(data : bits(64), size : bits(8)) -> bits(64) =
+  match size {
+    0x01 => zero_extend(data[7..0]),
+    0x02 => zero_extend(data[15..0]),
+    0x04 => zero_extend(data[31..0]),
+    _ => data
+  }
+
+/* cbo.inval CBIE check + downgrade (cbop_priv_check, zicbom_insts):
+   returns Some(fault) or None with the effective cbo kind. */
+function cbo_inval_check(ctx : SysState) -> (option(Fault), CboKind) = {
+  let m_cbie = ctx.menvcfg.bits[5..4];
+  let s_cbie = if ctx.enables.cur.s then ctx.senvcfg.bits[5..4]
+               else m_cbie;
+  let h_cbie = if ctx.enables.cur.h then ctx.henvcfg.bits[5..4]
+               else m_cbie;
+  let p = ctx.priv;
+  if (p != PrivM & m_cbie == 0b00) | (p == PrivU & s_cbie == 0b00)
+  then (Some(IllegalInst()), CboInvalK)
+  else if (p == PrivVs & h_cbie == 0b00) |
+          (p == PrivVu & (h_cbie == 0b00 | s_cbie == 0b00))
+  then (Some(VirtualInst()), CboInvalK)
+  else if (p != PrivM & m_cbie == 0b01) |
+          (p == PrivU & s_cbie == 0b01) |
+          (p == PrivVs & h_cbie == 0b01) |
+          (p == PrivVu & (h_cbie == 0b01 | s_cbie == 0b01))
+  then (None(), CboFlushK)
+  else (None(), CboInvalK)
+}
+
+$[nova {"category" = "LSU_INT_STORE", "classes" = 18}]
+function compute_lsu_int_store(tag : Tag, ops : LsuIntStoreOperands,
+                               ctx : SysState) -> LsuIntStoreOutcome = {
+  let size = int_store_size(tag);
+  let en = ctx.enables.cur;
+  let enabled : bool = match tag {
+    TagCSb => en.zcb, TagCSh => en.zcb,
+    TagCSw => en.zca, TagCSwsp => en.zca, TagCSd => en.zca,
+    TagCSdsp => en.zca,
+    TagCboClean => en.zicbom, TagCboFlush => en.zicbom,
+    TagCboInval => en.zicbom, TagCboZero => en.zicboz,
+    _ => if is_hsv(tag) then en.h else size != 0x00
+  };
+  let vaddr = ops.src_val_0 + ops.imm;
+  let is_cbo = tag == TagCboClean | tag == TagCboFlush |
+               tag == TagCboInval | tag == TagCboZero;
+  /* envcfg feature gates: CBCFE (bit 6) clean/flush, CBZE (bit 7) zero */
+  let gate : option(Fault) =
+    if tag == TagCboClean | tag == TagCboFlush
+    then feature_fault(ctx, envcfg_bit(ctx.menvcfg.bits, 6),
+                       envcfg_bit(ctx.senvcfg.bits, 6),
+                       envcfg_bit(ctx.henvcfg.bits, 6))
+    else if tag == TagCboZero
+    then feature_fault(ctx, envcfg_bit(ctx.menvcfg.bits, 7),
+                       envcfg_bit(ctx.senvcfg.bits, 7),
+                       envcfg_bit(ctx.henvcfg.bits, 7))
+    else if is_hsv(tag) then hlv_hsv_fault(ctx)
+    else None();
+  let (inval_fault, inval_kind) = cbo_inval_check(ctx);
+  let gate = if tag == TagCboInval then inval_fault else gate;
+  if size == 0x00 then ErrLsuIntStore(Uncovered(tag))
+  else if not(enabled) then ErrLsuIntStore(IllegalInst())
+  else match gate {
+    Some(f) => ErrLsuIntStore(f),
+    None() => OkLsuIntStore(struct {
+      vaddr = vaddr, size = size,
+      data = if is_cbo then zeros()
+             else trunc_data(ops.src_val_1, size),
+      kind = if is_cbo then KindCbo else KindStore,
+      aq = false, rl = false, force_virt = is_hsv(tag),
+      eff_priv = if is_hsv(tag) then hlv_eff_priv(ctx)
+                 else eff_priv_of(ctx),
+      suppress_fault = false,
+      misaligned = if is_cbo then false
+                   else misaligned_of(vaddr, size),
+      cbo = match tag {
+        TagCboClean => CboCleanK, TagCboFlush => CboFlushK,
+        TagCboZero => CboZeroK,
+        TagCboInval => inval_kind, _ => CboNone } })
+  }
+}
+
+function float_load_size(tag : Tag) -> bits(8) = match tag {
+  TagFlh => 0x02, TagFlw => 0x04, TagFld => 0x08,
+  TagCFld => 0x08, TagCFldsp => 0x08,
+  TagCFlw => 0x04, TagCFlwsp => 0x04, _ => 0x00
+}
+
+$[nova {"category" = "LSU_FLOAT_LOAD", "classes" = 7}]
+function compute_lsu_float_load(tag : Tag, ops : LsuFloatLoadOperands,
+                                ctx : SysState) -> LsuFloatLoadOutcome = {
+  let size = float_load_size(tag);
+  let en = ctx.enables.cur;
+  let enabled : bool = match tag {
+    TagFlh => en.zfh, TagFlw => en.f, TagFld => en.d,
+    TagCFld => en.zcd, TagCFldsp => en.zcd, _ => false
+  };
+  let vaddr = ops.src_val_0 + ops.imm;
+  if tag == TagCFlw | tag == TagCFlwsp
+  then ErrLsuFloatLoad(Uncovered(tag))
+  else if size == 0x00 then ErrLsuFloatLoad(Uncovered(tag))
+  else if not(enabled) then ErrLsuFloatLoad(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrLsuFloatLoad(f),
+    None() => OkLsuFloatLoad(struct {
+      vaddr = vaddr, size = size, signed = false, kind = KindLoad,
+      aq = false, rl = false, force_virt = false,
+      eff_priv = eff_priv_of(ctx), suppress_fault = false,
+      misaligned = misaligned_of(vaddr, size) })
+  }
+}
+
+function float_store_size(tag : Tag) -> bits(8) = match tag {
+  TagFsh => 0x02, TagFsw => 0x04, TagFsd => 0x08,
+  TagCFsd => 0x08, TagCFsdsp => 0x08,
+  TagCFsw => 0x04, TagCFswsp => 0x04, _ => 0x00
+}
+
+$[nova {"category" = "LSU_FLOAT_STORE", "classes" = 7}]
+function compute_lsu_float_store(tag : Tag, ops : LsuFloatStoreOperands,
+                                 ctx : SysState) -> LsuFloatStoreOutcome = {
+  let size = float_store_size(tag);
+  let en = ctx.enables.cur;
+  let enabled : bool = match tag {
+    TagFsh => en.zfh, TagFsw => en.f, TagFsd => en.d,
+    TagCFsd => en.zcd, TagCFsdsp => en.zcd, _ => false
+  };
+  let vaddr = ops.src_val_0 + ops.imm;
+  if tag == TagCFsw | tag == TagCFswsp
+  then ErrLsuFloatStore(Uncovered(tag))
+  else if size == 0x00 then ErrLsuFloatStore(Uncovered(tag))
+  else if not(enabled) then ErrLsuFloatStore(IllegalInst())
+  else match fs_fault(ctx) {
+    Some(f) => ErrLsuFloatStore(f),
+    None() => OkLsuFloatStore(struct {
+      vaddr = vaddr, size = size,
+      data = trunc_data(ops.src_val_1, size), kind = KindStore,
+      aq = false, rl = false, force_virt = false,
+      eff_priv = eff_priv_of(ctx), suppress_fault = false,
+      misaligned = misaligned_of(vaddr, size), cbo = CboNone })
+  }
+}
+
+function amo_info(tag : Tag) -> (bits(8), AmoOp) = match tag {
+  TagAmoaddW => (0x04, AmoAdd), TagAmoaddD => (0x08, AmoAdd),
+  TagAmoandW => (0x04, AmoAnd), TagAmoandD => (0x08, AmoAnd),
+  TagAmomaxW => (0x04, AmoMax), TagAmomaxD => (0x08, AmoMax),
+  TagAmomaxuW => (0x04, AmoMaxu), TagAmomaxuD => (0x08, AmoMaxu),
+  TagAmominW => (0x04, AmoMin), TagAmominD => (0x08, AmoMin),
+  TagAmominuW => (0x04, AmoMinu), TagAmominuD => (0x08, AmoMinu),
+  TagAmoorW => (0x04, AmoOr), TagAmoorD => (0x08, AmoOr),
+  TagAmoswapW => (0x04, AmoSwap), TagAmoswapD => (0x08, AmoSwap),
+  TagAmoxorW => (0x04, AmoXor), TagAmoxorD => (0x08, AmoXor),
+  _ => (0x00, AmoSwap)
+}
+
+$[nova {"category" = "LSU_ATOMIC", "classes" = 18}]
+function compute_lsu_atomic(tag : Tag, ops : LsuAtomicOperands,
+                            ctx : SysState) -> LsuAtomicOutcome = {
+  let (size, op) = amo_info(tag);
+  if size == 0x00 then ErrLsuAtomic(Uncovered(tag))
+  else if not(ctx.enables.cur.zaamo) then ErrLsuAtomic(IllegalInst())
+  else OkLsuAtomic(struct {
+    vaddr = ops.src_val_0, size = size, op = op,
+    operand = trunc_data(ops.src_val_1, size),
+    aq = ops.aq, rl = ops.rl, eff_priv = eff_priv_of(ctx),
+    misaligned = misaligned_of(ops.src_val_0, size) })
+}
+
+$[nova {"category" = "LSU_LR_SC", "classes" = 4}]
+function compute_lsu_lr_sc(tag : Tag, ops : LsuLrScOperands,
+                           ctx : SysState) -> LsuLrScOutcome = {
+  let size : bits(8) = match tag {
+    TagLrW => 0x04, TagScW => 0x04, TagLrD => 0x08, TagScD => 0x08,
+    _ => 0x00
+  };
+  let vaddr = ops.src_val_0;
+  if size == 0x00 then ErrLsuLrSc(Uncovered(tag))
+  else if not(ctx.enables.cur.zalrsc) then ErrLsuLrSc(IllegalInst())
+  else if misaligned_of(vaddr, size) then
+    /* config-pinned: LR/SC misalignment is an access fault here */
+    if tag == TagLrW | tag == TagLrD
+    then ErrLsuLrSc(LoadAccess(vaddr))
+    else ErrLsuLrSc(StoreAccess(vaddr))
+  else if tag == TagLrW | tag == TagLrD
+  then OkLsuLrSc(LrReq(struct {
+    vaddr = vaddr, size = size, signed = true,
+    kind = KindLoadReserved, aq = ops.aq, rl = ops.rl,
+    force_virt = false, eff_priv = eff_priv_of(ctx),
+    suppress_fault = false, misaligned = false }))
+  else OkLsuLrSc(ScReq(struct {
+    vaddr = vaddr, size = size,
+    data = trunc_data(ops.src_val_1, size),
+    kind = KindStoreConditional, aq = ops.aq, rl = ops.rl,
+    force_virt = false, eff_priv = eff_priv_of(ctx),
+    suppress_fault = false, misaligned = false, cbo = CboNone }))
+}
+
+/* Completion transform: AMO data semantics (zaamo execute clause).
+   old/operand are the size-truncated memory/register values; rd_val
+   is sign-extended from size, mem_val truncated to size. */
+$[nova {"category" = "LSU_ATOMIC_RESULT", "classes" = 18}]
+function amo_result(op : AmoOp, size : bits(8), old : bits(64),
+                    operand : bits(64)) -> AmoResultOutcome = {
+  let o = trunc_data(old, size);
+  let v = trunc_data(operand, size);
+  let mem : bits(64) = match op {
+    AmoSwap => v,
+    AmoAdd => o + v,
+    AmoXor => o ^ v,
+    AmoAnd => o & v,
+    AmoOr => o | v,
+    AmoMin => if size == 0x04
+              then if o[31..0] <_s v[31..0] then o else v
+              else if o <_s v then o else v,
+    AmoMax => if size == 0x04
+              then if o[31..0] >_s v[31..0] then o else v
+              else if o >_s v then o else v,
+    AmoMinu => if o <_u v then o else v,
+    AmoMaxu => if o >_u v then o else v
+  };
+  if size != 0x04 & size != 0x08 then ErrAmoResult(IllegalInst())
+  else OkAmoResult(struct {
+    rd_val = if size == 0x04 then sign_extend(o[31..0]) else o,
+    mem_val = trunc_data(mem, size) })
+}
+
+/* Completion transform: load data semantics. Integer/LR loads sign-
+   or zero-extend from size; FP loads NaN-box below FLEN=64. */
+$[nova {"category" = "LOAD_RESULT", "classes" = 37}]
+function load_result(tag : Tag, size : bits(8), is_signed : bool,
+                     raw : bits(64)) -> LoadResultOutcome = {
+  let is_fp = float_load_size(tag) != 0x00;
+  let ext : bits(64) = match size {
+    0x01 => if is_signed then sign_extend(raw[7..0])
+            else zero_extend(raw[7..0]),
+    0x02 => if is_signed then sign_extend(raw[15..0])
+            else zero_extend(raw[15..0]),
+    0x04 => if is_signed then sign_extend(raw[31..0])
+            else zero_extend(raw[31..0]),
+    _ => raw
+  };
+  let boxed : bits(64) = match size {
+    0x02 => ones(48) @ raw[15..0],
+    0x04 => ones(32) @ raw[31..0],
+    _ => raw
+  };
+  OkLoadResult(struct { result_0 = if is_fp then boxed else ext })
+}
+
+$[nova {"category" = "FAULT_CAUSE", "classes" = 1}]
+function fault_cause(fault : Fault) -> FaultCauseOutcome =
+  OkFaultCause(struct { result_0 = match fault {
+    IllegalInst() => zero_extend(0x02), VirtualInst() => zero_extend(0x16), Breakpoint(_) => zero_extend(0x03),
+    EnvCall(p) => match p {
+      PrivU => zero_extend(0x08), PrivVu => zero_extend(0x08), PrivS => zero_extend(0x09), PrivVs => zero_extend(0x0a), PrivM => zero_extend(0x0b) },
+    LoadMisaligned(_) => zero_extend(0x04), LoadAccess(_) => zero_extend(0x05),
+    LoadPage(_) => zero_extend(0x0d), LoadGuestPage(_) => zero_extend(0x15),
+    StoreMisaligned(_) => zero_extend(0x06), StoreAccess(_) => zero_extend(0x07),
+    StorePage(_) => zero_extend(0x0f), StoreGuestPage(_) => zero_extend(0x17),
+    SamoMisaligned(_) => zero_extend(0x06), SamoAccess(_) => zero_extend(0x07),
+    SamoPage(_) => zero_extend(0x0f), SamoGuestPage(_) => zero_extend(0x17),
+    Uncovered(_) => zero_extend(0x02)
+  } })
+
+/* FIOM expansion (is_fiom_active): when active, pred/succ gain the
+   R/W bits implied by I/O bits. */
+function fiom_active(ctx : SysState) -> bool = match ctx.priv {
+  PrivM => false,
+  PrivS => envcfg_bit(ctx.menvcfg.bits, 0),
+  PrivU => envcfg_bit(ctx.menvcfg.bits, 0) |
+           envcfg_bit(ctx.senvcfg.bits, 0),
+  PrivVs => envcfg_bit(ctx.menvcfg.bits, 0) |
+            envcfg_bit(ctx.henvcfg.bits, 0),
+  PrivVu => envcfg_bit(ctx.menvcfg.bits, 0) |
+            envcfg_bit(ctx.henvcfg.bits, 0) |
+            envcfg_bit(ctx.senvcfg.bits, 0)
+}
+
+$[nova {"category" = "SYSTEM_FENCE", "classes" = 1}]
+function compute_system_fence(tag : Tag, ops : SystemFenceOperands,
+                              ctx : SysState) -> SystemFenceOutcome =
+  if tag != TagFence then ErrSystemFence(Uncovered(tag))
+  else OkSystemFence(SysFence(struct {
+    pred = if fiom_active(ctx)
+           then ops.pred[3..2] @ (ops.pred[1..0] | ops.pred[3..2])
+           else ops.pred,
+    succ = if fiom_active(ctx)
+           then ops.succ[3..2] @ (ops.succ[1..0] | ops.succ[3..2])
+           else ops.succ,
+    fm = ops.fm, tso = ops.tso }))
+
+$[nova {"category" = "SYSTEM_FENCE_I", "classes" = 1}]
+function compute_system_fence_i(tag : Tag, ops : SystemFenceIOperands,
+                                ctx : SysState) -> SystemFenceIOutcome =
+  if tag != TagFenceI then ErrSystemFenceI(Uncovered(tag))
+  else if not(ctx.enables.cur.zifencei)
+  then ErrSystemFenceI(IllegalInst())
+  else OkSystemFenceI(SysFenceI(()))
+
+function tlb_effect(scope : TlbScope, ops : SystemPrivOperands,
+                    ctx : SysState, inval : bool) -> SystemEffect =
+  SysTlbFlush(struct {
+    scope = scope,
+    addr_valid = not(ops.rs1_is_x0), addr = ops.src_val_0,
+    asid_valid = not(ops.rs2_is_x0), asid = ops.src_val_1[15..0],
+    vmid_valid = scope == TlbVs | scope == TlbG,
+    vmid = ctx.vmid, inval = inval })
+
+/* xRET status transforms mirror base_insts.sail execute clauses;
+   delta carries the post-state snapshot (priv + status fields). */
+function mret_effect(ctx : SysState) -> SystemPrivOutcome = {
+  let ms = ctx.mstatus.bits;
+  let mpp = ms[12..11];
+  let mpv = mpp != 0b11 & bit_at(ms, 39);
+  let new_priv = priv_of_bits(mpp, mpv);
+  let ms1 = set_bit(ms, 3, bit_at(ms, 7));
+  let ms2 = set_bit(ms1, 7, true);
+  let ms3 = set_bit(set_bit(ms2, 12, false), 11, false);
+  let ms4 = set_bit(ms3, 39, false);
+  let ms5 = if new_priv != PrivM then set_bit(ms4, 17, false)
+            else ms4;
+  OkSystemPriv(SysReturn(struct {
+    target = ctx.mepc, new_priv = new_priv,
+    delta = {ctx with priv = new_priv,
+             mstatus = Mk_Mstatus(ms5)} }))
+}
+
+function sret_effect(ctx : SysState) -> SystemPrivOutcome =
+  if ctx.priv == PrivVs then {
+    let vs = ctx.vsstatus.bits;
+    let new_priv = if bit_at(vs, 8) then PrivVs else PrivVu;
+    let vs1 = set_bit(vs, 1, bit_at(vs, 5));
+    let vs2 = set_bit(vs1, 5, true);
+    let vs3 = set_bit(vs2, 8, false);
+    OkSystemPriv(SysReturn(struct {
+      target = ctx.vsepc, new_priv = new_priv,
+      delta = {ctx with priv = new_priv,
+               vsstatus = Mk_Mstatus(vs3)} }))
+  } else {
+    let ms = ctx.mstatus.bits;
+    let spp = bit_at(ms, 8);
+    let spv = bit_at(ctx.hstatus.bits, 7);
+    let new_priv = priv_of_bits(if spp then 0b01 else 0b00,
+                                spp & spv);
+    let ms1 = set_bit(ms, 1, bit_at(ms, 5));
+    let ms2 = set_bit(ms1, 5, true);
+    let ms3 = set_bit(ms2, 8, false);
+    let ms4 = if new_priv != PrivM then set_bit(ms3, 17, false)
+              else ms3;
+    let hs = set_bit(ctx.hstatus.bits, 7, false);
+    OkSystemPriv(SysReturn(struct {
+      target = ctx.sepc, new_priv = new_priv,
+      delta = {ctx with priv = new_priv,
+               mstatus = Mk_Mstatus(ms4),
+               hstatus = Mk_Hstatus(hs)} }))
+  }
+
+$[nova {"category" = "SYSTEM_PRIV", "classes" = 15}]
+function compute_system_priv(tag : Tag, ops : SystemPrivOperands,
+                             ctx : SysState) -> SystemPrivOutcome = {
+  let p = ctx.priv;
+  let en = ctx.enables.cur;
+  let virt = priv_is_virtual(p);
+  let tvm = bit_at(ctx.mstatus.bits, 20);
+  let tsr = bit_at(ctx.mstatus.bits, 22);
+  let tw = bit_at(ctx.mstatus.bits, 21);
+  match tag {
+    TagMnret => ErrSystemPriv(Uncovered(tag)),
+    TagEcall => ErrSystemPriv(EnvCall(p)),
+    TagEbreak => ErrSystemPriv(Breakpoint(ops.pc_val)),
+    TagCEbreak => ErrSystemPriv(Breakpoint(ops.pc_val)),
+    TagMret => if p != PrivM then ErrSystemPriv(IllegalInst())
+               else mret_effect(ctx),
+    TagSret =>
+      if p == PrivVu then ErrSystemPriv(VirtualInst())
+      else if p == PrivVs & bit_at(ctx.hstatus.bits, 22)
+      then ErrSystemPriv(VirtualInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if not(en.s) then ErrSystemPriv(IllegalInst())
+      else if p == PrivS & tsr then ErrSystemPriv(IllegalInst())
+      else sret_effect(ctx),
+    TagWfi =>
+      if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if p == PrivVu & tw then ErrSystemPriv(IllegalInst())
+      else if p == PrivVu then ErrSystemPriv(VirtualInst())
+      else OkSystemPriv(SysWait(())),
+    TagSfenceVma =>
+      if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if p == PrivS & tvm then ErrSystemPriv(IllegalInst())
+      else if p == PrivVu then ErrSystemPriv(VirtualInst())
+      else if p == PrivVs & bit_at(ctx.hstatus.bits, 20)
+      then ErrSystemPriv(VirtualInst())
+      else OkSystemPriv(tlb_effect(
+        if p == PrivVs then TlbVs else TlbS, ops, ctx, false)),
+    TagSinvalVma =>
+      if not(en.svinval) then ErrSystemPriv(IllegalInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if p == PrivS & tvm then ErrSystemPriv(IllegalInst())
+      else if p == PrivVu then ErrSystemPriv(VirtualInst())
+      else if p == PrivVs & bit_at(ctx.hstatus.bits, 20)
+      then ErrSystemPriv(VirtualInst())
+      else OkSystemPriv(tlb_effect(
+        if p == PrivVs then TlbVs else TlbS, ops, ctx, true)),
+    TagHfenceVvma =>
+      if not(en.h) then ErrSystemPriv(IllegalInst())
+      else if virt then ErrSystemPriv(VirtualInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else OkSystemPriv(tlb_effect(TlbVs, ops, ctx, false)),
+    TagHinvalVvma =>
+      if not(en.h) | not(en.svinval)
+      then ErrSystemPriv(IllegalInst())
+      else if virt then ErrSystemPriv(VirtualInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else OkSystemPriv(tlb_effect(TlbVs, ops, ctx, true)),
+    TagHfenceGvma =>
+      if not(en.h) then ErrSystemPriv(IllegalInst())
+      else if virt then ErrSystemPriv(VirtualInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if p == PrivS & tvm then ErrSystemPriv(IllegalInst())
+      else OkSystemPriv(tlb_effect(TlbG, ops, ctx, false)),
+    TagHinvalGvma =>
+      if not(en.h) | not(en.svinval)
+      then ErrSystemPriv(IllegalInst())
+      else if virt then ErrSystemPriv(VirtualInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if p == PrivS & tvm then ErrSystemPriv(IllegalInst())
+      else OkSystemPriv(tlb_effect(TlbG, ops, ctx, true)),
+    TagSfenceWInval =>
+      if not(en.svinval) then ErrSystemPriv(IllegalInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if p == PrivVu then ErrSystemPriv(VirtualInst())
+      else OkSystemPriv(SysInvalBarrier(struct { ir = false })),
+    TagSfenceInvalIr =>
+      if not(en.svinval) then ErrSystemPriv(IllegalInst())
+      else if p == PrivU then ErrSystemPriv(IllegalInst())
+      else if p == PrivVu then ErrSystemPriv(VirtualInst())
+      else OkSystemPriv(SysInvalBarrier(struct { ir = true })),
+    _ => ErrSystemPriv(Uncovered(tag))
+  }
+}
+
+/* CSR: full functionalization over the model's scattered clauses.
+   check_CSR_result decides legality (privilege bits, read-only,
+   is_CSR_accessible, stateen); read_CSR/write_CSR give values and
+   post-state, register-cut by the backend to SysState/delta. The
+   dest_val for mip/sip includes platform interrupts (doCSR), while
+   the RMW base is the read_CSR value. */
+$[nova {"category" = "CSR", "classes" = 6}]
+function compute_csr(tag : Tag, ops : CsrOperands,
+                     ctx : SysState) -> CsrOutcome = {
+  let op : csrop = match tag {
+    TagCsrrw => CSRRW, TagCsrrwi => CSRRW,
+    TagCsrrs => CSRRS, TagCsrrsi => CSRRS,
+    TagCsrrc => CSRRC, TagCsrrci => CSRRC, _ => CSRRW
+  };
+  let is_imm = tag == TagCsrrwi | tag == TagCsrrsi | tag == TagCsrrci;
+  let src : bits(64) = if is_imm then zero_extend(ops.word[19..15])
+            else ops.src_val_0;
+  let access = csr_access_type(op, ops.rd_is_x0, ops.rs1_imm_is_zero);
+  let known = tag == TagCsrrw | tag == TagCsrrwi | tag == TagCsrrs |
+              tag == TagCsrrsi | tag == TagCsrrc | tag == TagCsrrci;
+  if not(known) then ErrCsr(Uncovered(tag))
+  else if not(ctx.enables.cur.zicsr) then ErrCsr(IllegalInst())
+  else if not(ext_check_CSR(ops.csr, priv_to_sail(ctx.priv), access))
+  then ErrCsr(IllegalInst())
+  else match check_CSR_result(ops.csr, priv_to_sail(ctx.priv), access) {
+    CSR_Illegal() => ErrCsr(IllegalInst()),
+    CSR_Virtual() => ErrCsr(VirtualInst()),
+    CSR_Check_OK() => {
+      let read_val : bits(64) =
+        if access == CSRWrite then zeros()
+        else zero_extend(read_CSR(ops.csr));
+      let dest_val : bits(64) =
+        if ops.csr == 0x344
+        then zero_extend(read_mip(IncludePlatformInterrupts).bits)
+        else if ops.csr == 0x144
+        then zero_extend(read_sip(IncludePlatformInterrupts).bits)
+        else read_val;
+      if access == CSRRead then
+        OkCsr(struct { dest_val = dest_val, delta = ctx,
+                       csr = ops.csr, read = true, write = false })
+      else {
+        let write_val : bits(64) = match op {
+          CSRRW => src,
+          CSRRS => read_val | src,
+          CSRRC => read_val & ~(src)
+        };
+        match write_CSR(ops.csr, to_bits_truncate(xlen, unsigned(write_val))) {
+          Err(()) => ErrCsr(IllegalInst()),
+          Ok(_) => OkCsr(struct {
+            dest_val = dest_val, delta = ctx, csr = ops.csr,
+            read = access != CSRWrite, write = true })
+        }
+      }
+    }
   }
 }
