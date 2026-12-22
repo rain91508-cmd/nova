@@ -33,3 +33,9 @@ over this crate (storage and purity enforcement beyond the macros):
 ```sh
 <ratchet>/compiler/check.sh --manifest-path Cargo.toml
 ```
+
+## License
+
+BSD-2-Clause (see LICENSE). The vendored Sail model under sail/
+is upstream riscv/sail-riscv, also BSD-2-Clause, with per-file
+headers retained; see sail/PATCHES.md for provenance.

@@ -2,6 +2,7 @@
 name = "nova"
 version = "0.1.0"
 edition = "2021"
+license = "BSD-2-Clause"
 description = "Cycle-level hardware models in Ratchet, converted block by block from a PyMTL3 CL model"
 
 [dependencies]

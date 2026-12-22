@@ -17,8 +17,8 @@
   `handwritten_support` subdirectories and the `check` target that depended
   on them (local build glue, not model semantics).
 - Nova-authored files in this directory (`config/nova_rv64_v128_e64.json`,
-  `config/schema.json` is Sail-generated, `difftest/`, this file) carry no
-  licence claim: Nova's licence is UNCHOSEN. Upstream files remain BSD-2.
+  `config/schema.json` is Sail-generated, `difftest/`, this file) are under Nova's
+  BSD-2-Clause licence (repo-root LICENSE), matching upstream.
 
 ## Configuration (specialization, not a model edit)
 
