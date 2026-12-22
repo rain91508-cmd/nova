@@ -69,7 +69,113 @@ let primitives =
     "hex_bits_backwards_matches"; "print_log"; "print_endline";
     "bits_str"; "hex_bits_str"; "idx_is_member"; "collect_info";
     "info_at_index"; "find_trigger_config_at"; "tselects_of_config";
+    (* P3 SoftFloat cuts: riscv_f* vals lower to the exact FP
+       runtime via crate::isa::pure; see softfloat_runtime. *)
+    "riscv_f16Add"; "riscv_f16Sub"; "riscv_f16Mul"; "riscv_f16Div";
+    "riscv_f32Add"; "riscv_f32Sub"; "riscv_f32Mul"; "riscv_f32Div";
+    "riscv_f64Add"; "riscv_f64Sub"; "riscv_f64Mul"; "riscv_f64Div";
+    "riscv_f16MulAdd"; "riscv_f32MulAdd"; "riscv_f64MulAdd"; "riscv_f16Sqrt";
+    "riscv_f32Sqrt"; "riscv_f64Sqrt"; "riscv_f16ToI32"; "riscv_f16ToUi32";
+    "riscv_i32ToF16"; "riscv_ui32ToF16"; "riscv_f16ToI64"; "riscv_f16ToUi64";
+    "riscv_i64ToF16"; "riscv_ui64ToF16"; "riscv_f32ToI32"; "riscv_f32ToUi32";
+    "riscv_i32ToF32"; "riscv_ui32ToF32"; "riscv_f32ToI64"; "riscv_f32ToUi64";
+    "riscv_i64ToF32"; "riscv_ui64ToF32"; "riscv_f64ToI32"; "riscv_f64ToUi32";
+    "riscv_i32ToF64"; "riscv_ui32ToF64"; "riscv_f64ToI64"; "riscv_f64ToUi64";
+    "riscv_i64ToF64"; "riscv_ui64ToF64"; "riscv_f16ToF32"; "riscv_f16ToF64";
+    "riscv_f32ToF64"; "riscv_f32ToF16"; "riscv_f64ToF16"; "riscv_f64ToF32";
+    "riscv_f32ToBF16"; "riscv_f16Lt"; "riscv_f16Lt_quiet"; "riscv_f16Le";
+    "riscv_f16Le_quiet"; "riscv_f16Eq"; "riscv_f32Lt"; "riscv_f32Lt_quiet";
+    "riscv_f32Le"; "riscv_f32Le_quiet"; "riscv_f32Eq"; "riscv_f64Lt";
+    "riscv_f64Lt_quiet"; "riscv_f64Le"; "riscv_f64Le_quiet"; "riscv_f64Eq";
+    "riscv_f16roundToInt"; "riscv_f32roundToInt"; "riscv_f64roundToInt";
     "configured_triggers" ]
+
+(* P3 SoftFloat runtime contract: each riscv_f* val in
+   sail/model/core/softfloat_interface.sail lowers to a call of
+   the exact FP runtime through crate::isa::pure::<snake_case>,
+   where snake_case inserts _ before an uppercase letter that
+   follows a lowercase letter or digit and in f16/f32/f64round
+   (riscv_f32Add -> riscv_f32_add, riscv_f32MulAdd ->
+   riscv_f32_mul_add, riscv_f32roundToInt ->
+   riscv_f32_round_to_int, riscv_f32ToI32 -> riscv_f32_to_i32).
+   Types follow the backend bits mapping: rm/fflags bits(3/5)
+   -> u8, H/BF16 bits(16) -> u16, S/W bits(32) -> u32,
+   D/L bits(64) -> u64, comparisons return (u8, bool). The
+   runtime lives in src/isa/runtime.rs and is re-exported
+   through src/isa/pure.rs under the pure path; it must be
+   cl_pure-checked (summary descriptors) for the Ratchet
+   driver. The generated header repeats the admitted
+   signatures. riscv_f32ToBF16 is listed so a stray call is a
+   named lint error, not a silent lowering: Zfbfmin is
+   config-off and no admitted class reaches it. *)
+let softfloat_runtime : (string * string * int * string) list =
+  [ ("riscv_f16Add", "riscv_f16_add", 3, "riscv_f16_add(u8, u16, u16) -> (u8, u16)");
+    ("riscv_f16Sub", "riscv_f16_sub", 3, "riscv_f16_sub(u8, u16, u16) -> (u8, u16)");
+    ("riscv_f16Mul", "riscv_f16_mul", 3, "riscv_f16_mul(u8, u16, u16) -> (u8, u16)");
+    ("riscv_f16Div", "riscv_f16_div", 3, "riscv_f16_div(u8, u16, u16) -> (u8, u16)");
+    ("riscv_f32Add", "riscv_f32_add", 3, "riscv_f32_add(u8, u32, u32) -> (u8, u32)");
+    ("riscv_f32Sub", "riscv_f32_sub", 3, "riscv_f32_sub(u8, u32, u32) -> (u8, u32)");
+    ("riscv_f32Mul", "riscv_f32_mul", 3, "riscv_f32_mul(u8, u32, u32) -> (u8, u32)");
+    ("riscv_f32Div", "riscv_f32_div", 3, "riscv_f32_div(u8, u32, u32) -> (u8, u32)");
+    ("riscv_f64Add", "riscv_f64_add", 3, "riscv_f64_add(u8, u64, u64) -> (u8, u64)");
+    ("riscv_f64Sub", "riscv_f64_sub", 3, "riscv_f64_sub(u8, u64, u64) -> (u8, u64)");
+    ("riscv_f64Mul", "riscv_f64_mul", 3, "riscv_f64_mul(u8, u64, u64) -> (u8, u64)");
+    ("riscv_f64Div", "riscv_f64_div", 3, "riscv_f64_div(u8, u64, u64) -> (u8, u64)");
+    ("riscv_f16MulAdd", "riscv_f16_mul_add", 4, "riscv_f16_mul_add(u8, u16, u16, u16) -> (u8, u16)");
+    ("riscv_f32MulAdd", "riscv_f32_mul_add", 4, "riscv_f32_mul_add(u8, u32, u32, u32) -> (u8, u32)");
+    ("riscv_f64MulAdd", "riscv_f64_mul_add", 4, "riscv_f64_mul_add(u8, u64, u64, u64) -> (u8, u64)");
+    ("riscv_f16Sqrt", "riscv_f16_sqrt", 2, "riscv_f16_sqrt(u8, u16) -> (u8, u16)");
+    ("riscv_f32Sqrt", "riscv_f32_sqrt", 2, "riscv_f32_sqrt(u8, u32) -> (u8, u32)");
+    ("riscv_f64Sqrt", "riscv_f64_sqrt", 2, "riscv_f64_sqrt(u8, u64) -> (u8, u64)");
+    ("riscv_f16ToI32", "riscv_f16_to_i32", 2, "riscv_f16_to_i32(u8, u16) -> (u8, u32)");
+    ("riscv_f16ToUi32", "riscv_f16_to_ui32", 2, "riscv_f16_to_ui32(u8, u16) -> (u8, u32)");
+    ("riscv_i32ToF16", "riscv_i32_to_f16", 2, "riscv_i32_to_f16(u8, u32) -> (u8, u16)");
+    ("riscv_ui32ToF16", "riscv_ui32_to_f16", 2, "riscv_ui32_to_f16(u8, u32) -> (u8, u16)");
+    ("riscv_f16ToI64", "riscv_f16_to_i64", 2, "riscv_f16_to_i64(u8, u16) -> (u8, u64)");
+    ("riscv_f16ToUi64", "riscv_f16_to_ui64", 2, "riscv_f16_to_ui64(u8, u16) -> (u8, u64)");
+    ("riscv_i64ToF16", "riscv_i64_to_f16", 2, "riscv_i64_to_f16(u8, u64) -> (u8, u16)");
+    ("riscv_ui64ToF16", "riscv_ui64_to_f16", 2, "riscv_ui64_to_f16(u8, u64) -> (u8, u16)");
+    ("riscv_f32ToI32", "riscv_f32_to_i32", 2, "riscv_f32_to_i32(u8, u32) -> (u8, u32)");
+    ("riscv_f32ToUi32", "riscv_f32_to_ui32", 2, "riscv_f32_to_ui32(u8, u32) -> (u8, u32)");
+    ("riscv_i32ToF32", "riscv_i32_to_f32", 2, "riscv_i32_to_f32(u8, u32) -> (u8, u32)");
+    ("riscv_ui32ToF32", "riscv_ui32_to_f32", 2, "riscv_ui32_to_f32(u8, u32) -> (u8, u32)");
+    ("riscv_f32ToI64", "riscv_f32_to_i64", 2, "riscv_f32_to_i64(u8, u32) -> (u8, u64)");
+    ("riscv_f32ToUi64", "riscv_f32_to_ui64", 2, "riscv_f32_to_ui64(u8, u32) -> (u8, u64)");
+    ("riscv_i64ToF32", "riscv_i64_to_f32", 2, "riscv_i64_to_f32(u8, u64) -> (u8, u32)");
+    ("riscv_ui64ToF32", "riscv_ui64_to_f32", 2, "riscv_ui64_to_f32(u8, u64) -> (u8, u32)");
+    ("riscv_f64ToI32", "riscv_f64_to_i32", 2, "riscv_f64_to_i32(u8, u64) -> (u8, u32)");
+    ("riscv_f64ToUi32", "riscv_f64_to_ui32", 2, "riscv_f64_to_ui32(u8, u64) -> (u8, u32)");
+    ("riscv_i32ToF64", "riscv_i32_to_f64", 2, "riscv_i32_to_f64(u8, u32) -> (u8, u64)");
+    ("riscv_ui32ToF64", "riscv_ui32_to_f64", 2, "riscv_ui32_to_f64(u8, u32) -> (u8, u64)");
+    ("riscv_f64ToI64", "riscv_f64_to_i64", 2, "riscv_f64_to_i64(u8, u64) -> (u8, u64)");
+    ("riscv_f64ToUi64", "riscv_f64_to_ui64", 2, "riscv_f64_to_ui64(u8, u64) -> (u8, u64)");
+    ("riscv_i64ToF64", "riscv_i64_to_f64", 2, "riscv_i64_to_f64(u8, u64) -> (u8, u64)");
+    ("riscv_ui64ToF64", "riscv_ui64_to_f64", 2, "riscv_ui64_to_f64(u8, u64) -> (u8, u64)");
+    ("riscv_f16ToF32", "riscv_f16_to_f32", 2, "riscv_f16_to_f32(u8, u16) -> (u8, u32)");
+    ("riscv_f16ToF64", "riscv_f16_to_f64", 2, "riscv_f16_to_f64(u8, u16) -> (u8, u64)");
+    ("riscv_f32ToF64", "riscv_f32_to_f64", 2, "riscv_f32_to_f64(u8, u32) -> (u8, u64)");
+    ("riscv_f32ToF16", "riscv_f32_to_f16", 2, "riscv_f32_to_f16(u8, u32) -> (u8, u16)");
+    ("riscv_f64ToF16", "riscv_f64_to_f16", 2, "riscv_f64_to_f16(u8, u64) -> (u8, u16)");
+    ("riscv_f64ToF32", "riscv_f64_to_f32", 2, "riscv_f64_to_f32(u8, u64) -> (u8, u32)");
+    ("riscv_f32ToBF16", "riscv_f32_to_bf16", 2, "riscv_f32_to_bf16(u8, u32) -> (u8, u16)");
+    ("riscv_f16Lt", "riscv_f16_lt", 2, "riscv_f16_lt(u16, u16) -> (u8, bool)");
+    ("riscv_f16Lt_quiet", "riscv_f16_lt_quiet", 2, "riscv_f16_lt_quiet(u16, u16) -> (u8, bool)");
+    ("riscv_f16Le", "riscv_f16_le", 2, "riscv_f16_le(u16, u16) -> (u8, bool)");
+    ("riscv_f16Le_quiet", "riscv_f16_le_quiet", 2, "riscv_f16_le_quiet(u16, u16) -> (u8, bool)");
+    ("riscv_f16Eq", "riscv_f16_eq", 2, "riscv_f16_eq(u16, u16) -> (u8, bool)");
+    ("riscv_f32Lt", "riscv_f32_lt", 2, "riscv_f32_lt(u32, u32) -> (u8, bool)");
+    ("riscv_f32Lt_quiet", "riscv_f32_lt_quiet", 2, "riscv_f32_lt_quiet(u32, u32) -> (u8, bool)");
+    ("riscv_f32Le", "riscv_f32_le", 2, "riscv_f32_le(u32, u32) -> (u8, bool)");
+    ("riscv_f32Le_quiet", "riscv_f32_le_quiet", 2, "riscv_f32_le_quiet(u32, u32) -> (u8, bool)");
+    ("riscv_f32Eq", "riscv_f32_eq", 2, "riscv_f32_eq(u32, u32) -> (u8, bool)");
+    ("riscv_f64Lt", "riscv_f64_lt", 2, "riscv_f64_lt(u64, u64) -> (u8, bool)");
+    ("riscv_f64Lt_quiet", "riscv_f64_lt_quiet", 2, "riscv_f64_lt_quiet(u64, u64) -> (u8, bool)");
+    ("riscv_f64Le", "riscv_f64_le", 2, "riscv_f64_le(u64, u64) -> (u8, bool)");
+    ("riscv_f64Le_quiet", "riscv_f64_le_quiet", 2, "riscv_f64_le_quiet(u64, u64) -> (u8, bool)");
+    ("riscv_f64Eq", "riscv_f64_eq", 2, "riscv_f64_eq(u64, u64) -> (u8, bool)");
+    ("riscv_f16roundToInt", "riscv_f16_round_to_int", 3, "riscv_f16_round_to_int(u8, u16, bool) -> (u8, u16)");
+    ("riscv_f32roundToInt", "riscv_f32_round_to_int", 3, "riscv_f32_round_to_int(u8, u32, bool) -> (u8, u32)");
+    ("riscv_f64roundToInt", "riscv_f64_round_to_int", 3, "riscv_f64_round_to_int(u8, u64, bool) -> (u8, u64)") ]
 let outcome_ctor : (string, string) Hashtbl.t = Hashtbl.create 32
 let outcome_type : (string, string) Hashtbl.t = Hashtbl.create 32
 let needs_enables : (string, unit) Hashtbl.t = Hashtbl.create 64
@@ -914,7 +1020,35 @@ let rec exp_rust e =
                           | Some "option" -> rust_ident s
                           | Some t -> rust_type_ident t ^ "::" ^ rust_ident s
                           | None -> rust_ident s)))
-  | E_lit lit -> lit_rust loc lit
+  | E_lit lit ->
+      let s = lit_rust loc lit in
+      (* A bare hex/bin literal above i32 range in a context with
+         no expected type (e.g. match arms cast afterwards, the
+         fli.d constant table) falls back to i32 and is a
+         literal-out-of-range error. Suffix such literals with
+         their Sail bits width; smaller literals keep relying on
+         inference, as before. *)
+      let exceeds_i32 =
+        let digits base =
+          let d = String.sub s 2 (String.length s - 2) in
+          let rec strip i =
+            if i < String.length d && d.[i] = '0' then strip (i + 1)
+            else String.sub d i (String.length d - i) in
+          let d = strip 0 in
+          if base = 16 then
+            String.length d > 8
+            || (String.length d = 8 && d.[0] > '7')
+          else
+            String.length d > 31
+        in
+        (String.length s > 2 && String.sub s 0 2 = "0x" && digits 16)
+        || (String.length s > 2 && String.sub s 0 2 = "0b" && digits 2)
+      in
+      if exceeds_i32 then
+        s ^ (match Option.bind (exp_typ e) typ_width with
+             | Some w -> bits_rust w
+             | None -> "u64")
+      else s
   | E_typ (_, e) -> exp_rust e
   | E_tuple es -> "(" ^ String.concat ", " (List.map exp_rust es) ^ ")"
   | E_vector es ->
@@ -1150,6 +1284,15 @@ and app_rust loc whole name args =
   let meth m = match a with [ x; y ] -> Printf.sprintf "(%s).%s(%s)" x m y | _ -> err loc (name ^ " arity"); "()" in
   match name with
   | "add_vec" | "add_bits" | "+" -> meth "wrapping_add"
+  | "add_bits_int" | "sub_bits_int" ->
+      (* bits +/- int (fcvtmod_helper): truncate the int to the
+         result width, then wrapping arithmetic in that width. *)
+      (match a with
+       | [ x; y ] ->
+           let w = Option.bind (exp_typ whole) typ_width |> Option.value ~default:64 in
+           let m = if name = "add_bits_int" then "wrapping_add" else "wrapping_sub" in
+           Printf.sprintf "(%s).%s((%s) as %s)" x m y (bits_rust w)
+       | _ -> err loc (name ^ " arity"); "()")
   | "sub_vec" | "sub_bits" -> meth "wrapping_sub"
   | "mul_vec" | "mul_bits" -> meth "wrapping_mul"
   | "and_vec" -> bin "&"
@@ -1411,6 +1554,19 @@ and app_rust loc whole name args =
              "enables.cur.m"
            end
        | _ -> err loc (name ^ " cut needs a literal extension"); "enables.cur.m")
+  | _ when String.starts_with ~prefix:"riscv_" name ->
+      (match List.find_opt (fun (n, _, _, _) -> n = name) softfloat_runtime with
+       | Some ("riscv_f32ToBF16", _, _, _) ->
+           err loc "SoftFloat val riscv_f32ToBF16 not admitted (Zfbfmin config-off)";
+           "panic!(\"unadmitted SoftFloat val\")"
+       | Some (_, sn, arity, _) ->
+           if List.length a <> arity then
+             err loc (name ^ " arity: runtime contract takes "
+                      ^ string_of_int arity ^ " arguments");
+           "crate::isa::pure::" ^ sn ^ "(" ^ String.concat ", " a ^ ")"
+       | None ->
+           err loc ("unknown SoftFloat val (not in softfloat_interface.sail): " ^ name);
+           "panic!(\"unknown SoftFloat val\")")
   | _ ->
       (match Hashtbl.find_opt outcome_ctor name with
        | Some k ->
@@ -2137,8 +2293,80 @@ let action out_prefix (istate : Interactive.State.istate) =
     | _ -> ()) ast.defs;
   let buf = Buffer.create 8192 in
   Buffer.add_string buf
-    "// Generated by sail-rust plugin from the Sail phased layer. Do not edit.\n\
-     // Regenerate with tools/sail-rust/regen.sh; byte-identity is gated.\n\n\
+    "// Generated by sail-rust plugin from the Sail phased layer. Do not edit.\n \
+     // Regenerate with tools/sail-rust/regen.sh; byte-identity is gated.\n \
+     //\n \
+     // FP runtime contract (P3): SoftFloat vals lower to exact-runtime\n \
+     // calls crate::isa::pure::<snake_case> with these signatures\n \
+     // (rm/fflags u8; H u16; S/W u32; D/L u64; first result is fflags):\n \
+     //   pub fn riscv_f16_add(u8, u16, u16) -> (u8, u16)\n \
+     //   pub fn riscv_f16_sub(u8, u16, u16) -> (u8, u16)\n \
+     //   pub fn riscv_f16_mul(u8, u16, u16) -> (u8, u16)\n \
+     //   pub fn riscv_f16_div(u8, u16, u16) -> (u8, u16)\n \
+     //   pub fn riscv_f32_add(u8, u32, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f32_sub(u8, u32, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f32_mul(u8, u32, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f32_div(u8, u32, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f64_add(u8, u64, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f64_sub(u8, u64, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f64_mul(u8, u64, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f64_div(u8, u64, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f16_mul_add(u8, u16, u16, u16) -> (u8, u16)\n \
+     //   pub fn riscv_f32_mul_add(u8, u32, u32, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f64_mul_add(u8, u64, u64, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f16_sqrt(u8, u16) -> (u8, u16)\n \
+     //   pub fn riscv_f32_sqrt(u8, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f64_sqrt(u8, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f16_to_i32(u8, u16) -> (u8, u32)\n \
+     //   pub fn riscv_f16_to_ui32(u8, u16) -> (u8, u32)\n \
+     //   pub fn riscv_i32_to_f16(u8, u32) -> (u8, u16)\n \
+     //   pub fn riscv_ui32_to_f16(u8, u32) -> (u8, u16)\n \
+     //   pub fn riscv_f16_to_i64(u8, u16) -> (u8, u64)\n \
+     //   pub fn riscv_f16_to_ui64(u8, u16) -> (u8, u64)\n \
+     //   pub fn riscv_i64_to_f16(u8, u64) -> (u8, u16)\n \
+     //   pub fn riscv_ui64_to_f16(u8, u64) -> (u8, u16)\n \
+     //   pub fn riscv_f32_to_i32(u8, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f32_to_ui32(u8, u32) -> (u8, u32)\n \
+     //   pub fn riscv_i32_to_f32(u8, u32) -> (u8, u32)\n \
+     //   pub fn riscv_ui32_to_f32(u8, u32) -> (u8, u32)\n \
+     //   pub fn riscv_f32_to_i64(u8, u32) -> (u8, u64)\n \
+     //   pub fn riscv_f32_to_ui64(u8, u32) -> (u8, u64)\n \
+     //   pub fn riscv_i64_to_f32(u8, u64) -> (u8, u32)\n \
+     //   pub fn riscv_ui64_to_f32(u8, u64) -> (u8, u32)\n \
+     //   pub fn riscv_f64_to_i32(u8, u64) -> (u8, u32)\n \
+     //   pub fn riscv_f64_to_ui32(u8, u64) -> (u8, u32)\n \
+     //   pub fn riscv_i32_to_f64(u8, u32) -> (u8, u64)\n \
+     //   pub fn riscv_ui32_to_f64(u8, u32) -> (u8, u64)\n \
+     //   pub fn riscv_f64_to_i64(u8, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f64_to_ui64(u8, u64) -> (u8, u64)\n \
+     //   pub fn riscv_i64_to_f64(u8, u64) -> (u8, u64)\n \
+     //   pub fn riscv_ui64_to_f64(u8, u64) -> (u8, u64)\n \
+     //   pub fn riscv_f16_to_f32(u8, u16) -> (u8, u32)\n \
+     //   pub fn riscv_f16_to_f64(u8, u16) -> (u8, u64)\n \
+     //   pub fn riscv_f32_to_f64(u8, u32) -> (u8, u64)\n \
+     //   pub fn riscv_f32_to_f16(u8, u32) -> (u8, u16)\n \
+     //   pub fn riscv_f64_to_f16(u8, u64) -> (u8, u16)\n \
+     //   pub fn riscv_f64_to_f32(u8, u64) -> (u8, u32)\n \
+     //   pub fn riscv_f16_lt(u16, u16) -> (u8, bool)\n \
+     //   pub fn riscv_f16_lt_quiet(u16, u16) -> (u8, bool)\n \
+     //   pub fn riscv_f16_le(u16, u16) -> (u8, bool)\n \
+     //   pub fn riscv_f16_le_quiet(u16, u16) -> (u8, bool)\n \
+     //   pub fn riscv_f16_eq(u16, u16) -> (u8, bool)\n \
+     //   pub fn riscv_f32_lt(u32, u32) -> (u8, bool)\n \
+     //   pub fn riscv_f32_lt_quiet(u32, u32) -> (u8, bool)\n \
+     //   pub fn riscv_f32_le(u32, u32) -> (u8, bool)\n \
+     //   pub fn riscv_f32_le_quiet(u32, u32) -> (u8, bool)\n \
+     //   pub fn riscv_f32_eq(u32, u32) -> (u8, bool)\n \
+     //   pub fn riscv_f64_lt(u64, u64) -> (u8, bool)\n \
+     //   pub fn riscv_f64_lt_quiet(u64, u64) -> (u8, bool)\n \
+     //   pub fn riscv_f64_le(u64, u64) -> (u8, bool)\n \
+     //   pub fn riscv_f64_le_quiet(u64, u64) -> (u8, bool)\n \
+     //   pub fn riscv_f64_eq(u64, u64) -> (u8, bool)\n \
+     //   pub fn riscv_f16_round_to_int(u8, u16, bool) -> (u8, u16)\n \
+     //   pub fn riscv_f32_round_to_int(u8, u32, bool) -> (u8, u32)\n \
+     //   pub fn riscv_f64_round_to_int(u8, u64, bool) -> (u8, u64)\n \
+     \n\
+
      #[ratchet::cl_pure]
      #[allow(dead_code, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_variables, unused_mut, unused_braces, unused_parens, unreachable_patterns, unreachable_code, clippy::all)]\n\
      pub mod pure {\n\
