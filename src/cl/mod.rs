@@ -15,6 +15,7 @@ pub mod indirect_pred;
 pub mod int_iq;
 pub mod iq;
 pub mod itlb;
+pub mod l1dcache;
 pub mod mem_iq;
 pub mod params;
 pub mod phys_reg_file;

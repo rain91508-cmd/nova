@@ -2,6 +2,7 @@
 //! `gem5/src/cpu/pyo3/pymtl3/o3/interfaces/`.
 
 use crate::cl::params::{
+    CACHE_BLK_SIZE,
     ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, FT_SIZE_SLOTS, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS,
     MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
@@ -2150,5 +2151,131 @@ impl<const NT: usize> Default for DispatchBackwardContrib<NT> {
             iew_block: [false; NT],
             iew_unblock: [false; NT],
         }
+    }
+}
+
+// ---- L1DCache / PL2 interface structs (lsq_dcache_ifc.py, l1d_pl2_ifc.py) ----
+
+pub const CBO_ZERO: u8 = 4;
+
+pub const MEM_TYPE_CACHEABLE: u8 = 0;
+pub const MEM_TYPE_NC: u8 = 1;
+pub const MEM_TYPE_IO: u8 = 2;
+
+pub type CacheLineBytes = [u8; CACHE_BLK_SIZE];
+pub const CACHE_LINE_ZERO: CacheLineBytes = [0u8; CACHE_BLK_SIZE];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadToDCacheReq {
+    pub paddr: u64,
+    pub size: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub cflow_hint: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct StoreToDCacheReq {
+    pub phys_addr: u64,
+    pub size: u8,
+    pub data: u64,
+    pub cbo_type: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub barrier: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadDCacheResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub data: u64,
+    pub fault: u16,
+    pub cflow_hint: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct StoreDCacheResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2LoadReq {
+    pub phys_addr: u64,
+    pub size: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub want_refill: bool,
+    pub cflow_hint: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2LoadResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub data: u64,
+    pub fault: u16,
+    pub cflow_hint: usize,
+    pub phys_addr: u64,
+    pub size: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2StoreReq {
+    pub phys_addr: u64,
+    pub size: u8,
+    pub data: u64,
+    pub cbo_type: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub line_data: CacheLineBytes,
+    pub line_mask: u64,
+}
+
+pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {
+    phys_addr: 0,
+    size: 0,
+    data: 0,
+    cbo_type: CBO_NONE,
+    idx: 0,
+    is_frag1: false,
+    memory_type: MEM_TYPE_CACHEABLE,
+    line_data: CACHE_LINE_ZERO,
+    line_mask: 0,
+};
+
+impl Default for L1DPL2StoreReq {
+    fn default() -> Self {
+        L1D_PL2_STORE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2StoreResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PL2RefillPush {
+    pub line_addr: u64,
+    pub line_data: CacheLineBytes,
+}
+
+pub const PL2_REFILL_PUSH_EMPTY: PL2RefillPush = PL2RefillPush {
+    line_addr: 0,
+    line_data: CACHE_LINE_ZERO,
+};
+
+impl Default for PL2RefillPush {
+    fn default() -> Self {
+        PL2_REFILL_PUSH_EMPTY
     }
 }
