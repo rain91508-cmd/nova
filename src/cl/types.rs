@@ -2842,3 +2842,310 @@ pub struct LSQExecVecStoreReq {
     pub tid: usize,
     pub squashed: bool,
 }
+
+// ---- Decode / Fetch->Decode / Decode->Rename interface structs (decode_cl.py, fetch_decode_ifc.py, decode_rename_ifc.py) ----
+
+pub const OPCLASS_NO_OP: u8 = 0;
+pub const OPCLASS_INT_ALU: u8 = 1;
+pub const OPCLASS_INT_MULT: u8 = 2;
+pub const OPCLASS_INT_DIV: u8 = 3;
+pub const OPCLASS_FLOAT_ADD: u8 = 4;
+pub const OPCLASS_FLOAT_CMP: u8 = 5;
+pub const OPCLASS_FLOAT_CVT: u8 = 6;
+pub const OPCLASS_FLOAT_MULT: u8 = 7;
+pub const OPCLASS_FLOAT_DIV: u8 = 8;
+pub const OPCLASS_FLOAT_SQRT: u8 = 9;
+pub const OPCLASS_FLOAT_MEM_READ: u8 = 10;
+pub const OPCLASS_FLOAT_MEM_WRITE: u8 = 11;
+pub const OPCLASS_MEM_READ: u8 = 12;
+pub const OPCLASS_MEM_WRITE: u8 = 13;
+pub const OPCLASS_COND_BRANCH: u8 = 14;
+pub const OPCLASS_DIRECT_BRANCH: u8 = 15;
+pub const OPCLASS_IPR_ACCESS: u8 = 16;
+pub const OPCLASS_SIMD_ADD: u8 = 18;
+pub const OPCLASS_VECTOR_CONFIG: u8 = 69;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DynInstFetchDecode {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub pred_pc: u64,
+    pub is_macroop: bool,
+    pub bb_idx: Option<u8>,
+    pub slot: u8,
+    pub is_member: bool,
+    pub static_opcode: u32,
+    pub op_class: u8,
+    pub num_srcs: usize,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub flat_src_reg: [RegId; MAX_SRC_REGS],
+    pub is_nop: bool,
+    pub serialize_after: bool,
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub is_sc: bool,
+    pub force_virt: bool,
+    pub can_issue: bool,
+    pub pred_taken: bool,
+    pub is_branch: bool,
+    pub ftq_is_branch: bool,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_uncond: bool,
+    pub branch_type: BranchType,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub fetch_tick: u64,
+    pub inst_size: u8,
+    pub squashed: bool,
+}
+
+pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    pred_pc: 0,
+    is_macroop: false,
+    bb_idx: None,
+    slot: 0,
+    is_member: false,
+    static_opcode: 0,
+    op_class: OPCLASS_NO_OP,
+    num_srcs: 0,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    flat_src_reg: [REG_ID_ZERO; MAX_SRC_REGS],
+    is_nop: false,
+    serialize_after: false,
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    is_sc: false,
+    force_virt: false,
+    can_issue: false,
+    pred_taken: false,
+    is_branch: false,
+    ftq_is_branch: false,
+    is_call: false,
+    is_return: false,
+    is_uncond: false,
+    branch_type: BranchType::NoBranch,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    fetch_tick: 0,
+    inst_size: 4,
+    squashed: false,
+};
+
+impl Default for DynInstFetchDecode {
+    fn default() -> Self {
+        DYN_INST_FD_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FetchToDecodeReq<const W: usize = MAX_WIDTH, const NT: usize = 1> {
+    pub valid: [bool; W],
+    pub insts: [DynInstFetchDecode; W],
+    pub size: usize,
+    pub tid: usize,
+    pub tid_sel: usize,
+    pub tid_sel_valid: bool,
+    pub tid_not_empty: [bool; NT],
+    pub tid_count: [usize; NT],
+    pub tid_not_full: [bool; NT],
+}
+
+impl<const W: usize, const NT: usize> Default for FetchToDecodeReq<W, NT> {
+    fn default() -> Self {
+        Self {
+            valid: [false; W],
+            insts: [DYN_INST_FD_EMPTY; W],
+            size: 0,
+            tid: 0,
+            tid_sel: 0,
+            tid_sel_valid: false,
+            tid_not_empty: [false; NT],
+            tid_count: [0; NT],
+            tid_not_full: [true; NT],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DynInstDecodeRename {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub pred_pc: u64,
+    pub is_macroop: bool,
+    pub bb_idx: Option<u8>,
+    pub static_opcode: u32,
+    pub op_class: u8,
+    pub num_srcs: usize,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub flat_src_reg: [RegId; MAX_SRC_REGS],
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub force_virt: bool,
+    pub serialize_before: bool,
+    pub serialize_after: bool,
+    pub is_non_speculative: bool,
+    pub is_barrier: bool,
+    pub is_sc: bool,
+    pub is_nop: bool,
+    pub can_issue: bool,
+    pub pred_taken: bool,
+    pub is_branch: bool,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_uncond: bool,
+    pub branch_type: BranchType,
+    pub branch_confidence_high: bool,
+    pub alloc_no: i64,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub fetch_tick: u64,
+    pub inst_size: u8,
+}
+
+pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    pred_pc: 0,
+    is_macroop: false,
+    bb_idx: None,
+    static_opcode: 0,
+    op_class: OPCLASS_NO_OP,
+    num_srcs: 0,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    flat_src_reg: [REG_ID_ZERO; MAX_SRC_REGS],
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    force_virt: false,
+    serialize_before: false,
+    serialize_after: false,
+    is_non_speculative: false,
+    is_barrier: false,
+    is_sc: false,
+    is_nop: false,
+    can_issue: false,
+    pred_taken: false,
+    is_branch: false,
+    is_call: false,
+    is_return: false,
+    is_uncond: false,
+    branch_type: BranchType::NoBranch,
+    branch_confidence_high: false,
+    alloc_no: 0,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    fetch_tick: 0,
+    inst_size: 4,
+};
+
+impl Default for DynInstDecodeRename {
+    fn default() -> Self {
+        DYN_INST_DR_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DecodeToRenameReq<const W: usize = MAX_WIDTH> {
+    pub valid: [bool; W],
+    pub insts: [DynInstDecodeRename; W],
+    pub size: usize,
+}
+
+impl<const W: usize> Default for DecodeToRenameReq<W> {
+    fn default() -> Self {
+        Self {
+            valid: [false; W],
+            insts: [DYN_INST_DR_EMPTY; W],
+            size: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeSquashToFetchReq {
+    pub valid: bool,
+    pub next_pc: u64,
+    pub seqnum: u64,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeBPUCorrectionReq {
+    pub squash: bool,
+    pub branch_mispredict: bool,
+    pub branch_taken: bool,
+    pub tid: usize,
+    pub bb_idx: Option<u8>,
+    pub next_pc: u64,
+    pub pc: u64,
+    pub branch_type: BranchType,
+    pub is_call: bool,
+    pub is_uncond: bool,
+    pub inst_size: u8, // 1 = 32-bit, 0 = 16-bit RVC
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeDrainSelReq {
+    pub tid_sel: usize,
+    pub tid_sel_valid: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeRenamePopReq {
+    pub tid: usize,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DecodeRenamePopResp<const W: usize = MAX_WIDTH> {
+    pub insts: [DynInstDecodeRename; W],
+    pub count: usize,
+}
+
+impl<const W: usize> Default for DecodeRenamePopResp<W> {
+    fn default() -> Self {
+        Self {
+            insts: [DYN_INST_DR_EMPTY; W],
+            count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DecodeBackwardCtrl<const NT: usize = 1> {
+    pub rename_block: [bool; NT],
+    pub rename_unblock: [bool; NT],
+    pub commit_squash: [bool; NT],
+}
+
+impl<const NT: usize> Default for DecodeBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            rename_block: [false; NT],
+            rename_unblock: [false; NT],
+            commit_squash: [false; NT],
+        }
+    }
+}

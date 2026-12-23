@@ -1,0 +1,1372 @@
+//! DecodeCL: Decode stage (CL implementation), converted from `decode_cl.py`
+//! (`Decode_Block_Spec.md`, ADR-0052 D16 step 2, D9 fflags injection, RV64E WS-1).
+//!
+//! Architecture & invariants:
+//! - Per-thread preload buffer (PB) and decode-to-rename buffer (DR) ring queues.
+//! - Per-thread FSM: `DECODE_RUNNING` (0), `DECODE_IDLE` (1), `DECODE_SQUASHING`
+//!   (2, 1-cycle transient cleared on the next cycle).
+//! - RISC-V encoding decode (`pure::populate_d_fields`):
+//!   * Extracts opClass, source/dest architectural registers, `x0` dest drop,
+//!     memory flags (`is_load`/`is_store`/`is_atomic`/`is_sc`/`force_virt`),
+//!     D9 implicit `fflags` source+dest injection (flag-raising FP ops +
+//!     `fcsr`/`fflags`/`frm` CSRs), `serialize_after` (`fence.i`, CSR ops,
+//!     `sfence.vma`, `vsetvl`), branch flags + `BranchType`, and RV64E legality
+//!     check (`index >= num_arch_int_regs` -> illegal-instruction fault + F1 tval).
+//! - Early mispredict detection (Spec §3.3):
+//!   * Case 1 (control miss): `pred_taken && !is_control` -> resteer to `pc+size`,
+//!     `dec_bpu_squash=true`, `dec_bpu_branch_mispredict=false`.
+//!   * Case 2 (direct branch/uncond resteer): `is_direct && (is_uncond || pred_taken)`
+//!     with target mismatch or uncond not-predicted-taken -> resteer to
+//!     `actual_target`, `dec_bpu_branch_mispredict=true`.
+//!   * Commit-squash priority suppresses BPU correction on same-cycle commit squash.
+//! - ADR-0052 D16 step 2 stream-continuity checker (`state_perf_continuity_squashes`):
+//!   verifies consecutive non-faulting instructions satisfy `b.pc == expected_next(a)`.
+//! - True-NOP elimination: drops arch-invisible x0-dest IntALU/Mult/Div ops
+//!   (`dr_valid = false`).
+
+use crate::cl::params::{MAX_THREADS, MAX_WIDTH, NUM_ARCH_INT_REGS};
+use crate::cl::types::{
+    BranchType, DecodeBackwardCtrl, DecodeBPUCorrectionReq, DecodeDrainSelReq,
+    DecodeRenamePopReq, DecodeRenamePopResp, DecodeSquashToFetchReq, DecodeToRenameReq,
+    DynInstDecodeRename, DynInstFetchDecode, FetchToDecodeReq, DYN_INST_DR_EMPTY,
+    DYN_INST_FD_EMPTY,
+};
+use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
+
+pub const DECODE_RUNNING: u8 = 0;
+pub const DECODE_IDLE: u8 = 1;
+pub const DECODE_SQUASHING: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeBranchFlags {
+    pub is_branch: bool,
+    pub is_cond_control: bool,
+    pub is_uncond_control: bool,
+    pub is_direct_control: bool,
+    pub is_indirect_control: bool,
+    pub is_call: bool,
+    pub is_return: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct DecodeStepDelta<const NT: usize, const PB_CAP: usize, const DR_CAP: usize> {
+    next_status: [u8; NT],
+    next_stalls_rename: [bool; NT],
+    next_rr_ptr: usize,
+    next_wrote_to_tb: bool,
+    next_tid_sel: usize,
+    next_tid_sel_valid: bool,
+    next_cont_pc: [u64; NT],
+    next_cont_size: [u8; NT],
+    next_cont_pred_taken: [bool; NT],
+    next_cont_pred_pc: [u64; NT],
+    next_cont_valid: [bool; NT],
+    add_continuity_squashes: u64,
+    next_pb_data: [[DynInstFetchDecode; PB_CAP]; NT],
+    next_pb_head: [usize; NT],
+    next_pb_count: [usize; NT],
+    next_dr_data: [[DynInstDecodeRename; DR_CAP]; NT],
+    next_dr_head: [usize; NT],
+    next_dr_count: [usize; NT],
+}
+
+#[ratchet::cl_pure]
+pub mod pure {
+    use super::DecodeBranchFlags;
+    use crate::cl::csr_file::{FP_FCSR, FP_FFLAGS, FP_FRM};
+    use crate::cl::params::{MAX_DEST_REGS, MAX_SRC_REGS};
+    use crate::cl::types::{
+        BranchType, DecodeRenamePopResp, DynInstDecodeRename, DynInstFetchDecode, RegId,
+        CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO, DYN_INST_DR_EMPTY,
+        FAULT_ILLEGAL_INSTRUCTION, OPCLASS_COND_BRANCH, OPCLASS_DIRECT_BRANCH, OPCLASS_FLOAT_ADD,
+        OPCLASS_FLOAT_CMP, OPCLASS_FLOAT_CVT, OPCLASS_FLOAT_DIV, OPCLASS_FLOAT_MEM_READ,
+        OPCLASS_FLOAT_MEM_WRITE, OPCLASS_FLOAT_MULT, OPCLASS_FLOAT_SQRT, OPCLASS_INT_ALU,
+        OPCLASS_INT_DIV, OPCLASS_INT_MULT, OPCLASS_IPR_ACCESS, OPCLASS_MEM_READ, OPCLASS_MEM_WRITE,
+        OPCLASS_NO_OP, OPCLASS_SIMD_ADD, OPCLASS_VECTOR_CONFIG, REG_CLASS_FFLAGS, REG_CLASS_FLOAT,
+        REG_CLASS_INT, REG_ID_ZERO,
+    };
+
+    pub fn sign_extend(val: u64, width: u32) -> i64 {
+        let shift = 64u32.wrapping_sub(width);
+        ((val.wrapping_shl(shift)) as i64).wrapping_shr(shift)
+    }
+
+    /// Extract memory access size (bytes) from RISC-V 16/32-bit encoding.
+    pub fn extract_mem_size(mach: u32) -> u8 {
+        if (mach & 0x3) != 0x3 {
+            let quad = mach & 0x3;
+            if quad == 0 || quad == 2 {
+                let cop = mach.wrapping_shr(13) & 0x7;
+                if cop == 4 && quad == 0 {
+                    let sub = mach.wrapping_shr(10) & 0x7;
+                    return match sub {
+                        0 | 2 => 1,
+                        1 | 3 => 2,
+                        _ => 0,
+                    };
+                }
+                if cop == 2 || cop == 4 || cop == 6 {
+                    return 4;
+                }
+                if cop == 1 || cop == 3 || cop == 5 || cop == 7 {
+                    return 8;
+                }
+            }
+            return 0;
+        }
+        let opcode = mach & 0x7F;
+        if opcode == 0x03 || opcode == 0x23 || opcode == 0x07 || opcode == 0x27 || opcode == 0x2F {
+            let funct3 = mach.wrapping_shr(12) & 0x7;
+            return 1u8.wrapping_shl(funct3 & 0x3);
+        }
+        if opcode == 0x0F && (mach.wrapping_shr(12) & 0x7) == 0x2 {
+            return 64;
+        }
+        if opcode == 0x73 && (mach.wrapping_shr(12) & 0x7) == 0x4 {
+            let funct7 = mach.wrapping_shr(25) & 0x7F;
+            return match funct7 {
+                0x30 | 0x31 => 1,
+                0x32 | 0x33 => 2,
+                0x34 | 0x35 => 4,
+                0x36 | 0x37 => 8,
+                _ => 0,
+            };
+        }
+        0
+    }
+
+    pub fn extract_cbo_type(mach: u32) -> u8 {
+        if (mach & 0x3) != 0x3 {
+            return CBO_NONE;
+        }
+        if (mach & 0x7F) == 0x0F && (mach.wrapping_shr(12) & 0x7) == 0x2 {
+            let funct12 = mach.wrapping_shr(20) & 0xFFF;
+            return match funct12 {
+                0 => CBO_INVAL,
+                1 => CBO_CLEAN,
+                2 => CBO_FLUSH,
+                4 => CBO_ZERO,
+                _ => CBO_NONE,
+            };
+        }
+        CBO_NONE
+    }
+
+    pub fn extract_is_signed(mach: u32) -> bool {
+        if (mach & 0x3) != 0x3 {
+            let quad = mach & 0x3;
+            if quad == 0 || quad == 2 {
+                let cop = mach.wrapping_shr(13) & 0x7;
+                if cop == 4 && quad == 0 {
+                    let sub = mach.wrapping_shr(10) & 0x7;
+                    return sub == 1 && (mach.wrapping_shr(6) & 0x1) == 1;
+                }
+                return cop == 2 || cop == 3;
+            }
+            return false;
+        }
+        let opcode = mach & 0x7F;
+        if opcode == 0x03 || opcode == 0x2F {
+            return ((mach.wrapping_shr(12) & 0x7) & 0x4) == 0;
+        }
+        if opcode == 0x73 && (mach.wrapping_shr(12) & 0x7) == 0x4 {
+            let funct7 = mach.wrapping_shr(25) & 0x7F;
+            if funct7 == 0x30 || funct7 == 0x32 || funct7 == 0x34 || funct7 == 0x36 {
+                return (mach.wrapping_shr(20) & 0x1) == 0;
+            }
+        }
+        false
+    }
+
+    /// `(is_load, is_store, is_atomic, is_sc)` from RISC-V encoding.
+    pub fn extract_mem_flags(mach: u32) -> (bool, bool, bool, bool) {
+        if (mach & 0x3) != 0x3 {
+            let quad = mach & 0x3;
+            let cop = mach.wrapping_shr(13) & 0x7;
+            if quad == 0 || quad == 2 {
+                if cop == 4 && quad == 0 {
+                    let sub = mach.wrapping_shr(10) & 0x7;
+                    return (sub == 0 || sub == 1, sub == 2 || sub == 3, false, false);
+                }
+                if cop == 1 || cop == 2 || cop == 3 || (cop == 4 && quad == 2) {
+                    return (true, false, false, false);
+                }
+                if cop == 5 || cop == 6 || cop == 7 {
+                    return (false, true, false, false);
+                }
+            }
+            return (false, false, false, false);
+        }
+        let opcode = mach & 0x7F;
+        if opcode == 0x03 || opcode == 0x07 {
+            return (true, false, false, false);
+        }
+        if opcode == 0x23 || opcode == 0x27 {
+            return (false, true, false, false);
+        }
+        if opcode == 0x2F {
+            let funct5 = mach.wrapping_shr(27) & 0x1F;
+            if funct5 == 0x2 {
+                return (true, false, false, false);
+            }
+            if funct5 == 0x3 {
+                return (false, true, false, true);
+            }
+            return (true, true, true, false);
+        }
+        (false, false, false, false)
+    }
+
+    pub fn extract_force_virt(mach: u32) -> bool {
+        if (mach & 0x3) != 0x3 {
+            return false;
+        }
+        let opcode = mach & 0x7F;
+        let funct3 = mach.wrapping_shr(12) & 0x7;
+        let funct7 = mach.wrapping_shr(25) & 0x7F;
+        opcode == 0x73 && funct3 == 0x4 && funct7 >= 0x30 && funct7 <= 0x37
+    }
+
+    pub fn extract_jal_imm(mach: u32) -> i64 {
+        let imm20 = (mach.wrapping_shr(31) & 1) as u64;
+        let imm10_1 = (mach.wrapping_shr(21) & 0x3FF) as u64;
+        let imm11 = (mach.wrapping_shr(20) & 1) as u64;
+        let imm19_12 = (mach.wrapping_shr(12) & 0xFF) as u64;
+        let imm = imm20.wrapping_shl(20)
+            | imm19_12.wrapping_shl(12)
+            | imm11.wrapping_shl(11)
+            | imm10_1.wrapping_shl(1);
+        sign_extend(imm, 21)
+    }
+
+    pub fn extract_branch_imm(mach: u32) -> i64 {
+        let imm12 = (mach.wrapping_shr(31) & 1) as u64;
+        let imm10_5 = (mach.wrapping_shr(25) & 0x3F) as u64;
+        let imm4_1 = (mach.wrapping_shr(8) & 0xF) as u64;
+        let imm11 = (mach.wrapping_shr(7) & 1) as u64;
+        let imm = imm12.wrapping_shl(12)
+            | imm11.wrapping_shl(11)
+            | imm10_5.wrapping_shl(5)
+            | imm4_1.wrapping_shl(1);
+        sign_extend(imm, 13)
+    }
+
+    pub fn extract_c_j_imm(mach: u32) -> i64 {
+        let imm11 = (mach.wrapping_shr(12) & 1) as u64;
+        let imm4 = (mach.wrapping_shr(11) & 1) as u64;
+        let imm9_8 = (mach.wrapping_shr(9) & 0x3) as u64;
+        let imm10 = (mach.wrapping_shr(8) & 1) as u64;
+        let imm6 = (mach.wrapping_shr(7) & 1) as u64;
+        let imm7 = (mach.wrapping_shr(6) & 1) as u64;
+        let imm3_1 = (mach.wrapping_shr(3) & 0x7) as u64;
+        let imm5 = (mach.wrapping_shr(2) & 1) as u64;
+        let imm = imm11.wrapping_shl(11)
+            | imm4.wrapping_shl(4)
+            | imm9_8.wrapping_shl(8)
+            | imm10.wrapping_shl(10)
+            | imm6.wrapping_shl(6)
+            | imm7.wrapping_shl(7)
+            | imm3_1.wrapping_shl(1)
+            | imm5.wrapping_shl(5);
+        sign_extend(imm, 12)
+    }
+
+    pub fn extract_c_bnez_imm(mach: u32) -> i64 {
+        let imm8 = (mach.wrapping_shr(12) & 1) as u64;
+        let imm4_3 = (mach.wrapping_shr(10) & 0x3) as u64;
+        let imm7_6 = (mach.wrapping_shr(5) & 0x3) as u64;
+        let imm2_1 = (mach.wrapping_shr(3) & 0x3) as u64;
+        let imm5 = (mach.wrapping_shr(2) & 1) as u64;
+        let imm = imm8.wrapping_shl(8)
+            | imm7_6.wrapping_shl(6)
+            | imm5.wrapping_shl(5)
+            | imm4_3.wrapping_shl(3)
+            | imm2_1.wrapping_shl(1);
+        sign_extend(imm, 9)
+    }
+
+    pub fn is_fflags_raising_opclass(opc: u8) -> bool {
+        opc == OPCLASS_FLOAT_ADD
+            || opc == OPCLASS_FLOAT_CMP
+            || opc == OPCLASS_FLOAT_CVT
+            || opc == OPCLASS_FLOAT_MULT
+            || opc == OPCLASS_FLOAT_DIV
+            || opc == OPCLASS_FLOAT_SQRT
+    }
+
+    /// Populate Decode (D) fields of `DynInstFetchDecode` from its raw RISC-V encoding.
+    pub fn populate_d_fields(
+        mut inst: DynInstFetchDecode,
+        num_arch_int_regs: usize,
+    ) -> (DynInstFetchDecode, Option<DecodeBranchFlags>) {
+        let mach = inst.static_opcode;
+        if mach == 0 {
+            return (inst, None);
+        }
+
+        let is_rvc = (mach & 0x3) != 0x3;
+        let opcode = mach & 0x7F;
+        let funct3 = mach.wrapping_shr(12) & 0x7;
+        let funct7 = mach.wrapping_shr(25) & 0x7F;
+        let rd = (mach.wrapping_shr(7) & 0x1F) as usize;
+        let rs1 = (mach.wrapping_shr(15) & 0x1F) as usize;
+        let rs2 = (mach.wrapping_shr(20) & 0x1F) as usize;
+
+        let mut flags = DecodeBranchFlags {
+            is_branch: false,
+            is_cond_control: false,
+            is_uncond_control: false,
+            is_direct_control: false,
+            is_indirect_control: false,
+            is_call: false,
+            is_return: false,
+        };
+
+        let mut opc = OPCLASS_NO_OP;
+        let mut src_regs = [REG_ID_ZERO; MAX_SRC_REGS];
+        let mut dest_regs = [REG_ID_ZERO; MAX_DEST_REGS];
+        let mut num_srcs = 0usize;
+        let mut num_dests = 0usize;
+
+        if is_rvc {
+            let quad = mach & 0x3;
+            let cop = mach.wrapping_shr(13) & 0x7;
+            if quad == 1 && cop == 5 {
+                // C.J
+                opc = OPCLASS_DIRECT_BRANCH;
+                flags.is_branch = true;
+                flags.is_uncond_control = true;
+                flags.is_direct_control = true;
+            } else if quad == 1 && (cop == 6 || cop == 7) {
+                // C.BEQZ / C.BNEZ
+                opc = OPCLASS_COND_BRANCH;
+                flags.is_branch = true;
+                flags.is_cond_control = true;
+                flags.is_direct_control = true;
+                let rprime = ((mach.wrapping_shr(7) & 0x7) + 8) as usize;
+                src_regs[0] = RegId {
+                    reg_class: REG_CLASS_INT,
+                    index: rprime,
+                };
+                num_srcs = 1;
+            } else {
+                opc = OPCLASS_INT_ALU;
+            }
+        } else {
+            match opcode {
+                0x33 | 0x3B => {
+                    // OP / OP-32 (IntALU / IntMult / IntDiv)
+                    if funct7 == 0x01 {
+                        opc = if (funct3 & 0x4) == 0 {
+                            OPCLASS_INT_MULT
+                        } else {
+                            OPCLASS_INT_DIV
+                        };
+                    } else {
+                        opc = OPCLASS_INT_ALU;
+                    }
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    src_regs[1] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs2,
+                    };
+                    num_srcs = 2;
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x13 | 0x1B => {
+                    // OP-IMM / OP-IMM-32
+                    opc = OPCLASS_INT_ALU;
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    num_srcs = 1;
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x37 | 0x17 => {
+                    // LUI / AUIPC
+                    opc = OPCLASS_INT_ALU;
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x63 => {
+                    // BRANCH (BEQ, BNE, BLT, BGE, BLTU, BGEU)
+                    opc = OPCLASS_COND_BRANCH;
+                    flags.is_branch = true;
+                    flags.is_cond_control = true;
+                    flags.is_direct_control = true;
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    src_regs[1] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs2,
+                    };
+                    num_srcs = 2;
+                }
+                0x6F => {
+                    // JAL
+                    opc = OPCLASS_DIRECT_BRANCH;
+                    flags.is_branch = true;
+                    flags.is_uncond_control = true;
+                    flags.is_direct_control = true;
+                    if rd == 1 || rd == 5 {
+                        flags.is_call = true;
+                    }
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x67 => {
+                    // JALR
+                    opc = OPCLASS_DIRECT_BRANCH;
+                    flags.is_branch = true;
+                    flags.is_uncond_control = true;
+                    flags.is_indirect_control = true;
+                    let rd_link = rd == 1 || rd == 5;
+                    let rs1_link = rs1 == 1 || rs1 == 5;
+                    if rd_link {
+                        flags.is_call = true;
+                    }
+                    if rs1_link && (!rd_link || rd != rs1) {
+                        flags.is_return = true;
+                    }
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    num_srcs = 1;
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x03 => {
+                    // LOAD
+                    opc = OPCLASS_MEM_READ;
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    num_srcs = 1;
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x23 => {
+                    // STORE
+                    opc = OPCLASS_MEM_WRITE;
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    src_regs[1] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs2,
+                    };
+                    num_srcs = 2;
+                }
+                0x07 => {
+                    // FP LOAD
+                    opc = OPCLASS_FLOAT_MEM_READ;
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    num_srcs = 1;
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_FLOAT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x27 => {
+                    // FP STORE
+                    opc = OPCLASS_FLOAT_MEM_WRITE;
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    src_regs[1] = RegId {
+                        reg_class: REG_CLASS_FLOAT,
+                        index: rs2,
+                    };
+                    num_srcs = 2;
+                }
+                0x53 => {
+                    // OP-FP (FADD, FMUL, FDIV, FSQRT, FCMP, FCVT)
+                    let f5 = funct7.wrapping_shr(2);
+                    opc = match f5 {
+                        0x00 | 0x01 => OPCLASS_FLOAT_ADD,
+                        0x02 => OPCLASS_FLOAT_MULT,
+                        0x03 => OPCLASS_FLOAT_DIV,
+                        0x0B => OPCLASS_FLOAT_SQRT,
+                        0x14 => OPCLASS_FLOAT_CMP,
+                        0x18 | 0x1A => OPCLASS_FLOAT_CVT,
+                        _ => OPCLASS_FLOAT_ADD,
+                    };
+                    src_regs[0] = RegId {
+                        reg_class: if f5 == 0x1A {
+                            REG_CLASS_INT
+                        } else {
+                            REG_CLASS_FLOAT
+                        },
+                        index: rs1,
+                    };
+                    num_srcs = 1;
+                    if f5 <= 0x03 || f5 == 0x14 {
+                        src_regs[1] = RegId {
+                            reg_class: REG_CLASS_FLOAT,
+                            index: rs2,
+                        };
+                        num_srcs = 2;
+                    }
+                    dest_regs[0] = RegId {
+                        reg_class: if f5 == 0x14 || f5 == 0x18 {
+                            REG_CLASS_INT
+                        } else {
+                            REG_CLASS_FLOAT
+                        },
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x2F => {
+                    // AMO / LR / SC
+                    opc = OPCLASS_MEM_READ;
+                    src_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs1,
+                    };
+                    src_regs[1] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rs2,
+                    };
+                    num_srcs = 2;
+                    dest_regs[0] = RegId {
+                        reg_class: REG_CLASS_INT,
+                        index: rd,
+                    };
+                    num_dests = 1;
+                }
+                0x73 => {
+                    // SYSTEM / CSR
+                    opc = OPCLASS_IPR_ACCESS;
+                    if funct3 >= 1 && funct3 <= 3 {
+                        src_regs[0] = RegId {
+                            reg_class: REG_CLASS_INT,
+                            index: rs1,
+                        };
+                        num_srcs = 1;
+                        dest_regs[0] = RegId {
+                            reg_class: REG_CLASS_INT,
+                            index: rd,
+                        };
+                        num_dests = 1;
+                    } else if funct3 >= 5 && funct3 <= 7 {
+                        dest_regs[0] = RegId {
+                            reg_class: REG_CLASS_INT,
+                            index: rd,
+                        };
+                        num_dests = 1;
+                    } else if mach == 0x3020_0073 || mach == 0x1020_0073 {
+                        // MRET / SRET
+                        flags.is_return = true;
+                    }
+                }
+                0x57 => {
+                    // OP-V
+                    opc = if funct3 == 0x7 {
+                        OPCLASS_VECTOR_CONFIG
+                    } else {
+                        OPCLASS_SIMD_ADD
+                    };
+                    if funct3 == 0x7 {
+                        src_regs[0] = RegId {
+                            reg_class: REG_CLASS_INT,
+                            index: rs1,
+                        };
+                        num_srcs = 1;
+                        dest_regs[0] = RegId {
+                            reg_class: REG_CLASS_INT,
+                            index: rd,
+                        };
+                        num_dests = 1;
+                    }
+                }
+                _ => {
+                    opc = OPCLASS_NO_OP;
+                }
+            }
+        }
+
+        // Discard writes to x0.
+        if num_dests > 0 && dest_regs[0].reg_class == REG_CLASS_INT && dest_regs[0].index == 0 {
+            num_dests = 0;
+        }
+
+        // D9: implicit fflags source + dest injection for flag-raising FP ops & fcsr-family CSRs.
+        let is_csr_op = !is_rvc && opcode == 0x73 && (funct3 >= 1 && funct3 <= 3 || funct3 >= 5);
+        let csr_num = mach.wrapping_shr(20) & 0xFFF;
+        let fflags_needed = is_fflags_raising_opclass(opc)
+            || (is_csr_op && (csr_num == FP_FFLAGS || csr_num == FP_FRM || csr_num == FP_FCSR));
+        if fflags_needed {
+            let fflags_reg = RegId {
+                reg_class: REG_CLASS_FFLAGS,
+                index: 0,
+            };
+            if num_srcs < MAX_SRC_REGS {
+                src_regs[num_srcs] = fflags_reg;
+                num_srcs = num_srcs.wrapping_add(1);
+            }
+            if num_dests == 0 {
+                dest_regs[0] = fflags_reg;
+                num_dests = 1;
+            } else if num_dests < MAX_DEST_REGS {
+                dest_regs[num_dests] = fflags_reg;
+                num_dests = num_dests.wrapping_add(1);
+            }
+        }
+
+        // Memory classification + force_virt.
+        let (is_load, is_store, is_atomic, is_sc) = extract_mem_flags(mach);
+        inst.is_load = is_load;
+        inst.is_store = is_store;
+        inst.is_atomic = is_atomic;
+        inst.is_sc = is_sc;
+        inst.force_virt = extract_force_virt(mach);
+
+        // serialize_after: CSR ops, fence.i, sfence.vma, vsetvl.
+        let is_fence_i = !is_rvc && opcode == 0x0F && funct3 == 0x1;
+        let is_sfence_vma = !is_rvc && opcode == 0x73 && funct3 == 0 && funct7 == 0x09;
+        let is_vsetvl = !is_rvc && opcode == 0x57 && funct3 == 0x7;
+        inst.serialize_after = is_csr_op || is_fence_i || is_sfence_vma || is_vsetvl;
+
+        inst.op_class = opc;
+        inst.num_srcs = num_srcs;
+        inst.num_dests = num_dests;
+        inst.flat_src_reg = src_regs;
+        inst.flat_dest_reg = dest_regs;
+        inst.is_nop = false;
+        inst.can_issue = num_srcs == 0;
+        inst.is_branch = flags.is_branch || flags.is_cond_control || flags.is_uncond_control;
+        inst.is_call = flags.is_call;
+        inst.is_return = flags.is_return;
+        inst.is_uncond = flags.is_uncond_control;
+        inst.branch_type = if flags.is_return {
+            BranchType::Return
+        } else if flags.is_call && flags.is_direct_control {
+            BranchType::CallDirect
+        } else if flags.is_call && flags.is_indirect_control {
+            BranchType::CallIndirect
+        } else if flags.is_cond_control && flags.is_direct_control {
+            BranchType::DirectCond
+        } else if flags.is_uncond_control && flags.is_direct_control {
+            BranchType::DirectUncond
+        } else if flags.is_cond_control && flags.is_indirect_control {
+            BranchType::IndirectCond
+        } else if flags.is_uncond_control && flags.is_indirect_control {
+            BranchType::IndirectUncond
+        } else {
+            BranchType::NoBranch
+        };
+
+        // RV64E WS-1 legality check: any INT reg index >= num_arch_int_regs -> illegal instruction.
+        let mut e_illegal = false;
+        let mut i = 0;
+        while i < inst.num_srcs && i < MAX_SRC_REGS {
+            let r = inst.flat_src_reg[i];
+            if r.reg_class == REG_CLASS_INT && r.index >= num_arch_int_regs {
+                e_illegal = true;
+                break;
+            }
+            i += 1;
+        }
+        if !e_illegal {
+            let mut j = 0;
+            while j < inst.num_dests && j < MAX_DEST_REGS {
+                let r = inst.flat_dest_reg[j];
+                if r.reg_class == REG_CLASS_INT && r.index >= num_arch_int_regs {
+                    e_illegal = true;
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if e_illegal {
+            inst.fault = FAULT_ILLEGAL_INSTRUCTION;
+            inst.fault_addr = if inst.inst_size == 2 {
+                (mach & 0xFFFF) as u64
+            } else {
+                mach as u64
+            };
+            inst.num_srcs = 0;
+            inst.num_dests = 0;
+            inst.is_load = false;
+            inst.is_store = false;
+            inst.is_atomic = false;
+            inst.is_sc = false;
+            inst.force_virt = false;
+        }
+
+        (inst, Some(flags))
+    }
+
+    pub fn compute_branch_target(
+        pc: u64,
+        flags: &DecodeBranchFlags,
+        mach: u32,
+    ) -> Option<u64> {
+        if flags.is_indirect_control {
+            return None;
+        }
+        let is_rvc = (mach & 0x3) != 0x3;
+        let imm = if is_rvc {
+            if flags.is_uncond_control {
+                extract_c_j_imm(mach)
+            } else if flags.is_cond_control {
+                extract_c_bnez_imm(mach)
+            } else {
+                return None;
+            }
+        } else if flags.is_uncond_control {
+            extract_jal_imm(mach)
+        } else if flags.is_cond_control {
+            extract_branch_imm(mach)
+        } else {
+            return None;
+        };
+        Some(pc.wrapping_add(imm as u64))
+    }
+
+    pub fn convert_to_dr(inst: &DynInstFetchDecode) -> DynInstDecodeRename {
+        let mut d = DYN_INST_DR_EMPTY;
+        d.seqnum = inst.seqnum;
+        d.tid = inst.tid;
+        d.pc = inst.pc;
+        d.bb_idx = inst.bb_idx;
+        d.pred_pc = inst.pred_pc;
+        d.is_macroop = inst.is_macroop;
+        d.static_opcode = inst.static_opcode;
+        d.op_class = inst.op_class;
+        d.num_srcs = inst.num_srcs;
+        d.num_dests = inst.num_dests;
+        d.flat_dest_reg = inst.flat_dest_reg;
+        d.flat_src_reg = inst.flat_src_reg;
+        d.is_nop = inst.is_nop;
+        d.serialize_after = inst.serialize_after;
+        d.can_issue = inst.can_issue;
+        d.pred_taken = inst.pred_taken;
+        d.is_branch = inst.is_branch;
+        d.is_call = inst.is_call;
+        d.is_return = inst.is_return;
+        d.is_uncond = inst.is_uncond;
+        d.branch_type = inst.branch_type;
+        d.fault = inst.fault;
+        d.fault_addr = inst.fault_addr;
+        d.fault_addr2 = inst.fault_addr2;
+        d.fault_inst = inst.fault_inst;
+        d.fetch_tick = inst.fetch_tick;
+        d.inst_size = inst.inst_size;
+        d.is_load = inst.is_load;
+        d.is_store = inst.is_store;
+        d.is_atomic = inst.is_atomic;
+        d.is_sc = inst.is_sc;
+        d.force_virt = inst.force_virt;
+        d
+    }
+
+    pub fn is_true_nop(inst: &DynInstFetchDecode) -> bool {
+        (inst.op_class == OPCLASS_INT_ALU
+            || inst.op_class == OPCLASS_INT_MULT
+            || inst.op_class == OPCLASS_INT_DIV)
+            && inst.num_dests == 0
+            && inst.fault == 0
+            && !inst.serialize_after
+            && !inst.is_branch
+            && !inst.is_return
+    }
+
+    pub fn empty_dr_pop_resp<const W: usize>() -> DecodeRenamePopResp<W> {
+        DecodeRenamePopResp {
+            insts: [DYN_INST_DR_EMPTY; W],
+            count: 0,
+        }
+    }
+}
+
+#[cl_component]
+pub struct DecodeCL<
+    const NT: usize = MAX_THREADS,
+    const W: usize = MAX_WIDTH,
+    const PB_CAP: usize = 16,
+    const DR_CAP: usize = 16,
+> {
+    // Per-thread FSM & stall state.
+    #[state(default = [DECODE_IDLE; NT])]
+    pub state_status: [u8; NT],
+    #[state(default = [false; NT])]
+    pub state_stalls_rename: [bool; NT],
+    #[state(default = 0)]
+    pub state_rr_ptr: usize,
+    #[state(default = false)]
+    pub state_wrote_to_tb: bool,
+    #[state(default = 0)]
+    pub state_tid_sel: usize,
+    #[state(default = false)]
+    pub state_tid_sel_valid: bool,
+
+    // ADR-0052 D16 step 2 stream-continuity record + want-0 perf counter.
+    #[state(default = [0; NT])]
+    pub state_cont_pc: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_cont_size: [u8; NT],
+    #[state(default = [false; NT])]
+    pub state_cont_pred_taken: [bool; NT],
+    #[state(default = [0; NT])]
+    pub state_cont_pred_pc: [u64; NT],
+    #[state(default = [false; NT])]
+    pub state_cont_valid: [bool; NT],
+    #[state(default = 0)]
+    pub state_perf_continuity_squashes: u64,
+
+    // Preload buffer (PB) & Decode-to-Rename buffer (DR) per-thread ring queues.
+    #[state(default = [[DYN_INST_FD_EMPTY; PB_CAP]; NT])]
+    state_pb_data: [[DynInstFetchDecode; PB_CAP]; NT],
+    #[state(default = [0; NT])]
+    state_pb_head: [usize; NT],
+    #[state(default = [0; NT])]
+    pub state_pb_count: [usize; NT],
+
+    #[state(default = [[DYN_INST_DR_EMPTY; DR_CAP]; NT])]
+    state_dr_data: [[DynInstDecodeRename; DR_CAP]; NT],
+    #[state(default = [0; NT])]
+    state_dr_head: [usize; NT],
+    #[state(default = [0; NT])]
+    pub state_dr_count: [usize; NT],
+
+    // Layer-1 pending inputs.
+    #[pending(vis = bypass)]
+    pending_fetch_req: Pending<FetchToDecodeReq<W, NT>>,
+    #[pending(vis = bypass)]
+    pending_bc: Pending<DecodeBackwardCtrl<NT>>,
+    #[pending]
+    pending_dr_pop: Pending<(usize, usize)>,
+
+    // Staged commit delta.
+    #[pending]
+    next_step: Pending<DecodeStepDelta<NT, PB_CAP, DR_CAP>>,
+
+    // Caller outputs.
+    #[caller]
+    pub decode_to_rename: Caller<DecodeToRenameReq<W>, ()>,
+    #[caller]
+    pub decode_squash_to_fetch: Caller<DecodeSquashToFetchReq, ()>,
+    #[caller]
+    pub decode_bpu_correction: Caller<DecodeBPUCorrectionReq, ()>,
+    #[caller]
+    pub decode_drain_sel: Caller<DecodeDrainSelReq, ()>,
+    #[caller]
+    pub fetch_tid_not_empty: Caller<usize, bool>,
+
+    // Construct-time config.
+    pub num_arch_int_regs: usize,
+}
+
+impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
+    DecodeCL<NT, W, PB_CAP, DR_CAP>
+{
+    pub fn construct(num_arch_int_regs: usize) -> Self {
+        assert!(NT >= 1 && W >= 1 && PB_CAP >= W && DR_CAP >= W);
+        assert!(num_arch_int_regs == 16 || num_arch_int_regs == 32);
+        Self::cl_new(num_arch_int_regs)
+    }
+
+    pub fn construct_default() -> Self {
+        Self::construct(NUM_ARCH_INT_REGS)
+    }
+}
+
+#[cl_impl]
+impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
+    DecodeCL<NT, W, PB_CAP, DR_CAP>
+{
+    #[callee(rdy = !self.pending_fetch_req.valid(), vis = bypass)]
+    pub fn fetch_from(&mut self, req: FetchToDecodeReq<W, NT>) {
+        self.pending_fetch_req.set(req);
+    }
+
+    #[callee(rdy = !self.pending_bc.valid(), vis = bypass)]
+    pub fn backward_ctrl(&mut self, req: DecodeBackwardCtrl<NT>) {
+        self.pending_bc.set(req);
+    }
+
+    /// Rename / standalone pull pop from DR buffer.
+    #[callee(rdy = !self.pending_dr_pop.valid())]
+    pub fn dr_pop(&mut self, req: DecodeRenamePopReq) -> DecodeRenamePopResp<W> {
+        let mut resp = pure::empty_dr_pop_resp::<W>();
+        let tid = req.tid;
+        if tid < NT {
+            let avail = self.state_dr_count[tid];
+            let max_pop = if req.count < W { req.count } else { W };
+            let n = if max_pop < avail { max_pop } else { avail };
+            let mut i = 0;
+            while i < n {
+                let idx = self.state_dr_head[tid].wrapping_add(i) % DR_CAP;
+                resp.insts[i] = self.state_dr_data[tid][idx];
+                i += 1;
+            }
+            resp.count = n;
+            if n > 0 {
+                self.pending_dr_pop.set((tid, n));
+            }
+        }
+        resp
+    }
+
+    /// Per-cycle Decode dispatch (Spec §4.1 Phases 1-5).
+    #[once]
+    pub fn up_dispatch(&mut self) {
+        let mut next_status = self.state_status;
+        let mut next_stalls_rename = self.state_stalls_rename;
+        let mut next_rr_ptr = self.state_rr_ptr;
+        let mut next_wrote_to_tb = false;
+        let mut next_tid_sel = 0usize;
+        let mut next_tid_sel_valid = false;
+        let mut next_cont_pc = self.state_cont_pc;
+        let mut next_cont_size = self.state_cont_size;
+        let mut next_cont_pred_taken = self.state_cont_pred_taken;
+        let mut next_cont_pred_pc = self.state_cont_pred_pc;
+        let mut next_cont_valid = self.state_cont_valid;
+        let mut add_continuity_squashes = 0u64;
+
+        let mut pb_data = self.state_pb_data;
+        let mut pb_head = self.state_pb_head;
+        let mut pb_count = self.state_pb_count;
+        let mut dr_data = self.state_dr_data;
+        let mut dr_head = self.state_dr_head;
+        let mut dr_count = self.state_dr_count;
+
+        let mut squash_req = DecodeSquashToFetchReq {
+            valid: false,
+            next_pc: 0,
+            seqnum: 0,
+            tid: 0,
+        };
+        let mut bpu_req = DecodeBPUCorrectionReq {
+            squash: false,
+            branch_mispredict: false,
+            branch_taken: false,
+            tid: 0,
+            bb_idx: None,
+            next_pc: 0,
+            pc: 0,
+            branch_type: BranchType::NoBranch,
+            is_call: false,
+            is_uncond: false,
+            inst_size: 1,
+        };
+        let mut commit_squash_tid = [false; NT];
+
+        // ---- Phase 1b: Backward control bus ----
+        if let Some(bc) = self.pending_bc.try_consume() {
+            let mut t = 0;
+            while t < NT {
+                if bc.rename_block[t] {
+                    next_stalls_rename[t] = true;
+                }
+                if bc.rename_unblock[t] {
+                    next_stalls_rename[t] = false;
+                }
+                if bc.commit_squash[t] {
+                    next_status[t] = DECODE_SQUASHING;
+                    pb_head[t] = 0;
+                    pb_count[t] = 0;
+                    dr_head[t] = 0;
+                    dr_count[t] = 0;
+                    next_wrote_to_tb = true;
+                    commit_squash_tid[t] = true;
+                }
+                t += 1;
+            }
+        }
+
+        // ---- Phase 2: Fetch pull -> preload buffer ----
+        let fetch_opt = self.pending_fetch_req.try_consume();
+        let mut fd_has_data = [false; NT];
+        if let Some(freq) = fetch_opt {
+            let mut i = 0;
+            while i < W && i < freq.size {
+                if freq.valid[i] {
+                    let inst = freq.insts[i];
+                    let tid = inst.tid;
+                    if tid < NT && !commit_squash_tid[tid] && pb_count[tid] < PB_CAP {
+                        let tail = pb_head[tid].wrapping_add(pb_count[tid]) % PB_CAP;
+                        pb_data[tid][tail] = inst;
+                        pb_count[tid] = pb_count[tid].wrapping_add(1);
+                    }
+                }
+                i += 1;
+            }
+            let mut t = 0;
+            while t < NT {
+                fd_has_data[t] = freq.tid_not_empty[t];
+                t += 1;
+            }
+        }
+
+        // Squashing -> Running 1-cycle transient (gated on committed state_status).
+        let mut st = 0;
+        while st < NT {
+            if self.state_status[st] == DECODE_SQUASHING && !commit_squash_tid[st] {
+                next_status[st] = DECODE_RUNNING;
+            }
+            st += 1;
+        }
+
+        // ---- Phase 3: Thread selection + decodeInsts ----
+        let mut selected_tid: Option<usize> = None;
+        let start = next_rr_ptr;
+        let mut s_i = 0;
+        while s_i < NT {
+            let tid = start.wrapping_add(s_i) % NT;
+            let has_data = fd_has_data[tid] || pb_count[tid] > 0;
+            let eligible = has_data
+                && !next_stalls_rename[tid]
+                && dr_count[tid] < DR_CAP
+                && next_status[tid] != DECODE_SQUASHING;
+            if eligible {
+                selected_tid = Some(tid);
+                next_rr_ptr = tid.wrapping_add(1) % NT;
+                next_tid_sel = tid;
+                next_tid_sel_valid = true;
+                break;
+            }
+            s_i += 1;
+        }
+
+        let mut dr_req = DecodeToRenameReq::<W> {
+            valid: [false; W],
+            insts: [DYN_INST_DR_EMPTY; W],
+            size: 0,
+        };
+
+        if let Some(sel) = selected_tid {
+            let mut count = 0usize;
+            let mut step = 0;
+            while step < W && count < W && pb_count[sel] > 0 {
+                let idx = pb_head[sel];
+                let raw_inst = pb_data[sel][idx];
+                pb_head[sel] = pb_head[sel].wrapping_add(1) % PB_CAP;
+                pb_count[sel] = pb_count[sel].wrapping_sub(1);
+                step += 1;
+
+                if raw_inst.squashed {
+                    continue;
+                }
+
+                let mach = raw_inst.static_opcode;
+                let (inst, flags_opt) = pure::populate_d_fields(raw_inst, self.num_arch_int_regs);
+
+                // Early mispredict check (Spec §3.3).
+                let mut early_misp = false;
+                if let Some(flags) = flags_opt {
+                    let is_ctrl =
+                        flags.is_cond_control || flags.is_uncond_control || flags.is_branch;
+                    if inst.pred_taken && !is_ctrl {
+                        // Case 1: Control miss.
+                        let corr = inst.pc.wrapping_add(inst.inst_size as u64);
+                        squash_req = DecodeSquashToFetchReq {
+                            valid: true,
+                            next_pc: corr,
+                            seqnum: inst.seqnum,
+                            tid: sel,
+                        };
+                        bpu_req = DecodeBPUCorrectionReq {
+                            squash: true,
+                            branch_mispredict: false,
+                            branch_taken: inst.pred_taken || inst.is_uncond,
+                            tid: sel,
+                            bb_idx: inst.bb_idx,
+                            next_pc: corr,
+                            pc: inst.pc,
+                            branch_type: inst.branch_type,
+                            is_call: inst.is_call,
+                            is_uncond: inst.is_uncond,
+                            inst_size: if inst.inst_size == 2 { 0 } else { 1 },
+                        };
+                        next_status[sel] = DECODE_SQUASHING;
+                        pb_head[sel] = 0;
+                        pb_count[sel] = 0;
+                        next_wrote_to_tb = true;
+                        early_misp = true;
+                    } else if flags.is_direct_control
+                        && (flags.is_uncond_control || inst.pred_taken)
+                    {
+                        // Case 2: Direct branch / uncond resteer.
+                        if let Some(actual_target) =
+                            pure::compute_branch_target(inst.pc, &flags, mach)
+                        {
+                            let uncond_flush = flags.is_uncond_control && !inst.pred_taken;
+                            if actual_target != inst.pred_pc || uncond_flush {
+                                squash_req = DecodeSquashToFetchReq {
+                                    valid: true,
+                                    next_pc: actual_target,
+                                    seqnum: inst.seqnum,
+                                    tid: sel,
+                                };
+                                bpu_req = DecodeBPUCorrectionReq {
+                                    squash: true,
+                                    branch_mispredict: true,
+                                    branch_taken: inst.pred_taken || inst.is_uncond,
+                                    tid: sel,
+                                    bb_idx: inst.bb_idx,
+                                    next_pc: actual_target,
+                                    pc: inst.pc,
+                                    branch_type: inst.branch_type,
+                                    is_call: inst.is_call,
+                                    is_uncond: inst.is_uncond,
+                                    inst_size: if inst.inst_size == 2 { 0 } else { 1 },
+                                };
+                                next_status[sel] = DECODE_SQUASHING;
+                                pb_head[sel] = 0;
+                                pb_count[sel] = 0;
+                                next_wrote_to_tb = true;
+                                early_misp = true;
+                            }
+                        }
+                    }
+                }
+
+                if early_misp {
+                    let dr_inst = pure::convert_to_dr(&inst);
+                    if dr_count[sel] < DR_CAP {
+                        let tail = dr_head[sel].wrapping_add(dr_count[sel]) % DR_CAP;
+                        dr_data[sel][tail] = dr_inst;
+                        dr_count[sel] = dr_count[sel].wrapping_add(1);
+                    }
+                    dr_req.insts[count] = dr_inst;
+                    dr_req.valid[count] = true;
+                    count = count.wrapping_add(1);
+                    break;
+                }
+
+                // ADR-0052 D16 step 2: fetch-target stream-continuity check.
+                if next_cont_valid[sel] && inst.fault == 0 {
+                    let expected_next = if next_cont_pred_taken[sel] {
+                        next_cont_pred_pc[sel]
+                    } else {
+                        next_cont_pc[sel].wrapping_add(next_cont_size[sel] as u64)
+                    };
+                    if inst.pc != expected_next {
+                        squash_req = DecodeSquashToFetchReq {
+                            valid: true,
+                            next_pc: expected_next,
+                            seqnum: inst.seqnum,
+                            tid: sel,
+                        };
+                        bpu_req = DecodeBPUCorrectionReq {
+                            squash: true,
+                            branch_mispredict: false,
+                            branch_taken: inst.pred_taken || inst.is_uncond,
+                            tid: sel,
+                            bb_idx: inst.bb_idx,
+                            next_pc: expected_next,
+                            pc: inst.pc,
+                            branch_type: inst.branch_type,
+                            is_call: inst.is_call,
+                            is_uncond: inst.is_uncond,
+                            inst_size: if inst.inst_size == 2 { 0 } else { 1 },
+                        };
+                        next_status[sel] = DECODE_SQUASHING;
+                        pb_head[sel] = 0;
+                        pb_count[sel] = 0;
+                        next_wrote_to_tb = true;
+                        add_continuity_squashes = add_continuity_squashes.wrapping_add(1);
+                        break;
+                    }
+                }
+
+                // True-NOP elimination & push to DR buffer.
+                let is_true_nop = pure::is_true_nop(&inst);
+                let dr_inst = pure::convert_to_dr(&inst);
+                if dr_count[sel] < DR_CAP {
+                    let tail = dr_head[sel].wrapping_add(dr_count[sel]) % DR_CAP;
+                    dr_data[sel][tail] = dr_inst;
+                    dr_count[sel] = dr_count[sel].wrapping_add(1);
+                    dr_req.insts[count] = dr_inst;
+                    dr_req.valid[count] = !is_true_nop;
+                    count = count.wrapping_add(1);
+                    next_wrote_to_tb = true;
+                    if is_true_nop || inst.fault != 0 {
+                        next_cont_valid[sel] = false;
+                    } else {
+                        next_cont_pc[sel] = inst.pc;
+                        next_cont_size[sel] = inst.inst_size;
+                        next_cont_pred_taken[sel] = inst.pred_taken;
+                        next_cont_pred_pc[sel] = inst.pred_pc;
+                        next_cont_valid[sel] = true;
+                    }
+                } else {
+                    // DR buffer full: push back to PB tail and stop decoding.
+                    let tail = pb_head[sel].wrapping_add(pb_count[sel]) % PB_CAP;
+                    pb_data[sel][tail] = inst;
+                    pb_count[sel] = pb_count[sel].wrapping_add(1);
+                    break;
+                }
+            }
+            dr_req.size = count;
+        }
+
+        // Pull-model drain thread selection (Spec Change 7).
+        if self.fetch_tid_not_empty.rdy() && self.decode_drain_sel.rdy() {
+            let mut di = 0;
+            while di < NT {
+                let tid = next_rr_ptr.wrapping_add(di) % NT;
+                if self.fetch_tid_not_empty.call(tid)
+                    && pb_count[tid] < PB_CAP
+                    && dr_count[tid] < DR_CAP
+                    && !next_stalls_rename[tid]
+                    && next_status[tid] != DECODE_SQUASHING
+                {
+                    self.decode_drain_sel.call(DecodeDrainSelReq {
+                        tid_sel: tid,
+                        tid_sel_valid: true,
+                    });
+                    break;
+                }
+                di += 1;
+            }
+        }
+
+        // Commit-squash priority suppresses BPU correction on same-cycle commit squash.
+        if bpu_req.squash && bpu_req.tid < NT && commit_squash_tid[bpu_req.tid] {
+            bpu_req.squash = false;
+            bpu_req.branch_mispredict = false;
+            bpu_req.branch_taken = false;
+            bpu_req.bb_idx = None;
+            bpu_req.next_pc = 0;
+        }
+
+        // D16 rule 2: any squash/redirect invalidates continuity record.
+        if squash_req.valid && squash_req.tid < NT {
+            next_cont_valid[squash_req.tid] = false;
+        }
+        let mut ct = 0;
+        while ct < NT {
+            if commit_squash_tid[ct] {
+                next_cont_valid[ct] = false;
+            }
+            ct += 1;
+        }
+
+        // ---- Phase 4: Status update ----
+        let mut ut = 0;
+        while ut < NT {
+            if next_status[ut] == DECODE_RUNNING && pb_count[ut] == 0 {
+                next_status[ut] = DECODE_IDLE;
+            }
+            ut += 1;
+        }
+
+        // ---- Phase 5: Caller dispatch ----
+        if dr_req.size > 0 && self.decode_to_rename.rdy() {
+            let drain_tid = dr_req.insts[0].tid;
+            let drain_cnt = dr_req.size;
+            self.decode_to_rename.call(dr_req);
+            if drain_tid < NT {
+                let actual = if drain_cnt < dr_count[drain_tid] {
+                    drain_cnt
+                } else {
+                    dr_count[drain_tid]
+                };
+                dr_head[drain_tid] = dr_head[drain_tid].wrapping_add(actual) % DR_CAP;
+                dr_count[drain_tid] = dr_count[drain_tid].wrapping_sub(actual);
+            }
+        }
+        if squash_req.valid && self.decode_squash_to_fetch.rdy() {
+            self.decode_squash_to_fetch.call(squash_req);
+        }
+        if bpu_req.squash && self.decode_bpu_correction.rdy() {
+            self.decode_bpu_correction.call(bpu_req);
+        }
+
+        self.next_step.set(DecodeStepDelta {
+            next_status,
+            next_stalls_rename,
+            next_rr_ptr,
+            next_wrote_to_tb,
+            next_tid_sel,
+            next_tid_sel_valid,
+            next_cont_pc,
+            next_cont_size,
+            next_cont_pred_taken,
+            next_cont_pred_pc,
+            next_cont_valid,
+            add_continuity_squashes,
+            next_pb_data: pb_data,
+            next_pb_head: pb_head,
+            next_pb_count: pb_count,
+            next_dr_data: dr_data,
+            next_dr_head: dr_head,
+            next_dr_count: dr_count,
+        });
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        if let Some(d) = self.next_step.try_consume() {
+            self.state_status = d.next_status;
+            self.state_stalls_rename = d.next_stalls_rename;
+            self.state_rr_ptr = d.next_rr_ptr;
+            self.state_wrote_to_tb = d.next_wrote_to_tb;
+            self.state_tid_sel = d.next_tid_sel;
+            self.state_tid_sel_valid = d.next_tid_sel_valid;
+            self.state_cont_pc = d.next_cont_pc;
+            self.state_cont_size = d.next_cont_size;
+            self.state_cont_pred_taken = d.next_cont_pred_taken;
+            self.state_cont_pred_pc = d.next_cont_pred_pc;
+            self.state_cont_valid = d.next_cont_valid;
+            self.state_perf_continuity_squashes = self
+                .state_perf_continuity_squashes
+                .wrapping_add(d.add_continuity_squashes);
+            self.state_pb_data = d.next_pb_data;
+            self.state_pb_head = d.next_pb_head;
+            self.state_pb_count = d.next_pb_count;
+            self.state_dr_data = d.next_dr_data;
+            self.state_dr_head = d.next_dr_head;
+            self.state_dr_count = d.next_dr_count;
+        }
+        if let Some((tid, n)) = self.pending_dr_pop.try_consume() {
+            if tid < NT {
+                let actual = if n < self.state_dr_count[tid] {
+                    n
+                } else {
+                    self.state_dr_count[tid]
+                };
+                self.state_dr_head[tid] = self.state_dr_head[tid].wrapping_add(actual) % DR_CAP;
+                self.state_dr_count[tid] = self.state_dr_count[tid].wrapping_sub(actual);
+            }
+        }
+    }
+}
