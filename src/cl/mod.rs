@@ -19,6 +19,7 @@ pub mod int_iq;
 pub mod iq;
 pub mod itlb;
 pub mod l1dcache;
+pub mod lq_core;
 pub mod mem_iq;
 pub mod mmu;
 pub mod params;

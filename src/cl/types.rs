@@ -3411,3 +3411,160 @@ impl<const NT: usize> Default for FetchBackwardCtrl<NT> {
         }
     }
 }
+
+// ---- LQCore / SQStore shared structs (lsq_types.py, lq_core_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SplitRecord {
+    pub valid: bool,
+    pub frag0_valid: bool,
+    pub frag1_valid: bool,
+    pub frag0_fault: FaultInfo,
+    pub frag1_fault: FaultInfo,
+    pub frag0_paddr: u64,
+    pub frag1_paddr: u64,
+    pub frag0_size: u8,
+    pub frag1_size: u8,
+    pub frag0_vaddr: u64,
+    pub frag1_vaddr: u64,
+    pub frag0_done: bool,
+    pub frag1_done: bool,
+}
+
+pub const SPLIT_RECORD_EMPTY: SplitRecord = SplitRecord {
+    valid: false,
+    frag0_valid: false,
+    frag1_valid: false,
+    frag0_fault: FAULT_NONE,
+    frag1_fault: FAULT_NONE,
+    frag0_paddr: 0,
+    frag1_paddr: 0,
+    frag0_size: 0,
+    frag1_size: 0,
+    frag0_vaddr: 0,
+    frag1_vaddr: 0,
+    frag0_done: false,
+    frag1_done: false,
+};
+
+pub const LQ_FSM_IDLE: u8 = 0;
+pub const LQ_FSM_TRANSLATED: u8 = 1;
+pub const LQ_FSM_ISSUED: u8 = 2;
+pub const LQ_FSM_STALLED: u8 = 3;
+pub const LQ_FSM_COMPLETED: u8 = 4;
+pub const LQ_FSM_FAULTED: u8 = 5;
+
+pub const FWD_NONE: u8 = 0;
+pub const FWD_FULL: u8 = 1;
+pub const FWD_PARTIAL: u8 = 2;
+pub const FWD_WAIT_DATA: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LQCoreInsertReq {
+    pub lq_idx: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub sre_id: Option<usize>,
+    pub size: u8,
+    pub is_signed: bool,
+    pub sq_head: usize,
+    pub pc: u64,
+    pub strictly_ordered: bool,
+    pub tid: usize,
+    pub vaddr: u64,
+    pub is_lr: bool,
+    pub is_atomic: bool,
+    pub is_acquire: bool,
+    pub sq_idx: Option<usize>,
+    pub is_data_prefetch: bool,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub predicted_producer_sq_idx: Option<usize>,
+    pub predicted_producer_seq: u64,
+    pub force_virt: bool,
+    pub sq_snap: i64,
+}
+
+pub const LQ_CORE_INSERT_EMPTY: LQCoreInsertReq = LQCoreInsertReq {
+    lq_idx: 0,
+    seqnum: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    sre_id: None,
+    size: 8,
+    is_signed: false,
+    sq_head: 0,
+    pc: 0,
+    strictly_ordered: false,
+    tid: 0,
+    vaddr: 0,
+    is_lr: false,
+    is_atomic: false,
+    is_acquire: false,
+    sq_idx: None,
+    is_data_prefetch: false,
+    dest_phys_reg: 0,
+    dest_valid: false,
+    predicted_producer_sq_idx: None,
+    predicted_producer_seq: 0,
+    force_virt: false,
+    sq_snap: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LQSetPhysAddrReq {
+    pub idx: usize,
+    pub paddr: u64,
+    pub fault: FaultInfo,
+    pub is_frag1: bool,
+    pub l1_hit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LQSetExecFieldsReq {
+    pub idx: usize,
+    pub vaddr: u64,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub split: SplitRecord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQViolationCheckReq {
+    pub tid: usize,
+    pub store_pa: u64,
+    pub store_size: u8,
+    pub store_sq_alloc: i64,
+    pub store_seq: u64,
+    pub store_pc: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQForwardQueryReq {
+    pub tid: usize,
+    pub paddr: u64,
+    pub size: u8,
+    pub sq_snap: i64,
+    pub lq_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQForwardQueryResp {
+    pub status: u8, // FWD_NONE / FWD_FULL / FWD_PARTIAL / FWD_WAIT_DATA
+    pub data: u64,
+    pub stalling_store_seq: u64,
+    pub waiting_sq_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQCommitLoadsReq {
+    pub tid: usize,
+    pub up_to_alloc_no: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQSnoopInvReq {
+    pub addr: u64,
+    pub is_resp: bool,
+}

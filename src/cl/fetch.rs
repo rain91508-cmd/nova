@@ -22,7 +22,7 @@ use crate::cl::params::{FETCH_PDB_ENTRIES, FT_SIZE, MAX_THREADS, MAX_WIDTH};
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
     FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp,
-    PopHeadReq, TermKind, VMContext, DYN_INST_FD_EMPTY, FAULT_MISALIGNED_FETCH,
+    PopHeadReq, VMContext, DYN_INST_FD_EMPTY, FAULT_MISALIGNED_FETCH,
     FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
     ICACHE_FLUSH_REQ_EMPTY, VM_CONTEXT_M_BARE,
 };
