@@ -626,6 +626,10 @@ pub struct MMUCL<
     pending_ad_resps: PendingBatch<MMUADResp, NUM_WALKERS>,
 
     #[pending]
+    next_d_pop: Pending<bool>,
+    #[pending]
+    next_i_pop: Pending<bool>,
+    #[pending]
     next_step: Pending<
         MMUStepDelta<
             DTLB_SZ,
@@ -724,23 +728,29 @@ impl<
         self.pending_ad_resps.push(resp);
     }
 
+    /// Separate response-delivery block (matches mmu_cl.py up_send):
+    /// decouples response delivery from request intake so MMU <-> LSQ/ICache
+    /// form no combinational loop.
+    #[once]
+    pub fn up_send(&mut self) {
+        if self.state_d_resp_count > 0 && self.translate_result.rdy() {
+            self.translate_result
+                .call(self.state_d_resp[self.state_d_resp_head]);
+            self.next_d_pop.set(true);
+        }
+        if self.state_i_resp_count > 0 && self.itlb_resp.rdy() {
+            self.itlb_resp
+                .call(self.state_i_resp[self.state_i_resp_head]);
+            self.next_i_pop.set(true);
+        }
+    }
+
     #[once]
     pub fn up_mmu(&mut self) {
-        let mut d_head = self.state_d_resp_head;
+        let d_head = self.state_d_resp_head;
         let mut d_cnt = self.state_d_resp_count;
-        if d_cnt > 0 && self.translate_result.rdy() {
-            self.translate_result.call(self.state_d_resp[d_head]);
-            d_head = d_head.wrapping_add(1) % RESP_Q_SZ;
-            d_cnt = d_cnt.wrapping_sub(1);
-        }
-
-        let mut i_head = self.state_i_resp_head;
+        let i_head = self.state_i_resp_head;
         let mut i_cnt = self.state_i_resp_count;
-        if i_cnt > 0 && self.itlb_resp.rdy() {
-            self.itlb_resp.call(self.state_i_resp[i_head]);
-            i_head = i_head.wrapping_add(1) % RESP_Q_SZ;
-            i_cnt = i_cnt.wrapping_sub(1);
-        }
 
         let mut dtlb = self.state_dtlb;
         let mut dtlb_rec = self.state_dtlb_recency;
@@ -1529,6 +1539,14 @@ impl<
             self.state_fence_active = d.fence_active;
             self.state_fence_form = d.fence_form;
             self.state_fence_scope = d.fence_scope;
+        }
+        if self.next_d_pop.try_consume().is_some() && self.state_d_resp_count > 0 {
+            self.state_d_resp_head = self.state_d_resp_head.wrapping_add(1) % RESP_Q_SZ;
+            self.state_d_resp_count = self.state_d_resp_count.wrapping_sub(1);
+        }
+        if self.next_i_pop.try_consume().is_some() && self.state_i_resp_count > 0 {
+            self.state_i_resp_head = self.state_i_resp_head.wrapping_add(1) % RESP_Q_SZ;
+            self.state_i_resp_count = self.state_i_resp_count.wrapping_sub(1);
         }
     }
 }

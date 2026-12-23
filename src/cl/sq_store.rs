@@ -299,9 +299,9 @@ pub struct SQStoreCL<
     pending_store_data: PendingBatch<SQSetStoreDataReq, 8>,
     #[pending(vis = bypass)]
     pending_phys_addrs: PendingBatch<SQSetPhysAddrReq, 8>,
-    #[pending(vis = bypass)]
+    #[pending]
     pending_amo_data: PendingBatch<(usize, u64), 4>,
-    #[pending(vis = bypass)]
+    #[pending]
     pending_set_res: Pending<(u64, usize)>,
     #[pending(vis = bypass)]
     pending_clear_res: Pending<SQClearReservationReq>,
@@ -374,8 +374,6 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         let blk_sz = CACHE_BLK_SIZE as u64;
 
         // Find youngest matching older store (highest sq_alloc < req.sq_snap).
-        let mut best_alloc: i64 = -1;
-        let mut best_idx: Option<usize> = None;
         let mut found_partial = false;
         let mut partial_seq = 0u64;
         let mut found_wait = false;
@@ -387,8 +385,8 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         let mut upper = req.sq_snap;
         let mut iter = 0;
         while iter < self.sq_per_thread {
-            best_alloc = -1;
-            best_idx = None;
+            let mut best_alloc: i64 = -1;
+            let mut best_idx: Option<usize> = None;
             let mut local = 0;
             while local < self.sq_per_thread {
                 let idx = base.wrapping_add(local);
@@ -485,12 +483,12 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         self.pending_phys_addrs.push(req);
     }
 
-    #[callee(vis = bypass)]
+    #[callee]
     pub fn set_amo_data(&mut self, msg: (usize, u64)) {
         self.pending_amo_data.push(msg);
     }
 
-    #[callee(rdy = !self.pending_set_res.valid(), vis = bypass)]
+    #[callee(rdy = !self.pending_set_res.valid())]
     pub fn set_reservation(&mut self, msg: (u64, usize)) {
         self.pending_set_res.set(msg);
     }
@@ -541,13 +539,7 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
 
         let res_mask = pure::reservation_mask();
 
-        // 1. Reservation updates (set from LR, clear from snoop/store/SC).
-        if let Some((addr, tid)) = self.pending_set_res.try_consume() {
-            if tid < NT {
-                res_valid[tid] = true;
-                res_addr[tid] = addr & res_mask;
-            }
-        }
+        // 1. Reservation clear (from snoop/store/SC; set_reservation commits at clock edge).
         if let Some(cr) = self.pending_clear_res.try_consume() {
             if cr.tid < NT && res_valid[cr.tid] {
                 if cr.unconditional || (cr.addr & res_mask) == res_addr[cr.tid] {
@@ -644,18 +636,7 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
                 }
             }
         }
-        for (sq_idx, old_val) in self.pending_amo_data.drain() {
-            if sq_idx < SQ_SZ && sq[sq_idx].valid && sq[sq_idx].is_atomic {
-                let e = sq[sq_idx];
-                let new_val = pure::amo_compute_new(old_val, e.store_data, e.amo_op, e.size);
-                sq[sq_idx].store_data = new_val;
-                sq[sq_idx].amo_data_ready = true;
-                sq[sq_idx].data_valid = true;
-                if sq[sq_idx].eff_addr_valid {
-                    sq[sq_idx].fsm = SQ_FSM_EXECUTED;
-                }
-            }
-        }
+        // AMO old-value RMW compute commits at clock edge (breaks LQ<->SQ combinational loop).
 
         // 6. Apply DTLB physical addresses -> fire violation_check & clear_lfst.
         for pa in self.pending_phys_addrs.drain() {
@@ -884,6 +865,25 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
             self.state_stores_to_wb = d.stores_to_wb;
             self.state_store_wb_it = d.store_wb_it;
             self.state_sq_oldest_unscanned_sent = d.oldest_unscanned_sent;
+        }
+        let res_mask = pure::reservation_mask();
+        if let Some((addr, tid)) = self.pending_set_res.try_consume() {
+            if tid < NT {
+                self.state_reservation_valid[tid] = true;
+                self.state_reservation_addr[tid] = addr & res_mask;
+            }
+        }
+        for (sq_idx, old_val) in self.pending_amo_data.drain() {
+            if sq_idx < SQ_SZ && self.state_sq[sq_idx].valid && self.state_sq[sq_idx].is_atomic {
+                let e = self.state_sq[sq_idx];
+                let new_val = pure::amo_compute_new(old_val, e.store_data, e.amo_op, e.size);
+                self.state_sq[sq_idx].store_data = new_val;
+                self.state_sq[sq_idx].amo_data_ready = true;
+                self.state_sq[sq_idx].data_valid = true;
+                if self.state_sq[sq_idx].eff_addr_valid {
+                    self.state_sq[sq_idx].fsm = SQ_FSM_EXECUTED;
+                }
+            }
         }
     }
 }

@@ -3681,3 +3681,11 @@ pub struct SQClearReservationReq {
     pub addr: u64,
     pub unconditional: bool,
 }
+
+// ---- LSQParent interface structs (lsq_parent_cl.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQSquashReq {
+    pub tid: usize,
+    pub boundary_alloc_no: i64,
+}
