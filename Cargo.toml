@@ -6,7 +6,7 @@ license = "BSD-2-Clause"
 description = "Cycle-level hardware models in Ratchet, converted block by block from a PyMTL3 CL model"
 
 [dependencies]
-ratchet = { git = "https://github.com/rain91508-cmd/ratchet.git", rev = "9607ba7510a1a60807145d249c77e4e4379acd84" }
+ratchet = { git = "https://github.com/rain91508-cmd/ratchet.git", branch = "main" }
 
 # The Ratchet proc macros emit inert driver markers under this cfg;
 # declare it so stable builds stay warning-free.
