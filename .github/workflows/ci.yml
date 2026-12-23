@@ -132,8 +132,10 @@ jobs:
           opam init --yes --no-setup --shell=sh --compiler=5.3.0
           eval "$(opam env)"
           opam install -y sail.0.20.3 dune
+      # opam init --compiler=5.3.0 names the switch 5.3.0, not
+      # default; derive its bin dir instead of hardcoding a name.
       - name: Put opam switch on PATH
-        run: echo "$HOME/.opam/default/bin" >> "$GITHUB_PATH"
+        run: echo "$(opam var bin)" >> "$GITHUB_PATH"
       - name: Verify tool versions
         run: |
           sail --version
