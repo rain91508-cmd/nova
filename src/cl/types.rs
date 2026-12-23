@@ -2710,3 +2710,135 @@ impl<const SQ_W: usize> Default for RenameROBSquashWalkResp<SQ_W> {
         }
     }
 }
+
+// ---- FUPool interface structs (fu_alloc_ifc.py, fu_complete_ifc.py, fu_pool_cl.py) ----
+
+pub const FAULT_MISALIGNED_FETCH: u64 = 0x100; // non-zero sentinel (maps to mcause=0 at Commit)
+pub const FAULT_BREAKPOINT: u64 = 3;
+pub const FAULT_ECALL_U: u64 = 8;
+pub const FAULT_ECALL_S: u64 = 9;
+pub const FAULT_ECALL_M: u64 = 11;
+
+pub const PRV_U: u8 = 0;
+pub const PRV_S: u8 = 1;
+pub const PRV_M: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[repr(u8)]
+pub enum FUOpClass {
+    #[default]
+    NoOp = 0,
+    IntAlu = 1,
+    IntMult = 2,
+    IntDiv = 3,
+    FloatAdd = 4,
+    FloatCmp = 5,
+    FloatCvt = 6,
+    FloatMisc = 7,
+    FloatMult = 8,
+    FloatMultAcc = 9,
+    FloatDiv = 10,
+    FloatSqrt = 11,
+    CondBranch = 12,
+    DirectBranch = 13,
+    IprAccess = 14,
+    SystemPrivRoute = 15,
+    CsrOp = 16,
+    SimdAdd = 17,
+    MemRead = 18,
+    MemWrite = 19,
+    FloatMemRead = 20,
+    FloatMemWrite = 21,
+    VecMemRead = 22,
+    VecMemWrite = 23,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FUAllocResp {
+    pub valid: bool,
+    pub fu_idx: usize,
+    pub no_capable: bool,
+    pub busy: bool,
+    pub op_latency: usize,
+    pub actual_latency: usize,
+    pub pipelined: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FUPoolSquashReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub boundary_pos: i64,
+    pub max_sn_pos: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FUEarlyCompleteMsg {
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub seqnum: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQExecLoadReq {
+    pub lq_idx: usize,
+    pub eff_addr: u64,
+    pub tid: usize,
+    pub squashed: bool,
+    pub is_vec: bool,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQExecStoreReq {
+    pub sq_idx: usize,
+    pub eff_addr: u64,
+    pub tid: usize,
+    pub squashed: bool,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+pub const MAX_VEC_LSU_ELEMS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct VecLsuPayload {
+    pub eff_addrs: [u64; MAX_VEC_LSU_ELEMS],
+    pub store_data: [u64; MAX_VEC_LSU_ELEMS],
+    pub count: usize,
+    pub elem_size: u8,
+    pub old_vd: u128,
+}
+
+pub const VEC_LSU_PAYLOAD_EMPTY: VecLsuPayload = VecLsuPayload {
+    eff_addrs: [0; MAX_VEC_LSU_ELEMS],
+    store_data: [0; MAX_VEC_LSU_ELEMS],
+    count: 0,
+    elem_size: 0,
+    old_vd: 0,
+};
+
+impl Default for VecLsuPayload {
+    fn default() -> Self {
+        VEC_LSU_PAYLOAD_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LSQExecVecLoadReq {
+    pub lq_idx: usize,
+    pub payload: VecLsuPayload,
+    pub tid: usize,
+    pub squashed: bool,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LSQExecVecStoreReq {
+    pub sq_idx: usize,
+    pub payload: VecLsuPayload,
+    pub tid: usize,
+    pub squashed: bool,
+}

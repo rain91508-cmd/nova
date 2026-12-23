@@ -237,3 +237,5 @@ pub const CLUSTER_BASE_VECTOR: usize = 56;
 
 pub const L1_HIT_LAT: usize = 3;
 pub const L2_HIT_LAT: usize = 10;
+
+pub const MAX_OP_LATENCY: usize = 20;
