@@ -1077,3 +1077,108 @@ impl Default for TageWindowResult {
         TAGE_WINDOW_RESULT_EMPTY
     }
 }
+
+// ---- CacheCtrl interface structs (cache_ctrl_ifc.py) ----
+
+pub const CBO_NONE: u8 = 0;
+pub const CBO_INVAL: u8 = 1;
+pub const CBO_CLEAN: u8 = 2;
+pub const CBO_FLUSH: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CacheCtrlCmd {
+    pub op: u8,
+    pub line_addr: u64,
+    pub tag: u16,
+}
+
+pub const CACHE_CTRL_CMD_EMPTY: CacheCtrlCmd = CacheCtrlCmd {
+    op: CBO_NONE,
+    line_addr: 0,
+    tag: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CacheCtrlAck {
+    pub tag: u16,
+}
+
+pub const CACHE_CTRL_ACK_EMPTY: CacheCtrlAck = CacheCtrlAck { tag: 0 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct EvictNotify {
+    pub line_addr: u64,
+}
+
+pub const EVICT_NOTIFY_EMPTY: EvictNotify = EvictNotify { line_addr: 0 };
+
+// ---- ITLB interface structs (itlb_ifc.py) ----
+
+pub const ITLB_ACCESS_EXECUTE: u8 = 0;
+pub const ITLB_FAULT_NONE: u16 = 0;
+pub const ITLB_FAULT_INSTR_PAGE_FAULT: u16 = 12;
+pub const ITLB_FAULT_GUEST_INSTR_PAGE_FAULT: u16 = 0x14;
+pub const ITLB_PERM_R: u8 = 0x1;
+pub const ITLB_PERM_W: u8 = 0x2;
+pub const ITLB_PERM_X: u8 = 0x4;
+pub const ITLB_PERM_FULL: u8 = ITLB_PERM_R | ITLB_PERM_W | ITLB_PERM_X;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ITLBReq {
+    pub valid: bool,
+    pub txn_id: u16,
+    pub vaddr: u64,
+    pub tid: usize,
+    pub access_type: u8,
+    pub cur_priv: u8,
+    pub satp: u64,
+    pub mxr: bool,
+    pub sum: bool,
+    pub v: bool,
+    pub force_virt: bool,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+}
+
+pub const ITLB_REQ_EMPTY: ITLBReq = ITLBReq {
+    valid: false,
+    txn_id: 0,
+    vaddr: 0,
+    tid: 0,
+    access_type: ITLB_ACCESS_EXECUTE,
+    cur_priv: 3,
+    satp: 0,
+    mxr: false,
+    sum: false,
+    v: false,
+    force_virt: false,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ITLBResp {
+    pub valid: bool,
+    pub txn_id: u16,
+    pub paddr: u64,
+    pub perm: u8,
+    pub fault: u16,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+}
+
+pub const ITLB_RESP_EMPTY: ITLBResp = ITLBResp {
+    valid: false,
+    txn_id: 0,
+    paddr: 0,
+    perm: 0,
+    fault: ITLB_FAULT_NONE,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+};
