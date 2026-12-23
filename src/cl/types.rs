@@ -2,10 +2,10 @@
 //! `gem5/src/cpu/pyo3/pymtl3/o3/interfaces/`.
 
 use crate::cl::params::{
-    ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS, MAX_WIDTH,
-    NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
+    ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, FT_SIZE_SLOTS, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS,
+    MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
-use ratchet::ClTrace;
+use ratchet::{Bits, ClTrace};
 
 // ---- Register class constants (Spec §3.4, D9) ----
 
@@ -149,18 +149,19 @@ pub enum TermKind {
     Taken,
 }
 
-/// Branch classification (BPU v2 §1.6.2).
+/// Branch classification (BPU v2 §1.6.2, F-26r normative encoding).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[repr(u8)]
 pub enum BranchType {
     #[default]
-    NoBranch,
-    Return,
-    CallDirect,
-    CallIndirect,
-    DirectCond,
-    DirectUncond,
-    IndirectCond,
-    IndirectUncond,
+    NoBranch = 0,
+    Return = 1,
+    CallDirect = 2,
+    CallIndirect = 3,
+    DirectCond = 4,
+    DirectUncond = 5,
+    IndirectCond = 6,
+    IndirectUncond = 7,
 }
 
 /// Cache maintenance operation type (ADR 0018).
@@ -618,4 +619,461 @@ pub struct VAProbeResp {
     pub tag: usize,
     pub hit: bool,
     pub data: u64,
+}
+
+// ---- BPU RAS interface structs (bpu_ras_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPushReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub return_addr: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPushResp {
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPopReq {
+    pub valid: bool,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPopResp {
+    pub target: u64,
+    pub empty: bool,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASSquashToReq {
+    pub valid: bool,
+    pub tid: usize,
+    /// `None` = P3 invalid anchor (checkpoint list was empty at anchor time -> clear whole list).
+    pub bb_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASCommitReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub mispredict: bool,
+    pub br_type: BranchType,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASChkptEntry {
+    pub valid: bool,
+    pub tid: usize,
+    pub tos: usize,
+    pub used: usize,
+    pub pushed: bool,
+    pub popped: bool,
+    pub saved_tos_addr: u64,
+}
+
+pub const RAS_CHKPT_EMPTY: RASChkptEntry = RASChkptEntry {
+    valid: false,
+    tid: 0,
+    tos: 0,
+    used: 0,
+    pushed: false,
+    popped: false,
+    saved_tos_addr: 0,
+};
+
+// ---- BPU Indirect Predictor interface structs (bpu_ipred_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredLookupReq {
+    pub valid: bool,
+    pub pc: u64,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredLookupResp {
+    pub hit: bool,
+    pub target: u64,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredSpecUpdateReq {
+    pub valid: bool,
+    pub pc: u64,
+    pub tid: usize,
+    pub taken: bool,
+    pub target: u64,
+    pub br_type: BranchType,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredCorrectReq {
+    pub valid: bool,
+    pub pc: u64,
+    pub tid: usize,
+    pub taken: bool,
+    pub target: u64,
+    pub br_type: BranchType,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredSquashToReq {
+    pub valid: bool,
+    pub tid: usize,
+    /// `None` = P3 invalid anchor (clear whole thread checkpoint list).
+    pub bb_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredCommitReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredTargetEntry {
+    pub valid: bool,
+    pub tag: u64,
+    pub target: u64,
+}
+
+pub const IPRED_TARGET_EMPTY: IPredTargetEntry = IPredTargetEntry {
+    valid: false,
+    tag: 0,
+    target: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredChkptEntry {
+    pub valid: bool,
+    pub tid: usize,
+    pub ghr: u64,
+    pub path_hist: u64,
+}
+
+pub const IPRED_CHKPT_EMPTY: IPredChkptEntry = IPredChkptEntry {
+    valid: false,
+    tid: 0,
+    ghr: 0,
+    path_hist: 0,
+};
+
+// ---- FTQ v2 interface structs (ftq_{ctrl,head_entry,pop_head}_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FTQEntry {
+    pub tid: usize,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub bb_idx: Option<usize>,
+    pub valid: bool,
+    pub window_base: u64,
+    pub slots_valid: u16,
+}
+
+pub const FTQ_ENTRY_EMPTY: FTQEntry = FTQEntry {
+    tid: 0,
+    start_pc: 0,
+    end_pc: 0,
+    pred_target: 0,
+    is_branch: false,
+    term_kind: TermKind::NoTerminal,
+    term_slot: None,
+    bb_idx: None,
+    valid: false,
+    window_base: 0,
+    slots_valid: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FTQInsertReq {
+    pub tid: usize,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub bb_idx: Option<usize>,
+    pub window_base: u64,
+    pub slots_valid: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FTQHeadEntry {
+    pub ft_bb_idx: Option<usize>,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub window_base: u64,
+    pub slots_valid: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PopHeadReq {
+    pub tid: usize,
+    pub ft_end_pc: u64,
+}
+
+// ---- BTB v2 interface structs (bpu_btb_ifc_v2.py) ----
+
+/// Wire record of a BTB window (§1.2, 8 fields — no `pc`, no `inst_size`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBWindowRecord {
+    pub valid: bool,
+    pub offset: u8,
+    pub target: u64,
+    pub br_type: BranchType,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_indirect: bool,
+    pub is_uncond: bool,
+}
+
+pub const BTB_WINDOW_REC_EMPTY: BTBWindowRecord = BTBWindowRecord {
+    valid: false,
+    offset: 0,
+    target: 0,
+    br_type: BranchType::NoBranch,
+    is_call: false,
+    is_return: false,
+    is_indirect: false,
+    is_uncond: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBWindowReq {
+    pub start_pc: u64,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BTBWindowResp<const SLOTS: usize = FT_SIZE_SLOTS> {
+    pub window_base: u64,
+    pub records: [BTBWindowRecord; SLOTS],
+    pub count: usize,
+}
+
+impl<const SLOTS: usize> Default for BTBWindowResp<SLOTS> {
+    fn default() -> Self {
+        Self {
+            window_base: 0,
+            records: [BTB_WINDOW_REC_EMPTY; SLOTS],
+            count: 0,
+        }
+    }
+}
+
+/// Per-branch BTB install (§1.6.1, ADR-0051: addressed by last-2-byte `key`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBUpdateReqV2 {
+    pub valid: bool,
+    pub key: u64,
+    pub target: u64,
+    pub tid: usize,
+    pub br_type: BranchType,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_indirect: bool,
+    pub is_uncond: bool,
+}
+
+pub const BTB_UPDATE_EMPTY: BTBUpdateReqV2 = BTBUpdateReqV2 {
+    valid: false,
+    key: 0,
+    target: 0,
+    tid: 0,
+    br_type: BranchType::NoBranch,
+    is_call: false,
+    is_return: false,
+    is_indirect: false,
+    is_uncond: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBFlushReq {
+    pub valid: bool,
+}
+
+// ---- cPred v2 & TAGE v2 interface structs (bpu_cpred_ifc_v2.py, tage_v2_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CPredBatchLookupReq {
+    pub keys: [u64; FT_SIZE_SLOTS],
+    pub count: usize,
+    pub window_keys: [u64; FT_SIZE_SLOTS],
+    pub window_count: usize,
+}
+
+impl Default for CPredBatchLookupReq {
+    fn default() -> Self {
+        Self {
+            keys: [0; FT_SIZE_SLOTS],
+            count: 0,
+            window_keys: [0; FT_SIZE_SLOTS],
+            window_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredBatchLookupResp {
+    pub taken_mask: u16,
+    pub sat_mask: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredUpdateHistReqV2 {
+    pub taken_bit: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredTrainReqV2 {
+    pub key: u64,
+    pub taken: bool,
+    pub ckpt_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredFillReqV2 {
+    pub key: u64,
+    pub value: u8,
+    pub ghr: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredSetGhrReq {
+    pub g: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredSquashToReqV2 {
+    pub ckpt_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredChkptAllocReq {
+    pub ghr: u64,
+}
+
+/// One side of a TAGE stage-3 provider/alternate snapshot (§1.6.2a §3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PredSide {
+    pub tagged: bool,
+    pub table: u8,
+    pub index: u16,
+    pub tag: u16,
+    pub useful: u8,
+}
+
+pub const PRED_SIDE_BASE: PredSide = PredSide {
+    tagged: false,
+    table: 0,
+    index: 0,
+    tag: 0,
+    useful: 0,
+};
+
+/// TAGE stage-3 result for one window slot (§1.6.2a §§3-4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SlotPrediction {
+    pub value: u8,
+    pub provider: PredSide,
+    pub alternate: PredSide,
+    pub sat: bool,
+    pub base_pred: u8,
+    pub base_index: u16,
+}
+
+pub const SLOT_PRED_EMPTY: SlotPrediction = SlotPrediction {
+    value: 0,
+    provider: PRED_SIDE_BASE,
+    alternate: PRED_SIDE_BASE,
+    sat: false,
+    base_pred: 0,
+    base_index: 0,
+};
+
+/// Compact TAGE terminal map including 400-bit raw path history (§1.6.2a §§3,7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TageCheckpoint {
+    pub p: Bits<400>,
+    pub h_i: [u16; 8],
+    pub ghr: u32,
+    pub provider: PredSide,
+    pub alternate: PredSide,
+    pub sat: bool,
+    pub base_pred: u8,
+    pub base_index: u16,
+    pub valid: bool,
+}
+
+pub const TAGE_CKPT_EMPTY: TageCheckpoint = TageCheckpoint {
+    p: Bits::<400>::ZERO,
+    h_i: [0; 8],
+    ghr: 0,
+    provider: PRED_SIDE_BASE,
+    alternate: PRED_SIDE_BASE,
+    sat: false,
+    base_pred: 0,
+    base_index: 0,
+    valid: false,
+};
+
+impl Default for TageCheckpoint {
+    fn default() -> Self {
+        TAGE_CKPT_EMPTY
+    }
+}
+
+/// One cPred checkpoint-store entry (§1.6.2 chkpt SM payload).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BPChkptEntry {
+    pub valid: bool,
+    pub ghr: u64,
+    pub ckpt: Option<TageCheckpoint>,
+}
+
+pub const BP_CHKPT_EMPTY: BPChkptEntry = BPChkptEntry {
+    valid: false,
+    ghr: 0,
+    ckpt: None,
+};
+
+/// TAGE stage-3 window result held for BPU stage 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TageWindowResult {
+    pub in_flight_id: u64,
+    pub count: usize,
+    pub slots: [SlotPrediction; FT_SIZE_SLOTS],
+    pub h_i: [u16; 8],
+}
+
+pub const TAGE_WINDOW_RESULT_EMPTY: TageWindowResult = TageWindowResult {
+    in_flight_id: 0,
+    count: 0,
+    slots: [SLOT_PRED_EMPTY; FT_SIZE_SLOTS],
+    h_i: [0; 8],
+};
+
+impl Default for TageWindowResult {
+    fn default() -> Self {
+        TAGE_WINDOW_RESULT_EMPTY
+    }
 }

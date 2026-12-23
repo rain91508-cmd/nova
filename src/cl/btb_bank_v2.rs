@@ -1,0 +1,1143 @@
+//! BTBBankV2: one independently-ported bank of the v2 window-organized BTB,
+//! converted from `btb_bank_v2_cl.py`.
+//!
+//! Storage model (BPredUnit_CL_v2_Block_Spec.md §3.6, ADR-0050 D1, ADR-0051):
+//! - Owns `BANK_SETS = NUM_SETS_GLOBAL / NUM_BANKS` whole sets, addressed by
+//!   local set index `global_set >> log2(NUM_BANKS)` (bank ownership asserted).
+//! - Each way holds `SLOTS = FT_SIZE / 2` 2B-granule records keyed by each
+//!   branch's last-2-byte address (`key = window_base + 2 * offset`).
+//! - Per-set shared target-slot pool (`POOL = SLOTS + 1`, slot 0 = null slot)
+//!   with occupancy recomputed live from valid slot-consuming records.
+//! - 1R1W per bank: `fill -> update` priority on the single write port;
+//!   deferred install groups stay in `install_buf` and land on subsequent
+//!   cycles; #76 way-hit eviction takes slots only from OTHER ways.
+
+use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
+use crate::cl::types::{
+    BTBFlushReq, BTBUpdateReqV2, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType,
+    BTB_UPDATE_EMPTY, BTB_WINDOW_REC_EMPTY,
+};
+use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+
+pub const BTB_V2_MIN_INST_SIZE: u64 = 2;
+pub const BTB_V2_UPDATE_PENDING: usize = 8;
+
+pub const BTB_V2_TYPE_COND: BranchType = BranchType::DirectCond;
+pub const BTB_V2_TYPE_DIRECT: BranchType = BranchType::DirectUncond;
+pub const BTB_V2_TYPE_CALL: BranchType = BranchType::CallDirect;
+pub const BTB_V2_TYPE_INDIRECT: BranchType = BranchType::CallIndirect;
+pub const BTB_V2_TYPE_RETURN: BranchType = BranchType::Return;
+
+/// Internal §3.6 per-slot storage record (carries target-pool slot reference).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBSlotRec {
+    pub valid: bool,
+    pub offset: u8,
+    pub is_valid: bool,
+    pub slot: u8,
+    pub br_type: BranchType,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_indirect: bool,
+    pub is_uncond: bool,
+}
+
+pub const BTB_SLOT_REC_EMPTY: BTBSlotRec = BTBSlotRec {
+    valid: false,
+    offset: 0,
+    is_valid: false,
+    slot: 0,
+    br_type: BranchType::NoBranch,
+    is_call: false,
+    is_return: false,
+    is_indirect: false,
+    is_uncond: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBWayV2 {
+    pub valid: bool,
+    pub tag: u64,
+}
+
+pub const BTB_WAY_EMPTY: BTBWayV2 = BTBWayV2 {
+    valid: false,
+    tag: 0,
+};
+
+#[ratchet::cl_pure]
+pub mod pure {
+    use super::{
+        BTB_V2_MIN_INST_SIZE, BTB_V2_TYPE_CALL, BTB_V2_TYPE_COND, BTB_V2_TYPE_INDIRECT,
+        BTB_V2_TYPE_RETURN,
+    };
+    use crate::cl::types::BranchType;
+
+    /// BAC v2 §0.2(1) / ADR-0051: the branch's last-2-byte address key.
+    /// `is_4byte`: `true` = 4-byte instruction, `false` = 2-byte RVC.
+    pub fn last2byte_key(pc: u64, is_4byte: bool) -> u64 {
+        let sz = if is_4byte { 4u64 } else { 2u64 };
+        (pc + sz - 1) & !1u64
+    }
+
+    /// Last-2-byte key from raw byte length (2 or 4).
+    pub fn key_from_bytes(pc: u64, nbytes: u64) -> u64 {
+        pc + nbytes - 2
+    }
+
+    /// Inverse of `last2byte_key` (recover instruction start from key + size).
+    pub fn start_from_key(key: u64, is_4byte: bool) -> u64 {
+        if is_4byte {
+            key - 2
+        } else {
+            key
+        }
+    }
+
+    /// `align_down(pc, ft_size)` for power-of-2 `ft_size`.
+    pub fn align_down(pc: u64, ft_size: u64) -> u64 {
+        pc & !(ft_size - 1)
+    }
+
+    /// Effective branch type (`br_type` authoritative; legacy flags honored).
+    pub fn slot_type(
+        br_type: BranchType,
+        is_call: bool,
+        is_return: bool,
+        is_indirect: bool,
+    ) -> BranchType {
+        if is_return {
+            return BTB_V2_TYPE_RETURN;
+        }
+        if br_type == BTB_V2_TYPE_COND {
+            return BTB_V2_TYPE_COND;
+        }
+        if is_indirect {
+            return BTB_V2_TYPE_INDIRECT;
+        }
+        if is_call {
+            return BTB_V2_TYPE_CALL;
+        }
+        br_type
+    }
+
+    /// §3.6 / ADR-0047: direct-target branches consume a per-set target slot;
+    /// returns and indirects ride metadata only (slot = 0).
+    pub fn wants_slot(
+        br_type: BranchType,
+        is_call: bool,
+        is_return: bool,
+        is_indirect: bool,
+    ) -> bool {
+        let rt = slot_type(br_type, is_call, is_return, is_indirect);
+        rt != BTB_V2_TYPE_RETURN
+            && rt != BTB_V2_TYPE_INDIRECT
+            && rt != BranchType::IndirectCond
+            && rt != BranchType::IndirectUncond
+    }
+
+    /// Slot offset (0..slots-1) of a last-2-byte `key` inside its window.
+    pub fn slot_of_key(key: u64, ft_size: u64, slots: usize) -> usize {
+        let wb = align_down(key, ft_size);
+        let off = ((key - wb) / BTB_V2_MIN_INST_SIZE) as usize;
+        assert!(
+            off < slots,
+            "BTBBankV2 ADR-0051: key {:#x} maps to slot {} >= {}",
+            key,
+            off,
+            slots
+        );
+        off
+    }
+}
+
+#[cl_component]
+pub struct BTBBankV2<
+    const NUM_SETS_GLOBAL: usize = 16,
+    const BANK_SETS: usize = 16,
+    const WAYS: usize = 4,
+    const TAG_BITS: usize = 16,
+    const FT_SZ: usize = FT_SIZE,
+    const SLOTS: usize = FT_SIZE_SLOTS,
+    const POOL: usize = { FT_SIZE_SLOTS + 1 },
+    const NUM_BANKS: usize = 1,
+> {
+    // Bank storage arrays.
+    #[state(default = [[BTB_WAY_EMPTY; WAYS]; BANK_SETS])]
+    pub ways: [[BTBWayV2; WAYS]; BANK_SETS],
+    #[state(default = [[[BTB_SLOT_REC_EMPTY; SLOTS]; WAYS]; BANK_SETS])]
+    pub records: [[[BTBSlotRec; SLOTS]; WAYS]; BANK_SETS],
+    #[state(default = [[0; POOL]; BANK_SETS])]
+    pub targets: [[u64; POOL]; BANK_SETS],
+    #[state(default = [[0; WAYS]; BANK_SETS])]
+    pub lru: [[usize; WAYS]; BANK_SETS],
+    #[state(default = true)]
+    boot: bool,
+
+    // Persistent write buffers for deferred installs & depth-1 whole-window fills.
+    #[state(default = [BTB_UPDATE_EMPTY; BTB_V2_UPDATE_PENDING])]
+    pub install_buf: [BTBUpdateReqV2; BTB_V2_UPDATE_PENDING],
+    #[state(default = 0)]
+    pub install_buf_count: usize,
+    #[state(default = [BTB_UPDATE_EMPTY; SLOTS])]
+    pub fill_buf: [BTBUpdateReqV2; SLOTS],
+    #[state(default = false)]
+    pub fill_buf_valid: bool,
+
+    // Port censuses.
+    #[state(default = 0)]
+    pub port_defer_cycles: u64,
+    #[state(default = 0)]
+    pub fill_port_defer_cycles: u64,
+    #[state(default = 0)]
+    pub way_hit_evictions: u64,
+
+    // Per-bank input pending ports (1R1W).
+    #[pending]
+    pending_mru: Pending<(usize, usize)>,
+    #[pending]
+    pending_flush: Pending<()>,
+    #[pending]
+    pending_installs: PendingBatch<BTBUpdateReqV2, BTB_V2_UPDATE_PENDING>,
+    #[pending]
+    pending_fill: Pending<BTBWindowResp<SLOTS>>,
+
+    // Construct-time address geometry (read-only).
+    pub bank_id: usize,
+    pub ft_shift: u32,
+    pub set_shift: u32,
+    pub bank_shift: u32,
+    pub tag_mask: u64,
+    pub bank_mask: usize,
+}
+
+impl<
+        const NUM_SETS_GLOBAL: usize,
+        const BANK_SETS: usize,
+        const WAYS: usize,
+        const TAG_BITS: usize,
+        const FT_SZ: usize,
+        const SLOTS: usize,
+        const POOL: usize,
+        const NUM_BANKS: usize,
+    > BTBBankV2<NUM_SETS_GLOBAL, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, NUM_BANKS>
+{
+    pub fn construct(bank_id: usize) -> Self {
+        assert!(
+            NUM_BANKS.is_power_of_two(),
+            "BTBBankV2: NUM_BANKS={NUM_BANKS} must be a power of 2"
+        );
+        assert!(
+            NUM_SETS_GLOBAL.is_power_of_two(),
+            "BTBBankV2: NUM_SETS_GLOBAL={NUM_SETS_GLOBAL} must be a power of 2"
+        );
+        assert!(
+            NUM_BANKS <= NUM_SETS_GLOBAL,
+            "BTBBankV2: NUM_BANKS={NUM_BANKS} exceeds NUM_SETS_GLOBAL={NUM_SETS_GLOBAL}"
+        );
+        assert_eq!(
+            BANK_SETS * NUM_BANKS,
+            NUM_SETS_GLOBAL,
+            "BTBBankV2: BANK_SETS * NUM_BANKS must equal NUM_SETS_GLOBAL"
+        );
+        assert!(
+            bank_id < NUM_BANKS,
+            "BTBBankV2: bank_id={bank_id} outside NUM_BANKS={NUM_BANKS}"
+        );
+        assert!(
+            FT_SZ.is_power_of_two() && FT_SZ >= 2,
+            "BTBBankV2: FT_SZ={FT_SZ} must be power of 2 >= 2"
+        );
+        assert_eq!(SLOTS, FT_SZ / 2, "BTBBankV2: SLOTS must equal FT_SZ / 2");
+        assert_eq!(POOL, SLOTS + 1, "BTBBankV2: POOL must equal SLOTS + 1");
+
+        let ft_shift = FT_SZ.trailing_zeros();
+        let set_shift = NUM_SETS_GLOBAL.trailing_zeros();
+        let bank_shift = NUM_BANKS.trailing_zeros();
+        let tag_mask = if TAG_BITS >= 64 {
+            u64::MAX
+        } else {
+            (1u64.wrapping_shl(TAG_BITS as u32)).wrapping_sub(1)
+        };
+        let bank_mask = NUM_BANKS - 1;
+
+        let mut s = Self::cl_new(bank_id, ft_shift, set_shift, bank_shift, tag_mask, bank_mask);
+        let mut set_idx = 0;
+        while set_idx < BANK_SETS {
+            let mut w = 0;
+            while w < WAYS {
+                s.lru[set_idx][w] = w;
+                w += 1;
+            }
+            set_idx += 1;
+        }
+        s.boot = false;
+        s
+    }
+}
+
+#[cl_impl]
+impl<
+        const NUM_SETS_GLOBAL: usize,
+        const BANK_SETS: usize,
+        const WAYS: usize,
+        const TAG_BITS: usize,
+        const FT_SZ: usize,
+        const SLOTS: usize,
+        const POOL: usize,
+        const NUM_BANKS: usize,
+    > BTBBankV2<NUM_SETS_GLOBAL, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, NUM_BANKS>
+{
+    fn global_set_of(&self, pc: u64) -> usize {
+        let win = pure::align_down(pc, FT_SZ as u64).wrapping_shr(self.ft_shift);
+        (win as usize) & (NUM_SETS_GLOBAL - 1)
+    }
+
+    fn win_index(&self, pc: u64) -> usize {
+        let gset = self.global_set_of(pc);
+        assert!(
+            (gset & self.bank_mask) == self.bank_id,
+            "BTBBankV2 bank {}: asked for set {} of {:#x}, which belongs to bank {} — misrouted",
+            self.bank_id,
+            gset,
+            pc,
+            gset & self.bank_mask
+        );
+        gset.wrapping_shr(self.bank_shift)
+    }
+
+    fn win_tag(&self, pc: u64) -> u64 {
+        let win = pure::align_down(pc, FT_SZ as u64).wrapping_shr(self.ft_shift);
+        win.wrapping_shr(self.set_shift) & self.tag_mask
+    }
+
+    fn find_way(&self, set_idx: usize, tag: u64) -> Option<usize> {
+        let mut w = 0;
+        while w < WAYS {
+            let way = self.ways[set_idx][w];
+            if way.valid && way.tag == tag {
+                return Some(w);
+            }
+            w += 1;
+        }
+        None
+    }
+
+    fn record_agrees(&self, old: BTBSlotRec, inst: BTBUpdateReqV2, set_idx: usize) -> bool {
+        if !old.valid {
+            return false;
+        }
+        if old.br_type != inst.br_type
+            || old.is_call != inst.is_call
+            || old.is_return != inst.is_return
+            || old.is_indirect != inst.is_indirect
+            || old.is_uncond != inst.is_uncond
+        {
+            return false;
+        }
+        if pure::wants_slot(inst.br_type, inst.is_call, inst.is_return, inst.is_indirect) {
+            if !old.is_valid || old.slot == 0 {
+                return false;
+            }
+            self.targets[set_idx][old.slot as usize] == inst.target
+        } else {
+            true
+        }
+    }
+
+    fn read_window_committed(&self, wbase: u64, set_idx: usize, way: usize) -> BTBWindowResp<SLOTS> {
+        let mut resp = BTBWindowResp {
+            window_base: wbase,
+            records: [BTB_WINDOW_REC_EMPTY; SLOTS],
+            count: 0,
+        };
+        let mut off = 0;
+        while off < SLOTS {
+            let rec = self.records[set_idx][way][off];
+            if rec.valid {
+                if pure::wants_slot(rec.br_type, rec.is_call, rec.is_return, rec.is_indirect) {
+                    assert!(
+                        rec.is_valid && rec.slot >= 1,
+                        "BTBBankV2: slot-consuming record holds no slot claim in set {} offset {}",
+                        set_idx,
+                        off
+                    );
+                }
+                let tgt = if rec.slot >= 1 && (rec.slot as usize) < POOL {
+                    self.targets[set_idx][rec.slot as usize]
+                } else {
+                    0
+                };
+                resp.records[resp.count] = BTBWindowRecord {
+                    valid: true,
+                    offset: rec.offset,
+                    target: tgt,
+                    br_type: rec.br_type,
+                    is_call: rec.is_call,
+                    is_return: rec.is_return,
+                    is_indirect: rec.is_indirect,
+                    is_uncond: rec.is_uncond,
+                };
+                resp.count += 1;
+            }
+            off += 1;
+        }
+        resp
+    }
+
+    fn free_slot_count(&self, set_idx: usize) -> usize {
+        let mut n = 0;
+        let mut j = 1usize;
+        while j < POOL {
+            let mut taken = false;
+            let mut w = 0;
+            while w < WAYS {
+                let mut off = 0;
+                while off < SLOTS {
+                    let rec = self.records[set_idx][w][off];
+                    if rec.valid
+                        && rec.is_valid
+                        && (rec.slot as usize) == j
+                        && pure::wants_slot(
+                            rec.br_type,
+                            rec.is_call,
+                            rec.is_return,
+                            rec.is_indirect,
+                        )
+                    {
+                        taken = true;
+                    }
+                    off += 1;
+                }
+                w += 1;
+            }
+            if !taken {
+                n += 1;
+            }
+            j += 1;
+        }
+        n
+    }
+
+    fn first_free_slot(&self, set_idx: usize) -> Option<u8> {
+        let mut j = 1usize;
+        while j < POOL {
+            let mut taken = false;
+            let mut w = 0;
+            while w < WAYS {
+                let mut off = 0;
+                while off < SLOTS {
+                    let rec = self.records[set_idx][w][off];
+                    if rec.valid
+                        && rec.is_valid
+                        && (rec.slot as usize) == j
+                        && pure::wants_slot(
+                            rec.br_type,
+                            rec.is_call,
+                            rec.is_return,
+                            rec.is_indirect,
+                        )
+                    {
+                        taken = true;
+                    }
+                    off += 1;
+                }
+                w += 1;
+            }
+            if !taken {
+                return Some(j as u8);
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn cell_need(&self, set_idx: usize, way_opt: Option<usize>, inst: BTBUpdateReqV2) -> usize {
+        let off = pure::slot_of_key(inst.key, FT_SZ as u64, SLOTS);
+        if !pure::wants_slot(inst.br_type, inst.is_call, inst.is_return, inst.is_indirect) {
+            return 0;
+        }
+        if let Some(way) = way_opt {
+            let rec = self.records[set_idx][way][off];
+            if rec.valid
+                && rec.is_valid
+                && pure::wants_slot(rec.br_type, rec.is_call, rec.is_return, rec.is_indirect)
+            {
+                return 0;
+            }
+        }
+        1
+    }
+
+    // ---- Ports (§1.2, §1.6.1, ADR-0050 D1) ----
+
+    /// §1.2 window read (pure committed read + 1 buffered MRU promotion per bank).
+    #[callee]
+    pub fn window_req(&mut self, req: BTBWindowReq) -> BTBWindowResp<SLOTS> {
+        let wbase = pure::align_down(req.start_pc, FT_SZ as u64);
+        let set_idx = self.win_index(wbase);
+        let tag = self.win_tag(wbase);
+        match self.find_way(set_idx, tag) {
+            None => BTBWindowResp {
+                window_base: wbase,
+                records: [BTB_WINDOW_REC_EMPTY; SLOTS],
+                count: 0,
+            },
+            Some(way) => {
+                self.pending_mru.set((set_idx, way));
+                self.read_window_committed(wbase, set_idx, way)
+            }
+        }
+    }
+
+    /// 2A.4' T5 pure committed window read with NO MRU side effect.
+    #[callee]
+    pub fn committed_window(&self, start_pc: u64) -> BTBWindowResp<SLOTS> {
+        let wbase = pure::align_down(start_pc, FT_SZ as u64);
+        let set_idx = self.win_index(wbase);
+        let tag = self.win_tag(wbase);
+        match self.find_way(set_idx, tag) {
+            None => BTBWindowResp {
+                window_base: wbase,
+                records: [BTB_WINDOW_REC_EMPTY; SLOTS],
+                count: 0,
+            },
+            Some(way) => self.read_window_committed(wbase, set_idx, way),
+        }
+    }
+
+    /// 2A.4' T5 `L1 ⊆ L2` predicate: does committed storage already say `inst`?
+    #[callee]
+    pub fn agrees_committed(&self, inst: BTBUpdateReqV2) -> bool {
+        let wbase = pure::align_down(inst.key, FT_SZ as u64);
+        let set_idx = self.win_index(wbase);
+        let tag = self.win_tag(wbase);
+        let Some(way) = self.find_way(set_idx, tag) else {
+            return false;
+        };
+        let off = pure::slot_of_key(inst.key, FT_SZ as u64, SLOTS);
+        self.record_agrees(self.records[set_idx][way][off], inst, set_idx)
+    }
+
+    /// §1.6.1 per-branch install (<= 8 pending per bank, coalesced by window).
+    #[callee(rdy = self.install_buf_count + self.pending_installs.len() < BTB_V2_UPDATE_PENDING)]
+    pub fn update_req(&mut self, req: BTBUpdateReqV2) {
+        if req.valid {
+            self.pending_installs.push(req);
+        }
+    }
+
+    /// ADR-0050 D1 / R3 whole-window L1 <- L2 fill port (depth 1 whole window).
+    #[callee(rdy = !self.fill_buf_valid)]
+    pub fn fill_req(&mut self, resp: BTBWindowResp<SLOTS>) {
+        self.pending_fill.set(resp);
+    }
+
+    /// §1.6.1 invalidate-all flush port.
+    #[callee]
+    pub fn flush_req(&mut self, req: BTBFlushReq) {
+        if req.valid {
+            self.pending_flush.set(());
+        }
+    }
+
+    // ---- COMMIT: flush > (fill -> update) write pass > read MRU ----
+
+    #[commit]
+    pub fn commit(&mut self) {
+        if self.pending_flush.try_consume().is_some() {
+            let mut s = 0;
+            while s < BANK_SETS {
+                let mut w = 0;
+                while w < WAYS {
+                    self.ways[s][w] = BTB_WAY_EMPTY;
+                    self.lru[s][w] = w;
+                    let mut off = 0;
+                    while off < SLOTS {
+                        self.records[s][w][off] = BTB_SLOT_REC_EMPTY;
+                        off += 1;
+                    }
+                    w += 1;
+                }
+                let mut p = 0;
+                while p < POOL {
+                    self.targets[s][p] = 0;
+                    p += 1;
+                }
+                s += 1;
+            }
+            let mut i = 0;
+            while i < BTB_V2_UPDATE_PENDING {
+                self.install_buf[i] = BTB_UPDATE_EMPTY;
+                i += 1;
+            }
+            self.install_buf_count = 0;
+            let mut k = 0;
+            while k < SLOTS {
+                self.fill_buf[k] = BTB_UPDATE_EMPTY;
+                k += 1;
+            }
+            self.fill_buf_valid = false;
+            self.pending_installs.clear();
+            let _ = self.pending_fill.try_consume();
+            let _ = self.pending_mru.try_consume();
+            self.boot = false;
+            return;
+        }
+
+        if self.boot {
+            let mut s = 0;
+            while s < BANK_SETS {
+                let mut w = 0;
+                while w < WAYS {
+                    self.lru[s][w] = w;
+                    w += 1;
+                }
+                s += 1;
+            }
+            self.boot = false;
+        }
+
+        // 1. Absorb incoming pending_fill into fill_buf.
+        if let Some(resp) = self.pending_fill.try_consume() {
+            assert!(
+                !self.fill_buf_valid,
+                "BTBBankV2 §3.9/D1: fill arrived while fill_buf occupied"
+            );
+            let wbase = resp.window_base;
+            let mut k = 0;
+            while k < SLOTS {
+                if k < resp.count {
+                    let rec = resp.records[k];
+                    self.fill_buf[k] = BTBUpdateReqV2 {
+                        valid: true,
+                        key: wbase + BTB_V2_MIN_INST_SIZE * (rec.offset as u64),
+                        target: rec.target,
+                        tid: 0,
+                        br_type: rec.br_type,
+                        is_call: rec.is_call,
+                        is_return: rec.is_return,
+                        is_indirect: rec.is_indirect,
+                        is_uncond: rec.is_uncond,
+                    };
+                } else {
+                    self.fill_buf[k] = BTB_UPDATE_EMPTY;
+                }
+                k += 1;
+            }
+            self.fill_buf_valid = resp.count > 0;
+        }
+
+        // 2. Absorb incoming pending_installs into free slots of install_buf.
+        for req in self.pending_installs.drain() {
+            let mut placed = false;
+            let mut i = 0;
+            while i < BTB_V2_UPDATE_PENDING {
+                if !self.install_buf[i].valid {
+                    self.install_buf[i] = req;
+                    placed = true;
+                    break;
+                }
+                i += 1;
+            }
+            assert!(placed, "BTBBankV2: install_buf overflow");
+        }
+
+        // 3. Write pass: 1 merged window write per bank per cycle, fills FIRST (§3.9).
+        let mut port_taken = false;
+
+        // 3a. Fill leg.
+        if self.fill_buf_valid {
+            let wbase = pure::align_down(self.fill_buf[0].key, FT_SZ as u64);
+            let set_idx = self.win_index(wbase);
+            let tag = self.win_tag(wbase);
+            let way_opt = self.find_way(set_idx, tag);
+
+            let mut no_op = false;
+            if let Some(way) = way_opt {
+                no_op = true;
+                let mut k = 0;
+                while k < SLOTS {
+                    if self.fill_buf[k].valid {
+                        let off = pure::slot_of_key(self.fill_buf[k].key, FT_SZ as u64, SLOTS);
+                        if !self.record_agrees(
+                            self.records[set_idx][way][off],
+                            self.fill_buf[k],
+                            set_idx,
+                        ) {
+                            no_op = false;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+            }
+
+            if no_op {
+                let mut k = 0;
+                while k < SLOTS {
+                    self.fill_buf[k] = BTB_UPDATE_EMPTY;
+                    k += 1;
+                }
+                self.fill_buf_valid = false;
+            } else {
+                port_taken = true;
+                let mut needed = 0usize;
+                let mut k = 0;
+                while k < SLOTS {
+                    if self.fill_buf[k].valid {
+                        needed += self.cell_need(set_idx, way_opt, self.fill_buf[k]);
+                    }
+                    k += 1;
+                }
+
+                let way = match way_opt {
+                    None => {
+                        let mut free = self.free_slot_count(set_idx);
+                        let mut chosen = None;
+                        let mut ev = 0;
+                        while ev < WAYS {
+                            if free >= needed {
+                                break;
+                            }
+                            let v = self.lru[set_idx][WAYS - 1 - ev];
+                            self.ways[set_idx][v] = BTB_WAY_EMPTY;
+                            let mut off = 0;
+                            while off < SLOTS {
+                                self.records[set_idx][v][off] = BTB_SLOT_REC_EMPTY;
+                                off += 1;
+                            }
+                            chosen = Some(v);
+                            free = self.free_slot_count(set_idx);
+                            ev += 1;
+                        }
+                        assert!(free >= needed, "BTBBankV2: evict-to-admit failed (fill)");
+                        match chosen {
+                            Some(v) => v,
+                            None => {
+                                let mut w_pick = self.lru[set_idx][WAYS - 1];
+                                let mut w = 0;
+                                while w < WAYS {
+                                    if !self.ways[set_idx][w].valid {
+                                        w_pick = w;
+                                    }
+                                    w += 1;
+                                }
+                                w_pick
+                            }
+                        }
+                    }
+                    Some(keep_way) => {
+                        if self.free_slot_count(set_idx) < needed {
+                            let mut free = self.free_slot_count(set_idx);
+                            let mut ev = 0;
+                            while ev < WAYS {
+                                if free >= needed {
+                                    break;
+                                }
+                                let victim = self.lru[set_idx][WAYS - 1 - ev];
+                                if victim != keep_way {
+                                    self.ways[set_idx][victim] = BTB_WAY_EMPTY;
+                                    let mut off = 0;
+                                    while off < SLOTS {
+                                        self.records[set_idx][victim][off] = BTB_SLOT_REC_EMPTY;
+                                        off += 1;
+                                    }
+                                    free = self.free_slot_count(set_idx);
+                                }
+                                ev += 1;
+                            }
+                            assert!(
+                                free >= needed,
+                                "BTBBankV2: way-hit eviction failed (fill)"
+                            );
+                            self.way_hit_evictions += 1;
+                        }
+                        keep_way
+                    }
+                };
+
+                // Mark way live (destroy old cells on re-tag, ruling 1).
+                let old_way = self.ways[set_idx][way];
+                if !old_way.valid || old_way.tag != tag {
+                    let mut off = 0;
+                    while off < SLOTS {
+                        self.records[set_idx][way][off] = BTB_SLOT_REC_EMPTY;
+                        off += 1;
+                    }
+                }
+                self.ways[set_idx][way] = BTBWayV2 { valid: true, tag };
+
+                // Write all fill cells.
+                let mut k = 0;
+                while k < SLOTS {
+                    if self.fill_buf[k].valid {
+                        let inst = self.fill_buf[k];
+                        let off = pure::slot_of_key(inst.key, FT_SZ as u64, SLOTS);
+                        let old = self.records[set_idx][way][off];
+                        if !self.record_agrees(old, inst, set_idx) {
+                            let mut newrec = BTBSlotRec {
+                                valid: true,
+                                offset: off as u8,
+                                is_valid: false,
+                                slot: 0,
+                                br_type: inst.br_type,
+                                is_call: inst.is_call,
+                                is_return: inst.is_return,
+                                is_indirect: inst.is_indirect,
+                                is_uncond: inst.is_uncond,
+                            };
+                            if pure::wants_slot(
+                                newrec.br_type,
+                                newrec.is_call,
+                                newrec.is_return,
+                                newrec.is_indirect,
+                            ) {
+                                let reuse = old.valid
+                                    && old.is_valid
+                                    && pure::wants_slot(
+                                        old.br_type,
+                                        old.is_call,
+                                        old.is_return,
+                                        old.is_indirect,
+                                    );
+                                let slot = if reuse {
+                                    old.slot
+                                } else {
+                                    match self.first_free_slot(set_idx) {
+                                        Some(sl) => sl,
+                                        None => panic!(
+                                            "BTBBankV2: target-slot pool exhausted (fill)"
+                                        ),
+                                    }
+                                };
+                                newrec.slot = slot;
+                                newrec.is_valid = true;
+                                self.targets[set_idx][slot as usize] = inst.target;
+                            }
+                            self.records[set_idx][way][off] = newrec;
+                        }
+                        self.fill_buf[k] = BTB_UPDATE_EMPTY;
+                    }
+                    k += 1;
+                }
+                self.fill_buf_valid = false;
+
+                // MRU promote `way`.
+                let old_lru = self.lru[set_idx];
+                let mut pos = 0;
+                let mut m = 0;
+                while m < WAYS {
+                    if old_lru[m] == way {
+                        pos = m;
+                    }
+                    m += 1;
+                }
+                let mut row = [0usize; WAYS];
+                let mut m = 0;
+                while m < WAYS {
+                    if m == 0 {
+                        row[m] = way;
+                    } else if m <= pos {
+                        row[m] = old_lru[m - 1];
+                    } else {
+                        row[m] = old_lru[m];
+                    }
+                    m += 1;
+                }
+                self.lru[set_idx] = row;
+            }
+        }
+
+        // 3b. Install leg: group by (set_idx, tag), 1 merged window write per cycle.
+        let mut deferred = false;
+        let mut i = 0;
+        while i < BTB_V2_UPDATE_PENDING {
+            if self.install_buf[i].valid {
+                let wbase = pure::align_down(self.install_buf[i].key, FT_SZ as u64);
+                let set_idx = self.win_index(wbase);
+                let tag = self.win_tag(wbase);
+
+                // Check if `i` is the group leader (no earlier slot in same window).
+                let mut is_leader = true;
+                let mut j = 0;
+                while j < i {
+                    if self.install_buf[j].valid {
+                        let wb_j = pure::align_down(self.install_buf[j].key, FT_SZ as u64);
+                        if self.win_index(wb_j) == set_idx && self.win_tag(wb_j) == tag {
+                            is_leader = false;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+
+                if is_leader {
+                    let way_opt = self.find_way(set_idx, tag);
+
+                    // S6 pre-admission no-op: drop group if every member already agrees.
+                    let mut group_agrees = false;
+                    if let Some(way) = way_opt {
+                        group_agrees = true;
+                        let mut k = 0;
+                        while k < BTB_V2_UPDATE_PENDING {
+                            if self.install_buf[k].valid {
+                                let wb_k =
+                                    pure::align_down(self.install_buf[k].key, FT_SZ as u64);
+                                if self.win_index(wb_k) == set_idx && self.win_tag(wb_k) == tag {
+                                    let off = pure::slot_of_key(
+                                        self.install_buf[k].key,
+                                        FT_SZ as u64,
+                                        SLOTS,
+                                    );
+                                    if !self.record_agrees(
+                                        self.records[set_idx][way][off],
+                                        self.install_buf[k],
+                                        set_idx,
+                                    ) {
+                                        group_agrees = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            k += 1;
+                        }
+                    }
+
+                    if group_agrees {
+                        let mut k = 0;
+                        while k < BTB_V2_UPDATE_PENDING {
+                            if self.install_buf[k].valid {
+                                let wb_k =
+                                    pure::align_down(self.install_buf[k].key, FT_SZ as u64);
+                                if self.win_index(wb_k) == set_idx && self.win_tag(wb_k) == tag {
+                                    self.install_buf[k] = BTB_UPDATE_EMPTY;
+                                }
+                            }
+                            k += 1;
+                        }
+                    } else if port_taken {
+                        deferred = true;
+                    } else {
+                        port_taken = true;
+                        let mut needed = 0usize;
+                        let mut k = 0;
+                        while k < BTB_V2_UPDATE_PENDING {
+                            if self.install_buf[k].valid {
+                                let wb_k =
+                                    pure::align_down(self.install_buf[k].key, FT_SZ as u64);
+                                if self.win_index(wb_k) == set_idx && self.win_tag(wb_k) == tag {
+                                    needed += self.cell_need(set_idx, way_opt, self.install_buf[k]);
+                                }
+                            }
+                            k += 1;
+                        }
+
+                        let way = match way_opt {
+                            None => {
+                                let mut free = self.free_slot_count(set_idx);
+                                let mut chosen = None;
+                                let mut ev = 0;
+                                while ev < WAYS {
+                                    if free >= needed {
+                                        break;
+                                    }
+                                    let v = self.lru[set_idx][WAYS - 1 - ev];
+                                    self.ways[set_idx][v] = BTB_WAY_EMPTY;
+                                    let mut off = 0;
+                                    while off < SLOTS {
+                                        self.records[set_idx][v][off] = BTB_SLOT_REC_EMPTY;
+                                        off += 1;
+                                    }
+                                    chosen = Some(v);
+                                    free = self.free_slot_count(set_idx);
+                                    ev += 1;
+                                }
+                                assert!(
+                                    free >= needed,
+                                    "BTBBankV2: evict-to-admit failed (install)"
+                                );
+                                match chosen {
+                                    Some(v) => v,
+                                    None => {
+                                        let mut w_pick = self.lru[set_idx][WAYS - 1];
+                                        let mut w = 0;
+                                        while w < WAYS {
+                                            if !self.ways[set_idx][w].valid {
+                                                w_pick = w;
+                                            }
+                                            w += 1;
+                                        }
+                                        w_pick
+                                    }
+                                }
+                            }
+                            Some(keep_way) => {
+                                if self.free_slot_count(set_idx) < needed {
+                                    let mut free = self.free_slot_count(set_idx);
+                                    let mut ev = 0;
+                                    while ev < WAYS {
+                                        if free >= needed {
+                                            break;
+                                        }
+                                        let victim = self.lru[set_idx][WAYS - 1 - ev];
+                                        if victim != keep_way {
+                                            self.ways[set_idx][victim] = BTB_WAY_EMPTY;
+                                            let mut off = 0;
+                                            while off < SLOTS {
+                                                self.records[set_idx][victim][off] =
+                                                    BTB_SLOT_REC_EMPTY;
+                                                off += 1;
+                                            }
+                                            free = self.free_slot_count(set_idx);
+                                        }
+                                        ev += 1;
+                                    }
+                                    assert!(
+                                        free >= needed,
+                                        "BTBBankV2: way-hit eviction failed (install)"
+                                    );
+                                    self.way_hit_evictions += 1;
+                                }
+                                keep_way
+                            }
+                        };
+
+                        // Mark way live (destroy old cells on re-tag, ruling 1).
+                        let old_way = self.ways[set_idx][way];
+                        if !old_way.valid || old_way.tag != tag {
+                            let mut off = 0;
+                            while off < SLOTS {
+                                self.records[set_idx][way][off] = BTB_SLOT_REC_EMPTY;
+                                off += 1;
+                            }
+                        }
+                        self.ways[set_idx][way] = BTBWayV2 { valid: true, tag };
+
+                        // Write all members of this window group and clear their slots.
+                        let mut k = 0;
+                        while k < BTB_V2_UPDATE_PENDING {
+                            if self.install_buf[k].valid {
+                                let inst = self.install_buf[k];
+                                let wb_k = pure::align_down(inst.key, FT_SZ as u64);
+                                if self.win_index(wb_k) == set_idx && self.win_tag(wb_k) == tag {
+                                    let off = pure::slot_of_key(inst.key, FT_SZ as u64, SLOTS);
+                                    let old = self.records[set_idx][way][off];
+                                    if !self.record_agrees(old, inst, set_idx) {
+                                        let mut newrec = BTBSlotRec {
+                                            valid: true,
+                                            offset: off as u8,
+                                            is_valid: false,
+                                            slot: 0,
+                                            br_type: inst.br_type,
+                                            is_call: inst.is_call,
+                                            is_return: inst.is_return,
+                                            is_indirect: inst.is_indirect,
+                                            is_uncond: inst.is_uncond,
+                                        };
+                                        if pure::wants_slot(
+                                            newrec.br_type,
+                                            newrec.is_call,
+                                            newrec.is_return,
+                                            newrec.is_indirect,
+                                        ) {
+                                            let reuse = old.valid
+                                                && old.is_valid
+                                                && pure::wants_slot(
+                                                    old.br_type,
+                                                    old.is_call,
+                                                    old.is_return,
+                                                    old.is_indirect,
+                                                );
+                                            let slot = if reuse {
+                                                old.slot
+                                            } else {
+                                                match self.first_free_slot(set_idx) {
+                                                    Some(sl) => sl,
+                                                    None => panic!(
+                                                        "BTBBankV2: target-slot pool exhausted"
+                                                    ),
+                                                }
+                                            };
+                                            newrec.slot = slot;
+                                            newrec.is_valid = true;
+                                            self.targets[set_idx][slot as usize] = inst.target;
+                                        }
+                                        self.records[set_idx][way][off] = newrec;
+                                    }
+                                    self.install_buf[k] = BTB_UPDATE_EMPTY;
+                                }
+                            }
+                            k += 1;
+                        }
+
+                        // MRU promote `way`.
+                        let old_lru = self.lru[set_idx];
+                        let mut pos = 0;
+                        let mut m = 0;
+                        while m < WAYS {
+                            if old_lru[m] == way {
+                                pos = m;
+                            }
+                            m += 1;
+                        }
+                        let mut row = [0usize; WAYS];
+                        let mut m = 0;
+                        while m < WAYS {
+                            if m == 0 {
+                                row[m] = way;
+                            } else if m <= pos {
+                                row[m] = old_lru[m - 1];
+                            } else {
+                                row[m] = old_lru[m];
+                            }
+                            m += 1;
+                        }
+                        self.lru[set_idx] = row;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if deferred {
+            self.port_defer_cycles += 1;
+        }
+
+        // Update install_buf_count for update_req.rdy().
+        let mut cnt = 0usize;
+        let mut i = 0;
+        while i < BTB_V2_UPDATE_PENDING {
+            if self.install_buf[i].valid {
+                cnt += 1;
+            }
+            i += 1;
+        }
+        self.install_buf_count = cnt;
+
+        // 4. Apply read MRU promotion AFTER the write pass.
+        if let Some((set_idx, way)) = self.pending_mru.try_consume() {
+            let old_lru = self.lru[set_idx];
+            let mut pos = 0;
+            let mut m = 0;
+            while m < WAYS {
+                if old_lru[m] == way {
+                    pos = m;
+                }
+                m += 1;
+            }
+            let mut row = [0usize; WAYS];
+            let mut m = 0;
+            while m < WAYS {
+                if m == 0 {
+                    row[m] = way;
+                } else if m <= pos {
+                    row[m] = old_lru[m - 1];
+                } else {
+                    row[m] = old_lru[m];
+                }
+                m += 1;
+            }
+            self.lru[set_idx] = row;
+        }
+    }
+}

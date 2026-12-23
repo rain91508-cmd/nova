@@ -1,12 +1,20 @@
 //! The CL model: one module per converted source block, flat.
 
+pub mod bimodal_v2;
+pub mod btb_bank_v2;
+pub mod btb_v2;
 pub mod csr_file;
 pub mod dtlb_probe;
 pub mod free_list;
+pub mod ftq;
+pub mod gshare_v2;
+pub mod indirect_pred;
 pub mod params;
 pub mod phys_reg_file;
+pub mod ras;
 pub mod scoreboard;
 pub mod storage_manager;
 pub mod store_set;
+pub mod tage_v2;
 pub mod types;
 pub mod write_back;
