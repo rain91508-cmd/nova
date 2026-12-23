@@ -19,6 +19,7 @@ pub mod l1dcache;
 pub mod mem_iq;
 pub mod params;
 pub mod phys_reg_file;
+pub mod pl2_cache;
 pub mod ras;
 pub mod read_operand;
 pub mod rename_map;

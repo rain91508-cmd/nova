@@ -2279,3 +2279,49 @@ impl Default for PL2RefillPush {
         PL2_REFILL_PUSH_EMPTY
     }
 }
+
+// ---- PL2 <-> Memory interface structs (pl2_cache_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PL2MemReq {
+    pub paddr: u64,
+    pub size: u8,
+    pub is_write: bool,
+    pub data: CacheLineBytes,
+    pub id: u16,
+    pub memory_type: u8,
+}
+
+pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
+    paddr: 0,
+    size: 64,
+    is_write: false,
+    data: CACHE_LINE_ZERO,
+    id: 0,
+    memory_type: MEM_TYPE_CACHEABLE,
+};
+
+impl Default for PL2MemReq {
+    fn default() -> Self {
+        PL2_MEM_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PL2MemResp {
+    pub id: u16,
+    pub data: CacheLineBytes,
+    pub error: bool,
+}
+
+pub const PL2_MEM_RESP_EMPTY: PL2MemResp = PL2MemResp {
+    id: 0,
+    data: CACHE_LINE_ZERO,
+    error: false,
+};
+
+impl Default for PL2MemResp {
+    fn default() -> Self {
+        PL2_MEM_RESP_EMPTY
+    }
+}

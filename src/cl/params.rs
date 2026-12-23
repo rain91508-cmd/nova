@@ -234,3 +234,6 @@ pub const CLUSTER_BASE_MEM: usize = 24;
 pub const CLUSTER_BASE_BRANCH: usize = 36;
 pub const CLUSTER_BASE_FLOAT: usize = 44;
 pub const CLUSTER_BASE_VECTOR: usize = 56;
+
+pub const L1_HIT_LAT: usize = 3;
+pub const L2_HIT_LAT: usize = 10;
