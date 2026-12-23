@@ -1,0 +1,708 @@
+//! DispatchCL: IEW Dispatch stage, converted from `dispatch_cl.py`.
+//!
+//! Architecture & invariants:
+//! - Receives renamed bundles via `rename_to_iew` (`vis = bypass`), maintains
+//!   per-thread fixed-capacity FIFOs (`FIFO_CAP = 2 * RENAME_W`) and 4-state
+//!   FSMs (`FSM_IDLE` / `FSM_RUNNING` / `FSM_BLOCKED` / `FSM_SQUASHING`).
+//! - P7-D4 position-domain squash drain (`ic_squash`): keeps entries with
+//!   `alloc_no <= boundary_pos` (in-ROB correct-path) and drops younger entries.
+//! - Round-robin thread selection with check-before-insert:
+//!   * Per-cluster IQ free-count query (`iq_free_count[cluster]`) minus
+//!     in-batch reservations (`MemIQ` stores cost 2 slots, all others cost 1).
+//!   * ADR-0041 FENCE (`SystemFence` / `SystemFenceI`) and plain-acquire-load
+//!     SQ barrier placeholder allocation.
+//!   * P5 malformed `mem_size` gate (`!(1|2|4|8|64)`) stamps illegal-instruction
+//!     fault (`mcause = 2`, `fault_addr = static_opcode`) and skips LSQ insert.
+//! - ADR-0033 batched per-cluster `iq_dispatch`, intra-batch shadow map for
+//!   same-cycle producer resolution, `sb_get_producer` / `sb_set_producer`,
+//!   and per-source `iq_set_dependency`.
+//! - W4 `up_bc_contribute` reports `iew_block` / `iew_unblock`.
+
+use crate::cl::params::{
+    CLUSTER_MEM, MAX_DEST_REGS, MAX_SRC_REGS, MAX_THREADS, MAX_WIDTH, NUM_CLUSTERS,
+};
+use crate::cl::types::{
+    DispatchBackwardContrib, DispatchSquashReq, IQDepReq, IQDispatchBatchReq, IQDispatchBatchResp,
+    LSQInsertLoadReq, LSQInsertStoreReq, RenameInstRecord, RenameToIEWReq,
+    IQ_DISPATCH_BATCH_REQ_EMPTY, IQ_DISPATCH_REQ_EMPTY, RENAME_INST_RECORD_EMPTY,
+};
+use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
+
+pub const FSM_IDLE: u8 = 0;
+pub const FSM_RUNNING: u8 = 1;
+pub const FSM_BLOCKED: u8 = 2;
+pub const FSM_SQUASHING: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct DispatchStepDelta<const NT: usize, const W: usize> {
+    pushed_count: usize,
+    pushed_insts: [RenameInstRecord; W],
+    pushed_tids: [usize; W],
+    drain_all: [bool; NT],
+    drain_seqnum: [u64; NT],
+    drain_pos: [i64; NT],
+    pops: [usize; NT],
+    fsm_next: [Option<u8>; NT],
+    next_rr_tid: usize,
+}
+
+#[ratchet::cl_pure]
+pub mod pure {
+    use crate::cl::params::{
+        CLUSTER_BASE_BRANCH, CLUSTER_BASE_FLOAT, CLUSTER_BASE_INT, CLUSTER_BASE_MEM,
+        CLUSTER_BASE_VECTOR, CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM,
+        CLUSTER_VECTOR, MAX_DEST_REGS, MAX_SRC_REGS,
+    };
+    use crate::cl::types::{
+        IQDispatchReq, InstCategory, InstSnapshot, RenameInstRecord, FAULT_ILLEGAL_INSTRUCTION,
+        INST_SNAPSHOT_EMPTY, IQ_DISPATCH_REQ_EMPTY,
+    };
+
+    pub fn cluster_for_category(cat: InstCategory) -> usize {
+        match cat {
+            InstCategory::Branch
+            | InstCategory::JumpJal
+            | InstCategory::JumpJalr
+            | InstCategory::JumpCj
+            | InstCategory::JumpCjr
+            | InstCategory::SystemPriv => CLUSTER_BRANCH,
+            InstCategory::FpuRr
+            | InstCategory::FpuRi
+            | InstCategory::FpuFma
+            | InstCategory::FpuCompare
+            | InstCategory::FpuFloatToInt
+            | InstCategory::FpuIntToFloat
+            | InstCategory::FpuFli => CLUSTER_FLOAT,
+            InstCategory::VecAluVv | InstCategory::VecExtractToScalar => CLUSTER_VECTOR,
+            InstCategory::LsuIntLoad
+            | InstCategory::LsuIntStore
+            | InstCategory::LsuFloatLoad
+            | InstCategory::LsuFloatStore
+            | InstCategory::LsuAtomic
+            | InstCategory::LsuLrSc
+            | InstCategory::VecLsuUnitStrideLoad
+            | InstCategory::VecLsuUnitStrideStore => CLUSTER_MEM,
+            _ => CLUSTER_INT,
+        }
+    }
+
+    pub fn cluster_base(cluster_id: usize) -> usize {
+        if cluster_id == CLUSTER_INT {
+            CLUSTER_BASE_INT
+        } else if cluster_id == CLUSTER_FLOAT {
+            CLUSTER_BASE_FLOAT
+        } else if cluster_id == CLUSTER_BRANCH {
+            CLUSTER_BASE_BRANCH
+        } else if cluster_id == CLUSTER_VECTOR {
+            CLUSTER_BASE_VECTOR
+        } else if cluster_id == CLUSTER_MEM {
+            CLUSTER_BASE_MEM
+        } else {
+            CLUSTER_BASE_INT
+        }
+    }
+
+    pub fn is_fence_category(cat: InstCategory) -> bool {
+        cat == InstCategory::SystemFence || cat == InstCategory::SystemFenceI
+    }
+
+    pub fn is_valid_mem_size(sz: u8) -> bool {
+        sz == 1 || sz == 2 || sz == 4 || sz == 8 || sz == 64
+    }
+
+    /// Build `IQDispatchReq` from `RenameInstRecord` (applying P5 malformed `mem_size` gate).
+    pub fn build_iq_req(rec: RenameInstRecord) -> (IQDispatchReq, bool) {
+        let malformed = (rec.is_load || rec.is_store) && !is_valid_mem_size(rec.mem_size);
+        let mut inst: InstSnapshot = INST_SNAPSHOT_EMPTY;
+        inst.category = rec.category;
+        inst.special_class = rec.special_class;
+        inst.mach_inst = rec.static_opcode;
+        inst.is_acquire = rec.is_acquire;
+        inst.is_atomic = rec.is_atomic;
+        inst.is_control = rec.is_control;
+        inst.is_floating = rec.is_floating;
+        inst.is_lr = rec.is_lr;
+        inst.is_non_speculative = rec.is_non_speculative;
+        inst.is_release = rec.is_release;
+        inst.is_sc = rec.is_sc;
+        inst.seqnum = rec.seqnum;
+        inst.tid = rec.tid;
+        inst.rob_idx = rec.rob_idx;
+        inst.alloc_no = rec.alloc_no;
+        inst.phys_src_reg = rec.phys_src_reg;
+        inst.phys_dest_reg = rec.phys_dest_reg;
+        inst.phys_mask_reg = rec.phys_mask_reg;
+        if rec.num_dests > 0 {
+            inst.phys_old_dest_reg = rec.phys_old_dest_reg[0];
+        }
+        inst.num_src_regs = if rec.num_srcs > MAX_SRC_REGS {
+            MAX_SRC_REGS
+        } else {
+            rec.num_srcs
+        };
+        inst.num_dest_regs = if rec.num_dests > MAX_DEST_REGS {
+            MAX_DEST_REGS
+        } else {
+            rec.num_dests
+        };
+        inst.pc = rec.pc;
+        let sz_u64 = if rec.inst_size == 0 {
+            4u64
+        } else {
+            rec.inst_size as u64
+        };
+        inst.npc = rec.pc.wrapping_add(sz_u64);
+        inst.pred_target = if rec.pred_pc != 0 {
+            rec.pred_pc
+        } else {
+            inst.npc
+        };
+        if rec.fault != 0 {
+            inst.fault = rec.fault;
+            inst.fault_addr = rec.fault_addr;
+            inst.fault_addr2 = rec.fault_addr2;
+            inst.fault_inst = rec.fault_inst;
+        } else if malformed {
+            inst.fault = FAULT_ILLEGAL_INSTRUCTION;
+            inst.fault_addr = rec.static_opcode as u64;
+        }
+
+        let mut req = IQ_DISPATCH_REQ_EMPTY;
+        req.inst = inst;
+        req.num_src_regs = inst.num_src_regs;
+        req.num_dest_regs = inst.num_dest_regs;
+        req.phys_src_reg = rec.phys_src_reg;
+        req.phys_dest_reg = rec.phys_dest_reg;
+        req.ready_src_idx = rec.src_ready;
+        req.is_load = rec.is_load;
+        req.is_store = rec.is_store;
+        req.is_atomic = rec.is_atomic;
+        req.is_sc = rec.is_sc;
+        req.is_non_speculative = rec.is_non_speculative;
+        req.sre_id = rec.sre_id;
+        (req, malformed)
+    }
+}
+
+#[cl_component]
+pub struct DispatchCL<
+    const NT: usize = MAX_THREADS,
+    const W: usize = MAX_WIDTH,
+    const FIFO_CAP: usize = { 2 * MAX_WIDTH },
+> {
+    // Per-thread dispatch FIFOs + FSM + squash boundary + RR pointer.
+    #[state(default = [[RENAME_INST_RECORD_EMPTY; FIFO_CAP]; NT])]
+    pub state_fifos: [[RenameInstRecord; FIFO_CAP]; NT],
+    #[state(default = [0; NT])]
+    pub state_fifo_len: [usize; NT],
+    #[state(default = [FSM_RUNNING; NT])]
+    pub state_fsm: [u8; NT],
+    #[state(default = [0; NT])]
+    pub state_squash_boundary: [u64; NT],
+    #[state(default = 0)]
+    pub state_rr_tid: usize,
+    #[state(default = [false; NT])]
+    pub state_was_blocked: [bool; NT],
+
+    // Layer 1 inputs (`vis = bypass` for same-cycle dispatch visibility).
+    #[pending(vis = bypass)]
+    pending_rename_req: Pending<RenameToIEWReq>,
+    #[pending(vis = bypass)]
+    pending_squash: PendingBatch<DispatchSquashReq, NT>,
+
+    // Layer 2-4 -> Layer 5 delta.
+    #[pending]
+    next_step: Pending<DispatchStepDelta<NT, W>>,
+
+    // Caller ports wired by IEWCL or testbench.
+    #[caller]
+    pub iq_dispatch: [Caller<IQDispatchBatchReq, IQDispatchBatchResp>; NUM_CLUSTERS],
+    #[caller]
+    pub iq_free_count: [Caller<(), usize>; NUM_CLUSTERS],
+    #[caller]
+    pub lsq_insert_load: Caller<LSQInsertLoadReq, usize>,
+    #[caller]
+    pub lsq_insert_store: Caller<LSQInsertStoreReq, usize>,
+    #[caller]
+    pub sb_set_producer: Caller<(usize, usize), ()>,
+    #[caller]
+    pub sb_get_producer: Caller<usize, (bool, usize)>,
+    #[caller]
+    pub iq_set_dependency: Caller<IQDepReq, ()>,
+    #[caller]
+    pub bc_contribution: Caller<DispatchBackwardContrib<NT>, ()>,
+}
+
+impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, FIFO_CAP> {
+    pub fn construct() -> Self {
+        assert!(NT >= 1 && W >= 1 && W <= MAX_WIDTH);
+        assert!(
+            FIFO_CAP >= 2 * W,
+            "DispatchCL: FIFO_CAP ({FIFO_CAP}) must be >= 2 * W ({})",
+            2 * W
+        );
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, FIFO_CAP> {
+    fn rename_space_ok(&self) -> bool {
+        let mut tid = 0;
+        while tid < NT {
+            if self.state_fifo_len[tid].wrapping_add(W) > FIFO_CAP {
+                return false;
+            }
+            tid += 1;
+        }
+        true
+    }
+
+    #[callee(rdy = !self.pending_rename_req.valid() && self.rename_space_ok(), vis = bypass)]
+    pub fn rename_to_iew(&mut self, req: RenameToIEWReq) {
+        self.pending_rename_req.set(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn ic_squash(&mut self, req: DispatchSquashReq) {
+        if req.tid < NT {
+            self.pending_squash.push(req);
+        }
+    }
+
+    /// Main dispatch step: accept rename bundle, apply P7-D4 squash filter,
+    /// round-robin select, LSQ insert, per-cluster batched `iq_dispatch`,
+    /// and ADR-0033 producer/dependency wiring.
+    #[once]
+    pub fn up_process(&mut self) {
+        // 1. Consume same-cycle rename bundle into pushed buffer.
+        let mut pushed_count = 0usize;
+        let mut pushed_insts = [RENAME_INST_RECORD_EMPTY; W];
+        let mut pushed_tids = [0usize; W];
+        if let Some(req) = self.pending_rename_req.try_consume() {
+            let mut i = 0;
+            while i < W && i < req.size {
+                if req.valid[i] {
+                    let rec = req.insts[i];
+                    if rec.tid < NT {
+                        pushed_insts[pushed_count] = rec;
+                        pushed_tids[pushed_count] = rec.tid;
+                        pushed_count = pushed_count.wrapping_add(1);
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        // 2. Consume same-cycle squashes (P7-D4 position-domain drain).
+        let mut drain_all = [false; NT];
+        let mut drain_seqnum = [0u64; NT];
+        let mut drain_pos = [0i64; NT];
+        let mut fsm_next: [Option<u8>; NT] = [None; NT];
+        for sq in self.pending_squash.drain() {
+            if sq.seqnum > 0 {
+                drain_all[sq.tid] = true;
+                drain_seqnum[sq.tid] = sq.seqnum;
+                drain_pos[sq.tid] = sq.boundary_pos;
+                fsm_next[sq.tid] = Some(FSM_RUNNING);
+            }
+        }
+
+        // 3. Build per-thread dispatch views (state_fifos + pushed, P7-D4 filtered).
+        let mut views = [[RENAME_INST_RECORD_EMPTY; W]; NT];
+        let mut view_counts = [0usize; NT];
+        let mut tid = 0;
+        while tid < NT {
+            let mut cnt = 0usize;
+            let mut ei = 0;
+            while ei < self.state_fifo_len[tid] && cnt < W {
+                let entry = self.state_fifos[tid][ei];
+                if !drain_all[tid] || entry.alloc_no <= drain_pos[tid] {
+                    views[tid][cnt] = entry;
+                    cnt = cnt.wrapping_add(1);
+                }
+                ei += 1;
+            }
+            let mut pi = 0;
+            while pi < pushed_count && cnt < W {
+                if pushed_tids[pi] == tid {
+                    let entry = pushed_insts[pi];
+                    if !drain_all[tid] || entry.alloc_no <= drain_pos[tid] {
+                        views[tid][cnt] = entry;
+                        cnt = cnt.wrapping_add(1);
+                    }
+                }
+                pi += 1;
+            }
+            view_counts[tid] = cnt;
+            tid += 1;
+        }
+
+        // 4. Phase A: round-robin collect dispatchable instructions + LSQ inserts.
+        let mut batch_cluster_slots = [0usize; NUM_CLUSTERS];
+        let mut pops = [0usize; NT];
+        let mut dispatched_count = 0usize;
+        let start_tid = self.state_rr_tid;
+
+        let mut batch_tids = [0usize; W];
+        let mut batch_clusters = [0usize; W];
+        let mut batch_reqs = [IQ_DISPATCH_REQ_EMPTY; W];
+        let mut batch_count = 0usize;
+
+        let mut offset = 0;
+        while offset < NT && dispatched_count < W {
+            let cur_tid = start_tid.wrapping_add(offset) % NT;
+            let cur_fsm = self.state_fsm[cur_tid];
+            if cur_fsm != FSM_IDLE && cur_fsm != FSM_SQUASHING && view_counts[cur_tid] > 0 {
+                let mut vidx = 0;
+                while vidx < view_counts[cur_tid] && dispatched_count < W {
+                    let rec = views[cur_tid][vidx];
+                    let (mut iq_req, malformed) = pure::build_iq_req(rec);
+                    let is_fence = pure::is_fence_category(rec.category);
+                    let is_aq_plain_load = rec.is_load && !rec.is_store && rec.is_acquire;
+
+                    let load_blocked = rec.is_load && !self.lsq_insert_load.rdy();
+                    let store_blocked =
+                        (rec.is_store || is_fence || is_aq_plain_load)
+                            && !self.lsq_insert_store.rdy();
+
+                    let cid = pure::cluster_for_category(rec.category);
+                    let target_free = self.iq_free_count[cid].call(());
+                    let slot_cost = if cid == CLUSTER_MEM && rec.is_store {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                    let avail = target_free.saturating_sub(batch_cluster_slots[cid]);
+                    let iq_blocked = avail < slot_cost || !self.iq_dispatch[cid].rdy();
+
+                    if load_blocked || store_blocked || iq_blocked {
+                        if cur_fsm == FSM_RUNNING {
+                            fsm_next[cur_tid] = Some(FSM_BLOCKED);
+                        }
+                        break;
+                    }
+                    if cur_fsm == FSM_BLOCKED {
+                        fsm_next[cur_tid] = Some(FSM_RUNNING);
+                    }
+
+                    batch_cluster_slots[cid] = batch_cluster_slots[cid].wrapping_add(slot_cost);
+
+                    // LSQ inserts (store first so AMO can carry sq_idx into LQ).
+                    let mut sq_idx_opt: Option<usize> = None;
+                    if rec.is_store && !malformed {
+                        let dest_valid = rec.num_dests > 0 && rec.is_sc;
+                        let dest_phys = if dest_valid {
+                            rec.phys_dest_reg[0].flat_index
+                        } else {
+                            0
+                        };
+                        let sidx = self.lsq_insert_store.call(LSQInsertStoreReq {
+                            seqnum: rec.seqnum,
+                            tid: cur_tid,
+                            pc: rec.pc,
+                            rob_idx: rec.rob_idx,
+                            alloc_no: rec.alloc_no,
+                            dispatch_slot: vidx,
+                            is_atomic: rec.is_atomic,
+                            mem_size: rec.mem_size,
+                            is_sc: rec.is_sc,
+                            is_release: rec.is_release,
+                            barrier: rec.is_release || rec.is_acquire,
+                            is_fence_store: false,
+                            cache_maintenance: rec.cbo_type != 0,
+                            cbo_type: rec.cbo_type,
+                            force_virt: rec.force_virt,
+                            dest_phys_reg: dest_phys,
+                            dest_valid,
+                            amo_op: rec.amo_op,
+                        });
+                        sq_idx_opt = Some(sidx);
+                        iq_req.sq_idx = Some(sidx);
+                    }
+                    if is_fence {
+                        let sidx = self.lsq_insert_store.call(LSQInsertStoreReq {
+                            seqnum: rec.seqnum,
+                            tid: cur_tid,
+                            pc: rec.pc,
+                            rob_idx: rec.rob_idx,
+                            alloc_no: rec.alloc_no,
+                            dispatch_slot: vidx,
+                            is_atomic: false,
+                            mem_size: 0,
+                            is_sc: false,
+                            is_release: false,
+                            barrier: true,
+                            is_fence_store: true,
+                            cache_maintenance: false,
+                            cbo_type: 0,
+                            force_virt: false,
+                            dest_phys_reg: 0,
+                            dest_valid: false,
+                            amo_op: 0,
+                        });
+                        sq_idx_opt = Some(sidx);
+                        iq_req.sq_idx = Some(sidx);
+                    }
+                    if rec.is_load && !malformed {
+                        let dest_valid = rec.num_dests > 0;
+                        let dest_phys = if dest_valid {
+                            rec.phys_dest_reg[0].flat_index
+                        } else {
+                            0
+                        };
+                        let mut load_sq_idx = sq_idx_opt;
+                        if is_aq_plain_load {
+                            let ps = self.lsq_insert_store.call(LSQInsertStoreReq {
+                                seqnum: rec.seqnum,
+                                tid: cur_tid,
+                                pc: rec.pc,
+                                rob_idx: rec.rob_idx,
+                                alloc_no: rec.alloc_no,
+                                dispatch_slot: vidx,
+                                is_atomic: false,
+                                mem_size: 0,
+                                is_sc: false,
+                                is_release: false,
+                                barrier: true,
+                                is_fence_store: true,
+                                cache_maintenance: false,
+                                cbo_type: 0,
+                                force_virt: false,
+                                dest_phys_reg: 0,
+                                dest_valid: false,
+                                amo_op: 0,
+                            });
+                            load_sq_idx = Some(ps);
+                        }
+                        let lidx = self.lsq_insert_load.call(LSQInsertLoadReq {
+                            seqnum: rec.seqnum,
+                            tid: cur_tid,
+                            pc: rec.pc,
+                            rob_idx: rec.rob_idx,
+                            alloc_no: rec.alloc_no,
+                            dispatch_slot: vidx,
+                            sre_id: rec.sre_id,
+                            mem_size: rec.mem_size,
+                            is_lr: rec.is_lr,
+                            is_atomic: rec.is_atomic,
+                            dest_phys_reg: dest_phys,
+                            dest_valid,
+                            is_signed: rec.is_signed,
+                            is_acquire: rec.is_acquire,
+                            sq_idx: load_sq_idx,
+                            force_virt: rec.force_virt,
+                        });
+                        iq_req.lq_idx = Some(lidx);
+                    }
+
+                    batch_tids[batch_count] = cur_tid;
+                    batch_clusters[batch_count] = cid;
+                    batch_reqs[batch_count] = iq_req;
+                    batch_count = batch_count.wrapping_add(1);
+                    pops[cur_tid] = pops[cur_tid].wrapping_add(1);
+                    dispatched_count = dispatched_count.wrapping_add(1);
+                    vidx += 1;
+                }
+            }
+            offset += 1;
+        }
+
+        // 5. Phase B: per-cluster batched iq_dispatch + ADR-0033 producer/dependency wiring.
+        if batch_count > 0 {
+            let mut local_indices: [Option<usize>; W] = [None; W];
+
+            // Dispatch one batch per non-empty cluster (deterministic cluster order 0..5).
+            let mut cid = 0;
+            while cid < NUM_CLUSTERS {
+                let mut cbatch = IQ_DISPATCH_BATCH_REQ_EMPTY;
+                let mut orig_map = [0usize; MAX_WIDTH];
+                let mut bi = 0;
+                while bi < batch_count {
+                    if batch_clusters[bi] == cid {
+                        cbatch.reqs[cbatch.count] = batch_reqs[bi];
+                        orig_map[cbatch.count] = bi;
+                        cbatch.count = cbatch.count.wrapping_add(1);
+                    }
+                    bi += 1;
+                }
+                if cbatch.count > 0 {
+                    let cresp = self.iq_dispatch[cid].call(cbatch);
+                    let mut ri = 0;
+                    while ri < cresp.count && ri < cbatch.count {
+                        local_indices[orig_map[ri]] = Some(cresp.indices[ri]);
+                        ri += 1;
+                    }
+                }
+                cid += 1;
+            }
+
+            // Intra-batch shadow: small CAM of (dest_flat, producer_gid) written this cycle.
+            let mut sh_flat = [0usize; MAX_WIDTH * MAX_DEST_REGS];
+            let mut sh_gid = [0usize; MAX_WIDTH * MAX_DEST_REGS];
+            let mut sh_len = 0usize;
+
+            let mut bi = 0;
+            while bi < batch_count {
+                let cur_tid = batch_tids[bi];
+                let cid = batch_clusters[bi];
+                let req = batch_reqs[bi];
+                if let Some(lidx) = local_indices[bi] {
+                    let my_gid = pure::cluster_base(cid).wrapping_add(lidx);
+
+                    // Resolve not-ready sources: intra-batch shadow first (latest wins),
+                    // then sb_get_producer.
+                    let mut s_idx = 0;
+                    while s_idx < req.num_src_regs && s_idx < MAX_SRC_REGS {
+                        if !req.ready_src_idx[s_idx] {
+                            let src_flat = req.phys_src_reg[s_idx].flat_index;
+                            let mut shadow_hit: Option<usize> = None;
+                            let mut sk = sh_len;
+                            while sk > 0 {
+                                sk -= 1;
+                                if sh_flat[sk] == src_flat {
+                                    shadow_hit = Some(sh_gid[sk]);
+                                    break;
+                                }
+                            }
+                            if let Some(pgid) = shadow_hit {
+                                self.iq_set_dependency.call(IQDepReq {
+                                    producer_gid: pgid,
+                                    consumer_gid: my_gid,
+                                    src_idx: s_idx,
+                                });
+                            } else {
+                                let (ready, pgid) = self.sb_get_producer.call(src_flat);
+                                if !ready {
+                                    self.iq_set_dependency.call(IQDepReq {
+                                        producer_gid: pgid,
+                                        consumer_gid: my_gid,
+                                        src_idx: s_idx,
+                                    });
+                                }
+                            }
+                        }
+                        s_idx += 1;
+                    }
+
+                    // Register dest regs on Scoreboard + intra-batch shadow.
+                    let mut d_idx = 0;
+                    while d_idx < req.num_dest_regs && d_idx < MAX_DEST_REGS {
+                        let dest_flat = req.phys_dest_reg[d_idx].flat_index;
+                        self.sb_set_producer.call((dest_flat, my_gid));
+                        if sh_len < MAX_WIDTH * MAX_DEST_REGS {
+                            sh_flat[sh_len] = dest_flat;
+                            sh_gid[sh_len] = my_gid;
+                            sh_len = sh_len.wrapping_add(1);
+                        }
+                        d_idx += 1;
+                    }
+                } else {
+                    // Safety net: un-pop so instruction retries next cycle.
+                    pops[cur_tid] = pops[cur_tid].saturating_sub(1);
+                    fsm_next[cur_tid] = Some(FSM_BLOCKED);
+                }
+                bi += 1;
+            }
+        }
+
+        let next_rr_tid = start_tid.wrapping_add(1) % NT;
+        self.next_step.set(DispatchStepDelta {
+            pushed_count,
+            pushed_insts,
+            pushed_tids,
+            drain_all,
+            drain_seqnum,
+            drain_pos,
+            pops,
+            fsm_next,
+            next_rr_tid,
+        });
+    }
+
+    /// W4 backward-bus contribution: `iew_block` / `iew_unblock`.
+    #[once]
+    pub fn up_bc_contribute(&mut self) {
+        let mut block = [false; NT];
+        let mut unblock = [false; NT];
+        let mut tid = 0;
+        while tid < NT {
+            let fifo_full = self.state_fifo_len[tid].wrapping_add(W) > FIFO_CAP;
+            block[tid] = fifo_full;
+            unblock[tid] = self.state_was_blocked[tid] && !fifo_full;
+            tid += 1;
+        }
+        self.bc_contribution.call(DispatchBackwardContrib {
+            iew_block: block,
+            iew_unblock: unblock,
+        });
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        // 0. Snapshot state_was_blocked BEFORE push/pop (W4).
+        let mut t0 = 0;
+        while t0 < NT {
+            self.state_was_blocked[t0] = self.state_fifo_len[t0].wrapping_add(W) > FIFO_CAP;
+            t0 += 1;
+        }
+
+        if let Some(d) = self.next_step.try_consume() {
+            // 1. Append pushed rename entries to per-thread FIFOs.
+            let mut pi = 0;
+            while pi < d.pushed_count {
+                let tid = d.pushed_tids[pi];
+                let len = self.state_fifo_len[tid];
+                if len < FIFO_CAP {
+                    self.state_fifos[tid][len] = d.pushed_insts[pi];
+                    self.state_fifo_len[tid] = len.wrapping_add(1);
+                }
+                pi += 1;
+            }
+
+            // 2. Apply P7-D4 drain, pops, and FSM updates per thread.
+            let mut tid = 0;
+            while tid < NT {
+                if d.drain_all[tid] {
+                    let mut kept = [RENAME_INST_RECORD_EMPTY; FIFO_CAP];
+                    let mut klen = 0usize;
+                    let mut ei = 0;
+                    while ei < self.state_fifo_len[tid] {
+                        let e = self.state_fifos[tid][ei];
+                        if e.alloc_no <= d.drain_pos[tid] {
+                            kept[klen] = e;
+                            klen = klen.wrapping_add(1);
+                        }
+                        ei += 1;
+                    }
+                    self.state_fifos[tid] = kept;
+                    self.state_fifo_len[tid] = klen;
+                    self.state_squash_boundary[tid] = d.drain_seqnum[tid];
+                }
+
+                let pop_n = d.pops[tid];
+                if pop_n > 0 {
+                    let cur_len = self.state_fifo_len[tid];
+                    if pop_n >= cur_len {
+                        self.state_fifo_len[tid] = 0;
+                    } else {
+                        let new_len = cur_len.wrapping_sub(pop_n);
+                        let mut k = 0;
+                        while k < new_len {
+                            self.state_fifos[tid][k] = self.state_fifos[tid][k.wrapping_add(pop_n)];
+                            k += 1;
+                        }
+                        self.state_fifo_len[tid] = new_len;
+                    }
+                }
+
+                if let Some(nf) = d.fsm_next[tid] {
+                    self.state_fsm[tid] = nf;
+                }
+                tid += 1;
+            }
+
+            self.state_rr_tid = d.next_rr_tid;
+        }
+    }
+}

@@ -1967,3 +1967,188 @@ impl<const NT: usize> Default for IQBackwardContrib<NT> {
         }
     }
 }
+
+// ---- Dispatch / Rename->IEW / LSQ insert structs (rename_types.py, rename_iew_ifc.py, dispatch_cl.py) ----
+
+pub const FAULT_ILLEGAL_INSTRUCTION: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameInstRecord {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub bb_idx: Option<u8>,
+    pub num_srcs: usize,
+    pub num_dests: usize,
+    pub static_opcode: u32,
+    pub category: InstCategory,
+    pub special_class: InstSpecialClass,
+    pub phys_src_reg: [PhysRegId; MAX_SRC_REGS],
+    pub src_ready: [bool; MAX_SRC_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub phys_old_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub phys_mask_reg: PhysRegId,
+    pub is_nop: bool,
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub is_lr: bool,
+    pub is_sc: bool,
+    pub is_acquire: bool,
+    pub is_release: bool,
+    pub force_virt: bool,
+    pub is_non_speculative: bool,
+    pub is_floating: bool,
+    pub is_control: bool,
+    pub pred_pc: u64,
+    pub inst_size: u8,
+    pub mem_size: u8,
+    pub is_signed: bool,
+    pub cbo_type: u8,
+    pub amo_op: u8,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub sre_id: Option<usize>,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+}
+
+pub const RENAME_INST_RECORD_EMPTY: RenameInstRecord = RenameInstRecord {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    bb_idx: None,
+    num_srcs: 0,
+    num_dests: 0,
+    static_opcode: 0,
+    category: InstCategory::Unknown,
+    special_class: InstSpecialClass::None,
+    phys_src_reg: [PHYS_REG_ZERO; MAX_SRC_REGS],
+    src_ready: [false; MAX_SRC_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    phys_old_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    phys_mask_reg: PHYS_REG_ZERO,
+    is_nop: false,
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    is_lr: false,
+    is_sc: false,
+    is_acquire: false,
+    is_release: false,
+    force_virt: false,
+    is_non_speculative: false,
+    is_floating: false,
+    is_control: false,
+    pred_pc: 0,
+    inst_size: 4,
+    mem_size: 0,
+    is_signed: false,
+    cbo_type: 0,
+    amo_op: 0,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    sre_id: Some(0),
+    rob_idx: 0,
+    alloc_no: 0,
+};
+
+impl Default for RenameInstRecord {
+    fn default() -> Self {
+        RENAME_INST_RECORD_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameToIEWReq {
+    pub valid: [bool; MAX_WIDTH],
+    pub insts: [RenameInstRecord; MAX_WIDTH],
+    pub size: usize,
+}
+
+pub const RENAME_TO_IEW_REQ_EMPTY: RenameToIEWReq = RenameToIEWReq {
+    valid: [false; MAX_WIDTH],
+    insts: [RENAME_INST_RECORD_EMPTY; MAX_WIDTH],
+    size: 0,
+};
+
+impl Default for RenameToIEWReq {
+    fn default() -> Self {
+        RENAME_TO_IEW_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQInsertLoadReq {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub dispatch_slot: usize,
+    pub sre_id: Option<usize>,
+    pub mem_size: u8,
+    pub is_lr: bool,
+    pub is_atomic: bool,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub is_signed: bool,
+    pub is_acquire: bool,
+    pub sq_idx: Option<usize>,
+    pub force_virt: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQInsertStoreReq {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub dispatch_slot: usize,
+    pub is_atomic: bool,
+    pub mem_size: u8,
+    pub is_sc: bool,
+    pub is_release: bool,
+    pub barrier: bool,
+    pub is_fence_store: bool,
+    pub cache_maintenance: bool,
+    pub cbo_type: u8,
+    pub force_virt: bool,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub amo_op: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DispatchSquashReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub boundary_pos: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IQDepReq {
+    pub producer_gid: usize,
+    pub consumer_gid: usize,
+    pub src_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DispatchBackwardContrib<const NT: usize = 1> {
+    pub iew_block: [bool; NT],
+    pub iew_unblock: [bool; NT],
+}
+
+impl<const NT: usize> Default for DispatchBackwardContrib<NT> {
+    fn default() -> Self {
+        Self {
+            iew_block: [false; NT],
+            iew_unblock: [false; NT],
+        }
+    }
+}

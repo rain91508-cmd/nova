@@ -5,6 +5,7 @@ pub mod btb_bank_v2;
 pub mod btb_v2;
 pub mod cache_ctrl;
 pub mod csr_file;
+pub mod dispatch;
 pub mod dtlb_probe;
 pub mod free_list;
 pub mod ftq;
