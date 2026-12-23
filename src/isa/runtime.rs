@@ -160,6 +160,12 @@ pub fn sys_state_zero(enables: Enables, priv_: Priv) -> SysState {
         vmid: 0,
         mtime: 0,
         mtimecmp: 0,
+        // P5: Zcmt jvt + Smrnmi mn* CSRs.
+        jvt: 0,
+        mnscratch: 0,
+        mnepc: 0,
+        mncause: 0,
+        mnstatus: 0,
     }
 }
 // =====================================================================

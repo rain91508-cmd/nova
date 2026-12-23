@@ -1,4 +1,4 @@
-//! P4-lite vector interface stubs: decode partition (327 tags,
+//! P4-lite vector interface stubs: decode partition (336 tags,
 //! 5 categories), assert-fail compute skeletons, per-register
 //! uop plan. No vector semantics and no pyisa comparison (user
 //! ruling); legality oracle is Sail encdec itself, reached via
@@ -394,4 +394,171 @@ fn vec_uop_plan_table() {
     let p = vec_uop_plan(Tag::TagVlre, 1 << 63, 0, 0, 4).unwrap();
     assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
                (4, 0, VecSplitKind::SplitClean));
+}
+
+// ---- P5: Zvbb/Zvbc partial restore (vandn.vv/vx, vwsll.vv/vx/vi,
+// vclmul.vv/vx, vclmulh.vv/vx). Same stub contract: CatVecCompute,
+// compute_vec_compute assert, vec_uop_plan classification. ----
+
+#[test]
+fn vec_crypto_decode_directed() {
+    // vandn.vv (Zvkb guard, implied by Zvbb): funct6 000001,
+    // funct3 000; every SEW, both vm. Slot order rs1=vs1, rs2=vs2
+    // even though the Sail constructor is (vm, vs1, vs2, vd).
+    for sew in [8, 16, 32, 64] {
+        for vm in [0, 1] {
+            let d = dec(arith(0b000001, vm, 3, 4, 0b000, 5), sew);
+            assert_eq!(d.status, DecodeStatus::DecodeAdmitted, "sew {sew}");
+            assert_eq!(d.tag, Tag::TagVandnVv);
+            assert_eq!(d.category, Category::CatVecCompute);
+            assert_eq!(d.vm, vm == 1);
+            assert_eq!((d.rs1, d.rs2, d.rd, d.rs3, d.nf, d.mem_size, d.imm),
+                       (4, 3, 5, 0, 0, 0, 0));
+        }
+    }
+    // vandn.vx: funct6 000001, funct3 100; every SEW, both vm,
+    // rs1 slot is the x register.
+    for sew in [8, 16, 32, 64] {
+        for vm in [0, 1] {
+            let d = dec(arith(0b000001, vm, 3, 10, 0b100, 5), sew);
+            assert_eq!(d.status, DecodeStatus::DecodeAdmitted, "sew {sew}");
+            assert_eq!((d.tag, d.category, d.vm),
+                       (Tag::TagVandnVx, Category::CatVecCompute, vm == 1));
+            assert_eq!((d.rs1, d.rs2, d.rd, d.rs3, d.nf, d.mem_size, d.imm),
+                       (10, 3, 5, 0, 0, 0, 0));
+        }
+    }
+    // vwsll.vv/vx/vi (Zvbb widening): funct6 110101,
+    // funct3 000/100/011. SEW 8/16/32 admitted; the Sail encdec
+    // guard also admits SEW=64 (execute then traps via
+    // illegal_variable_width) -- decode pins that verbatim, and
+    // vec_uop_plan is where SEW=64 faults (below).
+    for sew in [8, 16, 32, 64] {
+        for vm in [0, 1] {
+            let d = dec(arith(0b110101, vm, 3, 4, 0b000, 5), sew);
+            assert_eq!((d.tag, d.category, d.vm),
+                       (Tag::TagVwsllVv, Category::CatVecCompute, vm == 1),
+                       "vwsll.vv sew {sew} vm {vm}");
+            assert_eq!((d.rs1, d.rs2, d.rd), (4, 3, 5));
+        }
+    }
+    let d = dec(arith(0b110101, 0, 3, 10, 0b100, 5), 32); // vwsll.vx
+    assert_eq!((d.tag, d.rs1, d.rs2, d.rd, d.vm),
+               (Tag::TagVwsllVx, 10, 3, 5, false));
+    let d = dec(arith(0b110101, 1, 3, 0b10101, 0b011, 5), 16); // vwsll.vi 21
+    assert_eq!((d.tag, d.rs1, d.rs2, d.rd, d.imm, d.vm),
+               (Tag::TagVwsllVi, 0, 3, 5, 21, true));
+    // vclmul.vv/vx / vclmulh.vv/vx (Zvbc): funct6 001100/001101,
+    // funct3 010 (.vv) / 110 (.vx, rs1 slot is the x register),
+    // SEW=64 only.
+    for (f6, tag_vv, tag_vx) in [(0b001100, Tag::TagVclmulVv, Tag::TagVclmulVx),
+                                 (0b001101, Tag::TagVclmulhVv, Tag::TagVclmulhVx)] {
+        for vm in [0, 1] {
+            let d = dec(arith(f6, vm, 3, 4, 0b010, 5), 64);
+            assert_eq!((d.tag, d.category, d.vm, d.rs1, d.rs2, d.rd),
+                       (tag_vv, Category::CatVecCompute, vm == 1, 4, 3, 5));
+            let d = dec(arith(f6, vm, 3, 10, 0b110, 5), 64);
+            assert_eq!((d.tag, d.category, d.vm, d.rs1, d.rs2, d.rd,
+                        d.rs3, d.nf, d.mem_size, d.imm),
+                       (tag_vx, Category::CatVecCompute, vm == 1, 10, 3, 5,
+                        0, 0, 0, 0));
+        }
+        for sew in [8, 16, 32] {
+            for f3 in [0b010, 0b110] {
+                assert_eq!(dec(arith(f6, 1, 3, 4, f3, 5), sew).status,
+                           DecodeStatus::DecodeIllegal,
+                           "f6 {f6:b} f3 {f3:b} sew {sew}");
+            }
+        }
+    }
+    // Enables snapshot: Zvbb/Zvbc on in cur+hs, Zvkb cur-only
+    // (implied by Zvbb; config Zvkb stays off).
+    let e = nova_enables(1, true);
+    assert!(e.cur.zvbb && e.cur.zvbc && e.cur.zvkb);
+    assert!(e.hs.zvbb && e.hs.zvbc && !e.hs.zvkb);
+    // Not restored, still illegal: the rest of Zvbb/Zvkb
+    // (vbrev.v, vrol.vv shown) and all of Zvk*.
+    for (f6, f3, sew) in [(0b010010, 0b010, 32), (0b010101, 0b000, 32)] {
+        assert_eq!(dec(arith(f6, 1, 3, 0b01010, f3, 5), sew).status,
+                   DecodeStatus::DecodeIllegal, "f6 {f6:b} f3 {f3:b}");
+    }
+}
+
+#[test]
+fn vec_crypto_uop_plan() {
+    // vandn.vv/vx: elementwise SplitClean (dest EMUL = LMUL),
+    // one uop per dest register.
+    for tag in [Tag::TagVandnVv, Tag::TagVandnVx] {
+        for (lmul, code) in [(1u64, 0u64), (2, 1), (4, 2), (8, 3)] {
+            let p = vec_uop_plan(tag, vtype(32, code),
+                                 (4 * lmul) as u16, 0, 0).unwrap();
+            assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                       (lmul as u8, 4, VecSplitKind::SplitClean),
+                       "{tag:?} lmul {lmul}");
+        }
+    }
+    // vclmul/vclmulh .vv/.vx: elementwise SplitClean at SEW=64 (NOT
+    // widening: dest EMUL = LMUL, 2 elems per chunk), LMUL to 8.
+    for tag in [Tag::TagVclmulVv, Tag::TagVclmulVx,
+                Tag::TagVclmulhVv, Tag::TagVclmulhVx] {
+        for (lmul, code) in [(1u64, 0u64), (2, 1), (4, 2), (8, 3)] {
+            let p = vec_uop_plan(tag, vtype(64, code),
+                                 (2 * lmul) as u16, 0, 0).unwrap();
+            assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                       (lmul as u8, 2, VecSplitKind::SplitClean),
+                       "{tag:?} lmul {lmul}");
+        }
+    }
+    // vwsll.*: widening SplitClean (dest EMUL = 2*LMUL), same
+    // shape as vwadd: SEW=16 LMUL=2 -> 4 dest uops, 4 elems each.
+    for tag in [Tag::TagVwsllVv, Tag::TagVwsllVx, Tag::TagVwsllVi] {
+        let p = vec_uop_plan(tag, vtype(16, 1), 16, 0, 0).unwrap();
+        assert_eq!((p.uop_count, p.elems_per_uop, p.split_kind),
+                   (4, 4, VecSplitKind::SplitClean), "{tag:?}");
+        // Fractional LMUL=1/2, SEW=32: single dest uop, 2 elems.
+        let p = vec_uop_plan(tag, vtype(32, 0b111), 2, 0, 0).unwrap();
+        assert_eq!((p.uop_count, p.elems_per_uop), (1, 2), "{tag:?}");
+        // Widening past EMUL=8 (LMUL=8) and SEW=64 fault in plan
+        // even though SEW=64 decodes (Sail encdec guard, above).
+        assert_eq!(vec_uop_plan(tag, vtype(16, 3), 64, 0, 0),
+                   Err(Fault::IllegalInst), "{tag:?} lmul8");
+        assert_eq!(vec_uop_plan(tag, vtype(64, 0), 2, 0, 0),
+                   Err(Fault::IllegalInst), "{tag:?} sew64");
+    }
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_COMPUTE")]
+fn vec_crypto_dispatch_reaches_stub() {
+    // Decode vclmul.vv at SEW=64, plan, dispatch by category:
+    // reaching the VEC_COMPUTE stub panic is the contract.
+    let word = arith(0b001100, 1, 3, 4, 0b010, 5);
+    let d = dec(word, 64);
+    assert_eq!((d.tag, d.category),
+               (Tag::TagVclmulVv, Category::CatVecCompute));
+    let plan = vec_uop_plan(d.tag, vtype(64, 0), 2, 0, d.nf).unwrap();
+    assert_eq!(plan.split_kind, VecSplitKind::SplitClean);
+    let ops = VecComputeOperands {
+        imm: d.imm, vm: d.vm, nf: d.nf, word,
+        elem_hi: plan.elems_per_uop, ..compute_ops()
+    };
+    let _ = compute_vec_compute(d.tag, ops, ctx());
+}
+
+#[test]
+#[should_panic(expected = "vector not implemented: VEC_COMPUTE")]
+fn vec_crypto_vx_dispatch_reaches_stub() {
+    // Same contract for a restored .vx form: decode vandn.vx,
+    // plan, dispatch by category into the VEC_COMPUTE stub.
+    let word = arith(0b000001, 1, 3, 10, 0b100, 5);
+    let d = dec(word, 32);
+    assert_eq!((d.tag, d.category, d.rs1),
+               (Tag::TagVandnVx, Category::CatVecCompute, 10));
+    let plan = vec_uop_plan(d.tag, vtype(32, 0), 4, 0, d.nf).unwrap();
+    assert_eq!(plan.split_kind, VecSplitKind::SplitClean);
+    let ops = VecComputeOperands {
+        imm: d.imm, vm: d.vm, nf: d.nf, word,
+        elem_hi: plan.elems_per_uop, ..compute_ops()
+    };
+    let _ = compute_vec_compute(d.tag, ops, ctx());
 }

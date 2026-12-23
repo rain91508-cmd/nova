@@ -1100,6 +1100,13 @@ fn admitted_tag(class: &str) -> Option<Tag> {
         "Jal" => Some(Tag::TagJal),
         "C_jalr" => Some(Tag::TagCJalr),
         "Cm_jalt" => Some(Tag::TagCmJalt),
+        "Cm_push" => Some(Tag::TagCmPush),
+        "Cm_pop" => Some(Tag::TagCmPop),
+        "Cm_popret" => Some(Tag::TagCmPopret),
+        "Cm_popretz" => Some(Tag::TagCmPopretz),
+        "Cm_mva01s" => Some(Tag::TagCmMva01s),
+        "Cm_mvsa01" => Some(Tag::TagCmMvsa01),
+        "M5Op" => Some(Tag::TagM5Op),
         "Jalr" => Some(Tag::TagJalr),
         "C_j" => Some(Tag::TagCJ),
         "Cm_jt" => Some(Tag::TagCmJt),
@@ -1452,7 +1459,7 @@ fn decode_differential() {
 
 #[test]
 fn p2_decode_directed() {
-    // mnret: absent from Sail, exact-word decode to Uncovered tag.
+    // mnret: Smrnmi encdec clause authored in the fork (P5).
     let d = decode(0x7020_0073, 1, true);
     assert_eq!(d.status, DecodeStatus::DecodeAdmitted);
     assert_eq!(d.tag, Tag::TagMnret);
@@ -1483,7 +1490,8 @@ fn p2_decode_directed() {
     assert_eq!(d.tag, Tag::TagAmoaddW);
     assert!(d.aq && d.rl);
     assert_eq!(d.mem_size, 4);
-    // Zcf c.flw under RV32+zcd decodes to the Uncovered tag.
+    // Zcf c.flw under RV32+zcd decodes to the Zcf tag (P5:
+    // real semantics on RV32, illegal on RV64).
     let d = decode(0x6108, 0, true);
     assert_eq!(d.tag, Tag::TagCFlw);
     assert_eq!(d.mem_size, 4);

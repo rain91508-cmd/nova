@@ -5,9 +5,8 @@
 //! it so CL actions call `pure::compute_*` / `pure::decode`.
 //!
 //! Admitted slice: P1 nine int/control categories (166 classes) plus
-//! P2 ten LSU/AMO/LR-SC/CSR/SYSTEM categories (103 classes: 98
-//! admissible; `mnret` and the four Zcf RV32 FP forms return
-//! `Fault::Uncovered`, as do `cm.jt`/`cm.jalt`) plus P3 seven
+//! P2 ten LSU/AMO/LR-SC/CSR/SYSTEM categories (103 classes) plus
+//! P3 seven
 //! scalar FP categories (114 classes: F/D plus Zfh half and Zfa
 //! forms; Zfbfmin is config-off and no BF16 class is admitted).
 //! `compute_fpu_*` takes the [`SysState`] snapshot for frm/
@@ -32,10 +31,13 @@
 //! the owner derives per call).
 //!
 //! P4-lite vector: decode partition plus per-register uop
-//! interface stubs (327 tags in five categories:
-//! `CatVecCompute` 307, `CatVecExtract` 4, `CatVecLoad` 7,
-//! `CatVecStore` 6, `CatVecConfig` 3; decode admission
-//! 383 -> 710). Compute bodies are assert-fail skeletons
+//! interface stubs (336 tags in five categories:
+//! `CatVecCompute` 316, `CatVecExtract` 4, `CatVecLoad` 7,
+//! `CatVecStore` 6, `CatVecConfig` 3; vector tags
+//! 327 -> 336 and, with the P5 scalar fringe below, decode
+//! admission 710 -> 726; the last nine compute tags are the P5
+//! Zvbb/Zvbc partial restore: vandn.vv/vx, vwsll.vv/vx/vi,
+//! vclmul.vv/vx, vclmulh.vv/vx). Compute bodies are assert-fail skeletons
 //! (`compute_vec_*` / `vec_load_result` panic naming the
 //! category) until full P4; `vec_uop_plan` is real and
 //! splits LMUL>1 work into per-register uops
@@ -47,6 +49,18 @@
 //! `decode_snapshot`; `decode` keeps sew=64). No pyisa
 //! comparison for vector (user ruling). See
 //! docs/sail-p4-gate.md.
+//!
+//! P5 scalar fringe (scalar admission 383 -> 390): Zcmp stack
+//! ops (one sequence effect, all-or-nothing commit) and double
+//! moves, Zcmt table jumps (two-phase `jvt` table load;
+//! `SysState` gains `jvt` and the Smrnmi `mn*` CSR fields),
+//! `mnret` as a SYSTEM_PRIV return effect, Zcf real semantics
+//! on RV32 (illegal on RV64), `ori_hint` as a distinct tag with
+//! ori semantics, and gem5 M5Op as a decode-only pseudo tag +
+//! owner effect (no Sail clause). `enable_zcd=false` selects
+//! the cm.* world in the shared c.fsdsp space. Pyisa
+//! `sinval_vvma` is Sail SINVAL_VMA (no distinct encoding).
+//! See docs/sail-p5-gate.md.
 //!
 //! Operand shapes mirror the pyisa phase dataclasses plus documented
 //! additions: `word` (encoding word), `zca_enabled` on control
@@ -69,9 +83,12 @@ pub use gen::phased::pure::{
     FpuFloatToIntResult, FpuFmaResult, FpuIntToFloatResult,
     FpuRiResult, FpuRrResult, GuestFault, InvalBarrierEffect,
     LoadRequest,
-    LrScEffect, Priv, ReturnEffect, StoreWrite, SysState, SystemEffect,
+    LrScEffect, Priv, PseudoEffect, PseudoOperands, ReturnEffect,
+    StoreWrite, SysState, SystemEffect, TableJumpEffect,
+    TableJumpOperands, TableJumpResult,
     Tag, TlbEffect, TlbScope, VecComputeOperands,
     VecComputeResult, VecConfigResult, VecExtractResult,
     VecGroup, VecMemEffect, VecSplitKind, VecStoreEffect,
-    VecUopPlan,
+    VecUopPlan, ZcmpMvOperands, ZcmpMvResult, ZcmpStackEffect,
+    ZcmpStackOperands, ZcmpStackResult,
 };
