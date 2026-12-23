@@ -1951,3 +1951,19 @@ pub struct IQWakeupMsg {
     pub producer_seqnum: u64,
     pub mask: u64,
 }
+
+/// W4 backward-bus contribution from IQCL to IEWCL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQBackwardContrib<const NT: usize = 1> {
+    pub free_iq_entries: [usize; NT],
+    pub used_iq: [bool; NT],
+}
+
+impl<const NT: usize> Default for IQBackwardContrib<NT> {
+    fn default() -> Self {
+        Self {
+            free_iq_entries: [0; NT],
+            used_iq: [false; NT],
+        }
+    }
+}

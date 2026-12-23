@@ -12,6 +12,7 @@ pub mod gshare_v2;
 pub mod icache_v2;
 pub mod indirect_pred;
 pub mod int_iq;
+pub mod iq;
 pub mod itlb;
 pub mod mem_iq;
 pub mod params;
