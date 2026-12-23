@@ -32,11 +32,55 @@ listed primitives as cuts), then emits Rust for the admitted subset:
 ## Regenerate / gate
 
     tools/sail-rust/regen.sh        # writes src/isa/gen/phased.rs
-    tools/sail-rust/check-regen.sh  # byte-identity gate
+    tools/sail-rust/check-regen.sh  # byte-identity gate (one command)
+    tools/lint-generated.py         # emitted-code subset lint
+    tools/lint-generated.py --self-test
 
-Discovery is by env var (generic paths only): `SAIL`, `DUNE`,
-`RUSTFMT` binaries (default: from `PATH`), `SAIL_MEMO_Z3_PATH` for the
-z3 memo cache, `OUT` for the output path. `z3` must be on `PATH`.
+`check-regen.sh` is the single-command gate from a clean tree: it
+regenerates to a temp file, byte-compares against the checked-in
+`src/isa/gen/phased.rs`, prints elapsed time, and exits 0 (identical),
+1 (differs, first 100 diff lines shown), or 2 (missing tool, with
+the env var to set). It never writes into the tree except the
+gitignored z3 memo cache and the plugin `_build/`.
+
+Discovery is by env var (generic paths only): `SAIL`, `DUNE`
+binaries (default: from `PATH`), `SAIL_MEMO_Z3_PATH` for the
+z3 memo cache, `OUT` for the output path (regen.sh only). `z3`
+must be on `PATH` for Sail typechecking, and `dune` needs the
+OCaml switch that provides Libsail (the plugin links `sail`
+libraries) -- in practice point `PATH` at one opam switch's `bin/`
+containing `sail`, `dune`, `ocamlfind`, plus a `z3` binary, or set
+`SAIL`/`DUNE` explicitly. Versions used for the P5 measurement:
+Sail 0.20.3, dune 3.25.0, z3 4.14.1. The memo cache
+(`sail/model/sail_smt_cache`, gitignored) makes repeat runs
+cheaper; a fresh clone is cold. Measured 2026-12-22 from a
+fresh clone (cold cache, host shared with parallel regen/build
+jobs): 13m18s wall, byte-identical; warm cache on an idle host
+is substantially cheaper (prior gate reports ~5min). Budget
+minutes, not seconds, and do not put it in the per-commit path --
+CI/nightly or pre-merge is the right cadence, with
+`lint-generated.py` (~1.5s, also wired into `cargo test` via
+`tests/lint_generated.rs`) as the cheap every-run gate.
+
+## Emitted-code subset lint
+
+The backend lints the Sail subset at generation time;
+`tools/lint-generated.py` lints the emitted Rust plus the
+hand-written seam (`src/isa/runtime.rs`, `src/isa/pure.rs`): no
+heap types or `format!`, no host FP (standalone `f32`/`f64` types,
+float literals) outside the documented `#[cfg(test)]` host-FP
+oracle in runtime.rs, no bare arithmetic (`wrapping_*` is the only
+idiom; literal shifts and unary `-1` are the calibrated
+allowances), `panic!` only with allowlisted messages in the
+generated file (match fallthrough, Sail internal/reserved,
+scattered-clause fallthrough, the P4-lite vector stubs, enumerated
+Sail-source panics), no `unsafe`/`static mut`/`thread_local!`, no
+`std::`/`core::`/`alloc::` paths or I/O macros, `#[allow]` limited
+to the backend's known set. Every allowlist entry is justified in
+the script header; `--self-test` plants one violation per class
+in a temp tree and asserts each is caught. A new backend idiom
+fails the lint for review -- extend the allowlist with a reason,
+do not weaken a rule silently.
 Generated Rust is checked in unformatted (rustfmt is
 pathological on the dispatch functions; see regen.sh); hand
 edits are rejected by the byte-identity gate. Hex/bin bits

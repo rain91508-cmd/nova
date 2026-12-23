@@ -212,6 +212,7 @@ let sysstate_fields =
     "sstateen3"; "miselect"; "siselect"; "vsiselect"; "mcyclecfg";
     "minstretcfg"; "tselect"; "tcontrol"; "mcontext"; "scontext";
     "triggers"; "tinfos"; "ssp"; "elp"; "cur_inst"; "mtime";
+    "jvt"; "mnscratch"; "mnepc"; "mncause"; "mnstatus";
     "mtimecmp" ]
 (* Registers owned outside the snapshot: reads are platform inputs or
    fixed, writes are discarded. Documented in sail/PATCHES.md. *)
@@ -737,6 +738,9 @@ let config_pins =
     ("extensions.Zcd.supported", "true");
     ("extensions.Zcb.supported", "true");
     ("extensions.Zcmop.supported", "true");
+    ("extensions.Zcmp.supported", "true");
+    ("extensions.Zcmt.supported", "true");
+    ("extensions.Smrnmi.supported", "true");
     ("extensions.Zba.supported", "false");
     ("extensions.Zbb.supported", "false");
     ("extensions.Zbs.supported", "false");
@@ -762,8 +766,8 @@ let config_pins =
     ("extensions.Zvfbfwma.supported", "false");
     ("extensions.Zvfh.supported", "true");
     ("extensions.Zvfhmin.supported", "true");
-    ("extensions.Zvbb.supported", "false");
-    ("extensions.Zvbc.supported", "false");
+    ("extensions.Zvbb.supported", "true");
+    ("extensions.Zvbc.supported", "true");
     ("extensions.Zvkb.supported", "false");
     ("extensions.Zvkg.supported", "false");
     ("extensions.Zvkned.supported", "false");
@@ -1557,7 +1561,7 @@ and app_rust loc whole name args =
            let field = String.lowercase_ascii
              (if String.starts_with ~prefix:"Ext_" ext
               then String.sub ext 4 (String.length ext - 4) else ext) in
-           let known = [ "m"; "a"; "f"; "d"; "c"; "b"; "v"; "s"; "u"; "h"; "zca"; "zcb"; "zcd"; "zcf"; "zcmop"; "zba"; "zbb"; "zbc"; "zbs"; "zbkb"; "zbkc"; "zbkx"; "zkne"; "zknd"; "zknh"; "zksed"; "zksh"; "zicond"; "zicsr"; "zifencei"; "zimop"; "zfa"; "zfh"; "zfhmin"; "zfbfmin"; "zfinx"; "zdinx"; "zhinx"; "zhinxmin"; "zicbom"; "zicbop"; "zicboz"; "zicfilp"; "zicfiss"; "zmmul"; "zaamo"; "zabha"; "zacas"; "zalrsc"; "za64rs"; "za128rs"; "zama16b"; "ziccamoa"; "ziccamoc"; "ziccrse"; "ziccif"; "zicclsm"; "zic64b"; "zkt"; "zkr"; "sdtrig"; "smstateen"; "ssstateen"; "smcsrind"; "sscsrind"; "sha"; "shcounterenw"; "shgatpa"; "shlcofideleg"; "shtvala"; "shvsatpa"; "shvstvala"; "shvstvecd"; "smcdeleg"; "smcntrpmf"; "smdbltrp"; "smmpm"; "smnpm"; "ss1p12"; "ss1p13"; "ssccfg"; "ssccptr"; "sscofpmf"; "sscounterenw"; "ssdbltrp"; "ssnpm"; "sspm"; "ssqosid"; "ssstrict"; "sstc"; "sstvala"; "sstvecd"; "ssu64xl"; "supm"; "sv32"; "sv39"; "sv48"; "sv57"; "svade"; "svadu"; "svbare"; "svinval"; "svnapot"; "svpbmt"; "svrsw60t59b"; "svukte"; "svvptc"; "zawrs"; "zibi"; "zicntr"; "zihintntl"; "zihintpause"; "zihpm"; "zilx"; "zve32f"; "zve32x"; "zve64d"; "zve64f"; "zve64x"; "zvfh"; "zvfhmin"; "zvbb"; "zvbc"; "zvkb"; "zvkg"; "zvkn"; "zvknc"; "zvkned"; "zvkng"; "zvknha"; "zvknhb"; "zvks"; "zvksc"; "zvksed"; "zvksg"; "zvksh"; "zvkt"; "zvabd"; "zvfbfmin"; "zvfbfwma"; "zvl32b"; "zvl64b"; "zvl128b"; "zvl256b"; "zvl512b"; "zvl1024b"; "zvl2048b"; "zvl4096b"; "zvl8192b"; "zvl16384b"; "zvl32768b"; "zvl65536b" ] in
+           let known = [ "m"; "a"; "f"; "d"; "c"; "b"; "v"; "s"; "u"; "h"; "zca"; "zcb"; "zcd"; "zcf"; "zcmop"; "zcmp"; "zcmt"; "zba"; "zbb"; "zbc"; "zbs"; "zbkb"; "zbkc"; "zbkx"; "zkne"; "zknd"; "zknh"; "zksed"; "zksh"; "zicond"; "zicsr"; "zifencei"; "zimop"; "zfa"; "zfh"; "zfhmin"; "zfbfmin"; "zfinx"; "zdinx"; "zhinx"; "zhinxmin"; "zicbom"; "zicbop"; "zicboz"; "zicfilp"; "zicfiss"; "zmmul"; "zaamo"; "zabha"; "zacas"; "zalrsc"; "za64rs"; "za128rs"; "zama16b"; "ziccamoa"; "ziccamoc"; "ziccrse"; "ziccif"; "zicclsm"; "zic64b"; "zkt"; "zkr"; "sdtrig"; "smstateen"; "ssstateen"; "smcsrind"; "sscsrind"; "sha"; "shcounterenw"; "shgatpa"; "shlcofideleg"; "shtvala"; "shvsatpa"; "shvstvala"; "shvstvecd"; "smcdeleg"; "smcntrpmf"; "smdbltrp"; "smrnmi"; "smmpm"; "smnpm"; "ss1p12"; "ss1p13"; "ssccfg"; "ssccptr"; "sscofpmf"; "sscounterenw"; "ssdbltrp"; "ssnpm"; "sspm"; "ssqosid"; "ssstrict"; "sstc"; "sstvala"; "sstvecd"; "ssu64xl"; "supm"; "sv32"; "sv39"; "sv48"; "sv57"; "svade"; "svadu"; "svbare"; "svinval"; "svnapot"; "svpbmt"; "svrsw60t59b"; "svukte"; "svvptc"; "zawrs"; "zibi"; "zicntr"; "zihintntl"; "zihintpause"; "zihpm"; "zilx"; "zve32f"; "zve32x"; "zve64d"; "zve64f"; "zve64x"; "zvfh"; "zvfhmin"; "zvbb"; "zvbc"; "zvkb"; "zvkg"; "zvkn"; "zvknc"; "zvkned"; "zvkng"; "zvknha"; "zvknhb"; "zvks"; "zvksc"; "zvksed"; "zvksg"; "zvksh"; "zvkt"; "zvabd"; "zvfbfmin"; "zvfbfwma"; "zvl32b"; "zvl64b"; "zvl128b"; "zvl256b"; "zvl512b"; "zvl1024b"; "zvl2048b"; "zvl4096b"; "zvl8192b"; "zvl16384b"; "zvl32768b"; "zvl65536b" ] in
            if List.mem field known then
              "enables." ^ (if name = "hartSupports" then "hs." else "cur.") ^ field
            else begin
