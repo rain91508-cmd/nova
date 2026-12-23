@@ -3149,3 +3149,74 @@ impl<const NT: usize> Default for DecodeBackwardCtrl<NT> {
         }
     }
 }
+
+// ---- Rename <-> Commit FIP / BackwardCtrl interface structs (rename_commit_fip_ifc.py, rename_cl.py) ----
+
+pub const FIP_WRITE_WIDTH: usize = SQUASH_WIDTH * MAX_DEST_REGS; // 16
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameCommitFIPWriteReq {
+    pub valid: [bool; FIP_WRITE_WIDTH],
+    pub phys_reg: [PhysRegId; FIP_WRITE_WIDTH],
+    pub tid: usize,
+}
+
+pub const RENAME_CMT_FIP_WRITE_EMPTY: RenameCommitFIPWriteReq = RenameCommitFIPWriteReq {
+    valid: [false; FIP_WRITE_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; FIP_WRITE_WIDTH],
+    tid: 0,
+};
+
+impl Default for RenameCommitFIPWriteReq {
+    fn default() -> Self {
+        RENAME_CMT_FIP_WRITE_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameCommitFIPWriteResp {
+    pub fip_full: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameBackwardCtrl<const NT: usize = 1> {
+    pub rename_squash: [bool; NT],
+    pub trap_squash: [bool; NT],
+    pub squash_seqnum: [u64; NT],
+    pub squash_pos: [i64; NT],
+    pub squash_instr_rob_idx: [i32; NT],
+    pub squash_boundary_prev: [bool; NT],
+    pub rob_alloc_ptr: [usize; NT],
+    pub rob_gen: [u8; NT],
+    pub iew_block: [bool; NT],
+    pub iew_unblock: [bool; NT],
+    pub rob_squashing: [bool; NT],
+    pub free_rob_entries: [usize; NT],
+    pub free_iq_entries: [usize; NT],
+    pub free_lq_entries: [usize; NT],
+    pub free_sq_entries: [usize; NT],
+    pub rob_empty: [bool; NT],
+}
+
+impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            rename_squash: [false; NT],
+            trap_squash: [false; NT],
+            squash_seqnum: [0; NT],
+            squash_pos: [0; NT],
+            squash_instr_rob_idx: [-1; NT],
+            squash_boundary_prev: [false; NT],
+            rob_alloc_ptr: [0; NT],
+            rob_gen: [0; NT],
+            iew_block: [false; NT],
+            iew_unblock: [false; NT],
+            rob_squashing: [false; NT],
+            free_rob_entries: [192; NT],
+            free_iq_entries: [64; NT],
+            free_lq_entries: [32; NT],
+            free_sq_entries: [32; NT],
+            rob_empty: [true; NT],
+        }
+    }
+}

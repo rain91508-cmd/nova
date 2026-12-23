@@ -24,6 +24,7 @@ pub mod phys_reg_file;
 pub mod pl2_cache;
 pub mod ras;
 pub mod read_operand;
+pub mod rename;
 pub mod rename_map;
 pub mod rob;
 pub mod scoreboard;

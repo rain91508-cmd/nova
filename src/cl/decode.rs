@@ -322,7 +322,7 @@ pub mod pure {
             is_return: false,
         };
 
-        let mut opc = OPCLASS_NO_OP;
+        let opc;
         let mut src_regs = [REG_ID_ZERO; MAX_SRC_REGS];
         let mut dest_regs = [REG_ID_ZERO; MAX_DEST_REGS];
         let mut num_srcs = 0usize;
