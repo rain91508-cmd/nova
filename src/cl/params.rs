@@ -240,3 +240,5 @@ pub const L1_HIT_LAT: usize = 3;
 pub const L2_HIT_LAT: usize = 10;
 
 pub const MAX_OP_LATENCY: usize = 20;
+pub const SQ_COMPLETE_POP_WIDTH: usize = 2;
+pub const LRSC_RESERVATION_SET_SIZE_EXP: usize = 6;

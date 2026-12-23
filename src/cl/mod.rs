@@ -31,6 +31,7 @@ pub mod rename;
 pub mod rename_map;
 pub mod rob;
 pub mod scoreboard;
+pub mod sq_store;
 pub mod storage_manager;
 pub mod store_set;
 pub mod tage_v2;

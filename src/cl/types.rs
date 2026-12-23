@@ -3568,3 +3568,116 @@ pub struct LQSnoopInvReq {
     pub addr: u64,
     pub is_resp: bool,
 }
+
+// ---- SQStore interface structs (sq_store_cl.py, LSQ_Block_Spec.md §§2.2, 2.4, 3.4, 3.5) ----
+
+pub const AMO_OP_ADD: u8 = 0;
+pub const AMO_OP_SWAP: u8 = 1;
+pub const AMO_OP_XOR: u8 = 2;
+pub const AMO_OP_OR: u8 = 3;
+pub const AMO_OP_AND: u8 = 4;
+pub const AMO_OP_MIN: u8 = 5;
+pub const AMO_OP_MAX: u8 = 6;
+pub const AMO_OP_MINU: u8 = 7;
+pub const AMO_OP_MAXU: u8 = 8;
+
+pub const SQ_FSM_IDLE: u8 = 0;
+pub const SQ_FSM_WAITING_DATA: u8 = 1;
+pub const SQ_FSM_EXECUTED: u8 = 2;
+pub const SQ_FSM_ISSUED: u8 = 3;
+pub const SQ_FSM_COMPLETED: u8 = 4;
+pub const SQ_FSM_FAULTED: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SQCoreInsertReq {
+    pub sq_idx: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub size: u8,
+    pub is_atomic: bool,
+    pub is_sc: bool,
+    pub is_release: bool,
+    pub cache_maintenance: bool,
+    pub cbo_type: u8,
+    pub tid: usize,
+    pub vaddr: u64,
+    pub pc: u64,
+    pub non_spec: bool,
+    pub is_data_prefetch: bool,
+    pub ssid: usize,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub amo_op: u8,
+    pub is_fence_store: bool,
+    pub barrier: bool,
+    pub force_virt: bool,
+}
+
+pub const SQ_CORE_INSERT_EMPTY: SQCoreInsertReq = SQCoreInsertReq {
+    sq_idx: 0,
+    seqnum: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    size: 8,
+    is_atomic: false,
+    is_sc: false,
+    is_release: false,
+    cache_maintenance: false,
+    cbo_type: CBO_NONE,
+    tid: 0,
+    vaddr: 0,
+    pc: 0,
+    non_spec: false,
+    is_data_prefetch: false,
+    ssid: 0,
+    dest_phys_reg: 0,
+    dest_valid: false,
+    amo_op: AMO_OP_ADD,
+    is_fence_store: false,
+    barrier: false,
+    force_virt: false,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SQSetExecFieldsReq {
+    pub idx: usize,
+    pub vaddr: u64,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub split: SplitRecord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQSetStoreDataReq {
+    pub idx: usize,
+    pub data: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SQSetPhysAddrReq {
+    pub idx: usize,
+    pub paddr: u64,
+    pub fault: FaultInfo,
+    pub is_frag1: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQCommitStoresReq {
+    pub tid: usize,
+    pub up_to_alloc_no: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQStoreCompleteReq {
+    pub tid: usize,
+    pub idx: usize,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQClearReservationReq {
+    pub tid: usize,
+    pub addr: u64,
+    pub unconditional: bool,
+}
