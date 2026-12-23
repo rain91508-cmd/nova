@@ -1821,3 +1821,133 @@ pub struct RenameMapCheckpointRestoreResp {
 pub struct RenameMapArchRestoreReq {
     pub tid: usize,
 }
+
+// ---- IQ / SRE shadow structs (dispatch_iq_ifc.py, rob_cl.py::SreShadowEntry) ----
+
+pub const NUM_SRES: usize = 4;
+pub const SRE_IDLE: u8 = 0;
+pub const SRE_ACTIVE: u8 = 1;
+pub const SRE_SQUASHING: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SreShadowEntry {
+    pub state: u8,
+    pub boundary: u64,
+    pub boundary_pos: i64,
+    pub alloc_count: i64,
+    pub tail_ptr: i32,
+    pub max_entries: i32,
+}
+
+pub const SRE_SHADOW_EMPTY: SreShadowEntry = SreShadowEntry {
+    state: SRE_IDLE,
+    boundary: 0,
+    boundary_pos: 0,
+    alloc_count: 0,
+    tail_ptr: 0,
+    max_entries: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SreThreadShadow {
+    pub valid: bool,
+    pub entries: [SreShadowEntry; NUM_SRES],
+}
+
+pub const SRE_THREAD_SHADOW_EMPTY: SreThreadShadow = SreThreadShadow {
+    valid: false,
+    entries: [SRE_SHADOW_EMPTY; NUM_SRES],
+};
+
+impl Default for SreThreadShadow {
+    fn default() -> Self {
+        SRE_THREAD_SHADOW_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQDispatchReq {
+    pub inst: InstSnapshot,
+    pub num_src_regs: usize,
+    pub num_dest_regs: usize,
+    pub phys_src_reg: [PhysRegId; MAX_SRC_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub ready_src_idx: [bool; MAX_SRC_REGS],
+    /// Lost-wakeup recheck bits evaluated by Dispatch/caller via Scoreboard.insert_ready.
+    pub insert_ready_bits: [bool; MAX_SRC_REGS],
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub is_sc: bool,
+    pub is_non_speculative: bool,
+    pub lq_idx: Option<usize>,
+    pub sq_idx: Option<usize>,
+    pub pending_src_count: usize,
+    pub sre_id: Option<usize>,
+}
+
+pub const IQ_DISPATCH_REQ_EMPTY: IQDispatchReq = IQDispatchReq {
+    inst: INST_SNAPSHOT_EMPTY,
+    num_src_regs: 0,
+    num_dest_regs: 0,
+    phys_src_reg: [PHYS_REG_ZERO; MAX_SRC_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    ready_src_idx: [false; MAX_SRC_REGS],
+    insert_ready_bits: [false; MAX_SRC_REGS],
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    is_sc: false,
+    is_non_speculative: false,
+    lq_idx: None,
+    sq_idx: None,
+    pending_src_count: 0,
+    sre_id: None,
+};
+
+impl Default for IQDispatchReq {
+    fn default() -> Self {
+        IQ_DISPATCH_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQDispatchBatchReq {
+    pub count: usize,
+    pub reqs: [IQDispatchReq; MAX_WIDTH],
+}
+
+pub const IQ_DISPATCH_BATCH_REQ_EMPTY: IQDispatchBatchReq = IQDispatchBatchReq {
+    count: 0,
+    reqs: [IQ_DISPATCH_REQ_EMPTY; MAX_WIDTH],
+};
+
+impl Default for IQDispatchBatchReq {
+    fn default() -> Self {
+        IQ_DISPATCH_BATCH_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQDispatchBatchResp {
+    pub count: usize,
+    pub indices: [usize; MAX_WIDTH],
+}
+
+pub const IQ_DISPATCH_BATCH_RESP_EMPTY: IQDispatchBatchResp = IQDispatchBatchResp {
+    count: 0,
+    indices: [0; MAX_WIDTH],
+};
+
+impl Default for IQDispatchBatchResp {
+    fn default() -> Self {
+        IQ_DISPATCH_BATCH_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IQWakeupMsg {
+    pub producer_gid: usize,
+    pub producer_seqnum: u64,
+    pub mask: u64,
+}
