@@ -8,6 +8,7 @@ pub mod csr_file;
 pub mod decode;
 pub mod dispatch;
 pub mod dtlb_probe;
+pub mod fetch;
 pub mod free_list;
 pub mod ftq;
 pub mod fu_pool;

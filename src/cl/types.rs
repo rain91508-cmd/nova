@@ -3352,3 +3352,62 @@ pub struct MMUFence {
     pub form: u8,
     pub scope: MMUFenceScope,
 }
+
+// ---- Fetch / PerThreadFetch interface structs (fetch_cl.py, per_thread_fetch_cl.py, per_thread_fetch_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FetchTargetStamp {
+    pub valid: bool,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub bb_idx: Option<u8>,
+    pub window_base: u64,
+    pub slots_valid: u16,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+}
+
+pub const FETCH_TARGET_STAMP_EMPTY: FetchTargetStamp = FetchTargetStamp {
+    valid: false,
+    start_pc: 0,
+    end_pc: 0,
+    bb_idx: None,
+    window_base: 0,
+    slots_valid: 0,
+    pred_target: 0,
+    is_branch: false,
+    term_kind: TermKind::NoTerminal,
+    term_slot: None,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FetchCommitInfo {
+    pub squash: bool,
+    pub pc: u64,
+    pub interrupt_pending: bool,
+    pub clear_interrupt: bool,
+    pub trap_pending: bool,
+    pub icache_flush: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FetchBackwardCtrl<const NT: usize = 1> {
+    pub commit_info: [FetchCommitInfo; NT],
+}
+
+impl<const NT: usize> Default for FetchBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            commit_info: [FetchCommitInfo {
+                squash: false,
+                pc: 0,
+                interrupt_pending: false,
+                clear_interrupt: false,
+                trap_pending: false,
+                icache_flush: false,
+            }; NT],
+        }
+    }
+}
