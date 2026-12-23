@@ -2325,3 +2325,388 @@ impl Default for PL2MemResp {
         PL2_MEM_RESP_EMPTY
     }
 }
+
+// ---- ROB interface structs (commit_rob_ifc.py, rename_rob_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBInsertInst {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub bb_idx: Option<u8>,
+    pub inst_size: u8,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub is_store: bool,
+    pub is_load: bool,
+    pub is_atomic: bool,
+    pub is_lr: bool,
+    pub is_sc: bool,
+    pub inst_word: u32,
+    pub strictly_ordered: bool,
+    pub serialize_after: bool,
+    pub num_misc_dests: usize,
+    pub dest_misc_reg_idx: [u16; MAX_MISC_REGS],
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub branch_type: u8,
+    pub is_uncond: bool,
+}
+
+pub const ROB_INSERT_INST_EMPTY: ROBInsertInst = ROBInsertInst {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    bb_idx: None,
+    inst_size: 4,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    is_store: false,
+    is_load: false,
+    is_atomic: false,
+    is_lr: false,
+    is_sc: false,
+    inst_word: 0,
+    strictly_ordered: false,
+    serialize_after: false,
+    num_misc_dests: 0,
+    dest_misc_reg_idx: [0; MAX_MISC_REGS],
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    branch_type: 0,
+    is_uncond: false,
+};
+
+impl Default for ROBInsertInst {
+    fn default() -> Self {
+        ROB_INSERT_INST_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameROBInsertReq<const W: usize = MAX_WIDTH> {
+    pub valid: [bool; W],
+    pub tid: usize,
+    pub inst: [ROBInsertInst; W],
+    pub set_can_commit: [bool; W],
+    pub set_executed: [bool; W],
+    pub allocated_new: [[bool; MAX_DEST_REGS]; W],
+}
+
+impl<const W: usize> Default for RenameROBInsertReq<W> {
+    fn default() -> Self {
+        Self {
+            valid: [false; W],
+            tid: 0,
+            inst: [ROB_INSERT_INST_EMPTY; W],
+            set_can_commit: [false; W],
+            set_executed: [false; W],
+            allocated_new: [[false; MAX_DEST_REGS]; W],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameROBInsertResp<const W: usize = MAX_WIDTH, const NT: usize = 1> {
+    pub ack: [bool; W],
+    pub free_entries: usize,
+    pub is_full: bool,
+    pub is_empty: bool,
+    pub is_full_per_thread: [bool; NT],
+    pub is_empty_per_thread: [bool; NT],
+    pub sre_id: [usize; W],
+    pub rob_idx: [usize; W],
+    pub rob_alloc_no: [i64; W],
+}
+
+impl<const W: usize, const NT: usize> Default for RenameROBInsertResp<W, NT> {
+    fn default() -> Self {
+        Self {
+            ack: [false; W],
+            free_entries: 0,
+            is_full: false,
+            is_empty: false,
+            is_full_per_thread: [false; NT],
+            is_empty_per_thread: [false; NT],
+            sre_id: [0; W],
+            rob_idx: [0; W],
+            rob_alloc_no: [0; W],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBHeadInst {
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub tid: usize,
+    pub pc: u64,
+    pub bb_idx: Option<u8>,
+    pub inst_size: u8,
+    pub fault: FaultInfo,
+    pub can_commit: bool,
+    pub status: u8,
+    pub executed: bool,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub allocated_new: [bool; MAX_DEST_REGS],
+    pub is_store: bool,
+    pub is_load: bool,
+    pub is_atomic: bool,
+    pub is_lr: bool,
+    pub is_sc: bool,
+    pub strictly_ordered: bool,
+    pub serialize_after: bool,
+    pub num_misc_dests: usize,
+    pub dest_misc_reg_idx: [u16; MAX_MISC_REGS],
+    pub dest_misc_reg_val: [u64; MAX_MISC_REGS],
+    pub dest_fflags_val: u8,
+    pub trap_prv: Option<u64>,
+    pub trap_mstatus: Option<u64>,
+    pub trap_vl: Option<u64>,
+    pub trap_vtype: Option<u64>,
+    pub branch_type: u8,
+    pub is_uncond: bool,
+}
+
+pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
+    seqnum: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    tid: 0,
+    pc: 0,
+    bb_idx: None,
+    inst_size: 4,
+    fault: FAULT_NONE,
+    can_commit: false,
+    status: 0,
+    executed: false,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    allocated_new: [false; MAX_DEST_REGS],
+    is_store: false,
+    is_load: false,
+    is_atomic: false,
+    is_lr: false,
+    is_sc: false,
+    strictly_ordered: false,
+    serialize_after: false,
+    num_misc_dests: 0,
+    dest_misc_reg_idx: [0; MAX_MISC_REGS],
+    dest_misc_reg_val: [0; MAX_MISC_REGS],
+    dest_fflags_val: 0,
+    trap_prv: None,
+    trap_mstatus: None,
+    trap_vl: None,
+    trap_vtype: None,
+    branch_type: 0,
+    is_uncond: false,
+};
+
+impl Default for ROBHeadInst {
+    fn default() -> Self {
+        ROB_HEAD_INST_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBReadHeadReq {
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBReadHeadResp<const CMT_W: usize = 8, const NT: usize = 1> {
+    pub head_inst: ROBHeadInst,
+    pub head_valid: bool,
+    pub head_ready: bool,
+    pub head_batch_insts: [ROBHeadInst; CMT_W],
+    pub head_batch_valid: [bool; CMT_W],
+    pub head_valid_per_thread: [bool; NT],
+    pub head_ready_per_thread: [bool; NT],
+    pub free_entries_per_thread: [usize; NT],
+    pub is_empty_per_thread: [bool; NT],
+    pub entries_changed: [bool; NT],
+    pub youngest_seqnum: [u64; NT],
+    pub done_squashing_per_thread: [bool; NT],
+    pub alloc_ptr_per_thread: [usize; NT],
+    pub gen_per_thread: [u8; NT],
+    pub alloc_count_per_thread: [i64; NT],
+    pub max_entries_per_thread: [usize; NT],
+    pub last_retired_alloc_no_per_thread: [i64; NT],
+    pub can_commit: bool,
+}
+
+impl<const CMT_W: usize, const NT: usize> Default for ROBReadHeadResp<CMT_W, NT> {
+    fn default() -> Self {
+        Self {
+            head_inst: ROB_HEAD_INST_EMPTY,
+            head_valid: false,
+            head_ready: false,
+            head_batch_insts: [ROB_HEAD_INST_EMPTY; CMT_W],
+            head_batch_valid: [false; CMT_W],
+            head_valid_per_thread: [false; NT],
+            head_ready_per_thread: [false; NT],
+            free_entries_per_thread: [0; NT],
+            is_empty_per_thread: [false; NT],
+            entries_changed: [false; NT],
+            youngest_seqnum: [0; NT],
+            done_squashing_per_thread: [true; NT],
+            alloc_ptr_per_thread: [0; NT],
+            gen_per_thread: [0; NT],
+            alloc_count_per_thread: [0; NT],
+            max_entries_per_thread: [0; NT],
+            last_retired_alloc_no_per_thread: [-1; NT],
+            can_commit: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBFindReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBFindResp {
+    pub found: bool,
+    pub inst: ROBHeadInst,
+}
+
+impl Default for ROBFindResp {
+    fn default() -> Self {
+        Self {
+            found: false,
+            inst: ROB_HEAD_INST_EMPTY,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBRetireReq {
+    pub tid: usize,
+    pub count: usize,
+    pub squashed_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBRetireResp {
+    pub ack: bool,
+    pub count_actual: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBSquashReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub bc_thread_exiting: bool,
+    pub rob_idx: Option<usize>,
+    pub boundary_prev: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBSquashResp<const NT: usize = 1> {
+    pub ack: bool,
+    pub done: [bool; NT],
+}
+
+impl<const NT: usize> Default for ROBSquashResp<NT> {
+    fn default() -> Self {
+        Self {
+            ack: false,
+            done: [false; NT],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBClearCanCommitReq {
+    pub tid: usize,
+    pub seqnum: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBClearCanCommitResp {
+    pub ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptSaveReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub ckpt_id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptSaveResp {
+    pub ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptRestoreReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: Option<usize>,
+    pub rob_idx_prev: bool,
+    pub restore_ckpt_id: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptRestoreResp {
+    pub ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameROBSquashWalkReq {
+    pub walk_req: bool,
+    pub tid: usize,
+    pub start_seqnum: u64,
+    pub start_rob_idx: Option<usize>,
+    pub boundary_prev: bool,
+    pub ckpt_seqnum: u64,
+    pub cmt_fip_full: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameROBSquashWalkResp<const SQ_W: usize = SQUASH_WIDTH> {
+    pub valid: [bool; SQ_W],
+    pub seqnum: [u64; SQ_W],
+    pub num_dests: [usize; SQ_W],
+    /// 0 = Phase-2 (replay/survivor), 1 = Phase-3 (free/squashed), -1 = none.
+    pub phase: [i8; SQ_W],
+    pub arch_reg: [[RegId; MAX_DEST_REGS]; SQ_W],
+    pub allocated_new: [[bool; MAX_DEST_REGS]; SQ_W],
+    pub new_phys_reg: [[PhysRegId; MAX_DEST_REGS]; SQ_W],
+    pub replay_walk_done: bool,
+    pub free_walk_done: bool,
+    pub abort: bool,
+}
+
+impl<const SQ_W: usize> Default for RenameROBSquashWalkResp<SQ_W> {
+    fn default() -> Self {
+        Self {
+            valid: [false; SQ_W],
+            seqnum: [0; SQ_W],
+            num_dests: [0; SQ_W],
+            phase: [-1; SQ_W],
+            arch_reg: [[REG_ID_ZERO; MAX_DEST_REGS]; SQ_W],
+            allocated_new: [[false; MAX_DEST_REGS]; SQ_W],
+            new_phys_reg: [[PHYS_REG_ZERO; MAX_DEST_REGS]; SQ_W],
+            replay_walk_done: false,
+            free_walk_done: false,
+            abort: false,
+        }
+    }
+}
