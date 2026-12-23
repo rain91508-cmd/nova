@@ -1627,3 +1627,197 @@ pub struct ICacheFlushAck {
 }
 
 pub const ICACHE_FLUSH_ACK_EMPTY: ICacheFlushAck = ICacheFlushAck { flush_ack: false };
+
+// ---- RenameMap interface structs (rename_map_{lookup,rename,set}_ifc.py, commit_renamemap_ifc.py, renamemap_checkpoint_ifc.py) ----
+
+pub const REG_ID_ZERO: RegId = RegId {
+    reg_class: 0,
+    index: 0,
+};
+
+pub const RMAP_LOOKUP_WIDTH: usize = MAX_WIDTH * MAX_SRC_REGS; // 32
+pub const RMAP_RENAME_WIDTH: usize = ALLOC_WIDTH; // 16
+pub const RMAP_SET_WIDTH: usize = SQUASH_WIDTH * MAX_DEST_REGS; // 16
+pub const RMAP_COMMIT_WIDTH: usize = 8 * MAX_DEST_REGS; // 16 (COMMIT_WIDTH * MAX_DEST_REGS)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapLookupReq {
+    pub valid: [bool; RMAP_LOOKUP_WIDTH],
+    pub arch_reg: [RegId; RMAP_LOOKUP_WIDTH],
+}
+
+pub const RMAP_LOOKUP_REQ_EMPTY: RenameMapLookupReq = RenameMapLookupReq {
+    valid: [false; RMAP_LOOKUP_WIDTH],
+    arch_reg: [REG_ID_ZERO; RMAP_LOOKUP_WIDTH],
+};
+
+impl Default for RenameMapLookupReq {
+    fn default() -> Self {
+        RMAP_LOOKUP_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapLookupResp {
+    pub valid: [bool; RMAP_LOOKUP_WIDTH],
+    pub phys_reg: [PhysRegId; RMAP_LOOKUP_WIDTH],
+}
+
+pub const RMAP_LOOKUP_RESP_EMPTY: RenameMapLookupResp = RenameMapLookupResp {
+    valid: [false; RMAP_LOOKUP_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; RMAP_LOOKUP_WIDTH],
+};
+
+impl Default for RenameMapLookupResp {
+    fn default() -> Self {
+        RMAP_LOOKUP_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapRenameReq {
+    pub valid: [bool; RMAP_RENAME_WIDTH],
+    pub arch_reg: [RegId; RMAP_RENAME_WIDTH],
+}
+
+pub const RMAP_RENAME_REQ_EMPTY: RenameMapRenameReq = RenameMapRenameReq {
+    valid: [false; RMAP_RENAME_WIDTH],
+    arch_reg: [REG_ID_ZERO; RMAP_RENAME_WIDTH],
+};
+
+impl Default for RenameMapRenameReq {
+    fn default() -> Self {
+        RMAP_RENAME_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapRenameResp {
+    pub valid: [bool; RMAP_RENAME_WIDTH],
+    pub new_phys_reg: [PhysRegId; RMAP_RENAME_WIDTH],
+    pub prev_phys_reg: [PhysRegId; RMAP_RENAME_WIDTH],
+}
+
+pub const RMAP_RENAME_RESP_EMPTY: RenameMapRenameResp = RenameMapRenameResp {
+    valid: [false; RMAP_RENAME_WIDTH],
+    new_phys_reg: [PHYS_REG_ZERO; RMAP_RENAME_WIDTH],
+    prev_phys_reg: [PHYS_REG_ZERO; RMAP_RENAME_WIDTH],
+};
+
+impl Default for RenameMapRenameResp {
+    fn default() -> Self {
+        RMAP_RENAME_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapSetReq {
+    pub valid: [bool; RMAP_SET_WIDTH],
+    pub arch_reg: [RegId; RMAP_SET_WIDTH],
+    pub phys_reg: [PhysRegId; RMAP_SET_WIDTH],
+}
+
+pub const RMAP_SET_REQ_EMPTY: RenameMapSetReq = RenameMapSetReq {
+    valid: [false; RMAP_SET_WIDTH],
+    arch_reg: [REG_ID_ZERO; RMAP_SET_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; RMAP_SET_WIDTH],
+};
+
+impl Default for RenameMapSetReq {
+    fn default() -> Self {
+        RMAP_SET_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapSetResp {
+    pub done: [bool; RMAP_SET_WIDTH],
+}
+
+pub const RMAP_SET_RESP_EMPTY: RenameMapSetResp = RenameMapSetResp {
+    done: [false; RMAP_SET_WIDTH],
+};
+
+impl Default for RenameMapSetResp {
+    fn default() -> Self {
+        RMAP_SET_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CommitRenameMapReq {
+    pub valid: bool,
+    pub count: usize,
+    pub arch_reg: [RegId; RMAP_COMMIT_WIDTH],
+    pub phys_reg: [PhysRegId; RMAP_COMMIT_WIDTH],
+    pub is_commit: [bool; RMAP_COMMIT_WIDTH],
+}
+
+pub const COMMIT_RMAP_REQ_EMPTY: CommitRenameMapReq = CommitRenameMapReq {
+    valid: false,
+    count: 0,
+    arch_reg: [REG_ID_ZERO; RMAP_COMMIT_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; RMAP_COMMIT_WIDTH],
+    is_commit: [false; RMAP_COMMIT_WIDTH],
+};
+
+impl Default for CommitRenameMapReq {
+    fn default() -> Self {
+        COMMIT_RMAP_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CommitRenameMapResp {
+    pub ack: bool,
+    pub old_phys_reg: [PhysRegId; RMAP_COMMIT_WIDTH],
+}
+
+pub const COMMIT_RMAP_RESP_EMPTY: CommitRenameMapResp = CommitRenameMapResp {
+    ack: false,
+    old_phys_reg: [PHYS_REG_ZERO; RMAP_COMMIT_WIDTH],
+};
+
+impl Default for CommitRenameMapResp {
+    fn default() -> Self {
+        COMMIT_RMAP_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapCheckpointSaveReq {
+    pub valid: bool,
+    pub ckpt_id: usize,
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: i32,
+    pub gen: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapCheckpointRestoreReq {
+    pub valid: bool,
+    pub ckpt_id: usize,
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: i32,
+    pub boundary_prev: bool,
+    pub boot_squash: bool,
+    pub alloc_ptr: i32,
+    pub gen: u8,
+    pub live_entries: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapCheckpointRestoreResp {
+    pub done: bool,
+    pub ckpt_id: usize,
+    pub found: bool,
+    pub slot: Option<usize>,
+    pub seqnum: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapArchRestoreReq {
+    pub tid: usize,
+}
