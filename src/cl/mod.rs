@@ -19,6 +19,7 @@ pub mod iq;
 pub mod itlb;
 pub mod l1dcache;
 pub mod mem_iq;
+pub mod mmu;
 pub mod params;
 pub mod phys_reg_file;
 pub mod pl2_cache;

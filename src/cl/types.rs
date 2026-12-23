@@ -3220,3 +3220,135 @@ impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
         }
     }
 }
+
+// ---- MMU interface structs (mmu_ifc.py, MMU_Block_Spec.md §1) ----
+
+pub const MMU_CMD_LD: u8 = 0;
+pub const MMU_CMD_ST: u8 = 1;
+pub const MMU_CMD_ATOM_W: u8 = 2;
+
+pub const MMU_FENCE_SFENCE_VMA: u8 = 0;
+pub const MMU_FENCE_HFENCE_VVMA: u8 = 1;
+pub const MMU_FENCE_HFENCE_GVMA: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TranslateReq {
+    pub tag: usize,
+    pub vaddr: u64,
+    pub tid: usize,
+    pub cmd: u8,
+    pub epoch: u64,
+    pub tlb_hint: u64,
+    pub force_virt: bool,
+    pub size: u8,
+    pub cur_priv: u8,
+    pub mprv: bool,
+    pub mpp: u8,
+    pub sum: bool,
+    pub mxr: bool,
+    pub v: bool,
+    pub satp: u64,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+}
+
+pub const TRANSLATE_REQ_EMPTY: TranslateReq = TranslateReq {
+    tag: 0,
+    vaddr: 0,
+    tid: 0,
+    cmd: MMU_CMD_LD,
+    epoch: 0,
+    tlb_hint: 0,
+    force_virt: false,
+    size: 8,
+    cur_priv: 1,
+    mprv: false,
+    mpp: 0,
+    sum: false,
+    mxr: false,
+    v: false,
+    satp: 0,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+};
+
+impl Default for TranslateReq {
+    fn default() -> Self {
+        TRANSLATE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TranslateResult {
+    pub tag: usize,
+    pub paddr: u64,
+    pub fault: FaultInfo,
+    pub l1_hit: bool,
+    pub l1_data: u64,
+    pub memory_type: u8,
+    pub epoch: u64,
+    pub tlb_hint: u64,
+}
+
+pub const TRANSLATE_RESULT_EMPTY: TranslateResult = TranslateResult {
+    tag: 0,
+    paddr: 0,
+    fault: FAULT_NONE,
+    l1_hit: false,
+    l1_data: 0,
+    memory_type: MEM_TYPE_CACHEABLE,
+    epoch: 0,
+    tlb_hint: 0,
+};
+
+impl Default for TranslateResult {
+    fn default() -> Self {
+        TRANSLATE_RESULT_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUPL2Req {
+    pub paddr: u64,
+    pub size: u8,
+    pub id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUPL2Resp {
+    pub id: usize,
+    pub data: u64,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUADWrite {
+    pub paddr: u64,
+    pub expected_pte: u64,
+    pub new_pte: u64,
+    pub id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUADResp {
+    pub id: usize,
+    pub success: bool,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUFenceScope {
+    pub addr: Option<u64>,
+    pub asid: Option<u16>,
+    pub vmid: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUFence {
+    pub form: u8,
+    pub scope: MMUFenceScope,
+}
