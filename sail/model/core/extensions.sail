@@ -259,6 +259,19 @@ function clause hartSupports(Ext_Zcf) = config extensions.Zcf.supported : bool &
 enum clause extension = Ext_Zcmop
 mapping clause extensionName = Ext_Zcmop <-> "zcmop"
 function clause hartSupports(Ext_Zcmop) = config extensions.Zcmop.supported
+// Code Size Reduction: push/pop and double moves (Nova P5; absent
+// upstream). Encodings reuse the c.fsdsp space, so Zcmp is
+// architecturally incompatible with Zcd; see the currentlyEnabled
+// clause in extensions/Zcmp/zcmp_insts.sail for how the Nova decode
+// selector (enable_zcd) is modelled.
+enum clause extension = Ext_Zcmp
+mapping clause extensionName = Ext_Zcmp <-> "zcmp"
+function clause hartSupports(Ext_Zcmp) = config extensions.Zcmp.supported
+// Code Size Reduction: table jumps (Nova P5; absent upstream).
+// Same c.fsdsp-space incompatibility with Zcd as Zcmp.
+enum clause extension = Ext_Zcmt
+mapping clause extensionName = Ext_Zcmt <-> "zcmt"
+function clause hartSupports(Ext_Zcmt) = config extensions.Zcmt.supported
 // Compressed Instructions
 // C is supported if all of the following are true:
 //   - Zca is supported
@@ -675,6 +688,11 @@ enum clause extension = Ext_Smdbltrp
 mapping clause extensionName = Ext_Smdbltrp <-> "smdbltrp"
 function clause hartSupports(Ext_Smdbltrp) = config extensions.Smdbltrp.supported
 function clause currentlyEnabled(Ext_Smdbltrp) = hartSupports(Ext_Smdbltrp)
+// Resumable Non-Maskable Interrupts (Nova P5; absent upstream)
+enum clause extension = Ext_Smrnmi
+mapping clause extensionName = Ext_Smrnmi <-> "smrnmi"
+function clause hartSupports(Ext_Smrnmi) = config extensions.Smrnmi.supported
+function clause currentlyEnabled(Ext_Smrnmi) = hartSupports(Ext_Smrnmi)
 // Machine-Level pointer masking for machine mode
 enum clause extension = Ext_Smmpm
 mapping clause extensionName = Ext_Smmpm <-> "smmpm"
@@ -798,6 +816,8 @@ function currentlyEnabled_measure(ext : extension) -> int =
     Ext_Zvkb => 3, // > Zvbb
     Ext_Zvknhb => 3, // > Zve64x
 
+    Ext_Zcmp => 4, // > Zcd
+    Ext_Zcmt => 4, // > Zcd
     Ext_H => 4, // > virtual_mem_supported
     Ext_Zve64d => 4, // > Zve64f
     Ext_Zvfbfwma => 4, // > Zvfbfmin
@@ -897,6 +917,8 @@ let extensions_ordered_for_isa_string = [
   Ext_Zcd,
   Ext_Zcf,
   Ext_Zcmop,
+  Ext_Zcmp,
+  Ext_Zcmt,
 
   // Zb
   Ext_Zba,
@@ -1013,6 +1035,7 @@ let extensions_ordered_for_isa_string = [
   Ext_Smcntrpmf,
   Ext_Smcsrind,
   Ext_Smdbltrp,
+  Ext_Smrnmi,
   Ext_Smmpm,
   Ext_Smnpm,
   Ext_Smstateen,

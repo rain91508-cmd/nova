@@ -12,9 +12,6 @@
 // unsupported: currentlyEnabled would report true with no decode.
 // =======================================================================================
 
-function clause currentlyEnabled(Ext_Zvbb) = hartSupports(Ext_Zvbb) & currentlyEnabled(Ext_Zve32x)
-function clause currentlyEnabled(Ext_Zvkb) = (hartSupports(Ext_Zvkb) & currentlyEnabled(Ext_Zve32x)) | currentlyEnabled(Ext_Zvbb)
-function clause currentlyEnabled(Ext_Zvbc) = hartSupports(Ext_Zvbc) & currentlyEnabled(Ext_Zve64x)
 function clause currentlyEnabled(Ext_Zvkg) = hartSupports(Ext_Zvkg) & currentlyEnabled(Ext_Zve32x)
 function clause currentlyEnabled(Ext_Zvkned) = hartSupports(Ext_Zvkned) & currentlyEnabled(Ext_Zve32x)
 function clause currentlyEnabled(Ext_Zvknha) = hartSupports(Ext_Zvknha) & currentlyEnabled(Ext_Zve32x)

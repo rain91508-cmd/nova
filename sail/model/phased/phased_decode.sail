@@ -9,10 +9,17 @@
    (word, rv_type, enable_zcd, enables). `enables` is authoritative;
    rv_type/enable_zcd are carried for the API shape and the Rust seam
    constructs enables from them (xlen from rv_type, zcd/zcf from
-   enable_zcd, the rest from the Nova config). Sail has no Zcmp/Zcmt:
-   with enable_zcd=false the compressed FP-double space decodes as
-   illegal/non-admitted here, where pyisa decodes cm.* forms; cm.jt /
-   cm.jalt are therefore Uncovered in compute and never Admitted here.
+   enable_zcd, the rest from the Nova config). P5: Zcmp/Zcmt and
+   Smrnmi are authored in this fork (extensions/Zcmp, Zcmt,
+   Smrnmi); enable_zcd=false selects the cm.* encodings in the
+   shared c.fsdsp space (cur.zcmp/cur.zcmt true, cur.zcd false),
+   enable_zcd=true selects Zcd. Slot conventions for the P5
+   forms: stack ops imm=stack_adj, rs1=rd=sp(2), mem_size=
+   reg_bytes; double moves rs1/rs2 = sources, rd/rs3 =
+   destinations (a0/a1 on the mva01s side); table jumps
+   imm=index, rd=ra for cm.jalt else 0, mem_size=reg_bytes;
+   M5Op (decode-only pseudo tag, no Sail clause) imm=M5FUNC,
+   rs1/rs2/rd = raw encoding fields.
    Non-admitted legal instructions and illegal encodings are explicit
    DecodeStatus outcomes, never a guessed tag. */
 
@@ -37,6 +44,15 @@ function mk_mem(tag : Tag, category : Category, imm : bits(64),
   struct { tag = tag, category = category, status = DecodeAdmitted,
            imm = imm, rs1 = rs1, rs2 = rs2, rd = rd,
            mem_size = mem_size, is_compressed = is_compressed, rs3 = 0,
+           aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
+
+/* P5 double moves: second destination rides rs3. */
+function mk_decoded_rs3(tag : Tag, category : Category,
+                        rs1 : range(0, 31), rs2 : range(0, 31),
+                        rd : range(0, 31), rs3 : range(0, 31)) -> Decoded =
+  struct { tag = tag, category = category, status = DecodeAdmitted,
+           imm = zeros(), rs1 = rs1, rs2 = rs2, rd = rd,
+           mem_size = zeros(), is_compressed = true, rs3 = rs3,
            aq = false, rl = false, tso = false, vm = true, nf = 0x00 }
 
 function mk_mem_aqrl(tag : Tag, category : Category,
@@ -279,6 +295,26 @@ function snapshot_compressed(half : bits(16)) -> Decoded =
       zero_extend(uimm @ 0b00), cregidx_num(rs1), cfregidx_num(rs2), 0, 0x04, true),
     C_FSWSP(uimm, rs2) => mk_mem(TagCFswsp, CatLsuFloatStore,
       zero_extend(uimm @ 0b00), 2, fregidx_num(rs2), 0, 0x04, true),
+    CM_PUSH(rlist, spimm) => mk_mem(TagCmPush, CatZcmpStack,
+      to_bits_truncate(64, zcmp_stack_adj(rlist, spimm)), 2, 0, 2,
+      width_bits(xlen_bytes), true),
+    CM_POP(rlist, spimm) => mk_mem(TagCmPop, CatZcmpStack,
+      to_bits_truncate(64, zcmp_stack_adj(rlist, spimm)), 2, 0, 2,
+      width_bits(xlen_bytes), true),
+    CM_POPRETZ(rlist, spimm) => mk_mem(TagCmPopretz, CatZcmpStack,
+      to_bits_truncate(64, zcmp_stack_adj(rlist, spimm)), 2, 0, 2,
+      width_bits(xlen_bytes), true),
+    CM_POPRET(rlist, spimm) => mk_mem(TagCmPopret, CatZcmpStack,
+      to_bits_truncate(64, zcmp_stack_adj(rlist, spimm)), 2, 0, 2,
+      width_bits(xlen_bytes), true),
+    CM_MVA01S(r1s, r2s) => mk_decoded_rs3(TagCmMva01s, CatZcmpMv,
+      regidx_num(zcmp_sreg(r1s)), regidx_num(zcmp_sreg(r2s)), 10, 11),
+    CM_MVSA01(r1s, r2s) => mk_decoded_rs3(TagCmMvsa01, CatZcmpMv,
+      10, 11, regidx_num(zcmp_sreg(r1s)), regidx_num(zcmp_sreg(r2s))),
+    CM_JT(index) => mk_mem(TagCmJt, CatJumpCj,
+      zero_extend(index), 0, 0, 0, width_bits(xlen_bytes), true),
+    CM_JALT(index) => mk_mem(TagCmJalt, CatJumpJalr,
+      zero_extend(index), 0, 0, 1, width_bits(xlen_bytes), true),
     C_EBREAK() => mk_decoded(TagCEbreak, CatSystemPriv,
       zeros(), 0, 0, 0, true),
     C_ILLEGAL(_) => illegal_decoded(true),
@@ -286,10 +322,16 @@ function snapshot_compressed(half : bits(16)) -> Decoded =
   }
 
 function snapshot_word(word : bits(32)) -> Decoded =
-  /* mnret (0x70200073) has no Sail encdec/execute clause; it is
-     admitted at decode so compute can return Uncovered(TagMnret). */
-  if word == 0x70200073
-  then mk_decoded(TagMnret, CatSystemPriv, zeros(), 0, 0, 0, false)
+  /* M5Op (P5 ruling): gem5 custom-3 pseudo-instruction space
+     (opcode 0x7b) admitted decode-only as TagM5Op; there is
+     deliberately no Sail encdec/execute clause, so this exact
+     opcode check is the admission (cf. the pre-P5 mnret
+     exact-word admission, now a real Smrnmi encdec clause).
+     compute_pseudo_op returns the owner effect. */
+  if word[6..0] == 0b1111011
+  then mk_decoded(TagM5Op, CatPseudoOp, zero_extend(word[31..25]),
+                  unsigned(word[19..15]), unsigned(word[24..20]),
+                  unsigned(word[11..7]), false)
   else match encdec(word) {
     UTYPE(imm, rd, op) => mk_decoded(
       match op { LUI => TagLui, AUIPC => TagAuipc },
@@ -565,6 +607,7 @@ function snapshot_word(word : bits(32)) -> Decoded =
     ECALL() => mk_decoded(TagEcall, CatSystemPriv, zeros(), 0, 0, 0, false),
     EBREAK() => mk_decoded(TagEbreak, CatSystemPriv, zeros(), 0, 0, 0, false),
     MRET() => mk_decoded(TagMret, CatSystemPriv, zeros(), 0, 0, 0, false),
+    MNRET() => mk_decoded(TagMnret, CatSystemPriv, zeros(), 0, 0, 0, false),
     SRET() => mk_decoded(TagSret, CatSystemPriv, zeros(), 0, 0, 0, false),
     WFI() => mk_decoded(TagWfi, CatSystemPriv, zeros(), 0, 0, 0, false),
     SFENCE_VMA(rs1, rs2) => mk_decoded(TagSfenceVma, CatSystemPriv,
@@ -894,11 +937,29 @@ function snapshot_word(word : bits(32)) -> Decoded =
       zeros(), regidx_num(rs1), regidx_num(rs2), regidx_num(rd), 0, zeros(), true, 0x00),
     VSETIVLI(vtr, ma, ta, sew, lmul, uimm, rd) => mk_vec(TagVsetivli, CatVecConfig,
       zero_extend(vtr[1..0] @ ma @ ta @ sew @ lmul), unsigned(uimm), 0, regidx_num(rd), 0, zeros(), true, 0x00),
+    VANDN_VV(vm, vs1, vs2, vd) => mk_vec(TagVandnVv, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VWSLL_VV(vm, vs2, vs1, vd) => mk_vec(TagVwsllVv, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VWSLL_VX(vm, vs2, rs1, vd) => mk_vec(TagVwsllVx, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VWSLL_VI(vm, vs2, uimm, vd) => mk_vec(TagVwsllVi, CatVecCompute,
+      zero_extend(uimm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VCLMUL_VV(vm, vs2, vs1, vd) => mk_vec(TagVclmulVv, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VCLMULH_VV(vm, vs2, vs1, vd) => mk_vec(TagVclmulhVv, CatVecCompute,
+      zeros(), vregidx_num(vs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VANDN_VX(vm, vs2, rs1, vd) => mk_vec(TagVandnVx, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VCLMUL_VX(vm, vs2, rs1, vd) => mk_vec(TagVclmulVx, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VCLMULH_VX(vm, vs2, rs1, vd) => mk_vec(TagVclmulhVx, CatVecCompute,
+      zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
     ILLEGAL(_) => illegal_decoded(false),
     _ => non_admitted(false)
   }
 
-$[nova {"category" = "DECODE", "classes" = 710}]
+$[nova {"category" = "DECODE", "classes" = 726}]
 function decode_snapshot(word : bits(32), rv_type : bits(8),
                          enable_zcd : bool, enables : Enables) -> Decoded =
   if word[1..0] != 0b11
@@ -907,8 +968,10 @@ function decode_snapshot(word : bits(32), rv_type : bits(8),
 
 /* Enables snapshot for the Nova config (sail/config), with the two
    runtime decode parameters applied: rv_type 1=RV64 / 0=RV32 sets
-   xlen, enable_zcd=false clears zcd (and zcf, already off) so the
-   compressed FP-double space is not decoded as Zcd. cur mirrors currentlyEnabled with misa bits on and FS/VS enabled:
+   xlen, enable_zcd=false clears zcd (and zcf, already off) and
+   sets cur.zcmp/cur.zcmt so the shared c.fsdsp space decodes as
+   cm.* (P5 selector); enable_zcd=true is the Zcd world.
+   cur.smrnmi is on (config-supported, no dynamic gate). cur mirrors currentlyEnabled with misa bits on and FS/VS enabled:
    B and its sub-extensions are on through misa.B (Zba/Zbb/Zbs
    config-off in hs but true in cur, likewise Zaamo/Zalrsc via A and
    Zmmul via M); Zabha/Zacas are config-off (P2 ruling: match the
@@ -923,7 +986,8 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
       m = true, a = true, f = true, d = true,
       c = true, b = true, v = true, s = true,
       u = true, h = true, zca = true, zcb = true,
-      zcd = enable_zcd, zcf = rv_type == 0x00 & enable_zcd, zcmop = true, zba = true,
+      zcd = enable_zcd, zcf = rv_type == 0x00 & enable_zcd, zcmop = true,
+      zcmp = not(enable_zcd), zcmt = not(enable_zcd), zba = true,
       zbb = true, zbc = true, zbs = true, zbkb = true,
       zbkc = true, zbkx = true, zkne = true, zknd = true,
       zknh = true, zksed = true, zksh = true, zicond = true,
@@ -939,7 +1003,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
       sscsrind = false, sha = false, shcounterenw = true, shgatpa = true,
       shlcofideleg = false, shtvala = true, shvsatpa = true, shvstvala = true,
       shvstvecd = true, smcdeleg = false, smcntrpmf = false, smdbltrp = false,
-      smmpm = false, smnpm = false, ss1p12 = true, ss1p13 = true,
+      smrnmi = true, smmpm = false, smnpm = false, ss1p12 = true, ss1p13 = true,
       ssccfg = false, ssccptr = true, sscofpmf = false, sscounterenw = true,
       ssdbltrp = false, ssnpm = false, sspm = false, ssqosid = false,
       ssstrict = true, sstc = false, sstvala = true, sstvecd = true,
@@ -950,7 +1014,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
       zibi = false, zicntr = false, zihintntl = false, zihintpause = false,
       zihpm = false, zilx = false, zve32f = true, zve32x = true,
       zve64d = true, zve64f = true, zve64x = true, zvfh = true,
-      zvfhmin = true, zvbb = false, zvbc = false, zvkb = false,
+      zvfhmin = true, zvbb = true, zvbc = true, zvkb = true,
       zvkg = false, zvkn = false, zvknc = false, zvkned = false,
       zvkng = false, zvknha = false, zvknhb = false, zvks = false,
       zvksc = false, zvksed = false, zvksg = false, zvksh = false,
@@ -963,7 +1027,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
       m = true, a = true, f = true, d = true,
       c = true, b = true, v = true, s = true,
       u = true, h = true, zca = true, zcb = true,
-      zcd = true, zcf = false, zcmop = true, zba = false,
+      zcd = true, zcf = false, zcmop = true, zcmp = true, zcmt = true, zba = false,
       zbb = false, zbc = true, zbs = false, zbkb = true,
       zbkc = true, zbkx = true, zkne = true, zknd = true,
       zknh = true, zksed = true, zksh = true, zicond = true,
@@ -979,7 +1043,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
       sscsrind = false, sha = false, shcounterenw = true, shgatpa = true,
       shlcofideleg = false, shtvala = true, shvsatpa = true, shvstvala = true,
       shvstvecd = true, smcdeleg = false, smcntrpmf = false, smdbltrp = false,
-      smmpm = false, smnpm = false, ss1p12 = true, ss1p13 = true,
+      smrnmi = true, smmpm = false, smnpm = false, ss1p12 = true, ss1p13 = true,
       ssccfg = false, ssccptr = true, sscofpmf = false, sscounterenw = true,
       ssdbltrp = false, ssnpm = false, sspm = false, ssqosid = false,
       ssstrict = true, sstc = false, sstvala = true, sstvecd = true,
@@ -990,7 +1054,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
       zibi = false, zicntr = false, zihintntl = false, zihintpause = false,
       zihpm = false, zilx = false, zve32f = true, zve32x = true,
       zve64d = true, zve64f = true, zve64x = true, zvfh = true,
-      zvfhmin = true, zvbb = false, zvbc = false, zvkb = false,
+      zvfhmin = true, zvbb = true, zvbc = true, zvkb = false,
       zvkg = false, zvkn = false, zvknc = false, zvkned = false,
       zvkng = false, zvknha = false, zvknhb = false, zvks = false,
       zvksc = false, zvksed = false, zvksg = false, zvksh = false,
@@ -1001,7 +1065,7 @@ function nova_enables(rv_type : bits(8), enable_zcd : bool) -> Enables =
     }
   }
 
-$[nova {"category" = "DECODE", "classes" = 710}]
+$[nova {"category" = "DECODE", "classes" = 726}]
 function decode(word : bits(32), rv_type : bits(8),
                 enable_zcd : bool) -> Decoded =
   decode_snapshot(word, rv_type, enable_zcd,

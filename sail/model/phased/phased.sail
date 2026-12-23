@@ -69,9 +69,9 @@ enum Tag = {
   TagCSb, TagCSd, TagCSdsp, TagCSh, TagCSw, TagCSwsp,
   TagCboClean, TagCboFlush, TagCboInval, TagCboZero,
   TagHsvB, TagHsvD, TagHsvH, TagHsvW, TagSb, TagSd, TagSh, TagSw,
-  /* LSU_FLOAT_LOAD (7); c.flw/c.flwsp are Zcf Uncovered */
+  /* LSU_FLOAT_LOAD (7); c.flw/c.flwsp are Zcf (RV32 only, P5) */
   TagCFld, TagCFldsp, TagCFlw, TagCFlwsp, TagFld, TagFlh, TagFlw,
-  /* LSU_FLOAT_STORE (7); c.fsw/c.fswsp are Zcf Uncovered */
+  /* LSU_FLOAT_STORE (7); c.fsw/c.fswsp are Zcf (RV32 only, P5) */
   TagCFsd, TagCFsdsp, TagCFsw, TagCFswsp, TagFsd, TagFsh, TagFsw,
   /* LSU_ATOMIC (18) */
   TagAmoaddD, TagAmoaddW, TagAmoandD, TagAmoandW, TagAmomaxD, TagAmomaxW,
@@ -84,7 +84,7 @@ enum Tag = {
   TagCsrrc, TagCsrrci, TagCsrrs, TagCsrrsi, TagCsrrw, TagCsrrwi,
   /* SYSTEM_FENCE (1), SYSTEM_FENCE_I (1) */
   TagFence, TagFenceI,
-  /* SYSTEM_PRIV (15); mnret Uncovered, sinval_vvma is Sail SINVAL_VMA */
+  /* SYSTEM_PRIV (15); mnret is Smrnmi (P5), pyisa sinval_vvma is Sail SINVAL_VMA */
   TagCEbreak, TagEbreak, TagEcall, TagHfenceGvma, TagHfenceVvma,
   TagHinvalGvma, TagHinvalVvma, TagMnret, TagMret, TagSfenceInvalIr,
   TagSfenceVma, TagSfenceWInval, TagSinvalVma, TagSret, TagWfi,
@@ -117,7 +117,7 @@ enum Tag = {
   TagFmvDX, TagFmvHX, TagFmvWX,
   /* FPU_FLI (3) */
   TagFliD, TagFliH, TagFliS,
-  /* CatVecCompute (307) */
+  /* CatVecCompute (316; last nine are the P5 Zvbb/Zvbc restore) */
   TagVaddVv, TagVsubVv, TagVminuVv, TagVminVv, TagVmaxuVv, TagVmaxVv,
   TagVandVv, TagVorVv, TagVxorVv, TagVrgatherVv, TagVrgatherei16Vv, TagVsadduVv,
   TagVsaddVv, TagVssubuVv, TagVssubVv, TagVsllVv, TagVsmulVv, TagVsrlVv,
@@ -170,6 +170,9 @@ enum Tag = {
   TagVmsleuVx, TagVmsleVx, TagVmsgtuVx, TagVmsgtVx, TagVmadcVim, TagVmadcVi,
   TagVadcVim, TagVmseqVi, TagVmsneVi, TagVmsleuVi, TagVmsleVi, TagVmsgtuVi,
   TagVmsgtVi,
+  TagVandnVv, TagVwsllVv, TagVwsllVx, TagVwsllVi,
+  TagVclmulVv, TagVclmulhVv,
+  TagVandnVx, TagVclmulVx, TagVclmulhVx,
   /* CatVecExtract (4) */
   TagVmvXs, TagVfmvFs, TagVcpopM, TagVfirstM,
   /* CatVecLoad (7) */
@@ -178,7 +181,12 @@ enum Tag = {
   /* CatVecStore (6) */
   TagVsseg, TagVssseg, TagVsuxseg, TagVsoxseg, TagVsre, TagVsm,
   /* CatVecConfig (3) */
-  TagVsetvli, TagVsetvl, TagVsetivli
+  TagVsetvli, TagVsetvl, TagVsetivli,
+  /* ZCMP_STACK (4), ZCMP_MV (2): Nova P5 scalar fringe */
+  TagCmPush, TagCmPop, TagCmPopret, TagCmPopretz,
+  TagCmMva01s, TagCmMvsa01,
+  /* PSEUDO_OP (1): gem5 M5Op, decode-only pseudo tag (P5) */
+  TagM5Op
 }
 
 enum Category = {
@@ -190,7 +198,7 @@ enum Category = {
   CatFpuRr, CatFpuRi, CatFpuFma, CatFpuCompare, CatFpuFloatToInt,
   CatFpuIntToFloat, CatFpuFli,
   CatVecCompute, CatVecExtract, CatVecLoad, CatVecStore,
-  CatVecConfig, CatUnknown
+  CatVecConfig, CatZcmpStack, CatZcmpMv, CatPseudoOp, CatUnknown
 }
 
 enum Priv = { PrivU, PrivS, PrivM, PrivVu, PrivVs }
@@ -229,7 +237,7 @@ enum DecodeStatus = { DecodeAdmitted, DecodeNonAdmitted, DecodeIllegal }
 struct ExtSet = {
   m : bool, a : bool, f : bool, d : bool, c : bool, b : bool,
   v : bool, s : bool, u : bool, h : bool, zca : bool, zcb : bool,
-  zcd : bool, zcf : bool, zcmop : bool, zba : bool, zbb : bool, zbc : bool,
+  zcd : bool, zcf : bool, zcmop : bool, zcmp : bool, zcmt : bool, zba : bool, zbb : bool, zbc : bool,
   zbs : bool, zbkb : bool, zbkc : bool, zbkx : bool, zkne : bool, zknd : bool,
   zknh : bool, zksed : bool, zksh : bool, zicond : bool, zicsr : bool, zifencei : bool,
   zimop : bool, zfa : bool, zfh : bool, zfhmin : bool, zfbfmin : bool, zfinx : bool, zdinx : bool,
@@ -239,7 +247,7 @@ struct ExtSet = {
   ziccamoa : bool, ziccamoc : bool, ziccrse : bool, ziccif : bool, zicclsm : bool, zic64b : bool,
   zkt : bool, zkr : bool, sdtrig : bool, smstateen : bool, ssstateen : bool, smcsrind : bool,
   sscsrind : bool, sha : bool, shcounterenw : bool, shgatpa : bool, shlcofideleg : bool, shtvala : bool,
-  shvsatpa : bool, shvstvala : bool, shvstvecd : bool, smcdeleg : bool, smcntrpmf : bool, smdbltrp : bool,
+  shvsatpa : bool, shvstvala : bool, shvstvecd : bool, smcdeleg : bool, smcntrpmf : bool, smdbltrp : bool, smrnmi : bool,
   smmpm : bool, smnpm : bool, ss1p12 : bool, ss1p13 : bool, ssccfg : bool, ssccptr : bool,
   sscofpmf : bool, sscounterenw : bool, ssdbltrp : bool, ssnpm : bool, sspm : bool, ssqosid : bool,
   ssstrict : bool, sstc : bool, sstvala : bool, sstvecd : bool, ssu64xl : bool, supm : bool,
@@ -577,6 +585,13 @@ function compute_int_alu_ri(tag : Tag, ops : IntAluRiOperands) -> IntAluRiOutcom
     TagCtzw => OkIntAluRi(struct { result_0 = to_bits(64, count_trailing_zeros(a[31..0])) }),
     TagOrcB => OkIntAluRi(struct { result_0 = phased_orcb(a) }),
     TagOri => OkIntAluRi(struct { result_0 = a | imm }),
+    /* ori_hint (P5 ruling): distinct tag, not a metadata flag --
+       the 919-class universe counts Ori and Ori_hint as separate
+       classes, and decode already distinguishes rd=x0 (hint space,
+       minus the Zicbop prefetch encodings which take precedence).
+       Semantics are ori; the result is discarded because the
+       decode snapshot names rd=x0, which is exactly the hint/nop
+       architectural behaviour. No separate nop result shape. */
     TagOriHint => OkIntAluRi(struct { result_0 = a | imm }),
     TagRori => OkIntAluRi(struct { result_0 = a >>> imm[5..0] }),
     TagRoriw => OkIntAluRi(struct { result_0 = sign_extend(a[31..0] >>> imm[4..0]) }),
@@ -668,7 +683,9 @@ function compute_jump_jal(tag : Tag, ops : JumpJalOperands) -> JumpJalOutcome = 
 $[nova {"category" = "JUMP_JALR", "classes" = 3}]
 function compute_jump_jalr(tag : Tag, ops : JumpJalrOperands) -> JumpJalrOutcome = {
   /* jalr_seq.sail: target = (X(rs1) + sign_extend(imm)) with bit 0 cleared.
-     cm.jalt (Zcmt) has no Sail execute/encdec clause: Uncovered. */
+     cm.jalt keeps its JUMP_JALR decode category/tag for class
+     accounting but dispatches to compute_table_jump (two-phase
+     jvt table load, P5); this entry returns Uncovered for it. */
   let raw = ops.src_val_0 + ops.imm;
   let target = [raw with 0 = 0b0];
   match tag {
@@ -687,7 +704,8 @@ $[nova {"category" = "JUMP_CJ", "classes" = 2}]
 function compute_jump_cj(tag : Tag, ops : JumpCjOperands) -> JumpCjOutcome = {
   let target = ops.pc_val + ops.imm;
   match tag {
-    /* C.J execute is ExecuteAs(JAL(imm, zreg)); cm.jt (Zcmt) Uncovered. */
+    /* C.J execute is ExecuteAs(JAL(imm, zreg)); cm.jt dispatches
+       to compute_table_jump (P5), Uncovered here. */
     TagCJ => if jump_fault(target, ops.zca_enabled)
              then ErrJumpCj(IllegalInst())
              else OkJumpCj(struct { new_npc = target }),
@@ -766,7 +784,13 @@ struct SysState = {
   ssp : bits(64), elp : bits(1),
   platform_pending : bits(64), guest_external : bits(64),
   seed_entropy : bits(16), vmid : bits(14),
-  mtime : bits(64), mtimecmp : bits(64)
+  mtime : bits(64), mtimecmp : bits(64),
+  /* P5: Zcmt jvt and Smrnmi mn* CSRs, same-named Sail registers
+     (extensions/Zcmt, extensions/Smrnmi); compute_csr reads/writes
+     them through the snapshot/delta, compute_table_jump reads
+     jvt, compute_system_priv mnret reads mnstatus/mnepc. */
+  jvt : bits(64), mnscratch : bits(64), mnepc : bits(64),
+  mncause : bits(64), mnstatus : bits(64)
 }
 
 enum AccessKind = {
@@ -1124,11 +1148,17 @@ function compute_lsu_float_load(tag : Tag, ops : LsuFloatLoadOperands,
   let en = ctx.enables.cur;
   let enabled : bool = match tag {
     TagFlh => en.zfh, TagFlw => en.f, TagFld => en.d,
-    TagCFld => en.zcd, TagCFldsp => en.zcd, _ => false
+    TagCFld => en.zcd, TagCFldsp => en.zcd,
+    TagCFlw => en.zcf, TagCFlwsp => en.zcf, _ => false
   };
   let vaddr = ops.src_val_0 + ops.imm;
-  if tag == TagCFlw | tag == TagCFlwsp
-  then ErrLsuFloatLoad(Uncovered(tag))
+  /* Zcf (P5 ruling): implement the real semantics -- the P2 float
+     load effect already carries size-4 NaN-boxing via load_result
+     -- but Zcf is RV32-only: on RV64 the encodings are c.ld/c.sd
+     space and the tags are illegal even if a snapshot sets
+     cur.zcf. Decode admits them only under RV32+enable_zcd. */
+  if (tag == TagCFlw | tag == TagCFlwsp) & ctx.enables.xlen != 32
+  then ErrLsuFloatLoad(IllegalInst())
   else if size == 0x00 then ErrLsuFloatLoad(Uncovered(tag))
   else if not(enabled) then ErrLsuFloatLoad(IllegalInst())
   else match fs_fault(ctx) {
@@ -1154,11 +1184,13 @@ function compute_lsu_float_store(tag : Tag, ops : LsuFloatStoreOperands,
   let en = ctx.enables.cur;
   let enabled : bool = match tag {
     TagFsh => en.zfh, TagFsw => en.f, TagFsd => en.d,
-    TagCFsd => en.zcd, TagCFsdsp => en.zcd, _ => false
+    TagCFsd => en.zcd, TagCFsdsp => en.zcd,
+    TagCFsw => en.zcf, TagCFswsp => en.zcf, _ => false
   };
   let vaddr = ops.src_val_0 + ops.imm;
-  if tag == TagCFsw | tag == TagCFswsp
-  then ErrLsuFloatStore(Uncovered(tag))
+  /* Zcf RV32-only, as in compute_lsu_float_load (P5). */
+  if (tag == TagCFsw | tag == TagCFswsp) & ctx.enables.xlen != 32
+  then ErrLsuFloatStore(IllegalInst())
   else if size == 0x00 then ErrLsuFloatStore(Uncovered(tag))
   else if not(enabled) then ErrLsuFloatStore(IllegalInst())
   else match fs_fault(ctx) {
@@ -1387,6 +1419,34 @@ function sret_effect(ctx : SysState) -> SystemPrivOutcome =
                hstatus = Mk_Hstatus(hs)} }))
   }
 
+/* mnret (Smrnmi, P5): mirror of the MNRET execute clause in
+   extensions/Smrnmi. Target mnepc, privilege from MNPP/MNPV
+   (MNPV ignored when MNPP=11), NMIE set, MNPP reset to U (M if
+   no U), MNPV cleared, MPRV cleared when returning below M.
+   MDT/SDT double-trap and ELP restore are config-off
+   (Smdbltrp/Zicfilp), as in mret_effect. The snapshot mnstatus
+   is the post-legalisation CSR value; a reserved MNPP=10 in a
+   hand-built snapshot maps to U via priv_of_bits. */
+function mnret_effect(ctx : SysState) -> SystemPrivOutcome = {
+  let ms = ctx.mnstatus;
+  let mnpp = ms[12..11];
+  let mnpv = mnpp != 0b11 & bit_at(ms, 7);
+  let new_priv = priv_of_bits(mnpp, mnpv);
+  let mnpp_reset : bits(2) =
+    if ctx.enables.cur.u then 0b00 else 0b11;
+  let ms1 = set_bit(set_bit(ms, 12, bit_at(zero_extend(mnpp_reset), 1)),
+                    11, bit_at(zero_extend(mnpp_reset), 0));
+  let ms2 = set_bit(set_bit(ms1, 7, false), 3, true);
+  let mstatus_bits =
+    if new_priv != PrivM
+    then set_bit(ctx.mstatus.bits, 17, false)
+    else ctx.mstatus.bits;
+  OkSystemPriv(SysReturn(struct {
+    target = ctx.mnepc, new_priv = new_priv,
+    delta = {ctx with priv = new_priv, mnstatus = ms2,
+             mstatus = Mk_Mstatus(mstatus_bits)} }))
+}
+
 $[nova {"category" = "SYSTEM_PRIV", "classes" = 15}]
 function compute_system_priv(tag : Tag, ops : SystemPrivOperands,
                              ctx : SysState) -> SystemPrivOutcome = {
@@ -1397,7 +1457,10 @@ function compute_system_priv(tag : Tag, ops : SystemPrivOperands,
   let tsr = bit_at(ctx.mstatus.bits, 22);
   let tw = bit_at(ctx.mstatus.bits, 21);
   match tag {
-    TagMnret => ErrSystemPriv(Uncovered(tag)),
+    TagMnret =>
+      if not(en.smrnmi) then ErrSystemPriv(IllegalInst())
+      else if p != PrivM then ErrSystemPriv(IllegalInst())
+      else mnret_effect(ctx),
     TagEcall => ErrSystemPriv(EnvCall(p)),
     TagEbreak => ErrSystemPriv(Breakpoint(ops.pc_val)),
     TagCEbreak => ErrSystemPriv(Breakpoint(ops.pc_val)),
@@ -1526,6 +1589,293 @@ function compute_csr(tag : Tag, ops : CsrOperands,
       }
     }
   }
+}
+
+/* ================= P5: scalar fringe =================
+   Zcmp stack ops / double moves, Zcmt table jumps, gem5 M5Op.
+   (mnret lives in compute_system_priv, Zcf in the P2 float
+   load/store entries, ori_hint in compute_int_alu_ri, and
+   pyisa sinval_vvma is Sail SINVAL_VMA -- there is no distinct
+   sinval.vvma encoding; TagSinvalVma already carries the
+   SysTlbFlush inval=true eff. See docs/sail-p5-gate.md.)
+
+   Zcmp stack two-phase shape: compute_zcmp_stack validates the
+   encoding/enables and returns ONE sequence effect, not count
+   separate requests: the owner performs `count` accesses of
+   `size` bytes at base + i*size for i in 0..count-1, in list
+   order (regs byte i of the packed bits(128) is the register
+   number of element i; list order ra, s0, s1, s2, ..., s11).
+   Push stores the owner's current register values; pop loads
+   into owner temporaries. Fault contract is all-or-nothing for
+   architectural state: on a fault at element i the owner
+   commits no register, sp, a0 or pc update (push stores before
+   i may be visible in memory, but sp is unchanged so retry is
+   idempotent; pop loads are side-effect free). On success the
+   owner calls zcmp_stack_result with the loaded ra value
+   (zero-extended XLEN value; ignored for push/pop) and applies
+   new_sp, the popped registers, a0=0 if zero_a0, and the return
+   jump if has_return. return_misaligned reports the jump_to
+   alignment condition (target bit1 set without Zca): the pop
+   has already committed architecturally at that point, so it
+   is data for the owner's fetch-align trap, not a Fault here.
+   eff_priv/misaligned follow the P2 LSU convention (flag only,
+   MMU/PMA decides); translation/PMP/page faults are the MMU's.
+
+   Zcmt table jump two-phase shape: compute_table_jump reads
+   the jvt snapshot field (SysState.jvt, added P5) and returns
+   the table-entry load effect (kind KindLoadExecute: fetch
+   permission, data endianness); table_jump_result clears
+   entry bit 0, applies the jump alignment fault (IllegalInst,
+   no link write, mirroring JAL/JALR), and returns the ra link
+   value for cm.jalt. cm.jt/cm.jalt keep their JUMP_CJ /
+   JUMP_JALR decode tags/categories for class accounting;
+   dispatch is by tag to these entries.
+
+   M5Op ruling: decode-only pseudo tag + owner effect, no Sail
+   encdec/execute clause. The encoding is the gem5 custom-3
+   pseudo-instruction space (opcode 0x7b, M5FUNC=word[31:25]);
+   it is one of the 919 pyisa classes, so explicit-illegal
+   would break gem5 binaries under cosim, while executing it in
+   the Sail model would invent simulator state (exit/checkpoint
+   side effects) in the architectural model. compute_pseudo_op
+   therefore returns the decoded function/fields as an effect
+   for the owner (gem5 cosim interprets; a standalone owner may
+   nop or trap by policy). Phased never executes it. */
+
+struct ZcmpStackOperands = { sp : bits(64), word : bits(32) }
+struct ZcmpStackEffect = {
+  count : bits(8), size : bits(8), base : bits(64),
+  new_sp : bits(64), stack_adj : bits(16), regs : bits(128),
+  is_store : bool, return_after : bool, zero_a0 : bool,
+  eff_priv : Priv, misaligned : bool
+}
+union ZcmpStackOutcome = {
+  OkZcmpStack : ZcmpStackEffect, ErrZcmpStack : Fault
+}
+struct ZcmpStackResult = {
+  count : bits(8), regs : bits(128), new_sp : bits(64),
+  zero_a0 : bool, has_return : bool, return_target : bits(64),
+  return_misaligned : bool
+}
+union ZcmpStackResultOutcome = {
+  OkZcmpStackResult : ZcmpStackResult, ErrZcmpStackResult : Fault
+}
+
+struct ZcmpMvOperands = {
+  src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32)
+}
+struct ZcmpMvResult = {
+  result_0 : bits(64), result_1 : bits(64),
+  rd_0 : bits(8), rd_1 : bits(8)
+}
+union ZcmpMvOutcome = { OkZcmpMv : ZcmpMvResult, ErrZcmpMv : Fault }
+
+struct TableJumpOperands = {
+  pc_val : bits(64), npc_val : bits(64), word : bits(32)
+}
+struct TableJumpEffect = {
+  addr : bits(64), size : bits(8), index : bits(8),
+  link : bool, link_val : bits(64), kind : AccessKind,
+  eff_priv : Priv, misaligned : bool
+}
+union TableJumpOutcome = {
+  OkTableJump : TableJumpEffect, ErrTableJump : Fault
+}
+struct TableJumpResult = {
+  new_npc : bits(64), result_0 : bits(64), link : bool
+}
+union TableJumpResultOutcome = {
+  OkTableJumpResult : TableJumpResult, ErrTableJumpResult : Fault
+}
+
+struct PseudoOperands = {
+  src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32)
+}
+struct PseudoEffect = {
+  func : bits(8), funct3 : bits(8),
+  rs1 : bits(8), rs2 : bits(8), rd : bits(8),
+  src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32)
+}
+union PseudoOutcome = { OkPseudo : PseudoEffect, ErrPseudo : Fault }
+
+function zcmp_reg_num(i : int) -> int = match i {
+  0 => 1, 1 => 8, 2 => 9, 3 => 18, 4 => 19, 5 => 20, 6 => 21,
+  7 => 22, 8 => 23, 9 => 24, 10 => 25, 11 => 26, _ => 27
+}
+
+function zcmp_regs_packed(count : int) -> bits(128) = {
+  var packed : bits(128) = zeros();
+  foreach (i from 0 to 12) {
+    if i < count then
+      packed = packed | (to_bits_truncate(128, zcmp_reg_num(i)) << (8 * i));
+  };
+  packed
+}
+
+function zcmp_sreg_num(field : bits(3)) -> bits(8) =
+  if field[2..1] == 0b00 then zero_extend(0b01 @ field)
+  else zero_extend(0b10 @ field)
+
+function mask_xlen(ctx : SysState, v : bits(64)) -> bits(64) =
+  if ctx.enables.xlen == 32 then zero_extend(v[31..0]) else v
+
+$[nova {"category" = "ZCMP_STACK", "classes" = 4}]
+function compute_zcmp_stack(tag : Tag, ops : ZcmpStackOperands,
+                            ctx : SysState) -> ZcmpStackOutcome = {
+  let word = ops.word;
+  let rlist = word[7..4];
+  let spimm = word[3..2];
+  let known : bool = tag == TagCmPush | tag == TagCmPop |
+              tag == TagCmPopret | tag == TagCmPopretz;
+  let prefix_ok : bool =
+    word[15..13] == 0b101 & word[1..0] == 0b10 &
+    (match tag {
+      TagCmPush => word[12..8] == 0b11000,
+      TagCmPop => word[12..8] == 0b11010,
+      TagCmPopretz => word[12..8] == 0b11100,
+      TagCmPopret => word[12..8] == 0b11110,
+      _ => false
+    });
+  let reg_bytes : int = if ctx.enables.xlen == 32 then 4 else 8;
+  let count = zcmp_nreg(rlist);
+  let frame = count * reg_bytes;
+  let adj = quot_round_zero(frame + 15, 16) * 16 + unsigned(spimm) * 16;
+  let sp_val = mask_xlen(ctx, ops.sp);
+  let is_store : bool = tag == TagCmPush;
+  let new_sp_val = mask_xlen(ctx,
+    if is_store then sp_val - to_bits_truncate(64, adj)
+    else sp_val + to_bits_truncate(64, adj));
+  let base = mask_xlen(ctx,
+    if is_store then sp_val - to_bits_truncate(64, frame)
+    else new_sp_val - to_bits_truncate(64, frame));
+  let size : bits(8) = if reg_bytes == 4 then 0x04 else 0x08;
+  if not(known) then ErrZcmpStack(Uncovered(tag))
+  else if not(ctx.enables.cur.zcmp) then ErrZcmpStack(IllegalInst())
+  else if not(prefix_ok) | unsigned(rlist) < 4
+  then ErrZcmpStack(IllegalInst())
+  else OkZcmpStack(struct {
+    count = to_bits_truncate(8, count), size = size, base = base,
+    new_sp = new_sp_val, stack_adj = to_bits_truncate(16, adj),
+    regs = zcmp_regs_packed(count), is_store = is_store,
+    return_after = tag == TagCmPopret | tag == TagCmPopretz,
+    zero_a0 = tag == TagCmPopretz, eff_priv = eff_priv_of(ctx),
+    misaligned = misaligned_of(base, size) })
+}
+
+$[nova {"category" = "ZCMP_STACK_RESULT", "classes" = 4}]
+function zcmp_stack_result(tag : Tag, eff : ZcmpStackEffect,
+                           loaded_ra : bits(64),
+                           zca_enabled : bool)
+                           -> ZcmpStackResultOutcome = {
+  let known : bool = tag == TagCmPush | tag == TagCmPop |
+              tag == TagCmPopret | tag == TagCmPopretz;
+  let consistent : bool =
+    eff.is_store == (tag == TagCmPush) &
+    eff.return_after == (tag == TagCmPopret |
+                            tag == TagCmPopretz) &
+    eff.zero_a0 == (tag == TagCmPopretz);
+  let target : bits(64) = [loaded_ra with 0 = 0b0];
+  if not(known) then ErrZcmpStackResult(Uncovered(tag))
+  else if not(consistent) then ErrZcmpStackResult(IllegalInst())
+  else OkZcmpStackResult(struct {
+    count = eff.count, regs = eff.regs,
+    new_sp = eff.new_sp, zero_a0 = eff.zero_a0,
+    has_return = eff.return_after, return_target = target,
+    return_misaligned = eff.return_after &
+                        jump_fault(target, zca_enabled) })
+}
+
+$[nova {"category" = "ZCMP_MV", "classes" = 2}]
+function compute_zcmp_mv(tag : Tag, ops : ZcmpMvOperands,
+                         ctx : SysState) -> ZcmpMvOutcome = {
+  let word = ops.word;
+  let r1s = word[9..7];
+  let r2s = word[4..2];
+  let known : bool = tag == TagCmMva01s | tag == TagCmMvsa01;
+  let prefix_ok : bool =
+    word[15..10] == 0b101011 & word[1..0] == 0b10 &
+    (match tag {
+      TagCmMva01s => word[6..5] == 0b11,
+      TagCmMvsa01 => word[6..5] == 0b01,
+      _ => false
+    });
+  if not(known) then ErrZcmpMv(Uncovered(tag))
+  else if not(ctx.enables.cur.zcmp) then ErrZcmpMv(IllegalInst())
+  else if not(prefix_ok) then ErrZcmpMv(IllegalInst())
+  else if tag == TagCmMvsa01 & r1s == r2s
+  then ErrZcmpMv(IllegalInst())
+  else if tag == TagCmMva01s
+  then OkZcmpMv(struct {
+    result_0 = ops.src_val_0, result_1 = ops.src_val_1,
+    rd_0 = 0x0A, rd_1 = 0x0B })
+  else OkZcmpMv(struct {
+    result_0 = ops.src_val_0, result_1 = ops.src_val_1,
+    rd_0 = zcmp_sreg_num(r1s), rd_1 = zcmp_sreg_num(r2s) })
+}
+
+$[nova {"category" = "ZCMT_TABLE_JUMP", "classes" = 2}]
+function compute_table_jump(tag : Tag, ops : TableJumpOperands,
+                            ctx : SysState) -> TableJumpOutcome = {
+  let word = ops.word;
+  let index = word[9..2];
+  let known : bool = tag == TagCmJt | tag == TagCmJalt;
+  let prefix_ok : bool = word[15..10] == 0b101000 & word[1..0] == 0b10;
+  let index_ok : bool = match tag {
+    TagCmJt => unsigned(index) < 32,
+    TagCmJalt => unsigned(index) >= 32,
+    _ => false
+  };
+  let reg_bytes : int = if ctx.enables.xlen == 32 then 4 else 8;
+  let size : bits(8) = if reg_bytes == 4 then 0x04 else 0x08;
+  let base = mask_xlen(ctx, ctx.jvt[63..6] @ 0b000000);
+  let addr = mask_xlen(ctx,
+    base + to_bits_truncate(64, unsigned(index) * reg_bytes));
+  if not(known) then ErrTableJump(Uncovered(tag))
+  else if not(ctx.enables.cur.zcmt) then ErrTableJump(IllegalInst())
+  else if not(prefix_ok) | not(index_ok)
+  then ErrTableJump(IllegalInst())
+  else if ctx.jvt[5..0] != 0b000000
+  then ErrTableJump(IllegalInst())
+  else OkTableJump(struct {
+    addr = addr, size = size, index = index,
+    link = tag == TagCmJalt,
+    link_val = mask_xlen(ctx, ops.npc_val),
+    kind = KindLoadExecute, eff_priv = eff_priv_of(ctx),
+    misaligned = misaligned_of(addr, size) })
+}
+
+$[nova {"category" = "ZCMT_TABLE_JUMP_RESULT", "classes" = 2}]
+function table_jump_result(tag : Tag, eff : TableJumpEffect,
+                           entry : bits(64), zca_enabled : bool)
+                           -> TableJumpResultOutcome = {
+  let known : bool = tag == TagCmJt | tag == TagCmJalt;
+  let raw = if eff.size == 0x04 then zero_extend(entry[31..0])
+            else entry;
+  let target : bits(64) = [raw with 0 = 0b0];
+  if not(known) then ErrTableJumpResult(Uncovered(tag))
+  else if eff.link != (tag == TagCmJalt)
+  then ErrTableJumpResult(IllegalInst())
+  else if jump_fault(target, zca_enabled)
+  then ErrTableJumpResult(IllegalInst())
+  else OkTableJumpResult(struct {
+    new_npc = target, result_0 = eff.link_val,
+    link = eff.link })
+}
+
+$[nova {"category" = "PSEUDO_OP", "classes" = 1}]
+function compute_pseudo_op(tag : Tag, ops : PseudoOperands)
+                           -> PseudoOutcome = {
+  let word = ops.word;
+  if tag != TagM5Op then ErrPseudo(Uncovered(tag))
+  else if word[6..0] != 0b1111011 then ErrPseudo(IllegalInst())
+  else OkPseudo(struct {
+    func = zero_extend(word[31..25]),
+    funct3 = zero_extend(word[14..12]),
+    rs1 = zero_extend(word[19..15]),
+    rs2 = zero_extend(word[24..20]),
+    rd = zero_extend(word[11..7]),
+    src_val_0 = ops.src_val_0, src_val_1 = ops.src_val_1,
+    word = word })
 }
 
 /* ================= P3: scalar FP (F/D/Zfh/Zfa) =================
@@ -2550,7 +2900,7 @@ function vec_split_kind(tag : Tag) -> VecSplitKind = match tag {
 }
 
 function vec_is_widening(tag : Tag) -> bool = match tag {
-  TagVwaddVv => true, TagVwsubVv => true, TagVwadduVv => true, TagVwsubuVv => true, TagVwmulVv => true, TagVwmuluVv => true, TagVwmulsuVv => true, TagVwaddWv => true, TagVwsubWv => true, TagVwadduWv => true, TagVwsubuWv => true, TagVwaddVx => true, TagVwsubVx => true, TagVwadduVx => true, TagVwsubuVx => true, TagVwmulVx => true, TagVwmuluVx => true, TagVwmulsuVx => true, TagVwaddWx => true, TagVwsubWx => true, TagVwadduWx => true, TagVwsubuWx => true, TagVwmaccuVv => true, TagVwmaccVv => true, TagVwmaccsuVv => true, TagVwmaccuVx => true, TagVwmaccVx => true, TagVwmaccusVx => true, TagVwmaccsuVx => true, TagVfwaddVv => true, TagVfwsubVv => true, TagVfwmulVv => true, TagVfwaddWv => true, TagVfwsubWv => true, TagVfwaddVf => true, TagVfwsubVf => true, TagVfwmulVf => true, TagVfwaddWf => true, TagVfwsubWf => true, TagVfwmaccVv => true, TagVfwnmaccVv => true, TagVfwmsacVv => true, TagVfwnmsacVv => true, TagVfwmaccVf => true, TagVfwnmaccVf => true, TagVfwmsacVf => true, TagVfwnmsacVf => true, TagVfwcvtXuFV => true, TagVfwcvtXFV => true, TagVfwcvtFXuV => true, TagVfwcvtFXV => true, TagVfwcvtFFV => true, TagVfwcvtRtzXuFV => true, TagVfwcvtRtzXFV => true, _ => false
+  TagVwaddVv => true, TagVwsubVv => true, TagVwadduVv => true, TagVwsubuVv => true, TagVwmulVv => true, TagVwmuluVv => true, TagVwmulsuVv => true, TagVwaddWv => true, TagVwsubWv => true, TagVwadduWv => true, TagVwsubuWv => true, TagVwaddVx => true, TagVwsubVx => true, TagVwadduVx => true, TagVwsubuVx => true, TagVwmulVx => true, TagVwmuluVx => true, TagVwmulsuVx => true, TagVwaddWx => true, TagVwsubWx => true, TagVwadduWx => true, TagVwsubuWx => true, TagVwmaccuVv => true, TagVwmaccVv => true, TagVwmaccsuVv => true, TagVwmaccuVx => true, TagVwmaccVx => true, TagVwmaccusVx => true, TagVwmaccsuVx => true, TagVfwaddVv => true, TagVfwsubVv => true, TagVfwmulVv => true, TagVfwaddWv => true, TagVfwsubWv => true, TagVfwaddVf => true, TagVfwsubVf => true, TagVfwmulVf => true, TagVfwaddWf => true, TagVfwsubWf => true, TagVfwmaccVv => true, TagVfwnmaccVv => true, TagVfwmsacVv => true, TagVfwnmsacVv => true, TagVfwmaccVf => true, TagVfwnmaccVf => true, TagVfwmsacVf => true, TagVfwnmsacVf => true, TagVfwcvtXuFV => true, TagVfwcvtXFV => true, TagVfwcvtFXuV => true, TagVfwcvtFXV => true, TagVfwcvtFFV => true, TagVfwcvtRtzXuFV => true, TagVfwcvtRtzXFV => true, TagVwsllVv => true, TagVwsllVx => true, TagVwsllVi => true, _ => false
 }
 
 function vec_is_narrowing(tag : Tag) -> bool = match tag {
@@ -2595,7 +2945,7 @@ function vec_mandatory_vstart(tag : Tag) -> bool = match tag {
    of elem_lo/elem_hi is dispatch work (eew rides the bundle).
    vstart does not change the plan shape: dispatch intersects
    [elem_lo, elem_hi) with [vstart, vl) per uop. */
-$[nova {"category" = "VEC_UOP_PLAN", "classes" = 327}]
+$[nova {"category" = "VEC_UOP_PLAN", "classes" = 336}]
 function vec_uop_plan(tag : Tag, vtype_val : bits(64), vl_val : bits(16),
                       vstart_val : bits(16), nf_val : bits(8))
                       -> VecUopPlanOutcome = {
@@ -2663,7 +3013,7 @@ function vec_uop_plan(tag : Tag, vtype_val : bits(64), vl_val : bits(16),
   }
 }
 
-$[nova {"category" = "VEC_COMPUTE", "classes" = 294}]
+$[nova {"category" = "VEC_COMPUTE", "classes" = 303}]
 function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
                              ctx : SysState) -> VecComputeOutcome =
   internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")

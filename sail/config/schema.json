@@ -3856,6 +3856,132 @@
           },
           "required": [ "supported" ]
         },
+"Zcmp": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+"Zcmt": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+"Zcmp": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+"Smrnmi": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+"Zcmp": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+"Zcmt": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
+"Zcmp": {
+          "type": "object",
+          "properties": {
+            "supported": {
+              "allOf": [
+                {
+                  "description": "core/extensions.sail:261.42-261.75",
+                  "type": "boolean"
+                },
+                {
+                  "description": "postlude/validate_config.sail:843.8-843.41",
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [ "supported" ]
+        },
         "Zdinx": {
           "type": "object",
           "properties": {

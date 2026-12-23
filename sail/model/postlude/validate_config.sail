@@ -844,6 +844,22 @@ private function check_misc_extension_dependencies() -> bool = {
       valid = false;
       print_endline("The Zcmop extension is enabled but Zca is disabled: supporting Zcmop requires Zca.");
     };
+    // Nova P5: Zcmp/Zcmt depend on Zca. They are architecturally
+    // incompatible with Zcd (shared c.fsdsp space); the Nova config
+    // supports both and selects via the phased enable_zcd decode
+    // parameter, so no mutual-exclusion check is made here.
+    if (config extensions.Zcmp.supported : bool) then {
+      valid = false;
+      print_endline("The Zcmp extension is enabled but Zca is disabled: supporting Zcmp requires Zca.");
+    };
+    if (config extensions.Zcmt.supported : bool) then {
+      valid = false;
+      print_endline("The Zcmt extension is enabled but Zca is disabled: supporting Zcmt requires Zca.");
+    };
+  };
+  if (config extensions.Zcmt.supported : bool) & not(config extensions.Zicsr.supported : bool) then {
+    valid = false;
+    print_endline("The Zcmt extension is enabled but Zicsr is disabled: supporting Zcmt requires Zicsr (jvt CSR).");
   };
 
   // See https://github.com/riscv/sail-riscv/issues/1508 for the next two checks.

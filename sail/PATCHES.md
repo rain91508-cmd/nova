@@ -5,20 +5,40 @@
 - Upstream: riscv/sail-riscv, pinned commit
   `63268e3e764eba0fb5b2ae508a1ef15f25d35b33`
   ("Always report software-check exceptions in `xtval`").
-- Vendored verbatim (BSD-2-Clause, see `LICENCE`; per-file headers kept):
-  `model/` (Sail sources + `riscv.sail_project`), `c_emulator/`, `cmake/`,
-  `dependencies/` (third-party, own licences), `sail_runtime/`, `config/`
-  (upstream config templates), top-level `CMakeLists.txt`,
-  `build_simulator.sh`. This directory is a mini upstream root and builds
-  standalone with CMake given Sail 0.20.3 and Z3 on `PATH`.
-- Not vendored: `test/`, `doc/`, `os-boot/`, `lean_emulator/`,
-  `handwritten_support/`, formal-backend build rules' inputs. The vendored
+- Vendored from upstream (BSD-2-Clause, see `LICENCE`; per-file headers
+  kept): `model/` (Sail sources + `riscv.sail_project`), `c_emulator/`,
+  `cmake/`, `dependencies/` (third-party, own licences), `sail_runtime/`,
+  `config/` (upstream config templates), top-level `CMakeLists.txt`,
+  `build_simulator.sh`, `LICENCE`. This directory is a mini upstream root
+  and builds standalone with CMake given Sail 0.20.3 and Z3 on `PATH`.
+  Of the 238 files present in both trees, 235 are byte-identical to the
+  pin; the only modified common files are `CMakeLists.txt`,
+  `model/CMakeLists.txt`, and `model/riscv.sail_project` (below).
+- Not vendored (138 upstream files): `test/` (59), `handwritten_support/`
+  (28), `doc/` (13), `.github/` (9), `os-boot/` (9), `lean_emulator/` (8),
+  and 12 top-level files (`.clang-format`, `.clang-tidy`, `.codespellrc`,
+  `.gitignore`, `.markdown-link-check.config`, `.pre-commit-config.yaml`,
+  `CODE_STYLE.md`, `CONTRIBUTING.md`, `README.md`, `codspeed.yml`,
+  `rocq-sail-riscv.cmake`, `rocq-sail-riscv.opam.in`). The vendored
   `CMakeLists.txt` therefore drops the `lean_emulator`, `test`, and
-  `handwritten_support` subdirectories and the `check` target that depended
-  on them (local build glue, not model semantics).
-- Nova-authored files in this directory (`config/nova_rv64_v128_e64.json`,
-  `config/schema.json` is Sail-generated, `difftest/`, this file) are under Nova's
-  BSD-2-Clause licence (repo-root LICENSE), matching upstream.
+  `handwritten_support` subdirectories, the `check` target that depended
+  on them, and the `cmake/packaging.cmake` include; `model/CMakeLists.txt`
+  wraps the formal-backend targets in `if(FALSE)` (their
+  `handwritten_support/` inputs are not vendored). Local build glue, not
+  model semantics.
+- Added files (10; Nova-authored unless noted, under Nova's BSD-2-Clause
+  licence, repo-root LICENSE, matching upstream): this file,
+  `config/nova_rv64_v128_e64.json`, `config/schema.json` (Sail-generated),
+  `difftest/` (`README.md`, `README_fp_p3.md`, `gen.py`, `run.sh`),
+  `model/core/pruned_extension_stubs.sail`, and the phased layer
+  `model/phased/phased.sail` + `model/phased/phased_decode.sail`.
+
+Inventory audit 2026-12-22 against the pin above (file-list and
+content-hash diff of this tree vs upstream @63268e3e): 248 files here,
+407 upstream; 235 byte-identical, 3 modified, 10 added, 31 model files
+deleted by the prune below, 138 upstream files not vendored. Re-run the
+audit after fringe (P5) additions land; fringe entries append to the
+sections below rather than rewriting this baseline.
 
 ## Configuration (specialization, not a model edit)
 
@@ -27,8 +47,10 @@
 the Z* extensions in its ISA string. The following are turned OFF in
 config (validated by the upstream emulator's config validation):
 
-Sdtrig, vector crypto (Zvbb/Zvbc/Zvkg/Zvkned/Zvknha/Zvknhb/Zvksed/Zvksh/
-Zvkt), Zicfilp, Zicfiss, Smstateen, Ssstateen, Zfbfmin, Zvfbfmin,
+Sdtrig, vector crypto except the P5 Zvbb/Zvbc partial restore below
+(Zvkb/Zvkg/Zvkned/Zvknha/Zvknhb/Zvksed/Zvksh/Zvkt stay off; Zvkb is
+currentlyEnabled through Zvbb although config-off), Zicfilp, Zicfiss,
+Smstateen, Ssstateen, Zfbfmin, Zvfbfmin,
 Zvfbfwma, Zvabd, Smcsrind, Sscsrind, Ssnpm, Smnpm, Smmpm, Zilx, Zawrs,
 Zibi, Zihintntl, Zihintpause, Smcdeleg, Sstc, Sscofpmf, Smcntrpmf,
 Ssqosid, Zicntr, Zihpm — plus config dependents the validator forced off:
@@ -39,6 +61,14 @@ match the 919-class pyisa universe: `amo.b`/`amo.h`/`amocas.*` are
 then illegal in both the phased layer and the original model under
 this config (decode differential covers the encodings).
 
+The drop-list above is not the exhaustive `supported: false` set: the
+config also sets Zmmul, Zaamo, Zalrsc, Zba, Zbb, Zbs, Zfinx, Zdinx,
+Zhinx, Zhinxmin, Zcf, Smdbltrp, Ssdbltrp, Sv32, and the Sdtrig
+`tcontrol` subfield false. Several are subsumed by a parent extension
+(Zaamo/Zalrsc/Zba are currentlyEnabled through A/B while config-off;
+see the P2 section) or inapplicable at RV64; no module is deleted for
+any of them.
+
 ## Physical prune (module selection + deletion)
 
 Removed from `model/riscv.sail_project` and deleted from the tree
@@ -48,7 +78,7 @@ file format is unchanged):
 
 | Deleted | Lines | Class |
 |---|---:|---|
-| extensions/vector_crypto | 2050 | local (see fringe note) |
+| extensions/vector_crypto | 2050 | local (see fringe note; P5 partially restored, below) |
 | extensions/bfloat16 | 326 | local |
 | extensions/Zvabd | 282 | local |
 | extensions/Smcdeleg | 121 | local |
@@ -73,16 +103,19 @@ two source-location descriptions, and the 99 csr_name_map clauses so
 trace disassembly of deleted-module CSRs matches upstream config-off). Kept core/sys code queries currentlyEnabled() for deleted
 extensions (e.g. counters/interrupt_regs for Sscofpmf, sys_regs for
 Smcdeleg/Ssccfg, FD for Zfbfmin); without the stubs the scattered
-function is non-exhaustive and those queries fail at runtime. Model:
-186 files / 39334 lines vendored -> 156 files / 36128 lines pruned
-(including stubs).
+function is non-exhaustive and those queries fail at runtime.
+Model (.sail files only): 186 files / 39,334 lines upstream -> 156
+files / 36,128 lines after the prune including stubs; with the
+phased layer (2 files / 3,710 lines) the current tree is 158 .sail
+files / 39,838 lines.
 
 Fringe note: `vclmul`/`vclmulh` (Zvbc), `vandn`/`vwsll` (Zvbb) exist
 only in `extensions/vector_crypto` (checked against `extensions/V/`:
-absent). Deleting vector_crypto removes their decode entirely; with the
-Nova config they trap as illegal, matching upstream config-off behavior
-(verified in difftest). If a future Nova target needs them, restore
-`zvbb_insts.sail`/`zvbc_insts.sail` from the pin — do not reimplement.
+absent). P5 restored exactly `vandn.vv/vx`, `vwsll.vv/vx/vi`,
+`vclmul.vv/vx` and `vclmulh.vv/vx` from the pin (see the P5 section at the
+end); every other vector_crypto constructor stays deleted and decodes
+illegal. Restoring more is the same operation — extract the
+constructors verbatim from the pin, do not reimplement.
 
 ## Kept but config-off (woven in; deletion is a refactor, not a prune)
 
@@ -130,7 +163,8 @@ Results are recorded in the P0 report; re-run after any prune/refactor.
 - `model/phased/phased.sail` + `model/phased/phased_decode.sail`,
   wired as the `phased` module in `model/riscv.sail_project`
   (`after postlude`, requires prelude/core/extensions/sys/postlude).
-  No upstream file is modified.
+  No upstream .sail file is modified; the only upstream-file edit is
+  the `riscv.sail_project` wiring (module entries above).
 - Compute: nine categories (INT_ALU_RR 98, INT_ALU_RI 47,
   LUI_AUIPC 4, INT_ALU_CM_MV 1, BRANCH 8, JUMP_JAL 2, JUMP_JALR 3,
   JUMP_CJ 2, JUMP_CJR 1 = 166 classes). 164 arms implemented from the
@@ -343,3 +377,101 @@ Results are recorded in the P0 report; re-run after any prune/refactor.
   into the generated panic! (Rust-escaped; concatenated
   messages keep the generic text), so stub panics name
   their category. No other backend change.
+
+## P5 phased layer (scalar fringe; Zcmp/Zcmt/Smrnmi authored)
+
+- Unlike P1-P4-lite, P5 adds Sail encdec+execute clauses for
+  extensions absent upstream: `extensions/Zcmp/zcmp_insts.sail`
+  (cm.push/pop/popret/popretz/mva01s/mvsa01),
+  `extensions/Zcmt/zcmt_insts.sail` (cm.jt/jalt + jvt CSR
+  0x017), `extensions/Smrnmi/smrnmi_insts.sail` (mnret +
+  mnscratch/mnepc/mncause/mnstatus CSRs 0x740-0x744).
+  Extension enum/hartSupports/currentlyEnabled/measure/ISA-
+  string entries, config JSON + schema + backend config pins
+  (Zcmp/Zcmt/Smrnmi supported=true), validate_config
+  dependency checks (Zcmp/Zcmt require Zca, Zcmt requires
+  Zicsr). Semantics follow the RISC-V Zc and privileged
+  specifications; the gate is directed spec-derived vectors
+  (`tests/isa_p5_fringe.rs`), not a pyisa differential --
+  pyisa cm.* stack layout/order, double-move register map,
+  table-jump target, and mnret return state all diverge from
+  the specification (secondary reference only, labelled in
+  docs/sail-p5-gate.md).
+- Zcmp/Zcmt vs Zcd selector: the cm.* encodings reuse the
+  c.fsdsp space and are architecturally incompatible with
+  Zcd. The Nova config supports both; the phased decode
+  `enable_zcd` parameter is the implementation choice,
+  modelled as currentlyEnabled(Zcmp/Zcmt) requiring
+  not(currentlyEnabled(Zcd)) and nova_enables cur.zcmp/
+  cur.zcmt = not(enable_zcd). On a fixed hart this is not a
+  dynamic misa toggle. ExtSet gains zcmp/zcmt/smrnmi;
+  backend known-extension list likewise.
+- Phased entries: compute_zcmp_stack/zcmp_stack_result (one
+  sequence effect: count/size/base/new_sp/stack_adj/regs
+  packed byte-per-register, all-or-nothing commit contract),
+  compute_zcmp_mv, compute_table_jump/table_jump_result
+  (two-phase jvt table load, KindLoadExecute; cm.jt/jalt
+  keep JUMP_CJ/JUMP_JALR decode tags, dispatch by tag),
+  compute_pseudo_op (gem5 M5Op decode-only pseudo tag +
+  owner effect; deliberately no Sail clause for the custom-3
+  space). SysState gains jvt/mnscratch/mnepc/mncause/
+  mnstatus (same-named registers, backend sysstate_fields);
+  compute_csr covers the new CSRs (jvt MODE WARL-zero,
+  mnstatus WARL + NMIE sticky-set, mnepc legalised).
+  mnret is a SYSTEM_PRIV SysReturn effect. Zcf gets real
+  P2 float load/store semantics on RV32 and is illegal on
+  RV64. ori_hint stays a distinct tag with ori semantics
+  (result discarded via rd=x0). Pyisa sinval_vvma is Sail
+  SINVAL_VMA; no distinct encoding exists, TagSinvalVma
+  already carries the TlbFlush inval effect.
+- Decode admission contribution 710 -> 717 (+6 Zcmp stack/move
+  tags, +1 M5Op; cm.jt/jalt/mnret/Zcf/ori_hint/sinval were
+  already counted); with the Zvbb/Zvbc restore below the P5
+  total is 710 -> 726 (390 scalar + 336 vector tags). NMI trap entry, Smstateen gating of jvt, and
+  Zicfilp MNPELP/ELP restore are not modelled (config-off /
+  trap-entry machinery), mirroring MRET handling.
+
+## P5 partial restore: Zvbb/Zvbc vector stubs (additive)
+
+- Minimal restore, not the whole `vector_crypto` directory (2050
+  lines upstream): `model/extensions/vector_crypto/zvbb_insts.sail`
+  (254 lines: header + `currentlyEnabled` for Ext_Zvbb/Ext_Zvkb +
+  `VANDN_VV/VX` + `VWSLL_VV/VX/VI`, verbatim from the pin) and
+  `zvbc_insts.sail` (192 lines: header + `currentlyEnabled` for
+  Ext_Zvbc + `VCLMUL_VV/VX` + `VCLMULH_VV/VX`, verbatim). Execute clauses
+  are included verbatim (scattered-function exhaustiveness; the
+  phased layer still assert-fails, below). No `zvk_utils.sail`: none
+  of the nine constructors reference it, so the project modules are
+  `vector_crypto.Zvbb/Zvbc` requiring `sys, V, K` only. The three
+  matching `currentlyEnabled` clauses moved out of
+  `core/pruned_extension_stubs.sail` back into the restored files
+  (identical expressions); the Zvk* stubs stay.
+- Scope boundary: whole instruction families for the restored
+  mnemonics (vandn/vwsll/vclmul/vclmulh, all their forms); the rest of
+  Zvbb/Zvkb (vbrev/vbrev8/vrev8/vclz/vctz/vcpop/vrol/vror) and all
+  of Zvk* remain pruned and decode illegal (directed tests pin
+  vbrev.v/vrol.vv). Note vandn's encdec guard
+  is Ext_Zvkb, not Ext_Zvbb; it is admitted because Zvbb implies
+  Zvkb in `currentlyEnabled`. Config: Zvbb and Zvbc supported=true
+  in `config/nova_rv64_v128_e64.json` and in the backend config pin
+  table; Zvkb stays supported=false, so `nova_enables` has
+  cur zvbb/zvbc/zvkb=true, hs zvbb/zvbc=true, hs zvkb=false.
+- Phased partition: nine new tags (TagVandnVv/Vx, TagVwsllVv/Vx/Vi,
+  TagVclmulVv/Vx, TagVclmulhVv/Vx), all CatVecCompute (307 -> 316;
+  vector tags 327 -> 336; VEC_COMPUTE classes 294 -> 303,
+  VEC_UOP_PLAN 327 -> 336; decode-admission contribution
+  710 -> 719, P5 total with the scalar fringe above
+  710 -> 726, DECODE classes = 726). Decode
+  arms are plain mk_vec: rs1=vs1/x-rs1 (0 for vwsll.vi, uimm
+  zero-extended in imm), rs2=vs2, rd=vd, vm from the encoding bit,
+  nf/mem_size/rs3 zero. SEW legality is Sail's encdec verbatim:
+  vandn any SEW, vclmul/vclmulh SEW=64 only, vwsll SEW<=32 plus
+  SEW=64 admitted by the guard (execute traps it via
+  illegal_variable_width; vec_uop_plan faults it as widening past
+  SEW=32). Bodies stay assert-fail: dispatch reaches the
+  compute_vec_compute VEC_COMPUTE panic.
+- Splitability: all nine SplitClean. vandn/vclmul/vclmulh (.vv/.vx) are
+  elementwise (dest EMUL=LMUL; vclmulh is the high half of the
+  carryless product at the same SEW, not widening). vwsll.* are
+  widening (dest EMUL=2*LMUL) and join `vec_is_widening`, so the
+  plan gives dest-register uops and faults LMUL=8 / SEW=64.
