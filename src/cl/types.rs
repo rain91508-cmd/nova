@@ -1182,3 +1182,280 @@ pub const ITLB_RESP_EMPTY: ITLBResp = ITLBResp {
     fault_addr2: 0,
     fault_inst: 0,
 };
+
+// ---- InstSnapshot / IQIssueReq / FUOperandReq (inst_snapshot_ifc.py, iq_issue_ifc.py, fu_operand_ifc.py) ----
+
+pub const NO_NEED_FU: i32 = -1;
+pub const FU_OPERAND_LANES: usize = 11;
+pub const INST_TRIGGER_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum MemUopType {
+    #[default]
+    None,
+    Sta,
+    Std,
+    Lda,
+    Amo,
+    Sc,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum InstCategory {
+    #[default]
+    Unknown,
+    IntAluRr,
+    IntAluRi,
+    LuiAuipc,
+    IntAluCmMv,
+    Branch,
+    JumpJal,
+    JumpJalr,
+    JumpCj,
+    JumpCjr,
+    LsuIntLoad,
+    LsuIntStore,
+    LsuFloatLoad,
+    LsuFloatStore,
+    LsuAtomic,
+    LsuLrSc,
+    Csr,
+    SystemFence,
+    SystemFenceI,
+    SystemPriv,
+    SystemVsetvl,
+    FpuRr,
+    FpuRi,
+    FpuFma,
+    FpuCompare,
+    FpuFloatToInt,
+    FpuIntToFloat,
+    FpuFli,
+    VecAluVv,
+    VecExtractToScalar,
+    VecLsuUnitStrideLoad,
+    VecLsuUnitStrideStore,
+    ZcmpStack,
+    ZcmpMv,
+    PseudoOp,
+}
+
+/// Exact pyisa_class specializations checked by ReadOperand (replaces string compares).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum InstSpecialClass {
+    #[default]
+    None,
+    Mret,
+    CmJt,
+    CmJalt,
+    FmvX,
+    VmvVV,
+    VecWmaccVV,
+    VecWmaccVF,
+    VecFmaVF,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct InstSnapshot {
+    pub category: InstCategory,
+    pub special_class: InstSpecialClass,
+    pub imm: i64,
+    pub csr_num: u32,
+    pub mach_inst: u32,
+    pub is_acquire: bool,
+    pub is_atomic: bool,
+    pub is_control: bool,
+    pub is_floating: bool,
+    pub is_lr: bool,
+    pub is_non_speculative: bool,
+    pub is_release: bool,
+    pub is_sc: bool,
+    pub fence_pred: u8,
+    pub fence_succ: u8,
+    pub old_vl: u64,
+    pub old_vtype: u64,
+    pub flags: u32,
+    pub csr_write_valid: bool,
+
+    // Dispatch stamps.
+    pub seqnum: u64,
+    pub tid: usize,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub phys_src_reg: [PhysRegId; MAX_SRC_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub phys_mask_reg: PhysRegId,
+    pub phys_old_dest_reg: PhysRegId,
+    pub num_src_regs: usize,
+    pub num_dest_regs: usize,
+    pub pc: u64,
+    pub npc: u64,
+    pub pred_target: u64,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+
+    // ReadOperand stamps.
+    pub predicate: bool,
+    pub priv_mode: u8,
+    pub mstatus_pre: u64,
+    pub medeleg_pre: u64,
+    pub mtvec_pre: u64,
+    pub stvec_pre: u64,
+    pub mstatus_tvm: u8,
+    pub mstatus_tsr: u8,
+    pub mstatus_fs: u8,
+    pub fp_raw_read: bool,
+    pub misa_c: u8,
+    pub csr_val: u64,
+    pub jvt: u64,
+    pub trigger_snapshot: [TriggerData; INST_TRIGGER_SLOTS],
+    pub mepc: u64,
+    pub sepc: u64,
+}
+
+pub const INST_SNAPSHOT_EMPTY: InstSnapshot = InstSnapshot {
+    category: InstCategory::Unknown,
+    special_class: InstSpecialClass::None,
+    imm: 0,
+    csr_num: 0,
+    mach_inst: 0,
+    is_acquire: false,
+    is_atomic: false,
+    is_control: false,
+    is_floating: false,
+    is_lr: false,
+    is_non_speculative: false,
+    is_release: false,
+    is_sc: false,
+    fence_pred: 0,
+    fence_succ: 0,
+    old_vl: 0,
+    old_vtype: 0,
+    flags: 0,
+    csr_write_valid: false,
+    seqnum: 0,
+    tid: 0,
+    rob_idx: 0,
+    alloc_no: -1,
+    phys_src_reg: [PHYS_REG_ZERO; MAX_SRC_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    phys_mask_reg: PHYS_REG_ZERO,
+    phys_old_dest_reg: PHYS_REG_ZERO,
+    num_src_regs: 0,
+    num_dest_regs: 0,
+    pc: 0,
+    npc: 0,
+    pred_target: 0,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
+    predicate: true,
+    priv_mode: 3,
+    mstatus_pre: 0,
+    medeleg_pre: 0,
+    mtvec_pre: 0,
+    stvec_pre: 0,
+    mstatus_tvm: 0,
+    mstatus_tsr: 0,
+    mstatus_fs: 0,
+    fp_raw_read: false,
+    misa_c: 1,
+    csr_val: 0,
+    jvt: 0,
+    trigger_snapshot: [TRIGGER_DISABLED; INST_TRIGGER_SLOTS],
+    mepc: 0,
+    sepc: 0,
+};
+
+impl Default for InstSnapshot {
+    fn default() -> Self {
+        INST_SNAPSHOT_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQIssueReq {
+    pub inst: InstSnapshot,
+    pub fu_idx: i32,
+    pub squashed: bool,
+    pub uop_type: MemUopType,
+    pub lq_idx: Option<usize>,
+    pub sq_idx: Option<usize>,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub sre_id: Option<usize>,
+}
+
+pub const IQ_ISSUE_REQ_EMPTY: IQIssueReq = IQIssueReq {
+    inst: INST_SNAPSHOT_EMPTY,
+    fu_idx: 0,
+    squashed: false,
+    uop_type: MemUopType::None,
+    lq_idx: None,
+    sq_idx: None,
+    rob_idx: 0,
+    alloc_no: 0,
+    sre_id: None,
+};
+
+impl Default for IQIssueReq {
+    fn default() -> Self {
+        IQ_ISSUE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FUOperandReq {
+    pub valid: bool,
+    pub inst: InstSnapshot,
+    pub operands_data: [u128; FU_OPERAND_LANES],
+    pub num_operands: usize,
+    pub seqnum: u64,
+    pub dest_count: usize,
+    pub fu_idx: i32,
+    pub squashed: bool,
+    pub uop_type: MemUopType,
+    pub lq_idx: Option<usize>,
+    pub sq_idx: Option<usize>,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub sre_id: Option<usize>,
+    pub wbinfo: WBInfo<MAX_DEST_REGS>,
+}
+
+pub const FU_OPERAND_REQ_EMPTY: FUOperandReq = FUOperandReq {
+    valid: false,
+    inst: INST_SNAPSHOT_EMPTY,
+    operands_data: [0; FU_OPERAND_LANES],
+    num_operands: 0,
+    seqnum: 0,
+    dest_count: 0,
+    fu_idx: 0,
+    squashed: false,
+    uop_type: MemUopType::None,
+    lq_idx: None,
+    sq_idx: None,
+    rob_idx: 0,
+    alloc_no: 0,
+    sre_id: None,
+    wbinfo: WB_INFO_EMPTY,
+};
+
+impl Default for FUOperandReq {
+    fn default() -> Self {
+        FU_OPERAND_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROSquashReq {
+    pub tid: usize,
+    pub boundary_pos: i64,
+}

@@ -14,6 +14,7 @@ pub mod itlb;
 pub mod params;
 pub mod phys_reg_file;
 pub mod ras;
+pub mod read_operand;
 pub mod scoreboard;
 pub mod storage_manager;
 pub mod store_set;
