@@ -1,0 +1,143 @@
+# CI tiers:
+#   tier 1 (test)   - cargo test on the exact stable toolchain pinned
+#                     in rust-toolchain.toml (1.100.1). Every push/PR.
+#   tier 2 (driver) - Ratchet rustc driver over this crate, using the
+#                     Ratchet revision pinned in Cargo.toml and the
+#                     nightly pinned by Ratchet's compiler/check.sh
+#                     (nightly-2026-12-22 + rustc-dev). Every push/PR.
+#   tier 3 (regen)  - Sail -> Rust byte-identity gate
+#                     (tools/sail-rust/check-regen.sh). Manual only
+#                     (workflow_dispatch): it needs OCaml 5.3.0 +
+#                     Sail 0.20.3 from opam (the plugin links Libsail,
+#                     so a binary Sail install is not enough) plus z3.
+#                     A cold opam switch build is tens of minutes and
+#                     the regen itself is ~5 minutes; the generated
+#                     Rust is checked in and tiers 1-2 already build
+#                     and check it on every push, so this tier runs
+#                     on demand (e.g. after touching sail/model/phased/
+#                     or tools/sail-rust/) instead of per push.
+#
+# No secrets: every dependency (Ratchet, Sail, crates) is public.
+name: ci
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: tier 1 - cargo test (pinned stable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-test-
+      # rust-toolchain.toml pins stable 1.100.1 exactly; rustup on the
+      # runner installs it on first cargo invocation.
+      - name: Test (pinned stable)
+        run: cargo test --locked
+
+  # NOTE (2026-12-22): tier 2 was RED at the pre-P5 Cargo.toml pin
+  # (the driver there rejected the generated ISA code, 2
+  # unchecked-shift errors in MControl6_to_bits). The P5 pin bump to
+  # 9607ba7510a1a60807145d249c77e4e4379acd84 resolves it: the driver
+  # at that revision passes over the P5 tree. Do not unpin the
+  # checkout here; bump the Cargo.toml pin (and re-run tier 1)
+  # instead.
+  driver:
+    name: tier 2 - Ratchet driver check (pinned nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Check out the exact Ratchet revision this crate depends on:
+      # extract the rev pin from Cargo.toml so the driver checkout can
+      # never drift from the dependency pin.
+      - name: Extract Ratchet pin from Cargo.toml
+        id: ratchet-pin
+        run: |
+          rev="$(sed -n 's/.*rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)"
+          if [ -z "$rev" ]; then
+            echo "no 40-hex rev pin found in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "Ratchet pin: $rev"
+      - uses: actions/checkout@v4
+        with:
+          repository: rain91508-cmd/ratchet
+          ref: ${{ steps.ratchet-pin.outputs.rev }}
+          path: .ratchet
+      - name: Cache cargo registry and driver target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .ratchet/compiler/target-check
+            .ratchet/compiler/ratchet-driver/target
+          key: ${{ runner.os }}-cargo-driver-${{ steps.ratchet-pin.outputs.rev }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-driver-${{ steps.rchet-pin.outputs.rev }}-
+      - name: Install pinned nightly with rustc-dev
+        run: rustup toolchain install nightly-2026-12-22 --component rustc-dev --profile minimal
+      - name: Driver check over the model crate
+        run: .ratchet/compiler/check.sh --manifest-path Cargo.toml
+
+  regen:
+    name: tier 3 - Sail regen byte-identity (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install opam, z3 and Sail build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            opam z3 libgmp-dev pkg-config
+      - name: Cache opam switch (OCaml 5.3.0 + Sail 0.20.3)
+        id: opam-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.opam
+          key: ${{ runner.os }}-opam-ocaml-5.3.0-sail-0.20.3-${{ hashFiles('tools/sail-rust/plugin/dune', 'tools/sail-rust/plugin/dune-project') }}
+      # Plugin ABI is pinned to Sail 0.20.3 / OCaml 5.3.0 exact
+      # (docs/sail-p0p1-gate.md); dune builds the plugin against
+      # Libsail from the Sail opam package.
+      - name: Install OCaml 5.3.0, Sail 0.20.3 and dune
+        if: steps.opam-cache.outputs.cache-hit != 'true'
+        run: |
+          opam init --yes --no-setup --shell=sh --compiler=5.3.0
+          eval "$(opam env)"
+          opam install -y sail.0.20.3 dune
+      - name: Put opam switch on PATH
+        run: echo "$HOME/.opam/default/bin" >> "$GITHUB_PATH"
+      - name: Verify tool versions
+        run: |
+          sail --version
+          dune --version
+          z3 --version
+      - name: Regen byte-identity gate
+        run: tools/sail-rust/check-regen.sh
