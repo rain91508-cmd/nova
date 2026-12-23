@@ -9,6 +9,7 @@ pub mod dtlb_probe;
 pub mod free_list;
 pub mod ftq;
 pub mod gshare_v2;
+pub mod icache_v2;
 pub mod indirect_pred;
 pub mod itlb;
 pub mod params;

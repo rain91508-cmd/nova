@@ -1459,3 +1459,171 @@ pub struct ROSquashReq {
     pub tid: usize,
     pub boundary_pos: i64,
 }
+
+// ---- ICacheV2 interface structs (fetch_icache_ifc.py, icache_mem_ifc.py, icache_flush_ifc.py) ----
+
+pub const FLUSH_INVALIDATE_ALL: u8 = 0;
+pub const FLUSH_INVALIDATE_BY_VA: u8 = 1;
+pub const FLUSH_INVALIDATE_BY_RANGE: u8 = 2;
+
+pub const ICACHE_FAULT_NONE: u16 = 0;
+pub const ICACHE_FAULT_INSTR_ACCESS: u16 = 1;
+pub const ICACHE_FAULT_INSTR_PAGE_FAULT: u16 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FetchToICacheReq {
+    pub valid: bool,
+    pub vaddr: u64,
+    pub tid: usize,
+    pub txn_id: u16,
+    pub cur_priv: u8,
+    pub satp: u64,
+    pub mxr: bool,
+    pub sum: bool,
+    pub v: bool,
+    pub force_virt: bool,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+    pub size: usize,
+}
+
+pub const FETCH_TO_ICACHE_REQ_EMPTY: FetchToICacheReq = FetchToICacheReq {
+    valid: false,
+    vaddr: 0,
+    tid: 0,
+    txn_id: 0,
+    cur_priv: 3,
+    satp: 0,
+    mxr: false,
+    sum: false,
+    v: false,
+    force_virt: false,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+    size: 64,
+};
+
+impl Default for FetchToICacheReq {
+    fn default() -> Self {
+        FETCH_TO_ICACHE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ICacheToFetchResp {
+    pub valid: bool,
+    pub data: Bits<512>,
+    pub txn_id: u16,
+    pub fault: u16,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+}
+
+pub const ICACHE_TO_FETCH_RESP_EMPTY: ICacheToFetchResp = ICacheToFetchResp {
+    valid: false,
+    data: Bits::<512>::ZERO,
+    txn_id: 0,
+    fault: ICACHE_FAULT_NONE,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+};
+
+impl Default for ICacheToFetchResp {
+    fn default() -> Self {
+        ICACHE_TO_FETCH_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheMemReq {
+    pub valid: bool,
+    pub paddr: u64,
+    pub size: usize,
+    pub mshr_id: usize,
+    pub tid: usize,
+}
+
+pub const ICACHE_MEM_REQ_EMPTY: ICacheMemReq = ICacheMemReq {
+    valid: false,
+    paddr: 0,
+    size: 64,
+    mshr_id: 0,
+    tid: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ICacheMemResp {
+    pub valid: bool,
+    pub data: Bits<512>,
+    pub mshr_id: usize,
+    pub error: bool,
+}
+
+pub const ICACHE_MEM_RESP_EMPTY: ICacheMemResp = ICacheMemResp {
+    valid: false,
+    data: Bits::<512>::ZERO,
+    mshr_id: 0,
+    error: false,
+};
+
+impl Default for ICacheMemResp {
+    fn default() -> Self {
+        ICACHE_MEM_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ICacheFlushReq {
+    pub valid: bool,
+    pub flush_type: u8,
+    pub vaddr: u64,
+    pub vaddr_end: u64,
+    pub tid: usize,
+    pub cur_priv: u8,
+    pub satp: u64,
+    pub mxr: bool,
+    pub sum: bool,
+    pub v: bool,
+    pub force_virt: bool,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+}
+
+pub const ICACHE_FLUSH_REQ_EMPTY: ICacheFlushReq = ICacheFlushReq {
+    valid: false,
+    flush_type: FLUSH_INVALIDATE_ALL,
+    vaddr: 0,
+    vaddr_end: 0,
+    tid: 0,
+    cur_priv: 3,
+    satp: 0,
+    mxr: false,
+    sum: false,
+    v: false,
+    force_virt: false,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+};
+
+impl Default for ICacheFlushReq {
+    fn default() -> Self {
+        ICACHE_FLUSH_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheFlushAck {
+    pub flush_ack: bool,
+}
+
+pub const ICACHE_FLUSH_ACK_EMPTY: ICacheFlushAck = ICacheFlushAck { flush_ack: false };
