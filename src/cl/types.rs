@@ -494,6 +494,26 @@ pub struct LSQExecuteRespBundle<const D: usize = MAX_DEST_REGS> {
     pub iq_local_id: usize,
 }
 
+pub const LSQ_EXEC_RESP_EMPTY: LSQExecuteRespBundle<MAX_DEST_REGS> = LSQExecuteRespBundle {
+    valid: false,
+    seqnum: 0,
+    tid: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    result: 0,
+    vec_result: 0,
+    vec_result_valid: false,
+    fault_info: FAULT_NONE,
+    is_sc: false,
+    is_async: false,
+    squashed: false,
+    dest_count: 0,
+    dest_valid: true,
+    wbinfo: WB_INFO_EMPTY,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
+
 impl<const D: usize> Default for LSQExecuteRespBundle<D> {
     fn default() -> Self {
         Self {
@@ -3980,6 +4000,31 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
             rob_empty: [true; NT],
             commit_pc: [0; NT],
             last_committed_seqnum: [0; NT],
+        }
+    }
+}
+
+// ---- IEW interface structs (iew_cl.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IEWSquashReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub boundary_pos: i64,
+    pub rob_squashing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IEWBackwardContrib<const NT: usize = 1> {
+    pub dispatch: DispatchBackwardContrib<NT>,
+    pub iq: IQBackwardContrib<NT>,
+}
+
+impl<const NT: usize> Default for IEWBackwardContrib<NT> {
+    fn default() -> Self {
+        Self {
+            dispatch: DispatchBackwardContrib::default(),
+            iq: IQBackwardContrib::default(),
         }
     }
 }

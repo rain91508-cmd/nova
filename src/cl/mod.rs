@@ -18,6 +18,7 @@ pub mod ftq;
 pub mod fu_pool;
 pub mod gshare_v2;
 pub mod icache_v2;
+pub mod iew;
 pub mod indirect_pred;
 pub mod int_iq;
 pub mod iq;

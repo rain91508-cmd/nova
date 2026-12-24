@@ -100,6 +100,10 @@ struct MaskIdxOp {
 
 #[ratchet::cl_pure]
 pub mod pure {
+    use crate::cl::params::{
+        CLUSTER_BASE_BRANCH, CLUSTER_BASE_FLOAT, CLUSTER_BASE_MEM, CLUSTER_BASE_VECTOR,
+        CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM, CLUSTER_VECTOR,
+    };
     use crate::cl::types::{SreShadowEntry, SreThreadShadow, NUM_SRES, SRE_SQUASHING};
 
     /// P7 issue-time squash check: `sre.state == SQUASHING && alloc_no > sre.boundary_pos`.
@@ -117,6 +121,20 @@ pub mod pure {
         let dist = ((diff % me).wrapping_add(me)) % me;
         let an = sre.alloc_count.wrapping_sub(dist);
         an > sre.boundary_pos
+    }
+
+    pub fn cluster_id_for_base(base: usize) -> usize {
+        if base == CLUSTER_BASE_FLOAT {
+            CLUSTER_FLOAT
+        } else if base == CLUSTER_BASE_BRANCH {
+            CLUSTER_BRANCH
+        } else if base == CLUSTER_BASE_VECTOR {
+            CLUSTER_VECTOR
+        } else if base == CLUSTER_BASE_MEM {
+            CLUSTER_MEM
+        } else {
+            CLUSTER_INT
+        }
     }
 
     pub fn bit64(idx: usize) -> u64 {
@@ -268,6 +286,11 @@ impl<
     /// Pure committed free-slot query (Route A backref replacement).
     #[callee]
     pub fn free_count(&self) -> usize {
+        self.committed_free_count()
+    }
+
+    #[callee]
+    pub fn free_count_dispatch(&self) -> usize {
         self.committed_free_count()
     }
 
@@ -548,9 +571,12 @@ impl<
             }
             claimed[sel] = true;
             let e = self.state_entries[sel];
+            let mut inst = e.inst;
+            inst.cluster_id = pure::cluster_id_for_base(CLUSTER_BASE);
+            inst.iq_local_id = sel;
             let squashed = pure::entry_is_wrong_path(e.was_squashed, e.tid, e.rob_idx, e.sre_id, p_sre, s_sre);
             self.iq_issue.call(IQIssueReq {
-                inst: e.inst,
+                inst,
                 fu_idx: 0,
                 squashed,
                 uop_type: MemUopType::None,

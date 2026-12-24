@@ -111,12 +111,46 @@ pub mod pure {
     }
 
     /// Build `IQDispatchReq` from `RenameInstRecord` (applying P5 malformed `mem_size` gate).
+    pub fn decode_imm(mach: u32, cat: InstCategory) -> i64 {
+        match cat {
+            InstCategory::IntAluRi
+            | InstCategory::JumpJalr
+            | InstCategory::LsuIntLoad
+            | InstCategory::LsuFloatLoad => ((mach as i32) >> 20) as i64,
+            InstCategory::LsuIntStore | InstCategory::LsuFloatStore => {
+                let hi = (mach.wrapping_shr(25) & 0x7F) as i32;
+                let lo = (mach.wrapping_shr(7) & 0x1F) as i32;
+                let raw = (hi << 5) | lo;
+                ((raw << 20) >> 20) as i64
+            }
+            InstCategory::Branch => {
+                let b12 = (mach.wrapping_shr(31) & 1) as i32;
+                let b11 = (mach.wrapping_shr(7) & 1) as i32;
+                let b10_5 = (mach.wrapping_shr(25) & 0x3F) as i32;
+                let b4_1 = (mach.wrapping_shr(8) & 0xF) as i32;
+                let raw = (b12 << 12) | (b11 << 11) | (b10_5 << 5) | (b4_1 << 1);
+                ((raw << 19) >> 19) as i64
+            }
+            InstCategory::LuiAuipc => ((mach & 0xFFFF_F000) as i32) as i64,
+            InstCategory::JumpJal => {
+                let b20 = (mach.wrapping_shr(31) & 1) as i32;
+                let b19_12 = (mach.wrapping_shr(12) & 0xFF) as i32;
+                let b11 = (mach.wrapping_shr(20) & 1) as i32;
+                let b10_1 = (mach.wrapping_shr(21) & 0x3FF) as i32;
+                let raw = (b20 << 20) | (b19_12 << 12) | (b11 << 11) | (b10_1 << 1);
+                ((raw << 11) >> 11) as i64
+            }
+            _ => 0,
+        }
+    }
+
     pub fn build_iq_req(rec: RenameInstRecord) -> (IQDispatchReq, bool) {
         let malformed = (rec.is_load || rec.is_store) && !is_valid_mem_size(rec.mem_size);
         let mut inst: InstSnapshot = INST_SNAPSHOT_EMPTY;
         inst.category = rec.category;
         inst.special_class = rec.special_class;
         inst.mach_inst = rec.static_opcode;
+        inst.imm = decode_imm(rec.static_opcode, rec.category);
         inst.is_acquire = rec.is_acquire;
         inst.is_atomic = rec.is_atomic;
         inst.is_control = rec.is_control;

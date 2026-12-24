@@ -6,7 +6,7 @@
 //! lazy squash), converted from `mem_iq_cl.py`.
 
 use crate::cl::params::{
-    CLUSTER_BASE_MEM, IQ_SIZE_MEM, MAX_SRC_REGS, MAX_THREADS, MAX_WIDTH,
+    CLUSTER_BASE_MEM, CLUSTER_MEM, IQ_SIZE_MEM, MAX_SRC_REGS, MAX_THREADS, MAX_WIDTH,
 };
 use crate::cl::types::{
     IQDispatchBatchReq, IQDispatchBatchResp, IQDispatchReq, IQIssueReq, IQWakeupMsg, InstSnapshot,
@@ -321,6 +321,11 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
         self.committed_free_count()
     }
 
+    #[callee]
+    pub fn free_count_dispatch(&self) -> usize {
+        self.committed_free_count()
+    }
+
     /// Batched dispatch (ADR 0033 §2 + ADR 0027 STA/STD splitting).
     /// Stores allocate 2 slots (returns STA primary index; STD index is internal).
     /// Loads / other ops allocate 1 slot.
@@ -623,6 +628,9 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
             }
             claimed[sel] = true;
             let e = self.state_entries[sel];
+            let mut inst = e.inst;
+            inst.cluster_id = CLUSTER_MEM;
+            inst.iq_local_id = sel;
             let squashed = pure::entry_is_wrong_path(
                 e.was_squashed,
                 e.tid,
@@ -632,7 +640,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                 s_sre,
             );
             self.iq_issue.call(IQIssueReq {
-                inst: e.inst,
+                inst,
                 fu_idx: 0,
                 squashed,
                 uop_type: e.uop_type,
