@@ -3781,3 +3781,74 @@ pub struct BPUUpdateReq {
     pub bb_idx: Option<usize>,
     pub tid: usize,
 }
+
+// ---- BACV2 interface structs (bac_ctrl_ifc.py, bac_v2_cl.py) ----
+
+pub const BAC_STATUS_IDLE: u8 = 0;
+pub const BAC_STATUS_RUNNING: u8 = 1;
+pub const BAC_STATUS_SQUASHING: u8 = 2;
+pub const BAC_STATUS_FTQ_FULL: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BACCommitInfo {
+    pub squash: bool,
+    pub pc: u64,
+    pub mispredict: bool,
+    pub misp_pc: u64,
+    pub branch_taken: bool,
+    pub misp_branch_type: BranchType,
+    pub misp_is_uncond: bool,
+    pub misp_is_call: bool,
+    pub misp_inst_size_bytes: u8, // raw bytes (2 or 4), converted to 0/1 enum at BAC
+    pub bb_idx: Option<usize>,
+    pub commit_bb_idx: Option<usize>,
+    pub serialize_after_squash: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BACBackwardCtrlBus<const NT: usize = 1> {
+    pub commit: [BACCommitInfo; NT],
+    pub dec_bpu_squash: bool,
+    pub dec_bpu_tid: usize,
+    pub dec_bpu_next_pc: u64,
+    pub dec_bpu_branch_mispredict: bool,
+    pub dec_bpu_branch_taken: bool,
+    pub dec_bpu_bb_idx: Option<usize>,
+    pub dec_bpu_inst_size: u8, // 1=32-bit, 0=16-bit
+    pub dec_bpu_pc: u64,
+    pub dec_bpu_branch_type: BranchType,
+    pub dec_bpu_is_call: bool,
+    pub dec_bpu_is_uncond: bool,
+}
+
+impl<const NT: usize> Default for BACBackwardCtrlBus<NT> {
+    fn default() -> Self {
+        Self {
+            commit: [BACCommitInfo {
+                squash: false,
+                pc: 0,
+                mispredict: false,
+                misp_pc: 0,
+                branch_taken: false,
+                misp_branch_type: BranchType::NoBranch,
+                misp_is_uncond: false,
+                misp_is_call: false,
+                misp_inst_size_bytes: 4,
+                bb_idx: None,
+                commit_bb_idx: None,
+                serialize_after_squash: false,
+            }; NT],
+            dec_bpu_squash: false,
+            dec_bpu_tid: 0,
+            dec_bpu_next_pc: 0,
+            dec_bpu_branch_mispredict: false,
+            dec_bpu_branch_taken: false,
+            dec_bpu_bb_idx: None,
+            dec_bpu_inst_size: 1,
+            dec_bpu_pc: 0,
+            dec_bpu_branch_type: BranchType::NoBranch,
+            dec_bpu_is_call: false,
+            dec_bpu_is_uncond: false,
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! The CL model: one module per converted source block, flat.
 
+pub mod bac_v2;
 pub mod bimodal_v2;
 pub mod bpred_unit_v2;
 pub mod btb_bank_v2;
