@@ -104,6 +104,11 @@ pub mod pure {
             trap_squash: [false; NT],
             squash_seqnum: [0; NT],
             squash_alloc_no: [0; NT],
+            squash_tail_pos: [-1; NT],
+            squash_instr_rob_idx: [-1; NT],
+            squash_boundary_prev: [false; NT],
+            rob_alloc_ptr: [0; NT],
+            rob_gen: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
@@ -411,6 +416,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             };
             out.free_rob_entries[tid] = head_resp.free_entries_per_thread[tid];
             out.rob_empty[tid] = head_resp.is_empty_per_thread[tid];
+            out.rob_alloc_ptr[tid] = head_resp.alloc_ptr_per_thread[tid];
+            out.rob_gen[tid] = head_resp.gen_per_thread[tid];
 
             let mut fl_req = pure::empty_free_list_req();
             let mut fl_n = 0usize;
@@ -448,6 +455,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     out.decode_squash[tid] = true;
                     out.rob_squashing[tid] = true;
                     out.squash_alloc_no[tid] = trap_ano[tid].wrapping_sub(1);
+                    out.squash_tail_pos[tid] = head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
+                    out.squash_instr_rob_idx[tid] = trap_ridx[tid] as i32;
+                    out.squash_boundary_prev[tid] = true;
                     out.bac_commit[tid].squash = true;
                     out.bac_commit[tid].pc = trap_pc[tid];
                     out.bac_commit[tid].bb_idx = trap_bb[tid];
@@ -483,6 +493,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 out.rob_squashing[tid] = true;
                 out.squash_seqnum[tid] = sq_seq[tid];
                 out.squash_alloc_no[tid] = sq_ano[tid];
+                out.squash_tail_pos[tid] = head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
+                out.squash_instr_rob_idx[tid] = sq_ridx[tid] as i32;
+                out.squash_boundary_prev[tid] = false;
                 out.bac_commit[tid].squash = true;
                 out.bac_commit[tid].pc = sq_pc[tid];
                 out.bac_commit[tid].bb_idx = sq_bb[tid];
@@ -531,6 +544,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             out.rob_squashing[tid] = true;
                             out.squash_seqnum[tid] = lsq.seqnum.wrapping_sub(1);
                             out.squash_alloc_no[tid] = fresp.inst.alloc_no.wrapping_sub(1);
+                            out.squash_tail_pos[tid] = head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
+                            out.squash_instr_rob_idx[tid] = lsq.rob_idx as i32;
+                            out.squash_boundary_prev[tid] = true;
                             out.bac_commit[tid].squash = true;
                             out.bac_commit[tid].pc = lsq.next_pc;
                             out.bac_commit[tid].bb_idx = match fresp.inst.bb_idx {
@@ -567,6 +583,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             out.rob_squashing[tid] = true;
                             out.squash_seqnum[tid] = br.seqnum;
                             out.squash_alloc_no[tid] = fresp.inst.alloc_no;
+                            out.squash_tail_pos[tid] = head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
+                            out.squash_instr_rob_idx[tid] = br.rob_idx as i32;
+                            out.squash_boundary_prev[tid] = false;
                             out.bac_commit[tid].squash = true;
                             out.bac_commit[tid].mispredict = true;
                             out.bac_commit[tid].pc = br.next_pc;
@@ -636,7 +655,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 break;
                             }
                             let inst = head_resp.head_batch_insts[i];
-                            if !inst.can_commit || inst.fault.fault_valid {
+                            if inst.status == 2 || !inst.can_commit || inst.fault.fault_valid {
                                 break;
                             }
                             pure::append_rmap_dests(&mut rmap_req, &inst);

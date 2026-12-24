@@ -264,8 +264,10 @@ fn run_iew_end_to_end() {
     sim.tick_with(|| {
         sq_in.call(IEWSquashReq {
             tid: 0,
+            squash: true,
             seqnum: 2,
             boundary_pos: 2,
+            tail_pos: 4,
             rob_squashing: false,
         })
     });

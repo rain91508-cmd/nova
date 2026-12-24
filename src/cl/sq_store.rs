@@ -576,15 +576,27 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
             }
         }
 
-        // 2. Apply squashes.
+        // 2. Apply squashes and rewind tail per thread.
+        let mut sq_squashed = [0usize; NT];
         for idx in self.pending_squash_indices.drain() {
             if idx < SQ_SZ && sq[idx].valid && !sq[idx].can_wb {
                 let tid = sq[idx].tid;
                 sq[idx] = SQ_ENTRY_EMPTY;
                 if tid < NT && count[tid] > 0 {
                     count[tid] = count[tid].wrapping_sub(1);
+                    sq_squashed[tid] = sq_squashed[tid].wrapping_add(1);
                 }
             }
+        }
+        let mut st = 0;
+        while st < NT {
+            if sq_squashed[st] > 0 {
+                tail[st] = tail[st]
+                    .wrapping_add(self.sq_per_thread)
+                    .wrapping_sub(sq_squashed[st] % self.sq_per_thread)
+                    % self.sq_per_thread;
+            }
+            st += 1;
         }
 
         // 3. Apply dispatch inserts (assign monotone sq_alloc).

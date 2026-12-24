@@ -3967,6 +3967,11 @@ pub struct CommitOutputBus<const NT: usize = 1> {
     pub trap_squash: [bool; NT],
     pub squash_seqnum: [u64; NT],
     pub squash_alloc_no: [i64; NT],
+    pub squash_tail_pos: [i64; NT],
+    pub squash_instr_rob_idx: [i32; NT],
+    pub squash_boundary_prev: [bool; NT],
+    pub rob_alloc_ptr: [usize; NT],
+    pub rob_gen: [u8; NT],
     pub rob_squashing: [bool; NT],
     pub free_rob_entries: [usize; NT],
     pub rob_empty: [bool; NT],
@@ -3998,6 +4003,11 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
             trap_squash: [false; NT],
             squash_seqnum: [0; NT],
             squash_alloc_no: [0; NT],
+            squash_tail_pos: [-1; NT],
+            squash_instr_rob_idx: [-1; NT],
+            squash_boundary_prev: [false; NT],
+            rob_alloc_ptr: [0; NT],
+            rob_gen: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
@@ -4012,8 +4022,10 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct IEWSquashReq {
     pub tid: usize,
+    pub squash: bool,
     pub seqnum: u64,
     pub boundary_pos: i64,
+    pub tail_pos: i64,
     pub rob_squashing: bool,
 }
 
@@ -4052,8 +4064,10 @@ impl<const NT: usize> Default for O3ControlBackwardCtrl<NT> {
             bac: BACBackwardCtrlBus::default(),
             iew_squash: [IEWSquashReq {
                 tid: 0,
+                squash: false,
                 seqnum: 0,
                 boundary_pos: -1,
+                tail_pos: -1,
                 rob_squashing: false,
             }; NT],
         }

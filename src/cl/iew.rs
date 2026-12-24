@@ -180,53 +180,65 @@ impl<const NT: usize> IEWBridgeCL<NT> {
     pub fn up_tick(&mut self) {
         // 1. Squash fanout.
         if let Some(sq) = self.pending_squash.try_consume() {
-            if self.sq_dispatch.rdy() {
-                self.sq_dispatch.call(DispatchSquashReq {
-                    tid: sq.tid,
-                    seqnum: sq.seqnum,
-                    boundary_pos: sq.boundary_pos,
-                });
-            }
-            let ro_sq = ROSquashReq {
-                tid: sq.tid,
-                boundary_pos: sq.boundary_pos,
-            };
-            let mut c = 0;
-            while c < NUM_CLUSTERS {
-                if self.sq_ro[c].rdy() {
-                    self.sq_ro[c].call(ro_sq);
-                }
-                c += 1;
-            }
-            if self.sq_fu_pool.rdy() {
-                self.sq_fu_pool.call(FUPoolSquashReq {
-                    tid: sq.tid,
-                    seqnum: sq.seqnum,
-                    boundary_pos: sq.boundary_pos,
-                    max_sn_pos: None,
-                });
-            }
-            if self.sq_wb.rdy() {
-                self.sq_wb.call(WbSquashReq {
-                    tid: sq.tid,
-                    seqnum: sq.seqnum,
-                    max_seqnum: !0u64,
-                    boundary_pos: if sq.boundary_pos >= 0 {
-                        Some(sq.boundary_pos as u64)
-                    } else {
-                        Some(0)
-                    },
-                    max_sn_pos: None,
-                });
-            }
             if self.sq_wb_hold.rdy() {
                 self.sq_wb_hold.call((sq.tid, sq.rob_squashing));
             }
-            if self.sq_lsq.rdy() {
-                self.sq_lsq.call(LSQSquashReq {
+            if sq.squash {
+                if self.sq_dispatch.rdy() {
+                    self.sq_dispatch.call(DispatchSquashReq {
+                        tid: sq.tid,
+                        seqnum: sq.seqnum,
+                        boundary_pos: sq.boundary_pos,
+                    });
+                }
+                let ro_sq = ROSquashReq {
                     tid: sq.tid,
-                    boundary_alloc_no: sq.boundary_pos,
-                });
+                    boundary_pos: sq.boundary_pos,
+                };
+                let mut c = 0;
+                while c < NUM_CLUSTERS {
+                    if self.sq_ro[c].rdy() {
+                        self.sq_ro[c].call(ro_sq);
+                    }
+                    c += 1;
+                }
+                let max_sn_pos_i64 = if sq.tail_pos >= 0 {
+                    Some(sq.tail_pos)
+                } else {
+                    None
+                };
+                let max_sn_pos_u64 = if sq.tail_pos >= 0 {
+                    Some(sq.tail_pos as u64)
+                } else {
+                    Some(0)
+                };
+                if self.sq_fu_pool.rdy() {
+                    self.sq_fu_pool.call(FUPoolSquashReq {
+                        tid: sq.tid,
+                        seqnum: sq.seqnum,
+                        boundary_pos: sq.boundary_pos,
+                        max_sn_pos: max_sn_pos_i64,
+                    });
+                }
+                if self.sq_wb.rdy() {
+                    self.sq_wb.call(WbSquashReq {
+                        tid: sq.tid,
+                        seqnum: sq.seqnum,
+                        max_seqnum: !0u64,
+                        boundary_pos: if sq.boundary_pos >= 0 {
+                            Some(sq.boundary_pos as u64)
+                        } else {
+                            Some(0)
+                        },
+                        max_sn_pos: max_sn_pos_u64,
+                    });
+                }
+                if self.sq_lsq.rdy() {
+                    self.sq_lsq.call(LSQSquashReq {
+                        tid: sq.tid,
+                        boundary_alloc_no: sq.boundary_pos,
+                    });
+                }
             }
         }
 

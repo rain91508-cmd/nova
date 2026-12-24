@@ -1,0 +1,895 @@
+//! `O3CoreBareMetalTb` — Bare-metal testbench for `O3Core` (ADR 0012),
+//! ported from `o3_testbench/o3_core_bare_metal_tb_cl.py` and
+//! `o3_testbench/bare_metal_services.py`.
+//!
+//! Wraps the 35-component `O3Core` with host-side bare-metal agent services:
+//! - 4 KiB lazily-allocated sparse paged memory (`pages: HashMap<u64, Box<[u8; 4096]>>`)
+//! - Zero-dependency ELF64 (`EM_RISCV`, `PT_LOAD`) loader with BSS zero-fill
+//! - Identity TLB (`PA == VA`) with configurable `tlb_latency`
+//! - I-Cache fetch responder with loaded-range fault checking, backpressure,
+//!   and opt-in 90/9/1 randomized latency (`ic_rand_en`)
+//! - D-Cache store-before-load responder with configurable `mem_latency`,
+//!   CBO.ZERO / CBO.INVAL/CLEAN/FLUSH handling, and magic `exit_addr` halt
+//! - Architectural register readout, cycle counter, and `.fst` trace support.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+
+use crate::cl::bac_v2::BACV2;
+use crate::cl::frontend::FrontendBridgeCL;
+use crate::cl::lq_core::LQCoreCL;
+use crate::cl::lsq_parent::LSQParentCL;
+use crate::cl::o3_core::O3Core;
+use crate::cl::sq_store::SQStoreCL;
+use crate::cl::types::{
+    FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
+    MMUFence, SQStoreCompleteReq, StoreToDCacheReq, TranslateReq, TranslateResult, WBFaultEvent,
+    FAULT_NONE, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
+    ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
+};
+use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, PendingBatch, Sim};
+
+pub const DEFAULT_EXIT_ADDR: u64 = 0x8000_1000;
+const PAGE_SIZE: usize = 4096;
+const L1_IC_LATENCY: u64 = 1;
+const L2_IC_LATENCY: u64 = 10;
+const MEM_IC_LATENCY: u64 = 40;
+
+const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {
+    paddr: 0,
+    size: 0,
+    idx: 0,
+    is_frag1: false,
+    memory_type: 0,
+    cflow_hint: 0,
+};
+
+const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {
+    phys_addr: 0,
+    size: 0,
+    data: 0,
+    cbo_type: 0,
+    idx: 0,
+    is_frag1: false,
+    memory_type: 0,
+    barrier: false,
+};
+
+/// Pure Ratchet CL boundary capture sink attached to `O3Core`'s 7 external
+/// outbound ports. Latches each cycle's requests at `#[commit]` into `#[state]`
+/// arrays so the host `O3CoreBareMetalTb` can service them without any §5 cycle.
+#[cl_component]
+pub struct BareMetalAgentCL {
+    #[state(default = [FETCH_TO_ICACHE_REQ_EMPTY; 8])]
+    pub st_ic_reqs: [FetchToICacheReq; 8],
+    #[state(default = 0)]
+    pub st_ic_len: usize,
+
+    #[state(default = [TRANSLATE_REQ_EMPTY; 8])]
+    pub st_tlb_reqs: [TranslateReq; 8],
+    #[state(default = 0)]
+    pub st_tlb_len: usize,
+
+    #[state(default = [LOAD_TO_DCACHE_REQ_EMPTY; 8])]
+    pub st_ld_reqs: [LoadToDCacheReq; 8],
+    #[state(default = 0)]
+    pub st_ld_len: usize,
+
+    #[state(default = [STORE_TO_DCACHE_REQ_EMPTY; 8])]
+    pub st_st_reqs: [StoreToDCacheReq; 8],
+    #[state(default = 0)]
+    pub st_st_len: usize,
+
+    #[state(default = 0)]
+    pub st_ic_flushes: u64,
+    #[state(default = 0)]
+    pub st_mmu_fences: u64,
+    #[state(default = 0)]
+    pub st_wb_faults: u64,
+
+    #[pending]
+    q_ic: PendingBatch<FetchToICacheReq, 8>,
+    #[pending]
+    q_fl: PendingBatch<ICacheFlushReq, 8>,
+    #[pending]
+    q_mf: PendingBatch<MMUFence, 8>,
+    #[pending]
+    q_tlb: PendingBatch<TranslateReq, 8>,
+    #[pending]
+    q_ld: PendingBatch<LoadToDCacheReq, 8>,
+    #[pending]
+    q_st: PendingBatch<StoreToDCacheReq, 8>,
+    #[pending]
+    q_flt: PendingBatch<WBFaultEvent, 8>,
+}
+
+impl BareMetalAgentCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl BareMetalAgentCL {
+    #[callee]
+    pub fn icache_req(&mut self, r: FetchToICacheReq) {
+        if r.valid {
+            self.q_ic.push(r);
+        }
+    }
+
+    #[callee]
+    pub fn icache_flush(&mut self, r: ICacheFlushReq) {
+        self.q_fl.push(r);
+    }
+
+    #[callee]
+    pub fn mmu_fence(&mut self, r: MMUFence) {
+        self.q_mf.push(r);
+    }
+
+    #[callee]
+    pub fn translate_req(&mut self, r: TranslateReq) {
+        self.q_tlb.push(r);
+    }
+
+    #[callee]
+    pub fn dcache_load_req(&mut self, r: LoadToDCacheReq) {
+        self.q_ld.push(r);
+    }
+
+    #[callee]
+    pub fn dcache_store_req(&mut self, r: StoreToDCacheReq) {
+        self.q_st.push(r);
+    }
+
+    #[callee]
+    pub fn wb_fault(&mut self, r: WBFaultEvent) {
+        self.q_flt.push(r);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        self.st_ic_len = 0;
+        for r in self.q_ic.drain() {
+            if self.st_ic_len < 8 {
+                self.st_ic_reqs[self.st_ic_len] = r;
+                self.st_ic_len = self.st_ic_len.wrapping_add(1);
+            }
+        }
+        self.st_tlb_len = 0;
+        for r in self.q_tlb.drain() {
+            if self.st_tlb_len < 8 {
+                self.st_tlb_reqs[self.st_tlb_len] = r;
+                self.st_tlb_len = self.st_tlb_len.wrapping_add(1);
+            }
+        }
+        self.st_ld_len = 0;
+        for r in self.q_ld.drain() {
+            if self.st_ld_len < 8 {
+                self.st_ld_reqs[self.st_ld_len] = r;
+                self.st_ld_len = self.st_ld_len.wrapping_add(1);
+            }
+        }
+        self.st_st_len = 0;
+        for r in self.q_st.drain() {
+            if self.st_st_len < 8 {
+                self.st_st_reqs[self.st_st_len] = r;
+                self.st_st_len = self.st_st_len.wrapping_add(1);
+            }
+        }
+        for _ in self.q_fl.drain() {
+            self.st_ic_flushes = self.st_ic_flushes.wrapping_add(1);
+        }
+        for _ in self.q_mf.drain() {
+            self.st_mmu_fences = self.st_mmu_fences.wrapping_add(1);
+        }
+        for _ in self.q_flt.drain() {
+            self.st_wb_faults = self.st_wb_faults.wrapping_add(1);
+        }
+    }
+}
+
+/// Configuration for `O3CoreBareMetalTb` (mirrors `O3CoreBareMetalTbCL` args).
+#[derive(Clone, Debug)]
+pub struct BareMetalConfig {
+    pub exit_addr: u64,
+    pub mem_latency: usize,
+    pub tlb_latency: usize,
+    pub cacheline_size: usize,
+    pub max_cycles: u64,
+    pub initial_pc: Option<u64>,
+    pub ic_rand_en: bool,
+    pub ic_rand_seed: u64,
+    pub sched_seed: u64,
+    pub trap_latency: usize,
+    pub ipred_enabled: bool,
+}
+
+impl Default for BareMetalConfig {
+    fn default() -> Self {
+        Self {
+            exit_addr: DEFAULT_EXIT_ADDR,
+            mem_latency: 0,
+            tlb_latency: 0,
+            cacheline_size: 64,
+            max_cycles: 1_000_000,
+            initial_pc: None,
+            ic_rand_en: false,
+            ic_rand_seed: 1,
+            sched_seed: 42,
+            trap_latency: 1,
+            ipred_enabled: false,
+        }
+    }
+}
+
+/// Deterministic xorshift64* PRNG for opt-in 90/9/1 I-cache latency & order.
+struct SimpleRng(u64);
+impl SimpleRng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn randrange(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+    fn ic_rand_latency(&mut self) -> u64 {
+        let roll = self.randrange(100);
+        if roll < 90 {
+            L1_IC_LATENCY
+        } else if roll < 99 {
+            L2_IC_LATENCY
+        } else {
+            MEM_IC_LATENCY
+        }
+    }
+}
+
+/// Bare-metal testbench wrapping the 35-component `O3Core`.
+pub struct O3CoreBareMetalTb {
+    pub sim: Sim,
+    pub core: O3Core<1, 32, 16, 16>,
+    pub agent: CompHandle<BareMetalAgentCL>,
+    pub cfg: BareMetalConfig,
+
+    // Sparse 4 KiB paged memory (ADR 0012).
+    pub pages: HashMap<u64, Box<[u8; PAGE_SIZE]>>,
+    pub loaded_ranges: Vec<(u64, u64)>,
+
+    // Run state.
+    pub halted: bool,
+    pub exit_code: Option<u64>,
+    pub elf_entry: u64,
+    pub cycles: u64,
+    pc_seeded: bool,
+
+    // External callers into O3Core.
+    call_set_pc: Caller<(usize, u64), ()>,
+    call_icache_resp: Caller<ICacheToFetchResp, ()>,
+    call_translate_result: Caller<TranslateResult, ()>,
+    call_dcache_load_resp: Caller<LoadDCacheResp, ()>,
+    call_sq_store_complete: Caller<SQStoreCompleteReq, ()>,
+
+    // Response countdown queues: (payload, ready_cycle).
+    tlb_resp_q: VecDeque<(TranslateResult, u64)>,
+    ic_resp_q: VecDeque<(ICacheToFetchResp, u64)>,
+    ic_rand_q: Vec<(ICacheToFetchResp, u64)>,
+    ld_resp_q: VecDeque<(LoadDCacheResp, u64)>,
+    st_resp_q: VecDeque<(SQStoreCompleteReq, u64)>,
+    ic_rng: SimpleRng,
+}
+
+impl O3CoreBareMetalTb {
+    pub fn new(cfg: BareMetalConfig) -> Self {
+        let mut sim = Sim::new();
+        sim.set_sched_seed(cfg.sched_seed);
+
+        let core: O3Core<1, 32, 16, 16> =
+            O3Core::build(&mut sim, "tb_core", cfg.trap_latency, cfg.ipred_enabled);
+        let agent = sim.add_named("tb_agent", BareMetalAgentCL::construct());
+
+        // Bind core outbound ports -> BareMetalAgentCL.
+        {
+            let mut f = core.frontend.fetch.borrow_mut();
+            bind(&mut f.icache_req, &agent, BareMetalAgentCL::icache_req_ref());
+            bind(
+                &mut f.icache_flush,
+                &agent,
+                BareMetalAgentCL::icache_flush_ref(),
+            );
+        }
+        bind(
+            &mut core.control.commit.borrow_mut().mmu_fence,
+            &agent,
+            BareMetalAgentCL::mmu_fence_ref(),
+        );
+        bind(
+            &mut core.iew.lsq.borrow_mut().translate_req,
+            &agent,
+            BareMetalAgentCL::translate_req_ref(),
+        );
+        bind(
+            &mut core.iew.lq.borrow_mut().dcache_load_req,
+            &agent,
+            BareMetalAgentCL::dcache_load_req_ref(),
+        );
+        bind(
+            &mut core.iew.sq.borrow_mut().dcache_store_pa_req,
+            &agent,
+            BareMetalAgentCL::dcache_store_req_ref(),
+        );
+        bind(
+            &mut core.iew.write_back.borrow_mut().wb_fault,
+            &agent,
+            BareMetalAgentCL::wb_fault_ref(),
+        );
+
+        // Bind external callers into O3Core.
+        let mut call_set_pc: Caller<(usize, u64), ()> = Caller::unbound();
+        let mut call_icache_resp: Caller<ICacheToFetchResp, ()> = Caller::unbound();
+        let mut call_translate_result: Caller<TranslateResult, ()> = Caller::unbound();
+        let mut call_dcache_load_resp: Caller<LoadDCacheResp, ()> = Caller::unbound();
+        let mut call_sq_store_complete: Caller<SQStoreCompleteReq, ()> = Caller::unbound();
+
+        bind(&mut call_set_pc, &core.frontend.bac, BACV2::<1>::set_pc_ref());
+        bind(
+            &mut call_icache_resp,
+            &core.frontend.bridge,
+            FrontendBridgeCL::<1>::icache_resp_ref(),
+        );
+        bind(
+            &mut call_translate_result,
+            &core.iew.lsq,
+            LSQParentCL::<16, 16, 1>::translate_result_ref(),
+        );
+        bind(
+            &mut call_dcache_load_resp,
+            &core.iew.lq,
+            LQCoreCL::<16, 1, 2, 2, 4>::dcache_resp_ref(),
+        );
+        bind(
+            &mut call_sq_store_complete,
+            &core.iew.sq,
+            SQStoreCL::<16, 1, 2, 4>::store_complete_ref(),
+        );
+
+        sim.declare_external(&call_set_pc);
+        sim.declare_external(&call_icache_resp);
+        sim.declare_external(&call_translate_result);
+        sim.declare_external(&call_dcache_load_resp);
+        sim.declare_external(&call_sq_store_complete);
+
+        sim.elaborate()
+            .expect("elaborate O3CoreBareMetalTb (35-component O3Core + BareMetalAgentCL)");
+
+        let ic_rng = SimpleRng::new(cfg.ic_rand_seed);
+        Self {
+            sim,
+            core,
+            agent,
+            cfg,
+            pages: HashMap::new(),
+            loaded_ranges: Vec::new(),
+            halted: false,
+            exit_code: None,
+            elf_entry: 0,
+            cycles: 0,
+            pc_seeded: false,
+            call_set_pc,
+            call_icache_resp,
+            call_translate_result,
+            call_dcache_load_resp,
+            call_sq_store_complete,
+            tlb_resp_q: VecDeque::new(),
+            ic_resp_q: VecDeque::new(),
+            ic_rand_q: Vec::new(),
+            ld_resp_q: VecDeque::new(),
+            st_resp_q: VecDeque::new(),
+            ic_rng,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Paged sparse memory (ADR 0012: 4 KiB pages, lazy allocation)
+    // ------------------------------------------------------------------
+
+    fn get_page_mut(&mut self, page_num: u64) -> &mut [u8; PAGE_SIZE] {
+        self.pages
+            .entry(page_num)
+            .or_insert_with(|| Box::new([0u8; PAGE_SIZE]))
+    }
+
+    #[inline]
+    pub fn norm_addr(addr: u64) -> u64 {
+        addr & 0xFFFF_FFFF
+    }
+
+    pub fn mem_read(&mut self, addr: u64, size: usize) -> u64 {
+        let mut out = 0u64;
+        let len = size.min(8);
+        for i in 0..len {
+            let a = addr.wrapping_add(i as u64);
+            let page = self.get_page_mut(a >> 12);
+            let byte = page[(a & 0xFFF) as usize];
+            out |= (byte as u64) << (i * 8);
+        }
+        out
+    }
+
+    pub fn mem_read_bits512(&mut self, addr: u64, size: usize) -> Bits<512> {
+        let len = size.min(64);
+        let mut out = Bits::<512>::ZERO;
+        let mut w = 0usize;
+        while w * 8 < len {
+            let mut v = 0u64;
+            let mut k = 0usize;
+            while k < 8 && w * 8 + k < len {
+                let a = addr.wrapping_add((w * 8 + k) as u64);
+                let page = self.get_page_mut(a >> 12);
+                let byte = page[(a & 0xFFF) as usize];
+                v |= (byte as u64) << (k * 8);
+                k += 1;
+            }
+            out = out | (Bits::<512>::from_u64(v) << (w * 64));
+            w += 1;
+        }
+        out
+    }
+
+    pub fn mem_write(&mut self, addr: u64, size: usize, data: u64) {
+        for i in 0..size {
+            let a = addr.wrapping_add(i as u64);
+            let byte = if i < 8 { ((data >> (i * 8)) & 0xFF) as u8 } else { 0 };
+            let page = self.get_page_mut(a >> 12);
+            page[(a & 0xFFF) as usize] = byte;
+        }
+    }
+
+    pub fn load_segment(&mut self, vaddr: u64, data: &[u8], memsz: Option<usize>) {
+        let total = memsz.unwrap_or(data.len()).max(data.len());
+        let base = Self::norm_addr(vaddr);
+        for (i, &b) in data.iter().enumerate() {
+            let a = base.wrapping_add(i as u64);
+            let page = self.get_page_mut(a >> 12);
+            page[(a & 0xFFF) as usize] = b;
+        }
+        for i in data.len()..total {
+            let a = base.wrapping_add(i as u64);
+            let page = self.get_page_mut(a >> 12);
+            page[(a & 0xFFF) as usize] = 0;
+        }
+        if total > 0 {
+            self.loaded_ranges.push((base, base.wrapping_add(total as u64)));
+        }
+    }
+
+    pub fn is_addr_loaded(&self, addr: u64) -> bool {
+        if self.loaded_ranges.is_empty() {
+            return true;
+        }
+        let na = Self::norm_addr(addr);
+        self.loaded_ranges.iter().any(|&(lo, hi)| na >= lo && na < hi)
+    }
+
+    // ------------------------------------------------------------------
+    // ELF64 loader (zero external dependencies)
+    // ------------------------------------------------------------------
+
+    pub fn load_elf_bytes(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        let (entry, segs) = parse_elf64(bytes)?;
+        for (vaddr, data, memsz) in segs {
+            self.load_segment(vaddr, data, Some(memsz));
+        }
+        self.elf_entry = entry;
+        if self.cfg.initial_pc.is_none() {
+            self.cfg.initial_pc = Some(entry);
+        }
+        Ok(entry)
+    }
+
+    pub fn load_elf<P: AsRef<Path>>(&mut self, elf_path: P) -> Result<u64, String> {
+        let bytes = std::fs::read(elf_path.as_ref())
+            .map_err(|e| format!("failed to read ELF {:?}: {e}", elf_path.as_ref()))?;
+        self.load_elf_bytes(&bytes)
+    }
+
+    // ------------------------------------------------------------------
+    // Cycle execution & agent responders
+    // ------------------------------------------------------------------
+
+    pub fn sim_reset(&mut self) {
+        self.sim.tick_reset();
+        self.halted = false;
+        self.exit_code = None;
+        self.cycles = 0;
+        self.pc_seeded = false;
+        self.tlb_resp_q.clear();
+        self.ic_resp_q.clear();
+        self.ic_rand_q.clear();
+        self.ld_resp_q.clear();
+        self.st_resp_q.clear();
+    }
+
+    pub fn sim_tick(&mut self) {
+        let now = self.cycles;
+
+        // 1. Collect responses ready to deliver on this tick.
+        let seed_pc = if !self.pc_seeded {
+            self.pc_seeded = true;
+            self.cfg.initial_pc.or(if self.elf_entry != 0 {
+                Some(self.elf_entry)
+            } else {
+                None
+            })
+        } else {
+            None
+        };
+
+        let mut due_tlb = Vec::new();
+        while let Some(&(_, ready_cyc)) = self.tlb_resp_q.front() {
+            if ready_cyc <= now {
+                if let Some((resp, _)) = self.tlb_resp_q.pop_front() {
+                    due_tlb.push(resp);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let mut due_st = Vec::new();
+        while let Some(&(_, ready_cyc)) = self.st_resp_q.front() {
+            if ready_cyc <= now {
+                if let Some((resp, _)) = self.st_resp_q.pop_front() {
+                    due_st.push(resp);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let mut due_ld = Vec::new();
+        while let Some(&(_, ready_cyc)) = self.ld_resp_q.front() {
+            if ready_cyc <= now {
+                if let Some((resp, _)) = self.ld_resp_q.pop_front() {
+                    due_ld.push(resp);
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Single-slot I-cache response delivery (deterministic or 90/9/1 random).
+        let due_ic: Option<ICacheToFetchResp> = if self.cfg.ic_rand_en {
+            let eligible: Vec<usize> = self
+                .ic_rand_q
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(_, rc))| if rc <= now { Some(i) } else { None })
+                .collect();
+            if !eligible.is_empty() && self.call_icache_resp.rdy() {
+                let pick = eligible[self.ic_rng.randrange(eligible.len())];
+                Some(self.ic_rand_q.remove(pick).0)
+            } else {
+                None
+            }
+        } else if let Some(&(_, ready_cyc)) = self.ic_resp_q.front() {
+            if ready_cyc <= now && self.call_icache_resp.rdy() {
+                self.ic_resp_q.pop_front().map(|(r, _)| r)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 2. Step the 36-component Sim and fire external callers.
+        let set_pc_c = self.call_set_pc.clone();
+        let ic_c = self.call_icache_resp.clone();
+        let tlb_c = self.call_translate_result.clone();
+        let ld_c = self.call_dcache_load_resp.clone();
+        let st_c = self.call_sq_store_complete.clone();
+
+        let mut deferred_ld = Vec::new();
+        self.sim.tick_with(|| {
+            if let Some(pc) = seed_pc {
+                set_pc_c.call((0, pc));
+            }
+            if let Some(resp) = due_ic {
+                ic_c.call(resp);
+            }
+            for resp in &due_tlb {
+                if tlb_c.rdy() {
+                    tlb_c.call(*resp);
+                }
+            }
+            for resp in &due_st {
+                if st_c.rdy() {
+                    st_c.call(*resp);
+                }
+            }
+            for resp in &due_ld {
+                if ld_c.rdy() {
+                    ld_c.call(*resp);
+                } else {
+                    deferred_ld.push(*resp);
+                }
+            }
+        });
+        for resp in deferred_ld.into_iter().rev() {
+            self.ld_resp_q.push_front((resp, now + 1));
+        }
+
+        // 3. Drain requests latched by BareMetalAgentCL on this cycle.
+        let (ic_reqs, ic_len, tlb_reqs, tlb_len, st_reqs, st_len, ld_reqs, ld_len) = {
+            let ag = self.agent.borrow();
+            (
+                ag.st_ic_reqs,
+                ag.st_ic_len,
+                ag.st_tlb_reqs,
+                ag.st_tlb_len,
+                ag.st_st_reqs,
+                ag.st_st_len,
+                ag.st_ld_reqs,
+                ag.st_ld_len,
+            )
+        };
+
+        let next_cyc = now + 1;
+
+        // 3a. Identity TLB responder (PA == VA, configurable tlb_latency).
+        let tlb_ready = next_cyc + self.cfg.tlb_latency as u64;
+        for req in &tlb_reqs[..tlb_len] {
+            self.tlb_resp_q.push_back((
+                TranslateResult {
+                    tag: req.tag,
+                    paddr: req.vaddr,
+                    fault: FAULT_NONE,
+                    l1_hit: false,
+                    l1_data: 0,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                    epoch: req.epoch,
+                    tlb_hint: req.tlb_hint,
+                },
+                tlb_ready,
+            ));
+        }
+
+        // 3b. I-Cache fetch responder.
+        for req in &ic_reqs[..ic_len] {
+            let req_size = if req.size == 0 {
+                self.cfg.cacheline_size
+            } else {
+                req.size
+            };
+            let mut resp = ICACHE_TO_FETCH_RESP_EMPTY;
+            resp.valid = true;
+            resp.txn_id = req.txn_id;
+            if self.is_addr_loaded(req.vaddr) {
+                resp.data = self.mem_read_bits512(Self::norm_addr(req.vaddr), req_size);
+                resp.fault = ICACHE_FAULT_NONE;
+            } else {
+                resp.fault = ICACHE_FAULT_INSTR_PAGE_FAULT;
+                resp.fault_addr = req.vaddr;
+            }
+            if self.cfg.ic_rand_en {
+                let lat = self.ic_rng.ic_rand_latency();
+                self.ic_rand_q.push((resp, now + lat));
+            } else {
+                self.ic_resp_q.push_back((resp, next_cyc));
+            }
+        }
+
+        // 3c. D-Cache stores FIRST (models store buffer visibility for same-cycle loads).
+        let mem_ready = next_cyc + self.cfg.mem_latency as u64;
+        let exit_norm = Self::norm_addr(self.cfg.exit_addr);
+        for req in &st_reqs[..st_len] {
+            let pa = Self::norm_addr(req.phys_addr);
+            if pa == exit_norm {
+                self.exit_code = Some(req.data);
+                self.halted = true;
+            } else if req.cbo_type == 4 {
+                // CBO.ZERO: zero full cache block.
+                let sz = (req.size as usize).max(1);
+                let block_addr = pa & !((sz as u64).wrapping_sub(1));
+                self.mem_write(block_addr, sz, 0);
+            } else if req.cbo_type >= 1 && req.cbo_type <= 3 {
+                // CBO.INVAL/CLEAN/FLUSH: cache-hint no-op.
+            } else {
+                self.mem_write(pa, req.size as usize, req.data);
+            }
+            if !req.is_frag1 {
+                self.st_resp_q.push_back((
+                    SQStoreCompleteReq {
+                        tid: 0,
+                        idx: req.idx,
+                        fault: 0,
+                    },
+                    mem_ready,
+                ));
+            }
+        }
+
+        // 3d. D-Cache loads AFTER stores.
+        for req in &ld_reqs[..ld_len] {
+            let pa = Self::norm_addr(req.paddr);
+            let data = self.mem_read(pa, req.size as usize);
+            self.ld_resp_q.push_back((
+                LoadDCacheResp {
+                    idx: req.idx,
+                    is_frag1: req.is_frag1,
+                    data,
+                    fault: 0,
+                    cflow_hint: req.cflow_hint,
+                },
+                mem_ready,
+            ));
+        }
+
+        self.cycles = next_cyc;
+    }
+
+    pub fn run_until_halt(&mut self) -> Result<u64, String> {
+        for _ in 0..self.cfg.max_cycles {
+            if self.halted {
+                return Ok(self.exit_code.unwrap_or(0));
+            }
+            self.sim_tick();
+        }
+        Err(format!(
+            "O3CoreBareMetalTb did not halt within {} cycles (committed={}, pc={:#x})",
+            self.cfg.max_cycles,
+            self.committed_inst_count(),
+            self.commit_pc(),
+        ))
+    }
+
+    // ------------------------------------------------------------------
+    // Architectural readout & tracing helpers
+    // ------------------------------------------------------------------
+
+    pub fn read_xreg(&self, arch_reg: usize) -> u64 {
+        let phys = self.core.control.rename_map.borrow().state_arch_map[0][REG_CLASS_INT][arch_reg];
+        self.core.iew.prf.borrow().read_reg(0, phys) as u64
+    }
+
+    pub fn committed_inst_count(&self) -> u64 {
+        self.core.control.commit.borrow().state_committed_inst_count[0]
+    }
+
+    pub fn commit_pc(&self) -> u64 {
+        self.core.control.commit.borrow().state_pc[0]
+    }
+
+    pub fn trace_fst<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
+        self.sim
+            .trace_fst(path.as_ref())
+            .map_err(|e| format!("trace_fst failed: {e:?}"))
+    }
+
+    pub fn trace_finish(&mut self) -> Result<(), String> {
+        self.sim
+            .trace_finish()
+            .map_err(|e| format!("trace_finish failed: {e:?}"))
+    }
+}
+
+/// Read the ELF64 `e_entry` field without loading segments.
+pub fn read_elf_entry<P: AsRef<Path>>(elf_path: P) -> Result<u64, String> {
+    let bytes = std::fs::read(elf_path.as_ref())
+        .map_err(|e| format!("failed to read ELF {:?}: {e}", elf_path.as_ref()))?;
+    parse_elf64_entry(&bytes)
+}
+
+/// Parse an ELF64 little-endian RISC-V image into `(e_entry, Vec<(vaddr, file_slice, memsz)>)`.
+pub fn parse_elf64_entry(bytes: &[u8]) -> Result<u64, String> {
+    if bytes.len() < 64 {
+        return Err("ELF too short (< 64 bytes)".into());
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err("invalid ELF magic".into());
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return Err("expected ELFCLASS64 little-endian".into());
+    }
+    Ok(u64::from_le_bytes(bytes[24..32].try_into().unwrap()))
+}
+
+pub fn parse_elf64(bytes: &[u8]) -> Result<(u64, Vec<(u64, &[u8], usize)>), String> {
+    let entry = parse_elf64_entry(bytes)?;
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+
+    let mut segs = Vec::new();
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        if off + 56 > bytes.len() {
+            return Err("ELF program header out of bounds".into());
+        }
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type != 1 {
+            // PT_LOAD = 1
+            continue;
+        }
+        let p_offset = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize;
+        let p_vaddr = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap()) as usize;
+        let p_memsz = u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap()) as usize;
+        if p_offset + p_filesz > bytes.len() {
+            return Err("ELF PT_LOAD segment out of bounds".into());
+        }
+        segs.push((p_vaddr, &bytes[p_offset..p_offset + p_filesz], p_memsz));
+    }
+    Ok((entry, segs))
+}
+
+/// Build a minimal 64-bit little-endian RISC-V ELF with `PT_LOAD` segments
+/// (matches `test_integration_run_elf.py::_make_minimal_elf`).
+pub fn build_minimal_elf(entry: u64, segments: &[(u64, &[u8], usize)]) -> Vec<u8> {
+    let ehdr_size: usize = 64;
+    let phdr_size: usize = 56;
+    let num_segs = segments.len();
+    let mut data_start = ehdr_size + num_segs * phdr_size;
+    if data_start % 4 != 0 {
+        data_start += 4 - (data_start % 4);
+    }
+
+    let mut out = Vec::new();
+    // e_ident
+    out.extend_from_slice(b"\x7fELF");
+    out.extend_from_slice(&[2, 1, 1, 0, 0]);
+    out.extend_from_slice(&[0u8; 7]);
+    // e_type (ET_EXEC=2), e_machine (EM_RISCV=243), e_version (1)
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&243u16.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    // e_entry, e_phoff, e_shoff
+    out.extend_from_slice(&entry.to_le_bytes());
+    out.extend_from_slice(&(ehdr_size as u64).to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    // e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(ehdr_size as u16).to_le_bytes());
+    out.extend_from_slice(&(phdr_size as u16).to_le_bytes());
+    out.extend_from_slice(&(num_segs as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut cur_off = data_start;
+    for &(vaddr, data, memsz) in segments {
+        out.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        out.extend_from_slice(&7u32.to_le_bytes()); // RWX
+        out.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        out.extend_from_slice(&vaddr.to_le_bytes());
+        out.extend_from_slice(&vaddr.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(memsz.max(data.len()) as u64).to_le_bytes());
+        out.extend_from_slice(&0x1000u64.to_le_bytes());
+        cur_off += data.len();
+    }
+    while out.len() < data_start {
+        out.push(0);
+    }
+    for &(_, data, _) in segments {
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// Top-level `run_elf` convenience helper matching `o3_core_bare_metal_tb_cl.py::run_elf`.
+pub fn run_elf<P: AsRef<Path>>(elf_path: P, mut cfg: BareMetalConfig) -> Result<u64, String> {
+    let entry = read_elf_entry(elf_path.as_ref())?;
+    cfg.initial_pc = Some(entry);
+    let mut tb = O3CoreBareMetalTb::new(cfg);
+    tb.load_elf(elf_path)?;
+    tb.run_until_halt()
+}

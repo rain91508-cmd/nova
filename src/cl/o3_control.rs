@@ -47,10 +47,10 @@ pub mod pure {
             trap_squash: cmt.trap_squash,
             squash_seqnum: cmt.squash_seqnum,
             squash_pos: cmt.squash_alloc_no,
-            squash_instr_rob_idx: [-1; NT],
-            squash_boundary_prev: [false; NT],
-            rob_alloc_ptr: [0; NT],
-            rob_gen: [0; NT],
+            squash_instr_rob_idx: cmt.squash_instr_rob_idx,
+            squash_boundary_prev: cmt.squash_boundary_prev,
+            rob_alloc_ptr: cmt.rob_alloc_ptr,
+            rob_gen: cmt.rob_gen,
             iew_block: [false; NT],
             iew_unblock: [false; NT],
             rob_squashing: cmt.rob_squashing,
@@ -135,6 +135,11 @@ pub mod pure {
             trap_squash: [false; NT],
             squash_seqnum: [0; NT],
             squash_alloc_no: [0; NT],
+            squash_tail_pos: [-1; NT],
+            squash_instr_rob_idx: [-1; NT],
+            squash_boundary_prev: [false; NT],
+            rob_alloc_ptr: [0; NT],
+            rob_gen: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
@@ -148,6 +153,8 @@ pub mod pure {
 pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
     #[state(default = false)]
     state_cmt_valid: bool,
+    #[state(default = [false; NT])]
+    state_prev_rob_squashing: [bool; NT],
     #[state(default = CommitOutputBus {
         bac_commit: [BACCommitInfo {
             squash: false,
@@ -170,6 +177,11 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
         trap_squash: [false; NT],
         squash_seqnum: [0; NT],
         squash_alloc_no: [0; NT],
+        squash_tail_pos: [-1; NT],
+        squash_instr_rob_idx: [-1; NT],
+        squash_boundary_prev: [false; NT],
+        rob_alloc_ptr: [0; NT],
+        rob_gen: [0; NT],
         rob_squashing: [false; NT],
         free_rob_entries: [0; NT],
         rob_empty: [true; NT],
@@ -248,22 +260,32 @@ impl<const NT: usize> O3ControlBridgeCL<NT> {
 
             let mut t = 0;
             while t < NT {
-                if cmt.rename_squash[t] || cmt.rob_squashing[t] {
+                if cmt.rename_squash[t] || cmt.rob_squashing[t] || self.state_prev_rob_squashing[t]
+                {
                     if self.call_iew_squash.rdy() {
                         self.call_iew_squash.call(IEWSquashReq {
                             tid: t,
+                            squash: cmt.rename_squash[t],
                             seqnum: cmt.squash_seqnum[t],
                             boundary_pos: cmt.squash_alloc_no[t],
+                            tail_pos: cmt.squash_tail_pos[t],
                             rob_squashing: cmt.rob_squashing[t],
                         });
                     }
+                }
+                if cmt.rename_squash[t] || cmt.rob_squashing[t] {
                     if self.call_rob_squash_walk.rdy() {
+                        let start_rob_idx = if cmt.squash_instr_rob_idx[t] >= 0 {
+                            Some(cmt.squash_instr_rob_idx[t] as usize)
+                        } else {
+                            None
+                        };
                         let wresp = self.call_rob_squash_walk.call(RenameROBSquashWalkReq {
                             walk_req: cmt.rename_squash[t],
                             tid: t,
                             start_seqnum: cmt.squash_seqnum[t],
-                            start_rob_idx: None,
-                            boundary_prev: false,
+                            start_rob_idx,
+                            boundary_prev: cmt.squash_boundary_prev[t],
                             ckpt_seqnum: cmt.squash_seqnum[t],
                             cmt_fip_full: false,
                         });
@@ -279,6 +301,11 @@ impl<const NT: usize> O3ControlBridgeCL<NT> {
 
     #[commit]
     pub fn commit(&mut self) {
+        self.state_prev_rob_squashing = if self.state_cmt_valid {
+            self.state_cmt.rob_squashing
+        } else {
+            [false; NT]
+        };
         self.state_cmt_valid = false;
         if let Some(c) = self.pending_cmt.try_consume() {
             self.state_cmt_valid = true;

@@ -435,7 +435,8 @@ impl<
             }
         }
 
-        // 2. Apply squashes & cancel shift-register speculation for squashed entries.
+        // 2. Apply squashes, cancel shift-register speculation, and rewind tail per thread.
+        let mut lq_squashed = [0usize; NT];
         for idx in self.pending_squash_indices.drain() {
             if idx < LQ_SZ && lq[idx].valid {
                 let tid = lq[idx].tid;
@@ -464,8 +465,19 @@ impl<
                 lq[idx] = LQ_ENTRY_EMPTY;
                 if tid < NT && count[tid] > 0 {
                     count[tid] = count[tid].wrapping_sub(1);
+                    lq_squashed[tid] = lq_squashed[tid].wrapping_add(1);
                 }
             }
+        }
+        let mut lt = 0;
+        while lt < NT {
+            if lq_squashed[lt] > 0 {
+                tail[lt] = tail[lt]
+                    .wrapping_add(self.lq_per_thread)
+                    .wrapping_sub(lq_squashed[lt] % self.lq_per_thread)
+                    % self.lq_per_thread;
+            }
+            lt += 1;
         }
 
         // 3. Apply dispatch inserts.

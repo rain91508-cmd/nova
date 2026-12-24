@@ -322,6 +322,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                 let tid = sq_req.tid;
                 epoch[tid] = epoch[tid].wrapping_add(1);
                 let lbase = tid.wrapping_mul(self.lq_per_thread);
+                let mut lq_squashed = 0usize;
                 let mut li = 0;
                 while li < self.lq_per_thread {
                     let idx = lbase.wrapping_add(li);
@@ -330,11 +331,18 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                         if lq_count[tid] > 0 {
                             lq_count[tid] = lq_count[tid].wrapping_sub(1);
                         }
+                        lq_squashed = lq_squashed.wrapping_add(1);
                         if self.lq_squash_entry.rdy() {
                             self.lq_squash_entry.call(idx);
                         }
                     }
                     li += 1;
+                }
+                if lq_squashed > 0 {
+                    lq_tail[tid] = lq_tail[tid]
+                        .wrapping_add(self.lq_per_thread)
+                        .wrapping_sub(lq_squashed % self.lq_per_thread)
+                        % self.lq_per_thread;
                 }
                 let sbase = tid.wrapping_mul(self.sq_per_thread);
                 let mut sq_squashed = 0usize;
@@ -356,14 +364,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                     }
                     si += 1;
                 }
-                if sq_squashed > 0 && self.ss_squash.rdy() {
-                    self.ss_squash.call(StoreSetSquashReq {
-                        sq_base: sbase,
-                        tail_local: sq_tail[tid],
-                        first_off: Some(1),
-                        last_off: Some(sq_squashed),
-                        tid,
-                    });
+                if sq_squashed > 0 {
+                    if self.ss_squash.rdy() {
+                        self.ss_squash.call(StoreSetSquashReq {
+                            sq_base: sbase,
+                            tail_local: sq_tail[tid],
+                            first_off: Some(1),
+                            last_off: Some(sq_squashed),
+                            tid,
+                        });
+                    }
+                    sq_tail[tid] = sq_tail[tid]
+                        .wrapping_add(self.sq_per_thread)
+                        .wrapping_sub(sq_squashed % self.sq_per_thread)
+                        % self.sq_per_thread;
                 }
             }
         }
