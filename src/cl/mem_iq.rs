@@ -362,6 +362,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                     taken[a] = true;
                     taken[d] = true;
                     resp.indices[resp.count] = a;
+                    resp.secondary_indices[resp.count] = Some(d);
                     sec[resp.count] = Some(d);
                     reqs[resp.count] = req;
                     resp.count = resp.count.wrapping_add(1);

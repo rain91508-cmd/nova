@@ -1,0 +1,580 @@
+//! O3Cpu: Full-system single-core CPU wrapping the 35-component `O3Core`
+//! with the complete memory & translation hierarchy:
+//! - `O3Core` (35 components: `FrontendV2` [10] + `O3Control` [6] + `IEW` [19])
+//! - `ICacheV2CL` (VIPT L1 instruction cache)
+//! - `MMUCL` (DTLB + ITLB + MMUTC + L2 TLB + Sv39/Sv48/Sv57 page-table walkers)
+//! - `L1DCacheCL` (VIPT write-through/store-buffer L1 data cache)
+//! - `PL2CacheCL` (private unified L2 cache with MSHRs & writebacks)
+//! - `CacheCtrlCL` (coherency / cache-control / release FIFO coordinator)
+//! - `O3CpuBridgeCL` (registered response-channel pipeline bridge breaking all
+//!   §5 cycles across Core <-> ICache <-> MMU <-> L1D <-> PL2, plus
+//!   `StoreDCacheResp` -> `SQStoreCompleteReq` adaptation)
+//! Total: 41 native Ratchet v0.22 CL components wired in a single `Sim`,
+//! exposing only external backing-memory ports (`icache.mem_req`,
+//! `pl2.pl2_mem_req`, `mmu.mmu_pl2_req`, `mmu.mmu_pl2_ad_write`) and
+//! `core.frontend.bac.set_pc` for system/testbench integration.
+
+use crate::cl::cache_ctrl::CacheCtrlCL;
+use crate::cl::frontend::FrontendBridgeCL;
+use crate::cl::icache_v2::ICacheV2CL;
+use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
+use crate::cl::lq_core::LQCoreCL;
+use crate::cl::lsq_parent::LSQParentCL;
+use crate::cl::mmu::MMUCL;
+use crate::cl::o3_core::O3Core;
+use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH};
+use crate::cl::pl2_cache::PL2CacheCL;
+use crate::cl::sq_store::SQStoreCL;
+use crate::cl::types::{
+    CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheToFetchResp, ITLBResp, L1DPL2LoadResp,
+    L1DPL2StoreResp, LoadDCacheResp, PL2RefillPush, SQStoreCompleteReq, StoreDCacheResp,
+    TranslateResult, VAProbeResp, WBFaultEvent, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_RESP_EMPTY,
+    PL2_REFILL_PUSH_EMPTY, TRANSLATE_RESULT_EMPTY,
+};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+
+/// Registered response-channel bridge and boundary acknowledgement sink for
+/// `O3Cpu`. Every request->response feedback loop across the memory hierarchy
+/// crosses a `#[pending]` -> `#[commit]` -> `#[state]` register here,
+/// guaranteeing zero §5 combinational cycles.
+#[cl_component]
+pub struct O3CpuBridgeCL {
+    #[state(default = [ICACHE_TO_FETCH_RESP_EMPTY; 8])]
+    st_ic_resp: [ICacheToFetchResp; 8],
+    #[state(default = 0)]
+    st_ic_len: usize,
+
+    #[state(default = [ITLB_RESP_EMPTY; 8])]
+    st_itlb_resp: [ITLBResp; 8],
+    #[state(default = 0)]
+    st_itlb_len: usize,
+
+    #[state(default = [TRANSLATE_RESULT_EMPTY; 8])]
+    st_dtrans_resp: [TranslateResult; 8],
+    #[state(default = 0)]
+    st_dtrans_len: usize,
+
+    #[state(default = [LoadDCacheResp {
+        idx: 0,
+        is_frag1: false,
+        data: 0,
+        fault: 0,
+        cflow_hint: 0,
+    }; 8])]
+    st_ld_resp: [LoadDCacheResp; 8],
+    #[state(default = 0)]
+    st_ld_len: usize,
+
+    #[state(default = [SQStoreCompleteReq { tid: 0, idx: 0, fault: 0 }; 8])]
+    st_st_comp: [SQStoreCompleteReq; 8],
+    #[state(default = 0)]
+    st_st_comp_len: usize,
+
+    #[state(default = [L1DPL2LoadResp {
+        idx: 0,
+        is_frag1: false,
+        data: 0,
+        fault: 0,
+        cflow_hint: 0,
+        phys_addr: 0,
+        size: 0,
+    }; 8])]
+    st_pl2_ld_resp: [L1DPL2LoadResp; 8],
+    #[state(default = 0)]
+    st_pl2_ld_len: usize,
+
+    #[state(default = [L1DPL2StoreResp {
+        idx: 0,
+        is_frag1: false,
+        fault: 0,
+    }; 8])]
+    st_pl2_st_resp: [L1DPL2StoreResp; 8],
+    #[state(default = 0)]
+    st_pl2_st_len: usize,
+
+    #[state(default = [PL2_REFILL_PUSH_EMPTY; 8])]
+    st_refill: [PL2RefillPush; 8],
+    #[state(default = 0)]
+    st_refill_len: usize,
+
+    #[state(default = 0)]
+    pub state_flush_acks: u64,
+    #[state(default = 0)]
+    pub state_wb_faults: u64,
+
+    // Registered incoming batches (NO vis = bypass -> breaks all §5 cycles).
+    #[pending]
+    q_ic_resp: PendingBatch<ICacheToFetchResp, 8>,
+    #[pending]
+    q_itlb_resp: PendingBatch<ITLBResp, 8>,
+    #[pending]
+    q_dtrans_resp: PendingBatch<TranslateResult, 8>,
+    #[pending]
+    q_ld_resp: PendingBatch<LoadDCacheResp, 8>,
+    #[pending]
+    q_st_resp: PendingBatch<StoreDCacheResp, 8>,
+    #[pending]
+    q_pl2_ld_resp: PendingBatch<L1DPL2LoadResp, 8>,
+    #[pending]
+    q_pl2_st_resp: PendingBatch<L1DPL2StoreResp, 8>,
+    #[pending]
+    q_refill: PendingBatch<PL2RefillPush, 8>,
+    #[pending]
+    q_flush_ack: PendingBatch<ICacheFlushAck, 4>,
+    #[pending]
+    q_va_probe: PendingBatch<VAProbeResp, 8>,
+    #[pending]
+    q_release: PendingBatch<EvictNotify, 8>,
+    #[pending]
+    q_ctrl_ack: PendingBatch<CacheCtrlAck, 4>,
+    #[pending]
+    q_wb_fault: PendingBatch<WBFaultEvent, 8>,
+
+    // Outbound registered response callers.
+    #[caller]
+    pub fe_icache_resp: Caller<ICacheToFetchResp, ()>,
+    #[caller]
+    pub ic_itlb_resp: Caller<ITLBResp, ()>,
+    #[caller]
+    pub lsq_translate_result: Caller<TranslateResult, ()>,
+    #[caller]
+    pub lq_dcache_resp: Caller<LoadDCacheResp, ()>,
+    #[caller]
+    pub sq_store_complete: Caller<SQStoreCompleteReq, ()>,
+    #[caller]
+    pub l1d_pl2_load_resp: Caller<L1DPL2LoadResp, ()>,
+    #[caller]
+    pub l1d_pl2_store_resp: Caller<L1DPL2StoreResp, ()>,
+    #[caller]
+    pub l1d_refill_push: Caller<PL2RefillPush, ()>,
+}
+
+impl O3CpuBridgeCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl O3CpuBridgeCL {
+    #[callee]
+    pub fn icache_to_fetch_in(&mut self, resp: ICacheToFetchResp) {
+        self.q_ic_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn mmu_itlb_resp_in(&mut self, resp: ITLBResp) {
+        self.q_itlb_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn mmu_translate_result_in(&mut self, resp: TranslateResult) {
+        self.q_dtrans_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn l1d_load_resp_in(&mut self, resp: LoadDCacheResp) {
+        self.q_ld_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn l1d_store_resp(&mut self, resp: StoreDCacheResp) {
+        self.q_st_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn pl2_load_resp_in(&mut self, resp: L1DPL2LoadResp) {
+        self.q_pl2_ld_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn pl2_store_resp_in(&mut self, resp: L1DPL2StoreResp) {
+        self.q_pl2_st_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn pl2_refill_push_in(&mut self, push: PL2RefillPush) {
+        self.q_refill.push(push);
+    }
+
+    #[callee]
+    pub fn icache_flush_ack(&mut self, ack: ICacheFlushAck) {
+        self.q_flush_ack.push(ack);
+    }
+
+    #[callee]
+    pub fn l1d_va_probe_resp(&mut self, resp: VAProbeResp) {
+        self.q_va_probe.push(resp);
+    }
+
+    #[callee]
+    pub fn cache_ctrl_release(&mut self, ev: EvictNotify) {
+        self.q_release.push(ev);
+    }
+
+    #[callee]
+    pub fn cache_ctrl_ack(&mut self, ack: CacheCtrlAck) {
+        self.q_ctrl_ack.push(ack);
+    }
+
+    #[callee]
+    pub fn wb_fault(&mut self, ev: WBFaultEvent) {
+        self.q_wb_fault.push(ev);
+    }
+
+    #[once]
+    pub fn up_forward(&mut self) {
+        let mut i = 0;
+        while i < self.st_ic_len {
+            if self.fe_icache_resp.rdy() {
+                self.fe_icache_resp.call(self.st_ic_resp[i]);
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.st_itlb_len {
+            if self.ic_itlb_resp.rdy() {
+                self.ic_itlb_resp.call(self.st_itlb_resp[j]);
+            }
+            j += 1;
+        }
+        let mut k = 0;
+        while k < self.st_dtrans_len {
+            if self.lsq_translate_result.rdy() {
+                self.lsq_translate_result.call(self.st_dtrans_resp[k]);
+            }
+            k += 1;
+        }
+        let mut l = 0;
+        while l < self.st_ld_len {
+            if self.lq_dcache_resp.rdy() {
+                self.lq_dcache_resp.call(self.st_ld_resp[l]);
+            }
+            l += 1;
+        }
+        let mut s = 0;
+        while s < self.st_st_comp_len {
+            if self.sq_store_complete.rdy() {
+                self.sq_store_complete.call(self.st_st_comp[s]);
+            }
+            s += 1;
+        }
+        let mut p1 = 0;
+        while p1 < self.st_pl2_ld_len {
+            if self.l1d_pl2_load_resp.rdy() {
+                self.l1d_pl2_load_resp.call(self.st_pl2_ld_resp[p1]);
+            }
+            p1 += 1;
+        }
+        let mut p2 = 0;
+        while p2 < self.st_pl2_st_len {
+            if self.l1d_pl2_store_resp.rdy() {
+                self.l1d_pl2_store_resp.call(self.st_pl2_st_resp[p2]);
+            }
+            p2 += 1;
+        }
+        let mut r = 0;
+        while r < self.st_refill_len {
+            if self.l1d_refill_push.rdy() {
+                self.l1d_refill_push.call(self.st_refill[r]);
+            }
+            r += 1;
+        }
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        self.st_ic_len = 0;
+        for m in self.q_ic_resp.drain() {
+            if self.st_ic_len < 8 {
+                self.st_ic_resp[self.st_ic_len] = m;
+                self.st_ic_len = self.st_ic_len.wrapping_add(1);
+            }
+        }
+        self.st_itlb_len = 0;
+        for m in self.q_itlb_resp.drain() {
+            if self.st_itlb_len < 8 {
+                self.st_itlb_resp[self.st_itlb_len] = m;
+                self.st_itlb_len = self.st_itlb_len.wrapping_add(1);
+            }
+        }
+        self.st_dtrans_len = 0;
+        for m in self.q_dtrans_resp.drain() {
+            if self.st_dtrans_len < 8 {
+                self.st_dtrans_resp[self.st_dtrans_len] = m;
+                self.st_dtrans_len = self.st_dtrans_len.wrapping_add(1);
+            }
+        }
+        self.st_ld_len = 0;
+        for m in self.q_ld_resp.drain() {
+            if self.st_ld_len < 8 {
+                self.st_ld_resp[self.st_ld_len] = m;
+                self.st_ld_len = self.st_ld_len.wrapping_add(1);
+            }
+        }
+        self.st_st_comp_len = 0;
+        for r in self.q_st_resp.drain() {
+            if !r.is_frag1 && self.st_st_comp_len < 8 {
+                self.st_st_comp[self.st_st_comp_len] = SQStoreCompleteReq {
+                    tid: 0,
+                    idx: r.idx,
+                    fault: r.fault,
+                };
+                self.st_st_comp_len = self.st_st_comp_len.wrapping_add(1);
+            }
+        }
+        self.st_pl2_ld_len = 0;
+        for m in self.q_pl2_ld_resp.drain() {
+            if self.st_pl2_ld_len < 8 {
+                self.st_pl2_ld_resp[self.st_pl2_ld_len] = m;
+                self.st_pl2_ld_len = self.st_pl2_ld_len.wrapping_add(1);
+            }
+        }
+        self.st_pl2_st_len = 0;
+        for m in self.q_pl2_st_resp.drain() {
+            if self.st_pl2_st_len < 8 {
+                self.st_pl2_st_resp[self.st_pl2_st_len] = m;
+                self.st_pl2_st_len = self.st_pl2_st_len.wrapping_add(1);
+            }
+        }
+        self.st_refill_len = 0;
+        for m in self.q_refill.drain() {
+            if self.st_refill_len < 8 {
+                self.st_refill[self.st_refill_len] = m;
+                self.st_refill_len = self.st_refill_len.wrapping_add(1);
+            }
+        }
+        for _ in self.q_flush_ack.drain() {
+            self.state_flush_acks = self.state_flush_acks.wrapping_add(1);
+        }
+        for _ in self.q_va_probe.drain() {}
+        for _ in self.q_release.drain() {}
+        for _ in self.q_ctrl_ack.drain() {}
+        for _ in self.q_wb_fault.drain() {
+            self.state_wb_faults = self.state_wb_faults.wrapping_add(1);
+        }
+    }
+}
+
+/// Composed 41-component full-system O3 CPU (`O3Core` [35] + `ICacheV2CL` +
+/// `MMUCL` + `L1DCacheCL` + `PL2CacheCL` + `CacheCtrlCL` + `O3CpuBridgeCL`).
+pub struct O3Cpu<
+    const NT: usize = 1,
+    const ROB_SZ: usize = 32,
+    const LQ_SZ: usize = 16,
+    const SQ_SZ: usize = 16,
+> {
+    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ>,
+    pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>>,
+    pub mmu: CompHandle<MMUCL<16, 16, 16, 16, 4, 2, 8, 16>>,
+    pub l1d: CompHandle<
+        L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>,
+    >,
+    pub pl2: CompHandle<PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>>,
+    pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
+    pub bridge: CompHandle<O3CpuBridgeCL>,
+}
+
+impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usize>
+    O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ>
+{
+    pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
+        type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
+        type MmuT = MMUCL<16, 16, 16, 16, 4, 2, 8, 16>;
+        type L1dT =
+            L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
+        type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
+        type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
+
+        let core = O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ>::build(
+            sim,
+            &format!("{prefix}_core"),
+            trap_latency,
+            ipred_enabled,
+        );
+        let icache = sim.add_named(&format!("{prefix}_icache"), IcT::construct());
+        let mmu = sim.add_named(&format!("{prefix}_mmu"), MmuT::construct());
+        let l1d = sim.add_named(&format!("{prefix}_l1d"), L1dT::construct());
+        let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct());
+        let cache_ctrl = sim.add_named(&format!("{prefix}_cctrl"), CcT::construct());
+        let bridge = sim.add_named(&format!("{prefix}_bridge"), O3CpuBridgeCL::construct());
+
+        // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
+        {
+            let mut f = core.frontend.fetch.borrow_mut();
+            bind(&mut f.icache_req, &icache, IcT::icache_from_fetch_ref());
+            bind(&mut f.icache_flush, &icache, IcT::flush_req_ref());
+        }
+        {
+            let mut ic = icache.borrow_mut();
+            bind(
+                &mut ic.icache_to_fetch,
+                &bridge,
+                O3CpuBridgeCL::icache_to_fetch_in_ref(),
+            );
+            bind(&mut ic.itlb_req, &mmu, MmuT::itlb_req_ref());
+            bind(
+                &mut ic.flush_ack,
+                &bridge,
+                O3CpuBridgeCL::icache_flush_ack_ref(),
+            );
+        }
+
+        // 2. Commit & LSQ -> MMUCL (forward requests); responses via Bridge.
+        bind(
+            &mut core.control.commit.borrow_mut().mmu_fence,
+            &mmu,
+            MmuT::mmu_fence_ref(),
+        );
+        bind(
+            &mut core.iew.lsq.borrow_mut().translate_req,
+            &mmu,
+            MmuT::translate_req_ref(),
+        );
+        {
+            let mut m = mmu.borrow_mut();
+            bind(
+                &mut m.translate_result,
+                &bridge,
+                O3CpuBridgeCL::mmu_translate_result_in_ref(),
+            );
+            bind(
+                &mut m.itlb_resp,
+                &bridge,
+                O3CpuBridgeCL::mmu_itlb_resp_in_ref(),
+            );
+        }
+
+        // 3. LSQ -> L1DCacheCL -> PL2CacheCL & CacheCtrlCL; responses via Bridge.
+        bind(
+            &mut core.iew.lq.borrow_mut().dcache_load_req,
+            &l1d,
+            L1dT::lsq_dcache_load_pa_req_ref(),
+        );
+        bind(
+            &mut core.iew.sq.borrow_mut().dcache_store_pa_req,
+            &l1d,
+            L1dT::lsq_dcache_store_pa_req_ref(),
+        );
+        {
+            let mut d = l1d.borrow_mut();
+            bind(
+                &mut d.lsq_dcache_va_probe_resp,
+                &bridge,
+                O3CpuBridgeCL::l1d_va_probe_resp_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_load_resp,
+                &bridge,
+                O3CpuBridgeCL::l1d_load_resp_in_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_store_resp,
+                &bridge,
+                O3CpuBridgeCL::l1d_store_resp_ref(),
+            );
+            bind(&mut d.l1d_pl2_load_req, &pl2, Pl2T::l1d_pl2_load_req_ref());
+            bind(
+                &mut d.l1d_pl2_store_req,
+                &pl2,
+                Pl2T::l1d_pl2_store_req_ref(),
+            );
+            bind(
+                &mut d.cache_ctrl_ack,
+                &cache_ctrl,
+                CcT::cache_ctrl_ack_l1d_ref(),
+            );
+            bind(&mut d.evict_notify, &cache_ctrl, CcT::evict_notify_ref());
+        }
+        {
+            let mut l2 = pl2.borrow_mut();
+            bind(
+                &mut l2.l1d_pl2_load_resp,
+                &bridge,
+                O3CpuBridgeCL::pl2_load_resp_in_ref(),
+            );
+            bind(
+                &mut l2.l1d_pl2_store_resp,
+                &bridge,
+                O3CpuBridgeCL::pl2_store_resp_in_ref(),
+            );
+            bind(
+                &mut l2.pl2_refill_push,
+                &bridge,
+                O3CpuBridgeCL::pl2_refill_push_in_ref(),
+            );
+            bind(
+                &mut l2.cache_ctrl_ack,
+                &cache_ctrl,
+                CcT::cache_ctrl_ack_pl2_ref(),
+            );
+        }
+        {
+            let mut cc = cache_ctrl.borrow_mut();
+            bind(
+                &mut cc.release,
+                &bridge,
+                O3CpuBridgeCL::cache_ctrl_release_ref(),
+            );
+            bind(&mut cc.cache_ctrl_cmd_l1d, &l1d, L1dT::cache_ctrl_cmd_ref());
+            bind(&mut cc.cache_ctrl_cmd_pl2, &pl2, Pl2T::cache_ctrl_cmd_ref());
+            bind(
+                &mut cc.cache_ctrl_ack,
+                &bridge,
+                O3CpuBridgeCL::cache_ctrl_ack_ref(),
+            );
+        }
+
+        // 4. Bridge outbound registered response channels & WriteBack fault sink.
+        {
+            let mut br = bridge.borrow_mut();
+            bind(
+                &mut br.fe_icache_resp,
+                &core.frontend.bridge,
+                FrontendBridgeCL::<NT>::icache_resp_ref(),
+            );
+            bind(&mut br.ic_itlb_resp, &icache, IcT::itlb_resp_ref());
+            bind(
+                &mut br.lsq_translate_result,
+                &core.iew.lsq,
+                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::translate_result_ref(),
+            );
+            bind(
+                &mut br.lq_dcache_resp,
+                &core.iew.lq,
+                LQCoreCL::<LQ_SZ, NT, 2, 2, 4>::dcache_resp_ref(),
+            );
+            bind(
+                &mut br.sq_store_complete,
+                &core.iew.sq,
+                SQStoreCL::<SQ_SZ, NT, 2, 4>::store_complete_ref(),
+            );
+            bind(
+                &mut br.l1d_pl2_load_resp,
+                &l1d,
+                L1dT::l1d_pl2_load_resp_ref(),
+            );
+            bind(
+                &mut br.l1d_pl2_store_resp,
+                &l1d,
+                L1dT::l1d_pl2_store_resp_ref(),
+            );
+            bind(&mut br.l1d_refill_push, &l1d, L1dT::pl2_refill_push_ref());
+        }
+        bind(
+            &mut core.iew.write_back.borrow_mut().wb_fault,
+            &bridge,
+            O3CpuBridgeCL::wb_fault_ref(),
+        );
+
+        Self {
+            core,
+            icache,
+            mmu,
+            l1d,
+            pl2,
+            cache_ctrl,
+            bridge,
+        }
+    }
+}

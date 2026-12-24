@@ -586,6 +586,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
             }
 
             let mut local_indices: [Option<usize>; W] = [None; W];
+            let mut sec_indices: [Option<usize>; W] = [None; W];
 
             // Dispatch one batch per non-empty cluster (deterministic cluster order 0..5).
             let mut cid = 0;
@@ -606,6 +607,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     let mut ri = 0;
                     while ri < cresp.count && ri < cbatch.count {
                         local_indices[orig_map[ri]] = Some(cresp.indices[ri]);
+                        sec_indices[orig_map[ri]] = cresp.secondary_indices[ri];
                         ri += 1;
                     }
                 }
@@ -624,13 +626,19 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                 let cid = batch_clusters[bi];
                 let req = batch_reqs[bi];
                 if let Some(lidx) = local_indices[bi] {
-                    let my_gid = pure::cluster_base(cid).wrapping_add(lidx);
+                    let base = pure::cluster_base(cid);
+                    let my_gid = base.wrapping_add(lidx);
+                    let std_gid_opt = match sec_indices[bi] {
+                        Some(s_lidx) => Some(base.wrapping_add(s_lidx)),
+                        None => None,
+                    };
 
                     // Resolve not-ready sources: intra-batch shadow first (latest wins),
-                    // then sb_get_producer.
+                    // then sb_get_producer. For split stores (ADR 0027), s_idx==1 routes
+                    // to the STD secondary slot (and also primary for AMO/SC).
                     let mut s_idx = 0;
                     while s_idx < req.num_src_regs && s_idx < MAX_SRC_REGS {
-                        if !req.ready_src_idx[s_idx] {
+                        if !req.ready_src_idx[s_idx] && !req.insert_ready_bits[s_idx] {
                             let src_flat = req.phys_src_reg[s_idx].flat_index;
                             let mut shadow_hit: Option<(usize, u64)> = None;
                             let mut sk = sh_len;
@@ -641,21 +649,47 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                     break;
                                 }
                             }
-                            if let Some((pgid, pseq)) = shadow_hit {
-                                self.iq_set_dependency.call(IQDepReq {
-                                    producer_gid: pgid,
-                                    consumer_gid: my_gid,
-                                    src_idx: s_idx,
-                                    producer_seqnum: pseq,
-                                });
+                            let dep_prod: Option<(usize, u64)> = if let Some((pgid, pseq)) = shadow_hit {
+                                Some((pgid, pseq))
                             } else {
                                 let (ready, pgid) = self.sb_get_producer.call(src_flat);
                                 if !ready {
+                                    Some((pgid, 0))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((pgid, pseq)) = dep_prod {
+                                if s_idx == 1 {
+                                    if let Some(sgid) = std_gid_opt {
+                                        self.iq_set_dependency.call(IQDepReq {
+                                            producer_gid: pgid,
+                                            consumer_gid: sgid,
+                                            src_idx: s_idx,
+                                            producer_seqnum: pseq,
+                                        });
+                                        if req.is_load || req.is_sc {
+                                            self.iq_set_dependency.call(IQDepReq {
+                                                producer_gid: pgid,
+                                                consumer_gid: my_gid,
+                                                src_idx: s_idx,
+                                                producer_seqnum: pseq,
+                                            });
+                                        }
+                                    } else {
+                                        self.iq_set_dependency.call(IQDepReq {
+                                            producer_gid: pgid,
+                                            consumer_gid: my_gid,
+                                            src_idx: s_idx,
+                                            producer_seqnum: pseq,
+                                        });
+                                    }
+                                } else {
                                     self.iq_set_dependency.call(IQDepReq {
                                         producer_gid: pgid,
                                         consumer_gid: my_gid,
                                         src_idx: s_idx,
-                                        producer_seqnum: 0,
+                                        producer_seqnum: pseq,
                                     });
                                 }
                             }

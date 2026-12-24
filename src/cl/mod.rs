@@ -30,6 +30,7 @@ pub mod mem_iq;
 pub mod mmu;
 pub mod o3_control;
 pub mod o3_core;
+pub mod o3_cpu;
 pub mod params;
 pub mod phys_reg_file;
 pub mod pl2_cache;

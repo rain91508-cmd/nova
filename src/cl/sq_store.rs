@@ -223,6 +223,34 @@ pub mod pure {
         store_data.wrapping_shr(shift) & mask
     }
 
+    pub fn build_store_exec_resp(
+        e: &SQEntry,
+        fault: FaultInfo,
+    ) -> LSQExecuteRespBundle<MAX_DEST_REGS> {
+        let mut wb = WB_INFO_EMPTY;
+        wb.cluster_id = e.cluster_id;
+        wb.iq_local_id = e.iq_local_id;
+        LSQExecuteRespBundle {
+            valid: true,
+            seqnum: e.seqnum,
+            tid: e.tid,
+            rob_idx: e.rob_idx,
+            alloc_no: e.alloc_no as u64,
+            result: 0,
+            vec_result: 0,
+            vec_result_valid: false,
+            fault_info: fault,
+            is_sc: false,
+            is_async: false,
+            squashed: false,
+            dest_count: 0,
+            dest_valid: false,
+            wbinfo: wb,
+            cluster_id: e.cluster_id,
+            iq_local_id: e.iq_local_id,
+        }
+    }
+
     pub fn build_sc_exec_resp(
         e: &SQEntry,
         sc_result: u64,
@@ -419,7 +447,7 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
             };
 
             if req_s < st_e && req_e > st_s {
-                if e.fsm == SQ_FSM_WAITING_DATA {
+                if !e.data_valid || e.fsm == SQ_FSM_WAITING_DATA {
                     found_wait = true;
                     wait_idx = Some(idx);
                     break;
@@ -633,6 +661,11 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
                 sq[sd.idx].data_valid = true;
                 if sq[sd.idx].eff_addr_valid && sq[sd.idx].fsm == SQ_FSM_WAITING_DATA {
                     sq[sd.idx].fsm = SQ_FSM_EXECUTED;
+                    let e = sq[sd.idx];
+                    if !e.is_sc && !e.is_atomic && !e.is_fence_store && self.lsq_execute_resp.rdy() {
+                        self.lsq_execute_resp
+                            .call(pure::build_store_exec_resp(&e, FAULT_NONE));
+                    }
                 }
             }
         }
@@ -645,6 +678,11 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
                     sq[pa.idx].fault_info = pa.fault;
                     sq[pa.idx].fsm = SQ_FSM_FAULTED;
                     sq[pa.idx].scanned = true;
+                    let e = sq[pa.idx];
+                    if !e.is_sc && !e.is_atomic && !e.is_fence_store && self.lsq_execute_resp.rdy() {
+                        self.lsq_execute_resp
+                            .call(pure::build_store_exec_resp(&e, pa.fault));
+                    }
                 } else {
                     sq[pa.idx].phys_addr = pa.paddr;
                     sq[pa.idx].eff_addr_valid = true;
@@ -655,6 +693,15 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
                         SQ_FSM_WAITING_DATA
                     };
                     let e = sq[pa.idx];
+                    if e.fsm == SQ_FSM_EXECUTED
+                        && !e.is_sc
+                        && !e.is_atomic
+                        && !e.is_fence_store
+                        && self.lsq_execute_resp.rdy()
+                    {
+                        self.lsq_execute_resp
+                            .call(pure::build_store_exec_resp(&e, FAULT_NONE));
+                    }
                     if e.ssid != 0 && self.clear_lfst.rdy() {
                         self.clear_lfst.call((e.ssid, pa.idx));
                     }

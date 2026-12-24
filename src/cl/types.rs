@@ -1953,11 +1953,13 @@ impl Default for IQDispatchBatchReq {
 pub struct IQDispatchBatchResp {
     pub count: usize,
     pub indices: [usize; MAX_WIDTH],
+    pub secondary_indices: [Option<usize>; MAX_WIDTH],
 }
 
 pub const IQ_DISPATCH_BATCH_RESP_EMPTY: IQDispatchBatchResp = IQDispatchBatchResp {
     count: 0,
     indices: [0; MAX_WIDTH],
+    secondary_indices: [None; MAX_WIDTH],
 };
 
 impl Default for IQDispatchBatchResp {
