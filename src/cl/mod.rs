@@ -6,6 +6,7 @@ pub mod bpred_unit_v2;
 pub mod btb_bank_v2;
 pub mod btb_v2;
 pub mod cache_ctrl;
+pub mod commit;
 pub mod csr_file;
 pub mod decode;
 pub mod dispatch;

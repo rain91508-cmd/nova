@@ -3871,3 +3871,115 @@ impl<const NT: usize> Default for FrontendBackwardCtrl<NT> {
         }
     }
 }
+
+// ---- CommitCL & IEW -> Commit interface structs (commit_cl.py, iew_commit_ifc.py) ----
+
+pub const COMMIT_STATUS_RUNNING: u8 = 0;
+pub const COMMIT_STATUS_ROB_SQUASHING: u8 = 1;
+pub const COMMIT_STATUS_TRAP_PENDING: u8 = 2;
+pub const COMMIT_STATUS_SQUASH_AFTER_PENDING: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IEWCommitBranchSquash {
+    pub valid: bool,
+    pub seqnum: u64,
+    pub tid: usize,
+    pub next_pc: u64,
+    pub branch_taken: bool,
+    pub rob_idx: usize,
+    pub sre_id: i8,
+}
+
+pub const IEW_CMT_BRANCH_SQ_EMPTY: IEWCommitBranchSquash = IEWCommitBranchSquash {
+    valid: false,
+    seqnum: 0,
+    tid: 0,
+    next_pc: 0,
+    branch_taken: false,
+    rob_idx: 0,
+    sre_id: -1,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IEWCommitLsqSquash {
+    pub valid: bool,
+    pub seqnum: u64,
+    pub tid: usize,
+    pub next_pc: u64,
+    pub rob_idx: usize,
+    pub sre_id: i8,
+}
+
+pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
+    valid: false,
+    seqnum: 0,
+    tid: 0,
+    next_pc: 0,
+    rob_idx: 0,
+    sre_id: -1,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IEWToCommitReq<const NT: usize = 1> {
+    pub ic_squash_branch: [IEWCommitBranchSquash; NT],
+    pub ic_squash_lsq: [IEWCommitLsqSquash; NT],
+}
+
+impl<const NT: usize> Default for IEWToCommitReq<NT> {
+    fn default() -> Self {
+        Self {
+            ic_squash_branch: [IEW_CMT_BRANCH_SQ_EMPTY; NT],
+            ic_squash_lsq: [IEW_CMT_LSQ_SQ_EMPTY; NT],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CommitOutputBus<const NT: usize = 1> {
+    pub bac_commit: [BACCommitInfo; NT],
+    pub fetch_squash: [bool; NT],
+    pub fetch_icache_flush: [bool; NT],
+    pub decode_squash: [bool; NT],
+    pub rename_squash: [bool; NT],
+    pub trap_squash: [bool; NT],
+    pub squash_seqnum: [u64; NT],
+    pub squash_alloc_no: [i64; NT],
+    pub rob_squashing: [bool; NT],
+    pub free_rob_entries: [usize; NT],
+    pub rob_empty: [bool; NT],
+    pub commit_pc: [u64; NT],
+    pub last_committed_seqnum: [u64; NT],
+}
+
+impl<const NT: usize> Default for CommitOutputBus<NT> {
+    fn default() -> Self {
+        Self {
+            bac_commit: [BACCommitInfo {
+                squash: false,
+                pc: 0,
+                mispredict: false,
+                misp_pc: 0,
+                branch_taken: false,
+                misp_branch_type: BranchType::NoBranch,
+                misp_is_uncond: false,
+                misp_is_call: false,
+                misp_inst_size_bytes: 4,
+                bb_idx: None,
+                commit_bb_idx: None,
+                serialize_after_squash: false,
+            }; NT],
+            fetch_squash: [false; NT],
+            fetch_icache_flush: [false; NT],
+            decode_squash: [false; NT],
+            rename_squash: [false; NT],
+            trap_squash: [false; NT],
+            squash_seqnum: [0; NT],
+            squash_alloc_no: [0; NT],
+            rob_squashing: [false; NT],
+            free_rob_entries: [0; NT],
+            rob_empty: [true; NT],
+            commit_pc: [0; NT],
+            last_committed_seqnum: [0; NT],
+        }
+    }
+}
