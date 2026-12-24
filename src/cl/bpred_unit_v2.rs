@@ -164,7 +164,7 @@ pub mod pure {
 pub struct BPredUnitV2CL<
     const HIST_DEPTH: usize = 32,
     const NT: usize = MAX_THREADS,
-    const GHR_WIDTH: usize = 20,
+    const GHR_WIDTH: u32 = 20,
 > {
     // ANB history buffer arena + per-thread linked-list head/tail/count.
     #[state(default = [ANB_ROW_EMPTY; HIST_DEPTH])]
@@ -256,7 +256,7 @@ pub struct BPredUnitV2CL<
     pub ghr_mask: u64,
 }
 
-impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: usize>
+impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
     BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>
 {
     pub fn construct(ipred_enabled: bool) -> Self {
@@ -271,7 +271,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: usize>
 }
 
 #[cl_impl]
-impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: usize>
+impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
     BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>
 {
     #[callee]

@@ -865,8 +865,14 @@ pub struct DecodeCL<
     #[state(default = [0; NT])]
     pub state_dr_count: [usize; NT],
 
+    // Registered Fetch -> Decode pipeline stage (breaks Decode <-> Fetch §5 cycle).
+    #[state(default = false)]
+    state_fetch_req_valid: bool,
+    #[state(default = FetchToDecodeReq { valid: [false; W], insts: [DYN_INST_FD_EMPTY; W], size: 0, tid: 0, tid_sel: 0, tid_sel_valid: false, tid_not_empty: [false; NT], tid_count: [0; NT], tid_not_full: [true; NT] })]
+    state_fetch_req: FetchToDecodeReq<W, NT>,
+
     // Layer-1 pending inputs.
-    #[pending(vis = bypass)]
+    #[pending]
     pending_fetch_req: Pending<FetchToDecodeReq<W, NT>>,
     #[pending(vis = bypass)]
     pending_bc: Pending<DecodeBackwardCtrl<NT>>,
@@ -911,7 +917,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
 impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
     DecodeCL<NT, W, PB_CAP, DR_CAP>
 {
-    #[callee(rdy = !self.pending_fetch_req.valid(), vis = bypass)]
+    #[callee(rdy = !self.pending_fetch_req.valid())]
     pub fn fetch_from(&mut self, req: FetchToDecodeReq<W, NT>) {
         self.pending_fetch_req.set(req);
     }
@@ -1012,7 +1018,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         }
 
         // ---- Phase 2: Fetch pull -> preload buffer ----
-        let fetch_opt = self.pending_fetch_req.try_consume();
+        let fetch_opt = if self.state_fetch_req_valid { Some(self.state_fetch_req) } else { None };
         let mut fd_has_data = [false; NT];
         if let Some(freq) = fetch_opt {
             let mut i = 0;
@@ -1356,6 +1362,11 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             self.state_dr_data = d.next_dr_data;
             self.state_dr_head = d.next_dr_head;
             self.state_dr_count = d.next_dr_count;
+            self.state_fetch_req_valid = false;
+        }
+        if let Some(freq) = self.pending_fetch_req.try_consume() {
+            self.state_fetch_req_valid = true;
+            self.state_fetch_req = freq;
         }
         if let Some((tid, n)) = self.pending_dr_pop.try_consume() {
             if tid < NT {

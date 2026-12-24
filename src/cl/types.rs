@@ -3852,3 +3852,22 @@ impl<const NT: usize> Default for BACBackwardCtrlBus<NT> {
         }
     }
 }
+
+// ---- FrontendV2 interface struct (frontend_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FrontendBackwardCtrl<const NT: usize = 1> {
+    pub fetch: FetchBackwardCtrl<NT>,
+    pub decode: DecodeBackwardCtrl<NT>,
+    pub bac: BACBackwardCtrlBus<NT>,
+}
+
+impl<const NT: usize> Default for FrontendBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            fetch: FetchBackwardCtrl::default(),
+            decode: DecodeBackwardCtrl::default(),
+            bac: BACBackwardCtrlBus::default(),
+        }
+    }
+}

@@ -12,6 +12,7 @@ pub mod dispatch;
 pub mod dtlb_probe;
 pub mod fetch;
 pub mod free_list;
+pub mod frontend;
 pub mod ftq;
 pub mod fu_pool;
 pub mod gshare_v2;

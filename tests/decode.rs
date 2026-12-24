@@ -234,6 +234,7 @@ fn test_decode_nop_elim_fflags_serialize_and_rv64e_legality() {
 
     h.sim.tick_with(|| fi.call(freq));
     h.sim.tick();
+    h.sim.tick();
 
     assert_eq!(h.ren.borrow().len, 1);
     let batch = h.ren.borrow().items[0];
@@ -257,6 +258,7 @@ fn test_decode_nop_elim_fflags_serialize_and_rv64e_legality() {
     ereq.insts[0] = mk_fd(1, 0x2000, 0x0000_8A13);
     he.sim.tick_with(|| fie.call(ereq));
     he.sim.tick();
+    he.sim.tick();
     let eb = he.ren.borrow().items[0].insts[0];
     assert_eq!(eb.fault, FAULT_ILLEGAL_INSTRUCTION);
     assert_eq!(eb.fault_addr, 0x0000_8A13);
@@ -276,6 +278,7 @@ fn test_early_mispredict_case1_case2_and_continuity_squash() {
     freq.insts[0] = mk_fd(1, 0x1000, 0x0100_00EF);
     freq.insts[1] = mk_fd(2, 0x1004, 0x0051_0093); // younger wrong-path inst must be dropped!
     h.sim.tick_with(|| fi.call(freq));
+    h.sim.tick();
     h.sim.tick();
 
     assert_eq!(h.sq.borrow().len, 1);
@@ -300,6 +303,7 @@ fn test_early_mispredict_case1_case2_and_continuity_squash() {
     creq.insts[0] = mk_fd(10, 0x2000, 0x0051_0093);
     creq.insts[1] = mk_fd(11, 0x2008, 0x0051_0093);
     h.sim.tick_with(|| fi.call(creq));
+    h.sim.tick();
     h.sim.tick();
     assert_eq!(h.dut.borrow().state_perf_continuity_squashes, 1);
     assert_eq!(h.sq.borrow().len, 2);
