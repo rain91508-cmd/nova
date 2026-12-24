@@ -31,7 +31,7 @@ use crate::cl::params::{
     LQ_SIZE, MAX_DEST_REGS, MAX_THREADS,
 };
 use crate::cl::types::{
-    FUEarlyCompleteMsg, FaultInfo, LQCommitLoadsReq, LQCoreInsertReq, LQForwardQueryReq,
+    FUEarlyCompleteMsg, FaultInfo, IEWCommitLsqSquash, LQCommitLoadsReq, LQCoreInsertReq, LQForwardQueryReq,
     LQForwardQueryResp, LQSetExecFieldsReq, LQSetPhysAddrReq, LQSnoopInvReq, LQViolationCheckReq,
     LSQExecuteRespBundle, LoadDCacheResp, LoadToDCacheReq, SplitRecord, FAULT_NONE, FWD_FULL,
     FWD_NONE, FWD_PARTIAL, FWD_WAIT_DATA, LQ_FSM_COMPLETED, LQ_FSM_FAULTED, LQ_FSM_IDLE,
@@ -160,6 +160,8 @@ struct LQStepDelta<
     viol_store_pc: [u64; NT],
     viol_load_seq: [u64; NT],
     viol_load_pc: [u64; NT],
+    viol_load_rob_idx: [usize; NT],
+    viol_load_sre_id: [i8; NT],
     perf_store_violation: u64,
 }
 
@@ -267,6 +269,10 @@ pub struct LQCoreCL<
     pub state_violator_load_seq: [u64; NT],
     #[state(default = [0; NT])]
     pub state_violator_load_pc: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_violator_load_rob_idx: [usize; NT],
+    #[state(default = [-1; NT])]
+    pub state_violator_load_sre_id: [i8; NT],
     #[state(default = 0)]
     pub state_perf_store_violation: u64,
 
@@ -319,6 +325,8 @@ pub struct LQCoreCL<
     pub set_reservation: Caller<(u64, usize), ()>,
     #[caller]
     pub set_amo_data: Caller<(usize, u64), ()>,
+    #[caller]
+    pub lsq_violation_squash: Caller<IEWCommitLsqSquash, ()>,
 
     pub lq_per_thread: usize,
 }
@@ -421,6 +429,8 @@ impl<
         let mut viol_spc = self.state_violator_store_pc;
         let mut viol_lseq = self.state_violator_load_seq;
         let mut viol_lpc = self.state_violator_load_pc;
+        let mut viol_lrob = self.state_violator_load_rob_idx;
+        let mut viol_lsre = self.state_violator_load_sre_id;
         let mut perf_viol = self.state_perf_store_violation;
 
         // 1. Apply Design B oldest_unscanned_update & violation_ack.
@@ -461,6 +471,9 @@ impl<
                         l2_shift[s2] = LQ_SHIFT_SLOT_EMPTY;
                     }
                     s2 += 1;
+                }
+                if tid < NT && viol_valid[tid] && lq[idx].seqnum <= viol_lseq[tid] {
+                    viol_valid[tid] = false;
                 }
                 lq[idx] = LQ_ENTRY_EMPTY;
                 if tid < NT && count[tid] > 0 {
@@ -769,6 +782,8 @@ impl<
             if vc.tid < NT {
                 let mut best_load_seq = 0u64;
                 let mut best_load_pc = 0u64;
+                let mut best_load_rob = 0usize;
+                let mut best_load_sre: i8 = -1;
                 let mut found = false;
                 let mut i = 0;
                 while i < LQ_SZ {
@@ -784,6 +799,11 @@ impl<
                             found = true;
                             best_load_seq = e.seqnum;
                             best_load_pc = e.pc;
+                            best_load_rob = e.rob_idx;
+                            best_load_sre = match e.sre_id {
+                                Some(s) => s as i8,
+                                None => -1,
+                            };
                         }
                     }
                     i += 1;
@@ -794,9 +814,27 @@ impl<
                     viol_spc[vc.tid] = vc.store_pc;
                     viol_lseq[vc.tid] = best_load_seq;
                     viol_lpc[vc.tid] = best_load_pc;
+                    viol_lrob[vc.tid] = best_load_rob;
+                    viol_lsre[vc.tid] = best_load_sre;
                     perf_viol = perf_viol.wrapping_add(1);
                 }
             }
+        }
+
+        // 7b. Forward latched memory-order violation to IEWBridgeCL -> CommitCL.
+        let mut vt = 0usize;
+        while vt < NT {
+            if viol_valid[vt] && self.lsq_violation_squash.rdy() {
+                self.lsq_violation_squash.call(IEWCommitLsqSquash {
+                    valid: true,
+                    seqnum: viol_lseq[vt],
+                    tid: vt,
+                    next_pc: viol_lpc[vt],
+                    rob_idx: viol_lrob[vt],
+                    sre_id: viol_lsre[vt],
+                });
+            }
+            vt += 1;
         }
 
         // 8. Snoop invalidation: mark matching in-flight loads.
@@ -889,6 +927,8 @@ impl<
             viol_store_pc: viol_spc,
             viol_load_seq: viol_lseq,
             viol_load_pc: viol_lpc,
+            viol_load_rob_idx: viol_lrob,
+            viol_load_sre_id: viol_lsre,
             perf_store_violation: perf_viol,
         });
     }
@@ -908,6 +948,8 @@ impl<
             self.state_violator_store_pc = d.viol_store_pc;
             self.state_violator_load_seq = d.viol_load_seq;
             self.state_violator_load_pc = d.viol_load_pc;
+            self.state_violator_load_rob_idx = d.viol_load_rob_idx;
+            self.state_violator_load_sre_id = d.viol_load_sre_id;
             self.state_perf_store_violation = d.perf_store_violation;
         }
     }

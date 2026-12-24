@@ -560,6 +560,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 None => None,
                             };
                             enacted_iew_sq = true;
+                        } else if self.lsq_violation_ack.rdy() {
+                            self.lsq_violation_ack.call(tid);
                         }
                     } else if br.valid {
                         let fresp = if self.rob_find.rdy() {

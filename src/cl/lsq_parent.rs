@@ -147,7 +147,7 @@ pub struct LSQParentCL<
 
     // Layer-1 pending inputs.
     #[pending(vis = bypass)]
-    pending_ins_loads: PendingBatch<(usize, LSQInsertLoadReq), 8>,
+    pending_ins_loads: PendingBatch<(usize, i64, LSQInsertLoadReq), 8>,
     #[pending(vis = bypass)]
     pending_ins_stores: PendingBatch<(usize, LSQInsertStoreReq), 8>,
     #[pending(vis = bypass)]
@@ -252,7 +252,17 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
         let idx = base.wrapping_add(
             self.state_lq_tail[tid].wrapping_add(prior) % self.lq_per_thread,
         );
-        self.pending_ins_loads.push((idx, req));
+        let mut older_same_cycle = 0i64;
+        let stores = self.pending_ins_stores.as_slice();
+        let mut k = 0;
+        while k < stores.len() {
+            if stores[k].1.tid == tid && stores[k].1.alloc_no < req.alloc_no {
+                older_same_cycle = older_same_cycle.wrapping_add(1);
+            }
+            k += 1;
+        }
+        let sq_snap = self.state_sq_alloc_count[tid].wrapping_add(older_same_cycle);
+        self.pending_ins_loads.push((idx, sq_snap, req));
         idx
     }
 
@@ -445,7 +455,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
             }
         }
 
-        for (idx, req) in self.pending_ins_loads.drain() {
+        for (idx, captured_sq_snap, req) in self.pending_ins_loads.drain() {
             if idx < LQ_SZ && req.tid < NT {
                 let pred = if self.ss_check_inst.rdy() {
                     self.ss_check_inst.call(req.pc)
@@ -488,7 +498,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                 lq_ins.dest_valid = req.dest_valid;
                 lq_ins.predicted_producer_sq_idx = if pred.valid { Some(pred.sq_idx) } else { None };
                 lq_ins.force_virt = req.force_virt;
-                lq_ins.sq_snap = sq_alloc_cnt[req.tid];
+                lq_ins.sq_snap = captured_sq_snap;
                 if self.lq_insert.rdy() {
                     self.lq_insert.call(lq_ins);
                 }

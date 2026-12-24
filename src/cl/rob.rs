@@ -149,6 +149,7 @@ struct SreUpdate {
 struct PendingReplayWalk {
     tid: usize,
     ptr: usize,
+    rem: usize,
     in_progress: bool,
     sq: u64,
     ckpt_seqnum: u64,
@@ -456,6 +457,8 @@ pub struct ROBCL<
     pub state_free_walk_in_progress: [bool; NT],
     #[state(default = [0; NT])]
     pub state_replay_walk_ptr: [usize; NT],
+    #[state(default = [0; NT])]
+    pub state_replay_walk_rem: [usize; NT],
     #[state(default = [0; NT])]
     pub state_walk_sq: [u64; NT],
     #[state(default = [0; NT])]
@@ -962,6 +965,7 @@ impl<
                 self.pending_replay_walk.set(PendingReplayWalk {
                     tid,
                     ptr: 0,
+                    rem: 0,
                     in_progress: false,
                     sq,
                     ckpt_seqnum: ckpt_seq,
@@ -976,11 +980,13 @@ impl<
             }
 
             let mut replay_ptr = self.state_head_ptr[tid];
+            let mut replay_rem = cnt;
             let walk_tail = self.state_tail_ptr[tid];
             if abort {
                 self.pending_replay_walk.set(PendingReplayWalk {
                     tid,
                     ptr: replay_ptr,
+                    rem: replay_rem,
                     in_progress: true,
                     sq,
                     ckpt_seqnum: ckpt_seq,
@@ -1001,7 +1007,7 @@ impl<
             // Phase 2 (forward replay, head -> SQ_pos, not FIP-limited).
             let mut i = 0;
             while i < SQ_W && !replay_done {
-                if replay_ptr == walk_tail {
+                if replay_rem == 0 {
                     replay_done = true;
                     break;
                 }
@@ -1033,6 +1039,7 @@ impl<
                 } else {
                     0
                 };
+                replay_rem = replay_rem.wrapping_sub(1);
                 i += 1;
             }
 
@@ -1085,6 +1092,7 @@ impl<
             self.pending_replay_walk.set(PendingReplayWalk {
                 tid,
                 ptr: replay_ptr,
+                rem: replay_rem,
                 in_progress: !replay_done,
                 sq,
                 ckpt_seqnum: ckpt_seq,
@@ -1103,13 +1111,14 @@ impl<
             let sq_pos = self.state_walk_sq_pos[tid];
             let walk_tail = self.state_walk_tail[tid];
             let mut replay_ptr = self.state_replay_walk_ptr[tid];
+            let mut replay_rem = self.state_replay_walk_rem[tid];
             let mut replay_done = !self.state_replay_walk_in_progress[tid];
             let mut free_done = !self.state_free_walk_in_progress[tid];
             let mut beat_idx = 0usize;
 
             let mut i = 0;
             while i < SQ_W && !replay_done {
-                if replay_ptr == walk_tail {
+                if replay_rem == 0 {
                     replay_done = true;
                     break;
                 }
@@ -1141,6 +1150,7 @@ impl<
                 } else {
                     0
                 };
+                replay_rem = replay_rem.wrapping_sub(1);
                 i += 1;
             }
 
@@ -1190,6 +1200,7 @@ impl<
             self.pending_replay_walk.set(PendingReplayWalk {
                 tid,
                 ptr: replay_ptr,
+                rem: replay_rem,
                 in_progress: !replay_done,
                 sq: self.state_walk_sq[tid],
                 ckpt_seqnum: self.state_walk_ckpt_seqnum[tid],
@@ -1220,6 +1231,7 @@ impl<
         if let Some(rw) = self.pending_replay_walk.try_consume() {
             if rw.tid < NT {
                 self.state_replay_walk_ptr[rw.tid] = rw.ptr;
+                self.state_replay_walk_rem[rw.tid] = rw.rem;
                 self.state_replay_walk_in_progress[rw.tid] = rw.in_progress;
                 self.state_walk_sq[rw.tid] = rw.sq;
                 self.state_walk_ckpt_seqnum[rw.tid] = rw.ckpt_seqnum;
@@ -1568,15 +1580,32 @@ impl<
             }
         }
 
-        // 6.5 Apply pending SRE allocations / youngest updates.
+        // 6.5 Apply pending SRE allocations / youngest updates (including same-cycle squash).
         for upd in self.pending_sre_updates.drain() {
             if upd.tid < NT && upd.sid < NUM_SRES {
+                let sq_same = match squash_opt {
+                    Some((sr, _)) => sr.tid == upd.tid,
+                    None => false,
+                };
                 if upd.is_alloc {
-                    self.state_sre_list[upd.tid][upd.sid].state = SRE_ACTIVE;
-                    self.state_sre_list[upd.tid][upd.sid].youngest_pos = upd.pos;
-                    self.state_dispatching_sre_id[upd.tid] = Some(upd.sid);
-                } else if self.state_sre_list[upd.tid][upd.sid].state == SRE_ACTIVE {
-                    self.state_sre_list[upd.tid][upd.sid].youngest_pos = upd.pos;
+                    if sq_same {
+                        self.state_sre_list[upd.tid][upd.sid].state = SRE_SQUASHING;
+                        self.state_sre_list[upd.tid][upd.sid].boundary_pos =
+                            self.state_squashed_pos[upd.tid];
+                        self.state_sre_list[upd.tid][upd.sid].youngest_pos = upd.pos;
+                        self.state_dispatching_sre_id[upd.tid] = None;
+                    } else {
+                        self.state_sre_list[upd.tid][upd.sid].state = SRE_ACTIVE;
+                        self.state_sre_list[upd.tid][upd.sid].youngest_pos = upd.pos;
+                        self.state_dispatching_sre_id[upd.tid] = Some(upd.sid);
+                    }
+                } else {
+                    let st = self.state_sre_list[upd.tid][upd.sid].state;
+                    if st == SRE_ACTIVE || (st == SRE_SQUASHING && sq_same) {
+                        if upd.pos > self.state_sre_list[upd.tid][upd.sid].youngest_pos {
+                            self.state_sre_list[upd.tid][upd.sid].youngest_pos = upd.pos;
+                        }
+                    }
                 }
             }
         }

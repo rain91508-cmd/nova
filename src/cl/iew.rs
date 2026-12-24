@@ -104,6 +104,8 @@ pub struct IEWBridgeCL<const NT: usize = MAX_THREADS> {
     #[pending]
     pending_mispredict: PendingBatch<WBMispredictEvent, 4>,
     #[pending]
+    pending_lsq_viol: PendingBatch<IEWCommitLsqSquash, 4>,
+    #[pending]
     pending_resolve: PendingBatch<WBResolveEvent, 4>,
     #[pending]
     pending_disp_bc: Pending<DispatchBackwardContrib<NT>>,
@@ -159,6 +161,11 @@ impl<const NT: usize> IEWBridgeCL<NT> {
     #[callee]
     pub fn wb_mispredict_handler(&mut self, ev: WBMispredictEvent) {
         self.pending_mispredict.push(ev);
+    }
+
+    #[callee]
+    pub fn lsq_violation_handler(&mut self, ev: IEWCommitLsqSquash) {
+        self.pending_lsq_viol.push(ev);
     }
 
     #[callee]
@@ -278,6 +285,14 @@ impl<const NT: usize> IEWBridgeCL<NT> {
             self.state_slot_branch[t] = IEW_CMT_BRANCH_SQ_EMPTY;
             self.state_slot_lsq[t] = IEW_CMT_LSQ_SQ_EMPTY;
             t += 1;
+        }
+        for ev in self.pending_lsq_viol.drain() {
+            if ev.valid && ev.tid < NT {
+                let cur = self.state_slot_lsq[ev.tid];
+                if !cur.valid || ev.seqnum < cur.seqnum {
+                    self.state_slot_lsq[ev.tid] = ev;
+                }
+            }
         }
         for ev in self.pending_mispredict.drain() {
             if ev.tid < NT && !self.state_slot_branch[ev.tid].valid {
@@ -798,6 +813,7 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut l.sb_set_reg, &adapter, IEWAdapterCL::sb_set_lsq_in_ref(0));
             bind(&mut l.set_reservation, &sq, SqT::<NT, SQ_SZ>::set_reservation_ref());
             bind(&mut l.set_amo_data, &sq, SqT::<NT, SQ_SZ>::set_amo_data_ref());
+            bind(&mut l.lsq_violation_squash, &bridge, BridgeT::<NT>::lsq_violation_handler_ref());
         }
         {
             let mut s = sq.borrow_mut();
