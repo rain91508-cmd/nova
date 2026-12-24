@@ -172,7 +172,7 @@ impl MockSB {
 
 #[cl_component]
 struct DepSink {
-    #[state(default = [IQDepReq { producer_gid: 0, consumer_gid: 0, src_idx: 0 }; 32])]
+    #[state(default = [IQDepReq { producer_gid: 0, consumer_gid: 0, src_idx: 0, producer_seqnum: 0 }; 32])]
     pub items: [IQDepReq; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -374,12 +374,14 @@ fn test_adr0033_batched_dispatch_intra_batch_shadow_and_sb_producers() {
     assert!(deps.contains(&IQDepReq {
         producer_gid: 7,
         consumer_gid: CLUSTER_BASE_INT,
-        src_idx: 0
+        src_idx: 0,
+        producer_seqnum: 0
     }));
     assert!(deps.contains(&IQDepReq {
         producer_gid: CLUSTER_BASE_INT,
         consumer_gid: CLUSTER_BASE_FLOAT,
-        src_idx: 0
+        src_idx: 0,
+        producer_seqnum: 1
     }));
 }
 

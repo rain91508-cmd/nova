@@ -1016,7 +1016,7 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                     let mut st = 0;
                     while st < MAX_LAT {
                         let b = self.state_pipeline[c][fu][st].bundle;
-                        if b.valid && b.tid == sq.tid {
+                        if b.valid && !b.squashed && b.tid == sq.tid {
                             let an = b.alloc_no as i64;
                             let beyond_max = match sq.max_sn_pos {
                                 Some(m) if m >= 0 => an > m,
@@ -1064,7 +1064,7 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
         while c0 < NUM_CLUSTERS {
             for (fu_idx, mut slot) in self.pending_compute[c0].drain() {
                 if let Some(sq) = sq_opt {
-                    if slot.bundle.valid && slot.bundle.tid == sq.tid {
+                    if slot.bundle.valid && !slot.bundle.squashed && slot.bundle.tid == sq.tid {
                         let an = slot.bundle.alloc_no as i64;
                         let beyond_max = match sq.max_sn_pos {
                             Some(m) if m >= 0 => an > m,

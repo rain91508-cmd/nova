@@ -2157,6 +2157,7 @@ pub struct IQDepReq {
     pub producer_gid: usize,
     pub consumer_gid: usize,
     pub src_idx: usize,
+    pub producer_seqnum: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -4025,6 +4026,34 @@ impl<const NT: usize> Default for IEWBackwardContrib<NT> {
         Self {
             dispatch: DispatchBackwardContrib::default(),
             iq: IQBackwardContrib::default(),
+        }
+    }
+}
+
+// ---- O3Control & O3Core interface structs (o3_control_cl.py, o3_core_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct O3ControlBackwardCtrl<const NT: usize = 1> {
+    pub rename: RenameBackwardCtrl<NT>,
+    pub fetch: FetchBackwardCtrl<NT>,
+    pub decode: DecodeBackwardCtrl<NT>,
+    pub bac: BACBackwardCtrlBus<NT>,
+    pub iew_squash: [IEWSquashReq; NT],
+}
+
+impl<const NT: usize> Default for O3ControlBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            rename: RenameBackwardCtrl::default(),
+            fetch: FetchBackwardCtrl::default(),
+            decode: DecodeBackwardCtrl::default(),
+            bac: BACBackwardCtrlBus::default(),
+            iew_squash: [IEWSquashReq {
+                tid: 0,
+                seqnum: 0,
+                boundary_pos: -1,
+                rob_squashing: false,
+            }; NT],
         }
     }
 }

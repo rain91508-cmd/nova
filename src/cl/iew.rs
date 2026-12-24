@@ -351,6 +351,8 @@ pub struct IEWAdapterCL {
     #[caller]
     pub iq_add_consumer: [Caller<(usize, usize), ()>; NUM_CLUSTERS],
     #[caller]
+    pub iq_inc_src_count: [Caller<(usize, usize, u64), ()>; NUM_CLUSTERS],
+    #[caller]
     pub iq_fu_early: Caller<(usize, usize), ()>,
     #[caller]
     pub iq_fu_real: Caller<(usize, usize), ()>,
@@ -431,9 +433,14 @@ impl IEWAdapterCL {
     #[once]
     pub fn up_route(&mut self) {
         for dep in self.pending_iq_dep.drain() {
-            if let Some((cid, local)) = iq::pure::resolve_global_id(dep.producer_gid) {
-                if cid < NUM_CLUSTERS && self.iq_add_consumer[cid].rdy() {
-                    self.iq_add_consumer[cid].call((local, dep.consumer_gid));
+            if let Some((pcid, plocal)) = iq::pure::resolve_global_id(dep.producer_gid) {
+                if pcid < NUM_CLUSTERS && self.iq_add_consumer[pcid].rdy() {
+                    self.iq_add_consumer[pcid].call((plocal, dep.consumer_gid));
+                }
+            }
+            if let Some((ccid, clocal)) = iq::pure::resolve_global_id(dep.consumer_gid) {
+                if ccid < NUM_CLUSTERS && self.iq_inc_src_count[ccid].rdy() {
+                    self.iq_inc_src_count[ccid].call((clocal, dep.producer_gid, dep.producer_seqnum));
                 }
             }
         }
@@ -812,6 +819,11 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut ad.iq_add_consumer[CLUSTER_BRANCH], &branch_iq, BranchCluster::<NT>::add_consumer_ref());
             bind(&mut ad.iq_add_consumer[CLUSTER_VECTOR], &vector_iq, VectorCluster::<NT>::add_consumer_ref());
             bind(&mut ad.iq_add_consumer[CLUSTER_MEM], &mem_iq, MemCluster::<NT>::add_consumer_ref());
+            bind(&mut ad.iq_inc_src_count[CLUSTER_INT], &int_iq, IntCluster::<NT>::increment_src_count_ref());
+            bind(&mut ad.iq_inc_src_count[CLUSTER_FLOAT], &float_iq, FloatCluster::<NT>::increment_src_count_ref());
+            bind(&mut ad.iq_inc_src_count[CLUSTER_BRANCH], &branch_iq, BranchCluster::<NT>::increment_src_count_ref());
+            bind(&mut ad.iq_inc_src_count[CLUSTER_VECTOR], &vector_iq, VectorCluster::<NT>::increment_src_count_ref());
+            bind(&mut ad.iq_inc_src_count[CLUSTER_MEM], &mem_iq, MemCluster::<NT>::increment_src_count_ref());
             bind(&mut ad.iq_fu_early, &iq, IqT::<NT>::fu_early_complete_ref(0));
             bind(&mut ad.iq_fu_real, &iq, IqT::<NT>::fu_real_complete_ref(1));
             bind(&mut ad.lsq_exec_store_data, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_store_data_ref());

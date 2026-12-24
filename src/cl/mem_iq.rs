@@ -790,7 +790,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                     if (w.mask & my_bit) != 0 && (self.state_entries[i].producer_mask & p_bit) != 0
                     {
                         let exp = self.state_entries[i].producer_seqnums[w.producer_gid];
-                        if exp != (w.producer_seqnum as i64) {
+                        if exp > 0 && exp != (w.producer_seqnum as i64) {
                             self.state_seqnum_mismatch_error = true;
                         } else if self.state_entries[i].pending_src_count > 0 {
                             self.state_entries[i].pending_src_count =

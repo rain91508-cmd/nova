@@ -1,0 +1,184 @@
+//! O3Core: Top-level out-of-order CPU core composing the 3 major subsystems:
+//! - `FrontendV2` (10 components: `BACV2`, `BPredUnitV2CL`, `BTBBankV2`,
+//!   `GshareV2CL`, `RAS`, `SimpleIndirectPredictor`, `FTQ`, `FetchCL`,
+//!   `DecodeCL`, `FrontendBridgeCL`)
+//! - `O3Control` (6 components: `RenameCL`, `CommitCL`, `ROBCL`, `RenameMapCL`,
+//!   `FreeList`, `O3ControlBridgeCL`)
+//! - `IEW` (19 components: `DispatchCL`, `IQCL` + 5 clusters, `ReadOperand[5]`,
+//!   `FUPoolCL`, `WriteBack`, `LSQParentCL`, `LQCoreCL`, `SQStoreCL`, `StoreSet`,
+//!   `PhysRegFile`, `Scoreboard`, `CSRFile`, `IEWBridgeCL`, `IEWAdapterCL`)
+//! Total: 35 native Ratchet v0.22 CL components wired in a single `Sim`.
+
+use crate::cl::commit::CommitCL;
+use crate::cl::csr_file::CSRFile;
+use crate::cl::dispatch::DispatchCL;
+use crate::cl::frontend::{FrontendBridgeCL, FrontendV2};
+use crate::cl::iew::{IEWBridgeCL, IEW};
+use crate::cl::lq_core::LQCoreCL;
+use crate::cl::lsq_parent::LSQParentCL;
+use crate::cl::o3_control::{O3Control, O3ControlBridgeCL};
+use crate::cl::params::{
+    COMMIT_WIDTH, MAX_WIDTH, NUM_PHYS_FFLAGS_REGS, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
+    WRITE_PORTS_FFLAGS,
+};
+use crate::cl::rename::RenameCL;
+use crate::cl::rename_map::RenameMapCL;
+use crate::cl::rob::ROBCL;
+use crate::cl::scoreboard::Scoreboard;
+use ratchet::{bind, Sim};
+
+/// Composed 35-component out-of-order CPU core.
+pub struct O3Core<
+    const NT: usize = 1,
+    const ROB_SZ: usize = 32,
+    const LQ_SZ: usize = 16,
+    const SQ_SZ: usize = 16,
+> {
+    pub frontend: FrontendV2<NT, MAX_WIDTH, 8, 16, 4, 16, 16, 16, 10, 256>,
+    pub control: O3Control<NT, ROB_SZ, COMMIT_WIDTH, 8, 64>,
+    pub iew: IEW<NT, LQ_SZ, SQ_SZ>,
+}
+
+impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usize>
+    O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ>
+{
+    pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
+        type FeT<const N: usize> = FrontendV2<N, MAX_WIDTH, 8, 16, 4, 16, 16, 16, 10, 256>;
+        type CtrlT<const N: usize, const R: usize> = O3Control<N, R, COMMIT_WIDTH, 8, 64>;
+        type IewT<const N: usize, const L: usize, const S: usize> = IEW<N, L, S>;
+        type CsrT<const N: usize> = CSRFile<N, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>;
+        type RobT<const R: usize, const N: usize> =
+            ROBCL<R, N, MAX_WIDTH, COMMIT_WIDTH, SQUASH_WIDTH, 8>;
+
+        let num_phys: [usize; NUM_RENAMEABLE_CLASSES] = [64, 64, 32, 32, 32, 32, 32, 32];
+        let num_arch: [usize; NUM_RENAMEABLE_CLASSES] = [32, 32, 32, 1, 1, 1, 1, 1];
+
+        let frontend = FeT::<NT>::build(sim, &format!("{prefix}_fe"), ipred_enabled);
+        let control = CtrlT::<NT, ROB_SZ>::build(
+            sim,
+            &format!("{prefix}_ctrl"),
+            trap_latency,
+            num_phys,
+            num_arch,
+        );
+        let iew = IewT::<NT, LQ_SZ, SQ_SZ>::build(sim, &format!("{prefix}_iew"));
+
+        // 1. Frontend -> Control & CSRFile (ports 5 for Fetch csr_read, 1 for Fetch csr_vm_read).
+        bind(
+            &mut frontend.decode.borrow_mut().decode_to_rename,
+            &control.rename,
+            RenameCL::<NT>::decode_from_ref(),
+        );
+        {
+            let mut f = frontend.fetch.borrow_mut();
+            bind(&mut f.csr_read, &iew.csr_file, CsrT::<NT>::read_ref(5));
+            bind(
+                &mut f.csr_vm_read,
+                &iew.csr_file,
+                CsrT::<NT>::read_vm_context_ref(1),
+            );
+        }
+
+        // 2. Rename <-> Scoreboard (ADR 0010) & Dispatch.
+        {
+            let mut r = control.rename.borrow_mut();
+            bind(&mut r.sb_unset, &iew.scoreboard, Scoreboard::unset_req_ref());
+            bind(&mut r.sb_set, &iew.scoreboard, Scoreboard::set_req_ref());
+            bind(&mut r.sb_query, &iew.scoreboard, Scoreboard::query_req_ref());
+            bind(
+                &mut r.rename_to_iew,
+                &iew.dispatch,
+                DispatchCL::<NT, MAX_WIDTH, { 2 * MAX_WIDTH }>::rename_to_iew_ref(),
+            );
+        }
+
+        // 3. IEW -> Commit, ControlBridge, & ROB.
+        {
+            let mut br = iew.bridge.borrow_mut();
+            bind(
+                &mut br.iew_to_commit,
+                &control.commit,
+                CommitCL::<COMMIT_WIDTH, NT, 32>::iew_from_ref(),
+            );
+            bind(
+                &mut br.bc_out,
+                &control.bridge,
+                O3ControlBridgeCL::<NT>::iew_bc_in_ref(),
+            );
+        }
+        bind(
+            &mut iew.write_back.borrow_mut().wb_rob_update,
+            &control.rob,
+            RobT::<ROB_SZ, NT>::rob_wb_update_ref(),
+        );
+        bind(
+            &mut iew.iq.borrow_mut().rob_sre_query,
+            &control.rob,
+            RobT::<ROB_SZ, NT>::rob_sre_query_ref(),
+        );
+
+        // 4. ControlBridge -> FrontendBridge & IEWBridge.
+        {
+            let mut cb = control.bridge.borrow_mut();
+            bind(
+                &mut cb.call_fe_bc,
+                &frontend.bridge,
+                FrontendBridgeCL::<NT>::backward_ctrl_ref(),
+            );
+            bind(
+                &mut cb.call_iew_squash,
+                &iew.bridge,
+                IEWBridgeCL::<NT>::ic_squash_ref(),
+            );
+        }
+
+        // 5. Commit -> LSQ & CSRFile (port 6 for Commit csr_read).
+        {
+            let mut c = control.commit.borrow_mut();
+            bind(
+                &mut c.lsq_commit_loads,
+                &iew.lsq,
+                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::commit_loads_ref(),
+            );
+            bind(
+                &mut c.lsq_commit_stores,
+                &iew.lsq,
+                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::commit_stores_ref(),
+            );
+            bind(
+                &mut c.lsq_non_spec_release,
+                &iew.lsq,
+                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::non_spec_release_ref(),
+            );
+            bind(
+                &mut c.lsq_violation_ack,
+                &iew.lq,
+                LQCoreCL::<LQ_SZ, NT, 2, 2, 4>::violation_ack_ref(),
+            );
+            bind(&mut c.csr_read, &iew.csr_file, CsrT::<NT>::read_ref(6));
+            bind(&mut c.csr_trap_write, &iew.csr_file, CsrT::<NT>::trap_write_ref());
+            bind(&mut c.csr_fp_dirty, &iew.csr_file, CsrT::<NT>::fp_dirty_ref());
+        }
+
+        // 6. CSRFile mapped reads -> RenameMap (fflags) & Commit (instret).
+        {
+            let mut cs = iew.csr_file.borrow_mut();
+            bind(
+                &mut cs.fflags_arch_read,
+                &control.rename_map,
+                RenameMapCL::<NT, 8, 32, ROB_SZ>::fflags_arch_read_opt_ref(),
+            );
+            bind(
+                &mut cs.instret_count_read,
+                &control.commit,
+                CommitCL::<COMMIT_WIDTH, NT, 32>::instret_count_read_ref(),
+            );
+        }
+
+        Self {
+            frontend,
+            control,
+            iew,
+        }
+    }
+}

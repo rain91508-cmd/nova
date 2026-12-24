@@ -483,6 +483,16 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         self.state_arch_map[tid][REG_CLASS_FFLAGS][0].flat_index
     }
 
+    /// Option-returning mapped-read adapter for `CSRFile::fflags_arch_read`.
+    #[callee]
+    pub fn fflags_arch_read_opt(&self, tid: usize) -> Option<usize> {
+        if tid < NT {
+            Some(self.state_arch_map[tid][REG_CLASS_FFLAGS][0].flat_index)
+        } else {
+            None
+        }
+    }
+
     #[callee(rdy = !self.pending_ckpt_save.valid())]
     pub fn checkpoint_save(&mut self, req: RenameMapCheckpointSaveReq) {
         if req.valid {

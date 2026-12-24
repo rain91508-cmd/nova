@@ -544,6 +544,47 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
 
         // 5. Phase B: per-cluster batched iq_dispatch + ADR-0033 producer/dependency wiring.
         if batch_count > 0 {
+            // Pre-pass: refresh insert_ready_bits from Scoreboard for sources not produced
+            // by an earlier instruction in this same batch (prevents deadlock if producer
+            // completed between Rename and Dispatch).
+            let mut pre_flat = [0usize; MAX_WIDTH * MAX_DEST_REGS];
+            let mut pre_len = 0usize;
+            let mut pbi = 0;
+            while pbi < batch_count {
+                let mut s_idx = 0;
+                while s_idx < batch_reqs[pbi].num_src_regs && s_idx < MAX_SRC_REGS {
+                    if !batch_reqs[pbi].ready_src_idx[s_idx] {
+                        let sf = batch_reqs[pbi].phys_src_reg[s_idx].flat_index;
+                        let mut in_batch = false;
+                        let mut pk = 0;
+                        while pk < pre_len {
+                            if pre_flat[pk] == sf {
+                                in_batch = true;
+                                break;
+                            }
+                            pk += 1;
+                        }
+                        if !in_batch {
+                            let (ready, _) = self.sb_get_producer.call(sf);
+                            if ready {
+                                batch_reqs[pbi].insert_ready_bits[s_idx] = true;
+                            }
+                        }
+                    }
+                    s_idx += 1;
+                }
+                let mut d_idx = 0;
+                while d_idx < batch_reqs[pbi].num_dest_regs && d_idx < MAX_DEST_REGS {
+                    let df = batch_reqs[pbi].phys_dest_reg[d_idx].flat_index;
+                    if df != 0 && pre_len < MAX_WIDTH * MAX_DEST_REGS {
+                        pre_flat[pre_len] = df;
+                        pre_len = pre_len.wrapping_add(1);
+                    }
+                    d_idx += 1;
+                }
+                pbi += 1;
+            }
+
             let mut local_indices: [Option<usize>; W] = [None; W];
 
             // Dispatch one batch per non-empty cluster (deterministic cluster order 0..5).
@@ -571,9 +612,10 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                 cid += 1;
             }
 
-            // Intra-batch shadow: small CAM of (dest_flat, producer_gid) written this cycle.
+            // Intra-batch shadow: small CAM of (dest_flat, producer_gid, producer_seqnum) written this cycle.
             let mut sh_flat = [0usize; MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_gid = [0usize; MAX_WIDTH * MAX_DEST_REGS];
+            let mut sh_seq = [0u64; MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_len = 0usize;
 
             let mut bi = 0;
@@ -590,20 +632,21 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     while s_idx < req.num_src_regs && s_idx < MAX_SRC_REGS {
                         if !req.ready_src_idx[s_idx] {
                             let src_flat = req.phys_src_reg[s_idx].flat_index;
-                            let mut shadow_hit: Option<usize> = None;
+                            let mut shadow_hit: Option<(usize, u64)> = None;
                             let mut sk = sh_len;
                             while sk > 0 {
                                 sk -= 1;
                                 if sh_flat[sk] == src_flat {
-                                    shadow_hit = Some(sh_gid[sk]);
+                                    shadow_hit = Some((sh_gid[sk], sh_seq[sk]));
                                     break;
                                 }
                             }
-                            if let Some(pgid) = shadow_hit {
+                            if let Some((pgid, pseq)) = shadow_hit {
                                 self.iq_set_dependency.call(IQDepReq {
                                     producer_gid: pgid,
                                     consumer_gid: my_gid,
                                     src_idx: s_idx,
+                                    producer_seqnum: pseq,
                                 });
                             } else {
                                 let (ready, pgid) = self.sb_get_producer.call(src_flat);
@@ -612,6 +655,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                         producer_gid: pgid,
                                         consumer_gid: my_gid,
                                         src_idx: s_idx,
+                                        producer_seqnum: 0,
                                     });
                                 }
                             }
@@ -627,6 +671,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                         if sh_len < MAX_WIDTH * MAX_DEST_REGS {
                             sh_flat[sh_len] = dest_flat;
                             sh_gid[sh_len] = my_gid;
+                            sh_seq[sh_len] = req.inst.seqnum;
                             sh_len = sh_len.wrapping_add(1);
                         }
                         d_idx += 1;

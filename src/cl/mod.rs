@@ -28,6 +28,8 @@ pub mod lq_core;
 pub mod lsq_parent;
 pub mod mem_iq;
 pub mod mmu;
+pub mod o3_control;
+pub mod o3_core;
 pub mod params;
 pub mod phys_reg_file;
 pub mod pl2_cache;

@@ -117,9 +117,15 @@ pub mod pure {
             || opc == OPCLASS_FLOAT_MEM_WRITE
     }
 
-    pub fn opclass_to_category(opc: u8) -> InstCategory {
+    pub fn opclass_to_category(opc: u8, mach: u32) -> InstCategory {
+        let low7 = mach & 0x7F;
         match opc {
-            OPCLASS_INT_ALU | OPCLASS_INT_MULT | OPCLASS_INT_DIV => InstCategory::IntAluRr,
+            OPCLASS_INT_ALU => match low7 {
+                0x13 | 0x1B => InstCategory::IntAluRi,
+                0x37 | 0x17 => InstCategory::LuiAuipc,
+                _ => InstCategory::IntAluRr,
+            },
+            OPCLASS_INT_MULT | OPCLASS_INT_DIV => InstCategory::IntAluRr,
             OPCLASS_FLOAT_ADD
             | OPCLASS_FLOAT_MULT
             | OPCLASS_FLOAT_DIV
@@ -131,7 +137,7 @@ pub mod pure {
             OPCLASS_FLOAT_MEM_READ => InstCategory::LsuFloatLoad,
             OPCLASS_FLOAT_MEM_WRITE => InstCategory::LsuFloatStore,
             OPCLASS_COND_BRANCH => InstCategory::Branch,
-            OPCLASS_DIRECT_BRANCH => InstCategory::JumpJal,
+            OPCLASS_DIRECT_BRANCH => if low7 == 0x67 { InstCategory::JumpJalr } else { InstCategory::JumpJal },
             OPCLASS_IPR_ACCESS => InstCategory::Csr,
             OPCLASS_SIMD_ADD => InstCategory::VecAluVv,
             OPCLASS_VECTOR_CONFIG => InstCategory::SystemVsetvl,
@@ -224,7 +230,7 @@ pub mod pure {
         rec.num_srcs = dr.num_srcs;
         rec.num_dests = dr.num_dests;
         rec.static_opcode = dr.static_opcode;
-        rec.category = opclass_to_category(dr.op_class);
+        rec.category = opclass_to_category(dr.op_class, dr.static_opcode);
         rec.is_nop = dr.is_nop;
         rec.is_load = dr.is_load || is_mem_read_op(dr.op_class);
         rec.is_store = dr.is_store || is_mem_write_op(dr.op_class);
