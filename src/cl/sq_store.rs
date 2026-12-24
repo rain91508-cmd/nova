@@ -531,7 +531,7 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         let mut count = self.state_store_count;
         let mut alloc_cnt = self.state_sq_alloc_count;
         let mut res_valid = self.state_reservation_valid;
-        let mut res_addr = self.state_reservation_addr;
+        let res_addr = self.state_reservation_addr;
         let mut in_flight = self.state_stores_in_flight;
         let mut to_wb = self.state_stores_to_wb;
         let mut wb_it = self.state_store_wb_it;

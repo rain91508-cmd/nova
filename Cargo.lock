@@ -65,7 +65,7 @@ dependencies = [
 [[package]]
 name = "ratchet"
 version = "0.1.0"
-source = "git+https://github.com/rain91508-cmd/ratchet.git?branch=main#957716832b84ef52d84ee82305fe6ff98313ef9b"
+source = "git+https://github.com/rain91508-cmd/ratchet.git?branch=main#c7aa2543704bf716d2ecb60823747798b3be48b8"
 dependencies = [
  "fst-writer",
  "ratchet-macros",
@@ -74,7 +74,7 @@ dependencies = [
 [[package]]
 name = "ratchet-derive"
 version = "0.1.0"
-source = "git+https://github.com/rain91508-cmd/ratchet.git?branch=main#957716832b84ef52d84ee82305fe6ff98313ef9b"
+source = "git+https://github.com/rain91508-cmd/ratchet.git?branch=main#c7aa2543704bf716d2ecb60823747798b3be48b8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -84,7 +84,7 @@ dependencies = [
 [[package]]
 name = "ratchet-macros"
 version = "0.1.0"
-source = "git+https://github.com/rain91508-cmd/ratchet.git?branch=main#957716832b84ef52d84ee82305fe6ff98313ef9b"
+source = "git+https://github.com/rain91508-cmd/ratchet.git?branch=main#c7aa2543704bf716d2ecb60823747798b3be48b8"
 dependencies = [
  "proc-macro2",
  "ratchet-derive",

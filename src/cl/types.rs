@@ -3689,3 +3689,95 @@ pub struct LSQSquashReq {
     pub tid: usize,
     pub boundary_alloc_no: i64,
 }
+
+// ---- BPredUnitV2 interface structs (bpu_predict_ifc_v2.py, bpu_squash_ifc.py, bpu_update_ifc.py) ----
+
+pub const SQUASH_TYPE_BULK: u8 = 0;
+pub const SQUASH_TYPE_CORRECTIVE: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BPUPredictFTReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub start_pc: u64,
+    pub window_base: u64,
+    pub count: usize,
+    pub records: [BTBWindowRecord; FT_SIZE_SLOTS],
+}
+
+pub const BPU_PREDICT_FT_REQ_EMPTY: BPUPredictFTReq = BPUPredictFTReq {
+    valid: false,
+    tid: 0,
+    start_pc: 0,
+    window_base: 0,
+    count: 0,
+    records: [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
+};
+
+impl Default for BPUPredictFTReq {
+    fn default() -> Self {
+        BPU_PREDICT_FT_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BPUPredictFTResp {
+    pub valid: bool,
+    pub hist_full: bool,
+    pub bb_idx: usize,
+    pub taken_mask: u16,
+    pub terminal_idx: i8, // -1 = none
+    pub pred_target: u64,
+}
+
+pub const BPU_PREDICT_FT_RESP_EMPTY: BPUPredictFTResp = BPUPredictFTResp {
+    valid: false,
+    hist_full: false,
+    bb_idx: 0,
+    taken_mask: 0,
+    terminal_idx: -1,
+    pred_target: 0,
+};
+
+impl Default for BPUPredictFTResp {
+    fn default() -> Self {
+        BPU_PREDICT_FT_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BPUSquashReq {
+    pub valid: bool,
+    pub squash_type: u8, // 0=bulk, 1=corrective
+    pub bb_idx: usize,
+    pub tid: usize,
+    pub pc: u64,
+    pub target: u64,
+    pub taken: bool,
+    pub br_type: BranchType,
+    pub is_call: bool,
+    pub is_uncond: bool,
+    pub inst_size: u8, // 1=32-bit, 0=16-bit
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BPUSquashResp {
+    pub valid: bool,
+    pub bb_idx: Option<usize>,
+}
+
+impl Default for BPUSquashResp {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            bb_idx: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BPUUpdateReq {
+    pub valid: bool,
+    pub bb_idx: Option<usize>,
+    pub tid: usize,
+}
