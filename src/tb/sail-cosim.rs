@@ -1011,17 +1011,199 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
     })
 }
 
-pub fn load_sail_trace(path: &Path) -> std::io::Result<Vec<SailCommitEvent>> {
-    let f = File::open(path)?;
-    let reader = BufReader::new(f);
-    let mut events = Vec::new();
-    for line in reader.lines() {
-        let l = line?;
-        if let Some(ev) = parse_sail_trace_line(&l) {
+fn parse_priv_str(s: &str) -> u8 {
+    match s.trim() {
+        "M" => 3,
+        "S" | "VS" => 1,
+        "U" | "VU" => 0,
+        other => other.parse::<u8>().unwrap_or(3),
+    }
+}
+
+/// Parse an upstream `sail_riscv_sim` instruction header line:
+/// `[0] [M]: 0x0000000080000000 (0x00000013) addi x0, x0, 0`
+fn parse_sail_step_header(line: &str) -> Option<SailCommitEvent> {
+    let s = line.trim();
+    if !s.starts_with('[') {
+        return None;
+    }
+    let close1 = s.find(']')?;
+    // First bracket must be numeric step_no.
+    if s[1..close1].trim().parse::<u64>().is_err() {
+        return None;
+    }
+    let rest1 = s[close1 + 1..].trim_start();
+    if !rest1.starts_with('[') {
+        return None;
+    }
+    let close2 = rest1.find(']')?;
+    let priv_level = parse_priv_str(&rest1[1..close2]);
+    let rest2 = rest1[close2 + 1..].trim_start();
+    let rest3 = rest2.strip_prefix(':')?.trim_start();
+    let pc_end = rest3
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(rest3.len());
+    let pc = parse_u64_flex(&rest3[..pc_end])?;
+    let after_pc = rest3[pc_end..].trim_start();
+    let (insn, insn_len) = if let Some(paren_start) = after_pc.find('(') {
+        if let Some(paren_end) = after_pc[paren_start + 1..].find(')') {
+            let inner = after_pc[paren_start + 1..paren_start + 1 + paren_end].trim();
+            let raw = parse_u64_flex(inner).unwrap_or(0) as u32;
+            let hex_len = inner
+                .strip_prefix("0x")
+                .or_else(|| inner.strip_prefix("0X"))
+                .map(|h| h.len())
+                .unwrap_or(8);
+            let len = if hex_len <= 4 { 2 } else { 4 };
+            (raw, len)
+        } else {
+            (0, 4)
+        }
+    } else {
+        (0, 4)
+    };
+
+    Some(SailCommitEvent {
+        pc,
+        next_pc: None,
+        insn,
+        insn_len,
+        priv_level,
+        trapped: false,
+        cause: 0,
+        tval: 0,
+        tval2: 0,
+        tinst: 0,
+        reg_writes: Vec::new(),
+        csr_writes: Vec::new(),
+        mem_writes: Vec::new(),
+    })
+}
+
+/// Apply one continuation line from an upstream `sail_riscv_sim` step block.
+fn apply_sail_step_continuation(ev: &mut SailCommitEvent, line: &str) {
+    let s = line.trim();
+    if s.is_empty() {
+        return;
+    }
+    // Trap notice from `--trace-exception`
+    if s.starts_with("trapping from ") {
+        ev.trapped = true;
+        return;
+    }
+    // CSR write: `CSR mstatus (0x300) <- 0x0000000A00000000` (ignore reads `->`)
+    if let Some(rest) = s.strip_prefix("CSR ") {
+        if let Some(arrow) = rest.find("<-") {
+            let lhs = &rest[..arrow];
+            let rhs = rest[arrow + 2..].trim().split_whitespace().next().unwrap_or("");
+            if let (Some(lp), Some(rp), Some(val)) = (lhs.find('('), lhs.find(')'), parse_u64_flex(rhs)) {
+                if rp > lp {
+                    if let Some(csr_num) = parse_u64_flex(&lhs[lp + 1..rp]) {
+                        let cnum = csr_num as u32;
+                        ev.csr_writes.push(SailCsrWrite { csr_num: cnum, val });
+                        if ev.trapped {
+                            match cnum {
+                                0x342 | 0x142 => ev.cause = val,
+                                0x343 | 0x143 => ev.tval = val,
+                                0x34B | 0x643 => ev.tval2 = val,
+                                0x34A | 0x64A => ev.tinst = val,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Memory write: `mem[W,0x0000000080002000] <- 0x000000000000002A` (ignore reads `->`)
+    if let Some(rest) = s.strip_prefix("mem[") {
+        if let Some(close) = rest.find(']') {
+            let after = rest[close + 1..].trim_start();
+            if let Some(after_arrow) = after.strip_prefix("<-") {
+                let inside = &rest[..close];
+                let addr_part = inside.rsplit(',').next().unwrap_or(inside).trim();
+                let val_tok = after_arrow.trim_start().split_whitespace().next().unwrap_or("");
+                if let (Some(pa), Some(data)) = (parse_u64_flex(addr_part), parse_u64_flex(val_tok)) {
+                    let hex_digits = val_tok
+                        .strip_prefix("0x")
+                        .or_else(|| val_tok.strip_prefix("0X"))
+                        .map(|h| h.len())
+                        .unwrap_or(16);
+                    let size = ((hex_digits + 1) / 2).clamp(1, 8);
+                    ev.mem_writes.push(SailMemWrite { pa, size, data });
+                }
+            }
+        }
+        return;
+    }
+    // GPR / FPR write: `x1 <- 0x0000000000000007` or `f2 <- 0x3FF0000000000000`
+    if let Some(arrow) = s.find("<-") {
+        let lhs = s[..arrow].trim();
+        let rhs = s[arrow + 2..].trim().split_whitespace().next().unwrap_or("");
+        if let Some(val) = parse_u64_flex(rhs) {
+            if let Some(rstr) = lhs.strip_prefix('x') {
+                if let Ok(reg) = rstr.parse::<u32>() {
+                    ev.reg_writes.push(SailRegWrite { kind: 0, reg, val });
+                    return;
+                }
+            }
+            if let Some(rstr) = lhs.strip_prefix('f') {
+                if let Ok(reg) = rstr.parse::<u32>() {
+                    ev.reg_writes.push(SailRegWrite { kind: 1, reg, val });
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Parse a sequence of lines in either JSONL, single-line text, or multi-line
+/// upstream `sail_riscv_sim` format.
+pub fn parse_sail_trace_lines<'a, I>(lines: I) -> Vec<SailCommitEvent>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut events: Vec<SailCommitEvent> = Vec::new();
+    let mut current: Option<SailCommitEvent> = None;
+
+    for raw in lines {
+        let s = raw.trim();
+        if s.is_empty() {
+            if let Some(ev) = current.take() {
+                events.push(ev);
+            }
+            continue;
+        }
+        if let Some(hdr) = parse_sail_step_header(s) {
+            if let Some(ev) = current.take() {
+                events.push(ev);
+            }
+            current = Some(hdr);
+            continue;
+        }
+        if let Some(ref mut cur) = current {
+            apply_sail_step_continuation(cur, s);
+            continue;
+        }
+        if let Some(ev) = parse_sail_trace_line(s) {
             events.push(ev);
         }
     }
-    Ok(events)
+    if let Some(ev) = current.take() {
+        events.push(ev);
+    }
+    events
+}
+
+pub fn load_sail_trace(path: &Path) -> std::io::Result<Vec<SailCommitEvent>> {
+    let f = File::open(path)?;
+    let reader = BufReader::new(f);
+    let mut owned = Vec::new();
+    for line in reader.lines() {
+        owned.push(line?);
+    }
+    Ok(parse_sail_trace_lines(owned.iter().map(|s| s.as_str())))
 }
 
 pub fn run_upstream_sail_trace(
@@ -1040,6 +1222,15 @@ pub fn run_upstream_sail_trace(
     if let Some(ref scfg) = cfg.sail_config {
         cmd.arg("--config").arg(scfg);
     }
+    cmd.args([
+        "--trace-instr",
+        "--trace-gpr",
+        "--trace-fpr",
+        "--trace-csr",
+        "--trace-mem",
+        "--trace-exception",
+        "--trace-step",
+    ]);
     cmd.arg("--trace-output").arg(trace_path);
     for arg in &cfg.extra_args {
         cmd.arg(arg);

@@ -525,8 +525,10 @@ impl<
 
         // 5. Apply DTLB physical addresses & trigger forwarding / D-Cache issue.
         let mut dc_fired = 0usize;
+        let mut pa_touched = [false; LQ_SZ];
         for pa in self.pending_phys_addrs.drain() {
             if pa.idx < LQ_SZ && lq[pa.idx].valid {
+                pa_touched[pa.idx] = true;
                 if pa.fault.fault_valid {
                     lq[pa.idx].fsm = LQ_FSM_FAULTED;
                     lq[pa.idx].completed = true;
@@ -611,6 +613,80 @@ impl<
                     }
                 }
             }
+        }
+
+        // 5b. Retry stalled or port-deferred translated loads (STLF wait / D-Cache port retry).
+        let mut ridx = 0usize;
+        while ridx < LQ_SZ {
+            if !pa_touched[ridx]
+                && lq[ridx].valid
+                && (lq[ridx].fsm == LQ_FSM_STALLED || lq[ridx].fsm == LQ_FSM_TRANSLATED)
+            {
+                let e = lq[ridx];
+                let fwd = if !e.is_data_prefetch && self.forward_query.rdy() {
+                    self.forward_query.call(LQForwardQueryReq {
+                        tid: e.tid,
+                        paddr: e.phys_addr,
+                        size: e.size,
+                        sq_snap: e.sq_snap,
+                        lq_idx: ridx,
+                    })
+                } else {
+                    LQForwardQueryResp {
+                        status: FWD_NONE,
+                        data: 0,
+                        stalling_store_seq: 0,
+                        waiting_sq_idx: None,
+                    }
+                };
+
+                if fwd.status == FWD_FULL {
+                    let val =
+                        pure::finalize_load_data(fwd.data, e.size, e.is_signed, e.dest_phys_reg);
+                    lq[ridx].data = val;
+                    lq[ridx].completed = true;
+                    lq[ridx].stalled = false;
+                    lq[ridx].fsm = LQ_FSM_COMPLETED;
+                    if e.is_lr && self.set_reservation.rdy() {
+                        self.set_reservation.call((e.phys_addr, e.tid));
+                    }
+                    if e.is_atomic {
+                        if let Some(sqi) = e.sq_idx {
+                            if self.set_amo_data.rdy() {
+                                self.set_amo_data.call((sqi, val));
+                            }
+                        }
+                    }
+                    if self.lsq_execute_resp.rdy() {
+                        self.lsq_execute_resp
+                            .call(pure::build_exec_resp(&e, val, FAULT_NONE));
+                    }
+                    if self.fu_real_complete.rdy() {
+                        self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                    }
+                    if e.dest_valid && self.sb_set_reg.rdy() {
+                        self.sb_set_reg.call(e.dest_phys_reg);
+                    }
+                } else if fwd.status == FWD_PARTIAL || fwd.status == FWD_WAIT_DATA {
+                    lq[ridx].stalled = true;
+                    lq[ridx].stalling_store_seq = fwd.stalling_store_seq;
+                    lq[ridx].waiting_sq_idx = fwd.waiting_sq_idx;
+                    lq[ridx].fsm = LQ_FSM_STALLED;
+                } else if dc_fired < DC_PORTS && self.dcache_load_req.rdy() {
+                    self.dcache_load_req.call(LoadToDCacheReq {
+                        paddr: e.phys_addr,
+                        size: e.size,
+                        idx: ridx,
+                        is_frag1: false,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        cflow_hint: ridx,
+                    });
+                    lq[ridx].stalled = false;
+                    lq[ridx].fsm = LQ_FSM_ISSUED;
+                    dc_fired = dc_fired.wrapping_add(1);
+                }
+            }
+            ridx += 1;
         }
 
         // 6. Process D-Cache load responses.

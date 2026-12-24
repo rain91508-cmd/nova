@@ -81,6 +81,8 @@ struct RenameStepDelta<const NT: usize, const Q_CAP: usize> {
     next_skid_data: [[DynInstDecodeRename; Q_CAP]; NT],
     next_skid_head: [usize; NT],
     next_skid_count: [usize; NT],
+    next_rob_ins_d1: [usize; NT],
+    next_decode_rdy: bool,
 }
 
 #[ratchet::cl_pure]
@@ -118,7 +120,47 @@ pub mod pure {
     }
 
     pub fn opclass_to_category(opc: u8, mach: u32) -> InstCategory {
+        if mach != 0 {
+            let dec = crate::isa::pure::decode(mach, 1, true);
+            if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
+                return match dec.category {
+                    crate::isa::pure::Category::CatIntAluRr => InstCategory::IntAluRr,
+                    crate::isa::pure::Category::CatIntAluRi => InstCategory::IntAluRi,
+                    crate::isa::pure::Category::CatLuiAuipc => InstCategory::LuiAuipc,
+                    crate::isa::pure::Category::CatIntAluCmMv => InstCategory::IntAluRr,
+                    crate::isa::pure::Category::CatBranch => InstCategory::Branch,
+                    crate::isa::pure::Category::CatJumpJal => InstCategory::JumpJal,
+                    crate::isa::pure::Category::CatJumpJalr => InstCategory::JumpJalr,
+                    crate::isa::pure::Category::CatJumpCj => InstCategory::JumpCj,
+                    crate::isa::pure::Category::CatJumpCjr => InstCategory::JumpCjr,
+                    crate::isa::pure::Category::CatLsuIntLoad => InstCategory::LsuIntLoad,
+                    crate::isa::pure::Category::CatLsuIntStore => InstCategory::LsuIntStore,
+                    crate::isa::pure::Category::CatLsuFloatLoad => InstCategory::LsuFloatLoad,
+                    crate::isa::pure::Category::CatLsuFloatStore => InstCategory::LsuFloatStore,
+                    crate::isa::pure::Category::CatLsuAtomic => InstCategory::LsuAtomic,
+                    crate::isa::pure::Category::CatLsuLrSc => InstCategory::LsuLrSc,
+                    crate::isa::pure::Category::CatCsr => InstCategory::Csr,
+                    crate::isa::pure::Category::CatSystemFence => InstCategory::SystemFence,
+                    crate::isa::pure::Category::CatSystemFenceI => InstCategory::SystemFenceI,
+                    crate::isa::pure::Category::CatSystemPriv => InstCategory::SystemPriv,
+                    crate::isa::pure::Category::CatFpuRr => InstCategory::FpuRr,
+                    crate::isa::pure::Category::CatFpuRi => InstCategory::FpuRi,
+                    crate::isa::pure::Category::CatFpuFma => InstCategory::FpuFma,
+                    crate::isa::pure::Category::CatFpuCompare => InstCategory::FpuCompare,
+                    crate::isa::pure::Category::CatFpuFloatToInt => InstCategory::FpuFloatToInt,
+                    crate::isa::pure::Category::CatFpuIntToFloat => InstCategory::FpuIntToFloat,
+                    crate::isa::pure::Category::CatFpuFli => InstCategory::FpuFli,
+                    crate::isa::pure::Category::CatVecCompute => InstCategory::VecAluVv,
+                    crate::isa::pure::Category::CatVecExtract => InstCategory::VecExtractToScalar,
+                    crate::isa::pure::Category::CatVecLoad => InstCategory::VecLsuUnitStrideLoad,
+                    crate::isa::pure::Category::CatVecStore => InstCategory::VecLsuUnitStrideStore,
+                    crate::isa::pure::Category::CatVecConfig => InstCategory::SystemVsetvl,
+                    _ => InstCategory::Unknown,
+                };
+            }
+        }
         let low7 = mach & 0x7F;
+        let funct3 = mach.wrapping_shr(12) & 0x7;
         match opc {
             OPCLASS_INT_ALU => match low7 {
                 0x13 | 0x1B => InstCategory::IntAluRi,
@@ -138,9 +180,16 @@ pub mod pure {
             OPCLASS_FLOAT_MEM_WRITE => InstCategory::LsuFloatStore,
             OPCLASS_COND_BRANCH => InstCategory::Branch,
             OPCLASS_DIRECT_BRANCH => if low7 == 0x67 { InstCategory::JumpJalr } else { InstCategory::JumpJal },
-            OPCLASS_IPR_ACCESS => InstCategory::Csr,
+            OPCLASS_IPR_ACCESS => if low7 == 0x73 && funct3 == 0 { InstCategory::SystemPriv } else { InstCategory::Csr },
             OPCLASS_SIMD_ADD => InstCategory::VecAluVv,
             OPCLASS_VECTOR_CONFIG => InstCategory::SystemVsetvl,
+            crate::cl::types::OPCLASS_NO_OP if low7 == 0x0F => {
+                if funct3 == 0x1 {
+                    InstCategory::SystemFenceI
+                } else {
+                    InstCategory::SystemFence
+                }
+            }
             _ => InstCategory::Unknown,
         }
     }
@@ -286,6 +335,10 @@ pub struct RenameCL<
     // Per-thread FSM & stall state.
     #[state(default = [RENAME_IDLE; NT])]
     pub state_status: [u8; NT],
+    #[state(default = [0; NT])]
+    pub state_rob_ins_d1: [usize; NT],
+    #[state(default = true)]
+    pub state_decode_rdy: bool,
     #[state(default = [false; NT])]
     pub state_stalls_iew: [bool; NT],
     #[state(default = [None; NT])]
@@ -425,7 +478,7 @@ impl<
         const CKPT_INTERVAL: usize,
     > RenameCL<NT, Q_CAP, NUM_CKPTS, ROB_SZ, CKPT_INTERVAL>
 {
-    #[callee(rdy = !self.pending_decode.valid(), vis = bypass)]
+    #[callee(rdy = !self.pending_decode.valid() && self.state_decode_rdy, vis = bypass)]
     pub fn decode_from(&mut self, req: DecodeToRenameReq<MAX_WIDTH>) {
         self.pending_decode.set(req);
     }
@@ -462,6 +515,7 @@ impl<
         let mut next_wrote_to_tb = false;
         let mut next_bc_rename_block = [false; NT];
         let mut next_bc_rename_unblock = [false; NT];
+        let mut next_rob_ins_d1 = [0usize; NT];
 
         let mut insts_data = self.state_insts_data;
         let mut insts_head = self.state_insts_head;
@@ -582,8 +636,8 @@ impl<
                     next_stalls_iew[t] = false;
                 }
                 next_rob_squashing[t] = bc.rob_squashing[t];
-                free_rob[t] = bc.free_rob_entries[t];
-                free_iq[t] = bc.free_iq_entries[t];
+                free_rob[t] = bc.free_rob_entries[t].saturating_sub(self.state_rob_ins_d1[t]);
+                free_iq[t] = bc.free_iq_entries[t].saturating_sub(self.state_rob_ins_d1[t]);
                 free_lq[t] = bc.free_lq_entries[t];
                 free_sq[t] = bc.free_sq_entries[t];
                 rob_empty[t] = bc.rob_empty[t];
@@ -1134,6 +1188,7 @@ impl<
                 insts_head[tid] = insts_head[tid].wrapping_add(num_accepted) % Q_CAP;
                 insts_count[tid] = insts_count[tid].wrapping_sub(num_accepted);
             }
+            next_rob_ins_d1[tid] = num_accepted;
             next_wrote_to_tb = true;
             next_interval_counter[tid] = next_interval_counter[tid].wrapping_add(num_accepted);
             if status == RENAME_IDLE {
@@ -1178,6 +1233,20 @@ impl<
             next_skid_data: skid_data,
             next_skid_head: skid_head,
             next_skid_count: skid_count,
+            next_rob_ins_d1,
+            next_decode_rdy: {
+                let mut ok = true;
+                let mut rt = 0;
+                while rt < NT {
+                    if insts_count[rt].wrapping_add(MAX_WIDTH) > Q_CAP
+                        || skid_count[rt].wrapping_add(MAX_WIDTH) > Q_CAP
+                    {
+                        ok = false;
+                    }
+                    rt += 1;
+                }
+                ok
+            },
         });
     }
 
@@ -1210,6 +1279,8 @@ impl<
             self.state_skid_data = d.next_skid_data;
             self.state_skid_head = d.next_skid_head;
             self.state_skid_count = d.next_skid_count;
+            self.state_rob_ins_d1 = d.next_rob_ins_d1;
+            self.state_decode_rdy = d.next_decode_rdy;
         }
     }
 }

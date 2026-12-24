@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use nova::tb::bare_metal_tb::{build_minimal_elf, BareMetalConfig, O3CoreBareMetalTb};
 use nova::tb::sail_cosim::{
     adr0012_nop_eligible, arch_trap_cause, counter_read_rd, int_value_sources, is_counter_csr,
-    is_fetch_fault_code, load_sail_trace, mask_encoding, norm_pa, parse_sail_trace_line,
+    is_fetch_fault_code, load_sail_trace, mask_encoding, norm_pa, parse_sail_trace_line, parse_sail_trace_lines,
     run_cosim_with_sail_events, sstatus_read_view, validate_upstream_sail_bin, view_value,
     CosimVerdict, SailCommitEvent, SailCosimConfig, SailMemWrite, SailRegWrite, CSR_FCSR,
     CSR_FFLAGS, CSR_FRM, CSR_SSTATUS,
@@ -353,4 +353,46 @@ fn test_nova_sail_cosim_detects_reg_and_store_lane_mismatches() {
             res.mismatches
         );
     });
+}
+
+#[test]
+fn test_parse_upstream_sail_multiline_trace() {
+    let log = [
+        "[0] [M]: 0x0000000080000000 (0x00700093) addi x1, x0, 7",
+        "x1 <- 0x0000000000000007",
+        "",
+        "[1] [M]: 0x0000000080000004 (0x0011B023) sd x1, 0(x3)",
+        "mem[W,0x0000000080002000] <- 0x0000000000000007",
+        "mem[R,0x0000000080002000] -> 0x0000000000000007",
+        "",
+        "[2] [M]: 0x0000000080000008 (0x00000073) ecall",
+        "trapping from M to M to handle E_M_EnvCall",
+        "CSR mepc (0x341) <- 0x0000000080000008",
+        "CSR mcause (0x342) <- 0x000000000000000B",
+        "CSR mtval (0x343) <- 0x0000000000000000",
+        "CSR mstatus (0x300) -> 0x0000000A00000000",
+    ];
+    let evs = parse_sail_trace_lines(log);
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0].pc, 0x8000_0000);
+    assert_eq!(evs[0].insn, 0x0070_0093);
+    assert_eq!(evs[0].insn_len, 4);
+    assert_eq!(evs[0].priv_level, 3);
+    assert_eq!(evs[0].reg_writes, vec![SailRegWrite { kind: 0, reg: 1, val: 7 }]);
+
+    assert_eq!(evs[1].pc, 0x8000_0004);
+    assert_eq!(
+        evs[1].mem_writes,
+        vec![SailMemWrite {
+            pa: 0x8000_2000,
+            size: 8,
+            data: 7
+        }]
+    );
+
+    assert_eq!(evs[2].pc, 0x8000_0008);
+    assert!(evs[2].trapped);
+    assert_eq!(evs[2].cause, 11);
+    assert_eq!(evs[2].tval, 0);
+    assert_eq!(evs[2].csr_writes.len(), 3);
 }

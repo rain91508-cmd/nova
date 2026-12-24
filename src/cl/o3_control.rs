@@ -155,6 +155,8 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
     state_cmt_valid: bool,
     #[state(default = [false; NT])]
     state_prev_rob_squashing: [bool; NT],
+    #[state(default = [false; NT])]
+    state_walk_active: [bool; NT],
     #[state(default = CommitOutputBus {
         bac_commit: [BACCommitInfo {
             squash: false,
@@ -203,6 +205,8 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
     pending_cmt: Pending<CommitOutputBus<NT>>,
     #[pending]
     pending_iew: Pending<IEWBackwardContrib<NT>>,
+    #[pending]
+    pending_walk_active: Pending<[bool; NT]>,
 
     // Outbound forwarders.
     #[caller]
@@ -258,6 +262,7 @@ impl<const NT: usize> O3ControlBridgeCL<NT> {
                 self.call_fe_bc.call(fe_bc);
             }
 
+            let mut next_walk_active = self.state_walk_active;
             let mut t = 0;
             while t < NT {
                 if cmt.rename_squash[t] || cmt.rob_squashing[t] || self.state_prev_rob_squashing[t]
@@ -273,7 +278,7 @@ impl<const NT: usize> O3ControlBridgeCL<NT> {
                         });
                     }
                 }
-                if cmt.rename_squash[t] || cmt.rob_squashing[t] {
+                if cmt.rename_squash[t] || cmt.rob_squashing[t] || self.state_walk_active[t] {
                     if self.call_rob_squash_walk.rdy() {
                         let start_rob_idx = if cmt.squash_instr_rob_idx[t] >= 0 {
                             Some(cmt.squash_instr_rob_idx[t] as usize)
@@ -292,10 +297,13 @@ impl<const NT: usize> O3ControlBridgeCL<NT> {
                         if self.call_rename_squash_walk.rdy() {
                             self.call_rename_squash_walk.call(wresp);
                         }
+                        next_walk_active[t] =
+                            !(wresp.replay_walk_done && wresp.free_walk_done) || wresp.abort;
                     }
                 }
                 t += 1;
             }
+            self.pending_walk_active.set(next_walk_active);
         }
     }
 
@@ -316,6 +324,9 @@ impl<const NT: usize> O3ControlBridgeCL<NT> {
             self.state_iew_valid = true;
             self.state_iew = i;
         }
+        if let Some(wa) = self.pending_walk_active.try_consume() {
+            self.state_walk_active = wa;
+        }
     }
 }
 
@@ -328,7 +339,7 @@ pub struct O3Control<
     const MAX_PHYS: usize = 64,
 > {
     pub bridge: CompHandle<O3ControlBridgeCL<NT>>,
-    pub rename: CompHandle<RenameCL<NT>>,
+    pub rename: CompHandle<RenameCL<NT, 16, NUM_CKPT, ROB_SZ>>,
     pub commit: CompHandle<CommitCL<CMT_W, NT, 32>>,
     pub rob: CompHandle<ROBCL<ROB_SZ, NT, MAX_WIDTH, CMT_W, SQUASH_WIDTH, NUM_CKPT>>,
     pub rename_map: CompHandle<RenameMapCL<NT, NUM_CKPT, 32, ROB_SZ>>,
@@ -351,7 +362,7 @@ impl<
         num_arch_regs: [usize; NUM_RENAMEABLE_CLASSES],
     ) -> Self {
         type BridgeT<const N: usize> = O3ControlBridgeCL<N>;
-        type RenT<const N: usize> = RenameCL<N>;
+        type RenT<const N: usize, const CK: usize, const R: usize> = RenameCL<N, 16, CK, R>;
         type CmtT<const CW: usize, const N: usize> = CommitCL<CW, N, 32>;
         type RobT<const R: usize, const N: usize, const CW: usize, const CK: usize> =
             ROBCL<R, N, MAX_WIDTH, CW, SQUASH_WIDTH, CK>;
@@ -359,7 +370,7 @@ impl<
         type FlT<const P: usize> = FreeList<P, ALLOC_WIDTH>;
 
         let bridge = sim.add_named(&format!("{prefix}_bridge"), BridgeT::<NT>::construct());
-        let rename = sim.add_named(&format!("{prefix}_rename"), RenT::<NT>::construct());
+        let rename = sim.add_named(&format!("{prefix}_rename"), RenT::<NT, NUM_CKPT, ROB_SZ>::construct());
         let commit = sim.add_named(
             &format!("{prefix}_commit"),
             CmtT::<CMT_W, NT>::construct(trap_latency),
@@ -409,7 +420,7 @@ impl<
         // 3. Bridge <-> Rename & ROB squash walk.
         {
             let mut br = bridge.borrow_mut();
-            bind(&mut br.call_rename_bc, &rename, RenT::<NT>::backward_ctrl_ref());
+            bind(&mut br.call_rename_bc, &rename, RenT::<NT, NUM_CKPT, ROB_SZ>::backward_ctrl_ref());
             bind(
                 &mut br.call_rob_squash_walk,
                 &rob,
@@ -418,7 +429,7 @@ impl<
             bind(
                 &mut br.call_rename_squash_walk,
                 &rename,
-                RenT::<NT>::rob_squash_walk_ref(),
+                RenT::<NT, NUM_CKPT, ROB_SZ>::rob_squash_walk_ref(),
             );
         }
 

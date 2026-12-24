@@ -827,19 +827,21 @@ impl ReadOperandMemCL {
 
         // 6. Routing override: STD -> LSQ execute_store_data; STA/LDA/NONE -> fu_operand.
         if req.uop_type == MemUopType::Std {
-            let sq_idx = match req.sq_idx {
-                Some(idx) => idx,
-                None => 0,
-            };
-            let data: u64 = if is_vec_lsu {
-                // V-3b shape (ii): operative low lane of VS3 at packed_lanes[4].
-                packed_lanes[4] as u64
-            } else if num_lanes > 0 {
-                packed_lanes[num_lanes - 1] as u64
-            } else {
-                0
-            };
-            self.execute_store_data.call((sq_idx, data, tid));
+            if !squashed {
+                let sq_idx = match req.sq_idx {
+                    Some(idx) => idx,
+                    None => 0,
+                };
+                let data: u64 = if is_vec_lsu {
+                    // V-3b shape (ii): operative low lane of VS3 at packed_lanes[4].
+                    packed_lanes[4] as u64
+                } else if num_lanes > 0 {
+                    packed_lanes[num_lanes - 1] as u64
+                } else {
+                    0
+                };
+                self.execute_store_data.call((sq_idx, data, tid));
+            }
         } else {
             self.fu_operand.call(FUOperandReq {
                 valid: true,

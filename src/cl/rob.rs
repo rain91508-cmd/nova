@@ -1533,6 +1533,10 @@ impl<
                             ireq.set_executed[i],
                             ireq.allocated_new[i],
                         );
+                        if squashed_same {
+                            self.state_rob_entries[pi].is_squashed = true;
+                            self.state_rob_entries[pi].can_commit = true;
+                        }
                         vcounts[itid] = vcounts[itid].wrapping_add(1);
                         if max_e > 0 {
                             if vtail.wrapping_add(1) == max_e {
@@ -1552,6 +1556,9 @@ impl<
                 self.state_tail_ptr[itid] = vtail;
                 self.state_ckpt_gen[itid] = vgen;
                 self.state_alloc_count[itid] = vac;
+                if squashed_same && inserted_any {
+                    self.state_walk_tail[itid] = vtail;
+                }
                 if inserted_any {
                     self.state_entries_changed[itid] = true;
                     if self.state_rob_status[itid] == ROB_STATUS_IDLE {

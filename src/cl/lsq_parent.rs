@@ -40,6 +40,8 @@ struct EntryMeta {
     is_atomic: bool,
     force_virt: bool,
     can_wb: bool,
+    vaddr: u64,
+    req_epoch: u64,
 }
 
 const ENTRY_META_EMPTY: EntryMeta = EntryMeta {
@@ -50,6 +52,8 @@ const ENTRY_META_EMPTY: EntryMeta = EntryMeta {
     is_atomic: false,
     force_virt: false,
     can_wb: false,
+    vaddr: 0,
+    req_epoch: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -408,6 +412,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                     is_atomic: req.is_atomic,
                     force_virt: req.force_virt,
                     can_wb: false,
+                    vaddr: 0,
+                    req_epoch: 0,
                 };
                 sq_tail[req.tid] = sq_tail[req.tid].wrapping_add(1) % self.sq_per_thread;
                 sq_count[req.tid] = sq_count[req.tid].wrapping_add(1);
@@ -458,6 +464,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                     is_atomic: req.is_atomic,
                     force_virt: req.force_virt,
                     can_wb: false,
+                    vaddr: 0,
+                    req_epoch: 0,
                 };
                 lq_tail[req.tid] = lq_tail[req.tid].wrapping_add(1) % self.lq_per_thread;
                 lq_count[req.tid] = lq_count[req.tid].wrapping_add(1);
@@ -490,6 +498,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
         // 3. Execute load / store -> update child exec fields & issue MMU translate_req.
         for el in self.pending_exec_loads.drain() {
             if !el.squashed && el.lq_idx < LQ_SZ && lq_meta[el.lq_idx].valid {
+                lq_meta[el.lq_idx].vaddr = el.eff_addr;
+                lq_meta[el.lq_idx].req_epoch = epoch[lq_meta[el.lq_idx].tid];
                 let m = lq_meta[el.lq_idx];
                 if self.lq_set_exec_fields.rdy() {
                     self.lq_set_exec_fields.call(LQSetExecFieldsReq {
@@ -524,6 +534,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
 
         for es in self.pending_exec_stores.drain() {
             if !es.squashed && es.sq_idx < SQ_SZ && sq_meta[es.sq_idx].valid {
+                sq_meta[es.sq_idx].vaddr = es.eff_addr;
+                sq_meta[es.sq_idx].req_epoch = epoch[sq_meta[es.sq_idx].tid];
                 let m = sq_meta[es.sq_idx];
                 if self.sq_set_exec_fields.rdy() {
                     self.sq_set_exec_fields.call(SQSetExecFieldsReq {
@@ -562,29 +574,75 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
             }
         }
 
-        // 4. Route MMU translate_result -> LQ or SQ (drop stale-epoch responses).
+        // 4. Route MMU translate_result -> LQ or SQ (re-translate stale-epoch responses for surviving entries).
         for tr in self.pending_xlate_resps.drain() {
             let (is_sq, is_frag1, idx) = pure::decode_tag(tr.tag, self.tag_n);
             if is_sq {
-                if idx < SQ_SZ && sq_meta[idx].valid && tr.epoch == epoch[sq_meta[idx].tid] {
-                    if self.sq_set_phys_addr.rdy() {
-                        self.sq_set_phys_addr.call(SQSetPhysAddrReq {
+                if idx < SQ_SZ && sq_meta[idx].valid {
+                    let m = sq_meta[idx];
+                    if tr.epoch == epoch[m.tid] {
+                        if self.sq_set_phys_addr.rdy() {
+                            self.sq_set_phys_addr.call(SQSetPhysAddrReq {
+                                idx,
+                                paddr: tr.paddr,
+                                fault: tr.fault,
+                                is_frag1,
+                            });
+                        }
+                    } else if tr.epoch >= m.req_epoch && tr.epoch < epoch[m.tid] {
+                        if self.translate_req.rdy() {
+                            sq_meta[idx].req_epoch = epoch[m.tid];
+                            let vctx = if self.csr_vm_read.rdy() {
+                                self.csr_vm_read.call(m.tid)
+                            } else {
+                                VM_CONTEXT_M_BARE
+                            };
+                            let cmd = if m.is_atomic { MMU_CMD_ATOM_W } else { MMU_CMD_ST };
+                            self.translate_req.call(pure::build_translate_req(
+                                tr.tag,
+                                m.vaddr,
+                                m.tid,
+                                cmd,
+                                m.size,
+                                epoch[m.tid],
+                                m.force_virt,
+                                &vctx,
+                            ));
+                        }
+                    }
+                }
+            } else if idx < LQ_SZ && lq_meta[idx].valid {
+                let m = lq_meta[idx];
+                if tr.epoch == epoch[m.tid] {
+                    if self.lq_set_phys_addr.rdy() {
+                        self.lq_set_phys_addr.call(LQSetPhysAddrReq {
                             idx,
                             paddr: tr.paddr,
                             fault: tr.fault,
                             is_frag1,
+                            l1_hit: tr.l1_hit,
                         });
                     }
-                }
-            } else if idx < LQ_SZ && lq_meta[idx].valid && tr.epoch == epoch[lq_meta[idx].tid] {
-                if self.lq_set_phys_addr.rdy() {
-                    self.lq_set_phys_addr.call(LQSetPhysAddrReq {
-                        idx,
-                        paddr: tr.paddr,
-                        fault: tr.fault,
-                        is_frag1,
-                        l1_hit: tr.l1_hit,
-                    });
+                } else if tr.epoch >= m.req_epoch && tr.epoch < epoch[m.tid] {
+                    if self.translate_req.rdy() {
+                        lq_meta[idx].req_epoch = epoch[m.tid];
+                        let vctx = if self.csr_vm_read.rdy() {
+                            self.csr_vm_read.call(m.tid)
+                        } else {
+                            VM_CONTEXT_M_BARE
+                        };
+                        let cmd = if m.is_atomic { MMU_CMD_ATOM_W } else { MMU_CMD_LD };
+                        self.translate_req.call(pure::build_translate_req(
+                            tr.tag,
+                            m.vaddr,
+                            m.tid,
+                            cmd,
+                            m.size,
+                            epoch[m.tid],
+                            m.force_virt,
+                            &vctx,
+                        ));
+                    }
                 }
             }
         }

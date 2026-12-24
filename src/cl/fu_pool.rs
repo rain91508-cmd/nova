@@ -215,7 +215,223 @@ pub mod pure {
         let mut new_csr_val: u64 = rs1;
         let mut fp_flags: u8 = 0;
 
-        // Core category execution.
+        // Core category execution (use Sail-generated phased ISA when mach_inst != 0).
+        let mut isa_handled = false;
+        if !fault_detect && inst.mach_inst != 0 {
+            let dec = crate::isa::pure::decode(inst.mach_inst, 1, true);
+            if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
+                match dec.category {
+                    crate::isa::pure::Category::CatIntAluRr => {
+                        match crate::isa::pure::compute_int_alu_rr(
+                            dec.tag,
+                            crate::isa::pure::IntAluRrOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatIntAluRi => {
+                        match crate::isa::pure::compute_int_alu_ri(
+                            dec.tag,
+                            crate::isa::pure::IntAluRiOperands {
+                                src_val_0: rs1,
+                                imm: dec.imm,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatLuiAuipc => {
+                        match crate::isa::pure::compute_lui_auipc(
+                            dec.tag,
+                            crate::isa::pure::LuiAuipcOperands {
+                                pc_val: inst.pc,
+                                imm: dec.imm,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatIntAluCmMv => {
+                        match crate::isa::pure::compute_int_alu_cm_mv(
+                            dec.tag,
+                            crate::isa::pure::IntAluCmMvOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatBranch => {
+                        b.is_branch = true;
+                        match crate::isa::pure::compute_branch(
+                            dec.tag,
+                            crate::isa::pure::BranchOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                pc_val: inst.pc,
+                                npc_val: inst.npc,
+                                imm: dec.imm,
+                                zca_enabled: inst.misa_c != 0,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                branch_taken = v.branch_taken;
+                                actual_target = v.new_npc;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatJumpJal => {
+                        b.is_branch = true;
+                        branch_taken = true;
+                        match crate::isa::pure::compute_jump_jal(
+                            dec.tag,
+                            crate::isa::pure::JumpJalOperands {
+                                pc_val: inst.pc,
+                                npc_val: inst.npc,
+                                imm: dec.imm,
+                                zca_enabled: inst.misa_c != 0,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                actual_target = v.new_npc;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatJumpJalr => {
+                        b.is_branch = true;
+                        branch_taken = true;
+                        match crate::isa::pure::compute_jump_jalr(
+                            dec.tag,
+                            crate::isa::pure::JumpJalrOperands {
+                                src_val_0: rs1,
+                                npc_val: inst.npc,
+                                imm: dec.imm,
+                                jvt: 0,
+                                zca_enabled: inst.misa_c != 0,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                actual_target = v.new_npc;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatJumpCj => {
+                        b.is_branch = true;
+                        branch_taken = true;
+                        match crate::isa::pure::compute_jump_cj(
+                            dec.tag,
+                            crate::isa::pure::JumpCjOperands {
+                                pc_val: inst.pc,
+                                imm: dec.imm,
+                                jvt: 0,
+                                zca_enabled: inst.misa_c != 0,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                actual_target = v.new_npc;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatJumpCjr => {
+                        b.is_branch = true;
+                        branch_taken = true;
+                        match crate::isa::pure::compute_jump_cjr(
+                            dec.tag,
+                            crate::isa::pure::JumpCjrOperands {
+                                src_val_0: rs1,
+                                zca_enabled: inst.misa_c != 0,
+                                word: inst.mach_inst,
+                            },
+                        ) {
+                            Ok(v) => {
+                                actual_target = v.new_npc;
+                            }
+                            Err(_) => {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatLsuIntLoad
+                    | crate::isa::pure::Category::CatLsuIntStore
+                    | crate::isa::pure::Category::CatLsuFloatLoad
+                    | crate::isa::pure::Category::CatLsuFloatStore => {
+                        eff_addr = rs1.wrapping_add(dec.imm);
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatSystemFence
+                    | crate::isa::pure::Category::CatSystemFenceI => {
+                        isa_handled = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !isa_handled {
         match inst.category {
             InstCategory::IntAluRr => {
                 rd_val = rs1.wrapping_add(rs2) as u128;
@@ -357,6 +573,7 @@ pub mod pure {
                 fault_type = FAULT_ILLEGAL_INSTRUCTION;
             }
             _ => {}
+        }
         }
 
         // 1. mstatus.FS == OFF illegal-instruction trap (FP ops + FP CSRs).
@@ -821,11 +1038,15 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
             while fu < nfus {
                 let mut slot = self.state_complete[c][fu];
                 if slot.bundle.valid {
+                    let was_already_squashed = slot.bundle.squashed;
                     if newly_squashed_complete[c][fu] {
                         slot.bundle.squashed = true;
                     }
                     fired[c][fu] = true;
                     let b = slot.bundle;
+                    let newly_sq_dealloc = newly_squashed_complete[c][fu]
+                        && !was_already_squashed
+                        && !pure::is_store_dealloc_at_issue(slot.uop_type);
 
                     if c != CLUSTER_MEM {
                         self.fu_complete.call(b);
@@ -837,6 +1058,9 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                                 self.sb_set_reg.call(b.wbinfo.dest_phys_reg[d]);
                                 d += 1;
                             }
+                        } else if newly_sq_dealloc {
+                            self.fu_real_complete
+                                .call((b.wbinfo.cluster_id, b.wbinfo.iq_local_id));
                         }
                     } else {
                         // Mem cluster ADR-0030 routing.
@@ -844,6 +1068,10 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                             MemUopType::Lda => {
                                 if b.squashed {
                                     // Q12-for-LDA: IQ slot freed via fast-path; never touches LSQ.
+                                    if newly_sq_dealloc {
+                                        self.fu_real_complete
+                                            .call((b.wbinfo.cluster_id, b.wbinfo.iq_local_id));
+                                    }
                                 } else if b.fault_detect {
                                     self.fu_complete.call(b);
                                     self.fu_real_complete
@@ -968,6 +1196,9 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                                         self.sb_set_reg.call(b.wbinfo.dest_phys_reg[d]);
                                         d += 1;
                                     }
+                                } else if newly_sq_dealloc {
+                                    self.fu_real_complete
+                                        .call((b.wbinfo.cluster_id, b.wbinfo.iq_local_id));
                                 }
                             }
                         }

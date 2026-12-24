@@ -67,7 +67,7 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         bind(
             &mut frontend.decode.borrow_mut().decode_to_rename,
             &control.rename,
-            RenameCL::<NT>::decode_from_ref(),
+            RenameCL::<NT, 16, 8, ROB_SZ>::decode_from_ref(),
         );
         {
             let mut f = frontend.fetch.borrow_mut();

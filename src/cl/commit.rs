@@ -464,13 +464,18 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 }
             }
             // --- Case C: SquashAfterPending (Phase 2) ---
+            // The serialize_after instruction already committed in Phase 1, so every
+            // remaining ROB entry is strictly younger and arch_map is already exact.
+            // Pass `rob_idx: None` / `trap_squash: true` so ROBCL uses
+            // `state_last_retired_alloc_no` (immune to full-ring tail wrap onto sq_ridx)
+            // and RenameCL restores directly from arch_map.
             else if status[tid] == COMMIT_STATUS_SQUASH_AFTER_PENDING {
                 if self.rob_squash.rdy() {
                     let _ = self.rob_squash.call(ROBSquashReq {
                         tid,
                         seqnum: sq_seq[tid],
                         bc_thread_exiting: false,
-                        rob_idx: Some(sq_ridx[tid]),
+                        rob_idx: None,
                         boundary_prev: false,
                     });
                 }
@@ -486,6 +491,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 }
                 pc[tid] = sq_pc[tid];
                 status[tid] = COMMIT_STATUS_ROB_SQUASHING;
+                out.trap_squash[tid] = true;
                 out.rename_squash[tid] = true;
                 out.fetch_squash[tid] = true;
                 out.fetch_icache_flush[tid] = true;
@@ -494,7 +500,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 out.squash_seqnum[tid] = sq_seq[tid];
                 out.squash_alloc_no[tid] = sq_ano[tid];
                 out.squash_tail_pos[tid] = head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
-                out.squash_instr_rob_idx[tid] = sq_ridx[tid] as i32;
+                out.squash_instr_rob_idx[tid] = -1;
                 out.squash_boundary_prev[tid] = false;
                 out.bac_commit[tid].squash = true;
                 out.bac_commit[tid].pc = sq_pc[tid];

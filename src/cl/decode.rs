@@ -188,7 +188,7 @@ pub mod pure {
                     let sub = mach.wrapping_shr(10) & 0x7;
                     return (sub == 0 || sub == 1, sub == 2 || sub == 3, false, false);
                 }
-                if cop == 1 || cop == 2 || cop == 3 || (cop == 4 && quad == 2) {
+                if cop == 1 || cop == 2 || cop == 3 {
                     return (true, false, false, false);
                 }
                 if cop == 5 || cop == 6 || cop == 7 {
@@ -329,28 +329,122 @@ pub mod pure {
         let mut num_dests = 0usize;
 
         if is_rvc {
-            let quad = mach & 0x3;
-            let cop = mach.wrapping_shr(13) & 0x7;
-            if quad == 1 && cop == 5 {
-                // C.J
-                opc = OPCLASS_DIRECT_BRANCH;
-                flags.is_branch = true;
-                flags.is_uncond_control = true;
-                flags.is_direct_control = true;
-            } else if quad == 1 && (cop == 6 || cop == 7) {
-                // C.BEQZ / C.BNEZ
-                opc = OPCLASS_COND_BRANCH;
-                flags.is_branch = true;
-                flags.is_cond_control = true;
-                flags.is_direct_control = true;
-                let rprime = ((mach.wrapping_shr(7) & 0x7) + 8) as usize;
-                src_regs[0] = RegId {
-                    reg_class: REG_CLASS_INT,
-                    index: rprime,
-                };
-                num_srcs = 1;
-            } else {
+            let dec = crate::isa::pure::decode(mach & 0xFFFF, 1, true);
+            if dec.status == crate::isa::pure::DecodeStatus::DecodeIllegal {
+                opc = OPCLASS_NO_OP;
+                if inst.fault == 0 {
+                    inst.fault = FAULT_ILLEGAL_INSTRUCTION;
+                    inst.fault_addr = (mach & 0xFFFF) as u64;
+                }
+            } else if dec.status == crate::isa::pure::DecodeStatus::DecodeNonAdmitted {
+                // C.NOP (0x0001) and RVC HINT encodings: legal no-op.
                 opc = OPCLASS_INT_ALU;
+            } else {
+                let d_rs1 = dec.rs1 as usize;
+                let d_rs2 = dec.rs2 as usize;
+                let d_rd = dec.rd as usize;
+                match dec.category {
+                    crate::isa::pure::Category::CatIntAluRi
+                    | crate::isa::pure::Category::CatIntAluCmMv => {
+                        opc = OPCLASS_INT_ALU;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs = 1;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                    crate::isa::pure::Category::CatLuiAuipc => {
+                        opc = OPCLASS_INT_ALU;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                    crate::isa::pure::Category::CatIntAluRr => {
+                        opc = if dec.tag == crate::isa::pure::Tag::TagCMul {
+                            OPCLASS_INT_MULT
+                        } else {
+                            OPCLASS_INT_ALU
+                        };
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        num_srcs = 2;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                    crate::isa::pure::Category::CatJumpCj => {
+                        opc = OPCLASS_DIRECT_BRANCH;
+                        flags.is_branch = true;
+                        flags.is_uncond_control = true;
+                        flags.is_direct_control = true;
+                    }
+                    crate::isa::pure::Category::CatJumpJal => {
+                        opc = OPCLASS_DIRECT_BRANCH;
+                        flags.is_branch = true;
+                        flags.is_uncond_control = true;
+                        flags.is_direct_control = true;
+                        flags.is_call = d_rd == 1 || d_rd == 5;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                    crate::isa::pure::Category::CatJumpCjr => {
+                        opc = OPCLASS_DIRECT_BRANCH;
+                        flags.is_branch = true;
+                        flags.is_uncond_control = true;
+                        flags.is_indirect_control = true;
+                        flags.is_return = d_rs1 == 1 || d_rs1 == 5;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs = 1;
+                    }
+                    crate::isa::pure::Category::CatJumpJalr => {
+                        opc = OPCLASS_DIRECT_BRANCH;
+                        flags.is_branch = true;
+                        flags.is_uncond_control = true;
+                        flags.is_indirect_control = true;
+                        flags.is_call = d_rd == 1 || d_rd == 5;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs = 1;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                    crate::isa::pure::Category::CatBranch => {
+                        opc = OPCLASS_COND_BRANCH;
+                        flags.is_branch = true;
+                        flags.is_cond_control = true;
+                        flags.is_direct_control = true;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs = 1;
+                    }
+                    crate::isa::pure::Category::CatLsuIntLoad => {
+                        opc = OPCLASS_MEM_READ;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs = 1;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                    crate::isa::pure::Category::CatLsuIntStore => {
+                        opc = OPCLASS_MEM_WRITE;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        num_srcs = 2;
+                    }
+                    crate::isa::pure::Category::CatLsuFloatLoad => {
+                        opc = OPCLASS_FLOAT_MEM_READ;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs = 1;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rd };
+                        num_dests = 1;
+                    }
+                    crate::isa::pure::Category::CatLsuFloatStore => {
+                        opc = OPCLASS_FLOAT_MEM_WRITE;
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs2 };
+                        num_srcs = 2;
+                    }
+                    crate::isa::pure::Category::CatSystemPriv => {
+                        opc = OPCLASS_IPR_ACCESS;
+                    }
+                    _ => {
+                        opc = OPCLASS_INT_ALU;
+                    }
+                }
             }
         } else {
             match opcode {
@@ -1071,16 +1165,10 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             s_i += 1;
         }
 
-        let mut dr_req = DecodeToRenameReq::<W> {
-            valid: [false; W],
-            insts: [DYN_INST_DR_EMPTY; W],
-            size: 0,
-        };
-
         if let Some(sel) = selected_tid {
             let mut count = 0usize;
             let mut step = 0;
-            while step < W && count < W && pb_count[sel] > 0 {
+            while step < W && count < W && pb_count[sel] > 0 && dr_count[sel] < DR_CAP {
                 let idx = pb_head[sel];
                 let raw_inst = pb_data[sel][idx];
                 pb_head[sel] = pb_head[sel].wrapping_add(1) % PB_CAP;
@@ -1171,9 +1259,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         dr_data[sel][tail] = dr_inst;
                         dr_count[sel] = dr_count[sel].wrapping_add(1);
                     }
-                    dr_req.insts[count] = dr_inst;
-                    dr_req.valid[count] = true;
-                    count = count.wrapping_add(1);
                     break;
                 }
 
@@ -1215,13 +1300,14 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
 
                 // True-NOP elimination & push to DR buffer.
                 let is_true_nop = pure::is_true_nop(&inst);
-                let dr_inst = pure::convert_to_dr(&inst);
+                let mut dr_inst = pure::convert_to_dr(&inst);
+                if is_true_nop {
+                    dr_inst.is_nop = true;
+                }
                 if dr_count[sel] < DR_CAP {
                     let tail = dr_head[sel].wrapping_add(dr_count[sel]) % DR_CAP;
                     dr_data[sel][tail] = dr_inst;
                     dr_count[sel] = dr_count[sel].wrapping_add(1);
-                    dr_req.insts[count] = dr_inst;
-                    dr_req.valid[count] = !is_true_nop;
                     count = count.wrapping_add(1);
                     next_wrote_to_tb = true;
                     if is_true_nop || inst.fault != 0 {
@@ -1241,7 +1327,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     break;
                 }
             }
-            dr_req.size = count;
         }
 
         // Pull-model drain thread selection (Spec Change 7).
@@ -1249,9 +1334,14 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             let mut di = 0;
             while di < NT {
                 let tid = next_rr_ptr.wrapping_add(di) % NT;
+                let pb_reserve = if self.pending_fetch_req.valid() {
+                    W.wrapping_mul(2)
+                } else {
+                    W
+                };
                 if self.fetch_tid_not_empty.call(tid)
-                    && pb_count[tid] < PB_CAP
-                    && dr_count[tid] < DR_CAP
+                    && pb_count[tid].wrapping_add(pb_reserve) <= PB_CAP
+                    && dr_count[tid].wrapping_add(W) <= DR_CAP
                     && !next_stalls_rename[tid]
                     && next_status[tid] != DECODE_SQUASHING
                 {
@@ -1296,18 +1386,40 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         }
 
         // ---- Phase 5: Caller dispatch ----
-        if dr_req.size > 0 && self.decode_to_rename.rdy() {
-            let drain_tid = dr_req.insts[0].tid;
-            let drain_cnt = dr_req.size;
-            self.decode_to_rename.call(dr_req);
-            if drain_tid < NT {
-                let actual = if drain_cnt < dr_count[drain_tid] {
-                    drain_cnt
-                } else {
-                    dr_count[drain_tid]
+        if self.decode_to_rename.rdy() {
+            let mut drain_tid_opt: Option<usize> = None;
+            let mut di = 0;
+            while di < NT {
+                let t = start.wrapping_add(di) % NT;
+                if dr_count[t] > 0 && !next_stalls_rename[t] && next_status[t] != DECODE_SQUASHING {
+                    drain_tid_opt = Some(t);
+                    break;
+                }
+                di += 1;
+            }
+            if let Some(drain_tid) = drain_tid_opt {
+                let mut send_req = DecodeToRenameReq::<W> {
+                    valid: [false; W],
+                    insts: [DYN_INST_DR_EMPTY; W],
+                    size: 0,
                 };
-                dr_head[drain_tid] = dr_head[drain_tid].wrapping_add(actual) % DR_CAP;
-                dr_count[drain_tid] = dr_count[drain_tid].wrapping_sub(actual);
+                let n = if dr_count[drain_tid] < W {
+                    dr_count[drain_tid]
+                } else {
+                    W
+                };
+                let mut k = 0;
+                while k < n {
+                    let idx = dr_head[drain_tid].wrapping_add(k) % DR_CAP;
+                    let inst = dr_data[drain_tid][idx];
+                    send_req.insts[k] = inst;
+                    send_req.valid[k] = !inst.is_nop;
+                    k += 1;
+                }
+                send_req.size = n;
+                self.decode_to_rename.call(send_req);
+                dr_head[drain_tid] = dr_head[drain_tid].wrapping_add(n) % DR_CAP;
+                dr_count[drain_tid] = dr_count[drain_tid].wrapping_sub(n);
             }
         }
         if squash_req.valid && self.decode_squash_to_fetch.rdy() {
