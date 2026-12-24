@@ -1,20 +1,516 @@
-//! Upstream RISC-V Sail co-simulation support for `O3CoreBareMetalTb` (Nova).
+//! Upstream RISC-V Sail lockstep co-simulation for Nova's `O3CoreBareMetalTb`
+//! (ADR 0013 parity with PyMTL3 `tools/cosim/cosim.py` + `cosim_cl_readout.py`).
 //!
-//! Uses an unmodified upstream `riscv-isa-sail` RV64 simulator (e.g.
-//! `sail_riscv_sim` / `riscv_sim_RV64`, NOT the codegen-fork pyisa) to parse
-//! commit events and compare them against Nova's retired instructions.
+//! Design invariants:
+//! - **Zero new caller/callee interfaces (D13/D14):** All DUT state is read
+//!   between ticks via testbench `.borrow()` on existing `CompHandle`s
+//!   (`ROBCL`, `CommitCL`, `PhysRegFile`, `CSRFile`, `BareMetalAgentCL`).
+//!   No CL component is modified and the derived Ratchet schedule is untouched.
+//! - **Original upstream RISC-V Sail only:** `validate_upstream_sail_bin()`
+//!   rejects paths inside Nova's in-tree codegen Sail fork (`nova/sail`,
+//!   `tools/sail-rust`).
+//! - **Full comparison pipeline:**
+//!   1. Pre-tick `capture_retire_window()` (N-wide batch commit safe)
+//!   2. D11/D12 true-NOP absorption (`adr0012_nop_eligible`)
+//!   3. PC / `mask_encoding` / `insn_len` / fetch-fault suppression / `priv` (M2)
+//!   4. D8 trap composite (`trapped`, `cause`, `tval`, `tval2`, `tinst`, no dests)
+//!   5. D1/D10 raw 64-bit Int + FP register writes, M5 `x0` guard, D19 SC check,
+//!      M14 counter-CSR read taint propagation
+//!   6. D9 CSR write-set compare with M1 counter exclusion, M2 priv drop,
+//!      M3 3-view `fflags`/`frm`/`fcsr` reconciliation, P19 R-A `sstatus`/`sie`/`sip`
+//!      alias views, and M11 one-sided committed-state settlement
+//!   7. D3/D16/D17 ordered store byte-lane stream with bounded skew window and
+//!      magic `exit_addr` cell exclusion
+//!   8. Termination bound check (`term_bound`) and structured mismatch report.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_WRITE_KEYS};
+use crate::cl::rob;
+use crate::cl::types::{
+    COMMIT_STATUS_TRAP_PENDING, REG_CLASS_FFLAGS, REG_CLASS_FLOAT, REG_CLASS_INT,
+};
 use crate::tb::bare_metal_tb::{BareMetalConfig, O3CoreBareMetalTb};
+
+// ---------------------------------------------------------------------------
+// Architectural constants & view helpers (M1 / M2 / M3 / P19 / D8 / D16)
+// ---------------------------------------------------------------------------
+
+pub const CSR_FFLAGS: u32 = 0x001;
+pub const CSR_FRM: u32 = 0x002;
+pub const CSR_FCSR: u32 = 0x003;
+pub const CSR_SSTATUS: u32 = 0x100;
+pub const CSR_SIE: u32 = 0x104;
+pub const CSR_SIP: u32 = 0x144;
+pub const CSR_MSTATUS: u32 = 0x300;
+pub const CSR_MIDELEG: u32 = 0x303;
+pub const CSR_MIE: u32 = 0x304;
+pub const CSR_MIP: u32 = 0x344;
+
+const SSTATUS_VIEW_MASK: u64 = 0x8000_0003_000D_E122;
+const PA32_MASK: u64 = 0xFFFF_FFFF;
+
+/// D16/D17 physical address normalization (matches `O3CoreBareMetalTb::norm_addr`).
+pub fn norm_pa(addr: u64) -> u64 {
+    addr & PA32_MASK
+}
+
+/// Mask raw 32-bit fetch word to actual instruction length (16-bit RVC vs 32-bit).
+pub fn mask_encoding(inst_word: u32, inst_size: u8) -> u32 {
+    if inst_size == 2 {
+        inst_word & 0xFFFF
+    } else {
+        inst_word
+    }
+}
+
+/// P25: map internal `FaultInfo::fault_code` sentinels to architectural `mcause`.
+pub fn arch_trap_cause(fault_code: u64) -> u64 {
+    match fault_code {
+        0x100 => 0,    // FAULT_TYPE_MISALIGNED_FETCH sentinel
+        0xFF => 0x13,  // MCE noCapableFU sentinel
+        other => other,
+    }
+}
+
+/// Fetch-side faults have no architectural instruction encoding (`insn_len == 0`).
+pub fn is_fetch_fault_code(fault_code: u64) -> bool {
+    matches!(fault_code, 0x001 | 0x00C | 0x014 | 0x100)
+}
+
+/// M1 / D9: timing & counter CSRs excluded on both sides.
+pub fn is_counter_csr(csr_num: u32) -> bool {
+    matches!(
+        csr_num,
+        0xC00..=0xC1F | 0xB00..=0xB1F | 0xB80 | 0xB82
+    )
+}
+
+/// P19 R-A: `sstatus` read view derived from `mstatus` (XS hard-wired 0, SD derived from FS).
+pub fn sstatus_read_view(mstatus_val: u64) -> u64 {
+    let mut v = mstatus_val & SSTATUS_VIEW_MASK;
+    v &= !0x18000; // XS = 0
+    v &= !(1u64 << 63); // SD derived
+    if (v & 0x6000) == 0x6000 {
+        v |= 1u64 << 63;
+    }
+    v
+}
+
+/// Normalize one side of a derived-view CSR compare (M3 / P19).
+pub fn view_value(csr_num: u32, val: u64) -> u64 {
+    match csr_num {
+        CSR_FFLAGS => val & 0x1F,
+        CSR_FRM => val & 0x07,
+        CSR_FCSR => val & 0xFF,
+        CSR_SSTATUS => sstatus_read_view(val),
+        CSR_SIE | CSR_SIP => val & 0x222,
+        _ => val,
+    }
+}
+
+/// D11/D12: ADR-0012 true-NOP elimination predicate.
+pub fn adr0012_nop_eligible(insn_bits: u32, insn_len: u8) -> bool {
+    if insn_len == 4 {
+        let op = insn_bits & 0x7F;
+        let rd = (insn_bits >> 7) & 0x1F;
+        // IntAlu / IntMult / IntDiv / LUI / AUIPC classes with rd == x0.
+        let is_alu_op = matches!(op, 0x13 | 0x1B | 0x33 | 0x3B | 0x37 | 0x17);
+        return is_alu_op && rd == 0;
+    }
+    if insn_len == 2 {
+        let rd = (insn_bits >> 7) & 0x1F;
+        if rd != 0 {
+            return false;
+        }
+        // c.addi (0x0001), c.addiw (0x2001), c.li (0x4001), c.lui (0x6001)
+        if matches!(insn_bits & 0xE003, 0x0001 | 0x2001 | 0x4001 | 0x6001) {
+            return true;
+        }
+        // c.mv (0x8002), c.add (0x9002) with rd==0 and rs2!=0 (excluding c.jr/c.jalr)
+        if matches!(insn_bits & 0xF003, 0x8002 | 0x9002) {
+            return (insn_bits & 0x007C) != 0;
+        }
+        return false;
+    }
+    false
+}
+
+/// M14: return destination `rd` if this instruction reads a counter CSR.
+pub fn counter_read_rd(enc: u32, insn_len: u8) -> Option<u32> {
+    if insn_len != 4 || (enc & 0x7F) != 0x73 {
+        return None;
+    }
+    let funct3 = (enc >> 12) & 0x7;
+    if !matches!(funct3, 1 | 2 | 3 | 5 | 6 | 7) {
+        return None;
+    }
+    let csr = (enc >> 20) & 0xFFF;
+    if !is_counter_csr(csr) {
+        return None;
+    }
+    Some((enc >> 7) & 0x1F)
+}
+
+/// M14: integer source registers whose values feed an integer ALU result.
+pub fn int_value_sources(enc: u32, insn_len: u8) -> [Option<u32>; 2] {
+    if insn_len == 4 {
+        let op = enc & 0x7F;
+        let rs1 = (enc >> 15) & 0x1F;
+        let rs2 = (enc >> 20) & 0x1F;
+        return match op {
+            0x13 | 0x1B => [Some(rs1), None],
+            0x33 | 0x3B => [Some(rs1), Some(rs2)],
+            _ => [None, None],
+        };
+    }
+    if insn_len == 2 {
+        let quad = enc & 0x3;
+        let funct3 = (enc >> 13) & 0x7;
+        let rd_rs1 = (enc >> 7) & 0x1F;
+        let rs2 = (enc >> 2) & 0x1F;
+        let rs1_p = 8 + ((enc >> 7) & 0x7);
+        let rs2_p = 8 + ((enc >> 2) & 0x7);
+        return match (quad, funct3) {
+            (1, 0) | (1, 1) => [Some(rd_rs1), None], // c.addi / c.addiw
+            (1, 4) => {
+                let sub = (enc >> 10) & 0x3;
+                if sub == 3 {
+                    [Some(rs1_p), Some(rs2_p)]
+                } else {
+                    [Some(rs1_p), None]
+                }
+            }
+            (2, 0) => [Some(rd_rs1), None], // c.slli
+            (2, 4) if rs2 != 0 => {
+                if ((enc >> 12) & 1) == 0 {
+                    [Some(rs2), None] // c.mv
+                } else {
+                    [Some(rd_rs1), Some(rs2)] // c.add
+                }
+            }
+            _ => [None, None],
+        };
+    }
+    [None, None]
+}
+
+// ---------------------------------------------------------------------------
+// CL-side Readout (Zero-perturbation `.borrow()` snapshots — no new interfaces)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CLRegWrite {
+    pub reg_class: usize, // REG_CLASS_INT (0) or REG_CLASS_FLOAT (1)
+    pub arch_num: u32,
+    pub value: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CLCsrWrite {
+    pub csr_num: u32,
+    pub value: u64,
+    pub source: &'static str, // "misc_dest", "entry_fflags", "trap_update", "alias_view"
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CLStoreKind {
+    Store,
+    CboZero,
+    CboHint,
+    Exit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CLStoreEvent {
+    pub seq: usize,
+    pub pa_norm: u64,
+    pub size: usize,
+    pub data: u64,
+    pub kind: CLStoreKind,
+}
+
+/// Pre-tick snapshot of one live ROB entry (keyed by `seqnum`).
+#[derive(Clone, Debug)]
+pub struct CLHeadSnapshot {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub pc: u64,
+    pub inst_size: u8,
+    pub inst_word: u32,
+    pub is_squashed: bool,
+    pub is_store: bool,
+    pub is_load: bool,
+    pub is_lr: bool,
+    pub is_sc: bool,
+    pub is_atomic: bool,
+    pub priv_level: u8,
+    pub fault_valid: bool,
+    pub fault_code: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub reg_writes: Vec<CLRegWrite>,
+    pub misc_csr_writes: Vec<CLCsrWrite>,
+    pub trap_csr_writes: Vec<CLCsrWrite>,
+    pub has_fflags_dest: bool,
+    pub dest_fflags_val: u8,
+}
+
+/// Post-tick architectural commit record assembled from a `CLHeadSnapshot`.
+#[derive(Clone, Debug)]
+pub struct CLCommitRecord {
+    pub seqnum: u64,
+    pub pc: u64,
+    pub inst_word: u32,
+    pub encoding: u32,
+    pub insn_len: u8,
+    pub priv_level: u8,
+    pub trapped: bool,
+    pub cause: u64,
+    pub tval: u64,
+    pub tval2: u64,
+    pub tinst: u64,
+    pub is_sc: bool,
+    pub reg_writes: Vec<CLRegWrite>,
+    pub csr_writes: Vec<CLCsrWrite>,
+    pub fflags: Option<u8>,
+}
+
+/// Pre-tick snapshot of EVERY live ROB entry for `tid`, keyed by `seqnum`.
+/// Pure `.borrow()` read — zero new caller/callee interfaces.
+pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64, CLHeadSnapshot> {
+    let mut window = BTreeMap::new();
+    let rob_ref = tb.core.control.rob.borrow();
+    let prf_ref = tb.core.iew.prf.borrow();
+    let csr_ref = tb.core.iew.csr_file.borrow();
+
+    let count = rob_ref.state_count[tid];
+    if count == 0 {
+        return window;
+    }
+    let head_ptr = rob_ref.state_head_ptr[tid];
+    let max_e = rob_ref.state_max_entries[tid].max(1);
+    let rob_sz = rob_ref.state_rob_entries.len();
+    let fault_slot = rob_ref.state_fault_info[tid];
+    let priv_pre = (csr_ref.read(0, tid, MISCREG_PRV_KEY) & 0x3) as u8;
+
+    for i in 0..count {
+        let lp = (head_ptr + i) % max_e;
+        let pi = rob::pure::phys_index(rob_ref.policy, rob_sz, rob_ref.partition_size, tid, lp);
+        if pi >= rob_sz {
+            continue;
+        }
+        let e = rob_ref.state_rob_entries[pi];
+        if e.seqnum == 0 || window.contains_key(&e.seqnum) {
+            continue;
+        }
+
+        let mut reg_writes = Vec::new();
+        let mut has_fflags_dest = false;
+        let mut fflags_val = e.dest_fflags_val;
+
+        for d in 0..e.num_dests.min(e.flat_dest_reg.len()) {
+            let fr = e.flat_dest_reg[d];
+            let pr = e.phys_dest_reg[d];
+            if fr.reg_class == REG_CLASS_FFLAGS {
+                has_fflags_dest = true;
+                fflags_val = csr_ref.fflags_read(0, pr.flat_index);
+                continue;
+            }
+            if fr.reg_class == REG_CLASS_INT || fr.reg_class == REG_CLASS_FLOAT {
+                let val = prf_ref.read_reg(0, pr) as u64;
+                reg_writes.push(CLRegWrite {
+                    reg_class: fr.reg_class,
+                    arch_num: fr.index as u32,
+                    value: val,
+                });
+            }
+        }
+
+        let mut misc_csr_writes = Vec::new();
+        for m in 0..e.num_misc_dests.min(e.dest_misc_reg_idx.len()) {
+            misc_csr_writes.push(CLCsrWrite {
+                csr_num: e.dest_misc_reg_idx[m] as u32,
+                value: e.dest_misc_reg_val[m],
+                source: "misc_dest",
+            });
+        }
+
+        let mut trap_csr_writes = Vec::new();
+        if let Some(tu) = e.trap_updates {
+            for k in 0..TRAP_WRITE_KEYS.len() {
+                if tu.present[k] {
+                    trap_csr_writes.push(CLCsrWrite {
+                        csr_num: TRAP_WRITE_KEYS[k],
+                        value: tu.values[k],
+                        source: "trap_update",
+                    });
+                }
+            }
+        }
+
+        // Merge head-slot fault info if this is the head entry (mirrors `rob_read_head`).
+        let mut fault = e.fault;
+        if i == 0 && fault_slot.fault.fault_valid && fault_slot.rob_idx == e.rob_idx {
+            fault = fault_slot.fault;
+            if let Some(tu) = fault_slot.trap_updates {
+                trap_csr_writes.clear();
+                for k in 0..TRAP_WRITE_KEYS.len() {
+                    if tu.present[k] {
+                        trap_csr_writes.push(CLCsrWrite {
+                            csr_num: TRAP_WRITE_KEYS[k],
+                            value: tu.values[k],
+                            source: "trap_update",
+                        });
+                    }
+                }
+            }
+        }
+
+        window.insert(
+            e.seqnum,
+            CLHeadSnapshot {
+                tid,
+                seqnum: e.seqnum,
+                rob_idx: e.rob_idx,
+                pc: e.pc,
+                inst_size: e.inst_size,
+                inst_word: e.inst_word,
+                is_squashed: e.is_squashed,
+                is_store: e.is_store,
+                is_load: e.is_load,
+                is_lr: e.is_lr,
+                is_sc: e.is_sc,
+                is_atomic: e.is_atomic,
+                priv_level: priv_pre,
+                fault_valid: fault.fault_valid,
+                fault_code: fault.fault_code as u64,
+                fault_addr: fault.fault_addr,
+                fault_addr2: fault.fault_addr2,
+                fault_inst: fault.fault_inst,
+                reg_writes,
+                misc_csr_writes,
+                trap_csr_writes,
+                has_fflags_dest,
+                dest_fflags_val: fflags_val,
+            },
+        );
+    }
+    window
+}
+
+/// Convert a retired `CLHeadSnapshot` into a `CLCommitRecord`.
+pub fn build_cl_commit_record(snap: &CLHeadSnapshot, trapped: bool) -> CLCommitRecord {
+    let fetch_fault = trapped && is_fetch_fault_code(snap.fault_code);
+    let insn_len = if fetch_fault { 0 } else { snap.inst_size };
+    let encoding = if fetch_fault {
+        0
+    } else {
+        mask_encoding(snap.inst_word, snap.inst_size)
+    };
+
+    let mut csr_writes = Vec::new();
+    if trapped {
+        csr_writes.extend(snap.trap_csr_writes.iter().cloned());
+    } else {
+        csr_writes.extend(snap.misc_csr_writes.iter().cloned());
+        csr_writes.extend(snap.trap_csr_writes.iter().cloned());
+    }
+
+    let reg_writes = if trapped {
+        // Trapping instruction's allocated dests were not written; if a real
+        // premature publish happened it would be caught by D8 assertions.
+        Vec::new()
+    } else {
+        snap.reg_writes.clone()
+    };
+
+    let fflags = if !trapped && snap.has_fflags_dest {
+        Some(snap.dest_fflags_val)
+    } else {
+        None
+    };
+
+    CLCommitRecord {
+        seqnum: snap.seqnum,
+        pc: snap.pc,
+        inst_word: snap.inst_word,
+        encoding,
+        insn_len,
+        priv_level: snap.priv_level,
+        trapped,
+        cause: if trapped {
+            arch_trap_cause(snap.fault_code)
+        } else {
+            0
+        },
+        tval: if trapped { snap.fault_addr } else { 0 },
+        tval2: if trapped { snap.fault_addr2 } else { 0 },
+        tinst: if trapped { snap.fault_inst } else { 0 },
+        is_sc: snap.is_sc,
+        reg_writes,
+        csr_writes,
+        fflags,
+    }
+}
+
+/// Drain D-Cache store writebacks emitted on the tick that just finished.
+/// Pure `.borrow()` read on `tb.agent` — zero new interfaces.
+pub fn drain_cl_store_events(
+    tb: &O3CoreBareMetalTb,
+    next_store_seq: &mut usize,
+) -> Vec<CLStoreEvent> {
+    let ag = tb.agent.borrow();
+    let len = ag.st_st_len.min(ag.st_st_reqs.len());
+    let exit_norm = norm_pa(tb.cfg.exit_addr);
+    let mut out = Vec::with_capacity(len);
+    for req in &ag.st_st_reqs[..len] {
+        let pa = norm_pa(req.phys_addr);
+        let (kind, pa_out, size, data) = if pa == exit_norm {
+            (CLStoreKind::Exit, pa, req.size as usize, req.data)
+        } else if req.cbo_type == 4 {
+            let sz = (req.size as usize).max(1);
+            let blk = pa & !((sz as u64).wrapping_sub(1));
+            (CLStoreKind::CboZero, blk, sz, 0)
+        } else if req.cbo_type >= 1 && req.cbo_type <= 3 {
+            (CLStoreKind::CboHint, pa, req.size as usize, req.data)
+        } else {
+            (CLStoreKind::Store, pa, req.size as usize, req.data)
+        };
+        let seq = *next_store_seq;
+        *next_store_seq += 1;
+        out.push(CLStoreEvent {
+            seq,
+            pa_norm: pa_out,
+            size,
+            data,
+            kind,
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Upstream RISC-V Sail Golden Model Interface & Trace Parser
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SailRegWrite {
     pub kind: u8, // 0 = int, 1 = fp
     pub reg: u32,
+    pub val: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SailCsrWrite {
+    pub csr_num: u32,
     pub val: u64,
 }
 
@@ -28,21 +524,135 @@ pub struct SailMemWrite {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SailCommitEvent {
     pub pc: u64,
+    pub next_pc: Option<u64>,
     pub insn: u32,
+    pub insn_len: u8,
     pub priv_level: u8,
     pub trapped: bool,
     pub cause: u64,
     pub tval: u64,
+    pub tval2: u64,
+    pub tinst: u64,
     pub reg_writes: Vec<SailRegWrite>,
+    pub csr_writes: Vec<SailCsrWrite>,
     pub mem_writes: Vec<SailMemWrite>,
+}
+
+/// Pluggable golden reference interface for unmodified upstream RISC-V Sail.
+pub trait SailGolden {
+    fn step_one(&mut self) -> Option<SailCommitEvent>;
+    fn read_csr(&self, _csr_num: u32) -> Option<u64> {
+        None
+    }
+    fn read_xreg(&self, _reg: u32) -> Option<u64> {
+        None
+    }
+    fn is_halted(&self) -> bool {
+        false
+    }
+}
+
+/// Trace-backed golden session over pre-recorded or freshly executed upstream Sail output.
+pub struct TraceSailGolden {
+    events: Vec<SailCommitEvent>,
+    cursor: usize,
+    csr_shadow: BTreeMap<u32, u64>,
+    xreg_shadow: [Option<u64>; 32],
+}
+
+impl TraceSailGolden {
+    pub fn new(events: Vec<SailCommitEvent>) -> Self {
+        Self {
+            events,
+            cursor: 0,
+            csr_shadow: BTreeMap::new(),
+            xreg_shadow: [None; 32],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub fn seed_csr(&mut self, csr_num: u32, val: u64) {
+        self.csr_shadow.insert(csr_num, val);
+    }
+}
+
+impl SailGolden for TraceSailGolden {
+    fn step_one(&mut self) -> Option<SailCommitEvent> {
+        if self.cursor >= self.events.len() {
+            return None;
+        }
+        let ev = self.events[self.cursor].clone();
+        self.cursor += 1;
+        for rw in &ev.reg_writes {
+            if rw.kind == 0 && (rw.reg as usize) < 32 {
+                self.xreg_shadow[rw.reg as usize] = Some(rw.val);
+            }
+        }
+        for cw in &ev.csr_writes {
+            self.csr_shadow.insert(cw.csr_num, cw.val);
+        }
+        Some(ev)
+    }
+
+    fn read_csr(&self, csr_num: u32) -> Option<u64> {
+        self.csr_shadow.get(&csr_num).copied()
+    }
+
+    fn read_xreg(&self, reg: u32) -> Option<u64> {
+        if (reg as usize) < 32 {
+            self.xreg_shadow[reg as usize]
+        } else {
+            None
+        }
+    }
+
+    fn is_halted(&self) -> bool {
+        self.cursor >= self.events.len()
+    }
+}
+
+/// Guard against accidentally invoking Nova's in-tree codegen Sail fork.
+pub fn validate_upstream_sail_bin(path: &Path) -> Result<(), String> {
+    let s = path.to_string_lossy();
+    if s.contains("/nova/sail")
+        || s.contains("/tools/sail-rust")
+        || s.contains("pyisa")
+    {
+        return Err(format!(
+            "refusing codegen-fork Sail path for cosim (must use original upstream riscv-sail): {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Config, Diff & Result Types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CosimVerdict {
+    Green,
+    Mismatch,
+    Error,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CosimMismatch {
     pub step_index: usize,
-    pub field: &'static str,
+    pub cycle: u64,
+    pub pc: u64,
+    pub field: String,
     pub nova_val: String,
     pub sail_val: String,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +662,13 @@ pub struct SailCosimConfig {
     pub trace_output: Option<PathBuf>,
     pub extra_args: Vec<String>,
     pub strict_insn: bool,
+    pub strict_priv: bool,
+    pub strict_csr: bool,
     pub strict_mem_writes: bool,
+    pub skew_window: usize,
+    pub term_bound: usize,
+    pub max_absorb: usize,
+    pub max_report: usize,
 }
 
 impl SailCosimConfig {
@@ -64,19 +680,43 @@ impl SailCosimConfig {
             trace_output: None,
             extra_args: Vec::new(),
             strict_insn: false,
+            strict_priv: true,
+            strict_csr: true,
             strict_mem_writes: true,
+            skew_window: 64,
+            term_bound: 32,
+            max_absorb: 16,
+            max_report: 16,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct SailCosimResult {
+    pub verdict: CosimVerdict,
     pub events_loaded: usize,
     pub compared_steps: usize,
+    pub sail_steps: usize,
+    pub nop_absorbed: usize,
+    pub traps_compared: usize,
+    pub int_writes_compared: usize,
+    pub fp_writes_compared: usize,
+    pub csr_entries_compared: usize,
+    pub lanes_matched: usize,
+    pub sc_compared: usize,
+    pub sc_agree: usize,
+    pub sc_mismatch: usize,
+    pub m11_excused: usize,
+    pub m14_excused: usize,
     pub halted: bool,
     pub exit_code: Option<u64>,
     pub mismatches: Vec<CosimMismatch>,
+    pub report: String,
 }
+
+// ---------------------------------------------------------------------------
+// Trace Parsing (JSONL + Upstream Sail Text Log)
+// ---------------------------------------------------------------------------
 
 fn parse_u64_flex(s: &str) -> Option<u64> {
     let t = s.trim().trim_matches('"');
@@ -113,7 +753,17 @@ fn extract_json_bool(line: &str, key: &str) -> bool {
     false
 }
 
-/// Parse a single JSONL or text commit trace line from upstream Sail.
+fn infer_insn_len(insn: u32) -> u8 {
+    if insn == 0 {
+        4
+    } else if (insn & 0x3) != 0x3 {
+        2
+    } else {
+        4
+    }
+}
+
+/// Parse a single JSONL or upstream Sail text commit trace line.
 pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
     let s = line.trim();
     if s.is_empty() {
@@ -121,20 +771,33 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
     }
     if s.starts_with('{') {
         let pc = extract_json_u64(s, "pc")?;
+        let next_pc = extract_json_u64(s, "next_pc");
         let insn = extract_json_u64(s, "insn")
             .or_else(|| extract_json_u64(s, "inst"))
             .unwrap_or(0) as u32;
-        let priv_level = extract_json_u64(s, "priv").unwrap_or(3) as u8;
         let trapped = extract_json_bool(s, "trapped");
+        let insn_len = extract_json_u64(s, "insn_len")
+            .map(|v| v as u8)
+            .unwrap_or_else(|| if trapped && insn == 0 { 0 } else { infer_insn_len(insn) });
+        let priv_level = extract_json_u64(s, "priv").unwrap_or(3) as u8;
         let cause = extract_json_u64(s, "cause").unwrap_or(0);
         let tval = extract_json_u64(s, "tval").unwrap_or(0);
+        let tval2 = extract_json_u64(s, "tval2").unwrap_or(0);
+        let tinst = extract_json_u64(s, "tinst").unwrap_or(0);
 
         let mut reg_writes = Vec::new();
         if let Some(idx) = s.find("\"reg_writes\"") {
-            let sub = &s[idx..];
+            let arr_rest = &s[idx..];
+            let arr_end = arr_rest.find(']').unwrap_or(arr_rest.len());
+            let sub = &arr_rest[..arr_end];
             let mut pos = 0;
-            while let Some(r_off) = sub[pos..].find("\"reg\"") {
-                let r_slice = &sub[pos + r_off..];
+            while let Some(r_off) = sub[pos..].find('{') {
+                let obj_start = pos + r_off;
+                let obj_end = sub[obj_start..]
+                    .find('}')
+                    .map(|e| obj_start + e + 1)
+                    .unwrap_or(sub.len());
+                let r_slice = &sub[obj_start..obj_end];
                 if let Some(reg) = extract_json_u64(r_slice, "reg") {
                     let kind = extract_json_u64(r_slice, "kind").unwrap_or(0) as u8;
                     let val = extract_json_u64(r_slice, "val").unwrap_or(0);
@@ -144,40 +807,78 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
                         val,
                     });
                 }
-                pos += r_off + 5;
+                pos = obj_end;
+            }
+        }
+
+        let mut csr_writes = Vec::new();
+        if let Some(idx) = s.find("\"csr_writes\"") {
+            let arr_rest = &s[idx..];
+            let arr_end = arr_rest.find(']').unwrap_or(arr_rest.len());
+            let sub = &arr_rest[..arr_end];
+            let mut pos = 0;
+            while let Some(c_off) = sub[pos..].find('{') {
+                let obj_start = pos + c_off;
+                let obj_end = sub[obj_start..]
+                    .find('}')
+                    .map(|e| obj_start + e + 1)
+                    .unwrap_or(sub.len());
+                let c_slice = &sub[obj_start..obj_end];
+                if let Some(csr) = extract_json_u64(c_slice, "csr") {
+                    let val = extract_json_u64(c_slice, "val").unwrap_or(0);
+                    csr_writes.push(SailCsrWrite {
+                        csr_num: csr as u32,
+                        val,
+                    });
+                }
+                pos = obj_end;
             }
         }
 
         let mut mem_writes = Vec::new();
         if let Some(idx) = s.find("\"mem_writes\"") {
-            let sub = &s[idx..];
+            let arr_rest = &s[idx..];
+            let arr_end = arr_rest.find(']').unwrap_or(arr_rest.len());
+            let sub = &arr_rest[..arr_end];
             let mut pos = 0;
-            while let Some(p_off) = sub[pos..].find("\"pa\"") {
-                let p_slice = &sub[pos + p_off..];
-                if let Some(pa) = extract_json_u64(p_slice, "pa") {
+            while let Some(m_off) = sub[pos..].find('{') {
+                let obj_start = pos + m_off;
+                let obj_end = sub[obj_start..]
+                    .find('}')
+                    .map(|e| obj_start + e + 1)
+                    .unwrap_or(sub.len());
+                let p_slice = &sub[obj_start..obj_end];
+                if let Some(pa) = extract_json_u64(p_slice, "pa")
+                    .or_else(|| extract_json_u64(p_slice, "addr"))
+                {
                     let size = extract_json_u64(p_slice, "size").unwrap_or(8) as usize;
                     let data = extract_json_u64(p_slice, "data")
                         .or_else(|| extract_json_u64(p_slice, "val"))
                         .unwrap_or(0);
                     mem_writes.push(SailMemWrite { pa, size, data });
                 }
-                pos += p_off + 4;
+                pos = obj_end;
             }
         }
 
         return Some(SailCommitEvent {
             pc,
+            next_pc,
             insn,
+            insn_len,
             priv_level,
             trapped,
             cause,
             tval,
+            tval2,
+            tinst,
             reg_writes,
+            csr_writes,
             mem_writes,
         });
     }
 
-    // Text fallback: e.g. "0x80000000: insn=0x00a00093 x1 <- 0xa mem[0x80002000](8B) <- 0x2a"
+    // Text format: e.g. "0x80000000: insn=0x00a00093 x1 <- 0xa f2 <- 0x3ff0000000000000 csr[0x300] <- 0x1800 mem[0x80002000](8B) <- 0x2a"
     let pc = if let Some(pos) = s.find("0x").or_else(|| s.find("0X")) {
         let end = s[pos..]
             .find(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X')
@@ -198,34 +899,62 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
     }
 
     let mut reg_writes = Vec::new();
-    let mut search_from = 0;
-    while let Some(rel) = s[search_from..].find("x") {
-        let abs = search_from + rel;
-        let digits_start = abs + 1;
-        let digits_end = s[digits_start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|i| digits_start + i)
-            .unwrap_or(s.len());
-        if digits_end > digits_start {
-            if let Ok(reg) = s[digits_start..digits_end].parse::<u32>() {
-                let rest = s[digits_end..].trim_start();
-                if let Some(after_arrow) = rest.strip_prefix("<-") {
-                    let val_str = after_arrow
+    for (prefix, kind) in [('x', 0u8), ('f', 1u8)] {
+        let mut search_from = 0;
+        while let Some(rel) = s[search_from..].find(prefix) {
+            let abs = search_from + rel;
+            let prev_ok = abs == 0
+                || s.as_bytes()[abs - 1].is_ascii_whitespace()
+                || s.as_bytes()[abs - 1] == b',';
+            let digits_start = abs + 1;
+            let digits_end = s[digits_start..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map(|i| digits_start + i)
+                .unwrap_or(s.len());
+            if prev_ok && digits_end > digits_start {
+                if let Ok(reg) = s[digits_start..digits_end].parse::<u32>() {
+                    let rest = s[digits_end..].trim_start();
+                    if let Some(after_arrow) = rest.strip_prefix("<-") {
+                        let val_str = after_arrow
+                            .trim_start()
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("");
+                        if let Some(val) = parse_u64_flex(val_str) {
+                            reg_writes.push(SailRegWrite { kind, reg, val });
+                        }
+                    }
+                }
+            }
+            search_from = digits_end.max(abs + 1);
+        }
+    }
+
+    let mut csr_writes = Vec::new();
+    let mut c_from = 0;
+    while let Some(rel) = s[c_from..].find("csr[") {
+        let abs = c_from + rel + 4;
+        if let Some(close) = s[abs..].find(']') {
+            if let Some(csr_num) = parse_u64_flex(&s[abs..abs + close]) {
+                let after = &s[abs + close + 1..];
+                if let Some(arrow) = after.find("<-") {
+                    let val_str = after[arrow + 2..]
                         .trim_start()
                         .split_whitespace()
                         .next()
                         .unwrap_or("");
                     if let Some(val) = parse_u64_flex(val_str) {
-                        reg_writes.push(SailRegWrite {
-                            kind: 0,
-                            reg,
+                        csr_writes.push(SailCsrWrite {
+                            csr_num: csr_num as u32,
                             val,
                         });
                     }
                 }
             }
+            c_from = abs + close + 1;
+        } else {
+            break;
         }
-        search_from = digits_end;
     }
 
     let mut mem_writes = Vec::new();
@@ -233,8 +962,7 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
     while let Some(rel) = s[m_from..].find("mem[") {
         let abs = m_from + rel + 4;
         if let Some(close) = s[abs..].find(']') {
-            let addr_str = &s[abs..abs + close];
-            if let Some(pa) = parse_u64_flex(addr_str) {
+            if let Some(pa) = parse_u64_flex(&s[abs..abs + close]) {
                 let after_bracket = &s[abs + close + 1..];
                 let mut size = 8usize;
                 let mut arrow_search = after_bracket;
@@ -268,12 +996,17 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
 
     Some(SailCommitEvent {
         pc,
+        next_pc: None,
         insn,
+        insn_len: infer_insn_len(insn),
         priv_level: 3,
         trapped: false,
         cause: 0,
         tval: 0,
+        tval2: 0,
+        tinst: 0,
         reg_writes,
+        csr_writes,
         mem_writes,
     })
 }
@@ -296,6 +1029,7 @@ pub fn run_upstream_sail_trace(
     elf_path: &Path,
     trace_path: &Path,
 ) -> Result<Vec<SailCommitEvent>, String> {
+    validate_upstream_sail_bin(&cfg.sail_bin)?;
     if !cfg.sail_bin.is_file() {
         return Err(format!(
             "upstream Sail simulator binary not found: {}",
@@ -325,6 +1059,830 @@ pub fn run_upstream_sail_trace(
     load_sail_trace(trace_path).map_err(|e| format!("failed to read Sail trace: {e}"))
 }
 
+// ---------------------------------------------------------------------------
+// Store Byte-Lane Stream (D3 / D16 / D17 / M7 / M8 / M10)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreLane {
+    pa: u64,
+    byte: u8,
+    commit_idx: usize,
+}
+
+fn tail_matches(a: &[StoreLane], ia: usize, b: &[StoreLane], ib: usize, n: usize) -> bool {
+    let avail = (a.len().saturating_sub(ia)).min(b.len().saturating_sub(ib));
+    if avail == 0 {
+        return false;
+    }
+    let check = avail.min(n);
+    for k in 0..check {
+        if a[ia + k].pa != b[ib + k].pa || a[ia + k].byte != b[ib + k].byte {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Online Lockstep CosimDriver (PyMTL3 `CosimDriver` parity)
+// ---------------------------------------------------------------------------
+
+pub struct CosimDriver<'a, G: SailGolden> {
+    tb: &'a mut O3CoreBareMetalTb,
+    golden: &'a mut G,
+    cfg: &'a SailCosimConfig,
+    tid: usize,
+    events_loaded: usize,
+
+    // Counters
+    compared_steps: usize,
+    sail_steps: usize,
+    nop_absorbed: usize,
+    traps_compared: usize,
+    int_writes_compared: usize,
+    fp_writes_compared: usize,
+    csr_entries_compared: usize,
+    lanes_matched: usize,
+    sc_compared: usize,
+    sc_agree: usize,
+    sc_mismatch: usize,
+    m11_excused: usize,
+    m14_excused: usize,
+
+    // Store lane streams
+    sail_lanes: Vec<StoreLane>,
+    sail_lane_pos: usize,
+    cl_lanes: Vec<StoreLane>,
+    cl_lane_pos: usize,
+    next_store_seq: usize,
+
+    // M14 counter-taint shadow (bitmask over x0..x31)
+    tainted_gprs: u32,
+
+    mismatches: Vec<CosimMismatch>,
+    cur_cycle: u64,
+}
+
+impl<'a, G: SailGolden> CosimDriver<'a, G> {
+    pub fn new(
+        tb: &'a mut O3CoreBareMetalTb,
+        golden: &'a mut G,
+        cfg: &'a SailCosimConfig,
+        events_loaded: usize,
+    ) -> Self {
+        Self {
+            tb,
+            golden,
+            cfg,
+            tid: 0,
+            events_loaded,
+            compared_steps: 0,
+            sail_steps: 0,
+            nop_absorbed: 0,
+            traps_compared: 0,
+            int_writes_compared: 0,
+            fp_writes_compared: 0,
+            csr_entries_compared: 0,
+            lanes_matched: 0,
+            sc_compared: 0,
+            sc_agree: 0,
+            sc_mismatch: 0,
+            m11_excused: 0,
+            m14_excused: 0,
+            sail_lanes: Vec::new(),
+            sail_lane_pos: 0,
+            cl_lanes: Vec::new(),
+            cl_lane_pos: 0,
+            next_store_seq: 0,
+            tainted_gprs: 0,
+            mismatches: Vec::new(),
+            cur_cycle: 0,
+        }
+    }
+
+    fn in_exit_cell(&self, pa_norm: u64) -> bool {
+        let ex = norm_pa(self.tb.cfg.exit_addr);
+        pa_norm >= ex && pa_norm < ex.wrapping_add(8)
+    }
+
+    fn push_mismatch(
+        &mut self,
+        pc: u64,
+        field: impl Into<String>,
+        nova_val: impl Into<String>,
+        sail_val: impl Into<String>,
+        note: impl Into<String>,
+    ) {
+        if self.mismatches.len() < self.cfg.max_report {
+            self.mismatches.push(CosimMismatch {
+                step_index: self.compared_steps,
+                cycle: self.cur_cycle,
+                pc,
+                field: field.into(),
+                nova_val: nova_val.into(),
+                sail_val: sail_val.into(),
+                note: note.into(),
+            });
+        }
+    }
+
+    fn is_nop_like(&self, ev: &SailCommitEvent) -> bool {
+        if ev.trapped {
+            return false;
+        }
+        if !ev.reg_writes.is_empty() || !ev.csr_writes.is_empty() || !ev.mem_writes.is_empty() {
+            return false;
+        }
+        if let Some(npc) = ev.next_pc {
+            if norm_pa(npc) != norm_pa(ev.pc.wrapping_add(ev.insn_len as u64)) {
+                return false;
+            }
+        }
+        adr0012_nop_eligible(ev.insn, ev.insn_len)
+    }
+
+    fn record_sail_mem_writes(&mut self, ev: &SailCommitEvent) {
+        for mw in &ev.mem_writes {
+            let base_pa = norm_pa(mw.pa);
+            for i in 0..mw.size {
+                let lpa = norm_pa(base_pa.wrapping_add(i as u64));
+                if self.in_exit_cell(lpa) {
+                    continue;
+                }
+                let byte = ((mw.data >> (8 * (i % 8))) & 0xFF) as u8;
+                self.sail_lanes.push(StoreLane {
+                    pa: lpa,
+                    byte,
+                    commit_idx: self.compared_steps,
+                });
+            }
+        }
+    }
+
+    fn drain_cl_stores(&mut self) {
+        let events = drain_cl_store_events(self.tb, &mut self.next_store_seq);
+        for ev in events {
+            match ev.kind {
+                CLStoreKind::Exit | CLStoreKind::CboHint => continue,
+                CLStoreKind::Store | CLStoreKind::CboZero => {
+                    for i in 0..ev.size {
+                        let lpa = norm_pa(ev.pa_norm.wrapping_add(i as u64));
+                        if self.in_exit_cell(lpa) {
+                            continue;
+                        }
+                        let byte = if ev.kind == CLStoreKind::CboZero {
+                            0
+                        } else {
+                            ((ev.data >> (8 * (i % 8))) & 0xFF) as u8
+                        };
+                        self.cl_lanes.push(StoreLane {
+                            pa: lpa,
+                            byte,
+                            commit_idx: self.compared_steps,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn match_stores(&mut self, strict: bool) {
+        if !self.cfg.strict_mem_writes {
+            return;
+        }
+        while self.sail_lane_pos < self.sail_lanes.len() && self.cl_lane_pos < self.cl_lanes.len() {
+            let sk = self.sail_lane_pos;
+            let ck = self.cl_lane_pos;
+            let a = &self.sail_lanes[sk];
+            let b = &self.cl_lanes[ck];
+            if a.pa == b.pa && a.byte == b.byte {
+                self.sail_lane_pos += 1;
+                self.cl_lane_pos += 1;
+                self.lanes_matched += 1;
+                continue;
+            }
+            if tail_matches(&self.sail_lanes, sk + 1, &self.cl_lanes, ck, 16) {
+                let txt = format!("pa={:#x} byte={:#04x}", a.pa, a.byte);
+                self.push_mismatch(
+                    0,
+                    "store-stream: LOST store",
+                    "missing",
+                    txt,
+                    "CL never produced this Sail store byte",
+                );
+                self.sail_lane_pos += 1;
+            } else if tail_matches(&self.cl_lanes, ck + 1, &self.sail_lanes, sk, 16) {
+                let txt = format!("pa={:#x} byte={:#04x}", b.pa, b.byte);
+                self.push_mismatch(
+                    0,
+                    "store-stream: PHANTOM store",
+                    txt,
+                    "missing",
+                    "CL wrote a byte Sail did not",
+                );
+                self.cl_lane_pos += 1;
+            } else {
+                let ctxt = format!("pa={:#x} byte={:#04x}", b.pa, b.byte);
+                let stxt = format!("pa={:#x} byte={:#04x}", a.pa, a.byte);
+                self.push_mismatch(
+                    0,
+                    "store-stream: wrong data/PA",
+                    ctxt,
+                    stxt,
+                    "first differing byte lane in ordered store streams (D3/M7)",
+                );
+                self.sail_lane_pos += 1;
+                self.cl_lane_pos += 1;
+            }
+        }
+
+        if strict && self.sail_lane_pos < self.sail_lanes.len() {
+            let oldest = &self.sail_lanes[self.sail_lane_pos];
+            if self.compared_steps.saturating_sub(oldest.commit_idx) >= self.cfg.skew_window {
+                let lag = self.compared_steps - oldest.commit_idx;
+                let stxt = format!("pa={:#x} byte={:#04x}", oldest.pa, oldest.byte);
+                self.push_mismatch(
+                    0,
+                    "store-stream: LOST store (skew window)",
+                    format!("CL is {lag} commits past it"),
+                    stxt,
+                    format!("bounded skew window W={} exceeded (D16)", self.cfg.skew_window),
+                );
+                self.sail_lane_pos += 1;
+            }
+        }
+    }
+
+    /// M14: compute set of GPRs excused for value-only diffs due to counter reads,
+    /// and update the taint shadow.
+    fn m14_excused_gprs(
+        &mut self,
+        rec: &CLCommitRecord,
+        cl_regs: &BTreeMap<(usize, u32), u64>,
+    ) -> BTreeSet<u32> {
+        let mut excused = BTreeSet::new();
+        if rec.trapped {
+            return excused;
+        }
+        let mut newly_tainted = false;
+        if let Some(rd) = counter_read_rd(rec.encoding, rec.insn_len) {
+            if rd != 0 {
+                excused.insert(rd);
+                self.tainted_gprs |= 1u32 << rd;
+                newly_tainted = true;
+            }
+        }
+        if !newly_tainted {
+            let srcs = int_value_sources(rec.encoding, rec.insn_len);
+            let src_tainted = srcs
+                .iter()
+                .flatten()
+                .any(|&r| r != 0 && (self.tainted_gprs & (1u32 << r)) != 0);
+            for (&(cls, num), _) in cl_regs {
+                if cls == REG_CLASS_INT && num > 0 && num < 32 {
+                    if src_tainted {
+                        excused.insert(num);
+                        self.tainted_gprs |= 1u32 << num;
+                    } else {
+                        self.tainted_gprs &= !(1u32 << num);
+                    }
+                }
+            }
+        }
+        excused
+    }
+
+    fn build_cl_csr_map(&self, rec: &CLCommitRecord) -> BTreeMap<u32, (u64, &'static str)> {
+        let mut map = BTreeMap::new();
+        let mideleg = self
+            .tb
+            .core
+            .iew
+            .csr_file
+            .borrow()
+            .read(0, self.tid, CSR_MIDELEG);
+
+        for cw in &rec.csr_writes {
+            if cw.csr_num == MISCREG_PRV_KEY || is_counter_csr(cw.csr_num) {
+                continue; // M1 / M2
+            }
+            map.insert(cw.csr_num, (cw.value, cw.source));
+            // P19 R-A: fold-idiom alias views
+            match cw.csr_num {
+                CSR_MSTATUS => {
+                    map.entry(CSR_SSTATUS)
+                        .or_insert((sstatus_read_view(cw.value), "alias_view"));
+                }
+                CSR_MIE => {
+                    map.entry(CSR_SIE)
+                        .or_insert((cw.value & 0x222 & mideleg, "alias_view"));
+                }
+                CSR_MIP => {
+                    map.entry(CSR_SIP)
+                        .or_insert((cw.value & 0x222 & mideleg, "alias_view"));
+                }
+                _ => {}
+            }
+        }
+
+        // M3: 3-view FP status expansion from renamed fflags composite.
+        if let Some(comp) = rec.fflags {
+            let c = comp as u64;
+            map.entry(CSR_FFLAGS)
+                .or_insert((c & 0x1F, "entry_fflags"));
+            map.entry(CSR_FRM)
+                .or_insert(((c >> 5) & 0x7, "entry_fflags"));
+            map.entry(CSR_FCSR)
+                .or_insert((c & 0xFF, "entry_fflags"));
+        }
+        map
+    }
+
+    fn compare_record(&mut self, rec: &CLCommitRecord, sev: &SailCommitEvent) {
+        // (4) PC / encoding / priv
+        if norm_pa(rec.pc) != norm_pa(sev.pc) {
+            self.push_mismatch(
+                rec.pc,
+                "pc",
+                format!("{:#x}", rec.pc),
+                format!("{:#x}", sev.pc),
+                "PC divergence after NOP absorption",
+            );
+        }
+
+        let no_encoding = (rec.trapped && rec.insn_len == 0) || (sev.trapped && sev.insn_len == 0);
+        if self.cfg.strict_insn && !no_encoding && sev.insn != 0 {
+            if rec.insn_len != sev.insn_len {
+                self.push_mismatch(
+                    rec.pc,
+                    "insn_len",
+                    rec.insn_len.to_string(),
+                    sev.insn_len.to_string(),
+                    "instruction length mismatch",
+                );
+            } else if rec.encoding != mask_encoding(sev.insn, sev.insn_len) {
+                self.push_mismatch(
+                    rec.pc,
+                    "encoding",
+                    format!("{:#x}", rec.encoding),
+                    format!("{:#x}", mask_encoding(sev.insn, sev.insn_len)),
+                    "masked instruction encoding mismatch (D1)",
+                );
+            }
+        }
+
+        if self.cfg.strict_priv && rec.priv_level != sev.priv_level {
+            self.push_mismatch(
+                rec.pc,
+                "priv",
+                rec.priv_level.to_string(),
+                sev.priv_level.to_string(),
+                "pre-retire privilege mismatch (M2)",
+            );
+        }
+
+        // (5) D8 trap composite
+        if rec.trapped != sev.trapped {
+            self.push_mismatch(
+                rec.pc,
+                "trapped",
+                rec.trapped.to_string(),
+                sev.trapped.to_string(),
+                "one side trapped and the other did not (D8)",
+            );
+        } else if rec.trapped {
+            self.traps_compared += 1;
+            for (fname, cv, sv) in [
+                ("trap.cause", rec.cause, sev.cause),
+                ("trap.tval", rec.tval, sev.tval),
+                ("trap.tval2", rec.tval2, sev.tval2),
+                ("trap.tinst", rec.tinst, sev.tinst),
+            ] {
+                if cv != sv {
+                    self.push_mismatch(
+                        rec.pc,
+                        fname,
+                        format!("{cv:#x}"),
+                        format!("{sv:#x}"),
+                        "trap composite field mismatch (D8)",
+                    );
+                }
+            }
+            if !rec.reg_writes.is_empty() {
+                self.push_mismatch(
+                    rec.pc,
+                    "trap.dest-writes",
+                    format!("{:?}", rec.reg_writes),
+                    "none expected (D8)",
+                    "faulting instruction published register writes",
+                );
+            }
+            if let Some(ff) = rec.fflags {
+                self.push_mismatch(
+                    rec.pc,
+                    "trap.fflags-write",
+                    format!("{ff:#x}"),
+                    "none expected (D8)",
+                    "faulting instruction published fflags",
+                );
+            }
+        }
+
+        // (6) Int + FP register writes (raw 64-bit, D1/D10)
+        let mut cl_regs: BTreeMap<(usize, u32), u64> = BTreeMap::new();
+        for w in &rec.reg_writes {
+            if w.reg_class == REG_CLASS_INT && w.arch_num == 0 {
+                if w.value != 0 {
+                    self.push_mismatch(
+                        rec.pc,
+                        "x0-write",
+                        format!("{:#x}", w.value),
+                        "0x0",
+                        "CL wrote nonzero value to x0 (M5)",
+                    );
+                }
+                continue;
+            }
+            cl_regs.insert((w.reg_class, w.arch_num), w.value);
+        }
+
+        let mut sail_regs: BTreeMap<(usize, u32), u64> = BTreeMap::new();
+        for w in &sev.reg_writes {
+            let cls = w.kind as usize;
+            if cls == REG_CLASS_INT && w.reg == 0 {
+                continue;
+            }
+            if cls == REG_CLASS_INT || cls == REG_CLASS_FLOAT {
+                sail_regs.insert((cls, w.reg), w.val);
+            }
+        }
+
+        let excused = self.m14_excused_gprs(rec, &cl_regs);
+        let mut all_keys: BTreeSet<(usize, u32)> = BTreeSet::new();
+        all_keys.extend(cl_regs.keys().copied());
+        all_keys.extend(sail_regs.keys().copied());
+
+        for (cls, num) in all_keys {
+            let name = format!("{}{num}", if cls == REG_CLASS_INT { 'x' } else { 'f' });
+            match (cl_regs.get(&(cls, num)), sail_regs.get(&(cls, num))) {
+                (Some(&cv), None) => {
+                    self.push_mismatch(
+                        rec.pc,
+                        name,
+                        format!("{cv:#018x}"),
+                        "NOT WRITTEN by Sail",
+                        "CL wrote register Sail did not",
+                    );
+                }
+                (None, Some(&sv)) => {
+                    self.push_mismatch(
+                        rec.pc,
+                        name,
+                        "NOT WRITTEN by Nova",
+                        format!("{sv:#018x}"),
+                        "Sail wrote register Nova did not",
+                    );
+                }
+                (Some(&cv), Some(&sv)) if cv != sv => {
+                    if cls == REG_CLASS_INT && excused.contains(&num) {
+                        self.m14_excused += 1;
+                    } else {
+                        self.push_mismatch(
+                            rec.pc,
+                            name,
+                            format!("{cv:#018x}"),
+                            format!("{sv:#018x}"),
+                            "raw 64-bit register write mismatch (D1/D10)",
+                        );
+                    }
+                }
+                _ => {}
+            }
+            if cls == REG_CLASS_INT {
+                self.int_writes_compared += 1;
+            } else {
+                self.fp_writes_compared += 1;
+            }
+        }
+
+        // (6a) D19 SC verdict tracking
+        if rec.is_sc {
+            if let Some(cl_rd) = rec.reg_writes.iter().find(|w| w.reg_class == REG_CLASS_INT) {
+                if let Some(&sv) = sail_regs.get(&(REG_CLASS_INT, cl_rd.arch_num)) {
+                    self.sc_compared += 1;
+                    if (cl_rd.value == 0) == (sv == 0) {
+                        self.sc_agree += 1;
+                    } else {
+                        self.sc_mismatch += 1;
+                    }
+                }
+            }
+        }
+
+        // (7) D9 CSR writes + M1/M2/M3/P19/M11
+        if self.cfg.strict_csr {
+            let cl_csrs = self.build_cl_csr_map(rec);
+            let mut sail_csrs: BTreeMap<u32, u64> = BTreeMap::new();
+            for cw in &sev.csr_writes {
+                if cw.csr_num == MISCREG_PRV_KEY || is_counter_csr(cw.csr_num) {
+                    continue;
+                }
+                sail_csrs.insert(cw.csr_num, cw.val);
+            }
+
+            let mut all_csrs: BTreeSet<u32> = BTreeSet::new();
+            all_csrs.extend(cl_csrs.keys().copied());
+            all_csrs.extend(sail_csrs.keys().copied());
+
+            for num in all_csrs {
+                self.csr_entries_compared += 1;
+                let cv = cl_csrs.get(&num).copied();
+                let sv = sail_csrs.get(&num).copied();
+                let derived_view = matches!(cv, Some((_, "entry_fflags" | "alias_view")));
+
+                match (cv, sv) {
+                    (Some((cval, src)), Some(sval)) => {
+                        let s_norm = if derived_view {
+                            view_value(num, sval)
+                        } else {
+                            sval
+                        };
+                        if cval != s_norm {
+                            self.push_mismatch(
+                                rec.pc,
+                                format!("csr{num:03x}"),
+                                format!("{cval:#x}"),
+                                format!("{s_norm:#x}"),
+                                format!("CL source={src} (D9)"),
+                            );
+                        }
+                    }
+                    (Some((cval, _)), None) if derived_view => {
+                        if num == CSR_FCSR {
+                            continue; // M3: 0x003 is if-logged
+                        }
+                        if let Some(cur_s) = self.golden.read_csr(num) {
+                            let s_norm = view_value(num, cur_s);
+                            if cval != s_norm {
+                                self.push_mismatch(
+                                    rec.pc,
+                                    format!("csr{num:03x}(resulting-state)"),
+                                    format!("{cval:#x}"),
+                                    format!("{s_norm:#x}"),
+                                    "M3/P19: derived view disagreed with Sail committed CSR",
+                                );
+                            }
+                        }
+                    }
+                    (Some((cval, src)), None) => {
+                        // M11 one-sided write settlement
+                        let c_state = self.tb.core.iew.csr_file.borrow().read(0, self.tid, num);
+                        if let Some(s_state) = self.golden.read_csr(num) {
+                            if c_state == s_state {
+                                self.m11_excused += 1;
+                            } else {
+                                self.push_mismatch(
+                                    rec.pc,
+                                    format!("csr{num:03x}"),
+                                    format!("wrote {cval:#x} (src={src}), committed={c_state:#x}"),
+                                    format!("no write, committed={s_state:#x}"),
+                                    "M11: one-sided CSR write with diverging committed state",
+                                );
+                            }
+                        }
+                    }
+                    (None, Some(sval)) => {
+                        let c_state = self.tb.core.iew.csr_file.borrow().read(0, self.tid, num);
+                        if c_state == sval {
+                            self.m11_excused += 1;
+                        } else {
+                            self.push_mismatch(
+                                rec.pc,
+                                format!("csr{num:03x}"),
+                                format!("no write, committed={c_state:#x}"),
+                                format!("wrote {sval:#x}"),
+                                "M11: Sail wrote CSR with diverging Nova committed state",
+                            );
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    fn on_commit(&mut self, rec: &CLCommitRecord) {
+        // (3) Step Sail with D11/D12 true-NOP absorption.
+        let mut sev_opt = self.golden.step_one();
+        let mut absorbed = 0usize;
+        while let Some(ref sev) = sev_opt {
+            self.sail_steps += 1;
+            if norm_pa(sev.pc) == norm_pa(rec.pc) {
+                break;
+            }
+            if absorbed < self.cfg.max_absorb && self.is_nop_like(sev) {
+                self.nop_absorbed += 1;
+                absorbed += 1;
+                sev_opt = self.golden.step_one();
+                continue;
+            }
+            break;
+        }
+
+        match sev_opt {
+            Some(sev) => {
+                self.record_sail_mem_writes(&sev);
+                self.compare_record(rec, &sev);
+                self.compared_steps += 1;
+            }
+            None => {
+                self.push_mismatch(
+                    rec.pc,
+                    "sail-eof",
+                    format!("retired pc={:#x}", rec.pc),
+                    "EOF",
+                    "Sail trace ended before Nova retired this instruction",
+                );
+            }
+        }
+    }
+
+    pub fn run(mut self) -> SailCosimResult {
+        let mut prev_seq = self
+            .tb
+            .core
+            .control
+            .commit
+            .borrow()
+            .state_last_committed_seqnum[self.tid];
+        let mut prev_cmt_status = self.tb.core.control.commit.borrow().state_commit_status[self.tid];
+        let max_cycles = self.tb.cfg.max_cycles.max(1);
+
+        while !self.tb.halted && self.cur_cycle < max_cycles {
+            // (1) Pre-tick full-window ROB snapshot (zero new interfaces).
+            let pre_window = capture_retire_window(self.tb, self.tid);
+
+            self.tb.sim_tick();
+            self.cur_cycle += 1;
+
+            // Drain any D-Cache store writebacks emitted on this tick.
+            self.drain_cl_stores();
+
+            let (now_seq, now_cmt_status) = {
+                let cmt = self.tb.core.control.commit.borrow();
+                (
+                    cmt.state_last_committed_seqnum[self.tid],
+                    cmt.state_commit_status[self.tid],
+                )
+            };
+
+            let mut retired_any = false;
+
+            // Normal multi-wide batch retirements in ascending seqnum order.
+            if now_seq > prev_seq {
+                for (&sn, snap) in &pre_window {
+                    if sn > prev_seq && sn <= now_seq && !snap.is_squashed {
+                        let rec = build_cl_commit_record(snap, false);
+                        self.on_commit(&rec);
+                        retired_any = true;
+                    }
+                }
+                prev_seq = now_seq;
+            }
+
+            // Precise head trap transition.
+            if prev_cmt_status != COMMIT_STATUS_TRAP_PENDING
+                && now_cmt_status == COMMIT_STATUS_TRAP_PENDING
+            {
+                if let Some((_, head_snap)) = pre_window.iter().next() {
+                    if head_snap.fault_valid {
+                        let rec = build_cl_commit_record(head_snap, true);
+                        self.on_commit(&rec);
+                        retired_any = true;
+                    }
+                }
+            }
+            prev_cmt_status = now_cmt_status;
+
+            self.match_stores(retired_any);
+            if self.mismatches.len() >= self.cfg.max_report {
+                break;
+            }
+        }
+
+        // Termination: drain remaining Sail steps within term_bound & match final stores.
+        if self.tb.halted && self.mismatches.len() < self.cfg.max_report {
+            let mut extra = 0usize;
+            while !self.golden.is_halted() && extra < self.cfg.term_bound {
+                if let Some(ev) = self.golden.step_one() {
+                    self.sail_steps += 1;
+                    self.record_sail_mem_writes(&ev);
+                    extra += 1;
+                } else {
+                    break;
+                }
+            }
+            if !self.golden.is_halted() {
+                self.push_mismatch(
+                    0,
+                    "termination",
+                    format!("halted exit={:?}", self.tb.exit_code),
+                    format!("still running after {} extra steps", self.cfg.term_bound),
+                    "Sail did not halt within term_bound after Nova halted",
+                );
+            }
+            self.match_stores(true);
+            if self.cfg.strict_mem_writes && self.sail_lane_pos < self.sail_lanes.len() {
+                let rem = self.sail_lanes.len() - self.sail_lane_pos;
+                let first = &self.sail_lanes[self.sail_lane_pos];
+                self.push_mismatch(
+                    0,
+                    "store-stream: unconsumed Sail lanes at halt",
+                    "0 remaining",
+                    format!("{rem} remaining (first pa={:#x} byte={:#04x})", first.pa, first.byte),
+                    "unmatched Sail store bytes after Nova halted",
+                );
+            }
+            if self.cfg.strict_mem_writes && self.cl_lane_pos < self.cl_lanes.len() {
+                let rem = self.cl_lanes.len() - self.cl_lane_pos;
+                let first = &self.cl_lanes[self.cl_lane_pos];
+                self.push_mismatch(
+                    0,
+                    "store-stream: unconsumed Nova lanes at halt",
+                    format!("{rem} remaining (first pa={:#x} byte={:#04x})", first.pa, first.byte),
+                    "0 remaining",
+                    "extra Nova store bytes after halt",
+                );
+            }
+        }
+
+        let verdict = if !self.mismatches.is_empty() {
+            CosimVerdict::Mismatch
+        } else if self.tb.halted || self.compared_steps == self.events_loaded {
+            CosimVerdict::Green
+        } else {
+            CosimVerdict::Error
+        };
+
+        let mut report = String::new();
+        let _ = writeln!(
+            report,
+            "nova sail-cosim: verdict={verdict:?} commits={} sail_steps={} nop_absorbed={} traps={} int={} fp={} csr={} lanes={} sc={}/{}/{} m11={} m14={} mismatches={}",
+            self.compared_steps,
+            self.sail_steps,
+            self.nop_absorbed,
+            self.traps_compared,
+            self.int_writes_compared,
+            self.fp_writes_compared,
+            self.csr_entries_compared,
+            self.lanes_matched,
+            self.sc_compared,
+            self.sc_agree,
+            self.sc_mismatch,
+            self.m11_excused,
+            self.m14_excused,
+            self.mismatches.len(),
+        );
+        for (i, m) in self.mismatches.iter().enumerate() {
+            let _ = writeln!(
+                report,
+                "  [{}] step={} cyc={} pc={:#x} field={} nova={} sail={} ({})",
+                i + 1,
+                m.step_index,
+                m.cycle,
+                m.pc,
+                m.field,
+                m.nova_val,
+                m.sail_val,
+                m.note
+            );
+        }
+
+        SailCosimResult {
+            verdict,
+            events_loaded: self.events_loaded,
+            compared_steps: self.compared_steps,
+            sail_steps: self.sail_steps,
+            nop_absorbed: self.nop_absorbed,
+            traps_compared: self.traps_compared,
+            int_writes_compared: self.int_writes_compared,
+            fp_writes_compared: self.fp_writes_compared,
+            csr_entries_compared: self.csr_entries_compared,
+            lanes_matched: self.lanes_matched,
+            sc_compared: self.sc_compared,
+            sc_agree: self.sc_agree,
+            sc_mismatch: self.sc_mismatch,
+            m11_excused: self.m11_excused,
+            m14_excused: self.m14_excused,
+            halted: self.tb.halted,
+            exit_code: self.tb.exit_code,
+            mismatches: self.mismatches,
+            report,
+        }
+    }
+}
+
 /// Run Nova's `O3CoreBareMetalTb` in lockstep against pre-recorded or
 /// freshly captured upstream Sail commit events.
 pub fn run_cosim_with_sail_events(
@@ -332,100 +1890,8 @@ pub fn run_cosim_with_sail_events(
     cfg: &SailCosimConfig,
     events: &[SailCommitEvent],
 ) -> SailCosimResult {
-    let mut mismatches = Vec::new();
-    let mut compared_steps = 0usize;
-    let mut last_committed = tb
-        .core
-        .control
-        .commit
-        .borrow()
-        .state_committed_inst_count[0];
-    let mut cycles_used = 0u64;
-    let max_cycles = tb.cfg.max_cycles.max(1);
-
-    while !tb.halted && compared_steps < events.len() && cycles_used < max_cycles {
-        tb.sim_tick();
-        cycles_used += 1;
-
-        let now_committed = tb
-            .core
-            .control
-            .commit
-            .borrow()
-            .state_committed_inst_count[0];
-        if now_committed <= last_committed {
-            continue;
-        }
-        let retired_delta = (now_committed - last_committed) as usize;
-        last_committed = now_committed;
-
-        let nova_next_pc = tb.core.control.commit.borrow().state_pc[0];
-        let base_pc = nova_next_pc.wrapping_sub((retired_delta as u64) * 4);
-        for r_idx in 0..retired_delta {
-            if compared_steps >= events.len() {
-                break;
-            }
-            let sev = &events[compared_steps];
-            let nova_pc = base_pc.wrapping_add((r_idx as u64) * 4);
-            if nova_pc != sev.pc && nova_next_pc != sev.pc {
-                mismatches.push(CosimMismatch {
-                    step_index: compared_steps,
-                    field: "pc",
-                    nova_val: format!("{nova_pc:#x}"),
-                    sail_val: format!("{:#x}", sev.pc),
-                });
-            }
-            if cfg.strict_insn && sev.insn != 0 {
-                let nova_insn = tb.mem_read(nova_pc, 4) as u32;
-                if nova_insn != sev.insn {
-                    mismatches.push(CosimMismatch {
-                        step_index: compared_steps,
-                        field: "insn",
-                        nova_val: format!("{nova_insn:#x}"),
-                        sail_val: format!("{:#x}", sev.insn),
-                    });
-                }
-            }
-            for rw in &sev.reg_writes {
-                if rw.kind == 0 && rw.reg > 0 && rw.reg < 32 {
-                    let nova_val = tb.read_xreg(rw.reg as usize);
-                    if nova_val != rw.val {
-                        mismatches.push(CosimMismatch {
-                            step_index: compared_steps,
-                            field: "xreg",
-                            nova_val: format!("x{}={nova_val:#x}", rw.reg),
-                            sail_val: format!("x{}={:#x}", rw.reg, rw.val),
-                        });
-                    }
-                }
-            }
-            if cfg.strict_mem_writes {
-                for mw in &sev.mem_writes {
-                    if mw.pa == tb.cfg.exit_addr {
-                        continue;
-                    }
-                    let nova_val = tb.mem_read(mw.pa, mw.size);
-                    if nova_val != mw.data {
-                        mismatches.push(CosimMismatch {
-                            step_index: compared_steps,
-                            field: "mem_write",
-                            nova_val: format!("pa={:#x} val={nova_val:#x}", mw.pa),
-                            sail_val: format!("pa={:#x} val={:#x}", mw.pa, mw.data),
-                        });
-                    }
-                }
-            }
-            compared_steps += 1;
-        }
-    }
-
-    SailCosimResult {
-        events_loaded: events.len(),
-        compared_steps,
-        halted: tb.halted,
-        exit_code: tb.exit_code,
-        mismatches,
-    }
+    let mut golden = TraceSailGolden::new(events.to_vec());
+    CosimDriver::new(tb, &mut golden, cfg, events.len()).run()
 }
 
 pub fn run_elf_cosim_with_sail(
