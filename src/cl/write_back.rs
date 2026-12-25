@@ -733,7 +733,8 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                             if b.wbinfo.csr_write_valid {
                                 let cnum = b.wbinfo.csr_num;
                                 let is_fcsr_family = cnum == 0x001 || cnum == 0x002 || cnum == 0x003;
-                                if !is_fcsr_family {
+                                let is_vcsr_family = cnum == 0x009 || cnum == 0x00A || cnum == 0x00F;
+                                if !is_fcsr_family && !is_vcsr_family {
                                     let _ = self.wb_csr_write.try_call((
                                         b.tid,
                                         cnum,

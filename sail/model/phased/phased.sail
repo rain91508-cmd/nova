@@ -3197,6 +3197,198 @@ function vec_mulh_elem(a : bits(64), b : bits(64), sew : int, sa : bool, sb : bo
   }
 }
 
+function vec_fixed_round_incr(v : bits(128), d : int, vxrm : bits(2)) -> int = {
+  if d <= 0 then 0
+  else {
+    let v_dm1 : bool = ((v >> (d - 1))[0..0]) == 0b1;
+    let v_d : bool = ((v >> d)[0..0]) == 0b1;
+    let low_nz : bool = if d <= 1 then false else {
+      let m : bits(128) = (zero_extend(0b1) << (d - 1)) - zero_extend(0b1);
+      (v & m) != zeros()
+    };
+    match vxrm {
+      0b00 => if v_dm1 then 1 else 0,
+      0b01 => if v_dm1 & (low_nz | v_d) then 1 else 0,
+      0b10 => 0,
+      _ => if not(v_d) & (v_dm1 | low_nz) then 1 else 0
+    }
+  }
+}
+
+function vec_fixed_elem(tag : Tag, a : bits(64), b : bits(64), sew : int,
+                        vxrm : bits(2)) -> (bits(64), bool) = {
+  let au = vec_zext_elem(a, sew);
+  let bu = vec_zext_elem(b, sew);
+  let as_ = vec_sext_elem(a, sew);
+  let bs = vec_sext_elem(b, sew);
+  let sh : int = match sew {
+    8 => unsigned(b[2..0]),
+    16 => unsigned(b[3..0]),
+    32 => unsigned(b[4..0]),
+    _ => unsigned(b[5..0])
+  };
+  let umax : int = match sew {
+    8 => 255,
+    16 => 65535,
+    32 => 4294967295,
+    _ => 18446744073709551615
+  };
+  let smax : int = match sew {
+    8 => 127,
+    16 => 32767,
+    32 => 2147483647,
+    _ => 9223372036854775807
+  };
+  let smin : int = match sew {
+    8 => -128,
+    16 => -32768,
+    32 => -2147483648,
+    _ => negate(9223372036854775808)
+  };
+  let (raw, sat) : (bits(64), bool) = match tag {
+    TagVsadduVv => if au + bu > umax then (to_bits_truncate(64, umax), true) else (to_bits_truncate(64, au + bu), false),
+    TagVsadduVx => if au + bu > umax then (to_bits_truncate(64, umax), true) else (to_bits_truncate(64, au + bu), false),
+    TagVsadduVi => if au + bu > umax then (to_bits_truncate(64, umax), true) else (to_bits_truncate(64, au + bu), false),
+    TagVsaddVv => {
+      let s = as_ + bs;
+      if s > smax then (to_bits_truncate(64, smax), true)
+      else if s < smin then (to_bits_truncate(64, smin), true)
+      else (to_bits_truncate(64, s), false)
+    },
+    TagVsaddVx => {
+      let s = as_ + bs;
+      if s > smax then (to_bits_truncate(64, smax), true)
+      else if s < smin then (to_bits_truncate(64, smin), true)
+      else (to_bits_truncate(64, s), false)
+    },
+    TagVsaddVi => {
+      let s = as_ + bs;
+      if s > smax then (to_bits_truncate(64, smax), true)
+      else if s < smin then (to_bits_truncate(64, smin), true)
+      else (to_bits_truncate(64, s), false)
+    },
+    TagVssubuVv => if au < bu then (zeros(), true) else (to_bits_truncate(64, au - bu), false),
+    TagVssubuVx => if au < bu then (zeros(), true) else (to_bits_truncate(64, au - bu), false),
+    TagVssubVv => {
+      let s = as_ - bs;
+      if s > smax then (to_bits_truncate(64, smax), true)
+      else if s < smin then (to_bits_truncate(64, smin), true)
+      else (to_bits_truncate(64, s), false)
+    },
+    TagVssubVx => {
+      let s = as_ - bs;
+      if s > smax then (to_bits_truncate(64, smax), true)
+      else if s < smin then (to_bits_truncate(64, smin), true)
+      else (to_bits_truncate(64, s), false)
+    },
+    TagVaadduVv => {
+      let v : bits(128) = to_bits_truncate(128, au + bu);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVaadduVx => {
+      let v : bits(128) = to_bits_truncate(128, au + bu);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVaaddVv => {
+      let v : bits(128) = to_bits_truncate(128, as_ + bs);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVaaddVx => {
+      let v : bits(128) = to_bits_truncate(128, as_ + bs);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVasubuVv => {
+      let v : bits(128) = to_bits_truncate(128, au - bu);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVasubuVx => {
+      let v : bits(128) = to_bits_truncate(128, au - bu);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVasubVv => {
+      let v : bits(128) = to_bits_truncate(128, as_ - bs);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVasubVx => {
+      let v : bits(128) = to_bits_truncate(128, as_ - bs);
+      let r = vec_fixed_round_incr(v, 1, vxrm);
+      ((v >> 1)[63..0] + to_bits_truncate(64, r), false)
+    },
+    TagVsmulVv => {
+      if as_ == smin & bs == smin then (to_bits_truncate(64, smax), true)
+      else {
+        let v : bits(128) = to_bits_truncate(128, as_ * bs);
+        let d = sew - 1;
+        let r = vec_fixed_round_incr(v, d, vxrm);
+        ((v >> d)[63..0] + to_bits_truncate(64, r), false)
+      }
+    },
+    TagVsmulVx => {
+      if as_ == smin & bs == smin then (to_bits_truncate(64, smax), true)
+      else {
+        let v : bits(128) = to_bits_truncate(128, as_ * bs);
+        let d = sew - 1;
+        let r = vec_fixed_round_incr(v, d, vxrm);
+        ((v >> d)[63..0] + to_bits_truncate(64, r), false)
+      }
+    },
+    TagVssrlVv => {
+      let v : bits(128) = zero_extend(a);
+      let r = vec_fixed_round_incr(v, sh, vxrm);
+      (vec_srl_elem(a, sh, sew) + to_bits_truncate(64, r), false)
+    },
+    TagVssrlVx => {
+      let v : bits(128) = zero_extend(a);
+      let r = vec_fixed_round_incr(v, sh, vxrm);
+      (vec_srl_elem(a, sh, sew) + to_bits_truncate(64, r), false)
+    },
+    TagVssrlVi => {
+      let v : bits(128) = zero_extend(a);
+      let r = vec_fixed_round_incr(v, sh, vxrm);
+      (vec_srl_elem(a, sh, sew) + to_bits_truncate(64, r), false)
+    },
+    TagVssraVv => {
+      let v : bits(128) = zero_extend(a);
+      let r = vec_fixed_round_incr(v, sh, vxrm);
+      (vec_sra_elem(a, sh, sew) + to_bits_truncate(64, r), false)
+    },
+    TagVssraVx => {
+      let v : bits(128) = zero_extend(a);
+      let r = vec_fixed_round_incr(v, sh, vxrm);
+      (vec_sra_elem(a, sh, sew) + to_bits_truncate(64, r), false)
+    },
+    TagVssraVi => {
+      let v : bits(128) = zero_extend(a);
+      let r = vec_fixed_round_incr(v, sh, vxrm);
+      (vec_sra_elem(a, sh, sew) + to_bits_truncate(64, r), false)
+    },
+    _ => (zeros(), false)
+  };
+  (vec_mask_sew(raw, sew), sat)
+}
+
+function vec_is_int_fixed(tag : Tag) -> bool = match tag {
+  TagVsadduVv => true, TagVsadduVx => true, TagVsadduVi => true,
+  TagVsaddVv => true, TagVsaddVx => true, TagVsaddVi => true,
+  TagVssubuVv => true, TagVssubuVx => true,
+  TagVssubVv => true, TagVssubVx => true,
+  TagVaadduVv => true, TagVaadduVx => true,
+  TagVaaddVv => true, TagVaaddVx => true,
+  TagVasubuVv => true, TagVasubuVx => true,
+  TagVasubVv => true, TagVasubVx => true,
+  TagVsmulVv => true, TagVsmulVx => true,
+  TagVssrlVv => true, TagVssrlVx => true, TagVssrlVi => true,
+  TagVssraVv => true, TagVssraVx => true, TagVssraVi => true,
+  _ => false
+}
+
 function vec_div_elem(a : bits(64), b : bits(64), sew : int,
                       is_unsigned : bool, is_rem : bool) -> bits(64) = {
   let num : int = if is_unsigned then vec_zext_elem(a, sew) else vec_sext_elem(a, sew);
@@ -3397,6 +3589,9 @@ function vec_is_int_vv(tag : Tag) -> bool = match tag {
   TagVmaccVv => true, TagVnmsacVv => true, TagVmaddVv => true, TagVnmsubVv => true,
   TagVadcVvm => true, TagVsbcVvm => true,
   TagVmadcVvm => true, TagVmsbcVvm => true, TagVmadcVv => true, TagVmsbcVv => true,
+  TagVsadduVv => true, TagVsaddVv => true, TagVssubuVv => true, TagVssubVv => true,
+  TagVaadduVv => true, TagVaaddVv => true, TagVasubuVv => true, TagVasubVv => true,
+  TagVsmulVv => true, TagVssrlVv => true, TagVssraVv => true,
   TagVmvVv => true, TagVmergeVvm => true,
   TagVmseqVv => true, TagVmsneVv => true, TagVmsltuVv => true, TagVmsltVv => true,
   TagVmsleuVv => true, TagVmsleVv => true,
@@ -3413,6 +3608,9 @@ function vec_is_int_vx(tag : Tag) -> bool = match tag {
   TagVmaccVx => true, TagVnmsacVx => true, TagVmaddVx => true, TagVnmsubVx => true,
   TagVadcVxm => true, TagVsbcVxm => true,
   TagVmadcVxm => true, TagVmsbcVxm => true, TagVmadcVx => true, TagVmsbcVx => true,
+  TagVsadduVx => true, TagVsaddVx => true, TagVssubuVx => true, TagVssubVx => true,
+  TagVaadduVx => true, TagVaaddVx => true, TagVasubuVx => true, TagVasubVx => true,
+  TagVsmulVx => true, TagVssrlVx => true, TagVssraVx => true,
   TagVmvVx => true, TagVmergeVxm => true,
   TagVmseqVx => true, TagVmsneVx => true, TagVmsltuVx => true, TagVmsltVx => true,
   TagVmsleuVx => true, TagVmsleVx => true, TagVmsgtuVx => true, TagVmsgtVx => true,
@@ -3424,6 +3622,7 @@ function vec_is_int_vi(tag : Tag) -> bool = match tag {
   TagVandVi => true, TagVorVi => true, TagVxorVi => true,
   TagVsllVi => true, TagVsrlVi => true, TagVsraVi => true,
   TagVadcVim => true, TagVmadcVim => true, TagVmadcVi => true,
+  TagVsadduVi => true, TagVsaddVi => true, TagVssrlVi => true, TagVssraVi => true,
   TagVmvVi => true, TagVmergeVim => true,
   TagVmseqVi => true, TagVmsneVi => true, TagVmsleuVi => true, TagVmsleVi => true,
   TagVmsgtuVi => true, TagVmsgtVi => true,
@@ -3468,7 +3667,7 @@ function vec_cmp_overlap_ok(rs : int, rd : int, regs : int) -> bool =
   else (rd <= rs) | (rd >= rs + regs)
 
 function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
-                         vl_int : int, vlmax : int) -> bits(128) = {
+                         vl_int : int, vlmax : int, vxrm : bits(2)) -> (bits(128), bool) = {
   let is_vv = vec_is_int_vv(tag);
   let is_vx = vec_is_int_vx(tag);
   let is_merge = vec_is_int_merge(tag);
@@ -3511,9 +3710,11 @@ function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
         };
       };
     };
-    out
+    (out, false)
   } else {
+    let is_fixed = vec_is_int_fixed(tag);
     var out : bits(128) = zeros();
+    var any_sat : bool = false;
     foreach (i from 0 to 15) {
       if i < num_elem then {
         let g = base_g + i;
@@ -3543,14 +3744,18 @@ function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
                       else if is_vx then vec_mask_sew(ops.scalar, sew)
                       else vec_mask_sew(ops.imm, sew);
               if is_mac then vec_mac_elem(tag, a, b, old_e, sew)
-              else vec_int_alu_elem(tag, a, b, sew)
+              else if is_fixed then {
+                let (fv, sat) = vec_fixed_elem(tag, a, b, sew, vxrm);
+                if sat then any_sat = true;
+                fv
+              } else vec_int_alu_elem(tag, a, b, sew)
             }
           };
         let sh = i * sew;
         out = out | (zero_extend(elem_val) << sh);
       };
     };
-    out
+    (out, any_sat)
   }
 }
 
@@ -3610,8 +3815,9 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
     );
     if align_bad | mask_overlap_bad | cmp_overlap_bad
     then return ErrVecCompute(IllegalInst());
-    let out = vec_run_int_alu(tag, ops, sew, vl_int, vlmax);
-    OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+    let (out, sat) = vec_run_int_alu(tag, ops, sew, vl_int, vlmax, ctx.vcsr[vxrm]);
+    let delta2 : SysState = if sat then { delta with vcsr = Mk_Vcsr(delta.vcsr.bits | 0b001) } else delta;
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta2 })
   } else {
     internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")
   }

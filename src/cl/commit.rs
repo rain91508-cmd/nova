@@ -38,7 +38,7 @@ use crate::cl::types::{
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
 
-use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_IDX_MSTATUS, TRAP_IDX_VL, TRAP_IDX_VTYPE};
+use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_IDX_MSTATUS, TRAP_IDX_VCSR, TRAP_IDX_VL, TRAP_IDX_VTYPE};
 
 const CSR_MSTATUS: u32 = 0x300;
 const CSR_MEDELEG: u32 = 0x302;
@@ -771,6 +771,17 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             if let Some(vt) = inst.trap_vtype {
                                 norm_tu.values[TRAP_IDX_VTYPE] = vt;
                                 norm_tu.present[TRAP_IDX_VTYPE] = true;
+                                any_norm_tu = true;
+                            }
+                            if let Some(vc) = inst.trap_vcsr {
+                                norm_tu.values[TRAP_IDX_VCSR] = if (vc & 0x8) != 0 {
+                                    vc
+                                } else if norm_tu.present[TRAP_IDX_VCSR] {
+                                    norm_tu.values[TRAP_IDX_VCSR] | (vc & 0x1)
+                                } else {
+                                    vc
+                                };
+                                norm_tu.present[TRAP_IDX_VCSR] = true;
                                 any_norm_tu = true;
                             }
                             if inst.is_load {

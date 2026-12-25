@@ -170,7 +170,7 @@ struct PendingFreeWalk {
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{FaultSlot, ROBEntry, SreRecord, ROB_ENTRY_EMPTY};
-    use crate::cl::csr_file::{TRAP_IDX_MSTATUS, TRAP_IDX_PRV, TRAP_IDX_VL, TRAP_IDX_VTYPE};
+    use crate::cl::csr_file::{TRAP_IDX_MSTATUS, TRAP_IDX_PRV, TRAP_IDX_VCSR, TRAP_IDX_VL, TRAP_IDX_VTYPE};
     use crate::cl::params::{MAX_DEST_REGS, MAX_MISC_REGS};
     use crate::cl::types::{
         FaultInfo, ROBFindResp, ROBHeadInst, ROBInsertInst, ROBReadHeadResp, ROBSquashResp,
@@ -325,6 +325,9 @@ pub mod pure {
             }
             if t.present[TRAP_IDX_VTYPE] {
                 h.trap_vtype = Some(t.values[TRAP_IDX_VTYPE]);
+            }
+            if t.present[TRAP_IDX_VCSR] {
+                h.trap_vcsr = Some(t.values[TRAP_IDX_VCSR]);
             }
         }
 

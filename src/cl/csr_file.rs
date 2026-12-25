@@ -79,6 +79,7 @@ pub const TRAP_WRITE_KEYS: [u32; TRAP_UPDATE_SLOTS] = [
     MISCREG_PRV_KEY, // 11: prv
     0xC20,           // 12: vl
     0xC21,           // 13: vtype
+    0x00F,           // 14: vcsr
 ];
 
 pub const TRAP_IDX_MSTATUS: usize = 0;
@@ -95,6 +96,7 @@ pub const TRAP_IDX_HTINST: usize = 10;
 pub const TRAP_IDX_PRV: usize = 11;
 pub const TRAP_IDX_VL: usize = 12;
 pub const TRAP_IDX_VTYPE: usize = 13;
+pub const TRAP_IDX_VCSR: usize = 14;
 
 /// One thread's committed CSR storage (Form B expanded, 94 storage slots).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -143,6 +145,7 @@ pub struct CSRState {
     pub pmpaddr: [u64; 16],
     pub vl: u64,
     pub vtype: u64,
+    pub vcsr: u64,
     pub vlenb: u64,
     pub marchid: u64,
     pub prv: u64,
@@ -199,6 +202,7 @@ pub const CSR_STATE_ZERO: CSRState = CSRState {
     pmpaddr: [0; 16],
     vl: 0,
     vtype: 0,
+    vcsr: 0,
     vlenb: 0,
     marchid: 0,
     prv: 0,
@@ -423,6 +427,7 @@ pub mod pure {
             11 => MISCREG_PRV_KEY,
             12 => 0xC20,
             13 => 0xC21,
+            14 => 0x00F,
             _ => 0,
         }
     }
@@ -524,6 +529,12 @@ pub mod pure {
             state.mhpmevent[(csr_num - 0x323) as usize]
         } else if csr_num >= 0x3B0 && csr_num <= 0x3BF {
             state.pmpaddr[(csr_num - 0x3B0) as usize]
+        } else if csr_num == 0x009 {
+            state.vcsr & 0x1
+        } else if csr_num == 0x00A {
+            (state.vcsr >> 1) & 0x3
+        } else if csr_num == 0x00F {
+            state.vcsr & 0x7
         } else if csr_num == 0xC20 {
             state.vl
         } else if csr_num == 0xC21 {
@@ -685,6 +696,15 @@ pub mod pure {
             let idx = csr_num - 0x3B0;
             state.pmpaddr[idx as usize] = value;
             mark_present(state, 69 + idx)
+        } else if csr_num == 0x009 {
+            state.vcsr = (state.vcsr & !0x1) | (value & 0x1);
+            state
+        } else if csr_num == 0x00A {
+            state.vcsr = (state.vcsr & !0x6) | ((value & 0x3) << 1);
+            state
+        } else if csr_num == 0x00F {
+            state.vcsr = value & 0x7;
+            state
         } else if csr_num == 0xC20 {
             state.vl = value;
             mark_present(state, 85)
@@ -1143,7 +1163,16 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
             while twi < TRAP_UPDATE_SLOTS {
                 if slot.updates.present[twi] {
                     let csr_num = pure::trap_write_key(twi);
-                    st = pure::csr_state_write(st, csr_num, slot.updates.values[twi]);
+                    let wval = if twi == TRAP_IDX_VCSR {
+                        if (slot.updates.values[twi] & 0x8) != 0 {
+                            slot.updates.values[twi] & 0x7
+                        } else {
+                            (st.vcsr & 0x7) | (slot.updates.values[twi] & 0x1)
+                        }
+                    } else {
+                        slot.updates.values[twi]
+                    };
+                    st = pure::csr_state_write(st, csr_num, wval);
                     if pure::is_trans_csr(csr_num) {
                         self.tcsr_gen[tid] = self.tcsr_gen[tid].wrapping_add(1);
                     }

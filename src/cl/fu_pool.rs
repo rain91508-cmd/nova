@@ -69,7 +69,7 @@ struct ClusterCfg<const MAX_FUS: usize> {
 pub mod pure {
     use super::{FUPipelineSlot, FU_PIPELINE_SLOT_EMPTY};
     use crate::cl::csr_file::{
-        FP_FCSR, FP_FFLAGS, FP_FRM, TRAP_IDX_MSTATUS, TRAP_IDX_PRV, TRAP_IDX_VL, TRAP_IDX_VTYPE,
+        FP_FCSR, FP_FFLAGS, FP_FRM, TRAP_IDX_MSTATUS, TRAP_IDX_PRV, TRAP_IDX_VCSR, TRAP_IDX_VL, TRAP_IDX_VTYPE,
         TRIGGER_TYPE_MCONTROL, TRIGGER_TYPE_MCONTROL6,
     };
     use crate::cl::params::{
@@ -215,6 +215,7 @@ pub mod pure {
         sys.jvt = inst.jvt;
         sys.vl = (inst.old_vl & 0xFF) as u8;
         sys.vtype = crate::isa::pure::Vtype { bits: inst.old_vtype };
+        sys.vcsr = crate::isa::pure::Vcsr { bits: inst.old_vcsr };
         sys
     }
 
@@ -555,6 +556,8 @@ pub mod pure {
                             sys.misa = crate::isa::pure::Misa { bits: inst.csr_val };
                         } else if csr_num == 0x302 {
                             sys.medeleg = crate::isa::pure::Medeleg { bits: inst.csr_val };
+                        } else if csr_num == 0x009 || csr_num == 0x00A || csr_num == 0x00F {
+                            sys.vcsr = crate::isa::pure::Vcsr { bits: inst.old_vcsr & 0x7 };
                         }
                         let rd_is_x0 = ((inst.mach_inst.wrapping_shr(7)) & 0x1F) == 0;
                         let rs1_imm_is_zero = ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0;
@@ -582,6 +585,23 @@ pub mod pure {
                                 } else if csr_num == 0x302 {
                                     rd_val = eff.dest_val as u128;
                                     new_csr_val = eff.delta.medeleg.bits;
+                                } else if csr_num == 0x009 || csr_num == 0x00A || csr_num == 0x00F {
+                                    rd_val = eff.dest_val as u128;
+                                    new_csr_val = if csr_num == 0x009 {
+                                        (eff.delta.vcsr.bits & 0x1) as u64
+                                    } else if csr_num == 0x00A {
+                                        ((eff.delta.vcsr.bits >> 1) & 0x3) as u64
+                                    } else {
+                                        (eff.delta.vcsr.bits & 0x7) as u64
+                                    };
+                                    if eff.write {
+                                        let mut tu = TRAP_UPDATE_EMPTY;
+                                        tu.values[TRAP_IDX_MSTATUS] = eff.delta.mstatus.bits;
+                                        tu.present[TRAP_IDX_MSTATUS] = true;
+                                        tu.values[TRAP_IDX_VCSR] = ((eff.delta.vcsr.bits & 0x7) as u64) | 0x8;
+                                        tu.present[TRAP_IDX_VCSR] = true;
+                                        b.trap_updates = Some(tu);
+                                    }
                                 } else {
                                     let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
                                     let src = if (funct3 & 0x4) != 0 {
@@ -929,6 +949,10 @@ pub mod pure {
                                 let mut tu = TRAP_UPDATE_EMPTY;
                                 tu.values[TRAP_IDX_MSTATUS] = v.delta.mstatus.bits;
                                 tu.present[TRAP_IDX_MSTATUS] = true;
+                                if (v.delta.vcsr.bits & 0x1) != 0 && (inst.old_vcsr & 0x1) == 0 {
+                                    tu.values[TRAP_IDX_VCSR] = v.delta.vcsr.bits as u64;
+                                    tu.present[TRAP_IDX_VCSR] = true;
+                                }
                                 b.trap_updates = Some(tu);
                             }
                             Err(f) => {

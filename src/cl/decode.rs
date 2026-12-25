@@ -747,7 +747,19 @@ pub mod pure {
         let is_fence_i = !is_rvc && opcode == 0x0F && funct3 == 0x1;
         let is_sfence_vma = !is_rvc && opcode == 0x73 && funct3 == 0 && funct7 == 0x09;
         let is_vsetvl = !is_rvc && opcode == 0x57 && funct3 == 0x7;
-        inst.serialize_after = is_csr_op || is_fence_i || is_sfence_vma || is_vsetvl;
+        let vec_f6 = (mach.wrapping_shr(26)) & 0x3F;
+        let is_vec_sat = !is_rvc
+            && opcode == 0x57
+            && (funct3 == 0x0 || funct3 == 0x3 || funct3 == 0x4)
+            && (vec_f6 == 0x20
+                || vec_f6 == 0x21
+                || vec_f6 == 0x22
+                || vec_f6 == 0x23
+                || vec_f6 == 0x27
+                || vec_f6 == 0x2E
+                || vec_f6 == 0x2F);
+        inst.serialize_after =
+            is_csr_op || is_fence_i || is_sfence_vma || is_vsetvl || is_vec_sat;
 
         inst.op_class = opc;
         inst.num_srcs = num_srcs;
@@ -1413,6 +1425,9 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 dr_inst.seqnum = dr_inst.seqnum.wrapping_add(next_uop_seq_offset[sel]);
                 dr_inst.uop_idx = cur_uop_idx;
                 dr_inst.is_last_uop = is_last;
+                if !is_last {
+                    dr_inst.serialize_after = false;
+                }
                 if cur_uop_idx > 0 {
                     let off = cur_uop_idx as usize;
                     let mut si = 0usize;

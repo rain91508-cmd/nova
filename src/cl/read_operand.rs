@@ -527,6 +527,9 @@ impl<const CLUSTER: usize> ReadOperandCL<CLUSTER> {
                 }
             } else {
                 inst.csr_val = self.csr_read.call((tid, csr_num));
+                if csr_num == 0x009 || csr_num == 0x00A || csr_num == 0x00F {
+                    inst.old_vcsr = (self.csr_read.call((tid, 0x00F)) & 0x7) as u8;
+                }
             }
             inst.mstatus_tvm = ((mstatus_all >> 20) & 0x1) as u8;
             inst.mstatus_tsr = ((mstatus_all >> 22) & 0x1) as u8;
@@ -545,6 +548,7 @@ impl<const CLUSTER: usize> ReadOperandCL<CLUSTER> {
         {
             inst.old_vl = self.csr_read.call((tid, 0xC20));
             inst.old_vtype = self.csr_read.call((tid, 0xC21));
+            inst.old_vcsr = (self.csr_read.call((tid, 0x00F)) & 0x7) as u8;
         }
         if inst.is_floating {
             inst.mstatus_fs = ((mstatus_all >> 13) & 0x3) as u8;

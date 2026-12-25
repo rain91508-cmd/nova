@@ -61,7 +61,7 @@ pub const FAULT_NONE: FaultInfo = FaultInfo {
 
 /// Fixed 14-slot trap/return CSR update set (F2, ADR 0040, V-2.6).
 /// Slot indices correspond to `csr_file::TRAP_WRITE_KEYS`.
-pub const TRAP_UPDATE_SLOTS: usize = 14;
+pub const TRAP_UPDATE_SLOTS: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct TrapUpdateSet {
@@ -1295,6 +1295,7 @@ pub struct InstSnapshot {
     pub fence_succ: u8,
     pub old_vl: u64,
     pub old_vtype: u64,
+    pub old_vcsr: u8,
     pub flags: u32,
     pub csr_write_valid: bool,
     pub uop_idx: u8,
@@ -1358,6 +1359,7 @@ pub const INST_SNAPSHOT_EMPTY: InstSnapshot = InstSnapshot {
     fence_succ: 0,
     old_vl: 0,
     old_vtype: 0,
+    old_vcsr: 0,
     flags: 0,
     csr_write_valid: false,
     uop_idx: 0,
@@ -2508,6 +2510,7 @@ pub struct ROBHeadInst {
     pub trap_mstatus: Option<u64>,
     pub trap_vl: Option<u64>,
     pub trap_vtype: Option<u64>,
+    pub trap_vcsr: Option<u64>,
     pub branch_type: u8,
     pub is_uncond: bool,
     pub uop_idx: u8,
@@ -2547,6 +2550,7 @@ pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
     trap_mstatus: None,
     trap_vl: None,
     trap_vtype: None,
+    trap_vcsr: None,
     branch_type: 0,
     is_uncond: false,
 };

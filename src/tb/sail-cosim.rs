@@ -357,9 +357,14 @@ pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64
         if let Some(tu) = e.trap_updates {
             for k in 0..TRAP_WRITE_KEYS.len() {
                 if tu.present[k] {
+                    let val = if TRAP_WRITE_KEYS[k] == 0x00F {
+                        tu.values[k] & 0x7
+                    } else {
+                        tu.values[k]
+                    };
                     trap_csr_writes.push(CLCsrWrite {
                         csr_num: TRAP_WRITE_KEYS[k],
-                        value: tu.values[k],
+                        value: val,
                         source: "trap_update",
                     });
                 }
@@ -611,6 +616,21 @@ impl SailGolden for TraceSailGolden {
         }
         for cw in &ev.csr_writes {
             self.csr_shadow.insert(cw.csr_num, cw.val);
+            match cw.csr_num {
+                0x009 => {
+                    let cur = self.csr_shadow.get(&0x00F).copied().unwrap_or(0);
+                    self.csr_shadow.insert(0x00F, (cur & !0x1) | (cw.val & 0x1));
+                }
+                0x00A => {
+                    let cur = self.csr_shadow.get(&0x00F).copied().unwrap_or(0);
+                    self.csr_shadow.insert(0x00F, (cur & !0x6) | ((cw.val & 0x3) << 1));
+                }
+                0x00F => {
+                    self.csr_shadow.insert(0x009, cw.val & 0x1);
+                    self.csr_shadow.insert(0x00A, (cw.val >> 1) & 0x3);
+                }
+                _ => {}
+            }
         }
         Some(ev)
     }
