@@ -24,7 +24,7 @@ use crate::cl::params::{LQ_SIZE, MAX_THREADS, SQ_SIZE};
 use crate::cl::store_set::{PopulateLfstReq, StoreSetPrediction, StoreSetSquashReq};
 use crate::cl::types::{
     LQCommitLoadsReq, LQCoreInsertReq, LQSetExecFieldsReq, LQSetPhysAddrReq, LSQExecLoadReq,
-    LSQExecStoreReq, LSQInsertLoadReq, LSQInsertStoreReq, LSQSquashReq, SQCommitStoresReq,
+    LSQExecStoreReq, LSQExecVecLoadReq, LSQExecVecStoreReq, LSQInsertLoadReq, LSQInsertStoreReq, LSQSquashReq, SQCommitStoresReq,
     SQCoreInsertReq, SQSetExecFieldsReq, SQSetPhysAddrReq, SQSetStoreDataReq, TranslateReq,
     TranslateResult, VMContext, LQ_CORE_INSERT_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_LD, MMU_CMD_ST,
     SPLIT_RECORD_EMPTY, SQ_CORE_INSERT_EMPTY, VM_CONTEXT_M_BARE,

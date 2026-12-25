@@ -531,7 +531,10 @@ pub mod pure {
                 }
                 crate::isa::pure::Category::CatCsr => {
                     opc = OPCLASS_IPR_ACCESS;
-                    if dec.rs1 >= 0 {
+                    let is_csr_imm = dec.tag == crate::isa::pure::Tag::TagCsrrwi
+                        || dec.tag == crate::isa::pure::Tag::TagCsrrsi
+                        || dec.tag == crate::isa::pure::Tag::TagCsrrci;
+                    if !is_csr_imm && dec.rs1 >= 0 {
                         src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
                         num_srcs += 1;
                     }
@@ -957,6 +960,15 @@ pub mod pure {
         d.flat_dest_reg = inst.flat_dest_reg;
         d.flat_src_reg = inst.flat_src_reg;
         d.is_nop = inst.is_nop;
+        let c_mach = inst.static_opcode;
+        let c_rvc = (c_mach & 0x3) != 0x3;
+        let c_op = c_mach & 0x7F;
+        let c_f3 = (c_mach.wrapping_shr(12)) & 0x7;
+        let c_f7 = (c_mach.wrapping_shr(25)) & 0x7F;
+        let c_csr = !c_rvc && c_op == 0x73 && c_f3 != 0 && c_f3 != 4;
+        let c_sfence = !c_rvc && c_op == 0x73 && c_f3 == 0 && c_f7 == 0x09;
+        let c_vsetvl = !c_rvc && c_op == 0x57 && c_f3 == 0x7;
+        d.serialize_before = c_csr || c_sfence || c_vsetvl;
         d.serialize_after = inst.serialize_after;
         d.can_issue = inst.can_issue;
         d.pred_taken = inst.pred_taken;
@@ -1436,7 +1448,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 if !next_split_active[sel]
                     && inst.fault == 0
                     && ((mach & 0x7F) == 0x07 || (mach & 0x7F) == 0x27)
-                    && matches!((mach >> 12) & 0x7, 0 | 5 | 6 | 7)
+                    && { let f3 = (mach >> 12) & 0x7; f3 == 0 || f3 == 5 || f3 == 6 || f3 == 7 }
                 {
                     let mut en_v = crate::isa::pure::default_enables(1, true);
                     en_v.sew = 32;
@@ -1475,7 +1487,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             let emul_pow: i32 = if is_idx {
                                 lmul_pow
                             } else {
-                                let eew_pow: i32 = match dec_v.eew {
+                                let eew_pow: i32 = match dec_v.mem_size {
                                     1 => 0, 2 => 1, 4 => 2, _ => 3,
                                 };
                                 lmul_pow + eew_pow - sew_pow_b

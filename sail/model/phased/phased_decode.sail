@@ -417,7 +417,8 @@ function snapshot_word(word : bits(32)) -> Decoded =
         regidx_num(rs1), 0, regidx_num(rd), false),
       SEXTH => mk_decoded(TagSextH, CatIntAluRr, zeros(),
         regidx_num(rs1), 0, regidx_num(rd), false),
-      ZEXTH => non_admitted(false)
+      ZEXTH => mk_decoded(TagPackw, CatIntAluRr, zeros(),
+        regidx_num(rs1), 0, regidx_num(rd), false)
     },
     REV8(rs1, rd) => mk_decoded(TagRev8, CatIntAluRr,
       zero_extend(word[31..20]), regidx_num(rs1), 0, regidx_num(rd), false),

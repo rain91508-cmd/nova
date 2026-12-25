@@ -74,6 +74,20 @@ def compute_misa(cfg: dict) -> int:
     return misa
 
 
+def compute_misa_mutable_mask(cfg: dict) -> int:
+    exts = cfg.get("extensions", {})
+    letter_bits = {
+        "A": 0, "B": 1, "C": 2, "D": 3, "F": 5,
+        "H": 7, "M": 12, "S": 18, "U": 20, "V": 21,
+    }
+    mask = 0
+    for letter, bit in letter_bits.items():
+        v = exts.get(letter)
+        if isinstance(v, dict) and bool(v.get("mutable_misa", False)):
+            mask |= 1 << bit
+    return mask
+
+
 def generate(cfg_path: pathlib.Path, phased_path: pathlib.Path) -> str:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     fields = parse_extset_fields(phased_path)
@@ -108,6 +122,8 @@ def generate(cfg_path: pathlib.Path, phased_path: pathlib.Path) -> str:
     base = cfg["base"]
     xlen = int(base["xlen"])
     misa_default = compute_misa(cfg)
+    misa_mutable_mask = compute_misa_mutable_mask(cfg)
+    marchid = int(cfg.get("platform", {}).get("archid", 0))
     pmp_count = int(cfg.get("memory", {}).get("pmp", {}).get("count", 0))
     medeleg_mask = parse_hex(base["medeleg"]["delegatable_bits"]["value"])
     mideleg_mask = parse_hex(base["mideleg"]["delegatable_bits"]["value"])
@@ -163,6 +179,8 @@ pub const XLEN: usize = {xlen};
 pub const VLEN: usize = {vlen};
 pub const ELEN: usize = {elen};
 pub const MISA_DEFAULT: u64 = 0x{misa_default:016X};
+pub const MISA_MUTABLE_MASK: u64 = 0x{misa_mutable_mask:016X};
+pub const MARCHID: u64 = 0x{marchid:016X};
 pub const PMP_COUNT: usize = {pmp_count};
 pub const MEDELEG_MASK: u64 = 0x{medeleg_mask:016X};
 pub const MIDELEG_MASK: u64 = 0x{mideleg_mask:016X};

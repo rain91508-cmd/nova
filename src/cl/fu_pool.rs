@@ -560,6 +560,8 @@ pub mod pure {
                             sys.misa = crate::isa::pure::Misa { bits: inst.csr_val };
                         } else if csr_num == 0x302 {
                             sys.medeleg = crate::isa::pure::Medeleg { bits: inst.csr_val };
+                        } else if csr_num == 0x30A {
+                            sys.menvcfg = crate::isa::pure::MEnvcfg { bits: inst.csr_val };
                         } else if csr_num == 0x009 || csr_num == 0x00A || csr_num == 0x00F {
                             sys.vcsr = crate::isa::pure::Vcsr { bits: inst.old_vcsr & 0x7 };
                         }
@@ -585,10 +587,18 @@ pub mod pure {
                                     new_csr_val = eff.delta.mstatus.bits;
                                 } else if csr_num == 0x301 {
                                     rd_val = eff.dest_val as u128;
-                                    new_csr_val = eff.delta.misa.bits;
+                                    new_csr_val = crate::cl::csr_file::pure::legalize_misa_storage(
+                                        inst.csr_val,
+                                        eff.delta.misa.bits,
+                                        Some(inst.npc),
+                                        misa_default,
+                                    );
                                 } else if csr_num == 0x302 {
                                     rd_val = eff.dest_val as u128;
                                     new_csr_val = eff.delta.medeleg.bits;
+                                } else if csr_num == 0x30A {
+                                    rd_val = eff.dest_val as u128;
+                                    new_csr_val = eff.delta.menvcfg.bits;
                                 } else if csr_num == 0x009 || csr_num == 0x00A || csr_num == 0x00F {
                                     rd_val = eff.dest_val as u128;
                                     new_csr_val = if csr_num == 0x009 {
@@ -998,7 +1008,7 @@ pub mod pure {
                                 imm: dec.imm,
                                 vm: dec.vm,
                                 nf: dec.nf,
-                                eew: dec.eew,
+                                eew: dec.mem_size,
                                 word: inst.mach_inst,
                             },
                             sys,
@@ -1047,7 +1057,7 @@ pub mod pure {
                                 imm: dec.imm,
                                 vm: dec.vm,
                                 nf: dec.nf,
-                                eew: dec.eew,
+                                eew: dec.mem_size,
                                 word: inst.mach_inst,
                             },
                             sys,

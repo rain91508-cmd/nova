@@ -371,7 +371,7 @@ pub mod pure {
             s += 1;
         }
         let is_vec_mem_v0 = ((dr.static_opcode & 0x7F) == 0x07 || (dr.static_opcode & 0x7F) == 0x27)
-            && matches!((dr.static_opcode >> 12) & 0x7, 0 | 5 | 6 | 7);
+            && { let f3 = (dr.static_opcode >> 12) & 0x7; f3 == 0 || f3 == 5 || f3 == 6 || f3 == 7 };
         if (dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD || is_vec_mem_v0) && dr.num_srcs < MAX_SRC_REGS {
             let mslot = src_base.wrapping_add(MAX_SRC_REGS - 1);
             if lookup_resp.valid[mslot] {
@@ -607,16 +607,8 @@ impl<
                     squashed_this_cycle[t] = true;
                     let sq_seq = bc.squash_seqnum[t];
                     if self.state_status[t] == RENAME_SERIALIZE_STALL {
-                        let survives = match self.state_serialize_inst[t] {
-                            Some(held) => held.alloc_no <= bc.squash_pos[t],
-                            None => false,
-                        };
-                        if survives {
-                            next_resume_serialize[t] = true;
-                        } else {
-                            next_serialize_inst[t] = None;
-                            next_bc_rename_unblock[t] = true;
-                        }
+                        next_serialize_inst[t] = None;
+                        next_bc_rename_unblock[t] = true;
                     }
                     if self.state_status[t] == RENAME_UNBLOCKING {
                         next_resume_unblocking[t] = true;
@@ -1054,7 +1046,7 @@ impl<
                     s += 1;
                 }
                 let is_vec_mem_v0 = ((dr.static_opcode & 0x7F) == 0x07 || (dr.static_opcode & 0x7F) == 0x27)
-            && matches!((dr.static_opcode >> 12) & 0x7, 0 | 5 | 6 | 7);
+            && { let f3 = (dr.static_opcode >> 12) & 0x7; f3 == 0 || f3 == 5 || f3 == 6 || f3 == 7 };
         if (dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD || is_vec_mem_v0) && dr.num_srcs < MAX_SRC_REGS {
                     let mslot = sb.wrapping_add(MAX_SRC_REGS - 1);
                     lookup_req.valid[mslot] = true;

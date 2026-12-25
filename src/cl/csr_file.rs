@@ -27,6 +27,8 @@ use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 // ---- CSR address & seed constants ----
 
 pub const MISA_DEFAULT: u64 = crate::isa::gen::isa_config::MISA_DEFAULT;
+pub const MISA_MUTABLE_MASK: u64 = crate::isa::gen::isa_config::MISA_MUTABLE_MASK;
+pub const MARCHID_DEFAULT: u64 = crate::isa::gen::isa_config::MARCHID;
 pub const MISA_DEFAULT_E: u64 = 0x8000_0000_0014_103F;
 pub const MISA_WRITE_MASK_LETTERS: u64 = 0x0021_10AF;
 
@@ -236,7 +238,7 @@ pub struct FflagsWrite {
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{
-        CSRState, CSR_STATE_ZERO, MISA_DEFAULT, MISA_DEFAULT_E,
+        CSRState, CSR_STATE_ZERO, MARCHID_DEFAULT, MISA_DEFAULT, MISA_DEFAULT_E, MISA_MUTABLE_MASK,
         MISCREG_PRV_KEY, PMPADDR_WRITE_MASK, PMP_A, PMP_L, PMP_TOR, TRIGGER_TYPE_DISABLED,
         TRIGGER_TYPE_MCONTROL, TRIGGER_TYPE_MCONTROL6,
     };
@@ -314,9 +316,10 @@ pub mod pure {
             Some(npc) => npc,
             None => 0,
         };
+        let eff_val = (cur & !MISA_MUTABLE_MASK) | (value & MISA_MUTABLE_MASK);
         let (res, _) = crate::isa::pure::legalize_misa(
             crate::isa::pure::Misa { bits: cur },
-            value,
+            eff_val,
             en,
             sys,
         );
@@ -750,7 +753,7 @@ pub mod pure {
         s = csr_state_write(s, 0x341, 0);
         s = csr_state_write(s, 0x342, 0);
         s = csr_state_write(s, 0x305, 0);
-        s = csr_state_write(s, 0xF12, 5);
+        s = csr_state_write(s, 0xF12, MARCHID_DEFAULT);
         s = csr_state_write(s, 0xC22, (VEC_DATA_WIDTH / 8) as u64);
         s
     }

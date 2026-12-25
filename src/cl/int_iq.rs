@@ -540,7 +540,9 @@ impl<
                                     if bj != i {
                                         let je = self.state_entries[bj];
                                         if je.valid
-                                            && je.inst.category == InstCategory::Branch
+                                            && (je.inst.category == InstCategory::Branch
+                                                || je.inst.category == InstCategory::JumpJalr
+                                                || je.inst.category == InstCategory::JumpCjr)
                                             && self.state_age_matrix[bj][i]
                                             && !pure::entry_is_wrong_path(je.was_squashed, je.tid, je.rob_idx, je.sre_id, p_sre, s_sre)
                                         {
