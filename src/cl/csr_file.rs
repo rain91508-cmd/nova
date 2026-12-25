@@ -232,7 +232,7 @@ pub struct FflagsWrite {
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{
-        CSRState, CSR_STATE_ZERO, MISA_DEFAULT, MISA_DEFAULT_E, MISA_WRITE_MASK_LETTERS,
+        CSRState, CSR_STATE_ZERO, MISA_DEFAULT, MISA_DEFAULT_E,
         MISCREG_PRV_KEY, PMPADDR_WRITE_MASK, PMP_A, PMP_L, PMP_TOR, TRIGGER_TYPE_DISABLED,
         TRIGGER_TYPE_MCONTROL, TRIGGER_TYPE_MCONTROL6,
     };
@@ -246,58 +246,77 @@ pub mod pure {
         }
     }
 
-    pub fn legalize_mstatus_storage(cur: u64, mut value: u64, misa_val: u64) -> u64 {
-        let has_s = ((misa_val >> 18) & 1) != 0;
-        let has_u = ((misa_val >> 20) & 1) != 0;
-        let vs_raze_mask: u64 = if ((misa_val >> 21) & 1) != 0 {
-            0
-        } else {
-            0x600
-        };
-        value = (value & !0x0000_000A_0000_0000) | (cur & 0x0000_000A_0000_0000);
-        value &= !0x8000_0000_0001_8000;
-        value &= !vs_raze_mask;
-        let mut mpp = (value >> 11) & 0x3;
-        if !has_u {
-            mpp = 0x3;
-        } else if mpp == 0x2 || (mpp == 0x1 && !has_s) {
-            mpp = 0x0;
+    pub fn enables_for_misa(misa_val: u64) -> crate::isa::pure::Enables {
+        let mut en = crate::isa::pure::default_enables(1, true);
+        en.cur.a = (misa_val & (1u64 << 0)) != 0;
+        en.cur.b = (misa_val & (1u64 << 1)) != 0;
+        en.cur.c = (misa_val & (1u64 << 2)) != 0;
+        en.cur.d = (misa_val & (1u64 << 3)) != 0;
+        en.cur.f = (misa_val & (1u64 << 5)) != 0;
+        en.cur.h = (misa_val & (1u64 << 7)) != 0;
+        en.cur.m = (misa_val & (1u64 << 12)) != 0;
+        en.cur.s = (misa_val & (1u64 << 18)) != 0;
+        en.cur.u = (misa_val & (1u64 << 20)) != 0;
+        en.cur.v = (misa_val & (1u64 << 21)) != 0;
+        en.hs.a = en.cur.a;
+        en.hs.b = en.cur.b;
+        en.hs.c = en.cur.c;
+        en.hs.d = en.cur.d;
+        en.hs.f = en.cur.f;
+        en.hs.h = en.cur.h;
+        en.hs.m = en.cur.m;
+        en.hs.s = en.cur.s;
+        en.hs.u = en.cur.u;
+        en.hs.v = en.cur.v;
+        en
+    }
+
+    pub fn legalize_mstatus_storage(cur: u64, value: u64, misa_val: u64) -> u64 {
+        let en = enables_for_misa(misa_val);
+        let mut out = crate::isa::pure::legalize_mstatus(
+            crate::isa::pure::Mstatus { bits: cur },
+            value,
+            en,
+        )
+        .bits;
+        if !en.cur.v {
+            out &= !0x600;
+            if (out & 0x6000) != 0x6000 {
+                out &= !(1u64 << 63);
+            }
         }
-        value = (value & !0x1800) | (mpp << 11);
-        if (value & 0x6000) == 0x6000 || (value & 0x600) == 0x600 {
-            value |= 1u64 << 63;
-        }
-        value
+        out
     }
 
     pub fn legalize_medeleg_storage(value: u64, misa_val: u64) -> u64 {
-        let mask: u64 = if (misa_val & 0x4) != 0 {
-            0x00F8_B3FE
-        } else {
-            0x00F8_B3FF
-        };
-        value & mask
+        let en = enables_for_misa(misa_val);
+        crate::isa::pure::legalize_medeleg(
+            crate::isa::pure::Medeleg { bits: 0 },
+            value,
+            en,
+        )
+        .bits
     }
 
     pub fn legalize_misa_storage(
         cur: u64,
-        mut value: u64,
+        value: u64,
         insn_npc: Option<u64>,
         max_isa: u64,
     ) -> u64 {
-        if let Some(npc) = insn_npc {
-            if (value & 0x4) == 0 && (cur & 0x4) != 0 && (npc % 4) != 0 {
-                return cur;
-            }
-        }
-        if (value & (1u64 << 5)) == 0 {
-            value &= !(1u64 << 3);
-        }
-        if (value & (1u64 << 3)) == 0 {
-            value &= !((1u64 << 16) | (1u64 << 21));
-        }
-        let write_mask = max_isa & MISA_WRITE_MASK_LETTERS;
-        (value & write_mask) | (cur & !write_mask)
+        let en = enables_for_misa(max_isa);
+        let mut sys = crate::isa::pure::sys_state_zero(en, crate::isa::pure::Priv::PrivM);
+        sys.next_pc = match insn_npc {
+            Some(npc) => npc,
+            None => 0,
+        };
+        let (res, _) = crate::isa::pure::legalize_misa(
+            crate::isa::pure::Misa { bits: cur },
+            value,
+            en,
+            sys,
+        );
+        res.bits
     }
 
     pub fn legalize_pmpaddr_storage(

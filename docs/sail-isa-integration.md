@@ -97,8 +97,8 @@ These already exist in `src/isa/gen/phased.rs` (landed in P2–P5) and are track
 - [ ] **2C. Vector & Zcmp/Zcmt in `src/cl/fu_pool.rs`**
   - [x] **2C-1 (Vector Integer Arithmetic, LMUL=1, SEW∈{8,16,32,64}):** Enabled `V` (`Full`, `vlen_exp=7`, `elen_exp=6`, `vs_legal_states=ExtContext_FourState`) in `config/nova_rv64.sail.json`, derived `VEC_DATA_WIDTH`/`VEC_ELEM_DATA_WIDTH`/`MAX_DATA_WIDTH` in `src/cl/params.rs` from `isa_config::{VLEN,ELEN}`, implemented `compute_vec_config`, `compute_vec_extract` (`vmv.x.s`), and integer arithmetic/moves/merges/compares in `compute_vec_compute` in `sail/model/phased/phased.sail` + regenerated `src/isa/gen/phased.rs`, wired pipeline (`decode.rs`, `rename.rs`, `dispatch.rs`, `read_operand.rs`, `fu_pool.rs`, `csr_file.rs`, `commit.rs`) and 128-bit `--trace-vreg` lockstep comparison in `src/tb/sail-cosim.rs`. Verified directed RV64GCV ELF (`tests/isa_vectors/vec_int_arith.S`) **Green** (`133/133` commits, `93/93` 128-bit vector writes, `0` mismatches) against upstream `sail_riscv_sim 0.16`.
   - [ ] **2C-2 (Remaining Vector & Zcmp/Zcmt):** LMUL>1 groups, widening/narrowing, reductions, vector FP, vector loads/stores (`CatVecLoad`/`CatVecStore`), plus `CatZcmp*`/`CatTableJump` and deleting the `if !isa_handled` fallback block in `src/cl/fu_pool.rs`.
-- [ ] **2D. CSRFile WARL legalization cleanup (`src/cl/csr_file.rs`)**
-  - [ ] Replace hand-coded `legalize_mstatus_storage`, `legalize_medeleg_storage`, and `legalize_misa_storage` with the legalized values returned in Sail's `CsrEffect.delta`, `ReturnEffect.delta`, and `TrapEffect.delta`.
+- [x] **2D. CSRFile WARL legalization cleanup (`src/cl/csr_file.rs`)**
+  - [x] Replaced hand-coded `legalize_mstatus_storage`, `legalize_medeleg_storage`, and `legalize_misa_storage` with Sail's generated `legalize_mstatus`, `legalize_medeleg`, and `legalize_misa` in `src/cl/csr_file.rs`, and wired `src/cl/fu_pool.rs` (`CatCsr` / `CatSystemPriv`) to consume `CsrEffect.delta.{mstatus,misa,medeleg}` and `ReturnEffect.delta.mstatus` directly.
 
 ---
 

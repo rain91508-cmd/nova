@@ -546,10 +546,15 @@ pub mod pure {
                         let is_fcsr_csr = csr_num == (FP_FFLAGS as u16)
                             || csr_num == (FP_FRM as u16)
                             || csr_num == (FP_FCSR as u16);
+                        sys.next_pc = inst.npc;
                         if is_fcsr_csr {
                             sys.fcsr = crate::isa::pure::Fcsr {
                                 bits: (inst.csr_val & 0xFF) as u32,
                             };
+                        } else if csr_num == 0x301 {
+                            sys.misa = crate::isa::pure::Misa { bits: inst.csr_val };
+                        } else if csr_num == 0x302 {
+                            sys.medeleg = crate::isa::pure::Medeleg { bits: inst.csr_val };
                         }
                         let rd_is_x0 = ((inst.mach_inst.wrapping_shr(7)) & 0x1F) == 0;
                         let rs1_imm_is_zero = ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0;
@@ -568,6 +573,15 @@ pub mod pure {
                                 if is_fcsr_csr {
                                     rd_val = eff.dest_val as u128;
                                     new_csr_val = (eff.delta.fcsr.bits & 0xFF) as u64;
+                                } else if csr_num == 0x300 || csr_num == 0x100 {
+                                    rd_val = eff.dest_val as u128;
+                                    new_csr_val = eff.delta.mstatus.bits;
+                                } else if csr_num == 0x301 {
+                                    rd_val = eff.dest_val as u128;
+                                    new_csr_val = eff.delta.misa.bits;
+                                } else if csr_num == 0x302 {
+                                    rd_val = eff.dest_val as u128;
+                                    new_csr_val = eff.delta.medeleg.bits;
                                 } else {
                                     let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
                                     let src = if (funct3 & 0x4) != 0 {
@@ -619,11 +633,7 @@ pub mod pure {
                                     3
                                 };
                                 actual_target = value.target;
-                                let new_mst = crate::cl::csr_file::pure::legalize_mstatus_storage(
-                                    inst.mstatus_pre,
-                                    value.delta.mstatus.bits,
-                                    misa_default,
-                                );
+                                let new_mst = value.delta.mstatus.bits;
                                 let mut tu = TRAP_UPDATE_EMPTY;
                                 tu.values[TRAP_IDX_PRV] = priv_to_u8(value.new_priv) as u64;
                                 tu.present[TRAP_IDX_PRV] = true;
@@ -1197,11 +1207,7 @@ pub mod pure {
             fault_type = FAULT_MISALIGNED_FETCH;
         }
 
-        // 5. misa (0x301) WARL legalization.
-        if inst.category == InstCategory::Csr && inst.csr_num == 0x301 {
-            new_csr_val =
-                crate::cl::csr_file::pure::legalize_misa_storage(inst.csr_val, new_csr_val, Some(inst.npc), misa_default);
-        }
+        // 5. misa (0x301) WARL legalization is handled by Sail compute_csr.
         b.wbinfo.new_csr_val = new_csr_val;
 
         // 6. Populate dest results + D9 fflags accrual.

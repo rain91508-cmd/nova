@@ -19,6 +19,7 @@ pub use crate::isa::gen::phased::pure::{
     compute_vec_group, compute_vec_load, compute_vec_store,
     compute_pseudo_op, compute_table_jump, compute_zcmp_mv,
     compute_zcmp_stack, decode, decode_snapshot, fault_cause,
+    legalize_medeleg, legalize_misa, legalize_mstatus, legalize_sstatus,
     load_result, nova_enables, table_jump_result, vec_load_result,
     vec_uop_plan, zcmp_stack_result,
 };
@@ -179,6 +180,8 @@ pub use crate::isa::gen::phased::pure::{
     __cl_summary_compute_system_fence_i, __cl_summary_compute_system_priv, __cl_summary_compute_trap_entry, __cl_summary_compute_vec_compute,
     __cl_summary_compute_vec_config, __cl_summary_compute_vec_extract,
     __cl_summary_decode, __cl_summary_decode_snapshot, __cl_summary_fault_cause,
+    __cl_summary_legalize_medeleg, __cl_summary_legalize_misa,
+    __cl_summary_legalize_mstatus, __cl_summary_legalize_sstatus,
     __cl_summary_load_result, __cl_summary_nova_enables,
 };
 
