@@ -660,6 +660,11 @@ pub mod pure {
                     {
                         src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
                         num_srcs = 1;
+                    } else if dec.tag == crate::isa::pure::Tag::TagVfmvVf
+                        || dec.tag == crate::isa::pure::Tag::TagVfmvSf
+                    {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs1 };
+                        num_srcs = 1;
                     } else if dec.tag == crate::isa::pure::Tag::TagVmvVi
                         || dec.tag == crate::isa::pure::Tag::TagVidV
                     {
@@ -677,12 +682,22 @@ pub mod pure {
                     {
                         src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
                         num_srcs = 1;
-                    } else if f3 == 0 || f3 == 2 {
+                    } else if f3 == 1
+                        && ((mach.wrapping_shr(26)) & 0x3F == 0x12
+                            || (mach.wrapping_shr(26)) & 0x3F == 0x13)
+                    {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        num_srcs = 1;
+                    } else if f3 == 0 || f3 == 1 || f3 == 2 {
                         src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs1 };
                         src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
                         num_srcs = 2;
                     } else if f3 == 4 || f3 == 6 {
                         src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        num_srcs = 2;
+                    } else if f3 == 5 {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs1 };
                         src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
                         num_srcs = 2;
                     } else if f3 == 3 {
@@ -696,7 +711,12 @@ pub mod pure {
                     opc = OPCLASS_SIMD_ADD;
                     src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
                     num_srcs = 1;
-                    dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                    let dst_cls = if dec.tag == crate::isa::pure::Tag::TagVfmvFs {
+                        REG_CLASS_FLOAT
+                    } else {
+                        REG_CLASS_INT
+                    };
+                    dest_regs[0] = RegId { reg_class: dst_cls, index: d_rd };
                     num_dests = 1;
                 }
                 crate::isa::pure::Category::CatVecConfig => {
@@ -731,7 +751,20 @@ pub mod pure {
         // D9: implicit fflags source + dest injection for flag-raising FP ops & fcsr-family CSRs.
         let is_csr_op = !is_rvc && opcode == 0x73 && (funct3 >= 1 && funct3 <= 3 || funct3 >= 5);
         let csr_num = mach.wrapping_shr(20) & 0xFFF;
+        let vec_f6_ff = (mach.wrapping_shr(26)) & 0x3F;
+        let is_vec_fp_flag_op = !is_rvc
+            && opcode == 0x57
+            && (funct3 == 1 || funct3 == 5)
+            && !(vec_f6_ff == 0x10
+                || vec_f6_ff == 0x17
+                || vec_f6_ff == 0x08
+                || vec_f6_ff == 0x09
+                || vec_f6_ff == 0x0A
+                || vec_f6_ff == 0x0E
+                || vec_f6_ff == 0x0F
+                || (funct3 == 1 && vec_f6_ff == 0x13 && ((mach.wrapping_shr(15)) & 0x1F) == 0x10));
         let fflags_needed = is_fflags_raising_opclass(opc)
+            || is_vec_fp_flag_op
             || (is_csr_op && (csr_num == FP_FFLAGS || csr_num == FP_FRM || csr_num == FP_FCSR));
         if fflags_needed {
             let fflags_reg = RegId {
@@ -1372,6 +1405,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     if dec_v.status == crate::isa::pure::DecodeStatus::DecodeAdmitted
                         && dec_v.category == crate::isa::pure::Category::CatVecCompute
                         && dec_v.tag != crate::isa::pure::Tag::TagVmvSx
+                        && dec_v.tag != crate::isa::pure::Tag::TagVfmvSf
                         && self.csr_read.rdy()
                     {
                         let mode: u8 = match dec_v.tag {
@@ -1404,7 +1438,17 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVmsleuVi
                             | crate::isa::pure::Tag::TagVmsleVi
                             | crate::isa::pure::Tag::TagVmsgtuVi
-                            | crate::isa::pure::Tag::TagVmsgtVi => 1,
+                            | crate::isa::pure::Tag::TagVmsgtVi
+                            | crate::isa::pure::Tag::TagVmfeqVv
+                            | crate::isa::pure::Tag::TagVmfleVv
+                            | crate::isa::pure::Tag::TagVmfltVv
+                            | crate::isa::pure::Tag::TagVmfneVv
+                            | crate::isa::pure::Tag::TagVmfeqVf
+                            | crate::isa::pure::Tag::TagVmfleVf
+                            | crate::isa::pure::Tag::TagVmfltVf
+                            | crate::isa::pure::Tag::TagVmfneVf
+                            | crate::isa::pure::Tag::TagVmfgtVf
+                            | crate::isa::pure::Tag::TagVmfgeVf => 1,
                             crate::isa::pure::Tag::TagVwadduVv
                             | crate::isa::pure::Tag::TagVwaddVv
                             | crate::isa::pure::Tag::TagVwsubuVv
@@ -1484,7 +1528,9 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVrgatherei16Vv
                             | crate::isa::pure::Tag::TagVrgatherVx
                             | crate::isa::pure::Tag::TagVrgatherVi
-                            | crate::isa::pure::Tag::TagVcompressVm => 10,
+                            | crate::isa::pure::Tag::TagVcompressVm
+                            | crate::isa::pure::Tag::TagVfslide1upVf
+                            | crate::isa::pure::Tag::TagVfslide1downVf => 10,
                             _ => 0,
                         };
                         let regs: u8 = if dec_v.tag == crate::isa::pure::Tag::TagVmvNrV {

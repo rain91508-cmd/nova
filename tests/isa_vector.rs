@@ -242,7 +242,7 @@ fn vec_compute_stub_panics() {
     c.mstatus.bits = 0x200; // mstatus.VS = Initial
     c.vtype.bits = 0x10; // e32, m1
     c.vl = 4;
-    let _ = compute_vec_compute(Tag::TagVfaddVv, compute_ops(), c);
+    let _ = compute_vec_compute(Tag::TagVfwaddVv, compute_ops(), c);
 }
 
 #[test]
@@ -257,13 +257,15 @@ fn vec_group_stub_panics() {
 }
 
 #[test]
-#[should_panic(expected = "vector not implemented: VEC_EXTRACT")]
-fn vec_extract_stub_panics() {
+fn vec_extract_vfmv_fs_boxes_f32() {
     let mut c = ctx();
-    c.mstatus.bits = 0x200;
-    c.vtype.bits = 0x10;
+    c.mstatus.bits = 0x2200; // FS=Initial, VS=Initial
+    c.vtype.bits = 0x10;     // SEW=32, LMUL=1
     c.vl = 4;
-    let _ = compute_vec_extract(Tag::TagVfmvFs, compute_ops(), c);
+    let mut ops = compute_ops();
+    ops.vs2 = 0x3f80_0000u128; // 1.0f32 in elem 0
+    let out = compute_vec_extract(Tag::TagVfmvFs, ops, c).expect("vfmv.f.s ok");
+    assert_eq!(out.result_0, 0xffff_ffff_3f80_0000u64);
 }
 
 #[test]

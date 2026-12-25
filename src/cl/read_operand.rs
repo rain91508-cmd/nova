@@ -175,12 +175,16 @@ pub mod pure {
         let mut i = 0;
         while i < n {
             let c = inst.phys_src_reg[i].reg_class;
-            if c != REG_CLASS_INT && c != REG_CLASS_VEC {
+            if c != REG_CLASS_INT
+                && c != crate::cl::types::REG_CLASS_FLOAT
+                && c != REG_CLASS_VEC
+                && c != crate::cl::types::REG_CLASS_FFLAGS
+            {
                 return (false, out);
             }
             if c == REG_CLASS_VEC {
                 n_vec += 1;
-            } else {
+            } else if c == REG_CLASS_INT || c == crate::cl::types::REG_CLASS_FLOAT {
                 n_int += 1;
             }
             i += 1;
@@ -233,7 +237,8 @@ pub mod pure {
         }
 
         let vec_slots: [i8; 3] = if n_int == 1 {
-            if inst.phys_src_reg[0].reg_class != REG_CLASS_INT || n_vec > 2 {
+            let c0 = inst.phys_src_reg[0].reg_class;
+            if (c0 != REG_CLASS_INT && c0 != crate::cl::types::REG_CLASS_FLOAT) || n_vec > 2 {
                 return (false, out);
             }
             [1, 2, 2]
@@ -248,8 +253,11 @@ pub mod pure {
         let mut vi = 0usize;
         let mut k = 0;
         while k < n {
-            if inst.phys_src_reg[k].reg_class == REG_CLASS_INT {
+            let ck = inst.phys_src_reg[k].reg_class;
+            if ck == REG_CLASS_INT || ck == crate::cl::types::REG_CLASS_FLOAT {
                 out[k] = -1;
+            } else if ck == crate::cl::types::REG_CLASS_FFLAGS {
+                out[k] = -2;
             } else {
                 out[k] = vec_slots[vi];
                 vi += 1;

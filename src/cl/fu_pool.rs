@@ -251,7 +251,9 @@ pub mod pure {
         } else {
             0
         };
-        let fflags_cur = if fflags_src_idx < req.operands_data.len() {
+        let fflags_cur = if inst.category == InstCategory::VecAluVv {
+            req.operands_data[8] as u64
+        } else if fflags_src_idx < req.operands_data.len() {
             req.operands_data[fflags_src_idx] as u64
         } else {
             0
@@ -916,7 +918,10 @@ pub mod pure {
                         isa_handled = true;
                     }
                     crate::isa::pure::Category::CatVecCompute => {
-                        let sys = sys_state_from_inst(inst, misa_default);
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
                         let vs1_128 = (req.operands_data[0] & 0xFFFF_FFFF_FFFF_FFFF)
                             | ((req.operands_data[1] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
                         let vs2_128 = (req.operands_data[2] & 0xFFFF_FFFF_FFFF_FFFF)
@@ -935,7 +940,7 @@ pub mod pure {
                                 old_vd: old_vd_128,
                                 acc: 0,
                                 scalar: req.operands_data[0] as u64,
-                                fscalar: 0,
+                                fscalar: req.operands_data[0] as u64,
                                 imm: dec.imm,
                                 uop_idx: inst.uop_idx,
                                 elem_lo: 0,
@@ -948,6 +953,7 @@ pub mod pure {
                         ) {
                             Ok(v) => {
                                 rd_val = v.result;
+                                fp_flags = v.flags & 0x1F;
                                 let mut tu = TRAP_UPDATE_EMPTY;
                                 tu.values[TRAP_IDX_MSTATUS] = v.delta.mstatus.bits;
                                 tu.present[TRAP_IDX_MSTATUS] = true;
