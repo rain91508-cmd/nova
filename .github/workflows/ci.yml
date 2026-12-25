@@ -124,7 +124,7 @@ jobs:
           path: ~/.opam
           key: ${{ runner.os }}-opam-ocaml-5.3.0-sail-0.20.3-${{ hashFiles('tools/sail-rust/plugin/dune', 'tools/sail-rust/plugin/dune-project') }}
       # Plugin ABI is pinned to Sail 0.20.3 / OCaml 5.3.0 exact
-      # (docs/sail-p0p1-gate.md); dune builds the plugin against
+      # (docs/records/audit_2026-12-22-sail-p0p1-gate.md); dune builds the plugin against
       # Libsail from the Sail opam package.
       - name: Install OCaml 5.3.0, Sail 0.20.3 and dune
         if: steps.opam-cache.outputs.cache-hit != 'true'

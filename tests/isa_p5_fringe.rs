@@ -2,7 +2,7 @@
 //! Zcmp/Zcmt, mnret (Smrnmi), sinval alias, ori_hint, M5Op and
 //! Zcf. Gate is the RISC-V Zc / privileged specification, not a
 //! pyisa differential (pyisa cm.*/mnret semantics diverge; see
-//! docs/sail-p5-gate.md).
+//! docs/records/audit_2026-12-23-sail-p5-gate.md).
 
 use nova::isa::pure::*;
 use nova::isa::runtime::sys_state_zero;

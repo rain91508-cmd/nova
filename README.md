@@ -16,7 +16,7 @@ and a byte-identity regen gate rejects hand edits.
 
 ## Status
 
-ISA phased layer, by phase (gate reports in `docs/sail-p*-gate.md`):
+ISA phased layer, by phase (gate reports in `docs/records/audit_*-sail-p*-gate.md`):
 
 - Scalar integer/control (P1): 9 categories, 166 classes,
   all implemented (`cm.jt`/`cm.jalt` landed with P5 below).

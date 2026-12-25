@@ -48,7 +48,7 @@
 //! owner stamps `enables.sew` from vtype before
 //! `decode_snapshot`; `decode` keeps sew=64). No pyisa
 //! comparison for vector (user ruling). See
-//! docs/sail-p4-gate.md.
+//! docs/records/audit_2026-12-23-sail-p4-gate.md.
 //!
 //! P5 scalar fringe (scalar admission 383 -> 390): Zcmp stack
 //! ops (one sequence effect, all-or-nothing commit) and double

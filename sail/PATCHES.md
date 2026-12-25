@@ -396,7 +396,7 @@ Results are recorded in the P0 report; re-run after any prune/refactor.
   pyisa cm.* stack layout/order, double-move register map,
   table-jump target, and mnret return state all diverge from
   the specification (secondary reference only, labelled in
-  docs/sail-p5-gate.md).
+  docs/records/audit_2026-12-23-sail-p5-gate.md).
 - Zcmp/Zcmt vs Zcd selector: the cm.* encodings reuse the
   c.fsdsp space and are architecturally incompatible with
   Zcd. The Nova config supports both; the phased decode
