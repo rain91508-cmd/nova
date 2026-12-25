@@ -504,12 +504,16 @@ pub mod pure {
                 }
                 crate::isa::pure::Category::CatLsuAtomic
                 | crate::isa::pure::Category::CatLsuLrSc => {
-                    opc = OPCLASS_MEM_READ;
+                    let is_sc_tag = dec.tag == crate::isa::pure::Tag::TagScW
+                        || dec.tag == crate::isa::pure::Tag::TagScD;
+                    let is_lr_tag = dec.tag == crate::isa::pure::Tag::TagLrW
+                        || dec.tag == crate::isa::pure::Tag::TagLrD;
+                    opc = if is_sc_tag { OPCLASS_MEM_WRITE } else { OPCLASS_MEM_READ };
                     if dec.rs1 >= 0 {
                         src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
                         num_srcs += 1;
                     }
-                    if dec.rs2 >= 0 {
+                    if !is_lr_tag && dec.rs2 >= 0 {
                         src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
                         num_srcs += 1;
                     }

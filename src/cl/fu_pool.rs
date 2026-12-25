@@ -95,10 +95,7 @@ pub mod pure {
     }
 
     pub fn is_store_dealloc_at_issue(uop: MemUopType) -> bool {
-        uop == MemUopType::Sta
-            || uop == MemUopType::Std
-            || uop == MemUopType::Amo
-            || uop == MemUopType::Sc
+        uop == MemUopType::Sta || uop == MemUopType::Std
     }
 
     /// D8 read-side NaN-boxing unbox (FLEN=64).
@@ -470,6 +467,69 @@ pub mod pure {
                     | crate::isa::pure::Category::CatLsuFloatLoad
                     | crate::isa::pure::Category::CatLsuFloatStore => {
                         eff_addr = rs1.wrapping_add(dec.imm);
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatLsuAtomic => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let aq = ((inst.mach_inst.wrapping_shr(26)) & 0x1) != 0;
+                        let rl = ((inst.mach_inst.wrapping_shr(25)) & 0x1) != 0;
+                        match crate::isa::pure::compute_lsu_atomic(
+                            dec.tag,
+                            crate::isa::pure::LsuAtomicOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                aq,
+                                rl,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(eff) => {
+                                eff_addr = eff.vaddr;
+                                if eff.misaligned {
+                                    fault_detect = true;
+                                    fault_type = 6; // Store/AMO address misaligned
+                                }
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatLsuLrSc => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let aq = ((inst.mach_inst.wrapping_shr(26)) & 0x1) != 0;
+                        let rl = ((inst.mach_inst.wrapping_shr(25)) & 0x1) != 0;
+                        match crate::isa::pure::compute_lsu_lr_sc(
+                            dec.tag,
+                            crate::isa::pure::LsuLrScOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                aq,
+                                rl,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(crate::isa::pure::LrScEffect::LrReq { value }) => {
+                                eff_addr = value.vaddr;
+                            }
+                            Ok(crate::isa::pure::LrScEffect::ScReq { value }) => {
+                                eff_addr = value.vaddr;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
                         isa_handled = true;
                     }
                     crate::isa::pure::Category::CatSystemFence
@@ -1465,7 +1525,12 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                                 }
                             }
                             MemUopType::Amo => {
-                                if b.fault_detect {
+                                if b.squashed {
+                                    if newly_sq_dealloc {
+                                        self.fu_real_complete
+                                            .call((b.wbinfo.cluster_id, b.wbinfo.iq_local_id));
+                                    }
+                                } else if b.fault_detect {
                                     self.fu_complete.call(b);
                                     if !b.squashed {
                                         self.fu_real_complete
@@ -1501,7 +1566,12 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                                 }
                             }
                             MemUopType::Sc => {
-                                if b.fault_detect {
+                                if b.squashed {
+                                    if newly_sq_dealloc {
+                                        self.fu_real_complete
+                                            .call((b.wbinfo.cluster_id, b.wbinfo.iq_local_id));
+                                    }
+                                } else if b.fault_detect {
                                     self.fu_complete.call(b);
                                     if !b.squashed {
                                         self.fu_real_complete

@@ -91,9 +91,9 @@ These already exist in `src/isa/gen/phased.rs` (landed in P2–P5) and are track
 - [x] **2A. Scalar FPU in `src/cl/fu_pool.rs`**
   - [x] Wire `CatFpuRr`, `CatFpuRi`, `CatFpuFma`, `CatFpuCompare`, `CatFpuFloatToInt`, `CatFpuIntToFloat`, `CatFpuFli` to `compute_fpu_*` (exact-integer SoftFloat runtime + `fflags` accrual), route `fcsr`/`frm`/`fflags` CSR ops via Sail `compute_csr`, and align `O3Core` (`src/cl/o3_core.rs`) `FreeList`/`RenameMap` sizing to `NUM_PHYS_REGS_PER_CLASS` / `NUM_ARCH_REGS_PER_CLASS`.
   - [x] Verified 6 selected typical `rv64uf-p-*` / `rv64ud-p-*` tests (`rv64uf-p-fadd`, `rv64uf-p-fmadd`, `rv64uf-p-fcvt_w`, `rv64ud-p-fdiv`, `rv64ud-p-fcmp`, `rv64ud-p-ldst`) with `nova_run --cosim` against upstream `sail_riscv_sim 0.16`: **6/6 Green, 0 mismatches** (full `rv64uf`/`rv64ud` sweep deferred to final regression).
-- [ ] **2B. Atomic & LR/SC in `src/cl/fu_pool.rs` / `src/cl/lsq.rs`**
-  - [ ] Wire `CatLsuAtomic` (`compute_lsu_atomic` + `amo_result`) and `CatLsuLrSc` (`compute_lsu_lr_sc`).
-  - [ ] Verify against `rv64ua-p-*` with `nova_run --cosim`.
+- [x] **2B. Atomic & LR/SC in `src/cl/fu_pool.rs` / `src/cl/sq_store.rs`**
+  - [x] Wire `CatLsuAtomic` (`compute_lsu_atomic` in `fu_pool.rs` + `amo_result` in `sq_store.rs`) and `CatLsuLrSc` (`compute_lsu_lr_sc` in `fu_pool.rs`), decode `amo_op`/`is_lr`/`aq`/`rl` in `decode.rs`/`rename.rs`, fix SC `strictly_ordered` / `non_spec_release` handoff, `MemIQ`/`LSQParent` slot leaks, and `CommitCL` unconditional `lsq_commit_stores` (for `fence` placeholders).
+  - [x] Verified 5 selected typical `rv64ua-p-*` tests (`amoadd_d`, `amoswap_w`, `amomin_d`, `amomaxu_w`, `lrsc` with `sc=1028/1028/0`) with `nova_run --cosim` against upstream `sail_riscv_sim 0.16`: **5/5 Green, 0 mismatches** (full `rv64ua` sweep deferred to final regression).
 - [ ] **2C. Vector & Zcmp/Zcmt in `src/cl/fu_pool.rs`**
   - [ ] Wire `CatVecConfig` (`compute_vec_config`), `CatVecCompute` / `CatVecExtract` / `CatVecLoad` / `CatVecStore` (once P4 vector compute bodies replace assert-fail stubs), plus `CatZcmp*` / `CatTableJump` when enabled in `sail.json`.
   - [ ] Delete the `if !isa_handled` fallback block in `src/cl/fu_pool.rs`.

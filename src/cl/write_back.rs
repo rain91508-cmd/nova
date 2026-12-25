@@ -125,7 +125,7 @@ pub mod pure {
             decr_wb_outstanding: false,
             fault_info: resp.fault_info,
             is_sc: resp.is_sc,
-            sc_bypass: resp.is_sc && resp.dest_count == 0,
+            sc_bypass: false,
             trap_redirect: 0,
             lq_idx: None,
             sq_idx: None,

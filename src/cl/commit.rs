@@ -739,7 +739,6 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         let mut rmap_req = pure::empty_rmap_req();
                         let mut retire_cnt = 0usize;
                         let mut max_load_ano: Option<i64> = None;
-                        let mut max_store_ano: Option<i64> = None;
                         let mut any_fp = false;
                         let mut hit_ser_after = false;
                         let mut last_inst = h0;
@@ -769,7 +768,6 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 if inst.is_sc {
                                     perf_sc = perf_sc.wrapping_add(1);
                                 }
-                                max_store_ano = Some(inst.alloc_no);
                             }
                             last_inst = inst;
                             retire_cnt = retire_cnt.wrapping_add(1);
@@ -811,13 +809,11 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                     });
                                 }
                             }
-                            if let Some(sano) = max_store_ano {
-                                if self.lsq_commit_stores.rdy() {
-                                    self.lsq_commit_stores.call(SQCommitStoresReq {
-                                        tid,
-                                        up_to_alloc_no: sano,
-                                    });
-                                }
+                            if self.lsq_commit_stores.rdy() {
+                                self.lsq_commit_stores.call(SQCommitStoresReq {
+                                    tid,
+                                    up_to_alloc_no: last_inst.alloc_no,
+                                });
                             }
                             let next_pc = last_inst.pc.wrapping_add(last_inst.inst_size as u64);
                             pc[tid] = next_pc;

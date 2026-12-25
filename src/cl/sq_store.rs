@@ -57,6 +57,7 @@ pub struct SQEntry {
     pub issued: bool,
     pub can_wb: bool,
     pub completed: bool,
+    pub exec_received: bool,
     pub is_atomic: bool,
     pub amo_op: u8,
     pub amo_data_ready: bool,
@@ -98,6 +99,7 @@ pub const SQ_ENTRY_EMPTY: SQEntry = SQEntry {
     issued: false,
     can_wb: false,
     completed: false,
+    exec_received: false,
     is_atomic: false,
     amo_op: AMO_OP_ADD,
     amo_data_ready: false,
@@ -145,7 +147,7 @@ pub mod pure {
     use super::SQEntry;
     use crate::cl::params::{CACHE_BLK_SIZE, LRSC_RESERVATION_SET_SIZE_EXP, MAX_DEST_REGS};
     use crate::cl::types::{
-        FaultInfo, LSQExecuteRespBundle, AMO_OP_ADD, AMO_OP_AND, AMO_OP_MAX, AMO_OP_MAXU,
+        FaultInfo, LSQExecuteRespBundle, AMO_OP_AND, AMO_OP_MAX, AMO_OP_MAXU,
         AMO_OP_MIN, AMO_OP_MINU, AMO_OP_OR, AMO_OP_SWAP, AMO_OP_XOR, WB_INFO_EMPTY,
     };
 
@@ -158,58 +160,23 @@ pub mod pure {
         !((CACHE_BLK_SIZE as u64).wrapping_sub(1))
     }
 
-    /// Compute RISC-V AMO RMW new value (matches `sq_store_cl.py::_amo_compute_new`).
+    /// Compute RISC-V AMO RMW new value via Sail-generated `amo_result`.
     pub fn amo_compute_new(old: u64, rs2: u64, op: u8, size: u8) -> u64 {
-        let mask = if size >= 8 {
-            !0u64
-        } else {
-            let bits = (size as u32).wrapping_mul(8);
-            (1u64.wrapping_shl(bits)).wrapping_sub(1)
+        let sail_op = match op {
+            AMO_OP_SWAP => crate::isa::pure::AmoOp::AmoSwap,
+            AMO_OP_XOR => crate::isa::pure::AmoOp::AmoXor,
+            AMO_OP_AND => crate::isa::pure::AmoOp::AmoAnd,
+            AMO_OP_OR => crate::isa::pure::AmoOp::AmoOr,
+            AMO_OP_MIN => crate::isa::pure::AmoOp::AmoMin,
+            AMO_OP_MAX => crate::isa::pure::AmoOp::AmoMax,
+            AMO_OP_MINU => crate::isa::pure::AmoOp::AmoMinu,
+            AMO_OP_MAXU => crate::isa::pure::AmoOp::AmoMaxu,
+            _ => crate::isa::pure::AmoOp::AmoAdd,
         };
-        let (old_s, rs2_s) = if size == 4 {
-            ((old as u32 as i32) as i64, (rs2 as u32 as i32) as i64)
-        } else {
-            (old as i64, rs2 as i64)
-        };
-        let old_u = old & mask;
-        let rs2_u = rs2 & mask;
-        let new_val = match op {
-            AMO_OP_ADD => old_s.wrapping_add(rs2_s) as u64,
-            AMO_OP_SWAP => rs2,
-            AMO_OP_XOR => old ^ rs2,
-            AMO_OP_OR => old | rs2,
-            AMO_OP_AND => old & rs2,
-            AMO_OP_MIN => {
-                if old_s < rs2_s {
-                    old_s as u64
-                } else {
-                    rs2_s as u64
-                }
-            }
-            AMO_OP_MAX => {
-                if old_s > rs2_s {
-                    old_s as u64
-                } else {
-                    rs2_s as u64
-                }
-            }
-            AMO_OP_MINU => {
-                if old_u < rs2_u {
-                    old_u
-                } else {
-                    rs2_u
-                }
-            }
-            AMO_OP_MAXU => {
-                if old_u > rs2_u {
-                    old_u
-                } else {
-                    rs2_u
-                }
-            }
-            _ => old_s.wrapping_add(rs2_s) as u64,
-        };
-        new_val & mask
+        match crate::isa::pure::amo_result(sail_op, size, old, rs2) {
+            Ok(r) => r.mem_val,
+            Err(_) => 0,
+        }
     }
 
     pub fn byte_select(store_data: u64, byte_offset: u64, size: u8) -> u64 {
@@ -581,6 +548,9 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         for idx in self.pending_squash_indices.drain() {
             if idx < SQ_SZ && sq[idx].valid && !sq[idx].can_wb {
                 let tid = sq[idx].tid;
+                if sq[idx].is_sc && sq[idx].exec_received && !sq[idx].completed && self.fu_real_complete.rdy() {
+                    self.fu_real_complete.call((sq[idx].cluster_id, sq[idx].iq_local_id));
+                }
                 sq[idx] = SQ_ENTRY_EMPTY;
                 if tid < NT && count[tid] > 0 {
                     count[tid] = count[tid].wrapping_sub(1);
@@ -661,6 +631,7 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         // 5. Apply execute-store ADDR fields, store DATA, and AMO old-value RMW compute.
         for ef in self.pending_exec_fields.drain() {
             if ef.idx < SQ_SZ && sq[ef.idx].valid {
+                sq[ef.idx].exec_received = true;
                 sq[ef.idx].vaddr = ef.vaddr;
                 sq[ef.idx].cluster_id = ef.cluster_id;
                 sq[ef.idx].iq_local_id = ef.iq_local_id;
@@ -745,7 +716,7 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
                 let mut local = 0;
                 while local < self.sq_per_thread {
                     let idx = base.wrapping_add(local);
-                    if sq[idx].valid && !sq[idx].can_wb && sq[idx].alloc_no <= cs.up_to_alloc_no {
+                    if sq[idx].valid && !sq[idx].can_wb && !sq[idx].is_sc && sq[idx].alloc_no <= cs.up_to_alloc_no {
                         sq[idx].can_wb = true;
                         to_wb[tid] = to_wb[tid].wrapping_add(1);
                     }

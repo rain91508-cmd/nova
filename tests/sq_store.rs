@@ -236,6 +236,7 @@ struct Harness {
     res_in: Caller<(u64, usize), ()>,
     cmt_in: Caller<SQCommitStoresReq, ()>,
     sc_done_in: Caller<SQStoreCompleteReq, ()>,
+    ns_rel_in: Caller<usize, ()>,
 }
 
 impl Harness {
@@ -274,6 +275,7 @@ impl Harness {
         let mut res_in = Caller::unbound();
         let mut cmt_in = Caller::unbound();
         let mut sc_done_in = Caller::unbound();
+        let mut ns_rel_in = Caller::unbound();
 
         bind(&mut fwd_q, &dut, DUT::forward_query_ref());
         bind(&mut ins_in, &dut, DUT::insert_ref());
@@ -283,6 +285,7 @@ impl Harness {
         bind(&mut res_in, &dut, DUT::set_reservation_ref());
         bind(&mut cmt_in, &dut, DUT::commit_stores_ref());
         bind(&mut sc_done_in, &dut, DUT::store_complete_ref());
+        bind(&mut ns_rel_in, &dut, DUT::non_spec_release_ref());
 
         sim.declare_external(&fwd_q);
         sim.declare_external(&ins_in);
@@ -292,6 +295,7 @@ impl Harness {
         sim.declare_external(&res_in);
         sim.declare_external(&cmt_in);
         sim.declare_external(&sc_done_in);
+        sim.declare_external(&ns_rel_in);
         sim.elaborate().expect("elaborate SQStoreCL");
 
         Harness {
@@ -309,6 +313,7 @@ impl Harness {
             res_in,
             cmt_in,
             sc_done_in,
+            ns_rel_in,
         }
     }
 }
@@ -422,6 +427,7 @@ fn test_sq_amo_rmw_and_sc_reservation_fail_and_fst_trace() {
     let mut req1 = SQ_CORE_INSERT_EMPTY;
     req1.sq_idx = 1;
     req1.seqnum = 11;
+    req1.rob_idx = 11;
     req1.alloc_no = 11;
     req1.size = 4;
     req1.is_sc = true;
@@ -450,14 +456,16 @@ fn test_sq_amo_rmw_and_sc_reservation_fail_and_fst_trace() {
     assert_eq!(h.dc_st.borrow().len, 1);
     assert_eq!(h.dc_st.borrow().items[0].data, 42);
 
-    // Complete slot 0 so WB engine advances to slot 1 (SC failure -> result=1 on exec_resp, no 2nd D-Cache write).
+    // Complete slot 0 and release non-speculative SC at slot 1 (SC failure -> result=1 on exec_resp, no 2nd D-Cache write).
     let done = h.sc_done_in.clone();
+    let ns_rel = h.ns_rel_in.clone();
     h.sim.tick_with(|| {
         done.call(SQStoreCompleteReq {
             tid: 0,
             idx: 0,
             fault: 0,
-        })
+        });
+        ns_rel.call(11);
     });
     h.sim.tick();
     assert_eq!(h.dc_st.borrow().len, 1); // SC did NOT write D-Cache!

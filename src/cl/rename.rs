@@ -255,6 +255,29 @@ pub mod pure {
         }
     }
 
+    pub fn decode_amo_meta(mach: u32) -> (bool, u8, bool, bool) {
+        if (mach & 0x7F) != 0x2F {
+            return (false, 0, false, false);
+        }
+        let funct5 = mach.wrapping_shr(27) & 0x1F;
+        let aq = ((mach.wrapping_shr(26)) & 0x1) != 0;
+        let rl = ((mach.wrapping_shr(25)) & 0x1) != 0;
+        let is_lr = funct5 == 0x2;
+        let amo_op = match funct5 {
+            0x0 => crate::cl::types::AMO_OP_ADD,
+            0x1 => crate::cl::types::AMO_OP_SWAP,
+            0x4 => crate::cl::types::AMO_OP_XOR,
+            0xC => crate::cl::types::AMO_OP_AND,
+            0x8 => crate::cl::types::AMO_OP_OR,
+            0x10 => crate::cl::types::AMO_OP_MIN,
+            0x14 => crate::cl::types::AMO_OP_MAX,
+            0x18 => crate::cl::types::AMO_OP_MINU,
+            0x1C => crate::cl::types::AMO_OP_MAXU,
+            _ => crate::cl::types::AMO_OP_ADD,
+        };
+        (is_lr, amo_op, aq, rl)
+    }
+
     pub fn build_rob_insert_inst(
         dr: &DynInstDecodeRename,
         phys_dest: [PhysRegId; MAX_DEST_REGS],
@@ -270,10 +293,12 @@ pub mod pure {
         r.phys_dest_reg = phys_dest;
         r.is_store = dr.is_store || is_mem_write_op(dr.op_class);
         r.is_load = dr.is_load || is_mem_read_op(dr.op_class);
+        let (is_lr, _amo_op, _is_acq, _is_rel) = decode_amo_meta(dr.static_opcode);
         r.is_atomic = dr.is_atomic;
         r.is_sc = dr.is_sc;
+        r.is_lr = is_lr;
         r.inst_word = dr.static_opcode;
-        r.strictly_ordered = dr.is_non_speculative;
+        r.strictly_ordered = dr.is_non_speculative || dr.is_sc;
         r.serialize_after = dr.serialize_after;
         r.fault = dr.fault;
         r.fault_addr = dr.fault_addr;
@@ -307,8 +332,13 @@ pub mod pure {
         rec.is_nop = dr.is_nop;
         rec.is_load = dr.is_load || is_mem_read_op(dr.op_class);
         rec.is_store = dr.is_store || is_mem_write_op(dr.op_class);
+        let (is_lr, amo_op, is_acq, is_rel) = decode_amo_meta(dr.static_opcode);
         rec.is_atomic = dr.is_atomic;
         rec.is_sc = dr.is_sc;
+        rec.is_lr = is_lr;
+        rec.amo_op = amo_op;
+        rec.is_acquire = is_acq;
+        rec.is_release = is_rel;
         rec.force_virt = dr.force_virt;
         rec.is_non_speculative = dr.is_non_speculative;
         rec.is_floating = is_floating_op(dr.op_class);

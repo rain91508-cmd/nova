@@ -437,6 +437,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                 sq_ins.size = req.mem_size;
                 sq_ins.is_atomic = req.is_atomic;
                 sq_ins.is_sc = req.is_sc;
+                sq_ins.non_spec = req.is_sc;
                 sq_ins.is_release = req.is_release;
                 sq_ins.cache_maintenance = req.cache_maintenance;
                 sq_ins.cbo_type = req.cbo_type;
@@ -685,7 +686,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
                 while si < self.sq_per_thread {
                     let idx = sbase.wrapping_add(si);
                     if sq_meta[idx].valid && sq_meta[idx].alloc_no <= cs.up_to_alloc_no {
-                        sq_meta[idx].can_wb = true;
+                        sq_meta[idx] = ENTRY_META_EMPTY;
+                        if sq_count[cs.tid] > 0 {
+                            sq_count[cs.tid] = sq_count[cs.tid].wrapping_sub(1);
+                        }
                     }
                     si += 1;
                 }

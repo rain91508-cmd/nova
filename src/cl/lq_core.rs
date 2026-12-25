@@ -66,6 +66,7 @@ pub struct LQEntry {
     pub is_signed: bool,
     pub eff_addr_valid: bool,
     pub completed: bool,
+    pub exec_received: bool,
     pub lda_issued: bool,
     pub sq_head: usize,
     pub data: u64,
@@ -109,6 +110,7 @@ pub const LQ_ENTRY_EMPTY: LQEntry = LQEntry {
     is_signed: false,
     eff_addr_valid: false,
     completed: false,
+    exec_received: false,
     lda_issued: false,
     sq_head: 0,
     data: 0,
@@ -475,6 +477,9 @@ impl<
                 if tid < NT && viol_valid[tid] && lq[idx].seqnum <= viol_lseq[tid] {
                     viol_valid[tid] = false;
                 }
+                if lq[idx].exec_received && !lq[idx].completed && self.fu_real_complete.rdy() {
+                    self.fu_real_complete.call((cid, lid));
+                }
                 lq[idx] = LQ_ENTRY_EMPTY;
                 if tid < NT && count[tid] > 0 {
                     count[tid] = count[tid].wrapping_sub(1);
@@ -528,6 +533,7 @@ impl<
         // 4. Apply execute-load fields (vaddr, cluster_id, iq_local_id, split).
         for ef in self.pending_exec_fields.drain() {
             if ef.idx < LQ_SZ && lq[ef.idx].valid {
+                lq[ef.idx].exec_received = true;
                 lq[ef.idx].vaddr = ef.vaddr;
                 lq[ef.idx].cluster_id = ef.cluster_id;
                 lq[ef.idx].iq_local_id = ef.iq_local_id;
