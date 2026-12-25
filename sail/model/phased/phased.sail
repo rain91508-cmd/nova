@@ -69,9 +69,9 @@ enum Tag = {
   TagCSb, TagCSd, TagCSdsp, TagCSh, TagCSw, TagCSwsp,
   TagCboClean, TagCboFlush, TagCboInval, TagCboZero,
   TagHsvB, TagHsvD, TagHsvH, TagHsvW, TagSb, TagSd, TagSh, TagSw,
-  /* LSU_FLOAT_LOAD (7); c.flw/c.flwsp are Zcf Uncovered */
+  /* LSU_FLOAT_LOAD (7); c.flw/c.flwsp are Zcf (RV32 only, P5) */
   TagCFld, TagCFldsp, TagCFlw, TagCFlwsp, TagFld, TagFlh, TagFlw,
-  /* LSU_FLOAT_STORE (7); c.fsw/c.fswsp are Zcf Uncovered */
+  /* LSU_FLOAT_STORE (7); c.fsw/c.fswsp are Zcf (RV32 only, P5) */
   TagCFsd, TagCFsdsp, TagCFsw, TagCFswsp, TagFsd, TagFsh, TagFsw,
   /* LSU_ATOMIC (18) */
   TagAmoaddD, TagAmoaddW, TagAmoandD, TagAmoandW, TagAmomaxD, TagAmomaxW,
@@ -84,7 +84,7 @@ enum Tag = {
   TagCsrrc, TagCsrrci, TagCsrrs, TagCsrrsi, TagCsrrw, TagCsrrwi,
   /* SYSTEM_FENCE (1), SYSTEM_FENCE_I (1) */
   TagFence, TagFenceI,
-  /* SYSTEM_PRIV (15); mnret Uncovered, sinval_vvma is Sail SINVAL_VMA */
+  /* SYSTEM_PRIV (15); mnret is Smrnmi (P5), pyisa sinval_vvma is Sail SINVAL_VMA */
   TagCEbreak, TagEbreak, TagEcall, TagHfenceGvma, TagHfenceVvma,
   TagHinvalGvma, TagHinvalVvma, TagMnret, TagMret, TagSfenceInvalIr,
   TagSfenceVma, TagSfenceWInval, TagSinvalVma, TagSret, TagWfi,
@@ -116,7 +116,77 @@ enum Tag = {
   TagFcvtSL, TagFcvtSLu, TagFcvtDW, TagFcvtDWu, TagFcvtDL, TagFcvtDLu,
   TagFmvDX, TagFmvHX, TagFmvWX,
   /* FPU_FLI (3) */
-  TagFliD, TagFliH, TagFliS
+  TagFliD, TagFliH, TagFliS,
+  /* CatVecCompute (316; last nine are the P5 Zvbb/Zvbc restore) */
+  TagVaddVv, TagVsubVv, TagVminuVv, TagVminVv, TagVmaxuVv, TagVmaxVv,
+  TagVandVv, TagVorVv, TagVxorVv, TagVrgatherVv, TagVrgatherei16Vv, TagVsadduVv,
+  TagVsaddVv, TagVssubuVv, TagVssubVv, TagVsllVv, TagVsmulVv, TagVsrlVv,
+  TagVsraVv, TagVssrlVv, TagVssraVv, TagVnsrlWv, TagVnsraWv, TagVnclipuWv,
+  TagVnclipWv, TagVmergeVvm, TagVmvVv, TagVaddVx, TagVsubVx, TagVrsubVx,
+  TagVminuVx, TagVminVx, TagVmaxuVx, TagVmaxVx, TagVandVx, TagVorVx,
+  TagVxorVx, TagVsadduVx, TagVsaddVx, TagVssubuVx, TagVssubVx, TagVsllVx,
+  TagVsmulVx, TagVsrlVx, TagVsraVx, TagVssrlVx, TagVssraVx, TagVnsrlWx,
+  TagVnsraWx, TagVnclipuWx, TagVnclipWx, TagVslideupVx, TagVslidedownVx, TagVrgatherVx,
+  TagVmergeVxm, TagVmvVx, TagVaddVi, TagVrsubVi, TagVandVi, TagVorVi,
+  TagVxorVi, TagVsadduVi, TagVsaddVi, TagVsllVi, TagVsrlVi, TagVsraVi,
+  TagVssrlVi, TagVssraVi, TagVnsrlWi, TagVnsraWi, TagVnclipuWi, TagVnclipWi,
+  TagVslideupVi, TagVslidedownVi, TagVrgatherVi, TagVmergeVim, TagVmvVi, TagVmvNrV,
+  TagVaadduVv, TagVaaddVv, TagVasubuVv, TagVasubVv, TagVmulVv, TagVmulhVv,
+  TagVmulhuVv, TagVmulhsuVv, TagVdivuVv, TagVdivVv, TagVremuVv, TagVremVv,
+  TagVmaccVv, TagVnmsacVv, TagVmaddVv, TagVnmsubVv, TagVwaddVv, TagVwsubVv,
+  TagVwadduVv, TagVwsubuVv, TagVwmulVv, TagVwmuluVv, TagVwmulsuVv, TagVwaddWv,
+  TagVwsubWv, TagVwadduWv, TagVwsubuWv, TagVwmaccuVv, TagVwmaccVv, TagVwmaccsuVv,
+  TagVzextVf2, TagVsextVf2, TagVzextVf4, TagVsextVf4, TagVzextVf8, TagVsextVf8,
+  TagVcompressVm, TagVaadduVx, TagVaaddVx, TagVasubuVx, TagVasubVx, TagVslide1upVx,
+  TagVslide1downVx, TagVmulVx, TagVmulhVx, TagVmulhuVx, TagVmulhsuVx, TagVdivuVx,
+  TagVdivVx, TagVremuVx, TagVremVx, TagVmaccVx, TagVnmsacVx, TagVmaddVx,
+  TagVnmsubVx, TagVwaddVx, TagVwsubVx, TagVwadduVx, TagVwsubuVx, TagVwmulVx,
+  TagVwmuluVx, TagVwmulsuVx, TagVwaddWx, TagVwsubWx, TagVwadduWx, TagVwsubuWx,
+  TagVwmaccuVx, TagVwmaccVx, TagVwmaccusVx, TagVwmaccsuVx, TagVmvSx, TagVfaddVv,
+  TagVfsubVv, TagVfminVv, TagVfmaxVv, TagVfsgnjVv, TagVfsgnjnVv, TagVfsgnjxVv,
+  TagVfdivVv, TagVfmulVv, TagVfmaddVv, TagVfnmaddVv, TagVfmsubVv, TagVfnmsubVv,
+  TagVfmaccVv, TagVfnmaccVv, TagVfmsacVv, TagVfnmsacVv, TagVfwaddVv, TagVfwsubVv,
+  TagVfwmulVv, TagVfwmaccVv, TagVfwnmaccVv, TagVfwmsacVv, TagVfwnmsacVv, TagVfwaddWv,
+  TagVfwsubWv, TagVfcvtXuFV, TagVfcvtXFV, TagVfcvtFXuV, TagVfcvtFXV, TagVfcvtRtzXuFV,
+  TagVfcvtRtzXFV, TagVfwcvtXuFV, TagVfwcvtXFV, TagVfwcvtFXuV, TagVfwcvtFXV, TagVfwcvtFFV,
+  TagVfwcvtRtzXuFV, TagVfwcvtRtzXFV, TagVfncvtXuFV, TagVfncvtXFV, TagVfncvtFXuV, TagVfncvtFXV,
+  TagVfncvtFFV, TagVfncvtRodFFV, TagVfncvtRtzXuFV, TagVfncvtRtzXFV, TagVfsqrtV, TagVfrsqrt7V,
+  TagVfrec7V, TagVfclassV, TagVfaddVf, TagVfsubVf, TagVfminVf, TagVfmaxVf,
+  TagVfsgnjVf, TagVfsgnjnVf, TagVfsgnjxVf, TagVfdivVf, TagVfrdivVf, TagVfmulVf,
+  TagVfrsubVf, TagVfslide1upVf, TagVfslide1downVf, TagVfmaddVf, TagVfnmaddVf, TagVfmsubVf,
+  TagVfnmsubVf, TagVfmaccVf, TagVfnmaccVf, TagVfmsacVf, TagVfnmsacVf, TagVfwaddVf,
+  TagVfwsubVf, TagVfwmulVf, TagVfwmaccVf, TagVfwnmaccVf, TagVfwmsacVf, TagVfwnmsacVf,
+  TagVfwaddWf, TagVfwsubWf, TagVfmergeVfm, TagVfmvVf, TagVfmvSf, TagVfredosumVs,
+  TagVfredusumVs, TagVfredmaxVs, TagVfredminVs, TagVfwredosumVs, TagVfwredusumVs, TagVmfeqVv,
+  TagVmfleVv, TagVmfltVv, TagVmfneVv, TagVmfeqVf, TagVmfleVf, TagVmfltVf,
+  TagVmfneVf, TagVmfgtVf, TagVmfgeVf, TagVmandMm, TagVmnandMm, TagVmandnMm,
+  TagVmxorMm, TagVmorMm, TagVmnorMm, TagVmornMm, TagVmxnorMm, TagVmsbfM,
+  TagVmsifM, TagVmsofM, TagViotaM, TagVidV, TagVwredsumuVs, TagVwredsumVs,
+  TagVredsumVs, TagVredandVs, TagVredorVs, TagVredxorVs, TagVredminuVs, TagVredminVs,
+  TagVredmaxuVs, TagVredmaxVs, TagVmadcVvm, TagVmsbcVvm, TagVmadcVv, TagVmsbcVv,
+  TagVadcVvm, TagVsbcVvm, TagVmseqVv, TagVmsneVv, TagVmsltuVv, TagVmsltVv,
+  TagVmsleuVv, TagVmsleVv, TagVmadcVxm, TagVmsbcVxm, TagVmadcVx, TagVmsbcVx,
+  TagVadcVxm, TagVsbcVxm, TagVmseqVx, TagVmsneVx, TagVmsltuVx, TagVmsltVx,
+  TagVmsleuVx, TagVmsleVx, TagVmsgtuVx, TagVmsgtVx, TagVmadcVim, TagVmadcVi,
+  TagVadcVim, TagVmseqVi, TagVmsneVi, TagVmsleuVi, TagVmsleVi, TagVmsgtuVi,
+  TagVmsgtVi,
+  TagVandnVv, TagVwsllVv, TagVwsllVx, TagVwsllVi,
+  TagVclmulVv, TagVclmulhVv,
+  TagVandnVx, TagVclmulVx, TagVclmulhVx,
+  /* CatVecExtract (4) */
+  TagVmvXs, TagVfmvFs, TagVcpopM, TagVfirstM,
+  /* CatVecLoad (7) */
+  TagVlseg, TagVlsegff, TagVlsseg, TagVluxseg, TagVloxseg, TagVlre,
+  TagVlm,
+  /* CatVecStore (6) */
+  TagVsseg, TagVssseg, TagVsuxseg, TagVsoxseg, TagVsre, TagVsm,
+  /* CatVecConfig (3) */
+  TagVsetvli, TagVsetvl, TagVsetivli,
+  /* ZCMP_STACK (4), ZCMP_MV (2): Nova P5 scalar fringe */
+  TagCmPush, TagCmPop, TagCmPopret, TagCmPopretz,
+  TagCmMva01s, TagCmMvsa01,
+  /* PSEUDO_OP (1): gem5 M5Op, decode-only pseudo tag (P5) */
+  TagM5Op
 }
 
 enum Category = {
@@ -126,7 +196,9 @@ enum Category = {
   CatLsuAtomic, CatLsuLrSc, CatCsr, CatSystemFence, CatSystemFenceI,
   CatSystemPriv,
   CatFpuRr, CatFpuRi, CatFpuFma, CatFpuCompare, CatFpuFloatToInt,
-  CatFpuIntToFloat, CatFpuFli, CatUnknown
+  CatFpuIntToFloat, CatFpuFli,
+  CatVecCompute, CatVecExtract, CatVecLoad, CatVecStore,
+  CatVecConfig, CatZcmpStack, CatZcmpMv, CatPseudoOp, CatUnknown
 }
 
 enum Priv = { PrivU, PrivS, PrivM, PrivVu, PrivVs }
@@ -165,7 +237,7 @@ enum DecodeStatus = { DecodeAdmitted, DecodeNonAdmitted, DecodeIllegal }
 struct ExtSet = {
   m : bool, a : bool, f : bool, d : bool, c : bool, b : bool,
   v : bool, s : bool, u : bool, h : bool, zca : bool, zcb : bool,
-  zcd : bool, zcf : bool, zcmop : bool, zba : bool, zbb : bool, zbc : bool,
+  zcd : bool, zcf : bool, zcmop : bool, zcmp : bool, zcmt : bool, zba : bool, zbb : bool, zbc : bool,
   zbs : bool, zbkb : bool, zbkc : bool, zbkx : bool, zkne : bool, zknd : bool,
   zknh : bool, zksed : bool, zksh : bool, zicond : bool, zicsr : bool, zifencei : bool,
   zimop : bool, zfa : bool, zfh : bool, zfhmin : bool, zfbfmin : bool, zfinx : bool, zdinx : bool,
@@ -175,7 +247,7 @@ struct ExtSet = {
   ziccamoa : bool, ziccamoc : bool, ziccrse : bool, ziccif : bool, zicclsm : bool, zic64b : bool,
   zkt : bool, zkr : bool, sdtrig : bool, smstateen : bool, ssstateen : bool, smcsrind : bool,
   sscsrind : bool, sha : bool, shcounterenw : bool, shgatpa : bool, shlcofideleg : bool, shtvala : bool,
-  shvsatpa : bool, shvstvala : bool, shvstvecd : bool, smcdeleg : bool, smcntrpmf : bool, smdbltrp : bool,
+  shvsatpa : bool, shvstvala : bool, shvstvecd : bool, smcdeleg : bool, smcntrpmf : bool, smdbltrp : bool, smrnmi : bool,
   smmpm : bool, smnpm : bool, ss1p12 : bool, ss1p13 : bool, ssccfg : bool, ssccptr : bool,
   sscofpmf : bool, sscounterenw : bool, ssdbltrp : bool, ssnpm : bool, sspm : bool, ssqosid : bool,
   ssstrict : bool, sstc : bool, sstvala : bool, sstvecd : bool, ssu64xl : bool, supm : bool,
@@ -202,7 +274,12 @@ struct Decoded = {
   rs1 : range(0, 31), rs2 : range(0, 31), rd : range(0, 31),
   rs3 : range(0, 31),
   mem_size : bits(8), is_compressed : bool,
-  aq : bool, rl : bool, tso : bool
+  aq : bool, rl : bool, tso : bool,
+  /* P4-lite vector: vm is the encoding mask bit (true =
+     unmasked; true also where no mask bit exists, incl.
+     non-vector), nf the memory field count (1..8; 0 =
+     not a vector memory form). */
+  vm : bool, nf : bits(8)
 }
 
 struct IntAluRrOperands = { src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32) }
@@ -508,6 +585,13 @@ function compute_int_alu_ri(tag : Tag, ops : IntAluRiOperands) -> IntAluRiOutcom
     TagCtzw => OkIntAluRi(struct { result_0 = to_bits(64, count_trailing_zeros(a[31..0])) }),
     TagOrcB => OkIntAluRi(struct { result_0 = phased_orcb(a) }),
     TagOri => OkIntAluRi(struct { result_0 = a | imm }),
+    /* ori_hint (P5 ruling): distinct tag, not a metadata flag --
+       the 919-class universe counts Ori and Ori_hint as separate
+       classes, and decode already distinguishes rd=x0 (hint space,
+       minus the Zicbop prefetch encodings which take precedence).
+       Semantics are ori; the result is discarded because the
+       decode snapshot names rd=x0, which is exactly the hint/nop
+       architectural behaviour. No separate nop result shape. */
     TagOriHint => OkIntAluRi(struct { result_0 = a | imm }),
     TagRori => OkIntAluRi(struct { result_0 = a >>> imm[5..0] }),
     TagRoriw => OkIntAluRi(struct { result_0 = sign_extend(a[31..0] >>> imm[4..0]) }),
@@ -599,7 +683,9 @@ function compute_jump_jal(tag : Tag, ops : JumpJalOperands) -> JumpJalOutcome = 
 $[nova {"category" = "JUMP_JALR", "classes" = 3}]
 function compute_jump_jalr(tag : Tag, ops : JumpJalrOperands) -> JumpJalrOutcome = {
   /* jalr_seq.sail: target = (X(rs1) + sign_extend(imm)) with bit 0 cleared.
-     cm.jalt (Zcmt) has no Sail execute/encdec clause: Uncovered. */
+     cm.jalt keeps its JUMP_JALR decode category/tag for class
+     accounting but dispatches to compute_table_jump (two-phase
+     jvt table load, P5); this entry returns Uncovered for it. */
   let raw = ops.src_val_0 + ops.imm;
   let target = [raw with 0 = 0b0];
   match tag {
@@ -618,7 +704,8 @@ $[nova {"category" = "JUMP_CJ", "classes" = 2}]
 function compute_jump_cj(tag : Tag, ops : JumpCjOperands) -> JumpCjOutcome = {
   let target = ops.pc_val + ops.imm;
   match tag {
-    /* C.J execute is ExecuteAs(JAL(imm, zreg)); cm.jt (Zcmt) Uncovered. */
+    /* C.J execute is ExecuteAs(JAL(imm, zreg)); cm.jt dispatches
+       to compute_table_jump (P5), Uncovered here. */
     TagCJ => if jump_fault(target, ops.zca_enabled)
              then ErrJumpCj(IllegalInst())
              else OkJumpCj(struct { new_npc = target }),
@@ -697,7 +784,13 @@ struct SysState = {
   ssp : bits(64), elp : bits(1),
   platform_pending : bits(64), guest_external : bits(64),
   seed_entropy : bits(16), vmid : bits(14),
-  mtime : bits(64), mtimecmp : bits(64)
+  mtime : bits(64), mtimecmp : bits(64),
+  /* P5: Zcmt jvt and Smrnmi mn* CSRs, same-named Sail registers
+     (extensions/Zcmt, extensions/Smrnmi); compute_csr reads/writes
+     them through the snapshot/delta, compute_table_jump reads
+     jvt, compute_system_priv mnret reads mnstatus/mnepc. */
+  jvt : bits(64), mnscratch : bits(64), mnepc : bits(64),
+  mncause : bits(64), mnstatus : bits(64)
 }
 
 enum AccessKind = {
@@ -752,6 +845,10 @@ struct TlbEffect = {
 
 struct ReturnEffect = {
   target : bits(64), new_priv : Priv, delta : SysState
+}
+
+struct TrapEffect = {
+  target : bits(64), new_priv : Priv, is_supervisor : bool, delta : SysState
 }
 
 struct InvalBarrierEffect = { ir : bool }
@@ -1055,11 +1152,17 @@ function compute_lsu_float_load(tag : Tag, ops : LsuFloatLoadOperands,
   let en = ctx.enables.cur;
   let enabled : bool = match tag {
     TagFlh => en.zfh, TagFlw => en.f, TagFld => en.d,
-    TagCFld => en.zcd, TagCFldsp => en.zcd, _ => false
+    TagCFld => en.zcd, TagCFldsp => en.zcd,
+    TagCFlw => en.zcf, TagCFlwsp => en.zcf, _ => false
   };
   let vaddr = ops.src_val_0 + ops.imm;
-  if tag == TagCFlw | tag == TagCFlwsp
-  then ErrLsuFloatLoad(Uncovered(tag))
+  /* Zcf (P5 ruling): implement the real semantics -- the P2 float
+     load effect already carries size-4 NaN-boxing via load_result
+     -- but Zcf is RV32-only: on RV64 the encodings are c.ld/c.sd
+     space and the tags are illegal even if a snapshot sets
+     cur.zcf. Decode admits them only under RV32+enable_zcd. */
+  if (tag == TagCFlw | tag == TagCFlwsp) & ctx.enables.xlen != 32
+  then ErrLsuFloatLoad(IllegalInst())
   else if size == 0x00 then ErrLsuFloatLoad(Uncovered(tag))
   else if not(enabled) then ErrLsuFloatLoad(IllegalInst())
   else match fs_fault(ctx) {
@@ -1085,11 +1188,13 @@ function compute_lsu_float_store(tag : Tag, ops : LsuFloatStoreOperands,
   let en = ctx.enables.cur;
   let enabled : bool = match tag {
     TagFsh => en.zfh, TagFsw => en.f, TagFsd => en.d,
-    TagCFsd => en.zcd, TagCFsdsp => en.zcd, _ => false
+    TagCFsd => en.zcd, TagCFsdsp => en.zcd,
+    TagCFsw => en.zcf, TagCFswsp => en.zcf, _ => false
   };
   let vaddr = ops.src_val_0 + ops.imm;
-  if tag == TagCFsw | tag == TagCFswsp
-  then ErrLsuFloatStore(Uncovered(tag))
+  /* Zcf RV32-only, as in compute_lsu_float_load (P5). */
+  if (tag == TagCFsw | tag == TagCFswsp) & ctx.enables.xlen != 32
+  then ErrLsuFloatStore(IllegalInst())
   else if size == 0x00 then ErrLsuFloatStore(Uncovered(tag))
   else if not(enabled) then ErrLsuFloatStore(IllegalInst())
   else match fs_fault(ctx) {
@@ -1318,6 +1423,114 @@ function sret_effect(ctx : SysState) -> SystemPrivOutcome =
                hstatus = Mk_Hstatus(hs)} }))
   }
 
+/* mnret (Smrnmi, P5): mirror of the MNRET execute clause in
+   extensions/Smrnmi. Target mnepc, privilege from MNPP/MNPV
+   (MNPV ignored when MNPP=11), NMIE set, MNPP reset to U (M if
+   no U), MNPV cleared, MPRV cleared when returning below M.
+   MDT/SDT double-trap and ELP restore are config-off
+   (Smdbltrp/Zicfilp), as in mret_effect. The snapshot mnstatus
+   is the post-legalisation CSR value; a reserved MNPP=10 in a
+   hand-built snapshot maps to U via priv_of_bits. */
+function mnret_effect(ctx : SysState) -> SystemPrivOutcome = {
+  let ms = ctx.mnstatus;
+  let mnpp = ms[12..11];
+  let mnpv = mnpp != 0b11 & bit_at(ms, 7);
+  let new_priv = priv_of_bits(mnpp, mnpv);
+  let mnpp_reset : bits(2) =
+    if ctx.enables.cur.u then 0b00 else 0b11;
+  let ms1 = set_bit(set_bit(ms, 12, bit_at(zero_extend(mnpp_reset), 1)),
+                    11, bit_at(zero_extend(mnpp_reset), 0));
+  let ms2 = set_bit(set_bit(ms1, 7, false), 3, true);
+  let mstatus_bits =
+    if new_priv != PrivM
+    then set_bit(ctx.mstatus.bits, 17, false)
+    else ctx.mstatus.bits;
+  OkSystemPriv(SysReturn(struct {
+    target = ctx.mnepc, new_priv = new_priv,
+    delta = {ctx with priv = new_priv, mnstatus = ms2,
+             mstatus = Mk_Mstatus(mstatus_bits)} }))
+}
+
+/* Trap entry (exception or interrupt): delegates to S-mode when
+   S is enabled, cur_priv != M, and the corresponding medeleg/mideleg
+   bit is set; otherwise traps to M-mode. Mirrors sys_control.sail
+   exception_delegatee + trap_handler_inner + prepare_trap_vector
+   purely over SysState without simulator logging callbacks. */
+$[nova {"category" = "TRAP_ENTRY", "classes" = 1}]
+function compute_trap_entry(cause_code : bits(8), is_interrupt : bool,
+                            trap_pc : bits(64), trap_val : bits(64),
+                            ctx : SysState) -> TrapEffect = {
+  let en = ctx.enables.cur;
+  let cur_p = ctx.priv;
+  let cur_bits : bits(2) = match cur_p {
+    PrivU  => 0b00,
+    PrivS  => 0b01,
+    PrivM  => 0b11,
+    PrivVu => 0b00,
+    PrivVs => 0b01
+  };
+  let cause_low : bits(6) = cause_code[5..0];
+  let mideleg64 : bits(64) = zero_extend(ctx.mideleg.bits);
+  let deleg_bits : bits(64) = if is_interrupt then mideleg64 else ctx.medeleg.bits;
+  let deleg_s = en.s & (cur_p != PrivM) & (unsigned(cause_code) < 64)
+                & bit_at(deleg_bits, unsigned(cause_low));
+  let cause64 : bits(64) = zero_extend(cause_code);
+  let new_cause : Mcause =
+    [Mk_Mcause(zeros()) with IsInterrupt = bool_to_bit(is_interrupt),
+                             Cause = zero_extend(cause_code)];
+  if deleg_s then {
+    let ms = ctx.mstatus.bits;
+    let spp_bit = (cur_p == PrivS) | (cur_p == PrivVs);
+    let ms1 = set_bit(ms, 5, bit_at(ms, 1));
+    let ms2 = set_bit(ms1, 1, false);
+    let ms3 = set_bit(ms2, 8, spp_bit);
+    let stvec_bits : bits(64) = zero_extend(ctx.stvec.bits);
+    let stvec_base = stvec_bits & 0xFFFFFFFFFFFFFFFC;
+    let stvec_mode = stvec_bits[1..0];
+    let tvec_target : bits(64) =
+      if is_interrupt & stvec_mode == 0b01
+      then stvec_base + (cause64 << 2)
+      else stvec_base;
+    struct {
+      target = tvec_target,
+      new_priv = PrivS,
+      is_supervisor = true,
+      delta = {ctx with
+        priv = PrivS,
+        mstatus = Mk_Mstatus(ms3),
+        sepc = trap_pc,
+        scause = new_cause,
+        stval = trap_val
+      }
+    }
+  } else {
+    let ms = ctx.mstatus.bits;
+    let ms1 = set_bit(ms, 7, bit_at(ms, 3));
+    let ms2 = set_bit(ms1, 3, false);
+    let ms3 = set_bit(set_bit(ms2, 12, bit_at(zero_extend(cur_bits), 1)),
+                      11, bit_at(zero_extend(cur_bits), 0));
+    let mtvec_bits : bits(64) = zero_extend(ctx.mtvec.bits);
+    let mtvec_base = mtvec_bits & 0xFFFFFFFFFFFFFFFC;
+    let mtvec_mode = mtvec_bits[1..0];
+    let tvec_target : bits(64) =
+      if is_interrupt & mtvec_mode == 0b01
+      then mtvec_base + (cause64 << 2)
+      else mtvec_base;
+    struct {
+      target = tvec_target,
+      new_priv = PrivM,
+      is_supervisor = false,
+      delta = {ctx with
+        priv = PrivM,
+        mstatus = Mk_Mstatus(ms3),
+        mepc = trap_pc,
+        mcause = new_cause,
+        mtval = trap_val
+      }
+    }
+  }
+}
+
 $[nova {"category" = "SYSTEM_PRIV", "classes" = 15}]
 function compute_system_priv(tag : Tag, ops : SystemPrivOperands,
                              ctx : SysState) -> SystemPrivOutcome = {
@@ -1328,7 +1541,10 @@ function compute_system_priv(tag : Tag, ops : SystemPrivOperands,
   let tsr = bit_at(ctx.mstatus.bits, 22);
   let tw = bit_at(ctx.mstatus.bits, 21);
   match tag {
-    TagMnret => ErrSystemPriv(Uncovered(tag)),
+    TagMnret =>
+      if not(en.smrnmi) then ErrSystemPriv(IllegalInst())
+      else if p != PrivM then ErrSystemPriv(IllegalInst())
+      else mnret_effect(ctx),
     TagEcall => ErrSystemPriv(EnvCall(p)),
     TagEbreak => ErrSystemPriv(Breakpoint(ops.pc_val)),
     TagCEbreak => ErrSystemPriv(Breakpoint(ops.pc_val)),
@@ -1457,6 +1673,293 @@ function compute_csr(tag : Tag, ops : CsrOperands,
       }
     }
   }
+}
+
+/* ================= P5: scalar fringe =================
+   Zcmp stack ops / double moves, Zcmt table jumps, gem5 M5Op.
+   (mnret lives in compute_system_priv, Zcf in the P2 float
+   load/store entries, ori_hint in compute_int_alu_ri, and
+   pyisa sinval_vvma is Sail SINVAL_VMA -- there is no distinct
+   sinval.vvma encoding; TagSinvalVma already carries the
+   SysTlbFlush inval=true eff. See docs/sail-p5-gate.md.)
+
+   Zcmp stack two-phase shape: compute_zcmp_stack validates the
+   encoding/enables and returns ONE sequence effect, not count
+   separate requests: the owner performs `count` accesses of
+   `size` bytes at base + i*size for i in 0..count-1, in list
+   order (regs byte i of the packed bits(128) is the register
+   number of element i; list order ra, s0, s1, s2, ..., s11).
+   Push stores the owner's current register values; pop loads
+   into owner temporaries. Fault contract is all-or-nothing for
+   architectural state: on a fault at element i the owner
+   commits no register, sp, a0 or pc update (push stores before
+   i may be visible in memory, but sp is unchanged so retry is
+   idempotent; pop loads are side-effect free). On success the
+   owner calls zcmp_stack_result with the loaded ra value
+   (zero-extended XLEN value; ignored for push/pop) and applies
+   new_sp, the popped registers, a0=0 if zero_a0, and the return
+   jump if has_return. return_misaligned reports the jump_to
+   alignment condition (target bit1 set without Zca): the pop
+   has already committed architecturally at that point, so it
+   is data for the owner's fetch-align trap, not a Fault here.
+   eff_priv/misaligned follow the P2 LSU convention (flag only,
+   MMU/PMA decides); translation/PMP/page faults are the MMU's.
+
+   Zcmt table jump two-phase shape: compute_table_jump reads
+   the jvt snapshot field (SysState.jvt, added P5) and returns
+   the table-entry load effect (kind KindLoadExecute: fetch
+   permission, data endianness); table_jump_result clears
+   entry bit 0, applies the jump alignment fault (IllegalInst,
+   no link write, mirroring JAL/JALR), and returns the ra link
+   value for cm.jalt. cm.jt/cm.jalt keep their JUMP_CJ /
+   JUMP_JALR decode tags/categories for class accounting;
+   dispatch is by tag to these entries.
+
+   M5Op ruling: decode-only pseudo tag + owner effect, no Sail
+   encdec/execute clause. The encoding is the gem5 custom-3
+   pseudo-instruction space (opcode 0x7b, M5FUNC=word[31:25]);
+   it is one of the 919 pyisa classes, so explicit-illegal
+   would break gem5 binaries under cosim, while executing it in
+   the Sail model would invent simulator state (exit/checkpoint
+   side effects) in the architectural model. compute_pseudo_op
+   therefore returns the decoded function/fields as an effect
+   for the owner (gem5 cosim interprets; a standalone owner may
+   nop or trap by policy). Phased never executes it. */
+
+struct ZcmpStackOperands = { sp : bits(64), word : bits(32) }
+struct ZcmpStackEffect = {
+  count : bits(8), size : bits(8), base : bits(64),
+  new_sp : bits(64), stack_adj : bits(16), regs : bits(128),
+  is_store : bool, return_after : bool, zero_a0 : bool,
+  eff_priv : Priv, misaligned : bool
+}
+union ZcmpStackOutcome = {
+  OkZcmpStack : ZcmpStackEffect, ErrZcmpStack : Fault
+}
+struct ZcmpStackResult = {
+  count : bits(8), regs : bits(128), new_sp : bits(64),
+  zero_a0 : bool, has_return : bool, return_target : bits(64),
+  return_misaligned : bool
+}
+union ZcmpStackResultOutcome = {
+  OkZcmpStackResult : ZcmpStackResult, ErrZcmpStackResult : Fault
+}
+
+struct ZcmpMvOperands = {
+  src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32)
+}
+struct ZcmpMvResult = {
+  result_0 : bits(64), result_1 : bits(64),
+  rd_0 : bits(8), rd_1 : bits(8)
+}
+union ZcmpMvOutcome = { OkZcmpMv : ZcmpMvResult, ErrZcmpMv : Fault }
+
+struct TableJumpOperands = {
+  pc_val : bits(64), npc_val : bits(64), word : bits(32)
+}
+struct TableJumpEffect = {
+  addr : bits(64), size : bits(8), index : bits(8),
+  link : bool, link_val : bits(64), kind : AccessKind,
+  eff_priv : Priv, misaligned : bool
+}
+union TableJumpOutcome = {
+  OkTableJump : TableJumpEffect, ErrTableJump : Fault
+}
+struct TableJumpResult = {
+  new_npc : bits(64), result_0 : bits(64), link : bool
+}
+union TableJumpResultOutcome = {
+  OkTableJumpResult : TableJumpResult, ErrTableJumpResult : Fault
+}
+
+struct PseudoOperands = {
+  src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32)
+}
+struct PseudoEffect = {
+  func : bits(8), funct3 : bits(8),
+  rs1 : bits(8), rs2 : bits(8), rd : bits(8),
+  src_val_0 : bits(64), src_val_1 : bits(64), word : bits(32)
+}
+union PseudoOutcome = { OkPseudo : PseudoEffect, ErrPseudo : Fault }
+
+function zcmp_reg_num(i : int) -> int = match i {
+  0 => 1, 1 => 8, 2 => 9, 3 => 18, 4 => 19, 5 => 20, 6 => 21,
+  7 => 22, 8 => 23, 9 => 24, 10 => 25, 11 => 26, _ => 27
+}
+
+function zcmp_regs_packed(count : int) -> bits(128) = {
+  var packed : bits(128) = zeros();
+  foreach (i from 0 to 12) {
+    if i < count then
+      packed = packed | (to_bits_truncate(128, zcmp_reg_num(i)) << (8 * i));
+  };
+  packed
+}
+
+function zcmp_sreg_num(field : bits(3)) -> bits(8) =
+  if field[2..1] == 0b00 then zero_extend(0b01 @ field)
+  else zero_extend(0b10 @ field)
+
+function mask_xlen(ctx : SysState, v : bits(64)) -> bits(64) =
+  if ctx.enables.xlen == 32 then zero_extend(v[31..0]) else v
+
+$[nova {"category" = "ZCMP_STACK", "classes" = 4}]
+function compute_zcmp_stack(tag : Tag, ops : ZcmpStackOperands,
+                            ctx : SysState) -> ZcmpStackOutcome = {
+  let word = ops.word;
+  let rlist = word[7..4];
+  let spimm = word[3..2];
+  let known : bool = tag == TagCmPush | tag == TagCmPop |
+              tag == TagCmPopret | tag == TagCmPopretz;
+  let prefix_ok : bool =
+    word[15..13] == 0b101 & word[1..0] == 0b10 &
+    (match tag {
+      TagCmPush => word[12..8] == 0b11000,
+      TagCmPop => word[12..8] == 0b11010,
+      TagCmPopretz => word[12..8] == 0b11100,
+      TagCmPopret => word[12..8] == 0b11110,
+      _ => false
+    });
+  let reg_bytes : int = if ctx.enables.xlen == 32 then 4 else 8;
+  let count = zcmp_nreg(rlist);
+  let frame = count * reg_bytes;
+  let adj = quot_round_zero(frame + 15, 16) * 16 + unsigned(spimm) * 16;
+  let sp_val = mask_xlen(ctx, ops.sp);
+  let is_store : bool = tag == TagCmPush;
+  let new_sp_val = mask_xlen(ctx,
+    if is_store then sp_val - to_bits_truncate(64, adj)
+    else sp_val + to_bits_truncate(64, adj));
+  let base = mask_xlen(ctx,
+    if is_store then sp_val - to_bits_truncate(64, frame)
+    else new_sp_val - to_bits_truncate(64, frame));
+  let size : bits(8) = if reg_bytes == 4 then 0x04 else 0x08;
+  if not(known) then ErrZcmpStack(Uncovered(tag))
+  else if not(ctx.enables.cur.zcmp) then ErrZcmpStack(IllegalInst())
+  else if not(prefix_ok) | unsigned(rlist) < 4
+  then ErrZcmpStack(IllegalInst())
+  else OkZcmpStack(struct {
+    count = to_bits_truncate(8, count), size = size, base = base,
+    new_sp = new_sp_val, stack_adj = to_bits_truncate(16, adj),
+    regs = zcmp_regs_packed(count), is_store = is_store,
+    return_after = tag == TagCmPopret | tag == TagCmPopretz,
+    zero_a0 = tag == TagCmPopretz, eff_priv = eff_priv_of(ctx),
+    misaligned = misaligned_of(base, size) })
+}
+
+$[nova {"category" = "ZCMP_STACK_RESULT", "classes" = 4}]
+function zcmp_stack_result(tag : Tag, eff : ZcmpStackEffect,
+                           loaded_ra : bits(64),
+                           zca_enabled : bool)
+                           -> ZcmpStackResultOutcome = {
+  let known : bool = tag == TagCmPush | tag == TagCmPop |
+              tag == TagCmPopret | tag == TagCmPopretz;
+  let consistent : bool =
+    eff.is_store == (tag == TagCmPush) &
+    eff.return_after == (tag == TagCmPopret |
+                            tag == TagCmPopretz) &
+    eff.zero_a0 == (tag == TagCmPopretz);
+  let target : bits(64) = [loaded_ra with 0 = 0b0];
+  if not(known) then ErrZcmpStackResult(Uncovered(tag))
+  else if not(consistent) then ErrZcmpStackResult(IllegalInst())
+  else OkZcmpStackResult(struct {
+    count = eff.count, regs = eff.regs,
+    new_sp = eff.new_sp, zero_a0 = eff.zero_a0,
+    has_return = eff.return_after, return_target = target,
+    return_misaligned = eff.return_after &
+                        jump_fault(target, zca_enabled) })
+}
+
+$[nova {"category" = "ZCMP_MV", "classes" = 2}]
+function compute_zcmp_mv(tag : Tag, ops : ZcmpMvOperands,
+                         ctx : SysState) -> ZcmpMvOutcome = {
+  let word = ops.word;
+  let r1s = word[9..7];
+  let r2s = word[4..2];
+  let known : bool = tag == TagCmMva01s | tag == TagCmMvsa01;
+  let prefix_ok : bool =
+    word[15..10] == 0b101011 & word[1..0] == 0b10 &
+    (match tag {
+      TagCmMva01s => word[6..5] == 0b11,
+      TagCmMvsa01 => word[6..5] == 0b01,
+      _ => false
+    });
+  if not(known) then ErrZcmpMv(Uncovered(tag))
+  else if not(ctx.enables.cur.zcmp) then ErrZcmpMv(IllegalInst())
+  else if not(prefix_ok) then ErrZcmpMv(IllegalInst())
+  else if tag == TagCmMvsa01 & r1s == r2s
+  then ErrZcmpMv(IllegalInst())
+  else if tag == TagCmMva01s
+  then OkZcmpMv(struct {
+    result_0 = ops.src_val_0, result_1 = ops.src_val_1,
+    rd_0 = 0x0A, rd_1 = 0x0B })
+  else OkZcmpMv(struct {
+    result_0 = ops.src_val_0, result_1 = ops.src_val_1,
+    rd_0 = zcmp_sreg_num(r1s), rd_1 = zcmp_sreg_num(r2s) })
+}
+
+$[nova {"category" = "ZCMT_TABLE_JUMP", "classes" = 2}]
+function compute_table_jump(tag : Tag, ops : TableJumpOperands,
+                            ctx : SysState) -> TableJumpOutcome = {
+  let word = ops.word;
+  let index = word[9..2];
+  let known : bool = tag == TagCmJt | tag == TagCmJalt;
+  let prefix_ok : bool = word[15..10] == 0b101000 & word[1..0] == 0b10;
+  let index_ok : bool = match tag {
+    TagCmJt => unsigned(index) < 32,
+    TagCmJalt => unsigned(index) >= 32,
+    _ => false
+  };
+  let reg_bytes : int = if ctx.enables.xlen == 32 then 4 else 8;
+  let size : bits(8) = if reg_bytes == 4 then 0x04 else 0x08;
+  let base = mask_xlen(ctx, ctx.jvt[63..6] @ 0b000000);
+  let addr = mask_xlen(ctx,
+    base + to_bits_truncate(64, unsigned(index) * reg_bytes));
+  if not(known) then ErrTableJump(Uncovered(tag))
+  else if not(ctx.enables.cur.zcmt) then ErrTableJump(IllegalInst())
+  else if not(prefix_ok) | not(index_ok)
+  then ErrTableJump(IllegalInst())
+  else if ctx.jvt[5..0] != 0b000000
+  then ErrTableJump(IllegalInst())
+  else OkTableJump(struct {
+    addr = addr, size = size, index = index,
+    link = tag == TagCmJalt,
+    link_val = mask_xlen(ctx, ops.npc_val),
+    kind = KindLoadExecute, eff_priv = eff_priv_of(ctx),
+    misaligned = misaligned_of(addr, size) })
+}
+
+$[nova {"category" = "ZCMT_TABLE_JUMP_RESULT", "classes" = 2}]
+function table_jump_result(tag : Tag, eff : TableJumpEffect,
+                           entry : bits(64), zca_enabled : bool)
+                           -> TableJumpResultOutcome = {
+  let known : bool = tag == TagCmJt | tag == TagCmJalt;
+  let raw = if eff.size == 0x04 then zero_extend(entry[31..0])
+            else entry;
+  let target : bits(64) = [raw with 0 = 0b0];
+  if not(known) then ErrTableJumpResult(Uncovered(tag))
+  else if eff.link != (tag == TagCmJalt)
+  then ErrTableJumpResult(IllegalInst())
+  else if jump_fault(target, zca_enabled)
+  then ErrTableJumpResult(IllegalInst())
+  else OkTableJumpResult(struct {
+    new_npc = target, result_0 = eff.link_val,
+    link = eff.link })
+}
+
+$[nova {"category" = "PSEUDO_OP", "classes" = 1}]
+function compute_pseudo_op(tag : Tag, ops : PseudoOperands)
+                           -> PseudoOutcome = {
+  let word = ops.word;
+  if tag != TagM5Op then ErrPseudo(Uncovered(tag))
+  else if word[6..0] != 0b1111011 then ErrPseudo(IllegalInst())
+  else OkPseudo(struct {
+    func = zero_extend(word[31..25]),
+    funct3 = zero_extend(word[14..12]),
+    rs1 = zero_extend(word[19..15]),
+    rs2 = zero_extend(word[24..20]),
+    rd = zero_extend(word[11..7]),
+    src_val_0 = ops.src_val_0, src_val_1 = ops.src_val_1,
+    word = word })
 }
 
 /* ================= P3: scalar FP (F/D/Zfh/Zfa) =================
@@ -2320,4 +2823,718 @@ function compute_fpu_fli(tag : Tag, ops : FpuFliOperands, ctx : SysState) -> Fpu
       }
     }
   }
+}
+
+/* ================= P4-lite: vector interface stubs =================
+   User rulings: vector is integration-compatible interfaces with
+   assert-fail bodies; the Sail phased partition and the decode
+   partition are in, vector semantics are out; no pyisa comparison
+   for vector. Partition is PER-REGISTER (uop split for LMUL>1):
+   Sail execute works on whole register groups, so the uop split
+   is a Nova phased partition on top of it. The phased compute
+   unit is one destination register chunk (VLEN=128, ELEN=64).
+   Dispatch (owner side) decodes, checks group legality once
+   (register-group alignment, overlap rules, illegal vstart
+   policy, reserved encodings: none of these is rechecked
+   per-uop), calls vec_uop_plan, and stamps one operand bundle
+   per uop: uop_idx, the element range [elem_lo, elem_hi) this
+   chunk covers (already intersected with [vstart, vl); compute
+   trusts it), the mask chunk for that range, source chunks at
+   their EMUL offsets, and the old_vd chunk (tail/mask-undisturbed
+   and inactive-element policy read it). Result is the vd chunk
+   plus flags (fflags/vxrm accrual bits, layout owned by the
+   full P4 bodies) and the threaded SysState delta (vl/vtype/
+   vstart/vcsr live in SysState; config results also return
+   new_vl/new_vtype explicitly for commit-ordered update).
+
+   EMUL mapping (uop_idx is the destination chunk index):
+   - elementwise EMUL=LMUL: source chunk index = uop_idx.
+   - widening (dest EMUL=2*LMUL, dest SEW=2*SEW): source chunk
+     = uop_idx/2, element half selected by uop_idx%2.
+   - narrowing (source EMUL=2*LMUL): uop_idx is the dest chunk;
+     the widened source chunk is uop_idx, taking the half the
+     encoding selects. Extension (vzext/vsext) is the inverse:
+     source EMUL=LMUL/2, source chunk = uop_idx/2.
+   - fractional LMUL<1: single uop, elements in the low part of
+     the chunk; elems_per_uop scales down with LMUL.
+   - mask-destination ops: dest LMUL=1, single uop (SplitNoSplit),
+     elems_per_uop = vl (mask bits are per-element).
+   - reductions (SplitAccumulator): uop per source chunk, acc
+     carries the running accumulator chunk in/out; the final
+     uop's result is written to vd (element 0), earlier uops
+     only thread acc. vs1 chunk is the seed on uop 0 (dispatch
+     stamps acc from vs1 element 0 there).
+   - permute/gather/slide/compress (SplitWholeGroup): sources
+     cross chunk boundaries, so the exception bundle carries
+     whole groups (vector(8, bits(128))) and one uop covers
+     [vstart, vl); old_vd stays a chunk (dest chunk uop_idx=0
+     only in this shape; dispatch writes the group result).
+   - segment load/store: uop per (field, register chunk),
+     uop_idx = field * dest_regs + chunk, field in the bundle;
+     nf is the field count. Whole-register load/store/move:
+     per-register clean, nf = nreg, vl/vtype ignored.
+   - vsetvl/vsetvli/vsetivli: no split (SplitNoSplit).
+
+   Memory is two-phase like the scalar LSU: compute_vec_load /
+   compute_vec_store return a per-uop effect (up to 16 element
+   addresses/data slots: VLEN/EEW8), vec_load_result owns the
+   completion transform. fault_elem/vstart_restart are the
+   partial-progress contract: on a memory fault at element e
+   the owner records vstart_restart = e (the element to restart
+   from, architecturally written to vstart) and fault_elem = e;
+   elements below e are complete. The effect shape is
+   provisional until the full P4 memory bodies land.
+
+   Every compute body below is an assert-fail skeleton
+   (internal_error, lowered to a panic naming the category):
+   calling one is a dispatch bug until full P4 replaces the
+   bodies. vec_uop_plan is real: it depends only on the tag
+   class and the vtype/vl/vstart/nf snapshot. */
+
+type VecGroup = vector(8, bits(128))
+
+struct VecComputeOperands = {
+  vs1 : bits(128), vs2 : bits(128), vs3 : bits(128),
+  mask : bits(128), old_vd : bits(128), acc : bits(128),
+  scalar : bits(64), fscalar : bits(64), imm : bits(64),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  vm : bool, nf : bits(8), word : bits(32)
+}
+type VecExtractOperands = VecComputeOperands
+struct VecComputeResult = {
+  result : bits(128), flags : bits(8), delta : SysState
+}
+union VecComputeOutcome = {
+  OkVecCompute : VecComputeResult, ErrVecCompute : Fault
+}
+struct VecExtractResult = {
+  result_0 : bits(64), flags : bits(8), delta : SysState
+}
+union VecExtractOutcome = {
+  OkVecExtract : VecExtractResult, ErrVecExtract : Fault
+}
+
+/* Whole-group exception bundle (SplitWholeGroup only). */
+struct VecComputeGroupOperands = {
+  vs1 : VecGroup, vs2 : VecGroup, vs3 : VecGroup,
+  mask : bits(128), old_vd : bits(128), acc : bits(128),
+  scalar : bits(64), fscalar : bits(64), imm : bits(64),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  vm : bool, nf : bits(8), word : bits(32)
+}
+
+struct VecLoadOperands = {
+  base : bits(64), stride : bits(64), index : bits(128),
+  mask : bits(128), old_vd : bits(128),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  field : bits(8), imm : bits(64), vm : bool, nf : bits(8),
+  eew : bits(8), word : bits(32)
+}
+struct VecMemEffect = {
+  addrs : vector(16, bits(64)), count : bits(8),
+  elem_size : bits(8), field : bits(8), uop_idx : bits(8),
+  elem_lo : bits(16), elem_hi : bits(16), mask : bits(128),
+  old_vd : bits(128), misaligned : bool, fault_elem : bits(16),
+  vstart_restart : bits(16), nf : bits(8), vm : bool
+}
+union VecLoadOutcome = { OkVecLoad : VecMemEffect, ErrVecLoad : Fault }
+
+struct VecStoreOperands = {
+  base : bits(64), stride : bits(64), index : bits(128),
+  data : bits(128), mask : bits(128),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  field : bits(8), imm : bits(64), vm : bool, nf : bits(8),
+  eew : bits(8), word : bits(32)
+}
+struct VecStoreEffect = {
+  addrs : vector(16, bits(64)), data : vector(16, bits(64)),
+  count : bits(8), elem_size : bits(8), field : bits(8),
+  uop_idx : bits(8), elem_lo : bits(16), elem_hi : bits(16),
+  mask : bits(128), misaligned : bool, fault_elem : bits(16),
+  vstart_restart : bits(16), nf : bits(8), vm : bool
+}
+union VecStoreOutcome = {
+  OkVecStore : VecStoreEffect, ErrVecStore : Fault
+}
+
+struct VecConfigOperands = {
+  src_val_0 : bits(64), src_val_1 : bits(64), imm : bits(64),
+  word : bits(32)
+}
+struct VecConfigResult = {
+  new_vl : bits(64), new_vtype : bits(64), delta : SysState
+}
+union VecConfigOutcome = {
+  OkVecConfig : VecConfigResult, ErrVecConfig : Fault
+}
+
+enum VecSplitKind = {
+  SplitClean, SplitAccumulator, SplitWholeGroup, SplitNoSplit
+}
+struct VecUopPlan = {
+  uop_count : bits(8), elems_per_uop : bits(16),
+  split_kind : VecSplitKind
+}
+union VecUopPlanOutcome = {
+  OkVecUopPlan : VecUopPlan, ErrVecUopPlan : Fault
+}
+
+function vec_split_kind(tag : Tag) -> VecSplitKind = match tag {
+  TagVrgatherVv => SplitWholeGroup, TagVrgatherei16Vv => SplitWholeGroup, TagVslideupVx => SplitWholeGroup, TagVslidedownVx => SplitWholeGroup, TagVrgatherVx => SplitWholeGroup, TagVslideupVi => SplitWholeGroup, TagVslidedownVi => SplitWholeGroup, TagVrgatherVi => SplitWholeGroup, TagVcompressVm => SplitWholeGroup, TagVslide1upVx => SplitWholeGroup, TagVslide1downVx => SplitWholeGroup, TagVfslide1upVf => SplitWholeGroup, TagVfslide1downVf => SplitWholeGroup, TagVredsumVs => SplitAccumulator, TagVredandVs => SplitAccumulator, TagVredorVs => SplitAccumulator, TagVredxorVs => SplitAccumulator, TagVredminuVs => SplitAccumulator, TagVredminVs => SplitAccumulator, TagVredmaxuVs => SplitAccumulator, TagVredmaxVs => SplitAccumulator, TagVwredsumuVs => SplitAccumulator, TagVwredsumVs => SplitAccumulator, TagVfredosumVs => SplitAccumulator, TagVfredusumVs => SplitAccumulator, TagVfredmaxVs => SplitAccumulator, TagVfredminVs => SplitAccumulator, TagVfwredosumVs => SplitAccumulator, TagVfwredusumVs => SplitAccumulator, TagVmseqVv => SplitNoSplit, TagVmsneVv => SplitNoSplit, TagVmsltuVv => SplitNoSplit, TagVmsltVv => SplitNoSplit, TagVmsleuVv => SplitNoSplit, TagVmsleVv => SplitNoSplit, TagVmseqVx => SplitNoSplit, TagVmsneVx => SplitNoSplit, TagVmsltuVx => SplitNoSplit, TagVmsltVx => SplitNoSplit, TagVmsleuVx => SplitNoSplit, TagVmsleVx => SplitNoSplit, TagVmsgtuVx => SplitNoSplit, TagVmsgtVx => SplitNoSplit, TagVmseqVi => SplitNoSplit, TagVmsneVi => SplitNoSplit, TagVmsleuVi => SplitNoSplit, TagVmsleVi => SplitNoSplit, TagVmsgtuVi => SplitNoSplit, TagVmsgtVi => SplitNoSplit, TagVmfeqVv => SplitNoSplit, TagVmfleVv => SplitNoSplit, TagVmfltVv => SplitNoSplit, TagVmfneVv => SplitNoSplit, TagVmfeqVf => SplitNoSplit, TagVmfleVf => SplitNoSplit, TagVmfltVf => SplitNoSplit, TagVmfneVf => SplitNoSplit, TagVmfgtVf => SplitNoSplit, TagVmfgeVf => SplitNoSplit, TagVmadcVv => SplitNoSplit, TagVmsbcVv => SplitNoSplit, TagVmadcVx => SplitNoSplit, TagVmsbcVx => SplitNoSplit, TagVmadcVi => SplitNoSplit, TagVmandMm => SplitNoSplit, TagVmnandMm => SplitNoSplit, TagVmandnMm => SplitNoSplit, TagVmxorMm => SplitNoSplit, TagVmorMm => SplitNoSplit, TagVmnorMm => SplitNoSplit, TagVmornMm => SplitNoSplit, TagVmxnorMm => SplitNoSplit, TagVmsbfM => SplitNoSplit, TagVmsifM => SplitNoSplit, TagVmsofM => SplitNoSplit, TagVsetvli => SplitNoSplit, TagVsetvl => SplitNoSplit, TagVsetivli => SplitNoSplit, TagVmvXs => SplitNoSplit, TagVfmvFs => SplitNoSplit, TagVcpopM => SplitNoSplit, TagVfirstM => SplitNoSplit, TagVlm => SplitNoSplit, TagVsm => SplitNoSplit, _ => SplitClean
+}
+
+function vec_is_widening(tag : Tag) -> bool = match tag {
+  TagVwaddVv => true, TagVwsubVv => true, TagVwadduVv => true, TagVwsubuVv => true, TagVwmulVv => true, TagVwmuluVv => true, TagVwmulsuVv => true, TagVwaddWv => true, TagVwsubWv => true, TagVwadduWv => true, TagVwsubuWv => true, TagVwaddVx => true, TagVwsubVx => true, TagVwadduVx => true, TagVwsubuVx => true, TagVwmulVx => true, TagVwmuluVx => true, TagVwmulsuVx => true, TagVwaddWx => true, TagVwsubWx => true, TagVwadduWx => true, TagVwsubuWx => true, TagVwmaccuVv => true, TagVwmaccVv => true, TagVwmaccsuVv => true, TagVwmaccuVx => true, TagVwmaccVx => true, TagVwmaccusVx => true, TagVwmaccsuVx => true, TagVfwaddVv => true, TagVfwsubVv => true, TagVfwmulVv => true, TagVfwaddWv => true, TagVfwsubWv => true, TagVfwaddVf => true, TagVfwsubVf => true, TagVfwmulVf => true, TagVfwaddWf => true, TagVfwsubWf => true, TagVfwmaccVv => true, TagVfwnmaccVv => true, TagVfwmsacVv => true, TagVfwnmsacVv => true, TagVfwmaccVf => true, TagVfwnmaccVf => true, TagVfwmsacVf => true, TagVfwnmsacVf => true, TagVfwcvtXuFV => true, TagVfwcvtXFV => true, TagVfwcvtFXuV => true, TagVfwcvtFXV => true, TagVfwcvtFFV => true, TagVfwcvtRtzXuFV => true, TagVfwcvtRtzXFV => true, TagVwsllVv => true, TagVwsllVx => true, TagVwsllVi => true, _ => false
+}
+
+function vec_is_narrowing(tag : Tag) -> bool = match tag {
+  TagVnclipuWv => true, TagVnclipWv => true, TagVnsrlWv => true, TagVnsraWv => true, TagVnclipuWx => true, TagVnclipWx => true, TagVnsrlWx => true, TagVnsraWx => true, TagVnclipuWi => true, TagVnclipWi => true, TagVnsrlWi => true, TagVnsraWi => true, TagVfncvtXuFV => true, TagVfncvtXFV => true, TagVfncvtFXuV => true, TagVfncvtFXV => true, TagVfncvtFFV => true, TagVfncvtRodFFV => true, TagVfncvtRtzXuFV => true, TagVfncvtRtzXFV => true, _ => false
+}
+
+function vec_is_mem_segment(tag : Tag) -> bool = match tag {
+  TagVlseg => true, TagVlsegff => true, TagVsseg => true, TagVlsseg => true, TagVssseg => true, TagVluxseg => true, TagVloxseg => true, TagVsuxseg => true, TagVsoxseg => true, _ => false
+}
+
+function vec_is_whole_reg(tag : Tag) -> bool = match tag {
+  TagVlre => true, TagVsre => true, TagVmvNrV => true, _ => false
+}
+
+function vec_is_config(tag : Tag) -> bool = match tag {
+  TagVsetvli => true, TagVsetvl => true, TagVsetivli => true, _ => false
+}
+
+function vec_is_extract(tag : Tag) -> bool = match tag {
+  TagVmvXs => true, TagVfmvFs => true, TagVcpopM => true, TagVfirstM => true, _ => false
+}
+
+function vec_mandatory_vstart(tag : Tag) -> bool = match tag {
+  TagVredsumVs => true, TagVredandVs => true, TagVredorVs => true, TagVredxorVs => true, TagVredminuVs => true, TagVredminVs => true, TagVredmaxuVs => true, TagVredmaxVs => true, TagVwredsumuVs => true, TagVwredsumVs => true, TagVfredosumVs => true, TagVfredusumVs => true, TagVfredmaxVs => true, TagVfredminVs => true, TagVfwredosumVs => true, TagVfwredusumVs => true, TagVcompressVm => true, TagVmsbfM => true, TagVmsifM => true, TagVmsofM => true, TagViotaM => true, TagVcpopM => true, TagVfirstM => true, _ => false
+}
+
+/* Real uop plan. Precondition: tag is a vector tag (dispatch
+   gates on Decoded.category). Legality here is snapshot
+   coherence only: vill (except config and whole-register
+   forms, which ignore vtype), reserved vsew/vlmul encodings,
+   vl above VLMAX, widening/narrowing past EMUL=8 or SEW=64,
+   nf outside 1..8 for segment/whole-register forms, and
+   nonzero vstart for the mandatory-trap classes (reductions,
+   vcompress, mask-prefix, viota, vcpop/vfirst). Alignment,
+   overlap and the configurable arithmetic vstart policy are
+   dispatch checks (they need register numbers / config this
+   helper does not take). elems_per_uop is the nominal element
+   span of one uop in destination elements (source elements
+   for accumulator uops, vl for no-split/whole-group, 0 where
+   not applicable: config and whole-register). For memory
+   uops it is the SEW-element span of the chunk; EEW scaling
+   of elem_lo/elem_hi is dispatch work (eew rides the bundle).
+   vstart does not change the plan shape: dispatch intersects
+   [elem_lo, elem_hi) with [vstart, vl) per uop. */
+$[nova {"category" = "VEC_UOP_PLAN", "classes" = 336}]
+function vec_uop_plan(tag : Tag, vtype_val : bits(64), vl_val : bits(16),
+                      vstart_val : bits(16), nf_val : bits(8))
+                      -> VecUopPlanOutcome = {
+  let kind = vec_split_kind(tag);
+  if vec_is_config(tag)
+  then OkVecUopPlan(struct { uop_count = 0x01, elems_per_uop = zeros(),
+                             split_kind = SplitNoSplit })
+  else if vec_is_whole_reg(tag)
+  then if nf_val == zeros() | unsigned(nf_val) > 8
+       then ErrVecUopPlan(IllegalInst())
+       else OkVecUopPlan(struct { uop_count = nf_val, elems_per_uop = zeros(),
+                                  split_kind = SplitClean })
+  else {
+    let vill = bit_to_bool(vtype_val[63]);
+    let sew : int = match vtype_val[5..3] {
+      0b000 => 8, 0b001 => 16, 0b010 => 32, 0b011 => 64, _ => 0
+    };
+    /* LMUL * 8, so fractional LMUL stays integral. */
+    let lmul_x8 : int = match vtype_val[2..0] {
+      0b000 => 8, 0b001 => 16, 0b010 => 32, 0b011 => 64,
+      0b101 => 1, 0b110 => 2, 0b111 => 4, _ => 0
+    };
+    if vill | sew == 0 | lmul_x8 == 0
+       | (vec_mandatory_vstart(tag) & vstart_val != zeros())
+       | ((vec_is_widening(tag) | vec_is_narrowing(tag))
+          & (lmul_x8 > 32 | sew > 32))
+       | (vec_is_mem_segment(tag)
+          & (nf_val == zeros() | unsigned(nf_val) > 8))
+    then ErrVecUopPlan(IllegalInst())
+    else {
+      let regs = if lmul_x8 < 8 then 1 else quot_round_zero(lmul_x8, 8);
+      let chunk_elems = if lmul_x8 < 8
+        then quot_round_zero(quot_round_zero(128, sew) * lmul_x8, 8)
+        else quot_round_zero(128, sew);
+      if unsigned(vl_val) > chunk_elems * regs
+      then ErrVecUopPlan(IllegalInst())
+      else {
+        let count : int = match kind {
+          SplitNoSplit => 1,
+          SplitWholeGroup => 1,
+          SplitAccumulator => regs,
+          SplitClean =>
+            if vec_is_mem_segment(tag) then unsigned(nf_val) * regs
+            else if vec_is_widening(tag)
+            then if lmul_x8 < 4 then 1 else quot_round_zero(lmul_x8, 4)
+            else regs
+        };
+        let elems : int = match kind {
+          SplitNoSplit =>
+            if tag == TagVmvXs | tag == TagVfmvFs then 1
+            else unsigned(vl_val),
+          SplitWholeGroup => unsigned(vl_val),
+          SplitAccumulator => chunk_elems,
+          SplitClean =>
+            if vec_is_widening(tag) & lmul_x8 >= 8
+            then quot_round_zero(chunk_elems, 2)
+            else chunk_elems
+        };
+        OkVecUopPlan(struct {
+          uop_count = to_bits_truncate(8, count),
+          elems_per_uop = to_bits_truncate(16, elems),
+          split_kind = kind })
+      }
+    }
+  }
+}
+
+/* VS gate: mstatus.VS=0 illegal; in virtual mode vsstatus.VS=0 is VirtualInst. */
+function vs_fault(ctx : SysState) -> option(Fault) =
+  if ctx.mstatus.bits[10..9] == 0b00 then Some(IllegalInst())
+  else if priv_is_virtual(ctx.priv) & ctx.vsstatus.bits[10..9] == 0b00
+  then Some(VirtualInst())
+  else None()
+
+function dirty_vs_state(ctx : SysState) -> SysState = {
+  let ms = set_bit(set_bit(set_bit(ctx.mstatus.bits, 9, true), 10, true), 63, true);
+  { ctx with mstatus = Mk_Mstatus(ms), vstart = zeros() }
+}
+
+function vec_sew_pow_of(sew_bits : bits(3)) -> int = match sew_bits {
+  0b000 => 3,
+  0b001 => 4,
+  0b010 => 5,
+  0b011 => 6,
+  _ => 0
+}
+
+function vec_lmul_pow_of(lmul_bits : bits(3)) -> int = match lmul_bits {
+  0b000 => 0,
+  0b001 => 1,
+  0b010 => 2,
+  0b011 => 3,
+  0b101 => -3,
+  0b110 => -2,
+  0b111 => -1,
+  _ => -99
+}
+
+function vec_pow2_vlmax(exp : int) -> int = match exp {
+  0 => 1,
+  1 => 2,
+  2 => 4,
+  3 => 8,
+  4 => 16,
+  5 => 32,
+  6 => 64,
+  7 => 128,
+  _ => 0
+}
+
+/* Single-element integer arithmetic / compare helpers on SEW-bit values
+   widened to 64 bits (low SEW bits valid, upper bits zero for unsigned
+   or sign-extended via helpers). */
+function vec_sext_elem(v : bits(64), sew : int) -> int = match sew {
+  8 => signed(v[7..0]),
+  16 => signed(v[15..0]),
+  32 => signed(v[31..0]),
+  _ => signed(v)
+}
+
+function vec_zext_elem(v : bits(64), sew : int) -> int = match sew {
+  8 => unsigned(v[7..0]),
+  16 => unsigned(v[15..0]),
+  32 => unsigned(v[31..0]),
+  _ => unsigned(v)
+}
+
+function vec_mask_sew(v : bits(64), sew : int) -> bits(64) = match sew {
+  8 => zero_extend(v[7..0]),
+  16 => zero_extend(v[15..0]),
+  32 => zero_extend(v[31..0]),
+  _ => v
+}
+
+function vec_sra_elem(a : bits(64), sh : int, sew : int) -> bits(64) = match sew {
+  8 => zero_extend(shift_bits_right_arith(a[7..0], to_bits_truncate(3, sh))),
+  16 => zero_extend(shift_bits_right_arith(a[15..0], to_bits_truncate(4, sh))),
+  32 => zero_extend(shift_bits_right_arith(a[31..0], to_bits_truncate(5, sh))),
+  _ => shift_bits_right_arith(a, to_bits_truncate(6, sh))
+}
+
+function vec_srl_elem(a : bits(64), sh : int, sew : int) -> bits(64) = match sew {
+  8 => zero_extend(a[7..0] >> to_bits_truncate(3, sh)),
+  16 => zero_extend(a[15..0] >> to_bits_truncate(4, sh)),
+  32 => zero_extend(a[31..0] >> to_bits_truncate(5, sh)),
+  _ => a >> to_bits_truncate(6, sh)
+}
+
+function vec_sll_elem(a : bits(64), sh : int, sew : int) -> bits(64) = match sew {
+  8 => zero_extend(a[7..0] << to_bits_truncate(3, sh)),
+  16 => zero_extend(a[15..0] << to_bits_truncate(4, sh)),
+  32 => zero_extend(a[31..0] << to_bits_truncate(5, sh)),
+  _ => a << to_bits_truncate(6, sh)
+}
+
+function vec_mulh_elem(a : bits(64), b : bits(64), sew : int, sa : bool, sb : bool) -> bits(64) = {
+  let ai : int = if sa then vec_sext_elem(a, sew) else vec_zext_elem(a, sew);
+  let bi : int = if sb then vec_sext_elem(b, sew) else vec_zext_elem(b, sew);
+  let prod : bits(128) = to_bits_truncate(128, ai * bi);
+  match sew {
+    8 => zero_extend(prod[15..8]),
+    16 => zero_extend(prod[31..16]),
+    32 => zero_extend(prod[63..32]),
+    _ => prod[127..64]
+  }
+}
+
+function vec_int_alu_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> bits(64) = {
+  let au = vec_zext_elem(a, sew);
+  let bu = vec_zext_elem(b, sew);
+  let as_ = vec_sext_elem(a, sew);
+  let bs = vec_sext_elem(b, sew);
+  let sh : int = match sew {
+    8 => unsigned(b[2..0]),
+    16 => unsigned(b[3..0]),
+    32 => unsigned(b[4..0]),
+    _ => unsigned(b[5..0])
+  };
+  let raw : bits(64) = match tag {
+    TagVaddVv => a + b,
+    TagVaddVx => a + b,
+    TagVaddVi => a + b,
+    TagVsubVv => a - b,
+    TagVsubVx => a - b,
+    TagVrsubVx => b - a,
+    TagVrsubVi => b - a,
+    TagVandVv => a & b,
+    TagVandVx => a & b,
+    TagVandVi => a & b,
+    TagVorVv => a | b,
+    TagVorVx => a | b,
+    TagVorVi => a | b,
+    TagVxorVv => a ^ b,
+    TagVxorVx => a ^ b,
+    TagVxorVi => a ^ b,
+    TagVsllVv => vec_sll_elem(a, sh, sew),
+    TagVsllVx => vec_sll_elem(a, sh, sew),
+    TagVsllVi => vec_sll_elem(a, sh, sew),
+    TagVsrlVv => vec_srl_elem(a, sh, sew),
+    TagVsrlVx => vec_srl_elem(a, sh, sew),
+    TagVsrlVi => vec_srl_elem(a, sh, sew),
+    TagVsraVv => vec_sra_elem(a, sh, sew),
+    TagVsraVx => vec_sra_elem(a, sh, sew),
+    TagVsraVi => vec_sra_elem(a, sh, sew),
+    TagVminuVv => if au < bu then a else b,
+    TagVminuVx => if au < bu then a else b,
+    TagVminVv => if as_ < bs then a else b,
+    TagVminVx => if as_ < bs then a else b,
+    TagVmaxuVv => if au > bu then a else b,
+    TagVmaxuVx => if au > bu then a else b,
+    TagVmaxVv => if as_ > bs then a else b,
+    TagVmaxVx => if as_ > bs then a else b,
+    TagVmulVv => to_bits_truncate(64, as_ * bs),
+    TagVmulVx => to_bits_truncate(64, as_ * bs),
+    TagVmulhVv => vec_mulh_elem(a, b, sew, true, true),
+    TagVmulhVx => vec_mulh_elem(a, b, sew, true, true),
+    TagVmulhuVv => vec_mulh_elem(a, b, sew, false, false),
+    TagVmulhuVx => vec_mulh_elem(a, b, sew, false, false),
+    TagVmulhsuVv => vec_mulh_elem(a, b, sew, true, false),
+    TagVmulhsuVx => vec_mulh_elem(a, b, sew, true, false),
+    TagVmvVv => b,
+    TagVmvVx => b,
+    TagVmvVi => b,
+    _ => zeros()
+  };
+  vec_mask_sew(raw, sew)
+}
+
+function vec_int_cmp_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> bool = {
+  let au = vec_zext_elem(a, sew);
+  let bu = vec_zext_elem(b, sew);
+  let as_ = vec_sext_elem(a, sew);
+  let bs = vec_sext_elem(b, sew);
+  match tag {
+    TagVmseqVv => au == bu,
+    TagVmseqVx => au == bu,
+    TagVmseqVi => au == bu,
+    TagVmsneVv => au != bu,
+    TagVmsneVx => au != bu,
+    TagVmsneVi => au != bu,
+    TagVmsltuVv => au < bu,
+    TagVmsltuVx => au < bu,
+    TagVmsltVv => as_ < bs,
+    TagVmsltVx => as_ < bs,
+    TagVmsleuVv => au <= bu,
+    TagVmsleuVx => au <= bu,
+    TagVmsleuVi => au <= bu,
+    TagVmsleVv => as_ <= bs,
+    TagVmsleVx => as_ <= bs,
+    TagVmsleVi => as_ <= bs,
+    TagVmsgtuVx => au > bu,
+    TagVmsgtuVi => au > bu,
+    TagVmsgtVx => as_ > bs,
+    TagVmsgtVi => as_ > bs,
+    _ => false
+  }
+}
+
+function vec_is_int_cmp(tag : Tag) -> bool = match tag {
+  TagVmseqVv => true, TagVmsneVv => true, TagVmsltuVv => true, TagVmsltVv => true,
+  TagVmsleuVv => true, TagVmsleVv => true,
+  TagVmseqVx => true, TagVmsneVx => true, TagVmsltuVx => true, TagVmsltVx => true,
+  TagVmsleuVx => true, TagVmsleVx => true, TagVmsgtuVx => true, TagVmsgtVx => true,
+  TagVmseqVi => true, TagVmsneVi => true, TagVmsleuVi => true, TagVmsleVi => true,
+  TagVmsgtuVi => true, TagVmsgtVi => true,
+  _ => false
+}
+
+function vec_is_int_merge(tag : Tag) -> bool = match tag {
+  TagVmergeVvm => true, TagVmergeVxm => true, TagVmergeVim => true, _ => false
+}
+
+function vec_is_int_vv(tag : Tag) -> bool = match tag {
+  TagVaddVv => true, TagVsubVv => true, TagVandVv => true, TagVorVv => true,
+  TagVxorVv => true, TagVsllVv => true, TagVsrlVv => true, TagVsraVv => true,
+  TagVminuVv => true, TagVminVv => true, TagVmaxuVv => true, TagVmaxVv => true,
+  TagVmulVv => true, TagVmulhVv => true, TagVmulhuVv => true, TagVmulhsuVv => true,
+  TagVmvVv => true, TagVmergeVvm => true,
+  TagVmseqVv => true, TagVmsneVv => true, TagVmsltuVv => true, TagVmsltVv => true,
+  TagVmsleuVv => true, TagVmsleVv => true,
+  _ => false
+}
+
+function vec_is_int_vx(tag : Tag) -> bool = match tag {
+  TagVaddVx => true, TagVsubVx => true, TagVrsubVx => true,
+  TagVandVx => true, TagVorVx => true, TagVxorVx => true,
+  TagVsllVx => true, TagVsrlVx => true, TagVsraVx => true,
+  TagVminuVx => true, TagVminVx => true, TagVmaxuVx => true, TagVmaxVx => true,
+  TagVmulVx => true, TagVmulhVx => true, TagVmulhuVx => true, TagVmulhsuVx => true,
+  TagVmvVx => true, TagVmergeVxm => true,
+  TagVmseqVx => true, TagVmsneVx => true, TagVmsltuVx => true, TagVmsltVx => true,
+  TagVmsleuVx => true, TagVmsleVx => true, TagVmsgtuVx => true, TagVmsgtVx => true,
+  _ => false
+}
+
+function vec_is_int_vi(tag : Tag) -> bool = match tag {
+  TagVaddVi => true, TagVrsubVi => true,
+  TagVandVi => true, TagVorVi => true, TagVxorVi => true,
+  TagVsllVi => true, TagVsrlVi => true, TagVsraVi => true,
+  TagVmvVi => true, TagVmergeVim => true,
+  TagVmseqVi => true, TagVmsneVi => true, TagVmsleuVi => true, TagVmsleVi => true,
+  TagVmsgtuVi => true, TagVmsgtVi => true,
+  _ => false
+}
+
+function vec_get_elem128(v : bits(128), idx : int, sew : int) -> bits(64) = match sew {
+  8 => {
+    let sh = idx * 8;
+    zero_extend((v >> sh)[7..0])
+  },
+  16 => {
+    let sh = idx * 16;
+    zero_extend((v >> sh)[15..0])
+  },
+  32 => {
+    let sh = idx * 32;
+    zero_extend((v >> sh)[31..0])
+  },
+  _ => {
+    let sh = idx * 64;
+    (v >> sh)[63..0]
+  }
+}
+
+function vec_set_bit128(v : bits(128), idx : int, b : bool) -> bits(128) =
+  if b then v | (zero_extend(0b1) << idx)
+  else v & ~(zero_extend(0b1) << idx)
+
+function vec_bit128(v : bits(128), idx : int) -> bool =
+  ((v >> idx)[0..0]) == 0b1
+
+function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int, vl_int : int) -> bits(128) = {
+  let is_vv = vec_is_int_vv(tag);
+  let is_vx = vec_is_int_vx(tag);
+  let is_merge = vec_is_int_merge(tag);
+  let is_cmp = vec_is_int_cmp(tag);
+  let num_elem : int = match sew { 8 => 16, 16 => 8, 32 => 4, _ => 2 };
+  if is_cmp then {
+    var out : bits(128) = ops.old_vd;
+    foreach (i from 0 to 15) {
+      if i < num_elem & i < vl_int then {
+        let active = ops.vm | vec_bit128(ops.mask, i);
+        if active then {
+          let a = vec_get_elem128(ops.vs2, i, sew);
+          let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                  else if is_vx then vec_mask_sew(ops.scalar, sew)
+                  else vec_mask_sew(ops.imm, sew);
+          let c = vec_int_cmp_elem(tag, a, b, sew);
+          out = vec_set_bit128(out, i, c);
+        };
+      };
+    };
+    out
+  } else {
+    var out : bits(128) = zeros();
+    foreach (i from 0 to 15) {
+      if i < num_elem then {
+        let old_e = vec_get_elem128(ops.old_vd, i, sew);
+        let elem_val : bits(64) =
+          if i >= vl_int then old_e
+          else if is_merge then {
+            let a = vec_get_elem128(ops.vs2, i, sew);
+            let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                    else if is_vx then vec_mask_sew(ops.scalar, sew)
+                    else vec_mask_sew(ops.imm, sew);
+            if vec_bit128(ops.mask, i) then b else a
+          } else {
+            let active = ops.vm | vec_bit128(ops.mask, i);
+            if not(active) then old_e
+            else {
+              let a = vec_get_elem128(ops.vs2, i, sew);
+              let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                      else if is_vx then vec_mask_sew(ops.scalar, sew)
+                      else vec_mask_sew(ops.imm, sew);
+              vec_int_alu_elem(tag, a, b, sew)
+            }
+          };
+        let sh = i * sew;
+        out = out | (zero_extend(elem_val) << sh);
+      };
+    };
+    out
+  }
+}
+
+$[nova {"category" = "VEC_COMPUTE", "classes" = 303}]
+function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
+                             ctx : SysState) -> VecComputeOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecCompute(f),
+    None() => ()
+  };
+  let vill = ctx.vtype[vill] == 0b1;
+  let sew_pow = vec_sew_pow_of(ctx.vtype[vsew]);
+  if vill | sew_pow == 0 | ctx.vstart != zeros()
+  then return ErrVecCompute(IllegalInst());
+  let sew : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
+  let vl_int = unsigned(ctx.vl);
+  let delta = dirty_vs_state(ctx);
+  if tag == TagVmvSx then {
+    let out : bits(128) = if vl_int == 0 then ops.old_vd else match sew {
+      8 => (ops.old_vd & ~(zero_extend(0xFF : bits(8)))) | zero_extend(ops.scalar[7..0]),
+      16 => (ops.old_vd & ~(zero_extend(0xFFFF : bits(16)))) | zero_extend(ops.scalar[15..0]),
+      32 => (ops.old_vd & ~(zero_extend(0xFFFFFFFF : bits(32)))) | zero_extend(ops.scalar[31..0]),
+      _ => (ops.old_vd & ~(zero_extend(0xFFFFFFFFFFFFFFFF : bits(64)))) | zero_extend(ops.scalar)
+    };
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+  } else if vec_is_int_vv(tag) | vec_is_int_vx(tag) | vec_is_int_vi(tag) then {
+    let out = vec_run_int_alu(tag, ops, sew, vl_int);
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+  } else {
+    internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")
+  }
+}
+
+$[nova {"category" = "VEC_COMPUTE_GROUP", "classes" = 13}]
+function compute_vec_group(tag : Tag, ops : VecComputeGroupOperands,
+                           ctx : SysState) -> VecComputeOutcome =
+  internal_error(__FILE__, __LINE__,
+                 "vector not implemented: VEC_COMPUTE_GROUP")
+
+$[nova {"category" = "VEC_EXTRACT", "classes" = 4}]
+function compute_vec_extract(tag : Tag, ops : VecExtractOperands,
+                             ctx : SysState) -> VecExtractOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecExtract(f),
+    None() => ()
+  };
+  let vill = ctx.vtype[vill] == 0b1;
+  let sew_pow = vec_sew_pow_of(ctx.vtype[vsew]);
+  if vill | sew_pow == 0 | ctx.vstart != zeros()
+  then return ErrVecExtract(IllegalInst());
+  let delta = dirty_vs_state(ctx);
+  match tag {
+    TagVmvXs => {
+      let r : bits(64) = match sew_pow {
+        3 => sign_extend(ops.vs2[7..0]),
+        4 => sign_extend(ops.vs2[15..0]),
+        5 => sign_extend(ops.vs2[31..0]),
+        _ => ops.vs2[63..0]
+      };
+      OkVecExtract(struct { result_0 = r, flags = zeros(), delta = delta })
+    },
+    _ => internal_error(__FILE__, __LINE__, "vector not implemented: VEC_EXTRACT")
+  }
+}
+
+$[nova {"category" = "VEC_LOAD", "classes" = 7}]
+function compute_vec_load(tag : Tag, ops : VecLoadOperands,
+                          ctx : SysState) -> VecLoadOutcome =
+  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_LOAD")
+
+$[nova {"category" = "VEC_LOAD_RESULT", "classes" = 7}]
+function vec_load_result(tag : Tag, data : vector(16, bits(64)),
+                         count : bits(8), old_vd : bits(128),
+                         ctx : SysState) -> VecComputeOutcome =
+  internal_error(__FILE__, __LINE__,
+                 "vector not implemented: VEC_LOAD_RESULT")
+
+$[nova {"category" = "VEC_STORE", "classes" = 6}]
+function compute_vec_store(tag : Tag, ops : VecStoreOperands,
+                           ctx : SysState) -> VecStoreOutcome =
+  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_STORE")
+
+$[nova {"category" = "VEC_CONFIG", "classes" = 3}]
+function compute_vec_config(tag : Tag, ops : VecConfigOperands,
+                            ctx : SysState) -> VecConfigOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecConfig(f),
+    None() => ()
+  };
+  let rs1_idx = ops.word[19..15];
+  let rd_idx = ops.word[11..7];
+  let vtype_in : bits(64) = match tag {
+    TagVsetvli => zero_extend(ops.word[30..20]),
+    TagVsetivli => zero_extend(ops.word[29..20]),
+    _ => ops.src_val_1
+  };
+  let (avl, requires_fixed_vlmax) : (bits(64), bool) = match tag {
+    TagVsetivli => (zero_extend(rs1_idx), false),
+    _ =>
+      if rs1_idx != 0b00000 then (ops.src_val_0, false)
+      else if rd_idx != 0b00000 then (ones(), false)
+      else (zero_extend(ctx.vl), true)
+  };
+  let lmul_pow = vec_lmul_pow_of(vtype_in[2..0]);
+  let sew_pow = vec_sew_pow_of(vtype_in[5..3]);
+  let old_vill = ctx.vtype[vill] == 0b1;
+  let old_lmul_pow = vec_lmul_pow_of(ctx.vtype[vlmul]);
+  let old_sew_pow = vec_sew_pow_of(ctx.vtype[vsew]);
+  let bad_vtype = (vtype_in[63..8] != zeros())
+    | (lmul_pow == -99)
+    | (sew_pow == 0)
+    | (sew_pow > 6)
+    | (sew_pow > lmul_pow + 6)
+    | (requires_fixed_vlmax & (old_vill | (old_lmul_pow - old_sew_pow != lmul_pow - sew_pow)));
+  let (new_vl, new_vtype) : (bits(64), bits(64)) = if bad_vtype then {
+    (zeros(), 0x8000000000000000)
+  } else {
+    let vlmax = vec_pow2_vlmax(lmul_pow + 7 - sew_pow);
+    let avl_u = unsigned(avl);
+    let vl_u = if avl_u <= vlmax then avl_u else vlmax;
+    (to_bits_truncate(64, vl_u), zero_extend(vtype_in[7..0]))
+  };
+  let delta0 = dirty_vs_state(ctx);
+  let delta = { delta0 with vl = new_vl[7..0], vtype = Mk_Vtype(to_bits_truncate(xlen, unsigned(new_vtype))) };
+  OkVecConfig(struct { new_vl = new_vl, new_vtype = new_vtype, delta = delta })
 }

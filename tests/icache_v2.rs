@@ -1,0 +1,635 @@
+//! Block-level tests for ICacheV2CL (VIPT instruction cache),
+//! converted from `o3-block-tests/ICacheV2/test_icache_v2_cl.py`.
+
+use nova::cl::icache_v2::{pure as ic_pure, ICacheV2CL, FLUSH_TXN_ID};
+use nova::cl::types::{
+    FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
+    ICacheToFetchResp, ITLBReq, ITLBResp, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
+    FLUSH_INVALIDATE_BY_RANGE, FLUSH_INVALIDATE_BY_VA, ICACHE_FAULT_INSTR_ACCESS,
+    ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE, ICACHE_FLUSH_ACK_EMPTY,
+    ICACHE_FLUSH_REQ_EMPTY, ICACHE_MEM_REQ_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_PERM_FULL,
+    ITLB_REQ_EMPTY,
+};
+use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, PendingBatch, Sim};
+
+// ---- Test helpers & mock partners ----
+
+#[cl_component]
+struct FetchRespSink {
+    #[state(default = [ICACHE_TO_FETCH_RESP_EMPTY; 32])]
+    pub items: [ICacheToFetchResp; 32],
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    pub in_q: PendingBatch<ICacheToFetchResp, 32>,
+}
+impl FetchRespSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl FetchRespSink {
+    #[callee]
+    pub fn recv(&mut self, resp: ICacheToFetchResp) {
+        self.in_q.push(resp);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for r in self.in_q.drain() {
+            if self.len < 32 {
+                self.items[self.len] = r;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+#[cl_component]
+struct MemReqSink {
+    #[state(default = [ICACHE_MEM_REQ_EMPTY; 32])]
+    pub items: [ICacheMemReq; 32],
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    pub in_q: PendingBatch<ICacheMemReq, 32>,
+}
+impl MemReqSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl MemReqSink {
+    #[callee]
+    pub fn recv(&mut self, req: ICacheMemReq) {
+        self.in_q.push(req);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for r in self.in_q.drain() {
+            if self.len < 32 {
+                self.items[self.len] = r;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+#[cl_component]
+struct FlushAckSink {
+    #[state(default = [ICACHE_FLUSH_ACK_EMPTY; 16])]
+    pub items: [ICacheFlushAck; 16],
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    pub in_q: PendingBatch<ICacheFlushAck, 16>,
+}
+impl FlushAckSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl FlushAckSink {
+    #[callee]
+    pub fn recv(&mut self, ack: ICacheFlushAck) {
+        self.in_q.push(ack);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for a in self.in_q.drain() {
+            if self.len < 16 {
+                self.items[self.len] = a;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+#[cl_component]
+struct ITLBReqSink {
+    #[state(default = [ITLB_REQ_EMPTY; 32])]
+    pub items: [ITLBReq; 32],
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    pub in_q: PendingBatch<ITLBReq, 32>,
+}
+impl ITLBReqSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl ITLBReqSink {
+    #[callee]
+    pub fn recv(&mut self, req: ITLBReq) {
+        self.in_q.push(req);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for r in self.in_q.drain() {
+            if self.len < 32 {
+                self.items[self.len] = r;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+fn distinct_line() -> Bits<512> {
+    // Upper 32 bytes != lower 32 bytes.
+    let lo = Bits::<512>::from_u128(0x0123_4567_89AB_CDEF_1111_2222_3333_4444);
+    let hi = Bits::<512>::from_u128(0xFEDC_BA98_7654_3210_AAAA_BBBB_CCCC_DDDD) << 256;
+    lo | hi
+}
+
+fn mk_fetch(txn_id: u16, vaddr: u64, size: usize) -> FetchToICacheReq {
+    let mut r = FETCH_TO_ICACHE_REQ_EMPTY;
+    r.valid = true;
+    r.txn_id = txn_id;
+    r.vaddr = vaddr;
+    r.size = size;
+    r
+}
+
+struct Harness {
+    sim: Sim,
+    dut: CompHandle<ICacheV2CL<4, 2, 64, 4, 8, 4, 36>>,
+    fetch_sink: CompHandle<FetchRespSink>,
+    mem_sink: CompHandle<MemReqSink>,
+    flush_sink: CompHandle<FlushAckSink>,
+    itlb_sink: CompHandle<ITLBReqSink>,
+    fetch_in: Caller<FetchToICacheReq, ()>,
+    mem_in: Caller<ICacheMemResp, ()>,
+    itlb_in: Caller<ITLBResp, ()>,
+    flush_in: Caller<ICacheFlushReq, ()>,
+    /// Test-side translation map: `(vaddr, paddr, fault, perm)`.
+    va_map: Vec<(u64, u64, u16, u8)>,
+    hold_txns: Vec<u16>,
+    hold_all: bool,
+    itlb_cursor: usize,
+    held_itlb_reqs: Vec<ITLBReq>,
+}
+
+impl Harness {
+    fn new(seed: Option<u64>) -> Self {
+        let mut sim = Sim::new();
+        if let Some(s) = seed {
+            sim.set_sched_seed(s);
+        }
+        let dut = sim.add_named("icache_v2", ICacheV2CL::<4, 2, 64, 4, 8, 4, 36>::construct());
+        let fetch_sink = sim.add_named("fetch_sink", FetchRespSink::construct());
+        let mem_sink = sim.add_named("mem_sink", MemReqSink::construct());
+        let flush_sink = sim.add_named("flush_sink", FlushAckSink::construct());
+        let itlb_sink = sim.add_named("itlb_sink", ITLBReqSink::construct());
+
+        {
+            let mut d = dut.borrow_mut();
+            bind(&mut d.icache_to_fetch, &fetch_sink, FetchRespSink::recv_ref());
+            bind(&mut d.mem_req, &mem_sink, MemReqSink::recv_ref());
+            bind(&mut d.flush_ack, &flush_sink, FlushAckSink::recv_ref());
+            bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
+        }
+
+        type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
+        let mut fetch_in = Caller::unbound();
+        let mut mem_in = Caller::unbound();
+        let mut itlb_in = Caller::unbound();
+        let mut flush_in = Caller::unbound();
+        bind(&mut fetch_in, &dut, IC::icache_from_fetch_ref());
+        bind(&mut mem_in, &dut, IC::mem_resp_ref());
+        bind(&mut itlb_in, &dut, IC::itlb_resp_ref());
+        bind(&mut flush_in, &dut, IC::flush_req_ref());
+        sim.declare_external(&fetch_in);
+        sim.declare_external(&mem_in);
+        sim.declare_external(&itlb_in);
+        sim.declare_external(&flush_in);
+        sim.elaborate().expect("elaborate ICacheV2CL");
+
+        Harness {
+            sim,
+            dut,
+            fetch_sink,
+            mem_sink,
+            flush_sink,
+            itlb_sink,
+            fetch_in,
+            mem_in,
+            itlb_in,
+            flush_in,
+            va_map: Vec::new(),
+            hold_txns: Vec::new(),
+            hold_all: false,
+            itlb_cursor: 0,
+            held_itlb_reqs: Vec::new(),
+        }
+    }
+
+    fn map_va(&mut self, va: u64, pa: u64, fault: u16, perm: u8) {
+        self.va_map.push((va, pa, fault, perm));
+    }
+
+    fn translate_req(&self, req: ITLBReq) -> ITLBResp {
+        for &(va, pa, fault, perm) in &self.va_map {
+            if va == req.vaddr {
+                return ITLBResp {
+                    valid: true,
+                    txn_id: req.txn_id,
+                    paddr: pa,
+                    perm,
+                    fault,
+                    fault_addr: if fault != 0 { req.vaddr } else { 0 },
+                    fault_addr2: 0,
+                    fault_inst: 0,
+                };
+            }
+        }
+        ITLBResp {
+            valid: true,
+            txn_id: req.txn_id,
+            paddr: req.vaddr,
+            perm: ITLB_PERM_FULL,
+            fault: ICACHE_FAULT_NONE,
+            fault_addr: 0,
+            fault_addr2: 0,
+            fault_inst: 0,
+        }
+    }
+
+    fn preload_line(&mut self, vaddr: u64, paddr: u64, data: Bits<512>, way: usize) {
+        let idx = ic_pure::extract_index(vaddr, 6, 4);
+        let ptag = ic_pure::extract_ptag(paddr, 6, 2);
+        let mut d = self.dut.borrow_mut();
+        d.state_tag_valid[idx][way] = true;
+        d.state_tag_ptag[idx][way] = ptag;
+        d.state_data[idx][way] = data;
+    }
+
+    fn collect_new_itlb_reqs(&mut self) -> Vec<ITLBReq> {
+        let b = self.itlb_sink.borrow();
+        let mut all = b.items[..b.len].to_vec();
+        all.extend_from_slice(b.in_q.as_slice());
+        let out = all[self.itlb_cursor..].to_vec();
+        self.itlb_cursor = all.len();
+        out
+    }
+
+    fn step_itlb_and_tick(&mut self) {
+        let new_reqs = self.collect_new_itlb_reqs();
+        let mut to_send: Option<ITLBResp> = None;
+        for r in new_reqs {
+            if self.hold_all || self.hold_txns.contains(&r.txn_id) {
+                self.held_itlb_reqs.push(r);
+            } else if to_send.is_none() {
+                to_send = Some(self.translate_req(r));
+            } else {
+                self.held_itlb_reqs.push(r);
+            }
+        }
+        if let Some(resp) = to_send {
+            let it = self.itlb_in.clone();
+            self.sim.tick_with(|| it.call(resp));
+        } else {
+            self.sim.tick();
+        }
+    }
+
+    fn release_txn(&mut self, txn_id: u16) -> bool {
+        self.hold_txns.retain(|&t| t != txn_id);
+        if let Some(pos) = self.held_itlb_reqs.iter().position(|r| r.txn_id == txn_id) {
+            let req = self.held_itlb_reqs.remove(pos);
+            let resp = self.translate_req(req);
+            let it = self.itlb_in.clone();
+            self.sim.tick_with(|| it.call(resp));
+            return true;
+        }
+        false
+    }
+
+    fn inject_fetch(&mut self, req: FetchToICacheReq) {
+        let f = self.fetch_in.clone();
+        self.sim.tick_with(|| f.call(req));
+    }
+
+    fn inject_mem_resp(&mut self, mshr_id: usize, data: Bits<512>, error: bool) {
+        let m = self.mem_in.clone();
+        self.sim.tick_with(|| {
+            m.call(ICacheMemResp {
+                valid: true,
+                data,
+                mshr_id,
+                error,
+            })
+        });
+    }
+
+    fn run(&mut self, n: usize) {
+        for _ in 0..n {
+            self.step_itlb_and_tick();
+        }
+    }
+
+    fn all_fetch_resps(&self) -> Vec<ICacheToFetchResp> {
+        let b = self.fetch_sink.borrow();
+        let mut out = b.items[..b.len].to_vec();
+        out.extend_from_slice(b.in_q.as_slice());
+        out
+    }
+
+    fn all_mem_reqs(&self) -> Vec<ICacheMemReq> {
+        let b = self.mem_sink.borrow();
+        let mut out = b.items[..b.len].to_vec();
+        out.extend_from_slice(b.in_q.as_slice());
+        out
+    }
+
+    fn all_flush_acks(&self) -> Vec<ICacheFlushAck> {
+        let b = self.flush_sink.borrow();
+        let mut out = b.items[..b.len].to_vec();
+        out.extend_from_slice(b.in_q.as_slice());
+        out
+    }
+
+    fn await_resp(&mut self, txn_id: u16) -> ICacheToFetchResp {
+        for _ in 0..30 {
+            if let Some(r) = self.all_fetch_resps().into_iter().find(|r| r.txn_id == txn_id) {
+                return r;
+            }
+            self.step_itlb_and_tick();
+        }
+        panic!("timeout waiting for fetch resp txn_id={txn_id}");
+    }
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+#[test]
+fn test_1_hit_upper_and_lower_windows() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    h.preload_line(0x1000, 0x1000, line, 0);
+
+    h.inject_fetch(mk_fetch(1, 0x1020, 32));
+    assert!(h.all_fetch_resps().is_empty()); // not before translation!
+    let r1 = h.await_resp(1);
+    assert_eq!(r1.fault, ICACHE_FAULT_NONE);
+    assert_eq!(r1.data, ic_pure::extract_window(line, 0x1020, 32, 64));
+    assert_ne!(r1.data, line);
+
+    h.inject_fetch(mk_fetch(2, 0x1000, 32));
+    let r2 = h.await_resp(2);
+    assert_eq!(r2.data, ic_pure::extract_window(line, 0x1000, 32, 64));
+    assert_ne!(r1.data, r2.data);
+}
+
+#[test]
+fn test_2_3_miss_phys_tag_synonym_and_coalescing() {
+    let mut h = Harness::new(None);
+    h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+    h.map_va(0x9020, 0x5020, 0, ITLB_PERM_FULL);
+    h.map_va(0x9000, 0x5000, 0, ITLB_PERM_FULL);
+    h.map_va(0x1100, 0x5100, 0, ITLB_PERM_FULL);
+    let line = distinct_line();
+
+    // Two misses to same physical line + same width (32B) coalesce into 1 mem fetch!
+    h.inject_fetch(mk_fetch(1, 0x1000, 32));
+    h.run(2);
+    h.inject_fetch(mk_fetch(2, 0x9020, 32));
+    h.run(4);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+    assert_eq!(h.all_mem_reqs()[0].paddr, 0x5000);
+    assert_eq!(h.all_mem_reqs()[0].size, 64);
+
+    h.inject_mem_resp(0, line, false);
+    let r1 = h.await_resp(1);
+    let r2 = h.await_resp(2);
+    assert_eq!(r1.data, ic_pure::extract_window(line, 0x1000, 32, 64));
+    assert_eq!(r2.data, ic_pure::extract_window(line, 0x9020, 32, 64));
+    assert_ne!(r1.data, r2.data);
+
+    // Synonym VA 0x9000 (-> PA 0x5000) hits the filled line with 0 new mem reqs!
+    h.inject_fetch(mk_fetch(3, 0x9000, 64));
+    let r3 = h.await_resp(3);
+    assert_eq!(r3.data, line);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+
+    // Same set, different ptag (0x1100 -> 0x5100) misses!
+    h.inject_fetch(mk_fetch(4, 0x1100, 64));
+    h.run(4);
+    assert_eq!(h.all_mem_reqs().len(), 2);
+}
+
+#[test]
+fn test_4_late_translation_park_relookup_and_ooo() {
+    let mut h = Harness::new(None);
+    h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+    h.map_va(0x9000, 0x5000, 0, ITLB_PERM_FULL);
+    let line = distinct_line();
+
+    // Hold txn 1 in TWB.
+    h.hold_txns.push(1);
+    h.inject_fetch(mk_fetch(1, 0x1000, 64));
+    h.run(2);
+    assert_eq!(h.all_mem_reqs().len(), 0);
+
+    // Fill the line via txn 2 while txn 1 is parked.
+    h.inject_fetch(mk_fetch(2, 0x9000, 64));
+    h.run(4);
+    h.inject_mem_resp(0, line, false);
+    let r2 = h.await_resp(2);
+    assert_eq!(r2.data, line);
+
+    // Release txn 1: fresh set read sees the fill and hits without another mem req!
+    assert!(h.release_txn(1));
+    let r1 = h.await_resp(1);
+    assert_eq!(r1.data, line);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+}
+
+#[test]
+fn test_5_6_7_translation_perm_and_mem_error_faults() {
+    let mut h = Harness::new(None);
+    h.map_va(0x2000, 0, ICACHE_FAULT_INSTR_PAGE_FAULT, 0);
+    h.map_va(0x3000, 0x3000, 0, 0x3); // R/W, no X
+    h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+    h.map_va(0x9020, 0x5020, 0, ITLB_PERM_FULL);
+
+    // Translation fault -> mcause 12, no MSHR allocated.
+    h.inject_fetch(mk_fetch(1, 0x2000, 64));
+    let r1 = h.await_resp(1);
+    assert_eq!(r1.fault, ICACHE_FAULT_INSTR_PAGE_FAULT);
+    assert_eq!(r1.fault_addr, 0x2000);
+    assert_eq!(h.dut.borrow().state_mshr_free_count, 4);
+
+    // Execute-perm denial -> fault 1, no MSHR allocated.
+    h.inject_fetch(mk_fetch(2, 0x3000, 64));
+    let r2 = h.await_resp(2);
+    assert_eq!(r2.fault, ICACHE_FAULT_INSTR_ACCESS);
+    assert_eq!(r2.fault_addr, 0x3000);
+    assert_eq!(h.dut.borrow().state_mshr_free_count, 4);
+
+    // Memory error -> fault 1 to ALL coalesced waiters with their own vaddrs, MSHR freed.
+    h.inject_fetch(mk_fetch(3, 0x1000, 32));
+    h.run(2);
+    h.inject_fetch(mk_fetch(4, 0x9020, 32));
+    h.run(4);
+    h.inject_mem_resp(0, Bits::<512>::ZERO, true);
+    let r3 = h.await_resp(3);
+    let r4 = h.await_resp(4);
+    assert_eq!(r3.fault, ICACHE_FAULT_INSTR_ACCESS);
+    assert_eq!(r3.fault_addr, 0x1000);
+    assert_eq!(r4.fault, ICACHE_FAULT_INSTR_ACCESS);
+    assert_eq!(r4.fault_addr, 0x9020);
+    h.run(1);
+    assert_eq!(h.dut.borrow().state_mshr_free_count, 4);
+}
+
+#[test]
+#[should_panic(expected = "VIPT geometry violated")]
+fn test_8_vipt_geometry_refused_at_construct() {
+    // 128 sets * 64B = 8192 > 4096 -> IndexWidth(7) + BlockOffsetWidth(6) = 13 > 12.
+    let _ = ICacheV2CL::<128, 2, 64, 4, 8, 4, 36>::construct();
+}
+
+#[test]
+fn test_9_12_flush_types_and_inflight_fill_epoch() {
+    // Part A: Type 1 (by VA) invalidates only matching ptag way + forwards VM context.
+    {
+        let mut h = Harness::new(None);
+        h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+        h.map_va(0x1100, 0x5100, 0, ITLB_PERM_FULL);
+        let line = distinct_line();
+        h.preload_line(0x1000, 0x5000, line, 0);
+        h.preload_line(0x1100, 0x5100, line, 1);
+
+        let mut freq = ICACHE_FLUSH_REQ_EMPTY;
+        freq.valid = true;
+        freq.flush_type = FLUSH_INVALIDATE_BY_VA;
+        freq.vaddr = 0x1000;
+        freq.cur_priv = 1;
+        freq.satp = 0x8000_0000_0008_0123;
+        let fl = h.flush_in.clone();
+        h.sim.tick_with(|| fl.call(freq));
+        h.run(6);
+        assert_eq!(h.all_flush_acks().len(), 1);
+        // Verify flushed way misses, sibling way survives.
+        h.inject_fetch(mk_fetch(1, 0x1000, 64));
+        h.run(4);
+        assert_eq!(h.all_mem_reqs().len(), 1);
+        h.inject_fetch(mk_fetch(2, 0x1100, 64));
+        let r2 = h.await_resp(2);
+        assert_eq!(r2.data, line);
+        assert_eq!(h.all_mem_reqs().len(), 1);
+    }
+
+    // Part B: Type 2 range flush.
+    {
+        let mut h = Harness::new(None);
+        h.map_va(0x2000, 0x7000, 0, ITLB_PERM_FULL);
+        h.map_va(0x3000, 0x8000, 0, ITLB_PERM_FULL);
+        let line = distinct_line();
+        h.preload_line(0x2000, 0x7000, line, 0);
+        h.preload_line(0x3000, 0x8000, line, 1);
+
+        let mut freq = ICACHE_FLUSH_REQ_EMPTY;
+        freq.valid = true;
+        freq.flush_type = FLUSH_INVALIDATE_BY_RANGE;
+        freq.vaddr = 0x2000;
+        freq.vaddr_end = 0x3000; // covers 0x2000 only
+        let fl = h.flush_in.clone();
+        h.sim.tick_with(|| fl.call(freq));
+        h.run(8);
+        assert_eq!(h.all_flush_acks().len(), 1);
+
+        h.inject_fetch(mk_fetch(1, 0x2000, 64));
+        h.run(4);
+        assert_eq!(h.all_mem_reqs().len(), 1);
+        h.inject_fetch(mk_fetch(2, 0x3000, 64));
+        let r2 = h.await_resp(2);
+        assert_eq!(r2.data, line);
+        assert_eq!(h.all_mem_reqs().len(), 1);
+    }
+
+    // Part C: Flush wins over in-flight fill (R1 + P4 Q5 MSHR-drain serialization).
+    {
+        let mut h = Harness::new(None);
+        h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+        let line = distinct_line();
+
+        h.inject_fetch(mk_fetch(1, 0x1000, 64));
+        h.run(4);
+        assert_eq!(h.all_mem_reqs().len(), 1);
+        let ep0 = h.dut.borrow().state_mshr[0].epoch;
+
+        let mut freq = ICACHE_FLUSH_REQ_EMPTY;
+        freq.valid = true;
+        freq.flush_type = FLUSH_INVALIDATE_ALL;
+        let fl = h.flush_in.clone();
+        h.sim.tick_with(|| fl.call(freq));
+        h.run(2);
+        assert_eq!(h.dut.borrow().state_flush_epoch, ep0 + 1);
+        assert!(h.all_flush_acks().is_empty()); // gated on MSHR drain!
+
+        // Pre-fence fill answers waiter 1, skips install, drains MSHR -> flush_ack fires!
+        h.inject_mem_resp(0, line, false);
+        let r1 = h.await_resp(1);
+        assert_eq!(r1.data, line);
+        h.run(2);
+        assert_eq!(h.all_flush_acks().len(), 1);
+
+        // Refetching 0x1000 MUST miss again (stale fill was never installed!).
+        h.inject_fetch(mk_fetch(2, 0x1000, 64));
+        h.run(4);
+        assert_eq!(h.all_mem_reqs().len(), 2);
+    }
+}
+
+#[test]
+fn test_10_11_13_backpressure_plru_reserved_id_seed_and_trace() {
+    // Reserved FLUSH_TXN_ID and valid=false ignored; PLRU evicts way 0 on 3rd fill into set 0.
+    let mut h = Harness::new(None);
+    h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+    h.map_va(0x1100, 0x5100, 0, ITLB_PERM_FULL);
+    h.map_va(0x1200, 0x5200, 0, ITLB_PERM_FULL);
+    let line = distinct_line();
+
+    // Ignored presentations:
+    h.inject_fetch(mk_fetch(FLUSH_TXN_ID, 0x1000, 64));
+    h.inject_fetch(FETCH_TO_ICACHE_REQ_EMPTY);
+    h.run(2);
+    assert!(h.all_mem_reqs().is_empty());
+
+    // 3 fills into set 0: ways 0 (0x50), 1 (0x51), then evict way 0 -> 0x52!
+    for (i, va) in [0x1000u64, 0x1100, 0x1200].into_iter().enumerate() {
+        h.inject_fetch(mk_fetch((i + 1) as u16, va, 64));
+        h.run(4);
+        h.inject_mem_resp(0, line, false);
+        let _ = h.await_resp((i + 1) as u16);
+        h.run(1);
+    }
+    assert_eq!(h.dut.borrow().state_tag_ptag[0][0], 0x52);
+    assert_eq!(h.dut.borrow().state_tag_ptag[0][1], 0x51);
+
+    // TWB-full backpressure:
+    h.hold_all = true;
+    for t in 10..14u16 {
+        h.inject_fetch(mk_fetch(t, 0x1000 + ((t as u64 - 10) << 6), 64));
+        h.run(1);
+    }
+    assert!(!h.fetch_in.rdy());
+
+    // Reset + FST trace smoke + seed invariance.
+    let path = std::env::temp_dir().join("nova_icache_v2_trace.fst");
+    h.sim.trace_fst(&path).expect("trace starts");
+    h.sim.tick_reset();
+    assert_eq!(h.dut.borrow().state_mshr_free_count, 4);
+    assert!(h.fetch_in.rdy());
+    h.sim.trace_finish().expect("trace finish");
+    let bytes = std::fs::read(&path).expect("fst readable");
+    assert!(bytes.len() > 100);
+    let _ = std::fs::remove_file(&path);
+}

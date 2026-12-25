@@ -618,10 +618,10 @@
       "supported": true
     },
     "Zvbb": {
-      "supported": false
+      "supported": true
     },
     "Zvbc": {
-      "supported": false
+      "supported": true
     },
     "Zvkb": {
       "supported": false
@@ -1008,6 +1008,15 @@
     "Smcsrind": {
       "supported": false,
       "miselectlen": 12
+    },
+    "Zcmp": {
+      "supported": true
+    },
+    "Zcmt": {
+      "supported": true
+    },
+    "Smrnmi": {
+      "supported": true
     }
   }
 }

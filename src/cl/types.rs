@@ -1,0 +1,4075 @@
+//! Shared CL message and identifier types, converted from
+//! `gem5/src/cpu/pyo3/pymtl3/o3/interfaces/`.
+
+use crate::cl::params::{
+    CACHE_BLK_SIZE,
+    ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, FT_SIZE_SLOTS, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS,
+    MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
+};
+use ratchet::{Bits, ClTrace};
+
+// ---- Register class constants (Spec §3.4, D9) ----
+
+pub const REG_CLASS_INT: usize = 0;
+pub const REG_CLASS_FLOAT: usize = 1;
+pub const REG_CLASS_VEC: usize = 2;
+pub const REG_CLASS_VEC_ELEM: usize = 3;
+pub const REG_CLASS_VEC_PRED: usize = 4;
+pub const REG_CLASS_MAT: usize = 5;
+pub const REG_CLASS_CC: usize = 6;
+pub const REG_CLASS_FFLAGS: usize = 7;
+pub const REG_CLASS_MISC: usize = 8;
+
+/// Dual-index physical register identifier (Spec §3.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PhysRegId {
+    pub reg_class: usize,
+    pub index: usize,
+    pub flat_index: usize,
+}
+
+pub const PHYS_REG_ZERO: PhysRegId = PhysRegId {
+    reg_class: 0,
+    index: 0,
+    flat_index: 0,
+};
+
+/// Architectural register identifier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RegId {
+    pub reg_class: usize,
+    pub index: usize,
+}
+
+/// Translation / access fault descriptor (DECISION 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FaultInfo {
+    pub fault_valid: bool,
+    pub fault_code: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+}
+
+pub const FAULT_NONE: FaultInfo = FaultInfo {
+    fault_valid: false,
+    fault_code: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+};
+
+/// Fixed 14-slot trap/return CSR update set (F2, ADR 0040, V-2.6).
+/// Slot indices correspond to `csr_file::TRAP_WRITE_KEYS`.
+pub const TRAP_UPDATE_SLOTS: usize = 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TrapUpdateSet {
+    pub values: [u64; TRAP_UPDATE_SLOTS],
+    pub present: [bool; TRAP_UPDATE_SLOTS],
+}
+
+pub const TRAP_UPDATE_EMPTY: TrapUpdateSet = TrapUpdateSet {
+    values: [0; TRAP_UPDATE_SLOTS],
+    present: [false; TRAP_UPDATE_SLOTS],
+};
+
+impl Default for TrapUpdateSet {
+    fn default() -> Self {
+        TRAP_UPDATE_EMPTY
+    }
+}
+
+/// One hardware debug trigger slot (tdata1/tdata2/tdata3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TriggerData {
+    pub tdata1: u64,
+    pub tdata2: u64,
+    pub tdata3: u64,
+}
+
+pub const TRIGGER_DISABLED: TriggerData = TriggerData {
+    tdata1: 0xFu64 << 60,
+    tdata2: 0,
+    tdata3: 0,
+};
+
+impl Default for TriggerData {
+    fn default() -> Self {
+        TRIGGER_DISABLED
+    }
+}
+
+/// Per-request self-contained VM translation context (DECISION 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct VMContext {
+    pub cur_priv: u8,
+    pub mprv: bool,
+    pub mpp: u8,
+    pub sum: bool,
+    pub mxr: bool,
+    pub v: bool,
+    pub force_virt: bool,
+    pub satp: u64,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+    pub size: u8,
+    pub tcsr_gen: u64,
+}
+
+pub const VM_CONTEXT_M_BARE: VMContext = VMContext {
+    cur_priv: 3,
+    mprv: false,
+    mpp: 0,
+    sum: false,
+    mxr: false,
+    v: false,
+    force_virt: false,
+    satp: 0,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+    size: 0,
+    tcsr_gen: 0,
+};
+
+impl Default for VMContext {
+    fn default() -> Self {
+        VM_CONTEXT_M_BARE
+    }
+}
+
+/// How a fetch target ends (ADR-0052 D16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum TermKind {
+    #[default]
+    NoTerminal,
+    Taken,
+}
+
+/// Branch classification (BPU v2 §1.6.2, F-26r normative encoding).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[repr(u8)]
+pub enum BranchType {
+    #[default]
+    NoBranch = 0,
+    Return = 1,
+    CallDirect = 2,
+    CallIndirect = 3,
+    DirectCond = 4,
+    DirectUncond = 5,
+    IndirectCond = 6,
+    IndirectUncond = 7,
+}
+
+/// Cache maintenance operation type (ADR 0018).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum CboType {
+    #[default]
+    None,
+    Inval,
+    Clean,
+    Flush,
+    Zero,
+}
+
+/// Memory access cacheability (ADR 0044).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum MemoryType {
+    #[default]
+    Cacheable,
+    Nc,
+    Io,
+}
+
+// ---- PhysRegFile interface structs (wb_physreg_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PhysRegFileWritePort {
+    pub valid: bool,
+    pub phys_reg: PhysRegId,
+    pub value: u128,
+    pub byte_enable: u64,
+}
+
+impl Default for PhysRegFileWritePort {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            phys_reg: PHYS_REG_ZERO,
+            value: 0,
+            byte_enable: ALL_ONES_BYTE_ENABLE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PhysRegFileReadReq {
+    pub phys_reg: PhysRegId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PhysRegFileReadResp {
+    pub value: u128,
+    pub ready: bool,
+}
+
+impl Default for PhysRegFileReadResp {
+    fn default() -> Self {
+        Self {
+            value: 0,
+            ready: true,
+        }
+    }
+}
+
+// ---- FreeList interface structs (rename_freelist_ifc.py / commit_freelist_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameFreeListReq<const N: usize = ALLOC_WIDTH> {
+    pub valid: [bool; N],
+    pub reg_class: [usize; N],
+}
+
+impl<const N: usize> Default for RenameFreeListReq<N> {
+    fn default() -> Self {
+        Self {
+            valid: [false; N],
+            reg_class: [0; N],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameFreeListResp<const N: usize = ALLOC_WIDTH> {
+    pub valid: [bool; N],
+    pub phys_reg: [PhysRegId; N],
+    pub empty: [bool; NUM_RENAMEABLE_CLASSES],
+}
+
+impl<const N: usize> Default for RenameFreeListResp<N> {
+    fn default() -> Self {
+        Self {
+            valid: [false; N],
+            phys_reg: [PHYS_REG_ZERO; N],
+            empty: [false; NUM_RENAMEABLE_CLASSES],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CommitFreeListReq<const N: usize = ALLOC_WIDTH> {
+    pub valid: [bool; N],
+    pub phys_reg: [PhysRegId; N],
+}
+
+impl<const N: usize> Default for CommitFreeListReq<N> {
+    fn default() -> Self {
+        Self {
+            valid: [false; N],
+            phys_reg: [PHYS_REG_ZERO; N],
+        }
+    }
+}
+
+// ---- Scoreboard interface structs (rename_scoreboard_vec_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameScoreboardQueryReq<const N: usize = { MAX_WIDTH * MAX_SRC_REGS }> {
+    pub valid: [bool; N],
+    pub phys_reg: [PhysRegId; N],
+}
+
+impl<const N: usize> Default for RenameScoreboardQueryReq<N> {
+    fn default() -> Self {
+        Self {
+            valid: [false; N],
+            phys_reg: [PHYS_REG_ZERO; N],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameScoreboardQueryResp<const N: usize = { MAX_WIDTH * MAX_SRC_REGS }> {
+    pub ready: [bool; N],
+}
+
+impl<const N: usize> Default for RenameScoreboardQueryResp<N> {
+    fn default() -> Self {
+        Self { ready: [false; N] }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameScoreboardUnsetReq<const N: usize = { MAX_WIDTH * MAX_DEST_REGS }> {
+    pub valid: [bool; N],
+    pub phys_reg: [PhysRegId; N],
+}
+
+impl<const N: usize> Default for RenameScoreboardUnsetReq<N> {
+    fn default() -> Self {
+        Self {
+            valid: [false; N],
+            phys_reg: [PHYS_REG_ZERO; N],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameScoreboardSetReq<const N: usize = { SQUASH_WIDTH * MAX_DEST_REGS }> {
+    pub valid: [bool; N],
+    pub phys_reg: [PhysRegId; N],
+}
+
+impl<const N: usize> Default for RenameScoreboardSetReq<N> {
+    fn default() -> Self {
+        Self {
+            valid: [false; N],
+            phys_reg: [PHYS_REG_ZERO; N],
+        }
+    }
+}
+
+// ---- WriteBack / FUPool / LSQ completion structs (fu_complete_ifc.py, wb_rob_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FUDestResult {
+    pub valid: bool,
+    pub data: u128,
+}
+
+pub const FU_DEST_RESULT_EMPTY: FUDestResult = FUDestResult {
+    valid: false,
+    data: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct WBInfo<const D: usize = MAX_DEST_REGS> {
+    pub dest_phys_reg: [usize; D],
+    pub flags: u32,
+    pub csr_num: u32,
+    pub csr_write_valid: bool,
+    pub new_csr_val: u64,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+pub const WB_INFO_EMPTY: WBInfo<MAX_DEST_REGS> = WBInfo {
+    dest_phys_reg: [0; MAX_DEST_REGS],
+    flags: 0,
+    csr_num: 0,
+    csr_write_valid: false,
+    new_csr_val: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
+
+impl<const D: usize> Default for WBInfo<D> {
+    fn default() -> Self {
+        Self {
+            dest_phys_reg: [0; D],
+            flags: 0,
+            csr_num: 0,
+            csr_write_valid: false,
+            new_csr_val: 0,
+            cluster_id: 0,
+            iq_local_id: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FUCompleteBundle<const D: usize = MAX_DEST_REGS> {
+    pub valid: bool,
+    pub seqnum: u64,
+    pub tid: usize,
+    pub rob_idx: usize,
+    pub alloc_no: u64,
+    pub sre_id: Option<usize>,
+    pub squashed: bool,
+    pub result_data: [FUDestResult; D],
+    pub dest_count: usize,
+    pub eff_addr: u64,
+    pub fault_detect: bool,
+    pub fault_type: u64,
+    pub branch_taken: bool,
+    pub branch_mispredict: bool,
+    pub actual_target: u64,
+    pub is_branch: bool,
+    pub decr_wb_outstanding: bool,
+    pub fault_info: FaultInfo,
+    pub is_sc: bool,
+    pub sc_bypass: bool,
+    pub trap_redirect: u64,
+    pub lq_idx: Option<usize>,
+    pub sq_idx: Option<usize>,
+    pub wbinfo: WBInfo<D>,
+    pub fp_flags: u8,
+    pub trap_updates: Option<TrapUpdateSet>,
+}
+
+pub const FU_COMPLETE_EMPTY: FUCompleteBundle<MAX_DEST_REGS> = FUCompleteBundle {
+    valid: false,
+    seqnum: 0,
+    tid: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    sre_id: None,
+    squashed: false,
+    result_data: [FU_DEST_RESULT_EMPTY; MAX_DEST_REGS],
+    dest_count: 0,
+    eff_addr: 0,
+    fault_detect: false,
+    fault_type: 0,
+    branch_taken: false,
+    branch_mispredict: false,
+    actual_target: 0,
+    is_branch: false,
+    decr_wb_outstanding: false,
+    fault_info: FAULT_NONE,
+    is_sc: false,
+    sc_bypass: false,
+    trap_redirect: 0,
+    lq_idx: None,
+    sq_idx: None,
+    wbinfo: WB_INFO_EMPTY,
+    fp_flags: 0,
+    trap_updates: None,
+};
+
+impl<const D: usize> Default for FUCompleteBundle<D> {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            seqnum: 0,
+            tid: 0,
+            rob_idx: 0,
+            alloc_no: 0,
+            sre_id: None,
+            squashed: false,
+            result_data: [FU_DEST_RESULT_EMPTY; D],
+            dest_count: 0,
+            eff_addr: 0,
+            fault_detect: false,
+            fault_type: 0,
+            branch_taken: false,
+            branch_mispredict: false,
+            actual_target: 0,
+            is_branch: false,
+            decr_wb_outstanding: false,
+            fault_info: FAULT_NONE,
+            is_sc: false,
+            sc_bypass: false,
+            trap_redirect: 0,
+            lq_idx: None,
+            sq_idx: None,
+            wbinfo: WBInfo::default(),
+            fp_flags: 0,
+            trap_updates: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LSQExecuteRespBundle<const D: usize = MAX_DEST_REGS> {
+    pub valid: bool,
+    pub seqnum: u64,
+    pub tid: usize,
+    pub rob_idx: usize,
+    pub alloc_no: u64,
+    pub result: u64,
+    pub vec_result: u128,
+    pub vec_result_valid: bool,
+    pub fault_info: FaultInfo,
+    pub is_sc: bool,
+    pub is_async: bool,
+    pub squashed: bool,
+    pub dest_count: usize,
+    pub dest_valid: bool,
+    pub wbinfo: WBInfo<D>,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+pub const LSQ_EXEC_RESP_EMPTY: LSQExecuteRespBundle<MAX_DEST_REGS> = LSQExecuteRespBundle {
+    valid: false,
+    seqnum: 0,
+    tid: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    result: 0,
+    vec_result: 0,
+    vec_result_valid: false,
+    fault_info: FAULT_NONE,
+    is_sc: false,
+    is_async: false,
+    squashed: false,
+    dest_count: 0,
+    dest_valid: true,
+    wbinfo: WB_INFO_EMPTY,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
+
+impl<const D: usize> Default for LSQExecuteRespBundle<D> {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            seqnum: 0,
+            tid: 0,
+            rob_idx: 0,
+            alloc_no: 0,
+            result: 0,
+            vec_result: 0,
+            vec_result_valid: false,
+            fault_info: FAULT_NONE,
+            is_sc: false,
+            is_async: false,
+            squashed: false,
+            dest_count: 0,
+            dest_valid: true,
+            wbinfo: WBInfo::default(),
+            cluster_id: 0,
+            iq_local_id: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct WBToROBUpdate<const W: usize = MAX_WIDTH, const D: usize = MAX_DEST_REGS> {
+    pub valid: [bool; W],
+    pub seqnum: [u64; W],
+    pub rob_idx: [usize; W],
+    pub tid: [usize; W],
+    pub dest_reg: [[PhysRegId; D]; W],
+    pub result: [[u128; D]; W],
+    pub fault: [FaultInfo; W],
+    pub set_completed: [bool; W],
+    pub set_can_commit: [bool; W],
+    pub branch_taken: [bool; W],
+    pub branch_mispredict: [bool; W],
+    pub effective_addr: [u64; W],
+    pub misc_reg_val: [[u64; MAX_MISC_REGS]; W],
+    pub fflags_val: [u8; W],
+    pub trap_updates: [Option<TrapUpdateSet>; W],
+    pub size: usize,
+}
+
+impl<const W: usize, const D: usize> Default for WBToROBUpdate<W, D> {
+    fn default() -> Self {
+        Self {
+            valid: [false; W],
+            seqnum: [0; W],
+            rob_idx: [0; W],
+            tid: [0; W],
+            dest_reg: [[PHYS_REG_ZERO; D]; W],
+            result: [[0; D]; W],
+            fault: [FAULT_NONE; W],
+            set_completed: [false; W],
+            set_can_commit: [false; W],
+            branch_taken: [false; W],
+            branch_mispredict: [false; W],
+            effective_addr: [0; W],
+            misc_reg_val: [[0; MAX_MISC_REGS]; W],
+            fflags_val: [0; W],
+            trap_updates: [None; W],
+            size: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct WBMispredictEvent {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub actual_target: u64,
+    pub branch_taken: bool,
+    pub rob_idx: usize,
+    pub sre_id: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct WBResolveEvent {
+    pub tid: usize,
+    pub rob_idx: usize,
+    pub taken: bool,
+    pub target: u64,
+    pub mispredict: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct WBReportQuery {
+    pub tid: usize,
+    pub need_resolve: bool,
+    pub need_corrective: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct WBFaultEvent {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub fault_type: u64,
+}
+
+// ---- VIPT speculative L1 D-Cache probe structs (lsq_dcache_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VAProbeReq {
+    pub tag: usize,
+    pub vaddr: u64,
+    pub memory_type: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VAProbePA {
+    pub tag: usize,
+    pub paddr: u64,
+    pub memory_type: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VAProbeCancel {
+    pub tag: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VAProbeResp {
+    pub tag: usize,
+    pub hit: bool,
+    pub data: u64,
+}
+
+// ---- BPU RAS interface structs (bpu_ras_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPushReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub return_addr: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPushResp {
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPopReq {
+    pub valid: bool,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASPopResp {
+    pub target: u64,
+    pub empty: bool,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASSquashToReq {
+    pub valid: bool,
+    pub tid: usize,
+    /// `None` = P3 invalid anchor (checkpoint list was empty at anchor time -> clear whole list).
+    pub bb_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASCommitReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub mispredict: bool,
+    pub br_type: BranchType,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RASChkptEntry {
+    pub valid: bool,
+    pub tid: usize,
+    pub tos: usize,
+    pub used: usize,
+    pub pushed: bool,
+    pub popped: bool,
+    pub saved_tos_addr: u64,
+}
+
+pub const RAS_CHKPT_EMPTY: RASChkptEntry = RASChkptEntry {
+    valid: false,
+    tid: 0,
+    tos: 0,
+    used: 0,
+    pushed: false,
+    popped: false,
+    saved_tos_addr: 0,
+};
+
+// ---- BPU Indirect Predictor interface structs (bpu_ipred_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredLookupReq {
+    pub valid: bool,
+    pub pc: u64,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredLookupResp {
+    pub hit: bool,
+    pub target: u64,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredSpecUpdateReq {
+    pub valid: bool,
+    pub pc: u64,
+    pub tid: usize,
+    pub taken: bool,
+    pub target: u64,
+    pub br_type: BranchType,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredCorrectReq {
+    pub valid: bool,
+    pub pc: u64,
+    pub tid: usize,
+    pub taken: bool,
+    pub target: u64,
+    pub br_type: BranchType,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredSquashToReq {
+    pub valid: bool,
+    pub tid: usize,
+    /// `None` = P3 invalid anchor (clear whole thread checkpoint list).
+    pub bb_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredCommitReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub bb_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredTargetEntry {
+    pub valid: bool,
+    pub tag: u64,
+    pub target: u64,
+}
+
+pub const IPRED_TARGET_EMPTY: IPredTargetEntry = IPredTargetEntry {
+    valid: false,
+    tag: 0,
+    target: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IPredChkptEntry {
+    pub valid: bool,
+    pub tid: usize,
+    pub ghr: u64,
+    pub path_hist: u64,
+}
+
+pub const IPRED_CHKPT_EMPTY: IPredChkptEntry = IPredChkptEntry {
+    valid: false,
+    tid: 0,
+    ghr: 0,
+    path_hist: 0,
+};
+
+// ---- FTQ v2 interface structs (ftq_{ctrl,head_entry,pop_head}_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FTQEntry {
+    pub tid: usize,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub bb_idx: Option<usize>,
+    pub valid: bool,
+    pub window_base: u64,
+    pub slots_valid: u16,
+}
+
+pub const FTQ_ENTRY_EMPTY: FTQEntry = FTQEntry {
+    tid: 0,
+    start_pc: 0,
+    end_pc: 0,
+    pred_target: 0,
+    is_branch: false,
+    term_kind: TermKind::NoTerminal,
+    term_slot: None,
+    bb_idx: None,
+    valid: false,
+    window_base: 0,
+    slots_valid: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FTQInsertReq {
+    pub tid: usize,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub bb_idx: Option<usize>,
+    pub window_base: u64,
+    pub slots_valid: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FTQHeadEntry {
+    pub ft_bb_idx: Option<usize>,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub window_base: u64,
+    pub slots_valid: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PopHeadReq {
+    pub tid: usize,
+    pub ft_end_pc: u64,
+}
+
+// ---- BTB v2 interface structs (bpu_btb_ifc_v2.py) ----
+
+/// Wire record of a BTB window (§1.2, 8 fields — no `pc`, no `inst_size`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBWindowRecord {
+    pub valid: bool,
+    pub offset: u8,
+    pub target: u64,
+    pub br_type: BranchType,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_indirect: bool,
+    pub is_uncond: bool,
+}
+
+pub const BTB_WINDOW_REC_EMPTY: BTBWindowRecord = BTBWindowRecord {
+    valid: false,
+    offset: 0,
+    target: 0,
+    br_type: BranchType::NoBranch,
+    is_call: false,
+    is_return: false,
+    is_indirect: false,
+    is_uncond: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBWindowReq {
+    pub start_pc: u64,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BTBWindowResp<const SLOTS: usize = FT_SIZE_SLOTS> {
+    pub window_base: u64,
+    pub records: [BTBWindowRecord; SLOTS],
+    pub count: usize,
+}
+
+impl<const SLOTS: usize> Default for BTBWindowResp<SLOTS> {
+    fn default() -> Self {
+        Self {
+            window_base: 0,
+            records: [BTB_WINDOW_REC_EMPTY; SLOTS],
+            count: 0,
+        }
+    }
+}
+
+/// Per-branch BTB install (§1.6.1, ADR-0051: addressed by last-2-byte `key`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBUpdateReqV2 {
+    pub valid: bool,
+    pub key: u64,
+    pub target: u64,
+    pub tid: usize,
+    pub br_type: BranchType,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_indirect: bool,
+    pub is_uncond: bool,
+}
+
+pub const BTB_UPDATE_EMPTY: BTBUpdateReqV2 = BTBUpdateReqV2 {
+    valid: false,
+    key: 0,
+    target: 0,
+    tid: 0,
+    br_type: BranchType::NoBranch,
+    is_call: false,
+    is_return: false,
+    is_indirect: false,
+    is_uncond: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBFlushReq {
+    pub valid: bool,
+}
+
+// ---- cPred v2 & TAGE v2 interface structs (bpu_cpred_ifc_v2.py, tage_v2_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CPredBatchLookupReq {
+    pub keys: [u64; FT_SIZE_SLOTS],
+    pub count: usize,
+    pub window_keys: [u64; FT_SIZE_SLOTS],
+    pub window_count: usize,
+}
+
+impl Default for CPredBatchLookupReq {
+    fn default() -> Self {
+        Self {
+            keys: [0; FT_SIZE_SLOTS],
+            count: 0,
+            window_keys: [0; FT_SIZE_SLOTS],
+            window_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredBatchLookupResp {
+    pub taken_mask: u16,
+    pub sat_mask: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredUpdateHistReqV2 {
+    pub taken_bit: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredTrainReqV2 {
+    pub key: u64,
+    pub taken: bool,
+    pub ckpt_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredFillReqV2 {
+    pub key: u64,
+    pub value: u8,
+    pub ghr: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredSetGhrReq {
+    pub g: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredSquashToReqV2 {
+    pub ckpt_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredChkptAllocReq {
+    pub ghr: u64,
+}
+
+/// One side of a TAGE stage-3 provider/alternate snapshot (§1.6.2a §3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PredSide {
+    pub tagged: bool,
+    pub table: u8,
+    pub index: u16,
+    pub tag: u16,
+    pub useful: u8,
+}
+
+pub const PRED_SIDE_BASE: PredSide = PredSide {
+    tagged: false,
+    table: 0,
+    index: 0,
+    tag: 0,
+    useful: 0,
+};
+
+/// TAGE stage-3 result for one window slot (§1.6.2a §§3-4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SlotPrediction {
+    pub value: u8,
+    pub provider: PredSide,
+    pub alternate: PredSide,
+    pub sat: bool,
+    pub base_pred: u8,
+    pub base_index: u16,
+}
+
+pub const SLOT_PRED_EMPTY: SlotPrediction = SlotPrediction {
+    value: 0,
+    provider: PRED_SIDE_BASE,
+    alternate: PRED_SIDE_BASE,
+    sat: false,
+    base_pred: 0,
+    base_index: 0,
+};
+
+/// Compact TAGE terminal map including 400-bit raw path history (§1.6.2a §§3,7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TageCheckpoint {
+    pub p: Bits<400>,
+    pub h_i: [u16; 8],
+    pub ghr: u32,
+    pub provider: PredSide,
+    pub alternate: PredSide,
+    pub sat: bool,
+    pub base_pred: u8,
+    pub base_index: u16,
+    pub valid: bool,
+}
+
+pub const TAGE_CKPT_EMPTY: TageCheckpoint = TageCheckpoint {
+    p: Bits::<400>::ZERO,
+    h_i: [0; 8],
+    ghr: 0,
+    provider: PRED_SIDE_BASE,
+    alternate: PRED_SIDE_BASE,
+    sat: false,
+    base_pred: 0,
+    base_index: 0,
+    valid: false,
+};
+
+impl Default for TageCheckpoint {
+    fn default() -> Self {
+        TAGE_CKPT_EMPTY
+    }
+}
+
+/// One cPred checkpoint-store entry (§1.6.2 chkpt SM payload).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BPChkptEntry {
+    pub valid: bool,
+    pub ghr: u64,
+    pub ckpt: Option<TageCheckpoint>,
+}
+
+pub const BP_CHKPT_EMPTY: BPChkptEntry = BPChkptEntry {
+    valid: false,
+    ghr: 0,
+    ckpt: None,
+};
+
+/// TAGE stage-3 window result held for BPU stage 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TageWindowResult {
+    pub in_flight_id: u64,
+    pub count: usize,
+    pub slots: [SlotPrediction; FT_SIZE_SLOTS],
+    pub h_i: [u16; 8],
+}
+
+pub const TAGE_WINDOW_RESULT_EMPTY: TageWindowResult = TageWindowResult {
+    in_flight_id: 0,
+    count: 0,
+    slots: [SLOT_PRED_EMPTY; FT_SIZE_SLOTS],
+    h_i: [0; 8],
+};
+
+impl Default for TageWindowResult {
+    fn default() -> Self {
+        TAGE_WINDOW_RESULT_EMPTY
+    }
+}
+
+// ---- CacheCtrl interface structs (cache_ctrl_ifc.py) ----
+
+pub const CBO_NONE: u8 = 0;
+pub const CBO_INVAL: u8 = 1;
+pub const CBO_CLEAN: u8 = 2;
+pub const CBO_FLUSH: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CacheCtrlCmd {
+    pub op: u8,
+    pub line_addr: u64,
+    pub tag: u16,
+}
+
+pub const CACHE_CTRL_CMD_EMPTY: CacheCtrlCmd = CacheCtrlCmd {
+    op: CBO_NONE,
+    line_addr: 0,
+    tag: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CacheCtrlAck {
+    pub tag: u16,
+}
+
+pub const CACHE_CTRL_ACK_EMPTY: CacheCtrlAck = CacheCtrlAck { tag: 0 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct EvictNotify {
+    pub line_addr: u64,
+}
+
+pub const EVICT_NOTIFY_EMPTY: EvictNotify = EvictNotify { line_addr: 0 };
+
+// ---- ITLB interface structs (itlb_ifc.py) ----
+
+pub const ITLB_ACCESS_EXECUTE: u8 = 0;
+pub const ITLB_FAULT_NONE: u16 = 0;
+pub const ITLB_FAULT_INSTR_PAGE_FAULT: u16 = 12;
+pub const ITLB_FAULT_GUEST_INSTR_PAGE_FAULT: u16 = 0x14;
+pub const ITLB_PERM_R: u8 = 0x1;
+pub const ITLB_PERM_W: u8 = 0x2;
+pub const ITLB_PERM_X: u8 = 0x4;
+pub const ITLB_PERM_FULL: u8 = ITLB_PERM_R | ITLB_PERM_W | ITLB_PERM_X;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ITLBReq {
+    pub valid: bool,
+    pub txn_id: u16,
+    pub vaddr: u64,
+    pub tid: usize,
+    pub access_type: u8,
+    pub cur_priv: u8,
+    pub satp: u64,
+    pub mxr: bool,
+    pub sum: bool,
+    pub v: bool,
+    pub force_virt: bool,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+}
+
+pub const ITLB_REQ_EMPTY: ITLBReq = ITLBReq {
+    valid: false,
+    txn_id: 0,
+    vaddr: 0,
+    tid: 0,
+    access_type: ITLB_ACCESS_EXECUTE,
+    cur_priv: 3,
+    satp: 0,
+    mxr: false,
+    sum: false,
+    v: false,
+    force_virt: false,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ITLBResp {
+    pub valid: bool,
+    pub txn_id: u16,
+    pub paddr: u64,
+    pub perm: u8,
+    pub fault: u16,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+}
+
+pub const ITLB_RESP_EMPTY: ITLBResp = ITLBResp {
+    valid: false,
+    txn_id: 0,
+    paddr: 0,
+    perm: 0,
+    fault: ITLB_FAULT_NONE,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+};
+
+// ---- InstSnapshot / IQIssueReq / FUOperandReq (inst_snapshot_ifc.py, iq_issue_ifc.py, fu_operand_ifc.py) ----
+
+pub const NO_NEED_FU: i32 = -1;
+pub const FU_OPERAND_LANES: usize = 11;
+pub const INST_TRIGGER_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum MemUopType {
+    #[default]
+    None,
+    Sta,
+    Std,
+    Lda,
+    Amo,
+    Sc,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum InstCategory {
+    #[default]
+    Unknown,
+    IntAluRr,
+    IntAluRi,
+    LuiAuipc,
+    IntAluCmMv,
+    Branch,
+    JumpJal,
+    JumpJalr,
+    JumpCj,
+    JumpCjr,
+    LsuIntLoad,
+    LsuIntStore,
+    LsuFloatLoad,
+    LsuFloatStore,
+    LsuAtomic,
+    LsuLrSc,
+    Csr,
+    SystemFence,
+    SystemFenceI,
+    SystemPriv,
+    SystemVsetvl,
+    FpuRr,
+    FpuRi,
+    FpuFma,
+    FpuCompare,
+    FpuFloatToInt,
+    FpuIntToFloat,
+    FpuFli,
+    VecAluVv,
+    VecExtractToScalar,
+    VecLsuUnitStrideLoad,
+    VecLsuUnitStrideStore,
+    ZcmpStack,
+    ZcmpMv,
+    PseudoOp,
+}
+
+/// Exact pyisa_class specializations checked by ReadOperand (replaces string compares).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum InstSpecialClass {
+    #[default]
+    None,
+    Mret,
+    CmJt,
+    CmJalt,
+    FmvX,
+    VmvVV,
+    VecWmaccVV,
+    VecWmaccVF,
+    VecFmaVF,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct InstSnapshot {
+    pub category: InstCategory,
+    pub special_class: InstSpecialClass,
+    pub imm: i64,
+    pub csr_num: u32,
+    pub mach_inst: u32,
+    pub is_acquire: bool,
+    pub is_atomic: bool,
+    pub is_control: bool,
+    pub is_floating: bool,
+    pub is_lr: bool,
+    pub is_non_speculative: bool,
+    pub is_release: bool,
+    pub is_sc: bool,
+    pub fence_pred: u8,
+    pub fence_succ: u8,
+    pub old_vl: u64,
+    pub old_vtype: u64,
+    pub flags: u32,
+    pub csr_write_valid: bool,
+
+    // Dispatch stamps.
+    pub seqnum: u64,
+    pub tid: usize,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub phys_src_reg: [PhysRegId; MAX_SRC_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub phys_mask_reg: PhysRegId,
+    pub phys_old_dest_reg: PhysRegId,
+    pub num_src_regs: usize,
+    pub num_dest_regs: usize,
+    pub pc: u64,
+    pub npc: u64,
+    pub pred_target: u64,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+
+    // ReadOperand stamps.
+    pub predicate: bool,
+    pub priv_mode: u8,
+    pub mstatus_pre: u64,
+    pub medeleg_pre: u64,
+    pub mtvec_pre: u64,
+    pub stvec_pre: u64,
+    pub mstatus_tvm: u8,
+    pub mstatus_tsr: u8,
+    pub mstatus_fs: u8,
+    pub fp_raw_read: bool,
+    pub misa_c: u8,
+    pub csr_val: u64,
+    pub jvt: u64,
+    pub trigger_snapshot: [TriggerData; INST_TRIGGER_SLOTS],
+    pub mepc: u64,
+    pub sepc: u64,
+}
+
+pub const INST_SNAPSHOT_EMPTY: InstSnapshot = InstSnapshot {
+    category: InstCategory::Unknown,
+    special_class: InstSpecialClass::None,
+    imm: 0,
+    csr_num: 0,
+    mach_inst: 0,
+    is_acquire: false,
+    is_atomic: false,
+    is_control: false,
+    is_floating: false,
+    is_lr: false,
+    is_non_speculative: false,
+    is_release: false,
+    is_sc: false,
+    fence_pred: 0,
+    fence_succ: 0,
+    old_vl: 0,
+    old_vtype: 0,
+    flags: 0,
+    csr_write_valid: false,
+    seqnum: 0,
+    tid: 0,
+    rob_idx: 0,
+    alloc_no: -1,
+    phys_src_reg: [PHYS_REG_ZERO; MAX_SRC_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    phys_mask_reg: PHYS_REG_ZERO,
+    phys_old_dest_reg: PHYS_REG_ZERO,
+    num_src_regs: 0,
+    num_dest_regs: 0,
+    pc: 0,
+    npc: 0,
+    pred_target: 0,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
+    predicate: true,
+    priv_mode: 3,
+    mstatus_pre: 0,
+    medeleg_pre: 0,
+    mtvec_pre: 0,
+    stvec_pre: 0,
+    mstatus_tvm: 0,
+    mstatus_tsr: 0,
+    mstatus_fs: 0,
+    fp_raw_read: false,
+    misa_c: 1,
+    csr_val: 0,
+    jvt: 0,
+    trigger_snapshot: [TRIGGER_DISABLED; INST_TRIGGER_SLOTS],
+    mepc: 0,
+    sepc: 0,
+};
+
+impl Default for InstSnapshot {
+    fn default() -> Self {
+        INST_SNAPSHOT_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQIssueReq {
+    pub inst: InstSnapshot,
+    pub fu_idx: i32,
+    pub squashed: bool,
+    pub uop_type: MemUopType,
+    pub lq_idx: Option<usize>,
+    pub sq_idx: Option<usize>,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub sre_id: Option<usize>,
+}
+
+pub const IQ_ISSUE_REQ_EMPTY: IQIssueReq = IQIssueReq {
+    inst: INST_SNAPSHOT_EMPTY,
+    fu_idx: 0,
+    squashed: false,
+    uop_type: MemUopType::None,
+    lq_idx: None,
+    sq_idx: None,
+    rob_idx: 0,
+    alloc_no: 0,
+    sre_id: None,
+};
+
+impl Default for IQIssueReq {
+    fn default() -> Self {
+        IQ_ISSUE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FUOperandReq {
+    pub valid: bool,
+    pub inst: InstSnapshot,
+    pub operands_data: [u128; FU_OPERAND_LANES],
+    pub num_operands: usize,
+    pub seqnum: u64,
+    pub dest_count: usize,
+    pub fu_idx: i32,
+    pub squashed: bool,
+    pub uop_type: MemUopType,
+    pub lq_idx: Option<usize>,
+    pub sq_idx: Option<usize>,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub sre_id: Option<usize>,
+    pub wbinfo: WBInfo<MAX_DEST_REGS>,
+}
+
+pub const FU_OPERAND_REQ_EMPTY: FUOperandReq = FUOperandReq {
+    valid: false,
+    inst: INST_SNAPSHOT_EMPTY,
+    operands_data: [0; FU_OPERAND_LANES],
+    num_operands: 0,
+    seqnum: 0,
+    dest_count: 0,
+    fu_idx: 0,
+    squashed: false,
+    uop_type: MemUopType::None,
+    lq_idx: None,
+    sq_idx: None,
+    rob_idx: 0,
+    alloc_no: 0,
+    sre_id: None,
+    wbinfo: WB_INFO_EMPTY,
+};
+
+impl Default for FUOperandReq {
+    fn default() -> Self {
+        FU_OPERAND_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROSquashReq {
+    pub tid: usize,
+    pub boundary_pos: i64,
+}
+
+// ---- ICacheV2 interface structs (fetch_icache_ifc.py, icache_mem_ifc.py, icache_flush_ifc.py) ----
+
+pub const FLUSH_INVALIDATE_ALL: u8 = 0;
+pub const FLUSH_INVALIDATE_BY_VA: u8 = 1;
+pub const FLUSH_INVALIDATE_BY_RANGE: u8 = 2;
+
+pub const ICACHE_FAULT_NONE: u16 = 0;
+pub const ICACHE_FAULT_INSTR_ACCESS: u16 = 1;
+pub const ICACHE_FAULT_INSTR_PAGE_FAULT: u16 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FetchToICacheReq {
+    pub valid: bool,
+    pub vaddr: u64,
+    pub tid: usize,
+    pub txn_id: u16,
+    pub cur_priv: u8,
+    pub satp: u64,
+    pub mxr: bool,
+    pub sum: bool,
+    pub v: bool,
+    pub force_virt: bool,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+    pub size: usize,
+}
+
+pub const FETCH_TO_ICACHE_REQ_EMPTY: FetchToICacheReq = FetchToICacheReq {
+    valid: false,
+    vaddr: 0,
+    tid: 0,
+    txn_id: 0,
+    cur_priv: 3,
+    satp: 0,
+    mxr: false,
+    sum: false,
+    v: false,
+    force_virt: false,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+    size: 64,
+};
+
+impl Default for FetchToICacheReq {
+    fn default() -> Self {
+        FETCH_TO_ICACHE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ICacheToFetchResp {
+    pub valid: bool,
+    pub data: Bits<512>,
+    pub txn_id: u16,
+    pub fault: u16,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+}
+
+pub const ICACHE_TO_FETCH_RESP_EMPTY: ICacheToFetchResp = ICacheToFetchResp {
+    valid: false,
+    data: Bits::<512>::ZERO,
+    txn_id: 0,
+    fault: ICACHE_FAULT_NONE,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+};
+
+impl Default for ICacheToFetchResp {
+    fn default() -> Self {
+        ICACHE_TO_FETCH_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheMemReq {
+    pub valid: bool,
+    pub paddr: u64,
+    pub size: usize,
+    pub mshr_id: usize,
+    pub tid: usize,
+}
+
+pub const ICACHE_MEM_REQ_EMPTY: ICacheMemReq = ICacheMemReq {
+    valid: false,
+    paddr: 0,
+    size: 64,
+    mshr_id: 0,
+    tid: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ICacheMemResp {
+    pub valid: bool,
+    pub data: Bits<512>,
+    pub mshr_id: usize,
+    pub error: bool,
+}
+
+pub const ICACHE_MEM_RESP_EMPTY: ICacheMemResp = ICacheMemResp {
+    valid: false,
+    data: Bits::<512>::ZERO,
+    mshr_id: 0,
+    error: false,
+};
+
+impl Default for ICacheMemResp {
+    fn default() -> Self {
+        ICACHE_MEM_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ICacheFlushReq {
+    pub valid: bool,
+    pub flush_type: u8,
+    pub vaddr: u64,
+    pub vaddr_end: u64,
+    pub tid: usize,
+    pub cur_priv: u8,
+    pub satp: u64,
+    pub mxr: bool,
+    pub sum: bool,
+    pub v: bool,
+    pub force_virt: bool,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+}
+
+pub const ICACHE_FLUSH_REQ_EMPTY: ICacheFlushReq = ICacheFlushReq {
+    valid: false,
+    flush_type: FLUSH_INVALIDATE_ALL,
+    vaddr: 0,
+    vaddr_end: 0,
+    tid: 0,
+    cur_priv: 3,
+    satp: 0,
+    mxr: false,
+    sum: false,
+    v: false,
+    force_virt: false,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+};
+
+impl Default for ICacheFlushReq {
+    fn default() -> Self {
+        ICACHE_FLUSH_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheFlushAck {
+    pub flush_ack: bool,
+}
+
+pub const ICACHE_FLUSH_ACK_EMPTY: ICacheFlushAck = ICacheFlushAck { flush_ack: false };
+
+// ---- RenameMap interface structs (rename_map_{lookup,rename,set}_ifc.py, commit_renamemap_ifc.py, renamemap_checkpoint_ifc.py) ----
+
+pub const REG_ID_ZERO: RegId = RegId {
+    reg_class: 0,
+    index: 0,
+};
+
+pub const RMAP_LOOKUP_WIDTH: usize = MAX_WIDTH * MAX_SRC_REGS; // 32
+pub const RMAP_RENAME_WIDTH: usize = ALLOC_WIDTH; // 16
+pub const RMAP_SET_WIDTH: usize = SQUASH_WIDTH * MAX_DEST_REGS; // 16
+pub const RMAP_COMMIT_WIDTH: usize = 8 * MAX_DEST_REGS; // 16 (COMMIT_WIDTH * MAX_DEST_REGS)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapLookupReq {
+    pub valid: [bool; RMAP_LOOKUP_WIDTH],
+    pub arch_reg: [RegId; RMAP_LOOKUP_WIDTH],
+}
+
+pub const RMAP_LOOKUP_REQ_EMPTY: RenameMapLookupReq = RenameMapLookupReq {
+    valid: [false; RMAP_LOOKUP_WIDTH],
+    arch_reg: [REG_ID_ZERO; RMAP_LOOKUP_WIDTH],
+};
+
+impl Default for RenameMapLookupReq {
+    fn default() -> Self {
+        RMAP_LOOKUP_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapLookupResp {
+    pub valid: [bool; RMAP_LOOKUP_WIDTH],
+    pub phys_reg: [PhysRegId; RMAP_LOOKUP_WIDTH],
+}
+
+pub const RMAP_LOOKUP_RESP_EMPTY: RenameMapLookupResp = RenameMapLookupResp {
+    valid: [false; RMAP_LOOKUP_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; RMAP_LOOKUP_WIDTH],
+};
+
+impl Default for RenameMapLookupResp {
+    fn default() -> Self {
+        RMAP_LOOKUP_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapRenameReq {
+    pub valid: [bool; RMAP_RENAME_WIDTH],
+    pub arch_reg: [RegId; RMAP_RENAME_WIDTH],
+}
+
+pub const RMAP_RENAME_REQ_EMPTY: RenameMapRenameReq = RenameMapRenameReq {
+    valid: [false; RMAP_RENAME_WIDTH],
+    arch_reg: [REG_ID_ZERO; RMAP_RENAME_WIDTH],
+};
+
+impl Default for RenameMapRenameReq {
+    fn default() -> Self {
+        RMAP_RENAME_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapRenameResp {
+    pub valid: [bool; RMAP_RENAME_WIDTH],
+    pub new_phys_reg: [PhysRegId; RMAP_RENAME_WIDTH],
+    pub prev_phys_reg: [PhysRegId; RMAP_RENAME_WIDTH],
+}
+
+pub const RMAP_RENAME_RESP_EMPTY: RenameMapRenameResp = RenameMapRenameResp {
+    valid: [false; RMAP_RENAME_WIDTH],
+    new_phys_reg: [PHYS_REG_ZERO; RMAP_RENAME_WIDTH],
+    prev_phys_reg: [PHYS_REG_ZERO; RMAP_RENAME_WIDTH],
+};
+
+impl Default for RenameMapRenameResp {
+    fn default() -> Self {
+        RMAP_RENAME_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapSetReq {
+    pub valid: [bool; RMAP_SET_WIDTH],
+    pub arch_reg: [RegId; RMAP_SET_WIDTH],
+    pub phys_reg: [PhysRegId; RMAP_SET_WIDTH],
+}
+
+pub const RMAP_SET_REQ_EMPTY: RenameMapSetReq = RenameMapSetReq {
+    valid: [false; RMAP_SET_WIDTH],
+    arch_reg: [REG_ID_ZERO; RMAP_SET_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; RMAP_SET_WIDTH],
+};
+
+impl Default for RenameMapSetReq {
+    fn default() -> Self {
+        RMAP_SET_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameMapSetResp {
+    pub done: [bool; RMAP_SET_WIDTH],
+}
+
+pub const RMAP_SET_RESP_EMPTY: RenameMapSetResp = RenameMapSetResp {
+    done: [false; RMAP_SET_WIDTH],
+};
+
+impl Default for RenameMapSetResp {
+    fn default() -> Self {
+        RMAP_SET_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CommitRenameMapReq {
+    pub valid: bool,
+    pub count: usize,
+    pub arch_reg: [RegId; RMAP_COMMIT_WIDTH],
+    pub phys_reg: [PhysRegId; RMAP_COMMIT_WIDTH],
+    pub is_commit: [bool; RMAP_COMMIT_WIDTH],
+}
+
+pub const COMMIT_RMAP_REQ_EMPTY: CommitRenameMapReq = CommitRenameMapReq {
+    valid: false,
+    count: 0,
+    arch_reg: [REG_ID_ZERO; RMAP_COMMIT_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; RMAP_COMMIT_WIDTH],
+    is_commit: [false; RMAP_COMMIT_WIDTH],
+};
+
+impl Default for CommitRenameMapReq {
+    fn default() -> Self {
+        COMMIT_RMAP_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CommitRenameMapResp {
+    pub ack: bool,
+    pub old_phys_reg: [PhysRegId; RMAP_COMMIT_WIDTH],
+}
+
+pub const COMMIT_RMAP_RESP_EMPTY: CommitRenameMapResp = CommitRenameMapResp {
+    ack: false,
+    old_phys_reg: [PHYS_REG_ZERO; RMAP_COMMIT_WIDTH],
+};
+
+impl Default for CommitRenameMapResp {
+    fn default() -> Self {
+        COMMIT_RMAP_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapCheckpointSaveReq {
+    pub valid: bool,
+    pub ckpt_id: usize,
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: i32,
+    pub gen: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapCheckpointRestoreReq {
+    pub valid: bool,
+    pub ckpt_id: usize,
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: i32,
+    pub boundary_prev: bool,
+    pub boot_squash: bool,
+    pub alloc_ptr: i32,
+    pub gen: u8,
+    pub live_entries: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapCheckpointRestoreResp {
+    pub done: bool,
+    pub ckpt_id: usize,
+    pub found: bool,
+    pub slot: Option<usize>,
+    pub seqnum: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameMapArchRestoreReq {
+    pub tid: usize,
+}
+
+// ---- IQ / SRE shadow structs (dispatch_iq_ifc.py, rob_cl.py::SreShadowEntry) ----
+
+pub const NUM_SRES: usize = 4;
+pub const SRE_IDLE: u8 = 0;
+pub const SRE_ACTIVE: u8 = 1;
+pub const SRE_SQUASHING: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SreShadowEntry {
+    pub state: u8,
+    pub boundary: u64,
+    pub boundary_pos: i64,
+    pub alloc_count: i64,
+    pub tail_ptr: i32,
+    pub max_entries: i32,
+}
+
+pub const SRE_SHADOW_EMPTY: SreShadowEntry = SreShadowEntry {
+    state: SRE_IDLE,
+    boundary: 0,
+    boundary_pos: 0,
+    alloc_count: 0,
+    tail_ptr: 0,
+    max_entries: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SreThreadShadow {
+    pub valid: bool,
+    pub entries: [SreShadowEntry; NUM_SRES],
+}
+
+pub const SRE_THREAD_SHADOW_EMPTY: SreThreadShadow = SreThreadShadow {
+    valid: false,
+    entries: [SRE_SHADOW_EMPTY; NUM_SRES],
+};
+
+impl Default for SreThreadShadow {
+    fn default() -> Self {
+        SRE_THREAD_SHADOW_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQDispatchReq {
+    pub inst: InstSnapshot,
+    pub num_src_regs: usize,
+    pub num_dest_regs: usize,
+    pub phys_src_reg: [PhysRegId; MAX_SRC_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub ready_src_idx: [bool; MAX_SRC_REGS],
+    /// Lost-wakeup recheck bits evaluated by Dispatch/caller via Scoreboard.insert_ready.
+    pub insert_ready_bits: [bool; MAX_SRC_REGS],
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub is_sc: bool,
+    pub is_non_speculative: bool,
+    pub lq_idx: Option<usize>,
+    pub sq_idx: Option<usize>,
+    pub pending_src_count: usize,
+    pub sre_id: Option<usize>,
+}
+
+pub const IQ_DISPATCH_REQ_EMPTY: IQDispatchReq = IQDispatchReq {
+    inst: INST_SNAPSHOT_EMPTY,
+    num_src_regs: 0,
+    num_dest_regs: 0,
+    phys_src_reg: [PHYS_REG_ZERO; MAX_SRC_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    ready_src_idx: [false; MAX_SRC_REGS],
+    insert_ready_bits: [false; MAX_SRC_REGS],
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    is_sc: false,
+    is_non_speculative: false,
+    lq_idx: None,
+    sq_idx: None,
+    pending_src_count: 0,
+    sre_id: None,
+};
+
+impl Default for IQDispatchReq {
+    fn default() -> Self {
+        IQ_DISPATCH_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQDispatchBatchReq {
+    pub count: usize,
+    pub reqs: [IQDispatchReq; MAX_WIDTH],
+}
+
+pub const IQ_DISPATCH_BATCH_REQ_EMPTY: IQDispatchBatchReq = IQDispatchBatchReq {
+    count: 0,
+    reqs: [IQ_DISPATCH_REQ_EMPTY; MAX_WIDTH],
+};
+
+impl Default for IQDispatchBatchReq {
+    fn default() -> Self {
+        IQ_DISPATCH_BATCH_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQDispatchBatchResp {
+    pub count: usize,
+    pub indices: [usize; MAX_WIDTH],
+    pub secondary_indices: [Option<usize>; MAX_WIDTH],
+}
+
+pub const IQ_DISPATCH_BATCH_RESP_EMPTY: IQDispatchBatchResp = IQDispatchBatchResp {
+    count: 0,
+    indices: [0; MAX_WIDTH],
+    secondary_indices: [None; MAX_WIDTH],
+};
+
+impl Default for IQDispatchBatchResp {
+    fn default() -> Self {
+        IQ_DISPATCH_BATCH_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IQWakeupMsg {
+    pub producer_gid: usize,
+    pub producer_seqnum: u64,
+    pub mask: u64,
+}
+
+/// W4 backward-bus contribution from IQCL to IEWCL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IQBackwardContrib<const NT: usize = 1> {
+    pub free_iq_entries: [usize; NT],
+    pub used_iq: [bool; NT],
+}
+
+impl<const NT: usize> Default for IQBackwardContrib<NT> {
+    fn default() -> Self {
+        Self {
+            free_iq_entries: [0; NT],
+            used_iq: [false; NT],
+        }
+    }
+}
+
+// ---- Dispatch / Rename->IEW / LSQ insert structs (rename_types.py, rename_iew_ifc.py, dispatch_cl.py) ----
+
+pub const FAULT_ILLEGAL_INSTRUCTION: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameInstRecord {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub bb_idx: Option<u8>,
+    pub num_srcs: usize,
+    pub num_dests: usize,
+    pub static_opcode: u32,
+    pub category: InstCategory,
+    pub special_class: InstSpecialClass,
+    pub phys_src_reg: [PhysRegId; MAX_SRC_REGS],
+    pub src_ready: [bool; MAX_SRC_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub phys_old_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub phys_mask_reg: PhysRegId,
+    pub is_nop: bool,
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub is_lr: bool,
+    pub is_sc: bool,
+    pub is_acquire: bool,
+    pub is_release: bool,
+    pub force_virt: bool,
+    pub is_non_speculative: bool,
+    pub is_floating: bool,
+    pub is_control: bool,
+    pub pred_pc: u64,
+    pub inst_size: u8,
+    pub mem_size: u8,
+    pub is_signed: bool,
+    pub cbo_type: u8,
+    pub amo_op: u8,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub sre_id: Option<usize>,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+}
+
+pub const RENAME_INST_RECORD_EMPTY: RenameInstRecord = RenameInstRecord {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    bb_idx: None,
+    num_srcs: 0,
+    num_dests: 0,
+    static_opcode: 0,
+    category: InstCategory::Unknown,
+    special_class: InstSpecialClass::None,
+    phys_src_reg: [PHYS_REG_ZERO; MAX_SRC_REGS],
+    src_ready: [false; MAX_SRC_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    phys_old_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    phys_mask_reg: PHYS_REG_ZERO,
+    is_nop: false,
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    is_lr: false,
+    is_sc: false,
+    is_acquire: false,
+    is_release: false,
+    force_virt: false,
+    is_non_speculative: false,
+    is_floating: false,
+    is_control: false,
+    pred_pc: 0,
+    inst_size: 4,
+    mem_size: 0,
+    is_signed: false,
+    cbo_type: 0,
+    amo_op: 0,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    sre_id: Some(0),
+    rob_idx: 0,
+    alloc_no: 0,
+};
+
+impl Default for RenameInstRecord {
+    fn default() -> Self {
+        RENAME_INST_RECORD_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameToIEWReq {
+    pub valid: [bool; MAX_WIDTH],
+    pub insts: [RenameInstRecord; MAX_WIDTH],
+    pub size: usize,
+}
+
+pub const RENAME_TO_IEW_REQ_EMPTY: RenameToIEWReq = RenameToIEWReq {
+    valid: [false; MAX_WIDTH],
+    insts: [RENAME_INST_RECORD_EMPTY; MAX_WIDTH],
+    size: 0,
+};
+
+impl Default for RenameToIEWReq {
+    fn default() -> Self {
+        RENAME_TO_IEW_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQInsertLoadReq {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub dispatch_slot: usize,
+    pub sre_id: Option<usize>,
+    pub mem_size: u8,
+    pub is_lr: bool,
+    pub is_atomic: bool,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub is_signed: bool,
+    pub is_acquire: bool,
+    pub sq_idx: Option<usize>,
+    pub force_virt: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQInsertStoreReq {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub dispatch_slot: usize,
+    pub is_atomic: bool,
+    pub mem_size: u8,
+    pub is_sc: bool,
+    pub is_release: bool,
+    pub barrier: bool,
+    pub is_fence_store: bool,
+    pub cache_maintenance: bool,
+    pub cbo_type: u8,
+    pub force_virt: bool,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub amo_op: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DispatchSquashReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub boundary_pos: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IQDepReq {
+    pub producer_gid: usize,
+    pub consumer_gid: usize,
+    pub src_idx: usize,
+    pub producer_seqnum: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DispatchBackwardContrib<const NT: usize = 1> {
+    pub iew_block: [bool; NT],
+    pub iew_unblock: [bool; NT],
+}
+
+impl<const NT: usize> Default for DispatchBackwardContrib<NT> {
+    fn default() -> Self {
+        Self {
+            iew_block: [false; NT],
+            iew_unblock: [false; NT],
+        }
+    }
+}
+
+// ---- L1DCache / PL2 interface structs (lsq_dcache_ifc.py, l1d_pl2_ifc.py) ----
+
+pub const CBO_ZERO: u8 = 4;
+
+pub const MEM_TYPE_CACHEABLE: u8 = 0;
+pub const MEM_TYPE_NC: u8 = 1;
+pub const MEM_TYPE_IO: u8 = 2;
+
+pub type CacheLineBytes = [u8; CACHE_BLK_SIZE];
+pub const CACHE_LINE_ZERO: CacheLineBytes = [0u8; CACHE_BLK_SIZE];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadToDCacheReq {
+    pub paddr: u64,
+    pub size: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub cflow_hint: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct StoreToDCacheReq {
+    pub phys_addr: u64,
+    pub size: u8,
+    pub data: u64,
+    pub cbo_type: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub barrier: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadDCacheResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub data: u64,
+    pub fault: u16,
+    pub cflow_hint: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct StoreDCacheResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2LoadReq {
+    pub phys_addr: u64,
+    pub size: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub want_refill: bool,
+    pub cflow_hint: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2LoadResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub data: u64,
+    pub fault: u16,
+    pub cflow_hint: usize,
+    pub phys_addr: u64,
+    pub size: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2StoreReq {
+    pub phys_addr: u64,
+    pub size: u8,
+    pub data: u64,
+    pub cbo_type: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub memory_type: u8,
+    pub line_data: CacheLineBytes,
+    pub line_mask: u64,
+}
+
+pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {
+    phys_addr: 0,
+    size: 0,
+    data: 0,
+    cbo_type: CBO_NONE,
+    idx: 0,
+    is_frag1: false,
+    memory_type: MEM_TYPE_CACHEABLE,
+    line_data: CACHE_LINE_ZERO,
+    line_mask: 0,
+};
+
+impl Default for L1DPL2StoreReq {
+    fn default() -> Self {
+        L1D_PL2_STORE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct L1DPL2StoreResp {
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PL2RefillPush {
+    pub line_addr: u64,
+    pub line_data: CacheLineBytes,
+}
+
+pub const PL2_REFILL_PUSH_EMPTY: PL2RefillPush = PL2RefillPush {
+    line_addr: 0,
+    line_data: CACHE_LINE_ZERO,
+};
+
+impl Default for PL2RefillPush {
+    fn default() -> Self {
+        PL2_REFILL_PUSH_EMPTY
+    }
+}
+
+// ---- PL2 <-> Memory interface structs (pl2_cache_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PL2MemReq {
+    pub paddr: u64,
+    pub size: u8,
+    pub is_write: bool,
+    pub data: CacheLineBytes,
+    pub id: u16,
+    pub memory_type: u8,
+}
+
+pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
+    paddr: 0,
+    size: 64,
+    is_write: false,
+    data: CACHE_LINE_ZERO,
+    id: 0,
+    memory_type: MEM_TYPE_CACHEABLE,
+};
+
+impl Default for PL2MemReq {
+    fn default() -> Self {
+        PL2_MEM_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PL2MemResp {
+    pub id: u16,
+    pub data: CacheLineBytes,
+    pub error: bool,
+}
+
+pub const PL2_MEM_RESP_EMPTY: PL2MemResp = PL2MemResp {
+    id: 0,
+    data: CACHE_LINE_ZERO,
+    error: false,
+};
+
+impl Default for PL2MemResp {
+    fn default() -> Self {
+        PL2_MEM_RESP_EMPTY
+    }
+}
+
+// ---- ROB interface structs (commit_rob_ifc.py, rename_rob_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBInsertInst {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub bb_idx: Option<u8>,
+    pub inst_size: u8,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub is_store: bool,
+    pub is_load: bool,
+    pub is_atomic: bool,
+    pub is_lr: bool,
+    pub is_sc: bool,
+    pub inst_word: u32,
+    pub strictly_ordered: bool,
+    pub serialize_after: bool,
+    pub num_misc_dests: usize,
+    pub dest_misc_reg_idx: [u16; MAX_MISC_REGS],
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub branch_type: u8,
+    pub is_uncond: bool,
+}
+
+pub const ROB_INSERT_INST_EMPTY: ROBInsertInst = ROBInsertInst {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    bb_idx: None,
+    inst_size: 4,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    is_store: false,
+    is_load: false,
+    is_atomic: false,
+    is_lr: false,
+    is_sc: false,
+    inst_word: 0,
+    strictly_ordered: false,
+    serialize_after: false,
+    num_misc_dests: 0,
+    dest_misc_reg_idx: [0; MAX_MISC_REGS],
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    branch_type: 0,
+    is_uncond: false,
+};
+
+impl Default for ROBInsertInst {
+    fn default() -> Self {
+        ROB_INSERT_INST_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameROBInsertReq<const W: usize = MAX_WIDTH> {
+    pub valid: [bool; W],
+    pub tid: usize,
+    pub inst: [ROBInsertInst; W],
+    pub set_can_commit: [bool; W],
+    pub set_executed: [bool; W],
+    pub allocated_new: [[bool; MAX_DEST_REGS]; W],
+}
+
+impl<const W: usize> Default for RenameROBInsertReq<W> {
+    fn default() -> Self {
+        Self {
+            valid: [false; W],
+            tid: 0,
+            inst: [ROB_INSERT_INST_EMPTY; W],
+            set_can_commit: [false; W],
+            set_executed: [false; W],
+            allocated_new: [[false; MAX_DEST_REGS]; W],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameROBInsertResp<const W: usize = MAX_WIDTH, const NT: usize = 1> {
+    pub ack: [bool; W],
+    pub free_entries: usize,
+    pub is_full: bool,
+    pub is_empty: bool,
+    pub is_full_per_thread: [bool; NT],
+    pub is_empty_per_thread: [bool; NT],
+    pub sre_id: [usize; W],
+    pub rob_idx: [usize; W],
+    pub rob_alloc_no: [i64; W],
+}
+
+impl<const W: usize, const NT: usize> Default for RenameROBInsertResp<W, NT> {
+    fn default() -> Self {
+        Self {
+            ack: [false; W],
+            free_entries: 0,
+            is_full: false,
+            is_empty: false,
+            is_full_per_thread: [false; NT],
+            is_empty_per_thread: [false; NT],
+            sre_id: [0; W],
+            rob_idx: [0; W],
+            rob_alloc_no: [0; W],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBHeadInst {
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub tid: usize,
+    pub pc: u64,
+    pub bb_idx: Option<u8>,
+    pub inst_size: u8,
+    pub fault: FaultInfo,
+    pub can_commit: bool,
+    pub status: u8,
+    pub executed: bool,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
+    pub allocated_new: [bool; MAX_DEST_REGS],
+    pub is_store: bool,
+    pub is_load: bool,
+    pub is_atomic: bool,
+    pub is_lr: bool,
+    pub is_sc: bool,
+    pub strictly_ordered: bool,
+    pub serialize_after: bool,
+    pub num_misc_dests: usize,
+    pub dest_misc_reg_idx: [u16; MAX_MISC_REGS],
+    pub dest_misc_reg_val: [u64; MAX_MISC_REGS],
+    pub dest_fflags_val: u8,
+    pub trap_prv: Option<u64>,
+    pub trap_mstatus: Option<u64>,
+    pub trap_vl: Option<u64>,
+    pub trap_vtype: Option<u64>,
+    pub branch_type: u8,
+    pub is_uncond: bool,
+}
+
+pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
+    seqnum: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    tid: 0,
+    pc: 0,
+    bb_idx: None,
+    inst_size: 4,
+    fault: FAULT_NONE,
+    can_commit: false,
+    status: 0,
+    executed: false,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
+    allocated_new: [false; MAX_DEST_REGS],
+    is_store: false,
+    is_load: false,
+    is_atomic: false,
+    is_lr: false,
+    is_sc: false,
+    strictly_ordered: false,
+    serialize_after: false,
+    num_misc_dests: 0,
+    dest_misc_reg_idx: [0; MAX_MISC_REGS],
+    dest_misc_reg_val: [0; MAX_MISC_REGS],
+    dest_fflags_val: 0,
+    trap_prv: None,
+    trap_mstatus: None,
+    trap_vl: None,
+    trap_vtype: None,
+    branch_type: 0,
+    is_uncond: false,
+};
+
+impl Default for ROBHeadInst {
+    fn default() -> Self {
+        ROB_HEAD_INST_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBReadHeadReq {
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBReadHeadResp<const CMT_W: usize = 8, const NT: usize = 1> {
+    pub head_inst: ROBHeadInst,
+    pub head_valid: bool,
+    pub head_ready: bool,
+    pub head_batch_insts: [ROBHeadInst; CMT_W],
+    pub head_batch_valid: [bool; CMT_W],
+    pub head_valid_per_thread: [bool; NT],
+    pub head_ready_per_thread: [bool; NT],
+    pub free_entries_per_thread: [usize; NT],
+    pub is_empty_per_thread: [bool; NT],
+    pub entries_changed: [bool; NT],
+    pub youngest_seqnum: [u64; NT],
+    pub done_squashing_per_thread: [bool; NT],
+    pub alloc_ptr_per_thread: [usize; NT],
+    pub gen_per_thread: [u8; NT],
+    pub alloc_count_per_thread: [i64; NT],
+    pub max_entries_per_thread: [usize; NT],
+    pub last_retired_alloc_no_per_thread: [i64; NT],
+    pub can_commit: bool,
+}
+
+impl<const CMT_W: usize, const NT: usize> Default for ROBReadHeadResp<CMT_W, NT> {
+    fn default() -> Self {
+        Self {
+            head_inst: ROB_HEAD_INST_EMPTY,
+            head_valid: false,
+            head_ready: false,
+            head_batch_insts: [ROB_HEAD_INST_EMPTY; CMT_W],
+            head_batch_valid: [false; CMT_W],
+            head_valid_per_thread: [false; NT],
+            head_ready_per_thread: [false; NT],
+            free_entries_per_thread: [0; NT],
+            is_empty_per_thread: [false; NT],
+            entries_changed: [false; NT],
+            youngest_seqnum: [0; NT],
+            done_squashing_per_thread: [true; NT],
+            alloc_ptr_per_thread: [0; NT],
+            gen_per_thread: [0; NT],
+            alloc_count_per_thread: [0; NT],
+            max_entries_per_thread: [0; NT],
+            last_retired_alloc_no_per_thread: [-1; NT],
+            can_commit: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBFindReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBFindResp {
+    pub found: bool,
+    pub inst: ROBHeadInst,
+}
+
+impl Default for ROBFindResp {
+    fn default() -> Self {
+        Self {
+            found: false,
+            inst: ROB_HEAD_INST_EMPTY,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBRetireReq {
+    pub tid: usize,
+    pub count: usize,
+    pub squashed_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBRetireResp {
+    pub ack: bool,
+    pub count_actual: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBSquashReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub bc_thread_exiting: bool,
+    pub rob_idx: Option<usize>,
+    pub boundary_prev: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ROBSquashResp<const NT: usize = 1> {
+    pub ack: bool,
+    pub done: [bool; NT],
+}
+
+impl<const NT: usize> Default for ROBSquashResp<NT> {
+    fn default() -> Self {
+        Self {
+            ack: false,
+            done: [false; NT],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBClearCanCommitReq {
+    pub tid: usize,
+    pub seqnum: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBClearCanCommitResp {
+    pub ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptSaveReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub ckpt_id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptSaveResp {
+    pub ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptRestoreReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub rob_idx: Option<usize>,
+    pub rob_idx_prev: bool,
+    pub restore_ckpt_id: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ROBCkptRestoreResp {
+    pub ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameROBSquashWalkReq {
+    pub walk_req: bool,
+    pub tid: usize,
+    pub start_seqnum: u64,
+    pub start_rob_idx: Option<usize>,
+    pub boundary_prev: bool,
+    pub ckpt_seqnum: u64,
+    pub cmt_fip_full: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameROBSquashWalkResp<const SQ_W: usize = SQUASH_WIDTH> {
+    pub valid: [bool; SQ_W],
+    pub seqnum: [u64; SQ_W],
+    pub num_dests: [usize; SQ_W],
+    /// 0 = Phase-2 (replay/survivor), 1 = Phase-3 (free/squashed), -1 = none.
+    pub phase: [i8; SQ_W],
+    pub arch_reg: [[RegId; MAX_DEST_REGS]; SQ_W],
+    pub allocated_new: [[bool; MAX_DEST_REGS]; SQ_W],
+    pub new_phys_reg: [[PhysRegId; MAX_DEST_REGS]; SQ_W],
+    pub replay_walk_done: bool,
+    pub free_walk_done: bool,
+    pub abort: bool,
+}
+
+impl<const SQ_W: usize> Default for RenameROBSquashWalkResp<SQ_W> {
+    fn default() -> Self {
+        Self {
+            valid: [false; SQ_W],
+            seqnum: [0; SQ_W],
+            num_dests: [0; SQ_W],
+            phase: [-1; SQ_W],
+            arch_reg: [[REG_ID_ZERO; MAX_DEST_REGS]; SQ_W],
+            allocated_new: [[false; MAX_DEST_REGS]; SQ_W],
+            new_phys_reg: [[PHYS_REG_ZERO; MAX_DEST_REGS]; SQ_W],
+            replay_walk_done: false,
+            free_walk_done: false,
+            abort: false,
+        }
+    }
+}
+
+// ---- FUPool interface structs (fu_alloc_ifc.py, fu_complete_ifc.py, fu_pool_cl.py) ----
+
+pub const FAULT_MISALIGNED_FETCH: u64 = 0x100; // non-zero sentinel (maps to mcause=0 at Commit)
+pub const FAULT_BREAKPOINT: u64 = 3;
+pub const FAULT_ECALL_U: u64 = 8;
+pub const FAULT_ECALL_S: u64 = 9;
+pub const FAULT_ECALL_M: u64 = 11;
+
+pub const PRV_U: u8 = 0;
+pub const PRV_S: u8 = 1;
+pub const PRV_M: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[repr(u8)]
+pub enum FUOpClass {
+    #[default]
+    NoOp = 0,
+    IntAlu = 1,
+    IntMult = 2,
+    IntDiv = 3,
+    FloatAdd = 4,
+    FloatCmp = 5,
+    FloatCvt = 6,
+    FloatMisc = 7,
+    FloatMult = 8,
+    FloatMultAcc = 9,
+    FloatDiv = 10,
+    FloatSqrt = 11,
+    CondBranch = 12,
+    DirectBranch = 13,
+    IprAccess = 14,
+    SystemPrivRoute = 15,
+    CsrOp = 16,
+    SimdAdd = 17,
+    MemRead = 18,
+    MemWrite = 19,
+    FloatMemRead = 20,
+    FloatMemWrite = 21,
+    VecMemRead = 22,
+    VecMemWrite = 23,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FUAllocResp {
+    pub valid: bool,
+    pub fu_idx: usize,
+    pub no_capable: bool,
+    pub busy: bool,
+    pub op_latency: usize,
+    pub actual_latency: usize,
+    pub pipelined: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FUPoolSquashReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub boundary_pos: i64,
+    pub max_sn_pos: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FUEarlyCompleteMsg {
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub seqnum: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQExecLoadReq {
+    pub lq_idx: usize,
+    pub eff_addr: u64,
+    pub tid: usize,
+    pub squashed: bool,
+    pub is_vec: bool,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQExecStoreReq {
+    pub sq_idx: usize,
+    pub eff_addr: u64,
+    pub tid: usize,
+    pub squashed: bool,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+pub const MAX_VEC_LSU_ELEMS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct VecLsuPayload {
+    pub eff_addrs: [u64; MAX_VEC_LSU_ELEMS],
+    pub store_data: [u64; MAX_VEC_LSU_ELEMS],
+    pub count: usize,
+    pub elem_size: u8,
+    pub old_vd: u128,
+}
+
+pub const VEC_LSU_PAYLOAD_EMPTY: VecLsuPayload = VecLsuPayload {
+    eff_addrs: [0; MAX_VEC_LSU_ELEMS],
+    store_data: [0; MAX_VEC_LSU_ELEMS],
+    count: 0,
+    elem_size: 0,
+    old_vd: 0,
+};
+
+impl Default for VecLsuPayload {
+    fn default() -> Self {
+        VEC_LSU_PAYLOAD_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LSQExecVecLoadReq {
+    pub lq_idx: usize,
+    pub payload: VecLsuPayload,
+    pub tid: usize,
+    pub squashed: bool,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LSQExecVecStoreReq {
+    pub sq_idx: usize,
+    pub payload: VecLsuPayload,
+    pub tid: usize,
+    pub squashed: bool,
+}
+
+// ---- Decode / Fetch->Decode / Decode->Rename interface structs (decode_cl.py, fetch_decode_ifc.py, decode_rename_ifc.py) ----
+
+pub const OPCLASS_NO_OP: u8 = 0;
+pub const OPCLASS_INT_ALU: u8 = 1;
+pub const OPCLASS_INT_MULT: u8 = 2;
+pub const OPCLASS_INT_DIV: u8 = 3;
+pub const OPCLASS_FLOAT_ADD: u8 = 4;
+pub const OPCLASS_FLOAT_CMP: u8 = 5;
+pub const OPCLASS_FLOAT_CVT: u8 = 6;
+pub const OPCLASS_FLOAT_MULT: u8 = 7;
+pub const OPCLASS_FLOAT_DIV: u8 = 8;
+pub const OPCLASS_FLOAT_SQRT: u8 = 9;
+pub const OPCLASS_FLOAT_MEM_READ: u8 = 10;
+pub const OPCLASS_FLOAT_MEM_WRITE: u8 = 11;
+pub const OPCLASS_MEM_READ: u8 = 12;
+pub const OPCLASS_MEM_WRITE: u8 = 13;
+pub const OPCLASS_COND_BRANCH: u8 = 14;
+pub const OPCLASS_DIRECT_BRANCH: u8 = 15;
+pub const OPCLASS_IPR_ACCESS: u8 = 16;
+pub const OPCLASS_SIMD_ADD: u8 = 18;
+pub const OPCLASS_VECTOR_CONFIG: u8 = 69;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DynInstFetchDecode {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub pred_pc: u64,
+    pub is_macroop: bool,
+    pub bb_idx: Option<u8>,
+    pub slot: u8,
+    pub is_member: bool,
+    pub static_opcode: u32,
+    pub op_class: u8,
+    pub num_srcs: usize,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub flat_src_reg: [RegId; MAX_SRC_REGS],
+    pub is_nop: bool,
+    pub serialize_after: bool,
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub is_sc: bool,
+    pub force_virt: bool,
+    pub can_issue: bool,
+    pub pred_taken: bool,
+    pub is_branch: bool,
+    pub ftq_is_branch: bool,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_uncond: bool,
+    pub branch_type: BranchType,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub fetch_tick: u64,
+    pub inst_size: u8,
+    pub squashed: bool,
+}
+
+pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    pred_pc: 0,
+    is_macroop: false,
+    bb_idx: None,
+    slot: 0,
+    is_member: false,
+    static_opcode: 0,
+    op_class: OPCLASS_NO_OP,
+    num_srcs: 0,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    flat_src_reg: [REG_ID_ZERO; MAX_SRC_REGS],
+    is_nop: false,
+    serialize_after: false,
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    is_sc: false,
+    force_virt: false,
+    can_issue: false,
+    pred_taken: false,
+    is_branch: false,
+    ftq_is_branch: false,
+    is_call: false,
+    is_return: false,
+    is_uncond: false,
+    branch_type: BranchType::NoBranch,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    fetch_tick: 0,
+    inst_size: 4,
+    squashed: false,
+};
+
+impl Default for DynInstFetchDecode {
+    fn default() -> Self {
+        DYN_INST_FD_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FetchToDecodeReq<const W: usize = MAX_WIDTH, const NT: usize = 1> {
+    pub valid: [bool; W],
+    pub insts: [DynInstFetchDecode; W],
+    pub size: usize,
+    pub tid: usize,
+    pub tid_sel: usize,
+    pub tid_sel_valid: bool,
+    pub tid_not_empty: [bool; NT],
+    pub tid_count: [usize; NT],
+    pub tid_not_full: [bool; NT],
+}
+
+impl<const W: usize, const NT: usize> Default for FetchToDecodeReq<W, NT> {
+    fn default() -> Self {
+        Self {
+            valid: [false; W],
+            insts: [DYN_INST_FD_EMPTY; W],
+            size: 0,
+            tid: 0,
+            tid_sel: 0,
+            tid_sel_valid: false,
+            tid_not_empty: [false; NT],
+            tid_count: [0; NT],
+            tid_not_full: [true; NT],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DynInstDecodeRename {
+    pub seqnum: u64,
+    pub tid: usize,
+    pub pc: u64,
+    pub pred_pc: u64,
+    pub is_macroop: bool,
+    pub bb_idx: Option<u8>,
+    pub static_opcode: u32,
+    pub op_class: u8,
+    pub num_srcs: usize,
+    pub num_dests: usize,
+    pub flat_dest_reg: [RegId; MAX_DEST_REGS],
+    pub flat_src_reg: [RegId; MAX_SRC_REGS],
+    pub is_load: bool,
+    pub is_store: bool,
+    pub is_atomic: bool,
+    pub force_virt: bool,
+    pub serialize_before: bool,
+    pub serialize_after: bool,
+    pub is_non_speculative: bool,
+    pub is_barrier: bool,
+    pub is_sc: bool,
+    pub is_nop: bool,
+    pub can_issue: bool,
+    pub pred_taken: bool,
+    pub is_branch: bool,
+    pub is_call: bool,
+    pub is_return: bool,
+    pub is_uncond: bool,
+    pub branch_type: BranchType,
+    pub branch_confidence_high: bool,
+    pub alloc_no: i64,
+    pub fault: u64,
+    pub fault_addr: u64,
+    pub fault_addr2: u64,
+    pub fault_inst: u64,
+    pub fetch_tick: u64,
+    pub inst_size: u8,
+}
+
+pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    pred_pc: 0,
+    is_macroop: false,
+    bb_idx: None,
+    static_opcode: 0,
+    op_class: OPCLASS_NO_OP,
+    num_srcs: 0,
+    num_dests: 0,
+    flat_dest_reg: [REG_ID_ZERO; MAX_DEST_REGS],
+    flat_src_reg: [REG_ID_ZERO; MAX_SRC_REGS],
+    is_load: false,
+    is_store: false,
+    is_atomic: false,
+    force_virt: false,
+    serialize_before: false,
+    serialize_after: false,
+    is_non_speculative: false,
+    is_barrier: false,
+    is_sc: false,
+    is_nop: false,
+    can_issue: false,
+    pred_taken: false,
+    is_branch: false,
+    is_call: false,
+    is_return: false,
+    is_uncond: false,
+    branch_type: BranchType::NoBranch,
+    branch_confidence_high: false,
+    alloc_no: 0,
+    fault: 0,
+    fault_addr: 0,
+    fault_addr2: 0,
+    fault_inst: 0,
+    fetch_tick: 0,
+    inst_size: 4,
+};
+
+impl Default for DynInstDecodeRename {
+    fn default() -> Self {
+        DYN_INST_DR_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DecodeToRenameReq<const W: usize = MAX_WIDTH> {
+    pub valid: [bool; W],
+    pub insts: [DynInstDecodeRename; W],
+    pub size: usize,
+}
+
+impl<const W: usize> Default for DecodeToRenameReq<W> {
+    fn default() -> Self {
+        Self {
+            valid: [false; W],
+            insts: [DYN_INST_DR_EMPTY; W],
+            size: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeSquashToFetchReq {
+    pub valid: bool,
+    pub next_pc: u64,
+    pub seqnum: u64,
+    pub tid: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeBPUCorrectionReq {
+    pub squash: bool,
+    pub branch_mispredict: bool,
+    pub branch_taken: bool,
+    pub tid: usize,
+    pub bb_idx: Option<u8>,
+    pub next_pc: u64,
+    pub pc: u64,
+    pub branch_type: BranchType,
+    pub is_call: bool,
+    pub is_uncond: bool,
+    pub inst_size: u8, // 1 = 32-bit, 0 = 16-bit RVC
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeDrainSelReq {
+    pub tid_sel: usize,
+    pub tid_sel_valid: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DecodeRenamePopReq {
+    pub tid: usize,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DecodeRenamePopResp<const W: usize = MAX_WIDTH> {
+    pub insts: [DynInstDecodeRename; W],
+    pub count: usize,
+}
+
+impl<const W: usize> Default for DecodeRenamePopResp<W> {
+    fn default() -> Self {
+        Self {
+            insts: [DYN_INST_DR_EMPTY; W],
+            count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DecodeBackwardCtrl<const NT: usize = 1> {
+    pub rename_block: [bool; NT],
+    pub rename_unblock: [bool; NT],
+    pub commit_squash: [bool; NT],
+}
+
+impl<const NT: usize> Default for DecodeBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            rename_block: [false; NT],
+            rename_unblock: [false; NT],
+            commit_squash: [false; NT],
+        }
+    }
+}
+
+// ---- Rename <-> Commit FIP / BackwardCtrl interface structs (rename_commit_fip_ifc.py, rename_cl.py) ----
+
+pub const FIP_WRITE_WIDTH: usize = SQUASH_WIDTH * MAX_DEST_REGS; // 16
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameCommitFIPWriteReq {
+    pub valid: [bool; FIP_WRITE_WIDTH],
+    pub phys_reg: [PhysRegId; FIP_WRITE_WIDTH],
+    pub tid: usize,
+}
+
+pub const RENAME_CMT_FIP_WRITE_EMPTY: RenameCommitFIPWriteReq = RenameCommitFIPWriteReq {
+    valid: [false; FIP_WRITE_WIDTH],
+    phys_reg: [PHYS_REG_ZERO; FIP_WRITE_WIDTH],
+    tid: 0,
+};
+
+impl Default for RenameCommitFIPWriteReq {
+    fn default() -> Self {
+        RENAME_CMT_FIP_WRITE_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RenameCommitFIPWriteResp {
+    pub fip_full: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RenameBackwardCtrl<const NT: usize = 1> {
+    pub rename_squash: [bool; NT],
+    pub trap_squash: [bool; NT],
+    pub squash_seqnum: [u64; NT],
+    pub squash_pos: [i64; NT],
+    pub squash_instr_rob_idx: [i32; NT],
+    pub squash_boundary_prev: [bool; NT],
+    pub rob_alloc_ptr: [usize; NT],
+    pub rob_gen: [u8; NT],
+    pub iew_block: [bool; NT],
+    pub iew_unblock: [bool; NT],
+    pub rob_squashing: [bool; NT],
+    pub free_rob_entries: [usize; NT],
+    pub free_iq_entries: [usize; NT],
+    pub free_lq_entries: [usize; NT],
+    pub free_sq_entries: [usize; NT],
+    pub rob_empty: [bool; NT],
+}
+
+impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            rename_squash: [false; NT],
+            trap_squash: [false; NT],
+            squash_seqnum: [0; NT],
+            squash_pos: [0; NT],
+            squash_instr_rob_idx: [-1; NT],
+            squash_boundary_prev: [false; NT],
+            rob_alloc_ptr: [0; NT],
+            rob_gen: [0; NT],
+            iew_block: [false; NT],
+            iew_unblock: [false; NT],
+            rob_squashing: [false; NT],
+            free_rob_entries: [192; NT],
+            free_iq_entries: [64; NT],
+            free_lq_entries: [32; NT],
+            free_sq_entries: [32; NT],
+            rob_empty: [true; NT],
+        }
+    }
+}
+
+// ---- MMU interface structs (mmu_ifc.py, MMU_Block_Spec.md §1) ----
+
+pub const MMU_CMD_LD: u8 = 0;
+pub const MMU_CMD_ST: u8 = 1;
+pub const MMU_CMD_ATOM_W: u8 = 2;
+
+pub const MMU_FENCE_SFENCE_VMA: u8 = 0;
+pub const MMU_FENCE_HFENCE_VVMA: u8 = 1;
+pub const MMU_FENCE_HFENCE_GVMA: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TranslateReq {
+    pub tag: usize,
+    pub vaddr: u64,
+    pub tid: usize,
+    pub cmd: u8,
+    pub epoch: u64,
+    pub tlb_hint: u64,
+    pub force_virt: bool,
+    pub size: u8,
+    pub cur_priv: u8,
+    pub mprv: bool,
+    pub mpp: u8,
+    pub sum: bool,
+    pub mxr: bool,
+    pub v: bool,
+    pub satp: u64,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub hade_m: bool,
+    pub hade_h: bool,
+}
+
+pub const TRANSLATE_REQ_EMPTY: TranslateReq = TranslateReq {
+    tag: 0,
+    vaddr: 0,
+    tid: 0,
+    cmd: MMU_CMD_LD,
+    epoch: 0,
+    tlb_hint: 0,
+    force_virt: false,
+    size: 8,
+    cur_priv: 1,
+    mprv: false,
+    mpp: 0,
+    sum: false,
+    mxr: false,
+    v: false,
+    satp: 0,
+    vsatp: 0,
+    hgatp: 0,
+    hade_m: false,
+    hade_h: false,
+};
+
+impl Default for TranslateReq {
+    fn default() -> Self {
+        TRANSLATE_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TranslateResult {
+    pub tag: usize,
+    pub paddr: u64,
+    pub fault: FaultInfo,
+    pub l1_hit: bool,
+    pub l1_data: u64,
+    pub memory_type: u8,
+    pub epoch: u64,
+    pub tlb_hint: u64,
+}
+
+pub const TRANSLATE_RESULT_EMPTY: TranslateResult = TranslateResult {
+    tag: 0,
+    paddr: 0,
+    fault: FAULT_NONE,
+    l1_hit: false,
+    l1_data: 0,
+    memory_type: MEM_TYPE_CACHEABLE,
+    epoch: 0,
+    tlb_hint: 0,
+};
+
+impl Default for TranslateResult {
+    fn default() -> Self {
+        TRANSLATE_RESULT_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUPL2Req {
+    pub paddr: u64,
+    pub size: u8,
+    pub id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUPL2Resp {
+    pub id: usize,
+    pub data: u64,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUADWrite {
+    pub paddr: u64,
+    pub expected_pte: u64,
+    pub new_pte: u64,
+    pub id: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUADResp {
+    pub id: usize,
+    pub success: bool,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUFenceScope {
+    pub addr: Option<u64>,
+    pub asid: Option<u16>,
+    pub vmid: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MMUFence {
+    pub form: u8,
+    pub scope: MMUFenceScope,
+}
+
+// ---- Fetch / PerThreadFetch interface structs (fetch_cl.py, per_thread_fetch_cl.py, per_thread_fetch_ifc.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FetchTargetStamp {
+    pub valid: bool,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub bb_idx: Option<u8>,
+    pub window_base: u64,
+    pub slots_valid: u16,
+    pub pred_target: u64,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+}
+
+pub const FETCH_TARGET_STAMP_EMPTY: FetchTargetStamp = FetchTargetStamp {
+    valid: false,
+    start_pc: 0,
+    end_pc: 0,
+    bb_idx: None,
+    window_base: 0,
+    slots_valid: 0,
+    pred_target: 0,
+    is_branch: false,
+    term_kind: TermKind::NoTerminal,
+    term_slot: None,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FetchCommitInfo {
+    pub squash: bool,
+    pub pc: u64,
+    pub interrupt_pending: bool,
+    pub clear_interrupt: bool,
+    pub trap_pending: bool,
+    pub icache_flush: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FetchBackwardCtrl<const NT: usize = 1> {
+    pub commit_info: [FetchCommitInfo; NT],
+}
+
+impl<const NT: usize> Default for FetchBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            commit_info: [FetchCommitInfo {
+                squash: false,
+                pc: 0,
+                interrupt_pending: false,
+                clear_interrupt: false,
+                trap_pending: false,
+                icache_flush: false,
+            }; NT],
+        }
+    }
+}
+
+// ---- LQCore / SQStore shared structs (lsq_types.py, lq_core_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SplitRecord {
+    pub valid: bool,
+    pub frag0_valid: bool,
+    pub frag1_valid: bool,
+    pub frag0_fault: FaultInfo,
+    pub frag1_fault: FaultInfo,
+    pub frag0_paddr: u64,
+    pub frag1_paddr: u64,
+    pub frag0_size: u8,
+    pub frag1_size: u8,
+    pub frag0_vaddr: u64,
+    pub frag1_vaddr: u64,
+    pub frag0_done: bool,
+    pub frag1_done: bool,
+}
+
+pub const SPLIT_RECORD_EMPTY: SplitRecord = SplitRecord {
+    valid: false,
+    frag0_valid: false,
+    frag1_valid: false,
+    frag0_fault: FAULT_NONE,
+    frag1_fault: FAULT_NONE,
+    frag0_paddr: 0,
+    frag1_paddr: 0,
+    frag0_size: 0,
+    frag1_size: 0,
+    frag0_vaddr: 0,
+    frag1_vaddr: 0,
+    frag0_done: false,
+    frag1_done: false,
+};
+
+pub const LQ_FSM_IDLE: u8 = 0;
+pub const LQ_FSM_TRANSLATED: u8 = 1;
+pub const LQ_FSM_ISSUED: u8 = 2;
+pub const LQ_FSM_STALLED: u8 = 3;
+pub const LQ_FSM_COMPLETED: u8 = 4;
+pub const LQ_FSM_FAULTED: u8 = 5;
+
+pub const FWD_NONE: u8 = 0;
+pub const FWD_FULL: u8 = 1;
+pub const FWD_PARTIAL: u8 = 2;
+pub const FWD_WAIT_DATA: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LQCoreInsertReq {
+    pub lq_idx: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub sre_id: Option<usize>,
+    pub size: u8,
+    pub is_signed: bool,
+    pub sq_head: usize,
+    pub pc: u64,
+    pub strictly_ordered: bool,
+    pub tid: usize,
+    pub vaddr: u64,
+    pub is_lr: bool,
+    pub is_atomic: bool,
+    pub is_acquire: bool,
+    pub sq_idx: Option<usize>,
+    pub is_data_prefetch: bool,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub predicted_producer_sq_idx: Option<usize>,
+    pub predicted_producer_seq: u64,
+    pub force_virt: bool,
+    pub sq_snap: i64,
+}
+
+pub const LQ_CORE_INSERT_EMPTY: LQCoreInsertReq = LQCoreInsertReq {
+    lq_idx: 0,
+    seqnum: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    sre_id: None,
+    size: 8,
+    is_signed: false,
+    sq_head: 0,
+    pc: 0,
+    strictly_ordered: false,
+    tid: 0,
+    vaddr: 0,
+    is_lr: false,
+    is_atomic: false,
+    is_acquire: false,
+    sq_idx: None,
+    is_data_prefetch: false,
+    dest_phys_reg: 0,
+    dest_valid: false,
+    predicted_producer_sq_idx: None,
+    predicted_producer_seq: 0,
+    force_virt: false,
+    sq_snap: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LQSetPhysAddrReq {
+    pub idx: usize,
+    pub paddr: u64,
+    pub fault: FaultInfo,
+    pub is_frag1: bool,
+    pub l1_hit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LQSetExecFieldsReq {
+    pub idx: usize,
+    pub vaddr: u64,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub split: SplitRecord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQViolationCheckReq {
+    pub tid: usize,
+    pub store_pa: u64,
+    pub store_size: u8,
+    pub store_sq_alloc: i64,
+    pub store_seq: u64,
+    pub store_pc: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQForwardQueryReq {
+    pub tid: usize,
+    pub paddr: u64,
+    pub size: u8,
+    pub sq_snap: i64,
+    pub lq_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQForwardQueryResp {
+    pub status: u8, // FWD_NONE / FWD_FULL / FWD_PARTIAL / FWD_WAIT_DATA
+    pub data: u64,
+    pub stalling_store_seq: u64,
+    pub waiting_sq_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQCommitLoadsReq {
+    pub tid: usize,
+    pub up_to_alloc_no: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LQSnoopInvReq {
+    pub addr: u64,
+    pub is_resp: bool,
+}
+
+// ---- SQStore interface structs (sq_store_cl.py, LSQ_Block_Spec.md §§2.2, 2.4, 3.4, 3.5) ----
+
+pub const AMO_OP_ADD: u8 = 0;
+pub const AMO_OP_SWAP: u8 = 1;
+pub const AMO_OP_XOR: u8 = 2;
+pub const AMO_OP_OR: u8 = 3;
+pub const AMO_OP_AND: u8 = 4;
+pub const AMO_OP_MIN: u8 = 5;
+pub const AMO_OP_MAX: u8 = 6;
+pub const AMO_OP_MINU: u8 = 7;
+pub const AMO_OP_MAXU: u8 = 8;
+
+pub const SQ_FSM_IDLE: u8 = 0;
+pub const SQ_FSM_WAITING_DATA: u8 = 1;
+pub const SQ_FSM_EXECUTED: u8 = 2;
+pub const SQ_FSM_ISSUED: u8 = 3;
+pub const SQ_FSM_COMPLETED: u8 = 4;
+pub const SQ_FSM_FAULTED: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SQCoreInsertReq {
+    pub sq_idx: usize,
+    pub seqnum: u64,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub size: u8,
+    pub is_atomic: bool,
+    pub is_sc: bool,
+    pub is_release: bool,
+    pub cache_maintenance: bool,
+    pub cbo_type: u8,
+    pub tid: usize,
+    pub vaddr: u64,
+    pub pc: u64,
+    pub non_spec: bool,
+    pub is_data_prefetch: bool,
+    pub ssid: usize,
+    pub dest_phys_reg: usize,
+    pub dest_valid: bool,
+    pub amo_op: u8,
+    pub is_fence_store: bool,
+    pub barrier: bool,
+    pub force_virt: bool,
+}
+
+pub const SQ_CORE_INSERT_EMPTY: SQCoreInsertReq = SQCoreInsertReq {
+    sq_idx: 0,
+    seqnum: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    size: 8,
+    is_atomic: false,
+    is_sc: false,
+    is_release: false,
+    cache_maintenance: false,
+    cbo_type: CBO_NONE,
+    tid: 0,
+    vaddr: 0,
+    pc: 0,
+    non_spec: false,
+    is_data_prefetch: false,
+    ssid: 0,
+    dest_phys_reg: 0,
+    dest_valid: false,
+    amo_op: AMO_OP_ADD,
+    is_fence_store: false,
+    barrier: false,
+    force_virt: false,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SQSetExecFieldsReq {
+    pub idx: usize,
+    pub vaddr: u64,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub split: SplitRecord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQSetStoreDataReq {
+    pub idx: usize,
+    pub data: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SQSetPhysAddrReq {
+    pub idx: usize,
+    pub paddr: u64,
+    pub fault: FaultInfo,
+    pub is_frag1: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQCommitStoresReq {
+    pub tid: usize,
+    pub up_to_alloc_no: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQStoreCompleteReq {
+    pub tid: usize,
+    pub idx: usize,
+    pub fault: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SQClearReservationReq {
+    pub tid: usize,
+    pub addr: u64,
+    pub unconditional: bool,
+}
+
+// ---- LSQParent interface structs (lsq_parent_cl.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LSQSquashReq {
+    pub tid: usize,
+    pub boundary_alloc_no: i64,
+}
+
+// ---- BPredUnitV2 interface structs (bpu_predict_ifc_v2.py, bpu_squash_ifc.py, bpu_update_ifc.py) ----
+
+pub const SQUASH_TYPE_BULK: u8 = 0;
+pub const SQUASH_TYPE_CORRECTIVE: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BPUPredictFTReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub start_pc: u64,
+    pub window_base: u64,
+    pub count: usize,
+    pub records: [BTBWindowRecord; FT_SIZE_SLOTS],
+}
+
+pub const BPU_PREDICT_FT_REQ_EMPTY: BPUPredictFTReq = BPUPredictFTReq {
+    valid: false,
+    tid: 0,
+    start_pc: 0,
+    window_base: 0,
+    count: 0,
+    records: [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
+};
+
+impl Default for BPUPredictFTReq {
+    fn default() -> Self {
+        BPU_PREDICT_FT_REQ_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BPUPredictFTResp {
+    pub valid: bool,
+    pub hist_full: bool,
+    pub bb_idx: usize,
+    pub taken_mask: u16,
+    pub terminal_idx: i8, // -1 = none
+    pub pred_target: u64,
+}
+
+pub const BPU_PREDICT_FT_RESP_EMPTY: BPUPredictFTResp = BPUPredictFTResp {
+    valid: false,
+    hist_full: false,
+    bb_idx: 0,
+    taken_mask: 0,
+    terminal_idx: -1,
+    pred_target: 0,
+};
+
+impl Default for BPUPredictFTResp {
+    fn default() -> Self {
+        BPU_PREDICT_FT_RESP_EMPTY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BPUSquashReq {
+    pub valid: bool,
+    pub squash_type: u8, // 0=bulk, 1=corrective
+    pub bb_idx: usize,
+    pub tid: usize,
+    pub pc: u64,
+    pub target: u64,
+    pub taken: bool,
+    pub br_type: BranchType,
+    pub is_call: bool,
+    pub is_uncond: bool,
+    pub inst_size: u8, // 1=32-bit, 0=16-bit
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BPUSquashResp {
+    pub valid: bool,
+    pub bb_idx: Option<usize>,
+}
+
+impl Default for BPUSquashResp {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            bb_idx: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BPUUpdateReq {
+    pub valid: bool,
+    pub bb_idx: Option<usize>,
+    pub tid: usize,
+}
+
+// ---- BACV2 interface structs (bac_ctrl_ifc.py, bac_v2_cl.py) ----
+
+pub const BAC_STATUS_IDLE: u8 = 0;
+pub const BAC_STATUS_RUNNING: u8 = 1;
+pub const BAC_STATUS_SQUASHING: u8 = 2;
+pub const BAC_STATUS_FTQ_FULL: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BACCommitInfo {
+    pub squash: bool,
+    pub pc: u64,
+    pub mispredict: bool,
+    pub misp_pc: u64,
+    pub branch_taken: bool,
+    pub misp_branch_type: BranchType,
+    pub misp_is_uncond: bool,
+    pub misp_is_call: bool,
+    pub misp_inst_size_bytes: u8, // raw bytes (2 or 4), converted to 0/1 enum at BAC
+    pub bb_idx: Option<usize>,
+    pub commit_bb_idx: Option<usize>,
+    pub serialize_after_squash: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BACBackwardCtrlBus<const NT: usize = 1> {
+    pub commit: [BACCommitInfo; NT],
+    pub dec_bpu_squash: bool,
+    pub dec_bpu_tid: usize,
+    pub dec_bpu_next_pc: u64,
+    pub dec_bpu_branch_mispredict: bool,
+    pub dec_bpu_branch_taken: bool,
+    pub dec_bpu_bb_idx: Option<usize>,
+    pub dec_bpu_inst_size: u8, // 1=32-bit, 0=16-bit
+    pub dec_bpu_pc: u64,
+    pub dec_bpu_branch_type: BranchType,
+    pub dec_bpu_is_call: bool,
+    pub dec_bpu_is_uncond: bool,
+}
+
+impl<const NT: usize> Default for BACBackwardCtrlBus<NT> {
+    fn default() -> Self {
+        Self {
+            commit: [BACCommitInfo {
+                squash: false,
+                pc: 0,
+                mispredict: false,
+                misp_pc: 0,
+                branch_taken: false,
+                misp_branch_type: BranchType::NoBranch,
+                misp_is_uncond: false,
+                misp_is_call: false,
+                misp_inst_size_bytes: 4,
+                bb_idx: None,
+                commit_bb_idx: None,
+                serialize_after_squash: false,
+            }; NT],
+            dec_bpu_squash: false,
+            dec_bpu_tid: 0,
+            dec_bpu_next_pc: 0,
+            dec_bpu_branch_mispredict: false,
+            dec_bpu_branch_taken: false,
+            dec_bpu_bb_idx: None,
+            dec_bpu_inst_size: 1,
+            dec_bpu_pc: 0,
+            dec_bpu_branch_type: BranchType::NoBranch,
+            dec_bpu_is_call: false,
+            dec_bpu_is_uncond: false,
+        }
+    }
+}
+
+// ---- FrontendV2 interface struct (frontend_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FrontendBackwardCtrl<const NT: usize = 1> {
+    pub fetch: FetchBackwardCtrl<NT>,
+    pub decode: DecodeBackwardCtrl<NT>,
+    pub bac: BACBackwardCtrlBus<NT>,
+}
+
+impl<const NT: usize> Default for FrontendBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            fetch: FetchBackwardCtrl::default(),
+            decode: DecodeBackwardCtrl::default(),
+            bac: BACBackwardCtrlBus::default(),
+        }
+    }
+}
+
+// ---- CommitCL & IEW -> Commit interface structs (commit_cl.py, iew_commit_ifc.py) ----
+
+pub const COMMIT_STATUS_RUNNING: u8 = 0;
+pub const COMMIT_STATUS_ROB_SQUASHING: u8 = 1;
+pub const COMMIT_STATUS_TRAP_PENDING: u8 = 2;
+pub const COMMIT_STATUS_SQUASH_AFTER_PENDING: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IEWCommitBranchSquash {
+    pub valid: bool,
+    pub seqnum: u64,
+    pub tid: usize,
+    pub next_pc: u64,
+    pub branch_taken: bool,
+    pub rob_idx: usize,
+    pub sre_id: i8,
+}
+
+pub const IEW_CMT_BRANCH_SQ_EMPTY: IEWCommitBranchSquash = IEWCommitBranchSquash {
+    valid: false,
+    seqnum: 0,
+    tid: 0,
+    next_pc: 0,
+    branch_taken: false,
+    rob_idx: 0,
+    sre_id: -1,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IEWCommitLsqSquash {
+    pub valid: bool,
+    pub seqnum: u64,
+    pub tid: usize,
+    pub next_pc: u64,
+    pub rob_idx: usize,
+    pub sre_id: i8,
+}
+
+pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
+    valid: false,
+    seqnum: 0,
+    tid: 0,
+    next_pc: 0,
+    rob_idx: 0,
+    sre_id: -1,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IEWToCommitReq<const NT: usize = 1> {
+    pub ic_squash_branch: [IEWCommitBranchSquash; NT],
+    pub ic_squash_lsq: [IEWCommitLsqSquash; NT],
+}
+
+impl<const NT: usize> Default for IEWToCommitReq<NT> {
+    fn default() -> Self {
+        Self {
+            ic_squash_branch: [IEW_CMT_BRANCH_SQ_EMPTY; NT],
+            ic_squash_lsq: [IEW_CMT_LSQ_SQ_EMPTY; NT],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct CommitOutputBus<const NT: usize = 1> {
+    pub bac_commit: [BACCommitInfo; NT],
+    pub fetch_squash: [bool; NT],
+    pub fetch_icache_flush: [bool; NT],
+    pub decode_squash: [bool; NT],
+    pub rename_squash: [bool; NT],
+    pub trap_squash: [bool; NT],
+    pub squash_seqnum: [u64; NT],
+    pub squash_alloc_no: [i64; NT],
+    pub squash_tail_pos: [i64; NT],
+    pub squash_instr_rob_idx: [i32; NT],
+    pub squash_boundary_prev: [bool; NT],
+    pub rob_alloc_ptr: [usize; NT],
+    pub rob_gen: [u8; NT],
+    pub rob_squashing: [bool; NT],
+    pub free_rob_entries: [usize; NT],
+    pub rob_empty: [bool; NT],
+    pub commit_pc: [u64; NT],
+    pub last_committed_seqnum: [u64; NT],
+}
+
+impl<const NT: usize> Default for CommitOutputBus<NT> {
+    fn default() -> Self {
+        Self {
+            bac_commit: [BACCommitInfo {
+                squash: false,
+                pc: 0,
+                mispredict: false,
+                misp_pc: 0,
+                branch_taken: false,
+                misp_branch_type: BranchType::NoBranch,
+                misp_is_uncond: false,
+                misp_is_call: false,
+                misp_inst_size_bytes: 4,
+                bb_idx: None,
+                commit_bb_idx: None,
+                serialize_after_squash: false,
+            }; NT],
+            fetch_squash: [false; NT],
+            fetch_icache_flush: [false; NT],
+            decode_squash: [false; NT],
+            rename_squash: [false; NT],
+            trap_squash: [false; NT],
+            squash_seqnum: [0; NT],
+            squash_alloc_no: [0; NT],
+            squash_tail_pos: [-1; NT],
+            squash_instr_rob_idx: [-1; NT],
+            squash_boundary_prev: [false; NT],
+            rob_alloc_ptr: [0; NT],
+            rob_gen: [0; NT],
+            rob_squashing: [false; NT],
+            free_rob_entries: [0; NT],
+            rob_empty: [true; NT],
+            commit_pc: [0; NT],
+            last_committed_seqnum: [0; NT],
+        }
+    }
+}
+
+// ---- IEW interface structs (iew_cl.py) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IEWSquashReq {
+    pub tid: usize,
+    pub squash: bool,
+    pub seqnum: u64,
+    pub boundary_pos: i64,
+    pub tail_pos: i64,
+    pub rob_squashing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IEWBackwardContrib<const NT: usize = 1> {
+    pub dispatch: DispatchBackwardContrib<NT>,
+    pub iq: IQBackwardContrib<NT>,
+}
+
+impl<const NT: usize> Default for IEWBackwardContrib<NT> {
+    fn default() -> Self {
+        Self {
+            dispatch: DispatchBackwardContrib::default(),
+            iq: IQBackwardContrib::default(),
+        }
+    }
+}
+
+// ---- O3Control & O3Core interface structs (o3_control_cl.py, o3_core_cl.py) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct O3ControlBackwardCtrl<const NT: usize = 1> {
+    pub rename: RenameBackwardCtrl<NT>,
+    pub fetch: FetchBackwardCtrl<NT>,
+    pub decode: DecodeBackwardCtrl<NT>,
+    pub bac: BACBackwardCtrlBus<NT>,
+    pub iew_squash: [IEWSquashReq; NT],
+}
+
+impl<const NT: usize> Default for O3ControlBackwardCtrl<NT> {
+    fn default() -> Self {
+        Self {
+            rename: RenameBackwardCtrl::default(),
+            fetch: FetchBackwardCtrl::default(),
+            decode: DecodeBackwardCtrl::default(),
+            bac: BACBackwardCtrlBus::default(),
+            iew_squash: [IEWSquashReq {
+                tid: 0,
+                squash: false,
+                seqnum: 0,
+                boundary_pos: -1,
+                tail_pos: -1,
+                rob_squashing: false,
+            }; NT],
+        }
+    }
+}

@@ -574,7 +574,7 @@ fn p2_lsu_effects() {
         LsuIntStoreOperands { src_val_0: 0, src_val_1: 0, imm: 0,
                               word: 0 }, sctx),
         Err(Fault::IllegalInst));
-    // FP FS gate and Zcf Uncovered.
+    // FP FS gate and Zcf illegal-on-RV64 (P5).
     assert_eq!(compute_lsu_float_load(Tag::TagFld,
         LsuFloatLoadOperands { src_val_0: 0, imm: 0, word: 0 }, ctx),
         Err(Fault::IllegalInst));
@@ -585,7 +585,7 @@ fn p2_lsu_effects() {
     assert_eq!(r.size, 8);
     assert_eq!(compute_lsu_float_load(Tag::TagCFlw,
         LsuFloatLoadOperands { src_val_0: 0, imm: 0, word: 0 }, fctx),
-        Err(Fault::Uncovered { value: Tag::TagCFlw }));
+        Err(Fault::IllegalInst));
 }
 
 #[test]
@@ -706,10 +706,17 @@ fn p2_system_effects() {
         src_val_0: 0, src_val_1: 0, rs1_is_x0: true, rs2_is_x0: true,
         pc_val: 0x8000, word: 0 }, ctx),
         Err(Fault::Breakpoint { value: 0x8000 }));
-    assert_eq!(compute_system_priv(Tag::TagMnret, SystemPrivOperands {
+    // mnret (P5): zero mnstatus/mnepc returns to U at 0, NMIE set.
+    match compute_system_priv(Tag::TagMnret, SystemPrivOperands {
         src_val_0: 0, src_val_1: 0, rs1_is_x0: true, rs2_is_x0: true,
-        pc_val: 0, word: 0 }, ctx),
-        Err(Fault::Uncovered { value: Tag::TagMnret }));
+        pc_val: 0, word: 0 }, ctx).unwrap() {
+        SystemEffect::SysReturn { value: r } => {
+            assert_eq!(r.target, 0);
+            assert_eq!(r.new_priv, Priv::PrivU);
+            assert_eq!(r.delta.mnstatus & (1 << 3), 1 << 3);
+        }
+        other => panic!("expected SysReturn, got {other:?}"),
+    }
     // mret to S: target mepc, MIE<-MPIE, MPIE=1, MPP=U.
     let mut m = ctx_m();
     m.mepc = 0x8000_1000;

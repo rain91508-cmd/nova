@@ -172,6 +172,15 @@ extensions {
       requires exceptions, sys, I, B, M
       files extensions/C/zcb_insts.sail
     }
+    // Nova P5: Zcmp/Zcmt authored in this fork (absent upstream).
+    Zcmp {
+      requires exceptions, sys, I
+      files extensions/Zcmp/zcmp_insts.sail
+    }
+    Zcmt {
+      requires exceptions, sys, I
+      files extensions/Zcmt/zcmt_insts.sail
+    }
   }
 
   // Hypervisor
@@ -279,6 +288,23 @@ extensions {
 
 
 
+  // RISC-V vector crypto: P5 partial restore, Zvbb/Zvbc subsets only
+  // (vandn.vv/vx, vwsll.vv/vx/vi, vclmul.vv/vx, vclmulh.vv/vx).
+  // No Zvk_core:
+  // none of the restored constructors use zvk_utils.
+  vector_crypto {
+    requires core
+
+    Zvbb {
+      requires sys, V, K
+      files extensions/vector_crypto/zvbb_insts.sail
+    }
+    Zvbc {
+      requires sys, V, K
+      files extensions/vector_crypto/zvbc_insts.sail
+    }
+  }
+
   // Control and Status Register (CSR) Instructions
   Zicsr {
     requires core
@@ -302,6 +328,12 @@ extensions {
   Smcntrpmf {
     requires core
     files extensions/Smcntrpmf/smcntrpmf.sail
+  }
+
+  // Nova P5: Smrnmi authored in this fork (absent upstream).
+  Smrnmi {
+    requires core, sys, exceptions, I_insts
+    files extensions/Smrnmi/smrnmi_insts.sail
   }
 
 

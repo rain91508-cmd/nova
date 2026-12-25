@@ -14,8 +14,14 @@ pub use crate::isa::gen::phased::pure::{
     compute_fpu_rr, compute_lsu_int_load, compute_lsu_int_store,
     compute_lsu_lr_sc,
     compute_lui_auipc, compute_system_fence, compute_system_fence_i,
-    compute_system_priv, decode, decode_snapshot, fault_cause,
-    load_result, nova_enables,
+    compute_system_priv, compute_trap_entry, compute_vec_compute,
+    compute_vec_config, compute_vec_extract,
+    compute_vec_group, compute_vec_load, compute_vec_store,
+    compute_pseudo_op, compute_table_jump, compute_zcmp_mv,
+    compute_zcmp_stack, decode, decode_snapshot, fault_cause,
+    legalize_medeleg, legalize_misa, legalize_mstatus, legalize_sstatus,
+    load_result, nova_enables, table_jump_result, vec_load_result,
+    vec_uop_plan, zcmp_stack_result,
 };
 pub use crate::isa::gen::phased::pure::{
     AccessKind, AmoEffect, AmoOp, AmoResult, BranchOperands,
@@ -34,12 +40,20 @@ pub use crate::isa::gen::phased::pure::{
     LrScEffect, LsuAtomicOperands, LsuFloatLoadOperands,
     LsuFloatStoreOperands, LsuIntLoadOperands, LsuIntStoreOperands,
     LsuLrScOperands, LuiAuipcOperands, LuiAuipcResult, MEnvcfg,
+    PseudoEffect, PseudoOperands, TableJumpEffect,
+    TableJumpOperands, TableJumpResult, ZcmpMvOperands,
+    ZcmpMvResult, ZcmpStackEffect, ZcmpStackOperands,
+    ZcmpStackResult,
     Mcause, Medeleg, Minterrupts, Misa, Mstateen0, Mstateen1,
-    Mstateen2, Mstateen3, Mstatus, Mtvec, Priv, ReturnEffect, SEnvcfg,
+    Mstateen2, Mstateen3, Mstatus, Mtvec, Priv, ReturnEffect, TrapEffect, SEnvcfg,
     Seccfg, Sstateen0, Sstateen1, Sstateen2, Sstateen3, StoreWrite,
     SysState, SystemEffect, SystemFenceIOperands, SystemFenceOperands,
     SystemPrivOperands, Tag, TControl, TDisabled, TExtra, TInfo,
-    TlbEffect, TlbScope, Trigger, Vcsr, Vtype,
+    TlbEffect, TlbScope, Trigger, Vcsr, VecComputeGroupOperands,
+    VecComputeOperands, VecComputeResult, VecConfigOperands,
+    VecConfigResult, VecExtractOperands, VecExtractResult,
+    VecGroup, VecLoadOperands, VecMemEffect, VecSplitKind,
+    VecStoreEffect, VecStoreOperands, VecUopPlan, Vtype,
 };
 /// Exact FP runtime (P3): the SoftFloat vals of
 /// `sail/model/core/softfloat_interface.sail`, lowered by the
@@ -148,3 +162,33 @@ pub use crate::isa::runtime::pure::{
     __cl_summary_riscv_f32_round_to_int,
     __cl_summary_riscv_f64_round_to_int,
 };
+
+#[doc(hidden)]
+pub use crate::isa::gen::phased::pure::{
+    __cl_summary_amo_result, __cl_summary_compute_branch, __cl_summary_compute_csr,
+    __cl_summary_compute_int_alu_cm_mv, __cl_summary_compute_int_alu_ri,
+    __cl_summary_compute_int_alu_rr, __cl_summary_compute_jump_cj,
+    __cl_summary_compute_jump_cjr, __cl_summary_compute_jump_jal,
+    __cl_summary_compute_jump_jalr, __cl_summary_compute_lsu_atomic,
+    __cl_summary_compute_lsu_float_load, __cl_summary_compute_lsu_float_store,
+    __cl_summary_compute_fpu_compare, __cl_summary_compute_fpu_fli,
+    __cl_summary_compute_fpu_float_to_int, __cl_summary_compute_fpu_fma,
+    __cl_summary_compute_fpu_int_to_float, __cl_summary_compute_fpu_ri,
+    __cl_summary_compute_fpu_rr, __cl_summary_compute_lsu_int_load,
+    __cl_summary_compute_lsu_int_store, __cl_summary_compute_lsu_lr_sc,
+    __cl_summary_compute_lui_auipc, __cl_summary_compute_system_fence,
+    __cl_summary_compute_system_fence_i, __cl_summary_compute_system_priv, __cl_summary_compute_trap_entry, __cl_summary_compute_vec_compute,
+    __cl_summary_compute_vec_config, __cl_summary_compute_vec_extract,
+    __cl_summary_decode, __cl_summary_decode_snapshot, __cl_summary_fault_cause,
+    __cl_summary_legalize_medeleg, __cl_summary_legalize_misa,
+    __cl_summary_legalize_mstatus, __cl_summary_legalize_sstatus,
+    __cl_summary_load_result, __cl_summary_nova_enables,
+};
+
+pub use crate::isa::gen::isa_config::pure::default_enables;
+#[doc(hidden)]
+pub use crate::isa::gen::isa_config::pure::__cl_summary_default_enables;
+
+pub use crate::isa::runtime::pure::{misa_from_enables, sys_state_zero};
+#[doc(hidden)]
+pub use crate::isa::runtime::pure::{__cl_summary_misa_from_enables, __cl_summary_sys_state_zero};

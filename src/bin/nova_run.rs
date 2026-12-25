@@ -1,0 +1,287 @@
+//! `nova_run` — CLI runner for Nova `O3CoreBareMetalTb` and upstream RISC-V Sail co-simulation.
+//!
+//! Examples:
+//!   # Standalone bare-metal ELF execution
+//!   cargo run --release --bin nova_run -- --elf /path/to/rv64ui-p-add --max-cycles 20000
+//!
+//!   # Upstream Sail lockstep co-simulation
+//!   cargo run --release --bin nova_run -- --elf /path/to/rv64ui-p-add --cosim \
+//!     --sail-sim /workspace/sail-riscv-upstream/build/c_emulator/sail_riscv_sim \
+//!     --sail-config /workspace/gem5/src/cpu/pyo3/arch-test-config/pyo3-o3cl-rv64/sail.json
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use nova::tb::bare_metal_tb::{BareMetalConfig, O3CoreBareMetalTb};
+use nova::tb::sail_cosim::{run_elf_cosim_with_sail, CosimVerdict, SailCosimConfig};
+
+fn find_elf_symbol(path: &std::path::Path, sym_name: &str) -> Option<u64> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+        return None;
+    }
+    let rd16 = |o: usize| -> Option<u16> { Some(u16::from_le_bytes(data.get(o..o + 2)?.try_into().ok()?)) };
+    let rd32 = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(data.get(o..o + 4)?.try_into().ok()?)) };
+    let rd64 = |o: usize| -> Option<u64> { Some(u64::from_le_bytes(data.get(o..o + 8)?.try_into().ok()?)) };
+    let e_shoff = rd64(40)? as usize;
+    let e_shentsize = rd16(58)? as usize;
+    let e_shnum = rd16(60)? as usize;
+    if e_shoff == 0 || e_shentsize < 64 {
+        return None;
+    }
+    for s in 0..e_shnum {
+        let sh = e_shoff + s * e_shentsize;
+        let sh_type = rd32(sh + 4)?;
+        if sh_type != 2 {
+            continue; // SHT_SYMTAB
+        }
+        let sh_offset = rd64(sh + 24)? as usize;
+        let sh_size = rd64(sh + 32)? as usize;
+        let sh_link = rd32(sh + 40)? as usize;
+        let sh_entsize = rd64(sh + 56)? as usize;
+        if sh_entsize < 24 || sh_link >= e_shnum {
+            continue;
+        }
+        let str_sh = e_shoff + sh_link * e_shentsize;
+        let str_off = rd64(str_sh + 24)? as usize;
+        let str_sz = rd64(str_sh + 32)? as usize;
+        let strtab = data.get(str_off..str_off + str_sz)?;
+        let nsyms = sh_size / sh_entsize;
+        for k in 0..nsyms {
+            let sym = sh_offset + k * sh_entsize;
+            let st_name = rd32(sym)? as usize;
+            let st_value = rd64(sym + 8)?;
+            if st_name < strtab.len() {
+                let end = strtab[st_name..].iter().position(|&b| b == 0).unwrap_or(0);
+                if let Ok(name) = std::str::from_utf8(&strtab[st_name..st_name + end]) {
+                    if name == sym_name {
+                        return Some(st_value);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_u64_arg(s: &str) -> Result<u64, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex '{s}': {e}"))
+    } else {
+        s.parse::<u64>()
+            .map_err(|e| format!("invalid integer '{s}': {e}"))
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "Usage: nova_run --elf <path> [options]\n\
+         Options:\n\
+         \x20 --elf <path>           RISC-V ELF64 binary to run (required)\n\
+         \x20 --max-cycles <N>       Cycle budget (default: 100000)\n\
+         \x20 --exit-addr <addr>     Magic tohost/exit store PA (default: 0x80001000)\n\
+         \x20 --mem-latency <N>      D-Cache latency cycles (default: 0)\n\
+         \x20 --tlb-latency <N>      TLB latency cycles (default: 0)\n\
+         \x20 --ic-rand              Enable 90/9/1 randomized I-Cache latency\n\
+         \x20 --ic-rand-seed <N>     PRNG seed for --ic-rand (default: 1)\n\
+         \x20 --fst <path>           Dump Ratchet waveform trace to .fst file\n\
+         \x20 --cosim                Enable upstream RISC-V Sail lockstep co-simulation\n\
+         \x20 --sail-sim <path>      Path to upstream sail_riscv_sim (or PYO3_SAIL_SIM)\n\
+         \x20 --sail-config <path>   Path to Sail JSON config (or PYO3_SAIL_CONFIG)\n\
+         \x20 --sail-trace <path>    Pre-recorded or output Sail trace log\n\
+         \x20 --strict-insn          Enforce instruction encoding comparison\n\
+         \x20 --no-strict-csr        Disable CSR write-set comparison\n\
+         \x20 --no-strict-mem        Disable store byte-lane comparison"
+    );
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        usage();
+        return ExitCode::from(2);
+    }
+
+    let mut elf_path: Option<PathBuf> = None;
+    let mut tb_cfg = BareMetalConfig {
+        max_cycles: 100_000,
+        ..Default::default()
+    };
+    let mut exit_addr_explicit = false;
+    let mut fst_path: Option<PathBuf> = None;
+    let mut cosim = false;
+    let mut sail_sim: Option<PathBuf> = std::env::var_os("PYO3_SAIL_SIM").map(PathBuf::from);
+    let mut sail_config: Option<PathBuf> = std::env::var_os("PYO3_SAIL_CONFIG").map(PathBuf::from);
+    let mut sail_trace: Option<PathBuf> = None;
+    let mut strict_insn = false;
+    let mut strict_csr = true;
+    let mut strict_mem = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+        let parsed = match flag {
+            "--elf" => next_val(&mut i, "--elf").map(|v| elf_path = Some(PathBuf::from(v))),
+            "--max-cycles" => next_val(&mut i, "--max-cycles")
+                .and_then(|v| parse_u64_arg(&v))
+                .map(|n| tb_cfg.max_cycles = n),
+            "--exit-addr" => next_val(&mut i, "--exit-addr")
+                .and_then(|v| parse_u64_arg(&v))
+                .map(|a| {
+                    tb_cfg.exit_addr = a;
+                    exit_addr_explicit = true;
+                }),
+            "--mem-latency" => next_val(&mut i, "--mem-latency")
+                .and_then(|v| parse_u64_arg(&v))
+                .map(|n| tb_cfg.mem_latency = n as usize),
+            "--tlb-latency" => next_val(&mut i, "--tlb-latency")
+                .and_then(|v| parse_u64_arg(&v))
+                .map(|n| tb_cfg.tlb_latency = n as usize),
+            "--ic-rand" => {
+                tb_cfg.ic_rand_en = true;
+                Ok(())
+            }
+            "--ic-rand-seed" => next_val(&mut i, "--ic-rand-seed")
+                .and_then(|v| parse_u64_arg(&v))
+                .map(|n| tb_cfg.ic_rand_seed = n),
+            "--fst" => next_val(&mut i, "--fst").map(|v| fst_path = Some(PathBuf::from(v))),
+            "--cosim" => {
+                cosim = true;
+                Ok(())
+            }
+            "--sail-sim" => {
+                next_val(&mut i, "--sail-sim").map(|v| sail_sim = Some(PathBuf::from(v)))
+            }
+            "--sail-config" => {
+                next_val(&mut i, "--sail-config").map(|v| sail_config = Some(PathBuf::from(v)))
+            }
+            "--sail-trace" => {
+                next_val(&mut i, "--sail-trace").map(|v| sail_trace = Some(PathBuf::from(v)))
+            }
+            "--strict-insn" => {
+                strict_insn = true;
+                Ok(())
+            }
+            "--no-strict-csr" => {
+                strict_csr = false;
+                Ok(())
+            }
+            "--no-strict-mem" => {
+                strict_mem = false;
+                Ok(())
+            }
+            other => Err(format!("unknown argument: {other}")),
+        };
+        if let Err(e) = parsed {
+            eprintln!("ERROR: {e}");
+            usage();
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    let Some(elf) = elf_path else {
+        eprintln!("ERROR: --elf <path> is required");
+        usage();
+        return ExitCode::from(2);
+    };
+    if !exit_addr_explicit {
+        if let Some(tohost) = find_elf_symbol(&elf, "tohost") {
+            tb_cfg.exit_addr = tohost;
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || -> u8 {
+            if cosim {
+                let Some(bin) = sail_sim else {
+                    eprintln!("ERROR: --cosim requires --sail-sim <path> or PYO3_SAIL_SIM");
+                    return 2;
+                };
+                let mut scfg = SailCosimConfig::from_env_or_default(bin);
+                if sail_config.is_some() {
+                    scfg.sail_config = sail_config;
+                }
+                scfg.trace_output = sail_trace;
+                scfg.strict_insn = strict_insn;
+                scfg.strict_csr = strict_csr;
+                scfg.strict_mem_writes = strict_mem;
+                match run_elf_cosim_with_sail(&elf, tb_cfg, &scfg) {
+                    Ok(res) => {
+                        print!("{}", res.report);
+                        println!(
+                            "RESULT {}: {:?} (halted={} exit={:?})",
+                            elf.display(),
+                            res.verdict,
+                            res.halted,
+                            res.exit_code
+                        );
+                        match res.verdict {
+                            CosimVerdict::Green => 0,
+                            CosimVerdict::Mismatch => 1,
+                            CosimVerdict::Error => 2,
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        2
+                    }
+                }
+            } else {
+                let mut tb = O3CoreBareMetalTb::new(tb_cfg);
+                if let Err(e) = tb.load_elf(&elf) {
+                    eprintln!("ERROR: failed to load ELF: {e}");
+                    return 2;
+                }
+                if let Some(ref fst) = fst_path {
+                    if let Err(e) = tb.trace_fst(fst) {
+                        eprintln!("ERROR: failed to start FST trace: {e}");
+                        return 2;
+                    }
+                }
+                let rc = tb.run_until_halt();
+                if fst_path.is_some() {
+                    let _ = tb.trace_finish();
+                }
+                match rc {
+                    Ok(exit_code) => {
+                        let status = if exit_code == 0 || exit_code == 1 {
+                            "PASS"
+                        } else {
+                            "FAIL"
+                        };
+                        println!(
+                            "RESULT {}: {status} exit_code={exit_code:#x} cycles={} insts={}",
+                            elf.display(),
+                            tb.cycles,
+                            tb.committed_inst_count()
+                        );
+                        if exit_code == 0 || exit_code == 1 {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ERROR: {e} (cycles={} insts={} pc={:#x})",
+                            tb.cycles,
+                            tb.committed_inst_count(),
+                            tb.commit_pc()
+                        );
+                        2
+                    }
+                }
+            }
+        })
+        .expect("spawn nova_run thread");
+
+    ExitCode::from(handle.join().unwrap_or(2))
+}
