@@ -72,7 +72,7 @@ struct DecodeStepDelta<const NT: usize, const PB_CAP: usize, const DR_CAP: usize
     next_split_inst: [DynInstFetchDecode; NT],
     next_split_uop_idx: [u8; NT],
     next_split_uop_count: [u8; NT],
-    next_split_is_cmp: [bool; NT],
+    next_split_mode: [u8; NT],
     next_uop_seq_offset: [u64; NT],
 }
 
@@ -333,7 +333,8 @@ pub mod pure {
         let mut num_dests = 0usize;
 
         let word = if is_rvc { mach & 0xFFFF } else { mach };
-        let enables = crate::isa::pure::default_enables(1, true);
+        let mut enables = crate::isa::pure::default_enables(1, true);
+        enables.sew = 32;
         let dec = crate::isa::pure::decode_snapshot(word, 1, true, enables);
         if dec.status == crate::isa::pure::DecodeStatus::DecodeIllegal {
             opc = OPCLASS_NO_OP;
@@ -661,6 +662,15 @@ pub mod pure {
                         num_srcs = 1;
                     } else if dec.tag == crate::isa::pure::Tag::TagVmvVi {
                         num_srcs = 0;
+                    } else if dec.tag == crate::isa::pure::Tag::TagVzextVf2
+                        || dec.tag == crate::isa::pure::Tag::TagVsextVf2
+                        || dec.tag == crate::isa::pure::Tag::TagVzextVf4
+                        || dec.tag == crate::isa::pure::Tag::TagVsextVf4
+                        || dec.tag == crate::isa::pure::Tag::TagVzextVf8
+                        || dec.tag == crate::isa::pure::Tag::TagVsextVf8
+                    {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        num_srcs = 1;
                     } else if f3 == 0 || f3 == 2 {
                         src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs1 };
                         src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
@@ -973,8 +983,8 @@ pub struct DecodeCL<
     state_split_uop_idx: [u8; NT],
     #[state(default = [0; NT])]
     state_split_uop_count: [u8; NT],
-    #[state(default = [false; NT])]
-    state_split_is_cmp: [bool; NT],
+    #[state(default = [0; NT])]
+    state_split_mode: [u8; NT],
     #[state(default = [0; NT])]
     state_uop_seq_offset: [u64; NT],
 
@@ -1091,7 +1101,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         let mut next_split_inst = self.state_split_inst;
         let mut next_split_uop_idx = self.state_split_uop_idx;
         let mut next_split_uop_count = self.state_split_uop_count;
-        let mut next_split_is_cmp = self.state_split_is_cmp;
+        let mut next_split_mode = self.state_split_mode;
         let mut next_uop_seq_offset = self.state_uop_seq_offset;
 
         let mut squash_req = DecodeSquashToFetchReq {
@@ -1134,7 +1144,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     next_split_active[t] = false;
                     next_split_uop_idx[t] = 0;
                     next_split_uop_count[t] = 0;
-                    next_split_is_cmp[t] = false;
+                    next_split_mode[t] = 0;
                     next_wrote_to_tb = true;
                     commit_squash_tid[t] = true;
                 }
@@ -1200,13 +1210,13 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             let mut count = 0usize;
             let mut step = 0;
             while step < W && count < W && dr_count[sel] < DR_CAP {
-                let (raw_inst, cur_uop_idx_init, cur_uop_count_init, cur_is_cmp_init) =
+                let (raw_inst, cur_uop_idx_init, cur_uop_count_init, cur_split_mode_init) =
                     if next_split_active[sel] {
                         (
                             next_split_inst[sel],
                             next_split_uop_idx[sel],
                             next_split_uop_count[sel],
-                            next_split_is_cmp[sel],
+                            next_split_mode[sel],
                         )
                     } else {
                         if pb_count[sel] == 0 {
@@ -1216,7 +1226,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         let r = pb_data[sel][idx];
                         pb_head[sel] = pb_head[sel].wrapping_add(1) % PB_CAP;
                         pb_count[sel] = pb_count[sel].wrapping_sub(1);
-                        (r, 0u8, 1u8, false)
+                        (r, 0u8, 1u8, 0u8)
                     };
                 step += 1;
 
@@ -1348,19 +1358,96 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 // Multi-cycle LMUL > 1 vector uop split computation.
                 let mut cur_uop_idx = cur_uop_idx_init;
                 let mut cur_uop_count = cur_uop_count_init;
-                let mut cur_is_cmp = cur_is_cmp_init;
+                let mut cur_split_mode = cur_split_mode_init;
                 if !next_split_active[sel] && inst.fault == 0 && (mach & 0x7F) == 0x57 {
-                    let dec_v = crate::isa::pure::decode_snapshot(
-                        mach,
-                        1,
-                        true,
-                        crate::isa::pure::default_enables(1, true),
-                    );
+                    let mut en_v = crate::isa::pure::default_enables(1, true);
+                    en_v.sew = 32;
+                    let dec_v = crate::isa::pure::decode_snapshot(mach, 1, true, en_v);
                     if dec_v.status == crate::isa::pure::DecodeStatus::DecodeAdmitted
                         && dec_v.category == crate::isa::pure::Category::CatVecCompute
                         && dec_v.tag != crate::isa::pure::Tag::TagVmvSx
                         && self.csr_read.rdy()
                     {
+                        let mode: u8 = match dec_v.tag {
+                            crate::isa::pure::Tag::TagVmadcVvm
+                            | crate::isa::pure::Tag::TagVmsbcVvm
+                            | crate::isa::pure::Tag::TagVmadcVv
+                            | crate::isa::pure::Tag::TagVmsbcVv
+                            | crate::isa::pure::Tag::TagVmadcVxm
+                            | crate::isa::pure::Tag::TagVmsbcVxm
+                            | crate::isa::pure::Tag::TagVmadcVx
+                            | crate::isa::pure::Tag::TagVmsbcVx
+                            | crate::isa::pure::Tag::TagVmadcVim
+                            | crate::isa::pure::Tag::TagVmadcVi
+                            | crate::isa::pure::Tag::TagVmseqVv
+                            | crate::isa::pure::Tag::TagVmsneVv
+                            | crate::isa::pure::Tag::TagVmsltuVv
+                            | crate::isa::pure::Tag::TagVmsltVv
+                            | crate::isa::pure::Tag::TagVmsleuVv
+                            | crate::isa::pure::Tag::TagVmsleVv
+                            | crate::isa::pure::Tag::TagVmseqVx
+                            | crate::isa::pure::Tag::TagVmsneVx
+                            | crate::isa::pure::Tag::TagVmsltuVx
+                            | crate::isa::pure::Tag::TagVmsltVx
+                            | crate::isa::pure::Tag::TagVmsleuVx
+                            | crate::isa::pure::Tag::TagVmsleVx
+                            | crate::isa::pure::Tag::TagVmsgtuVx
+                            | crate::isa::pure::Tag::TagVmsgtVx
+                            | crate::isa::pure::Tag::TagVmseqVi
+                            | crate::isa::pure::Tag::TagVmsneVi
+                            | crate::isa::pure::Tag::TagVmsleuVi
+                            | crate::isa::pure::Tag::TagVmsleVi
+                            | crate::isa::pure::Tag::TagVmsgtuVi
+                            | crate::isa::pure::Tag::TagVmsgtVi => 1,
+                            crate::isa::pure::Tag::TagVwadduVv
+                            | crate::isa::pure::Tag::TagVwaddVv
+                            | crate::isa::pure::Tag::TagVwsubuVv
+                            | crate::isa::pure::Tag::TagVwsubVv
+                            | crate::isa::pure::Tag::TagVwmuluVv
+                            | crate::isa::pure::Tag::TagVwmulsuVv
+                            | crate::isa::pure::Tag::TagVwmulVv
+                            | crate::isa::pure::Tag::TagVwmaccuVv
+                            | crate::isa::pure::Tag::TagVwmaccVv
+                            | crate::isa::pure::Tag::TagVwmaccsuVv
+                            | crate::isa::pure::Tag::TagVwadduVx
+                            | crate::isa::pure::Tag::TagVwaddVx
+                            | crate::isa::pure::Tag::TagVwsubuVx
+                            | crate::isa::pure::Tag::TagVwsubVx
+                            | crate::isa::pure::Tag::TagVwmuluVx
+                            | crate::isa::pure::Tag::TagVwmulsuVx
+                            | crate::isa::pure::Tag::TagVwmulVx
+                            | crate::isa::pure::Tag::TagVwmaccuVx
+                            | crate::isa::pure::Tag::TagVwmaccVx
+                            | crate::isa::pure::Tag::TagVwmaccsuVx
+                            | crate::isa::pure::Tag::TagVwmaccusVx => 2,
+                            crate::isa::pure::Tag::TagVwadduWv
+                            | crate::isa::pure::Tag::TagVwaddWv
+                            | crate::isa::pure::Tag::TagVwsubuWv
+                            | crate::isa::pure::Tag::TagVwsubWv
+                            | crate::isa::pure::Tag::TagVwadduWx
+                            | crate::isa::pure::Tag::TagVwaddWx
+                            | crate::isa::pure::Tag::TagVwsubuWx
+                            | crate::isa::pure::Tag::TagVwsubWx => 3,
+                            crate::isa::pure::Tag::TagVnsrlWv
+                            | crate::isa::pure::Tag::TagVnsraWv
+                            | crate::isa::pure::Tag::TagVnclipuWv
+                            | crate::isa::pure::Tag::TagVnclipWv
+                            | crate::isa::pure::Tag::TagVnsrlWx
+                            | crate::isa::pure::Tag::TagVnsraWx
+                            | crate::isa::pure::Tag::TagVnclipuWx
+                            | crate::isa::pure::Tag::TagVnclipWx
+                            | crate::isa::pure::Tag::TagVnsrlWi
+                            | crate::isa::pure::Tag::TagVnsraWi
+                            | crate::isa::pure::Tag::TagVnclipuWi
+                            | crate::isa::pure::Tag::TagVnclipWi => 4,
+                            crate::isa::pure::Tag::TagVzextVf2
+                            | crate::isa::pure::Tag::TagVsextVf2 => 5,
+                            crate::isa::pure::Tag::TagVzextVf4
+                            | crate::isa::pure::Tag::TagVsextVf4 => 6,
+                            crate::isa::pure::Tag::TagVzextVf8
+                            | crate::isa::pure::Tag::TagVsextVf8 => 7,
+                            _ => 0,
+                        };
                         let regs: u8 = if dec_v.tag == crate::isa::pure::Tag::TagVmvNrV {
                             (((mach.wrapping_shr(15)) & 0x7) as u8).wrapping_add(1)
                         } else {
@@ -1368,6 +1455,13 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             let vill = (vtype_val >> 63) != 0;
                             if vill {
                                 1
+                            } else if mode == 2 || mode == 3 || mode == 4 {
+                                match vtype_val & 0x7 {
+                                    0 => 2,
+                                    1 => 4,
+                                    2 => 8,
+                                    _ => 1,
+                                }
                             } else {
                                 match vtype_val & 0x7 {
                                     1 => 2,
@@ -1378,42 +1472,9 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             }
                         };
                         if regs > 1 {
-                            let is_cmp_tag = match dec_v.tag {
-                                crate::isa::pure::Tag::TagVmadcVvm
-                                | crate::isa::pure::Tag::TagVmsbcVvm
-                                | crate::isa::pure::Tag::TagVmadcVv
-                                | crate::isa::pure::Tag::TagVmsbcVv
-                                | crate::isa::pure::Tag::TagVmadcVxm
-                                | crate::isa::pure::Tag::TagVmsbcVxm
-                                | crate::isa::pure::Tag::TagVmadcVx
-                                | crate::isa::pure::Tag::TagVmsbcVx
-                                | crate::isa::pure::Tag::TagVmadcVim
-                                | crate::isa::pure::Tag::TagVmadcVi
-                                | crate::isa::pure::Tag::TagVmseqVv
-                                | crate::isa::pure::Tag::TagVmsneVv
-                                | crate::isa::pure::Tag::TagVmsltuVv
-                                | crate::isa::pure::Tag::TagVmsltVv
-                                | crate::isa::pure::Tag::TagVmsleuVv
-                                | crate::isa::pure::Tag::TagVmsleVv
-                                | crate::isa::pure::Tag::TagVmseqVx
-                                | crate::isa::pure::Tag::TagVmsneVx
-                                | crate::isa::pure::Tag::TagVmsltuVx
-                                | crate::isa::pure::Tag::TagVmsltVx
-                                | crate::isa::pure::Tag::TagVmsleuVx
-                                | crate::isa::pure::Tag::TagVmsleVx
-                                | crate::isa::pure::Tag::TagVmsgtuVx
-                                | crate::isa::pure::Tag::TagVmsgtVx
-                                | crate::isa::pure::Tag::TagVmseqVi
-                                | crate::isa::pure::Tag::TagVmsneVi
-                                | crate::isa::pure::Tag::TagVmsleuVi
-                                | crate::isa::pure::Tag::TagVmsleVi
-                                | crate::isa::pure::Tag::TagVmsgtuVi
-                                | crate::isa::pure::Tag::TagVmsgtVi => true,
-                                _ => false,
-                            };
                             cur_uop_idx = 0;
                             cur_uop_count = regs;
-                            cur_is_cmp = is_cmp_tag;
+                            cur_split_mode = mode;
                         }
                     }
                 }
@@ -1429,21 +1490,39 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     dr_inst.serialize_after = false;
                 }
                 if cur_uop_idx > 0 {
-                    let off = cur_uop_idx as usize;
+                    let k = cur_uop_idx as usize;
                     let mut si = 0usize;
                     while si < dr_inst.num_srcs && si < crate::cl::params::MAX_SRC_REGS {
                         if dr_inst.flat_src_reg[si].reg_class == crate::cl::types::REG_CLASS_VEC {
+                            let s_off: usize = if cur_split_mode == 2 {
+                                k >> 1
+                            } else if cur_split_mode == 3 || cur_split_mode == 4 {
+                                if dr_inst.num_srcs == 2 && si == 0 {
+                                    k >> 1
+                                } else {
+                                    k
+                                }
+                            } else if cur_split_mode == 5 {
+                                k >> 1
+                            } else if cur_split_mode == 6 {
+                                k >> 2
+                            } else if cur_split_mode == 7 {
+                                k >> 3
+                            } else {
+                                k
+                            };
                             dr_inst.flat_src_reg[si].index =
-                                (dr_inst.flat_src_reg[si].index.wrapping_add(off)) & 31;
+                                (dr_inst.flat_src_reg[si].index.wrapping_add(s_off)) & 31;
                         }
                         si += 1;
                     }
-                    if !cur_is_cmp
+                    if cur_split_mode != 1
                         && dr_inst.num_dests > 0
                         && dr_inst.flat_dest_reg[0].reg_class == crate::cl::types::REG_CLASS_VEC
                     {
+                        let d_off: usize = if cur_split_mode == 4 { k >> 1 } else { k };
                         dr_inst.flat_dest_reg[0].index =
-                            (dr_inst.flat_dest_reg[0].index.wrapping_add(off)) & 31;
+                            (dr_inst.flat_dest_reg[0].index.wrapping_add(d_off)) & 31;
                     }
                 }
                 if is_true_nop {
@@ -1460,14 +1539,14 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         next_split_inst[sel] = raw_inst;
                         next_split_uop_idx[sel] = cur_uop_idx.wrapping_add(1);
                         next_split_uop_count[sel] = cur_uop_count;
-                        next_split_is_cmp[sel] = cur_is_cmp;
+                        next_split_mode[sel] = cur_split_mode;
                         next_uop_seq_offset[sel] = next_uop_seq_offset[sel].wrapping_add(1);
                         break;
                     } else {
                         next_split_active[sel] = false;
                         next_split_uop_idx[sel] = 0;
                         next_split_uop_count[sel] = 0;
-                        next_split_is_cmp[sel] = false;
+                        next_split_mode[sel] = 0;
                     }
                     if is_true_nop || inst.fault != 0 {
                         next_cont_valid[sel] = false;
@@ -1611,7 +1690,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             next_split_inst,
             next_split_uop_idx,
             next_split_uop_count,
-            next_split_is_cmp,
+            next_split_mode,
             next_uop_seq_offset,
         });
     }
@@ -1643,7 +1722,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             self.state_split_inst = d.next_split_inst;
             self.state_split_uop_idx = d.next_split_uop_idx;
             self.state_split_uop_count = d.next_split_uop_count;
-            self.state_split_is_cmp = d.next_split_is_cmp;
+            self.state_split_mode = d.next_split_mode;
             self.state_uop_seq_offset = d.next_uop_seq_offset;
             self.state_fetch_req_valid = false;
         }

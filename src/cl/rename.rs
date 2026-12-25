@@ -121,12 +121,9 @@ pub mod pure {
 
     pub fn tag_to_special_class(mach: u32) -> crate::cl::types::InstSpecialClass {
         if mach != 0 {
-            let dec = crate::isa::pure::decode_snapshot(
-                mach,
-                1,
-                true,
-                crate::isa::pure::default_enables(1, true),
-            );
+            let mut en = crate::isa::pure::default_enables(1, true);
+            en.sew = 32;
+            let dec = crate::isa::pure::decode_snapshot(mach, 1, true, en);
             if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
                 return match dec.tag {
                     crate::isa::pure::Tag::TagMret => crate::cl::types::InstSpecialClass::Mret,
@@ -145,7 +142,9 @@ pub mod pure {
 
     pub fn opclass_to_category(opc: u8, mach: u32) -> InstCategory {
         if mach != 0 {
-            let dec = crate::isa::pure::decode_snapshot(mach, 1, true, crate::isa::pure::default_enables(1, true));
+            let mut en = crate::isa::pure::default_enables(1, true);
+            en.sew = 32;
+            let dec = crate::isa::pure::decode_snapshot(mach, 1, true, en);
             if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
                 return match dec.category {
                     crate::isa::pure::Category::CatIntAluRr => InstCategory::IntAluRr,

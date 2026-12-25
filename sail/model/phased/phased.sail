@@ -3759,6 +3759,254 @@ function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
   }
 }
 
+function vec_is_widen_vv(tag : Tag) -> bool = match tag {
+  TagVwadduVv => true, TagVwaddVv => true, TagVwsubuVv => true, TagVwsubVv => true,
+  TagVwmuluVv => true, TagVwmulsuVv => true, TagVwmulVv => true,
+  TagVwmaccuVv => true, TagVwmaccVv => true, TagVwmaccsuVv => true,
+  _ => false
+}
+
+function vec_is_widen_vx(tag : Tag) -> bool = match tag {
+  TagVwadduVx => true, TagVwaddVx => true, TagVwsubuVx => true, TagVwsubVx => true,
+  TagVwmuluVx => true, TagVwmulsuVx => true, TagVwmulVx => true,
+  TagVwmaccuVx => true, TagVwmaccVx => true, TagVwmaccsuVx => true, TagVwmaccusVx => true,
+  _ => false
+}
+
+function vec_is_widen_wv(tag : Tag) -> bool = match tag {
+  TagVwadduWv => true, TagVwaddWv => true, TagVwsubuWv => true, TagVwsubWv => true,
+  _ => false
+}
+
+function vec_is_widen_wx(tag : Tag) -> bool = match tag {
+  TagVwadduWx => true, TagVwaddWx => true, TagVwsubuWx => true, TagVwsubWx => true,
+  _ => false
+}
+
+function vec_is_narrow_wv(tag : Tag) -> bool = match tag {
+  TagVnsrlWv => true, TagVnsraWv => true, TagVnclipuWv => true, TagVnclipWv => true,
+  _ => false
+}
+
+function vec_is_narrow_wx(tag : Tag) -> bool = match tag {
+  TagVnsrlWx => true, TagVnsraWx => true, TagVnclipuWx => true, TagVnclipWx => true,
+  _ => false
+}
+
+function vec_is_narrow_wi(tag : Tag) -> bool = match tag {
+  TagVnsrlWi => true, TagVnsraWi => true, TagVnclipuWi => true, TagVnclipWi => true,
+  _ => false
+}
+
+function vec_is_int_ext(tag : Tag) -> bool = match tag {
+  TagVzextVf2 => true, TagVsextVf2 => true,
+  TagVzextVf4 => true, TagVsextVf4 => true,
+  TagVzextVf8 => true, TagVsextVf8 => true,
+  _ => false
+}
+
+function vec_widen_elem(tag : Tag, a : bits(64), b : bits(64), d : bits(64),
+                        sew : int, sew2 : int) -> bits(64) = {
+  let au = vec_zext_elem(a, sew);
+  let bu = vec_zext_elem(b, sew);
+  let as_ = vec_sext_elem(a, sew);
+  let bs = vec_sext_elem(b, sew);
+  let a2u = vec_zext_elem(a, sew2);
+  let a2s = vec_sext_elem(a, sew2);
+  let raw : bits(64) = match tag {
+    TagVwadduVv => to_bits_truncate(64, au + bu),
+    TagVwadduVx => to_bits_truncate(64, au + bu),
+    TagVwaddVv  => to_bits_truncate(64, as_ + bs),
+    TagVwaddVx  => to_bits_truncate(64, as_ + bs),
+    TagVwsubuVv => to_bits_truncate(64, au - bu),
+    TagVwsubuVx => to_bits_truncate(64, au - bu),
+    TagVwsubVv  => to_bits_truncate(64, as_ - bs),
+    TagVwsubVx  => to_bits_truncate(64, as_ - bs),
+    TagVwadduWv => to_bits_truncate(64, a2u + bu),
+    TagVwadduWx => to_bits_truncate(64, a2u + bu),
+    TagVwaddWv  => to_bits_truncate(64, a2s + bs),
+    TagVwaddWx  => to_bits_truncate(64, a2s + bs),
+    TagVwsubuWv => to_bits_truncate(64, a2u - bu),
+    TagVwsubuWx => to_bits_truncate(64, a2u - bu),
+    TagVwsubWv  => to_bits_truncate(64, a2s - bs),
+    TagVwsubWx  => to_bits_truncate(64, a2s - bs),
+    TagVwmuluVv => to_bits_truncate(64, au * bu),
+    TagVwmuluVx => to_bits_truncate(64, au * bu),
+    TagVwmulVv  => to_bits_truncate(64, as_ * bs),
+    TagVwmulVx  => to_bits_truncate(64, as_ * bs),
+    TagVwmulsuVv => to_bits_truncate(64, as_ * bu),
+    TagVwmulsuVx => to_bits_truncate(64, as_ * bu),
+    TagVwmaccuVv => to_bits_truncate(64, bu * au) + d,
+    TagVwmaccuVx => to_bits_truncate(64, bu * au) + d,
+    TagVwmaccVv  => to_bits_truncate(64, bs * as_) + d,
+    TagVwmaccVx  => to_bits_truncate(64, bs * as_) + d,
+    TagVwmaccsuVv => to_bits_truncate(64, bs * au) + d,
+    TagVwmaccsuVx => to_bits_truncate(64, bs * au) + d,
+    TagVwmaccusVx => to_bits_truncate(64, bu * as_) + d,
+    _ => zeros()
+  };
+  vec_mask_sew(raw, sew2)
+}
+
+function vec_run_widen(tag : Tag, ops : VecComputeOperands, sew : int,
+                       vl_int : int, vlmax : int) -> bits(128) = {
+  let sew2 = sew * 2;
+  let num_elem_w : int = match sew2 { 16 => 8, 32 => 4, _ => 2 };
+  let is_wv = vec_is_widen_wv(tag);
+  let is_wx = vec_is_widen_wx(tag);
+  let is_wide_vs2 = is_wv | is_wx;
+  let is_vec_vs1 = vec_is_widen_vv(tag) | is_wv;
+  let k = unsigned(ops.uop_idx);
+  let half_off : int = (k % 2) * num_elem_w;
+  let base_g : int = k * num_elem_w;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  var out : bits(128) = zeros();
+  foreach (i from 0 to 7) {
+    if i < num_elem_w then {
+      let g = base_g + i;
+      let old_e = vec_get_elem128(ops.old_vd, i, sew2);
+      let elem_val : bits(64) =
+        if g >= lim then old_e
+        else {
+          let active = ops.vm | vec_bit128(ops.mask, g);
+          if not(active) then old_e
+          else {
+            let a = if is_wide_vs2 then vec_get_elem128(ops.vs2, i, sew2)
+                    else vec_get_elem128(ops.vs2, half_off + i, sew);
+            let b = if is_vec_vs1 then vec_get_elem128(ops.vs1, half_off + i, sew)
+                    else vec_mask_sew(ops.scalar, sew);
+            vec_widen_elem(tag, a, b, old_e, sew, sew2)
+          }
+        };
+      let sh = i * sew2;
+      out = out | (zero_extend(elem_val) << sh);
+    };
+  };
+  out
+}
+
+function vec_narrow_elem(tag : Tag, a : bits(64), b : bits(64), sew : int,
+                         sew2 : int, vxrm : bits(2)) -> (bits(64), bool) = {
+  let sh : int = match sew2 {
+    16 => unsigned(b[3..0]),
+    32 => unsigned(b[4..0]),
+    _ => unsigned(b[5..0])
+  };
+  let umax : int = match sew {
+    8 => 255,
+    16 => 65535,
+    _ => 4294967295
+  };
+  let smax : int = match sew {
+    8 => 127,
+    16 => 32767,
+    _ => 2147483647
+  };
+  let smin : int = match sew {
+    8 => -128,
+    16 => -32768,
+    _ => -2147483648
+  };
+  let is_srl = tag == TagVnsrlWv | tag == TagVnsrlWx | tag == TagVnsrlWi;
+  let is_sra = tag == TagVnsraWv | tag == TagVnsraWx | tag == TagVnsraWi;
+  let is_clipu = tag == TagVnclipuWv | tag == TagVnclipuWx | tag == TagVnclipuWi;
+  if is_srl then {
+    (vec_mask_sew(vec_srl_elem(a, sh, sew2), sew), false)
+  } else if is_sra then {
+    (vec_mask_sew(vec_sra_elem(a, sh, sew2), sew), false)
+  } else if is_clipu then {
+    let v : bits(128) = zero_extend(vec_mask_sew(a, sew2));
+    let r = vec_fixed_round_incr(v, sh, vxrm);
+    let shifted : int = vec_zext_elem(vec_srl_elem(a, sh, sew2), sew2) + r;
+    if shifted > umax then (to_bits_truncate(64, umax), true)
+    else (vec_mask_sew(to_bits_truncate(64, shifted), sew), false)
+  } else {
+    let v : bits(128) = zero_extend(vec_mask_sew(a, sew2));
+    let r = vec_fixed_round_incr(v, sh, vxrm);
+    let shifted : int = vec_sext_elem(vec_sra_elem(a, sh, sew2), sew2) + r;
+    if shifted > smax then (to_bits_truncate(64, smax), true)
+    else if shifted < smin then (vec_mask_sew(to_bits_truncate(64, smin), sew), true)
+    else (vec_mask_sew(to_bits_truncate(64, shifted), sew), false)
+  }
+}
+
+function vec_run_narrow(tag : Tag, ops : VecComputeOperands, sew : int,
+                        vl_int : int, vlmax : int, vxrm : bits(2)) -> (bits(128), bool) = {
+  let sew2 = sew * 2;
+  let num_elem_w : int = match sew2 { 16 => 8, 32 => 4, _ => 2 };
+  let is_wv = vec_is_narrow_wv(tag);
+  let is_wx = vec_is_narrow_wx(tag);
+  let k = unsigned(ops.uop_idx);
+  let half_off : int = (k % 2) * num_elem_w;
+  let base_g : int = k * num_elem_w;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  let elem_mask : bits(128) = match sew {
+    8 => zero_extend(0xFF : bits(8)),
+    16 => zero_extend(0xFFFF : bits(16)),
+    _ => zero_extend(0xFFFFFFFF : bits(32))
+  };
+  var out : bits(128) = ops.old_vd;
+  var any_sat : bool = false;
+  foreach (i from 0 to 7) {
+    if i < num_elem_w then {
+      let g = base_g + i;
+      if g < lim then {
+        let active = ops.vm | vec_bit128(ops.mask, g);
+        if active then {
+          let dst_i = half_off + i;
+          let a = vec_get_elem128(ops.vs2, i, sew2);
+          let b = if is_wv then vec_get_elem128(ops.vs1, dst_i, sew)
+                  else if is_wx then ops.scalar
+                  else ops.imm;
+          let (nv, sat) = vec_narrow_elem(tag, a, b, sew, sew2, vxrm);
+          if sat then any_sat = true;
+          let sh = dst_i * sew;
+          out = (out & ~(elem_mask << sh)) | (zero_extend(nv) << sh);
+        };
+      };
+    };
+  };
+  (out, any_sat)
+}
+
+function vec_run_ext(tag : Tag, ops : VecComputeOperands, sew : int,
+                     frac_pow : int, is_signed : bool,
+                     vl_int : int, vlmax : int) -> bits(128) = {
+  let sew_src : int = match frac_pow {
+    1 => if sew == 16 then 8 else if sew == 32 then 16 else 32,
+    2 => if sew == 32 then 8 else 16,
+    _ => 8
+  };
+  let num_elem : int = match sew { 16 => 8, 32 => 4, _ => 2 };
+  let k = unsigned(ops.uop_idx);
+  let sub : int = match frac_pow { 1 => k % 2, 2 => k % 4, _ => k % 8 };
+  let src_off : int = sub * num_elem;
+  let base_g : int = k * num_elem;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  var out : bits(128) = zeros();
+  foreach (i from 0 to 7) {
+    if i < num_elem then {
+      let g = base_g + i;
+      let old_e = vec_get_elem128(ops.old_vd, i, sew);
+      let elem_val : bits(64) =
+        if g >= lim then old_e
+        else {
+          let active = ops.vm | vec_bit128(ops.mask, g);
+          if not(active) then old_e
+          else {
+            let raw = vec_get_elem128(ops.vs2, src_off + i, sew_src);
+            let ext : bits(64) = if is_signed then to_bits_truncate(64, vec_sext_elem(raw, sew_src))
+                                 else raw;
+            vec_mask_sew(ext, sew)
+          }
+        };
+      let sh = i * sew;
+      out = out | (zero_extend(elem_val) << sh);
+    };
+  };
+  out
+}
+
 $[nova {"category" = "VEC_COMPUTE", "classes" = 303}]
 function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
                              ctx : SysState) -> VecComputeOutcome = {
@@ -3818,6 +4066,61 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
     let (out, sat) = vec_run_int_alu(tag, ops, sew, vl_int, vlmax, ctx.vcsr[vxrm]);
     let delta2 : SysState = if sat then { delta with vcsr = Mk_Vcsr(delta.vcsr.bits | 0b001) } else delta;
     OkVecCompute(struct { result = out, flags = zeros(), delta = delta2 })
+  } else if vec_is_widen_vv(tag) | vec_is_widen_vx(tag) | vec_is_widen_wv(tag) | vec_is_widen_wx(tag) then {
+    if sew >= 64 | lmul_pow >= 3 then return ErrVecCompute(IllegalInst());
+    let vd_b = ops.word[11..7];
+    let vs1_b = ops.word[19..15];
+    let vs2_b = ops.word[24..20];
+    let vd_i = unsigned(vd_b);
+    let regs2 : int = match lmul_pow + 1 { 1 => 2, 2 => 4, 3 => 8, _ => 1 };
+    let is_wide_vs2 = vec_is_widen_wv(tag) | vec_is_widen_wx(tag);
+    let has_vs1 = vec_is_widen_vv(tag) | vec_is_widen_wv(tag);
+    let vs2_regs : int = if is_wide_vs2 then regs2 else regs;
+    if not(vec_reg_aligned(vd_b, regs2))
+       | not(vec_reg_aligned(vs2_b, vs2_regs))
+       | (has_vs1 & not(vec_reg_aligned(vs1_b, regs)))
+       | (not(ops.vm) & (vd_i == 0))
+    then return ErrVecCompute(IllegalInst());
+    let out = vec_run_widen(tag, ops, sew, vl_int, vlmax);
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+  } else if vec_is_narrow_wv(tag) | vec_is_narrow_wx(tag) | vec_is_narrow_wi(tag) then {
+    if sew >= 64 | lmul_pow >= 3 then return ErrVecCompute(IllegalInst());
+    let vd_b = ops.word[11..7];
+    let vs1_b = ops.word[19..15];
+    let vs2_b = ops.word[24..20];
+    let vd_i = unsigned(vd_b);
+    let regs2 : int = match lmul_pow + 1 { 1 => 2, 2 => 4, 3 => 8, _ => 1 };
+    let has_vs1 = vec_is_narrow_wv(tag);
+    if not(vec_reg_aligned(vd_b, regs))
+       | not(vec_reg_aligned(vs2_b, regs2))
+       | (has_vs1 & not(vec_reg_aligned(vs1_b, regs)))
+       | (not(ops.vm) & (vd_i == 0))
+    then return ErrVecCompute(IllegalInst());
+    let (out, sat) = vec_run_narrow(tag, ops, sew, vl_int, vlmax, ctx.vcsr[vxrm]);
+    let delta2 : SysState = if sat then { delta with vcsr = Mk_Vcsr(delta.vcsr.bits | 0b001) } else delta;
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta2 })
+  } else if vec_is_int_ext(tag) then {
+    let frac_pow : int = match tag {
+      TagVzextVf2 => 1, TagVsextVf2 => 1,
+      TagVzextVf4 => 2, TagVsextVf4 => 2,
+      _ => 3
+    };
+    let is_signed = tag == TagVsextVf2 | tag == TagVsextVf4 | tag == TagVsextVf8;
+    let sew_src_ok = (frac_pow == 1 & sew >= 16)
+                   | (frac_pow == 2 & sew >= 32)
+                   | (frac_pow == 3 & sew >= 64);
+    let lmul_src_pow = lmul_pow - frac_pow;
+    if not(sew_src_ok) | lmul_src_pow < -3 then return ErrVecCompute(IllegalInst());
+    let vd_b = ops.word[11..7];
+    let vs2_b = ops.word[24..20];
+    let vd_i = unsigned(vd_b);
+    let src_regs : int = match lmul_src_pow { 1 => 2, 2 => 4, 3 => 8, _ => 1 };
+    if not(vec_reg_aligned(vd_b, regs))
+       | not(vec_reg_aligned(vs2_b, src_regs))
+       | (not(ops.vm) & (vd_i == 0))
+    then return ErrVecCompute(IllegalInst());
+    let out = vec_run_ext(tag, ops, sew, frac_pow, is_signed, vl_int, vlmax);
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
   } else {
     internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")
   }

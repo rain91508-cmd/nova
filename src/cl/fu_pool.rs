@@ -270,7 +270,9 @@ pub mod pure {
         // Core category execution (use Sail-generated phased ISA when mach_inst != 0).
         let mut isa_handled = false;
         if !fault_detect && inst.mach_inst != 0 {
-            let dec = crate::isa::pure::decode_snapshot(inst.mach_inst, 1, true, crate::isa::pure::default_enables(1, true));
+            let mut en_dec = crate::isa::pure::default_enables(1, true);
+            en_dec.sew = 32;
+            let dec = crate::isa::pure::decode_snapshot(inst.mach_inst, 1, true, en_dec);
             if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
                 match dec.category {
                     crate::isa::pure::Category::CatIntAluRr => {
