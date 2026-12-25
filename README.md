@@ -42,7 +42,7 @@ ISA phased layer, by phase (gate reports in `docs/sail-p*-gate.md`):
   distinct encoding, delta 0). Zvbb/Zvbc partially restored from
   the Sail pin: `vandn`/`vwsll`/`vclmul`/`vclmulh` (9 tags) decode
   and plan as vector stubs; the rest of vector crypto stays
-  pruned and decodes illegal. See `docs/sail-p5-gate.md`.
+  pruned and decodes illegal. See `docs/records/audit_2026-12-23-sail-p5-gate.md`.
 
 CL model: `storage_manager` is converted and tested; further blocks
 convert one at a time.
@@ -64,7 +64,7 @@ convert one at a time.
   the regen / byte-identity scripts.
 - `tests/` — block-level tests, one file per converted block, plus
   ISA compute/decode/vector tests and harnesses.
-- `docs/` — phase gate reports, design records, and the Sail ISA integration & single-source `sail.json` tracker (`docs/sail-isa-integration.md`).
+- `docs/` — phase gate reports, design records, and the Sail ISA integration & single-source `sail.json` tracker (`docs/records/audit_2026-12-25-sail-isa-integration.md`).
 
 ## Build and test
 

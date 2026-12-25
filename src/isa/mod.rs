@@ -60,7 +60,7 @@
 //! owner effect (no Sail clause). `enable_zcd=false` selects
 //! the cm.* world in the shared c.fsdsp space. Pyisa
 //! `sinval_vvma` is Sail SINVAL_VMA (no distinct encoding).
-//! See docs/sail-p5-gate.md.
+//! See docs/records/audit_2026-12-23-sail-p5-gate.md.
 //!
 //! Operand shapes mirror the pyisa phase dataclasses plus documented
 //! additions: `word` (encoding word), `zca_enabled` on control

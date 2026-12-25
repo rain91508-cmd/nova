@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-12-23
+topic: sail-p4-gate
+queue-id: none
+blocks: []
+supersedes: []
+---
+
 # Sail route P4-lite gate report (vector interface stubs)
 
 Status: P4-lite complete, all gates green, uncommitted for

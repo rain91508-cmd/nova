@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-12-23
+topic: sail-p5-gate
+queue-id: none
+blocks: []
+supersedes: []
+---
+
 # Sail route P5 gate report (scalar fringe + Zvbb/Zvbc + lint + CI)
 
 Status: complete, all gates green, uncommitted for review.

@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-12-23
+topic: sail-p3-gate
+queue-id: none
+blocks: []
+supersedes: []
+---
+
 # Sail route P3 gate report (scalar FP F/D/Zfh/Zfa)
 
 Status: P3 complete, all gates green (genuine mismatches 0),

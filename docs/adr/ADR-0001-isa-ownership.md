@@ -106,7 +106,7 @@ nova/
     isa_compute.rs         per-class compute differential vs golden vectors
     isa_vectors/           checked-in golden vectors captured from the oracle
   docs/
-    isa-ownership.md       this plan; provenance and divergence record
+    ADR-0001-isa-ownership.md  this plan; provenance and divergence record
 ```
 
 Justification, per directory:

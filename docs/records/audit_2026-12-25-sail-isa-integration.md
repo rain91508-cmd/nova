@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-12-25
+topic: sail-isa-integration
+queue-id: none
+blocks: []
+supersedes: []
+---
+
 # Sail ISA Integration & Single-Source Config Plan
 
 Status: **Pass 1 Complete** (7/7 `riscv-tests` lockstep `--cosim` Green against upstream `sail_riscv_sim 0.16`; Ratchet driver check clean; Pass 2 tracked below).

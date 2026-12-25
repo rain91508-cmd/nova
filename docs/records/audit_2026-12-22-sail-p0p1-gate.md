@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-12-22
+topic: sail-p0p1-gate
+queue-id: none
+blocks: []
+supersedes: []
+---
+
 # Sail route P0+P1 decision gate report
 
 Status: P0 and P1 complete, all gates green, uncommitted for review.

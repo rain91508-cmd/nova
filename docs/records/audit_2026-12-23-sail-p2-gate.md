@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-12-23
+topic: sail-p2-gate
+queue-id: none
+blocks: []
+supersedes: []
+---
+
 # Sail route P2 gate report (LSU/AMO/CSR/system)
 
 Status: P2 complete, all gates green (genuine mismatches 0),
