@@ -242,7 +242,7 @@ fn vec_compute_stub_panics() {
     c.mstatus.bits = 0x200; // mstatus.VS = Initial
     c.vtype.bits = 0x10; // e32, m1
     c.vl = 4;
-    let _ = compute_vec_compute(Tag::TagVfwaddVv, compute_ops(), c);
+    let _ = compute_vec_compute(Tag::TagVandnVv, compute_ops(), c);
 }
 
 #[test]

@@ -16,8 +16,8 @@ use crate::cl::types::{
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 pub const GLOBAL_IQ_SLOTS: usize = 64;
-pub const MAX_PENDING_ADD_CONSUMERS: usize = MAX_WIDTH * MAX_SRC_REGS;
-pub const MAX_PENDING_INC_SRC: usize = MAX_WIDTH * MAX_SRC_REGS;
+pub const MAX_PENDING_ADD_CONSUMERS: usize = MAX_WIDTH * (MAX_SRC_REGS + 2);
+pub const MAX_PENDING_INC_SRC: usize = MAX_WIDTH * (MAX_SRC_REGS + 2);
 pub const MAX_PENDING_FU_OPS: usize = ISSUE_WIDTH;
 pub const MAX_PENDING_WAKEUPS: usize = ISSUE_WIDTH * 5;
 

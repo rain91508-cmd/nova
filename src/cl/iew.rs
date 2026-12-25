@@ -359,7 +359,7 @@ pub struct IEWAdapterCL {
 
     // Purely forward Dispatch -> IQ dep path (acyclic, vis = bypass).
     #[pending(vis = bypass)]
-    pending_iq_dep: PendingBatch<IQDepReq, 16>,
+    pending_iq_dep: PendingBatch<IQDepReq, 48>,
 
     // Registered incoming batches (NO vis = bypass -> breaks all §5 cycles).
     #[pending]

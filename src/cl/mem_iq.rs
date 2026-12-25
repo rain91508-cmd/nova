@@ -16,8 +16,8 @@ use crate::cl::types::{
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 pub const MEM_GLOBAL_IQ_SLOTS: usize = 64;
-pub const MEM_MAX_PENDING_ADD_CONSUMERS: usize = MAX_WIDTH * MAX_SRC_REGS;
-pub const MEM_MAX_PENDING_INC_SRC: usize = MAX_WIDTH * MAX_SRC_REGS;
+pub const MEM_MAX_PENDING_ADD_CONSUMERS: usize = MAX_WIDTH * (MAX_SRC_REGS + 2);
+pub const MEM_MAX_PENDING_INC_SRC: usize = MAX_WIDTH * (MAX_SRC_REGS + 2);
 pub const MEM_MAX_PENDING_COMPLETIONS: usize = IQ_SIZE_MEM;
 pub const MEM_MAX_PENDING_WAKEUPS: usize = MAX_WIDTH * 2;
 

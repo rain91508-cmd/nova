@@ -1469,7 +1469,28 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVwmaccuVx
                             | crate::isa::pure::Tag::TagVwmaccVx
                             | crate::isa::pure::Tag::TagVwmaccsuVx
-                            | crate::isa::pure::Tag::TagVwmaccusVx => 2,
+                            | crate::isa::pure::Tag::TagVwmaccusVx
+                            | crate::isa::pure::Tag::TagVfwaddVv
+                            | crate::isa::pure::Tag::TagVfwsubVv
+                            | crate::isa::pure::Tag::TagVfwmulVv
+                            | crate::isa::pure::Tag::TagVfwmaccVv
+                            | crate::isa::pure::Tag::TagVfwnmaccVv
+                            | crate::isa::pure::Tag::TagVfwmsacVv
+                            | crate::isa::pure::Tag::TagVfwnmsacVv
+                            | crate::isa::pure::Tag::TagVfwaddVf
+                            | crate::isa::pure::Tag::TagVfwsubVf
+                            | crate::isa::pure::Tag::TagVfwmulVf
+                            | crate::isa::pure::Tag::TagVfwmaccVf
+                            | crate::isa::pure::Tag::TagVfwnmaccVf
+                            | crate::isa::pure::Tag::TagVfwmsacVf
+                            | crate::isa::pure::Tag::TagVfwnmsacVf
+                            | crate::isa::pure::Tag::TagVfwcvtXuFV
+                            | crate::isa::pure::Tag::TagVfwcvtXFV
+                            | crate::isa::pure::Tag::TagVfwcvtFXuV
+                            | crate::isa::pure::Tag::TagVfwcvtFXV
+                            | crate::isa::pure::Tag::TagVfwcvtFFV
+                            | crate::isa::pure::Tag::TagVfwcvtRtzXuFV
+                            | crate::isa::pure::Tag::TagVfwcvtRtzXFV => 2,
                             crate::isa::pure::Tag::TagVwadduWv
                             | crate::isa::pure::Tag::TagVwaddWv
                             | crate::isa::pure::Tag::TagVwsubuWv
@@ -1477,7 +1498,11 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVwadduWx
                             | crate::isa::pure::Tag::TagVwaddWx
                             | crate::isa::pure::Tag::TagVwsubuWx
-                            | crate::isa::pure::Tag::TagVwsubWx => 3,
+                            | crate::isa::pure::Tag::TagVwsubWx
+                            | crate::isa::pure::Tag::TagVfwaddWv
+                            | crate::isa::pure::Tag::TagVfwsubWv
+                            | crate::isa::pure::Tag::TagVfwaddWf
+                            | crate::isa::pure::Tag::TagVfwsubWf => 3,
                             crate::isa::pure::Tag::TagVnsrlWv
                             | crate::isa::pure::Tag::TagVnsraWv
                             | crate::isa::pure::Tag::TagVnclipuWv
@@ -1489,7 +1514,15 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVnsrlWi
                             | crate::isa::pure::Tag::TagVnsraWi
                             | crate::isa::pure::Tag::TagVnclipuWi
-                            | crate::isa::pure::Tag::TagVnclipWi => 4,
+                            | crate::isa::pure::Tag::TagVnclipWi
+                            | crate::isa::pure::Tag::TagVfncvtXuFV
+                            | crate::isa::pure::Tag::TagVfncvtXFV
+                            | crate::isa::pure::Tag::TagVfncvtFXuV
+                            | crate::isa::pure::Tag::TagVfncvtFXV
+                            | crate::isa::pure::Tag::TagVfncvtFFV
+                            | crate::isa::pure::Tag::TagVfncvtRodFFV
+                            | crate::isa::pure::Tag::TagVfncvtRtzXuFV
+                            | crate::isa::pure::Tag::TagVfncvtRtzXFV => 4,
                             crate::isa::pure::Tag::TagVzextVf2
                             | crate::isa::pure::Tag::TagVsextVf2 => 5,
                             crate::isa::pure::Tag::TagVzextVf4
@@ -1505,7 +1538,13 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVredmaxuVs
                             | crate::isa::pure::Tag::TagVredmaxVs
                             | crate::isa::pure::Tag::TagVwredsumuVs
-                            | crate::isa::pure::Tag::TagVwredsumVs => 8,
+                            | crate::isa::pure::Tag::TagVwredsumVs
+                            | crate::isa::pure::Tag::TagVfredosumVs
+                            | crate::isa::pure::Tag::TagVfredusumVs
+                            | crate::isa::pure::Tag::TagVfredmaxVs
+                            | crate::isa::pure::Tag::TagVfredminVs
+                            | crate::isa::pure::Tag::TagVfwredosumVs
+                            | crate::isa::pure::Tag::TagVfwredusumVs => 8,
                             crate::isa::pure::Tag::TagViotaM => 9,
                             crate::isa::pure::Tag::TagVmandMm
                             | crate::isa::pure::Tag::TagVmnandMm
@@ -1582,7 +1621,10 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             let s_off: usize = if cur_split_mode == 2 {
                                 k >> 1
                             } else if cur_split_mode == 3 || cur_split_mode == 4 {
-                                if dr_inst.num_srcs == 2 && si == 0 {
+                                if si == 0
+                                    && dr_inst.num_srcs >= 2
+                                    && dr_inst.flat_src_reg[1].reg_class == crate::cl::types::REG_CLASS_VEC
+                                {
                                     k >> 1
                                 } else {
                                     k

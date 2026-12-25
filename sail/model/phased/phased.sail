@@ -4656,6 +4656,368 @@ function vec_run_fp_base(tag : Tag, ops : VecComputeOperands, sew : int,
   }
 }
 
+function vec_is_fp_widen_vv(tag : Tag) -> bool = match tag {
+  TagVfwaddVv => true, TagVfwsubVv => true, TagVfwmulVv => true,
+  TagVfwmaccVv => true, TagVfwnmaccVv => true, TagVfwmsacVv => true, TagVfwnmsacVv => true,
+  _ => false
+}
+
+function vec_is_fp_widen_vf(tag : Tag) -> bool = match tag {
+  TagVfwaddVf => true, TagVfwsubVf => true, TagVfwmulVf => true,
+  TagVfwmaccVf => true, TagVfwnmaccVf => true, TagVfwmsacVf => true, TagVfwnmsacVf => true,
+  _ => false
+}
+
+function vec_is_fp_widen_wv(tag : Tag) -> bool = match tag {
+  TagVfwaddWv => true, TagVfwsubWv => true, _ => false
+}
+
+function vec_is_fp_widen_wf(tag : Tag) -> bool = match tag {
+  TagVfwaddWf => true, TagVfwsubWf => true, _ => false
+}
+
+function vec_is_fp_cvt_single(tag : Tag) -> bool = match tag {
+  TagVfcvtXuFV => true, TagVfcvtXFV => true, TagVfcvtFXuV => true, TagVfcvtFXV => true,
+  TagVfcvtRtzXuFV => true, TagVfcvtRtzXFV => true,
+  _ => false
+}
+
+function vec_is_fp_cvt_widen(tag : Tag) -> bool = match tag {
+  TagVfwcvtXuFV => true, TagVfwcvtXFV => true, TagVfwcvtFXuV => true, TagVfwcvtFXV => true,
+  TagVfwcvtFFV => true, TagVfwcvtRtzXuFV => true, TagVfwcvtRtzXFV => true,
+  _ => false
+}
+
+function vec_is_fp_cvt_narrow(tag : Tag) -> bool = match tag {
+  TagVfncvtXuFV => true, TagVfncvtXFV => true, TagVfncvtFXuV => true, TagVfncvtFXV => true,
+  TagVfncvtFFV => true, TagVfncvtRodFFV => true, TagVfncvtRtzXuFV => true, TagVfncvtRtzXFV => true,
+  _ => false
+}
+
+function vec_is_fp_red(tag : Tag) -> bool = match tag {
+  TagVfredosumVs => true, TagVfredusumVs => true, TagVfredmaxVs => true, TagVfredminVs => true,
+  TagVfwredosumVs => true, TagVfwredusumVs => true,
+  _ => false
+}
+
+function vec_fp_widen_val(x : bits(64), sew : int, rm : bits(3)) -> (bits(5), bits(64)) = {
+  if sew == 16 then {
+    let (fl, r) = riscv_f16ToF32(rm, x[15..0]);
+    (fl, zero_extend(r))
+  } else {
+    riscv_f32ToF64(rm, x[31..0])
+  }
+}
+
+function vec_fp_widen_elem(tag : Tag, a : bits(64), b : bits(64), d : bits(64),
+                           sew : int, sew2 : int, rm : bits(3)) -> (bits(5), bits(64)) = {
+  let is_wide_a = vec_is_fp_widen_wv(tag) | vec_is_fp_widen_wf(tag);
+  let (fl_a, aw) : (bits(5), bits(64)) = if is_wide_a then (zeros(), a) else vec_fp_widen_val(a, sew, rm);
+  let (fl_b, bw) : (bits(5), bits(64)) = vec_fp_widen_val(b, sew, rm);
+  let is_add = tag == TagVfwaddVv | tag == TagVfwaddVf | tag == TagVfwaddWv | tag == TagVfwaddWf;
+  let is_sub = tag == TagVfwsubVv | tag == TagVfwsubVf | tag == TagVfwsubWv | tag == TagVfwsubWf;
+  let is_mul = tag == TagVfwmulVv | tag == TagVfwmulVf;
+  let (fl_op, r) : (bits(5), bits(64)) =
+    if is_add then {
+      if sew2 == 32 then { let (f, v) = riscv_f32Add(rm, aw[31..0], bw[31..0]); (f, zero_extend(v)) }
+      else riscv_f64Add(rm, aw, bw)
+    } else if is_sub then {
+      if sew2 == 32 then { let (f, v) = riscv_f32Sub(rm, aw[31..0], bw[31..0]); (f, zero_extend(v)) }
+      else riscv_f64Sub(rm, aw, bw)
+    } else if is_mul then {
+      if sew2 == 32 then { let (f, v) = riscv_f32Mul(rm, aw[31..0], bw[31..0]); (f, zero_extend(v)) }
+      else riscv_f64Mul(rm, aw, bw)
+    } else {
+      let neg_p = tag == TagVfwnmaccVv | tag == TagVfwnmsacVv | tag == TagVfwnmaccVf | tag == TagVfwnmsacVf;
+      let neg_a = tag == TagVfwnmaccVv | tag == TagVfwmsacVv | tag == TagVfwnmaccVf | tag == TagVfwmsacVf;
+      let p1 = if neg_p then vec_fp_neg(bw, sew2) else bw;
+      let p3 = if neg_a then vec_fp_neg(d, sew2) else d;
+      if sew2 == 32 then { let (f, v) = riscv_f32MulAdd(rm, p1[31..0], aw[31..0], p3[31..0]); (f, zero_extend(v)) }
+      else riscv_f64MulAdd(rm, p1, aw, p3)
+    };
+  (fl_a | fl_b | fl_op, vec_mask_sew(r, sew2))
+}
+
+function vec_run_fp_widen(tag : Tag, ops : VecComputeOperands, sew : int,
+                          vl_int : int, vlmax : int, rm : bits(3)) -> (bits(5), bits(128)) = {
+  let sew2 = sew * 2;
+  let num_elem_w : int = match sew2 { 32 => 4, _ => 2 };
+  let is_wv = vec_is_fp_widen_wv(tag);
+  let is_wf = vec_is_fp_widen_wf(tag);
+  let is_wide_vs2 = is_wv | is_wf;
+  let is_vec_vs1 = vec_is_fp_widen_vv(tag) | is_wv;
+  let fs_e = vec_fp_unbox_scalar(ops.fscalar, sew);
+  let k = unsigned(ops.uop_idx);
+  let half_off : int = (k % 2) * num_elem_w;
+  let base_g : int = k * num_elem_w;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  var fflags_acc : bits(5) = zeros();
+  var out : bits(128) = zeros();
+  foreach (i from 0 to 3) {
+    if i < num_elem_w then {
+      let g = base_g + i;
+      let old_e = vec_get_elem128(ops.old_vd, i, sew2);
+      let elem_val : bits(64) =
+        if g >= lim then old_e
+        else if not(ops.vm | vec_bit128(ops.mask, g)) then old_e
+        else {
+          let a = if is_wide_vs2 then vec_get_elem128(ops.vs2, i, sew2)
+                  else vec_get_elem128(ops.vs2, half_off + i, sew);
+          let b = if is_vec_vs1 then vec_get_elem128(ops.vs1, half_off + i, sew)
+                  else fs_e;
+          let (fl, r) = vec_fp_widen_elem(tag, a, b, old_e, sew, sew2, rm);
+          fflags_acc = fflags_acc | fl;
+          r
+        };
+      let sh = i * sew2;
+      out = out | (zero_extend(elem_val) << sh);
+    };
+  };
+  (fflags_acc, out)
+}
+
+function vec_sat_i16_from_i32(fl : bits(5), x : bits(32)) -> (bits(5), bits(64)) = {
+  let s = signed(x);
+  if s > 32767 then (0b10000, 0x0000000000007FFF)
+  else if s < -32768 then (0b10000, 0x0000000000008000)
+  else (fl, zero_extend(x[15..0]))
+}
+
+function vec_sat_u16_from_u32(fl : bits(5), x : bits(32)) -> (bits(5), bits(64)) = {
+  if unsigned(x) > 65535 then (0b10000, 0x000000000000FFFF)
+  else (fl, zero_extend(x[15..0]))
+}
+
+function vec_sat_i8_from_i32(fl : bits(5), x : bits(32)) -> (bits(5), bits(64)) = {
+  let s = signed(x);
+  if s > 127 then (0b10000, 0x000000000000007F)
+  else if s < -128 then (0b10000, 0x0000000000000080)
+  else (fl, zero_extend(x[7..0]))
+}
+
+function vec_sat_u8_from_u32(fl : bits(5), x : bits(32)) -> (bits(5), bits(64)) = {
+  if unsigned(x) > 255 then (0b10000, 0x00000000000000FF)
+  else (fl, zero_extend(x[7..0]))
+}
+
+function vec_fp_cvt_single_elem(tag : Tag, a : bits(64), sew : int,
+                                rm : bits(3)) -> (bits(5), bits(64)) = {
+  let r_mode : bits(3) = if tag == TagVfcvtRtzXuFV | tag == TagVfcvtRtzXFV then 0b001 else rm;
+  let is_xu_f = tag == TagVfcvtXuFV | tag == TagVfcvtRtzXuFV;
+  let is_x_f = tag == TagVfcvtXFV | tag == TagVfcvtRtzXFV;
+  let is_f_xu = tag == TagVfcvtFXuV;
+  if sew == 16 then {
+    if is_xu_f then { let (fl, r) = riscv_f16ToUi32(r_mode, a[15..0]); vec_sat_u16_from_u32(fl, r) }
+    else if is_x_f then { let (fl, r) = riscv_f16ToI32(r_mode, a[15..0]); vec_sat_i16_from_i32(fl, r) }
+    else if is_f_xu then { let (fl, r) = riscv_ui32ToF16(rm, zero_extend(a[15..0])); (fl, zero_extend(r)) }
+    else { let (fl, r) = riscv_i32ToF16(rm, sign_extend(a[15..0])); (fl, zero_extend(r)) }
+  } else if sew == 32 then {
+    if is_xu_f then { let (fl, r) = riscv_f32ToUi32(r_mode, a[31..0]); (fl, zero_extend(r)) }
+    else if is_x_f then { let (fl, r) = riscv_f32ToI32(r_mode, a[31..0]); (fl, zero_extend(r)) }
+    else if is_f_xu then { let (fl, r) = riscv_ui32ToF32(rm, a[31..0]); (fl, zero_extend(r)) }
+    else { let (fl, r) = riscv_i32ToF32(rm, a[31..0]); (fl, zero_extend(r)) }
+  } else {
+    if is_xu_f then riscv_f64ToUi64(r_mode, a)
+    else if is_x_f then riscv_f64ToI64(r_mode, a)
+    else if is_f_xu then riscv_ui64ToF64(rm, a)
+    else riscv_i64ToF64(rm, a)
+  }
+}
+
+function vec_run_fp_cvt_single(tag : Tag, ops : VecComputeOperands, sew : int,
+                               vl_int : int, vlmax : int, rm : bits(3)) -> (bits(5), bits(128)) = {
+  let num_elem : int = match sew { 16 => 8, 32 => 4, _ => 2 };
+  let base_g : int = unsigned(ops.uop_idx) * num_elem;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  var fflags_acc : bits(5) = zeros();
+  var out : bits(128) = zeros();
+  foreach (i from 0 to 7) {
+    if i < num_elem then {
+      let g = base_g + i;
+      let old_e = vec_get_elem128(ops.old_vd, i, sew);
+      let elem_val : bits(64) =
+        if g >= lim then old_e
+        else if not(ops.vm | vec_bit128(ops.mask, g)) then old_e
+        else {
+          let a = vec_get_elem128(ops.vs2, i, sew);
+          let (fl, r) = vec_fp_cvt_single_elem(tag, a, sew, rm);
+          fflags_acc = fflags_acc | fl;
+          vec_mask_sew(r, sew)
+        };
+      let sh = i * sew;
+      out = out | (zero_extend(elem_val) << sh);
+    };
+  };
+  (fflags_acc, out)
+}
+
+function vec_fp_cvt_widen_elem(tag : Tag, a : bits(64), sew : int,
+                               rm : bits(3)) -> (bits(5), bits(64)) = {
+  let r_mode : bits(3) = if tag == TagVfwcvtRtzXuFV | tag == TagVfwcvtRtzXFV then 0b001 else rm;
+  let is_xu_f = tag == TagVfwcvtXuFV | tag == TagVfwcvtRtzXuFV;
+  let is_x_f = tag == TagVfwcvtXFV | tag == TagVfwcvtRtzXFV;
+  let is_f_xu = tag == TagVfwcvtFXuV;
+  let is_f_x = tag == TagVfwcvtFXV;
+  if is_xu_f then {
+    if sew == 16 then { let (fl, r) = riscv_f16ToUi32(r_mode, a[15..0]); (fl, zero_extend(r)) }
+    else riscv_f32ToUi64(r_mode, a[31..0])
+  } else if is_x_f then {
+    if sew == 16 then { let (fl, r) = riscv_f16ToI32(r_mode, a[15..0]); (fl, zero_extend(r)) }
+    else riscv_f32ToI64(r_mode, a[31..0])
+  } else if is_f_xu then {
+    if sew == 8 then { let (fl, r) = riscv_ui32ToF16(rm, zero_extend(a[7..0])); (fl, zero_extend(r)) }
+    else if sew == 16 then { let (fl, r) = riscv_ui32ToF32(rm, zero_extend(a[15..0])); (fl, zero_extend(r)) }
+    else riscv_ui32ToF64(rm, a[31..0])
+  } else if is_f_x then {
+    if sew == 8 then { let (fl, r) = riscv_i32ToF16(rm, sign_extend(a[7..0])); (fl, zero_extend(r)) }
+    else if sew == 16 then { let (fl, r) = riscv_i32ToF32(rm, sign_extend(a[15..0])); (fl, zero_extend(r)) }
+    else riscv_i32ToF64(rm, a[31..0])
+  } else {
+    if sew == 16 then { let (fl, r) = riscv_f16ToF32(rm, a[15..0]); (fl, zero_extend(r)) }
+    else riscv_f32ToF64(rm, a[31..0])
+  }
+}
+
+function vec_run_fp_cvt_widen(tag : Tag, ops : VecComputeOperands, sew : int,
+                              vl_int : int, vlmax : int, rm : bits(3)) -> (bits(5), bits(128)) = {
+  let sew2 = sew * 2;
+  let num_elem_w : int = match sew2 { 16 => 8, 32 => 4, _ => 2 };
+  let k = unsigned(ops.uop_idx);
+  let half_off : int = (k % 2) * num_elem_w;
+  let base_g : int = k * num_elem_w;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  var fflags_acc : bits(5) = zeros();
+  var out : bits(128) = zeros();
+  foreach (i from 0 to 7) {
+    if i < num_elem_w then {
+      let g = base_g + i;
+      let old_e = vec_get_elem128(ops.old_vd, i, sew2);
+      let elem_val : bits(64) =
+        if g >= lim then old_e
+        else if not(ops.vm | vec_bit128(ops.mask, g)) then old_e
+        else {
+          let a = vec_get_elem128(ops.vs2, half_off + i, sew);
+          let (fl, r) = vec_fp_cvt_widen_elem(tag, a, sew, rm);
+          fflags_acc = fflags_acc | fl;
+          vec_mask_sew(r, sew2)
+        };
+      let sh = i * sew2;
+      out = out | (zero_extend(elem_val) << sh);
+    };
+  };
+  (fflags_acc, out)
+}
+
+function vec_fp_cvt_narrow_elem(tag : Tag, a : bits(64), sew : int,
+                                rm : bits(3)) -> (bits(5), bits(64)) = {
+  let r_mode : bits(3) = if tag == TagVfncvtRtzXuFV | tag == TagVfncvtRtzXFV then 0b001 else rm;
+  let is_xu_f = tag == TagVfncvtXuFV | tag == TagVfncvtRtzXuFV;
+  let is_x_f = tag == TagVfncvtXFV | tag == TagVfncvtRtzXFV;
+  let is_f_xu = tag == TagVfncvtFXuV;
+  let is_f_x = tag == TagVfncvtFXV;
+  let is_rod = tag == TagVfncvtRodFFV;
+  if is_xu_f then {
+    if sew == 8 then { let (fl, r) = riscv_f16ToUi32(r_mode, a[15..0]); vec_sat_u8_from_u32(fl, r) }
+    else if sew == 16 then { let (fl, r) = riscv_f32ToUi32(r_mode, a[31..0]); vec_sat_u16_from_u32(fl, r) }
+    else { let (fl, r) = riscv_f64ToUi32(r_mode, a); (fl, zero_extend(r)) }
+  } else if is_x_f then {
+    if sew == 8 then { let (fl, r) = riscv_f16ToI32(r_mode, a[15..0]); vec_sat_i8_from_i32(fl, r) }
+    else if sew == 16 then { let (fl, r) = riscv_f32ToI32(r_mode, a[31..0]); vec_sat_i16_from_i32(fl, r) }
+    else { let (fl, r) = riscv_f64ToI32(r_mode, a); (fl, zero_extend(r)) }
+  } else if is_f_xu then {
+    if sew == 16 then { let (fl, r) = riscv_ui32ToF16(rm, a[31..0]); (fl, zero_extend(r)) }
+    else { let (fl, r) = riscv_ui64ToF32(rm, a); (fl, zero_extend(r)) }
+  } else if is_f_x then {
+    if sew == 16 then { let (fl, r) = riscv_i32ToF16(rm, a[31..0]); (fl, zero_extend(r)) }
+    else { let (fl, r) = riscv_i64ToF32(rm, a); (fl, zero_extend(r)) }
+  } else {
+    let ff_rm : bits(3) = if is_rod then 0b110 else rm;
+    if sew == 16 then { let (fl, r) = riscv_f32ToF16(ff_rm, a[31..0]); (fl, zero_extend(r)) }
+    else { let (fl, r) = riscv_f64ToF32(ff_rm, a); (fl, zero_extend(r)) }
+  }
+}
+
+function vec_run_fp_cvt_narrow(tag : Tag, ops : VecComputeOperands, sew : int,
+                               vl_int : int, vlmax : int, rm : bits(3)) -> (bits(5), bits(128)) = {
+  let sew2 = sew * 2;
+  let num_elem_w : int = match sew2 { 16 => 8, 32 => 4, _ => 2 };
+  let k = unsigned(ops.uop_idx);
+  let half_off : int = (k % 2) * num_elem_w;
+  let base_g : int = k * num_elem_w;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  let elem_mask : bits(128) = match sew {
+    8  => zero_extend(0xFF : bits(8)),
+    16 => zero_extend(0xFFFF : bits(16)),
+    _  => zero_extend(0xFFFFFFFF : bits(32))
+  };
+  var fflags_acc : bits(5) = zeros();
+  var out : bits(128) = ops.old_vd;
+  foreach (i from 0 to 7) {
+    if i < num_elem_w then {
+      let g = base_g + i;
+      if g < lim & (ops.vm | vec_bit128(ops.mask, g)) then {
+        let dst_i = half_off + i;
+        let a = vec_get_elem128(ops.vs2, i, sew2);
+        let (fl, nv) = vec_fp_cvt_narrow_elem(tag, a, sew, rm);
+        fflags_acc = fflags_acc | fl;
+        let sh = dst_i * sew;
+        out = (out & ~(elem_mask << sh)) | (zero_extend(vec_mask_sew(nv, sew)) << sh);
+      };
+    };
+  };
+  (fflags_acc, out)
+}
+
+function vec_run_fp_red(tag : Tag, ops : VecComputeOperands, sew : int,
+                        vl_int : int, vlmax : int, rm : bits(3)) -> (bits(5), bits(128)) = {
+  if vl_int == 0 then return (zeros(), ops.old_vd);
+  let is_wide = tag == TagVfwredosumVs | tag == TagVfwredusumVs;
+  let acc_sew : int = if is_wide then sew * 2 else sew;
+  let num_elem : int = match sew { 16 => 8, 32 => 4, _ => 2 };
+  let base_g : int = unsigned(ops.uop_idx) * num_elem;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  var fflags_acc : bits(5) = zeros();
+  var acc : bits(64) = if ops.uop_idx == zeros()
+                       then vec_get_elem128(ops.vs1, 0, acc_sew)
+                       else vec_get_elem128(ops.old_vd, 0, acc_sew);
+  foreach (i from 0 to 7) {
+    if i < num_elem then {
+      let g = base_g + i;
+      if g < lim & (ops.vm | vec_bit128(ops.mask, g)) then {
+        let e = vec_get_elem128(ops.vs2, i, sew);
+        let (fl, next_acc) : (bits(5), bits(64)) =
+          if is_wide then {
+            let (fl_w, ew) = vec_fp_widen_val(e, sew, rm);
+            let (fl_a, r) : (bits(5), bits(64)) =
+              if acc_sew == 32 then { let (f, v) = riscv_f32Add(rm, acc[31..0], ew[31..0]); (f, zero_extend(v)) }
+              else riscv_f64Add(rm, acc, ew);
+            (fl_w | fl_a, r)
+          } else if tag == TagVfredminVs then {
+            if sew == 16 then { let (f, v) = fp_min_h(acc[15..0], e[15..0], false); (f, zero_extend(v)) }
+            else if sew == 32 then { let (f, v) = fp_min_s(acc[31..0], e[31..0], false); (f, zero_extend(v)) }
+            else fp_min_d(acc, e, false)
+          } else if tag == TagVfredmaxVs then {
+            if sew == 16 then { let (f, v) = fp_max_h(acc[15..0], e[15..0], false); (f, zero_extend(v)) }
+            else if sew == 32 then { let (f, v) = fp_max_s(acc[31..0], e[31..0], false); (f, zero_extend(v)) }
+            else fp_max_d(acc, e, false)
+          } else {
+            if sew == 16 then { let (f, v) = riscv_f16Add(rm, acc[15..0], e[15..0]); (f, zero_extend(v)) }
+            else if sew == 32 then { let (f, v) = riscv_f32Add(rm, acc[31..0], e[31..0]); (f, zero_extend(v)) }
+            else riscv_f64Add(rm, acc, e)
+          };
+        fflags_acc = fflags_acc | fl;
+        acc = vec_mask_sew(next_acc, acc_sew);
+      };
+    };
+  };
+  let elem_mask : bits(128) = match acc_sew {
+    16 => zero_extend(0xFFFF : bits(16)),
+    32 => zero_extend(0xFFFFFFFF : bits(32)),
+    _  => zero_extend(0xFFFFFFFFFFFFFFFF : bits(64))
+  };
+  (fflags_acc, (ops.old_vd & ~(elem_mask)) | zero_extend(acc))
+}
+
 $[nova {"category" = "VEC_COMPUTE", "classes" = 303}]
 function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
                              ctx : SysState) -> VecComputeOutcome = {
@@ -4883,6 +5245,85 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
     if align_bad | mask_overlap_bad | cmp_overlap_bad
     then return ErrVecCompute(IllegalInst());
     let (fl, out) = vec_run_fp_base(tag, ops, sew, vl_int, vlmax, rm);
+    OkVecCompute(struct { result = out, flags = zero_extend(fl), delta = delta })
+  } else if vec_is_fp_widen_vv(tag) | vec_is_fp_widen_vf(tag) | vec_is_fp_widen_wv(tag) | vec_is_fp_widen_wf(tag) then {
+    let sew_ok = (sew == 16 & ctx.enables.cur.zvfh) | (sew == 32 & ctx.enables.cur.zve64d);
+    let rm : bits(3) = ctx.fcsr[FRM];
+    if not(sew_ok) | lmul_pow >= 3 | ctx.mstatus[FS] == 0b00 | unsigned(rm) > 4
+    then return ErrVecCompute(IllegalInst());
+    let vd_b = ops.word[11..7];
+    let vs1_b = ops.word[19..15];
+    let vs2_b = ops.word[24..20];
+    let regs2 : int = match lmul_pow + 1 { 1 => 2, 2 => 4, 3 => 8, _ => 1 };
+    let is_wide_vs2 = vec_is_fp_widen_wv(tag) | vec_is_fp_widen_wf(tag);
+    let has_vs1 = vec_is_fp_widen_vv(tag) | vec_is_fp_widen_wv(tag);
+    let vs2_regs : int = if is_wide_vs2 then regs2 else regs;
+    if not(vec_reg_aligned(vd_b, regs2))
+       | not(vec_reg_aligned(vs2_b, vs2_regs))
+       | (has_vs1 & not(vec_reg_aligned(vs1_b, regs)))
+       | (not(ops.vm) & (unsigned(vd_b) == 0))
+    then return ErrVecCompute(IllegalInst());
+    let (fl, out) = vec_run_fp_widen(tag, ops, sew, vl_int, vlmax, rm);
+    OkVecCompute(struct { result = out, flags = zero_extend(fl), delta = delta })
+  } else if vec_is_fp_cvt_single(tag) then {
+    let sew_ok = (sew == 16 & ctx.enables.cur.zvfh)
+               | (sew == 32 & ctx.enables.cur.zve32f)
+               | (sew == 64 & ctx.enables.cur.zve64d);
+    let rm : bits(3) = ctx.fcsr[FRM];
+    if not(sew_ok) | ctx.mstatus[FS] == 0b00 | unsigned(rm) > 4
+    then return ErrVecCompute(IllegalInst());
+    let vd_b = ops.word[11..7];
+    let vs2_b = ops.word[24..20];
+    if not(vec_reg_aligned(vd_b, regs)) | not(vec_reg_aligned(vs2_b, regs)) | (not(ops.vm) & (unsigned(vd_b) == 0))
+    then return ErrVecCompute(IllegalInst());
+    let (fl, out) = vec_run_fp_cvt_single(tag, ops, sew, vl_int, vlmax, rm);
+    OkVecCompute(struct { result = out, flags = zero_extend(fl), delta = delta })
+  } else if vec_is_fp_cvt_widen(tag) then {
+    let is_f_int = tag == TagVfwcvtFXuV | tag == TagVfwcvtFXV;
+    let sew_ok : bool = if is_f_int then {
+      (sew == 8 & ctx.enables.cur.zvfh) | (sew == 16 & ctx.enables.cur.zve32f) | (sew == 32 & ctx.enables.cur.zve64d)
+    } else {
+      (sew == 16 & ctx.enables.cur.zvfh) | (sew == 32 & ctx.enables.cur.zve64d)
+    };
+    let rm : bits(3) = ctx.fcsr[FRM];
+    if not(sew_ok) | lmul_pow >= 3 | ctx.mstatus[FS] == 0b00 | unsigned(rm) > 4
+    then return ErrVecCompute(IllegalInst());
+    let vd_b = ops.word[11..7];
+    let vs2_b = ops.word[24..20];
+    let regs2 : int = match lmul_pow + 1 { 1 => 2, 2 => 4, 3 => 8, _ => 1 };
+    if not(vec_reg_aligned(vd_b, regs2)) | not(vec_reg_aligned(vs2_b, regs)) | (not(ops.vm) & (unsigned(vd_b) == 0))
+    then return ErrVecCompute(IllegalInst());
+    let (fl, out) = vec_run_fp_cvt_widen(tag, ops, sew, vl_int, vlmax, rm);
+    OkVecCompute(struct { result = out, flags = zero_extend(fl), delta = delta })
+  } else if vec_is_fp_cvt_narrow(tag) then {
+    let is_int_f = tag == TagVfncvtXuFV | tag == TagVfncvtXFV | tag == TagVfncvtRtzXuFV | tag == TagVfncvtRtzXFV;
+    let sew_ok : bool = if is_int_f then {
+      (sew == 8 & ctx.enables.cur.zvfh) | (sew == 16 & ctx.enables.cur.zve32f) | (sew == 32 & ctx.enables.cur.zve64d)
+    } else {
+      (sew == 16 & ctx.enables.cur.zvfh) | (sew == 32 & ctx.enables.cur.zve64d)
+    };
+    let rm : bits(3) = ctx.fcsr[FRM];
+    if not(sew_ok) | lmul_pow >= 3 | ctx.mstatus[FS] == 0b00 | unsigned(rm) > 4
+    then return ErrVecCompute(IllegalInst());
+    let vd_b = ops.word[11..7];
+    let vs2_b = ops.word[24..20];
+    let regs2 : int = match lmul_pow + 1 { 1 => 2, 2 => 4, 3 => 8, _ => 1 };
+    if not(vec_reg_aligned(vd_b, regs)) | not(vec_reg_aligned(vs2_b, regs2)) | (not(ops.vm) & (unsigned(vd_b) == 0))
+    then return ErrVecCompute(IllegalInst());
+    let (fl, out) = vec_run_fp_cvt_narrow(tag, ops, sew, vl_int, vlmax, rm);
+    OkVecCompute(struct { result = out, flags = zero_extend(fl), delta = delta })
+  } else if vec_is_fp_red(tag) then {
+    let is_wide = tag == TagVfwredosumVs | tag == TagVfwredusumVs;
+    let sew_ok : bool = if is_wide then {
+      (sew == 16 & ctx.enables.cur.zvfh) | (sew == 32 & ctx.enables.cur.zve64d)
+    } else {
+      (sew == 16 & ctx.enables.cur.zvfh) | (sew == 32 & ctx.enables.cur.zve32f) | (sew == 64 & ctx.enables.cur.zve64d)
+    };
+    let rm : bits(3) = ctx.fcsr[FRM];
+    let vs2_b = ops.word[24..20];
+    if not(sew_ok) | ctx.mstatus[FS] == 0b00 | unsigned(rm) > 4 | not(vec_reg_aligned(vs2_b, regs))
+    then return ErrVecCompute(IllegalInst());
+    let (fl, out) = vec_run_fp_red(tag, ops, sew, vl_int, vlmax, rm);
     OkVecCompute(struct { result = out, flags = zero_extend(fl), delta = delta })
   } else {
     internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")
