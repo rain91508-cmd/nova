@@ -1681,7 +1681,7 @@ function compute_csr(tag : Tag, ops : CsrOperands,
    load/store entries, ori_hint in compute_int_alu_ri, and
    pyisa sinval_vvma is Sail SINVAL_VMA -- there is no distinct
    sinval.vvma encoding; TagSinvalVma already carries the
-   SysTlbFlush inval=true eff. See docs/sail-p5-gate.md.)
+   SysTlbFlush inval=true eff. See docs/records/audit_2026-12-23-sail-p5-gate.md.)
 
    Zcmp stack two-phase shape: compute_zcmp_stack validates the
    encoding/enables and returns ONE sequence effect, not count

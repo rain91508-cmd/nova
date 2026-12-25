@@ -11,7 +11,7 @@ supersedes: []
 
 Status: P2 complete, all gates green (genuine mismatches 0),
 uncommitted for review. Route: Sail ownership; P0+P1 gate PASS
-(docs/sail-p0p1-gate.md), user ruled continue into P2 2026-12-22.
+(docs/records/audit_2026-12-22-sail-p0p1-gate.md), user ruled continue into P2 2026-12-22.
 Nova licensed BSD-2-Clause; P0+P1 committed and pushed (c17a024).
 
 ## Verification pillars

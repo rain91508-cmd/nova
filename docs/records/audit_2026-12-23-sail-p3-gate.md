@@ -11,7 +11,7 @@ supersedes: []
 
 Status: P3 complete, all gates green (genuine mismatches 0),
 uncommitted for review. Route: Sail ownership; P0+P1 and P2
-gates PASS (docs/sail-p0p1-gate.md, docs/sail-p2-gate.md),
+gates PASS (docs/records/audit_2026-12-22-sail-p0p1-gate.md, docs/records/audit_2026-12-23-sail-p2-gate.md),
 user ruled continue into P3 2026-12-22. HEAD 4d733b3 (P2).
 
 ## Verification pillars
