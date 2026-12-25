@@ -1297,6 +1297,8 @@ pub struct InstSnapshot {
     pub old_vtype: u64,
     pub flags: u32,
     pub csr_write_valid: bool,
+    pub uop_idx: u8,
+    pub is_last_uop: bool,
 
     // Dispatch stamps.
     pub seqnum: u64,
@@ -1358,6 +1360,8 @@ pub const INST_SNAPSHOT_EMPTY: InstSnapshot = InstSnapshot {
     old_vtype: 0,
     flags: 0,
     csr_write_valid: false,
+    uop_idx: 0,
+    is_last_uop: true,
     seqnum: 0,
     tid: 0,
     rob_idx: 0,
@@ -2029,6 +2033,8 @@ pub struct RenameInstRecord {
     pub is_signed: bool,
     pub cbo_type: u8,
     pub amo_op: u8,
+    pub uop_idx: u8,
+    pub is_last_uop: bool,
     pub fault: u64,
     pub fault_addr: u64,
     pub fault_addr2: u64,
@@ -2071,6 +2077,8 @@ pub const RENAME_INST_RECORD_EMPTY: RenameInstRecord = RenameInstRecord {
     is_signed: false,
     cbo_type: 0,
     amo_op: 0,
+    uop_idx: 0,
+    is_last_uop: true,
     fault: 0,
     fault_addr: 0,
     fault_addr2: 0,
@@ -2377,9 +2385,13 @@ pub struct ROBInsertInst {
     pub fault_inst: u64,
     pub branch_type: u8,
     pub is_uncond: bool,
+    pub uop_idx: u8,
+    pub is_last_uop: bool,
 }
 
 pub const ROB_INSERT_INST_EMPTY: ROBInsertInst = ROBInsertInst {
+    uop_idx: 0,
+    is_last_uop: true,
     seqnum: 0,
     tid: 0,
     pc: 0,
@@ -2498,9 +2510,13 @@ pub struct ROBHeadInst {
     pub trap_vtype: Option<u64>,
     pub branch_type: u8,
     pub is_uncond: bool,
+    pub uop_idx: u8,
+    pub is_last_uop: bool,
 }
 
 pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
+    uop_idx: 0,
+    is_last_uop: true,
     seqnum: 0,
     rob_idx: 0,
     alloc_no: 0,
@@ -3041,9 +3057,13 @@ pub struct DynInstDecodeRename {
     pub fault_inst: u64,
     pub fetch_tick: u64,
     pub inst_size: u8,
+    pub uop_idx: u8,
+    pub is_last_uop: bool,
 }
 
 pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
+    uop_idx: 0,
+    is_last_uop: true,
     seqnum: 0,
     tid: 0,
     pc: 0,

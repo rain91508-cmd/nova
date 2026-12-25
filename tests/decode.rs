@@ -151,6 +151,24 @@ impl FetchQueryStub {
     }
 }
 
+#[cl_component]
+struct CsrReadStub {
+    #[state(default = 0)]
+    pub vtype: u64,
+}
+impl CsrReadStub {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl CsrReadStub {
+    #[callee]
+    pub fn read(&self, _tid: usize, csr: u32) -> u64 {
+        if csr == 0xC21 { self.vtype } else { 0 }
+    }
+}
+
 fn mk_fd(seq: u64, pc: u64, mach: u32) -> DynInstFetchDecode {
     let mut inst = DYN_INST_FD_EMPTY;
     inst.seqnum = seq;
@@ -184,6 +202,7 @@ impl Harness {
         let bpu = sim.add_named("bpu", BpuCorrSink::construct());
         let dsel = sim.add_named("dsel", DrainSelSink::construct());
         let fq = sim.add_named("fq", FetchQueryStub::construct());
+        let csr = sim.add_named("csr", CsrReadStub::construct());
 
         {
             let mut d = dut.borrow_mut();
@@ -192,6 +211,7 @@ impl Harness {
             bind(&mut d.decode_bpu_correction, &bpu, BpuCorrSink::recv_ref());
             bind(&mut d.decode_drain_sel, &dsel, DrainSelSink::recv_ref());
             bind(&mut d.fetch_tid_not_empty, &fq, FetchQueryStub::tid_not_empty_ref());
+            bind(&mut d.csr_read, &csr, CsrReadStub::read_ref());
         }
 
         let mut fetch_in = Caller::unbound();

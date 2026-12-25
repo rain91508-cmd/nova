@@ -73,6 +73,11 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
             let mut f = frontend.fetch.borrow_mut();
             bind(&mut f.csr_read, &iew.csr_file, CsrT::<NT>::read_ref(5));
             bind(
+                &mut frontend.decode.borrow_mut().csr_read,
+                &iew.csr_file,
+                CsrT::<NT>::read_ref(7),
+            );
+            bind(
                 &mut f.csr_vm_read,
                 &iew.csr_file,
                 CsrT::<NT>::read_vm_context_ref(1),

@@ -102,9 +102,13 @@ pub struct ROBEntry {
     pub trap_updates: Option<TrapUpdateSet>,
     pub branch_type: u8,
     pub is_uncond: bool,
+    pub uop_idx: u8,
+    pub is_last_uop: bool,
 }
 
 pub const ROB_ENTRY_EMPTY: ROBEntry = ROBEntry {
+    uop_idx: 0,
+    is_last_uop: true,
     seqnum: 0,
     rob_idx: 0,
     tid: 0,
@@ -337,6 +341,8 @@ pub mod pure {
         h.dest_fflags_val = entry.dest_fflags_val;
         h.branch_type = entry.branch_type;
         h.is_uncond = entry.is_uncond;
+        h.uop_idx = entry.uop_idx;
+        h.is_last_uop = entry.is_last_uop;
         h
     }
 
@@ -403,6 +409,8 @@ pub mod pure {
         };
         e.branch_type = inst.branch_type;
         e.is_uncond = inst.is_uncond;
+        e.uop_idx = inst.uop_idx;
+        e.is_last_uop = inst.is_last_uop;
         e
     }
 }

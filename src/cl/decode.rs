@@ -68,6 +68,12 @@ struct DecodeStepDelta<const NT: usize, const PB_CAP: usize, const DR_CAP: usize
     next_dr_data: [[DynInstDecodeRename; DR_CAP]; NT],
     next_dr_head: [usize; NT],
     next_dr_count: [usize; NT],
+    next_split_active: [bool; NT],
+    next_split_inst: [DynInstFetchDecode; NT],
+    next_split_uop_idx: [u8; NT],
+    next_split_uop_count: [u8; NT],
+    next_split_is_cmp: [bool; NT],
+    next_uop_seq_offset: [u64; NT],
 }
 
 #[ratchet::cl_pure]
@@ -946,6 +952,20 @@ pub struct DecodeCL<
     #[state(default = [0; NT])]
     pub state_dr_count: [usize; NT],
 
+    // Multi-cycle LMUL > 1 vector uop split FSM state.
+    #[state(default = [false; NT])]
+    state_split_active: [bool; NT],
+    #[state(default = [DYN_INST_FD_EMPTY; NT])]
+    state_split_inst: [DynInstFetchDecode; NT],
+    #[state(default = [0; NT])]
+    state_split_uop_idx: [u8; NT],
+    #[state(default = [0; NT])]
+    state_split_uop_count: [u8; NT],
+    #[state(default = [false; NT])]
+    state_split_is_cmp: [bool; NT],
+    #[state(default = [0; NT])]
+    state_uop_seq_offset: [u64; NT],
+
     // Registered Fetch -> Decode pipeline stage (breaks Decode <-> Fetch §5 cycle).
     #[state(default = false)]
     state_fetch_req_valid: bool,
@@ -975,6 +995,8 @@ pub struct DecodeCL<
     pub decode_drain_sel: Caller<DecodeDrainSelReq, ()>,
     #[caller]
     pub fetch_tid_not_empty: Caller<usize, bool>,
+    #[caller]
+    pub csr_read: Caller<(usize, u32), u64>,
 
     // Construct-time config.
     pub num_arch_int_regs: usize,
@@ -1053,6 +1075,12 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         let mut dr_data = self.state_dr_data;
         let mut dr_head = self.state_dr_head;
         let mut dr_count = self.state_dr_count;
+        let mut next_split_active = self.state_split_active;
+        let mut next_split_inst = self.state_split_inst;
+        let mut next_split_uop_idx = self.state_split_uop_idx;
+        let mut next_split_uop_count = self.state_split_uop_count;
+        let mut next_split_is_cmp = self.state_split_is_cmp;
+        let mut next_uop_seq_offset = self.state_uop_seq_offset;
 
         let mut squash_req = DecodeSquashToFetchReq {
             valid: false,
@@ -1091,6 +1119,10 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     pb_count[t] = 0;
                     dr_head[t] = 0;
                     dr_count[t] = 0;
+                    next_split_active[t] = false;
+                    next_split_uop_idx[t] = 0;
+                    next_split_uop_count[t] = 0;
+                    next_split_is_cmp[t] = false;
                     next_wrote_to_tb = true;
                     commit_squash_tid[t] = true;
                 }
@@ -1137,7 +1169,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         let mut s_i = 0;
         while s_i < NT {
             let tid = start.wrapping_add(s_i) % NT;
-            let has_data = fd_has_data[tid] || pb_count[tid] > 0;
+            let has_data = fd_has_data[tid] || pb_count[tid] > 0 || next_split_active[tid];
             let eligible = has_data
                 && !next_stalls_rename[tid]
                 && dr_count[tid] < DR_CAP
@@ -1155,14 +1187,29 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         if let Some(sel) = selected_tid {
             let mut count = 0usize;
             let mut step = 0;
-            while step < W && count < W && pb_count[sel] > 0 && dr_count[sel] < DR_CAP {
-                let idx = pb_head[sel];
-                let raw_inst = pb_data[sel][idx];
-                pb_head[sel] = pb_head[sel].wrapping_add(1) % PB_CAP;
-                pb_count[sel] = pb_count[sel].wrapping_sub(1);
+            while step < W && count < W && dr_count[sel] < DR_CAP {
+                let (raw_inst, cur_uop_idx_init, cur_uop_count_init, cur_is_cmp_init) =
+                    if next_split_active[sel] {
+                        (
+                            next_split_inst[sel],
+                            next_split_uop_idx[sel],
+                            next_split_uop_count[sel],
+                            next_split_is_cmp[sel],
+                        )
+                    } else {
+                        if pb_count[sel] == 0 {
+                            break;
+                        }
+                        let idx = pb_head[sel];
+                        let r = pb_data[sel][idx];
+                        pb_head[sel] = pb_head[sel].wrapping_add(1) % PB_CAP;
+                        pb_count[sel] = pb_count[sel].wrapping_sub(1);
+                        (r, 0u8, 1u8, false)
+                    };
                 step += 1;
 
                 if raw_inst.squashed {
+                    next_split_active[sel] = false;
                     continue;
                 }
 
@@ -1285,9 +1332,90 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     }
                 }
 
+                // Multi-cycle LMUL > 1 vector uop split computation.
+                let mut cur_uop_idx = cur_uop_idx_init;
+                let mut cur_uop_count = cur_uop_count_init;
+                let mut cur_is_cmp = cur_is_cmp_init;
+                if !next_split_active[sel] && inst.fault == 0 && (mach & 0x7F) == 0x57 {
+                    let dec_v = crate::isa::pure::decode_snapshot(
+                        mach,
+                        1,
+                        true,
+                        crate::isa::pure::default_enables(1, true),
+                    );
+                    if dec_v.status == crate::isa::pure::DecodeStatus::DecodeAdmitted
+                        && dec_v.category == crate::isa::pure::Category::CatVecCompute
+                        && dec_v.tag != crate::isa::pure::Tag::TagVmvSx
+                        && self.csr_read.rdy()
+                    {
+                        let vtype_val = self.csr_read.call((sel, 0xC21));
+                        let vill = (vtype_val >> 63) != 0;
+                        let regs: u8 = if vill {
+                            1
+                        } else {
+                            match vtype_val & 0x7 {
+                                1 => 2,
+                                2 => 4,
+                                3 => 8,
+                                _ => 1,
+                            }
+                        };
+                        if regs > 1 {
+                            let is_cmp_tag = match dec_v.tag {
+                                crate::isa::pure::Tag::TagVmseqVv
+                                | crate::isa::pure::Tag::TagVmsneVv
+                                | crate::isa::pure::Tag::TagVmsltuVv
+                                | crate::isa::pure::Tag::TagVmsltVv
+                                | crate::isa::pure::Tag::TagVmsleuVv
+                                | crate::isa::pure::Tag::TagVmsleVv
+                                | crate::isa::pure::Tag::TagVmseqVx
+                                | crate::isa::pure::Tag::TagVmsneVx
+                                | crate::isa::pure::Tag::TagVmsltuVx
+                                | crate::isa::pure::Tag::TagVmsltVx
+                                | crate::isa::pure::Tag::TagVmsleuVx
+                                | crate::isa::pure::Tag::TagVmsleVx
+                                | crate::isa::pure::Tag::TagVmsgtuVx
+                                | crate::isa::pure::Tag::TagVmsgtVx
+                                | crate::isa::pure::Tag::TagVmseqVi
+                                | crate::isa::pure::Tag::TagVmsneVi
+                                | crate::isa::pure::Tag::TagVmsleuVi
+                                | crate::isa::pure::Tag::TagVmsleVi
+                                | crate::isa::pure::Tag::TagVmsgtuVi
+                                | crate::isa::pure::Tag::TagVmsgtVi => true,
+                                _ => false,
+                            };
+                            cur_uop_idx = 0;
+                            cur_uop_count = regs;
+                            cur_is_cmp = is_cmp_tag;
+                        }
+                    }
+                }
+                let is_last = cur_uop_idx.wrapping_add(1) >= cur_uop_count;
+
                 // True-NOP elimination & push to DR buffer.
                 let is_true_nop = pure::is_true_nop(&inst);
                 let mut dr_inst = pure::convert_to_dr(&inst);
+                dr_inst.seqnum = dr_inst.seqnum.wrapping_add(next_uop_seq_offset[sel]);
+                dr_inst.uop_idx = cur_uop_idx;
+                dr_inst.is_last_uop = is_last;
+                if cur_uop_idx > 0 {
+                    let off = cur_uop_idx as usize;
+                    let mut si = 0usize;
+                    while si < dr_inst.num_srcs && si < crate::cl::params::MAX_SRC_REGS {
+                        if dr_inst.flat_src_reg[si].reg_class == crate::cl::types::REG_CLASS_VEC {
+                            dr_inst.flat_src_reg[si].index =
+                                (dr_inst.flat_src_reg[si].index.wrapping_add(off)) & 31;
+                        }
+                        si += 1;
+                    }
+                    if !cur_is_cmp
+                        && dr_inst.num_dests > 0
+                        && dr_inst.flat_dest_reg[0].reg_class == crate::cl::types::REG_CLASS_VEC
+                    {
+                        dr_inst.flat_dest_reg[0].index =
+                            (dr_inst.flat_dest_reg[0].index.wrapping_add(off)) & 31;
+                    }
+                }
                 if is_true_nop {
                     dr_inst.is_nop = true;
                 }
@@ -1297,6 +1425,20 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     dr_count[sel] = dr_count[sel].wrapping_add(1);
                     count = count.wrapping_add(1);
                     next_wrote_to_tb = true;
+                    if !is_last {
+                        next_split_active[sel] = true;
+                        next_split_inst[sel] = raw_inst;
+                        next_split_uop_idx[sel] = cur_uop_idx.wrapping_add(1);
+                        next_split_uop_count[sel] = cur_uop_count;
+                        next_split_is_cmp[sel] = cur_is_cmp;
+                        next_uop_seq_offset[sel] = next_uop_seq_offset[sel].wrapping_add(1);
+                        break;
+                    } else {
+                        next_split_active[sel] = false;
+                        next_split_uop_idx[sel] = 0;
+                        next_split_uop_count[sel] = 0;
+                        next_split_is_cmp[sel] = false;
+                    }
                     if is_true_nop || inst.fault != 0 {
                         next_cont_valid[sel] = false;
                     } else {
@@ -1366,7 +1508,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         // ---- Phase 4: Status update ----
         let mut ut = 0;
         while ut < NT {
-            if next_status[ut] == DECODE_RUNNING && pb_count[ut] == 0 {
+            if next_status[ut] == DECODE_RUNNING && pb_count[ut] == 0 && !next_split_active[ut] {
                 next_status[ut] = DECODE_IDLE;
             }
             ut += 1;
@@ -1435,6 +1577,12 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             next_dr_data: dr_data,
             next_dr_head: dr_head,
             next_dr_count: dr_count,
+            next_split_active,
+            next_split_inst,
+            next_split_uop_idx,
+            next_split_uop_count,
+            next_split_is_cmp,
+            next_uop_seq_offset,
         });
     }
 
@@ -1461,6 +1609,12 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             self.state_dr_data = d.next_dr_data;
             self.state_dr_head = d.next_dr_head;
             self.state_dr_count = d.next_dr_count;
+            self.state_split_active = d.next_split_active;
+            self.state_split_inst = d.next_split_inst;
+            self.state_split_uop_idx = d.next_split_uop_idx;
+            self.state_split_uop_count = d.next_split_uop_count;
+            self.state_split_is_cmp = d.next_split_is_cmp;
+            self.state_uop_seq_offset = d.next_uop_seq_offset;
             self.state_fetch_req_valid = false;
         }
         if let Some(freq) = self.pending_fetch_req.try_consume() {

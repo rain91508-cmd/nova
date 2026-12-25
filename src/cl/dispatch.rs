@@ -155,6 +155,8 @@ pub mod pure {
         inst.is_atomic = rec.is_atomic;
         inst.is_control = rec.is_control;
         inst.is_floating = rec.is_floating;
+        inst.uop_idx = rec.uop_idx;
+        inst.is_last_uop = rec.is_last_uop;
         inst.is_lr = rec.is_lr;
         inst.is_non_speculative = rec.is_non_speculative;
         inst.is_release = rec.is_release;

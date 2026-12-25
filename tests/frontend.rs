@@ -117,6 +117,7 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     let ic_sink = sim.add_named("ic_sink", ICacheReqSink::construct());
     let ren_sink = sim.add_named("ren_sink", RenameSink::construct());
     let csr = sim.add_named("csr", CsrStub::construct());
+    let csr_dec = sim.add_named("csr_dec", CsrStub::construct());
 
     {
         let mut f = fe.fetch.borrow_mut();
@@ -128,6 +129,7 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     {
         let mut d = fe.decode.borrow_mut();
         bind(&mut d.decode_to_rename, &ren_sink, RenameSink::recv_ref());
+        bind(&mut d.csr_read, &csr_dec, CsrStub::read_ref());
     }
 
     let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();

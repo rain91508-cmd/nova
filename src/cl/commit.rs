@@ -835,10 +835,22 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                     up_to_alloc_no: last_inst.alloc_no,
                                 });
                             }
-                            let next_pc = last_inst.pc.wrapping_add(last_inst.inst_size as u64);
+                            let mut arch_retire_cnt = 0u64;
+                            let mut ri = 0usize;
+                            while ri < retire_cnt && ri < CMT_W {
+                                if head_resp.head_batch_insts[ri].is_last_uop {
+                                    arch_retire_cnt = arch_retire_cnt.wrapping_add(1);
+                                }
+                                ri += 1;
+                            }
+                            let next_pc = if last_inst.is_last_uop {
+                                last_inst.pc.wrapping_add(last_inst.inst_size as u64)
+                            } else {
+                                last_inst.pc
+                            };
                             pc[tid] = next_pc;
                             last_seq[tid] = last_inst.seqnum;
-                            inst_cnt[tid] = inst_cnt[tid].wrapping_add(retire_cnt as u64);
+                            inst_cnt[tid] = inst_cnt[tid].wrapping_add(arch_retire_cnt);
                             out.bac_commit[tid].commit_bb_idx = match last_inst.bb_idx {
                                 Some(b) => Some(b as usize),
                                 None => None,

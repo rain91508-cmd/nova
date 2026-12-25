@@ -915,7 +915,7 @@ pub mod pure {
                                 scalar: req.operands_data[0] as u64,
                                 fscalar: 0,
                                 imm: dec.imm,
-                                uop_idx: 0,
+                                uop_idx: inst.uop_idx,
                                 elem_lo: 0,
                                 elem_hi: (inst.old_vl & 0xFFFF) as u16,
                                 vm: dec.vm,

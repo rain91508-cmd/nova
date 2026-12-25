@@ -307,6 +307,8 @@ pub mod pure {
         r.fault_inst = dr.fault_inst;
         r.branch_type = dr.branch_type as u8;
         r.is_uncond = dr.is_uncond;
+        r.uop_idx = dr.uop_idx;
+        r.is_last_uop = dr.is_last_uop;
         r
     }
 
@@ -338,6 +340,8 @@ pub mod pure {
         rec.is_sc = dr.is_sc;
         rec.is_lr = is_lr;
         rec.amo_op = amo_op;
+        rec.uop_idx = dr.uop_idx;
+        rec.is_last_uop = dr.is_last_uop;
         rec.is_acquire = is_acq;
         rec.is_release = is_rel;
         rec.force_virt = dr.force_virt;

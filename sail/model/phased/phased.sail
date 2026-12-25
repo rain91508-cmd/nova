@@ -3361,24 +3361,41 @@ function vec_set_bit128(v : bits(128), idx : int, b : bool) -> bits(128) =
 function vec_bit128(v : bits(128), idx : int) -> bool =
   ((v >> idx)[0..0]) == 0b1
 
-function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int, vl_int : int) -> bits(128) = {
+function vec_reg_aligned(r : bits(5), regs : int) -> bool = match regs {
+  2 => r[0..0] == 0b0,
+  4 => r[1..0] == 0b00,
+  8 => r[2..0] == 0b000,
+  _ => true
+}
+
+function vec_cmp_overlap_ok(rs : int, rd : int, regs : int) -> bool =
+  if regs <= 1 then true
+  else (rd <= rs) | (rd >= rs + regs)
+
+function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
+                         vl_int : int, vlmax : int) -> bits(128) = {
   let is_vv = vec_is_int_vv(tag);
   let is_vx = vec_is_int_vx(tag);
   let is_merge = vec_is_int_merge(tag);
   let is_cmp = vec_is_int_cmp(tag);
   let num_elem : int = match sew { 8 => 16, 16 => 8, 32 => 4, _ => 2 };
+  let base_g : int = unsigned(ops.uop_idx) * num_elem;
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
   if is_cmp then {
     var out : bits(128) = ops.old_vd;
     foreach (i from 0 to 15) {
-      if i < num_elem & i < vl_int then {
-        let active = ops.vm | vec_bit128(ops.mask, i);
-        if active then {
-          let a = vec_get_elem128(ops.vs2, i, sew);
-          let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
-                  else if is_vx then vec_mask_sew(ops.scalar, sew)
-                  else vec_mask_sew(ops.imm, sew);
-          let c = vec_int_cmp_elem(tag, a, b, sew);
-          out = vec_set_bit128(out, i, c);
+      if i < num_elem then {
+        let g = base_g + i;
+        if g < lim & g < 128 then {
+          let active = ops.vm | vec_bit128(ops.mask, g);
+          if active then {
+            let a = vec_get_elem128(ops.vs2, i, sew);
+            let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                    else if is_vx then vec_mask_sew(ops.scalar, sew)
+                    else vec_mask_sew(ops.imm, sew);
+            let c = vec_int_cmp_elem(tag, a, b, sew);
+            out = vec_set_bit128(out, g, c);
+          };
         };
       };
     };
@@ -3387,17 +3404,18 @@ function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int, vl_int 
     var out : bits(128) = zeros();
     foreach (i from 0 to 15) {
       if i < num_elem then {
+        let g = base_g + i;
         let old_e = vec_get_elem128(ops.old_vd, i, sew);
         let elem_val : bits(64) =
-          if i >= vl_int then old_e
+          if g >= lim then old_e
           else if is_merge then {
             let a = vec_get_elem128(ops.vs2, i, sew);
             let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
                     else if is_vx then vec_mask_sew(ops.scalar, sew)
                     else vec_mask_sew(ops.imm, sew);
-            if vec_bit128(ops.mask, i) then b else a
+            if vec_bit128(ops.mask, g) then b else a
           } else {
-            let active = ops.vm | vec_bit128(ops.mask, i);
+            let active = ops.vm | vec_bit128(ops.mask, g);
             if not(active) then old_e
             else {
               let a = vec_get_elem128(ops.vs2, i, sew);
@@ -3424,9 +3442,12 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
   };
   let vill = ctx.vtype[vill] == 0b1;
   let sew_pow = vec_sew_pow_of(ctx.vtype[vsew]);
-  if vill | sew_pow == 0 | ctx.vstart != zeros()
+  let lmul_pow = vec_lmul_pow_of(ctx.vtype[vlmul]);
+  if vill | sew_pow == 0 | lmul_pow == -99 | sew_pow > lmul_pow + 6 | ctx.vstart != zeros()
   then return ErrVecCompute(IllegalInst());
   let sew : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
+  let regs : int = match lmul_pow { 1 => 2, 2 => 4, 3 => 8, _ => 1 };
+  let vlmax = vec_pow2_vlmax(lmul_pow + 7 - sew_pow);
   let vl_int = unsigned(ctx.vl);
   let delta = dirty_vs_state(ctx);
   if tag == TagVmvSx then {
@@ -3438,7 +3459,29 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
     };
     OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
   } else if vec_is_int_vv(tag) | vec_is_int_vx(tag) | vec_is_int_vi(tag) then {
-    let out = vec_run_int_alu(tag, ops, sew, vl_int);
+    let vd_b = ops.word[11..7];
+    let vs1_b = ops.word[19..15];
+    let vs2_b = ops.word[24..20];
+    let vd_i = unsigned(vd_b);
+    let vs1_i = unsigned(vs1_b);
+    let vs2_i = unsigned(vs2_b);
+    let is_vv = vec_is_int_vv(tag);
+    let is_cmp = vec_is_int_cmp(tag);
+    let is_merge = vec_is_int_merge(tag);
+    let has_vs2 = (tag != TagVmvVv) & (tag != TagVmvVx) & (tag != TagVmvVi);
+    let has_vs1 = is_vv;
+    let align_bad =
+      (not(is_cmp) & not(vec_reg_aligned(vd_b, regs)))
+      | (has_vs2 & not(vec_reg_aligned(vs2_b, regs)))
+      | (has_vs1 & not(vec_reg_aligned(vs1_b, regs)));
+    let mask_overlap_bad = not(is_cmp) & (not(ops.vm) | is_merge) & (vd_i == 0);
+    let cmp_overlap_bad = is_cmp & (
+      (has_vs2 & not(vec_cmp_overlap_ok(vs2_i, vd_i, regs)))
+      | (has_vs1 & not(vec_cmp_overlap_ok(vs1_i, vd_i, regs)))
+    );
+    if align_bad | mask_overlap_bad | cmp_overlap_bad
+    then return ErrVecCompute(IllegalInst());
+    let out = vec_run_int_alu(tag, ops, sew, vl_int, vlmax);
     OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
   } else {
     internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")

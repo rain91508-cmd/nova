@@ -251,6 +251,7 @@ pub struct CLHeadSnapshot {
     pub is_lr: bool,
     pub is_sc: bool,
     pub is_atomic: bool,
+    pub is_last_uop: bool,
     pub priv_level: u8,
     pub fault_valid: bool,
     pub fault_code: u64,
@@ -280,6 +281,7 @@ pub struct CLCommitRecord {
     pub tval2: u64,
     pub tinst: u64,
     pub is_sc: bool,
+    pub is_last_uop: bool,
     pub reg_writes: Vec<CLRegWrite>,
     pub csr_writes: Vec<CLCsrWrite>,
     pub fflags: Option<u8>,
@@ -397,6 +399,7 @@ pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64
                 is_lr: e.is_lr,
                 is_sc: e.is_sc,
                 is_atomic: e.is_atomic,
+                is_last_uop: e.is_last_uop,
                 priv_level: priv_pre,
                 fault_valid: fault.fault_valid,
                 fault_code: fault.fault_code as u64,
@@ -464,6 +467,7 @@ pub fn build_cl_commit_record(snap: &CLHeadSnapshot, trapped: bool) -> CLCommitR
         tval2: if trapped { snap.fault_addr2 } else { 0 },
         tinst: if trapped { snap.fault_inst } else { 0 },
         is_sc: snap.is_sc,
+        is_last_uop: snap.is_last_uop,
         reg_writes,
         csr_writes,
         fflags,
@@ -1359,6 +1363,7 @@ pub struct CosimDriver<'a, G: SailGolden> {
 
     // M14 counter-taint shadow (bitmask over x0..x31)
     tainted_gprs: u32,
+    pending_vec_writes: BTreeMap<u32, u128>,
 
     mismatches: Vec<CosimMismatch>,
     cur_cycle: u64,
@@ -1397,6 +1402,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             cl_lane_pos: 0,
             next_store_seq: 0,
             tainted_gprs: 0,
+            pending_vec_writes: BTreeMap::new(),
             mismatches: Vec::new(),
             cur_cycle: 0,
         }
@@ -1969,6 +1975,28 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
     }
 
     fn on_commit(&mut self, rec: &CLCommitRecord) {
+        for w in &rec.reg_writes {
+            if w.reg_class == REG_CLASS_VEC {
+                self.pending_vec_writes.insert(w.arch_num, w.vec_value);
+            }
+        }
+        if !rec.is_last_uop {
+            return;
+        }
+        let mut merged_rec = rec.clone();
+        if !self.pending_vec_writes.is_empty() {
+            merged_rec.reg_writes.retain(|w| w.reg_class != REG_CLASS_VEC);
+            for (&arch_num, &vec_value) in &self.pending_vec_writes {
+                merged_rec.reg_writes.push(CLRegWrite {
+                    reg_class: REG_CLASS_VEC,
+                    arch_num,
+                    value: vec_value as u64,
+                    vec_value,
+                });
+            }
+            self.pending_vec_writes.clear();
+        }
+        let rec = &merged_rec;
         // (3) Step Sail with D11/D12 true-NOP absorption.
         let mut sev_opt = self.golden.step_one();
         let mut absorbed = 0usize;
