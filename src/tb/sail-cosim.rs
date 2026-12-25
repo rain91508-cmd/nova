@@ -566,6 +566,9 @@ pub trait SailGolden {
     fn read_xreg(&self, _reg: u32) -> Option<u64> {
         None
     }
+    fn read_vreg(&self, _reg: u32) -> Option<u128> {
+        None
+    }
     fn is_halted(&self) -> bool {
         false
     }
@@ -577,6 +580,7 @@ pub struct TraceSailGolden {
     cursor: usize,
     csr_shadow: BTreeMap<u32, u64>,
     xreg_shadow: [Option<u64>; 32],
+    vreg_shadow: [Option<u128>; 32],
 }
 
 impl TraceSailGolden {
@@ -586,6 +590,7 @@ impl TraceSailGolden {
             cursor: 0,
             csr_shadow: BTreeMap::new(),
             xreg_shadow: [None; 32],
+            vreg_shadow: [None; 32],
         }
     }
 
@@ -612,6 +617,8 @@ impl SailGolden for TraceSailGolden {
         for rw in &ev.reg_writes {
             if rw.kind == 0 && (rw.reg as usize) < 32 {
                 self.xreg_shadow[rw.reg as usize] = Some(rw.val);
+            } else if rw.kind as usize == REG_CLASS_VEC && (rw.reg as usize) < 32 {
+                self.vreg_shadow[rw.reg as usize] = Some(rw.vec_val);
             }
         }
         for cw in &ev.csr_writes {
@@ -642,6 +649,14 @@ impl SailGolden for TraceSailGolden {
     fn read_xreg(&self, reg: u32) -> Option<u64> {
         if (reg as usize) < 32 {
             self.xreg_shadow[reg as usize]
+        } else {
+            None
+        }
+    }
+
+    fn read_vreg(&self, reg: u32) -> Option<u128> {
+        if (reg as usize) < 32 {
+            self.vreg_shadow[reg as usize]
         } else {
             None
         }
@@ -1857,13 +1872,17 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 let name = format!("v{vnum}");
                 match (cl_vecs.get(&vnum), sail_vecs.get(&vnum)) {
                     (Some(&cv), None) => {
-                        self.push_mismatch(
-                            rec.pc,
-                            name,
-                            format!("{cv:#034x}"),
-                            "NOT WRITTEN by Sail",
-                            "CL wrote vector register Sail did not",
-                        );
+                        if self.golden.read_vreg(vnum) == Some(cv) {
+                            // Architecturally unchanged old_vd write (e.g. vl == 0 reduction).
+                        } else {
+                            self.push_mismatch(
+                                rec.pc,
+                                name,
+                                format!("{cv:#034x}"),
+                                "NOT WRITTEN by Sail",
+                                "CL wrote vector register Sail did not",
+                            );
+                        }
                     }
                     (None, Some(&sv)) => {
                         self.push_mismatch(

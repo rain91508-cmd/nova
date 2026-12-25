@@ -660,9 +660,15 @@ pub mod pure {
                     {
                         src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
                         num_srcs = 1;
-                    } else if dec.tag == crate::isa::pure::Tag::TagVmvVi {
+                    } else if dec.tag == crate::isa::pure::Tag::TagVmvVi
+                        || dec.tag == crate::isa::pure::Tag::TagVidV
+                    {
                         num_srcs = 0;
-                    } else if dec.tag == crate::isa::pure::Tag::TagVzextVf2
+                    } else if dec.tag == crate::isa::pure::Tag::TagVmsbfM
+                        || dec.tag == crate::isa::pure::Tag::TagVmsifM
+                        || dec.tag == crate::isa::pure::Tag::TagVmsofM
+                        || dec.tag == crate::isa::pure::Tag::TagViotaM
+                        || dec.tag == crate::isa::pure::Tag::TagVzextVf2
                         || dec.tag == crate::isa::pure::Tag::TagVsextVf2
                         || dec.tag == crate::isa::pure::Tag::TagVzextVf4
                         || dec.tag == crate::isa::pure::Tag::TagVsextVf4
@@ -1446,6 +1452,39 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVsextVf4 => 6,
                             crate::isa::pure::Tag::TagVzextVf8
                             | crate::isa::pure::Tag::TagVsextVf8 => 7,
+                            crate::isa::pure::Tag::TagVredsumVs
+                            | crate::isa::pure::Tag::TagVredandVs
+                            | crate::isa::pure::Tag::TagVredorVs
+                            | crate::isa::pure::Tag::TagVredxorVs
+                            | crate::isa::pure::Tag::TagVredminuVs
+                            | crate::isa::pure::Tag::TagVredminVs
+                            | crate::isa::pure::Tag::TagVredmaxuVs
+                            | crate::isa::pure::Tag::TagVredmaxVs
+                            | crate::isa::pure::Tag::TagVwredsumuVs
+                            | crate::isa::pure::Tag::TagVwredsumVs => 8,
+                            crate::isa::pure::Tag::TagViotaM => 9,
+                            crate::isa::pure::Tag::TagVmandMm
+                            | crate::isa::pure::Tag::TagVmnandMm
+                            | crate::isa::pure::Tag::TagVmandnMm
+                            | crate::isa::pure::Tag::TagVmxorMm
+                            | crate::isa::pure::Tag::TagVmorMm
+                            | crate::isa::pure::Tag::TagVmnorMm
+                            | crate::isa::pure::Tag::TagVmornMm
+                            | crate::isa::pure::Tag::TagVmxnorMm
+                            | crate::isa::pure::Tag::TagVmsbfM
+                            | crate::isa::pure::Tag::TagVmsifM
+                            | crate::isa::pure::Tag::TagVmsofM
+                            | crate::isa::pure::Tag::TagVslideupVx
+                            | crate::isa::pure::Tag::TagVslideupVi
+                            | crate::isa::pure::Tag::TagVslidedownVx
+                            | crate::isa::pure::Tag::TagVslidedownVi
+                            | crate::isa::pure::Tag::TagVslide1upVx
+                            | crate::isa::pure::Tag::TagVslide1downVx
+                            | crate::isa::pure::Tag::TagVrgatherVv
+                            | crate::isa::pure::Tag::TagVrgatherei16Vv
+                            | crate::isa::pure::Tag::TagVrgatherVx
+                            | crate::isa::pure::Tag::TagVrgatherVi
+                            | crate::isa::pure::Tag::TagVcompressVm => 10,
                             _ => 0,
                         };
                         let regs: u8 = if dec_v.tag == crate::isa::pure::Tag::TagVmvNrV {
@@ -1453,7 +1492,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         } else {
                             let vtype_val = self.csr_read.call((sel, 0xC21));
                             let vill = (vtype_val >> 63) != 0;
-                            if vill {
+                            if vill || mode == 10 {
                                 1
                             } else if mode == 2 || mode == 3 || mode == 4 {
                                 match vtype_val & 0x7 {
@@ -1508,6 +1547,10 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                                 k >> 2
                             } else if cur_split_mode == 7 {
                                 k >> 3
+                            } else if cur_split_mode == 8 {
+                                if si == 0 { 0 } else { k }
+                            } else if cur_split_mode == 9 {
+                                0
                             } else {
                                 k
                             };
@@ -1517,6 +1560,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         si += 1;
                     }
                     if cur_split_mode != 1
+                        && cur_split_mode != 8
                         && dr_inst.num_dests > 0
                         && dr_inst.flat_dest_reg[0].reg_class == crate::cl::types::REG_CLASS_VEC
                     {

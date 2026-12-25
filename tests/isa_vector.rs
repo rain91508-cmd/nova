@@ -263,7 +263,7 @@ fn vec_extract_stub_panics() {
     c.mstatus.bits = 0x200;
     c.vtype.bits = 0x10;
     c.vl = 4;
-    let _ = compute_vec_extract(Tag::TagVfirstM, compute_ops(), c);
+    let _ = compute_vec_extract(Tag::TagVfmvFs, compute_ops(), c);
 }
 
 #[test]

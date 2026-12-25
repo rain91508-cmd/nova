@@ -405,7 +405,7 @@ pub mod pure {
     pub fn derive_status_view(val: u64) -> u64 {
         let mut v = val & !0x18000;
         v &= !(1u64 << 63);
-        if (v & 0x6000) == 0x6000 {
+        if (v & 0x6000) == 0x6000 || (v & 0x600) == 0x600 {
             v |= 1u64 << 63;
         }
         v
