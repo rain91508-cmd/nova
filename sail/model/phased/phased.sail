@@ -847,6 +847,10 @@ struct ReturnEffect = {
   target : bits(64), new_priv : Priv, delta : SysState
 }
 
+struct TrapEffect = {
+  target : bits(64), new_priv : Priv, is_supervisor : bool, delta : SysState
+}
+
 struct InvalBarrierEffect = { ir : bool }
 
 union SystemEffect = {
@@ -1445,6 +1449,86 @@ function mnret_effect(ctx : SysState) -> SystemPrivOutcome = {
     target = ctx.mnepc, new_priv = new_priv,
     delta = {ctx with priv = new_priv, mnstatus = ms2,
              mstatus = Mk_Mstatus(mstatus_bits)} }))
+}
+
+/* Trap entry (exception or interrupt): delegates to S-mode when
+   S is enabled, cur_priv != M, and the corresponding medeleg/mideleg
+   bit is set; otherwise traps to M-mode. Mirrors sys_control.sail
+   exception_delegatee + trap_handler_inner + prepare_trap_vector
+   purely over SysState without simulator logging callbacks. */
+$[nova {"category" = "TRAP_ENTRY", "classes" = 1}]
+function compute_trap_entry(cause_code : bits(8), is_interrupt : bool,
+                            trap_pc : bits(64), trap_val : bits(64),
+                            ctx : SysState) -> TrapEffect = {
+  let en = ctx.enables.cur;
+  let cur_p = ctx.priv;
+  let cur_bits : bits(2) = match cur_p {
+    PrivU  => 0b00,
+    PrivS  => 0b01,
+    PrivM  => 0b11,
+    PrivVu => 0b00,
+    PrivVs => 0b01
+  };
+  let cause_low : bits(6) = cause_code[5..0];
+  let mideleg64 : bits(64) = zero_extend(ctx.mideleg.bits);
+  let deleg_bits : bits(64) = if is_interrupt then mideleg64 else ctx.medeleg.bits;
+  let deleg_s = en.s & (cur_p != PrivM) & (unsigned(cause_code) < 64)
+                & bit_at(deleg_bits, unsigned(cause_low));
+  let cause64 : bits(64) = zero_extend(cause_code);
+  let new_cause : Mcause =
+    [Mk_Mcause(zeros()) with IsInterrupt = bool_to_bit(is_interrupt),
+                             Cause = zero_extend(cause_code)];
+  if deleg_s then {
+    let ms = ctx.mstatus.bits;
+    let spp_bit = (cur_p == PrivS) | (cur_p == PrivVs);
+    let ms1 = set_bit(ms, 5, bit_at(ms, 1));
+    let ms2 = set_bit(ms1, 1, false);
+    let ms3 = set_bit(ms2, 8, spp_bit);
+    let stvec_bits : bits(64) = zero_extend(ctx.stvec.bits);
+    let stvec_base = stvec_bits & 0xFFFFFFFFFFFFFFFC;
+    let stvec_mode = stvec_bits[1..0];
+    let tvec_target : bits(64) =
+      if is_interrupt & stvec_mode == 0b01
+      then stvec_base + (cause64 << 2)
+      else stvec_base;
+    struct {
+      target = tvec_target,
+      new_priv = PrivS,
+      is_supervisor = true,
+      delta = {ctx with
+        priv = PrivS,
+        mstatus = Mk_Mstatus(ms3),
+        sepc = trap_pc,
+        scause = new_cause,
+        stval = trap_val
+      }
+    }
+  } else {
+    let ms = ctx.mstatus.bits;
+    let ms1 = set_bit(ms, 7, bit_at(ms, 3));
+    let ms2 = set_bit(ms1, 3, false);
+    let ms3 = set_bit(set_bit(ms2, 12, bit_at(zero_extend(cur_bits), 1)),
+                      11, bit_at(zero_extend(cur_bits), 0));
+    let mtvec_bits : bits(64) = zero_extend(ctx.mtvec.bits);
+    let mtvec_base = mtvec_bits & 0xFFFFFFFFFFFFFFFC;
+    let mtvec_mode = mtvec_bits[1..0];
+    let tvec_target : bits(64) =
+      if is_interrupt & mtvec_mode == 0b01
+      then mtvec_base + (cause64 << 2)
+      else mtvec_base;
+    struct {
+      target = tvec_target,
+      new_priv = PrivM,
+      is_supervisor = false,
+      delta = {ctx with
+        priv = PrivM,
+        mstatus = Mk_Mstatus(ms3),
+        mepc = trap_pc,
+        mcause = new_cause,
+        mtval = trap_val
+      }
+    }
+  }
 }
 
 $[nova {"category" = "SYSTEM_PRIV", "classes" = 15}]

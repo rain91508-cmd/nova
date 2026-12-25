@@ -119,9 +119,32 @@ pub mod pure {
             || opc == OPCLASS_FLOAT_MEM_WRITE
     }
 
+    pub fn tag_to_special_class(mach: u32) -> crate::cl::types::InstSpecialClass {
+        if mach != 0 {
+            let dec = crate::isa::pure::decode_snapshot(
+                mach,
+                1,
+                true,
+                crate::isa::pure::default_enables(1, true),
+            );
+            if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
+                return match dec.tag {
+                    crate::isa::pure::Tag::TagMret => crate::cl::types::InstSpecialClass::Mret,
+                    crate::isa::pure::Tag::TagCmJt => crate::cl::types::InstSpecialClass::CmJt,
+                    crate::isa::pure::Tag::TagCmJalt => crate::cl::types::InstSpecialClass::CmJalt,
+                    crate::isa::pure::Tag::TagFmvXW
+                    | crate::isa::pure::Tag::TagFmvXD
+                    | crate::isa::pure::Tag::TagFmvXH => crate::cl::types::InstSpecialClass::FmvX,
+                    _ => crate::cl::types::InstSpecialClass::None,
+                };
+            }
+        }
+        crate::cl::types::InstSpecialClass::None
+    }
+
     pub fn opclass_to_category(opc: u8, mach: u32) -> InstCategory {
         if mach != 0 {
-            let dec = crate::isa::pure::decode(mach, 1, true);
+            let dec = crate::isa::pure::decode_snapshot(mach, 1, true, crate::isa::pure::default_enables(1, true));
             if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
                 return match dec.category {
                     crate::isa::pure::Category::CatIntAluRr => InstCategory::IntAluRr,
@@ -280,6 +303,7 @@ pub mod pure {
         rec.num_dests = dr.num_dests;
         rec.static_opcode = dr.static_opcode;
         rec.category = opclass_to_category(dr.op_class, dr.static_opcode);
+        rec.special_class = tag_to_special_class(dr.static_opcode);
         rec.is_nop = dr.is_nop;
         rec.is_load = dr.is_load || is_mem_read_op(dr.op_class);
         rec.is_store = dr.is_store || is_mem_write_op(dr.op_class);

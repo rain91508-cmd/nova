@@ -11,7 +11,7 @@ use nova::cl::params::MAX_DEST_REGS;
 use nova::cl::sq_store::SQStoreCL;
 use nova::cl::store_set::StoreSet;
 use nova::cl::types::{
-    FUEarlyCompleteMsg, ITLBResp, LSQExecLoadReq, LSQExecStoreReq, LSQExecuteRespBundle,
+    FUEarlyCompleteMsg, IEWCommitLsqSquash, ITLBResp, LSQExecLoadReq, LSQExecStoreReq, LSQExecuteRespBundle,
     LSQInsertLoadReq, LSQInsertStoreReq, LSQSquashReq, LoadToDCacheReq, MMUADWrite, MMUPL2Req,
     SQSetStoreDataReq, StoreToDCacheReq, VMContext, FAULT_NONE, ITLB_RESP_EMPTY,
     VM_CONTEXT_M_BARE, WB_INFO_EMPTY,
@@ -92,6 +92,8 @@ impl NullSink {
     pub fn clear_lfst_noop(&mut self, _m: (usize, usize)) {}
     #[callee]
     pub fn exec_resp_noop(&mut self, _m: LSQExecuteRespBundle<MAX_DEST_REGS>) {}
+    #[callee]
+    pub fn viol_squash_noop(&mut self, _m: IEWCommitLsqSquash) {}
 }
 
 struct Harness {
@@ -164,6 +166,7 @@ impl Harness {
             bind(&mut l.sb_set_reg, &sink, NullSink::reg_ref());
             bind(&mut l.set_reservation, &sq, SqDUT::set_reservation_ref());
             bind(&mut l.set_amo_data, &sq, SqDUT::set_amo_data_ref());
+            bind(&mut l.lsq_violation_squash, &sink, NullSink::viol_squash_noop_ref());
         }
         {
             let mut s = sq.borrow_mut();

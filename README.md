@@ -64,7 +64,7 @@ convert one at a time.
   the regen / byte-identity scripts.
 - `tests/` — block-level tests, one file per converted block, plus
   ISA compute/decode/vector tests and harnesses.
-- `docs/` — phase gate reports and design records.
+- `docs/` — phase gate reports, design records, and the Sail ISA integration & single-source `sail.json` tracker (`docs/sail-isa-integration.md`).
 
 ## Build and test
 

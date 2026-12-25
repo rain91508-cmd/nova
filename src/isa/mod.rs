@@ -70,6 +70,7 @@
 //! `rl`/`tso` filled for the P2 categories.
 
 pub mod gen {
+    pub mod isa_config;
     pub mod phased;
 }
 
@@ -83,7 +84,7 @@ pub use gen::phased::pure::{
     FpuFloatToIntResult, FpuFmaResult, FpuIntToFloatResult,
     FpuRiResult, FpuRrResult, GuestFault, InvalBarrierEffect,
     LoadRequest,
-    LrScEffect, Priv, PseudoEffect, PseudoOperands, ReturnEffect,
+    LrScEffect, Priv, PseudoEffect, PseudoOperands, ReturnEffect, TrapEffect,
     StoreWrite, SysState, SystemEffect, TableJumpEffect,
     TableJumpOperands, TableJumpResult,
     Tag, TlbEffect, TlbScope, VecComputeOperands,

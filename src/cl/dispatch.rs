@@ -334,7 +334,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
         let mut drain_pos = [0i64; NT];
         let mut fsm_next: [Option<u8>; NT] = [None; NT];
         for sq in self.pending_squash.drain() {
-            if sq.seqnum > 0 {
+            if sq.tid < NT {
                 drain_all[sq.tid] = true;
                 drain_seqnum[sq.tid] = sq.seqnum;
                 drain_pos[sq.tid] = sq.boundary_pos;

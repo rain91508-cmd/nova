@@ -2992,6 +2992,15 @@ pub fn _get_Mcause_Cause(v: Mcause) -> u64 {
     (({ ((((((v).bits) as u128).wrapping_shr((0i128) as u32)) & (if ((((64i128).wrapping_sub(2i128)).wrapping_sub(0i128)).wrapping_add(1i128)) >= 128i128 { 0xffffffffffffffffffffffffffffffffu128 } else { (1u128.wrapping_shl(((((64i128).wrapping_sub(2i128)).wrapping_sub(0i128)).wrapping_add(1i128)) as u32)).wrapping_sub(1) })) as u64) }) as u64)
 }
 
+// sail-attrs: fix_location
+// valspec (primitive/extern, not emitted): _update_Mcause_Cause
+// sail-attrs: complete; fix_location
+pub fn _update_Mcause_Cause(v: Mcause, x: u64) -> Mcause {
+    { { let mut __s = v; __s.bits = (update_subrange_bits(((v).bits) as u64, (64i128).wrapping_sub(2i128), 0i128, (x) as u64) as u64); __s } }
+}
+
+// sail-attrs: fix_location
+// overload update_Cause
 // overload _mod_Cause
 // sail-attrs: fix_location
 // valspec (primitive/extern, not emitted): _get_Mcause_IsInterrupt
@@ -3000,6 +3009,15 @@ pub fn _get_Mcause_IsInterrupt(v: Mcause) -> u8 {
     (({ ((((((v).bits) as u128).wrapping_shr(((64i128).wrapping_sub(1i128)) as u32)) & (if ((((64i128).wrapping_sub(1i128)).wrapping_sub((64i128).wrapping_sub(1i128))).wrapping_add(1i128)) >= 128i128 { 0xffffffffffffffffffffffffffffffffu128 } else { (1u128.wrapping_shl(((((64i128).wrapping_sub(1i128)).wrapping_sub((64i128).wrapping_sub(1i128))).wrapping_add(1i128)) as u32)).wrapping_sub(1) })) as u8) }) as u8)
 }
 
+// sail-attrs: fix_location
+// valspec (primitive/extern, not emitted): _update_Mcause_IsInterrupt
+// sail-attrs: complete; fix_location
+pub fn _update_Mcause_IsInterrupt(v: Mcause, x: u8) -> Mcause {
+    { { let mut __s = v; __s.bits = (update_subrange_bits(((v).bits) as u64, (64i128).wrapping_sub(1i128), (64i128).wrapping_sub(1i128), (x) as u64) as u64); __s } }
+}
+
+// sail-attrs: fix_location
+// overload update_IsInterrupt
 // overload _mod_IsInterrupt
 // valspec (primitive/extern, not emitted): legalize_cause
 // sail-attrs: complete
@@ -12392,6 +12410,15 @@ pub struct ReturnEffect {
     pub delta: SysState,
 }
 
+// sail-attrs: undefined_gen "forbid"
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TrapEffect {
+    pub target: u64,
+    pub new_priv: Priv,
+    pub is_supervisor: bool,
+    pub delta: SysState,
+}
+
 // sail-attrs: undefined_gen "skip"
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct InvalBarrierEffect {
@@ -12775,6 +12802,13 @@ pub fn sret_effect(ctx: SysState) -> (Result<SystemEffect, Fault>, SysState) {
 // sail-attrs: complete
 pub fn mnret_effect(ctx: SysState) -> (Result<SystemEffect, Fault>, SysState) {
     { let mut __ctx = ctx; let __ret = { { {  { let ms: u64 = (ctx).mnstatus; {  { let mnpp: u8 = (((((ms) as u128).wrapping_shr((11i128) as u32)) & (if (((12i128).wrapping_sub(11i128)).wrapping_add(1i128)) >= 128i128 { 0xffffffffffffffffffffffffffffffffu128 } else { (1u128.wrapping_shl((((12i128).wrapping_sub(11i128)).wrapping_add(1i128)) as u32)).wrapping_sub(1) })) as u8); {  { let mnpv: bool = ((mnpp != 0b11) && bit_at(((ms) as u64), ((7i128) as i128))); {  { let new_priv: Priv = priv_of_bits(((mnpp) as u8), mnpv); {  { let mnpp_reset = (if (((ctx).enables).cur).u { (0b00) as u8 } else { (0b11) as u8 }); {  { let ms1: u64 = set_bit(((set_bit(((ms) as u64), ((12i128) as i128), bit_at((((mnpp_reset as u64)) as u64), ((1i128) as i128)))) as u64), ((11i128) as i128), bit_at((((mnpp_reset as u64)) as u64), ((0i128) as i128))); {  { let ms2: u64 = set_bit(((set_bit(((ms1) as u64), ((7i128) as i128), false)) as u64), ((3i128) as i128), true); {  { let mstatus_bits: u64 = (if (new_priv != Priv::PrivM) { (set_bit(((((ctx).mstatus).bits) as u64), ((17i128) as i128), false)) as u64 } else { (((ctx).mstatus).bits) as u64 }); {  Ok(SystemEffect::SysReturn { value: ReturnEffect { target: (ctx).mnepc, new_priv: new_priv, delta: { let mut __s = ctx; __s.priv_ = new_priv; __s.mnstatus = ms2; __s.mstatus = Mk_Mstatus(((mstatus_bits) as u64)); __s } } }) } } } } } } } } } } } } } } } } } } }; (__ret, __ctx) }
+}
+
+// sail-attrs: nova { "category" = "TRAP_ENTRY", "classes" = 1 }
+// valspec (primitive/extern, not emitted): compute_trap_entry
+// sail-attrs: complete; nova { "category" = "TRAP_ENTRY", "classes" = 1 }
+pub fn compute_trap_entry(cause_code: u8, is_interrupt: bool, trap_pc: u64, trap_val: u64, ctx: SysState) -> TrapEffect {
+    { let mut __ctx = ctx; let enables = ctx.enables; { {  { let en: ExtSet = ((ctx).enables).cur; {  { let cur_p: Priv = (ctx).priv_; {  { let cur_bits = match cur_p { Priv::PrivU => { 0b00 } Priv::PrivS => { 0b01 } Priv::PrivM => { 0b11 } Priv::PrivVu => { 0b00 } Priv::PrivVs => { 0b01 } _ => panic!("non-exhaustive match") }; {  { let cause_low = (((((cause_code) as u128).wrapping_shr((0i128) as u32)) & (if (((5i128).wrapping_sub(0i128)).wrapping_add(1i128)) >= 128i128 { 0xffffffffffffffffffffffffffffffffu128 } else { (1u128.wrapping_shl((((5i128).wrapping_sub(0i128)).wrapping_add(1i128)) as u32)).wrapping_sub(1) })) as u8); {  { let mideleg64 = (((ctx).mideleg).bits as u64); {  { let deleg_bits = (if is_interrupt { (mideleg64) as u64 } else { (((ctx).medeleg).bits) as u64 }); {  { let deleg_s: bool = ((en).s && ((cur_p != Priv::PrivM) && (((cause_code as i128) < 64i128) && bit_at(((deleg_bits) as u64), (((cause_low as i128)) as i128))))); {  { let cause64 = (cause_code as u64); {  { let new_cause = _update_Mcause_Cause(_update_Mcause_IsInterrupt(Mk_Mcause(((0) as u64)), (((if is_interrupt { 1 } else { 0 })) as u8)), (((cause_code as u64)) as u64)); {  (if deleg_s { {  { let ms: u64 = ((ctx).mstatus).bits; {  { let spp_bit: bool = ((cur_p == Priv::PrivS) || (cur_p == Priv::PrivVs)); {  { let ms1: u64 = set_bit(((ms) as u64), ((5i128) as i128), bit_at(((ms) as u64), ((1i128) as i128))); {  { let ms2: u64 = set_bit(((ms1) as u64), ((1i128) as i128), false); {  { let ms3: u64 = set_bit(((ms2) as u64), ((8i128) as i128), spp_bit); {  { let stvec_bits = (((ctx).stvec).bits as u64); {  { let stvec_base: u64 = (stvec_bits & 0xfffffffffffffffcu64); {  { let stvec_mode: u8 = (((((stvec_bits) as u128).wrapping_shr((0i128) as u32)) & (if (((1i128).wrapping_sub(0i128)).wrapping_add(1i128)) >= 128i128 { 0xffffffffffffffffffffffffffffffffu128 } else { (1u128.wrapping_shl((((1i128).wrapping_sub(0i128)).wrapping_add(1i128)) as u32)).wrapping_sub(1) })) as u8); {  { let tvec_target = (if (is_interrupt && (stvec_mode == 0b01)) { ((stvec_base).wrapping_add((cause64).wrapping_shl((2i128) as u32))) as u64 } else { (stvec_base) as u64 }); {  TrapEffect { target: tvec_target, new_priv: Priv::PrivS, is_supervisor: true, delta: { let mut __s = ctx; __s.priv_ = Priv::PrivS; __s.mstatus = Mk_Mstatus(((ms3) as u64)); __s.sepc = trap_pc; __s.scause = new_cause; __s.stval = trap_val; __s } } } } } } } } } } } } } } } } } } } } } } else { {  { let ms: u64 = ((ctx).mstatus).bits; {  { let ms1: u64 = set_bit(((ms) as u64), ((7i128) as i128), bit_at(((ms) as u64), ((3i128) as i128))); {  { let ms2: u64 = set_bit(((ms1) as u64), ((3i128) as i128), false); {  { let ms3: u64 = set_bit(((set_bit(((ms2) as u64), ((12i128) as i128), bit_at((((cur_bits as u64)) as u64), ((1i128) as i128)))) as u64), ((11i128) as i128), bit_at((((cur_bits as u64)) as u64), ((0i128) as i128))); {  { let mtvec_bits = (((ctx).mtvec).bits as u64); {  { let mtvec_base: u64 = (mtvec_bits & 0xfffffffffffffffcu64); {  { let mtvec_mode: u8 = (((((mtvec_bits) as u128).wrapping_shr((0i128) as u32)) & (if (((1i128).wrapping_sub(0i128)).wrapping_add(1i128)) >= 128i128 { 0xffffffffffffffffffffffffffffffffu128 } else { (1u128.wrapping_shl((((1i128).wrapping_sub(0i128)).wrapping_add(1i128)) as u32)).wrapping_sub(1) })) as u8); {  { let tvec_target = (if (is_interrupt && (mtvec_mode == 0b01)) { ((mtvec_base).wrapping_add((cause64).wrapping_shl((2i128) as u32))) as u64 } else { (mtvec_base) as u64 }); {  TrapEffect { target: tvec_target, new_priv: Priv::PrivM, is_supervisor: false, delta: { let mut __s = ctx; __s.priv_ = Priv::PrivM; __s.mstatus = Mk_Mstatus(((ms3) as u64)); __s.mepc = trap_pc; __s.mcause = new_cause; __s.mtval = trap_val; __s } } } } } } } } } } } } } } } } } } } }) } } } } } } } } } } } } } } } } } } } } }
 }
 
 // sail-attrs: nova { "category" = "SYSTEM_PRIV", "classes" = 15 }

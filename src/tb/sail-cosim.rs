@@ -257,6 +257,7 @@ pub struct CLHeadSnapshot {
     pub fault_addr2: u64,
     pub fault_inst: u64,
     pub reg_writes: Vec<CLRegWrite>,
+    pub phys_dest_regs: Vec<(usize, u32, crate::cl::types::PhysRegId)>,
     pub misc_csr_writes: Vec<CLCsrWrite>,
     pub trap_csr_writes: Vec<CLCsrWrite>,
     pub has_fflags_dest: bool,
@@ -313,6 +314,7 @@ pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64
         }
 
         let mut reg_writes = Vec::new();
+        let mut phys_dest_regs = Vec::new();
         let mut has_fflags_dest = false;
         let mut fflags_val = e.dest_fflags_val;
 
@@ -331,6 +333,7 @@ pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64
                     arch_num: fr.index as u32,
                     value: val,
                 });
+                phys_dest_regs.push((fr.reg_class, fr.index as u32, pr));
             }
         }
 
@@ -396,6 +399,7 @@ pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64
                 fault_addr2: fault.fault_addr2,
                 fault_inst: fault.fault_inst,
                 reg_writes,
+                phys_dest_regs,
                 misc_csr_writes,
                 trap_csr_writes,
                 has_fflags_dest,
@@ -673,7 +677,17 @@ pub struct SailCosimConfig {
 
 impl SailCosimConfig {
     pub fn from_env_or_default(sail_bin: impl Into<PathBuf>) -> Self {
-        let sail_config = std::env::var_os("PYO3_SAIL_CONFIG").map(PathBuf::from);
+        let sail_config = std::env::var_os("PYO3_SAIL_CONFIG")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let default_cfg = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("config/nova_rv64.sail.json");
+                if default_cfg.is_file() {
+                    Some(default_cfg)
+                } else {
+                    None
+                }
+            });
         Self {
             sail_bin: sail_bin.into(),
             sail_config,
@@ -879,6 +893,11 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
     }
 
     // Text format: e.g. "0x80000000: insn=0x00a00093 x1 <- 0xa f2 <- 0x3ff0000000000000 csr[0x300] <- 0x1800 mem[0x80002000](8B) <- 0x2a"
+    // Must start with a hex PC so upstream Sail pre-step lines (`CSR mip (0x344) <- ...`,
+    // `mem[X,0x...] -> ...`) are not misparsed as standalone commit events.
+    if !s.starts_with("0x") && !s.starts_with("0X") {
+        return None;
+    }
     let pc = if let Some(pos) = s.find("0x").or_else(|| s.find("0X")) {
         let end = s[pos..]
             .find(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X')
@@ -1888,13 +1907,17 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 self.compared_steps += 1;
             }
             None => {
-                self.push_mismatch(
-                    rec.pc,
-                    "sail-eof",
-                    format!("retired pc={:#x}", rec.pc),
-                    "EOF",
-                    "Sail trace ended before Nova retired this instruction",
-                );
+                // OOO Store Queue drains `tohost` after ROB commit, so 1–2 post-`tohost`
+                // spin-loop instructions (`j write_tohost`) may retire on the halting tick.
+                if !self.tb.halted {
+                    self.push_mismatch(
+                        rec.pc,
+                        "sail-eof",
+                        format!("retired pc={:#x}", rec.pc),
+                        "EOF",
+                        "Sail trace ended before Nova retired this instruction",
+                    );
+                }
             }
         }
     }
@@ -1932,23 +1955,52 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
 
             // Normal multi-wide batch retirements in ascending seqnum order.
             if now_seq > prev_seq {
-                for (&sn, snap) in &pre_window {
-                    if sn > prev_seq && sn <= now_seq && !snap.is_squashed {
-                        let rec = build_cl_commit_record(snap, false);
-                        self.on_commit(&rec);
-                        retired_any = true;
+                let mut refreshed: Vec<CLCommitRecord> = Vec::new();
+                {
+                    let prf_ref = self.tb.core.iew.prf.borrow();
+                    for (&sn, snap) in &pre_window {
+                        if sn > prev_seq && sn <= now_seq && !snap.is_squashed {
+                            let mut rec = build_cl_commit_record(snap, false);
+                            rec.reg_writes.clear();
+                            for &(reg_class, arch_num, pr) in &snap.phys_dest_regs {
+                                let val = prf_ref.read_reg(0, pr) as u64;
+                                rec.reg_writes.push(CLRegWrite {
+                                    reg_class,
+                                    arch_num,
+                                    value: val,
+                                });
+                            }
+                            refreshed.push(rec);
+                        }
                     }
+                }
+                for rec in &refreshed {
+                    self.on_commit(rec);
+                    retired_any = true;
                 }
                 prev_seq = now_seq;
             }
 
-            // Precise head trap transition.
+            // Precise head trap or return-from-trap transition.
             if prev_cmt_status != COMMIT_STATUS_TRAP_PENDING
                 && now_cmt_status == COMMIT_STATUS_TRAP_PENDING
             {
                 if let Some((_, head_snap)) = pre_window.iter().next() {
                     if head_snap.fault_valid {
-                        let rec = build_cl_commit_record(head_snap, true);
+                        let is_trap = head_snap.fault_code != 0;
+                        let mut rec = build_cl_commit_record(head_snap, is_trap);
+                        if rec.csr_writes.is_empty() {
+                            let tu = self.tb.core.control.commit.borrow().state_trap_updates[self.tid];
+                            for k in 0..TRAP_WRITE_KEYS.len() {
+                                if tu.present[k] {
+                                    rec.csr_writes.push(CLCsrWrite {
+                                        csr_num: TRAP_WRITE_KEYS[k],
+                                        value: tu.values[k],
+                                        source: "commit_trap_update",
+                                    });
+                                }
+                            }
+                        }
                         self.on_commit(&rec);
                         retired_any = true;
                     }

@@ -14,7 +14,7 @@ pub use crate::isa::gen::phased::pure::{
     compute_fpu_rr, compute_lsu_int_load, compute_lsu_int_store,
     compute_lsu_lr_sc,
     compute_lui_auipc, compute_system_fence, compute_system_fence_i,
-    compute_system_priv, compute_vec_compute,
+    compute_system_priv, compute_trap_entry, compute_vec_compute,
     compute_vec_config, compute_vec_extract,
     compute_vec_group, compute_vec_load, compute_vec_store,
     compute_pseudo_op, compute_table_jump, compute_zcmp_mv,
@@ -44,7 +44,7 @@ pub use crate::isa::gen::phased::pure::{
     ZcmpMvResult, ZcmpStackEffect, ZcmpStackOperands,
     ZcmpStackResult,
     Mcause, Medeleg, Minterrupts, Misa, Mstateen0, Mstateen1,
-    Mstateen2, Mstateen3, Mstatus, Mtvec, Priv, ReturnEffect, SEnvcfg,
+    Mstateen2, Mstateen3, Mstatus, Mtvec, Priv, ReturnEffect, TrapEffect, SEnvcfg,
     Seccfg, Sstateen0, Sstateen1, Sstateen2, Sstateen3, StoreWrite,
     SysState, SystemEffect, SystemFenceIOperands, SystemFenceOperands,
     SystemPrivOperands, Tag, TControl, TDisabled, TExtra, TInfo,
@@ -176,7 +176,15 @@ pub use crate::isa::gen::phased::pure::{
     __cl_summary_compute_fpu_rr, __cl_summary_compute_lsu_int_load,
     __cl_summary_compute_lsu_int_store, __cl_summary_compute_lsu_lr_sc,
     __cl_summary_compute_lui_auipc, __cl_summary_compute_system_fence,
-    __cl_summary_compute_system_fence_i, __cl_summary_compute_system_priv,
+    __cl_summary_compute_system_fence_i, __cl_summary_compute_system_priv, __cl_summary_compute_trap_entry,
     __cl_summary_decode, __cl_summary_decode_snapshot, __cl_summary_fault_cause,
     __cl_summary_load_result, __cl_summary_nova_enables,
 };
+
+pub use crate::isa::gen::isa_config::pure::default_enables;
+#[doc(hidden)]
+pub use crate::isa::gen::isa_config::pure::__cl_summary_default_enables;
+
+pub use crate::isa::runtime::pure::{misa_from_enables, sys_state_zero};
+#[doc(hidden)]
+pub use crate::isa::runtime::pure::{__cl_summary_misa_from_enables, __cl_summary_sys_state_zero};

@@ -308,9 +308,7 @@ pub mod pure {
         let opcode = mach & 0x7F;
         let funct3 = mach.wrapping_shr(12) & 0x7;
         let funct7 = mach.wrapping_shr(25) & 0x7F;
-        let rd = (mach.wrapping_shr(7) & 0x1F) as usize;
-        let rs1 = (mach.wrapping_shr(15) & 0x1F) as usize;
-        let rs2 = (mach.wrapping_shr(20) & 0x1F) as usize;
+
 
         let mut flags = DecodeBranchFlags {
             is_branch: false,
@@ -328,388 +326,310 @@ pub mod pure {
         let mut num_srcs = 0usize;
         let mut num_dests = 0usize;
 
-        if is_rvc {
-            let dec = crate::isa::pure::decode(mach & 0xFFFF, 1, true);
-            if dec.status == crate::isa::pure::DecodeStatus::DecodeIllegal {
-                opc = OPCLASS_NO_OP;
-                if inst.fault == 0 {
-                    inst.fault = FAULT_ILLEGAL_INSTRUCTION;
-                    inst.fault_addr = (mach & 0xFFFF) as u64;
-                }
-            } else if dec.status == crate::isa::pure::DecodeStatus::DecodeNonAdmitted {
-                // C.NOP (0x0001) and RVC HINT encodings: legal no-op.
-                opc = OPCLASS_INT_ALU;
-            } else {
-                let d_rs1 = dec.rs1 as usize;
-                let d_rs2 = dec.rs2 as usize;
-                let d_rd = dec.rd as usize;
-                match dec.category {
-                    crate::isa::pure::Category::CatIntAluRi
-                    | crate::isa::pure::Category::CatIntAluCmMv => {
-                        opc = OPCLASS_INT_ALU;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        num_srcs = 1;
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
-                    }
-                    crate::isa::pure::Category::CatLuiAuipc => {
-                        opc = OPCLASS_INT_ALU;
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
-                    }
-                    crate::isa::pure::Category::CatIntAluRr => {
-                        opc = if dec.tag == crate::isa::pure::Tag::TagCMul {
-                            OPCLASS_INT_MULT
-                        } else {
-                            OPCLASS_INT_ALU
-                        };
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
-                        num_srcs = 2;
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
-                    }
-                    crate::isa::pure::Category::CatJumpCj => {
-                        opc = OPCLASS_DIRECT_BRANCH;
-                        flags.is_branch = true;
-                        flags.is_uncond_control = true;
-                        flags.is_direct_control = true;
-                    }
-                    crate::isa::pure::Category::CatJumpJal => {
-                        opc = OPCLASS_DIRECT_BRANCH;
-                        flags.is_branch = true;
-                        flags.is_uncond_control = true;
-                        flags.is_direct_control = true;
-                        flags.is_call = d_rd == 1 || d_rd == 5;
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
-                    }
-                    crate::isa::pure::Category::CatJumpCjr => {
-                        opc = OPCLASS_DIRECT_BRANCH;
-                        flags.is_branch = true;
-                        flags.is_uncond_control = true;
-                        flags.is_indirect_control = true;
-                        flags.is_return = d_rs1 == 1 || d_rs1 == 5;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        num_srcs = 1;
-                    }
-                    crate::isa::pure::Category::CatJumpJalr => {
-                        opc = OPCLASS_DIRECT_BRANCH;
-                        flags.is_branch = true;
-                        flags.is_uncond_control = true;
-                        flags.is_indirect_control = true;
-                        flags.is_call = d_rd == 1 || d_rd == 5;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        num_srcs = 1;
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
-                    }
-                    crate::isa::pure::Category::CatBranch => {
-                        opc = OPCLASS_COND_BRANCH;
-                        flags.is_branch = true;
-                        flags.is_cond_control = true;
-                        flags.is_direct_control = true;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        num_srcs = 1;
-                    }
-                    crate::isa::pure::Category::CatLsuIntLoad => {
-                        opc = OPCLASS_MEM_READ;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        num_srcs = 1;
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
-                    }
-                    crate::isa::pure::Category::CatLsuIntStore => {
-                        opc = OPCLASS_MEM_WRITE;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
-                        num_srcs = 2;
-                    }
-                    crate::isa::pure::Category::CatLsuFloatLoad => {
-                        opc = OPCLASS_FLOAT_MEM_READ;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        num_srcs = 1;
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rd };
-                        num_dests = 1;
-                    }
-                    crate::isa::pure::Category::CatLsuFloatStore => {
-                        opc = OPCLASS_FLOAT_MEM_WRITE;
-                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        src_regs[1] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs2 };
-                        num_srcs = 2;
-                    }
-                    crate::isa::pure::Category::CatSystemPriv => {
-                        opc = OPCLASS_IPR_ACCESS;
-                    }
-                    _ => {
-                        opc = OPCLASS_INT_ALU;
-                    }
-                }
+        let word = if is_rvc { mach & 0xFFFF } else { mach };
+        let enables = crate::isa::pure::default_enables(1, true);
+        let dec = crate::isa::pure::decode_snapshot(word, 1, true, enables);
+        if dec.status == crate::isa::pure::DecodeStatus::DecodeIllegal {
+            opc = OPCLASS_NO_OP;
+            if inst.fault == 0 {
+                inst.fault = FAULT_ILLEGAL_INSTRUCTION;
+                inst.fault_addr = word as u64;
             }
+        } else if dec.status == crate::isa::pure::DecodeStatus::DecodeNonAdmitted {
+            // Legal no-op / HINT encodings (e.g., C.NOP, HINTs).
+            opc = OPCLASS_INT_ALU;
         } else {
-            match opcode {
-                0x33 | 0x3B => {
-                    // OP / OP-32 (IntALU / IntMult / IntDiv)
-                    if funct7 == 0x01 {
-                        opc = if (funct3 & 0x4) == 0 {
-                            OPCLASS_INT_MULT
-                        } else {
-                            OPCLASS_INT_DIV
-                        };
-                    } else {
-                        opc = OPCLASS_INT_ALU;
+            let d_rs1 = dec.rs1 as usize;
+            let d_rs2 = dec.rs2 as usize;
+            let d_rs3 = dec.rs3 as usize;
+            let d_rd = dec.rd as usize;
+            match dec.category {
+                crate::isa::pure::Category::CatIntAluRi
+                | crate::isa::pure::Category::CatIntAluCmMv => {
+                    opc = OPCLASS_INT_ALU;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
                     }
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    src_regs[1] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs2,
-                    };
-                    num_srcs = 2;
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rd,
-                    };
-                    num_dests = 1;
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
                 }
-                0x13 | 0x1B => {
-                    // OP-IMM / OP-IMM-32
+                crate::isa::pure::Category::CatLuiAuipc => {
                     opc = OPCLASS_INT_ALU;
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    num_srcs = 1;
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rd,
-                    };
-                    num_dests = 1;
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
                 }
-                0x37 | 0x17 => {
-                    // LUI / AUIPC
-                    opc = OPCLASS_INT_ALU;
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rd,
+                crate::isa::pure::Category::CatIntAluRr => {
+                    opc = match dec.tag {
+                        crate::isa::pure::Tag::TagMul
+                        | crate::isa::pure::Tag::TagMulh
+                        | crate::isa::pure::Tag::TagMulhsu
+                        | crate::isa::pure::Tag::TagMulhu
+                        | crate::isa::pure::Tag::TagMulw
+                        | crate::isa::pure::Tag::TagCMul => OPCLASS_INT_MULT,
+                        crate::isa::pure::Tag::TagDiv
+                        | crate::isa::pure::Tag::TagDivu
+                        | crate::isa::pure::Tag::TagDivw
+                        | crate::isa::pure::Tag::TagDivuw
+                        | crate::isa::pure::Tag::TagRem
+                        | crate::isa::pure::Tag::TagRemu
+                        | crate::isa::pure::Tag::TagRemw
+                        | crate::isa::pure::Tag::TagRemuw => OPCLASS_INT_DIV,
+                        _ => OPCLASS_INT_ALU,
                     };
-                    num_dests = 1;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rs2 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
                 }
-                0x63 => {
-                    // BRANCH (BEQ, BNE, BLT, BGE, BLTU, BGEU)
-                    opc = OPCLASS_COND_BRANCH;
-                    flags.is_branch = true;
-                    flags.is_cond_control = true;
-                    flags.is_direct_control = true;
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    src_regs[1] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs2,
-                    };
-                    num_srcs = 2;
-                }
-                0x6F => {
-                    // JAL
+                crate::isa::pure::Category::CatJumpCj => {
                     opc = OPCLASS_DIRECT_BRANCH;
                     flags.is_branch = true;
                     flags.is_uncond_control = true;
                     flags.is_direct_control = true;
-                    if rd == 1 || rd == 5 {
-                        flags.is_call = true;
-                    }
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rd,
-                    };
-                    num_dests = 1;
                 }
-                0x67 => {
-                    // JALR
+                crate::isa::pure::Category::CatJumpJal => {
+                    opc = OPCLASS_DIRECT_BRANCH;
+                    flags.is_branch = true;
+                    flags.is_uncond_control = true;
+                    flags.is_direct_control = true;
+                    if dec.rd >= 0 {
+                        flags.is_call = d_rd == 1 || d_rd == 5;
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                }
+                crate::isa::pure::Category::CatJumpCjr => {
                     opc = OPCLASS_DIRECT_BRANCH;
                     flags.is_branch = true;
                     flags.is_uncond_control = true;
                     flags.is_indirect_control = true;
-                    let rd_link = rd == 1 || rd == 5;
-                    let rs1_link = rs1 == 1 || rs1 == 5;
+                    if dec.rs1 >= 0 {
+                        flags.is_return = d_rs1 == 1 || d_rs1 == 5;
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                }
+                crate::isa::pure::Category::CatJumpJalr => {
+                    opc = OPCLASS_DIRECT_BRANCH;
+                    flags.is_branch = true;
+                    flags.is_uncond_control = true;
+                    flags.is_indirect_control = true;
+                    let rd_link = dec.rd >= 0 && (d_rd == 1 || d_rd == 5);
+                    let rs1_link = dec.rs1 >= 0 && (d_rs1 == 1 || d_rs1 == 5);
                     if rd_link {
                         flags.is_call = true;
                     }
-                    if rs1_link && (!rd_link || rd != rs1) {
+                    if rs1_link && (!rd_link || d_rd != d_rs1) {
                         flags.is_return = true;
                     }
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    num_srcs = 1;
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rd,
-                    };
-                    num_dests = 1;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
                 }
-                0x03 => {
-                    // LOAD
+                crate::isa::pure::Category::CatBranch => {
+                    opc = OPCLASS_COND_BRANCH;
+                    flags.is_branch = true;
+                    flags.is_cond_control = true;
+                    flags.is_direct_control = true;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rs2 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        num_srcs += 1;
+                    }
+                }
+                crate::isa::pure::Category::CatLsuIntLoad => {
                     opc = OPCLASS_MEM_READ;
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    num_srcs = 1;
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rd,
-                    };
-                    num_dests = 1;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
                 }
-                0x23 => {
-                    // STORE
+                crate::isa::pure::Category::CatLsuIntStore => {
                     opc = OPCLASS_MEM_WRITE;
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    src_regs[1] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs2,
-                    };
-                    num_srcs = 2;
-                }
-                0x07 => {
-                    // FP LOAD
-                    opc = OPCLASS_FLOAT_MEM_READ;
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    num_srcs = 1;
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_FLOAT,
-                        index: rd,
-                    };
-                    num_dests = 1;
-                }
-                0x27 => {
-                    // FP STORE
-                    opc = OPCLASS_FLOAT_MEM_WRITE;
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    src_regs[1] = RegId {
-                        reg_class: REG_CLASS_FLOAT,
-                        index: rs2,
-                    };
-                    num_srcs = 2;
-                }
-                0x53 => {
-                    // OP-FP (FADD, FMUL, FDIV, FSQRT, FCMP, FCVT)
-                    let f5 = funct7.wrapping_shr(2);
-                    opc = match f5 {
-                        0x00 | 0x01 => OPCLASS_FLOAT_ADD,
-                        0x02 => OPCLASS_FLOAT_MULT,
-                        0x03 => OPCLASS_FLOAT_DIV,
-                        0x0B => OPCLASS_FLOAT_SQRT,
-                        0x14 => OPCLASS_FLOAT_CMP,
-                        0x18 | 0x1A => OPCLASS_FLOAT_CVT,
-                        _ => OPCLASS_FLOAT_ADD,
-                    };
-                    src_regs[0] = RegId {
-                        reg_class: if f5 == 0x1A {
-                            REG_CLASS_INT
-                        } else {
-                            REG_CLASS_FLOAT
-                        },
-                        index: rs1,
-                    };
-                    num_srcs = 1;
-                    if f5 <= 0x03 || f5 == 0x14 {
-                        src_regs[1] = RegId {
-                            reg_class: REG_CLASS_FLOAT,
-                            index: rs2,
-                        };
-                        num_srcs = 2;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
                     }
-                    dest_regs[0] = RegId {
-                        reg_class: if f5 == 0x14 || f5 == 0x18 {
-                            REG_CLASS_INT
-                        } else {
-                            REG_CLASS_FLOAT
-                        },
-                        index: rd,
-                    };
-                    num_dests = 1;
+                    if dec.rs2 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        num_srcs += 1;
+                    }
                 }
-                0x2F => {
-                    // AMO / LR / SC
+                crate::isa::pure::Category::CatLsuFloatLoad => {
+                    opc = OPCLASS_FLOAT_MEM_READ;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rd };
+                        num_dests = 1;
+                    }
+                }
+                crate::isa::pure::Category::CatLsuFloatStore => {
+                    opc = OPCLASS_FLOAT_MEM_WRITE;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rs2 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs2 };
+                        num_srcs += 1;
+                    }
+                }
+                crate::isa::pure::Category::CatLsuAtomic
+                | crate::isa::pure::Category::CatLsuLrSc => {
                     opc = OPCLASS_MEM_READ;
-                    src_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs1,
-                    };
-                    src_regs[1] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rs2,
-                    };
-                    num_srcs = 2;
-                    dest_regs[0] = RegId {
-                        reg_class: REG_CLASS_INT,
-                        index: rd,
-                    };
-                    num_dests = 1;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rs2 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
                 }
-                0x73 => {
-                    // SYSTEM / CSR
+                crate::isa::pure::Category::CatCsr => {
                     opc = OPCLASS_IPR_ACCESS;
-                    if funct3 >= 1 && funct3 <= 3 {
-                        src_regs[0] = RegId {
-                            reg_class: REG_CLASS_INT,
-                            index: rs1,
-                        };
-                        num_srcs = 1;
-                        dest_regs[0] = RegId {
-                            reg_class: REG_CLASS_INT,
-                            index: rd,
-                        };
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
                         num_dests = 1;
-                    } else if funct3 >= 5 && funct3 <= 7 {
-                        dest_regs[0] = RegId {
-                            reg_class: REG_CLASS_INT,
-                            index: rd,
-                        };
-                        num_dests = 1;
-                    } else if mach == 0x3020_0073 || mach == 0x1020_0073 {
-                        // MRET / SRET
+                    }
+                }
+                crate::isa::pure::Category::CatSystemPriv => {
+                    opc = OPCLASS_IPR_ACCESS;
+                    if dec.tag == crate::isa::pure::Tag::TagMret
+                        || dec.tag == crate::isa::pure::Tag::TagSret
+                    {
                         flags.is_return = true;
                     }
                 }
-                0x57 => {
-                    // OP-V
-                    opc = if funct3 == 0x7 {
-                        OPCLASS_VECTOR_CONFIG
+                crate::isa::pure::Category::CatSystemFence
+                | crate::isa::pure::Category::CatSystemFenceI => {
+                    opc = OPCLASS_NO_OP;
+                }
+                crate::isa::pure::Category::CatFpuRr
+                | crate::isa::pure::Category::CatFpuRi
+                | crate::isa::pure::Category::CatFpuFma => {
+                    opc = if dec.category == crate::isa::pure::Category::CatFpuFma {
+                        OPCLASS_FLOAT_MULT
                     } else {
-                        OPCLASS_SIMD_ADD
+                        OPCLASS_FLOAT_ADD
                     };
-                    if funct3 == 0x7 {
-                        src_regs[0] = RegId {
-                            reg_class: REG_CLASS_INT,
-                            index: rs1,
-                        };
-                        num_srcs = 1;
-                        dest_regs[0] = RegId {
-                            reg_class: REG_CLASS_INT,
-                            index: rd,
-                        };
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.category != crate::isa::pure::Category::CatFpuRi && dec.rs2 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs2 };
+                        num_srcs += 1;
+                    }
+                    if dec.category == crate::isa::pure::Category::CatFpuFma
+                        && dec.rs3 >= 0
+                        && num_srcs < MAX_SRC_REGS
+                    {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs3 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rd };
+                        num_dests = 1;
+                    }
+                }
+                crate::isa::pure::Category::CatFpuCompare => {
+                    opc = OPCLASS_FLOAT_CMP;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rs2 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs2 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                }
+                crate::isa::pure::Category::CatFpuFloatToInt => {
+                    opc = OPCLASS_FLOAT_CVT;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                        num_dests = 1;
+                    }
+                }
+                crate::isa::pure::Category::CatFpuIntToFloat => {
+                    opc = OPCLASS_FLOAT_CVT;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rd };
+                        num_dests = 1;
+                    }
+                }
+                crate::isa::pure::Category::CatFpuFli => {
+                    opc = OPCLASS_FLOAT_ADD;
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rd };
+                        num_dests = 1;
+                    }
+                }
+                crate::isa::pure::Category::CatVecCompute
+                | crate::isa::pure::Category::CatVecExtract => {
+                    opc = OPCLASS_SIMD_ADD;
+                }
+                crate::isa::pure::Category::CatVecConfig => {
+                    opc = OPCLASS_VECTOR_CONFIG;
+                    if dec.rs1 >= 0 {
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs += 1;
+                    }
+                    if dec.rd >= 0 {
+                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
                         num_dests = 1;
                     }
                 }
                 _ => {
-                    opc = OPCLASS_NO_OP;
+                    opc = OPCLASS_INT_ALU;
                 }
             }
         }
@@ -966,7 +886,7 @@ pub struct DecodeCL<
     state_fetch_req: FetchToDecodeReq<W, NT>,
 
     // Layer-1 pending inputs.
-    #[pending]
+    #[pending(vis = pipe)]
     pending_fetch_req: Pending<FetchToDecodeReq<W, NT>>,
     #[pending(vis = bypass)]
     pending_bc: Pending<DecodeBackwardCtrl<NT>>,
@@ -1011,7 +931,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
 impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
     DecodeCL<NT, W, PB_CAP, DR_CAP>
 {
-    #[callee(rdy = !self.pending_fetch_req.valid())]
+    #[callee(rdy = !self.pending_fetch_req.valid(), vis = pipe)]
     pub fn fetch_from(&mut self, req: FetchToDecodeReq<W, NT>) {
         self.pending_fetch_req.set(req);
     }
@@ -1391,7 +1311,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             let mut di = 0;
             while di < NT {
                 let t = start.wrapping_add(di) % NT;
-                if dr_count[t] > 0 && !next_stalls_rename[t] && next_status[t] != DECODE_SQUASHING {
+                if dr_count[t] > 0 && !next_stalls_rename[t] {
                     drain_tid_opt = Some(t);
                     break;
                 }

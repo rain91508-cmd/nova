@@ -178,6 +178,43 @@ pub mod pure {
     }
 
     /// Execute-time compute + legality pipeline (`fu_pool_cl.py::_fu_operand_impl`).
+    pub fn priv_from_u8(p: u8) -> crate::isa::pure::Priv {
+        match p {
+            0 => crate::isa::pure::Priv::PrivU,
+            1 => crate::isa::pure::Priv::PrivS,
+            _ => crate::isa::pure::Priv::PrivM,
+        }
+    }
+
+    pub fn priv_to_u8(p: crate::isa::pure::Priv) -> u8 {
+        match p {
+            crate::isa::pure::Priv::PrivU | crate::isa::pure::Priv::PrivVu => PRV_U,
+            crate::isa::pure::Priv::PrivS | crate::isa::pure::Priv::PrivVs => PRV_S,
+            crate::isa::pure::Priv::PrivM => PRV_M,
+        }
+    }
+
+    pub fn sys_state_from_inst(inst: &InstSnapshot, misa_default: u64) -> crate::isa::pure::SysState {
+        let mut en = crate::isa::pure::default_enables(1, true);
+        let fs_on = ((inst.mstatus_pre.wrapping_shr(13)) & 0x3) != 0;
+        en.cur.f = en.hs.f && fs_on;
+        en.cur.d = en.hs.d && en.cur.f;
+        en.cur.zfh = en.hs.zfh && en.cur.f;
+        en.cur.zfhmin = (en.hs.zfhmin && en.cur.f) || en.cur.zfh;
+        en.cur.zfa = en.hs.zfa && en.cur.f;
+        let mut sys = crate::isa::pure::sys_state_zero(en, priv_from_u8(inst.priv_mode));
+        sys.pc = inst.pc;
+        sys.misa = crate::isa::pure::Misa { bits: misa_default };
+        sys.mstatus = crate::isa::pure::Mstatus { bits: inst.mstatus_pre };
+        sys.medeleg = crate::isa::pure::Medeleg { bits: inst.medeleg_pre };
+        sys.mtvec = crate::isa::pure::Mtvec { bits: inst.mtvec_pre };
+        sys.stvec = crate::isa::pure::Mtvec { bits: inst.stvec_pre };
+        sys.mepc = inst.mepc;
+        sys.sepc = inst.sepc;
+        sys.jvt = inst.jvt;
+        sys
+    }
+
     pub fn compute_slot(req: &FUOperandReq, misa_default: u64) -> FUPipelineSlot {
         let mut slot = FU_PIPELINE_SLOT_EMPTY;
         slot.uop_type = req.uop_type;
@@ -218,7 +255,7 @@ pub mod pure {
         // Core category execution (use Sail-generated phased ISA when mach_inst != 0).
         let mut isa_handled = false;
         if !fault_detect && inst.mach_inst != 0 {
-            let dec = crate::isa::pure::decode(inst.mach_inst, 1, true);
+            let dec = crate::isa::pure::decode_snapshot(inst.mach_inst, 1, true, crate::isa::pure::default_enables(1, true));
             if dec.status == crate::isa::pure::DecodeStatus::DecodeAdmitted {
                 match dec.category {
                     crate::isa::pure::Category::CatIntAluRr => {
@@ -426,6 +463,96 @@ pub mod pure {
                     | crate::isa::pure::Category::CatSystemFenceI => {
                         isa_handled = true;
                     }
+                    crate::isa::pure::Category::CatCsr => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let csr_num = ((inst.mach_inst.wrapping_shr(20)) & 0xFFF) as u16;
+                        let rd_is_x0 = ((inst.mach_inst.wrapping_shr(7)) & 0x1F) == 0;
+                        let rs1_imm_is_zero = ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0;
+                        match crate::isa::pure::compute_csr(
+                            dec.tag,
+                            crate::isa::pure::CsrOperands {
+                                src_val_0: rs1,
+                                csr: csr_num,
+                                rd_is_x0,
+                                rs1_imm_is_zero,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(_) => {
+                                let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
+                                let src = if (funct3 & 0x4) != 0 {
+                                    ((inst.mach_inst.wrapping_shr(15)) & 0x1F) as u64
+                                } else {
+                                    rs1
+                                };
+                                let old = inst.csr_val;
+                                new_csr_val = match funct3 & 0x3 {
+                                    1 => src,
+                                    2 => old | src,
+                                    3 => old & !src,
+                                    _ => old,
+                                };
+                                rd_val = old as u128;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatSystemPriv => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let rs1_is_x0 = ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0;
+                        let rs2_is_x0 = ((inst.mach_inst.wrapping_shr(20)) & 0x1F) == 0;
+                        match crate::isa::pure::compute_system_priv(
+                            dec.tag,
+                            crate::isa::pure::SystemPrivOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                rs1_is_x0,
+                                rs2_is_x0,
+                                pc_val: inst.pc,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(crate::isa::pure::SystemEffect::SysReturn { value }) => {
+                                trap_detect = true;
+                                trap_type = if dec.tag == crate::isa::pure::Tag::TagSret {
+                                    4
+                                } else {
+                                    3
+                                };
+                                actual_target = value.target;
+                                let new_mst = crate::cl::csr_file::pure::legalize_mstatus_storage(
+                                    inst.mstatus_pre,
+                                    value.delta.mstatus.bits,
+                                    misa_default,
+                                );
+                                let mut tu = TRAP_UPDATE_EMPTY;
+                                tu.values[TRAP_IDX_PRV] = priv_to_u8(value.new_priv) as u64;
+                                tu.present[TRAP_IDX_PRV] = true;
+                                tu.values[TRAP_IDX_MSTATUS] = new_mst;
+                                tu.present[TRAP_IDX_MSTATUS] = true;
+                                b.trap_updates = Some(tu);
+                                fault_detect = true;
+                            }
+                            Ok(_) => {}
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
                     _ => {}
                 }
             }
@@ -596,7 +723,7 @@ pub mod pure {
         }
 
         // 3. ADR 0040 Mechanism-1 TrapUpdateSet for MRET / SRET.
-        if (fault_detect || trap_detect) && (trap_type == 3 || trap_type == 4) && fault_type == 0 {
+        if !isa_handled && (fault_detect || trap_detect) && (trap_type == 3 || trap_type == 4) && fault_type == 0 {
             let mst = inst.mstatus_pre;
             if trap_type == 4 {
                 // SRET

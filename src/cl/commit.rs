@@ -38,8 +38,12 @@ use crate::cl::types::{
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
 
+use crate::cl::csr_file::MISCREG_PRV_KEY;
+
 const CSR_MSTATUS: u32 = 0x300;
+const CSR_MEDELEG: u32 = 0x302;
 const CSR_MTVEC: u32 = 0x305;
+const CSR_STVEC: u32 = 0x105;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
@@ -72,6 +76,7 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
 pub mod pure {
     use crate::cl::csr_file::{
         TRAP_IDX_MCAUSE, TRAP_IDX_MEPC, TRAP_IDX_MSTATUS, TRAP_IDX_MTVAL, TRAP_IDX_PRV,
+        TRAP_IDX_SCAUSE, TRAP_IDX_SEPC, TRAP_IDX_STVAL, TRAP_IDX_VL, TRAP_IDX_VTYPE,
     };
     use crate::cl::params::{ALLOC_WIDTH, MAX_DEST_REGS};
     use crate::cl::types::{
@@ -149,25 +154,79 @@ pub mod pure {
         false
     }
 
-    /// Build M-mode trap CSR update set for a faulting ROB head instruction.
-    pub fn build_trap_updates(head: &ROBHeadInst, cur_mstatus: u64) -> TrapUpdateSet {
+    /// Build `TrapUpdateSet` for a return-from-trap (MRET/SRET) carried on the ROB head.
+    pub fn build_return_updates(head: &ROBHeadInst) -> TrapUpdateSet {
         let mut u = TRAP_UPDATE_EMPTY;
-        // Save MIE (bit 3) into MPIE (bit 7), clear MIE, set MPP = 3 (M-mode, bits 12:11).
-        let mie = (cur_mstatus.wrapping_shr(3)) & 1;
-        let new_mstatus = (cur_mstatus & !(1u64.wrapping_shl(3)) & !(1u64.wrapping_shl(7)) & !(3u64.wrapping_shl(11)))
-            | (mie.wrapping_shl(7))
-            | (3u64.wrapping_shl(11));
-        u.values[TRAP_IDX_MSTATUS] = new_mstatus;
-        u.present[TRAP_IDX_MSTATUS] = true;
-        u.values[TRAP_IDX_MEPC] = head.pc;
-        u.present[TRAP_IDX_MEPC] = true;
-        u.values[TRAP_IDX_MCAUSE] = head.fault.fault_code as u64;
-        u.present[TRAP_IDX_MCAUSE] = true;
-        u.values[TRAP_IDX_MTVAL] = head.fault.fault_addr;
-        u.present[TRAP_IDX_MTVAL] = true;
-        u.values[TRAP_IDX_PRV] = 3;
-        u.present[TRAP_IDX_PRV] = true;
+        if let Some(mstatus) = head.trap_mstatus {
+            u.values[TRAP_IDX_MSTATUS] = mstatus;
+            u.present[TRAP_IDX_MSTATUS] = true;
+        }
+        if let Some(prv) = head.trap_prv {
+            u.values[TRAP_IDX_PRV] = prv;
+            u.present[TRAP_IDX_PRV] = true;
+        }
+        if let Some(vl) = head.trap_vl {
+            u.values[TRAP_IDX_VL] = vl;
+            u.present[TRAP_IDX_VL] = true;
+        }
+        if let Some(vtype) = head.trap_vtype {
+            u.values[TRAP_IDX_VTYPE] = vtype;
+            u.present[TRAP_IDX_VTYPE] = true;
+        }
         u
+    }
+
+    /// Build trap CSR update set + target PC via Sail-generated `compute_trap_entry`.
+    pub fn build_trap_entry(
+        head: &ROBHeadInst,
+        cur_priv: u8,
+        cur_mstatus: u64,
+        medeleg: u64,
+        mtvec: u64,
+        stvec: u64,
+    ) -> (TrapUpdateSet, u64) {
+        let sail_priv = match cur_priv {
+            0 => crate::isa::pure::Priv::PrivU,
+            1 => crate::isa::pure::Priv::PrivS,
+            _ => crate::isa::pure::Priv::PrivM,
+        };
+        let en = crate::isa::pure::default_enables(1, true);
+        let mut sys = crate::isa::pure::sys_state_zero(en, sail_priv);
+        sys.mstatus = crate::isa::pure::Mstatus { bits: cur_mstatus };
+        sys.medeleg = crate::isa::pure::Medeleg { bits: medeleg };
+        sys.mtvec = crate::isa::pure::Mtvec { bits: mtvec };
+        sys.stvec = crate::isa::pure::Mtvec { bits: stvec };
+
+        let eff = crate::isa::pure::compute_trap_entry(
+            head.fault.fault_code as u8,
+            false,
+            head.pc,
+            head.fault.fault_addr,
+            sys,
+        );
+        let mut u = TRAP_UPDATE_EMPTY;
+        u.values[TRAP_IDX_MSTATUS] = eff.delta.mstatus.bits;
+        u.present[TRAP_IDX_MSTATUS] = true;
+        if eff.is_supervisor {
+            u.values[TRAP_IDX_SEPC] = eff.delta.sepc;
+            u.present[TRAP_IDX_SEPC] = true;
+            u.values[TRAP_IDX_SCAUSE] = eff.delta.scause.bits;
+            u.present[TRAP_IDX_SCAUSE] = true;
+            u.values[TRAP_IDX_STVAL] = eff.delta.stval;
+            u.present[TRAP_IDX_STVAL] = true;
+            u.values[TRAP_IDX_PRV] = 1;
+            u.present[TRAP_IDX_PRV] = true;
+        } else {
+            u.values[TRAP_IDX_MEPC] = eff.delta.mepc;
+            u.present[TRAP_IDX_MEPC] = true;
+            u.values[TRAP_IDX_MCAUSE] = eff.delta.mcause.bits;
+            u.present[TRAP_IDX_MCAUSE] = true;
+            u.values[TRAP_IDX_MTVAL] = eff.delta.mtval;
+            u.present[TRAP_IDX_MTVAL] = true;
+            u.values[TRAP_IDX_PRV] = 3;
+            u.present[TRAP_IDX_PRV] = true;
+        }
+        (u, eff.target)
     }
 
     pub fn append_rmap_dests(req: &mut CommitRenameMapReq, inst: &ROBHeadInst) {
@@ -242,7 +301,7 @@ pub struct CommitCL<
     #[state(default = [0; NT])]
     pub state_trap_pc: [u64; NT],
     #[state(default = [TRAP_UPDATE_EMPTY; NT])]
-    state_trap_updates: [TrapUpdateSet; NT],
+    pub state_trap_updates: [TrapUpdateSet; NT],
     #[state(default = [0; NT])]
     state_trap_rob_idx: [usize; NT],
     #[state(default = [0; NT])]
@@ -627,19 +686,47 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     } else if h0.strictly_ordered && !h0.can_commit && self.lsq_non_spec_release.rdy() {
                         self.lsq_non_spec_release.call(h0.rob_idx);
                     } else if h0.can_commit && h0.fault.fault_valid {
-                        // Precise trap at ROB head.
-                        let cur_mstatus = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, CSR_MSTATUS))
+                        // Precise trap or return-from-trap (fault_code == 0) at ROB head.
+                        if h0.fault.fault_code == 0 {
+                            trap_upd[tid] = pure::build_return_updates(&h0);
+                            trap_pc[tid] = h0.fault.fault_addr;
                         } else {
-                            0
-                        };
-                        let mtvec = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, CSR_MTVEC))
-                        } else {
-                            0
-                        };
-                        trap_upd[tid] = pure::build_trap_updates(&h0, cur_mstatus);
-                        trap_pc[tid] = mtvec & !3u64;
+                            let cur_priv = if self.csr_read.rdy() {
+                                self.csr_read.call((tid, MISCREG_PRV_KEY)) as u8
+                            } else {
+                                3
+                            };
+                            let cur_mstatus = if self.csr_read.rdy() {
+                                self.csr_read.call((tid, CSR_MSTATUS))
+                            } else {
+                                0
+                            };
+                            let medeleg = if self.csr_read.rdy() {
+                                self.csr_read.call((tid, CSR_MEDELEG))
+                            } else {
+                                0
+                            };
+                            let mtvec = if self.csr_read.rdy() {
+                                self.csr_read.call((tid, CSR_MTVEC))
+                            } else {
+                                0
+                            };
+                            let stvec = if self.csr_read.rdy() {
+                                self.csr_read.call((tid, CSR_STVEC))
+                            } else {
+                                0
+                            };
+                            let (tu, target_pc) = pure::build_trap_entry(
+                                &h0,
+                                cur_priv,
+                                cur_mstatus,
+                                medeleg,
+                                mtvec,
+                                stvec,
+                            );
+                            trap_upd[tid] = tu;
+                            trap_pc[tid] = target_pc;
+                        }
                         trap_ridx[tid] = h0.rob_idx;
                         trap_ano[tid] = h0.alloc_no;
                         trap_bb[tid] = match h0.bb_idx {

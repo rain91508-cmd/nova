@@ -8,7 +8,7 @@ use nova::cl::params::{FLAT_INDEX_BASE_FLOAT, MAX_DEST_REGS};
 use nova::cl::types::{
     FUEarlyCompleteMsg, LQCommitLoadsReq, LQCoreInsertReq, LQForwardQueryReq, LQForwardQueryResp,
     LQSetExecFieldsReq, LQSetPhysAddrReq, LQViolationCheckReq, LSQExecuteRespBundle,
-    LoadDCacheResp, LoadToDCacheReq, FAULT_NONE, FWD_FULL, FWD_NONE, LQ_CORE_INSERT_EMPTY,
+    LoadDCacheResp, IEWCommitLsqSquash, LoadToDCacheReq, FAULT_NONE, FWD_FULL, FWD_NONE, LQ_CORE_INSERT_EMPTY,
     SPLIT_RECORD_EMPTY, WB_INFO_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -226,6 +226,32 @@ impl ResSink {
 }
 
 #[cl_component]
+struct ViolSquashSink {
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    pub q: PendingBatch<IEWCommitLsqSquash, 8>,
+}
+impl ViolSquashSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl ViolSquashSink {
+    #[callee]
+    pub fn recv(&mut self, msg: IEWCommitLsqSquash) {
+        self.q.push(msg);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.len += 1;
+        }
+    }
+}
+
+#[cl_component]
 struct AmoSink {
     #[state(default = 0)]
     pub len: usize,
@@ -285,6 +311,7 @@ impl Harness {
         let sb_reg = sim.add_named("sb_reg", RegSink::construct());
         let res = sim.add_named("res", ResSink::construct());
         let amo = sim.add_named("amo", AmoSink::construct());
+        let vsq = sim.add_named("vsq", ViolSquashSink::construct());
 
         {
             let mut d = dut.borrow_mut();
@@ -297,6 +324,7 @@ impl Harness {
             bind(&mut d.sb_set_reg, &sb_reg, RegSink::recv_ref());
             bind(&mut d.set_reservation, &res, ResSink::recv_ref());
             bind(&mut d.set_amo_data, &amo, AmoSink::recv_ref());
+            bind(&mut d.lsq_violation_squash, &vsq, ViolSquashSink::recv_ref());
         }
 
         let mut ins_in = Caller::unbound();

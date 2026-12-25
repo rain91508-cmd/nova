@@ -26,7 +26,7 @@ use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 // ---- CSR address & seed constants ----
 
-pub const MISA_DEFAULT: u64 = 0x8000_0000_0014_112F;
+pub const MISA_DEFAULT: u64 = crate::isa::gen::isa_config::MISA_DEFAULT;
 pub const MISA_DEFAULT_E: u64 = 0x8000_0000_0014_103F;
 pub const MISA_WRITE_MASK_LETTERS: u64 = 0x0021_10AF;
 

@@ -206,7 +206,9 @@ fn main() -> ExitCode {
                     return 2;
                 };
                 let mut scfg = SailCosimConfig::from_env_or_default(bin);
-                scfg.sail_config = sail_config;
+                if sail_config.is_some() {
+                    scfg.sail_config = sail_config;
+                }
                 scfg.trace_output = sail_trace;
                 scfg.strict_insn = strict_insn;
                 scfg.strict_csr = strict_csr;

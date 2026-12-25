@@ -1045,7 +1045,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
 
         // 5. Apply squash boundary.
         if let Some(sq) = sq_opt {
-            if sq.seqnum > 0 && sq.tid < NUM_THREADS {
+            if (sq.seqnum > 0 || sq.boundary_pos.is_some()) && sq.tid < NUM_THREADS {
                 self.squash_boundary[sq.tid] = sq.seqnum;
                 self.squash_max_seqnum[sq.tid] = sq.max_seqnum;
                 self.squash_pos[sq.tid] = sq.boundary_pos;
