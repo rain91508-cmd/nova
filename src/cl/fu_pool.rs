@@ -196,7 +196,9 @@ pub mod pure {
 
     pub fn sys_state_from_inst(inst: &InstSnapshot, misa_default: u64) -> crate::isa::pure::SysState {
         let mut en = crate::isa::pure::default_enables(1, true);
-        let fs_on = ((inst.mstatus_pre.wrapping_shr(13)) & 0x3) != 0;
+        let pre_fs = (inst.mstatus_pre.wrapping_shr(13)) & 0x3;
+        let eff_fs = if pre_fs != 0 { pre_fs } else { (inst.mstatus_fs as u64) & 0x3 };
+        let fs_on = eff_fs != 0;
         en.cur.f = en.hs.f && fs_on;
         en.cur.d = en.hs.d && en.cur.f;
         en.cur.zfh = en.hs.zfh && en.cur.f;
@@ -205,7 +207,7 @@ pub mod pure {
         let mut sys = crate::isa::pure::sys_state_zero(en, priv_from_u8(inst.priv_mode));
         sys.pc = inst.pc;
         sys.misa = crate::isa::pure::Misa { bits: misa_default };
-        sys.mstatus = crate::isa::pure::Mstatus { bits: inst.mstatus_pre };
+        sys.mstatus = crate::isa::pure::Mstatus { bits: inst.mstatus_pre | eff_fs.wrapping_shl(13) };
         sys.medeleg = crate::isa::pure::Medeleg { bits: inst.medeleg_pre };
         sys.mtvec = crate::isa::pure::Mtvec { bits: inst.mtvec_pre };
         sys.stvec = crate::isa::pure::Mtvec { bits: inst.stvec_pre };
@@ -241,6 +243,17 @@ pub mod pure {
         let inst = &req.inst;
         let rs1 = req.operands_data[0] as u64;
         let rs2 = req.operands_data[1] as u64;
+        let rs3 = req.operands_data[2] as u64;
+        let fflags_src_idx = if inst.num_src_regs > 0 {
+            inst.num_src_regs.wrapping_sub(1)
+        } else {
+            0
+        };
+        let fflags_cur = if fflags_src_idx < req.operands_data.len() {
+            req.operands_data[fflags_src_idx] as u64
+        } else {
+            0
+        };
         let mut rd_val: u128 = 0;
         let mut eff_addr: u64 = 0;
         let mut fault_detect = inst.fault != 0;
@@ -464,8 +477,16 @@ pub mod pure {
                         isa_handled = true;
                     }
                     crate::isa::pure::Category::CatCsr => {
-                        let sys = sys_state_from_inst(inst, misa_default);
+                        let mut sys = sys_state_from_inst(inst, misa_default);
                         let csr_num = ((inst.mach_inst.wrapping_shr(20)) & 0xFFF) as u16;
+                        let is_fcsr_csr = csr_num == (FP_FFLAGS as u16)
+                            || csr_num == (FP_FRM as u16)
+                            || csr_num == (FP_FCSR as u16);
+                        if is_fcsr_csr {
+                            sys.fcsr = crate::isa::pure::Fcsr {
+                                bits: (inst.csr_val & 0xFF) as u32,
+                            };
+                        }
                         let rd_is_x0 = ((inst.mach_inst.wrapping_shr(7)) & 0x1F) == 0;
                         let rs1_imm_is_zero = ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0;
                         match crate::isa::pure::compute_csr(
@@ -479,21 +500,26 @@ pub mod pure {
                             },
                             sys,
                         ) {
-                            Ok(_) => {
-                                let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
-                                let src = if (funct3 & 0x4) != 0 {
-                                    ((inst.mach_inst.wrapping_shr(15)) & 0x1F) as u64
+                            Ok(eff) => {
+                                if is_fcsr_csr {
+                                    rd_val = eff.dest_val as u128;
+                                    new_csr_val = (eff.delta.fcsr.bits & 0xFF) as u64;
                                 } else {
-                                    rs1
-                                };
-                                let old = inst.csr_val;
-                                new_csr_val = match funct3 & 0x3 {
-                                    1 => src,
-                                    2 => old | src,
-                                    3 => old & !src,
-                                    _ => old,
-                                };
-                                rd_val = old as u128;
+                                    let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
+                                    let src = if (funct3 & 0x4) != 0 {
+                                        ((inst.mach_inst.wrapping_shr(15)) & 0x1F) as u64
+                                    } else {
+                                        rs1
+                                    };
+                                    let old = inst.csr_val;
+                                    new_csr_val = match funct3 & 0x3 {
+                                        1 => src,
+                                        2 => old | src,
+                                        3 => old & !src,
+                                        _ => old,
+                                    };
+                                    rd_val = old as u128;
+                                }
                             }
                             Err(f) => {
                                 fault_detect = true;
@@ -543,6 +569,199 @@ pub mod pure {
                                 fault_detect = true;
                             }
                             Ok(_) => {}
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatFpuRr => {
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
+                        match crate::isa::pure::compute_fpu_rr(
+                            dec.tag,
+                            crate::isa::pure::FpuRrOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                fp_flags = v.flags;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatFpuRi => {
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
+                        match crate::isa::pure::compute_fpu_ri(
+                            dec.tag,
+                            crate::isa::pure::FpuRiOperands {
+                                src_val_0: rs1,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                fp_flags = v.flags;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatFpuFma => {
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
+                        match crate::isa::pure::compute_fpu_fma(
+                            dec.tag,
+                            crate::isa::pure::FpuFmaOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                src_val_2: rs3,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                fp_flags = v.flags;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatFpuCompare => {
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
+                        match crate::isa::pure::compute_fpu_compare(
+                            dec.tag,
+                            crate::isa::pure::FpuCompareOperands {
+                                src_val_0: rs1,
+                                src_val_1: rs2,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                fp_flags = v.flags;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatFpuFloatToInt => {
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
+                        match crate::isa::pure::compute_fpu_float_to_int(
+                            dec.tag,
+                            crate::isa::pure::FpuFloatToIntOperands {
+                                src_val_0: rs1,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                fp_flags = v.flags;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatFpuIntToFloat => {
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
+                        match crate::isa::pure::compute_fpu_int_to_float(
+                            dec.tag,
+                            crate::isa::pure::FpuIntToFloatOperands {
+                                src_val_0: rs1,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                fp_flags = v.flags;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatFpuFli => {
+                        let mut sys = sys_state_from_inst(inst, misa_default);
+                        sys.fcsr = crate::isa::pure::Fcsr {
+                            bits: (fflags_cur & 0xFF) as u32,
+                        };
+                        match crate::isa::pure::compute_fpu_fli(
+                            dec.tag,
+                            crate::isa::pure::FpuFliOperands {
+                                imm: dec.imm,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                fp_flags = v.flags;
+                            }
                             Err(f) => {
                                 fault_detect = true;
                                 fault_type = match crate::isa::pure::fault_cause(f) {
@@ -787,16 +1006,7 @@ pub mod pure {
             b.result_data[0].valid = true;
             b.result_data[0].data = rd_val;
         }
-        let fflags_src_idx = if inst.num_src_regs > 0 {
-            inst.num_src_regs.wrapping_sub(1)
-        } else {
-            0
-        };
-        let fflags_cur = if fflags_src_idx < req.operands_data.len() {
-            req.operands_data[fflags_src_idx] as u64
-        } else {
-            0
-        };
+
         let mut fd = 0;
         while fd < req.dest_count && fd < MAX_DEST_REGS {
             let flat = b.wbinfo.dest_phys_reg[fd];

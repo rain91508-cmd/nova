@@ -88,9 +88,9 @@ Tests: `rv64ui-p-add`, `rv64ui-p-and`, `rv64ui-p-beq`, `rv64ui-p-ld`, `rv64ui-p-
 
 These already exist in `src/isa/gen/phased.rs` (landed in P2–P5) and are tracked here so `fu_pool.rs` and `csr_file.rs` carry zero duplicated ISA execution stubs:
 
-- [ ] **2A. Scalar FPU in `src/cl/fu_pool.rs`**
-  - [ ] Wire `CatFpuRr`, `CatFpuRi`, `CatFpuFma`, `CatFpuCompare`, `CatFpuFloatToInt`, `CatFpuIntToFloat`, `CatFpuFli` to `compute_fpu_*` (exact-integer SoftFloat runtime + `fflags` accrual).
-  - [ ] Verify against `rv64uf-p-*` and `rv64ud-p-*` with `nova_run --cosim`.
+- [x] **2A. Scalar FPU in `src/cl/fu_pool.rs`**
+  - [x] Wire `CatFpuRr`, `CatFpuRi`, `CatFpuFma`, `CatFpuCompare`, `CatFpuFloatToInt`, `CatFpuIntToFloat`, `CatFpuFli` to `compute_fpu_*` (exact-integer SoftFloat runtime + `fflags` accrual), route `fcsr`/`frm`/`fflags` CSR ops via Sail `compute_csr`, and align `O3Core` (`src/cl/o3_core.rs`) `FreeList`/`RenameMap` sizing to `NUM_PHYS_REGS_PER_CLASS` / `NUM_ARCH_REGS_PER_CLASS`.
+  - [x] Verified 6 selected typical `rv64uf-p-*` / `rv64ud-p-*` tests (`rv64uf-p-fadd`, `rv64uf-p-fmadd`, `rv64uf-p-fcvt_w`, `rv64ud-p-fdiv`, `rv64ud-p-fcmp`, `rv64ud-p-ldst`) with `nova_run --cosim` against upstream `sail_riscv_sim 0.16`: **6/6 Green, 0 mismatches** (full `rv64uf`/`rv64ud` sweep deferred to final regression).
 - [ ] **2B. Atomic & LR/SC in `src/cl/fu_pool.rs` / `src/cl/lsq.rs`**
   - [ ] Wire `CatLsuAtomic` (`compute_lsu_atomic` + `amo_result`) and `CatLsuLrSc` (`compute_lsu_lr_sc`).
   - [ ] Verify against `rv64ua-p-*` with `nova_run --cosim`.

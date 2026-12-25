@@ -544,10 +544,35 @@ pub mod pure {
                 crate::isa::pure::Category::CatFpuRr
                 | crate::isa::pure::Category::CatFpuRi
                 | crate::isa::pure::Category::CatFpuFma => {
-                    opc = if dec.category == crate::isa::pure::Category::CatFpuFma {
-                        OPCLASS_FLOAT_MULT
-                    } else {
-                        OPCLASS_FLOAT_ADD
+                    opc = match dec.tag {
+                        crate::isa::pure::Tag::TagFmulH
+                        | crate::isa::pure::Tag::TagFmulS
+                        | crate::isa::pure::Tag::TagFmulD
+                        | crate::isa::pure::Tag::TagFmaddH
+                        | crate::isa::pure::Tag::TagFmsubH
+                        | crate::isa::pure::Tag::TagFnmaddH
+                        | crate::isa::pure::Tag::TagFnmsubH
+                        | crate::isa::pure::Tag::TagFmaddS
+                        | crate::isa::pure::Tag::TagFmsubS
+                        | crate::isa::pure::Tag::TagFnmaddS
+                        | crate::isa::pure::Tag::TagFnmsubS
+                        | crate::isa::pure::Tag::TagFmaddD
+                        | crate::isa::pure::Tag::TagFmsubD
+                        | crate::isa::pure::Tag::TagFnmaddD
+                        | crate::isa::pure::Tag::TagFnmsubD => OPCLASS_FLOAT_MULT,
+                        crate::isa::pure::Tag::TagFdivH
+                        | crate::isa::pure::Tag::TagFdivS
+                        | crate::isa::pure::Tag::TagFdivD => OPCLASS_FLOAT_DIV,
+                        crate::isa::pure::Tag::TagFsqrtH
+                        | crate::isa::pure::Tag::TagFsqrtS
+                        | crate::isa::pure::Tag::TagFsqrtD => OPCLASS_FLOAT_SQRT,
+                        crate::isa::pure::Tag::TagFcvtDH
+                        | crate::isa::pure::Tag::TagFcvtDS
+                        | crate::isa::pure::Tag::TagFcvtHD
+                        | crate::isa::pure::Tag::TagFcvtHS
+                        | crate::isa::pure::Tag::TagFcvtSD
+                        | crate::isa::pure::Tag::TagFcvtSH => OPCLASS_FLOAT_CVT,
+                        _ => OPCLASS_FLOAT_ADD,
                     };
                     if dec.rs1 >= 0 {
                         src_regs[num_srcs] = RegId { reg_class: REG_CLASS_FLOAT, index: d_rs1 };
