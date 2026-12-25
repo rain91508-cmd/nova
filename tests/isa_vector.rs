@@ -238,7 +238,11 @@ fn compute_ops() -> VecComputeOperands {
 #[test]
 #[should_panic(expected = "vector not implemented: VEC_COMPUTE")]
 fn vec_compute_stub_panics() {
-    let _ = compute_vec_compute(Tag::TagVaddVv, compute_ops(), ctx());
+    let mut c = ctx();
+    c.mstatus.bits = 0x200; // mstatus.VS = Initial
+    c.vtype.bits = 0x10; // e32, m1
+    c.vl = 4;
+    let _ = compute_vec_compute(Tag::TagVfaddVv, compute_ops(), c);
 }
 
 #[test]
@@ -255,7 +259,11 @@ fn vec_group_stub_panics() {
 #[test]
 #[should_panic(expected = "vector not implemented: VEC_EXTRACT")]
 fn vec_extract_stub_panics() {
-    let _ = compute_vec_extract(Tag::TagVmvXs, compute_ops(), ctx());
+    let mut c = ctx();
+    c.mstatus.bits = 0x200;
+    c.vtype.bits = 0x10;
+    c.vl = 4;
+    let _ = compute_vec_extract(Tag::TagVfirstM, compute_ops(), c);
 }
 
 #[test]
@@ -287,21 +295,21 @@ fn vec_store_stub_panics() {
 }
 
 #[test]
-#[should_panic(expected = "vector not implemented: VEC_CONFIG")]
-fn vec_config_stub_panics() {
+fn vec_config_vsetvli_computes_vl_vtype() {
+    let mut c = ctx();
+    c.mstatus.bits = 0x200; // VS = Initial
+    // vsetvli x6, x5, e32, m1, ta, ma (zimm = 0xD0, rs1 = 5, rd = 6)
+    let word = (0xD0u32 << 20) | (5u32 << 15) | (0b111u32 << 12) | (6u32 << 7) | OP_V;
     let ops = VecConfigOperands {
-        src_val_0: 16, src_val_1: 0, imm: 0, word: 0,
+        src_val_0: 16, src_val_1: 0, imm: 0xD0, word,
     };
-    let _ = compute_vec_config(Tag::TagVsetvli, ops, ctx());
+    let res = compute_vec_config(Tag::TagVsetvli, ops, c).expect("vsetvli succeeds");
+    assert_eq!(res.new_vl, 4); // VLMAX = 128/32 = 4
+    assert_eq!(res.new_vtype, 0xD0);
 }
 
 #[test]
-#[should_panic(expected = "vector not implemented: VEC_COMPUTE")]
-fn vec_dispatch_integration_reaches_stub() {
-    // Same-path dispatch proof: decode a vadd.vv word at SEW=32,
-    // match its category, build the per-register bundle from the
-    // Decoded fields, and dispatch. Reaching the stub panic is
-    // the expected outcome until full P4 bodies land.
+fn vec_dispatch_integration_vadd_vv() {
     let word = arith(0b000000, 1, 3, 4, 0b000, 5);
     let d = dec(word, 32);
     assert_eq!(d.status, DecodeStatus::DecodeAdmitted);
@@ -309,14 +317,20 @@ fn vec_dispatch_integration_reaches_stub() {
     e.sew = 32;
     let plan = vec_uop_plan(d.tag, (2 << 3) | 1, 4, 0, d.nf).unwrap();
     assert_eq!(plan.split_kind, VecSplitKind::SplitClean);
+    let mut sys = sys_state_zero(e, Priv::PrivM);
+    sys.mstatus.bits = 0x200;
+    sys.vtype.bits = 0xD0; // e32, m1, ta, ma
+    sys.vl = 4;
     match d.category {
         Category::CatVecCompute => {
             let ops = VecComputeOperands {
+                vs1: 0x0000_0001_0000_0002_0000_0003_0000_0004,
+                vs2: 0x0000_000A_0000_000A_0000_000A_0000_000A,
                 imm: d.imm, vm: d.vm, nf: d.nf, word,
                 elem_hi: plan.elems_per_uop, ..compute_ops()
             };
-            let _ = compute_vec_compute(d.tag, ops,
-                                        sys_state_zero(e, Priv::PrivM));
+            let out = compute_vec_compute(d.tag, ops, sys).expect("vadd.vv succeeds");
+            assert_eq!(out.result, 0x0000_000B_0000_000C_0000_000D_0000_000E);
         }
         other => panic!("unexpected category {other:?}"),
     }
@@ -542,7 +556,11 @@ fn vec_crypto_dispatch_reaches_stub() {
         imm: d.imm, vm: d.vm, nf: d.nf, word,
         elem_hi: plan.elems_per_uop, ..compute_ops()
     };
-    let _ = compute_vec_compute(d.tag, ops, ctx());
+    let mut c = ctx();
+    c.mstatus.bits = 0x200;
+    c.vtype.bits = vtype(64, 0);
+    c.vl = 2;
+    let _ = compute_vec_compute(d.tag, ops, c);
 }
 
 #[test]
@@ -560,5 +578,9 @@ fn vec_crypto_vx_dispatch_reaches_stub() {
         imm: d.imm, vm: d.vm, nf: d.nf, word,
         elem_hi: plan.elems_per_uop, ..compute_ops()
     };
-    let _ = compute_vec_compute(d.tag, ops, ctx());
+    let mut c = ctx();
+    c.mstatus.bits = 0x200;
+    c.vtype.bits = vtype(32, 0);
+    c.vl = 4;
+    let _ = compute_vec_compute(d.tag, ops, c);
 }

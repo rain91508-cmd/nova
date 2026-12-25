@@ -201,6 +201,8 @@ pub mod pure {
         en.cur.zfh = en.hs.zfh && en.cur.f;
         en.cur.zfhmin = (en.hs.zfhmin && en.cur.f) || en.cur.zfh;
         en.cur.zfa = en.hs.zfa && en.cur.f;
+        let vs_on = ((inst.mstatus_pre.wrapping_shr(9)) & 0x3) != 0;
+        en.cur.v = en.hs.v && vs_on;
         let mut sys = crate::isa::pure::sys_state_zero(en, priv_from_u8(inst.priv_mode));
         sys.pc = inst.pc;
         sys.misa = crate::isa::pure::Misa { bits: misa_default };
@@ -211,6 +213,8 @@ pub mod pure {
         sys.mepc = inst.mepc;
         sys.sepc = inst.sepc;
         sys.jvt = inst.jvt;
+        sys.vl = (inst.old_vl & 0xFF) as u8;
+        sys.vtype = crate::isa::pure::Vtype { bits: inst.old_vtype };
         sys
     }
 
@@ -821,6 +825,145 @@ pub mod pure {
                             Ok(v) => {
                                 rd_val = v.result_0 as u128;
                                 fp_flags = v.flags;
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatVecConfig => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let src0 = if dec.tag == crate::isa::pure::Tag::TagVsetvli
+                            && ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0
+                        {
+                            0u64
+                        } else {
+                            rs1
+                        };
+                        let src1 = if dec.tag == crate::isa::pure::Tag::TagVsetvl
+                            && ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0
+                        {
+                            rs1
+                        } else {
+                            rs2
+                        };
+                        match crate::isa::pure::compute_vec_config(
+                            dec.tag,
+                            crate::isa::pure::VecConfigOperands {
+                                src_val_0: src0,
+                                src_val_1: src1,
+                                imm: dec.imm,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.new_vl as u128;
+                                let mut tu = TRAP_UPDATE_EMPTY;
+                                tu.values[TRAP_IDX_VL] = v.new_vl;
+                                tu.present[TRAP_IDX_VL] = true;
+                                tu.values[TRAP_IDX_VTYPE] = v.new_vtype;
+                                tu.present[TRAP_IDX_VTYPE] = true;
+                                tu.values[TRAP_IDX_MSTATUS] = v.delta.mstatus.bits;
+                                tu.present[TRAP_IDX_MSTATUS] = true;
+                                b.trap_updates = Some(tu);
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatVecCompute => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let vs1_128 = (req.operands_data[0] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[1] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let vs2_128 = (req.operands_data[2] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[3] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let mask_128 = (req.operands_data[4] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[5] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let old_vd_128 = (req.operands_data[9] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[10] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        match crate::isa::pure::compute_vec_compute(
+                            dec.tag,
+                            crate::isa::pure::VecComputeOperands {
+                                vs1: vs1_128,
+                                vs2: vs2_128,
+                                vs3: 0,
+                                mask: mask_128,
+                                old_vd: old_vd_128,
+                                acc: 0,
+                                scalar: req.operands_data[0] as u64,
+                                fscalar: 0,
+                                imm: dec.imm,
+                                uop_idx: 0,
+                                elem_lo: 0,
+                                elem_hi: (inst.old_vl & 0xFFFF) as u16,
+                                vm: dec.vm,
+                                nf: 0,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result;
+                                let mut tu = TRAP_UPDATE_EMPTY;
+                                tu.values[TRAP_IDX_MSTATUS] = v.delta.mstatus.bits;
+                                tu.present[TRAP_IDX_MSTATUS] = true;
+                                b.trap_updates = Some(tu);
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatVecExtract => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let vs2_128 = (req.operands_data[0] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[1] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let mask_128 = (req.operands_data[2] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[3] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        match crate::isa::pure::compute_vec_extract(
+                            dec.tag,
+                            crate::isa::pure::VecExtractOperands {
+                                vs1: 0,
+                                vs2: vs2_128,
+                                vs3: 0,
+                                mask: mask_128,
+                                old_vd: 0,
+                                acc: 0,
+                                scalar: 0,
+                                fscalar: 0,
+                                imm: dec.imm,
+                                uop_idx: 0,
+                                elem_lo: 0,
+                                elem_hi: (inst.old_vl & 0xFFFF) as u16,
+                                vm: dec.vm,
+                                nf: 0,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(v) => {
+                                rd_val = v.result_0 as u128;
+                                let mut tu = TRAP_UPDATE_EMPTY;
+                                tu.values[TRAP_IDX_MSTATUS] = v.delta.mstatus.bits;
+                                tu.present[TRAP_IDX_MSTATUS] = true;
+                                b.trap_updates = Some(tu);
                             }
                             Err(f) => {
                                 fault_detect = true;

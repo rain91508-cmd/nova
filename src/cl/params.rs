@@ -88,13 +88,13 @@ pub const NUM_ARCH_REGS_PER_CLASS: [usize; NUM_RENAMEABLE_CLASSES] = [
 
 pub const INT_DATA_WIDTH: usize = 64;
 pub const FLT_DATA_WIDTH: usize = 64;
-pub const VEC_DATA_WIDTH: usize = 128;
-pub const VEC_ELEM_DATA_WIDTH: usize = 64;
+pub const VEC_DATA_WIDTH: usize = crate::isa::gen::isa_config::VLEN;
+pub const VEC_ELEM_DATA_WIDTH: usize = crate::isa::gen::isa_config::ELEN;
 pub const VEC_PRED_DATA_WIDTH: usize = 64;
 pub const MAT_DATA_WIDTH: usize = 128;
 pub const CC_DATA_WIDTH: usize = 64;
 pub const FFLAGS_DATA_WIDTH: usize = 64;
-pub const MAX_DATA_WIDTH: usize = 128;
+pub const MAX_DATA_WIDTH: usize = VEC_DATA_WIDTH;
 pub const ALL_ONES_BYTE_ENABLE: u64 = (1u64 << (MAX_DATA_WIDTH / 8)) - 1;
 
 // ---- Flat index layout (Spec §2.1 / ADR 0025) ----

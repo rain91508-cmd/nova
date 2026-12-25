@@ -538,6 +538,7 @@ impl<const CLUSTER: usize> ReadOperandCL<CLUSTER> {
             inst.jvt = self.csr_read.call((tid, 0x017));
         }
         if inst.category == InstCategory::VecAluVv
+            || inst.category == InstCategory::VecExtractToScalar
             || inst.category == InstCategory::SystemVsetvl
             || inst.category == InstCategory::VecLsuUnitStrideLoad
             || inst.category == InstCategory::VecLsuUnitStrideStore

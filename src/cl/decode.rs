@@ -83,7 +83,7 @@ pub mod pure {
         OPCLASS_FLOAT_MEM_WRITE, OPCLASS_FLOAT_MULT, OPCLASS_FLOAT_SQRT, OPCLASS_INT_ALU,
         OPCLASS_INT_DIV, OPCLASS_INT_MULT, OPCLASS_IPR_ACCESS, OPCLASS_MEM_READ, OPCLASS_MEM_WRITE,
         OPCLASS_NO_OP, OPCLASS_SIMD_ADD, OPCLASS_VECTOR_CONFIG, REG_CLASS_FFLAGS, REG_CLASS_FLOAT,
-        REG_CLASS_INT, REG_ID_ZERO,
+        REG_CLASS_INT, REG_CLASS_VEC, REG_ID_ZERO,
     };
 
     pub fn sign_extend(val: u64, width: u32) -> i64 {
@@ -642,20 +642,58 @@ pub mod pure {
                         num_dests = 1;
                     }
                 }
-                crate::isa::pure::Category::CatVecCompute
-                | crate::isa::pure::Category::CatVecExtract => {
+                crate::isa::pure::Category::CatVecCompute => {
                     opc = OPCLASS_SIMD_ADD;
+                    let f3 = (mach.wrapping_shr(12)) & 0x7;
+                    if dec.tag == crate::isa::pure::Tag::TagVmvVv {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs1 };
+                        num_srcs = 1;
+                    } else if dec.tag == crate::isa::pure::Tag::TagVmvVx
+                        || dec.tag == crate::isa::pure::Tag::TagVmvSx
+                    {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        num_srcs = 1;
+                    } else if dec.tag == crate::isa::pure::Tag::TagVmvVi {
+                        num_srcs = 0;
+                    } else if f3 == 0 || f3 == 2 {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs1 };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        num_srcs = 2;
+                    } else if f3 == 4 || f3 == 6 {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        num_srcs = 2;
+                    } else if f3 == 3 {
+                        src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        num_srcs = 1;
+                    }
+                    dest_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                    num_dests = 1;
+                }
+                crate::isa::pure::Category::CatVecExtract => {
+                    opc = OPCLASS_SIMD_ADD;
+                    src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                    num_srcs = 1;
+                    dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                    num_dests = 1;
                 }
                 crate::isa::pure::Category::CatVecConfig => {
                     opc = OPCLASS_VECTOR_CONFIG;
-                    if dec.rs1 >= 0 {
-                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                    if dec.tag == crate::isa::pure::Tag::TagVsetvli {
+                        if d_rs1 != 0 {
+                            src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                            num_srcs += 1;
+                        }
+                    } else if dec.tag == crate::isa::pure::Tag::TagVsetvl {
+                        if d_rs1 != 0 {
+                            src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                            num_srcs += 1;
+                        }
+                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
                         num_srcs += 1;
                     }
-                    if dec.rd >= 0 {
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
-                    }
+                    dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                    num_dests = 1;
                 }
                 _ => {
                     opc = OPCLASS_INT_ALU;

@@ -4,7 +4,9 @@
 // Check: tools/gen_isa_config.py --check
 
 pub const XLEN: usize = 64;
-pub const MISA_DEFAULT: u64 = 0x800000000014112F;
+pub const VLEN: usize = 128;
+pub const ELEN: usize = 64;
+pub const MISA_DEFAULT: u64 = 0x800000000034112F;
 pub const PMP_COUNT: usize = 16;
 pub const MEDELEG_MASK: u64 = 0x000000000000B3FF;
 pub const MIDELEG_MASK: u64 = 0x0000000000002222;
@@ -28,7 +30,7 @@ pub mod pure {
                 d: true,
                 c: true,
                 b: true,
-                v: false,
+                v: true,
                 s: true,
                 u: true,
                 h: false,
@@ -139,11 +141,11 @@ pub mod pure {
                 zihintpause: false,
                 zihpm: true,
                 zilx: false,
-                zve32f: false,
-                zve32x: false,
-                zve64d: false,
-                zve64f: false,
-                zve64x: false,
+                zve32f: true,
+                zve32x: true,
+                zve64d: true,
+                zve64f: true,
+                zve64x: true,
                 zvfh: false,
                 zvfhmin: false,
                 zvbb: false,
@@ -165,9 +167,9 @@ pub mod pure {
                 zvabd: false,
                 zvfbfmin: false,
                 zvfbfwma: false,
-                zvl32b: false,
-                zvl64b: false,
-                zvl128b: false,
+                zvl32b: true,
+                zvl64b: true,
+                zvl128b: true,
                 zvl256b: false,
                 zvl512b: false,
                 zvl1024b: false,
@@ -185,7 +187,7 @@ pub mod pure {
                 d: true,
                 c: true,
                 b: true,
-                v: false,
+                v: true,
                 s: true,
                 u: true,
                 h: false,
@@ -296,11 +298,11 @@ pub mod pure {
                 zihintpause: false,
                 zihpm: true,
                 zilx: false,
-                zve32f: false,
-                zve32x: false,
-                zve64d: false,
-                zve64f: false,
-                zve64x: false,
+                zve32f: true,
+                zve32x: true,
+                zve64d: true,
+                zve64f: true,
+                zve64x: true,
                 zvfh: false,
                 zvfhmin: false,
                 zvbb: false,
@@ -322,9 +324,9 @@ pub mod pure {
                 zvabd: false,
                 zvfbfmin: false,
                 zvfbfwma: false,
-                zvl32b: false,
-                zvl64b: false,
-                zvl128b: false,
+                zvl32b: true,
+                zvl64b: true,
+                zvl128b: true,
                 zvl256b: false,
                 zvl512b: false,
                 zvl1024b: false,

@@ -33,7 +33,7 @@ use std::process::Command;
 use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_WRITE_KEYS};
 use crate::cl::rob;
 use crate::cl::types::{
-    COMMIT_STATUS_TRAP_PENDING, REG_CLASS_FFLAGS, REG_CLASS_FLOAT, REG_CLASS_INT,
+    COMMIT_STATUS_TRAP_PENDING, REG_CLASS_FFLAGS, REG_CLASS_FLOAT, REG_CLASS_INT, REG_CLASS_VEC,
 };
 use crate::tb::bare_metal_tb::{BareMetalConfig, O3CoreBareMetalTb};
 
@@ -206,9 +206,10 @@ pub fn int_value_sources(enc: u32, insn_len: u8) -> [Option<u32>; 2] {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CLRegWrite {
-    pub reg_class: usize, // REG_CLASS_INT (0) or REG_CLASS_FLOAT (1)
+    pub reg_class: usize, // REG_CLASS_INT (0), REG_CLASS_FLOAT (1), or REG_CLASS_VEC (2)
     pub arch_num: u32,
     pub value: u64,
+    pub vec_value: u128,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,12 +327,16 @@ pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64
                 fflags_val = csr_ref.fflags_read(0, pr.flat_index);
                 continue;
             }
-            if fr.reg_class == REG_CLASS_INT || fr.reg_class == REG_CLASS_FLOAT {
-                let val = prf_ref.read_reg(0, pr) as u64;
+            if fr.reg_class == REG_CLASS_INT
+                || fr.reg_class == REG_CLASS_FLOAT
+                || fr.reg_class == REG_CLASS_VEC
+            {
+                let raw = prf_ref.read_reg(0, pr);
                 reg_writes.push(CLRegWrite {
                     reg_class: fr.reg_class,
                     arch_num: fr.index as u32,
-                    value: val,
+                    value: raw as u64,
+                    vec_value: raw,
                 });
                 phys_dest_regs.push((fr.reg_class, fr.index as u32, pr));
             }
@@ -507,9 +512,10 @@ pub fn drain_cl_store_events(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SailRegWrite {
-    pub kind: u8, // 0 = int, 1 = fp
+    pub kind: u8, // 0 = int, 1 = fp, 2 = vec
     pub reg: u32,
     pub val: u64,
+    pub vec_val: u128,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -715,6 +721,7 @@ pub struct SailCosimResult {
     pub traps_compared: usize,
     pub int_writes_compared: usize,
     pub fp_writes_compared: usize,
+    pub vec_writes_compared: usize,
     pub csr_entries_compared: usize,
     pub lanes_matched: usize,
     pub sc_compared: usize,
@@ -731,6 +738,15 @@ pub struct SailCosimResult {
 // ---------------------------------------------------------------------------
 // Trace Parsing (JSONL + Upstream Sail Text Log)
 // ---------------------------------------------------------------------------
+
+fn parse_u128_flex(s: &str) -> Option<u128> {
+    let t = s.trim().trim_matches('"');
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u128::from_str_radix(hex.trim_end_matches(','), 16).ok()
+    } else {
+        t.trim_end_matches(',').parse::<u128>().ok()
+    }
+}
 
 fn parse_u64_flex(s: &str) -> Option<u64> {
     let t = s.trim().trim_matches('"');
@@ -819,6 +835,7 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
                         kind,
                         reg: reg as u32,
                         val,
+                        vec_val: val as u128,
                     });
                 }
                 pos = obj_end;
@@ -940,7 +957,7 @@ pub fn parse_sail_trace_line(line: &str) -> Option<SailCommitEvent> {
                             .next()
                             .unwrap_or("");
                         if let Some(val) = parse_u64_flex(val_str) {
-                            reg_writes.push(SailRegWrite { kind, reg, val });
+                            reg_writes.push(SailRegWrite { kind, reg, val, vec_val: val as u128 });
                         }
                     }
                 }
@@ -1156,20 +1173,31 @@ fn apply_sail_step_continuation(ev: &mut SailCommitEvent, line: &str) {
         }
         return;
     }
-    // GPR / FPR write: `x1 <- 0x0000000000000007` or `f2 <- 0x3FF0000000000000`
+    // GPR / FPR / VREG write: `x1 <- 0x...`, `f2 <- 0x...`, `v3 <- 0x...` (128-bit)
     if let Some(arrow) = s.find("<-") {
         let lhs = s[..arrow].trim();
         let rhs = s[arrow + 2..].trim().split_whitespace().next().unwrap_or("");
+        if let Some(rstr) = lhs.strip_prefix('v') {
+            if let (Ok(reg), Some(vec_val)) = (rstr.parse::<u32>(), parse_u128_flex(rhs)) {
+                ev.reg_writes.push(SailRegWrite {
+                    kind: REG_CLASS_VEC as u8,
+                    reg,
+                    val: vec_val as u64,
+                    vec_val,
+                });
+                return;
+            }
+        }
         if let Some(val) = parse_u64_flex(rhs) {
             if let Some(rstr) = lhs.strip_prefix('x') {
                 if let Ok(reg) = rstr.parse::<u32>() {
-                    ev.reg_writes.push(SailRegWrite { kind: 0, reg, val });
+                    ev.reg_writes.push(SailRegWrite { kind: 0, reg, val, vec_val: val as u128 });
                     return;
                 }
             }
             if let Some(rstr) = lhs.strip_prefix('f') {
                 if let Ok(reg) = rstr.parse::<u32>() {
-                    ev.reg_writes.push(SailRegWrite { kind: 1, reg, val });
+                    ev.reg_writes.push(SailRegWrite { kind: 1, reg, val, vec_val: val as u128 });
                     return;
                 }
             }
@@ -1245,6 +1273,7 @@ pub fn run_upstream_sail_trace(
         "--trace-instr",
         "--trace-gpr",
         "--trace-fpr",
+        "--trace-vreg",
         "--trace-csr",
         "--trace-mem",
         "--trace-exception",
@@ -1312,6 +1341,7 @@ pub struct CosimDriver<'a, G: SailGolden> {
     traps_compared: usize,
     int_writes_compared: usize,
     fp_writes_compared: usize,
+    vec_writes_compared: usize,
     csr_entries_compared: usize,
     lanes_matched: usize,
     sc_compared: usize,
@@ -1353,6 +1383,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             traps_compared: 0,
             int_writes_compared: 0,
             fp_writes_compared: 0,
+            vec_writes_compared: 0,
             csr_entries_compared: 0,
             lanes_matched: 0,
             sc_compared: 0,
@@ -1714,7 +1745,9 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 }
                 continue;
             }
-            cl_regs.insert((w.reg_class, w.arch_num), w.value);
+            if w.reg_class == REG_CLASS_INT || w.reg_class == REG_CLASS_FLOAT {
+                cl_regs.insert((w.reg_class, w.arch_num), w.value);
+            }
         }
 
         let mut sail_regs: BTreeMap<(usize, u32), u64> = BTreeMap::new();
@@ -1773,6 +1806,59 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 self.int_writes_compared += 1;
             } else {
                 self.fp_writes_compared += 1;
+            }
+        }
+
+        // (6v) 128-bit vector register write comparison (v0..v31)
+        {
+            let mut cl_vecs: BTreeMap<u32, u128> = BTreeMap::new();
+            for w in &rec.reg_writes {
+                if w.reg_class == REG_CLASS_VEC {
+                    cl_vecs.insert(w.arch_num, w.vec_value);
+                }
+            }
+            let mut sail_vecs: BTreeMap<u32, u128> = BTreeMap::new();
+            for w in &sev.reg_writes {
+                if w.kind as usize == REG_CLASS_VEC {
+                    sail_vecs.insert(w.reg, w.vec_val);
+                }
+            }
+            let mut all_v: BTreeSet<u32> = BTreeSet::new();
+            all_v.extend(cl_vecs.keys().copied());
+            all_v.extend(sail_vecs.keys().copied());
+            for vnum in all_v {
+                self.vec_writes_compared += 1;
+                let name = format!("v{vnum}");
+                match (cl_vecs.get(&vnum), sail_vecs.get(&vnum)) {
+                    (Some(&cv), None) => {
+                        self.push_mismatch(
+                            rec.pc,
+                            name,
+                            format!("{cv:#034x}"),
+                            "NOT WRITTEN by Sail",
+                            "CL wrote vector register Sail did not",
+                        );
+                    }
+                    (None, Some(&sv)) => {
+                        self.push_mismatch(
+                            rec.pc,
+                            name,
+                            "NOT WRITTEN by Nova",
+                            format!("{sv:#034x}"),
+                            "Sail wrote vector register Nova did not",
+                        );
+                    }
+                    (Some(&cv), Some(&sv)) if cv != sv => {
+                        self.push_mismatch(
+                            rec.pc,
+                            name,
+                            format!("{cv:#034x}"),
+                            format!("{sv:#034x}"),
+                            "128-bit vector register write mismatch",
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1963,11 +2049,12 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                             let mut rec = build_cl_commit_record(snap, false);
                             rec.reg_writes.clear();
                             for &(reg_class, arch_num, pr) in &snap.phys_dest_regs {
-                                let val = prf_ref.read_reg(0, pr) as u64;
+                                let raw = prf_ref.read_reg(0, pr);
                                 rec.reg_writes.push(CLRegWrite {
                                     reg_class,
                                     arch_num,
-                                    value: val,
+                                    value: raw as u64,
+                                    vec_value: raw,
                                 });
                             }
                             refreshed.push(rec);
@@ -2071,13 +2158,14 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
         let mut report = String::new();
         let _ = writeln!(
             report,
-            "nova sail-cosim: verdict={verdict:?} commits={} sail_steps={} nop_absorbed={} traps={} int={} fp={} csr={} lanes={} sc={}/{}/{} m11={} m14={} mismatches={}",
+            "nova sail-cosim: verdict={verdict:?} commits={} sail_steps={} nop_absorbed={} traps={} int={} fp={} vec={} csr={} lanes={} sc={}/{}/{} m11={} m14={} mismatches={}",
             self.compared_steps,
             self.sail_steps,
             self.nop_absorbed,
             self.traps_compared,
             self.int_writes_compared,
             self.fp_writes_compared,
+            self.vec_writes_compared,
             self.csr_entries_compared,
             self.lanes_matched,
             self.sc_compared,
@@ -2111,6 +2199,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             traps_compared: self.traps_compared,
             int_writes_compared: self.int_writes_compared,
             fp_writes_compared: self.fp_writes_compared,
+            vec_writes_compared: self.vec_writes_compared,
             csr_entries_compared: self.csr_entries_compared,
             lanes_matched: self.lanes_matched,
             sc_compared: self.sc_compared,

@@ -47,7 +47,11 @@ def compute_misa(cfg: dict) -> int:
 
     def ext_on(name: str) -> bool:
         v = exts.get(name)
-        return isinstance(v, dict) and bool(v.get("supported", False))
+        if not isinstance(v, dict):
+            return False
+        if "support_level" in v:
+            return str(v.get("support_level", "Disabled")) != "Disabled"
+        return bool(v.get("supported", False))
 
     misa = mxl << mxl_shift
     is_e = bool(base.get("E", False))
@@ -75,10 +79,31 @@ def generate(cfg_path: pathlib.Path, phased_path: pathlib.Path) -> str:
     fields = parse_extset_fields(phased_path)
 
     exts_raw = cfg.get("extensions", {})
-    ext_map = {
-        k.lower(): (isinstance(v, dict) and bool(v.get("supported", False)))
-        for k, v in exts_raw.items()
-    }
+    ext_map = {}
+    for k, v in exts_raw.items():
+        if isinstance(v, dict):
+            if "support_level" in v:
+                ext_map[k.lower()] = str(v.get("support_level", "Disabled")) != "Disabled"
+            else:
+                ext_map[k.lower()] = bool(v.get("supported", False))
+        else:
+            ext_map[k.lower()] = False
+
+    v_cfg = exts_raw.get("V", {}) if isinstance(exts_raw.get("V"), dict) else {}
+    vlen_exp = int(v_cfg.get("vlen_exp", 7))
+    elen_exp = int(v_cfg.get("elen_exp", 6))
+    vlen = 1 << vlen_exp
+    elen = 1 << elen_exp
+    if ext_map.get("v", False):
+        ext_map["zve32x"] = True
+        ext_map["zve32f"] = True
+        ext_map["zve64x"] = elen >= 64
+        ext_map["zve64f"] = elen >= 64
+        ext_map["zve64d"] = elen >= 64
+        for exp_b in range(5, 17):
+            bits = 1 << exp_b
+            if vlen >= bits:
+                ext_map[f"zvl{bits}b"] = True
 
     base = cfg["base"]
     xlen = int(base["xlen"])
@@ -135,6 +160,8 @@ def generate(cfg_path: pathlib.Path, phased_path: pathlib.Path) -> str:
 // Check: tools/gen_isa_config.py --check
 
 pub const XLEN: usize = {xlen};
+pub const VLEN: usize = {vlen};
+pub const ELEN: usize = {elen};
 pub const MISA_DEFAULT: u64 = 0x{misa_default:016X};
 pub const PMP_COUNT: usize = {pmp_count};
 pub const MEDELEG_MASK: u64 = 0x{medeleg_mask:016X};

@@ -264,7 +264,7 @@ pub mod pure {
             mpp = 0x0;
         }
         value = (value & !0x1800) | (mpp << 11);
-        if (value & 0x6000) == 0x6000 {
+        if (value & 0x6000) == 0x6000 || (value & 0x600) == 0x600 {
             value |= 1u64 << 63;
         }
         value

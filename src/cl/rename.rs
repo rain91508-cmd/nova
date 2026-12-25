@@ -135,6 +135,7 @@ pub mod pure {
                     crate::isa::pure::Tag::TagFmvXW
                     | crate::isa::pure::Tag::TagFmvXD
                     | crate::isa::pure::Tag::TagFmvXH => crate::cl::types::InstSpecialClass::FmvX,
+                    crate::isa::pure::Tag::TagVmvVv => crate::cl::types::InstSpecialClass::VmvVV,
                     _ => crate::cl::types::InstSpecialClass::None,
                 };
             }
@@ -365,6 +366,12 @@ pub mod pure {
             }
             rec.src_ready[s] = sb_resp.ready[slot];
             s += 1;
+        }
+        if dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD && dr.num_srcs < MAX_SRC_REGS {
+            let mslot = src_base.wrapping_add(MAX_SRC_REGS - 1);
+            if lookup_resp.valid[mslot] {
+                rec.phys_mask_reg = lookup_resp.phys_reg[mslot];
+            }
         }
         let dst_base = inst_idx.wrapping_mul(MAX_DEST_REGS);
         let mut d = 0;
@@ -1040,6 +1047,14 @@ impl<
                     lookup_req.valid[slot] = true;
                     lookup_req.arch_reg[slot] = dr.flat_src_reg[s];
                     s += 1;
+                }
+                if dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD && dr.num_srcs < MAX_SRC_REGS {
+                    let mslot = sb.wrapping_add(MAX_SRC_REGS - 1);
+                    lookup_req.valid[mslot] = true;
+                    lookup_req.arch_reg[mslot] = crate::cl::types::RegId {
+                        reg_class: crate::cl::types::REG_CLASS_VEC,
+                        index: 0,
+                    };
                 }
                 let db = ii.wrapping_mul(MAX_DEST_REGS);
                 let mut d = 0;

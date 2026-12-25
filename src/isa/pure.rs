@@ -176,7 +176,8 @@ pub use crate::isa::gen::phased::pure::{
     __cl_summary_compute_fpu_rr, __cl_summary_compute_lsu_int_load,
     __cl_summary_compute_lsu_int_store, __cl_summary_compute_lsu_lr_sc,
     __cl_summary_compute_lui_auipc, __cl_summary_compute_system_fence,
-    __cl_summary_compute_system_fence_i, __cl_summary_compute_system_priv, __cl_summary_compute_trap_entry,
+    __cl_summary_compute_system_fence_i, __cl_summary_compute_system_priv, __cl_summary_compute_trap_entry, __cl_summary_compute_vec_compute,
+    __cl_summary_compute_vec_config, __cl_summary_compute_vec_extract,
     __cl_summary_decode, __cl_summary_decode_snapshot, __cl_summary_fault_cause,
     __cl_summary_load_result, __cl_summary_nova_enables,
 };

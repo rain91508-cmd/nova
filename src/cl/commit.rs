@@ -38,7 +38,7 @@ use crate::cl::types::{
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
 
-use crate::cl::csr_file::MISCREG_PRV_KEY;
+use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_IDX_MSTATUS, TRAP_IDX_VL, TRAP_IDX_VTYPE};
 
 const CSR_MSTATUS: u32 = 0x300;
 const CSR_MEDELEG: u32 = 0x302;
@@ -740,6 +740,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         let mut retire_cnt = 0usize;
                         let mut max_load_ano: Option<i64> = None;
                         let mut any_fp = false;
+                        let mut norm_tu = TRAP_UPDATE_EMPTY;
+                        let mut any_norm_tu = false;
                         let mut hit_ser_after = false;
                         let mut last_inst = h0;
 
@@ -755,6 +757,21 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             pure::append_rmap_dests(&mut rmap_req, &inst);
                             if pure::inst_writes_fp(&inst) {
                                 any_fp = true;
+                            }
+                            if let Some(m) = inst.trap_mstatus {
+                                norm_tu.values[TRAP_IDX_MSTATUS] = m;
+                                norm_tu.present[TRAP_IDX_MSTATUS] = true;
+                                any_norm_tu = true;
+                            }
+                            if let Some(v) = inst.trap_vl {
+                                norm_tu.values[TRAP_IDX_VL] = v;
+                                norm_tu.present[TRAP_IDX_VL] = true;
+                                any_norm_tu = true;
+                            }
+                            if let Some(vt) = inst.trap_vtype {
+                                norm_tu.values[TRAP_IDX_VTYPE] = vt;
+                                norm_tu.present[TRAP_IDX_VTYPE] = true;
+                                any_norm_tu = true;
                             }
                             if inst.is_load {
                                 perf_ld = perf_ld.wrapping_add(1);
@@ -800,6 +817,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             }
                             if any_fp && self.csr_fp_dirty.rdy() {
                                 self.csr_fp_dirty.call(tid);
+                            }
+                            if any_norm_tu && self.csr_trap_write.rdy() {
+                                self.csr_trap_write.call((tid, norm_tu));
                             }
                             if let Some(lano) = max_load_ano {
                                 if self.lsq_commit_loads.rdy() {

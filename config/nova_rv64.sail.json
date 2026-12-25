@@ -101,7 +101,7 @@
     },
     "mstatus": {
       "fs_legal_states": "ExtContext_FourState",
-      "vs_legal_states": "ExtContext_Off"
+      "vs_legal_states": "ExtContext_FourState"
     },
     "privileged_isa_version": "Privileged_ISA_1_12"
   },
@@ -324,8 +324,8 @@
     },
     "V": {
       "mutable_misa": false,
-      "support_level": "Disabled",
-      "vlen_exp": 8,
+      "support_level": "Full",
+      "vlen_exp": 7,
       "elen_exp": 6,
       "reserved_behavior": {
         "illegal_vtype": "IllegalVtype_SetVill",

@@ -697,6 +697,73 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                         s_idx += 1;
                     }
 
+                    // Implicit vector dependencies: v0 mask (phys_mask_reg) and old_vd (phys_old_dest_reg).
+                    if cid == crate::cl::params::CLUSTER_VECTOR {
+                        let extra_flats: [usize; 2] = [
+                            if req.inst.phys_mask_reg.reg_class == crate::cl::types::REG_CLASS_VEC {
+                                req.inst.phys_mask_reg.flat_index
+                            } else {
+                                0
+                            },
+                            if req.inst.category == crate::cl::types::InstCategory::VecAluVv
+                                && req.inst.phys_old_dest_reg.reg_class == crate::cl::types::REG_CLASS_VEC
+                            {
+                                req.inst.phys_old_dest_reg.flat_index
+                            } else {
+                                0
+                            },
+                        ];
+                        let mut ei = 0;
+                        while ei < 2 {
+                            let ef = extra_flats[ei];
+                            if ef != 0 {
+                                let mut dup = false;
+                                let mut ck = 0;
+                                while ck < req.num_src_regs && ck < MAX_SRC_REGS {
+                                    if req.phys_src_reg[ck].flat_index == ef {
+                                        dup = true;
+                                        break;
+                                    }
+                                    ck += 1;
+                                }
+                                if ei == 1 && ef == extra_flats[0] {
+                                    dup = true;
+                                }
+                                if !dup {
+                                    let mut shadow_hit: Option<(usize, u64)> = None;
+                                    let mut sk = sh_len;
+                                    while sk > 0 {
+                                        sk -= 1;
+                                        if sh_flat[sk] == ef {
+                                            shadow_hit = Some((sh_gid[sk], sh_seq[sk]));
+                                            break;
+                                        }
+                                    }
+                                    let dep_prod: Option<(usize, u64)> =
+                                        if let Some((pgid, pseq)) = shadow_hit {
+                                            Some((pgid, pseq))
+                                        } else {
+                                            let (ready, pgid) = self.sb_get_producer.call(ef);
+                                            if !ready {
+                                                Some((pgid, 0))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                    if let Some((pgid, pseq)) = dep_prod {
+                                        self.iq_set_dependency.call(IQDepReq {
+                                            producer_gid: pgid,
+                                            consumer_gid: my_gid,
+                                            src_idx: MAX_SRC_REGS - 1,
+                                            producer_seqnum: pseq,
+                                        });
+                                    }
+                                }
+                            }
+                            ei += 1;
+                        }
+                    }
+
                     // Register dest regs on Scoreboard + intra-batch shadow.
                     let mut d_idx = 0;
                     while d_idx < req.num_dest_regs && d_idx < MAX_DEST_REGS {

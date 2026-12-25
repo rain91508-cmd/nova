@@ -3097,10 +3097,353 @@ function vec_uop_plan(tag : Tag, vtype_val : bits(64), vl_val : bits(16),
   }
 }
 
+/* VS gate: mstatus.VS=0 illegal; in virtual mode vsstatus.VS=0 is VirtualInst. */
+function vs_fault(ctx : SysState) -> option(Fault) =
+  if ctx.mstatus.bits[10..9] == 0b00 then Some(IllegalInst())
+  else if priv_is_virtual(ctx.priv) & ctx.vsstatus.bits[10..9] == 0b00
+  then Some(VirtualInst())
+  else None()
+
+function dirty_vs_state(ctx : SysState) -> SysState = {
+  let ms = set_bit(set_bit(set_bit(ctx.mstatus.bits, 9, true), 10, true), 63, true);
+  { ctx with mstatus = Mk_Mstatus(ms), vstart = zeros() }
+}
+
+function vec_sew_pow_of(sew_bits : bits(3)) -> int = match sew_bits {
+  0b000 => 3,
+  0b001 => 4,
+  0b010 => 5,
+  0b011 => 6,
+  _ => 0
+}
+
+function vec_lmul_pow_of(lmul_bits : bits(3)) -> int = match lmul_bits {
+  0b000 => 0,
+  0b001 => 1,
+  0b010 => 2,
+  0b011 => 3,
+  0b101 => -3,
+  0b110 => -2,
+  0b111 => -1,
+  _ => -99
+}
+
+function vec_pow2_vlmax(exp : int) -> int = match exp {
+  0 => 1,
+  1 => 2,
+  2 => 4,
+  3 => 8,
+  4 => 16,
+  5 => 32,
+  6 => 64,
+  7 => 128,
+  _ => 0
+}
+
+/* Single-element integer arithmetic / compare helpers on SEW-bit values
+   widened to 64 bits (low SEW bits valid, upper bits zero for unsigned
+   or sign-extended via helpers). */
+function vec_sext_elem(v : bits(64), sew : int) -> int = match sew {
+  8 => signed(v[7..0]),
+  16 => signed(v[15..0]),
+  32 => signed(v[31..0]),
+  _ => signed(v)
+}
+
+function vec_zext_elem(v : bits(64), sew : int) -> int = match sew {
+  8 => unsigned(v[7..0]),
+  16 => unsigned(v[15..0]),
+  32 => unsigned(v[31..0]),
+  _ => unsigned(v)
+}
+
+function vec_mask_sew(v : bits(64), sew : int) -> bits(64) = match sew {
+  8 => zero_extend(v[7..0]),
+  16 => zero_extend(v[15..0]),
+  32 => zero_extend(v[31..0]),
+  _ => v
+}
+
+function vec_sra_elem(a : bits(64), sh : int, sew : int) -> bits(64) = match sew {
+  8 => zero_extend(shift_bits_right_arith(a[7..0], to_bits_truncate(3, sh))),
+  16 => zero_extend(shift_bits_right_arith(a[15..0], to_bits_truncate(4, sh))),
+  32 => zero_extend(shift_bits_right_arith(a[31..0], to_bits_truncate(5, sh))),
+  _ => shift_bits_right_arith(a, to_bits_truncate(6, sh))
+}
+
+function vec_srl_elem(a : bits(64), sh : int, sew : int) -> bits(64) = match sew {
+  8 => zero_extend(a[7..0] >> to_bits_truncate(3, sh)),
+  16 => zero_extend(a[15..0] >> to_bits_truncate(4, sh)),
+  32 => zero_extend(a[31..0] >> to_bits_truncate(5, sh)),
+  _ => a >> to_bits_truncate(6, sh)
+}
+
+function vec_sll_elem(a : bits(64), sh : int, sew : int) -> bits(64) = match sew {
+  8 => zero_extend(a[7..0] << to_bits_truncate(3, sh)),
+  16 => zero_extend(a[15..0] << to_bits_truncate(4, sh)),
+  32 => zero_extend(a[31..0] << to_bits_truncate(5, sh)),
+  _ => a << to_bits_truncate(6, sh)
+}
+
+function vec_mulh_elem(a : bits(64), b : bits(64), sew : int, sa : bool, sb : bool) -> bits(64) = {
+  let ai : int = if sa then vec_sext_elem(a, sew) else vec_zext_elem(a, sew);
+  let bi : int = if sb then vec_sext_elem(b, sew) else vec_zext_elem(b, sew);
+  let prod : bits(128) = to_bits_truncate(128, ai * bi);
+  match sew {
+    8 => zero_extend(prod[15..8]),
+    16 => zero_extend(prod[31..16]),
+    32 => zero_extend(prod[63..32]),
+    _ => prod[127..64]
+  }
+}
+
+function vec_int_alu_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> bits(64) = {
+  let au = vec_zext_elem(a, sew);
+  let bu = vec_zext_elem(b, sew);
+  let as_ = vec_sext_elem(a, sew);
+  let bs = vec_sext_elem(b, sew);
+  let sh : int = match sew {
+    8 => unsigned(b[2..0]),
+    16 => unsigned(b[3..0]),
+    32 => unsigned(b[4..0]),
+    _ => unsigned(b[5..0])
+  };
+  let raw : bits(64) = match tag {
+    TagVaddVv => a + b,
+    TagVaddVx => a + b,
+    TagVaddVi => a + b,
+    TagVsubVv => a - b,
+    TagVsubVx => a - b,
+    TagVrsubVx => b - a,
+    TagVrsubVi => b - a,
+    TagVandVv => a & b,
+    TagVandVx => a & b,
+    TagVandVi => a & b,
+    TagVorVv => a | b,
+    TagVorVx => a | b,
+    TagVorVi => a | b,
+    TagVxorVv => a ^ b,
+    TagVxorVx => a ^ b,
+    TagVxorVi => a ^ b,
+    TagVsllVv => vec_sll_elem(a, sh, sew),
+    TagVsllVx => vec_sll_elem(a, sh, sew),
+    TagVsllVi => vec_sll_elem(a, sh, sew),
+    TagVsrlVv => vec_srl_elem(a, sh, sew),
+    TagVsrlVx => vec_srl_elem(a, sh, sew),
+    TagVsrlVi => vec_srl_elem(a, sh, sew),
+    TagVsraVv => vec_sra_elem(a, sh, sew),
+    TagVsraVx => vec_sra_elem(a, sh, sew),
+    TagVsraVi => vec_sra_elem(a, sh, sew),
+    TagVminuVv => if au < bu then a else b,
+    TagVminuVx => if au < bu then a else b,
+    TagVminVv => if as_ < bs then a else b,
+    TagVminVx => if as_ < bs then a else b,
+    TagVmaxuVv => if au > bu then a else b,
+    TagVmaxuVx => if au > bu then a else b,
+    TagVmaxVv => if as_ > bs then a else b,
+    TagVmaxVx => if as_ > bs then a else b,
+    TagVmulVv => to_bits_truncate(64, as_ * bs),
+    TagVmulVx => to_bits_truncate(64, as_ * bs),
+    TagVmulhVv => vec_mulh_elem(a, b, sew, true, true),
+    TagVmulhVx => vec_mulh_elem(a, b, sew, true, true),
+    TagVmulhuVv => vec_mulh_elem(a, b, sew, false, false),
+    TagVmulhuVx => vec_mulh_elem(a, b, sew, false, false),
+    TagVmulhsuVv => vec_mulh_elem(a, b, sew, true, false),
+    TagVmulhsuVx => vec_mulh_elem(a, b, sew, true, false),
+    TagVmvVv => b,
+    TagVmvVx => b,
+    TagVmvVi => b,
+    _ => zeros()
+  };
+  vec_mask_sew(raw, sew)
+}
+
+function vec_int_cmp_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> bool = {
+  let au = vec_zext_elem(a, sew);
+  let bu = vec_zext_elem(b, sew);
+  let as_ = vec_sext_elem(a, sew);
+  let bs = vec_sext_elem(b, sew);
+  match tag {
+    TagVmseqVv => au == bu,
+    TagVmseqVx => au == bu,
+    TagVmseqVi => au == bu,
+    TagVmsneVv => au != bu,
+    TagVmsneVx => au != bu,
+    TagVmsneVi => au != bu,
+    TagVmsltuVv => au < bu,
+    TagVmsltuVx => au < bu,
+    TagVmsltVv => as_ < bs,
+    TagVmsltVx => as_ < bs,
+    TagVmsleuVv => au <= bu,
+    TagVmsleuVx => au <= bu,
+    TagVmsleuVi => au <= bu,
+    TagVmsleVv => as_ <= bs,
+    TagVmsleVx => as_ <= bs,
+    TagVmsleVi => as_ <= bs,
+    TagVmsgtuVx => au > bu,
+    TagVmsgtuVi => au > bu,
+    TagVmsgtVx => as_ > bs,
+    TagVmsgtVi => as_ > bs,
+    _ => false
+  }
+}
+
+function vec_is_int_cmp(tag : Tag) -> bool = match tag {
+  TagVmseqVv => true, TagVmsneVv => true, TagVmsltuVv => true, TagVmsltVv => true,
+  TagVmsleuVv => true, TagVmsleVv => true,
+  TagVmseqVx => true, TagVmsneVx => true, TagVmsltuVx => true, TagVmsltVx => true,
+  TagVmsleuVx => true, TagVmsleVx => true, TagVmsgtuVx => true, TagVmsgtVx => true,
+  TagVmseqVi => true, TagVmsneVi => true, TagVmsleuVi => true, TagVmsleVi => true,
+  TagVmsgtuVi => true, TagVmsgtVi => true,
+  _ => false
+}
+
+function vec_is_int_merge(tag : Tag) -> bool = match tag {
+  TagVmergeVvm => true, TagVmergeVxm => true, TagVmergeVim => true, _ => false
+}
+
+function vec_is_int_vv(tag : Tag) -> bool = match tag {
+  TagVaddVv => true, TagVsubVv => true, TagVandVv => true, TagVorVv => true,
+  TagVxorVv => true, TagVsllVv => true, TagVsrlVv => true, TagVsraVv => true,
+  TagVminuVv => true, TagVminVv => true, TagVmaxuVv => true, TagVmaxVv => true,
+  TagVmulVv => true, TagVmulhVv => true, TagVmulhuVv => true, TagVmulhsuVv => true,
+  TagVmvVv => true, TagVmergeVvm => true,
+  TagVmseqVv => true, TagVmsneVv => true, TagVmsltuVv => true, TagVmsltVv => true,
+  TagVmsleuVv => true, TagVmsleVv => true,
+  _ => false
+}
+
+function vec_is_int_vx(tag : Tag) -> bool = match tag {
+  TagVaddVx => true, TagVsubVx => true, TagVrsubVx => true,
+  TagVandVx => true, TagVorVx => true, TagVxorVx => true,
+  TagVsllVx => true, TagVsrlVx => true, TagVsraVx => true,
+  TagVminuVx => true, TagVminVx => true, TagVmaxuVx => true, TagVmaxVx => true,
+  TagVmulVx => true, TagVmulhVx => true, TagVmulhuVx => true, TagVmulhsuVx => true,
+  TagVmvVx => true, TagVmergeVxm => true,
+  TagVmseqVx => true, TagVmsneVx => true, TagVmsltuVx => true, TagVmsltVx => true,
+  TagVmsleuVx => true, TagVmsleVx => true, TagVmsgtuVx => true, TagVmsgtVx => true,
+  _ => false
+}
+
+function vec_is_int_vi(tag : Tag) -> bool = match tag {
+  TagVaddVi => true, TagVrsubVi => true,
+  TagVandVi => true, TagVorVi => true, TagVxorVi => true,
+  TagVsllVi => true, TagVsrlVi => true, TagVsraVi => true,
+  TagVmvVi => true, TagVmergeVim => true,
+  TagVmseqVi => true, TagVmsneVi => true, TagVmsleuVi => true, TagVmsleVi => true,
+  TagVmsgtuVi => true, TagVmsgtVi => true,
+  _ => false
+}
+
+function vec_get_elem128(v : bits(128), idx : int, sew : int) -> bits(64) = match sew {
+  8 => {
+    let sh = idx * 8;
+    zero_extend((v >> sh)[7..0])
+  },
+  16 => {
+    let sh = idx * 16;
+    zero_extend((v >> sh)[15..0])
+  },
+  32 => {
+    let sh = idx * 32;
+    zero_extend((v >> sh)[31..0])
+  },
+  _ => {
+    let sh = idx * 64;
+    (v >> sh)[63..0]
+  }
+}
+
+function vec_set_bit128(v : bits(128), idx : int, b : bool) -> bits(128) =
+  if b then v | (zero_extend(0b1) << idx)
+  else v & ~(zero_extend(0b1) << idx)
+
+function vec_bit128(v : bits(128), idx : int) -> bool =
+  ((v >> idx)[0..0]) == 0b1
+
+function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int, vl_int : int) -> bits(128) = {
+  let is_vv = vec_is_int_vv(tag);
+  let is_vx = vec_is_int_vx(tag);
+  let is_merge = vec_is_int_merge(tag);
+  let is_cmp = vec_is_int_cmp(tag);
+  let num_elem : int = match sew { 8 => 16, 16 => 8, 32 => 4, _ => 2 };
+  if is_cmp then {
+    var out : bits(128) = ops.old_vd;
+    foreach (i from 0 to 15) {
+      if i < num_elem & i < vl_int then {
+        let active = ops.vm | vec_bit128(ops.mask, i);
+        if active then {
+          let a = vec_get_elem128(ops.vs2, i, sew);
+          let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                  else if is_vx then vec_mask_sew(ops.scalar, sew)
+                  else vec_mask_sew(ops.imm, sew);
+          let c = vec_int_cmp_elem(tag, a, b, sew);
+          out = vec_set_bit128(out, i, c);
+        };
+      };
+    };
+    out
+  } else {
+    var out : bits(128) = zeros();
+    foreach (i from 0 to 15) {
+      if i < num_elem then {
+        let old_e = vec_get_elem128(ops.old_vd, i, sew);
+        let elem_val : bits(64) =
+          if i >= vl_int then old_e
+          else if is_merge then {
+            let a = vec_get_elem128(ops.vs2, i, sew);
+            let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                    else if is_vx then vec_mask_sew(ops.scalar, sew)
+                    else vec_mask_sew(ops.imm, sew);
+            if vec_bit128(ops.mask, i) then b else a
+          } else {
+            let active = ops.vm | vec_bit128(ops.mask, i);
+            if not(active) then old_e
+            else {
+              let a = vec_get_elem128(ops.vs2, i, sew);
+              let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                      else if is_vx then vec_mask_sew(ops.scalar, sew)
+                      else vec_mask_sew(ops.imm, sew);
+              vec_int_alu_elem(tag, a, b, sew)
+            }
+          };
+        let sh = i * sew;
+        out = out | (zero_extend(elem_val) << sh);
+      };
+    };
+    out
+  }
+}
+
 $[nova {"category" = "VEC_COMPUTE", "classes" = 303}]
 function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
-                             ctx : SysState) -> VecComputeOutcome =
-  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")
+                             ctx : SysState) -> VecComputeOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecCompute(f),
+    None() => ()
+  };
+  let vill = ctx.vtype[vill] == 0b1;
+  let sew_pow = vec_sew_pow_of(ctx.vtype[vsew]);
+  if vill | sew_pow == 0 | ctx.vstart != zeros()
+  then return ErrVecCompute(IllegalInst());
+  let sew : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
+  let vl_int = unsigned(ctx.vl);
+  let delta = dirty_vs_state(ctx);
+  if tag == TagVmvSx then {
+    let out : bits(128) = if vl_int == 0 then ops.old_vd else match sew {
+      8 => (ops.old_vd & ~(zero_extend(0xFF : bits(8)))) | zero_extend(ops.scalar[7..0]),
+      16 => (ops.old_vd & ~(zero_extend(0xFFFF : bits(16)))) | zero_extend(ops.scalar[15..0]),
+      32 => (ops.old_vd & ~(zero_extend(0xFFFFFFFF : bits(32)))) | zero_extend(ops.scalar[31..0]),
+      _ => (ops.old_vd & ~(zero_extend(0xFFFFFFFFFFFFFFFF : bits(64)))) | zero_extend(ops.scalar)
+    };
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+  } else if vec_is_int_vv(tag) | vec_is_int_vx(tag) | vec_is_int_vi(tag) then {
+    let out = vec_run_int_alu(tag, ops, sew, vl_int);
+    OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+  } else {
+    internal_error(__FILE__, __LINE__, "vector not implemented: VEC_COMPUTE")
+  }
+}
 
 $[nova {"category" = "VEC_COMPUTE_GROUP", "classes" = 13}]
 function compute_vec_group(tag : Tag, ops : VecComputeGroupOperands,
@@ -3110,8 +3453,29 @@ function compute_vec_group(tag : Tag, ops : VecComputeGroupOperands,
 
 $[nova {"category" = "VEC_EXTRACT", "classes" = 4}]
 function compute_vec_extract(tag : Tag, ops : VecExtractOperands,
-                             ctx : SysState) -> VecExtractOutcome =
-  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_EXTRACT")
+                             ctx : SysState) -> VecExtractOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecExtract(f),
+    None() => ()
+  };
+  let vill = ctx.vtype[vill] == 0b1;
+  let sew_pow = vec_sew_pow_of(ctx.vtype[vsew]);
+  if vill | sew_pow == 0 | ctx.vstart != zeros()
+  then return ErrVecExtract(IllegalInst());
+  let delta = dirty_vs_state(ctx);
+  match tag {
+    TagVmvXs => {
+      let r : bits(64) = match sew_pow {
+        3 => sign_extend(ops.vs2[7..0]),
+        4 => sign_extend(ops.vs2[15..0]),
+        5 => sign_extend(ops.vs2[31..0]),
+        _ => ops.vs2[63..0]
+      };
+      OkVecExtract(struct { result_0 = r, flags = zeros(), delta = delta })
+    },
+    _ => internal_error(__FILE__, __LINE__, "vector not implemented: VEC_EXTRACT")
+  }
+}
 
 $[nova {"category" = "VEC_LOAD", "classes" = 7}]
 function compute_vec_load(tag : Tag, ops : VecLoadOperands,
@@ -3132,5 +3496,45 @@ function compute_vec_store(tag : Tag, ops : VecStoreOperands,
 
 $[nova {"category" = "VEC_CONFIG", "classes" = 3}]
 function compute_vec_config(tag : Tag, ops : VecConfigOperands,
-                            ctx : SysState) -> VecConfigOutcome =
-  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_CONFIG")
+                            ctx : SysState) -> VecConfigOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecConfig(f),
+    None() => ()
+  };
+  let rs1_idx = ops.word[19..15];
+  let rd_idx = ops.word[11..7];
+  let vtype_in : bits(64) = match tag {
+    TagVsetvli => zero_extend(ops.word[30..20]),
+    TagVsetivli => zero_extend(ops.word[29..20]),
+    _ => ops.src_val_1
+  };
+  let (avl, requires_fixed_vlmax) : (bits(64), bool) = match tag {
+    TagVsetivli => (zero_extend(rs1_idx), false),
+    _ =>
+      if rs1_idx != 0b00000 then (ops.src_val_0, false)
+      else if rd_idx != 0b00000 then (ones(), false)
+      else (zero_extend(ctx.vl), true)
+  };
+  let lmul_pow = vec_lmul_pow_of(vtype_in[2..0]);
+  let sew_pow = vec_sew_pow_of(vtype_in[5..3]);
+  let old_vill = ctx.vtype[vill] == 0b1;
+  let old_lmul_pow = vec_lmul_pow_of(ctx.vtype[vlmul]);
+  let old_sew_pow = vec_sew_pow_of(ctx.vtype[vsew]);
+  let bad_vtype = (vtype_in[63..8] != zeros())
+    | (lmul_pow == -99)
+    | (sew_pow == 0)
+    | (sew_pow > 6)
+    | (sew_pow > lmul_pow + 6)
+    | (requires_fixed_vlmax & (old_vill | (old_lmul_pow - old_sew_pow != lmul_pow - sew_pow)));
+  let (new_vl, new_vtype) : (bits(64), bits(64)) = if bad_vtype then {
+    (zeros(), 0x8000000000000000)
+  } else {
+    let vlmax = vec_pow2_vlmax(lmul_pow + 7 - sew_pow);
+    let avl_u = unsigned(avl);
+    let vl_u = if avl_u <= vlmax then avl_u else vlmax;
+    (to_bits_truncate(64, vl_u), zero_extend(vtype_in[7..0]))
+  };
+  let delta0 = dirty_vs_state(ctx);
+  let delta = { delta0 with vl = new_vl[7..0], vtype = Mk_Vtype(to_bits_truncate(xlen, unsigned(new_vtype))) };
+  OkVecConfig(struct { new_vl = new_vl, new_vtype = new_vtype, delta = delta })
+}
