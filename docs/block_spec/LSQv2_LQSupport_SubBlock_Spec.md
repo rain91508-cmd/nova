@@ -2,7 +2,7 @@
 
 All statements in this file are requirements. Words in the prose of this file have the meanings in the project dictionary. Notation — tuples, formulas, tables, and identifiers — is exact and is not prose.
 
-**Contents:** 0. Decisions in Force, 1. Interfaces (1.1 FreeList, 1.1a The PSQ Boundary, 1.2 `LqPAddrModule`, 1.3 `LqMaskModule`, 1.4 CallerIfcCL Outputs), 2. Internal State, 3. Functionalities (3.1 The RAR Hash, 3.2 The RAW Key, 3.3 The Three Match Kinds, 3.4 Delayed-Write Visibility, 3.5 FreeList Two-Phase Allocation and the Pending-Free Drain, 3.6 The Shared Squash-Mark Rule), 4. Timing, 5. Simplifications and Explicitly Out of Scope.
+**Contents:** 0. Decisions in Force. 1. Interfaces (1.1 FreeList. 1.1a The PSQ Boundary. 1.2 `LqPAddrModule`. 1.3 `LqMaskModule`. 1.4 CallerIfcCL Outputs). 2. Internal State. 3. Functionalities (3.1 The RAR Hash. 3.2 The RAW Key. 3.3 The Three Match Kinds. 3.4 Delayed-Write Visibility. 3.5 FreeList Two-Phase Allocation and the Pending-Free Drain. 3.6 The Shared Squash-Mark Rule). 4. Timing. 5. Simplifications and Explicitly Out of Scope.
 
 > **Parent spec:** Block §0 (concepts and invariants — part of this spec by inclusion), Block §2 (sizes), Block §4 (sub-block map)
 > **Consumers:** RAR, RAW, LRQ (the FreeList and the CAM modules), PSQ (the FreeList only)
@@ -108,7 +108,7 @@ result  = (high << 5) | low
 
 ### 3.2 The RAW Key — `gen_partial_paddr_raw(paddr) → 24 bits`
 
-The key is the folded 24-bit key. The key's `[23:2]` is `paddr[27:6] XOR paddr[49:28]`. The key's `[1:0]` is `paddr[5:4]`. A bare `paddr[27:4]` extraction drops the 4 sub-16 B-word bits below `DCacheVWordOffset`. The fold breaks the deterministic 256 MB alias. Bit 28 lands in the compared `[23:2]`. The remaining collisions are the fold's structural aliases and rare hash collisions. A structural alias is an address pair that differs in both bit `j` and bit `j+22`. The two differences cancel in the XOR. That aliasing is deterministic, not rare-random. The implied PA width is 50 bits. The RAR hash (§3.1) already covers bit 49. No Block parameter row names the PA width. The cache-line check (§3.3, kind 1) compares the folded line number `[23:2]` exactly. The key's `[1:0]` has no match consumer. Kind 1 compares `[23:2]` only. The bits `[1:0]` stay as part of the folded key.
+The key is the folded 24-bit key. The key's `[23:2]` is `paddr[27:6] XOR paddr[49:28]`. The key's `[1:0]` is `paddr[5:4]`. A bare `paddr[27:4]` extraction drops the 4 sub-16 B-word bits below `DCacheVWordOffset`. The fold breaks the deterministic 256 MB alias. Bit 28 lands in the compared `[23:2]`. The remaining collisions are the fold's structural aliases and rare hash collisions. A structural alias is an address pair that differs in both bit `j` and bit `j+22`. The two differences cancel in the XOR. That aliasing is deterministic, not rare-random. The PA width is `PAWidth` = 50 bits (Block §2, the parameter home). The RAR hash (§3.1) already covers bit 49. The cache-line check (§3.3, kind 1) compares the folded line number `[23:2]` exactly. The key's `[1:0]` has no match consumer. Kind 1 compares `[23:2]` only. The bits `[1:0]` stay as part of the folded key.
 
 ### 3.3 The Three Match Kinds
 

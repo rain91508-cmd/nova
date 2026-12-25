@@ -2,7 +2,7 @@
 
 This dictionary registers the coined terms of the STE100 twin set. Each entry gives one term, one part of speech, and one meaning. Twin prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictionary is complete for the 16-file set. Later twins add their terms here.
+The dictionary is complete for the 16-file set. A new term is added here when a twin first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -11,8 +11,8 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | admission conjunction | noun | The full set of conditions a dispatch request must meet in one evaluation to take its entries and credits |
 | age key | noun | The extended monotone form of a ring index, used for wrap-aware ordering tests. |
 | allocation generation | noun | One slot's allocation count, held in the slot's `alloc_gen` counter, that identifies the slot's current allocation for a delayed match. |
-| annul | verb | To kill an in-flight pass in place at a TLBI mark, so the pass issues nothing further and its stage latches die. |
-| annulment | noun | The in-place kill of an in-flight pass at a TLBI mark, including its revoke and its tenancy release. |
+| annul | verb | To kill an in-flight pass or selection in place, so it issues nothing further. |
+| annulment | noun | The in-place kill of an in-flight pass or selection, including its revoke and tenancy release. |
 | arbiter | noun | A block part that selects one presenter or head from several in one cycle under a stated priority |
 | arrival | noun | The event of one cflow return beat or one cflow return fault reaching the MergeBuffer. |
 | arrival edge | noun | The single evaluation pass that processes all arrivals for one slot in one cycle, after the same-cycle merge. |
@@ -31,6 +31,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | carve | noun | The enq_alloc allocation write that writes or clears every per-occupancy field of a new entry at the admission edge. |
 | census | verb | To count by construction: the bounded instances enumerate the cycle's items, so their count is the item count. |
 | cflow | noun | One portion of one vector memory uop, sized to one line, that the pipeline handles as one unit from its entry to its completion. |
+| cflow-arrived | adjective | Of a store uop: `sta_done` holds, the arrival count is complete, and every linked cflow holds a real entry. |
 | cflow return beat | noun | The CalleeIfcCL call that delivers one cflow's data to the MergeBuffer. |
 | cflow return fault | noun | The CalleeIfcCL call that reports one cflow's fault to the MergeBuffer. |
 | cflow-resident | adjective | Of a store uop: every cflow of the uop is allocated in the PSQ. One of the two retire-gate facts. |
@@ -43,12 +44,15 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | commit gate | noun | The rule that holds a thread's whole commit stream behind a published pointer value |
 | commit pointer | noun | The published pointer that names the youngest entry with all older entries' cflows allocated to the PSQ |
 | commit-gated | adjective | Held until the instruction commits: an entry or a read that the LRQ releases only after the commit walk retires the instruction. |
+| committed-executed | adjective | Of a VLQ entry: executed, with the result valid (VLQ §0). The sense has no relation to ROB commit. |
+| committed-retired | adjective | Of an LRQ entry: marked by the parent commit walk at ROB retire (LRQ §2). The mark releases the commit gate. |
 | completion mark | noun | The VLQ uop completion edge that frees the uop's VLQ entry. |
 | completion record | noun | The record a clean completion enqueues at its slot's release, carrying the full completion payload to the fire. |
-| condemn | verb | To mark an outstanding translate request so that its result drops on landing and does not clear the entry's stale mark. |
+| convoy | noun | The promotion pattern under wait-behind: younger stores promote one per cycle at the grant rate while the parked head waits. |
 | covered retry | noun | A same-class violation retry whose anchor is at or behind an older pending anchor |
 | credit | noun | One unit of the PSQ admission balance that a store uop reserves at dispatch. |
 | credit-blocked | adjective | Held only because the shared credit balance is below the entry's pre-decoded need |
+| data condition | noun | The condition `allValid ∨ has_exception ∨ sc_failed ∨ nc_sc_ready` over a uop's cflows (PSQ §3.4). |
 | data-only park | noun | A PSQ entry that holds store data and nothing else, allocated before the uop’s STA lands. |
 | deferred candidate | noun | A thread's oldest violating load whose nuke lost the cross-thread merge and waits in the thread's deferred register for its next merge turn. |
 | delivery target | noun | A numbered fan-out row that names where a mark lands, with no sequence meaning |
@@ -88,7 +92,9 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | initialising write | noun | A write in the policy-fill form: its byte-key set is an expanded fill range and its data is the policy value. |
 | injector | noun | A testbench surface that drives one frozen port or boundary input with scripted, deterministic events. |
 | knob | noun | A test-only control on an injector, stub, or responder that selects an emitted value, a placement, or a watermark without adding a port or a functional path. |
+| L1DCache | noun | The neighbouring level-1 data cache block. It owns the Sbuffer and the `sbuf_empty` signal. |
 | latch | verb | To record a value in state at an edge, where it stays until a stated clear. |
+| limbo node | noun | A link node with no resident PSQ entry, as after a replay-free. The drain cursor defers it and never stalls on it. |
 | link head | noun | The first entry of one store uop’s PSQ link list. The drain cursor enters the list at the link head. |
 | liveness gate | noun | The asserted live-window bound that keeps ring-id comparisons exact. No width change removes the gate. |
 | mark pass | noun | The one cycle in which the parent writes a squash mark to every child |
@@ -98,7 +104,9 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | nuke | noun | The invalidation of one load and the forced re-execution of that load, fired when an ordering hazard against the load is detected. |
 | offer | verb | To present one write to the write port in a pass. |
 | oracle | noun | The expected values a test asserts against, written by hand for the test and never derived from the model under test. |
+| ordered | adjective | Of a store uop: formation enumerates flows from the highest element down. Drain issues its beats in link order, at most 1 beat per cycle. |
 | over-reserve | noun | Reservation credits taken beyond the free list's current depth, bounded by the over-reserve counter's threshold. |
+| overlay | noun | The merge of buffered store bytes into a younger load's returned data. The load reads accepted store bytes before global visibility. |
 | owner filter | noun | A callee test that selects the shared-instance entries of one thread by the entry's tid field |
 | owner match | noun | The test that an LFST slot's owner tid equals the caller's tid, applied at the dependence match and at each clear site. |
 | park | verb | To hold an entry or a pass in place, not advancing, while a condition it waits on is unmet. |
@@ -110,6 +118,8 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | pending table | noun | The parent-owned dispatch-latched record table that carries ordering marks per in-flight load uop |
 | pending-completion queue | noun | The queue of completion records whose slots have released and whose fires wait for arbitration. |
 | pending-free set | noun | The set of entry ids that a `free` call has accepted and that the drain has not yet returned to the allocatable window. |
+| PhysRegFile | noun | The neighbouring physical register file block. Its write ports accept byte-key masked partial writes. |
+| PL2 | noun | The neighbouring cache block below the L1DCache. It buffers and merges store writes and serves the NC bypass. |
 | placeholder | noun | A queue entry that occupies a program-order position for an instruction with no memory access of its own, such as a fence or an acquire-load anchor. |
 | policy value | noun | The value an undisturbed element takes: all-ones, or the saved destination value, per the tail and mask policies. |
 | promotion | noun | The NSQ edge that takes credits for a parked head and makes the uop issuable |
@@ -117,12 +127,14 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | raw-check-complete | adjective | Of a store uop: the uop’s RAW check has settled. One of the two retire-gate facts. |
 | publication table | noun | The parent's per-thread table of frontiers and status values that consumers read through the mesh |
 | re-issue | noun | A second issue of a cflow or of a completion, for an item already issued once. |
-| re-translation | noun | A translate re-issue from a stale entry's stored VA after a TLBI mark, admitted by the stale selection class. |
+| re-translation | noun | A new translation for a cflow that already translated once, as on a Nack retry or replay. |
 | read mesh | noun | The set of cross-child combinational reads that the parent routes between children |
 | release fold | noun | The computation of a new entry's initial `released` value from the current cycle's pending release and the previous cycle's release. |
+| Rename | noun | The neighbouring rename block. It assigns physical destination registers and owns LMUL grouping. |
 | renamed destination | noun | The physical destination register a uop writes, as named at rename. |
 | replay search | noun | The PSQ-owned search, triggered at a failed allocation or park edge, that walks the PSQ chain youngest-first and returns a replay victim or an empty result. |
-| replay-free | noun | The free of a replay search's victim uop, whose entries return to the free list and whose credit residual is paid in the search's own pass. |
+| replay-free | noun | The free of a replay search's victim uop, whose entries return to the free list and whose outstanding credit counter remainder is paid in the search's own pass. |
+| replay-limbo entries | noun | Entries of a replay-freed store uop that waits for re-STA. They hold the commit pointer until the run is resident again. |
 | reservation | noun | A recorded claim that holds a resource for one owner until its release condition is met. |
 | reservation echo | noun | The `entry_id` that an allocation call returns at accept, which the requester validates. |
 | reservation pointer | noun | The published pointer behind which no younger VSQ entry may schedule in the IQ |
@@ -136,6 +148,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | running balance | noun | The credit figure that each admitted request in one evaluation decrements for the next request |
 | same-pass bypass | noun | The P0 match of a store against the same pass's pending `register` payload, which closes the CAM write-latency window for a same-cycle registration. |
 | sampler | noun | A testbench read that records the value of a named frontier or counter at a scripted cycle, for later assertion. |
+| Scoreboard | noun | The neighbouring block that owns destination-register readiness. MergeBuffer completions re-arm its consumers. |
 | scoreboard | noun | The structure that tracks destination-register readiness per uop destination. |
 | segment kind | noun | One of the three segment addressing forms: `SEGMENT`, `SEGMENT_STRIDED`, or `SEGMENT_INDEXED`. |
 | settle pulse | noun | The per-channel pulse the RAW checker emits 3 cycles after a presentation, signalling the check completed, violation or none. |
@@ -157,8 +170,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | tail policy | noun | The rule that selects the policy value for tail elements: agnostic (ones) or undisturbed (saved value). |
 | test probe | noun | A test-only read of DUT state with no functional reach: it observes a value and never drives or mutates the state it reads. |
 | tracking entry | noun | The per-uop latched record of the iq idx, `rob_idx`, and `tid` that the free edges and the squash drop use. |
-| trap grant | noun | The PSQ §3.5 guard’s grant of a fault edge to a trap-stepping head entry whose outcome is settled. |
-| translation generation | noun | One entry's translation round, advanced when a mark forces the entry to translate again, so that a response is matched to the translation round that issued its request. |
+| trap grant | noun | The head walk’s `set_can_wb` grant to below-fault siblings at a store trap. Entry waits for settled cflows and the data condition (PSQ §3.4). |
 | truncating uop | noun | The sibling uop whose fault sets an instruction's truncation point. |
 | untracked | adjective | Describing a store with no LFST presence: a miss-born store, or a vector store under a closed VEC_LFST_ENABLE gate. A scalar store always has a record. |
 | uop | noun | One dispatched portion of one instruction, with its own slot and its own completion. |
@@ -170,3 +182,23 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | willRevoke mask | noun | The same-cycle P0 exclusion of entries that this cycle's `revoke` call names, whose registrations are thereby declared void. |
 | wrap-aware | adjective | Comparing extended indices so the order stays correct across ring wraps. |
 | zero-participation | adjective | Describing a uop whose participation set is empty. |
+
+## Prohibited terms
+
+A prohibited term names a structure that this set does not have.
+The name may appear only inside a prohibition statement.
+The name must not appear in any other twin text.
+Each entry gives the name and the prohibition home.
+
+| Prohibited term | Prohibition home |
+|---|---|
+| `UnalignQueue` | Block §0, §1; DTLBProbeCL §0; Parent §1.2b, §5; PSQ §0, §5; RAR §0; StoreUnit §0, §3.6, §5; TestbenchInjection §0; VectorLSQ §0 |
+| `amo_rec` | StoreUnit §3.3 |
+| `preCommitPtr` | Parent §5; PSQ §5; VSQ §5 |
+| `EnsbufferWidth` | VSQ §5 |
+| `uq`, `uq_pending`, `xhold` | StoreUnit §3.6; PSQ §2; Parent §3.4; TestbenchInjection §0 |
+| `LoadQueueUncache` | Block §0 I11, §1 |
+| `C_UNCACHE` | LRQ §0, §5 |
+| `C_DR`, `C_BC`, `C_NK`, `C_WF`, `C_MF` | Block §1; LRQ §5 |
+| `MSHR` | Block §1; LoadUnit §5 |
+| `WPU` | Block §1; LoadUnit §5 |
