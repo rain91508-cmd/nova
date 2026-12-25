@@ -1287,7 +1287,8 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 }
 
                 if early_misp {
-                    let dr_inst = pure::convert_to_dr(&inst);
+                    let mut dr_inst = pure::convert_to_dr(&inst);
+                    dr_inst.seqnum = dr_inst.seqnum.wrapping_add(next_uop_seq_offset[sel]);
                     if dr_count[sel] < DR_CAP {
                         let tail = dr_head[sel].wrapping_add(dr_count[sel]) % DR_CAP;
                         dr_data[sel][tail] = dr_inst;
@@ -1348,21 +1349,35 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         && dec_v.tag != crate::isa::pure::Tag::TagVmvSx
                         && self.csr_read.rdy()
                     {
-                        let vtype_val = self.csr_read.call((sel, 0xC21));
-                        let vill = (vtype_val >> 63) != 0;
-                        let regs: u8 = if vill {
-                            1
+                        let regs: u8 = if dec_v.tag == crate::isa::pure::Tag::TagVmvNrV {
+                            (((mach.wrapping_shr(15)) & 0x7) as u8).wrapping_add(1)
                         } else {
-                            match vtype_val & 0x7 {
-                                1 => 2,
-                                2 => 4,
-                                3 => 8,
-                                _ => 1,
+                            let vtype_val = self.csr_read.call((sel, 0xC21));
+                            let vill = (vtype_val >> 63) != 0;
+                            if vill {
+                                1
+                            } else {
+                                match vtype_val & 0x7 {
+                                    1 => 2,
+                                    2 => 4,
+                                    3 => 8,
+                                    _ => 1,
+                                }
                             }
                         };
                         if regs > 1 {
                             let is_cmp_tag = match dec_v.tag {
-                                crate::isa::pure::Tag::TagVmseqVv
+                                crate::isa::pure::Tag::TagVmadcVvm
+                                | crate::isa::pure::Tag::TagVmsbcVvm
+                                | crate::isa::pure::Tag::TagVmadcVv
+                                | crate::isa::pure::Tag::TagVmsbcVv
+                                | crate::isa::pure::Tag::TagVmadcVxm
+                                | crate::isa::pure::Tag::TagVmsbcVxm
+                                | crate::isa::pure::Tag::TagVmadcVx
+                                | crate::isa::pure::Tag::TagVmsbcVx
+                                | crate::isa::pure::Tag::TagVmadcVim
+                                | crate::isa::pure::Tag::TagVmadcVi
+                                | crate::isa::pure::Tag::TagVmseqVv
                                 | crate::isa::pure::Tag::TagVmsneVv
                                 | crate::isa::pure::Tag::TagVmsltuVv
                                 | crate::isa::pure::Tag::TagVmsltVv

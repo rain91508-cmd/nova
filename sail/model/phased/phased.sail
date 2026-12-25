@@ -3197,6 +3197,50 @@ function vec_mulh_elem(a : bits(64), b : bits(64), sew : int, sa : bool, sb : bo
   }
 }
 
+function vec_div_elem(a : bits(64), b : bits(64), sew : int,
+                      is_unsigned : bool, is_rem : bool) -> bits(64) = {
+  let num : int = if is_unsigned then vec_zext_elem(a, sew) else vec_sext_elem(a, sew);
+  let den : int = if is_unsigned then vec_zext_elem(b, sew) else vec_sext_elem(b, sew);
+  if is_rem then {
+    let r : int = if den == 0 then num else rem_round_zero(num, den);
+    to_bits_truncate(64, r)
+  } else {
+    let q0 : int = if den == 0 then -1 else quot_round_zero(num, den);
+    let elem_max : int = match sew {
+      8 => 127,
+      16 => 32767,
+      32 => 2147483647,
+      _ => 9223372036854775807
+    };
+    let elem_min : int = match sew {
+      8 => -128,
+      16 => -32768,
+      32 => -2147483648,
+      _ => negate(9223372036854775808)
+    };
+    let q : int = if not(is_unsigned) & q0 > elem_max then elem_min else q0;
+    to_bits_truncate(64, q)
+  }
+}
+
+function vec_mac_elem(tag : Tag, a : bits(64), b : bits(64), d : bits(64), sew : int) -> bits(64) = {
+  let as_ = vec_sext_elem(a, sew);
+  let bs = vec_sext_elem(b, sew);
+  let ds = vec_sext_elem(d, sew);
+  let raw : bits(64) = match tag {
+    TagVmaccVv => to_bits_truncate(64, bs * as_ + ds),
+    TagVmaccVx => to_bits_truncate(64, bs * as_ + ds),
+    TagVnmsacVv => to_bits_truncate(64, ds - bs * as_),
+    TagVnmsacVx => to_bits_truncate(64, ds - bs * as_),
+    TagVmaddVv => to_bits_truncate(64, bs * ds + as_),
+    TagVmaddVx => to_bits_truncate(64, bs * ds + as_),
+    TagVnmsubVv => to_bits_truncate(64, as_ - bs * ds),
+    TagVnmsubVx => to_bits_truncate(64, as_ - bs * ds),
+    _ => zeros()
+  };
+  vec_mask_sew(raw, sew)
+}
+
 function vec_int_alu_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> bits(64) = {
   let au = vec_zext_elem(a, sew);
   let bu = vec_zext_elem(b, sew);
@@ -3250,6 +3294,14 @@ function vec_int_alu_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> b
     TagVmulhuVx => vec_mulh_elem(a, b, sew, false, false),
     TagVmulhsuVv => vec_mulh_elem(a, b, sew, true, false),
     TagVmulhsuVx => vec_mulh_elem(a, b, sew, true, false),
+    TagVdivuVv => vec_div_elem(a, b, sew, true, false),
+    TagVdivuVx => vec_div_elem(a, b, sew, true, false),
+    TagVdivVv => vec_div_elem(a, b, sew, false, false),
+    TagVdivVx => vec_div_elem(a, b, sew, false, false),
+    TagVremuVv => vec_div_elem(a, b, sew, true, true),
+    TagVremuVx => vec_div_elem(a, b, sew, true, true),
+    TagVremVv => vec_div_elem(a, b, sew, false, true),
+    TagVremVx => vec_div_elem(a, b, sew, false, true),
     TagVmvVv => b,
     TagVmvVx => b,
     TagVmvVi => b,
@@ -3257,6 +3309,7 @@ function vec_int_alu_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> b
   };
   vec_mask_sew(raw, sew)
 }
+
 
 function vec_int_cmp_elem(tag : Tag, a : bits(64), b : bits(64), sew : int) -> bool = {
   let au = vec_zext_elem(a, sew);
@@ -3302,11 +3355,48 @@ function vec_is_int_merge(tag : Tag) -> bool = match tag {
   TagVmergeVvm => true, TagVmergeVxm => true, TagVmergeVim => true, _ => false
 }
 
+function vec_is_int_mac(tag : Tag) -> bool = match tag {
+  TagVmaccVv => true, TagVnmsacVv => true, TagVmaddVv => true, TagVnmsubVv => true,
+  TagVmaccVx => true, TagVnmsacVx => true, TagVmaddVx => true, TagVnmsubVx => true,
+  _ => false
+}
+
+function vec_is_int_adc_sbc(tag : Tag) -> bool = match tag {
+  TagVadcVvm => true, TagVsbcVvm => true,
+  TagVadcVxm => true, TagVsbcVxm => true,
+  TagVadcVim => true,
+  _ => false
+}
+
+function vec_is_int_carry_out(tag : Tag) -> bool = match tag {
+  TagVmadcVvm => true, TagVmsbcVvm => true, TagVmadcVv => true, TagVmsbcVv => true,
+  TagVmadcVxm => true, TagVmsbcVxm => true, TagVmadcVx => true, TagVmsbcVx => true,
+  TagVmadcVim => true, TagVmadcVi => true,
+  _ => false
+}
+
+function vec_is_int_carry_in(tag : Tag) -> bool = match tag {
+  TagVadcVvm => true, TagVsbcVvm => true, TagVmadcVvm => true, TagVmsbcVvm => true,
+  TagVadcVxm => true, TagVsbcVxm => true, TagVmadcVxm => true, TagVmsbcVxm => true,
+  TagVadcVim => true, TagVmadcVim => true,
+  _ => false
+}
+
+function vec_is_int_sub_carry(tag : Tag) -> bool = match tag {
+  TagVsbcVvm => true, TagVmsbcVvm => true, TagVmsbcVv => true,
+  TagVsbcVxm => true, TagVmsbcVxm => true, TagVmsbcVx => true,
+  _ => false
+}
+
 function vec_is_int_vv(tag : Tag) -> bool = match tag {
   TagVaddVv => true, TagVsubVv => true, TagVandVv => true, TagVorVv => true,
   TagVxorVv => true, TagVsllVv => true, TagVsrlVv => true, TagVsraVv => true,
   TagVminuVv => true, TagVminVv => true, TagVmaxuVv => true, TagVmaxVv => true,
   TagVmulVv => true, TagVmulhVv => true, TagVmulhuVv => true, TagVmulhsuVv => true,
+  TagVdivuVv => true, TagVdivVv => true, TagVremuVv => true, TagVremVv => true,
+  TagVmaccVv => true, TagVnmsacVv => true, TagVmaddVv => true, TagVnmsubVv => true,
+  TagVadcVvm => true, TagVsbcVvm => true,
+  TagVmadcVvm => true, TagVmsbcVvm => true, TagVmadcVv => true, TagVmsbcVv => true,
   TagVmvVv => true, TagVmergeVvm => true,
   TagVmseqVv => true, TagVmsneVv => true, TagVmsltuVv => true, TagVmsltVv => true,
   TagVmsleuVv => true, TagVmsleVv => true,
@@ -3319,6 +3409,10 @@ function vec_is_int_vx(tag : Tag) -> bool = match tag {
   TagVsllVx => true, TagVsrlVx => true, TagVsraVx => true,
   TagVminuVx => true, TagVminVx => true, TagVmaxuVx => true, TagVmaxVx => true,
   TagVmulVx => true, TagVmulhVx => true, TagVmulhuVx => true, TagVmulhsuVx => true,
+  TagVdivuVx => true, TagVdivVx => true, TagVremuVx => true, TagVremVx => true,
+  TagVmaccVx => true, TagVnmsacVx => true, TagVmaddVx => true, TagVnmsubVx => true,
+  TagVadcVxm => true, TagVsbcVxm => true,
+  TagVmadcVxm => true, TagVmsbcVxm => true, TagVmadcVx => true, TagVmsbcVx => true,
   TagVmvVx => true, TagVmergeVxm => true,
   TagVmseqVx => true, TagVmsneVx => true, TagVmsltuVx => true, TagVmsltVx => true,
   TagVmsleuVx => true, TagVmsleVx => true, TagVmsgtuVx => true, TagVmsgtVx => true,
@@ -3329,6 +3423,7 @@ function vec_is_int_vi(tag : Tag) -> bool = match tag {
   TagVaddVi => true, TagVrsubVi => true,
   TagVandVi => true, TagVorVi => true, TagVxorVi => true,
   TagVsllVi => true, TagVsrlVi => true, TagVsraVi => true,
+  TagVadcVim => true, TagVmadcVim => true, TagVmadcVi => true,
   TagVmvVi => true, TagVmergeVim => true,
   TagVmseqVi => true, TagVmsneVi => true, TagVmsleuVi => true, TagVmsleVi => true,
   TagVmsgtuVi => true, TagVmsgtVi => true,
@@ -3378,22 +3473,39 @@ function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
   let is_vx = vec_is_int_vx(tag);
   let is_merge = vec_is_int_merge(tag);
   let is_cmp = vec_is_int_cmp(tag);
+  let is_mac = vec_is_int_mac(tag);
+  let is_adc_sbc = vec_is_int_adc_sbc(tag);
+  let is_carry_out = vec_is_int_carry_out(tag);
+  let is_carry_in = vec_is_int_carry_in(tag);
+  let is_sub_carry = vec_is_int_sub_carry(tag);
   let num_elem : int = match sew { 8 => 16, 16 => 8, 32 => 4, _ => 2 };
+  let sew_lim : int = match sew {
+    8 => 256,
+    16 => 65536,
+    32 => 4294967296,
+    _ => 18446744073709551616
+  };
   let base_g : int = unsigned(ops.uop_idx) * num_elem;
   let lim : int = if vl_int < vlmax then vl_int else vlmax;
-  if is_cmp then {
+  if is_cmp | is_carry_out then {
     var out : bits(128) = ops.old_vd;
     foreach (i from 0 to 15) {
       if i < num_elem then {
         let g = base_g + i;
         if g < lim & g < 128 then {
-          let active = ops.vm | vec_bit128(ops.mask, g);
+          let active = if is_carry_out then true else (ops.vm | vec_bit128(ops.mask, g));
           if active then {
             let a = vec_get_elem128(ops.vs2, i, sew);
             let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
                     else if is_vx then vec_mask_sew(ops.scalar, sew)
                     else vec_mask_sew(ops.imm, sew);
-            let c = vec_int_cmp_elem(tag, a, b, sew);
+            let c : bool = if is_carry_out then {
+              let au = vec_zext_elem(a, sew);
+              let bu = vec_zext_elem(b, sew);
+              let cin : int = if is_carry_in & vec_bit128(ops.mask, g) then 1 else 0;
+              if is_sub_carry then (au - bu - cin) < 0
+              else (au + bu + cin) >= sew_lim
+            } else vec_int_cmp_elem(tag, a, b, sew);
             out = vec_set_bit128(out, g, c);
           };
         };
@@ -3414,6 +3526,14 @@ function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
                     else if is_vx then vec_mask_sew(ops.scalar, sew)
                     else vec_mask_sew(ops.imm, sew);
             if vec_bit128(ops.mask, g) then b else a
+          } else if is_adc_sbc then {
+            let a = vec_get_elem128(ops.vs2, i, sew);
+            let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
+                    else if is_vx then vec_mask_sew(ops.scalar, sew)
+                    else vec_mask_sew(ops.imm, sew);
+            let cin : bits(64) = if vec_bit128(ops.mask, g) then 0x0000000000000001 else zeros();
+            let raw = if is_sub_carry then a - b - cin else a + b + cin;
+            vec_mask_sew(raw, sew)
           } else {
             let active = ops.vm | vec_bit128(ops.mask, g);
             if not(active) then old_e
@@ -3422,7 +3542,8 @@ function vec_run_int_alu(tag : Tag, ops : VecComputeOperands, sew : int,
               let b = if is_vv then vec_get_elem128(ops.vs1, i, sew)
                       else if is_vx then vec_mask_sew(ops.scalar, sew)
                       else vec_mask_sew(ops.imm, sew);
-              vec_int_alu_elem(tag, a, b, sew)
+              if is_mac then vec_mac_elem(tag, a, b, old_e, sew)
+              else vec_int_alu_elem(tag, a, b, sew)
             }
           };
         let sh = i * sew;
@@ -3458,6 +3579,13 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
       _ => (ops.old_vd & ~(zero_extend(0xFFFFFFFFFFFFFFFF : bits(64)))) | zero_extend(ops.scalar)
     };
     OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+  } else if tag == TagVmvNrV then {
+    let vd_b = ops.word[11..7];
+    let vs2_b = ops.word[24..20];
+    let nreg : int = unsigned(ops.word[17..15]) + 1;
+    if not(vec_reg_aligned(vd_b, nreg)) | not(vec_reg_aligned(vs2_b, nreg))
+    then return ErrVecCompute(IllegalInst());
+    OkVecCompute(struct { result = ops.vs2, flags = zeros(), delta = delta })
   } else if vec_is_int_vv(tag) | vec_is_int_vx(tag) | vec_is_int_vi(tag) then {
     let vd_b = ops.word[11..7];
     let vs1_b = ops.word[19..15];
@@ -3466,16 +3594,17 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
     let vs1_i = unsigned(vs1_b);
     let vs2_i = unsigned(vs2_b);
     let is_vv = vec_is_int_vv(tag);
-    let is_cmp = vec_is_int_cmp(tag);
+    let is_mask_dst = vec_is_int_cmp(tag) | vec_is_int_carry_out(tag);
     let is_merge = vec_is_int_merge(tag);
+    let is_adc_sbc = vec_is_int_adc_sbc(tag);
     let has_vs2 = (tag != TagVmvVv) & (tag != TagVmvVx) & (tag != TagVmvVi);
     let has_vs1 = is_vv;
     let align_bad =
-      (not(is_cmp) & not(vec_reg_aligned(vd_b, regs)))
+      (not(is_mask_dst) & not(vec_reg_aligned(vd_b, regs)))
       | (has_vs2 & not(vec_reg_aligned(vs2_b, regs)))
       | (has_vs1 & not(vec_reg_aligned(vs1_b, regs)));
-    let mask_overlap_bad = not(is_cmp) & (not(ops.vm) | is_merge) & (vd_i == 0);
-    let cmp_overlap_bad = is_cmp & (
+    let mask_overlap_bad = not(is_mask_dst) & (not(ops.vm) | is_merge | is_adc_sbc) & (vd_i == 0);
+    let cmp_overlap_bad = is_mask_dst & (
       (has_vs2 & not(vec_cmp_overlap_ok(vs2_i, vd_i, regs)))
       | (has_vs1 & not(vec_cmp_overlap_ok(vs1_i, vd_i, regs)))
     );
