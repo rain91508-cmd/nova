@@ -33,7 +33,7 @@ use crate::cl::params::{
     SQ_COMPLETE_POP_WIDTH, SQ_SIZE,
 };
 use crate::cl::types::{
-    FaultInfo, LQForwardQueryReq, LQForwardQueryResp, LQViolationCheckReq, LSQExecuteRespBundle,
+    FaultInfo, LQForwardQueryReq, LQForwardQueryResp, LQViolationCheckReq, LSQExecVecStoreReq, LSQExecuteRespBundle, VecLsuPayload, VEC_LSU_PAYLOAD_EMPTY,
     SQClearReservationReq, SQCommitStoresReq, SQCoreInsertReq, SQSetExecFieldsReq,
     SQSetPhysAddrReq, SQSetStoreDataReq, SQStoreCompleteReq, SplitRecord, StoreToDCacheReq,
     AMO_OP_ADD, CBO_NONE, CBO_ZERO, FAULT_NONE, FWD_FULL, FWD_NONE, FWD_PARTIAL, FWD_WAIT_DATA,
@@ -83,6 +83,10 @@ pub struct SQEntry {
     pub split: SplitRecord,
     pub fault_info: FaultInfo,
     pub scanned: bool,
+    pub is_vec: bool,
+    pub vec_payload: VecLsuPayload,
+    pub vec_elem_idx: usize,
+    pub vec_in_flight: bool,
 }
 
 pub const SQ_ENTRY_EMPTY: SQEntry = SQEntry {
@@ -125,6 +129,10 @@ pub const SQ_ENTRY_EMPTY: SQEntry = SQEntry {
     split: SPLIT_RECORD_EMPTY,
     fault_info: FAULT_NONE,
     scanned: false,
+    is_vec: false,
+    vec_payload: VEC_LSU_PAYLOAD_EMPTY,
+    vec_elem_idx: 0,
+    vec_in_flight: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -305,6 +313,8 @@ pub struct SQStoreCL<
     #[pending(vis = bypass)]
     pending_store_complete: PendingBatch<SQStoreCompleteReq, 4>,
     #[pending(vis = bypass)]
+    pending_vec_execs: PendingBatch<LSQExecVecStoreReq, 4>,
+    #[pending(vis = bypass)]
     pending_non_spec_release: Pending<usize>,
     #[pending(vis = bypass)]
     pending_disable_barrier: Pending<usize>,
@@ -400,6 +410,32 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
             iter += 1;
 
             let e = self.state_sq[idx];
+            if e.is_vec {
+                if !e.eff_addr_valid {
+                    found_wait = true;
+                    wait_idx = Some(idx);
+                    break;
+                }
+                let mut vk = 0usize;
+                let vcnt = e.vec_payload.count;
+                let vsz = e.vec_payload.elem_size as u64;
+                let mut hit_vec = false;
+                while vk < vcnt {
+                    let vst_s = e.vec_payload.eff_addrs[vk];
+                    let vst_e = vst_s.wrapping_add(vsz);
+                    if req_s < vst_e && req_e > vst_s {
+                        hit_vec = true;
+                        break;
+                    }
+                    vk += 1;
+                }
+                if hit_vec {
+                    found_partial = true;
+                    partial_seq = e.seqnum;
+                    break;
+                }
+                continue;
+            }
             if !e.eff_addr_valid || e.sc_failed || e.split.valid {
                 continue;
             }
@@ -466,6 +502,11 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
     #[callee(vis = bypass)]
     pub fn set_execute_fields(&mut self, req: SQSetExecFieldsReq) {
         self.pending_exec_fields.push(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_vec_exec(&mut self, req: LSQExecVecStoreReq) {
+        self.pending_vec_execs.push(req);
     }
 
     #[callee(vis = bypass)]
@@ -629,6 +670,27 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         }
 
         // 5. Apply execute-store ADDR fields, store DATA, and AMO old-value RMW compute.
+        for vs in self.pending_vec_execs.drain() {
+            if !vs.squashed && vs.sq_idx < SQ_SZ && sq[vs.sq_idx].valid {
+                let idx = vs.sq_idx;
+                sq[idx].is_vec = true;
+                sq[idx].exec_received = true;
+                sq[idx].eff_addr_valid = true;
+                sq[idx].data_valid = true;
+                sq[idx].scanned = true;
+                sq[idx].vaddr = vs.payload.eff_addrs[0];
+                sq[idx].phys_addr = vs.payload.eff_addrs[0];
+                sq[idx].vec_payload = vs.payload;
+                sq[idx].vec_elem_idx = 0;
+                sq[idx].vec_in_flight = false;
+                sq[idx].fsm = SQ_FSM_EXECUTED;
+                let e = sq[idx];
+                if self.lsq_execute_resp.rdy() {
+                    self.lsq_execute_resp
+                        .call(pure::build_store_exec_resp(&e, FAULT_NONE));
+                }
+            }
+        }
         for ef in self.pending_exec_fields.drain() {
             if ef.idx < SQ_SZ && sq[ef.idx].valid {
                 sq[ef.idx].exec_received = true;
@@ -729,6 +791,22 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
         for sc in self.pending_store_complete.drain() {
             if sc.idx < SQ_SZ && sq[sc.idx].valid {
                 let tid = sq[sc.idx].tid;
+                if sq[sc.idx].is_vec {
+                    if tid < NT && in_flight[tid] > 0 {
+                        in_flight[tid] = in_flight[tid].wrapping_sub(1);
+                    }
+                    sq[sc.idx].vec_in_flight = false;
+                    sq[sc.idx].vec_elem_idx = sq[sc.idx].vec_elem_idx.wrapping_add(1);
+                    if sq[sc.idx].vec_elem_idx >= sq[sc.idx].vec_payload.count {
+                        sq[sc.idx].completed = true;
+                        sq[sc.idx].fsm = SQ_FSM_COMPLETED;
+                        let e = sq[sc.idx];
+                        if self.store_complete_notify.rdy() {
+                            self.store_complete_notify.call(e.seqnum);
+                        }
+                    }
+                    continue;
+                }
                 sq[sc.idx].completed = true;
                 sq[sc.idx].fsm = SQ_FSM_COMPLETED;
                 if tid < NT && in_flight[tid] > 0 {
@@ -816,6 +894,42 @@ impl<const SQ_SZ: usize, const NT: usize, const DC_W_PORTS: usize, const POP_W: 
                         }
                         continue;
                     }
+                }
+                if e.is_vec {
+                    let vcnt = e.vec_payload.count;
+                    if vcnt == 0 {
+                        sq[idx].issued = true;
+                        sq[idx].completed = true;
+                        sq[idx].fsm = SQ_FSM_COMPLETED;
+                        wb_it[wt] = wb_it[wt].wrapping_add(1) % self.sq_per_thread;
+                        to_wb[wt] = to_wb[wt].wrapping_sub(1);
+                        continue;
+                    }
+                    if e.vec_in_flight || !self.dcache_store_pa_req.rdy() {
+                        break;
+                    }
+                    let k = e.vec_elem_idx;
+                    self.dcache_store_pa_req.call(StoreToDCacheReq {
+                        phys_addr: e.vec_payload.eff_addrs[k],
+                        size: e.vec_payload.elem_size,
+                        data: e.vec_payload.store_data[k],
+                        cbo_type: CBO_NONE,
+                        idx,
+                        is_frag1: false,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        barrier: false,
+                    });
+                    sq[idx].vec_in_flight = true;
+                    in_flight[wt] = in_flight[wt].wrapping_add(1);
+                    if k.wrapping_add(1) >= vcnt {
+                        sq[idx].issued = true;
+                        sq[idx].fsm = SQ_FSM_ISSUED;
+                        wb_it[wt] = wb_it[wt].wrapping_add(1) % self.sq_per_thread;
+                        to_wb[wt] = to_wb[wt].wrapping_sub(1);
+                    } else {
+                        break;
+                    }
+                    continue;
                 }
                 if !self.dcache_store_pa_req.rdy() {
                     break;

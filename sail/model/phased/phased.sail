@@ -5398,22 +5398,252 @@ function compute_vec_extract(tag : Tag, ops : VecExtractOperands,
   }
 }
 
+function nova_vec_vlmax(sew_pow : int, lmul_pow : int) -> int = {
+  let sew_bits : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
+  let base : int = tdiv_int(128, sew_bits);
+  if lmul_pow >= 0 then base * (2 ^ lmul_pow)
+  else tdiv_int(base, 2 ^ (0 - lmul_pow))
+}
+
+function vec_lsu_emul_ok(sew_bytes : int, eew_bytes : int, lmul_pow : int) -> (bool, int) = {
+  let eew_pow : int = match eew_bytes { 1 => 0, 2 => 1, 4 => 2, _ => 3 };
+  let sew_pow_b : int = match sew_bytes { 1 => 0, 2 => 1, 4 => 2, _ => 3 };
+  let emul_pow = lmul_pow + eew_pow - sew_pow_b;
+  (emul_pow >= -3 & emul_pow <= 3, emul_pow)
+}
+
+function vec_lsu_regs(emul_pow : int) -> int = match emul_pow {
+  1 => 2,
+  2 => 4,
+  3 => 8,
+  _ => 1
+}
+
 $[nova {"category" = "VEC_LOAD", "classes" = 7}]
 function compute_vec_load(tag : Tag, ops : VecLoadOperands,
-                          ctx : SysState) -> VecLoadOutcome =
-  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_LOAD")
+                          ctx : SysState) -> VecLoadOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecLoad(f),
+    None() => ()
+  };
+  if tag == TagVlre then {
+    let eew_b : int = match unsigned(ops.eew) { 1 => 1, 2 => 2, 4 => 4, _ => 8 };
+    let nf_i : int = unsigned(ops.nf);
+    let vd_b = ops.word[11..7];
+    if not(nf_i == 1 | nf_i == 2 | nf_i == 4 | nf_i == 8) | not(vec_reg_aligned(vd_b, nf_i))
+    then return ErrVecLoad(IllegalInst());
+    let num_elem : int = match eew_b { 1 => 16, 2 => 8, 4 => 4, _ => 2 };
+    let reg_base : bits(64) = ops.base + to_bits_truncate(64, unsigned(ops.uop_idx) * 16);
+    var addrs : vector(16, bits(64)) = vector_init(zeros());
+    var amask : bits(128) = zeros();
+    foreach (i from 0 to 15) {
+      if i < num_elem then {
+        addrs[i] = reg_base + to_bits_truncate(64, i * eew_b);
+        amask = vec_set_bit128(amask, i, true);
+      };
+    };
+    return OkVecLoad(struct {
+      addrs = addrs, count = to_bits_truncate(8, num_elem),
+      elem_size = to_bits_truncate(8, eew_b), field = ops.field, uop_idx = ops.uop_idx,
+      elem_lo = ops.elem_lo, elem_hi = ops.elem_hi, mask = amask,
+      old_vd = ops.old_vd, misaligned = false, fault_elem = zeros(),
+      vstart_restart = zeros(), nf = ops.nf, vm = true
+    })
+  };
+  if ctx.vtype[vill] == 0b1 then return ErrVecLoad(IllegalInst());
+  let vl_int : int = unsigned(ctx.vl);
+  if tag == TagVlm then {
+    let evl : int = tdiv_int(vl_int + 7, 8);
+    var addrs : vector(16, bits(64)) = vector_init(zeros());
+    var amask : bits(128) = zeros();
+    foreach (i from 0 to 15) {
+      if i < evl then {
+        addrs[i] = ops.base + to_bits_truncate(64, i);
+        amask = vec_set_bit128(amask, i, true);
+      };
+    };
+    return OkVecLoad(struct {
+      addrs = addrs, count = to_bits_truncate(8, evl),
+      elem_size = 0x01, field = zeros(), uop_idx = zeros(),
+      elem_lo = zeros(), elem_hi = to_bits_truncate(16, evl), mask = amask,
+      old_vd = ops.old_vd, misaligned = false, fault_elem = zeros(),
+      vstart_restart = zeros(), nf = 0x01, vm = true
+    })
+  };
+  let vt_bits : xlenbits = ctx.vtype.bits;
+  let sew_pow = vec_sew_pow_of(vt_bits[5..3]);
+  let lmul_pow = vec_lmul_pow_of(vt_bits[2..0]);
+  if sew_pow < 0 | lmul_pow < -3 | lmul_pow > 3 then return ErrVecLoad(IllegalInst());
+  let sew : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
+  let sew_b : int = match sew_pow { 3 => 1, 4 => 2, 5 => 4, _ => 8 };
+  let vlmax : int = nova_vec_vlmax(sew_pow, lmul_pow);
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  let is_indexed = tag == TagVluxseg | tag == TagVloxseg;
+  let eew_b : int = match unsigned(ops.eew) { 1 => 1, 2 => 2, 4 => 4, _ => 8 };
+  let data_b : int = if is_indexed then sew_b else eew_b;
+  let idx_bits : int = eew_b * 8;
+  let (emul_ok, emul_pow) = vec_lsu_emul_ok(sew_b, eew_b, lmul_pow);
+  if not(emul_ok) then return ErrVecLoad(IllegalInst());
+  let vd_b = ops.word[11..7];
+  let vd_regs = vec_lsu_regs(if is_indexed then lmul_pow else emul_pow);
+  if not(vec_reg_aligned(vd_b, vd_regs)) | (not(ops.vm) & (unsigned(vd_b) == 0))
+  then return ErrVecLoad(IllegalInst());
+  let num_elem : int = match data_b { 1 => 16, 2 => 8, 4 => 4, _ => 2 };
+  let base_g : int = unsigned(ops.uop_idx) * num_elem;
+  let nf_i : int = if unsigned(ops.nf) == 0 then 1 else unsigned(ops.nf);
+  let fld : int = unsigned(ops.field);
+  var addrs : vector(16, bits(64)) = vector_init(zeros());
+  var amask : bits(128) = zeros();
+  foreach (i from 0 to 15) {
+    if i < num_elem then {
+      let g = base_g + i;
+      if g < lim & (ops.vm | vec_bit128(ops.mask, g)) then {
+        let addr : bits(64) =
+          if tag == TagVlsseg then {
+            ops.base + (to_bits_truncate(64, g * unsigned(ops.stride)) + to_bits_truncate(64, fld * data_b))
+          } else if is_indexed then {
+            let idx_v = vec_get_elem128(ops.index, i, idx_bits);
+            ops.base + idx_v + to_bits_truncate(64, fld * data_b)
+          } else {
+            ops.base + to_bits_truncate(64, (g * nf_i + fld) * data_b)
+          };
+        addrs[i] = addr;
+        amask = vec_set_bit128(amask, i, true);
+      };
+    };
+  };
+  OkVecLoad(struct {
+    addrs = addrs, count = to_bits_truncate(8, num_elem),
+    elem_size = to_bits_truncate(8, data_b), field = ops.field, uop_idx = ops.uop_idx,
+    elem_lo = ops.elem_lo, elem_hi = ops.elem_hi, mask = amask,
+    old_vd = ops.old_vd, misaligned = false, fault_elem = zeros(),
+    vstart_restart = zeros(), nf = ops.nf, vm = ops.vm
+  })
+}
 
 $[nova {"category" = "VEC_LOAD_RESULT", "classes" = 7}]
 function vec_load_result(tag : Tag, data : vector(16, bits(64)),
                          count : bits(8), old_vd : bits(128),
-                         ctx : SysState) -> VecComputeOutcome =
-  internal_error(__FILE__, __LINE__,
-                 "vector not implemented: VEC_LOAD_RESULT")
+                         ctx : SysState) -> VecComputeOutcome = {
+  let sew_pow = vec_sew_pow_of((ctx.vtype.bits : xlenbits)[5..3]);
+  let sew : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
+  let elem_mask : bits(128) = match sew {
+    8  => zero_extend(0xFF : bits(8)),
+    16 => zero_extend(0xFFFF : bits(16)),
+    32 => zero_extend(0xFFFFFFFF : bits(32)),
+    _  => zero_extend(0xFFFFFFFFFFFFFFFF : bits(64))
+  };
+  let cnt = unsigned(count);
+  var out : bits(128) = old_vd;
+  foreach (i from 0 to 15) {
+    if i < cnt then {
+      let sh = i * sew;
+      out = (out & ~(elem_mask << sh)) | ((zero_extend(data[i]) & elem_mask) << sh);
+    };
+  };
+  let delta = { ctx with mstatus = [ctx.mstatus with VS = 0b11, SD = 0b1], vstart = zeros() };
+  OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
+}
 
 $[nova {"category" = "VEC_STORE", "classes" = 6}]
 function compute_vec_store(tag : Tag, ops : VecStoreOperands,
-                           ctx : SysState) -> VecStoreOutcome =
-  internal_error(__FILE__, __LINE__, "vector not implemented: VEC_STORE")
+                           ctx : SysState) -> VecStoreOutcome = {
+  match vs_fault(ctx) {
+    Some(f) => return ErrVecStore(f),
+    None() => ()
+  };
+  if tag == TagVsre then {
+    let nf_i : int = unsigned(ops.nf);
+    let vs3_b = ops.word[11..7];
+    if not(nf_i == 1 | nf_i == 2 | nf_i == 4 | nf_i == 8) | not(vec_reg_aligned(vs3_b, nf_i))
+    then return ErrVecStore(IllegalInst());
+    let reg_base : bits(64) = ops.base + to_bits_truncate(64, unsigned(ops.uop_idx) * 16);
+    var addrs : vector(16, bits(64)) = vector_init(zeros());
+    var sdata : vector(16, bits(64)) = vector_init(zeros());
+    addrs[0] = reg_base;
+    sdata[0] = ops.data[63..0];
+    addrs[1] = reg_base + 0x0000000000000008;
+    sdata[1] = ops.data[127..64];
+    return OkVecStore(struct {
+      addrs = addrs, data = sdata, count = 0x02,
+      elem_size = 0x08, field = ops.field, uop_idx = ops.uop_idx,
+      elem_lo = ops.elem_lo, elem_hi = ops.elem_hi, mask = zeros(),
+      misaligned = false, fault_elem = zeros(), vstart_restart = zeros(),
+      nf = ops.nf, vm = true
+    })
+  };
+  if ctx.vtype[vill] == 0b1 then return ErrVecStore(IllegalInst());
+  let vl_int : int = unsigned(ctx.vl);
+  if tag == TagVsm then {
+    let evl : int = tdiv_int(vl_int + 7, 8);
+    var addrs : vector(16, bits(64)) = vector_init(zeros());
+    var sdata : vector(16, bits(64)) = vector_init(zeros());
+    foreach (i from 0 to 15) {
+      if i < evl then {
+        addrs[i] = ops.base + to_bits_truncate(64, i);
+        sdata[i] = vec_get_elem128(ops.data, i, 8);
+      };
+    };
+    return OkVecStore(struct {
+      addrs = addrs, data = sdata, count = to_bits_truncate(8, evl),
+      elem_size = 0x01, field = zeros(), uop_idx = zeros(),
+      elem_lo = zeros(), elem_hi = to_bits_truncate(16, evl), mask = zeros(),
+      misaligned = false, fault_elem = zeros(), vstart_restart = zeros(),
+      nf = 0x01, vm = true
+    })
+  };
+  let vt_bits : xlenbits = ctx.vtype.bits;
+  let sew_pow = vec_sew_pow_of(vt_bits[5..3]);
+  let lmul_pow = vec_lmul_pow_of(vt_bits[2..0]);
+  if sew_pow < 0 | lmul_pow < -3 | lmul_pow > 3 then return ErrVecStore(IllegalInst());
+  let sew : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
+  let sew_b : int = match sew_pow { 3 => 1, 4 => 2, 5 => 4, _ => 8 };
+  let vlmax : int = vec_vlmax(sew_pow, lmul_pow);
+  let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  let is_indexed = tag == TagVsuxseg | tag == TagVsoxseg;
+  let eew_b : int = match unsigned(ops.eew) { 1 => 1, 2 => 2, 4 => 4, _ => 8 };
+  let data_b : int = if is_indexed then sew_b else eew_b;
+  let data_bits : int = data_b * 8;
+  let idx_bits : int = eew_b * 8;
+  let (emul_ok, emul_pow) = vec_lsu_emul_ok(sew_b, eew_b, lmul_pow);
+  if not(emul_ok) then return ErrVecStore(IllegalInst());
+  let vs3_b = ops.word[11..7];
+  let vs3_regs = vec_lsu_regs(if is_indexed then lmul_pow else emul_pow);
+  if not(vec_reg_aligned(vs3_b, vs3_regs)) then return ErrVecStore(IllegalInst());
+  let num_elem : int = match data_b { 1 => 16, 2 => 8, 4 => 4, _ => 2 };
+  let base_g : int = unsigned(ops.uop_idx) * num_elem;
+  let nf_i : int = if unsigned(ops.nf) == 0 then 1 else unsigned(ops.nf);
+  let fld : int = unsigned(ops.field);
+  var addrs : vector(16, bits(64)) = vector_init(zeros());
+  var sdata : vector(16, bits(64)) = vector_init(zeros());
+  var out_cnt : int = 0;
+  foreach (i from 0 to 15) {
+    if i < num_elem then {
+      let g = base_g + i;
+      if g < lim & (ops.vm | vec_bit128(ops.mask, g)) then {
+        let addr : bits(64) =
+          if tag == TagVssseg then {
+            ops.base + (to_bits_truncate(64, g * unsigned(ops.stride)) + to_bits_truncate(64, fld * data_b))
+          } else if is_indexed then {
+            let idx_v = vec_get_elem128(ops.index, i, idx_bits);
+            ops.base + idx_v + to_bits_truncate(64, fld * data_b)
+          } else {
+            ops.base + to_bits_truncate(64, (g * nf_i + fld) * data_b)
+          };
+        addrs[out_cnt] = addr;
+        sdata[out_cnt] = vec_get_elem128(ops.data, i, data_bits);
+        out_cnt = out_cnt + 1;
+      };
+    };
+  };
+  OkVecStore(struct {
+    addrs = addrs, data = sdata, count = to_bits_truncate(8, out_cnt),
+    elem_size = to_bits_truncate(8, data_b), field = ops.field, uop_idx = ops.uop_idx,
+    elem_lo = ops.elem_lo, elem_hi = ops.elem_hi, mask = zeros(),
+    misaligned = false, fault_elem = zeros(), vstart_restart = zeros(),
+    nf = ops.nf, vm = ops.vm
+  })
+}
 
 $[nova {"category" = "VEC_CONFIG", "classes" = 3}]
 function compute_vec_config(tag : Tag, ops : VecConfigOperands,

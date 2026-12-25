@@ -707,6 +707,41 @@ pub mod pure {
                     dest_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
                     num_dests = 1;
                 }
+                crate::isa::pure::Category::CatVecLoad => {
+                    opc = OPCLASS_MEM_READ;
+                    src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                    num_srcs = 1;
+                    if dec.tag == crate::isa::pure::Tag::TagVlsseg {
+                        src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        num_srcs = 2;
+                    } else if dec.tag == crate::isa::pure::Tag::TagVluxseg
+                        || dec.tag == crate::isa::pure::Tag::TagVloxseg
+                    {
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        num_srcs = 2;
+                    }
+                    dest_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                    num_dests = 1;
+                }
+                crate::isa::pure::Category::CatVecStore => {
+                    opc = OPCLASS_MEM_WRITE;
+                    src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                    if dec.tag == crate::isa::pure::Tag::TagVssseg {
+                        src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
+                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        num_srcs = 3;
+                    } else if dec.tag == crate::isa::pure::Tag::TagVsuxseg
+                        || dec.tag == crate::isa::pure::Tag::TagVsoxseg
+                    {
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
+                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        num_srcs = 3;
+                    } else {
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        num_srcs = 2;
+                    }
+                    num_dests = 0;
+                }
                 crate::isa::pure::Category::CatVecExtract => {
                     opc = OPCLASS_SIMD_ADD;
                     src_regs[0] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
@@ -1398,7 +1433,68 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 let mut cur_uop_idx = cur_uop_idx_init;
                 let mut cur_uop_count = cur_uop_count_init;
                 let mut cur_split_mode = cur_split_mode_init;
-                if !next_split_active[sel] && inst.fault == 0 && (mach & 0x7F) == 0x57 {
+                if !next_split_active[sel]
+                    && inst.fault == 0
+                    && ((mach & 0x7F) == 0x07 || (mach & 0x7F) == 0x27)
+                    && matches!((mach >> 12) & 0x7, 0 | 5 | 6 | 7)
+                {
+                    let mut en_v = crate::isa::pure::default_enables(1, true);
+                    en_v.sew = 32;
+                    let dec_v = crate::isa::pure::decode_snapshot(mach, 1, true, en_v);
+                    if dec_v.status == crate::isa::pure::DecodeStatus::DecodeAdmitted
+                        && (dec_v.category == crate::isa::pure::Category::CatVecLoad
+                            || dec_v.category == crate::isa::pure::Category::CatVecStore)
+                        && self.csr_read.rdy()
+                    {
+                        let n_regs: u8 = if dec_v.tag == crate::isa::pure::Tag::TagVlre
+                            || dec_v.tag == crate::isa::pure::Tag::TagVsre
+                        {
+                            if dec_v.nf == 2 || dec_v.nf == 4 || dec_v.nf == 8 {
+                                dec_v.nf
+                            } else {
+                                1
+                            }
+                        } else if dec_v.tag == crate::isa::pure::Tag::TagVlm
+                            || dec_v.tag == crate::isa::pure::Tag::TagVsm
+                        {
+                            1
+                        } else {
+                            let vt = self.csr_read.call((sel, 0xC21));
+                            let vill = (vt >> 63) & 1;
+                            let vlmul = vt & 0x7;
+                            let vsew = (vt >> 3) & 0x7;
+                            let lmul_pow: i32 = match vlmul {
+                                0 => 0, 1 => 1, 2 => 2, 3 => 3,
+                                5 => -3, 6 => -2, 7 => -1, _ => 0,
+                            };
+                            let sew_pow_b: i32 = vsew as i32;
+                            let is_idx = dec_v.tag == crate::isa::pure::Tag::TagVluxseg
+                                || dec_v.tag == crate::isa::pure::Tag::TagVloxseg
+                                || dec_v.tag == crate::isa::pure::Tag::TagVsuxseg
+                                || dec_v.tag == crate::isa::pure::Tag::TagVsoxseg;
+                            let emul_pow: i32 = if is_idx {
+                                lmul_pow
+                            } else {
+                                let eew_pow: i32 = match dec_v.eew {
+                                    1 => 0, 2 => 1, 4 => 2, _ => 3,
+                                };
+                                lmul_pow + eew_pow - sew_pow_b
+                            };
+                            if vill == 0 {
+                                match emul_pow {
+                                    1 => 2, 2 => 4, 3 => 8, _ => 1,
+                                }
+                            } else {
+                                1
+                            }
+                        };
+                        if n_regs > 1 {
+                            cur_uop_idx = 0;
+                            cur_uop_count = n_regs;
+                            cur_split_mode = 0;
+                        }
+                    }
+                } else if !next_split_active[sel] && inst.fault == 0 && (mach & 0x7F) == 0x57 {
                     let mut en_v = crate::isa::pure::default_enables(1, true);
                     en_v.sew = 32;
                     let dec_v = crate::isa::pure::decode_snapshot(mach, 1, true, en_v);

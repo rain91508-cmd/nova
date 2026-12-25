@@ -700,14 +700,17 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     }
 
                     // Implicit vector dependencies: v0 mask (phys_mask_reg) and old_vd (phys_old_dest_reg).
-                    if cid == crate::cl::params::CLUSTER_VECTOR {
+                    let is_vec_lsu_d = req.inst.category == crate::cl::types::InstCategory::VecLsuUnitStrideLoad
+                        || req.inst.category == crate::cl::types::InstCategory::VecLsuUnitStrideStore;
+                    if cid == crate::cl::params::CLUSTER_VECTOR || is_vec_lsu_d {
                         let extra_flats: [usize; 2] = [
                             if req.inst.phys_mask_reg.reg_class == crate::cl::types::REG_CLASS_VEC {
                                 req.inst.phys_mask_reg.flat_index
                             } else {
                                 0
                             },
-                            if req.inst.category == crate::cl::types::InstCategory::VecAluVv
+                            if (req.inst.category == crate::cl::types::InstCategory::VecAluVv
+                                || req.inst.category == crate::cl::types::InstCategory::VecLsuUnitStrideLoad)
                                 && req.inst.phys_old_dest_reg.reg_class == crate::cl::types::REG_CLASS_VEC
                             {
                                 req.inst.phys_old_dest_reg.flat_index

@@ -368,6 +368,7 @@ pub mod pure {
         operands: [u128; MAX_SRC_REGS],
         num_src: usize,
         old_vd: u128,
+        v0: u128,
     ) -> ([u128; FU_OPERAND_LANES], usize) {
         let mut lanes = [0u128; FU_OPERAND_LANES];
         let mut i = 0;
@@ -396,7 +397,9 @@ pub mod pure {
             lanes[6] = lo64(old_vd);
             lanes[7] = hi64(old_vd);
         }
-        (lanes, 8)
+        lanes[8] = lo64(v0);
+        lanes[9] = hi64(v0);
+        (lanes, 10)
     }
 
     /// Copy unpacked source operands into `FUOperandReq.operands_data`.
@@ -833,7 +836,17 @@ impl ReadOperandMemCL {
             } else {
                 0
             };
-            pure::pack_vec_lsu(is_store, roles, operands, num_src, old_vd)
+            let v0 = if inst.phys_mask_reg.reg_class == REG_CLASS_VEC {
+                let (mhit, mdata) = self.bypass_query.call(inst.phys_mask_reg.flat_index);
+                if mhit {
+                    mdata
+                } else {
+                    self.rf_read.call(inst.phys_mask_reg)
+                }
+            } else {
+                0
+            };
+            pure::pack_vec_lsu(is_store, roles, operands, num_src, old_vd, v0)
         } else {
             pure::copy_unpacked(operands, num_src)
         };

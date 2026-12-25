@@ -183,7 +183,8 @@ pub mod pure {
         let mut all_rdy = true;
         let mut s = 0;
         while s < req.num_src_regs && s < MAX_SRC_REGS {
-            let track = if uop_type == MemUopType::Sta {
+            let is_vec_st = req.inst.category == crate::cl::types::InstCategory::VecLsuUnitStrideStore;
+            let track = if uop_type == MemUopType::Sta && !is_vec_st {
                 s == 0
             } else if uop_type == MemUopType::Std {
                 s == 1
@@ -343,7 +344,9 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
         let mut ri = 0usize;
         while ri < limit {
             let req = batch.reqs[ri];
-            if req.is_store {
+            if req.is_store
+                && req.inst.category != crate::cl::types::InstCategory::VecLsuUnitStrideStore
+            {
                 let mut sta: Option<usize> = None;
                 let mut std_i: Option<usize> = None;
                 let mut i = 0;

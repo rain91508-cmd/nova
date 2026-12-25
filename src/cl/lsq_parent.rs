@@ -155,6 +155,10 @@ pub struct LSQParentCL<
     #[pending(vis = bypass)]
     pending_exec_stores: PendingBatch<LSQExecStoreReq, 8>,
     #[pending(vis = bypass)]
+    pending_exec_vec_loads: PendingBatch<LSQExecVecLoadReq, 4>,
+    #[pending(vis = bypass)]
+    pending_exec_vec_stores: PendingBatch<LSQExecVecStoreReq, 4>,
+    #[pending(vis = bypass)]
     pending_exec_store_data: PendingBatch<SQSetStoreDataReq, 8>,
     #[pending(vis = bypass)]
     pending_xlate_resps: PendingBatch<TranslateResult, 8>,
@@ -180,6 +184,10 @@ pub struct LSQParentCL<
     pub lq_set_exec_fields: Caller<LQSetExecFieldsReq, ()>,
     #[caller]
     pub sq_set_exec_fields: Caller<SQSetExecFieldsReq, ()>,
+    #[caller]
+    pub lq_set_vec_exec: Caller<LSQExecVecLoadReq, ()>,
+    #[caller]
+    pub sq_set_vec_exec: Caller<LSQExecVecStoreReq, ()>,
     #[caller]
     pub sq_set_store_data: Caller<SQSetStoreDataReq, ()>,
     #[caller]
@@ -287,6 +295,16 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
     #[callee(vis = bypass)]
     pub fn execute_store(&mut self, req: LSQExecStoreReq) {
         self.pending_exec_stores.push(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn execute_vec_load(&mut self, req: LSQExecVecLoadReq) {
+        self.pending_exec_vec_loads.push(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn execute_vec_store(&mut self, req: LSQExecVecStoreReq) {
+        self.pending_exec_vec_stores.push(req);
     }
 
     #[callee(vis = bypass)]
@@ -507,6 +525,24 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LSQParentCL<LQ_SZ,
         }
 
         // 3. Execute load / store -> update child exec fields & issue MMU translate_req.
+        for evl in self.pending_exec_vec_loads.drain() {
+            if !evl.squashed && evl.lq_idx < LQ_SZ && lq_meta[evl.lq_idx].valid {
+                lq_meta[evl.lq_idx].vaddr = evl.payload.eff_addrs[0];
+                lq_meta[evl.lq_idx].req_epoch = epoch[lq_meta[evl.lq_idx].tid];
+                if self.lq_set_vec_exec.rdy() {
+                    self.lq_set_vec_exec.call(evl);
+                }
+            }
+        }
+        for evs in self.pending_exec_vec_stores.drain() {
+            if !evs.squashed && evs.sq_idx < SQ_SZ && sq_meta[evs.sq_idx].valid {
+                sq_meta[evs.sq_idx].vaddr = evs.payload.eff_addrs[0];
+                sq_meta[evs.sq_idx].req_epoch = epoch[sq_meta[evs.sq_idx].tid];
+                if self.sq_set_vec_exec.rdy() {
+                    self.sq_set_vec_exec.call(evs);
+                }
+            }
+        }
         for el in self.pending_exec_loads.drain() {
             if !el.squashed && el.lq_idx < LQ_SZ && lq_meta[el.lq_idx].valid {
                 lq_meta[el.lq_idx].vaddr = el.eff_addr;

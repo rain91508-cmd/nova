@@ -142,6 +142,17 @@ pub mod pure {
         }
     }
 
+    pub fn inst_writes_vec(inst: &ROBHeadInst) -> bool {
+        let mut d = 0;
+        while d < inst.num_dests && d < MAX_DEST_REGS {
+            if inst.flat_dest_reg[d].reg_class == crate::cl::types::REG_CLASS_VEC {
+                return true;
+            }
+            d += 1;
+        }
+        false
+    }
+
     pub fn inst_writes_fp(inst: &ROBHeadInst) -> bool {
         let mut d = 0;
         while d < inst.num_dests && d < MAX_DEST_REGS {
@@ -740,6 +751,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         let mut retire_cnt = 0usize;
                         let mut max_load_ano: Option<i64> = None;
                         let mut any_fp = false;
+                        let mut any_vec = false;
                         let mut norm_tu = TRAP_UPDATE_EMPTY;
                         let mut any_norm_tu = false;
                         let mut hit_ser_after = false;
@@ -757,6 +769,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             pure::append_rmap_dests(&mut rmap_req, &inst);
                             if pure::inst_writes_fp(&inst) {
                                 any_fp = true;
+                            }
+                            if pure::inst_writes_vec(&inst) {
+                                any_vec = true;
                             }
                             if let Some(m) = inst.trap_mstatus {
                                 norm_tu.values[TRAP_IDX_MSTATUS] = m;
@@ -825,6 +840,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                     }
                                     k += 1;
                                 }
+                            }
+                            if any_vec && !norm_tu.present[TRAP_IDX_MSTATUS] && self.csr_read.rdy() {
+                                let cur_m = self.csr_read.call((tid, CSR_MSTATUS));
+                                norm_tu.values[TRAP_IDX_MSTATUS] = cur_m | 0x600u64 | (1u64 << 63);
+                                norm_tu.present[TRAP_IDX_MSTATUS] = true;
+                                any_norm_tu = true;
                             }
                             if any_fp && self.csr_fp_dirty.rdy() {
                                 self.csr_fp_dirty.call(tid);

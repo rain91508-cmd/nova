@@ -269,31 +269,52 @@ fn vec_extract_vfmv_fs_boxes_f32() {
 }
 
 #[test]
-#[should_panic(expected = "vector not implemented: VEC_LOAD")]
-fn vec_load_stub_panics() {
+fn vec_load_unit_stride_e32_computes_addrs() {
+    let mut c = ctx();
+    c.mstatus.bits = 0x200;
+    c.vtype.bits = 0x10; // e32, m1
+    c.vl = 4;
     let ops = VecLoadOperands {
         base: 0x1000, stride: 0, index: 0, mask: u128::MAX, old_vd: 0,
         uop_idx: 0, elem_lo: 0, elem_hi: 4, field: 0, imm: 0,
-        vm: true, nf: 1, eew: 4, word: 0,
+        vm: true, nf: 1, eew: 4, word: 1 << 7,
     };
-    let _ = compute_vec_load(Tag::TagVlseg, ops, ctx());
+    let eff = compute_vec_load(Tag::TagVlseg, ops, c).expect("vle32 ok");
+    assert_eq!(eff.count, 4);
+    assert_eq!(eff.elem_size, 4);
+    assert_eq!(eff.addrs[0], 0x1000);
+    assert_eq!(eff.addrs[3], 0x100C);
 }
 
 #[test]
-#[should_panic(expected = "vector not implemented: VEC_LOAD_RESULT")]
-fn vec_load_result_stub_panics() {
-    let _ = vec_load_result(Tag::TagVlseg, [0; 16], 4, 0, ctx());
+fn vec_load_result_packs_e32_elements() {
+    let mut c = ctx();
+    c.mstatus.bits = 0x200;
+    c.vtype.bits = 0x10; // e32, m1
+    c.vl = 4;
+    let mut data = [0u64; 16];
+    data[0] = 0x1111_2222;
+    data[1] = 0x3333_4444;
+    let out = vec_load_result(Tag::TagVlseg, data, 2, 0, c).expect("vec_load_result ok");
+    assert_eq!(out.result as u64, 0x3333_4444_1111_2222u64);
 }
 
 #[test]
-#[should_panic(expected = "vector not implemented: VEC_STORE")]
-fn vec_store_stub_panics() {
+fn vec_store_unit_stride_e32_computes_addrs_and_data() {
+    let mut c = ctx();
+    c.mstatus.bits = 0x200;
+    c.vtype.bits = 0x10; // e32, m1
+    c.vl = 4;
     let ops = VecStoreOperands {
-        base: 0x1000, stride: 0, index: 0, data: 0, mask: u128::MAX,
+        base: 0x2000, stride: 0, index: 0, data: 0xAABB_CCDD_1122_3344u128, mask: u128::MAX,
         uop_idx: 0, elem_lo: 0, elem_hi: 4, field: 0, imm: 0,
-        vm: true, nf: 1, eew: 4, word: 0,
+        vm: true, nf: 1, eew: 4, word: 1 << 7,
     };
-    let _ = compute_vec_store(Tag::TagVsseg, ops, ctx());
+    let eff = compute_vec_store(Tag::TagVsseg, ops, c).expect("vse32 ok");
+    assert_eq!(eff.count, 4);
+    assert_eq!(eff.addrs[0], 0x2000);
+    assert_eq!(eff.data[0], 0x1122_3344);
+    assert_eq!(eff.data[1], 0xAABB_CCDD);
 }
 
 #[test]

@@ -973,6 +973,103 @@ pub mod pure {
                         }
                         isa_handled = true;
                     }
+                    crate::isa::pure::Category::CatVecLoad => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let base_addr = req.operands_data[0] as u64;
+                        let stride_val = req.operands_data[1] as u64;
+                        let index_128 = (req.operands_data[2] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[3] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let old_vd_128 = (req.operands_data[6] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[7] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let mask_128 = (req.operands_data[8] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[9] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        match crate::isa::pure::compute_vec_load(
+                            dec.tag,
+                            crate::isa::pure::VecLoadOperands {
+                                base: base_addr,
+                                stride: stride_val,
+                                index: index_128,
+                                mask: mask_128,
+                                old_vd: old_vd_128,
+                                uop_idx: inst.uop_idx,
+                                elem_lo: 0,
+                                elem_hi: (inst.old_vl & 0xFFFF) as u16,
+                                field: 0,
+                                imm: dec.imm,
+                                vm: dec.vm,
+                                nf: dec.nf,
+                                eew: dec.eew,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(eff) => {
+                                slot.vec_is_lsu = true;
+                                slot.vec_payload.eff_addrs = eff.addrs;
+                                slot.vec_payload.count = (eff.count as usize).min(16);
+                                slot.vec_payload.elem_size = eff.elem_size;
+                                slot.vec_payload.old_vd = eff.old_vd;
+                                slot.vec_payload.active_mask = (eff.mask & 0xFFFF) as u16;
+                                eff_addr = eff.addrs[0];
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
+                    crate::isa::pure::Category::CatVecStore => {
+                        let sys = sys_state_from_inst(inst, misa_default);
+                        let base_addr = req.operands_data[0] as u64;
+                        let stride_val = req.operands_data[1] as u64;
+                        let data_128 = (req.operands_data[4] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[5] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let index_128 = (req.operands_data[6] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[7] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        let mask_128 = (req.operands_data[8] & 0xFFFF_FFFF_FFFF_FFFF)
+                            | ((req.operands_data[9] & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+                        match crate::isa::pure::compute_vec_store(
+                            dec.tag,
+                            crate::isa::pure::VecStoreOperands {
+                                base: base_addr,
+                                stride: stride_val,
+                                index: index_128,
+                                data: data_128,
+                                mask: mask_128,
+                                uop_idx: inst.uop_idx,
+                                elem_lo: 0,
+                                elem_hi: (inst.old_vl & 0xFFFF) as u16,
+                                field: 0,
+                                imm: dec.imm,
+                                vm: dec.vm,
+                                nf: dec.nf,
+                                eew: dec.eew,
+                                word: inst.mach_inst,
+                            },
+                            sys,
+                        ) {
+                            Ok(eff) => {
+                                slot.vec_is_lsu = true;
+                                slot.vec_payload.eff_addrs = eff.addrs;
+                                slot.vec_payload.store_data = eff.data;
+                                slot.vec_payload.count = (eff.count as usize).min(16);
+                                slot.vec_payload.elem_size = eff.elem_size;
+                                eff_addr = eff.addrs[0];
+                            }
+                            Err(f) => {
+                                fault_detect = true;
+                                fault_type = match crate::isa::pure::fault_cause(f) {
+                                    Ok(fc) => fc.result_0,
+                                    Err(_) => FAULT_ILLEGAL_INSTRUCTION,
+                                };
+                            }
+                        }
+                        isa_handled = true;
+                    }
                     crate::isa::pure::Category::CatVecExtract => {
                         let sys = sys_state_from_inst(inst, misa_default);
                         let vs2_128 = (req.operands_data[0] & 0xFFFF_FFFF_FFFF_FFFF)

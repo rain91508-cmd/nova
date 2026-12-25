@@ -743,8 +743,8 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut f.fu_complete, &write_back, WbT::<NT>::fu_complete_ref());
             bind(&mut f.fu_complete_lsq_load, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_load_ref());
             bind(&mut f.fu_complete_lsq_store, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_store_ref());
-            bind(&mut f.fu_complete_lsq_vec_load, &adapter, IEWAdapterCL::vec_load_sink_ref());
-            bind(&mut f.fu_complete_lsq_vec_store, &adapter, IEWAdapterCL::vec_store_sink_ref());
+            bind(&mut f.fu_complete_lsq_vec_load, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_vec_load_ref());
+            bind(&mut f.fu_complete_lsq_vec_store, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_vec_store_ref());
             bind(&mut f.fu_real_complete, &iq, IqT::<NT>::fu_real_complete_ref(0));
             bind(&mut f.fu_early_complete, &adapter, IEWAdapterCL::fu_early_complete_ref(0));
             bind(&mut f.sb_set_reg, &scoreboard, Scoreboard::wb_set_req_ref());
@@ -790,6 +790,8 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut p.sq_insert, &sq, SqT::<NT, SQ_SZ>::insert_ref());
             bind(&mut p.lq_set_exec_fields, &lq, LqT::<NT, LQ_SZ>::set_execute_fields_ref());
             bind(&mut p.sq_set_exec_fields, &sq, SqT::<NT, SQ_SZ>::set_execute_fields_ref());
+            bind(&mut p.lq_set_vec_exec, &lq, LqT::<NT, LQ_SZ>::set_vec_exec_ref());
+            bind(&mut p.sq_set_vec_exec, &sq, SqT::<NT, SQ_SZ>::set_vec_exec_ref());
             bind(&mut p.sq_set_store_data, &sq, SqT::<NT, SQ_SZ>::set_store_data_ref());
             bind(&mut p.lq_set_phys_addr, &lq, LqT::<NT, LQ_SZ>::set_phys_addr_ref());
             bind(&mut p.sq_set_phys_addr, &sq, SqT::<NT, SQ_SZ>::set_phys_addr_ref());

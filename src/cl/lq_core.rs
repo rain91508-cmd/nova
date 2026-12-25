@@ -33,7 +33,7 @@ use crate::cl::params::{
 use crate::cl::types::{
     FUEarlyCompleteMsg, FaultInfo, IEWCommitLsqSquash, LQCommitLoadsReq, LQCoreInsertReq, LQForwardQueryReq,
     LQForwardQueryResp, LQSetExecFieldsReq, LQSetPhysAddrReq, LQSnoopInvReq, LQViolationCheckReq,
-    LSQExecuteRespBundle, LoadDCacheResp, LoadToDCacheReq, SplitRecord, FAULT_NONE, FWD_FULL,
+    LSQExecVecLoadReq, LSQExecuteRespBundle, LoadDCacheResp, LoadToDCacheReq, SplitRecord, VecLsuPayload, VEC_LSU_PAYLOAD_EMPTY, FAULT_NONE, FWD_FULL,
     FWD_NONE, FWD_PARTIAL, FWD_WAIT_DATA, LQ_FSM_COMPLETED, LQ_FSM_FAULTED, LQ_FSM_IDLE,
     LQ_FSM_ISSUED, LQ_FSM_STALLED, LQ_FSM_TRANSLATED, MEM_TYPE_CACHEABLE, SPLIT_RECORD_EMPTY,
 };
@@ -97,6 +97,10 @@ pub struct LQEntry {
     pub frag1_received: bool,
     pub cluster_id: usize,
     pub iq_local_id: usize,
+    pub is_vec: bool,
+    pub vec_payload: VecLsuPayload,
+    pub vec_elem_idx: usize,
+    pub vec_accum: u128,
 }
 
 pub const LQ_ENTRY_EMPTY: LQEntry = LQEntry {
@@ -141,6 +145,10 @@ pub const LQ_ENTRY_EMPTY: LQEntry = LQEntry {
     frag1_received: false,
     cluster_id: 0,
     iq_local_id: 0,
+    is_vec: false,
+    vec_payload: VEC_LSU_PAYLOAD_EMPTY,
+    vec_elem_idx: 0,
+    vec_accum: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -203,6 +211,55 @@ pub mod pure {
         let a_end = a_addr.wrapping_add(a_size as u64);
         let b_end = b_addr.wrapping_add(b_size as u64);
         a_addr < b_end && b_addr < a_end
+    }
+
+    pub fn insert_vec_elem(accum: u128, elem_idx: usize, elem_size: u8, data: u64) -> u128 {
+        let bits: u32 = match elem_size {
+            1 => 8,
+            2 => 16,
+            4 => 32,
+            _ => 64,
+        };
+        let mask: u128 = if bits >= 64 {
+            0xFFFF_FFFF_FFFF_FFFFu128
+        } else {
+            (1u128 << bits) - 1
+        };
+        let shift = (elem_idx as u32).wrapping_mul(bits);
+        if shift >= 128 {
+            return accum;
+        }
+        (accum & !(mask << shift)) | (((data as u128) & mask) << shift)
+    }
+
+    pub fn build_vec_exec_resp(
+        e: &LQEntry,
+        vec_result: u128,
+        fault: FaultInfo,
+    ) -> LSQExecuteRespBundle<MAX_DEST_REGS> {
+        let mut wb = WB_INFO_EMPTY;
+        wb.dest_phys_reg[0] = e.dest_phys_reg;
+        wb.cluster_id = e.cluster_id;
+        wb.iq_local_id = e.iq_local_id;
+        LSQExecuteRespBundle {
+            valid: true,
+            seqnum: e.seqnum,
+            tid: e.tid,
+            rob_idx: e.rob_idx,
+            alloc_no: e.alloc_no as u64,
+            result: vec_result as u64,
+            vec_result,
+            vec_result_valid: true,
+            fault_info: fault,
+            is_sc: false,
+            is_async: false,
+            squashed: false,
+            dest_count: if e.dest_valid { 1 } else { 0 },
+            dest_valid: e.dest_valid,
+            wbinfo: wb,
+            cluster_id: e.cluster_id,
+            iq_local_id: e.iq_local_id,
+        }
     }
 
     pub fn build_exec_resp(
@@ -288,6 +345,8 @@ pub struct LQCoreCL<
     #[pending(vis = bypass)]
     pending_dcache_resps: PendingBatch<LoadDCacheResp, 8>,
     #[pending(vis = bypass)]
+    pending_vec_execs: PendingBatch<LSQExecVecLoadReq, 4>,
+    #[pending(vis = bypass)]
     pending_violations: PendingBatch<LQViolationCheckReq, 4>,
     #[pending(vis = bypass)]
     pending_viol_ack: Pending<usize>,
@@ -365,6 +424,11 @@ impl<
     #[callee(vis = bypass)]
     pub fn set_execute_fields(&mut self, req: LQSetExecFieldsReq) {
         self.pending_exec_fields.push(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_vec_exec(&mut self, req: LSQExecVecLoadReq) {
+        self.pending_vec_execs.push(req);
     }
 
     #[callee(vis = bypass)]
@@ -634,6 +698,24 @@ impl<
             }
         }
 
+        // 5a-vec. Apply incoming vector load execution payloads.
+        for vl in self.pending_vec_execs.drain() {
+            if !vl.squashed && vl.lq_idx < LQ_SZ && lq[vl.lq_idx].valid {
+                let idx = vl.lq_idx;
+                lq[idx].is_vec = true;
+                lq[idx].exec_received = true;
+                lq[idx].eff_addr_valid = true;
+                lq[idx].vaddr = vl.payload.eff_addrs[0];
+                lq[idx].phys_addr = vl.payload.eff_addrs[0];
+                lq[idx].cluster_id = vl.cluster_id;
+                lq[idx].iq_local_id = vl.iq_local_id;
+                lq[idx].vec_payload = vl.payload;
+                lq[idx].vec_elem_idx = 0;
+                lq[idx].vec_accum = vl.payload.old_vd;
+                lq[idx].fsm = LQ_FSM_TRANSLATED;
+            }
+        }
+
         // 5b. Retry stalled or port-deferred translated loads (STLF wait / D-Cache port retry).
         let mut ridx = 0usize;
         while ridx < LQ_SZ {
@@ -641,6 +723,92 @@ impl<
                 && lq[ridx].valid
                 && (lq[ridx].fsm == LQ_FSM_STALLED || lq[ridx].fsm == LQ_FSM_TRANSLATED)
             {
+                if lq[ridx].is_vec {
+                    let e_tid = lq[ridx].tid;
+                    let older_unscanned = e_tid < NT
+                        && sq_oldest[e_tid] >= 0
+                        && sq_oldest[e_tid] < lq[ridx].sq_snap;
+                    if !older_unscanned {
+                        let cnt = lq[ridx].vec_payload.count;
+                        let amask = lq[ridx].vec_payload.active_mask;
+                        let esz = lq[ridx].vec_payload.elem_size;
+                        loop {
+                            let mut k = lq[ridx].vec_elem_idx;
+                            while k < cnt && (amask & (1u16 << k)) == 0 {
+                                k += 1;
+                            }
+                            lq[ridx].vec_elem_idx = k;
+                            if k >= cnt {
+                                lq[ridx].completed = true;
+                                lq[ridx].stalled = false;
+                                lq[ridx].fsm = LQ_FSM_COMPLETED;
+                                let e = lq[ridx];
+                                if self.lsq_execute_resp.rdy() {
+                                    self.lsq_execute_resp.call(pure::build_vec_exec_resp(
+                                        &e,
+                                        e.vec_accum,
+                                        FAULT_NONE,
+                                    ));
+                                }
+                                if self.fu_real_complete.rdy() {
+                                    self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                                }
+                                if e.dest_valid && self.sb_set_reg.rdy() {
+                                    self.sb_set_reg.call(e.dest_phys_reg);
+                                }
+                                break;
+                            }
+                            let paddr = lq[ridx].vec_payload.eff_addrs[k];
+                            let fwd = if self.forward_query.rdy() {
+                                self.forward_query.call(LQForwardQueryReq {
+                                    tid: e_tid,
+                                    paddr,
+                                    size: esz,
+                                    sq_snap: lq[ridx].sq_snap,
+                                    lq_idx: ridx,
+                                })
+                            } else {
+                                LQForwardQueryResp {
+                                    status: FWD_NONE,
+                                    data: 0,
+                                    stalling_store_seq: 0,
+                                    waiting_sq_idx: None,
+                                }
+                            };
+                            if fwd.status == FWD_FULL {
+                                lq[ridx].vec_accum = pure::insert_vec_elem(
+                                    lq[ridx].vec_accum,
+                                    k,
+                                    esz,
+                                    fwd.data,
+                                );
+                                lq[ridx].vec_elem_idx = k + 1;
+                                continue;
+                            } else if fwd.status == FWD_PARTIAL || fwd.status == FWD_WAIT_DATA {
+                                lq[ridx].stalled = true;
+                                lq[ridx].fsm = LQ_FSM_STALLED;
+                                break;
+                            } else if dc_fired < DC_PORTS && self.dcache_load_req.rdy() {
+                                self.dcache_load_req.call(LoadToDCacheReq {
+                                    paddr,
+                                    size: esz,
+                                    idx: ridx,
+                                    is_frag1: false,
+                                    memory_type: MEM_TYPE_CACHEABLE,
+                                    cflow_hint: ridx,
+                                });
+                                lq[ridx].stalled = false;
+                                lq[ridx].fsm = LQ_FSM_ISSUED;
+                                dc_fired = dc_fired.wrapping_add(1);
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    ridx += 1;
+                    continue;
+                }
                 let e = lq[ridx];
                 let fwd = if !e.is_data_prefetch && self.forward_query.rdy() {
                     self.forward_query.call(LQForwardQueryReq {
@@ -711,6 +879,66 @@ impl<
         // 6. Process D-Cache load responses.
         for resp in self.pending_dcache_resps.drain() {
             if resp.idx < LQ_SZ && lq[resp.idx].valid && lq[resp.idx].fsm == LQ_FSM_ISSUED {
+                if lq[resp.idx].is_vec {
+                    if resp.fault != 0 {
+                        let e = lq[resp.idx];
+                        let fault = FaultInfo {
+                            fault_valid: true,
+                            fault_code: resp.fault as u64,
+                            fault_addr: e.vec_payload.eff_addrs[e.vec_elem_idx],
+                            fault_addr2: 0,
+                            fault_inst: 0,
+                        };
+                        lq[resp.idx].completed = true;
+                        lq[resp.idx].fsm = LQ_FSM_FAULTED;
+                        if self.lsq_execute_resp.rdy() {
+                            self.lsq_execute_resp.call(pure::build_vec_exec_resp(&e, 0, fault));
+                        }
+                        if self.fu_real_complete.rdy() {
+                            self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                        }
+                        if e.dest_valid && self.sb_set_reg.rdy() {
+                            self.sb_set_reg.call(e.dest_phys_reg);
+                        }
+                    } else {
+                        let k = lq[resp.idx].vec_elem_idx;
+                        let esz = lq[resp.idx].vec_payload.elem_size;
+                        lq[resp.idx].vec_accum = pure::insert_vec_elem(
+                            lq[resp.idx].vec_accum,
+                            k,
+                            esz,
+                            resp.data,
+                        );
+                        let mut next_k = k + 1;
+                        let cnt = lq[resp.idx].vec_payload.count;
+                        let amask = lq[resp.idx].vec_payload.active_mask;
+                        while next_k < cnt && (amask & (1u16 << next_k)) == 0 {
+                            next_k += 1;
+                        }
+                        lq[resp.idx].vec_elem_idx = next_k;
+                        if next_k >= cnt {
+                            lq[resp.idx].completed = true;
+                            lq[resp.idx].fsm = LQ_FSM_COMPLETED;
+                            let e = lq[resp.idx];
+                            if self.lsq_execute_resp.rdy() {
+                                self.lsq_execute_resp.call(pure::build_vec_exec_resp(
+                                    &e,
+                                    e.vec_accum,
+                                    FAULT_NONE,
+                                ));
+                            }
+                            if self.fu_real_complete.rdy() {
+                                self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                            }
+                            if e.dest_valid && self.sb_set_reg.rdy() {
+                                self.sb_set_reg.call(e.dest_phys_reg);
+                            }
+                        } else {
+                            lq[resp.idx].fsm = LQ_FSM_TRANSLATED;
+                        }
+                    }
+                    continue;
+                }
                 let e = lq[resp.idx];
                 let fault = if resp.fault != 0 {
                     FaultInfo {

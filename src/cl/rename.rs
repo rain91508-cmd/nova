@@ -370,7 +370,9 @@ pub mod pure {
             rec.src_ready[s] = sb_resp.ready[slot];
             s += 1;
         }
-        if dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD && dr.num_srcs < MAX_SRC_REGS {
+        let is_vec_mem_v0 = ((dr.static_opcode & 0x7F) == 0x07 || (dr.static_opcode & 0x7F) == 0x27)
+            && matches!((dr.static_opcode >> 12) & 0x7, 0 | 5 | 6 | 7);
+        if (dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD || is_vec_mem_v0) && dr.num_srcs < MAX_SRC_REGS {
             let mslot = src_base.wrapping_add(MAX_SRC_REGS - 1);
             if lookup_resp.valid[mslot] {
                 rec.phys_mask_reg = lookup_resp.phys_reg[mslot];
@@ -1051,7 +1053,9 @@ impl<
                     lookup_req.arch_reg[slot] = dr.flat_src_reg[s];
                     s += 1;
                 }
-                if dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD && dr.num_srcs < MAX_SRC_REGS {
+                let is_vec_mem_v0 = ((dr.static_opcode & 0x7F) == 0x07 || (dr.static_opcode & 0x7F) == 0x27)
+            && matches!((dr.static_opcode >> 12) & 0x7, 0 | 5 | 6 | 7);
+        if (dr.op_class == crate::cl::types::OPCLASS_SIMD_ADD || is_vec_mem_v0) && dr.num_srcs < MAX_SRC_REGS {
                     let mslot = sb.wrapping_add(MAX_SRC_REGS - 1);
                     lookup_req.valid[mslot] = true;
                     lookup_req.arch_reg[mslot] = crate::cl::types::RegId {

@@ -2852,6 +2852,7 @@ pub struct VecLsuPayload {
     pub count: usize,
     pub elem_size: u8,
     pub old_vd: u128,
+    pub active_mask: u16,
 }
 
 pub const VEC_LSU_PAYLOAD_EMPTY: VecLsuPayload = VecLsuPayload {
@@ -2860,6 +2861,7 @@ pub const VEC_LSU_PAYLOAD_EMPTY: VecLsuPayload = VecLsuPayload {
     count: 0,
     elem_size: 0,
     old_vd: 0,
+    active_mask: 0,
 };
 
 impl Default for VecLsuPayload {
