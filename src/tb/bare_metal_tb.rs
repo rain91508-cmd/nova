@@ -209,6 +209,9 @@ pub struct BareMetalConfig {
     pub sched_seed: u64,
     pub trap_latency: usize,
     pub ipred_enabled: bool,
+    /// Enforce upstream Sail PMA regions (ROM/MMIO/RAM), raising access
+    /// faults (mcause 1/5/7) on out-of-range physical addresses.
+    pub pma_check: bool,
 }
 
 impl Default for BareMetalConfig {
@@ -225,6 +228,7 @@ impl Default for BareMetalConfig {
             sched_seed: 42,
             trap_latency: 1,
             ipred_enabled: false,
+            pma_check: false,
         }
     }
 }
@@ -499,6 +503,28 @@ impl O3CoreBareMetalTb {
             v |= (byte as u64) << (i * 8);
         }
         v
+    }
+
+    /// Upstream Sail default PMA region check (`config/config.json.in`):
+    /// - ROM:  [0x0000_1000, 0x0000_2000) R
+    /// - MMIO: [0x0200_0000, 0x1200_0000) RW
+    /// - RAM:  [0x8000_0000, 0x1_0000_0000) RWX
+    fn pma_allows(pa: u64, size: u64, is_fetch: bool, is_store: bool) -> bool {
+        let len = size.max(1);
+        let end = match pa.checked_add(len) {
+            Some(e) => e,
+            None => return false,
+        };
+        if pa >= 0x8000_0000 && end <= 0x1_0000_0000 {
+            return true;
+        }
+        if !is_fetch && pa >= 0x0200_0000 && end <= 0x1200_0000 {
+            return true;
+        }
+        if !is_fetch && !is_store && pa >= 0x1000 && end <= 0x2000 {
+            return true;
+        }
+        false
     }
 
     /// Architectural Sv39 software page-table walk for bare-metal TB (I-side & D-side).
@@ -798,7 +824,24 @@ impl O3CoreBareMetalTb {
                 false,
                 is_store,
             ) {
-                Ok((pa, _)) => (pa, FAULT_NONE),
+                Ok((pa, _)) => {
+                    if self.cfg.pma_check && !Self::pma_allows(pa, req.size as u64, false, is_store)
+                    {
+                        let code: u64 = if is_store { 7 } else { 5 };
+                        (
+                            0,
+                            FaultInfo {
+                                fault_valid: true,
+                                fault_code: code,
+                                fault_addr: req.vaddr,
+                                fault_addr2: 0,
+                                fault_inst: 0,
+                            },
+                        )
+                    } else {
+                        (pa, FAULT_NONE)
+                    }
+                }
                 Err(code) => (
                     0,
                     FaultInfo {
@@ -848,7 +891,10 @@ impl O3CoreBareMetalTb {
                 false,
             ) {
                 Ok((pa, translated)) => {
-                    if translated || self.is_addr_loaded(pa) {
+                    if self.cfg.pma_check && !Self::pma_allows(pa, 1, true, false) {
+                        resp.fault = 1; // Instruction access fault
+                        resp.fault_addr = req.vaddr;
+                    } else if translated || self.is_addr_loaded(pa) {
                         resp.data = self.mem_read_bits512(Self::norm_addr(pa), req_size);
                         resp.fault = ICACHE_FAULT_NONE;
                     } else {
