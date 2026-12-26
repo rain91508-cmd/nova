@@ -24,7 +24,7 @@ use crate::cl::sq_store::SQStoreCL;
 use crate::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
     MMUFence, SQStoreCompleteReq, StoreToDCacheReq, TranslateReq, TranslateResult, WBFaultEvent,
-    FAULT_NONE, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
+    FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
     ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, PendingBatch, Sim};
@@ -269,6 +269,7 @@ pub struct O3CoreBareMetalTb {
     pub exit_code: Option<u64>,
     pub elf_entry: u64,
     pub cycles: u64,
+    pub last_ptw_writes: Vec<(u64, u64)>,
     pc_seeded: bool,
 
     // External callers into O3Core.
@@ -382,6 +383,7 @@ impl O3CoreBareMetalTb {
             exit_code: None,
             elf_entry: 0,
             cycles: 0,
+            last_ptw_writes: Vec::new(),
             pc_seeded: false,
             call_set_pc,
             call_icache_resp,
@@ -479,6 +481,135 @@ impl O3CoreBareMetalTb {
         self.loaded_ranges.iter().any(|&(lo, hi)| na >= lo && na < hi)
     }
 
+    fn mem_read_u64(&self, paddr: u64) -> u64 {
+        let a = Self::norm_addr(paddr);
+        let mut v = 0u64;
+        for i in 0..8usize {
+            let bi = a.wrapping_add(i as u64);
+            let byte = self
+                .pages
+                .get(&(bi >> 12))
+                .map(|pg| pg[(bi & 0xFFF) as usize])
+                .unwrap_or(0);
+            v |= (byte as u64) << (i * 8);
+        }
+        v
+    }
+
+    /// Architectural Sv39 software page-table walk for bare-metal TB (I-side & D-side).
+    /// Returns `Ok((paddr, translated))` or `Err(fault_code)`.
+    fn sv39_translate(
+        &mut self,
+        vaddr: u64,
+        cur_priv: u8,
+        mprv: bool,
+        mpp: u8,
+        sum: bool,
+        mxr: bool,
+        satp: u64,
+        hade_m: bool,
+        is_fetch: bool,
+        is_store: bool,
+    ) -> Result<(u64, bool), u16> {
+        let eff_priv = if !is_fetch && cur_priv == 3 && mprv {
+            mpp
+        } else {
+            cur_priv
+        };
+        let satp_mode = (satp >> 60) & 0xF;
+        if eff_priv == 3 || satp_mode == 0 {
+            return Ok((vaddr, false));
+        }
+        let fault_code: u16 = if is_fetch {
+            12
+        } else if is_store {
+            15
+        } else {
+            13
+        };
+        if satp_mode != 8 {
+            return Err(fault_code);
+        }
+        // Sv39 canonical VA check: bits [63:39] must equal bit 38.
+        let sign_ext = (((vaddr as i64) << 25) >> 25) as u64;
+        if sign_ext != vaddr {
+            return Err(fault_code);
+        }
+
+        const PTE_V: u64 = 1 << 0;
+        const PTE_R: u64 = 1 << 1;
+        const PTE_W: u64 = 1 << 2;
+        const PTE_X: u64 = 1 << 3;
+        const PTE_U: u64 = 1 << 4;
+        const PTE_A: u64 = 1 << 6;
+        const PTE_D: u64 = 1 << 7;
+        const PTE_UPPER_RSVD: u64 = 0xFFC0_0000_0000_0000; // N + PBMT + reserved [63:54]
+
+        let mut a = (satp & 0x0FFF_FFFF_FFFF) << 12;
+        for level in (0..=2u32).rev() {
+            let vpn_i = (vaddr >> (12 + 9 * level)) & 0x1FF;
+            let pte_addr = a.wrapping_add(vpn_i * 8);
+            let pte = self.mem_read_u64(pte_addr);
+            if (pte & PTE_V) == 0 || ((pte & PTE_W) != 0 && (pte & PTE_R) == 0) {
+                return Err(fault_code);
+            }
+            if (pte & PTE_UPPER_RSVD) != 0 {
+                return Err(fault_code);
+            }
+            let rwx = pte & (PTE_R | PTE_W | PTE_X);
+            if rwx == 0 {
+                // Non-leaf pointer.
+                if (pte & (PTE_D | PTE_A | PTE_U)) != 0 || level == 0 {
+                    return Err(fault_code);
+                }
+                a = ((pte >> 10) & 0x0FFF_FFFF_FFFF) << 12;
+                continue;
+            }
+            // Leaf PTE.
+            let ppn = (pte >> 10) & 0x0FFF_FFFF_FFFF;
+            let ptshift = level * 9;
+            if ptshift > 0 && (ppn & ((1u64 << ptshift) - 1)) != 0 {
+                return Err(fault_code);
+            }
+            let user = (pte & PTE_U) != 0;
+            if user {
+                if eff_priv == 1 && (is_fetch || !sum) {
+                    return Err(fault_code);
+                }
+            } else if eff_priv == 0 {
+                return Err(fault_code);
+            }
+            if is_fetch {
+                if (pte & PTE_X) == 0 {
+                    return Err(fault_code);
+                }
+            } else if is_store {
+                if (pte & PTE_W) == 0 {
+                    return Err(fault_code);
+                }
+            } else if (pte & PTE_R) == 0 && !(mxr && (pte & PTE_X) != 0) {
+                return Err(fault_code);
+            }
+            if (pte & PTE_A) == 0 || (is_store && (pte & PTE_D) == 0) {
+                if hade_m {
+                    let mut new_pte = pte | PTE_A;
+                    if is_store {
+                        new_pte |= PTE_D;
+                    }
+                    self.mem_write(Self::norm_addr(pte_addr), 8, new_pte);
+                    self.last_ptw_writes.push((Self::norm_addr(pte_addr), new_pte));
+                } else {
+                    return Err(fault_code);
+                }
+            }
+            let low_mask = if ptshift > 0 { (1u64 << ptshift) - 1 } else { 0 };
+            let base_ppn = (ppn & !low_mask) | ((vaddr >> 12) & low_mask);
+            let pa = (base_ppn << 12) | (vaddr & 0xFFF);
+            return Ok((pa, true));
+        }
+        Err(fault_code)
+    }
+
     // ------------------------------------------------------------------
     // ELF64 loader (zero external dependencies)
     // ------------------------------------------------------------------
@@ -516,9 +647,11 @@ impl O3CoreBareMetalTb {
         self.ic_rand_q.clear();
         self.ld_resp_q.clear();
         self.st_resp_q.clear();
+        self.last_ptw_writes.clear();
     }
 
     pub fn sim_tick(&mut self) {
+        self.last_ptw_writes.clear();
         let now = self.cycles;
 
         // 1. Collect responses ready to deliver on this tick.
@@ -644,14 +777,39 @@ impl O3CoreBareMetalTb {
 
         let next_cyc = now + 1;
 
-        // 3a. Identity TLB responder (PA == VA, configurable tlb_latency).
+        // 3a. D-side TLB responder (Sv39 walk when active, identity when bare/M-mode).
         let tlb_ready = next_cyc + self.cfg.tlb_latency as u64;
         for req in &tlb_reqs[..tlb_len] {
+            let is_store = req.cmd == MMU_CMD_ST || req.cmd == MMU_CMD_ATOM_W;
+            let (paddr, fault) = match self.sv39_translate(
+                req.vaddr,
+                req.cur_priv,
+                req.mprv,
+                req.mpp,
+                req.sum,
+                req.mxr,
+                req.satp,
+                req.hade_m,
+                false,
+                is_store,
+            ) {
+                Ok((pa, _)) => (pa, FAULT_NONE),
+                Err(code) => (
+                    0,
+                    FaultInfo {
+                        fault_valid: true,
+                        fault_code: code as u64,
+                        fault_addr: req.vaddr,
+                        fault_addr2: 0,
+                        fault_inst: 0,
+                    },
+                ),
+            };
             self.tlb_resp_q.push_back((
                 TranslateResult {
                     tag: req.tag,
-                    paddr: req.vaddr,
-                    fault: FAULT_NONE,
+                    paddr,
+                    fault,
                     l1_hit: false,
                     l1_data: 0,
                     memory_type: MEM_TYPE_CACHEABLE,
@@ -662,7 +820,7 @@ impl O3CoreBareMetalTb {
             ));
         }
 
-        // 3b. I-Cache fetch responder.
+        // 3b. I-Cache fetch responder (Sv39 walk when active).
         for req in &ic_reqs[..ic_len] {
             let req_size = if req.size == 0 {
                 self.cfg.cacheline_size
@@ -672,12 +830,31 @@ impl O3CoreBareMetalTb {
             let mut resp = ICACHE_TO_FETCH_RESP_EMPTY;
             resp.valid = true;
             resp.txn_id = req.txn_id;
-            if self.is_addr_loaded(req.vaddr) {
-                resp.data = self.mem_read_bits512(Self::norm_addr(req.vaddr), req_size);
-                resp.fault = ICACHE_FAULT_NONE;
-            } else {
-                resp.fault = ICACHE_FAULT_INSTR_PAGE_FAULT;
-                resp.fault_addr = req.vaddr;
+            match self.sv39_translate(
+                req.vaddr,
+                req.cur_priv,
+                false,
+                0,
+                req.sum,
+                req.mxr,
+                req.satp,
+                req.hade_m,
+                true,
+                false,
+            ) {
+                Ok((pa, translated)) => {
+                    if translated || self.is_addr_loaded(pa) {
+                        resp.data = self.mem_read_bits512(Self::norm_addr(pa), req_size);
+                        resp.fault = ICACHE_FAULT_NONE;
+                    } else {
+                        resp.fault = ICACHE_FAULT_INSTR_PAGE_FAULT;
+                        resp.fault_addr = req.vaddr;
+                    }
+                }
+                Err(code) => {
+                    resp.fault = code;
+                    resp.fault_addr = req.vaddr;
+                }
             }
             if self.cfg.ic_rand_en {
                 let lat = self.ic_rng.ic_rand_latency();

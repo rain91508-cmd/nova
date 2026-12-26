@@ -488,7 +488,18 @@ pub fn drain_cl_store_events(
     let ag = tb.agent.borrow();
     let len = ag.st_st_len.min(ag.st_st_reqs.len());
     let exit_norm = norm_pa(tb.cfg.exit_addr);
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(len + tb.last_ptw_writes.len());
+    for &(pte_pa, new_pte) in &tb.last_ptw_writes {
+        let seq = *next_store_seq;
+        *next_store_seq += 1;
+        out.push(CLStoreEvent {
+            seq,
+            kind: CLStoreKind::Store,
+            pa_norm: norm_pa(pte_pa),
+            size: 8,
+            data: new_pte,
+        });
+    }
     for req in &ag.st_st_reqs[..len] {
         let pa = norm_pa(req.phys_addr);
         let (kind, pa_out, size, data) = if pa == exit_norm {
@@ -624,6 +635,9 @@ impl SailGolden for TraceSailGolden {
         for cw in &ev.csr_writes {
             self.csr_shadow.insert(cw.csr_num, cw.val);
             match cw.csr_num {
+                CSR_MSTATUS => {
+                    self.csr_shadow.insert(CSR_SSTATUS, sstatus_read_view(cw.val));
+                }
                 0x009 => {
                     let cur = self.csr_shadow.get(&0x00F).copied().unwrap_or(0);
                     self.csr_shadow.insert(0x00F, (cur & !0x1) | (cw.val & 0x1));
@@ -1178,6 +1192,7 @@ fn apply_sail_step_continuation(ev: &mut SailCommitEvent, line: &str) {
                         ev.csr_writes.push(SailCsrWrite { csr_num: cnum, val });
                         if ev.trapped {
                             match cnum {
+                                0x341 | 0x141 if ev.pc == 0 => ev.pc = val,
                                 0x342 | 0x142 => ev.cause = val,
                                 0x343 | 0x143 => ev.tval = val,
                                 0x34B | 0x643 => ev.tval2 = val,
@@ -1199,14 +1214,40 @@ fn apply_sail_step_continuation(ev: &mut SailCommitEvent, line: &str) {
                 let inside = &rest[..close];
                 let addr_part = inside.rsplit(',').next().unwrap_or(inside).trim();
                 let val_tok = after_arrow.trim_start().split_whitespace().next().unwrap_or("");
-                if let (Some(pa), Some(data)) = (parse_u64_flex(addr_part), parse_u64_flex(val_tok)) {
-                    let hex_digits = val_tok
+                if let Some(pa) = parse_u64_flex(addr_part) {
+                    let wide_hex = val_tok
                         .strip_prefix("0x")
                         .or_else(|| val_tok.strip_prefix("0X"))
-                        .map(|h| h.len())
-                        .unwrap_or(16);
-                    let size = ((hex_digits + 1) / 2).clamp(1, 8);
-                    ev.mem_writes.push(SailMemWrite { pa, size, data });
+                        .filter(|h| h.len() > 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                    if let Some(hex) = wide_hex {
+                        // Wide memory write (e.g., 64-byte cbo.zero): split into 8-byte chunks.
+                        if true {
+                            let mut off = 0u64;
+                            let mut end = hex.len();
+                            while end > 0 {
+                                let start = end.saturating_sub(16);
+                                let chunk = &hex[start..end];
+                                if let Ok(data) = u64::from_str_radix(chunk, 16) {
+                                    let size = ((chunk.len() + 1) / 2).clamp(1, 8);
+                                    ev.mem_writes.push(SailMemWrite {
+                                        pa: pa.wrapping_add(off),
+                                        size,
+                                        data,
+                                    });
+                                }
+                                off = off.wrapping_add(8);
+                                end = start;
+                            }
+                        }
+                    } else if let Some(data) = parse_u64_flex(val_tok) {
+                        let hex_digits = val_tok
+                            .strip_prefix("0x")
+                            .or_else(|| val_tok.strip_prefix("0X"))
+                            .map(|h| h.len())
+                            .unwrap_or(16);
+                        let size = ((hex_digits + 1) / 2).clamp(1, 8);
+                        ev.mem_writes.push(SailMemWrite { pa, size, data });
+                    }
                 }
             }
         }
@@ -1270,6 +1311,29 @@ where
         }
         if let Some(ref mut cur) = current {
             apply_sail_step_continuation(cur, s);
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("trapping from ") {
+            let from_priv = rest
+                .split_whitespace()
+                .next()
+                .map(parse_priv_str)
+                .unwrap_or(3);
+            current = Some(SailCommitEvent {
+                pc: 0,
+                next_pc: None,
+                insn: 0,
+                insn_len: 4,
+                priv_level: from_priv,
+                trapped: true,
+                cause: 0,
+                tval: 0,
+                tval2: 0,
+                tinst: 0,
+                reg_writes: Vec::new(),
+                csr_writes: Vec::new(),
+                mem_writes: Vec::new(),
+            });
             continue;
         }
         if let Some(ev) = parse_sail_trace_line(s) {

@@ -593,7 +593,7 @@ pub mod pure {
             state.mtvec = value;
             mark_present(state, 6)
         } else if csr_num == 0x306 {
-            state.mcounteren = value;
+            state.mcounteren = value & crate::isa::gen::isa_config::MCOUNTEREN_WRITABLE_BITS;
             mark_present(state, 7)
         } else if csr_num == 0x30A {
             state.menvcfg = value;
@@ -629,7 +629,7 @@ pub mod pure {
             state.stvec = value;
             mark_present(state, 18)
         } else if csr_num == 0x106 {
-            state.scounteren = value;
+            state.scounteren = value & crate::isa::gen::isa_config::SCOUNTEREN_WRITABLE_BITS;
             mark_present(state, 19)
         } else if csr_num == 0x140 {
             state.sscratch = value;

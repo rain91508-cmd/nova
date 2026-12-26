@@ -567,6 +567,19 @@ pub mod pure {
                         }
                         let rd_is_x0 = ((inst.mach_inst.wrapping_shr(7)) & 0x1F) == 0;
                         let rs1_imm_is_zero = ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0;
+                        if (csr_num == 0xC00 || csr_num == 0xC01 || csr_num == 0xC02)
+                            && sys.enables.cur.zicntr
+                        {
+                            let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
+                            let is_write = (funct3 & 0x3) == 1 || !rs1_imm_is_zero;
+                            if is_write || inst.priv_mode != 3 {
+                                fault_detect = true;
+                                fault_type = FAULT_ILLEGAL_INSTRUCTION;
+                            } else {
+                                rd_val = inst.csr_val as u128;
+                                new_csr_val = inst.csr_val;
+                            }
+                        } else {
                         match crate::isa::pure::compute_csr(
                             dec.tag,
                             crate::isa::pure::CsrOperands {
@@ -596,6 +609,38 @@ pub mod pure {
                                 } else if csr_num == 0x302 {
                                     rd_val = eff.dest_val as u128;
                                     new_csr_val = eff.delta.medeleg.bits;
+                                } else if csr_num == 0x306 {
+                                    let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
+                                    let src = if (funct3 & 0x4) != 0 {
+                                        ((inst.mach_inst.wrapping_shr(15)) & 0x1F) as u64
+                                    } else {
+                                        rs1
+                                    };
+                                    let old = inst.csr_val;
+                                    let raw = match funct3 & 0x3 {
+                                        1 => src,
+                                        2 => old | src,
+                                        3 => old & !src,
+                                        _ => old,
+                                    };
+                                    rd_val = old as u128;
+                                    new_csr_val = raw & crate::isa::gen::isa_config::MCOUNTEREN_WRITABLE_BITS;
+                                } else if csr_num == 0x106 {
+                                    let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
+                                    let src = if (funct3 & 0x4) != 0 {
+                                        ((inst.mach_inst.wrapping_shr(15)) & 0x1F) as u64
+                                    } else {
+                                        rs1
+                                    };
+                                    let old = inst.csr_val;
+                                    let raw = match funct3 & 0x3 {
+                                        1 => src,
+                                        2 => old | src,
+                                        3 => old & !src,
+                                        _ => old,
+                                    };
+                                    rd_val = old as u128;
+                                    new_csr_val = raw & crate::isa::gen::isa_config::SCOUNTEREN_WRITABLE_BITS;
                                 } else if csr_num == 0x30A {
                                     rd_val = eff.dest_val as u128;
                                     new_csr_val = eff.delta.menvcfg.bits;
@@ -640,6 +685,7 @@ pub mod pure {
                                     Err(_) => FAULT_ILLEGAL_INSTRUCTION,
                                 };
                             }
+                        }
                         }
                         isa_handled = true;
                     }

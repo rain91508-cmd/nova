@@ -67,14 +67,14 @@ fn test_parse_sail_jsonl_and_text_events() {
     assert_eq!(j.insn_len, 4);
     assert_eq!(j.priv_level, 3);
     assert_eq!(j.reg_writes.len(), 2);
-    assert_eq!(j.reg_writes[0], SailRegWrite { kind: 0, reg: 1, val: 10, vec_val: 0 });
+    assert_eq!(j.reg_writes[0], SailRegWrite { kind: 0, reg: 1, val: 10, vec_val: 10 });
     assert_eq!(
         j.reg_writes[1],
         SailRegWrite {
             kind: 1,
             reg: 2,
             val: 0x3ff0_0000_0000_0000,
-            vec_val: 0,
+                vec_val: 0x3ff0_0000_0000_0000,
         }
     );
     assert_eq!(j.csr_writes.len(), 1);
@@ -95,14 +95,14 @@ fn test_parse_sail_jsonl_and_text_events() {
     .expect("text event");
     assert_eq!(t.pc, 0x8000_0004);
     assert_eq!(t.reg_writes.len(), 2);
-    assert_eq!(t.reg_writes[0], SailRegWrite { kind: 0, reg: 2, val: 0x2a, vec_val: 0 });
+    assert_eq!(t.reg_writes[0], SailRegWrite { kind: 0, reg: 2, val: 0x2a, vec_val: 0x2a });
     assert_eq!(
         t.reg_writes[1],
         SailRegWrite {
             kind: 1,
             reg: 3,
             val: 0x4000_0000_0000_0000,
-            vec_val: 0,
+                vec_val: 0x4000_0000_0000_0000,
         }
     );
     assert_eq!(t.csr_writes.len(), 1);
@@ -383,7 +383,7 @@ fn test_parse_upstream_sail_multiline_trace() {
     assert_eq!(evs[0].insn, 0x0070_0093);
     assert_eq!(evs[0].insn_len, 4);
     assert_eq!(evs[0].priv_level, 3);
-    assert_eq!(evs[0].reg_writes, vec![SailRegWrite { kind: 0, reg: 1, val: 7, vec_val: 0 }]);
+    assert_eq!(evs[0].reg_writes, vec![SailRegWrite { kind: 0, reg: 1, val: 7, vec_val: 7 }]);
 
     assert_eq!(evs[1].pc, 0x8000_0004);
     assert_eq!(

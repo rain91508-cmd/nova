@@ -628,7 +628,7 @@ impl<
                         next_ckpt_save_pending[t] = false;
                         next_ckpt_forced[t] = true;
                         if t == 0 {
-                            next_ckpt_next_free = 0;
+                            next_ckpt_next_free = if NUM_CKPTS > 1 { 1 } else { 0 };
                         }
                         if self.rmap_arch_restore.rdy() {
                             self.rmap_arch_restore
@@ -1221,7 +1221,11 @@ impl<
             // ADR-0005 / Fix C: checkpoint save ONLY after both ROB insert & IEW dispatch succeed.
             if let Some(toff) = ckpt_trig_off {
                 if toff < num_accepted && !self.state_ckpt_save_pending[tid] {
-                    let save_slot = next_ckpt_next_free;
+                    let save_slot = if NUM_CKPTS > 1 && next_ckpt_next_free == 0 {
+                        1
+                    } else {
+                        next_ckpt_next_free % NUM_CKPTS
+                    };
                     let trig_rob = rob_resp.rob_idx[toff];
                     let trig_alloc = rob_resp.rob_alloc_no[toff];
                     let cur_gen = rob_gen[tid];
@@ -1240,7 +1244,12 @@ impl<
                             gen: gen_save,
                         });
                         next_ckpt_save_pending[tid] = true;
-                        next_ckpt_next_free = save_slot.wrapping_add(1) % NUM_CKPTS;
+                        next_ckpt_next_free = if NUM_CKPTS > 1 {
+                            let nxt = save_slot.wrapping_add(1);
+                            if nxt >= NUM_CKPTS { 1 } else { nxt }
+                        } else {
+                            0
+                        };
                         if self.rob_ckpt_save.rdy() {
                             let _ = self.rob_ckpt_save.call(ROBCkptSaveReq {
                                 tid,

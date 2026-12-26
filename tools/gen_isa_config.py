@@ -127,6 +127,8 @@ def generate(cfg_path: pathlib.Path, phased_path: pathlib.Path) -> str:
     pmp_count = int(cfg.get("memory", {}).get("pmp", {}).get("count", 0))
     medeleg_mask = parse_hex(base["medeleg"]["delegatable_bits"]["value"])
     mideleg_mask = parse_hex(base["mideleg"]["delegatable_bits"]["value"])
+    mcounteren_mask = parse_hex(base.get("mcounteren_writable_bits", {}).get("value", "0xffffffff"))
+    scounteren_mask = parse_hex(base.get("scounteren_writable_bits", {}).get("value", "0xffffffff"))
     priv_ver = str(base.get("privileged_isa_version", "Privileged_ISA_1_12"))
     vm_supported = bool(
         ext_map.get("s", False)
@@ -184,6 +186,8 @@ pub const MARCHID: u64 = 0x{marchid:016X};
 pub const PMP_COUNT: usize = {pmp_count};
 pub const MEDELEG_MASK: u64 = 0x{medeleg_mask:016X};
 pub const MIDELEG_MASK: u64 = 0x{mideleg_mask:016X};
+pub const MCOUNTEREN_WRITABLE_BITS: u64 = 0x{mcounteren_mask:016X};
+pub const SCOUNTEREN_WRITABLE_BITS: u64 = 0x{scounteren_mask:016X};
 
 #[ratchet::cl_pure]
 pub mod pure {{
