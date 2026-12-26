@@ -558,18 +558,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             let mut fl_req = pure::empty_free_list_req();
             let mut fl_n = 0usize;
 
-            // --- Case A: ROBSquashing ---
-            if status[tid] == COMMIT_STATUS_ROB_SQUASHING {
-                int_pending[tid] = false;
-                int_cause[tid] = 0;
-                out.rob_squashing[tid] = true;
-                if head_resp.done_squashing_per_thread[tid] {
-                    status[tid] = COMMIT_STATUS_RUNNING;
-                    out.rob_squashing[tid] = false;
-                }
-            }
             // --- Case B: TrapPending ---
-            else if status[tid] == COMMIT_STATUS_TRAP_PENDING {
+            if status[tid] == COMMIT_STATUS_TRAP_PENDING {
                 int_pending[tid] = false;
                 int_cause[tid] = 0;
                 if trap_cnt[tid] > 0 {
@@ -649,9 +639,21 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 out.bac_commit[tid].bb_idx = sq_bb[tid];
                 out.bac_commit[tid].serialize_after_squash = true;
             }
-            // --- Case D: Running ---
+            // --- Case A/D: ROBSquashing or Running ---
             else {
+                let was_squashing = status[tid] == COMMIT_STATUS_ROB_SQUASHING;
+                if was_squashing {
+                    int_pending[tid] = false;
+                    int_cause[tid] = 0;
+                    out.rob_squashing[tid] = true;
+                    if head_resp.done_squashing_per_thread[tid] {
+                        status[tid] = COMMIT_STATUS_RUNNING;
+                        out.rob_squashing[tid] = false;
+                    }
+                }
                 // D1: Check ADR-0057 per-source IEW squash slots (branch vs. LSQ; older wins).
+                // Runs in both Running and ROBSquashing so a live older branch/LSQ squash
+                // supersedes an in-progress younger squash walk (matches pymtl3/o3/commit_cl.py).
                 let mut enacted_iew_sq = false;
                 if let Some(ref iew) = iew_opt {
                     let br = iew.ic_squash_branch[tid];
@@ -671,7 +673,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         } else {
                             pure::empty_rob_find_resp()
                         };
-                        if fresp.found {
+                        if fresp.found && fresp.inst.seqnum == lsq.seqnum && fresp.inst.status != 2 {
                             let inc = lsq.include_anchor;
                             if self.rob_squash.rdy() {
                                 let _ = self.rob_squash.call(ROBSquashReq {
@@ -715,6 +717,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             self.lsq_violation_ack.call(tid);
                         }
                     } else if br.valid {
+                        if lsq.valid && self.lsq_violation_ack.rdy() {
+                            self.lsq_violation_ack.call(tid);
+                        }
                         let fresp = if self.rob_find.rdy() {
                             self.rob_find.call(ROBFindReq {
                                 tid,
@@ -724,7 +729,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         } else {
                             pure::empty_rob_find_resp()
                         };
-                        if fresp.found {
+                        if fresp.found && fresp.inst.seqnum == br.seqnum && fresp.inst.status != 2 {
                             if self.rob_squash.rdy() {
                                 let _ = self.rob_squash.call(ROBSquashReq {
                                     tid,
@@ -765,7 +770,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
 
                 // D2: Normal ROB head-batch retirement (up to CMT_W instructions).
                 let mut took_interrupt = false;
-                if !enacted_iew_sq && head_resp.head_valid {
+                if !was_squashing && !enacted_iew_sq && head_resp.head_valid {
                     let h0 = head_resp.head_inst;
                     if h0.status == 2 {
                         // Drain squashed head entries without counting toward minstret.

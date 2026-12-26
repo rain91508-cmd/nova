@@ -293,7 +293,9 @@ impl<const NT: usize> IEWBridgeCL<NT> {
             }
         }
         for ev in self.pending_mispredict.drain() {
-            if ev.tid < NT && !self.state_slot_branch[ev.tid].valid {
+            if ev.tid < NT {
+                let cur = self.state_slot_branch[ev.tid];
+                if !cur.valid || ev.seqnum < cur.seqnum {
                 self.state_slot_branch[ev.tid] = IEWCommitBranchSquash {
                     valid: true,
                     seqnum: ev.seqnum,
@@ -306,6 +308,7 @@ impl<const NT: usize> IEWBridgeCL<NT> {
                         None => -1,
                     },
                 };
+                }
             }
         }
         for _ in self.pending_resolve.drain() {}
