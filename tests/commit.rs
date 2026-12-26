@@ -394,6 +394,7 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
         next_pc: 0x2000,
         rob_idx: 0,
         sre_id: 0,
+        include_anchor: true,
     };
     ireq.ic_squash_branch[0] = IEWCommitBranchSquash {
         valid: true,

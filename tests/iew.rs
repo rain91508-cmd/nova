@@ -197,8 +197,8 @@ fn run_iew_end_to_end() {
         bind(&mut cs.instret_count_read, &rob_sink, RobWbSink::instret_zero_ref());
     }
     bind(&mut iew.lsq.borrow_mut().translate_req, &rob_sink, RobWbSink::mmu_sink_ref());
-    bind(&mut iew.lq.borrow_mut().dcache_load_req, &rob_sink, RobWbSink::dc_ld_sink_ref());
-    bind(&mut iew.sq.borrow_mut().dcache_store_pa_req, &rob_sink, RobWbSink::dc_st_sink_ref());
+    bind(&mut iew.lsq.borrow_mut().dcache_load_req, &rob_sink, RobWbSink::dc_ld_sink_ref());
+    bind(&mut iew.lsq.borrow_mut().dcache_store_pa_req, &rob_sink, RobWbSink::dc_st_sink_ref());
     {
         let mut br = iew.bridge.borrow_mut();
         bind(&mut br.iew_to_commit, &cmt_sink, CommitReqSink::recv_ref());

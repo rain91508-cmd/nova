@@ -18,17 +18,15 @@ use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::frontend::FrontendBridgeCL;
 use crate::cl::icache_v2::ICacheV2CL;
 use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
-use crate::cl::lq_core::LQCoreCL;
-use crate::cl::lsq_parent::LSQParentCL;
+use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::mmu::MMUCL;
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH};
 use crate::cl::pl2_cache::PL2CacheCL;
-use crate::cl::sq_store::SQStoreCL;
 use crate::cl::types::{
     CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheToFetchResp, ITLBResp, L1DPL2LoadResp,
     L1DPL2StoreResp, LoadDCacheResp, PL2RefillPush, SQStoreCompleteReq, StoreDCacheResp,
-    TranslateResult, VAProbeResp, WBFaultEvent, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_RESP_EMPTY,
+    TranslateResult, VAProbeResp, WBFaultEvent, DCACHE_BEAT_ZERO, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_RESP_EMPTY,
     PL2_REFILL_PUSH_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -60,6 +58,8 @@ pub struct O3CpuBridgeCL {
         data: 0,
         fault: 0,
         cflow_hint: 0,
+        beat_data: DCACHE_BEAT_ZERO,
+        exok: false,
     }; 8])]
     st_ld_resp: [LoadDCacheResp; 8],
     #[state(default = 0)]
@@ -96,6 +96,11 @@ pub struct O3CpuBridgeCL {
     st_refill: [PL2RefillPush; 8],
     #[state(default = 0)]
     st_refill_len: usize,
+
+    #[state(default = [EvictNotify { line_addr: 0 }; 8])]
+    st_release: [EvictNotify; 8],
+    #[state(default = 0)]
+    st_release_len: usize,
 
     #[state(default = 0)]
     pub state_flush_acks: u64,
@@ -141,6 +146,8 @@ pub struct O3CpuBridgeCL {
     pub lq_dcache_resp: Caller<LoadDCacheResp, ()>,
     #[caller]
     pub sq_store_complete: Caller<SQStoreCompleteReq, ()>,
+    #[caller]
+    pub lsq_snoop_inv: Caller<EvictNotify, ()>,
     #[caller]
     pub l1d_pl2_load_resp: Caller<L1DPL2LoadResp, ()>,
     #[caller]
@@ -280,6 +287,13 @@ impl O3CpuBridgeCL {
             }
             r += 1;
         }
+        let mut e = 0;
+        while e < self.st_release_len {
+            if self.lsq_snoop_inv.rdy() {
+                self.lsq_snoop_inv.call(self.st_release[e]);
+            }
+            e += 1;
+        }
     }
 
     #[commit]
@@ -348,7 +362,13 @@ impl O3CpuBridgeCL {
             self.state_flush_acks = self.state_flush_acks.wrapping_add(1);
         }
         for _ in self.q_va_probe.drain() {}
-        for _ in self.q_release.drain() {}
+        self.st_release_len = 0;
+        for ev in self.q_release.drain() {
+            if self.st_release_len < 8 {
+                self.st_release[self.st_release_len] = ev;
+                self.st_release_len = self.st_release_len.wrapping_add(1);
+            }
+        }
         for _ in self.q_ctrl_ack.drain() {}
         for _ in self.q_wb_fault.drain() {
             self.state_wb_faults = self.state_wb_faults.wrapping_add(1);
@@ -447,12 +467,12 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
 
         // 3. LSQ -> L1DCacheCL -> PL2CacheCL & CacheCtrlCL; responses via Bridge.
         bind(
-            &mut core.iew.lq.borrow_mut().dcache_load_req,
+            &mut core.iew.lsq.borrow_mut().dcache_load_req,
             &l1d,
             L1dT::lsq_dcache_load_pa_req_ref(),
         );
         bind(
-            &mut core.iew.sq.borrow_mut().dcache_store_pa_req,
+            &mut core.iew.lsq.borrow_mut().dcache_store_pa_req,
             &l1d,
             L1dT::lsq_dcache_store_pa_req_ref(),
         );
@@ -537,17 +557,22 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
             bind(
                 &mut br.lsq_translate_result,
                 &core.iew.lsq,
-                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::translate_result_ref(),
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::translate_result_ref(),
             );
             bind(
                 &mut br.lq_dcache_resp,
-                &core.iew.lq,
-                LQCoreCL::<LQ_SZ, NT, 2, 2, 4>::dcache_resp_ref(),
+                &core.iew.lsq,
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::dcache_load_resp_ref(),
             );
             bind(
                 &mut br.sq_store_complete,
-                &core.iew.sq,
-                SQStoreCL::<SQ_SZ, NT, 2, 4>::store_complete_ref(),
+                &core.iew.lsq,
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::dcache_store_complete_ref(),
+            );
+            bind(
+                &mut br.lsq_snoop_inv,
+                &core.iew.lsq,
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::snoop_inv_ref(),
             );
             bind(
                 &mut br.l1d_pl2_load_resp,

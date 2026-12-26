@@ -600,13 +600,14 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             pure::empty_rob_find_resp()
                         };
                         if fresp.found {
+                            let inc = lsq.include_anchor;
                             if self.rob_squash.rdy() {
                                 let _ = self.rob_squash.call(ROBSquashReq {
                                     tid,
                                     seqnum: lsq.seqnum,
                                     bc_thread_exiting: false,
                                     rob_idx: Some(lsq.rob_idx),
-                                    boundary_prev: true,
+                                    boundary_prev: inc,
                                 });
                             }
                             if self.lsq_violation_ack.rdy() {
@@ -618,11 +619,19 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             out.fetch_squash[tid] = true;
                             out.decode_squash[tid] = true;
                             out.rob_squashing[tid] = true;
-                            out.squash_seqnum[tid] = lsq.seqnum.wrapping_sub(1);
-                            out.squash_alloc_no[tid] = fresp.inst.alloc_no.wrapping_sub(1);
+                            out.squash_seqnum[tid] = if inc {
+                                lsq.seqnum.wrapping_sub(1)
+                            } else {
+                                lsq.seqnum
+                            };
+                            out.squash_alloc_no[tid] = if inc {
+                                fresp.inst.alloc_no.wrapping_sub(1)
+                            } else {
+                                fresp.inst.alloc_no
+                            };
                             out.squash_tail_pos[tid] = head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
                             out.squash_instr_rob_idx[tid] = lsq.rob_idx as i32;
-                            out.squash_boundary_prev[tid] = true;
+                            out.squash_boundary_prev[tid] = inc;
                             out.bac_commit[tid].squash = true;
                             out.bac_commit[tid].pc = lsq.next_pc;
                             out.bac_commit[tid].bb_idx = match fresp.inst.bb_idx {

@@ -17,13 +17,11 @@ use std::path::Path;
 
 use crate::cl::bac_v2::BACV2;
 use crate::cl::frontend::FrontendBridgeCL;
-use crate::cl::lq_core::LQCoreCL;
-use crate::cl::lsq_parent::LSQParentCL;
+use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::o3_core::O3Core;
-use crate::cl::sq_store::SQStoreCL;
 use crate::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
-    MMUFence, SQStoreCompleteReq, StoreToDCacheReq, TranslateReq, TranslateResult, WBFaultEvent,
+    MMUFence, SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
     FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
     ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
 };
@@ -42,6 +40,9 @@ const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {
     is_frag1: false,
     memory_type: 0,
     cflow_hint: 0,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
 };
 
 const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {
@@ -53,6 +54,10 @@ const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {
     is_frag1: false,
     memory_type: 0,
     barrier: false,
+    beat_data: DCACHE_BEAT_ZERO,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
 };
 
 /// Pure Ratchet CL boundary capture sink attached to `O3Core`'s 7 external
@@ -318,12 +323,12 @@ impl O3CoreBareMetalTb {
             BareMetalAgentCL::translate_req_ref(),
         );
         bind(
-            &mut core.iew.lq.borrow_mut().dcache_load_req,
+            &mut core.iew.lsq.borrow_mut().dcache_load_req,
             &agent,
             BareMetalAgentCL::dcache_load_req_ref(),
         );
         bind(
-            &mut core.iew.sq.borrow_mut().dcache_store_pa_req,
+            &mut core.iew.lsq.borrow_mut().dcache_store_pa_req,
             &agent,
             BareMetalAgentCL::dcache_store_req_ref(),
         );
@@ -349,17 +354,17 @@ impl O3CoreBareMetalTb {
         bind(
             &mut call_translate_result,
             &core.iew.lsq,
-            LSQParentCL::<16, 16, 1>::translate_result_ref(),
+            LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, 1>::translate_result_ref(),
         );
         bind(
             &mut call_dcache_load_resp,
-            &core.iew.lq,
-            LQCoreCL::<16, 1, 2, 2, 4>::dcache_resp_ref(),
+            &core.iew.lsq,
+            LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, 1>::dcache_load_resp_ref(),
         );
         bind(
             &mut call_sq_store_complete,
-            &core.iew.sq,
-            SQStoreCL::<16, 1, 2, 4>::store_complete_ref(),
+            &core.iew.lsq,
+            LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, 1>::dcache_store_complete_ref(),
         );
 
         sim.declare_external(&call_set_pc);
@@ -905,6 +910,8 @@ impl O3CoreBareMetalTb {
                     data,
                     fault: 0,
                     cflow_hint: req.cflow_hint,
+                    beat_data: DCACHE_BEAT_ZERO,
+                    exok: req.excl,
                 },
                 mem_ready,
             ));

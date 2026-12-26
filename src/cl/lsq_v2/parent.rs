@@ -1,0 +1,2148 @@
+//! LSQv2_LSQParentCL — top-level LSQ parent, router, NSQ, pending table,
+//! violation class-pending arbiter, 6-frontier status publisher, and 13-component
+//! `LsqV2Subsystem` composer (`docs/spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md`).
+
+use crate::cl::lsq_v2::config::{
+    DTLB_PORTS, LOAD_INSERT_PORTS, LOAD_PORTS, MAX_FLOW_NUM, P0_SLOTS, STORE_INSERT_PORTS, VLENB,
+};
+use crate::cl::lsq_v2::dtlb_probe::{DtlbProbeV2CL, DtlbTranslateReq, DtlbTranslateResult};
+use crate::cl::lsq_v2::load_unit::{
+    LoadLaneS3Out, LoadPaReq, LoadPaResp, LoadRedirectFilter, LoadUnitCL, ScalarExecLoadReq,
+    VecExecLoadReq, LOAD_PA_REQ_EMPTY,
+};
+use crate::cl::lsq_v2::lrq::{
+    LoadQueueReplayCL, LrqBreakerOut, LrqCommitRetireReq, LrqEnqueueReq,
+    LrqFreeEdgeOut, LrqKillCflowReq, LrqReissueItem, LrqReissueOut, LrqSquashReq,
+    LrqTlbWakeItem, LrqTlbWakeReq, LRQ_ENQUEUE_ITEM_EMPTY, LRQ_TLB_WAKE_ITEM_EMPTY,
+};
+use crate::cl::lsq_v2::merge_buffer::{
+    MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem, MbCreateVecLoadOut,
+    MbDropNameBatch, MbDstInitBatch, MbExecContextReq, MbSquashReq,
+    MbVrfWriteBatch, MergeBufferCL, MB_CREATE_VEC_LOAD_EMPTY, MB_FS_IDX_NONE,
+    MB_VRF_WRITE_BATCH_EMPTY,
+};
+use crate::cl::lsq_v2::psq::{
+    PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut, PsqDrainPaReq,
+    PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReserveCreditsReq, PsqReserveItem,
+    PsqSetCanWbReq, PsqSettlePulsesIn, PsqTlbRespIn, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq,
+    PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY,
+    PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW,
+};
+use crate::cl::lsq_v2::rar::{
+    LoadQueueRarCL, RarSquashReq,
+};
+use crate::cl::lsq_v2::raw::{
+    LoadQueueRawCL, RawP3Output, RawSquashReq,
+    RawStoreSlot, RawStoreWritebackReq, RAW_CHAN_DEFERRED, RAW_STORE_SLOT_EMPTY,
+};
+use crate::cl::lsq_v2::store_set::{
+    MdpWakeupReq, SsAllocItem, SsAllocStoreReq, SsCheckReq, SsCheckResp,
+    SsSquashReq, SsStoreKey, SsViolationReq, StoreSetV2CL, SS_ALLOC_ITEM_EMPTY,
+};
+use crate::cl::lsq_v2::store_unit::{
+    AmoOldValueReq, ExecStoreDataReq, ScalarExecStoreAddrReq, SetReservationReq, StoreSquashReq,
+    StoreUnitCL, VecExecStoreReq,
+};
+use crate::cl::lsq_v2::types::{
+    self, PmaTable, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP, CMD_ATOM_W, CMD_ST,
+    VEC_LSQ_UOP_EMPTY, VIOL_BREAKER, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
+};
+use crate::cl::lsq_v2::vector_lsq::{
+    VecAcceptUopReq, VecAcceptUopResp, VecFreeLoadReq, VecSquashReq, VecStoreDeliveryDoneReq,
+    VectorLsqCL, VLSQ_FS_IDX_NONE,
+};
+use crate::cl::lsq_v2::vlq::{
+    VirtualLoadQueueCL, VlqCancelAfterReq, VlqEnqAllocReq, VlqEnqAllocResp, VlqEnqItem,
+    VlqEntryRef, VlqMarkCommittedReq, VlqMarkItem, VlqRecoveringReq, VlqRetirePosReq,
+    VLQ_ENQ_ITEM_EMPTY, VLQ_FS_IDX_INVALID, VLQ_MARK_ITEM_EMPTY,
+};
+use crate::cl::lsq_v2::vsq::{
+    VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp, VsqEnqItem,
+    VsqEntryRef, VsqFreeNotifyReq, VsqRedirectCleanReq, VsqRetireWalkReq,
+    VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE,
+    VSQ_RETIRE_HEADS_MAX,
+};
+use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
+use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch, Sim};
+
+// ---- External parent-boundary request/response structs (Block §3.1) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentInsertLoadReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub pc: u64,
+    pub rob_idx: u32,
+    pub sre_id: u32,
+    pub mem_size: u8,
+    pub is_signed: bool,
+    pub is_lr: bool,
+    pub is_atomic: bool,
+    pub is_acquire: bool,
+    pub strictly_ordered: bool,
+    pub force_virt: bool,
+    pub dest_phys_reg: usize,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub amo_sq_phys_idx: u32,
+    pub vec_uop: VecLsqUop,
+    pub sib_total: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentInsertLoadResp {
+    pub accepted: bool,
+    pub lq_idx: u32,
+    pub lq_pos: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentInsertStoreReq {
+    pub tid: usize,
+    pub seqnum: u64,
+    pub pc: u64,
+    pub rob_idx: u32,
+    pub mem_size: u8,
+    pub is_sc: bool,
+    pub is_atomic: bool,
+    pub is_release: bool,
+    pub is_cbo: bool,
+    pub cbo_type: u8,
+    pub barrier: bool,
+    pub is_fence: bool,
+    pub amo_op: u8,
+    pub amo_pair_lq_idx: u32,
+    pub force_virt: bool,
+    pub dest_phys_reg: usize,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub vec_uop: VecLsqUop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentInsertStoreResp {
+    pub accepted: bool,
+    pub vsq_id: u32,
+    pub vsq_pos: u64,
+    pub parked_in_nsq: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentCommitLoadsReq {
+    pub tid: usize,
+    pub youngest_seqnum: u64,
+    pub retire_pos: i64,
+    pub rob_idx: u32,
+    pub commit_priv: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentCommitStoresReq {
+    pub tid: usize,
+    pub youngest_seqnum: u64,
+    pub retire_pos: i64,
+    pub rob_head_len: usize,
+    pub rob_heads: [u32; VSQ_RETIRE_HEADS_MAX],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentSquashReq {
+    pub tid: usize,
+    pub boundary_rob_idx: u32,
+    pub vsq_snap_pos: u64,
+    pub lq_snap_pos: u64,
+    pub include_inst: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentViolationSignal {
+    pub valid: bool,
+    pub tid: usize,
+    pub kind: u8, // VIOL_RAW_NUKE | VIOL_RAR_FLUSH_AFTER | VIOL_BREAKER
+    pub load_rob_idx: u32,
+    pub load_sre_id: u32,
+    pub load_pc: u64,
+    pub include_anchor: bool,
+}
+
+pub const PARENT_VIOLATION_EMPTY: ParentViolationSignal = ParentViolationSignal {
+    valid: false,
+    tid: 0,
+    kind: VIOL_RAW_NUKE,
+    load_rob_idx: 0,
+    load_sre_id: 0,
+    load_pc: 0,
+    include_anchor: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentScalarRespOut {
+    pub valid: bool,
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub dest_phys_reg: usize,
+    pub data: u64,
+    pub fault: FaultInfo,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+pub const PARENT_SCALAR_RESP_EMPTY: ParentScalarRespOut = ParentScalarRespOut {
+    valid: false,
+    tid: 0,
+    rob_idx: 0,
+    dest_phys_reg: 0,
+    data: 0,
+    fault: FAULT_NONE,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
+
+/// Parent-owned NSQ holder entry (Parent §2, §3.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct NsqEntry {
+    pub valid: bool,
+    pub parked: bool,
+    pub tid: usize,
+    pub vsq_id: u32,
+    pub vsq_pos: u64,
+    pub rob_idx: u32,
+    pub ns_ls_elem: u8,
+    pub ordered: bool,
+    pub barrier: bool,
+}
+
+pub const NSQ_ENTRY_EMPTY: NsqEntry = NsqEntry {
+    valid: false,
+    parked: false,
+    tid: 0,
+    vsq_id: 0,
+    vsq_pos: 0,
+    rob_idx: 0,
+    ns_ls_elem: 0,
+    ordered: false,
+    barrier: false,
+};
+
+/// Parent-owned dispatch-latched pending load record (Parent §2, §3.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PendingLqRecord {
+    pub valid: bool,
+    pub tid: usize,
+    pub lq_idx: u32,
+    pub lq_pos: u64,
+    pub rob_idx: u32,
+    pub uop_idx: u8,
+    pub sq_snap: u32,
+    pub ss_dep_valid: bool,
+    pub ss_dep_sq_idx: u32,
+    pub ss_dep_strict: bool,
+    pub aq_class: bool,
+    pub strictly_ordered: bool,
+    pub pc: u64,
+    pub is_vector_uop: bool,
+    pub amo_sq_phys_idx: u32,
+    pub mb_index: u16,
+    pub amo_std_done: bool,
+    pub force_virt: bool,
+}
+
+pub const PENDING_LQ_EMPTY: PendingLqRecord = PendingLqRecord {
+    valid: false,
+    tid: 0,
+    lq_idx: 0,
+    lq_pos: 0,
+    rob_idx: 0,
+    uop_idx: 0,
+    sq_snap: 0,
+    ss_dep_valid: false,
+    ss_dep_sq_idx: 0,
+    ss_dep_strict: false,
+    aq_class: false,
+    strictly_ordered: false,
+    pc: 0,
+    is_vector_uop: false,
+    amo_sq_phys_idx: 0,
+    mb_index: 0,
+    amo_std_done: false,
+    force_virt: false,
+};
+
+/// Per-thread sticky violation arbiter state (Parent §2, §3.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ViolationHold {
+    pub active: bool,
+    pub payload: ParentViolationSignal,
+    pub raw_pending: bool,
+    pub rar_pending: bool,
+    pub raw_held: ParentViolationSignal,
+    pub rar_held: ParentViolationSignal,
+}
+
+pub const VIOLATION_HOLD_EMPTY: ViolationHold = ViolationHold {
+    active: false,
+    payload: PARENT_VIOLATION_EMPTY,
+    raw_pending: false,
+    rar_pending: false,
+    raw_held: PARENT_VIOLATION_EMPTY,
+    rar_held: PARENT_VIOLATION_EMPTY,
+};
+
+/// Owed StoreSet W7 training carrier (Parent §2, §3.5 rule 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TrainHold {
+    pub owed: bool,
+    pub store_vsq_id: u32,
+    pub load_pc: u64,
+}
+
+pub const TRAIN_HOLD_EMPTY: TrainHold = TrainHold {
+    owed: false,
+    store_vsq_id: 0,
+    load_pc: 0,
+};
+
+/// Published 6-frontier status snapshot per thread (Parent §3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PublishedFrontiers {
+    pub st_addr_ready: u32,
+    pub drain: u32,
+    pub visibility: u32,
+    pub retire_ready: u32,
+    pub data_ready: u32,
+    pub resp_frontier: u32,
+    pub psq_cmt_ptr: u64,
+    pub sq_empty: bool,
+    pub free_lq: usize,
+    pub free_sq: usize,
+    pub has_stores_to_wb: bool,
+}
+
+pub const PUBLISHED_FRONTIERS_EMPTY: PublishedFrontiers = PublishedFrontiers {
+    st_addr_ready: 0,
+    drain: 0,
+    visibility: 0,
+    retire_ready: 0,
+    data_ready: 0,
+    resp_frontier: 0,
+    psq_cmt_ptr: 0,
+    sq_empty: true,
+    free_lq: 0,
+    free_sq: 0,
+    has_stores_to_wb: false,
+};
+
+/// `LSQv2ParentCL`: owns all external Block §3 ports, NSQ, pending table,
+/// violation class-pending arbiter, and 6-frontier status publication.
+#[cl_component]
+pub struct LsqV2ParentCL<
+    const VLQ_SZ: usize = 24,
+    const VSQ_SZ: usize = 32,
+    const PSQ_SZ: usize = 16,
+    const ORB_SZ: usize = 8,
+    const NT: usize = 1,
+> {
+    // ---- Parent §2 state ----
+    #[state(default = [false; NT])]
+    pub state_recovery: [bool; NT],
+    #[state(default = [0; NT])]
+    pub state_vlq_enq_shadow: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_vsq_enq_shadow: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_free_lq: [usize; NT],
+    #[state(default = [0; NT])]
+    pub state_free_sq: [usize; NT],
+    #[state(default = 0)]
+    pub state_free_credits_shadow: usize,
+    #[state(default = [0; NT])]
+    pub state_outstanding_shadow: [usize; NT],
+    #[state(default = 0)]
+    pub state_mb_free_shadow: usize,
+    #[state(default = true)]
+    boot: bool,
+
+    #[state(default = [NSQ_ENTRY_EMPTY; VSQ_SZ])]
+    pub state_nsq: [NsqEntry; VSQ_SZ],
+    #[state(default = 0)]
+    pub nsq_rr_last: usize,
+
+    #[state(default = [PENDING_LQ_EMPTY; VLQ_SZ])]
+    pub state_pending_lq: [PendingLqRecord; VLQ_SZ],
+
+    #[state(default = [false; NT])]
+    pub state_redirect_active: [bool; NT],
+    #[state(default = [0; NT])]
+    pub state_redirect_rob_idx: [u32; NT],
+    #[state(default = [false; NT])]
+    pub state_redirect_include: [bool; NT],
+
+    #[state(default = [false; NT])]
+    pub excl_in_flight: [bool; NT],
+    #[state(default = [0; NT])]
+    pub excl_lr_rob_idx: [u32; NT],
+    #[state(default = [false; NT])]
+    pub excl_lr_resp_landed: [bool; NT],
+
+    #[state(default = [VIOLATION_HOLD_EMPTY; NT])]
+    pub state_violation_hold: [ViolationHold; NT],
+    #[state(default = [TRAIN_HOLD_EMPTY; NT])]
+    pub state_train_hold: [TrainHold; NT],
+    #[state(default = 0)]
+    pub state_train_turn: usize,
+
+    #[state(default = [PUBLISHED_FRONTIERS_EMPTY; NT])]
+    pub published: [PublishedFrontiers; NT],
+
+    #[state(default = [false; NT])]
+    pub tlbi_pending: [bool; NT],
+    #[state(default = [false; NT])]
+    pub tlbi_sync_comp_out: [bool; NT],
+
+    #[state(default = 0)]
+    pub snoop_seen_count: u64,
+
+    // Staged outbound external signals emitted in #[once].
+    #[state(default = [PARENT_SCALAR_RESP_EMPTY; LOAD_PORTS])]
+    staged_scalar_resp: [ParentScalarRespOut; LOAD_PORTS],
+    #[next]
+    staged_scalar_resp_next: Next<[ParentScalarRespOut; LOAD_PORTS]>,
+
+    #[state(default = [LOAD_PA_REQ_EMPTY; LOAD_PORTS])]
+    staged_load_pa: [LoadPaReq; LOAD_PORTS],
+    #[next]
+    staged_load_pa_next: Next<[LoadPaReq; LOAD_PORTS]>,
+
+    #[state(default = PSQ_DRAIN_PA_REQ_EMPTY)]
+    staged_store_pa: PsqDrainPaReq,
+    #[next]
+    staged_store_pa_next: Next<PsqDrainPaReq>,
+
+    #[state(default = MB_CREATE_VEC_LOAD_EMPTY)]
+    staged_vec_resp: MbCreateVecLoadOut,
+    #[next]
+    staged_vec_resp_next: Next<MbCreateVecLoadOut>,
+
+    #[state(default = MB_VRF_WRITE_BATCH_EMPTY)]
+    staged_vrf_write: MbVrfWriteBatch,
+    #[next]
+    staged_vrf_write_next: Next<MbVrfWriteBatch>,
+
+    #[state(default = PSQ_ASYNC_FAULT_EMPTY)]
+    staged_async_fault: PsqAsyncFaultOut,
+    #[next]
+    staged_async_fault_next: Next<PsqAsyncFaultOut>,
+
+    // ---- Layer-1 external CalleeIfcCL buffers ----
+    #[pending(vis = bypass)]
+    pending_ins_load: PendingBatch<ParentInsertLoadReq, LOAD_INSERT_PORTS>,
+    #[pending(vis = bypass)]
+    pending_ins_store: PendingBatch<ParentInsertStoreReq, STORE_INSERT_PORTS>,
+    #[pending(vis = bypass)]
+    pending_exec_load: PendingBatch<ScalarExecLoadReq, LOAD_PORTS>,
+    #[pending(vis = bypass)]
+    pending_exec_vec_load: Pending<VecExecLoadReq>,
+    #[pending(vis = bypass)]
+    pending_exec_sta: PendingBatch<ScalarExecStoreAddrReq, 2>,
+    #[pending(vis = bypass)]
+    pending_exec_vec_sta: Pending<VecExecStoreReq>,
+    #[pending(vis = bypass)]
+    pending_exec_std: PendingBatch<ExecStoreDataReq, 3>,
+    #[pending(vis = bypass)]
+    pending_cmt_loads: PendingBatch<ParentCommitLoadsReq, 4>,
+    #[pending(vis = bypass)]
+    pending_cmt_stores: Pending<ParentCommitStoresReq>,
+    #[pending]
+    pending_non_spec: PendingBatch<(usize, u32), 4>,
+    #[pending(vis = bypass)]
+    pending_squash: Pending<ParentSquashReq>,
+    #[pending]
+    pending_viol_ack: PendingBatch<usize, 4>,
+    #[pending]
+    pending_tlbi: PendingBatch<usize, 4>,
+    #[pending(vis = bypass)]
+    pending_snoop: Pending<u64>,
+    #[pending(vis = bypass)]
+    pending_dc_load_resp: PendingBatch<LoadPaResp, LOAD_PORTS>,
+    #[pending(vis = bypass)]
+    pending_dc_store_resp: PendingBatch<PsqDcacheRespIn, 4>,
+
+    // ---- Child feedback buffers (breaks all §5 cycles) ----
+    #[pending(vis = bypass)]
+    fb_vsq_can_wb: PendingBatch<VsqSetCanWbReq, 4>,
+    #[pending(vis = bypass)]
+    fb_vsq_redirect: PendingBatch<VsqRedirectCleanReq, 4>,
+    #[pending(vis = bypass)]
+    fb_vsq_free: PendingBatch<VsqFreeNotifyReq, 4>,
+    #[pending(vis = bypass)]
+    fb_raw_p3: PendingBatch<RawP3Output<NT>, 4>,
+    #[pending(vis = bypass)]
+    fb_lrq_reissue: PendingBatch<LrqReissueOut, 4>,
+    #[pending(vis = bypass)]
+    fb_lrq_kill: PendingBatch<LrqKillCflowReq<32>, 4>,
+    #[pending(vis = bypass)]
+    fb_lrq_breaker: PendingBatch<LrqBreakerOut, 4>,
+    #[pending(vis = bypass)]
+    fb_lrq_fe: PendingBatch<LrqFreeEdgeOut, 4>,
+    #[pending(vis = bypass)]
+    fb_psq_drain: PendingBatch<PsqDrainPaReq, 4>,
+    #[pending(vis = bypass)]
+    fb_psq_uop_drained: PendingBatch<PsqUopDrainedOut<NT>, 4>,
+    #[pending(vis = bypass)]
+    fb_psq_reissue_tlb: PendingBatch<PsqReissueTlbOut, 4>,
+    #[pending(vis = bypass)]
+    fb_psq_def_raw: PendingBatch<PsqDeferredRawOut, 4>,
+    #[pending(vis = bypass)]
+    fb_psq_afault: PendingBatch<PsqAsyncFaultOut, 4>,
+    #[pending(vis = bypass)]
+    fb_psq_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
+    #[pending(vis = bypass)]
+    fb_mb_vrf: PendingBatch<MbVrfWriteBatch, 4>,
+    #[pending(vis = bypass)]
+    fb_mb_create: PendingBatch<MbCreateVecLoadOut, 4>,
+    #[pending(vis = bypass)]
+    fb_mb_dst_init: PendingBatch<MbDstInitBatch, 4>,
+    #[pending(vis = bypass)]
+    fb_mb_drop: PendingBatch<MbDropNameBatch, 4>,
+    #[pending(vis = bypass)]
+    fb_ss_wakeup: PendingBatch<MdpWakeupReq, 4>,
+    #[pending(vis = bypass)]
+    fb_dtlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
+
+    // ---- Internal child callers ----
+    #[caller]
+    pub c_vlq_enq: Caller<VlqEnqAllocReq, VlqEnqAllocResp>,
+    #[caller]
+    pub c_vlq_mark: Caller<VlqMarkCommittedReq, ()>,
+    #[caller]
+    pub c_vlq_cancel: Caller<VlqCancelAfterReq, ()>,
+    #[caller]
+    pub c_vlq_retire: Caller<VlqRetirePosReq, ()>,
+    #[caller]
+    pub c_vlq_fe: Caller<VlqEntryRef, ()>,
+    #[caller]
+    pub c_vlq_dst_init: Caller<VlqEntryRef, ()>,
+    #[caller]
+    pub c_vlq_rec: Caller<VlqRecoveringReq, ()>,
+    #[caller]
+    pub c_vlq_free: Caller<usize, usize>,
+
+    #[caller]
+    pub c_vsq_enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp>,
+    #[caller]
+    pub c_vsq_retire: Caller<VsqRetireWalkReq, ()>,
+    #[caller]
+    pub c_vsq_cancel: Caller<VsqCancelAfterReq, ()>,
+    #[caller]
+    pub c_vsq_exec: Caller<VsqSetExecutedReq, ()>,
+    #[caller]
+    pub c_vsq_drained: Caller<VsqEntryRef, ()>,
+    #[caller]
+    pub c_vsq_free: Caller<usize, usize>,
+
+    #[caller]
+    pub c_ss_check: Caller<SsCheckReq, SsCheckResp>,
+    #[caller]
+    pub c_ss_alloc: Caller<SsAllocStoreReq, ()>,
+    #[caller]
+    pub c_ss_viol: Caller<SsViolationReq, ()>,
+    #[caller]
+    pub c_ss_squash: Caller<SsSquashReq, ()>,
+    #[caller]
+    pub c_ss_free: Caller<SsStoreKey, ()>,
+
+    #[caller]
+    pub c_rar_release: Caller<u64, ()>,
+    #[caller]
+    pub c_rar_squash: Caller<RarSquashReq, ()>,
+    #[caller]
+    pub c_raw_wb: Caller<RawStoreWritebackReq, ()>,
+    #[caller]
+    pub c_raw_squash: Caller<RawSquashReq, ()>,
+
+    #[caller]
+    pub c_lrq_enq: Caller<LrqEnqueueReq, ()>,
+    #[caller]
+    pub c_lrq_squash: Caller<LrqSquashReq, ()>,
+    #[caller]
+    pub c_lrq_mdp: Caller<MdpWakeupReq, ()>,
+    #[caller]
+    pub c_lrq_tlb_wake: Caller<LrqTlbWakeReq, ()>,
+    #[caller]
+    pub c_lrq_cmt: Caller<LrqCommitRetireReq, ()>,
+
+    #[caller]
+    pub c_psq_resv: Caller<PsqReserveCreditsReq, ()>,
+    #[caller]
+    pub c_psq_waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp>,
+    #[caller]
+    pub c_psq_wdata: Caller<PsqWriteDataReq, bool>,
+    #[caller]
+    pub c_psq_can_wb: Caller<PsqSetCanWbReq, ()>,
+    #[caller]
+    pub c_psq_redirect: Caller<PsqRedirectCleanReq, ()>,
+    #[caller]
+    pub c_psq_cancel_ret: Caller<PsqUopKey, ()>,
+    #[caller]
+    pub c_psq_dc_resp: Caller<PsqDcacheRespIn, ()>,
+    #[caller]
+    pub c_psq_tlb_resp: Caller<PsqTlbRespIn, ()>,
+    #[caller]
+    pub c_psq_settle: Caller<PsqSettlePulsesIn, ()>,
+    #[caller]
+    pub c_psq_free_credits: Caller<(), usize>,
+
+    #[caller]
+    pub c_mb_alloc: Caller<MbAllocSlotReq, MbAllocSlotResp>,
+    #[caller]
+    pub c_mb_ctx: Caller<MbExecContextReq, ()>,
+    #[caller]
+    pub c_mb_beat: Caller<MbCflowBeatItem, ()>,
+    #[caller]
+    pub c_mb_fault: Caller<MbCflowFaultItem, ()>,
+    #[caller]
+    pub c_mb_squash: Caller<MbSquashReq, ()>,
+    #[caller]
+    pub c_mb_free: Caller<(), usize>,
+
+    #[caller]
+    pub c_vlsq_acc: Caller<VecAcceptUopReq, VecAcceptUopResp>,
+    #[caller]
+    pub c_vlsq_fl: Caller<VecFreeLoadReq, ()>,
+    #[caller]
+    pub c_vlsq_sdd: Caller<VecStoreDeliveryDoneReq, ()>,
+    #[caller]
+    pub c_vlsq_squash: Caller<VecSquashReq, ()>,
+
+    #[caller]
+    pub c_dtlb_req: Caller<DtlbTranslateReq, ()>,
+    #[caller]
+    pub c_dtlb_walk_done: Caller<usize, bool>,
+
+    #[caller]
+    pub c_lu_exec: Caller<ScalarExecLoadReq, ()>,
+    #[caller]
+    pub c_lu_exec_vec: Caller<VecExecLoadReq, ()>,
+    #[caller]
+    pub c_lu_reissue: Caller<LrqReissueItem, ()>,
+    #[caller]
+    pub c_lu_tlb_res: Caller<DtlbTranslateResult, ()>,
+    #[caller]
+    pub c_lu_dc_resp: Caller<LoadPaResp, ()>,
+    #[caller]
+    pub c_lu_redir: Caller<LoadRedirectFilter<NT>, ()>,
+    #[caller]
+    pub c_lu_kill: Caller<LrqKillCflowReq<32>, ()>,
+    #[caller]
+    pub c_lu_s3_out: Caller<usize, LoadLaneS3Out>,
+    #[caller]
+    pub c_lu_pa_out: Caller<usize, LoadPaReq>,
+    #[caller]
+    pub c_lu_s0_tlb: Caller<(usize, usize), (bool, DtlbTranslateReq)>,
+
+    #[caller]
+    pub c_su_sta: Caller<ScalarExecStoreAddrReq, ()>,
+    #[caller]
+    pub c_su_sta_vec: Caller<VecExecStoreReq, ()>,
+    #[caller]
+    pub c_su_std: Caller<ExecStoreDataReq, ()>,
+    #[caller]
+    pub c_su_set_rsv: Caller<SetReservationReq, ()>,
+    #[caller]
+    pub c_su_snoop: Caller<u64, ()>,
+    #[caller]
+    pub c_su_amo: Caller<AmoOldValueReq, ()>,
+    #[caller]
+    pub c_su_squash: Caller<StoreSquashReq, ()>,
+
+    // ---- External outbound callers (Block §3.1) ----
+    #[caller]
+    pub ext_scalar_resp: Caller<ParentScalarRespOut, ()>,
+    #[caller]
+    pub ext_vec_resp: Caller<MbCreateVecLoadOut, ()>,
+    #[caller]
+    pub ext_vrf_write: Caller<MbVrfWriteBatch, ()>,
+    #[caller]
+    pub ext_violation: Caller<ParentViolationSignal, ()>,
+    #[caller]
+    pub ext_dcache_load_pa: Caller<LoadPaReq, ()>,
+    #[caller]
+    pub ext_dcache_store_pa: Caller<PsqDrainPaReq, ()>,
+    #[caller]
+    pub ext_async_fault: Caller<PsqAsyncFaultOut, ()>,
+
+    pub lq_id_w: u32,
+    pub vsq_id_w: u32,
+    pub rob_id_w: u32,
+    pub req_tag_idx_w: usize,
+}
+
+impl<
+        const VLQ_SZ: usize,
+        const VSQ_SZ: usize,
+        const PSQ_SZ: usize,
+        const ORB_SZ: usize,
+        const NT: usize,
+    > LsqV2ParentCL<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>
+{
+    pub fn construct(lq_id_w: u32, vsq_id_w: u32, rob_id_w: u32, req_tag_idx_w: usize) -> Self {
+        let mut s = Self::cl_new(lq_id_w, vsq_id_w, rob_id_w, req_tag_idx_w);
+        let vlq_pt = VLQ_SZ / NT;
+        let vsq_pt = VSQ_SZ / NT;
+        let mut t = 0;
+        while t < NT {
+            s.state_free_lq[t] = vlq_pt;
+            s.state_free_sq[t] = vsq_pt;
+            t += 1;
+        }
+        s.state_free_credits_shadow = PSQ_SZ + ORB_SZ;
+        s.state_mb_free_shadow = 8;
+        s.boot = false;
+        s
+    }
+}
+
+#[cl_impl]
+impl<
+        const VLQ_SZ: usize,
+        const VSQ_SZ: usize,
+        const PSQ_SZ: usize,
+        const ORB_SZ: usize,
+        const NT: usize,
+    > LsqV2ParentCL<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>
+{
+    fn has_parked_nsq_head(&self, tid: usize) -> bool {
+        let mut i = 0;
+        while i < VSQ_SZ {
+            if self.state_nsq[i].valid && self.state_nsq[i].parked && self.state_nsq[i].tid == tid {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn has_global_credit_blocked_head(&self, avail: usize) -> bool {
+        let mut t = 0;
+        while t < NT {
+            let mut oldest_pos = u64::MAX;
+            let mut oldest_need = 0usize;
+            let mut found = false;
+            let mut i = 0;
+            while i < VSQ_SZ {
+                let n = self.state_nsq[i];
+                if n.valid && n.parked && n.tid == t && n.vsq_pos < oldest_pos {
+                    oldest_pos = n.vsq_pos;
+                    oldest_need = n.ns_ls_elem as usize;
+                    found = true;
+                }
+                i += 1;
+            }
+            if found && avail < oldest_need {
+                return true;
+            }
+            t += 1;
+        }
+        false
+    }
+
+    /// Floor-reserve check (Parent §3.1 #2): post-take `avail` must cover every other
+    /// thread's unmet `MaxFlowNum` floor.
+    fn floor_reserve_ok(&self, tid: usize, avail_after: usize) -> bool {
+        let mut other_unmet = 0usize;
+        let mut t = 0;
+        while t < NT {
+            if t != tid && self.state_outstanding_shadow[t] < MAX_FLOW_NUM {
+                other_unmet += MAX_FLOW_NUM - self.state_outstanding_shadow[t];
+            }
+            t += 1;
+        }
+        avail_after >= other_unmet
+    }
+
+    // ---- External CalleeIfcCL ports (Block §3.1) ----
+
+    #[callee]
+    pub fn insert_load(&mut self, req: ParentInsertLoadReq) -> ParentInsertLoadResp {
+        assert!(req.tid < NT, "LSQv2Parent::insert_load tid out of range");
+        let pending_cnt = self.pending_ins_load.len();
+        let need_mb = req.vec_uop.isvec;
+        if self.state_recovery[req.tid]
+            || self.state_free_lq[req.tid] <= pending_cnt
+            || (need_mb && self.state_mb_free_shadow == 0)
+        {
+            return ParentInsertLoadResp {
+                accepted: false,
+                lq_idx: 0,
+                lq_pos: 0,
+            };
+        }
+        let pos = self.state_vlq_enq_shadow[req.tid] + (pending_cnt as u64);
+        let lq_idx = types::pure::age_key(pos, self.lq_id_w);
+        self.pending_ins_load.push(req);
+        ParentInsertLoadResp {
+            accepted: true,
+            lq_idx,
+            lq_pos: pos,
+        }
+    }
+
+    #[callee]
+    pub fn insert_store(&mut self, req: ParentInsertStoreReq) -> ParentInsertStoreResp {
+        assert!(req.tid < NT, "LSQv2Parent::insert_store tid out of range");
+        let pending_cnt = self.pending_ins_store.len();
+        if self.state_recovery[req.tid] || self.state_free_sq[req.tid] <= pending_cnt {
+            return ParentInsertStoreResp {
+                accepted: false,
+                vsq_id: 0,
+                vsq_pos: 0,
+                parked_in_nsq: false,
+            };
+        }
+        let pos = self.state_vsq_enq_shadow[req.tid] + (pending_cnt as u64);
+        let vsq_id = types::pure::age_key(pos, self.vsq_id_w);
+        let ns_elem = if req.barrier && !req.is_release && !req.is_atomic && !req.is_cbo {
+            0usize
+        } else if req.vec_uop.isvec {
+            req.vec_uop.ns_ls_elem as usize
+        } else {
+            2usize
+        };
+        let parked = if ns_elem == 0 {
+            false
+        } else {
+            self.has_parked_nsq_head(req.tid)
+                || self.state_free_credits_shadow < ns_elem
+                || self.has_global_credit_blocked_head(self.state_free_credits_shadow)
+                || !self.floor_reserve_ok(req.tid, self.state_free_credits_shadow - ns_elem)
+        };
+        self.pending_ins_store.push(req);
+        ParentInsertStoreResp {
+            accepted: true,
+            vsq_id,
+            vsq_pos: pos,
+            parked_in_nsq: parked,
+        }
+    }
+
+    #[callee]
+    pub fn execute_load(&mut self, req: ScalarExecLoadReq) {
+        self.pending_exec_load.push(req);
+    }
+
+    #[callee]
+    pub fn execute_vec_load(&mut self, req: VecExecLoadReq) {
+        self.pending_exec_vec_load.set(req);
+    }
+
+    #[callee]
+    pub fn execute_store_addr(&mut self, req: ScalarExecStoreAddrReq) {
+        self.pending_exec_sta.push(req);
+    }
+
+    #[callee]
+    pub fn execute_vec_store(&mut self, req: VecExecStoreReq) {
+        self.pending_exec_vec_sta.set(req);
+    }
+
+    #[callee]
+    pub fn execute_store_data(&mut self, req: ExecStoreDataReq) {
+        self.pending_exec_std.push(req);
+    }
+
+    #[callee]
+    pub fn commit_loads(&mut self, req: ParentCommitLoadsReq) {
+        self.pending_cmt_loads.push(req);
+    }
+
+    #[callee]
+    pub fn commit_stores(&mut self, req: ParentCommitStoresReq) {
+        self.pending_cmt_stores.set(req);
+    }
+
+    #[callee]
+    pub fn non_spec_inst_ready(&mut self, pair: (usize, u32)) {
+        self.pending_non_spec.push(pair);
+    }
+
+    #[callee]
+    pub fn ic_squash(&mut self, req: ParentSquashReq) {
+        assert!(req.tid < NT, "LSQv2Parent::ic_squash tid out of range");
+        self.pending_squash.set(req);
+    }
+
+    #[callee]
+    pub fn violation_ack(&mut self, tid: usize) {
+        assert!(tid < NT, "LSQv2Parent::violation_ack tid out of range");
+        self.pending_viol_ack.push(tid);
+    }
+
+    #[callee]
+    pub fn tlbi_inv(&mut self, tid: usize) {
+        assert!(tid < NT, "LSQv2Parent::tlbi_inv tid out of range");
+        self.pending_tlbi.push(tid);
+    }
+
+    /// E1 snoop/release input with same-cycle combinational `snoop_resp = true` (Block §3.1, §3.2).
+    #[callee]
+    pub fn snoop_inv(&mut self, addr: u64) -> bool {
+        self.pending_snoop.set(addr);
+        true
+    }
+
+    #[callee]
+    pub fn dcache_load_resp(&mut self, resp: LoadPaResp) {
+        self.pending_dc_load_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn dcache_store_resp(&mut self, resp: PsqDcacheRespIn) {
+        self.pending_dc_store_resp.push(resp);
+    }
+
+    // ---- Combinational status reads (Block §3.1, Parent §3.4) ----
+
+    #[callee]
+    pub fn read_published(&self, tid: usize) -> PublishedFrontiers {
+        assert!(tid < NT, "LSQv2Parent::read_published tid out of range");
+        self.published[tid]
+    }
+
+    #[callee]
+    pub fn read_violation(&self, tid: usize) -> ParentViolationSignal {
+        assert!(tid < NT, "LSQv2Parent::read_violation tid out of range");
+        if self.state_violation_hold[tid].active {
+            self.state_violation_hold[tid].payload
+        } else {
+            PARENT_VIOLATION_EMPTY
+        }
+    }
+
+    #[callee]
+    pub fn tlbi_sync_comp(&self, tid: usize) -> bool {
+        assert!(tid < NT, "LSQv2Parent::tlbi_sync_comp tid out of range");
+        self.tlbi_sync_comp_out[tid]
+    }
+
+    // ---- Internal child feedback callees ----
+
+    #[callee]
+    pub fn fb_recv_vsq_can_wb(&mut self, r: VsqSetCanWbReq) {
+        self.fb_vsq_can_wb.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_vsq_redirect(&mut self, r: VsqRedirectCleanReq) {
+        self.fb_vsq_redirect.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_vsq_free(&mut self, r: VsqFreeNotifyReq) {
+        self.fb_vsq_free.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_raw_p3(&mut self, r: RawP3Output<NT>) {
+        self.fb_raw_p3.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_lrq_reissue(&mut self, r: LrqReissueOut) {
+        self.fb_lrq_reissue.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_lrq_kill(&mut self, r: LrqKillCflowReq<32>) {
+        self.fb_lrq_kill.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_lrq_breaker(&mut self, r: LrqBreakerOut) {
+        self.fb_lrq_breaker.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_lrq_fe(&mut self, r: LrqFreeEdgeOut) {
+        self.fb_lrq_fe.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_psq_drain(&mut self, r: PsqDrainPaReq) {
+        self.fb_psq_drain.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_psq_uop_drained(&mut self, r: PsqUopDrainedOut<NT>) {
+        self.fb_psq_uop_drained.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_psq_reissue_tlb(&mut self, r: PsqReissueTlbOut) {
+        self.fb_psq_reissue_tlb.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_psq_def_raw(&mut self, r: PsqDeferredRawOut) {
+        self.fb_psq_def_raw.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_psq_afault(&mut self, r: PsqAsyncFaultOut) {
+        self.fb_psq_afault.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_psq_ncsc(&mut self, r: PsqNcScVerdictOut) {
+        self.fb_psq_ncsc.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_mb_vrf(&mut self, r: MbVrfWriteBatch) {
+        self.fb_mb_vrf.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_mb_create(&mut self, r: MbCreateVecLoadOut) {
+        self.fb_mb_create.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_mb_dst_init(&mut self, r: MbDstInitBatch) {
+        self.fb_mb_dst_init.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_mb_drop(&mut self, r: MbDropNameBatch) {
+        self.fb_mb_drop.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_ss_wakeup(&mut self, r: MdpWakeupReq) {
+        self.fb_ss_wakeup.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_dtlb_res(&mut self, r: DtlbTranslateResult) {
+        self.fb_dtlb_res.push(r);
+    }
+
+    // ---- ONCE: fire staged external outputs & forward child-to-child routes ----
+
+    #[once]
+    pub fn up_route(&mut self) {
+        // 1. Emit staged external scalar/vector/PA/violation/async-fault outputs.
+        let mut l = 0;
+        let mut any_sc = false;
+        while l < LOAD_PORTS {
+            if self.staged_scalar_resp[l].valid {
+                let _ = self.ext_scalar_resp.try_call(self.staged_scalar_resp[l]);
+                any_sc = true;
+            }
+            l += 1;
+        }
+        if any_sc {
+            self.staged_scalar_resp_next.set([PARENT_SCALAR_RESP_EMPTY; LOAD_PORTS]);
+        }
+
+        let mut lp = 0;
+        let mut any_lp = false;
+        while lp < LOAD_PORTS {
+            if self.staged_load_pa[lp].valid {
+                let _ = self.ext_dcache_load_pa.try_call(self.staged_load_pa[lp]);
+                any_lp = true;
+            }
+            lp += 1;
+        }
+        if any_lp {
+            self.staged_load_pa_next.set([LOAD_PA_REQ_EMPTY; LOAD_PORTS]);
+        }
+
+        if self.staged_store_pa.valid {
+            if self.ext_dcache_store_pa.try_call(self.staged_store_pa).is_some() {
+                self.staged_store_pa_next.set(PSQ_DRAIN_PA_REQ_EMPTY);
+            }
+        }
+        if self.staged_vec_resp.valid {
+            if self.ext_vec_resp.try_call(self.staged_vec_resp).is_some() {
+                self.staged_vec_resp_next.set(MB_CREATE_VEC_LOAD_EMPTY);
+            }
+        }
+        if self.staged_vrf_write.len > 0 {
+            if self.ext_vrf_write.try_call(self.staged_vrf_write).is_some() {
+                self.staged_vrf_write_next.set(MB_VRF_WRITE_BATCH_EMPTY);
+            }
+        }
+        if self.staged_async_fault.valid {
+            if self.ext_async_fault.try_call(self.staged_async_fault).is_some() {
+                self.staged_async_fault_next.set(PSQ_ASYNC_FAULT_EMPTY);
+            }
+        }
+
+        // Emit sticky violation signals per thread.
+        let mut t = 0;
+        while t < NT {
+            if self.state_violation_hold[t].active {
+                let _ = self.ext_violation.try_call(self.state_violation_hold[t].payload);
+            }
+            t += 1;
+        }
+
+        // 2. Poll LoadUnit s0 translate_req and s2 PA requests and route them.
+        let mut lane = 0;
+        while lane < LOAD_PORTS {
+            let (has_tr, tr) = self.c_lu_s0_tlb.call((lane, self.req_tag_idx_w));
+            if has_tr {
+                let _ = self.c_dtlb_req.try_call(tr);
+            }
+            let pa_req = self.c_lu_pa_out.call(lane);
+            if pa_req.valid {
+                let _ = self.ext_dcache_load_pa.try_call(pa_req);
+            }
+            let s3 = self.c_lu_s3_out.call(lane);
+            if s3.valid && s3.completed && !s3.dropped {
+                if !s3.isvec {
+                    let _ = self.ext_scalar_resp.try_call(ParentScalarRespOut {
+                        valid: true,
+                        tid: s3.tid,
+                        rob_idx: s3.rob_idx,
+                        dest_phys_reg: s3.dest_phys_reg,
+                        data: s3.scalar_data,
+                        fault: s3.fault,
+                        cluster_id: s3.cluster_id,
+                        iq_local_id: s3.iq_local_id,
+                    });
+                    let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
+                    marks[0] = VlqMarkItem {
+                        tid: s3.tid,
+                        pos: s3.lq_pos,
+                        rob_idx: s3.rob_idx,
+                        fault_echo_hold: false,
+                        debug_paddr: 0,
+                    };
+                    let _ = self.c_vlq_mark.try_call(VlqMarkCommittedReq {
+                        tid: s3.tid,
+                        len: 1,
+                        marks,
+                    });
+                } else if s3.fault.fault_valid {
+                    let _ = self.c_mb_fault.try_call(MbCflowFaultItem {
+                        valid: true,
+                        mb_index: s3.mb_index,
+                        rob_idx: s3.rob_idx,
+                        uop_idx: s3.uop_idx,
+                        entry_id: s3.lq_idx,
+                        fault_elem: 0,
+                        fault_info: s3.fault,
+                    });
+                } else {
+                    let _ = self.c_mb_beat.try_call(MbCflowBeatItem {
+                        valid: true,
+                        mb_index: s3.mb_index,
+                        rob_idx: s3.rob_idx,
+                        uop_idx: s3.uop_idx,
+                        entry_id: s3.lq_idx,
+                        dst_byte_mask: s3.vec_dst_byte_mask,
+                        data: s3.vec_beat_data,
+                    });
+                }
+                if s3.fire_set_reservation {
+                    let _ = self.c_su_set_rsv.try_call(SetReservationReq {
+                        tid: s3.tid,
+                        paddr: s3.rsv_paddr,
+                        size: s3.rsv_size,
+                        rob_idx: s3.rob_idx,
+                    });
+                }
+                if s3.fire_async_fault {
+                    let _ = self.ext_async_fault.try_call(PsqAsyncFaultOut {
+                        valid: true,
+                        tid: s3.tid,
+                        fault_type: s3.async_fault_type,
+                        addr: s3.async_fault_addr,
+                        priv_mode: s3.async_fault_priv,
+                    });
+                }
+            }
+            lane += 1;
+        }
+
+        // 3. Forward buffered external execute / snoop / response / commit / squash edges to children.
+        // Note: all child callees are Layer-1 buffered, so calling them in #[once] is cycle-free.
+        if self.pending_snoop.valid() {
+            let pa = self.pending_snoop.peek();
+            let _ = self.c_rar_release.try_call(pa);
+            let _ = self.c_su_snoop.try_call(pa);
+        }
+        if self.pending_squash.valid() {
+            let sq = self.pending_squash.peek();
+            let _ = self.c_vlq_cancel.try_call(VlqCancelAfterReq {
+                tid: sq.tid,
+                boundary_rob_idx: sq.boundary_rob_idx,
+                boundary_pos: sq.lq_snap_pos,
+                include_inst: sq.include_inst,
+            });
+            let _ = self.c_vsq_cancel.try_call(VsqCancelAfterReq {
+                tid: sq.tid,
+                boundary_rob_idx: sq.boundary_rob_idx,
+                vsq_snap: sq.vsq_snap_pos,
+                include: sq.include_inst,
+            });
+            let _ = self.c_psq_redirect.try_call(PsqRedirectCleanReq {
+                tid: sq.tid,
+                vsq_snap_pos: sq.vsq_snap_pos,
+            });
+            let _ = self.c_rar_squash.try_call(RarSquashReq {
+                tid: sq.tid,
+                boundary_rob_idx: sq.boundary_rob_idx,
+                include_inst: sq.include_inst,
+            });
+            let _ = self.c_raw_squash.try_call(RawSquashReq {
+                tid: sq.tid,
+                boundary_rob_idx: sq.boundary_rob_idx,
+                include_inst: sq.include_inst,
+            });
+            let _ = self.c_lrq_squash.try_call(LrqSquashReq {
+                tid: sq.tid,
+                lq_snap: types::pure::age_key(sq.lq_snap_pos, self.lq_id_w),
+                include_inst: sq.include_inst,
+            });
+            let _ = self.c_mb_squash.try_call(MbSquashReq {
+                tid: sq.tid,
+                boundary_rob_idx: sq.boundary_rob_idx,
+                include_inst: sq.include_inst,
+            });
+            let _ = self.c_vlsq_squash.try_call(VecSquashReq {
+                tid: sq.tid,
+                boundary_rob_idx: sq.boundary_rob_idx,
+                include_inst: sq.include_inst,
+            });
+            let _ = self.c_ss_squash.try_call(SsSquashReq {
+                tid: sq.tid,
+                squashed_sq_idx: types::pure::age_key(sq.vsq_snap_pos, self.vsq_id_w),
+                include: sq.include_inst,
+            });
+            let _ = self.c_su_squash.try_call(StoreSquashReq {
+                tid: sq.tid,
+                boundary_rob_idx: sq.boundary_rob_idx,
+                include_inst: sq.include_inst,
+            });
+        }
+
+        // Forward child feedback notifications to their sibling targets.
+        for cw in self.fb_vsq_can_wb.iter() {
+            let mut pos = [0u64; 16];
+            let mut k = 0;
+            while k < cw.len && k < 16 {
+                pos[k] = cw.positions[k];
+                k += 1;
+            }
+            let _ = self.c_psq_can_wb.try_call(PsqSetCanWbReq {
+                tid: cw.tid,
+                len: cw.len,
+                positions: pos,
+            });
+        }
+        for fr in self.fb_vsq_free.iter() {
+            let mut k = 0;
+            while k < fr.len {
+                let it = fr.items[k];
+                let _ = self.c_ss_free.try_call(SsStoreKey {
+                    tid: it.tid,
+                    vsq_id: it.vsq_id,
+                });
+                let _ = self.c_psq_cancel_ret.try_call(PsqUopKey {
+                    tid: it.tid,
+                    vsq_pos: it.pos,
+                });
+                k += 1;
+            }
+        }
+        for dr in self.fb_psq_uop_drained.iter() {
+            let mut k = 0;
+            while k < dr.len {
+                let _ = self.c_vsq_drained.try_call(VsqEntryRef {
+                    tid: dr.items[k].tid,
+                    pos: dr.items[k].vsq_pos,
+                });
+                k += 1;
+            }
+        }
+        for p3 in self.fb_raw_p3.iter() {
+            let _ = self.c_psq_settle.try_call(PsqSettlePulsesIn {
+                sta_pulse: p3.settle_sta_pulse,
+                deferred_pulse: p3.settle_deferred_pulse,
+            });
+        }
+        for def in self.fb_psq_def_raw.iter() {
+            if def.valid {
+                let mut slots = [RAW_STORE_SLOT_EMPTY; P0_SLOTS];
+                slots[0] = RawStoreSlot {
+                    valid: true,
+                    tid: def.tid,
+                    rob_idx: 0,
+                    vsq_id: def.vsq_id,
+                    paddr: def.line_paddr,
+                    byte_present: def.byte_present,
+                    channel: RAW_CHAN_DEFERRED,
+                };
+                let _ = self.c_raw_wb.try_call(RawStoreWritebackReq {
+                    len: 1,
+                    stores: slots,
+                });
+            }
+        }
+        for rt in self.fb_psq_reissue_tlb.iter() {
+            if rt.valid {
+                let tag = types::pure::encode_req_tag(
+                    true,
+                    false,
+                    (rt.vsq_id as usize) & 1usize.wrapping_shl(self.req_tag_idx_w as u32).wrapping_sub(1),
+                    self.req_tag_idx_w,
+                );
+                let _ = self.c_dtlb_req.try_call(DtlbTranslateReq {
+                    tag,
+                    vaddr: rt.vaddr,
+                    tid: rt.tid,
+                    cmd: rt.cmd,
+                    tlb_hint: rt.tlb_hint,
+                    force_virt: rt.force_virt,
+                    is_sq: true,
+                });
+            }
+        }
+        for ri in self.fb_lrq_reissue.iter() {
+            let mut b = 0;
+            while b < LOAD_PORTS {
+                if ri.items[b].valid {
+                    let _ = self.c_lu_reissue.try_call(ri.items[b]);
+                }
+                b += 1;
+            }
+        }
+        for kl in self.fb_lrq_kill.iter() {
+            if kl.len > 0 {
+                let _ = self.c_lu_kill.try_call(*kl);
+            }
+        }
+        for fe in self.fb_lrq_fe.iter() {
+            let mut k = 0;
+            while k < fe.len {
+                let _ = self.c_vlq_fe.try_call(VlqEntryRef {
+                    tid: fe.items[k].tid,
+                    pos: fe.items[k].lq_pos,
+                });
+                k += 1;
+            }
+        }
+        for di in self.fb_mb_dst_init.iter() {
+            let mut k = 0;
+            while k < di.len {
+                let _ = self.c_vlq_dst_init.try_call(VlqEntryRef {
+                    tid: di.items[k].tid,
+                    pos: di.items[k].lq_pos,
+                });
+                k += 1;
+            }
+        }
+        for wk in self.fb_ss_wakeup.iter() {
+            let _ = self.c_lrq_mdp.try_call(*wk);
+        }
+        for tr in self.fb_dtlb_res.iter() {
+            if !tr.is_sq {
+                let _ = self.c_lu_tlb_res.try_call(*tr);
+                if !tr.miss {
+                    let mut items = [LRQ_TLB_WAKE_ITEM_EMPTY; DTLB_PORTS];
+                    items[0] = LrqTlbWakeItem {
+                        valid: true,
+                        tlb_hint: tr.tlb_hint,
+                        walk_fault: tr.fault,
+                    };
+                    let _ = self.c_lrq_tlb_wake.try_call(LrqTlbWakeReq { len: 1, items });
+                }
+            } else {
+                let _ = self.c_psq_tlb_resp.try_call(PsqTlbRespIn {
+                    tlb_hint: tr.tlb_hint,
+                    line_paddr: tr.paddr,
+                    memory_type: tr.memory_type,
+                    fault: tr.fault.fault_valid,
+                    nack: tr.miss,
+                });
+            }
+        }
+
+        // Forward external execute & D-Cache responses to LoadUnit / StoreUnit / PSQ.
+        for ex in self.pending_exec_load.iter() {
+            let _ = self.c_lu_exec.try_call(*ex);
+        }
+        if self.pending_exec_vec_load.valid() {
+            let v = self.pending_exec_vec_load.peek();
+            let _ = self.c_lu_exec_vec.try_call(v);
+            let _ = self.c_mb_ctx.try_call(MbExecContextReq {
+                tid: v.tid,
+                mb_index: v.mb_index,
+                vma_mask: v.vma_mask,
+                old_vd: v.old_vd,
+            });
+            let _ = self.c_vlsq_fl.try_call(VecFreeLoadReq {
+                tid: v.tid,
+                entry_id: v.lq_idx,
+                uop_idx: v.uop_idx,
+            });
+        }
+        for sta in self.pending_exec_sta.iter() {
+            let _ = self.c_su_sta.try_call(*sta);
+        }
+        if self.pending_exec_vec_sta.valid() {
+            let _ = self.c_su_sta_vec.try_call(self.pending_exec_vec_sta.peek());
+        }
+        for std in self.pending_exec_std.iter() {
+            let _ = self.c_su_std.try_call(*std);
+        }
+        for dlr in self.pending_dc_load_resp.iter() {
+            let _ = self.c_lu_dc_resp.try_call(*dlr);
+        }
+        for dsr in self.pending_dc_store_resp.iter() {
+            let _ = self.c_psq_dc_resp.try_call(*dsr);
+        }
+        for cl in self.pending_cmt_loads.iter() {
+            let _ = self.c_vlq_retire.try_call(VlqRetirePosReq {
+                tid: cl.tid,
+                youngest_seqnum: cl.youngest_seqnum,
+                retire_pos: cl.retire_pos,
+            });
+            let _ = self.c_lrq_cmt.try_call(LrqCommitRetireReq {
+                tid: cl.tid,
+                rob_idx: cl.rob_idx,
+                commit_priv: cl.commit_priv,
+            });
+        }
+        if self.pending_cmt_stores.valid() {
+            let cs = self.pending_cmt_stores.peek();
+            let _ = self.c_vsq_retire.try_call(VsqRetireWalkReq {
+                tid: cs.tid,
+                youngest_seqnum: cs.youngest_seqnum,
+                retire_pos: cs.retire_pos,
+                rob_head_len: cs.rob_head_len,
+                rob_heads: cs.rob_heads,
+                retire_ready_pos: self.state_vsq_enq_shadow[cs.tid],
+                resp_frontier_pos: self.state_vsq_enq_shadow[cs.tid],
+            });
+        }
+
+        // Forward buffered dispatch inserts to VLQ / VSQ / PSQ / StoreSet / MergeBuffer / VectorLSQ.
+        if !self.pending_ins_load.is_empty() {
+            let mut vlq_items = [VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS];
+            let mut tid0 = 0usize;
+            let mut cnt = 0usize;
+            for il in self.pending_ins_load.iter() {
+                tid0 = il.tid;
+                let mut fs_idx = VLQ_FS_IDX_INVALID;
+                if il.vec_uop.isvec {
+                    let mb_r = self.c_mb_alloc.call(MbAllocSlotReq {
+                        tid: il.tid,
+                        rob_idx: il.rob_idx,
+                        uop_idx: il.vec_uop.uop_idx,
+                        field_idx: il.vec_uop.field_idx,
+                        chunk_idx: il.vec_uop.chunk_idx,
+                        seqnum: il.seqnum,
+                        dest_vec_reg: il.vec_uop.dest_vec_reg,
+                        ns_ls_elem: il.vec_uop.ns_ls_elem,
+                        sew: il.vec_uop.sew,
+                        eew: il.vec_uop.eew,
+                        vma: il.vec_uop.vma,
+                        vta: il.vec_uop.vta,
+                        vl: il.vec_uop.vl,
+                        vstart: il.vec_uop.vstart,
+                        fof: il.vec_uop.fof,
+                        sext: il.vec_uop.sext,
+                        entry_id: il.vec_uop.entry_id,
+                        lq_pos: self.state_vlq_enq_shadow[il.tid] + (cnt as u64),
+                        fs_idx: MB_FS_IDX_NONE,
+                        sib_total: il.sib_total,
+                    });
+                    if mb_r.ok {
+                        fs_idx = mb_r.fs_idx;
+                    }
+                    let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
+                        tid: il.tid,
+                        rob_idx: il.rob_idx,
+                        pc: il.pc,
+                        is_load: true,
+                        cluster_id: il.cluster_id,
+                        iq_local_id: il.iq_local_id,
+                        uop: il.vec_uop,
+                        fs_idx,
+                    });
+                }
+                vlq_items[cnt] = VlqEnqItem {
+                    tid: il.tid,
+                    rob_idx: il.rob_idx,
+                    isvec: il.vec_uop.isvec,
+                    is_amo: il.is_atomic,
+                    fs_idx,
+                };
+                cnt += 1;
+            }
+            let _ = self.c_vlq_enq.try_call(VlqEnqAllocReq {
+                tid: tid0,
+                len: cnt,
+                items: vlq_items,
+            });
+        }
+
+        if !self.pending_ins_store.is_empty() {
+            let mut vsq_items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+            let mut ss_items = [SS_ALLOC_ITEM_EMPTY; STORE_INSERT_PORTS];
+            let mut resv_items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+            let mut tid0 = 0usize;
+            let mut cnt = 0usize;
+            let mut resv_cnt = 0usize;
+            let mut avail = self.c_psq_free_credits.call(());
+
+            for is in self.pending_ins_store.iter() {
+                tid0 = is.tid;
+                let pos = self.state_vsq_enq_shadow[is.tid] + (cnt as u64);
+                let vsq_id = types::pure::age_key(pos, self.vsq_id_w);
+                let ns_elem = if is.barrier && !is.is_release && !is.is_atomic && !is.is_cbo {
+                    0u8
+                } else if is.vec_uop.isvec {
+                    is.vec_uop.ns_ls_elem
+                } else {
+                    2u8
+                };
+                vsq_items[cnt] = VsqEnqItem {
+                    tid: is.tid,
+                    rob_idx: is.rob_idx,
+                    uop_idx: is.vec_uop.uop_idx,
+                    ns_ls_elem: ns_elem,
+                    barrier: is.barrier,
+                    is_fence: is.is_fence,
+                    amo_op: is.amo_op,
+                    amo_pair_lq_idx: is.amo_pair_lq_idx,
+                    force_virt: is.force_virt,
+                    chunk_idx: is.vec_uop.chunk_idx,
+                    sew: is.vec_uop.sew,
+                    ordered: is.vec_uop.ordered,
+                    dest_phys_reg: is.dest_phys_reg,
+                };
+                ss_items[cnt] = SsAllocItem {
+                    tid: is.tid,
+                    pc: is.pc,
+                    vsq_id,
+                    rob_idx: is.rob_idx,
+                    is_vector_uop: is.vec_uop.isvec,
+                };
+                let take = ns_elem as usize;
+                if take > 0
+                    && !self.has_parked_nsq_head(is.tid)
+                    && avail >= take
+                    && !self.has_global_credit_blocked_head(avail)
+                    && self.floor_reserve_ok(is.tid, avail - take)
+                {
+                    avail -= take;
+                    resv_items[resv_cnt] = PsqReserveItem {
+                        vsq_id,
+                        vsq_pos: pos,
+                        ns_ls_elem: ns_elem,
+                        ordered: is.vec_uop.ordered,
+                        barrier: is.barrier,
+                    };
+                    resv_cnt += 1;
+                }
+                if is.vec_uop.isvec {
+                    let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
+                        tid: is.tid,
+                        rob_idx: is.rob_idx,
+                        pc: is.pc,
+                        is_load: false,
+                        cluster_id: is.cluster_id,
+                        iq_local_id: is.iq_local_id,
+                        uop: is.vec_uop,
+                        fs_idx: VLSQ_FS_IDX_NONE,
+                    });
+                }
+                cnt += 1;
+            }
+            let _ = self.c_vsq_enq.try_call(VsqEnqAllocReq {
+                tid: tid0,
+                len: cnt,
+                items: vsq_items,
+            });
+            let _ = self.c_ss_alloc.try_call(SsAllocStoreReq {
+                tid: tid0,
+                len: cnt,
+                items: ss_items,
+            });
+            if resv_cnt > 0 {
+                let _ = self.c_psq_resv.try_call(PsqReserveCreditsReq {
+                    tid: tid0,
+                    len: resv_cnt,
+                    items: resv_items,
+                });
+            }
+        }
+
+        // Send W7 StoreSet training call (at most 1/cycle, alternating threads, Parent §3.5 rule 4).
+        let mut step = 1;
+        while step <= NT {
+            let t_cand = (self.state_train_turn + step) % NT;
+            if self.state_train_hold[t_cand].owed {
+                let th = self.state_train_hold[t_cand];
+                let _ = self.c_ss_viol.try_call(SsViolationReq {
+                    tid: t_cand,
+                    store_vsq_id: th.store_vsq_id,
+                    load_pc: th.load_pc,
+                });
+                break;
+            }
+            step += 1;
+        }
+
+        // Silence unused helper callers reserved for full core wiring.
+        let _ = (
+            self.c_vlq_rec.rdy(),
+            self.c_vlq_free.rdy(),
+            self.c_vsq_exec.rdy(),
+            self.c_vsq_free.rdy(),
+            self.c_ss_check.rdy(),
+            self.c_lrq_enq.rdy(),
+            self.c_psq_waddr.rdy(),
+            self.c_psq_wdata.rdy(),
+            self.c_mb_free.rdy(),
+            self.c_vlsq_sdd.rdy(),
+            self.c_dtlb_walk_done.rdy(),
+            self.c_lu_redir.rdy(),
+            self.c_su_amo.rdy(),
+            LRQ_ENQUEUE_ITEM_EMPTY,
+            VSQ_EXEC_ITEM_EMPTY,
+            VSQ_FAULT_NONE,
+            VEC_LSQ_UOP_EMPTY,
+            WD_FORM_CFLOW,
+            CMD_ST,
+            CMD_ATOM_W,
+            ASYNC_FAULT_NC_STORE_COMP,
+            MEM_TYPE_CACHEABLE,
+            VLENB,
+        );
+    }
+
+    // ---- COMMIT: update parent-owned state (NSQ, pending table, violation arbiter, shadows) ----
+
+    #[commit]
+    pub fn commit_state(&mut self) {
+        let vlq_pt = VLQ_SZ / NT;
+        let vsq_pt = VSQ_SZ / NT;
+
+        if self.boot {
+            let mut t = 0;
+            while t < NT {
+                self.state_free_lq[t] = vlq_pt;
+                self.state_free_sq[t] = vsq_pt;
+                t += 1;
+            }
+            self.state_free_credits_shadow = PSQ_SZ + ORB_SZ;
+            self.state_mb_free_shadow = 8;
+            self.boot = false;
+        }
+
+        // Clear 1-cycle recovery state (Parent §4.2: marks land in 1 pass, recovering clears next cycle).
+        let mut t_r = 0;
+        while t_r < NT {
+            self.state_recovery[t_r] = false;
+            self.state_redirect_active[t_r] = false;
+            t_r += 1;
+        }
+
+        // Drain external snoop counter.
+        if self.pending_snoop.try_consume().is_some() {
+            self.snoop_seen_count += 1;
+        }
+
+        // Drain violation acks (sticky+ack, Parent §3.5).
+        for tid in self.pending_viol_ack.drain() {
+            let mut h = self.state_violation_hold[tid];
+            if h.active {
+                if h.payload.kind == VIOL_RAW_NUKE {
+                    h.raw_pending = false;
+                } else if h.payload.kind == VIOL_RAR_FLUSH_AFTER {
+                    h.rar_pending = false;
+                }
+                h.active = false;
+                h.payload = PARENT_VIOLATION_EMPTY;
+                // Promote held RAW (priority) or RAR loser if present.
+                if h.raw_held.valid {
+                    h.active = true;
+                    h.payload = h.raw_held;
+                    h.raw_pending = true;
+                    h.raw_held = PARENT_VIOLATION_EMPTY;
+                } else if h.rar_held.valid {
+                    h.active = true;
+                    h.payload = h.rar_held;
+                    h.rar_pending = true;
+                    h.rar_held = PARENT_VIOLATION_EMPTY;
+                }
+                self.state_violation_hold[tid] = h;
+            }
+        }
+
+        // Advance W7 owed training turn if a training call was owed.
+        let mut step_tr = 1;
+        while step_tr <= NT {
+            let tc = (self.state_train_turn + step_tr) % NT;
+            if self.state_train_hold[tc].owed {
+                self.state_train_hold[tc] = TRAIN_HOLD_EMPTY;
+                self.state_train_turn = tc;
+                break;
+            }
+            step_tr += 1;
+        }
+
+        // Process squash: mark recovery, drop NSQ suffix (order 7b), clear pending table (order 7c).
+        if let Some(sq) = self.pending_squash.try_consume() {
+            self.state_recovery[sq.tid] = true;
+            self.state_redirect_active[sq.tid] = true;
+            self.state_redirect_rob_idx[sq.tid] = sq.boundary_rob_idx;
+            self.state_redirect_include[sq.tid] = sq.include_inst;
+
+            // Order 7b: NSQ suffix truncate.
+            let mut i = 0;
+            while i < VSQ_SZ {
+                if self.state_nsq[i].valid
+                    && self.state_nsq[i].tid == sq.tid
+                    && self.state_nsq[i].vsq_pos >= sq.vsq_snap_pos
+                {
+                    self.state_nsq[i] = NSQ_ENTRY_EMPTY;
+                }
+                i += 1;
+            }
+            // Order 7c: Pending table clear in one pass.
+            let mut j = 0;
+            while j < VLQ_SZ {
+                let rec = self.state_pending_lq[j];
+                if rec.valid && rec.tid == sq.tid {
+                    let killed = if sq.include_inst {
+                        types::pure::is_not_before(rec.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    } else {
+                        types::pure::is_after(rec.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    };
+                    if killed {
+                        self.state_pending_lq[j] = PENDING_LQ_EMPTY;
+                    }
+                }
+                j += 1;
+            }
+        }
+
+        // Process RAW P3 nuke feedback into per-thread violation arbiter (Parent §3.5).
+        for p3 in self.fb_raw_p3.drain() {
+            let mut t = 0;
+            while t < NT {
+                let nk = p3.nuke[t];
+                if nk.valid {
+                    let sig = ParentViolationSignal {
+                        valid: true,
+                        tid: t,
+                        kind: VIOL_RAW_NUKE,
+                        load_rob_idx: nk.load_rob_idx,
+                        load_sre_id: nk.load_sre_id,
+                        load_pc: nk.load_pc,
+                        include_anchor: true,
+                    };
+                    let mut h = self.state_violation_hold[t];
+                    if !h.active {
+                        h.active = true;
+                        h.payload = sig;
+                        h.raw_pending = true;
+                        self.state_train_hold[t] = TrainHold {
+                            owed: true,
+                            store_vsq_id: nk.store_vsq_id,
+                            load_pc: nk.load_pc,
+                        };
+                    } else if h.payload.kind == VIOL_RAW_NUKE {
+                        // Drop if covered (pending anchor older-or-equal), else hold oldest-wins.
+                        let covered = !types::pure::is_before(
+                            nk.load_rob_idx,
+                            h.payload.load_rob_idx,
+                            self.rob_id_w,
+                        );
+                        if !covered
+                            && (!h.raw_held.valid
+                                || types::pure::is_before(
+                                    nk.load_rob_idx,
+                                    h.raw_held.load_rob_idx,
+                                    self.rob_id_w,
+                                ))
+                        {
+                            h.raw_held = sig;
+                        }
+                    } else {
+                        // RAW beats RAR: preempt RAR into rar_held (never dropped!).
+                        h.rar_held = h.payload;
+                        h.payload = sig;
+                        h.raw_pending = true;
+                    }
+                    self.state_violation_hold[t] = h;
+                }
+                t += 1;
+            }
+        }
+
+        // Process LRQ breaker feedback (exempt from violation class-pending & non-training, §3.5 rule 6).
+        for br in self.fb_lrq_breaker.drain() {
+            if br.valid {
+                self.state_violation_hold[br.tid].active = true;
+                self.state_violation_hold[br.tid].payload = ParentViolationSignal {
+                    valid: true,
+                    tid: br.tid,
+                    kind: VIOL_BREAKER,
+                    load_rob_idx: br.rob_idx,
+                    load_sre_id: br.sre_id,
+                    load_pc: 0,
+                    include_anchor: true,
+                };
+            }
+        }
+
+        // Stage PSQ drain PA, async fault, and MergeBuffer outputs.
+        for dp in self.fb_psq_drain.drain() {
+            if dp.valid {
+                self.staged_store_pa = dp;
+            }
+        }
+        for af in self.fb_psq_afault.drain() {
+            if af.valid {
+                self.staged_async_fault = af;
+            }
+        }
+        for mc in self.fb_mb_create.drain() {
+            if mc.valid {
+                self.staged_vec_resp = mc;
+            }
+        }
+        for mv in self.fb_mb_vrf.drain() {
+            if mv.len > 0 {
+                self.staged_vrf_write = mv;
+            }
+        }
+
+        // Drain remaining feedback queues.
+        for _ in self.fb_vsq_can_wb.drain() {}
+        for _ in self.fb_vsq_redirect.drain() {}
+        for _ in self.fb_vsq_free.drain() {}
+        for _ in self.fb_lrq_reissue.drain() {}
+        for _ in self.fb_lrq_kill.drain() {}
+        for _ in self.fb_lrq_fe.drain() {}
+        for _ in self.fb_psq_uop_drained.drain() {}
+        for _ in self.fb_psq_reissue_tlb.drain() {}
+        for _ in self.fb_psq_def_raw.drain() {}
+        for _ in self.fb_psq_ncsc.drain() {}
+        for _ in self.fb_mb_dst_init.drain() {}
+        for _ in self.fb_mb_drop.drain() {}
+        for _ in self.fb_ss_wakeup.drain() {}
+        for _ in self.fb_dtlb_res.drain() {}
+
+        // Advance shadow enqueue pointers & latch pending_lq / NSQ holders from accepted inserts.
+        for il in self.pending_ins_load.drain() {
+            let pos = self.state_vlq_enq_shadow[il.tid];
+            let lq_idx = types::pure::age_key(pos, self.lq_id_w);
+            let slot = il.tid * vlq_pt + ((pos as usize) % vlq_pt);
+            self.state_pending_lq[slot] = PendingLqRecord {
+                valid: true,
+                tid: il.tid,
+                lq_idx,
+                lq_pos: pos,
+                rob_idx: il.rob_idx,
+                uop_idx: il.vec_uop.uop_idx,
+                sq_snap: types::pure::age_key(self.state_vsq_enq_shadow[il.tid], self.vsq_id_w),
+                ss_dep_valid: false,
+                ss_dep_sq_idx: 0,
+                ss_dep_strict: false,
+                aq_class: il.is_atomic || il.is_acquire,
+                strictly_ordered: il.strictly_ordered,
+                pc: il.pc,
+                is_vector_uop: il.vec_uop.isvec,
+                amo_sq_phys_idx: il.amo_sq_phys_idx,
+                mb_index: 0,
+                amo_std_done: false,
+                force_virt: il.force_virt,
+            };
+            self.state_vlq_enq_shadow[il.tid] = pos + 1;
+        }
+
+        for is in self.pending_ins_store.drain() {
+            let pos = self.state_vsq_enq_shadow[is.tid];
+            let vsq_id = types::pure::age_key(pos, self.vsq_id_w);
+            let ns_elem = if is.barrier && !is.is_release && !is.is_atomic && !is.is_cbo {
+                0u8
+            } else if is.vec_uop.isvec {
+                is.vec_uop.ns_ls_elem
+            } else {
+                2u8
+            };
+            if ns_elem > 0 {
+                let slot = is.tid * vsq_pt + ((pos as usize) % vsq_pt);
+                let parked = self.has_parked_nsq_head(is.tid)
+                    || self.state_free_credits_shadow < (ns_elem as usize);
+                self.state_nsq[slot] = NsqEntry {
+                    valid: true,
+                    parked,
+                    tid: is.tid,
+                    vsq_id,
+                    vsq_pos: pos,
+                    rob_idx: is.rob_idx,
+                    ns_ls_elem: ns_elem,
+                    ordered: is.vec_uop.ordered,
+                    barrier: is.barrier,
+                };
+            }
+            self.state_vsq_enq_shadow[is.tid] = pos + 1;
+        }
+
+        // Drain remaining external buffers.
+        for _ in self.pending_exec_load.drain() {}
+        let _ = self.pending_exec_vec_load.try_consume();
+        for _ in self.pending_exec_sta.drain() {}
+        let _ = self.pending_exec_vec_sta.try_consume();
+        for _ in self.pending_exec_std.drain() {}
+        for _ in self.pending_cmt_loads.drain() {}
+        let _ = self.pending_cmt_stores.try_consume();
+        for _ in self.pending_non_spec.drain() {}
+        for tid in self.pending_tlbi.drain() {
+            self.tlbi_pending[tid] = true;
+            self.tlbi_sync_comp_out[tid] = true;
+        }
+        for _ in self.pending_dc_load_resp.drain() {}
+        for _ in self.pending_dc_store_resp.drain() {}
+    }
+}
+
+/// Complete 13-component LSQv2 subsystem composition handle.
+pub struct LsqV2Subsystem<
+    const VLQ_SZ: usize = 24,
+    const VSQ_SZ: usize = 32,
+    const PSQ_SZ: usize = 16,
+    const ORB_SZ: usize = 8,
+    const LRQ_SZ: usize = 24,
+    const RAR_SZ: usize = 24,
+    const RAW_SZ: usize = 12,
+    const MB_SZ: usize = 8,
+    const TRACK_CAP: usize = 56,
+    const NT: usize = 1,
+> {
+    pub parent: CompHandle<LsqV2ParentCL<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>>,
+    pub vlq: CompHandle<VirtualLoadQueueCL<VLQ_SZ, NT>>,
+    pub vsq: CompHandle<VirtualStoreQueueCL<VSQ_SZ, NT>>,
+    pub store_set: CompHandle<StoreSetV2CL<VSQ_SZ, NT>>,
+    pub rar: CompHandle<LoadQueueRarCL<RAR_SZ, NT>>,
+    pub raw: CompHandle<LoadQueueRawCL<RAW_SZ, NT>>,
+    pub lrq: CompHandle<LoadQueueReplayCL<LRQ_SZ, NT>>,
+    pub psq: CompHandle<PhysicalStoreQueueCL<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>>,
+    pub merge_buffer: CompHandle<MergeBufferCL<MB_SZ, VLQ_SZ, NT>>,
+    pub vector_lsq: CompHandle<VectorLsqCL<TRACK_CAP, NT>>,
+    pub dtlb_probe: CompHandle<DtlbProbeV2CL<NT>>,
+    pub load_unit: CompHandle<LoadUnitCL<NT>>,
+    pub store_unit: CompHandle<StoreUnitCL<NT>>,
+}
+
+/// Minimal parity tier (`MinimalLsqV2Config`, Block §2.4).
+pub type LsqV2Minimal = LsqV2Subsystem<24, 32, 16, 8, 24, 24, 12, 8, 56, 1>;
+/// Full VLEN=128 Parity tier (Block §2.2).
+pub type LsqV2Parity = LsqV2Subsystem<120, 128, 64, 16, 120, 96, 56, 16, 248, 1>;
+/// Multi-thread `NT = 2` Parity tier (Block §2.4a).
+pub type LsqV2Parity2T = LsqV2Subsystem<120, 128, 64, 16, 120, 96, 56, 16, 248, 2>;
+
+impl<
+        const VLQ_SZ: usize,
+        const VSQ_SZ: usize,
+        const PSQ_SZ: usize,
+        const ORB_SZ: usize,
+        const LRQ_SZ: usize,
+        const RAR_SZ: usize,
+        const RAW_SZ: usize,
+        const MB_SZ: usize,
+        const TRACK_CAP: usize,
+        const NT: usize,
+    >
+    LsqV2Subsystem<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, LRQ_SZ, RAR_SZ, RAW_SZ, MB_SZ, TRACK_CAP, NT>
+{
+    pub fn build(sim: &mut Sim, prefix: &str, rob_id_w: u32, pma_table: PmaTable) -> Self {
+        let vlq_pt = VLQ_SZ / NT;
+        let vsq_pt = VSQ_SZ / NT;
+        let lq_id_w = (crate::cl::lsq_v2::config::ceil_log2(vlq_pt) + 2) as u32;
+        let vsq_id_w = (crate::cl::lsq_v2::config::ceil_log2(vsq_pt) + 2) as u32;
+        let max_pt = if vlq_pt > vsq_pt { vlq_pt } else { vsq_pt };
+        let req_tag_idx_w = crate::cl::lsq_v2::config::ceil_log2(max_pt);
+
+        type ParT<const VLQ: usize, const VSQ: usize, const PSQ: usize, const ORB: usize, const N: usize> =
+            LsqV2ParentCL<VLQ, VSQ, PSQ, ORB, N>;
+
+        let parent = sim.add_named(
+            &format!("{prefix}.parent"),
+            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::construct(
+                lq_id_w,
+                vsq_id_w,
+                rob_id_w,
+                req_tag_idx_w,
+            ),
+        );
+        let vlq = sim.add_named(&format!("{prefix}.vlq"), VirtualLoadQueueCL::<VLQ_SZ, NT>::construct());
+        let vsq = sim.add_named(&format!("{prefix}.vsq"), VirtualStoreQueueCL::<VSQ_SZ, NT>::construct());
+        let store_set = sim.add_named(
+            &format!("{prefix}.store_set"),
+            StoreSetV2CL::<VSQ_SZ, NT>::construct_default(),
+        );
+        let rar = sim.add_named(
+            &format!("{prefix}.rar"),
+            LoadQueueRarCL::<RAR_SZ, NT>::construct(lq_id_w, rob_id_w, true),
+        );
+        let raw = sim.add_named(
+            &format!("{prefix}.raw"),
+            LoadQueueRawCL::<RAW_SZ, NT>::construct(vsq_id_w, rob_id_w),
+        );
+        let lrq = sim.add_named(
+            &format!("{prefix}.lrq"),
+            LoadQueueReplayCL::<LRQ_SZ, NT>::construct(lq_id_w, vsq_id_w),
+        );
+        let psq = sim.add_named(
+            &format!("{prefix}.psq"),
+            PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::construct(vsq_id_w),
+        );
+        let merge_buffer = sim.add_named(
+            &format!("{prefix}.merge_buffer"),
+            MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::construct(rob_id_w, lq_id_w),
+        );
+        let vector_lsq = sim.add_named(
+            &format!("{prefix}.vector_lsq"),
+            VectorLsqCL::<TRACK_CAP, NT>::construct(rob_id_w),
+        );
+        let dtlb_probe = sim.add_named(
+            &format!("{prefix}.dtlb_probe"),
+            DtlbProbeV2CL::<NT>::construct(pma_table),
+        );
+        let load_unit = sim.add_named(
+            &format!("{prefix}.load_unit"),
+            LoadUnitCL::<NT>::construct(rob_id_w),
+        );
+        let store_unit = sim.add_named(
+            &format!("{prefix}.store_unit"),
+            StoreUnitCL::<NT>::construct_default(rob_id_w),
+        );
+
+        // Bind Parent -> Child callers.
+        {
+            let mut p = parent.borrow_mut();
+            bind(&mut p.c_vlq_enq, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::enq_alloc_ref());
+            bind(&mut p.c_vlq_mark, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::mark_committed_ref());
+            bind(&mut p.c_vlq_cancel, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::cancel_after_ref());
+            bind(&mut p.c_vlq_retire, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::pop_by_retire_pos_ref());
+            bind(&mut p.c_vlq_fe, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::deliver_lq_free_edge_ref());
+            bind(&mut p.c_vlq_dst_init, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::dst_initialised_set_ref());
+            bind(&mut p.c_vlq_rec, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::set_recovering_ref());
+            bind(&mut p.c_vlq_free, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::free_count_ref());
+
+            bind(&mut p.c_vsq_enq, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::enq_alloc_ref());
+            bind(&mut p.c_vsq_retire, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::retire_walk_ref());
+            bind(&mut p.c_vsq_cancel, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::cancel_after_ref());
+            bind(&mut p.c_vsq_exec, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_executed_ref());
+            bind(&mut p.c_vsq_drained, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::uop_drained_ref());
+            bind(&mut p.c_vsq_free, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::vsq_free_ref());
+
+            bind(&mut p.c_ss_check, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::check_inst_ref());
+            bind(&mut p.c_ss_alloc, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::alloc_store_ref());
+            bind(&mut p.c_ss_viol, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::violation_ref());
+            bind(&mut p.c_ss_squash, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::squash_ref());
+            bind(&mut p.c_ss_free, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::free_store_ref());
+
+            bind(&mut p.c_rar_release, &rar, LoadQueueRarCL::<RAR_SZ, NT>::release_ref());
+            bind(&mut p.c_rar_squash, &rar, LoadQueueRarCL::<RAR_SZ, NT>::squash_cancel_ref());
+            bind(&mut p.c_raw_wb, &raw, LoadQueueRawCL::<RAW_SZ, NT>::store_addr_writeback_ref());
+            bind(&mut p.c_raw_squash, &raw, LoadQueueRawCL::<RAW_SZ, NT>::squash_cancel_ref());
+
+            bind(&mut p.c_lrq_enq, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::enqueue_ref());
+            bind(&mut p.c_lrq_squash, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::squash_cancel_ref());
+            bind(&mut p.c_lrq_mdp, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::mdp_wakeup_ref());
+            bind(&mut p.c_lrq_tlb_wake, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_wake_pulse_ref());
+            bind(&mut p.c_lrq_cmt, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::mark_committed_retire_ref());
+
+            bind(&mut p.c_psq_resv, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::reserve_credits_ref());
+            bind(&mut p.c_psq_waddr, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_addr_ref());
+            bind(&mut p.c_psq_wdata, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_data_ref());
+            bind(&mut p.c_psq_can_wb, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::set_can_wb_ref());
+            bind(&mut p.c_psq_redirect, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::redirect_clean_ref());
+            bind(&mut p.c_psq_cancel_ret, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::cancel_return_ref());
+            bind(&mut p.c_psq_dc_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::dcache_store_resp_ref());
+            bind(&mut p.c_psq_tlb_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::tlb_resp_ref());
+            bind(&mut p.c_psq_settle, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::settle_pulses_ref());
+            bind(&mut p.c_psq_free_credits, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::free_credits_read_ref());
+
+            bind(&mut p.c_mb_alloc, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::alloc_slot_ref());
+            bind(&mut p.c_mb_ctx, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::vec_exec_context_ref());
+            bind(&mut p.c_mb_beat, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_beat_ref());
+            bind(&mut p.c_mb_fault, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_fault_ref());
+            bind(&mut p.c_mb_squash, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::squash_ref());
+            bind(&mut p.c_mb_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::mb_free_count_ref());
+
+            bind(&mut p.c_vlsq_acc, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::accept_vec_uop_ref());
+            bind(&mut p.c_vlsq_fl, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::free_load_on_exec_ref());
+            bind(&mut p.c_vlsq_sdd, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::set_store_delivery_done_ref());
+            bind(&mut p.c_vlsq_squash, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::squash_ref());
+
+            bind(&mut p.c_dtlb_req, &dtlb_probe, DtlbProbeV2CL::<NT>::translate_req_ref());
+            bind(&mut p.c_dtlb_walk_done, &dtlb_probe, DtlbProbeV2CL::<NT>::tlb_walk_done_ref());
+
+            bind(&mut p.c_lu_exec, &load_unit, LoadUnitCL::<NT>::execute_load_ref());
+            bind(&mut p.c_lu_exec_vec, &load_unit, LoadUnitCL::<NT>::execute_vec_load_ref());
+            bind(&mut p.c_lu_reissue, &load_unit, LoadUnitCL::<NT>::lrq_reissue_ref());
+            bind(&mut p.c_lu_tlb_res, &load_unit, LoadUnitCL::<NT>::deliver_tlb_result_ref());
+            bind(&mut p.c_lu_dc_resp, &load_unit, LoadUnitCL::<NT>::deliver_dcache_resp_ref());
+            bind(&mut p.c_lu_redir, &load_unit, LoadUnitCL::<NT>::set_redirect_filter_ref());
+            bind(&mut p.c_lu_kill, &load_unit, LoadUnitCL::<NT>::kill_cflow_ref());
+            bind(&mut p.c_lu_s3_out, &load_unit, LoadUnitCL::<NT>::read_s3_out_ref());
+            bind(&mut p.c_lu_pa_out, &load_unit, LoadUnitCL::<NT>::read_pa_req_out_ref());
+            bind(&mut p.c_lu_s0_tlb, &load_unit, LoadUnitCL::<NT>::peek_s0_translate_req_ref());
+
+            bind(&mut p.c_su_sta, &store_unit, StoreUnitCL::<NT>::execute_store_addr_ref());
+            bind(&mut p.c_su_sta_vec, &store_unit, StoreUnitCL::<NT>::execute_vec_store_ref());
+            bind(&mut p.c_su_std, &store_unit, StoreUnitCL::<NT>::execute_store_data_ref());
+            bind(&mut p.c_su_set_rsv, &store_unit, StoreUnitCL::<NT>::set_reservation_ref());
+            bind(&mut p.c_su_snoop, &store_unit, StoreUnitCL::<NT>::snoop_inv_ref());
+            bind(&mut p.c_su_amo, &store_unit, StoreUnitCL::<NT>::amo_old_value_ref());
+            bind(&mut p.c_su_squash, &store_unit, StoreUnitCL::<NT>::squash_ref());
+        }
+
+        // Bind Child -> Parent feedback callers (all buffered on Parent -> zero §5 cycles).
+        {
+            let mut v = vsq.borrow_mut();
+            bind(&mut v.out_set_can_wb, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_can_wb_ref());
+            bind(&mut v.out_redirect_clean, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_redirect_ref());
+            bind(&mut v.out_free_notify, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_free_ref());
+        }
+        bind(&mut store_set.borrow_mut().out_mdp_wakeup, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_ss_wakeup_ref());
+        bind(&mut raw.borrow_mut().out_p3, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_raw_p3_ref());
+        {
+            let mut l = lrq.borrow_mut();
+            bind(&mut l.out_reissue, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_reissue_ref());
+            bind(&mut l.out_kill_cflow, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_kill_ref());
+            bind(&mut l.out_breaker, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_breaker_ref());
+            bind(&mut l.out_free_edge, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_fe_ref());
+        }
+        {
+            let mut p = psq.borrow_mut();
+            bind(&mut p.out_drain_pa, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_drain_ref());
+            bind(&mut p.out_uop_drained, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_uop_drained_ref());
+            bind(&mut p.out_reissue_tlb, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_reissue_tlb_ref());
+            bind(&mut p.out_deferred_raw, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_def_raw_ref());
+            bind(&mut p.out_async_fault, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_afault_ref());
+            bind(&mut p.out_nc_sc_verdict, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_ncsc_ref());
+        }
+        {
+            let mut m = merge_buffer.borrow_mut();
+            bind(&mut m.out_vrf_write, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_vrf_ref());
+            bind(&mut m.out_create_vec_load, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_create_ref());
+            bind(&mut m.out_dst_init, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_dst_init_ref());
+            bind(&mut m.out_drop_name, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_drop_ref());
+        }
+        bind(
+            &mut dtlb_probe.borrow_mut().out_translate_result,
+            &parent,
+            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_dtlb_res_ref(),
+        );
+
+        Self {
+            parent,
+            vlq,
+            vsq,
+            store_set,
+            rar,
+            raw,
+            lrq,
+            psq,
+            merge_buffer,
+            vector_lsq,
+            dtlb_probe,
+            load_unit,
+            store_unit,
+        }
+    }
+}

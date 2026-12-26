@@ -1,0 +1,605 @@
+//! LSQv2_VirtualLoadQueue (VLQ) — per-uop load program-order ledger
+//! (`docs/spec/block/LSQv2_VirtualLoadQueue_SubBlock_Spec.md`).
+//!
+//! Static partitioning: `VLQ_SZ` total entries partitioned into `NT` partitions
+//! of `VLQ_SZ / NT` entries each. `enq_ptr` and `deq_ptr` are monotone extended
+//! counters; physical slot is `ptr % (VLQ_SZ / NT)` and the exported `lq_idx` /
+//! `ld_wb_ptr` age key is `ptr mod 2^LQIdW`.
+
+use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, VLOAD_PORTS};
+use crate::cl::lsq_v2::types;
+use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+
+pub const VLQ_MARK_MAX: usize = LOAD_PORTS + VLOAD_PORTS; // 4
+pub const VLQ_FS_IDX_INVALID: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqEntry {
+    pub allocated: bool,
+    pub rob_idx: u32,
+    pub isvec: bool,
+    pub fs_idx: u32,
+    pub amo_hold: bool,
+    /// Executed and result valid (VLQ §0: "committed" == completed).
+    pub committed: bool,
+    pub dst_initialised: bool,
+    pub retired: bool,
+    /// True once LRQ §3.5 delivers `lq_free_edge(lq_idx)` for this occupancy.
+    pub echo_released: bool,
+    /// True if a fault-completed or commit-gated entry must wait for echo/commit.
+    pub fault_echo_hold: bool,
+    pub commit_gated: bool,
+    pub debug_paddr: u64,
+}
+
+pub const VLQ_ENTRY_EMPTY: VlqEntry = VlqEntry {
+    allocated: false,
+    rob_idx: 0,
+    isvec: false,
+    fs_idx: VLQ_FS_IDX_INVALID,
+    amo_hold: false,
+    committed: false,
+    dst_initialised: false,
+    retired: false,
+    echo_released: false,
+    fault_echo_hold: false,
+    commit_gated: false,
+    debug_paddr: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqEnqItem {
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub isvec: bool,
+    pub is_amo: bool,
+    pub fs_idx: u32,
+}
+
+pub const VLQ_ENQ_ITEM_EMPTY: VlqEnqItem = VlqEnqItem {
+    tid: 0,
+    rob_idx: 0,
+    isvec: false,
+    is_amo: false,
+    fs_idx: VLQ_FS_IDX_INVALID,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqEnqAllocReq {
+    pub tid: usize,
+    pub len: usize,
+    pub items: [VlqEnqItem; LOAD_INSERT_PORTS],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqEnqAllocResp {
+    pub accepted: bool,
+    pub len: usize,
+    /// Extended `LQIdW` age keys for each allocated uop.
+    pub lq_ids: [u32; LOAD_INSERT_PORTS],
+    /// Monotone extended positions (for ROB `lq_snap` capture / diagnostics).
+    pub positions: [u64; LOAD_INSERT_PORTS],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqMarkItem {
+    pub tid: usize,
+    pub pos: u64,
+    pub rob_idx: u32,
+    pub fault_echo_hold: bool,
+    pub debug_paddr: u64,
+}
+
+pub const VLQ_MARK_ITEM_EMPTY: VlqMarkItem = VlqMarkItem {
+    tid: 0,
+    pos: 0,
+    rob_idx: 0,
+    fault_echo_hold: false,
+    debug_paddr: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqMarkCommittedReq {
+    pub tid: usize,
+    pub len: usize,
+    pub marks: [VlqMarkItem; VLQ_MARK_MAX],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqEntryRef {
+    pub tid: usize,
+    pub pos: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqCancelAfterReq {
+    pub tid: usize,
+    pub boundary_rob_idx: u32,
+    /// Emitted range start `lq_snap` (monotone extended position).
+    pub boundary_pos: u64,
+    pub include_inst: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqRetirePosReq {
+    pub tid: usize,
+    pub youngest_seqnum: u64,
+    pub retire_pos: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqRecoveringReq {
+    pub tid: usize,
+    pub recovering: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqCommitGatedReq {
+    pub tid: usize,
+    pub pos: u64,
+    pub gated: bool,
+}
+
+/// VLQ_SZ total entries, statically partitioned across NT enabled threads.
+#[cl_component]
+pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
+    #[state(default = [VLQ_ENTRY_EMPTY; VLQ_SZ])]
+    pub entries: [VlqEntry; VLQ_SZ],
+    #[state(default = [0; NT])]
+    pub enq_ptr: [u64; NT],
+    #[state(default = [0; NT])]
+    pub deq_ptr: [u64; NT],
+    #[state(default = [-1; NT])]
+    pub retire_pos: [i64; NT],
+    #[state(default = [0; NT])]
+    pub free_count_reg: [usize; NT],
+    #[state(default = [false; NT])]
+    pub recovering: [bool; NT],
+    #[state(default = true)]
+    boot: bool,
+
+    // Observability counters (VLQ §3.6).
+    #[state(default = [0; NT])]
+    pub deq_per_cycle: [usize; NT],
+    #[state(default = [0; NT])]
+    pub enq_per_cycle: [usize; NT],
+    #[state(default = [0; NT])]
+    pub cancel_count_total: [u64; NT],
+    #[state(default = [0; NT])]
+    pub cancel_dropped_marks: [u64; NT],
+
+    #[pending]
+    pending_enq: Pending<VlqEnqAllocReq>,
+    #[pending]
+    pending_mark: Pending<VlqMarkCommittedReq>,
+    #[pending]
+    pending_dst_init: PendingBatch<VlqEntryRef, 4>,
+    #[pending]
+    pending_cancel: Pending<VlqCancelAfterReq>,
+    #[pending]
+    pending_amo_rel: PendingBatch<VlqEntryRef, 4>,
+    #[pending]
+    pending_free_edge: PendingBatch<VlqEntryRef, 16>,
+    #[pending]
+    pending_retire: Pending<VlqRetirePosReq>,
+    #[pending]
+    pending_recovering: PendingBatch<VlqRecoveringReq, 4>,
+    #[pending]
+    pending_commit_gated: PendingBatch<VlqCommitGatedReq, 4>,
+}
+
+impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
+    pub fn construct() -> Self {
+        assert!(NT >= 1 && NT.is_power_of_two(), "VLQ: NT must be power of two");
+        assert!(
+            VLQ_SZ % NT == 0 && VLQ_SZ >= NT,
+            "VLQ: VLQ_SZ ({VLQ_SZ}) must divide evenly by NT ({NT})"
+        );
+        let mut s = Self::cl_new();
+        let pt = VLQ_SZ / NT;
+        let mut t = 0;
+        while t < NT {
+            s.free_count_reg[t] = pt;
+            t += 1;
+        }
+        s.boot = false;
+        s
+    }
+}
+
+#[cl_impl]
+impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
+    fn pt(&self) -> usize {
+        VLQ_SZ / NT
+    }
+
+    fn lq_id_w(&self) -> u32 {
+        (types::pure::ceil_log2(VLQ_SZ / NT) + 2) as u32
+    }
+
+    fn slot_idx(&self, tid: usize, pos: u64) -> usize {
+        let pt = self.pt();
+        tid * pt + ((pos as usize) % pt)
+    }
+
+    fn cur_free_reg(&self, tid: usize) -> usize {
+        if self.boot {
+            self.pt()
+        } else {
+            self.free_count_reg[tid]
+        }
+    }
+
+    // ---- CalleeIfcCL (VLQ §1.1) ----
+
+    #[callee]
+    pub fn enq_alloc(&mut self, req: VlqEnqAllocReq) -> VlqEnqAllocResp {
+        assert!(req.tid < NT, "VLQ::enq_alloc tid out of range");
+        assert!(
+            req.len <= LOAD_INSERT_PORTS,
+            "VLQ::enq_alloc len exceeds LOAD_INSERT_PORTS"
+        );
+        let free_reg = self.cur_free_reg(req.tid);
+        if self.recovering[req.tid] || free_reg < req.len {
+            return VlqEnqAllocResp {
+                accepted: false,
+                len: 0,
+                lq_ids: [0; LOAD_INSERT_PORTS],
+                positions: [0; LOAD_INSERT_PORTS],
+            };
+        }
+        let mut resp = VlqEnqAllocResp {
+            accepted: true,
+            len: req.len,
+            lq_ids: [0; LOAD_INSERT_PORTS],
+            positions: [0; LOAD_INSERT_PORTS],
+        };
+        let base_pos = self.enq_ptr[req.tid];
+        let w = self.lq_id_w();
+        let mut i = 0;
+        while i < req.len {
+            assert!(
+                req.items[i].tid == req.tid,
+                "VLQ::enq_alloc element.tid != req.tid"
+            );
+            let p = base_pos + i as u64;
+            resp.positions[i] = p;
+            resp.lq_ids[i] = types::pure::age_key(p, w);
+            i += 1;
+        }
+        if req.len > 0 {
+            self.pending_enq.set(req);
+        }
+        resp
+    }
+
+    #[callee]
+    pub fn mark_committed(&mut self, req: VlqMarkCommittedReq) {
+        assert!(req.tid < NT, "VLQ::mark_committed tid out of range");
+        assert!(req.len <= VLQ_MARK_MAX, "VLQ::mark_committed len overflow");
+        self.pending_mark.set(req);
+    }
+
+    #[callee]
+    pub fn dst_initialised_set(&mut self, req: VlqEntryRef) {
+        assert!(req.tid < NT, "VLQ::dst_initialised_set tid out of range");
+        self.pending_dst_init.push(req);
+    }
+
+    #[callee]
+    pub fn cancel_after(&mut self, req: VlqCancelAfterReq) {
+        assert!(req.tid < NT, "VLQ::cancel_after tid out of range");
+        self.pending_cancel.set(req);
+    }
+
+    #[callee]
+    pub fn release_amo_hold(&mut self, req: VlqEntryRef) {
+        assert!(req.tid < NT, "VLQ::release_amo_hold tid out of range");
+        self.pending_amo_rel.push(req);
+    }
+
+    #[callee]
+    pub fn deliver_lq_free_edge(&mut self, req: VlqEntryRef) {
+        assert!(req.tid < NT, "VLQ::deliver_lq_free_edge tid out of range");
+        self.pending_free_edge.push(req);
+    }
+
+    #[callee]
+    pub fn pop_by_retire_pos(&mut self, req: VlqRetirePosReq) {
+        assert!(req.tid < NT, "VLQ::pop_by_retire_pos tid out of range");
+        self.pending_retire.set(req);
+    }
+
+    #[callee]
+    pub fn set_recovering(&mut self, req: VlqRecoveringReq) {
+        assert!(req.tid < NT, "VLQ::set_recovering tid out of range");
+        self.pending_recovering.push(req);
+    }
+
+    #[callee]
+    pub fn set_commit_gated(&mut self, req: VlqCommitGatedReq) {
+        assert!(req.tid < NT, "VLQ::set_commit_gated tid out of range");
+        self.pending_commit_gated.push(req);
+    }
+
+    // ---- Combinational reads (VLQ §1.2) ----
+
+    #[callee]
+    pub fn ld_wb_ptr(&self, tid: usize) -> u32 {
+        assert!(tid < NT, "VLQ::ld_wb_ptr tid out of range");
+        types::pure::age_key(self.deq_ptr[tid], self.lq_id_w())
+    }
+
+    #[callee]
+    pub fn ld_wb_pos(&self, tid: usize) -> u64 {
+        assert!(tid < NT, "VLQ::ld_wb_pos tid out of range");
+        self.deq_ptr[tid]
+    }
+
+    #[callee]
+    pub fn enq_pos(&self, tid: usize) -> u64 {
+        assert!(tid < NT, "VLQ::enq_pos tid out of range");
+        self.enq_ptr[tid]
+    }
+
+    #[callee]
+    pub fn entry_allocated(&self, req: VlqEntryRef) -> bool {
+        assert!(req.tid < NT, "VLQ::entry_allocated tid out of range");
+        if req.pos < self.deq_ptr[req.tid] || req.pos >= self.enq_ptr[req.tid] {
+            return false;
+        }
+        let idx = self.slot_idx(req.tid, req.pos);
+        self.entries[idx].allocated
+    }
+
+    #[callee]
+    pub fn free_count(&self, tid: usize) -> usize {
+        assert!(tid < NT, "VLQ::free_count tid out of range");
+        let valid = (self.enq_ptr[tid] - self.deq_ptr[tid]) as usize;
+        self.pt() - valid
+    }
+
+    #[callee]
+    pub fn valid_count(&self, tid: usize) -> usize {
+        assert!(tid < NT, "VLQ::valid_count tid out of range");
+        (self.enq_ptr[tid] - self.deq_ptr[tid]) as usize
+    }
+
+    #[callee]
+    pub fn empty(&self, tid: usize) -> bool {
+        assert!(tid < NT, "VLQ::empty tid out of range");
+        self.enq_ptr[tid] == self.deq_ptr[tid]
+    }
+
+    #[callee]
+    pub fn full(&self, tid: usize) -> bool {
+        assert!(tid < NT, "VLQ::full tid out of range");
+        (self.enq_ptr[tid] - self.deq_ptr[tid]) as usize == self.pt()
+    }
+
+    #[callee]
+    pub fn is_recovering(&self, tid: usize) -> bool {
+        assert!(tid < NT, "VLQ::is_recovering tid out of range");
+        self.recovering[tid]
+    }
+
+    // ---- Intra-pass commit order (VLQ §4.1) ----
+
+    #[commit]
+    pub fn commit_state(&mut self) {
+        let pt = self.pt();
+        if self.boot {
+            let mut t = 0;
+            while t < NT {
+                self.free_count_reg[t] = pt;
+                t += 1;
+            }
+            self.boot = false;
+        }
+
+        let mut t = 0;
+        while t < NT {
+            self.deq_per_cycle[t] = 0;
+            self.enq_per_cycle[t] = 0;
+            t += 1;
+        }
+
+        // Step 1: Apply pending_cancel_after (logical death mark; forward-only).
+        let mut cancel_active = [false; NT];
+        let mut cancel_start = [0u64; NT];
+        let mut cancel_end = [0u64; NT];
+        if let Some(c) = self.pending_cancel.try_consume() {
+            let tid = c.tid;
+            let start = if c.boundary_pos > self.deq_ptr[tid] {
+                c.boundary_pos
+            } else {
+                self.deq_ptr[tid]
+            };
+            let end = self.enq_ptr[tid];
+            if start < end {
+                cancel_active[tid] = true;
+                cancel_start[tid] = start;
+                cancel_end[tid] = end;
+                let mut p = start;
+                while p < end {
+                    let idx = tid * pt + ((p as usize) % pt);
+                    if self.entries[idx].allocated {
+                        self.entries[idx].allocated = false;
+                        self.cancel_count_total[tid] += 1;
+                    }
+                    p += 1;
+                }
+            }
+        }
+
+        // Step 2: Completion-driven dequeue scan on committed state (VLQ §3.3).
+        let mut tid = 0;
+        while tid < NT {
+            let mut freed = 0usize;
+            while self.deq_ptr[tid] < self.enq_ptr[tid] {
+                let p = self.deq_ptr[tid];
+                let idx = tid * pt + ((p as usize) % pt);
+                let e = self.entries[idx];
+                let fresh_cancel = cancel_active[tid] && p >= cancel_start[tid] && p < cancel_end[tid];
+                let can_pass = if e.allocated {
+                    // Class 1 (normal) vs Class 3 (amo_hold) vs fault_echo_hold.
+                    e.committed && !e.amo_hold && (!e.fault_echo_hold || e.echo_released)
+                } else {
+                    // Class 2 (cancel-marked hole): stops in the mark pass, passes once echo_released.
+                    !fresh_cancel && e.echo_released
+                };
+                if !can_pass {
+                    break;
+                }
+                self.entries[idx].allocated = false;
+                self.deq_ptr[tid] += 1;
+                freed += 1;
+            }
+            self.deq_per_cycle[tid] = freed;
+            tid += 1;
+        }
+
+        // Step 3: Apply pending_pop_by_retire_pos against deq_ptr_next (VLQ §3.5).
+        if let Some(r) = self.pending_retire.try_consume() {
+            let tid = r.tid;
+            let old_wm = self.retire_pos[tid];
+            assert!(
+                r.retire_pos >= old_wm,
+                "VLQ::pop_by_retire_pos watermark moved backward"
+            );
+            if r.retire_pos > old_wm {
+                let mut p = (old_wm + 1) as u64;
+                let end = r.retire_pos as u64;
+                while p <= end {
+                    let idx = tid * pt + ((p as usize) % pt);
+                    if p >= self.deq_ptr[tid] {
+                        let e = self.entries[idx];
+                        let exempt = (!e.allocated) // cancel-hole exemption
+                            || e.amo_hold // AMO-hold exemption
+                            || e.fault_echo_hold // fault-path exemption
+                            || e.commit_gated; // IO/device or NC LR commit-gated exemption
+                        assert!(
+                            exempt,
+                            "VLQ::pop_by_retire_pos non-exempt un-dequeued entry at retire"
+                        );
+                    }
+                    self.entries[idx].retired = true;
+                    p += 1;
+                }
+                self.retire_pos[tid] = r.retire_pos;
+            }
+        }
+
+        // Step 4: Apply pending_mark_committed (same-cycle cancel drops silently, §3.2).
+        if let Some(m) = self.pending_mark.try_consume() {
+            let tid = m.tid;
+            let mut i = 0;
+            while i < m.len {
+                let item = m.marks[i];
+                assert!(
+                    item.tid == tid,
+                    "VLQ::mark_committed element.tid != req.tid"
+                );
+                let in_fresh_cancel = cancel_active[tid]
+                    && item.pos >= cancel_start[tid]
+                    && item.pos < cancel_end[tid];
+                if in_fresh_cancel {
+                    self.cancel_dropped_marks[tid] += 1;
+                } else {
+                    assert!(
+                        item.pos >= self.deq_ptr[tid] && item.pos < self.enq_ptr[tid],
+                        "VLQ::mark_committed position outside live window"
+                    );
+                    let idx = tid * pt + ((item.pos as usize) % pt);
+                    assert!(
+                        self.entries[idx].allocated,
+                        "VLQ::mark_committed on unallocated/earlier-canceled entry"
+                    );
+                    assert!(
+                        !self.entries[idx].committed,
+                        "VLQ::mark_committed duplicate mark on already-committed entry"
+                    );
+                    assert!(
+                        self.entries[idx].rob_idx == item.rob_idx,
+                        "VLQ::mark_committed rob_idx mismatch"
+                    );
+                    self.entries[idx].committed = true;
+                    self.entries[idx].fault_echo_hold = item.fault_echo_hold;
+                    self.entries[idx].debug_paddr = item.debug_paddr;
+                }
+                i += 1;
+            }
+        }
+
+        // Step 4b: Apply dst_initialised_set, release_amo_hold, commit_gated, and lq_free_edge
+        // (lq_free_edge applied AFTER Step 2 scan so it is visible from the NEXT pass, VLQ §3.3).
+        for d in self.pending_dst_init.drain() {
+            if d.pos >= self.deq_ptr[d.tid] && d.pos < self.enq_ptr[d.tid] {
+                let idx = d.tid * pt + ((d.pos as usize) % pt);
+                self.entries[idx].dst_initialised = true;
+            }
+        }
+        for a in self.pending_amo_rel.drain() {
+            if a.pos >= self.deq_ptr[a.tid] && a.pos < self.enq_ptr[a.tid] {
+                let idx = a.tid * pt + ((a.pos as usize) % pt);
+                self.entries[idx].amo_hold = false;
+            }
+        }
+        for g in self.pending_commit_gated.drain() {
+            if g.pos >= self.deq_ptr[g.tid] && g.pos < self.enq_ptr[g.tid] {
+                let idx = g.tid * pt + ((g.pos as usize) % pt);
+                self.entries[idx].commit_gated = g.gated;
+            }
+        }
+        for fe in self.pending_free_edge.drain() {
+            if fe.pos >= self.deq_ptr[fe.tid] && fe.pos < self.enq_ptr[fe.tid] {
+                let idx = fe.tid * pt + ((fe.pos as usize) % pt);
+                self.entries[idx].echo_released = true;
+            }
+        }
+        for rec in self.pending_recovering.drain() {
+            self.recovering[rec.tid] = rec.recovering;
+        }
+
+        // Step 5: Apply pending_enq_alloc (VLQ §3.1).
+        if let Some(enq) = self.pending_enq.try_consume() {
+            let tid = enq.tid;
+            let mut i = 0;
+            while i < enq.len {
+                let item = enq.items[i];
+                let p = self.enq_ptr[tid];
+                let idx = tid * pt + ((p as usize) % pt);
+                assert!(
+                    !self.entries[idx].allocated,
+                    "VLQ::enq_alloc target slot already allocated"
+                );
+                self.entries[idx] = VlqEntry {
+                    allocated: true,
+                    rob_idx: item.rob_idx,
+                    isvec: item.isvec,
+                    fs_idx: item.fs_idx,
+                    amo_hold: item.is_amo,
+                    committed: false,
+                    dst_initialised: false,
+                    retired: false,
+                    echo_released: false,
+                    fault_echo_hold: false,
+                    commit_gated: false,
+                    debug_paddr: 0,
+                };
+                self.enq_ptr[tid] += 1;
+                i += 1;
+            }
+            self.enq_per_cycle[tid] = enq.len;
+        }
+
+        // Step 6: Update registered pre-scan free count for next cycle's admission.
+        let mut t2 = 0;
+        while t2 < NT {
+            let valid = (self.enq_ptr[t2] - self.deq_ptr[t2]) as usize;
+            assert!(valid <= pt, "VLQ occupancy exceeded partition depth");
+            self.free_count_reg[t2] = pt - valid;
+            t2 += 1;
+        }
+    }
+}

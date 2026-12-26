@@ -123,12 +123,12 @@ fn test_o3_core_35_component_elaborate_execute_retire_reset_and_fst() {
                 MemBoundarySink::mmu_req_ref(),
             );
             bind(
-                &mut core.iew.lq.borrow_mut().dcache_load_req,
+                &mut core.iew.lsq.borrow_mut().dcache_load_req,
                 &sink,
                 MemBoundarySink::dc_ld_ref(),
             );
             bind(
-                &mut core.iew.sq.borrow_mut().dcache_store_pa_req,
+                &mut core.iew.lsq.borrow_mut().dcache_store_pa_req,
                 &sink,
                 MemBoundarySink::dc_st_ref(),
             );

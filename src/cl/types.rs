@@ -2198,6 +2198,20 @@ pub const MEM_TYPE_IO: u8 = 2;
 pub type CacheLineBytes = [u8; CACHE_BLK_SIZE];
 pub const CACHE_LINE_ZERO: CacheLineBytes = [0u8; CACHE_BLK_SIZE];
 
+/// E3 per-bank byte mapping for one VLENB (16-bank) cflow beat (Block §0, §3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DcacheBankByte {
+    pub present: bool,
+    pub bankaddr: u8,
+}
+
+pub const DCACHE_BANK_BYTE_EMPTY: DcacheBankByte = DcacheBankByte {
+    present: false,
+    bankaddr: 0,
+};
+pub const DCACHE_BANK_MAP_EMPTY: [DcacheBankByte; 16] = [DCACHE_BANK_BYTE_EMPTY; 16];
+pub const DCACHE_BEAT_ZERO: [u8; 16] = [0u8; 16];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LoadToDCacheReq {
     pub paddr: u64,
@@ -2206,6 +2220,9 @@ pub struct LoadToDCacheReq {
     pub is_frag1: bool,
     pub memory_type: u8,
     pub cflow_hint: usize,
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub excl: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2218,6 +2235,10 @@ pub struct StoreToDCacheReq {
     pub is_frag1: bool,
     pub memory_type: u8,
     pub barrier: bool,
+    pub beat_data: [u8; 16],
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub excl: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2227,6 +2248,8 @@ pub struct LoadDCacheResp {
     pub data: u64,
     pub fault: u16,
     pub cflow_hint: usize,
+    pub beat_data: [u8; 16],
+    pub exok: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2234,6 +2257,7 @@ pub struct StoreDCacheResp {
     pub idx: usize,
     pub is_frag1: bool,
     pub fault: u16,
+    pub exok: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -3957,6 +3981,9 @@ pub struct IEWCommitLsqSquash {
     pub next_pc: u64,
     pub rob_idx: usize,
     pub sre_id: i8,
+    /// True for RAW nuke / intra-instruction RAR / breaker (squash anchor inclusive);
+    /// false for inter-instruction RAR `flushAfter` (preserve anchor load).
+    pub include_anchor: bool,
 }
 
 pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
@@ -3966,6 +3993,7 @@ pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
     next_pc: 0,
     rob_idx: 0,
     sre_id: -1,
+    include_anchor: true,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
