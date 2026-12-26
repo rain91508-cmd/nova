@@ -1778,6 +1778,8 @@ pub struct CommitRenameMapReq {
     pub arch_reg: [RegId; RMAP_COMMIT_WIDTH],
     pub phys_reg: [PhysRegId; RMAP_COMMIT_WIDTH],
     pub is_commit: [bool; RMAP_COMMIT_WIDTH],
+    /// Bitmask of checkpoint slots whose trigger ROB entries retired this cycle.
+    pub freed_ckpt_mask: u64,
 }
 
 pub const COMMIT_RMAP_REQ_EMPTY: CommitRenameMapReq = CommitRenameMapReq {
@@ -1786,6 +1788,7 @@ pub const COMMIT_RMAP_REQ_EMPTY: CommitRenameMapReq = CommitRenameMapReq {
     arch_reg: [REG_ID_ZERO; RMAP_COMMIT_WIDTH],
     phys_reg: [PHYS_REG_ZERO; RMAP_COMMIT_WIDTH],
     is_commit: [false; RMAP_COMMIT_WIDTH],
+    freed_ckpt_mask: 0,
 };
 
 impl Default for CommitRenameMapReq {
@@ -1819,14 +1822,6 @@ pub struct RenameMapCheckpointSaveReq {
     pub seqnum: u64,
     pub rob_idx: i32,
     pub gen: u8,
-    /// P7 position-domain allocation number of the checkpoint trigger. Exact,
-    /// monotonic and wrap-free, so it replaces the reconstructed `(rob_idx,
-    /// 2-bit gen)` rank as the checkpoint age key.
-    pub alloc_no: i64,
-    /// P7 allocation number of the ROB head at save time. A slot whose
-    /// `alloc_no` is at or after this is still a usable restore base and must
-    /// not be overwritten.
-    pub head_alloc_no: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -1841,9 +1836,6 @@ pub struct RenameMapCheckpointRestoreReq {
     pub alloc_ptr: i32,
     pub gen: u8,
     pub live_entries: usize,
-    /// P7 allocation number of the squash boundary instruction. The restore
-    /// selects the youngest checkpoint with `alloc_no <= boundary_alloc_no`.
-    pub boundary_alloc_no: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2471,6 +2463,8 @@ pub struct RenameROBInsertResp<const W: usize = MAX_WIDTH, const NT: usize = 1> 
     pub sre_id: [usize; W],
     pub rob_idx: [usize; W],
     pub rob_alloc_no: [i64; W],
+    /// Exact P8 2-bit wrap generation of each inserted ROB slot.
+    pub rob_gen: [u8; W],
 }
 
 impl<const W: usize, const NT: usize> Default for RenameROBInsertResp<W, NT> {
@@ -2485,6 +2479,7 @@ impl<const W: usize, const NT: usize> Default for RenameROBInsertResp<W, NT> {
             sre_id: [0; W],
             rob_idx: [0; W],
             rob_alloc_no: [0; W],
+            rob_gen: [0; W],
         }
     }
 }
@@ -2657,6 +2652,8 @@ pub struct ROBRetireReq {
 pub struct ROBRetireResp {
     pub ack: bool,
     pub count_actual: usize,
+    /// Bitmask of checkpoint slots whose trigger ROB entries retired this cycle.
+    pub freed_ckpt_mask: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -3248,10 +3245,6 @@ pub struct RenameBackwardCtrl<const NT: usize = 1> {
     pub squash_boundary_prev: [bool; NT],
     pub rob_alloc_ptr: [usize; NT],
     pub rob_gen: [u8; NT],
-    /// P7 allocation number of the ROB head (last retired). A checkpoint whose
-    /// `alloc_no` is older than this is no longer a usable restore base, so it
-    /// becomes recyclable as commit retires.
-    pub rob_head_alloc_no: [i64; NT],
     pub iew_block: [bool; NT],
     pub iew_unblock: [bool; NT],
     pub rob_squashing: [bool; NT],
@@ -3273,7 +3266,6 @@ impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
             squash_boundary_prev: [false; NT],
             rob_alloc_ptr: [0; NT],
             rob_gen: [0; NT],
-            rob_head_alloc_no: [0; NT],
             iew_block: [false; NT],
             iew_unblock: [false; NT],
             rob_squashing: [false; NT],
@@ -4014,7 +4006,6 @@ pub struct CommitOutputBus<const NT: usize = 1> {
     pub squash_boundary_prev: [bool; NT],
     pub rob_alloc_ptr: [usize; NT],
     pub rob_gen: [u8; NT],
-    pub rob_head_alloc_no: [i64; NT],
     pub rob_squashing: [bool; NT],
     pub free_rob_entries: [usize; NT],
     pub rob_empty: [bool; NT],
@@ -4051,7 +4042,6 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
             squash_boundary_prev: [false; NT],
             rob_alloc_ptr: [0; NT],
             rob_gen: [0; NT],
-            rob_head_alloc_no: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],

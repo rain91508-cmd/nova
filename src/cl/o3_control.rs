@@ -51,7 +51,6 @@ pub mod pure {
             squash_boundary_prev: cmt.squash_boundary_prev,
             rob_alloc_ptr: cmt.rob_alloc_ptr,
             rob_gen: cmt.rob_gen,
-            rob_head_alloc_no: cmt.rob_head_alloc_no,
             iew_block: [false; NT],
             iew_unblock: [false; NT],
             rob_squashing: cmt.rob_squashing,
@@ -141,7 +140,6 @@ pub mod pure {
             squash_boundary_prev: [false; NT],
             rob_alloc_ptr: [0; NT],
             rob_gen: [0; NT],
-            rob_head_alloc_no: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
@@ -186,7 +184,6 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
         squash_boundary_prev: [false; NT],
         rob_alloc_ptr: [0; NT],
         rob_gen: [0; NT],
-        rob_head_alloc_no: [0; NT],
         rob_squashing: [false; NT],
         free_rob_entries: [0; NT],
         rob_empty: [true; NT],
@@ -404,7 +401,7 @@ impl<
             bind(&mut r.rmap_set_req, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::set_req_ref());
             bind(&mut r.rmap_clear_bypass, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::clear_bypass_ref());
             bind(&mut r.rmap_ckpt_save, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::checkpoint_save_ref());
-            bind(&mut r.rmap_ckpt_slot_pick, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::ckpt_slot_pick_ref());
+            bind(&mut r.rmap_ckpt_free_mask, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::ckpt_free_mask_ref());
             bind(&mut r.rmap_ckpt_restore, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::checkpoint_restore_ref());
             bind(&mut r.rmap_arch_restore, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::arch_map_restore_ref());
         }

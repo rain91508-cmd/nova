@@ -497,10 +497,10 @@ pub struct RenameCL<
     #[caller]
     pub rmap_ckpt_save: Caller<RenameMapCheckpointSaveReq, ()>,
     #[caller]
-    /// Combinational recyclable-slot pick; `None` means every checkpoint slot is
-    /// still a usable restore base, so the caller must stall instead of
-    /// overwriting one.
-    pub rmap_ckpt_slot_pick: Caller<(usize, i64), Option<usize>>,
+    /// Registered free-slot bitmask from `RenameMapCL` (0 logic depth); `0`
+    /// means every non-boot checkpoint slot is still live in the ROB, so
+    /// rename stalls before rename / ROB insert / IEW dispatch.
+    pub rmap_ckpt_free_mask: Caller<(), u64>,
     #[caller]
     pub rmap_ckpt_restore: Caller<RenameMapCheckpointRestoreReq, RenameMapCheckpointRestoreResp>,
     #[caller]
@@ -602,7 +602,6 @@ impl<
         let mut rob_empty = [true; NT];
         let mut rob_alloc_ptr = [0usize; NT];
         let mut rob_gen = [0u8; NT];
-        let mut rob_head_alloc_no = [0i64; NT];
         let mut squashed_this_cycle = [false; NT];
 
         // ---- Phase 2: Backward control bus ----
@@ -671,7 +670,6 @@ impl<
                             alloc_ptr: bc.rob_alloc_ptr[t] as i32,
                             gen: bc.rob_gen[t] & 0x3,
                             live_entries: live,
-                            boundary_alloc_no: bc.squash_pos[t],
                         });
                         next_ckpt_seqnum[t] = resp.seqnum;
                         next_restore_pending[t] = true;
@@ -708,7 +706,6 @@ impl<
                 rob_empty[t] = bc.rob_empty[t];
                 rob_alloc_ptr[t] = bc.rob_alloc_ptr[t];
                 rob_gen[t] = bc.rob_gen[t] & 0x3;
-                rob_head_alloc_no[t] = bc.rob_head_alloc_no[t];
                 t += 1;
             }
         }
@@ -1010,20 +1007,18 @@ impl<
                         ckpt_pending_stall = true;
                         break;
                     }
-                    // Allocation guard: never overwrite a checkpoint that is still a
-                    // usable restore base. With no recyclable slot, stall here —
-                    // before rename / ROB insert / IEW dispatch — until commit
-                    // retires far enough for a slot to fall below the ROB head.
-                    if self.rmap_ckpt_slot_pick.rdy() {
-                        match self.rmap_ckpt_slot_pick.call((tid, rob_head_alloc_no[tid])) {
-                            Some(s) => {
-                                ckpt_pick = Some(s);
-                            }
-                            None => {
-                                ckpt_pending_stall = true;
-                                break;
-                            }
+                    // HW-friendly allocation guard: read the registered free-slot
+                    // bitmask from RenameMapCL and priority-encode a free slot.
+                    // When all non-boot slots are still live in the ROB (mask == 0),
+                    // stall before rename / ROB insert / IEW dispatch until commit
+                    // retires a checkpointed ROB entry.
+                    if self.rmap_ckpt_free_mask.rdy() {
+                        let fmask = self.rmap_ckpt_free_mask.call(());
+                        if fmask == 0 {
+                            ckpt_pending_stall = true;
+                            break;
                         }
+                        ckpt_pick = Some(fmask.trailing_zeros() as usize);
                     }
                     ckpt_trig_off = Some(off);
                     ckpt_trig_seq = inst.seqnum;
@@ -1257,12 +1252,7 @@ impl<
                     };
                     let trig_rob = rob_resp.rob_idx[toff];
                     let trig_alloc = rob_resp.rob_alloc_no[toff];
-                    let cur_gen = rob_gen[tid];
-                    let gen_save = if trig_rob < rob_alloc_ptr[tid] {
-                        cur_gen.wrapping_add(1) & 0x3
-                    } else {
-                        cur_gen
-                    };
+                    let gen_save = rob_resp.rob_gen[toff] & 0x3;
                     if self.rmap_ckpt_save.rdy() {
                         self.rmap_ckpt_save.call(RenameMapCheckpointSaveReq {
                             valid: true,
@@ -1271,8 +1261,6 @@ impl<
                             seqnum: ckpt_trig_seq,
                             rob_idx: trig_rob as i32,
                             gen: gen_save,
-                            alloc_no: trig_alloc,
-                            head_alloc_no: rob_head_alloc_no[tid],
                         });
                         next_ckpt_save_pending[tid] = true;
                         next_ckpt_next_free = if NUM_CKPTS > 1 {
