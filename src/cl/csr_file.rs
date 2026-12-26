@@ -948,7 +948,7 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
         }
         if csr_num == 0x100 {
             let mst = pure::csr_state_read(self.csr[tid], 0x300);
-            return pure::derive_status_view(mst & 0x8000_0003_000D_E122);
+            return pure::derive_status_view(mst & 0x8000_0003_000D_E722);
         }
         if csr_num == 0x144 {
             let mip = pure::csr_state_read(self.csr[tid], 0x344);
@@ -983,7 +983,9 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
             satp: st.satp,
             vsatp: st.vsatp,
             hgatp: st.hgatp,
-            hade_m: ((st.menvcfg >> 61) & 1) != 0,
+            // Svadu is not implemented in this config, so menvcfg.HADE (bit 61)
+            // does not exist: the walk updates A/D bits itself, matching Sail.
+            hade_m: true,
             hade_h: ((st.henvcfg >> 61) & 1) != 0,
             size: 0,
             tcsr_gen: self.tcsr_gen[tid],
@@ -1036,7 +1038,7 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
             value &= 0xFF;
         } else if csr_num == 0x100 {
             let cur = pure::csr_state_read(st, 0x300);
-            let folded = (cur & !0x0000_0003_000C_6122) | (value & 0x0000_0003_000C_6122);
+            let folded = (cur & !0x0000_0003_000C_6722) | (value & 0x0000_0003_000C_6722);
             value = pure::legalize_mstatus_storage(cur, folded, self.misa_default);
             csr_num = 0x300;
         } else if csr_num == 0x144 {

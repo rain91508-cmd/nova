@@ -52,7 +52,7 @@ pub const CSR_MIDELEG: u32 = 0x303;
 pub const CSR_MIE: u32 = 0x304;
 pub const CSR_MIP: u32 = 0x344;
 
-const SSTATUS_VIEW_MASK: u64 = 0x8000_0003_000D_E122;
+const SSTATUS_VIEW_MASK: u64 = 0x8000_0003_000D_E722;
 const PA32_MASK: u64 = 0xFFFF_FFFF;
 
 /// D16/D17 physical address normalization (matches `O3CoreBareMetalTb::norm_addr`).
@@ -96,7 +96,7 @@ pub fn sstatus_read_view(mstatus_val: u64) -> u64 {
     let mut v = mstatus_val & SSTATUS_VIEW_MASK;
     v &= !0x18000; // XS = 0
     v &= !(1u64 << 63); // SD derived
-    if (v & 0x6000) == 0x6000 {
+    if (v & 0x6000) == 0x6000 || (v & 0x600) == 0x600 {
         v |= 1u64 << 63;
     }
     v
@@ -1285,6 +1285,14 @@ fn apply_sail_step_continuation(ev: &mut SailCommitEvent, line: &str) {
     }
 }
 
+/// Sail prints some memory writes outside a step block, e.g. the page-table
+/// A/D update of a hardware walk that precedes the next instruction. They are
+/// separated from the previous step by a blank line, so they must be carried
+/// over to the next event instead of being dropped with the flushed block.
+fn is_sail_orphan_mem_write_line(s: &str) -> bool {
+    s.starts_with("mem[") && s.contains("<-")
+}
+
 /// Parse a sequence of lines in either JSONL, single-line text, or multi-line
 /// upstream `sail_riscv_sim` format.
 pub fn parse_sail_trace_lines<'a, I>(lines: I) -> Vec<SailCommitEvent>
@@ -1293,6 +1301,8 @@ where
 {
     let mut events: Vec<SailCommitEvent> = Vec::new();
     let mut current: Option<SailCommitEvent> = None;
+    let mut pending: Vec<String> = Vec::new();
+    let mut seen_step = false;
 
     for raw in lines {
         let s = raw.trim();
@@ -1306,7 +1316,12 @@ where
             if let Some(ev) = current.take() {
                 events.push(ev);
             }
-            current = Some(hdr);
+            seen_step = true;
+            let mut ev = hdr;
+            for p in pending.drain(..) {
+                apply_sail_step_continuation(&mut ev, &p);
+            }
+            current = Some(ev);
             continue;
         }
         if let Some(ref mut cur) = current {
@@ -1319,7 +1334,7 @@ where
                 .next()
                 .map(parse_priv_str)
                 .unwrap_or(3);
-            current = Some(SailCommitEvent {
+            let mut ev = SailCommitEvent {
                 pc: 0,
                 next_pc: None,
                 insn: 0,
@@ -1333,7 +1348,15 @@ where
                 reg_writes: Vec::new(),
                 csr_writes: Vec::new(),
                 mem_writes: Vec::new(),
-            });
+            };
+            for p in pending.drain(..) {
+                apply_sail_step_continuation(&mut ev, &p);
+            }
+            current = Some(ev);
+            continue;
+        }
+        if seen_step && is_sail_orphan_mem_write_line(s) {
+            pending.push(s.to_string());
             continue;
         }
         if let Some(ev) = parse_sail_trace_line(s) {

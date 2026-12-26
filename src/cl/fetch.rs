@@ -668,11 +668,15 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 let ab0 = stages[tid][0];
                 if ab0.fault != 0 {
                     let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
+                    // A fetch fault's tval is the faulting instruction's VA. The
+                    // I-cache request (and therefore `ab0.fault_addr`) is issued at
+                    // the FT_SIZE-aligned window base, which can be lower than the
+                    // first fetched instruction, so report the FT start PC instead.
                     fq_data[tid][tail] = pure::build_fault_inst(
                         tid,
                         ab0.stamp.start_pc,
                         ab0.fault as u64,
-                        ab0.fault_addr,
+                        ab0.stamp.start_pc,
                         ab0.fault_addr2,
                         ab0.fault_inst,
                         &ab0.stamp,
@@ -729,6 +733,27 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                             let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);
                             (word, 4u8, g.wrapping_add(2), false)
                         } else if stages[tid][1].valid {
+                            if stages[tid][1].fault != 0 {
+                                // The high half of this straddling instruction lives in
+                                // the next window, which faulted: report a fetch fault
+                                // for this instruction with tval = the faulting access
+                                // (the high half's VA).
+                                let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
+                                fq_data[tid][tail] = pure::build_fault_inst(
+                                    tid,
+                                    pc,
+                                    stages[tid][1].fault as u64,
+                                    stages[tid][1].pc,
+                                    stages[tid][1].fault_addr2,
+                                    stages[tid][1].fault_inst,
+                                    &ab0.stamp,
+                                );
+                                fq_count[tid] = fq_count[tid].wrapping_add(1);
+                                sealed[tid] = true;
+                                ab0_used = true;
+                                wrote_to_tb = true;
+                                break;
+                            }
                             // Cross-window straddle: low half from AB0[15], high half from AB1[0].
                             let hw1 = pure::read_hw(stages[tid][1].data, 0);
                             let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);

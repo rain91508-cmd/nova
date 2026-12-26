@@ -497,6 +497,11 @@ pub struct RenameCL<
     #[caller]
     pub rmap_ckpt_save: Caller<RenameMapCheckpointSaveReq, ()>,
     #[caller]
+    /// Combinational recyclable-slot pick; `None` means every checkpoint slot is
+    /// still a usable restore base, so the caller must stall instead of
+    /// overwriting one.
+    pub rmap_ckpt_slot_pick: Caller<(usize, i64), Option<usize>>,
+    #[caller]
     pub rmap_ckpt_restore: Caller<RenameMapCheckpointRestoreReq, RenameMapCheckpointRestoreResp>,
     #[caller]
     pub rmap_arch_restore: Caller<RenameMapArchRestoreReq, ()>,
@@ -597,6 +602,7 @@ impl<
         let mut rob_empty = [true; NT];
         let mut rob_alloc_ptr = [0usize; NT];
         let mut rob_gen = [0u8; NT];
+        let mut rob_head_alloc_no = [0i64; NT];
         let mut squashed_this_cycle = [false; NT];
 
         // ---- Phase 2: Backward control bus ----
@@ -665,6 +671,7 @@ impl<
                             alloc_ptr: bc.rob_alloc_ptr[t] as i32,
                             gen: bc.rob_gen[t] & 0x3,
                             live_entries: live,
+                            boundary_alloc_no: bc.squash_pos[t],
                         });
                         next_ckpt_seqnum[t] = resp.seqnum;
                         next_restore_pending[t] = true;
@@ -701,6 +708,7 @@ impl<
                 rob_empty[t] = bc.rob_empty[t];
                 rob_alloc_ptr[t] = bc.rob_alloc_ptr[t];
                 rob_gen[t] = bc.rob_gen[t] & 0x3;
+                rob_head_alloc_no[t] = bc.rob_head_alloc_no[t];
                 t += 1;
             }
         }
@@ -944,6 +952,7 @@ impl<
             let mut num_renamed = 0usize;
             let mut ckpt_trig_off: Option<usize> = None;
             let mut ckpt_trig_seq = 0u64;
+            let mut ckpt_pick: Option<usize> = None;
             let mut ckpt_pending_stall = false;
             let mut lq_rem = free_lq[tid];
             let mut sq_rem = free_sq[tid];
@@ -1000,6 +1009,21 @@ impl<
                     if self.state_ckpt_save_pending[tid] {
                         ckpt_pending_stall = true;
                         break;
+                    }
+                    // Allocation guard: never overwrite a checkpoint that is still a
+                    // usable restore base. With no recyclable slot, stall here —
+                    // before rename / ROB insert / IEW dispatch — until commit
+                    // retires far enough for a slot to fall below the ROB head.
+                    if self.rmap_ckpt_slot_pick.rdy() {
+                        match self.rmap_ckpt_slot_pick.call((tid, rob_head_alloc_no[tid])) {
+                            Some(s) => {
+                                ckpt_pick = Some(s);
+                            }
+                            None => {
+                                ckpt_pending_stall = true;
+                                break;
+                            }
+                        }
                     }
                     ckpt_trig_off = Some(off);
                     ckpt_trig_seq = inst.seqnum;
@@ -1221,10 +1245,15 @@ impl<
             // ADR-0005 / Fix C: checkpoint save ONLY after both ROB insert & IEW dispatch succeed.
             if let Some(toff) = ckpt_trig_off {
                 if toff < num_accepted && !self.state_ckpt_save_pending[tid] {
-                    let save_slot = if NUM_CKPTS > 1 && next_ckpt_next_free == 0 {
-                        1
-                    } else {
-                        next_ckpt_next_free % NUM_CKPTS
+                    let save_slot = match ckpt_pick {
+                        Some(s) => s,
+                        None => {
+                            if NUM_CKPTS > 1 && next_ckpt_next_free == 0 {
+                                1
+                            } else {
+                                next_ckpt_next_free % NUM_CKPTS
+                            }
+                        }
                     };
                     let trig_rob = rob_resp.rob_idx[toff];
                     let trig_alloc = rob_resp.rob_alloc_no[toff];
@@ -1242,6 +1271,8 @@ impl<
                             seqnum: ckpt_trig_seq,
                             rob_idx: trig_rob as i32,
                             gen: gen_save,
+                            alloc_no: trig_alloc,
+                            head_alloc_no: rob_head_alloc_no[tid],
                         });
                         next_ckpt_save_pending[tid] = true;
                         next_ckpt_next_free = if NUM_CKPTS > 1 {

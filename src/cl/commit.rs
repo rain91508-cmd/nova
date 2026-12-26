@@ -114,6 +114,7 @@ pub mod pure {
             squash_boundary_prev: [false; NT],
             rob_alloc_ptr: [0; NT],
             rob_gen: [0; NT],
+            rob_head_alloc_no: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
@@ -488,6 +489,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             out.rob_empty[tid] = head_resp.is_empty_per_thread[tid];
             out.rob_alloc_ptr[tid] = head_resp.alloc_ptr_per_thread[tid];
             out.rob_gen[tid] = head_resp.gen_per_thread[tid];
+            out.rob_head_alloc_no[tid] = head_resp.last_retired_alloc_no_per_thread[tid];
 
             let mut fl_req = pure::empty_free_list_req();
             let mut fl_n = 0usize;

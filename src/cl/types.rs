@@ -1819,6 +1819,14 @@ pub struct RenameMapCheckpointSaveReq {
     pub seqnum: u64,
     pub rob_idx: i32,
     pub gen: u8,
+    /// P7 position-domain allocation number of the checkpoint trigger. Exact,
+    /// monotonic and wrap-free, so it replaces the reconstructed `(rob_idx,
+    /// 2-bit gen)` rank as the checkpoint age key.
+    pub alloc_no: i64,
+    /// P7 allocation number of the ROB head at save time. A slot whose
+    /// `alloc_no` is at or after this is still a usable restore base and must
+    /// not be overwritten.
+    pub head_alloc_no: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -1833,6 +1841,9 @@ pub struct RenameMapCheckpointRestoreReq {
     pub alloc_ptr: i32,
     pub gen: u8,
     pub live_entries: usize,
+    /// P7 allocation number of the squash boundary instruction. The restore
+    /// selects the youngest checkpoint with `alloc_no <= boundary_alloc_no`.
+    pub boundary_alloc_no: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -3237,6 +3248,10 @@ pub struct RenameBackwardCtrl<const NT: usize = 1> {
     pub squash_boundary_prev: [bool; NT],
     pub rob_alloc_ptr: [usize; NT],
     pub rob_gen: [u8; NT],
+    /// P7 allocation number of the ROB head (last retired). A checkpoint whose
+    /// `alloc_no` is older than this is no longer a usable restore base, so it
+    /// becomes recyclable as commit retires.
+    pub rob_head_alloc_no: [i64; NT],
     pub iew_block: [bool; NT],
     pub iew_unblock: [bool; NT],
     pub rob_squashing: [bool; NT],
@@ -3258,6 +3273,7 @@ impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
             squash_boundary_prev: [false; NT],
             rob_alloc_ptr: [0; NT],
             rob_gen: [0; NT],
+            rob_head_alloc_no: [0; NT],
             iew_block: [false; NT],
             iew_unblock: [false; NT],
             rob_squashing: [false; NT],
@@ -3998,6 +4014,7 @@ pub struct CommitOutputBus<const NT: usize = 1> {
     pub squash_boundary_prev: [bool; NT],
     pub rob_alloc_ptr: [usize; NT],
     pub rob_gen: [u8; NT],
+    pub rob_head_alloc_no: [i64; NT],
     pub rob_squashing: [bool; NT],
     pub free_rob_entries: [usize; NT],
     pub rob_empty: [bool; NT],
@@ -4034,6 +4051,7 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
             squash_boundary_prev: [false; NT],
             rob_alloc_ptr: [0; NT],
             rob_gen: [0; NT],
+            rob_head_alloc_no: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
