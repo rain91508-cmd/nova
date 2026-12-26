@@ -732,6 +732,10 @@ pub struct SailCosimConfig {
     pub term_bound: usize,
     pub max_absorb: usize,
     pub max_report: usize,
+    /// When Sail itself aborts early on a trap loop (`possible trap loop
+    /// detected`), stop lockstep comparison cleanly once all Sail events have
+    /// been matched instead of flagging post-EOF instructions as `sail-eof`.
+    pub stop_at_sail_eof: bool,
 }
 
 impl SailCosimConfig {
@@ -760,6 +764,7 @@ impl SailCosimConfig {
             term_bound: 32,
             max_absorb: 16,
             max_report: 16,
+            stop_at_sail_eof: false,
         }
     }
 }
@@ -1379,11 +1384,11 @@ pub fn load_sail_trace(path: &Path) -> std::io::Result<Vec<SailCommitEvent>> {
     Ok(parse_sail_trace_lines(owned.iter().map(|s| s.as_str())))
 }
 
-pub fn run_upstream_sail_trace(
+fn run_upstream_sail_trace_with_meta(
     cfg: &SailCosimConfig,
     elf_path: &Path,
     trace_path: &Path,
-) -> Result<Vec<SailCommitEvent>, String> {
+) -> Result<(Vec<SailCommitEvent>, bool), String> {
     validate_upstream_sail_bin(&cfg.sail_bin)?;
     if !cfg.sail_bin.is_file() {
         return Err(format!(
@@ -1414,14 +1419,27 @@ pub fn run_upstream_sail_trace(
     let out = cmd
         .output()
         .map_err(|e| format!("failed to launch Sail simulator: {e}"))?;
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    let stderr_s = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() && !trace_path.exists() {
         return Err(format!(
             "Sail simulator exited with {}: {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr_s.trim()
         ));
     }
-    load_sail_trace(trace_path).map_err(|e| format!("failed to read Sail trace: {e}"))
+    let trap_loop_aborted = stdout_s.contains("possible trap loop detected")
+        || stderr_s.contains("possible trap loop detected");
+    let events = load_sail_trace(trace_path).map_err(|e| format!("failed to read Sail trace: {e}"))?;
+    Ok((events, trap_loop_aborted))
+}
+
+pub fn run_upstream_sail_trace(
+    cfg: &SailCosimConfig,
+    elf_path: &Path,
+    trace_path: &Path,
+) -> Result<Vec<SailCommitEvent>, String> {
+    run_upstream_sail_trace_with_meta(cfg, elf_path, trace_path).map(|(evs, _)| evs)
 }
 
 // ---------------------------------------------------------------------------
@@ -2149,7 +2167,8 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             None => {
                 // OOO Store Queue drains `tohost` after ROB commit, so 1–2 post-`tohost`
                 // spin-loop instructions (`j write_tohost`) may retire on the halting tick.
-                if !self.tb.halted {
+                // Also stop silently if Sail itself aborted early on a trap loop.
+                if !self.tb.halted && !self.cfg.stop_at_sail_eof {
                     self.push_mismatch(
                         rec.pc,
                         "sail-eof",
@@ -2250,6 +2269,9 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             prev_cmt_status = now_cmt_status;
 
             self.match_stores(retired_any);
+            if self.cfg.stop_at_sail_eof && self.golden.is_halted() {
+                break;
+            }
             if self.mismatches.len() >= self.cfg.max_report {
                 break;
             }
@@ -2382,26 +2404,35 @@ pub fn run_cosim_with_sail_events(
 
 pub fn run_elf_cosim_with_sail(
     elf_path: &Path,
-    tb_cfg: BareMetalConfig,
+    mut tb_cfg: BareMetalConfig,
     sail_cfg: &SailCosimConfig,
 ) -> Result<SailCosimResult, String> {
-    let events = if let Some(ref trace_path) = sail_cfg.trace_output {
+    tb_cfg.pma_check = true;
+    let (events, trap_loop_aborted) = if let Some(ref trace_path) = sail_cfg.trace_output {
         if trace_path.exists() {
-            load_sail_trace(trace_path).map_err(|e| format!("failed to load trace: {e}"))?
+            (
+                load_sail_trace(trace_path).map_err(|e| format!("failed to load trace: {e}"))?,
+                false,
+            )
         } else {
-            run_upstream_sail_trace(sail_cfg, elf_path, trace_path)?
+            run_upstream_sail_trace_with_meta(sail_cfg, elf_path, trace_path)?
         }
     } else {
         let tmp_trace = std::env::temp_dir().join(format!(
             "nova_sail-cosim_{}.jsonl",
             std::process::id()
         ));
-        let res = run_upstream_sail_trace(sail_cfg, elf_path, &tmp_trace);
+        let res = run_upstream_sail_trace_with_meta(sail_cfg, elf_path, &tmp_trace);
         let _ = std::fs::remove_file(&tmp_trace);
         res?
     };
 
+    let mut eff_cfg = sail_cfg.clone();
+    if trap_loop_aborted {
+        eff_cfg.stop_at_sail_eof = true;
+    }
+
     let mut tb = O3CoreBareMetalTb::new(tb_cfg);
     tb.load_elf(elf_path)?;
-    Ok(run_cosim_with_sail_events(&mut tb, sail_cfg, &events))
+    Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
 }
