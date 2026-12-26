@@ -69,9 +69,7 @@ struct CommitApplyOp {
 struct CkptRestoreOp {
     found_slot: usize,
     tid: usize,
-    alloc_ptr: i32,
-    gen: u8,
-    restored_ext: i64,
+    restored_alloc_no: i64,
 }
 
 #[ratchet::cl_pure]
@@ -171,6 +169,11 @@ pub struct RenameMapCL<
     pub state_ckpt_robidx: [i32; NUM_CKPT],
     #[state(default = [0; NUM_CKPT])]
     pub state_ckpt_gen: [u8; NUM_CKPT],
+    /// P7 position-domain allocation number of the checkpoint trigger. Exact,
+    /// monotonic and wrap-free: the checkpoint age key, replacing the
+    /// reconstructed `(rob_idx, 2-bit gen)` extended-distance rank.
+    #[state(default = [0; NUM_CKPT])]
+    pub state_ckpt_alloc_no: [i64; NUM_CKPT],
     #[state(default = [false; NUM_CKPT])]
     pub state_ckpt_boot: [bool; NUM_CKPT],
     #[state(default = 0)]
@@ -501,59 +504,94 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
     }
 
     /// P8/P6 wrap-proof extended-distance checkpoint restore CAM.
+    /// Combinational: pick a recyclable checkpoint slot for `tid`.
+    /// A slot is recyclable when it is invalid, holds the boot snapshot, or its
+    /// `alloc_no` is older than the ROB head (`head_alloc_no`) — the last case
+    /// is what makes commit progress free slots. `None` means every slot is
+    /// still a usable restore base, so the caller must stall instead of
+    /// overwriting one.
+    #[callee]
+    pub fn ckpt_slot_pick(&self, tid: usize, head_alloc_no: i64) -> Option<usize> {
+        let mut found = false;
+        let mut best = 0usize;
+        let mut best_alloc: i64 = 0;
+        let mut slot = 0;
+        while slot < NUM_CKPT {
+            let valid = self.state_ckpt_valid[slot];
+            let mine = !valid || self.state_ckpt_tid[slot] == tid;
+            if mine {
+                let boot = valid && self.state_ckpt_boot[slot];
+                if !valid || boot || self.state_ckpt_alloc_no[slot] < head_alloc_no {
+                    let a = if !valid || boot {
+                        i64::MIN
+                    } else {
+                        self.state_ckpt_alloc_no[slot]
+                    };
+                    if !found || a < best_alloc {
+                        best_alloc = a;
+                        best = slot;
+                        found = true;
+                    }
+                }
+            }
+            slot += 1;
+        }
+        if found {
+            Some(best)
+        } else {
+            None
+        }
+    }
+
     #[callee(rdy = !self.pending_ckpt_restore.valid())]
     pub fn checkpoint_restore(
         &mut self,
         req: RenameMapCheckpointRestoreReq,
     ) -> RenameMapCheckpointRestoreResp {
         let tid = req.tid;
-        let cur_gen = req.gen & 0x3;
         let boot_squash = req.boot_squash || req.rob_idx < 0;
-        let ext_b = pure::p8_boundary_ext(
-            req.alloc_ptr,
-            req.rob_idx,
-            req.boundary_prev,
-            boot_squash,
-            req.live_entries,
-            ROB_M,
-        );
+        // Exact boundary in the P7 position domain: the squash boundary
+        // instruction's allocation number (`boundary_prev` moves it one older).
+        let bound = if req.boundary_prev {
+            req.boundary_alloc_no.wrapping_sub(1)
+        } else {
+            req.boundary_alloc_no
+        };
 
-        let mut found_slot: Option<usize> = None;
-        let mut best_ext: i64 = -1;
+        // Youngest checkpoint at or before the boundary. The boot snapshot ranks
+        // oldest (i64::MIN) so a real checkpoint always wins over it, and it is
+        // the only candidate for a boot squash.
+        let mut found = false;
+        let mut sel = 0usize;
+        let mut best_alloc: i64 = 0;
         let mut slot = 0;
         while slot < NUM_CKPT {
             if self.state_ckpt_valid[slot] && self.state_ckpt_tid[slot] == tid {
                 if !boot_squash || self.state_ckpt_boot[slot] {
-                    let ext_m = pure::p8_ckpt_ext(
-                        req.alloc_ptr,
-                        cur_gen,
-                        self.state_ckpt_robidx[slot],
-                        self.state_ckpt_gen[slot],
-                        self.state_ckpt_boot[slot],
-                        ROB_M,
-                    );
-                    if ext_m >= ext_b && (best_ext < 0 || ext_m < best_ext) {
-                        best_ext = ext_m;
-                        found_slot = Some(slot);
+                    let a = if self.state_ckpt_boot[slot] {
+                        i64::MIN
+                    } else {
+                        self.state_ckpt_alloc_no[slot]
+                    };
+                    if a <= bound && (!found || a > best_alloc) {
+                        best_alloc = a;
+                        sel = slot;
+                        found = true;
                     }
                 }
             }
             slot += 1;
         }
 
-        let sel = match found_slot {
-            Some(s) => s,
-            None => panic!(
-                "P8/#80: RenameMapCL checkpoint CAM miss (tid={tid}, A={}, gen={cur_gen}, instr={}, extB={ext_b})",
-                req.alloc_ptr, req.rob_idx
-            ),
-        };
+        if !found {
+            panic!(
+                "RenameMapCL checkpoint restore miss (tid={tid}, bound={bound}, boot_squash={boot_squash})"
+            );
+        }
         self.pending_ckpt_restore.set(CkptRestoreOp {
             found_slot: sel,
             tid,
-            alloc_ptr: req.alloc_ptr,
-            gen: cur_gen,
-            restored_ext: best_ext,
+            restored_alloc_no: best_alloc,
         });
         RenameMapCheckpointRestoreResp {
             done: false,
@@ -711,18 +749,12 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             }
             let mut m = 0;
             while m < NUM_CKPT {
-                if self.state_ckpt_valid[m] && self.state_ckpt_tid[m] == cr.tid {
-                    let ext_m = pure::p8_ckpt_ext(
-                        cr.alloc_ptr,
-                        cr.gen,
-                        self.state_ckpt_robidx[m],
-                        self.state_ckpt_gen[m],
-                        self.state_ckpt_boot[m],
-                        ROB_M,
-                    );
-                    if ext_m < cr.restored_ext {
-                        self.state_ckpt_valid[m] = false;
-                    }
+                if self.state_ckpt_valid[m]
+                    && self.state_ckpt_tid[m] == cr.tid
+                    && !self.state_ckpt_boot[m]
+                    && self.state_ckpt_alloc_no[m] > cr.restored_alloc_no
+                {
+                    self.state_ckpt_valid[m] = false;
                 }
                 m += 1;
             }
@@ -773,7 +805,12 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         // Step 6: Apply checkpoint_save (captures post-update spec_map).
         if let Some(sv) = save_op {
             let sid = sv.ckpt_id;
-            self.state_ckpt_overflow = self.state_ckpt_valid[sid];
+            // Overflow now means "overwrote a slot that was still a usable restore
+            // base" (tag at or after the ROB head); the allocation guard in Rename
+            // makes that impossible, so this must stay false.
+            self.state_ckpt_overflow = self.state_ckpt_valid[sid]
+                && !self.state_ckpt_boot[sid]
+                && self.state_ckpt_alloc_no[sid] >= sv.head_alloc_no;
             let mut c = 0;
             while c < NUM_RENAMEABLE_CLASSES {
                 let mut a = 0;
@@ -786,17 +823,14 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             let mut m = 0;
             while m < NUM_CKPT {
                 if m != sid
-                    && m != 0
                     && self.state_ckpt_valid[m]
                     && self.state_ckpt_tid[m] == sv.tid
-                    && self.state_ckpt_robidx[m] == sv.rob_idx
-                    && self.state_ckpt_gen[m] == (sv.gen & 0x3)
+                    && !self.state_ckpt_boot[m]
+                    && self.state_ckpt_alloc_no[m] == sv.alloc_no
                 {
                     panic!(
-                        "DUPLICATE CHECKPOINT: slot {m} already has (tid={}, rob_idx={}, gen={}) when saving slot {sid}",
-                        sv.tid,
-                        sv.rob_idx,
-                        sv.gen & 0x3
+                        "DUPLICATE CHECKPOINT: slot {m} already has (tid={}, alloc_no={}) when saving slot {sid}",
+                        sv.tid, sv.alloc_no
                     );
                 }
                 m += 1;
@@ -806,6 +840,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             self.state_ckpt_valid[sid] = true;
             self.state_ckpt_robidx[sid] = sv.rob_idx;
             self.state_ckpt_gen[sid] = sv.gen & 0x3;
+            self.state_ckpt_alloc_no[sid] = sv.alloc_no;
             self.state_ckpt_boot[sid] = false;
             self.state_save_done = true;
             self.state_save_id = sid;
