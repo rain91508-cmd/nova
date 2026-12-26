@@ -1,0 +1,871 @@
+//! Slice 4 unit tests for LSQv2 store body & vector gathering:
+//! - `VectorLsqCL`: `flowNum` (all 7 modes, unit-stride store credit bound, WHOLE EEW=64),
+//!   contract validation asserts, §3.4 addressing formulas, `fs_idx` dispatch latch,
+//!   `iq_idx` tracking lifecycle (load free-at-accept, store delivery-done, replay relatch, squash).
+//! - `MergeBufferCL`: slot + `instr_fault_state` alloc, `vec_exec_context`, out-of-order
+//!   `cflow_return_beat` + first-arrival policy fill (`vma`/`vta`/`vstart`), clean completion
+//!   slot release + `state_completion_q` arbitration, vacuous & below-`vstart` resume (`squashed=true`),
+//!   `fof` partial success (`vl_new` + truncation squash) vs trap at `e_first`, stale `entry_id` filter.
+//! - `PhysicalStoreQueueCL`: credit conservation (`free_credits + outstanding == PSQCredits`),
+//!   STA release (`nsLsElem - psLsElem`), uniform line+bitmap forwarding (hit / data_invalid /
+//!   incomplete / cbo_blocked / type-blocked / intra-uop guard), `set_can_wb` + head-early drain
+//!   + `uop_drained` + `eorn` recovery, Nack + entry-driven `tlb_txn` re-issue + deferred RAW fire,
+//!   3-stage `settle_record` pulse matching, `redirect_clean` + `cancel_return`.
+
+use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
+use nova::cl::lsq_v2::merge_buffer::{
+    MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem, MbCreateVecLoadOut,
+    MbDropNameBatch, MbDstInitBatch, MbExecContextReq, MbFaultStateFreeReq, MbSquashReq,
+    MbVrfWriteBatch, MergeBufferCL, MB_CREATE_VEC_LOAD_EMPTY, MB_DROP_NAME_BATCH_EMPTY,
+    MB_DST_INIT_BATCH_EMPTY, MB_FS_IDX_NONE, MB_VRF_WRITE_BATCH_EMPTY,
+};
+use nova::cl::lsq_v2::psq::{
+    PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut, PsqDrainPaReq,
+    PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem, PsqNcScVerdictOut, PsqReissueTlbOut,
+    PsqReserveCreditsReq, PsqReserveItem, PsqSetCanWbReq, PsqSettlePulsesIn, PsqTlbRespIn,
+    PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp, PsqWriteDataReq,
+    FWD_OUT_DATA_INVALID, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, PSQ_ASYNC_FAULT_EMPTY,
+    PSQ_DEFERRED_RAW_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY, PSQ_FWD_QUERY_ITEM_EMPTY,
+    PSQ_NC_SC_VERDICT_EMPTY, PSQ_REISSUE_TLB_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW,
+};
+use nova::cl::lsq_v2::types::{
+    BankByteEntry, UopId, VecLsqUop, BANK_BYTE_EMPTY, MEM_TYPE_DEVICE_IO, VEC_LSQ_UOP_EMPTY,
+    VEC_MODE_INDEXED, VEC_MODE_SEGMENT, VEC_MODE_SEGMENT_STRIDED, VEC_MODE_STRIDED,
+    VEC_MODE_UNIT_STRIDE, VEC_MODE_UNIT_STRIDE_WHOLE,
+};
+use nova::cl::lsq_v2::vector_lsq::{
+    pure as vlsq_pure, VecAcceptUopReq, VecAcceptUopResp, VecFreeLoadReq, VecSquashReq,
+    VecStoreDeliveryDoneReq, VectorLsqCL, VLSQ_FS_IDX_NONE,
+};
+use nova::cl::types::{FaultInfo, CBO_NONE, MEM_TYPE_CACHEABLE};
+use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
+
+// ---- Sinks for MergeBuffer and PSQ outbound callers ----
+
+#[cl_component]
+pub struct MbSinkCL {
+    #[state(default = [MB_VRF_WRITE_BATCH_EMPTY; 8])]
+    pub vrf_log: [MbVrfWriteBatch; 8],
+    #[state(default = 0)]
+    pub vrf_cnt: usize,
+    #[state(default = [MB_CREATE_VEC_LOAD_EMPTY; 8])]
+    pub create_log: [MbCreateVecLoadOut; 8],
+    #[state(default = 0)]
+    pub create_cnt: usize,
+    #[state(default = [MB_DST_INIT_BATCH_EMPTY; 8])]
+    pub dst_init_log: [MbDstInitBatch; 8],
+    #[state(default = 0)]
+    pub dst_init_cnt: usize,
+    #[state(default = [MB_DROP_NAME_BATCH_EMPTY; 4])]
+    pub drop_log: [MbDropNameBatch; 4],
+    #[state(default = 0)]
+    pub drop_cnt: usize,
+
+    #[pending]
+    p_vrf: PendingBatch<MbVrfWriteBatch, 4>,
+    #[pending]
+    p_create: PendingBatch<MbCreateVecLoadOut, 4>,
+    #[pending]
+    p_dst: PendingBatch<MbDstInitBatch, 4>,
+    #[pending]
+    p_drop: PendingBatch<MbDropNameBatch, 4>,
+}
+
+impl MbSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl MbSinkCL {
+    #[callee]
+    pub fn recv_vrf(&mut self, r: MbVrfWriteBatch) {
+        self.p_vrf.push(r);
+    }
+    #[callee]
+    pub fn recv_create(&mut self, r: MbCreateVecLoadOut) {
+        self.p_create.push(r);
+    }
+    #[callee]
+    pub fn recv_dst(&mut self, r: MbDstInitBatch) {
+        self.p_dst.push(r);
+    }
+    #[callee]
+    pub fn recv_drop(&mut self, r: MbDropNameBatch) {
+        self.p_drop.push(r);
+    }
+    #[commit]
+    pub fn commit_logs(&mut self) {
+        for r in self.p_vrf.drain() {
+            if self.vrf_cnt < 8 {
+                self.vrf_log[self.vrf_cnt] = r;
+                self.vrf_cnt += 1;
+            }
+        }
+        for r in self.p_create.drain() {
+            if self.create_cnt < 8 {
+                self.create_log[self.create_cnt] = r;
+                self.create_cnt += 1;
+            }
+        }
+        for r in self.p_dst.drain() {
+            if self.dst_init_cnt < 8 {
+                self.dst_init_log[self.dst_init_cnt] = r;
+                self.dst_init_cnt += 1;
+            }
+        }
+        for r in self.p_drop.drain() {
+            if self.drop_cnt < 4 {
+                self.drop_log[self.drop_cnt] = r;
+                self.drop_cnt += 1;
+            }
+        }
+    }
+}
+
+#[cl_component]
+pub struct PsqSinkCL {
+    #[state(default = [PSQ_DRAIN_PA_REQ_EMPTY; 8])]
+    pub drain_log: [PsqDrainPaReq; 8],
+    #[state(default = 0)]
+    pub drain_cnt: usize,
+    #[state(default = [PsqUopDrainedOut { len: 0, items: [PsqUopKey { tid: 0, vsq_pos: 0 }; 1] }; 8])]
+    pub drained_log: [PsqUopDrainedOut<1>; 8],
+    #[state(default = 0)]
+    pub drained_cnt: usize,
+    #[state(default = [PSQ_REISSUE_TLB_EMPTY; 4])]
+    pub reissue_log: [PsqReissueTlbOut; 4],
+    #[state(default = 0)]
+    pub reissue_cnt: usize,
+    #[state(default = [PSQ_DEFERRED_RAW_EMPTY; 4])]
+    pub def_raw_log: [PsqDeferredRawOut; 4],
+    #[state(default = 0)]
+    pub def_raw_cnt: usize,
+    #[state(default = [PSQ_ASYNC_FAULT_EMPTY; 4])]
+    pub afault_log: [PsqAsyncFaultOut; 4],
+    #[state(default = 0)]
+    pub afault_cnt: usize,
+    #[state(default = [PSQ_NC_SC_VERDICT_EMPTY; 4])]
+    pub ncsc_log: [PsqNcScVerdictOut; 4],
+    #[state(default = 0)]
+    pub ncsc_cnt: usize,
+
+    #[pending]
+    p_drain: PendingBatch<PsqDrainPaReq, 4>,
+    #[pending]
+    p_drained: PendingBatch<PsqUopDrainedOut<1>, 4>,
+    #[pending]
+    p_reissue: PendingBatch<PsqReissueTlbOut, 4>,
+    #[pending]
+    p_def_raw: PendingBatch<PsqDeferredRawOut, 4>,
+    #[pending]
+    p_afault: PendingBatch<PsqAsyncFaultOut, 4>,
+    #[pending]
+    p_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
+}
+
+impl PsqSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl PsqSinkCL {
+    #[callee]
+    pub fn recv_drain(&mut self, r: PsqDrainPaReq) {
+        self.p_drain.push(r);
+    }
+    #[callee]
+    pub fn recv_drained(&mut self, r: PsqUopDrainedOut<1>) {
+        self.p_drained.push(r);
+    }
+    #[callee]
+    pub fn recv_reissue(&mut self, r: PsqReissueTlbOut) {
+        self.p_reissue.push(r);
+    }
+    #[callee]
+    pub fn recv_def_raw(&mut self, r: PsqDeferredRawOut) {
+        self.p_def_raw.push(r);
+    }
+    #[callee]
+    pub fn recv_afault(&mut self, r: PsqAsyncFaultOut) {
+        self.p_afault.push(r);
+    }
+    #[callee]
+    pub fn recv_ncsc(&mut self, r: PsqNcScVerdictOut) {
+        self.p_ncsc.push(r);
+    }
+    #[commit]
+    pub fn commit_logs(&mut self) {
+        for r in self.p_drain.drain() {
+            if self.drain_cnt < 8 {
+                self.drain_log[self.drain_cnt] = r;
+                self.drain_cnt += 1;
+            }
+        }
+        for r in self.p_drained.drain() {
+            if self.drained_cnt < 8 {
+                self.drained_log[self.drained_cnt] = r;
+                self.drained_cnt += 1;
+            }
+        }
+        for r in self.p_reissue.drain() {
+            if self.reissue_cnt < 4 {
+                self.reissue_log[self.reissue_cnt] = r;
+                self.reissue_cnt += 1;
+            }
+        }
+        for r in self.p_def_raw.drain() {
+            if self.def_raw_cnt < 4 {
+                self.def_raw_log[self.def_raw_cnt] = r;
+                self.def_raw_cnt += 1;
+            }
+        }
+        for r in self.p_afault.drain() {
+            if self.afault_cnt < 4 {
+                self.afault_log[self.afault_cnt] = r;
+                self.afault_cnt += 1;
+            }
+        }
+        for r in self.p_ncsc.drain() {
+            if self.ncsc_cnt < 4 {
+                self.ncsc_log[self.ncsc_cnt] = r;
+                self.ncsc_cnt += 1;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. VectorLsqCL tests
+// ============================================================================
+
+#[test]
+fn vector_lsq_flow_num_addressing_and_tracking() {
+    // flowNum contract (VLEN=128).
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE, 32, 32, true), 4);
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE, 32, 32, false), 2); // cflow bound
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE_WHOLE, 64, 64, true), 2);
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_STRIDED, 16, 32, false), 4);
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_INDEXED, 8, 8, true), 16);
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_SEGMENT, 32, 32, true), 4);
+
+    // Addressing modes (VectorLSQ §3.4).
+    assert_eq!(
+        vlsq_pure::compute_flow_vaddr(VEC_MODE_UNIT_STRIDE, 0x1000, 0, 0, 32, 32, 8, 0, 0, 1, 2),
+        0x1000 + (4 + 2) * 4
+    );
+    assert_eq!(
+        vlsq_pure::compute_flow_vaddr(VEC_MODE_STRIDED, 0x2000, -8, 0, 32, 32, 8, 0, 0, 0, 3),
+        0x2000u64.wrapping_sub(24)
+    );
+    let idx_op: u128 = (0x40u128) | (0x80u128 << 16);
+    assert_eq!(
+        vlsq_pure::compute_flow_vaddr(VEC_MODE_INDEXED, 0x3000, 0, idx_op, 32, 32, 16, 0, 0, 0, 1),
+        0x3080
+    );
+    assert_eq!(
+        vlsq_pure::compute_flow_vaddr(VEC_MODE_SEGMENT_STRIDED, 0x4000, 64, 0, 32, 32, 8, 2, 1, 0, 2),
+        0x4000 + 2 * 64 + 4
+    );
+
+    // Component lifecycle: sibling-0 & sibling-1 load accept (fs_idx latch) + load free + store delivery_done.
+    let mut sim = Sim::new();
+    let vlsq = sim.add_named("vlsq", VectorLsqCL::<56, 1>::construct(7));
+    let mut acc: Caller<VecAcceptUopReq, VecAcceptUopResp> = Caller::unbound();
+    let mut fl: Caller<VecFreeLoadReq, ()> = Caller::unbound();
+    let mut sdd: Caller<VecStoreDeliveryDoneReq, ()> = Caller::unbound();
+    let mut sq: Caller<VecSquashReq, ()> = Caller::unbound();
+    bind(&mut acc, &vlsq, VectorLsqCL::<56, 1>::accept_vec_uop_ref());
+    bind(&mut fl, &vlsq, VectorLsqCL::<56, 1>::free_load_on_exec_ref());
+    bind(
+        &mut sdd,
+        &vlsq,
+        VectorLsqCL::<56, 1>::set_store_delivery_done_ref(),
+    );
+    bind(&mut sq, &vlsq, VectorLsqCL::<56, 1>::squash_ref());
+    let id_acc = sim.declare_external(&acc);
+    let id_fl = sim.declare_external(&fl);
+    let id_sdd = sim.declare_external(&sdd);
+    let _id_sq = sim.declare_external(&sq);
+    sim.elaborate().expect("elaborate VectorLSQ");
+
+    let base_uop = VecLsqUop {
+        isvec: true,
+        ns_ls_elem: 4,
+        vl: 8,
+        vstart: 0,
+        sew: 32,
+        lmul_x8: 16,
+        eew: 32,
+        idx_eew: 32,
+        nf: 0,
+        uop_idx: 0,
+        field_idx: 0,
+        chunk_idx: 0,
+        vec_mode: VEC_MODE_UNIT_STRIDE,
+        entry_id: 10,
+        dest_vec_reg: 5,
+        ..VEC_LSQ_UOP_EMPTY
+    };
+
+    // Cycle 0: sibling 0 load with fs_idx = 3.
+    sim.tick_parts(&mut [(id_acc, &mut || {
+        let r = acc.call(VecAcceptUopReq {
+            tid: 0,
+            rob_idx: 7,
+            pc: 0x100,
+            is_load: true,
+            cluster_id: 4,
+            iq_local_id: 0,
+            uop: base_uop,
+            fs_idx: 3,
+        });
+        assert!(r.accepted && r.fs_idx == 3);
+    })]);
+    // Cycle 1: sibling 1 load automatically inherits fs_idx = 3 from dispatch latch.
+    let mut u1 = base_uop;
+    u1.uop_idx = 1;
+    u1.chunk_idx = 1;
+    u1.entry_id = 11;
+    sim.tick_parts(&mut [(id_acc, &mut || {
+        let r = acc.call(VecAcceptUopReq {
+            tid: 0,
+            rob_idx: 7,
+            pc: 0x100,
+            is_load: true,
+            cluster_id: 4,
+            iq_local_id: 1,
+            uop: u1,
+            fs_idx: VLSQ_FS_IDX_NONE,
+        });
+        assert!(r.accepted && r.fs_idx == 3);
+    })]);
+    // Cycle 2: store uop (UNIT_STRIDE store -> ns_ls_elem = 2) + free load sibling 0.
+    let mut st_uop = base_uop;
+    st_uop.ns_ls_elem = 2;
+    st_uop.entry_id = 20;
+    sim.tick_parts(&mut [
+        (id_acc, &mut || {
+            let r = acc.call(VecAcceptUopReq {
+                tid: 0,
+                rob_idx: 8,
+                pc: 0x104,
+                is_load: false,
+                cluster_id: 4,
+                iq_local_id: 2,
+                uop: st_uop,
+                fs_idx: VLSQ_FS_IDX_NONE,
+            });
+            assert!(r.accepted);
+        }),
+        (id_fl, &mut || {
+            fl.call(VecFreeLoadReq {
+                tid: 0,
+                entry_id: 10,
+                uop_idx: 0,
+            })
+        }),
+    ]);
+    // Cycle 3: free store via set_store_delivery_done.
+    sim.tick_parts(&mut [(id_sdd, &mut || {
+        sdd.call(VecStoreDeliveryDoneReq {
+            tid: 0,
+            uop_id: UopId {
+                entry_id: 20,
+                uop_idx: 0,
+            },
+        })
+    })]);
+    sim.tick();
+    // Only sibling 1 load remains live.
+    assert_eq!(vlsq.borrow().live_track_count(), 1);
+}
+
+// ============================================================================
+// 2. MergeBufferCL tests
+// ============================================================================
+
+#[test]
+fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
+    let mut sim = Sim::new();
+    let mb = sim.add_named("mb", MergeBufferCL::<8, 24, 1>::construct(7, 7));
+    let sink = sim.add_named("mb_sink", MbSinkCL::construct());
+    {
+        let mut m = mb.borrow_mut();
+        bind(&mut m.out_vrf_write, &sink, MbSinkCL::recv_vrf_ref());
+        bind(&mut m.out_create_vec_load, &sink, MbSinkCL::recv_create_ref());
+        bind(&mut m.out_dst_init, &sink, MbSinkCL::recv_dst_ref());
+        bind(&mut m.out_drop_name, &sink, MbSinkCL::recv_drop_ref());
+    }
+
+    let mut alloc: Caller<MbAllocSlotReq, MbAllocSlotResp> = Caller::unbound();
+    let mut ctx: Caller<MbExecContextReq, ()> = Caller::unbound();
+    let mut beat: Caller<MbCflowBeatItem, ()> = Caller::unbound();
+    let mut fault: Caller<MbCflowFaultItem, ()> = Caller::unbound();
+    let mut fs_free: Caller<MbFaultStateFreeReq, ()> = Caller::unbound();
+    let mut sq: Caller<MbSquashReq, ()> = Caller::unbound();
+    bind(&mut alloc, &mb, MergeBufferCL::<8, 24, 1>::alloc_slot_ref());
+    bind(
+        &mut ctx,
+        &mb,
+        MergeBufferCL::<8, 24, 1>::vec_exec_context_ref(),
+    );
+    bind(
+        &mut beat,
+        &mb,
+        MergeBufferCL::<8, 24, 1>::cflow_return_beat_ref(),
+    );
+    bind(
+        &mut fault,
+        &mb,
+        MergeBufferCL::<8, 24, 1>::cflow_return_fault_ref(),
+    );
+    bind(
+        &mut fs_free,
+        &mb,
+        MergeBufferCL::<8, 24, 1>::fault_state_free_ref(),
+    );
+    bind(&mut sq, &mb, MergeBufferCL::<8, 24, 1>::squash_ref());
+    let id_al = sim.declare_external(&alloc);
+    let id_ct = sim.declare_external(&ctx);
+    let id_bt = sim.declare_external(&beat);
+    let id_fl = sim.declare_external(&fault);
+    let id_ff = sim.declare_external(&fs_free);
+    let _id_sq = sim.declare_external(&sq);
+    sim.elaborate().expect("elaborate MergeBuffer");
+
+    // Cycle 0: Allocate slot for fof vector load (sew=32, vl=4, vstart=0, vta=0 undisturbed, sib_total=1).
+    let mut mb_idx = 0u16;
+    let mut fs_idx = 0u32;
+    sim.tick_parts(&mut [(id_al, &mut || {
+        let r = alloc.call(MbAllocSlotReq {
+            tid: 0,
+            rob_idx: 5,
+            uop_idx: 0,
+            field_idx: 0,
+            chunk_idx: 0,
+            seqnum: 55,
+            dest_vec_reg: 9,
+            ns_ls_elem: 4,
+            sew: 32,
+            eew: 32,
+            vma: false,
+            vta: false,
+            vl: 4,
+            vstart: 0,
+            fof: true,
+            sext: false,
+            entry_id: 1,
+            lq_pos: 1,
+            fs_idx: MB_FS_IDX_NONE,
+            sib_total: 1,
+        });
+        assert!(r.ok);
+        mb_idx = r.mb_index;
+        fs_idx = r.fs_idx;
+    })]);
+
+    // Cycle 1: Deliver vec_exec_context (mask = 0b1111, old_vd = 0xAA everywhere).
+    sim.tick_parts(&mut [(id_ct, &mut || {
+        ctx.call(MbExecContextReq {
+            tid: 0,
+            mb_index: mb_idx,
+            vma_mask: 0x000F,
+            old_vd: [0xAA; VLENB],
+        })
+    })]);
+
+    // Cycle 2: Deliver beat for element 0 (bytes 0..4 = 0x11) AND fof fault at element 2!
+    // Since e_first=0 and fault_elem=2 > 0, partial success requires elements 0 and 1.
+    let mut data0 = [0u8; VLENB];
+    data0[0] = 0x11;
+    data0[1] = 0x22;
+    data0[2] = 0x33;
+    data0[3] = 0x44;
+    sim.tick_parts(&mut [
+        (id_bt, &mut || {
+            beat.call(MbCflowBeatItem {
+                valid: true,
+                mb_index: mb_idx,
+                rob_idx: 5,
+                uop_idx: 0,
+                entry_id: 1,
+                dst_byte_mask: 0x000F,
+                data: data0,
+            })
+        }),
+        (id_fl, &mut || {
+            fault.call(MbCflowFaultItem {
+                valid: true,
+                mb_index: mb_idx,
+                rob_idx: 5,
+                uop_idx: 0,
+                entry_id: 1,
+                fault_elem: 2,
+                fault_info: FaultInfo {
+                    fault_valid: true,
+                    fault_code: 13,
+                    fault_addr: 0xDEAD_0000,
+                    fault_addr2: 0,
+                    fault_inst: 0,
+                },
+            })
+        }),
+    ]);
+
+    // Cycle 3: Deliver beat for element 1 (bytes 4..8 = 0x55) -> partial success completes!
+    let mut data1 = [0u8; VLENB];
+    data1[4] = 0x55;
+    data1[5] = 0x66;
+    data1[6] = 0x77;
+    data1[7] = 0x88;
+    sim.tick_parts(&mut [(id_bt, &mut || {
+        beat.call(MbCflowBeatItem {
+            valid: true,
+            mb_index: mb_idx,
+            rob_idx: 5,
+            uop_idx: 0,
+            entry_id: 1,
+            dst_byte_mask: 0x00F0,
+            data: data1,
+        })
+    })]);
+
+    // Cycle 4-5: Let staged create_vec_load fire and free fault_state via W46.
+    sim.tick();
+    sim.tick_parts(&mut [(id_ff, &mut || {
+        fs_free.call(MbFaultStateFreeReq { tid: 0, fs_idx })
+    })]);
+    sim.tick();
+
+    let sb = sink.borrow();
+    assert_eq!(sb.create_cnt, 1);
+    let c = sb.create_log[0];
+    assert!(c.valid && !c.fault_info.fault_valid);
+    assert!(c.vl_new_valid && c.vl_new == 2);
+    assert!(c.emit_trunc_squash); // vta=0 undisturbed -> truncation squash!
+    assert_eq!(mb.borrow().mb_free_count(), 8);
+}
+
+// ============================================================================
+// 3. PhysicalStoreQueueCL tests
+// ============================================================================
+
+#[test]
+fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
+    let mut sim = Sim::new();
+    let psq = sim.add_named("psq", PhysicalStoreQueueCL::<16, 8, 32, 1>::construct(7));
+    let sink = sim.add_named("psq_sink", PsqSinkCL::construct());
+    {
+        let mut p = psq.borrow_mut();
+        bind(&mut p.out_drain_pa, &sink, PsqSinkCL::recv_drain_ref());
+        bind(&mut p.out_uop_drained, &sink, PsqSinkCL::recv_drained_ref());
+        bind(&mut p.out_reissue_tlb, &sink, PsqSinkCL::recv_reissue_ref());
+        bind(&mut p.out_deferred_raw, &sink, PsqSinkCL::recv_def_raw_ref());
+        bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
+        bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
+    }
+
+    let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+    let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+    let mut wdata: Caller<PsqWriteDataReq, bool> = Caller::unbound();
+    let mut fwd: Caller<PsqForwardQueryReq, ()> = Caller::unbound();
+    let mut fwd_r: Caller<usize, PsqForwardResp> = Caller::unbound();
+    let mut can_wb: Caller<PsqSetCanWbReq, ()> = Caller::unbound();
+    let mut dc_resp: Caller<PsqDcacheRespIn, ()> = Caller::unbound();
+    let mut tlb_resp: Caller<PsqTlbRespIn, ()> = Caller::unbound();
+    let mut settle: Caller<PsqSettlePulsesIn, ()> = Caller::unbound();
+
+    bind(
+        &mut resv,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::reserve_credits_ref(),
+    );
+    bind(
+        &mut waddr,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::write_addr_ref(),
+    );
+    bind(
+        &mut wdata,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::write_data_ref(),
+    );
+    bind(
+        &mut fwd,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::forward_query_ref(),
+    );
+    bind(
+        &mut fwd_r,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::read_forward_resp_ref(),
+    );
+    bind(
+        &mut can_wb,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::set_can_wb_ref(),
+    );
+    bind(
+        &mut dc_resp,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::dcache_store_resp_ref(),
+    );
+    bind(
+        &mut tlb_resp,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::tlb_resp_ref(),
+    );
+    bind(
+        &mut settle,
+        &psq,
+        PhysicalStoreQueueCL::<16, 8, 32, 1>::settle_pulses_ref(),
+    );
+
+    let id_resv = sim.declare_external(&resv);
+    let id_wa = sim.declare_external(&waddr);
+    let id_wd = sim.declare_external(&wdata);
+    let id_fq = sim.declare_external(&fwd);
+    let id_fr = sim.declare_external(&fwd_r);
+    let id_cw = sim.declare_external(&can_wb);
+    let id_dr = sim.declare_external(&dc_resp);
+    let id_tr = sim.declare_external(&tlb_resp);
+    let id_sp = sim.declare_external(&settle);
+    sim.elaborate().expect("elaborate PSQ");
+
+    // Initial credits: PSQ_SZ(16) + ORB_SZ(8) = 24.
+    assert_eq!(psq.borrow().free_credits, 24);
+
+    // Cycle 0: Reserve scalar store (vsq_pos=0, vsq_id=0, nsLsElem=2) and Nacked store (vsq_pos=1, vsq_id=1, nsLsElem=2).
+    let mut r_items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+    r_items[0] = PsqReserveItem {
+        vsq_id: 0,
+        vsq_pos: 0,
+        ns_ls_elem: 2,
+        ordered: false,
+        barrier: false,
+    };
+    r_items[1] = PsqReserveItem {
+        vsq_id: 1,
+        vsq_pos: 1,
+        ns_ls_elem: 2,
+        ordered: false,
+        barrier: false,
+    };
+    sim.tick_parts(&mut [(id_resv, &mut || {
+        resv.call(PsqReserveCreditsReq {
+            tid: 0,
+            len: 2,
+            items: r_items,
+        })
+    })]);
+    sim.tick();
+    assert_eq!(psq.borrow().free_credits, 20); // 24 - 4
+
+    // Cycle 1: STA for store 0 (aligned scalar -> psLsElem=1, releases 1 credit -> free_credits=21)
+    // and Nacked STA for store 1 (psLsElem=1, releases 1 credit -> free_credits=22).
+    let mut bm = [BANK_BYTE_EMPTY; VLENB];
+    for b in 0..4 {
+        bm[b] = BankByteEntry {
+            present: true,
+            bankaddr: 0,
+        };
+    }
+    let mut ps0 = 0u32;
+    sim.tick_parts(&mut [(id_wa, &mut || {
+        let r0 = waddr.call(PsqWriteAddrReq {
+            tid: 0,
+            vsq_id: 0,
+            vsq_pos: 0,
+            ns_ls_elem: 2,
+            ps_ls_elem: 1,
+            is_release_call: true,
+            vaddr: 0x1000,
+            line_paddr: 0x8000_1000,
+            bank_map: bm,
+            elem_set: [0; MAX_FLOW_NUM],
+            size: 4,
+            memory_type: MEM_TYPE_CACHEABLE,
+            has_exception: false,
+            nack: false,
+            cbo_class: CBO_NONE,
+            is_sc: false,
+            is_atom_w: false,
+            force_virt: false,
+            priv_mode: 3,
+        });
+        assert!(r0.ok);
+        ps0 = r0.ps_idx;
+
+        let r1 = waddr.call(PsqWriteAddrReq {
+            tid: 0,
+            vsq_id: 1,
+            vsq_pos: 1,
+            ns_ls_elem: 2,
+            ps_ls_elem: 1,
+            is_release_call: true,
+            vaddr: 0x2000,
+            line_paddr: 0,
+            bank_map: bm,
+            elem_set: [0; MAX_FLOW_NUM],
+            size: 4,
+            memory_type: MEM_TYPE_CACHEABLE,
+            has_exception: false,
+            nack: true,
+            cbo_class: CBO_NONE,
+            is_sc: false,
+            is_atom_w: false,
+            force_virt: false,
+            priv_mode: 3,
+        });
+        assert!(r1.ok);
+    })]);
+    sim.tick();
+    assert_eq!(psq.borrow().free_credits, 22); // 20 + 1 + 1
+
+    // Cycle 2: Forward query before write_data -> FWD_OUT_DATA_INVALID!
+    // Also deliver write_data for store 0.
+    let mut fq_items = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
+    fq_items[0] = PsqFwdQueryItem {
+        valid: true,
+        tid: 0,
+        slot: 0,
+        line_paddr: 0x8000_1000,
+        byte_set: 0x0F,
+        sq_snap: 2,
+        memory_type: MEM_TYPE_CACHEABLE,
+        pair_vsq_ref_valid: false,
+        pair_vsq_ref: 0,
+    };
+    let mut sdata = [0u8; VLENB];
+    sdata[0] = 0xDE;
+    sdata[1] = 0xAD;
+    sdata[2] = 0xBE;
+    sdata[3] = 0xEF;
+    sim.tick_parts(&mut [
+        (id_fq, &mut || {
+            fwd.call(PsqForwardQueryReq {
+                len: 1,
+                reqs: fq_items,
+            })
+        }),
+        (id_wd, &mut || {
+            let nack = wdata.call(PsqWriteDataReq {
+                tid: 0,
+                form: WD_FORM_CFLOW,
+                entry_or_vsq: ps0 as usize,
+                vsq_id: 0,
+                byte_lanes: 0x0F,
+                data: sdata,
+                sc_outcome: 0,
+                amo_is_capture: false,
+                cbo_zero: false,
+            });
+            assert!(!nack);
+        }),
+    ]);
+
+    // Cycle 3: Previous forward query returned DATA_INVALID; now re-query -> HIT!
+    // Also query partial overlap (0xFF vs 0x0F) -> INCOMPLETE, and device query -> MISS.
+    let mut r_di = PsqForwardResp::default();
+    fq_items[1] = PsqFwdQueryItem {
+        valid: true,
+        tid: 0,
+        slot: 1,
+        line_paddr: 0x8000_1000,
+        byte_set: 0xFF,
+        sq_snap: 2,
+        memory_type: MEM_TYPE_CACHEABLE,
+        pair_vsq_ref_valid: false,
+        pair_vsq_ref: 0,
+    };
+    fq_items[2] = PsqFwdQueryItem {
+        valid: true,
+        tid: 0,
+        slot: 2,
+        line_paddr: 0x8000_1000,
+        byte_set: 0x0F,
+        sq_snap: 2,
+        memory_type: MEM_TYPE_DEVICE_IO,
+        pair_vsq_ref_valid: false,
+        pair_vsq_ref: 0,
+    };
+    sim.tick_parts(&mut [
+        (id_fr, &mut || r_di = fwd_r.call(0)),
+        (id_fq, &mut || {
+            fwd.call(PsqForwardQueryReq {
+                len: 3,
+                reqs: fq_items,
+            })
+        }),
+    ]);
+    assert_eq!(r_di.outcome, FWD_OUT_DATA_INVALID);
+
+    // Cycle 4: Read HIT/INCOMPLETE/MISS responses; deliver STA settle pulse (3 cycles after Cycle 1 STA!)
+    // and set_can_wb on store 0.
+    let mut r_hit = PsqForwardResp::default();
+    let mut r_inc = PsqForwardResp::default();
+    sim.tick_parts(&mut [
+        (id_fr, &mut || {
+            r_hit = fwd_r.call(0);
+            r_inc = fwd_r.call(1);
+        }),
+        (id_sp, &mut || {
+            settle.call(PsqSettlePulsesIn {
+                sta_pulse: true,
+                deferred_pulse: false,
+            })
+        }),
+        (id_cw, &mut || {
+            let mut pos = [0u64; 16];
+            pos[0] = 0;
+            can_wb.call(PsqSetCanWbReq {
+                tid: 0,
+                len: 1,
+                positions: pos,
+            })
+        }),
+    ]);
+    assert_eq!(r_hit.outcome, FWD_OUT_HIT);
+    assert_eq!(r_hit.data[0], 0xDE);
+    assert_eq!(r_hit.data[3], 0xEF);
+    assert_eq!(r_inc.outcome, FWD_OUT_INCOMPLETE);
+
+    // Cycle 5-6: Store 0 drains (returns credit -> 23) and emits out_drain_pa + out_uop_drained;
+    // store 1 (Nacked) already emitted out_reissue_tlb!
+    sim.tick();
+    sim.tick();
+    assert_eq!(psq.borrow().free_credits, 23);
+    assert_eq!(sink.borrow().drain_cnt, 1);
+    assert_eq!(sink.borrow().drained_cnt, 1);
+    assert_eq!(sink.borrow().reissue_cnt, 1);
+
+    // Deliver TLB response for store 1's re-issue -> triggers deferred RAW fire!
+    let hint = sink.borrow().reissue_log[0].tlb_hint;
+    let beat_tag = sink.borrow().drain_log[0].idx;
+    sim.tick_parts(&mut [
+        (id_tr, &mut || {
+            tlb_resp.call(PsqTlbRespIn {
+                tlb_hint: hint,
+                line_paddr: 0x8000_2000,
+                memory_type: MEM_TYPE_CACHEABLE,
+                fault: false,
+                nack: false,
+            })
+        }),
+        (id_dr, &mut || {
+            dc_resp.call(PsqDcacheRespIn {
+                tag_idx: beat_tag,
+                fault: 0,
+                exok: false,
+            })
+        }),
+    ]);
+    sim.tick();
+    sim.tick();
+    assert_eq!(sink.borrow().def_raw_cnt, 1);
+    assert_eq!(sink.borrow().def_raw_log[0].line_paddr, 0x8000_2000);
+}

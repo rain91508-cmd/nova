@@ -7,7 +7,7 @@ use nova::cl::params::CACHE_BLK_SIZE;
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
+    StoreDCacheResp, StoreToDCacheReq, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
     CACHE_LINE_ZERO, CBO_FLUSH, CBO_INVAL, CBO_NONE, L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE,
     MEM_TYPE_NC,
 };
@@ -18,7 +18,7 @@ type DUT = L1DCacheCL<4, 2, 2, 4, 4>;
 
 #[cl_component]
 struct LoadRespSink {
-    #[state(default = [LoadDCacheResp { idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0 }; 16])]
+    #[state(default = [LoadDCacheResp { idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, beat_data: DCACHE_BEAT_ZERO, exok: false }; 16])]
     pub items: [LoadDCacheResp; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -49,7 +49,7 @@ impl LoadRespSink {
 
 #[cl_component]
 struct StoreRespSink {
-    #[state(default = [StoreDCacheResp { idx: 0, is_frag1: false, fault: 0 }; 16])]
+    #[state(default = [StoreDCacheResp { idx: 0, is_frag1: false, fault: 0, exok: false }; 16])]
     pub items: [StoreDCacheResp; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -364,6 +364,7 @@ fn test_load_miss_refill_hit_and_clean_evict_notify() {
             is_frag1: false,
             memory_type: MEM_TYPE_CACHEABLE,
             cflow_hint: 7,
+            ..LoadToDCacheReq::default()
         })
     });
     h.sim.tick();
@@ -385,6 +386,7 @@ fn test_load_miss_refill_hit_and_clean_evict_notify() {
             is_frag1: false,
             memory_type: MEM_TYPE_CACHEABLE,
             cflow_hint: 9,
+            ..LoadToDCacheReq::default()
         });
     });
     h.sim.tick();
@@ -438,6 +440,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
             is_frag1: false,
             memory_type: MEM_TYPE_CACHEABLE,
             barrier: false,
+            ..StoreToDCacheReq::default()
         })
     });
     h.sim.tick();
@@ -457,6 +460,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
             is_frag1: false,
             memory_type: MEM_TYPE_CACHEABLE,
             cflow_hint: 6,
+            ..LoadToDCacheReq::default()
         });
     });
     assert!(!empty);
@@ -501,6 +505,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
             is_frag1: false,
             memory_type: MEM_TYPE_NC,
             cflow_hint: 8,
+            ..LoadToDCacheReq::default()
         })
     });
     h.sim.tick();

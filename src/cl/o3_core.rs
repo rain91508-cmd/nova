@@ -14,8 +14,7 @@ use crate::cl::csr_file::CSRFile;
 use crate::cl::dispatch::DispatchCL;
 use crate::cl::frontend::{FrontendBridgeCL, FrontendV2};
 use crate::cl::iew::{IEWBridgeCL, IEW};
-use crate::cl::lq_core::LQCoreCL;
-use crate::cl::lsq_parent::LSQParentCL;
+use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::o3_control::{O3Control, O3ControlBridgeCL};
 use crate::cl::params::{
     COMMIT_WIDTH, MAX_WIDTH, NUM_ARCH_REGS_PER_CLASS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
@@ -143,22 +142,22 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
             bind(
                 &mut c.lsq_commit_loads,
                 &iew.lsq,
-                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::commit_loads_ref(),
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::commit_loads_ref(),
             );
             bind(
                 &mut c.lsq_commit_stores,
                 &iew.lsq,
-                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::commit_stores_ref(),
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::commit_stores_ref(),
             );
             bind(
                 &mut c.lsq_non_spec_release,
                 &iew.lsq,
-                LSQParentCL::<LQ_SZ, SQ_SZ, NT>::non_spec_release_ref(),
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::non_spec_release_ref(),
             );
             bind(
                 &mut c.lsq_violation_ack,
-                &iew.lq,
-                LQCoreCL::<LQ_SZ, NT, 2, 2, 4>::violation_ack_ref(),
+                &iew.lsq,
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::violation_ack_ref(),
             );
             bind(&mut c.csr_read, &iew.csr_file, CsrT::<NT>::read_ref(6));
             bind(&mut c.csr_trap_write, &iew.csr_file, CsrT::<NT>::trap_write_ref());

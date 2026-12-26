@@ -26,8 +26,7 @@ use crate::cl::csr_file::CSRFile;
 use crate::cl::dispatch::DispatchCL;
 use crate::cl::fu_pool::FUPoolCL;
 use crate::cl::iq::{self, BranchCluster, FloatCluster, IntCluster, MemCluster, VectorCluster, IQCL};
-use crate::cl::lq_core::LQCoreCL;
-use crate::cl::lsq_parent::LSQParentCL;
+use crate::cl::lsq_v2::core_adapter::{LsqV2Core, LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::params::{
     CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM, CLUSTER_VECTOR, MAX_DEST_REGS,
     MAX_THREADS, MAX_WIDTH, NUM_CLUSTERS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
@@ -39,8 +38,7 @@ use crate::cl::read_operand::{
     ReadOperandVectorCL,
 };
 use crate::cl::scoreboard::Scoreboard;
-use crate::cl::sq_store::SQStoreCL;
-use crate::cl::store_set::{ClearLfstReq, StoreSet};
+
 use crate::cl::types::{
     DispatchBackwardContrib, DispatchSquashReq, FUEarlyCompleteMsg, FUPoolSquashReq,
     IEWBackwardContrib, IEWCommitBranchSquash, IEWCommitLsqSquash, IEWSquashReq, IEWToCommitReq,
@@ -352,10 +350,7 @@ pub struct IEWAdapterCL {
     state_sb_lsq: [usize; 8],
     #[state(default = 0)]
     state_sb_lsq_len: usize,
-    #[state(default = [(0, 0); 4])]
-    state_clear_lfst: [(usize, usize); 4],
-    #[state(default = 0)]
-    state_clear_lfst_len: usize,
+
 
     // Purely forward Dispatch -> IQ dep path (acyclic, vis = bypass).
     #[pending(vis = bypass)]
@@ -372,8 +367,7 @@ pub struct IEWAdapterCL {
     pending_real_comp: [PendingBatch<(usize, usize), 4>; 7],
     #[pending]
     pending_sb_lsq: [PendingBatch<usize, 4>; 2],
-    #[pending]
-    pending_clear_lfst: PendingBatch<(usize, usize), 4>,
+
 
     #[caller]
     pub iq_add_consumer: [Caller<(usize, usize), ()>; NUM_CLUSTERS],
@@ -389,8 +383,7 @@ pub struct IEWAdapterCL {
     pub wb_lsq_resp: Caller<LSQExecuteRespBundle<MAX_DEST_REGS>, ()>,
     #[caller]
     pub sb_set_lsq: Caller<usize, ()>,
-    #[caller]
-    pub ss_clear_lfst: Caller<ClearLfstReq, ()>,
+
 }
 
 impl IEWAdapterCL {
@@ -452,10 +445,7 @@ impl IEWAdapterCL {
         }
     }
 
-    #[callee]
-    pub fn sq_clear_lfst(&mut self, msg: (usize, usize)) {
-        self.pending_clear_lfst.push(msg);
-    }
+
 
     #[once]
     pub fn up_route(&mut self) {
@@ -507,14 +497,7 @@ impl IEWAdapterCL {
             }
             s += 1;
         }
-        let mut c = 0;
-        while c < self.state_clear_lfst_len {
-            if self.ss_clear_lfst.rdy() {
-                let (ssid, sq_idx) = self.state_clear_lfst[c];
-                self.ss_clear_lfst.call(ClearLfstReq { ssid, sq_idx });
-            }
-            c += 1;
-        }
+
     }
 
     #[commit]
@@ -566,13 +549,7 @@ impl IEWAdapterCL {
             }
             q += 1;
         }
-        self.state_clear_lfst_len = 0;
-        for msg in self.pending_clear_lfst.drain() {
-            if self.state_clear_lfst_len < 4 {
-                self.state_clear_lfst[self.state_clear_lfst_len] = msg;
-                self.state_clear_lfst_len = self.state_clear_lfst_len.wrapping_add(1);
-            }
-        }
+
     }
 }
 
@@ -589,10 +566,8 @@ pub struct IEW<const NT: usize = 1, const LQ_SZ: usize = 16, const SQ_SZ: usize 
     pub ro_mem: CompHandle<ReadOperandMemCL>,
     pub fu_pool: CompHandle<FUPoolCL>,
     pub write_back: CompHandle<WriteBack<MAX_WIDTH, NT>>,
-    pub lsq: CompHandle<LSQParentCL<LQ_SZ, SQ_SZ, NT>>,
-    pub lq: CompHandle<LQCoreCL<LQ_SZ, NT, 2, 2, 4>>,
-    pub sq: CompHandle<SQStoreCL<SQ_SZ, NT, 2, 4>>,
-    pub store_set: CompHandle<StoreSet<64, 64>>,
+    pub lsq: CompHandle<LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, NT>>,
+    pub lsq_v2: LsqV2Core<NT>,
     pub prf: CompHandle<PhysRegFile<NUM_PHYS_INT_REGS>>,
     pub scoreboard: CompHandle<Scoreboard>,
     pub csr_file: CompHandle<CSRFile<NT, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>>,
@@ -604,10 +579,7 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
         type DispT<const N: usize> = DispatchCL<N, MAX_WIDTH, { 2 * MAX_WIDTH }>;
         type IqT<const N: usize> = IQCL<N>;
         type WbT<const N: usize> = WriteBack<MAX_WIDTH, N>;
-        type LsqT<const N: usize, const L: usize, const S: usize> = LSQParentCL<L, S, N>;
-        type LqT<const N: usize, const L: usize> = LQCoreCL<L, N, 2, 2, 4>;
-        type SqT<const N: usize, const S: usize> = SQStoreCL<S, N, 2, 4>;
-        type SsT = StoreSet<64, 64>;
+        type LsqT<const N: usize> = LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, N>;
         type PrfT = PhysRegFile<NUM_PHYS_INT_REGS>;
         type CsrT<const N: usize> = CSRFile<N, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>;
 
@@ -625,10 +597,8 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
         let fu_pool = sim.add_named(&format!("{prefix}_fu_pool"), FUPoolCL::construct());
         let write_back =
             sim.add_named(&format!("{prefix}_write_back"), WbT::<NT>::construct_default());
-        let lsq = sim.add_named(&format!("{prefix}_lsq"), LsqT::<NT, LQ_SZ, SQ_SZ>::construct());
-        let lq = sim.add_named(&format!("{prefix}_lq"), LqT::<NT, LQ_SZ>::construct());
-        let sq = sim.add_named(&format!("{prefix}_sq"), SqT::<NT, SQ_SZ>::construct());
-        let store_set = sim.add_named(&format!("{prefix}_ss"), SsT::construct_default(10_000));
+        let lsq_v2 = LsqV2Core::<NT>::build(sim, &format!("{prefix}_lsq_v2"));
+        let lsq = lsq_v2.bridge.clone();
         let prf = sim.add_named(&format!("{prefix}_prf"), PrfT::construct());
         let scoreboard = sim.add_named(&format!("{prefix}_sb"), Scoreboard::construct_default());
         let csr_file =
@@ -658,8 +628,8 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut d.iq_free_count[CLUSTER_BRANCH], &branch_iq, BranchCluster::<NT>::free_count_dispatch_ref());
             bind(&mut d.iq_free_count[CLUSTER_VECTOR], &vector_iq, VectorCluster::<NT>::free_count_dispatch_ref());
             bind(&mut d.iq_free_count[CLUSTER_MEM], &mem_iq, MemCluster::<NT>::free_count_dispatch_ref());
-            bind(&mut d.lsq_insert_load, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::insert_load_ref());
-            bind(&mut d.lsq_insert_store, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::insert_store_ref());
+            bind(&mut d.lsq_insert_load, &lsq, LsqT::<NT>::insert_load_ref());
+            bind(&mut d.lsq_insert_store, &lsq, LsqT::<NT>::insert_store_ref());
             bind(&mut d.sb_set_producer, &scoreboard, Scoreboard::set_producer_ref());
             bind(&mut d.sb_get_producer, &scoreboard, Scoreboard::get_producer_ref());
             bind(&mut d.iq_set_dependency, &adapter, IEWAdapterCL::iq_set_dependency_ref());
@@ -741,10 +711,10 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
         {
             let mut f = fu_pool.borrow_mut();
             bind(&mut f.fu_complete, &write_back, WbT::<NT>::fu_complete_ref());
-            bind(&mut f.fu_complete_lsq_load, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_load_ref());
-            bind(&mut f.fu_complete_lsq_store, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_store_ref());
-            bind(&mut f.fu_complete_lsq_vec_load, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_vec_load_ref());
-            bind(&mut f.fu_complete_lsq_vec_store, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_vec_store_ref());
+            bind(&mut f.fu_complete_lsq_load, &lsq, LsqT::<NT>::execute_load_ref());
+            bind(&mut f.fu_complete_lsq_store, &lsq, LsqT::<NT>::execute_store_ref());
+            bind(&mut f.fu_complete_lsq_vec_load, &lsq, LsqT::<NT>::execute_vec_load_ref());
+            bind(&mut f.fu_complete_lsq_vec_store, &lsq, LsqT::<NT>::execute_vec_store_ref());
             bind(&mut f.fu_real_complete, &iq, IqT::<NT>::fu_real_complete_ref(0));
             bind(&mut f.fu_early_complete, &adapter, IEWAdapterCL::fu_early_complete_ref(0));
             bind(&mut f.sb_set_reg, &scoreboard, Scoreboard::wb_set_req_ref());
@@ -783,49 +753,16 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut wb.wb_report_query, &bridge, BridgeT::<NT>::wb_report_query_ref());
         }
 
-        // 6. LSQParent <-> LQCore, SQStore, StoreSet, CSRFile, IQCL, Adapter.
+        // 6. LSQv2CoreBridge <-> CSRFile, IQCL, Adapter, Bridge.
         {
             let mut p = lsq.borrow_mut();
-            bind(&mut p.lq_insert, &lq, LqT::<NT, LQ_SZ>::insert_ref());
-            bind(&mut p.sq_insert, &sq, SqT::<NT, SQ_SZ>::insert_ref());
-            bind(&mut p.lq_set_exec_fields, &lq, LqT::<NT, LQ_SZ>::set_execute_fields_ref());
-            bind(&mut p.sq_set_exec_fields, &sq, SqT::<NT, SQ_SZ>::set_execute_fields_ref());
-            bind(&mut p.lq_set_vec_exec, &lq, LqT::<NT, LQ_SZ>::set_vec_exec_ref());
-            bind(&mut p.sq_set_vec_exec, &sq, SqT::<NT, SQ_SZ>::set_vec_exec_ref());
-            bind(&mut p.sq_set_store_data, &sq, SqT::<NT, SQ_SZ>::set_store_data_ref());
-            bind(&mut p.lq_set_phys_addr, &lq, LqT::<NT, LQ_SZ>::set_phys_addr_ref());
-            bind(&mut p.sq_set_phys_addr, &sq, SqT::<NT, SQ_SZ>::set_phys_addr_ref());
-            bind(&mut p.lq_commit_loads, &lq, LqT::<NT, LQ_SZ>::commit_loads_ref());
-            bind(&mut p.sq_commit_stores, &sq, SqT::<NT, SQ_SZ>::commit_stores_ref());
-            bind(&mut p.sq_non_spec_release, &sq, SqT::<NT, SQ_SZ>::non_spec_release_ref());
-            bind(&mut p.lq_squash_entry, &lq, LqT::<NT, LQ_SZ>::squash_entry_ref());
-            bind(&mut p.sq_squash_entry, &sq, SqT::<NT, SQ_SZ>::squash_entry_ref());
-            bind(&mut p.ss_check_inst, &store_set, SsT::check_inst_ref());
-            bind(&mut p.ss_populate_lfst, &store_set, SsT::populate_lfst_ref());
-            bind(&mut p.ss_squash, &store_set, SsT::squash_ref());
             bind(&mut p.csr_vm_read, &csr_file, CsrT::<NT>::read_vm_context_ref(0));
-        }
-        {
-            let mut l = lq.borrow_mut();
-            bind(&mut l.forward_query, &sq, SqT::<NT, SQ_SZ>::forward_query_ref());
-            bind(&mut l.lsq_execute_resp, &adapter, IEWAdapterCL::lsq_execute_resp_in_ref(0));
-            bind(&mut l.fu_real_complete, &adapter, IEWAdapterCL::real_complete_in_ref(5));
-            bind(&mut l.fu_early_complete, &adapter, IEWAdapterCL::fu_early_complete_ref(1));
-            bind(&mut l.fu_nack, &iq, IqT::<NT>::fu_nack_ref());
-            bind(&mut l.sb_set_reg, &adapter, IEWAdapterCL::sb_set_lsq_in_ref(0));
-            bind(&mut l.set_reservation, &sq, SqT::<NT, SQ_SZ>::set_reservation_ref());
-            bind(&mut l.set_amo_data, &sq, SqT::<NT, SQ_SZ>::set_amo_data_ref());
-            bind(&mut l.lsq_violation_squash, &bridge, BridgeT::<NT>::lsq_violation_handler_ref());
-        }
-        {
-            let mut s = sq.borrow_mut();
-            bind(&mut s.violation_check, &lq, LqT::<NT, LQ_SZ>::violation_check_ref());
-            bind(&mut s.store_complete_notify, &adapter, IEWAdapterCL::store_complete_notify_sink_ref());
-            bind(&mut s.clear_lfst, &adapter, IEWAdapterCL::sq_clear_lfst_ref());
-            bind(&mut s.oldest_unscanned_update, &lq, LqT::<NT, LQ_SZ>::oldest_unscanned_update_ref());
-            bind(&mut s.lsq_execute_resp, &adapter, IEWAdapterCL::lsq_execute_resp_in_ref(1));
-            bind(&mut s.fu_real_complete, &adapter, IEWAdapterCL::real_complete_in_ref(6));
-            bind(&mut s.sb_set_reg, &adapter, IEWAdapterCL::sb_set_lsq_in_ref(1));
+            bind(&mut p.lsq_execute_resp, &adapter, IEWAdapterCL::lsq_execute_resp_in_ref(0));
+            bind(&mut p.fu_real_complete, &adapter, IEWAdapterCL::real_complete_in_ref(5));
+            bind(&mut p.fu_early_complete, &adapter, IEWAdapterCL::fu_early_complete_ref(1));
+            bind(&mut p.fu_nack, &iq, IqT::<NT>::fu_nack_ref());
+            bind(&mut p.sb_set_reg, &adapter, IEWAdapterCL::sb_set_lsq_in_ref(0));
+            bind(&mut p.lsq_violation_squash, &bridge, BridgeT::<NT>::lsq_violation_handler_ref());
         }
 
         // 7. Bridge squash fanout & Adapter routes.
@@ -840,7 +777,7 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut br.sq_fu_pool, &fu_pool, FUPoolCL::ic_squash_ref());
             bind(&mut br.sq_wb, &write_back, WbT::<NT>::ic_squash_ref());
             bind(&mut br.sq_wb_hold, &write_back, WbT::<NT>::ic_rob_squash_hold_ref());
-            bind(&mut br.sq_lsq, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::squash_ref());
+            bind(&mut br.sq_lsq, &lsq, LsqT::<NT>::squash_ref());
         }
         {
             let mut ad = adapter.borrow_mut();
@@ -856,10 +793,9 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut ad.iq_inc_src_count[CLUSTER_MEM], &mem_iq, MemCluster::<NT>::increment_src_count_ref());
             bind(&mut ad.iq_fu_early, &iq, IqT::<NT>::fu_early_complete_ref(0));
             bind(&mut ad.iq_fu_real, &iq, IqT::<NT>::fu_real_complete_ref(1));
-            bind(&mut ad.lsq_exec_store_data, &lsq, LsqT::<NT, LQ_SZ, SQ_SZ>::execute_store_data_ref());
+            bind(&mut ad.lsq_exec_store_data, &lsq, LsqT::<NT>::execute_store_data_ref());
             bind(&mut ad.wb_lsq_resp, &write_back, WbT::<NT>::lsq_execute_resp_ref());
             bind(&mut ad.sb_set_lsq, &scoreboard, Scoreboard::wb_set_req_from_lsq_ref());
-            bind(&mut ad.ss_clear_lfst, &store_set, SsT::clear_lfst_ref());
         }
 
         Self {
@@ -875,9 +811,7 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             fu_pool,
             write_back,
             lsq,
-            lq,
-            sq,
-            store_set,
+            lsq_v2,
             prf,
             scoreboard,
             csr_file,

@@ -7,8 +7,9 @@ use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH
 use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
-    CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, MEM_TYPE_CACHEABLE,
+    DcacheBankByte, StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq,
+    VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE,
+    DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
@@ -34,6 +35,8 @@ struct RespEntry {
     key: usize,
     is_frag1: bool,
     data: u64,
+    beat_data: [u8; 16],
+    exok: bool,
     hit: bool,
     fault: u16,
     cflow_hint: usize,
@@ -66,6 +69,9 @@ struct SbufAbsorb {
     offset: usize,
     size: usize,
     data: u64,
+    use_bank_map: bool,
+    beat_data: [u8; 16],
+    bank_map: [DcacheBankByte; 16],
     ordered: bool,
 }
 
@@ -129,7 +135,8 @@ pub mod pure {
     use super::SbufEntry;
     use crate::cl::params::CACHE_BLK_SIZE;
     use crate::cl::types::{
-        CacheLineBytes, StoreToDCacheReq, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO, MEM_TYPE_CACHEABLE,
+        CacheLineBytes, DcacheBankByte, StoreToDCacheReq, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO,
+        DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
     };
 
     pub fn line_addr_of(addr: u64) -> u64 {
@@ -210,6 +217,57 @@ pub mod pure {
             i += 1;
         }
         out
+    }
+
+    /// E3: expand 16-bank `bank_map` into 64-bit line byte mask.
+    pub fn bank_map_mask(bm: &[DcacheBankByte; 16]) -> u64 {
+        let mut mask = 0u64;
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                let off = n.wrapping_add(16usize.wrapping_mul(bm[n].bankaddr as usize));
+                if off < CACHE_BLK_SIZE {
+                    mask |= 1u64.wrapping_shl(off as u32);
+                }
+            }
+            n += 1;
+        }
+        mask
+    }
+
+    /// E3: extract VLENB (16-byte) beat from 64B cache line using `bank_map`.
+    pub fn extract_beat_bytes(line: &CacheLineBytes, bm: &[DcacheBankByte; 16]) -> [u8; 16] {
+        let mut out = DCACHE_BEAT_ZERO;
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                let off = n.wrapping_add(16usize.wrapping_mul(bm[n].bankaddr as usize));
+                if off < CACHE_BLK_SIZE {
+                    out[n] = line[off];
+                }
+            }
+            n += 1;
+        }
+        out
+    }
+
+    /// E3: merge VLENB (16-byte) beat into 64B cache line using `bank_map`.
+    pub fn merge_beat_bytes(
+        mut line: CacheLineBytes,
+        beat: &[u8; 16],
+        bm: &[DcacheBankByte; 16],
+    ) -> CacheLineBytes {
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                let off = n.wrapping_add(16usize.wrapping_mul(bm[n].bankaddr as usize));
+                if off < CACHE_BLK_SIZE {
+                    line[off] = beat[n];
+                }
+            }
+            n += 1;
+        }
+        line
     }
 
     pub fn is_zero_block(req: &StoreToDCacheReq) -> bool {
@@ -301,10 +359,16 @@ pub mod pure {
         }
         if let Some(st) = intake_store {
             if is_absorbable(&st) && line_addr_of(st.phys_addr) == line_addr {
-                let (off, sz, sd) = store_effect(&st);
-                let sm = span_mask(off, sz);
-                data = merge_bytes(data, off, sz, sd);
-                mask |= sm;
+                if st.use_bank_map && !is_zero_block(&st) {
+                    let sm = bank_map_mask(&st.bank_map);
+                    data = merge_beat_bytes(data, &st.beat_data, &st.bank_map);
+                    mask |= sm;
+                } else {
+                    let (off, sz, sd) = store_effect(&st);
+                    let sm = span_mask(off, sz);
+                    data = merge_bytes(data, off, sz, sd);
+                    mask |= sm;
+                }
             }
         }
         (data, mask)
@@ -363,7 +427,7 @@ pub struct L1DCacheCL<
     pub state_sbuf_sel: u32,
 
     // Response FIFO + evict_notify / cache_ctrl_ack staging queues.
-    #[state(default = [RespEntry { chan: 0, key: 0, is_frag1: false, data: 0, hit: false, fault: 0, cflow_hint: 0 }; RESP_DEPTH])]
+    #[state(default = [RespEntry { chan: 0, key: 0, is_frag1: false, data: 0, beat_data: DCACHE_BEAT_ZERO, exok: false, hit: false, fault: 0, cflow_hint: 0 }; RESP_DEPTH])]
     state_fifo_data: [RespEntry; RESP_DEPTH],
     #[state(default = 0)]
     pub state_fifo_head: usize,
@@ -590,6 +654,8 @@ impl<
             key: 0,
             is_frag1: false,
             data: 0,
+            beat_data: DCACHE_BEAT_ZERO,
+            exok: false,
             hit: false,
             fault: 0,
             cflow_hint: 0,
@@ -759,16 +825,27 @@ impl<
                     }
                     let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
                     let off = pure::byte_offset(req.paddr);
-                    let span = pure::span_mask(off, req.size as usize);
+                    let span = if req.use_bank_map {
+                        pure::bank_map_mask(&req.bank_map)
+                    } else {
+                        pure::span_mask(off, req.size as usize)
+                    };
                     if hit || (fm & span) == span {
                         if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
                             let fresh = pure::overlay_lines(&base_line, &fd, fm);
                             let val = pure::extract_bytes(&fresh, off, req.size as usize);
+                            let beat = if req.use_bank_map {
+                                pure::extract_beat_bytes(&fresh, &req.bank_map)
+                            } else {
+                                DCACHE_BEAT_ZERO
+                            };
                             fifo_push[fifo_push_count] = RespEntry {
                                 chan: CHAN_LOAD,
                                 key: req.idx,
                                 is_frag1: req.is_frag1,
                                 data: val,
+                                beat_data: beat,
+                                exok: req.excl,
                                 hit: false,
                                 fault: 0,
                                 cflow_hint: req.cflow_hint,
@@ -968,6 +1045,7 @@ impl<
                         }
                     };
                     let (off, sz, sd) = pure::store_effect(&st);
+                    let use_bm = st.use_bank_map && !pure::is_zero_block(&st);
                     sbuf_absorb = Some(SbufAbsorb {
                         line_addr: la,
                         entry_idx: eidx,
@@ -975,6 +1053,9 @@ impl<
                         offset: off,
                         size: sz,
                         data: sd,
+                        use_bank_map: use_bm,
+                        beat_data: st.beat_data,
+                        bank_map: st.bank_map,
                         ordered: st.barrier,
                     });
                     fifo_push[fifo_push_count] = RespEntry {
@@ -982,6 +1063,8 @@ impl<
                         key: st.idx,
                         is_frag1: st.is_frag1,
                         data: 0,
+                        beat_data: DCACHE_BEAT_ZERO,
+                        exok: st.excl,
                         hit: false,
                         fault: 0,
                         cflow_hint: 0,
@@ -1044,6 +1127,8 @@ impl<
                         key: pa.tag,
                         is_frag1: false,
                         data: word,
+                        beat_data: DCACHE_BEAT_ZERO,
+                        exok: false,
                         hit,
                         fault: 0,
                         cflow_hint: 0,
@@ -1065,7 +1150,9 @@ impl<
                             key: cc.tag,
                             is_frag1: false,
                             data: 0,
-                            hit: false,
+                            beat_data: DCACHE_BEAT_ZERO,
+                        exok: false,
+                        hit: false,
                             fault: 0,
                             cflow_hint: 0,
                         };
@@ -1089,7 +1176,9 @@ impl<
                     key: lr.idx,
                     is_frag1: lr.is_frag1,
                     data,
-                    hit: false,
+                    beat_data: DCACHE_BEAT_ZERO,
+                        exok: false,
+                        hit: false,
                     fault: lr.fault,
                     cflow_hint: lr.cflow_hint,
                 };
@@ -1104,6 +1193,8 @@ impl<
                     key: sr.idx,
                     is_frag1: sr.is_frag1,
                     data: 0,
+                    beat_data: DCACHE_BEAT_ZERO,
+                    exok: false,
                     hit: false,
                     fault: sr.fault,
                     cflow_hint: 0,
@@ -1253,8 +1344,13 @@ impl<
             let mut eff_mask = e.line_mask;
             if let Some(ab) = sbuf_absorb {
                 if ab.entry_idx == victim {
-                    eff_data = pure::merge_bytes(eff_data, ab.offset, ab.size, ab.data);
-                    eff_mask |= pure::span_mask(ab.offset, ab.size);
+                    if ab.use_bank_map {
+                        eff_data = pure::merge_beat_bytes(eff_data, &ab.beat_data, &ab.bank_map);
+                        eff_mask |= pure::bank_map_mask(&ab.bank_map);
+                    } else {
+                        eff_data = pure::merge_bytes(eff_data, ab.offset, ab.size, ab.data);
+                        eff_mask |= pure::span_mask(ab.offset, ab.size);
+                    }
                 }
             }
             self.l1d_pl2_store_req.call(L1DPL2StoreReq {
@@ -1333,6 +1429,8 @@ impl<
                     data: e.data,
                     fault: e.fault,
                     cflow_hint: e.cflow_hint,
+                    beat_data: e.beat_data,
+                    exok: e.exok,
                 });
             } else {
                 if n_store >= 1 || !self.lsq_dcache_store_resp.rdy() {
@@ -1342,6 +1440,7 @@ impl<
                     idx: e.key,
                     is_frag1: e.is_frag1,
                     fault: e.fault,
+                    exok: e.exok,
                 });
                 n_store = n_store.wrapping_add(1);
             }
@@ -1448,9 +1547,22 @@ impl<
                     };
                     self.state_sbuf_stamp = self.state_sbuf_stamp.wrapping_add(1);
                 }
-                self.state_sbuf[idx].line_data =
-                    pure::merge_bytes(self.state_sbuf[idx].line_data, ab.offset, ab.size, ab.data);
-                self.state_sbuf[idx].line_mask |= pure::span_mask(ab.offset, ab.size);
+                if ab.use_bank_map {
+                    self.state_sbuf[idx].line_data = pure::merge_beat_bytes(
+                        self.state_sbuf[idx].line_data,
+                        &ab.beat_data,
+                        &ab.bank_map,
+                    );
+                    self.state_sbuf[idx].line_mask |= pure::bank_map_mask(&ab.bank_map);
+                } else {
+                    self.state_sbuf[idx].line_data = pure::merge_bytes(
+                        self.state_sbuf[idx].line_data,
+                        ab.offset,
+                        ab.size,
+                        ab.data,
+                    );
+                    self.state_sbuf[idx].line_mask |= pure::span_mask(ab.offset, ab.size);
+                }
                 self.state_sbuf[idx].ordered = self.state_sbuf[idx].ordered || ab.ordered;
                 self.state_sbuf_sel = pure::plru_touch_bits(self.state_sbuf_sel, idx, s_lvls);
             }
