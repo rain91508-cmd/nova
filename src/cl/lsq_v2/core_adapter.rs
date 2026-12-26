@@ -1014,8 +1014,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 while si < SQ_SZ && !blocked {
                     let s = self.sq[si];
                     if s.valid && s.tid == e.tid && s.sq_alloc < e.sq_snap {
-                        let is_own_amo = e.is_atomic && e.has_amo_sq && e.amo_sq_idx == si;
-                        if !is_own_amo {
+                        let is_own_sq = e.has_amo_sq && e.amo_sq_idx == si;
+                        if !is_own_sq {
                             if e.is_lr || e.is_atomic || (s.is_fence_store && s.barrier) {
                                 blocked = true;
                                 break;
@@ -1428,12 +1428,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
 
-        // Emit normal store execute responses on translate_result or store_data arrival.
+        // Emit load/store fault responses once per entry (deduplicating split-access dual-fragment faults).
+        let mut s7_ld_faulted = [false; LQ_SZ];
+        let mut s7_st_faulted = [false; SQ_SZ];
         for tr in self.pending_xlate_res.iter() {
             let (is_sq, _is_frag1, idx) = pure::decode_tag(tr.tag, self.tag_n);
             if !is_sq && idx < LQ_SZ && self.lq[idx].valid {
                 let e = self.lq[idx];
-                if tr.epoch == e.xlate_epoch && tr.fault.fault_valid {
+                if tr.epoch == e.xlate_epoch
+                    && tr.fault.fault_valid
+                    && !e.fault_info.fault_valid
+                    && !e.completed
+                    && !s7_ld_faulted[idx]
+                {
+                    s7_ld_faulted[idx] = true;
                     if self.lsq_execute_resp.rdy() {
                         self.lsq_execute_resp
                             .call(pure::build_load_resp(&e, 0, tr.fault));
@@ -1444,15 +1452,19 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
             } else if is_sq && idx < SQ_SZ && self.sq[idx].valid {
                 let s = self.sq[idx];
-                if tr.epoch == s.xlate_epoch {
-                    if tr.fault.fault_valid {
-                        if !s.exec_resp_sent && !s.is_fence_store && self.lsq_execute_resp.rdy() {
-                            self.lsq_execute_resp
-                                .call(pure::build_store_resp(&s, 0, tr.fault));
-                        }
-                        if s.is_sc && self.fu_real_complete.rdy() {
-                            self.fu_real_complete.call((s.cluster_id, s.iq_local_id));
-                        }
+                if tr.epoch == s.xlate_epoch
+                    && tr.fault.fault_valid
+                    && !s.fault_info.fault_valid
+                    && !s.exec_resp_sent
+                    && !s7_st_faulted[idx]
+                {
+                    s7_st_faulted[idx] = true;
+                    if !s.is_fence_store && self.lsq_execute_resp.rdy() {
+                        self.lsq_execute_resp
+                            .call(pure::build_store_resp(&s, 0, tr.fault));
+                    }
+                    if s.is_sc && self.fu_real_complete.rdy() {
+                        self.fu_real_complete.call((s.cluster_id, s.iq_local_id));
                     }
                 }
             }
@@ -2045,10 +2057,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         };
                         let old_val = pure::sign_extend(raw_val, e.mem_size, e.is_signed);
 
-                        // LR reservation (age-guarded, StoreUnit §3.4 #1).
+                        // LR reservation: younger LR in program order overwrites older LR.
                         if e.is_lr && e.memory_type == MEM_TYPE_CACHEABLE {
                             let cur = self.state_rsv[e.tid];
-                            if !cur.valid || e.alloc_no <= cur.alloc_no {
+                            if !cur.valid || e.alloc_no >= cur.alloc_no {
                                 self.state_rsv[e.tid] = CoreRsv {
                                     valid: true,
                                     addr: e.phys_addr,

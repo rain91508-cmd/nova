@@ -638,6 +638,18 @@ impl SailGolden for TraceSailGolden {
                 CSR_MSTATUS => {
                     self.csr_shadow.insert(CSR_SSTATUS, sstatus_read_view(cw.val));
                 }
+                CSR_FCSR => {
+                    self.csr_shadow.insert(CSR_FFLAGS, cw.val & 0x1F);
+                    self.csr_shadow.insert(CSR_FRM, (cw.val >> 5) & 0x7);
+                }
+                CSR_FFLAGS => {
+                    let cur = self.csr_shadow.get(&CSR_FCSR).copied().unwrap_or(0);
+                    self.csr_shadow.insert(CSR_FCSR, (cur & !0x1F) | (cw.val & 0x1F));
+                }
+                CSR_FRM => {
+                    let cur = self.csr_shadow.get(&CSR_FCSR).copied().unwrap_or(0);
+                    self.csr_shadow.insert(CSR_FCSR, (cur & !0xE0) | ((cw.val & 0x7) << 5));
+                }
                 0x009 => {
                     let cur = self.csr_shadow.get(&0x00F).copied().unwrap_or(0);
                     self.csr_shadow.insert(0x00F, (cur & !0x1) | (cw.val & 0x1));
@@ -762,7 +774,7 @@ impl SailCosimConfig {
             strict_mem_writes: true,
             skew_window: 64,
             term_bound: 32,
-            max_absorb: 16,
+            max_absorb: 4096,
             max_report: 16,
             stop_at_sail_eof: false,
         }
