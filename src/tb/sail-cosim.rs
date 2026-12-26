@@ -1360,6 +1360,28 @@ where
             current = Some(ev);
             continue;
         }
+        if s.starts_with("handling int#") {
+            let mut ev = SailCommitEvent {
+                pc: 0,
+                next_pc: None,
+                insn: 0,
+                insn_len: 4,
+                priv_level: 3,
+                trapped: true,
+                cause: 0,
+                tval: 0,
+                tval2: 0,
+                tinst: 0,
+                reg_writes: Vec::new(),
+                csr_writes: Vec::new(),
+                mem_writes: Vec::new(),
+            };
+            for p in pending.drain(..) {
+                apply_sail_step_continuation(&mut ev, &p);
+            }
+            current = Some(ev);
+            continue;
+        }
         if seen_step && is_sail_orphan_mem_write_line(s) {
             pending.push(s.to_string());
             continue;
@@ -1578,7 +1600,10 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
         if ev.trapped {
             return false;
         }
-        if !ev.reg_writes.is_empty() || !ev.csr_writes.is_empty() || !ev.mem_writes.is_empty() {
+        // True NOPs (per adr0012_nop_eligible) never execute architectural stores;
+        // any `mem_writes` on a NOP event are orphan hardware-PTW A/D updates
+        // buffered onto the step, which are recorded when absorbing the NOP.
+        if !ev.reg_writes.is_empty() || !ev.csr_writes.is_empty() {
             return false;
         }
         if let Some(npc) = ev.next_pc {
@@ -2100,7 +2125,10 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                     }
                     (None, Some(sval)) => {
                         let c_state = self.tb.core.iew.csr_file.borrow().read(0, self.tid, num);
-                        if c_state == sval {
+                        // Platform CLINT timer bit MTIP (bit 7 = 0x80) is driven in Sail
+                        // but absent in Nova's bare-metal TB; mask it when settling mip.
+                        let mip_match = num == CSR_MIP && (c_state & !0x80u64) == (sval & !0x80u64);
+                        if c_state == sval || mip_match {
                             self.m11_excused += 1;
                         } else {
                             self.push_mismatch(
@@ -2150,6 +2178,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 break;
             }
             if absorbed < self.cfg.max_absorb && self.is_nop_like(sev) {
+                self.record_sail_mem_writes(sev);
                 self.nop_absorbed += 1;
                 absorbed += 1;
                 sev_opt = self.golden.step_one();
@@ -2241,29 +2270,39 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 prev_seq = now_seq;
             }
 
-            // Precise head trap or return-from-trap transition.
+            // Precise head trap, return-from-trap, or asynchronous interrupt transition.
             if prev_cmt_status != COMMIT_STATUS_TRAP_PENDING
                 && now_cmt_status == COMMIT_STATUS_TRAP_PENDING
             {
                 if let Some((_, head_snap)) = pre_window.iter().next() {
-                    if head_snap.fault_valid {
-                        let is_trap = head_snap.fault_code != 0;
-                        let mut rec = build_cl_commit_record(head_snap, is_trap);
-                        if rec.csr_writes.is_empty() {
-                            let tu = self.tb.core.control.commit.borrow().state_trap_updates[self.tid];
-                            for k in 0..TRAP_WRITE_KEYS.len() {
-                                if tu.present[k] {
-                                    rec.csr_writes.push(CLCsrWrite {
-                                        csr_num: TRAP_WRITE_KEYS[k],
-                                        value: tu.values[k],
-                                        source: "commit_trap_update",
-                                    });
+                    let is_trap = if head_snap.fault_valid {
+                        head_snap.fault_code != 0
+                    } else {
+                        true
+                    };
+                    let mut rec = build_cl_commit_record(head_snap, is_trap);
+                    if !head_snap.fault_valid {
+                        rec.reg_writes.clear();
+                        rec.csr_writes.clear();
+                    }
+                    if rec.csr_writes.is_empty() {
+                        let tu = self.tb.core.control.commit.borrow().state_trap_updates[self.tid];
+                        for k in 0..TRAP_WRITE_KEYS.len() {
+                            if tu.present[k] {
+                                let cnum = TRAP_WRITE_KEYS[k];
+                                if !head_snap.fault_valid && (cnum == 0x342 || cnum == 0x142) {
+                                    rec.cause = tu.values[k];
                                 }
+                                rec.csr_writes.push(CLCsrWrite {
+                                    csr_num: cnum,
+                                    value: tu.values[k],
+                                    source: "commit_trap_update",
+                                });
                             }
                         }
-                        self.on_commit(&rec);
-                        retired_any = true;
                     }
+                    self.on_commit(&rec);
+                    retired_any = true;
                 }
             }
             prev_cmt_status = now_cmt_status;

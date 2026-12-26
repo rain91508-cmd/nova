@@ -42,7 +42,10 @@ use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_IDX_MSTATUS, TRAP_IDX_VCSR, TRAP
 
 const CSR_MSTATUS: u32 = 0x300;
 const CSR_MEDELEG: u32 = 0x302;
+const CSR_MIDELEG: u32 = 0x303;
+const CSR_MIE: u32 = 0x304;
 const CSR_MTVEC: u32 = 0x305;
+const CSR_MIP: u32 = 0x344;
 const CSR_STVEC: u32 = 0x105;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -57,6 +60,8 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
     trap_rob_idx: [usize; NT],
     trap_alloc_no: [i64; NT],
     trap_bb_idx: [Option<usize>; NT],
+    int_pending: [bool; NT],
+    int_cause: [u8; NT],
     sq_after_seqnum: [u64; NT],
     sq_after_pc: [u64; NT],
     sq_after_rob_idx: [usize; NT],
@@ -187,12 +192,65 @@ pub mod pure {
         u
     }
 
-    /// Build trap CSR update set + target PC via Sail-generated `compute_trap_entry`.
+    /// Core-side RISC-V interrupt eligibility & priority encoder (matches
+    /// `pymtl3/o3/commit_cl.py::_compute_eligible_interrupt`).
+    /// Returns the highest-priority eligible interrupt cause code, or 0 if none.
+    pub fn compute_eligible_interrupt(
+        mip: u64,
+        mie: u64,
+        mstatus: u64,
+        mideleg: u64,
+        cur_priv: u8,
+    ) -> u8 {
+        let raw = mip & mie;
+        let eligible = if cur_priv == 3 {
+            if ((mstatus.wrapping_shr(3)) & 1) != 0 {
+                raw & !mideleg
+            } else {
+                0
+            }
+        } else if cur_priv == 1 {
+            let s_en = if ((mstatus.wrapping_shr(1)) & 1) != 0 {
+                raw & mideleg
+            } else {
+                0
+            };
+            (raw & !mideleg) | s_en
+        } else {
+            raw
+        };
+        if eligible == 0 {
+            return 0;
+        }
+        if (eligible & (1u64.wrapping_shl(11))) != 0 {
+            11
+        } else if (eligible & (1u64.wrapping_shl(3))) != 0 {
+            3
+        } else if (eligible & (1u64.wrapping_shl(7))) != 0 {
+            7
+        } else if (eligible & (1u64.wrapping_shl(9))) != 0 {
+            9
+        } else if (eligible & (1u64.wrapping_shl(1))) != 0 {
+            1
+        } else if (eligible & (1u64.wrapping_shl(5))) != 0 {
+            5
+        } else if (eligible & (1u64.wrapping_shl(12))) != 0 {
+            12
+        } else {
+            0
+        }
+    }
+
+    /// Build trap/interrupt CSR update set + target PC via Sail-generated `compute_trap_entry`.
     pub fn build_trap_entry(
-        head: &ROBHeadInst,
+        cause_code: u8,
+        is_interrupt: bool,
+        trap_pc: u64,
+        trap_val: u64,
         cur_priv: u8,
         cur_mstatus: u64,
         medeleg: u64,
+        mideleg: u64,
         mtvec: u64,
         stvec: u64,
     ) -> (TrapUpdateSet, u64) {
@@ -205,14 +263,15 @@ pub mod pure {
         let mut sys = crate::isa::pure::sys_state_zero(en, sail_priv);
         sys.mstatus = crate::isa::pure::Mstatus { bits: cur_mstatus };
         sys.medeleg = crate::isa::pure::Medeleg { bits: medeleg };
+        sys.mideleg.bits = mideleg;
         sys.mtvec = crate::isa::pure::Mtvec { bits: mtvec };
         sys.stvec = crate::isa::pure::Mtvec { bits: stvec };
 
         let eff = crate::isa::pure::compute_trap_entry(
-            head.fault.fault_code as u8,
-            false,
-            head.pc,
-            head.fault.fault_addr,
+            cause_code,
+            is_interrupt,
+            trap_pc,
+            trap_val,
             sys,
         );
         let mut u = TRAP_UPDATE_EMPTY;
@@ -319,6 +378,11 @@ pub struct CommitCL<
     state_trap_alloc_no: [i64; NT],
     #[state(default = [None; NT])]
     state_trap_bb_idx: [Option<usize>; NT],
+    /// Registered 1-cycle interrupt eligibility latch (matches PyMTL3 `_state_interrupt`).
+    #[state(default = [false; NT])]
+    pub state_int_pending: [bool; NT],
+    #[state(default = [0; NT])]
+    pub state_int_cause: [u8; NT],
 
     // SquashAfter (serialize_after) Phase 1 -> Phase 2 latches.
     #[state(default = [0; NT])]
@@ -444,6 +508,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         let mut trap_ridx = self.state_trap_rob_idx;
         let mut trap_ano = self.state_trap_alloc_no;
         let mut trap_bb = self.state_trap_bb_idx;
+        let mut int_pending = self.state_int_pending;
+        let mut int_cause = self.state_int_cause;
         let mut sq_seq = self.state_sq_after_seqnum;
         let mut sq_pc = self.state_sq_after_pc;
         let mut sq_ridx = self.state_sq_after_rob_idx;
@@ -494,6 +560,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
 
             // --- Case A: ROBSquashing ---
             if status[tid] == COMMIT_STATUS_ROB_SQUASHING {
+                int_pending[tid] = false;
+                int_cause[tid] = 0;
                 out.rob_squashing[tid] = true;
                 if head_resp.done_squashing_per_thread[tid] {
                     status[tid] = COMMIT_STATUS_RUNNING;
@@ -502,6 +570,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             }
             // --- Case B: TrapPending ---
             else if status[tid] == COMMIT_STATUS_TRAP_PENDING {
+                int_pending[tid] = false;
+                int_cause[tid] = 0;
                 if trap_cnt[tid] > 0 {
                     trap_cnt[tid] = trap_cnt[tid].wrapping_sub(1);
                 } else {
@@ -540,6 +610,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             // `state_last_retired_alloc_no` (immune to full-ring tail wrap onto sq_ridx)
             // and RenameCL restores directly from arch_map.
             else if status[tid] == COMMIT_STATUS_SQUASH_AFTER_PENDING {
+                int_pending[tid] = false;
+                int_cause[tid] = 0;
                 if self.rob_squash.rdy() {
                     let _ = self.rob_squash.call(ROBSquashReq {
                         tid,
@@ -683,6 +755,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 }
 
                 // D2: Normal ROB head-batch retirement (up to CMT_W instructions).
+                let mut took_interrupt = false;
                 if !enacted_iew_sq && head_resp.head_valid {
                     let h0 = head_resp.head_inst;
                     if h0.status == 2 {
@@ -694,6 +767,63 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 squashed_only: true,
                             });
                         }
+                    } else if self.state_int_pending[tid] {
+                        // Registered core-side interrupt take at ROB head (matches PyMTL3).
+                        let cur_priv = if self.csr_read.rdy() {
+                            self.csr_read.call((tid, MISCREG_PRV_KEY)) as u8
+                        } else {
+                            3
+                        };
+                        let cur_mstatus = if self.csr_read.rdy() {
+                            self.csr_read.call((tid, CSR_MSTATUS))
+                        } else {
+                            0
+                        };
+                        let medeleg = if self.csr_read.rdy() {
+                            self.csr_read.call((tid, CSR_MEDELEG))
+                        } else {
+                            0
+                        };
+                        let mideleg = if self.csr_read.rdy() {
+                            self.csr_read.call((tid, CSR_MIDELEG))
+                        } else {
+                            0
+                        };
+                        let mtvec = if self.csr_read.rdy() {
+                            self.csr_read.call((tid, CSR_MTVEC))
+                        } else {
+                            0
+                        };
+                        let stvec = if self.csr_read.rdy() {
+                            self.csr_read.call((tid, CSR_STVEC))
+                        } else {
+                            0
+                        };
+                        let (tu, target_pc) = pure::build_trap_entry(
+                            self.state_int_cause[tid],
+                            true,
+                            h0.pc,
+                            0,
+                            cur_priv,
+                            cur_mstatus,
+                            medeleg,
+                            mideleg,
+                            mtvec,
+                            stvec,
+                        );
+                        trap_upd[tid] = tu;
+                        trap_pc[tid] = target_pc;
+                        trap_ridx[tid] = h0.rob_idx;
+                        trap_ano[tid] = h0.alloc_no;
+                        trap_bb[tid] = match h0.bb_idx {
+                            Some(b) => Some(b as usize),
+                            None => None,
+                        };
+                        trap_cnt[tid] = self.trap_latency;
+                        status[tid] = COMMIT_STATUS_TRAP_PENDING;
+                        int_pending[tid] = false;
+                        int_cause[tid] = 0;
+                        took_interrupt = true;
                     } else if h0.strictly_ordered && !h0.can_commit && self.lsq_non_spec_release.rdy() {
                         self.lsq_non_spec_release.call(h0.rob_idx);
                     } else if h0.can_commit && h0.fault.fault_valid {
@@ -717,6 +847,11 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             } else {
                                 0
                             };
+                            let mideleg = if self.csr_read.rdy() {
+                                self.csr_read.call((tid, CSR_MIDELEG))
+                            } else {
+                                0
+                            };
                             let mtvec = if self.csr_read.rdy() {
                                 self.csr_read.call((tid, CSR_MTVEC))
                             } else {
@@ -728,10 +863,14 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 0
                             };
                             let (tu, target_pc) = pure::build_trap_entry(
-                                &h0,
+                                h0.fault.fault_code as u8,
+                                false,
+                                h0.pc,
+                                h0.fault.fault_addr,
                                 cur_priv,
                                 cur_mstatus,
                                 medeleg,
+                                mideleg,
                                 mtvec,
                                 stvec,
                             );
@@ -907,6 +1046,25 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         }
                     }
                 }
+
+                // D3: Refresh registered 1-cycle interrupt eligibility latch for next cycle.
+                if !enacted_iew_sq && !took_interrupt && status[tid] == COMMIT_STATUS_RUNNING {
+                    if self.csr_read.rdy() {
+                        let mip = self.csr_read.call((tid, CSR_MIP));
+                        let mie = self.csr_read.call((tid, CSR_MIE));
+                        let mstatus = self.csr_read.call((tid, CSR_MSTATUS));
+                        let mideleg = self.csr_read.call((tid, CSR_MIDELEG));
+                        let cur_priv = self.csr_read.call((tid, MISCREG_PRV_KEY)) as u8;
+                        let cause = pure::compute_eligible_interrupt(
+                            mip, mie, mstatus, mideleg, cur_priv,
+                        );
+                        int_pending[tid] = cause != 0;
+                        int_cause[tid] = cause;
+                    }
+                } else {
+                    int_pending[tid] = false;
+                    int_cause[tid] = 0;
+                }
             }
 
             // Drain FIP ring buffer into remaining FreeList free slots.
@@ -941,6 +1099,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             trap_rob_idx: trap_ridx,
             trap_alloc_no: trap_ano,
             trap_bb_idx: trap_bb,
+            int_pending,
+            int_cause,
             sq_after_seqnum: sq_seq,
             sq_after_pc: sq_pc,
             sq_after_rob_idx: sq_ridx,
@@ -970,6 +1130,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             self.state_trap_rob_idx = d.trap_rob_idx;
             self.state_trap_alloc_no = d.trap_alloc_no;
             self.state_trap_bb_idx = d.trap_bb_idx;
+            self.state_int_pending = d.int_pending;
+            self.state_int_cause = d.int_cause;
             self.state_sq_after_seqnum = d.sq_after_seqnum;
             self.state_sq_after_pc = d.sq_after_pc;
             self.state_sq_after_rob_idx = d.sq_after_rob_idx;
