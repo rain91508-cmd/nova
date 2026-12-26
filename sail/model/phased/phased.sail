@@ -5434,7 +5434,7 @@ function compute_vec_load(tag : Tag, ops : VecLoadOperands,
     then return ErrVecLoad(IllegalInst());
     let num_elem : int = match eew_b { 1 => 16, 2 => 8, 4 => 4, _ => 2 };
     let reg_base : bits(64) = ops.base + to_bits_truncate(64, unsigned(ops.uop_idx) * 16);
-    var addrs : vector(16, bits(64)) = vector_init(zeros());
+    var addrs : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
     var amask : bits(128) = zeros();
     foreach (i from 0 to 15) {
       if i < num_elem then {
@@ -5454,7 +5454,7 @@ function compute_vec_load(tag : Tag, ops : VecLoadOperands,
   let vl_int : int = unsigned(ctx.vl);
   if tag == TagVlm then {
     let evl : int = tdiv_int(vl_int + 7, 8);
-    var addrs : vector(16, bits(64)) = vector_init(zeros());
+    var addrs : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
     var amask : bits(128) = zeros();
     foreach (i from 0 to 15) {
       if i < evl then {
@@ -5492,7 +5492,7 @@ function compute_vec_load(tag : Tag, ops : VecLoadOperands,
   let base_g : int = unsigned(ops.uop_idx) * num_elem;
   let nf_i : int = if unsigned(ops.nf) == 0 then 1 else unsigned(ops.nf);
   let fld : int = unsigned(ops.field);
-  var addrs : vector(16, bits(64)) = vector_init(zeros());
+  var addrs : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
   var amask : bits(128) = zeros();
   foreach (i from 0 to 15) {
     if i < num_elem then {
@@ -5558,8 +5558,8 @@ function compute_vec_store(tag : Tag, ops : VecStoreOperands,
     if not(nf_i == 1 | nf_i == 2 | nf_i == 4 | nf_i == 8) | not(vec_reg_aligned(vs3_b, nf_i))
     then return ErrVecStore(IllegalInst());
     let reg_base : bits(64) = ops.base + to_bits_truncate(64, unsigned(ops.uop_idx) * 16);
-    var addrs : vector(16, bits(64)) = vector_init(zeros());
-    var sdata : vector(16, bits(64)) = vector_init(zeros());
+    var addrs : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
+    var sdata : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
     addrs[0] = reg_base;
     sdata[0] = ops.data[63..0];
     addrs[1] = reg_base + 0x0000000000000008;
@@ -5576,8 +5576,8 @@ function compute_vec_store(tag : Tag, ops : VecStoreOperands,
   let vl_int : int = unsigned(ctx.vl);
   if tag == TagVsm then {
     let evl : int = tdiv_int(vl_int + 7, 8);
-    var addrs : vector(16, bits(64)) = vector_init(zeros());
-    var sdata : vector(16, bits(64)) = vector_init(zeros());
+    var addrs : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
+    var sdata : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
     foreach (i from 0 to 15) {
       if i < evl then {
         addrs[i] = ops.base + to_bits_truncate(64, i);
@@ -5598,7 +5598,7 @@ function compute_vec_store(tag : Tag, ops : VecStoreOperands,
   if sew_pow < 0 | lmul_pow < -3 | lmul_pow > 3 then return ErrVecStore(IllegalInst());
   let sew : int = match sew_pow { 3 => 8, 4 => 16, 5 => 32, _ => 64 };
   let sew_b : int = match sew_pow { 3 => 1, 4 => 2, 5 => 4, _ => 8 };
-  let vlmax : int = vec_vlmax(sew_pow, lmul_pow);
+  let vlmax : int = nova_vec_vlmax(sew_pow, lmul_pow);
   let lim : int = if vl_int < vlmax then vl_int else vlmax;
   let is_indexed = tag == TagVsuxseg | tag == TagVsoxseg;
   let eew_b : int = match unsigned(ops.eew) { 1 => 1, 2 => 2, 4 => 4, _ => 8 };
@@ -5614,8 +5614,8 @@ function compute_vec_store(tag : Tag, ops : VecStoreOperands,
   let base_g : int = unsigned(ops.uop_idx) * num_elem;
   let nf_i : int = if unsigned(ops.nf) == 0 then 1 else unsigned(ops.nf);
   let fld : int = unsigned(ops.field);
-  var addrs : vector(16, bits(64)) = vector_init(zeros());
-  var sdata : vector(16, bits(64)) = vector_init(zeros());
+  var addrs : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
+  var sdata : vector(16, bits(64)) = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
   var out_cnt : int = 0;
   foreach (i from 0 to 15) {
     if i < num_elem then {
@@ -5630,9 +5630,12 @@ function compute_vec_store(tag : Tag, ops : VecStoreOperands,
           } else {
             ops.base + to_bits_truncate(64, (g * nf_i + fld) * data_b)
           };
-        addrs[out_cnt] = addr;
-        sdata[out_cnt] = vec_get_elem128(ops.data, i, data_bits);
-        out_cnt = out_cnt + 1;
+        let c : int = out_cnt;
+        if c >= 0 & c < 16 then {
+          addrs[c] = addr;
+          sdata[c] = vec_get_elem128(ops.data, i, data_bits);
+          out_cnt = c + 1;
+        };
       };
     };
   };

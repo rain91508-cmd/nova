@@ -2,7 +2,7 @@
 //! `o3-block-tests/CSRFile/` (`test_csr_file_cl.py` and `test_csr_file_v26.py`).
 
 use nova::cl::csr_file::{
-    pure as csr_pure, CSRFile, MISA_DEFAULT, MISA_DEFAULT_E, TRAP_IDX_VL, TRAP_IDX_VTYPE,
+    pure as csr_pure, CSRFile, MARCHID_DEFAULT, MISA_DEFAULT, MISA_DEFAULT_E, MISA_MUTABLE_MASK, TRAP_IDX_VL, TRAP_IDX_VTYPE,
     TRIGGER_COUNT,
 };
 use nova::cl::params::{
@@ -228,7 +228,8 @@ fn test_overwrite_csr_returns_latest_value() {
 fn test_reset_restores_misa_default() {
     let mut dut = make_csr();
     dut.cycle(|io| io.write.call((0, 0x301, 0x1234)));
-    dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), 0x8000_0000_0000_1124));
+    let expected = (MISA_DEFAULT & !MISA_MUTABLE_MASK) | (0x1234 & MISA_MUTABLE_MASK);
+    dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), expected));
     dut.tick_reset();
     dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), MISA_DEFAULT));
 }
@@ -505,7 +506,11 @@ fn test_medeleg_bit0_writable_when_misa_c_clear() {
     let mut dut = make_csr();
     dut.cycle(|io| io.write.call((0, 0x301, 0x8000_0000_0014_112B)));
     dut.cycle(|io| {
-        assert_eq!(io.read.call((0, 0x301)) & 0x4, 0);
+        if (MISA_MUTABLE_MASK & 0x4) != 0 {
+            assert_eq!(io.read.call((0, 0x301)) & 0x4, 0);
+        } else {
+            assert_eq!(io.read.call((0, 0x301)), MISA_DEFAULT);
+        }
         io.write.call((0, 0x302, 0xB109));
     });
     dut.cycle(|io| assert_eq!(io.read.call((0, 0x302)), 0xB109));
@@ -522,14 +527,19 @@ fn test_medeleg_masks_to_delegable_set() {
 fn test_misa_write_preserves_unwritable_letters() {
     let mut dut = make_csr();
     dut.cycle(|io| io.write.call((0, 0x301, 0)));
-    dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), 0x8000_0000_0000_0100));
+    let expected = (MISA_DEFAULT & !MISA_MUTABLE_MASK) | 0x8000_0000_0000_0100;
+    dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), expected));
 }
 
 #[test]
 fn test_misa_dependency_clears_d_without_f() {
     let mut dut = make_csr();
     dut.cycle(|io| io.write.call((0, 0x301, 0x8000_0000_0000_000C)));
-    dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), 0x8000_0000_0000_0104));
+    if (MISA_MUTABLE_MASK & ((1 << 3) | (1 << 5))) == ((1 << 3) | (1 << 5)) {
+        dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), 0x8000_0000_0000_0104));
+    } else {
+        dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), MISA_DEFAULT));
+    }
 }
 
 #[test]
@@ -544,7 +554,11 @@ fn test_misa_c_clear_whole_write_ignored_at_2mod4_npc() {
         cur
     );
     let out = csr_pure::legalize_misa_storage(cur, 0x8000_0000_0014_112B, Some(4), MISA_DEFAULT);
-    assert_eq!(out & 0x4, 0);
+    if (MISA_MUTABLE_MASK & 0x4) != 0 {
+        assert_eq!(out & 0x4, 0);
+    } else {
+        assert_eq!(out, cur);
+    }
 }
 
 #[test]
@@ -653,7 +667,7 @@ fn test_sip_write_folds_into_mip_unchanged() {
 #[test]
 fn test_marchid_reads_spike_gold() {
     let mut dut = make_csr();
-    dut.cycle(|io| assert_eq!(io.read.call((0, 0xF12)), 5));
+    dut.cycle(|io| assert_eq!(io.read.call((0, 0xF12)), MARCHID_DEFAULT));
 }
 
 #[test]
@@ -694,11 +708,19 @@ fn test_medeleg_legalization_under_e() {
 fn test_misa_write_under_e() {
     let mut dut = Harness::<1>::new(16, None, None);
     dut.cycle(|io| io.write.call((0, 0x301, 0)));
-    dut.cycle(|io| {
-        assert_eq!(io.read.call((0, 0x301)), 0x8000_0000_0000_0100);
-        io.write.call((0, 0x301, u64::MAX));
-    });
-    dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), (MISA_DEFAULT_E & !(1u64 << 4)) | (1u64 << 8)));
+    if MISA_MUTABLE_MASK != 0 {
+        dut.cycle(|io| {
+            assert_eq!(io.read.call((0, 0x301)), 0x8000_0000_0000_0100);
+            io.write.call((0, 0x301, u64::MAX));
+        });
+        dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), (MISA_DEFAULT_E & !(1u64 << 4)) | (1u64 << 8)));
+    } else {
+        dut.cycle(|io| {
+            assert_eq!(io.read.call((0, 0x301)), (MISA_DEFAULT_E & !(1u64 << 4)) | (1u64 << 8));
+            io.write.call((0, 0x301, u64::MAX));
+        });
+        dut.cycle(|io| assert_eq!(io.read.call((0, 0x301)), (MISA_DEFAULT_E & !(1u64 << 4)) | (1u64 << 8)));
+    }
 }
 
 // ---- TestV26VlVtypeHome (test_csr_file_v26.py) ----

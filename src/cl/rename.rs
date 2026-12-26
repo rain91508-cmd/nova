@@ -847,16 +847,19 @@ impl<
             if status == RENAME_SERIALIZE_STALL {
                 if rob_empty[tid] {
                     if let Some(held) = next_serialize_inst[tid] {
-                        if skid_count[tid] > 0 && skid_count[tid] < Q_CAP {
-                            skid_head[tid] =
-                                skid_head[tid].wrapping_add(Q_CAP).wrapping_sub(1) % Q_CAP;
-                            skid_data[tid][skid_head[tid]] = held;
-                            skid_count[tid] = skid_count[tid].wrapping_add(1);
-                        } else if insts_count[tid] < Q_CAP {
+                        // Always push held back to the front of insts (which drains before
+                        // skid in RENAME_UNBLOCKING) so program order is preserved even when
+                        // both insts and skid are non-empty.
+                        if insts_count[tid] < Q_CAP {
                             insts_head[tid] =
                                 insts_head[tid].wrapping_add(Q_CAP).wrapping_sub(1) % Q_CAP;
                             insts_data[tid][insts_head[tid]] = held;
                             insts_count[tid] = insts_count[tid].wrapping_add(1);
+                        } else if skid_count[tid] < Q_CAP {
+                            skid_head[tid] =
+                                skid_head[tid].wrapping_add(Q_CAP).wrapping_sub(1) % Q_CAP;
+                            skid_data[tid][skid_head[tid]] = held;
+                            skid_count[tid] = skid_count[tid].wrapping_add(1);
                         }
                         next_serialize_inst[tid] = None;
                     }
@@ -963,6 +966,25 @@ impl<
                     break;
                 }
 
+                // SerializeBefore stall: finish any older instructions in this bundle first
+                // so we only pop & hold when at the head of the bundle (num_renamed == 0).
+                if inst.serialize_before {
+                    if num_renamed == 0 {
+                        inst.serialize_before = false;
+                        next_serialize_inst[tid] = Some(inst);
+                        next_status[tid] = RENAME_SERIALIZE_STALL;
+                        next_bc_rename_block[tid] = true;
+                        if use_skid {
+                            skid_head[tid] = skid_head[tid].wrapping_add(1) % Q_CAP;
+                            skid_count[tid] = skid_count[tid].wrapping_sub(1);
+                        } else {
+                            insts_head[tid] = insts_head[tid].wrapping_add(1) % Q_CAP;
+                            insts_count[tid] = insts_count[tid].wrapping_sub(1);
+                        }
+                    }
+                    break;
+                }
+
                 // ADR 0005 checkpoint trigger check.
                 let is_cond_br = inst.op_class == OPCLASS_COND_BRANCH;
                 let is_ind_br = inst.op_class == OPCLASS_DIRECT_BRANCH;
@@ -984,22 +1006,6 @@ impl<
                     if next_ckpt_forced[tid] {
                         next_ckpt_forced[tid] = false;
                     }
-                }
-
-                // SerializeBefore stall (pop & hold instruction).
-                if inst.serialize_before {
-                    inst.serialize_before = false;
-                    next_serialize_inst[tid] = Some(inst);
-                    next_status[tid] = RENAME_SERIALIZE_STALL;
-                    next_bc_rename_block[tid] = true;
-                    if use_skid {
-                        skid_head[tid] = skid_head[tid].wrapping_add(1) % Q_CAP;
-                        skid_count[tid] = skid_count[tid].wrapping_sub(1);
-                    } else {
-                        insts_head[tid] = insts_head[tid].wrapping_add(1) % Q_CAP;
-                        insts_count[tid] = insts_count[tid].wrapping_sub(1);
-                    }
-                    break;
                 }
 
                 if is_ld {
