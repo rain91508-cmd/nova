@@ -104,11 +104,15 @@ pub struct ROBEntry {
     pub is_uncond: bool,
     pub uop_idx: u8,
     pub is_last_uop: bool,
+    pub has_ckpt: bool,
+    pub ckpt_id: u8,
 }
 
 pub const ROB_ENTRY_EMPTY: ROBEntry = ROBEntry {
     uop_idx: 0,
     is_last_uop: true,
+    has_ckpt: false,
+    ckpt_id: 0,
     seqnum: 0,
     rob_idx: 0,
     tid: 0,
@@ -219,6 +223,7 @@ pub mod pure {
             sre_id: [0; W],
             rob_idx: [0; W],
             rob_alloc_no: [0; W],
+            rob_gen: [0; W],
         }
     }
 
@@ -800,6 +805,7 @@ impl<
         let mut work_tail = self.state_tail_ptr[tid];
         let max_e = self.state_max_entries[tid];
         let mut work_alloc = self.state_alloc_count[tid];
+        let mut work_gen = self.state_ckpt_gen[tid];
 
         let mut i = 0;
         while i < INS_W {
@@ -826,14 +832,19 @@ impl<
                     resp.ack[i] = true;
                     vcounts[tid] = vcounts[tid].wrapping_add(1);
                     resp.sre_id[i] = sid;
-                    resp.rob_idx[i] = if max_e > 0 { work_tail % max_e } else { 0 };
+                    let slot_idx = if max_e > 0 { work_tail % max_e } else { 0 };
+                    resp.rob_idx[i] = slot_idx;
                     resp.rob_alloc_no[i] = work_alloc;
+                    resp.rob_gen[i] = work_gen;
                     self.pending_sre_updates.push(SreUpdate {
                         tid,
                         sid,
                         pos: work_alloc,
                         is_alloc: false,
                     });
+                    if max_e > 0 && slot_idx.wrapping_add(1) == max_e {
+                        work_gen = work_gen.wrapping_add(1) & 0x3;
+                    }
                     work_tail = work_tail.wrapping_add(1);
                     work_alloc = work_alloc.wrapping_add(1);
                 }
@@ -858,6 +869,7 @@ impl<
     #[callee(rdy = !self.pending_retire.valid())]
     pub fn rob_retire(&mut self, req: ROBRetireReq) -> ROBRetireResp {
         let mut retired = 0usize;
+        let mut freed_ckpt_mask = 0u64;
         let tid = req.tid;
         if tid < NT {
             let limit = if req.count < CMT_W { req.count } else { CMT_W };
@@ -875,6 +887,9 @@ impl<
                 if req.squashed_only && (!e.is_squashed || !e.reclaimed) {
                     break;
                 }
+                if !req.squashed_only && !e.is_squashed && e.has_ckpt && (e.ckpt_id as usize) < 64 {
+                    freed_ckpt_mask |= 1u64.wrapping_shl(e.ckpt_id as u32);
+                }
                 if max_e > 0 {
                     vhead = vhead.wrapping_add(1) % max_e;
                 }
@@ -887,6 +902,7 @@ impl<
         ROBRetireResp {
             ack: true,
             count_actual: retired,
+            freed_ckpt_mask,
         }
     }
 
@@ -1279,7 +1295,8 @@ impl<
         }
 
         // 2. Checkpoint save / restore metadata.
-        if let Some(sreq) = self.pending_ckpt_save.try_consume() {
+        let ckpt_save_opt = self.pending_ckpt_save.try_consume();
+        if let Some(sreq) = ckpt_save_opt {
             if sreq.tid < NT {
                 self.state_ckpt_seqnum[sreq.tid] = sreq.seqnum;
                 let max_e = self.state_max_entries[sreq.tid];
@@ -1447,6 +1464,7 @@ impl<
                         break;
                     }
                     self.state_rob_entries[pi].is_squashed = true;
+                    self.state_rob_entries[pi].has_ckpt = false;
                     if self.state_fault_info[tid].rob_idx == e_ridx {
                         self.state_fault_info[tid] = FAULT_SLOT_EMPTY;
                     }
@@ -1587,6 +1605,19 @@ impl<
                     if self.state_rob_status[itid] == ROB_STATUS_IDLE {
                         self.state_rob_status[itid] = ROB_STATUS_RUNNING;
                     }
+                }
+            }
+        }
+
+        // 6.2 Stamp checkpoint ownership onto its ROB trigger entry (after Step 6 insert).
+        if let Some(sreq) = ckpt_save_opt {
+            if sreq.tid < NT && sreq.ckpt_id < NUM_CKPTS {
+                let max_e = self.state_max_entries[sreq.tid];
+                let lp = if max_e > 0 { sreq.rob_idx % max_e } else { 0 };
+                let pi = pure::phys_index(self.policy, ROB_SZ, self.partition_size, sreq.tid, lp);
+                if !self.state_rob_entries[pi].is_squashed {
+                    self.state_rob_entries[pi].has_ckpt = true;
+                    self.state_rob_entries[pi].ckpt_id = sreq.ckpt_id as u8;
                 }
             }
         }

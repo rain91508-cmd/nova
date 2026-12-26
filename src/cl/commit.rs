@@ -114,7 +114,6 @@ pub mod pure {
             squash_boundary_prev: [false; NT],
             rob_alloc_ptr: [0; NT],
             rob_gen: [0; NT],
-            rob_head_alloc_no: [0; NT],
             rob_squashing: [false; NT],
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
@@ -489,7 +488,6 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             out.rob_empty[tid] = head_resp.is_empty_per_thread[tid];
             out.rob_alloc_ptr[tid] = head_resp.alloc_ptr_per_thread[tid];
             out.rob_gen[tid] = head_resp.gen_per_thread[tid];
-            out.rob_head_alloc_no[tid] = head_resp.last_retired_alloc_no_per_thread[tid];
 
             let mut fl_req = pure::empty_free_list_req();
             let mut fl_n = 0usize;
@@ -833,23 +831,28 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         }
 
                         if retire_cnt > 0 {
+                            let mut freed_ckpt_mask = 0u64;
                             if self.rob_retire.rdy() {
-                                let _ = self.rob_retire.call(ROBRetireReq {
+                                let ret_resp = self.rob_retire.call(ROBRetireReq {
                                     tid,
                                     count: retire_cnt,
                                     squashed_only: false,
                                 });
+                                freed_ckpt_mask = ret_resp.freed_ckpt_mask;
                             }
-                            if rmap_req.valid && self.cmt_rmap_req.rdy() {
+                            rmap_req.freed_ckpt_mask = freed_ckpt_mask;
+                            if (rmap_req.valid || freed_ckpt_mask != 0) && self.cmt_rmap_req.rdy() {
                                 let rm_resp = self.cmt_rmap_req.call((rmap_req, tid));
-                                let mut k = 0;
-                                while k < rmap_req.count && k < RMAP_COMMIT_WIDTH {
-                                    if fl_n < ALLOC_WIDTH {
-                                        fl_req.valid[fl_n] = true;
-                                        fl_req.phys_reg[fl_n] = rm_resp.old_phys_reg[k];
-                                        fl_n = fl_n.wrapping_add(1);
+                                if rmap_req.valid {
+                                    let mut k = 0;
+                                    while k < rmap_req.count && k < RMAP_COMMIT_WIDTH {
+                                        if fl_n < ALLOC_WIDTH {
+                                            fl_req.valid[fl_n] = true;
+                                            fl_req.phys_reg[fl_n] = rm_resp.old_phys_reg[k];
+                                            fl_n = fl_n.wrapping_add(1);
+                                        }
+                                        k += 1;
                                     }
-                                    k += 1;
                                 }
                             }
                             if any_vec && !norm_tu.present[TRAP_IDX_MSTATUS] && self.csr_read.rdy() {

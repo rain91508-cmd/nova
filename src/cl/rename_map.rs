@@ -63,13 +63,16 @@ struct CommitApplyOp {
     arch_idx: [usize; RMAP_COMMIT_WIDTH],
     is_commit: [bool; RMAP_COMMIT_WIDTH],
     phys_reg: [PhysRegId; RMAP_COMMIT_WIDTH],
+    freed_ckpt_mask: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct CkptRestoreOp {
     found_slot: usize,
     tid: usize,
-    restored_alloc_no: i64,
+    alloc_ptr: i32,
+    gen: u8,
+    restored_ext: i64,
 }
 
 #[ratchet::cl_pure]
@@ -122,7 +125,10 @@ pub mod pure {
         ext
     }
 
-    /// P8 checkpoint tag extended distance: `genDelta * M + (A - rob_idx)`.
+    /// P8 checkpoint tag extended distance: `signed_gen_delta * M + (A - rob_idx)`.
+    /// With retire-time slot freeing, every live non-boot checkpoint is at most
+    /// 1 generation older than `cur_gen` (`d in {0, 1}`), while a same-cycle
+    /// wrong-path save across the wrap boundary has `d == 3` (`-1` generation).
     pub fn p8_ckpt_ext(
         alloc_ptr: i32,
         cur_gen: u8,
@@ -135,9 +141,27 @@ pub mod pure {
         if ckpt_boot {
             return m.wrapping_mul(4);
         }
-        let gen_delta = (cur_gen.wrapping_sub(ckpt_gen) & 0x3) as i64;
+        let d = cur_gen.wrapping_sub(ckpt_gen) & 0x3;
+        let gen_delta: i64 = if d == 3 { -1 } else { d as i64 };
         let diff = (alloc_ptr as i64).wrapping_sub(ckpt_rob_idx as i64);
         gen_delta.wrapping_mul(m).wrapping_add(diff)
+    }
+
+    /// Initial free-slot mask after boot/trap reset (slot 0 reserved for boot
+    /// snapshot whenever `num_ckpt > 1`).
+    pub fn init_free_mask(num_ckpt: usize) -> u64 {
+        if num_ckpt == 0 {
+            0
+        } else if num_ckpt == 1 {
+            1
+        } else {
+            let full = if num_ckpt >= 64 {
+                u64::MAX
+            } else {
+                1u64.wrapping_shl(num_ckpt as u32).wrapping_sub(1)
+            };
+            full & !1u64
+        }
     }
 }
 
@@ -169,13 +193,11 @@ pub struct RenameMapCL<
     pub state_ckpt_robidx: [i32; NUM_CKPT],
     #[state(default = [0; NUM_CKPT])]
     pub state_ckpt_gen: [u8; NUM_CKPT],
-    /// P7 position-domain allocation number of the checkpoint trigger. Exact,
-    /// monotonic and wrap-free: the checkpoint age key, replacing the
-    /// reconstructed `(rob_idx, 2-bit gen)` extended-distance rank.
-    #[state(default = [0; NUM_CKPT])]
-    pub state_ckpt_alloc_no: [i64; NUM_CKPT],
     #[state(default = [false; NUM_CKPT])]
     pub state_ckpt_boot: [bool; NUM_CKPT],
+    /// Registered free-slot bitmask (bit s = 1 iff slot s is free & non-boot).
+    #[state(default = 0)]
+    pub state_ckpt_free_mask: u64,
     #[state(default = 0)]
     pub state_ckpt_next_free: usize,
     #[state(default = false)]
@@ -419,14 +441,17 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         resp
     }
 
-    /// Bulk one-call-per-cycle commit setEntry with intra-call forwarding.
+    /// Bulk one-call-per-cycle commit setEntry with intra-call forwarding and
+    /// retire-time checkpoint slot freeing.
     #[callee(rdy = !self.pending_commit.valid())]
     pub fn commit_set_req(&mut self, req: CommitRenameMapReq, tid: usize) -> CommitRenameMapResp {
         let mut resp = COMMIT_RMAP_RESP_EMPTY;
-        if !req.valid || req.count == 0 {
+        if (!req.valid || req.count == 0) && req.freed_ckpt_mask == 0 {
             return resp;
         }
-        let count = if req.count > RMAP_COMMIT_WIDTH {
+        let count = if !req.valid {
+            0
+        } else if req.count > RMAP_COMMIT_WIDTH {
             RMAP_COMMIT_WIDTH
         } else {
             req.count
@@ -465,7 +490,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             }
             i += 1;
         }
-        if processed > 0 {
+        if processed > 0 || req.freed_ckpt_mask != 0 {
             resp.ack = true;
             self.pending_commit.set(CommitApplyOp {
                 tid,
@@ -475,6 +500,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                 arch_idx,
                 is_commit,
                 phys_reg,
+                freed_ckpt_mask: req.freed_ckpt_mask,
             });
         }
         resp
@@ -503,95 +529,71 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         }
     }
 
-    /// P8/P6 wrap-proof extended-distance checkpoint restore CAM.
-    /// Combinational: pick a recyclable checkpoint slot for `tid`.
-    /// A slot is recyclable when it is invalid, holds the boot snapshot, or its
-    /// `alloc_no` is older than the ROB head (`head_alloc_no`) — the last case
-    /// is what makes commit progress free slots. `None` means every slot is
-    /// still a usable restore base, so the caller must stall instead of
-    /// overwriting one.
+    /// Registered free-slot bitmask read (0 combinational depth).
     #[callee]
-    pub fn ckpt_slot_pick(&self, tid: usize, head_alloc_no: i64) -> Option<usize> {
-        let mut found = false;
-        let mut best = 0usize;
-        let mut best_alloc: i64 = 0;
-        let mut slot = 0;
-        while slot < NUM_CKPT {
-            let valid = self.state_ckpt_valid[slot];
-            let mine = !valid || self.state_ckpt_tid[slot] == tid;
-            if mine {
-                let boot = valid && self.state_ckpt_boot[slot];
-                if !valid || boot || self.state_ckpt_alloc_no[slot] < head_alloc_no {
-                    let a = if !valid || boot {
-                        i64::MIN
-                    } else {
-                        self.state_ckpt_alloc_no[slot]
-                    };
-                    if !found || a < best_alloc {
-                        best_alloc = a;
-                        best = slot;
-                        found = true;
-                    }
-                }
-            }
-            slot += 1;
-        }
-        if found {
-            Some(best)
+    pub fn ckpt_free_mask(&self) -> u64 {
+        if self.boot {
+            pure::init_free_mask(NUM_CKPT)
         } else {
-            None
+            self.state_ckpt_free_mask
         }
     }
 
+    /// P8/P6 wrap-proof extended-distance checkpoint restore CAM using bounded
+    /// `(rob_idx, 2-bit gen)` tags.
     #[callee(rdy = !self.pending_ckpt_restore.valid())]
     pub fn checkpoint_restore(
         &mut self,
         req: RenameMapCheckpointRestoreReq,
     ) -> RenameMapCheckpointRestoreResp {
         let tid = req.tid;
+        let cur_gen = req.gen & 0x3;
         let boot_squash = req.boot_squash || req.rob_idx < 0;
-        // Exact boundary in the P7 position domain: the squash boundary
-        // instruction's allocation number (`boundary_prev` moves it one older).
-        let bound = if req.boundary_prev {
-            req.boundary_alloc_no.wrapping_sub(1)
-        } else {
-            req.boundary_alloc_no
-        };
+        let ext_b = pure::p8_boundary_ext(
+            req.alloc_ptr,
+            req.rob_idx,
+            req.boundary_prev,
+            boot_squash,
+            req.live_entries,
+            ROB_M,
+        );
 
-        // Youngest checkpoint at or before the boundary. The boot snapshot ranks
-        // oldest (i64::MIN) so a real checkpoint always wins over it, and it is
-        // the only candidate for a boot squash.
-        let mut found = false;
-        let mut sel = 0usize;
-        let mut best_alloc: i64 = 0;
+        let mut found_slot: Option<usize> = None;
+        let mut best_ext: i64 = -1;
         let mut slot = 0;
         while slot < NUM_CKPT {
             if self.state_ckpt_valid[slot] && self.state_ckpt_tid[slot] == tid {
                 if !boot_squash || self.state_ckpt_boot[slot] {
-                    let a = if self.state_ckpt_boot[slot] {
-                        i64::MIN
-                    } else {
-                        self.state_ckpt_alloc_no[slot]
-                    };
-                    if a <= bound && (!found || a > best_alloc) {
-                        best_alloc = a;
-                        sel = slot;
-                        found = true;
+                    let ext_m = pure::p8_ckpt_ext(
+                        req.alloc_ptr,
+                        cur_gen,
+                        self.state_ckpt_robidx[slot],
+                        self.state_ckpt_gen[slot],
+                        self.state_ckpt_boot[slot],
+                        ROB_M,
+                    );
+                    if ext_m >= ext_b && (best_ext < 0 || ext_m < best_ext) {
+                        best_ext = ext_m;
+                        found_slot = Some(slot);
                     }
                 }
             }
             slot += 1;
         }
 
-        if !found {
-            panic!(
-                "RenameMapCL checkpoint restore miss (tid={tid}, bound={bound}, boot_squash={boot_squash})"
-            );
-        }
+        let sel = match found_slot {
+            Some(s) => s,
+            None => panic!(
+                "P8/#80: RenameMapCL checkpoint CAM miss (tid={tid}, A={}, gen={cur_gen}, instr={}, extB={ext_b})",
+                req.alloc_ptr, req.rob_idx
+            ),
+        };
         self.pending_ckpt_restore.set(CkptRestoreOp {
             found_slot: sel,
             tid,
-            restored_alloc_no: best_alloc,
+            alloc_ptr: req.alloc_ptr,
+            gen: cur_gen,
+            restored_ext: best_ext,
         });
         RenameMapCheckpointRestoreResp {
             done: false,
@@ -652,13 +654,14 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             self.state_ckpt_gen[0] = 0;
             self.state_ckpt_boot[0] = true;
             self.state_ckpt_next_free = 0;
+            self.state_ckpt_free_mask = pure::init_free_mask(NUM_CKPT);
             self.state_ckpt_overflow = false;
             self.state_restore_done = false;
             self.state_save_done = false;
             self.boot = false;
         }
 
-        // Step 0: Apply commit setEntry (`is_commit == true`) BEFORE restores.
+        // Step 0: Apply commit setEntry (`is_commit == true`) & retire-time checkpoint frees BEFORE restores.
         let commit_op = self.pending_commit.try_consume();
         if let Some(co) = commit_op {
             let mut ci = 0;
@@ -681,6 +684,17 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                     }
                 }
                 ci += 1;
+            }
+            if co.freed_ckpt_mask != 0 {
+                let mut fslot = 0;
+                while fslot < NUM_CKPT && fslot < 64 {
+                    if (co.freed_ckpt_mask & 1u64.wrapping_shl(fslot as u32)) != 0
+                        && !self.state_ckpt_boot[fslot]
+                    {
+                        self.state_ckpt_valid[fslot] = false;
+                    }
+                    fslot += 1;
+                }
             }
         }
 
@@ -752,9 +766,18 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                 if self.state_ckpt_valid[m]
                     && self.state_ckpt_tid[m] == cr.tid
                     && !self.state_ckpt_boot[m]
-                    && self.state_ckpt_alloc_no[m] > cr.restored_alloc_no
                 {
-                    self.state_ckpt_valid[m] = false;
+                    let ext_m = pure::p8_ckpt_ext(
+                        cr.alloc_ptr,
+                        cr.gen,
+                        self.state_ckpt_robidx[m],
+                        self.state_ckpt_gen[m],
+                        self.state_ckpt_boot[m],
+                        ROB_M,
+                    );
+                    if ext_m < cr.restored_ext {
+                        self.state_ckpt_valid[m] = false;
+                    }
                 }
                 m += 1;
             }
@@ -805,12 +828,9 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         // Step 6: Apply checkpoint_save (captures post-update spec_map).
         if let Some(sv) = save_op {
             let sid = sv.ckpt_id;
-            // Overflow now means "overwrote a slot that was still a usable restore
-            // base" (tag at or after the ROB head); the allocation guard in Rename
-            // makes that impossible, so this must stay false.
-            self.state_ckpt_overflow = self.state_ckpt_valid[sid]
-                && !self.state_ckpt_boot[sid]
-                && self.state_ckpt_alloc_no[sid] >= sv.head_alloc_no;
+            // Overflow means overwriting a still-live non-boot slot; the registered
+            // free-mask guard in Rename prevents this by construction.
+            self.state_ckpt_overflow = self.state_ckpt_valid[sid] && !self.state_ckpt_boot[sid];
             let mut c = 0;
             while c < NUM_RENAMEABLE_CLASSES {
                 let mut a = 0;
@@ -826,11 +846,14 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                     && self.state_ckpt_valid[m]
                     && self.state_ckpt_tid[m] == sv.tid
                     && !self.state_ckpt_boot[m]
-                    && self.state_ckpt_alloc_no[m] == sv.alloc_no
+                    && self.state_ckpt_robidx[m] == sv.rob_idx
+                    && self.state_ckpt_gen[m] == (sv.gen & 0x3)
                 {
                     panic!(
-                        "DUPLICATE CHECKPOINT: slot {m} already has (tid={}, alloc_no={}) when saving slot {sid}",
-                        sv.tid, sv.alloc_no
+                        "DUPLICATE CHECKPOINT: slot {m} already has (tid={}, rob_idx={}, gen={}) when saving slot {sid}",
+                        sv.tid,
+                        sv.rob_idx,
+                        sv.gen & 0x3
                     );
                 }
                 m += 1;
@@ -840,7 +863,6 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             self.state_ckpt_valid[sid] = true;
             self.state_ckpt_robidx[sid] = sv.rob_idx;
             self.state_ckpt_gen[sid] = sv.gen & 0x3;
-            self.state_ckpt_alloc_no[sid] = sv.alloc_no;
             self.state_ckpt_boot[sid] = false;
             self.state_save_done = true;
             self.state_save_id = sid;
@@ -849,5 +871,19 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             self.state_save_done = false;
             self.state_ckpt_overflow = false;
         }
+
+        // Refresh registered free-slot bitmask for next cycle's 0-depth read.
+        let mut fm = 0u64;
+        let mut fs = 0;
+        while fs < NUM_CKPT && fs < 64 {
+            if !self.state_ckpt_valid[fs] && !self.state_ckpt_boot[fs] {
+                fm |= 1u64.wrapping_shl(fs as u32);
+            }
+            fs += 1;
+        }
+        if NUM_CKPT == 1 && fm == 0 && self.state_ckpt_boot[0] {
+            fm = 1;
+        }
+        self.state_ckpt_free_mask = fm;
     }
 }

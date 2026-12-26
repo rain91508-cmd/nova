@@ -161,6 +161,7 @@ impl Harness {
             bind(&mut r.rmap_set_req, &rmap, RmapDUT::set_req_ref());
             bind(&mut r.rmap_clear_bypass, &rmap, RmapDUT::clear_bypass_ref());
             bind(&mut r.rmap_ckpt_save, &rmap, RmapDUT::checkpoint_save_ref());
+            bind(&mut r.rmap_ckpt_free_mask, &rmap, RmapDUT::ckpt_free_mask_ref());
             bind(&mut r.rmap_ckpt_restore, &rmap, RmapDUT::checkpoint_restore_ref());
             bind(&mut r.rmap_arch_restore, &rmap, RmapDUT::arch_map_restore_ref());
             bind(&mut r.sb_query, &sb, SbDUT::query_req_ref());
