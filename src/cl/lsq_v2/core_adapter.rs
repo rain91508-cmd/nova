@@ -309,7 +309,7 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{CoreLqEntry, CoreSqEntry};
-    use crate::cl::params::MAX_DEST_REGS;
+    use crate::cl::params::{FLAT_INDEX_BASE_FLOAT, FLAT_INDEX_BASE_VEC, MAX_DEST_REGS};
     use crate::cl::types::{
         FaultInfo, LSQExecuteRespBundle, TranslateReq, VMContext, CBO_ZERO,
         FAULT_NONE, LSQ_EXEC_RESP_EMPTY, TRANSLATE_REQ_EMPTY,
@@ -386,6 +386,18 @@ pub mod pure {
             }
         }
         masked
+    }
+
+    pub fn finalize_load_data(val: u64, size: u8, is_signed: bool, dest_flat: usize) -> u64 {
+        let mut out = sign_extend(val, size, is_signed);
+        if dest_flat >= FLAT_INDEX_BASE_FLOAT && dest_flat < FLAT_INDEX_BASE_VEC {
+            if size == 4 {
+                out |= 0xFFFF_FFFF_0000_0000;
+            } else if size == 2 {
+                out |= 0xFFFF_FFFF_FFFF_0000;
+            }
+        }
+        out
     }
 
     pub fn ranges_overlap(a_pa: u64, a_sz: u8, b_pa: u64, b_sz: u8) -> bool {
@@ -1084,7 +1096,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     };
                     if fwd_cov == full_mask {
                         // Full store-to-load forward hit!
-                        let res = pure::sign_extend(fwd_val, e.mem_size, e.is_signed);
+                        let res = pure::finalize_load_data(fwd_val, e.mem_size, e.is_signed, e.dest_phys_reg);
                         if self.lsq_execute_resp.rdy() {
                             self.lsq_execute_resp
                                 .call(pure::build_load_resp(&e, res, FAULT_NONE));
@@ -1291,14 +1303,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         let hi_data =
                             s.store_data.wrapping_shr((lo_sz as u32).wrapping_mul(8));
                         self.dcache_store_pa_req.call(StoreToDCacheReq {
-                            phys_addr: s.phys_addr_hi,
-                            size: hi_sz,
-                            data: hi_data,
+                            phys_addr: s.phys_addr,
+                            size: lo_sz,
+                            data: s.store_data,
                             cbo_type: CBO_NONE,
                             idx: hidx,
-                            is_frag1: true,
+                            is_frag1: false,
                             memory_type: s.memory_type,
-                            barrier: false,
+                            barrier: s.barrier || s.is_release,
                             beat_data: DCACHE_BEAT_ZERO,
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
@@ -1306,14 +1318,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         });
                         if self.dcache_store_pa_req.rdy() {
                             self.dcache_store_pa_req.call(StoreToDCacheReq {
-                                phys_addr: s.phys_addr,
-                                size: lo_sz,
-                                data: s.store_data,
+                                phys_addr: s.phys_addr_hi,
+                                size: hi_sz,
+                                data: hi_data,
                                 cbo_type: CBO_NONE,
                                 idx: hidx,
-                                is_frag1: false,
+                                is_frag1: true,
                                 memory_type: s.memory_type,
-                                barrier: s.barrier || s.is_release,
+                                barrier: false,
                                 beat_data: DCACHE_BEAT_ZERO,
                                 bank_map: DCACHE_BANK_MAP_EMPTY,
                                 use_bank_map: false,
@@ -1337,6 +1349,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
 
         // 7. Emit store execute responses & SC resolutions & load D-Cache completions.
+        let mut s7_lo_done = [false; LQ_SZ];
+        let mut s7_hi_done = [false; LQ_SZ];
+        let mut s7_lo_data = [0u64; LQ_SZ];
+        let mut s7_hi_data = [0u64; LQ_SZ];
         for resp in self.pending_dc_load_resp.iter() {
             if resp.idx < LQ_SZ && self.lq[resp.idx].valid && !self.lq[resp.idx].completed {
                 let e = self.lq[resp.idx];
@@ -1369,17 +1385,25 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         }
                     }
                 } else {
-                    let mut lo_done = e.resp_lo_done;
-                    let mut hi_done = e.resp_hi_done;
-                    let mut lo_d = e.resp_lo_data;
-                    let mut hi_d = e.resp_hi_data;
                     if !resp.is_frag1 {
-                        lo_done = true;
-                        lo_d = resp.data;
+                        s7_lo_done[resp.idx] = true;
+                        s7_lo_data[resp.idx] = resp.data;
                     } else {
-                        hi_done = true;
-                        hi_d = resp.data;
+                        s7_hi_done[resp.idx] = true;
+                        s7_hi_data[resp.idx] = resp.data;
                     }
+                    let lo_done = e.resp_lo_done || s7_lo_done[resp.idx];
+                    let hi_done = e.resp_hi_done || s7_hi_done[resp.idx];
+                    let lo_d = if s7_lo_done[resp.idx] {
+                        s7_lo_data[resp.idx]
+                    } else {
+                        e.resp_lo_data
+                    };
+                    let hi_d = if s7_hi_done[resp.idx] {
+                        s7_hi_data[resp.idx]
+                    } else {
+                        e.resp_hi_data
+                    };
                     if lo_done && (!e.is_split || hi_done) {
                         let raw_val = if !e.is_split {
                             lo_d
@@ -1388,7 +1412,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             let lo_mask = 1u64.wrapping_shl(lo_bits).wrapping_sub(1);
                             (lo_d & lo_mask) | hi_d.wrapping_shl(lo_bits)
                         };
-                        let val = pure::sign_extend(raw_val, e.mem_size, e.is_signed);
+                        let val = pure::finalize_load_data(raw_val, e.mem_size, e.is_signed, e.dest_phys_reg);
                         if self.lsq_execute_resp.rdy() {
                             self.lsq_execute_resp
                                 .call(pure::build_load_resp(&e, val, FAULT_NONE));
