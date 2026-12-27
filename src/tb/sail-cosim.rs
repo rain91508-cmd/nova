@@ -2459,26 +2459,31 @@ pub fn run_elf_cosim_with_sail(
     sail_cfg: &SailCosimConfig,
 ) -> Result<SailCosimResult, String> {
     tb_cfg.pma_check = true;
-    let (events, trap_loop_aborted) = if let Some(ref trace_path) = sail_cfg.trace_output {
+    let mut eff_cfg = sail_cfg.clone();
+    if !eff_cfg.extra_args.iter().any(|arg| arg == "--inst-limit") && tb_cfg.max_cycles > 0 {
+        let limit = tb_cfg.max_cycles.saturating_mul(4).max(100_000);
+        eff_cfg.extra_args.push("--inst-limit".to_string());
+        eff_cfg.extra_args.push(limit.to_string());
+    }
+    let (events, trap_loop_aborted) = if let Some(ref trace_path) = eff_cfg.trace_output {
         if trace_path.exists() {
             (
                 load_sail_trace(trace_path).map_err(|e| format!("failed to load trace: {e}"))?,
                 false,
             )
         } else {
-            run_upstream_sail_trace_with_meta(sail_cfg, elf_path, trace_path)?
+            run_upstream_sail_trace_with_meta(&eff_cfg, elf_path, trace_path)?
         }
     } else {
         let tmp_trace = std::env::temp_dir().join(format!(
             "nova_sail-cosim_{}.jsonl",
             std::process::id()
         ));
-        let res = run_upstream_sail_trace_with_meta(sail_cfg, elf_path, &tmp_trace);
+        let res = run_upstream_sail_trace_with_meta(&eff_cfg, elf_path, &tmp_trace);
         let _ = std::fs::remove_file(&tmp_trace);
         res?
     };
 
-    let mut eff_cfg = sail_cfg.clone();
     if trap_loop_aborted {
         eff_cfg.stop_at_sail_eof = true;
     }
