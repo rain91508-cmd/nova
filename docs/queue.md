@@ -59,19 +59,20 @@ re-derivation.
 Migration items are separate from the parity counts above. The
 parity total stays 125 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
-M5 closure audit stands landed as partial. Residue splits into
-M6 (fact-once conform batch) and M7 (owner decisions). M1 to M4
-close only when M6 and M7 close.
+M5 closure audit landed as partial. Residue split into
+M6 (fact-once conform batch) and M7 (owner decisions).
+The closure re-audit closes M1 to M5 with residue in M8.
 A1 count note: the 22 moved issues enumerate 23 legs. The F42 knob
 leg already stood in Category B batch B1. The leg is not a new move.
 Totals hold at 125 open, 14 Category A, 111 Category B.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|
-| M1 | B | landed-pending-review | landing_2026-12-27-spec-migration-m1-m2.md | BACv2 spec | BAC child spec from the live v2 source |
-| M2 | B | landed-pending-review | landing_2026-12-27-spec-migration-m1-m2.md | FTQ spec | FTQ base with the v2 delta folded in |
-| M3 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | BPredUnitv2 and sub-blocks | BPU core, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred |
-| M4 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | Fetch spec | Fetch base with the v2 delta folded in |
-| M5 | B | landed-partial | audit_2026-12-27-spec-migration-frontend-closure.md | Closure audit | Reference, dictionary, and queue cross-checks. Verdict partial. Residue in M6 and M7 |
+| M1 | B | landed | landing_2026-12-27-spec-migration-m1-m2.md + audit_2026-12-27-spec-migration-frontend-closure-reaudit.md | BACv2 spec | BAC child spec from the live v2 source |
+| M2 | B | landed | landing_2026-12-27-spec-migration-m1-m2.md + audit_2026-12-27-spec-migration-frontend-closure-reaudit.md | FTQ spec | FTQ base with the v2 delta folded in |
+| M3 | B | landed | landing_2026-12-27-spec-migration-m3-m4.md + audit_2026-12-27-spec-migration-frontend-closure-reaudit.md | BPredUnitv2 and sub-blocks | BPU core, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred |
+| M4 | B | landed | landing_2026-12-27-spec-migration-m3-m4.md + audit_2026-12-27-spec-migration-frontend-closure-reaudit.md | Fetch spec | Fetch base with the v2 delta folded in |
+| M5 | B | landed | audit_2026-12-27-spec-migration-frontend-closure-reaudit.md | Closure audit | Reference, dictionary, fact-once, contradiction, and queue cross-checks. Verdict close with residue. Residue in M8 |
 | M6 | B | landed | landing_2026-12-27-spec-migration-m6-residue.md | Fact-once conform batch | Boilerplate, parameters, naming, dictionary, interface collapses, concept dedup, window senses, identifier references landed. G4 FTQ level names ruled keep ftq_full forms with pairing sentences and landed. G1 cap under misa.C=0 ruled structural 16 and landed. G2 instShiftAmt ruled shared constant 2 un-derived and landed. G3 ready naming ruled keep spec short name and landed |
-| M7 | A | landed | landing_2026-12-27-m7-10-shared-ghr-width.md | Spec decisions from closure audit | All items ruled and landed (M7-1 to M7-10). Closure re-audit remains for M1 to M4 closure |
+| M7 | A | landed | landing_2026-12-27-m7-10-shared-ghr-width.md | Spec decisions from closure audit | All items ruled and landed (M7-1 to M7-10). Closure re-audit closes M1 to M4 with residue in M8 |
+| M8 | B | open | none | Closure re-audit residue | BACv2 §9 repeated paragraph; window width naming (`FT_SIZE` derivation in three files, `fetchTargetWidth` second name, `MaxWidth` without a parameter row); latency naming (`BPULatency` range against `bpuLatency` and `predict_latency` 4 for TAGE, no pairing); BTBv2 `L1Entries` and `L1Ways` without parameter rows |
