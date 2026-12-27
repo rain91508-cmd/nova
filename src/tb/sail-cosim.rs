@@ -502,6 +502,31 @@ pub fn drain_cl_store_events(
     }
     for req in &ag.st_st_reqs[..len] {
         let pa = norm_pa(req.phys_addr);
+        if req.use_bank_map && req.cbo_type == 0 && pa != exit_norm {
+            let line_pa = pa & !63u64;
+            let mut lanes: Vec<(usize, u8)> = Vec::with_capacity(16);
+            for n in 0..16usize {
+                if req.bank_map[n].present {
+                    let off = n + 16 * (req.bank_map[n].bankaddr as usize);
+                    if off < 64 {
+                        lanes.push((off, req.beat_data[n]));
+                    }
+                }
+            }
+            lanes.sort_by_key(|&(off, _)| off);
+            for (off, byte) in lanes {
+                let seq = *next_store_seq;
+                *next_store_seq += 1;
+                out.push(CLStoreEvent {
+                    seq,
+                    pa_norm: line_pa.wrapping_add(off as u64),
+                    size: 1,
+                    data: byte as u64,
+                    kind: CLStoreKind::Store,
+                });
+            }
+            continue;
+        }
         let (kind, pa_out, size, data) = if pa == exit_norm {
             (CLStoreKind::Exit, pa, req.size as usize, req.data)
         } else if req.cbo_type == 4 {

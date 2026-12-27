@@ -2985,6 +2985,12 @@ pub struct LSQExecVecLoadReq {
     pub squashed: bool,
     pub cluster_id: usize,
     pub iq_local_id: usize,
+    pub base_vaddr: u64,
+    pub stride: i64,
+    pub idx_operand: u128,
+    pub vma_mask: u16,
+    pub old_vd: [u8; 16],
+    pub priv_mode: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -2993,6 +2999,14 @@ pub struct LSQExecVecStoreReq {
     pub payload: VecLsuPayload,
     pub tid: usize,
     pub squashed: bool,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub base_vaddr: u64,
+    pub stride: i64,
+    pub idx_operand: u128,
+    pub vma_mask: u16,
+    pub vec_value: [u8; 16],
+    pub priv_mode: u8,
 }
 
 // ---- Decode / Fetch->Decode / Decode->Rename interface structs (decode_cl.py, fetch_decode_ifc.py, decode_rename_ifc.py) ----

@@ -36,12 +36,14 @@ pub const VEC_IQ_TRACK_EMPTY: VecIqTrackEntry = VecIqTrackEntry {
 pub struct FsIdxLatch {
     pub valid: bool,
     pub rob_idx: u32,
+    pub pc: u64,
     pub fs_idx: u32,
 }
 
 pub const FS_IDX_LATCH_EMPTY: FsIdxLatch = FsIdxLatch {
     valid: false,
     rob_idx: 0,
+    pc: 0,
     fs_idx: VLSQ_FS_IDX_NONE,
 };
 
@@ -290,7 +292,7 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 for pa in self.pending_accept.iter() {
                     if pa.is_load
                         && pa.tid == req.tid
-                        && pa.rob_idx == req.rob_idx
+                        && (pa.rob_idx == req.rob_idx || pa.pc == req.pc)
                         && pa.uop.uop_idx == 0
                     {
                         same_cycle_fs = pa.fs_idx;
@@ -301,7 +303,7 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 } else {
                     let l = self.fs_latch[req.tid];
                     assert!(
-                        l.valid && l.rob_idx == req.rob_idx,
+                        l.valid && (l.rob_idx == req.rob_idx || l.pc == req.pc),
                         "VectorLSQ: uop_idx > 0 load accept with no matching fs_idx dispatch latch"
                     );
                     l.fs_idx
@@ -465,6 +467,7 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 self.fs_latch[acc.tid] = FsIdxLatch {
                     valid: true,
                     rob_idx: acc.rob_idx,
+                    pc: acc.pc,
                     fs_idx: acc.fs_idx,
                 };
             }

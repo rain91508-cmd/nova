@@ -243,6 +243,7 @@ pub struct PendingLqRecord {
     pub is_vector_uop: bool,
     pub amo_sq_phys_idx: u32,
     pub mb_index: u16,
+    pub fs_idx: u32,
     pub amo_std_done: bool,
     pub force_virt: bool,
 }
@@ -264,6 +265,7 @@ pub const PENDING_LQ_EMPTY: PendingLqRecord = PendingLqRecord {
     is_vector_uop: false,
     amo_sq_phys_idx: 0,
     mb_index: 0,
+    fs_idx: MB_FS_IDX_NONE,
     amo_std_done: false,
     force_virt: false,
 };
@@ -294,6 +296,14 @@ struct InsVecMeta {
     pub mb_index: [u16; LOAD_INSERT_PORTS],
     pub fs_idx: [u32; LOAD_INSERT_PORTS],
     pub len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct FreeShadows<const NT: usize = 1> {
+    pub vlq_free: [usize; NT],
+    pub vsq_free: [usize; NT],
+    pub psq_credits: usize,
+    pub mb_free: usize,
 }
 
 const INS_VEC_META_EMPTY: InsVecMeta = InsVecMeta {
@@ -445,8 +455,12 @@ pub struct LsqV2ParentCL<
     state_fs_idx_shadow: [u32; NT],
     #[state(default = [0; NT])]
     state_fs_rob_shadow: [u32; NT],
+    #[state(default = [0; NT])]
+    state_fs_pc_shadow: [u64; NT],
     #[pending]
     next_ins_vec_meta: Pending<InsVecMeta>,
+    #[pending]
+    next_free_shadows: Pending<FreeShadows<NT>>,
 
     #[state(default = PSQ_ASYNC_FAULT_EMPTY)]
     staged_async_fault: PsqAsyncFaultOut,
@@ -795,6 +809,11 @@ impl<
     }
 
     // ---- External CalleeIfcCL ports (Block §3.1) ----
+
+    #[callee]
+    pub fn mb_free_read(&self) -> usize {
+        self.state_mb_free_shadow
+    }
 
     #[callee]
     pub fn insert_load(&mut self, req: ParentInsertLoadReq) -> ParentInsertLoadResp {
@@ -1222,6 +1241,17 @@ impl<
                 boundary_pos: sq.lq_snap_pos,
                 include_inst: sq.include_inst,
             });
+            let mut pj = 0usize;
+            while pj < VLQ_SZ {
+                let rec = self.state_pending_lq[pj];
+                if rec.valid && rec.tid == sq.tid && rec.lq_pos >= sq.lq_snap_pos {
+                    let _ = self.c_vlq_fe.try_call(VlqEntryRef {
+                        tid: rec.tid,
+                        pos: rec.lq_pos,
+                    });
+                }
+                pj = pj.wrapping_add(1);
+            }
             let _ = self.c_vsq_cancel.try_call(VsqCancelAfterReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
@@ -1604,6 +1634,25 @@ impl<
                 rob_idx: cl.rob_idx,
                 commit_priv: cl.commit_priv,
             });
+            if cl.retire_pos >= 0 {
+                let mut pj = 0usize;
+                while pj < VLQ_SZ {
+                    let rec = self.state_pending_lq[pj];
+                    if rec.valid
+                        && rec.tid == cl.tid
+                        && rec.is_vector_uop
+                        && rec.uop_idx == 0
+                        && rec.fs_idx != MB_FS_IDX_NONE
+                        && (rec.lq_pos as i64) <= cl.retire_pos
+                    {
+                        let _ = self.c_mb_fs_free.try_call(MbFaultStateFreeReq {
+                            tid: rec.tid,
+                            fs_idx: rec.fs_idx,
+                        });
+                    }
+                    pj = pj.wrapping_add(1);
+                }
+            }
         }
         if self.pending_cmt_stores.valid() {
             let cs = self.pending_cmt_stores.peek();
@@ -1626,6 +1675,7 @@ impl<
             let mut vec_meta = INS_VEC_META_EMPTY;
             let mut cur_fs = self.state_fs_idx_shadow;
             let mut cur_fs_rob = self.state_fs_rob_shadow;
+            let mut cur_fs_pc = self.state_fs_pc_shadow;
             let mut tid0 = 0usize;
             let mut cnt = 0usize;
             for il in self.pending_ins_load.iter() {
@@ -1637,7 +1687,7 @@ impl<
                 if il.vec_uop.isvec {
                     let in_fs = if il.vec_uop.uop_idx == 0 {
                         MB_FS_IDX_NONE
-                    } else if cur_fs_rob[il.tid] == il.rob_idx {
+                    } else if cur_fs_rob[il.tid] == il.rob_idx || cur_fs_pc[il.tid] == il.pc {
                         cur_fs[il.tid]
                     } else {
                         MB_FS_IDX_NONE
@@ -1672,18 +1722,19 @@ impl<
                         if stamped_uop.uop_idx == 0 {
                             cur_fs[il.tid] = fs_idx;
                             cur_fs_rob[il.tid] = il.rob_idx;
+                            cur_fs_pc[il.tid] = il.pc;
                         }
+                        let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
+                            tid: il.tid,
+                            rob_idx: il.rob_idx,
+                            pc: il.pc,
+                            is_load: true,
+                            cluster_id: il.cluster_id,
+                            iq_local_id: il.iq_local_id,
+                            uop: stamped_uop,
+                            fs_idx,
+                        });
                     }
-                    let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
-                        tid: il.tid,
-                        rob_idx: il.rob_idx,
-                        pc: il.pc,
-                        is_load: true,
-                        cluster_id: il.cluster_id,
-                        iq_local_id: il.iq_local_id,
-                        uop: stamped_uop,
-                        fs_idx,
-                    });
                 }
                 if cnt < LOAD_INSERT_PORTS {
                     vec_meta.mb_index[cnt] = mb_idx;
@@ -1817,6 +1868,22 @@ impl<
             step += 1;
         }
 
+        // Sample live child free-count shadows for next cycle admission checks.
+        let mut vf = [0usize; NT];
+        let mut sf = [0usize; NT];
+        let mut ft = 0usize;
+        while ft < NT {
+            vf[ft] = self.c_vlq_free.call(ft);
+            sf[ft] = self.c_vsq_free.call(ft);
+            ft = ft.wrapping_add(1);
+        }
+        self.next_free_shadows.set(FreeShadows {
+            vlq_free: vf,
+            vsq_free: sf,
+            psq_credits: self.c_psq_free_credits.call(()),
+            mb_free: self.c_mb_free.call(()),
+        });
+
         // Silence unused helper callers reserved for full core wiring.
         let _ = (
             self.c_vlq_rec.rdy(),
@@ -1919,6 +1986,9 @@ impl<
         // Process squash: mark recovery, drop NSQ suffix (order 7b), clear pending table (order 7c).
         if let Some(sq) = self.pending_squash.try_consume() {
             self.state_recovery[sq.tid] = true;
+            self.state_fs_idx_shadow[sq.tid] = MB_FS_IDX_NONE;
+            self.state_fs_rob_shadow[sq.tid] = 0;
+            self.state_fs_pc_shadow[sq.tid] = 0;
             self.state_redirect_active[sq.tid] = true;
             self.state_redirect_rob_idx[sq.tid] = sq.boundary_rob_idx;
             self.state_redirect_include[sq.tid] = sq.include_inst;
@@ -2066,6 +2136,8 @@ impl<
             None => INS_VEC_META_EMPTY,
         };
         let mut ins_i = 0usize;
+        let mut ld_ins_cnt = [0usize; NT];
+        let mut vec_ld_ins_cnt = 0usize;
         for il in self.pending_ins_load.drain() {
             let pos = self.state_vlq_enq_shadow[il.tid];
             let lq_idx = types::pure::age_key(pos, self.lq_id_w);
@@ -2083,6 +2155,7 @@ impl<
             if il.vec_uop.isvec && il.vec_uop.uop_idx == 0 && fs_idx != MB_FS_IDX_NONE {
                 self.state_fs_idx_shadow[il.tid] = fs_idx;
                 self.state_fs_rob_shadow[il.tid] = il.rob_idx;
+                self.state_fs_pc_shadow[il.tid] = il.pc;
             }
             self.state_pending_lq[slot] = PendingLqRecord {
                 valid: true,
@@ -2101,12 +2174,18 @@ impl<
                 is_vector_uop: il.vec_uop.isvec,
                 amo_sq_phys_idx: il.amo_sq_phys_idx,
                 mb_index: mb_idx,
+                fs_idx,
                 amo_std_done: false,
                 force_virt: il.force_virt,
             };
             self.state_vlq_enq_shadow[il.tid] = pos.wrapping_add(1);
+            ld_ins_cnt[il.tid] = ld_ins_cnt[il.tid].wrapping_add(1);
+            if il.vec_uop.isvec {
+                vec_ld_ins_cnt = vec_ld_ins_cnt.wrapping_add(1);
+            }
             ins_i = ins_i.wrapping_add(1);
         }
+        let mut st_ins_cnt = [0usize; NT];
 
         for is in self.pending_ins_store.drain() {
             let pos = self.state_vsq_enq_shadow[is.tid];
@@ -2134,7 +2213,18 @@ impl<
                     barrier: is.barrier,
                 };
             }
-            self.state_vsq_enq_shadow[is.tid] = pos + 1;
+            self.state_vsq_enq_shadow[is.tid] = pos.wrapping_add(1);
+            st_ins_cnt[is.tid] = st_ins_cnt[is.tid].wrapping_add(1);
+        }
+        if let Some(fs) = self.next_free_shadows.try_consume() {
+            let mut ft = 0usize;
+            while ft < NT {
+                self.state_free_lq[ft] = fs.vlq_free[ft].saturating_sub(ld_ins_cnt[ft]);
+                self.state_free_sq[ft] = fs.vsq_free[ft].saturating_sub(st_ins_cnt[ft]);
+                ft = ft.wrapping_add(1);
+            }
+            self.state_free_credits_shadow = fs.psq_credits;
+            self.state_mb_free_shadow = fs.mb_free.saturating_sub(vec_ld_ins_cnt);
         }
 
         // Drain remaining external buffers.
@@ -2143,7 +2233,18 @@ impl<
         for _ in self.pending_exec_sta.drain() {}
         let _ = self.pending_exec_vec_sta.try_consume();
         for _ in self.pending_exec_std.drain() {}
-        for _ in self.pending_cmt_loads.drain() {}
+        for cl in self.pending_cmt_loads.drain() {
+            if cl.retire_pos >= 0 {
+                let mut pj = 0usize;
+                while pj < VLQ_SZ {
+                    let rec = self.state_pending_lq[pj];
+                    if rec.valid && rec.tid == cl.tid && (rec.lq_pos as i64) <= cl.retire_pos {
+                        self.state_pending_lq[pj] = PENDING_LQ_EMPTY;
+                    }
+                    pj = pj.wrapping_add(1);
+                }
+            }
+        }
         let _ = self.pending_cmt_stores.try_consume();
         for _ in self.pending_non_spec.drain() {}
         for _ in self.pending_fs_free.drain() {}

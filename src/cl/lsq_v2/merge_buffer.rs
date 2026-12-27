@@ -425,29 +425,10 @@ pub mod pure {
         }
         let vstart = slot.vstart as usize;
 
-        let mut out = slot.old_vd;
-        let mut i = 0usize;
-        while i < elems {
-            let e = chunk_base + i;
-            let fill_ones = if e < vstart {
-                false
-            } else if e >= eff_lim {
-                slot.vta
-            } else if (slot.mask_bits.wrapping_shr(i as u32) & 1) == 0 {
-                slot.vma
-            } else {
-                slot.vta
-            };
-            if fill_ones {
-                let mut b = 0usize;
-                while b < sew_bytes {
-                    out[i * sew_bytes + b] = 0xFF;
-                    b += 1;
-                }
-            }
-            i += 1;
-        }
-        out
+        // RVV 1.0 permits agnostic (vta/vma) elements to remain undisturbed (old_vd);
+        // matching upstream RISC-V Sail and Nova's Sail-generated vector ALU.
+        let _ = (sew_bytes, elems, chunk_base, eff_lim, vstart);
+        slot.old_vd
     }
 
     /// Find minimum participating global element in this chunk, or `MB_E_FIRST_NONE`.
@@ -929,11 +910,7 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                     if !fault_drop {
                         let trunc_tail = instr_vn != MB_VL_NEW_NONE && (e as u16) >= instr_vn;
                         if trunc_tail {
-                            out_data[b] = if self.slots[idx].vta {
-                                0xFF
-                            } else {
-                                self.slots[idx].old_vd[b]
-                            };
+                            out_data[b] = self.slots[idx].old_vd[b];
                         } else {
                             out_data[b] = bt.data[b];
                         }
