@@ -17,8 +17,8 @@ use crate::cl::lsq_v2::lrq::{
 };
 use crate::cl::lsq_v2::merge_buffer::{
     MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem, MbCreateVecLoadOut,
-    MbDropNameBatch, MbDstInitBatch, MbExecContextReq, MbSquashReq,
-    MbVrfWriteBatch, MergeBufferCL, MB_CREATE_VEC_LOAD_EMPTY, MB_FS_IDX_NONE,
+    MbDropNameBatch, MbDstInitBatch, MbExecContextReq, MbFaultStateFreeReq, MbSquashReq,
+    MbVrfWriteBatch, MergeBufferCL, MB_CREATE_VEC_LOAD_EMPTY, MB_FS_IDX_NONE, MB_IDX_NONE,
     MB_VRF_WRITE_BATCH_EMPTY,
 };
 use crate::cl::lsq_v2::psq::{
@@ -290,6 +290,19 @@ pub const VIOLATION_HOLD_EMPTY: ViolationHold = ViolationHold {
 
 /// Owed StoreSet W7 training carrier (Parent §2, §3.5 rule 4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct InsVecMeta {
+    pub mb_index: [u16; LOAD_INSERT_PORTS],
+    pub fs_idx: [u32; LOAD_INSERT_PORTS],
+    pub len: usize,
+}
+
+const INS_VEC_META_EMPTY: InsVecMeta = InsVecMeta {
+    mb_index: [MB_IDX_NONE; LOAD_INSERT_PORTS],
+    fs_idx: [MB_FS_IDX_NONE; LOAD_INSERT_PORTS],
+    len: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct TrainHold {
     pub owed: bool,
     pub store_vsq_id: u32,
@@ -428,6 +441,13 @@ pub struct LsqV2ParentCL<
     #[next]
     staged_vrf_write_next: Next<MbVrfWriteBatch>,
 
+    #[state(default = [MB_FS_IDX_NONE; NT])]
+    state_fs_idx_shadow: [u32; NT],
+    #[state(default = [0; NT])]
+    state_fs_rob_shadow: [u32; NT],
+    #[pending]
+    next_ins_vec_meta: Pending<InsVecMeta>,
+
     #[state(default = PSQ_ASYNC_FAULT_EMPTY)]
     staged_async_fault: PsqAsyncFaultOut,
     #[next]
@@ -456,6 +476,8 @@ pub struct LsqV2ParentCL<
     pending_non_spec: PendingBatch<(usize, u32), 4>,
     #[pending(vis = bypass)]
     pending_squash: Pending<ParentSquashReq>,
+    #[pending(vis = bypass)]
+    pending_fs_free: PendingBatch<MbFaultStateFreeReq, 4>,
     #[pending]
     pending_viol_ack: PendingBatch<usize, 4>,
     #[pending]
@@ -602,6 +624,8 @@ pub struct LsqV2ParentCL<
     pub c_mb_fault: Caller<MbCflowFaultItem, ()>,
     #[caller]
     pub c_mb_squash: Caller<MbSquashReq, ()>,
+    #[caller]
+    pub c_mb_fs_free: Caller<MbFaultStateFreeReq, ()>,
     #[caller]
     pub c_mb_free: Caller<(), usize>,
 
@@ -766,10 +790,16 @@ impl<
     pub fn insert_load(&mut self, req: ParentInsertLoadReq) -> ParentInsertLoadResp {
         assert!(req.tid < NT, "LSQv2Parent::insert_load tid out of range");
         let pending_cnt = self.pending_ins_load.len();
+        let mut pending_vec_cnt = 0usize;
+        for pl in self.pending_ins_load.iter() {
+            if pl.vec_uop.isvec {
+                pending_vec_cnt = pending_vec_cnt.wrapping_add(1);
+            }
+        }
         let need_mb = req.vec_uop.isvec;
         if self.state_recovery[req.tid]
             || self.state_free_lq[req.tid] <= pending_cnt
-            || (need_mb && self.state_mb_free_shadow == 0)
+            || (need_mb && self.state_mb_free_shadow <= pending_vec_cnt)
         {
             return ParentInsertLoadResp {
                 accepted: false,
@@ -869,6 +899,12 @@ impl<
     pub fn ic_squash(&mut self, req: ParentSquashReq) {
         assert!(req.tid < NT, "LSQv2Parent::ic_squash tid out of range");
         self.pending_squash.set(req);
+    }
+
+    #[callee]
+    pub fn fault_state_free(&mut self, req: MbFaultStateFreeReq) {
+        assert!(req.tid < NT, "LSQv2Parent::fault_state_free tid out of range");
+        self.pending_fs_free.push(req);
     }
 
     #[callee]
@@ -1044,7 +1080,21 @@ impl<
             }
         }
         if self.staged_vec_resp.valid {
-            if self.ext_vec_resp.try_call(self.staged_vec_resp).is_some() {
+            let vr = self.staged_vec_resp;
+            if self.ext_vec_resp.try_call(vr).is_some() {
+                let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
+                marks[0] = VlqMarkItem {
+                    tid: vr.tid,
+                    pos: vr.lq_pos,
+                    rob_idx: vr.rob_idx,
+                    fault_echo_hold: false,
+                    debug_paddr: 0,
+                };
+                let _ = self.c_vlq_mark.try_call(VlqMarkCommittedReq {
+                    tid: vr.tid,
+                    len: 1,
+                    marks,
+                });
                 self.staged_vec_resp_next.set(MB_CREATE_VEC_LOAD_EMPTY);
             }
         }
@@ -1355,8 +1405,22 @@ impl<
         for ex in self.pending_exec_load.iter() {
             let _ = self.c_lu_exec.try_call(*ex);
         }
+        for ff in self.pending_fs_free.iter() {
+            let _ = self.c_mb_fs_free.try_call(*ff);
+        }
         if self.pending_exec_vec_load.valid() {
-            let v = self.pending_exec_vec_load.peek();
+            let mut v = self.pending_exec_vec_load.peek();
+            if v.mb_index == MB_IDX_NONE {
+                let mut j = 0;
+                while j < VLQ_SZ {
+                    let rec = self.state_pending_lq[j];
+                    if rec.valid && rec.tid == v.tid && rec.lq_idx == v.lq_idx {
+                        v.mb_index = rec.mb_index;
+                        break;
+                    }
+                    j = j.wrapping_add(1);
+                }
+            }
             let _ = self.c_lu_exec_vec.try_call(v);
             let _ = self.c_mb_ctx.try_call(MbExecContextReq {
                 tid: v.tid,
@@ -1410,39 +1474,61 @@ impl<
             });
         }
 
+
+
         // Forward buffered dispatch inserts to VLQ / VSQ / PSQ / StoreSet / MergeBuffer / VectorLSQ.
         if !self.pending_ins_load.is_empty() {
             let mut vlq_items = [VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS];
+            let mut vec_meta = INS_VEC_META_EMPTY;
+            let mut cur_fs = self.state_fs_idx_shadow;
+            let mut cur_fs_rob = self.state_fs_rob_shadow;
             let mut tid0 = 0usize;
             let mut cnt = 0usize;
             for il in self.pending_ins_load.iter() {
                 tid0 = il.tid;
+                let lq_pos = self.state_vlq_enq_shadow[il.tid].wrapping_add(cnt as u64);
+                let lq_idx = types::pure::age_key(lq_pos, self.lq_id_w);
                 let mut fs_idx = VLQ_FS_IDX_INVALID;
+                let mut mb_idx = MB_IDX_NONE;
                 if il.vec_uop.isvec {
+                    let in_fs = if il.vec_uop.uop_idx == 0 {
+                        MB_FS_IDX_NONE
+                    } else if cur_fs_rob[il.tid] == il.rob_idx {
+                        cur_fs[il.tid]
+                    } else {
+                        MB_FS_IDX_NONE
+                    };
+                    let mut stamped_uop = il.vec_uop;
+                    stamped_uop.entry_id = lq_idx;
                     let mb_r = self.c_mb_alloc.call(MbAllocSlotReq {
                         tid: il.tid,
                         rob_idx: il.rob_idx,
-                        uop_idx: il.vec_uop.uop_idx,
-                        field_idx: il.vec_uop.field_idx,
-                        chunk_idx: il.vec_uop.chunk_idx,
+                        uop_idx: stamped_uop.uop_idx,
+                        field_idx: stamped_uop.field_idx,
+                        chunk_idx: stamped_uop.chunk_idx,
                         seqnum: il.seqnum,
-                        dest_vec_reg: il.vec_uop.dest_vec_reg,
-                        ns_ls_elem: il.vec_uop.ns_ls_elem,
-                        sew: il.vec_uop.sew,
-                        eew: il.vec_uop.eew,
-                        vma: il.vec_uop.vma,
-                        vta: il.vec_uop.vta,
-                        vl: il.vec_uop.vl,
-                        vstart: il.vec_uop.vstart,
-                        fof: il.vec_uop.fof,
-                        sext: il.vec_uop.sext,
-                        entry_id: il.vec_uop.entry_id,
-                        lq_pos: self.state_vlq_enq_shadow[il.tid] + (cnt as u64),
-                        fs_idx: MB_FS_IDX_NONE,
+                        dest_vec_reg: stamped_uop.dest_vec_reg,
+                        ns_ls_elem: stamped_uop.ns_ls_elem,
+                        sew: stamped_uop.sew,
+                        eew: stamped_uop.eew,
+                        vma: stamped_uop.vma,
+                        vta: stamped_uop.vta,
+                        vl: stamped_uop.vl,
+                        vstart: stamped_uop.vstart,
+                        fof: stamped_uop.fof,
+                        sext: stamped_uop.sext,
+                        entry_id: lq_idx,
+                        lq_pos,
+                        fs_idx: in_fs,
                         sib_total: il.sib_total,
                     });
                     if mb_r.ok {
                         fs_idx = mb_r.fs_idx;
+                        mb_idx = mb_r.mb_index;
+                        if stamped_uop.uop_idx == 0 {
+                            cur_fs[il.tid] = fs_idx;
+                            cur_fs_rob[il.tid] = il.rob_idx;
+                        }
                     }
                     let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
                         tid: il.tid,
@@ -1451,9 +1537,13 @@ impl<
                         is_load: true,
                         cluster_id: il.cluster_id,
                         iq_local_id: il.iq_local_id,
-                        uop: il.vec_uop,
+                        uop: stamped_uop,
                         fs_idx,
                     });
+                }
+                if cnt < LOAD_INSERT_PORTS {
+                    vec_meta.mb_index[cnt] = mb_idx;
+                    vec_meta.fs_idx[cnt] = fs_idx;
                 }
                 vlq_items[cnt] = VlqEnqItem {
                     tid: il.tid,
@@ -1462,8 +1552,10 @@ impl<
                     is_amo: il.is_atomic,
                     fs_idx,
                 };
-                cnt += 1;
+                cnt = cnt.wrapping_add(1);
             }
+            vec_meta.len = cnt;
+            self.next_ins_vec_meta.set(vec_meta);
             let _ = self.c_vlq_enq.try_call(VlqEnqAllocReq {
                 tid: tid0,
                 len: cnt,
@@ -1531,6 +1623,8 @@ impl<
                     resv_cnt += 1;
                 }
                 if is.vec_uop.isvec {
+                    let mut stamped_uop = is.vec_uop;
+                    stamped_uop.entry_id = vsq_id;
                     let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
                         tid: is.tid,
                         rob_idx: is.rob_idx,
@@ -1538,7 +1632,7 @@ impl<
                         is_load: false,
                         cluster_id: is.cluster_id,
                         iq_local_id: is.iq_local_id,
-                        uop: is.vec_uop,
+                        uop: stamped_uop,
                         fs_idx: VLSQ_FS_IDX_NONE,
                     });
                 }
@@ -1823,10 +1917,29 @@ impl<
         for _ in self.fb_dtlb_res.drain() {}
 
         // Advance shadow enqueue pointers & latch pending_lq / NSQ holders from accepted inserts.
+        let ins_meta = match self.next_ins_vec_meta.try_consume() {
+            Some(m) => m,
+            None => INS_VEC_META_EMPTY,
+        };
+        let mut ins_i = 0usize;
         for il in self.pending_ins_load.drain() {
             let pos = self.state_vlq_enq_shadow[il.tid];
             let lq_idx = types::pure::age_key(pos, self.lq_id_w);
-            let slot = il.tid * vlq_pt + ((pos as usize) % vlq_pt);
+            let slot = il.tid.wrapping_mul(vlq_pt).wrapping_add((pos as usize).wrapping_rem(vlq_pt));
+            let mb_idx = if ins_i < ins_meta.len {
+                ins_meta.mb_index[ins_i]
+            } else {
+                MB_IDX_NONE
+            };
+            let fs_idx = if ins_i < ins_meta.len {
+                ins_meta.fs_idx[ins_i]
+            } else {
+                MB_FS_IDX_NONE
+            };
+            if il.vec_uop.isvec && il.vec_uop.uop_idx == 0 && fs_idx != MB_FS_IDX_NONE {
+                self.state_fs_idx_shadow[il.tid] = fs_idx;
+                self.state_fs_rob_shadow[il.tid] = il.rob_idx;
+            }
             self.state_pending_lq[slot] = PendingLqRecord {
                 valid: true,
                 tid: il.tid,
@@ -1843,11 +1956,12 @@ impl<
                 pc: il.pc,
                 is_vector_uop: il.vec_uop.isvec,
                 amo_sq_phys_idx: il.amo_sq_phys_idx,
-                mb_index: 0,
+                mb_index: mb_idx,
                 amo_std_done: false,
                 force_virt: il.force_virt,
             };
-            self.state_vlq_enq_shadow[il.tid] = pos + 1;
+            self.state_vlq_enq_shadow[il.tid] = pos.wrapping_add(1);
+            ins_i = ins_i.wrapping_add(1);
         }
 
         for is in self.pending_ins_store.drain() {
@@ -1888,6 +2002,7 @@ impl<
         for _ in self.pending_cmt_loads.drain() {}
         let _ = self.pending_cmt_stores.try_consume();
         for _ in self.pending_non_spec.drain() {}
+        for _ in self.pending_fs_free.drain() {}
         for tid in self.pending_tlbi.drain() {
             self.tlbi_pending[tid] = true;
             self.tlbi_sync_comp_out[tid] = true;
@@ -2061,6 +2176,7 @@ impl<
             bind(&mut p.c_mb_beat, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_beat_ref());
             bind(&mut p.c_mb_fault, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_fault_ref());
             bind(&mut p.c_mb_squash, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::squash_ref());
+            bind(&mut p.c_mb_fs_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::fault_state_free_ref());
             bind(&mut p.c_mb_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::mb_free_count_ref());
 
             bind(&mut p.c_vlsq_acc, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::accept_vec_uop_ref());

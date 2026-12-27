@@ -254,7 +254,7 @@ pub struct VectorLsqCL<const TRACK_CAP: usize = 56, const NT: usize = 1> {
     pub fs_latch: [FsIdxLatch; NT],
 
     #[pending]
-    pending_accept: Pending<VecAcceptUopReq>,
+    pending_accept: PendingBatch<VecAcceptUopReq, 4>,
     #[pending]
     pending_free_load: PendingBatch<VecFreeLoadReq, 4>,
     #[pending]
@@ -286,12 +286,26 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
             if req.uop.uop_idx == 0 {
                 req.fs_idx
             } else {
-                let l = self.fs_latch[req.tid];
-                assert!(
-                    l.valid && l.rob_idx == req.rob_idx,
-                    "VectorLSQ: uop_idx > 0 load accept with no matching fs_idx dispatch latch"
-                );
-                l.fs_idx
+                let mut same_cycle_fs = VLSQ_FS_IDX_NONE;
+                for pa in self.pending_accept.iter() {
+                    if pa.is_load
+                        && pa.tid == req.tid
+                        && pa.rob_idx == req.rob_idx
+                        && pa.uop.uop_idx == 0
+                    {
+                        same_cycle_fs = pa.fs_idx;
+                    }
+                }
+                if same_cycle_fs != VLSQ_FS_IDX_NONE {
+                    same_cycle_fs
+                } else {
+                    let l = self.fs_latch[req.tid];
+                    assert!(
+                        l.valid && l.rob_idx == req.rob_idx,
+                        "VectorLSQ: uop_idx > 0 load accept with no matching fs_idx dispatch latch"
+                    );
+                    l.fs_idx
+                }
             }
         } else {
             VLSQ_FS_IDX_NONE
@@ -299,7 +313,7 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
 
         let mut latched_req = req;
         latched_req.fs_idx = resolved_fs_idx;
-        self.pending_accept.set(latched_req);
+        self.pending_accept.push(latched_req);
 
         VecAcceptUopResp {
             accepted: true,
@@ -446,7 +460,7 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
         }
 
         // 5. New dispatch accept (§3.1 #3).
-        if let Some(acc) = self.pending_accept.try_consume() {
+        for acc in self.pending_accept.drain() {
             if acc.is_load && acc.uop.uop_idx == 0 {
                 self.fs_latch[acc.tid] = FsIdxLatch {
                     valid: true,

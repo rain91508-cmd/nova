@@ -16,7 +16,8 @@ use nova::cl::lsq_v2::load_unit::{
     SCALAR_EXEC_LOAD_EMPTY, VEC_EXEC_LOAD_EMPTY,
 };
 use nova::cl::lsq_v2::merge_buffer::{
-    MbCreateVecLoadOut, MbVrfWriteBatch, MB_CREATE_VEC_LOAD_EMPTY, MB_VRF_WRITE_BATCH_EMPTY,
+    MbCreateVecLoadOut, MbFaultStateFreeReq, MbVrfWriteBatch, MB_CREATE_VEC_LOAD_EMPTY,
+    MB_IDX_NONE, MB_VRF_WRITE_BATCH_EMPTY,
 };
 use nova::cl::lsq_v2::parent::{
     LsqV2Minimal, LsqV2ParentCL, LsqV2Parity, LsqV2Parity2T, ParentCommitLoadsReq,
@@ -486,5 +487,170 @@ fn lsqv2_parity_and_parity_2t_elaborate_and_tick_cleanly() {
         VEC_LSQ_UOP_EMPTY,
         VEC_MODE_UNIT_STRIDE,
         CflowBeat::default(),
+    );
+}
+
+
+#[test]
+fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
+    let mut sim = Sim::new();
+    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_s2", 7, PmaTable::default_all_cacheable());
+    let sink = sim.add_named("sink_s2", LsqV2ExtSinkCL::construct());
+    bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+
+    let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
+    let mut ex_vld: Caller<VecExecLoadReq, ()> = Caller::unbound();
+    let mut fs_free: Caller<MbFaultStateFreeReq, ()> = Caller::unbound();
+
+    bind(&mut ins_ld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::insert_load_ref());
+    bind(&mut ex_vld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::execute_vec_load_ref());
+    bind(&mut fs_free, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::fault_state_free_ref());
+
+    let id_il = sim.declare_external(&ins_ld);
+    let id_ev = sim.declare_external(&ex_vld);
+    let id_ff = sim.declare_external(&fs_free);
+    sim.elaborate().expect("elaborate LsqV2Minimal S2");
+
+    // 1. Same-cycle LMUL=2 vacuous (vl=0) vector load dispatch: uop_idx=0 and uop_idx=1.
+    let mut vu0 = VEC_LSQ_UOP_EMPTY;
+    vu0.isvec = true;
+    vu0.ns_ls_elem = 4; // VLEN=128 / SEW=32
+    vu0.vl = 0;
+    vu0.vstart = 0;
+    vu0.sew = 32;
+    vu0.lmul_x8 = 16;
+    vu0.eew = 32;
+    vu0.vec_mode = VEC_MODE_UNIT_STRIDE;
+    vu0.vta = true;
+    vu0.vma = true;
+    vu0.uop_idx = 0;
+    vu0.chunk_idx = 0;
+    vu0.dest_vec_reg = 40;
+
+    let mut vu1 = vu0;
+    vu1.uop_idx = 1;
+    vu1.chunk_idx = 1;
+    vu1.dest_vec_reg = 41;
+
+    let mut r0 = ParentInsertLoadResp::default();
+    let mut r1 = ParentInsertLoadResp::default();
+    sim.tick_parts(&mut [(id_il, &mut || {
+        r0 = ins_ld.call(ParentInsertLoadReq {
+            tid: 0,
+            seqnum: 10,
+            pc: 0x8000_1000,
+            rob_idx: 3,
+            sre_id: 0,
+            mem_size: 4,
+            is_signed: false,
+            is_lr: false,
+            is_atomic: false,
+            is_acquire: false,
+            strictly_ordered: false,
+            force_virt: false,
+            dest_phys_reg: 40,
+            cluster_id: 4,
+            iq_local_id: 1,
+            amo_sq_phys_idx: 0,
+            vec_uop: vu0,
+            sib_total: 2,
+        });
+        r1 = ins_ld.call(ParentInsertLoadReq {
+            tid: 0,
+            seqnum: 11,
+            pc: 0x8000_1000,
+            rob_idx: 3,
+            sre_id: 0,
+            mem_size: 4,
+            is_signed: false,
+            is_lr: false,
+            is_atomic: false,
+            is_acquire: false,
+            strictly_ordered: false,
+            force_virt: false,
+            dest_phys_reg: 41,
+            cluster_id: 4,
+            iq_local_id: 2,
+            amo_sq_phys_idx: 0,
+            vec_uop: vu1,
+            sib_total: 2,
+        });
+    })]);
+    assert!(r0.accepted && r1.accepted);
+    assert_ne!(r0.lq_idx, r1.lq_idx);
+    sim.tick();
+
+    // Verify MergeBuffer allocated 2 distinct slots sharing 1 fs_idx with sib_dispatched == 2,
+    // and VectorLSQ latched both iq_track entries.
+    let (mb0, mb1, fs_idx) = {
+        let mb = sub.merge_buffer.borrow();
+        let mut s0 = None;
+        let mut s1 = None;
+        for (i, sl) in mb.slots.iter().enumerate() {
+            if sl.valid && sl.uop_idx == 0 {
+                s0 = Some((i as u16, sl.fs_idx, sl.entry_id));
+            } else if sl.valid && sl.uop_idx == 1 {
+                s1 = Some((i as u16, sl.fs_idx, sl.entry_id));
+            }
+        }
+        let (i0, f0, e0) = s0.expect("uop 0 MB slot allocated");
+        let (i1, f1, e1) = s1.expect("uop 1 MB slot allocated");
+        assert_ne!(i0, i1, "same-cycle vector load uops must get distinct mb_index");
+        assert_eq!(f0, f1, "same-cycle siblings must share one fs_idx");
+        assert_eq!(e0, r0.lq_idx);
+        assert_eq!(e1, r1.lq_idx);
+        assert!(mb.instr_fault_state[f0 as usize].valid);
+        assert_eq!(mb.instr_fault_state[f0 as usize].sib_expected, 2);
+        assert_eq!(mb.instr_fault_state[f0 as usize].sib_dispatched, 2);
+        (i0, i1, f0)
+    };
+    assert_eq!(sub.vector_lsq.borrow().live_track_count(), 2);
+    assert_eq!(sub.parent.borrow().state_pending_lq[0].mb_index, mb0);
+    assert_eq!(sub.parent.borrow().state_pending_lq[1].mb_index, mb1);
+
+    // 2. Execute uop 0 with mb_index = MB_IDX_NONE (resolved by Parent from state_pending_lq).
+    // Since vl == 0 (vacuous), W2a vec_exec_context triggers policy fill -> ext_vrf_write,
+    // ext_vec_resp, and W5 VLQ committed mark.
+    let mut ev0 = VEC_EXEC_LOAD_EMPTY;
+    ev0.valid = true;
+    ev0.tid = 0;
+    ev0.rob_idx = 3;
+    ev0.uop_idx = 0;
+    ev0.lq_idx = r0.lq_idx;
+    ev0.mb_index = MB_IDX_NONE;
+    ev0.vec_mode = VEC_MODE_UNIT_STRIDE;
+    ev0.eew = 32;
+    ev0.sew = 32;
+    ev0.vma_mask = 0xFFFF;
+    ev0.old_vd = [0xAA; 16];
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ex_vld.call(ev0);
+    })]);
+    // Pump pipeline cycles for MergeBuffer vacuous fill -> Parent W5 + ext_vec_resp.
+    for _ in 0..5 {
+        sim.tick();
+    }
+    assert!(sink.borrow().vrf_cnt >= 1, "vacuous load must emit vrf_partial_write");
+    assert!(sink.borrow().vec_cnt >= 1, "vacuous load must emit ext_vec_resp");
+    assert_eq!(sink.borrow().vec_resps[0].seqnum, 10);
+    assert_eq!(sink.borrow().vec_resps[0].entry_id, r0.lq_idx);
+    assert!(
+        sub.vlq.borrow().entries[0].committed,
+        "Parent W5 must mark VLQ entry committed on ext_vec_resp"
+    );
+    assert_eq!(
+        sub.vector_lsq.borrow().live_track_count(),
+        1,
+        "free_load_on_exec must release uop 0 from VectorLSQ iq_track"
+    );
+
+    // 3. W46 fault_state_free releases instr_fault_state[fs_idx].
+    sim.tick_parts(&mut [(id_ff, &mut || {
+        fs_free.call(MbFaultStateFreeReq { tid: 0, fs_idx });
+    })]);
+    sim.tick();
+    assert!(
+        !sub.merge_buffer.borrow().instr_fault_state[fs_idx as usize].valid,
+        "W46 fault_state_free must release instr_fault_state entry"
     );
 }
