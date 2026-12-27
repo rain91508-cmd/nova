@@ -2,7 +2,7 @@
 
 This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-The dictionary is complete for the LSQv2 set and the Frontend parent spec. Frontend child specs are not yet in the set. Their terms stand in the frontend section below. A new term is added here when a spec first uses it.
+The dictionary is complete for the LSQv2 set, the Frontend parent spec, the BACv2 spec, and the FTQ spec. The other Frontend child specs are not yet in the set. Their terms stand in the frontend section below. A new term is added here when a spec first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -208,6 +208,45 @@ that owns the mechanism. A planned home is not yet in the set.
 | GHR | noun | The global history register. The register holds recent conditional branch directions. | CPredv2 |
 | history depth | noun | The count of predictor history rows that the frontend retains. The depth bounds rows in flight. | BPredUnitv2 |
 | history image | noun | The GHR value that one BB looks up and trains with. All branches of the BB share one image. | BPredUnitv2 |
+| last-2-byte address | noun | The address of the last 2-byte granule of a member. The address keys the member in its window. | BACv2 |
+| granule | noun | One 2-byte unit of a window. Granules key members and the FT end. | BACv2 |
+| member bitmap | noun | The absolute last-granule member set of one FT. The set is not the LSQv2 per-element bitmap. | BACv2 |
+| window slot | noun | One absolute granule index inside a window. The index is not an LSQv2 slot. | FTQ |
+| end kind | noun | The way one FT ends. The kinds are no-terminal and taken. | FTQ |
+| squash anchor | noun | The BB row of the instruction that causes a squash. The anchor is never a queued row. | BACv2 |
+| corrective | noun | A squash that carries a corrected fetch PC. | BACv2 |
+| companion | noun | One resolve event that rides a squash beat. | BACv2 |
+| train buffer | noun | The buffer that holds resolve events for training intake. | BACv2 |
+| training presentation | noun | One resolve event presented to the predictor for training. | BACv2 |
+| pending squash | noun | The oldest squash that BAC has not issued yet. | BACv2 |
+| lookahead PC | noun | The next PC that BAC examines before the current FT closes. | BACv2 |
+| provisional response | noun | A predictor response that a later response can replace. | BACv2 |
+| finalized record | noun | The predictor record that closes one BB. The record is not an LSQv2 completion record. | BACv2 |
+| reject | noun | A predictor refusal to accept new history. The refusal is not an LSQv2 NACK. | BACv2 |
+| serialize-after | adjective | Describing work that must wait for an older flush to complete. | BACv2 |
+| covering FT | noun | The queued FT whose byte range contains a given PC. | BACv2 |
+| covering entry | noun | The queued FTQ entry whose byte range contains a given PC. | FTQ |
+| live row | noun | A BB row that no squash or release has freed yet. | BACv2 |
+| resolve | noun | The event that reports the true outcome of one branch. The event is not LSQv2 verdict resolution. | BACv2 |
+| fall-through FT | noun | An FT with no member. Fetch continues at the FT end. | BACv2 |
+| straddle | verb | For one member to cross a window edge. One window owns the member. | BACv2 |
+| control miss | noun | A taken exit that is not a control instruction. | Fetch |
+| filtered | adjective | Describing a training presentation that a filter drops by class. | BACv2 |
+| stale | adjective | Describing a training presentation for a row that is no longer live. | BACv2 |
+| pinned | adjective | Describing a training presentation that the buffer must retain. | BACv2 |
+| drop-oldest | noun | The train buffer policy that drops the oldest presentation first. | BACv2 |
+| drop-arrival | noun | The train buffer policy that drops the new presentation. | BACv2 |
+| skid | noun | The depth-1 entry that holds one resolve event. | BACv2 |
+| request cursor | noun | The FTQ read position that presents FTs to Fetch. The cursor has three seat states. | FTQ |
+| seated | adjective | Describing a request cursor that names its own entry. | FTQ |
+| never-seated | adjective | Describing a request cursor that names the head entry. | FTQ |
+| parked cursor | noun | A request cursor past the tail. The cursor names nothing. The next append re-seats it. The phrase is not the LSQv2 park state. | FTQ |
+| flush record | noun | The per-squash record of discarded rows. The record holds a mask and a sequence. | FTQ |
+| pop | noun | The positional free of the FTQ head entry at fill. | FTQ |
+| fill | noun | The assemble-stage move of bytes and stamp. The move frees the ledger and FTQ head. | Fetch |
+| stamp | noun | The FT facts latched at request. The facts travel to assembly. | Fetch |
+| ledger | noun | The Fetch queue of requested FTs. | Fetch |
+| assemble stage | noun | The Fetch stage that holds filled bytes and stamp. | Fetch |
 
 The verb squash keeps its registered meaning in the main table.
 A frontend squash cancels a fetch target range and all younger work.
@@ -215,6 +254,12 @@ The noun bank keeps its registered load-queue meaning.
 No frontend spec uses bank for a predictor structure.
 The verb commit keeps its registered meaning in the main table.
 A BB row frees at the commit of its BB end.
+The noun head keeps its registered load-queue meaning in the main table.
+In the frontend, head names the front entry of a thread list.
+The noun slot keeps its registered LSQv2 meaning in the main table.
+In the frontend, a slot is a predictor structure entry.
+The noun record keeps its registered LSQv2 senses in the main table.
+In the frontend, a record is a predictor entry for one BB.
 
 ## Prohibited terms
 
@@ -235,7 +280,7 @@ Each entry gives the name and the prohibition home.
 | `C_DR`, `C_BC`, `C_NK`, `C_WF`, `C_MF` | Block §1; LRQ §5 |
 | `MSHR` | Block §1; LoadUnit §5 |
 | `WPU` | Block §1; LoadUnit §5 |
-| `bacResteer` | Frontend §5 |
-| `branchPlaceholder` | Frontend §5 |
-| `seqnum` | Frontend §5 |
-| `ftq_branch_taken` | Frontend §5 |
+| `bacResteer` | Frontend §5; BACv2 §9; FTQ §6 |
+| `branchPlaceholder` | Frontend §5; BACv2 §9; FTQ §6 |
+| `seqnum` | Frontend §5; BACv2 §9; FTQ §6 |
+| `ftq_branch_taken` | Frontend §5; BACv2 §9; FTQ §6 |
