@@ -53,3 +53,18 @@ re-derivation.
 | B10 | B | open | none | Geometry defaults (BPU) | MM10 composed BPU geometry below source defaults |
 | B11 | B | open | none | Testbench geometry | unified parameter issue (ICache/L1D/PL2/ROB testbench geometry, store drain width) |
 | B12 | B | open | none | Knob legs | lq F21, icache F7, MM20 RV64E, F42 knob leg |
+
+## Spec migration — BAC v2 and fetch
+
+Migration items are separate from the parity counts above. The
+parity total stays 125 open. M0 (dictionary, registry, Frontend
+parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
+Five migration slices remain open.
+
+| id | class | state | closing record | slice | scope |
+|---|---|---|---|---|---|
+| M1 | B | open | none | BACv2 spec | BAC child spec from the live v2 source |
+| M2 | B | open | none | FTQ spec | FTQ base with the v2 delta folded in |
+| M3 | B | open | none | BPredUnitv2 and sub-blocks | BPU core, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred |
+| M4 | B | open | none | Fetch spec | Fetch base with the v2 delta folded in |
+| M5 | B | open | none | Closure audit | Reference, dictionary, and queue cross-checks |

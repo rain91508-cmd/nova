@@ -1,0 +1,140 @@
+# Frontend — Frontend Block Specification
+
+All statements in this file are requirements. Words in the prose of
+this file have the meanings in the project dictionary. Notation —
+tuples, formulas, tables, and identifiers — is exact and is not prose.
+
+**Contents:** 0. Concepts and Invariants. 1. Scope and Role.
+2. Parameters and Configuration. 3. Decomposition. 4. Shared Flows.
+5. Prohibitions.
+
+The frontend makes fetch targets. The frontend fetches instruction
+bytes. The frontend gives decoded instructions to Rename. All
+frontend work uses architectural names only. No frontend block holds
+a physical register mapping.
+
+## 0. Concepts and Invariants (normative)
+
+A fetch target is one FT. An ending FT ends one BB. One BB has one
+BB row. One BB row has one checkpoint. All branches of one BB share
+one history image.
+
+BAC makes FTs ahead of Fetch. The FTQ holds FTs in program order.
+Fetch consumes FTs from the FTQ head. Decode gives instructions to
+Rename in program order.
+
+A squash cancels an FT range and all younger work. A redirect
+steers fetch to a corrected PC. A correction comes from Decode or
+from Commit. Fetch does not correct a prediction.
+
+## 1. Scope and Role
+
+The frontend owns branch prediction. The frontend owns fetch target
+generation. The frontend owns instruction fetch and pre-decode. The
+frontend owns full decode and early mispredict detection.
+
+The boundary to Control is the `decode_to_rename` interface.
+Instructions at the boundary have architectural metadata only. The
+instruction cache is not a frontend child. Fetch sends instruction
+requests to the external I-side interface.
+
+Decoupled mode is the frontend contract. BAC runs ahead of Fetch.
+Prediction stays off the Fetch critical path. The FTQ decouples BAC
+from Fetch.
+
+## 2. Parameters and Configuration
+
+The parameters below are the shared frontend parameters. Each
+default is the source default. Each range is the configuration
+space. A child spec owns its local parameters.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `FTQEntries` | 8 | Total FTQ entries, shared across threads |
+| `MaxBPUHistoryDepth` | 64 | History depth of the BB rows and checkpoints |
+| `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
+| `BPULatency` | 1 | Predictor pipeline depth, 1 or 2 cycles |
+| `fetchTargetWidth` | 32 | Maximum bytes in one FT |
+| `maxFTPerCycle` | 1 | Maximum FTs made in one cycle |
+| `maxTakenPredPerCycle` | 1 | Maximum taken predictions in one cycle |
+| `commitWidth` | 8 | Maximum branches committed in one cycle |
+| `renameWidth` | 8 | Maximum instructions sent to Rename in one cycle |
+| `BTBEntries` | 4096 | BTB capacity |
+| `RASDepth` | 32 | RAS entries for each thread |
+| `GshareGHRWidth` | 20 | GHR width of the gshare predictor |
+| `IndirectGHRWidth` | 12 | GHR width of the indirect predictor |
+
+One `maxFTPerCycle` value serves all frontend configurations.
+The value is 1. No configuration makes more than one FT in a cycle.
+
+## 3. Decomposition
+
+This file is the parent spec. Each child spec owns its mechanism.
+This file does not restate a child mechanism.
+
+| Child | Role |
+|---|---|
+| BACv2 | FT generation and terminal selection |
+| BPredUnitv2 | Prediction, BB rows, checkpoints, resolve training |
+| BTBv2 | Branch target storage in windows |
+| CPredv2 | Conditional direction prediction and the GHR |
+| TAGEv2 | Tagged conditional direction prediction |
+| RAS | Return address prediction |
+| IndirectPred | Indirect target prediction |
+| FTQ | FT queue between BAC and Fetch |
+| Fetch | Instruction fetch, pre-decode, fetch queue |
+| Decode | Full decode and early mispredict detection |
+
+BTBv2, CPredv2, and TAGEv2 are sub-blocks of BPredUnitv2. RAS and
+IndirectPred are sub-blocks of BPredUnitv2. Decode is a neighbour
+spec. The instruction cache is a neighbour spec.
+
+## 4. Shared Flows
+
+### 4.1 Prediction and fetch
+
+BAC asks BPredUnitv2 for a prediction. BAC makes one FT from the
+prediction. BAC writes the FT to the FTQ. Fetch reads the FTQ head.
+Fetch fetches the bytes of the FT. Fetch gives instructions to
+Decode.
+
+Fetch does not ask the predictor. Fetch reads the prediction from
+the FT. The FT carries the terminal and its predicted target. A
+taken terminal always carries a target. BAC demotes a taken
+terminal with no target.
+
+### 4.2 Squash and redirect
+
+Decode detects an early mispredict. Decode squashes Fetch directly.
+Commit detects a late mispredict. Commit squashes the frontend on
+the backward control bus. Each squash names its BB row. The squash
+frees younger BB rows and checkpoints together.
+
+A redirect steers BAC to the corrected PC. BAC makes new FTs from
+the corrected PC. The FTQ drops the squashed FTs. Fetch drops the
+squashed instructions.
+
+### 4.3 Commit and release
+
+Commit names the BB row of each committed branch. The frontend
+releases head BB rows up to the named row. The named row stays live
+under commit. A BB row frees at the commit of its BB end.
+
+Resolve training trains the predictor at resolve time. Training
+uses the history image of the branch BB. The commit walk does not
+train the predictor.
+
+### 4.4 Fetch to Decode
+
+Fetch gives decoded instruction data to Decode. Decode selects one
+thread in each cycle. Decode gives instructions to Rename. The
+selection rule is a Decode mechanism. The transfer form is a Fetch
+and Decode mechanism.
+
+## 5. Prohibitions
+
+No `bacResteer` interface exists. Fetch does not resteer BAC.
+No `branchPlaceholder` operation exists. No placeholder row exists.
+No `seqnum` comparison finds a frontend entry. The BB row index
+names each entry. No `ftq_branch_taken` field exists. The FT end
+kind names how an FT ends.

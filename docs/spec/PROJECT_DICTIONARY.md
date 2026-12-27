@@ -1,8 +1,8 @@
-# Project Dictionary — LSQv2 STE100 spec set
+# Project Dictionary — STE100 spec set
 
-This dictionary registers the coined terms of the STE100 twin set. Each entry gives one term, one part of speech, and one meaning. Twin prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
+This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-The dictionary is complete for the 16-file set. A new term is added here when a twin first uses it.
+The dictionary is complete for the LSQv2 set and the Frontend parent spec. Frontend child specs are not yet in the set. Their terms stand in the frontend section below. A new term is added here when a spec first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -183,6 +183,39 @@ The dictionary is complete for the 16-file set. A new term is added here when a 
 | wrap-aware | adjective | Comparing extended indices so the order stays correct across ring wraps. |
 | zero-participation | adjective | Describing a uop whose participation set is empty. |
 
+## Frontend terms
+
+These terms serve the Frontend parent spec. They also serve the
+planned child specs of the frontend set. Each home names the spec
+that owns the mechanism. A planned home is not yet in the set.
+
+| Term | Part of speech | Meaning | Home |
+|---|---|---|---|
+| fetch target | noun | A byte span `[start_pc, end_pc)` in at most one aligned window. BAC makes fetch targets. Fetch consumes them in order. | BACv2 |
+| FT | noun | The short name of a fetch target. | BACv2 |
+| terminal | noun | The first BTB-resident branch in an FT that the predictor predicts taken. Any branch type can be a terminal. | BACv2 |
+| member | noun | A BTB-resident branch record inside an FT. | BACv2 |
+| leading member | noun | A direct conditional member that the predictor predicts not taken. Leading members come before the terminal. | BACv2 |
+| ending FT | noun | An FT with at least one member. An ending FT ends its BB. | BACv2 |
+| BB | noun | The leading branch-less FTs of a group plus exactly one ending FT. One BB has one predictor history row. | BACv2 |
+| BB row | noun | The one predictor history row of one BB. Every FT of the BB stamps the same row index. | BPredUnitv2 |
+| window | noun | The aligned byte span that bounds one FT. The window is a key range of last-2-byte granules. | BACv2 |
+| checkpoint | noun | In the frontend, the saved predictor state of one BB row. The checkpoint holds the history image of the BB. The sense differs from a rename checkpoint. | BPredUnitv2 |
+| redirect | verb | To send fetch to a corrected PC after a squash. | Frontend |
+| steer | verb | To set the next fetch PC from a prediction or a correction. | BACv2 |
+| demote | verb | To change a taken terminal with no target into a no-terminal FT end. The producer demotes at the FTQ boundary. | BACv2 |
+| resolve training | noun | Predictor training at branch resolve time. Training uses the history image of the branch BB. | BPredUnitv2 |
+| GHR | noun | The global history register. The register holds recent conditional branch directions. | CPredv2 |
+| history depth | noun | The count of predictor history rows that the frontend retains. The depth bounds rows in flight. | BPredUnitv2 |
+| history image | noun | The GHR value that one BB looks up and trains with. All branches of the BB share one image. | BPredUnitv2 |
+
+The verb squash keeps its registered meaning in the main table.
+A frontend squash cancels a fetch target range and all younger work.
+The noun bank keeps its registered load-queue meaning.
+No frontend spec uses bank for a predictor structure.
+The verb commit keeps its registered meaning in the main table.
+A BB row frees at the commit of its BB end.
+
 ## Prohibited terms
 
 A prohibited term names a structure that this set does not have.
@@ -202,3 +235,7 @@ Each entry gives the name and the prohibition home.
 | `C_DR`, `C_BC`, `C_NK`, `C_WF`, `C_MF` | Block §1; LRQ §5 |
 | `MSHR` | Block §1; LoadUnit §5 |
 | `WPU` | Block §1; LoadUnit §5 |
+| `bacResteer` | Frontend §5 |
+| `branchPlaceholder` | Frontend §5 |
+| `seqnum` | Frontend §5 |
+| `ftq_branch_taken` | Frontend §5 |
