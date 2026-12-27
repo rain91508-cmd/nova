@@ -25,8 +25,8 @@ use crate::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut, PsqDrainPaReq,
     PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReserveCreditsReq, PsqReserveItem,
     PsqSetCanWbReq, PsqSettlePulsesIn, PsqTlbRespIn, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq,
-    PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY,
-    PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW,
+    PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY,
+    PSQ_DRAIN_PA_REQ_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_VEC_UOP,
 };
 use crate::cl::lsq_v2::rar::{
     LoadQueueRarCL, RarSquashReq,
@@ -40,11 +40,11 @@ use crate::cl::lsq_v2::store_set::{
     SsSquashReq, SsStoreKey, SsViolationReq, StoreSetV2CL, SS_ALLOC_ITEM_EMPTY,
 };
 use crate::cl::lsq_v2::store_unit::{
-    AmoOldValueReq, ExecStoreDataReq, ScalarExecStoreAddrReq, SetReservationReq, StoreSquashReq,
-    StoreUnitCL, VecExecStoreReq,
+    AmoOldValueReq, ExecStoreDataReq, ScalarExecStoreAddrReq, SetReservationReq, StaPassLatch,
+    StoreSquashReq, StoreUnitCL, VecExecStoreReq, ZeroPartEvent, STA_LANES,
 };
 use crate::cl::lsq_v2::types::{
-    self, PmaTable, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP, CMD_ATOM_W, CMD_ST,
+    self, PmaTable, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP, CMD_ATOM_W, CMD_ST,
     VEC_LSQ_UOP_EMPTY, VIOL_BREAKER, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
 };
 use crate::cl::lsq_v2::vector_lsq::{
@@ -58,9 +58,9 @@ use crate::cl::lsq_v2::vlq::{
 };
 use crate::cl::lsq_v2::vsq::{
     VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp, VsqEnqItem,
-    VsqEntryRef, VsqFreeNotifyReq, VsqRedirectCleanReq, VsqRetireWalkReq,
-    VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE,
-    VSQ_RETIRE_HEADS_MAX,
+    VsqEntryRef, VsqExecItem, VsqFaultRec, VsqFreeNotifyReq, VsqRedirectCleanReq,
+    VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY,
+    VSQ_EXEC_MAX, VSQ_FAULT_NONE, VSQ_RETIRE_HEADS_MAX,
 };
 use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch, Sim};
@@ -612,6 +612,10 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_psq_settle: Caller<PsqSettlePulsesIn, ()>,
     #[caller]
+    pub c_psq_zero_part: Caller<PsqUopKey, ()>,
+    #[caller]
+    pub c_psq_is_sta_done: Caller<(usize, u64), bool>,
+    #[caller]
     pub c_psq_free_credits: Caller<(), usize>,
 
     #[caller]
@@ -678,6 +682,12 @@ pub struct LsqV2ParentCL<
     pub c_su_amo: Caller<AmoOldValueReq, ()>,
     #[caller]
     pub c_su_squash: Caller<StoreSquashReq, ()>,
+    #[caller]
+    pub c_su_sta_s1: Caller<usize, StaPassLatch>,
+    #[caller]
+    pub c_su_zero_part: Caller<(), ZeroPartEvent>,
+    #[caller]
+    pub c_su_vstd: Caller<(usize, u32, u8), (bool, [u8; VLENB])>,
 
     // ---- External outbound callers (Block §3.1) ----
     #[caller]
@@ -1442,6 +1452,140 @@ impl<
         }
         for std in self.pending_exec_std.iter() {
             let _ = self.c_su_std.try_call(*std);
+            if std.valid && std.is_vec {
+                let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
+                    tid: std.tid,
+                    form: WD_FORM_VEC_UOP,
+                    entry_or_vsq: std.vsq_pos as usize,
+                    vsq_id: std.vsq_id,
+                    byte_lanes: 0xFFFF,
+                    data: std.vec_value,
+                    sc_outcome: 0,
+                    amo_is_capture: false,
+                    cbo_zero: false,
+                });
+                if self.c_psq_is_sta_done.call((std.tid, std.vsq_pos)) {
+                    let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                        tid: std.tid,
+                        uop_id: UopId {
+                            entry_id: std.vsq_id,
+                            uop_idx: std.uop_idx,
+                        },
+                    });
+                }
+            }
+        }
+
+        // Poll StoreUnit zero-participation vector store completions (StoreUnit §3.1a, W19b).
+        let zp = self.c_su_zero_part.call(());
+        if zp.valid {
+            let _ = self.c_psq_zero_part.try_call(PsqUopKey {
+                tid: zp.tid,
+                vsq_pos: zp.vsq_pos,
+            });
+            let mut vitems = [VSQ_EXEC_ITEM_EMPTY; VSQ_EXEC_MAX];
+            vitems[0] = VsqExecItem {
+                tid: zp.tid,
+                pos: zp.vsq_pos,
+                uop_idx: zp.uop_id.uop_idx,
+                zero_participation: true,
+                fault: VSQ_FAULT_NONE,
+            };
+            let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
+                tid: zp.tid,
+                len: 1,
+                items: vitems,
+            });
+            let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                tid: zp.tid,
+                uop_id: zp.uop_id,
+            });
+        }
+
+        // Poll StoreUnit STA s1 lanes -> PSQ write_addr (+ VStd scatter / VSQ set_executed / W19b).
+        let mut s_lane = 0usize;
+        while s_lane < STA_LANES {
+            let st = self.c_su_sta_s1.call(s_lane);
+            if st.valid {
+                let wr = self.c_psq_waddr.call(PsqWriteAddrReq {
+                    tid: st.tid,
+                    vsq_id: st.vsq_id,
+                    vsq_pos: st.vsq_pos,
+                    ns_ls_elem: st.ns_ls_elem,
+                    ps_ls_elem: st.ps_ls_elem,
+                    is_release_call: st.is_release_call,
+                    vaddr: st.vaddr,
+                    line_paddr: st.vaddr & !0x3F,
+                    bank_map: st.bank_map,
+                    bank_to_reg: st.bank_to_reg,
+                    elem_set: st.elem_set,
+                    size: st.size,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                    has_exception: st.fault.fault_valid,
+                    nack: false,
+                    cbo_class: st.cbo_class,
+                    is_sc: st.is_sc,
+                    is_atom_w: st.is_atomic,
+                    force_virt: st.force_virt,
+                    priv_mode: st.priv_mode,
+                });
+                if st.is_vec && wr.ok {
+                    let (has_vstd, vs_val) = self.c_su_vstd.call((st.tid, st.vsq_id, st.uop_idx));
+                    if has_vstd {
+                        let mut beat_data = [0u8; VLENB];
+                        let mut blanes = 0u16;
+                        let mut b = 0usize;
+                        while b < VLENB {
+                            if st.bank_map[b].present {
+                                let rb = (st.bank_to_reg[b] as usize) & (VLENB - 1);
+                                beat_data[b] = vs_val[rb];
+                                blanes |= 1u16.wrapping_shl(b as u32);
+                            }
+                            b = b.wrapping_add(1);
+                        }
+                        let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
+                            tid: st.tid,
+                            form: WD_FORM_CFLOW,
+                            entry_or_vsq: wr.ps_idx as usize,
+                            vsq_id: st.vsq_id,
+                            byte_lanes: blanes,
+                            data: beat_data,
+                            sc_outcome: 0,
+                            amo_is_capture: false,
+                            cbo_zero: false,
+                        });
+                    }
+                    if st.is_last_cflow {
+                        let mut vitems = [VSQ_EXEC_ITEM_EMPTY; VSQ_EXEC_MAX];
+                        vitems[0] = VsqExecItem {
+                            tid: st.tid,
+                            pos: st.vsq_pos,
+                            uop_idx: st.uop_idx,
+                            zero_participation: false,
+                            fault: VsqFaultRec {
+                                valid: st.fault.fault_valid,
+                                elem: st.fault_elem,
+                                fault_info: st.fault,
+                            },
+                        };
+                        let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
+                            tid: st.tid,
+                            len: 1,
+                            items: vitems,
+                        });
+                        if has_vstd {
+                            let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                                tid: st.tid,
+                                uop_id: UopId {
+                                    entry_id: st.vsq_id,
+                                    uop_idx: st.uop_idx,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            s_lane = s_lane.wrapping_add(1);
         }
         for dlr in self.pending_dc_load_resp.iter() {
             let _ = self.c_lu_dc_resp.try_call(*dlr);
@@ -2169,6 +2313,8 @@ impl<
             bind(&mut p.c_psq_dc_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::dcache_store_resp_ref());
             bind(&mut p.c_psq_tlb_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::tlb_resp_ref());
             bind(&mut p.c_psq_settle, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::settle_pulses_ref());
+            bind(&mut p.c_psq_zero_part, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::zero_participation_release_ref());
+            bind(&mut p.c_psq_is_sta_done, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::is_sta_done_ref());
             bind(&mut p.c_psq_free_credits, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::free_credits_read_ref());
 
             bind(&mut p.c_mb_alloc, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::alloc_slot_ref());
@@ -2203,6 +2349,9 @@ impl<
             bind(&mut p.c_su_std, &store_unit, StoreUnitCL::<NT>::execute_store_data_ref());
             bind(&mut p.c_su_set_rsv, &store_unit, StoreUnitCL::<NT>::set_reservation_ref());
             bind(&mut p.c_su_snoop, &store_unit, StoreUnitCL::<NT>::snoop_inv_ref());
+            bind(&mut p.c_su_sta_s1, &store_unit, StoreUnitCL::<NT>::read_sta_s1_ref());
+            bind(&mut p.c_su_zero_part, &store_unit, StoreUnitCL::<NT>::read_zero_part_ref());
+            bind(&mut p.c_su_vstd, &store_unit, StoreUnitCL::<NT>::read_vstd_for_uop_ref());
             bind(&mut p.c_su_amo, &store_unit, StoreUnitCL::<NT>::amo_old_value_ref());
             bind(&mut p.c_su_squash, &store_unit, StoreUnitCL::<NT>::squash_ref());
         }

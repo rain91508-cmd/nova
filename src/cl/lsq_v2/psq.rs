@@ -25,6 +25,7 @@ pub const PSQ_TLB_TXN_NONE: u32 = u32::MAX;
 pub const WD_FORM_CFLOW: u8 = 0;
 pub const WD_FORM_RESOLVE: u8 = 1;
 pub const WD_FORM_PARK: u8 = 2;
+pub const WD_FORM_VEC_UOP: u8 = 3;
 
 // SC / AMO entry states (PSQ §2).
 pub const SC_STATE_PENDING: u8 = 0;
@@ -57,6 +58,7 @@ pub struct PsqEntry {
     pub vaddr: u64,
     pub line_paddr: u64,
     pub bank_map: [BankByteEntry; VLENB],
+    pub bank_to_reg: [u8; VLENB],
     pub byte_present: u64,
     pub size: u8,
     pub data: [u8; VLENB],
@@ -92,6 +94,7 @@ pub const PSQ_ENTRY_EMPTY: PsqEntry = PsqEntry {
     vaddr: 0,
     line_paddr: 0,
     bank_map: [BANK_BYTE_EMPTY; VLENB],
+    bank_to_reg: [0; VLENB],
     byte_present: 0,
     size: 0,
     data: [0; VLENB],
@@ -248,6 +251,7 @@ pub struct PsqWriteAddrReq {
     pub vaddr: u64,
     pub line_paddr: u64,
     pub bank_map: [BankByteEntry; VLENB],
+    pub bank_to_reg: [u8; VLENB],
     pub elem_set: [u8; MAX_FLOW_NUM],
     pub size: u8,
     pub memory_type: u8,
@@ -837,6 +841,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     pub fn read_forward_resp(&self, slot: usize) -> PsqForwardResp {
         assert!(slot < LOAD_PORTS, "PSQ::read_forward_resp slot out of range");
         self.fwd_resp_buf[slot]
+    }
+
+    #[callee]
+    pub fn is_sta_done(&self, key: (usize, u64)) -> bool {
+        let (tid, vsq_pos) = key;
+        if tid >= NT {
+            return false;
+        }
+        let pt = self.vsq_pt();
+        let mi = tid.wrapping_mul(pt).wrapping_add((vsq_pos as usize).wrapping_rem(pt));
+        self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == vsq_pos && self.uop_meta[mi].sta_done
     }
 
     #[callee]
@@ -1506,6 +1521,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 let rem = self.uop_meta[mi].ns_ls_elem_resv as usize;
                 self.uop_meta[mi].ns_ls_elem_resv = 0;
                 self.uop_meta[mi].ps_ls_elem_latched = 0;
+                self.uop_meta[mi].sta_done = true;
                 self.free_credits += rem;
                 self.outstanding_credits[zp.tid] -= rem;
             }
@@ -1633,6 +1649,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 vaddr: wa.vaddr,
                 line_paddr: wa.line_paddr,
                 bank_map: wa.bank_map,
+                bank_to_reg: wa.bank_to_reg,
                 byte_present: bp,
                 size: wa.size,
                 data: [0; VLENB],
@@ -1707,6 +1724,29 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     data_arrived: true,
                     ..PSQ_ENTRY_EMPTY
                 };
+            } else if wd.form == WD_FORM_VEC_UOP {
+                let mi = wd.tid.wrapping_mul(pt).wrapping_add(wd.entry_or_vsq.wrapping_rem(pt));
+                if self.uop_meta[mi].live && self.uop_meta[mi].vsq_id == wd.vsq_id {
+                    let mut cur = self.uop_meta[mi].link_head;
+                    let mut hops = 0usize;
+                    while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
+                        let eid = cur as usize;
+                        if eid < PSQ_SZ && self.entries[eid].allocated && !self.entries[eid].cancel_marked {
+                            let mut b = 0usize;
+                            while b < VLENB {
+                                if self.entries[eid].bank_map[b].present {
+                                    let rb = (self.entries[eid].bank_to_reg[b] as usize) & (VLENB - 1);
+                                    self.entries[eid].data[b] = wd.data[rb];
+                                }
+                                b = b.wrapping_add(1);
+                            }
+                            self.entries[eid].data_arrived = true;
+                            self.entries[eid].data_valid = true;
+                        }
+                        cur = if eid < PSQ_SZ { self.entries[eid].link_next } else { PSQ_IDX_NONE };
+                        hops = hops.wrapping_add(1);
+                    }
+                }
             } else if wd.form == WD_FORM_RESOLVE {
                 let eid = wd.entry_or_vsq;
                 assert!(eid < PSQ_SZ && self.entries[eid].allocated, "PSQ::write_data resolve on unallocated entry");
