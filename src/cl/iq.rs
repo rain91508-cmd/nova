@@ -127,7 +127,7 @@ pub struct IQCL<const NT: usize = MAX_THREADS> {
     // Completion / NACK routing buffers (`vis = bypass` for same-cycle fanout).
     // Ports 0..2 on fu_real/fu_early allow FUPool (0) and LSQ (1) to bind independently.
     #[pending(vis = bypass)]
-    pending_fu_real: [PendingBatch<(usize, usize), ISSUE_WIDTH>; 2],
+    pending_fu_real: [PendingBatch<(usize, usize), IQ_MAX_COMPLETIONS>; 2],
     #[pending(vis = bypass)]
     pending_fu_early: [PendingBatch<(usize, usize), ISSUE_WIDTH>; 2],
     #[pending(vis = bypass)]

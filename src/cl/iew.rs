@@ -337,20 +337,20 @@ pub struct IEWAdapterCL {
     state_fu_early: [(usize, usize); 16],
     #[state(default = 0)]
     state_fu_early_len: usize,
-    #[state(default = [(0, 0); 16])]
-    state_real_comp: [(usize, usize); 16],
+    #[state(default = [(0, 0); 32])]
+    state_real_comp: [(usize, usize); 32],
     #[state(default = 0)]
     state_real_comp_len: usize,
     #[state(default = [(0, 0); 4])]
     state_std_data: [(usize, u64); 4],
     #[state(default = 0)]
     state_std_data_len: usize,
-    #[state(default = [LSQ_EXEC_RESP_EMPTY; 8])]
-    state_lsq_resp: [LSQExecuteRespBundle<MAX_DEST_REGS>; 8],
+    #[state(default = [LSQ_EXEC_RESP_EMPTY; 16])]
+    state_lsq_resp: [LSQExecuteRespBundle<MAX_DEST_REGS>; 16],
     #[state(default = 0)]
     state_lsq_resp_len: usize,
-    #[state(default = [0; 8])]
-    state_sb_lsq: [usize; 8],
+    #[state(default = [0; 16])]
+    state_sb_lsq: [usize; 16],
     #[state(default = 0)]
     state_sb_lsq_len: usize,
 
@@ -365,11 +365,13 @@ pub struct IEWAdapterCL {
     #[pending]
     pending_std_data: PendingBatch<(usize, u64, usize), 4>,
     #[pending]
-    pending_lsq_resp: [PendingBatch<LSQExecuteRespBundle<MAX_DEST_REGS>, 4>; 2],
+    pending_lsq_resp: [PendingBatch<LSQExecuteRespBundle<MAX_DEST_REGS>, 16>; 2],
     #[pending]
-    pending_real_comp: [PendingBatch<(usize, usize), 4>; 7],
+    pending_real_comp: [PendingBatch<(usize, usize), 16>; 7],
     #[pending]
-    pending_sb_lsq: [PendingBatch<usize, 4>; 2],
+    pending_sb_lsq: [PendingBatch<usize, 16>; 2],
+    #[pending]
+    next_drained: Pending<[usize; 5]>,
 
 
     #[caller]
@@ -465,47 +467,49 @@ impl IEWAdapterCL {
             }
         }
         let mut i = 0;
-        while i < self.state_fu_early_len {
-            if self.iq_fu_early.rdy() {
-                self.iq_fu_early.call(self.state_fu_early[i]);
-            }
+        while i < self.state_fu_early_len && self.iq_fu_early.rdy() {
+            self.iq_fu_early.call(self.state_fu_early[i]);
             i += 1;
         }
         let mut j = 0;
-        while j < self.state_real_comp_len {
-            if self.iq_fu_real.rdy() {
-                self.iq_fu_real.call(self.state_real_comp[j]);
-            }
+        while j < self.state_real_comp_len && self.iq_fu_real.rdy() {
+            self.iq_fu_real.call(self.state_real_comp[j]);
             j += 1;
         }
         let mut k = 0;
-        while k < self.state_std_data_len {
-            if self.lsq_exec_store_data.rdy() {
-                let (idx, data) = self.state_std_data[k];
-                self.lsq_exec_store_data.call(SQSetStoreDataReq { idx, data });
-            }
+        while k < self.state_std_data_len && self.lsq_exec_store_data.rdy() {
+            let (idx, data) = self.state_std_data[k];
+            self.lsq_exec_store_data.call(SQSetStoreDataReq { idx, data });
             k += 1;
         }
         let mut m = 0;
-        while m < self.state_lsq_resp_len {
-            if self.wb_lsq_resp.rdy() {
-                self.wb_lsq_resp.call(self.state_lsq_resp[m]);
-            }
+        while m < self.state_lsq_resp_len && self.wb_lsq_resp.rdy() {
+            self.wb_lsq_resp.call(self.state_lsq_resp[m]);
             m += 1;
         }
         let mut s = 0;
-        while s < self.state_sb_lsq_len {
-            if self.sb_set_lsq.rdy() {
-                self.sb_set_lsq.call(self.state_sb_lsq[s]);
-            }
+        while s < self.state_sb_lsq_len && self.sb_set_lsq.rdy() {
+            self.sb_set_lsq.call(self.state_sb_lsq[s]);
             s += 1;
         }
-
+        self.next_drained.set([i, j, k, m, s]);
     }
 
     #[commit]
     pub fn commit(&mut self) {
-        self.state_fu_early_len = 0;
+        let drained = match self.next_drained.try_consume() {
+            Some(d) => d,
+            None => [0; 5],
+        };
+
+        // Preserve any undrained entries under downstream backpressure (FIFO shift).
+        let rem0 = self.state_fu_early_len.saturating_sub(drained[0]);
+        let mut r = 0;
+        while r < rem0 {
+            self.state_fu_early[r] = self.state_fu_early[r.wrapping_add(drained[0])];
+            r += 1;
+        }
+        self.state_fu_early_len = rem0;
         let mut ep = 0;
         while ep < 2 {
             for ec in self.pending_fu_early[ep].drain() {
@@ -516,43 +520,71 @@ impl IEWAdapterCL {
             }
             ep += 1;
         }
-        self.state_real_comp_len = 0;
+
+        let rem1 = self.state_real_comp_len.saturating_sub(drained[1]);
+        let mut r = 0;
+        while r < rem1 {
+            self.state_real_comp[r] = self.state_real_comp[r.wrapping_add(drained[1])];
+            r += 1;
+        }
+        self.state_real_comp_len = rem1;
         let mut rp = 0;
         while rp < 7 {
             for msg in self.pending_real_comp[rp].drain() {
-                if self.state_real_comp_len < 16 {
+                if self.state_real_comp_len < 32 {
                     self.state_real_comp[self.state_real_comp_len] = msg;
                     self.state_real_comp_len = self.state_real_comp_len.wrapping_add(1);
                 }
             }
             rp += 1;
         }
-        self.state_std_data_len = 0;
+
+        let rem2 = self.state_std_data_len.saturating_sub(drained[2]);
+        let mut r = 0;
+        while r < rem2 {
+            self.state_std_data[r] = self.state_std_data[r.wrapping_add(drained[2])];
+            r += 1;
+        }
+        self.state_std_data_len = rem2;
         for (sq_idx, data, _tid) in self.pending_std_data.drain() {
             if self.state_std_data_len < 4 {
                 self.state_std_data[self.state_std_data_len] = (sq_idx, data);
                 self.state_std_data_len = self.state_std_data_len.wrapping_add(1);
             }
         }
-        self.state_lsq_resp_len = 0;
-        self.state_sb_lsq_len = 0;
+
+        let rem3 = self.state_lsq_resp_len.saturating_sub(drained[3]);
+        let mut r = 0;
+        while r < rem3 {
+            self.state_lsq_resp[r] = self.state_lsq_resp[r.wrapping_add(drained[3])];
+            r += 1;
+        }
+        self.state_lsq_resp_len = rem3;
+
+        let rem4 = self.state_sb_lsq_len.saturating_sub(drained[4]);
+        let mut r = 0;
+        while r < rem4 {
+            self.state_sb_lsq[r] = self.state_sb_lsq[r.wrapping_add(drained[4])];
+            r += 1;
+        }
+        self.state_sb_lsq_len = rem4;
+
         let mut q = 0;
         while q < 2 {
             for resp in self.pending_lsq_resp[q].drain() {
-                if self.state_lsq_resp_len < 8 {
+                if self.state_lsq_resp_len < 16 {
                     self.state_lsq_resp[self.state_lsq_resp_len] = resp;
                     self.state_lsq_resp_len = self.state_lsq_resp_len.wrapping_add(1);
                 }
             }
             for flat in self.pending_sb_lsq[q].drain() {
-                if self.state_sb_lsq_len < 8 {
+                if self.state_sb_lsq_len < 16 {
                     self.state_sb_lsq[self.state_sb_lsq_len] = flat;
                     self.state_sb_lsq_len = self.state_sb_lsq_len.wrapping_add(1);
                 }
             }
             q += 1;
         }
-
     }
 }
 

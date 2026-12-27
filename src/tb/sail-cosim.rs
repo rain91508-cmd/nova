@@ -1515,6 +1515,7 @@ pub struct CosimDriver<'a, G: SailGolden> {
     // Counters
     compared_steps: usize,
     sail_steps: usize,
+    post_eof_commits: usize,
     nop_absorbed: usize,
     traps_compared: usize,
     int_writes_compared: usize,
@@ -1558,6 +1559,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             events_loaded,
             compared_steps: 0,
             sail_steps: 0,
+            post_eof_commits: 0,
             nop_absorbed: 0,
             traps_compared: 0,
             int_writes_compared: 0,
@@ -2206,10 +2208,14 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 self.compared_steps += 1;
             }
             None => {
-                // OOO Store Queue drains `tohost` after ROB commit, so 1–2 post-`tohost`
-                // spin-loop instructions (`j write_tohost`) may retire on the halting tick.
-                // Also stop silently if Sail itself aborted early on a trap loop.
-                if !self.tb.halted && !self.cfg.stop_at_sail_eof {
+                // OOO Store Queue drains `tohost` after ROB commit, so several post-`tohost`
+                // spin-loop instructions (`j write_tohost`) may retire while the store drains.
+                // Allow up to `term_bound` post-EOF commits before flagging `sail-eof`.
+                self.post_eof_commits += 1;
+                if !self.tb.halted
+                    && !self.cfg.stop_at_sail_eof
+                    && self.post_eof_commits > self.cfg.term_bound
+                {
                     self.push_mismatch(
                         rec.pc,
                         "sail-eof",

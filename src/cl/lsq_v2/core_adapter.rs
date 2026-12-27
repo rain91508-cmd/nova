@@ -804,12 +804,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
             vt += 1;
         }
-        let mut kd = 0usize;
-        while kd < self.state_kill_rc_len && kd < 4 && self.fu_real_complete.rdy() {
-            self.fu_real_complete.call(self.state_kill_rc[kd]);
-            kd += 1;
-        }
-        delta.kill_rc_drained = kd;
+
         let sq_active = self.pending_squash.valid();
         let sq_req = if sq_active {
             self.pending_squash.peek()
@@ -1540,6 +1535,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
 
+        // Drain queued killed-load fu_real_completes after live completions so live
+        // completions always get first priority on fu_real_complete capacity.
+        let mut kd = 0usize;
+        while kd < self.state_kill_rc_len && kd < 4 && self.fu_real_complete.rdy() {
+            self.fu_real_complete.call(self.state_kill_rc[kd]);
+            kd += 1;
+        }
+        delta.kill_rc_drained = kd;
         self.next_issue.set(delta);
     }
 
