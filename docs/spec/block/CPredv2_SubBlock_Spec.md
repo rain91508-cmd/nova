@@ -57,11 +57,13 @@ is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `GshareGHRWidth` | — | Shared parameter (Frontend §2 `GshareGHRWidth`) |
+| `GHRWidth` | — | Shared parameter (Frontend §2 `GHRWidth`) |
 | `cfg_cpred_type` | — | Shared parameter (BPredUnitv2 §2 `cfg_cpred_type`) |
 | `cfg_cpred_l2_type` | — | Shared parameter (BPredUnitv2 §2 `cfg_cpred_l2_type`) |
 | `instShiftAmt` | 2 | Key shift for counter grouping |
 | `SLOT_FOLD_MASK` | `0x01000193` | Odd slot fold constant, fixed |
+| `cpred_num_counters` | 4096 | L1 counters, gshare or bimodal engine |
+| `cpred_l2_num_counters` | 8192 | L2 counters, gshare engine, multi-cycle only |
 | `cpred_table_ports` | `2R1W` L1, `1RW` L2 | Port class for each bank |
 | `cpred_num_banks` | 16 | L1 bank count |
 | `cpred_l2_num_banks` | 32 | L2 bank count |
@@ -71,6 +73,18 @@ is the parity default. Each range below is the configuration space.
 The fold constant is not a knob. Oddness is the required property.
 Reduction modulo a power-of-2 table size is never zero. The constant
 spreads bits across the index. Adjacent entries take no pair alias.
+
+Counter counts are parameters. Each count is a power of two.
+The L1 count serves the gshare engine and the bimodal engine.
+`cfg_cpred_type` selects that engine. The L2 count serves the
+gshare L2 engine. `cfg_cpred_l2_type` selects that engine. The
+L2 table exists only in the multi-cycle configuration.
+`L2Enable` true selects that configuration (BPredUnitv2 §2).
+The TAGE L2 alternative takes TAGEv2 §2 geometry. No L2 counter
+table exists in the TAGE configuration. The index width of one
+table is `log2` of its counter count.
+The bank count of one table does not exceed its counter count. The table above gives the parity defaults. A sweep can raise
+the L2 count without a spec change.
 
 Bank counts size against a window read. L2 banks number twice the
 window slots. A 16-slot window peaks at two L1 banks. A 16-slot
@@ -171,7 +185,7 @@ conversion double-rounds a key. That error hits each 32-bit branch.
 Everything below the key is producer-blind.
 
 The gshare index folds the GHR. The bimodal index folds no history.
-Table size is `N`. One shared helper computes the fold. One shared
+Table size `N` is the counter count of the serving table (§2). One shared helper computes the fold. One shared
 helper computes the bank field. TAGE folds the same slot term
 (TAGEv2 §4.2).
 

@@ -54,11 +54,21 @@ is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `IndirectGHRWidth` | — | Shared parameter (Frontend §2 `IndirectGHRWidth`) |
+| `GHRWidth` | — | Shared parameter (Frontend §2 `GHRWidth`) |
 | `IndHistDepth` | `BBRowDepth` | Checkpoint list depth |
 | `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
 | `AddrWidth` | — | Shared parameter (Frontend §2 `AddrWidth`) |
 | `instShiftAmt` | 2 | Address shift for indexing |
+| `IndNumEntries` | 256 | Target cache entries in total |
+| `IndAssoc` | 4 | Target cache ways in one set |
+| `IndTagBits` | 12 | Target cache tag width in bits |
+| `IndPathHistWidth` | 12 | Path history width in bits |
+
+The set count is derived. The set count equals
+`IndNumEntries / IndAssoc`. The parity set count is 64.
+The division is exact. The set count is a power of two.
+Each geometry parameter is parameterizable. The defaults
+above are the parity defaults.
 
 Checkpoint depth pairs with BB rows. Allocation and release run in
 lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.

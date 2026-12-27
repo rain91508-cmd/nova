@@ -54,8 +54,10 @@ terminal selection. CPredv2 owns direction counters.
 
 The multi-cycle configuration has two arrays. L1 is the stage-1
 array. L2 is the authoritative array. Both arrays share window
-organization. BPredUnitv2 §6.6 states the transport. The subset law
-is `L1 ⊆ L2`.
+organization. BPredUnitv2 owns the multi-cycle transport.
+BPredUnitv2 owns the in-flight window records. BPredUnitv2 owns
+finalize and retry (BPredUnitv2 §6.6). BTBv2 owns the arrays
+only. The subset law is `L1 ⊆ L2`.
 
 ## 2. Parameters and Configuration
 
@@ -65,8 +67,9 @@ BPredUnitv2 §2 gives shared predictor parameters.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `BTBEntries` | — | Shared parameter (Frontend §2 `BTBEntries`) |
-| `btbWindows` | 64 | Window entries in one array |
+| `BTBEntries` | 4096 | Total window entries in one array, derived below |
+| `btbWindows` | 64 | Window entries in one way of one set |
+| `num_sets` | 16 | Sets in one array |
 | `ways` | 4 | Ways in one set |
 | `cfg_tag_bits` | 16 | Tag width, enforced |
 | `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
@@ -77,6 +80,11 @@ BPredUnitv2 §2 gives shared predictor parameters.
 | `btb_l2_num_banks` | 1 | L2 bank count |
 | `btb_install_buf_depth` | 8 | Install buffer records for each bank |
 | `btb_fill_buf_depth` | 1 | Refill buffer windows for each bank |
+
+`btbWindows`, `num_sets`, and `ways` are the primary geometry.
+`BTBEntries` is derived. It equals `btbWindows * num_sets * ways`.
+The parity value is `64 * 16 * 4 = 4096` window entries.
+No configuration sets `BTBEntries` directly.
 
 `cfg_slots` equals `FT_SIZE / minInstSize`. The default value is 16.
 `L2Ways` is at least `L1Ways`. Construction checks that relation.
@@ -182,7 +190,7 @@ runs in the redirect cycle.
 
 ### 4.1 Storage and indexing
 
-Storage is sets of ways. One entry holds valid, tag, and records.
+Storage is sets of ways. Each way of each set holds `btbWindows` entries. One entry holds valid, tag, and records.
 Records number `cfg_slots` in one entry. One target pool serves one
 set. The pool holds `cfg_slots + 1` addresses. Pool index 0 is a
 reserved null slot. A record with slot 0 has no target. Index 0 is

@@ -70,8 +70,9 @@ All frontend work uses architectural names only (Frontend §0).
 ## 2. Parameters and Configuration
 
 Each default is the parity default. Shared frontend parameters
-stand in Frontend §2. `maxFTPerCycle` is 1 (Frontend §2). No
-configuration requests more than one FT in a cycle for one thread.
+stand in Frontend §2. The `maxFTPerCycle` bound
+covers the whole frontend. No configuration requests more
+than one FT in a cycle in total.
 
 | Parameter | Default | Meaning |
 |---|---|---|

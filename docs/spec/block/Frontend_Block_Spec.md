@@ -57,17 +57,26 @@ space. A child spec owns its local parameters.
 | `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
 | `BPULatency` | 1 | Predictor pipeline depth, 1 or 2 cycles |
 | `fetchTargetWidth` | 32 | Maximum bytes in one FT |
-| `maxFTPerCycle` | 1 | Maximum FTs made in one cycle |
+| `maxFTPerCycle` | 1 | Maximum FTs made in one cycle, whole frontend |
 | `maxTakenPredPerCycle` | 1 | Maximum taken predictions in one cycle |
 | `commitWidth` | 8 | Maximum branches committed in one cycle |
 | `renameWidth` | 8 | Maximum instructions sent to Rename in one cycle |
-| `BTBEntries` | 4096 | BTB capacity |
+| `BTBEntries` | 4096 | Total BTB window entries, derived (BTBv2 §2 `BTBEntries`) |
 | `RASDepth` | 32 | RAS entries for each thread |
-| `GshareGHRWidth` | 20 | GHR width of the gshare predictor |
-| `IndirectGHRWidth` | 12 | GHR width of the indirect predictor |
+| `GHRWidth` | 20 | Shared GHR width in bits, parameterizable |
 
 One `maxFTPerCycle` value serves all frontend configurations.
-The value is 1. No configuration makes more than one FT in a cycle.
+The value is 1. The scope is the whole frontend.
+The scope is not one thread. No configuration makes more
+than one FT in a cycle in total. Frontend structures are
+single instances. Thread partition governs list capacity
+accounting and status. Partition does not multiply FT
+throughput. FTQ storage has one write port (FTQ §4.2).
+
+One GHR serves all predictors. `GHRWidth` is its width.
+Each predictor reads a view or a fold of the GHR.
+No predictor owns a separate GHR width. Path history
+is a separate register. IndirectPred §2 states its width.
 
 ## 3. Decomposition
 

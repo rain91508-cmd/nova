@@ -97,7 +97,7 @@ A sub-block spec owns its local geometry.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `BBRowDepth` | 32 | BB rows in the history list |
+| `BBRowDepth` | `MaxBPUHistoryDepth` | BB rows in the history list |
 | `CkDepth` | `BBRowDepth` | Conditional checkpoints, one for each row |
 | `MaxBPUHistoryDepth` | — | Shared parameter (Frontend §2 `MaxBPUHistoryDepth`) |
 | `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
@@ -118,8 +118,10 @@ The member cap equals `FT_SIZE / minInstSize`. The default cap is
 default geometry.
 
 `BBRowDepth` bounds rows in flight. The depth covers the FTQ span
-and the commit span. Rows count BBs, not branches. `CkDepth` equals
-`BBRowDepth`. One checkpoint pairs with one row.
+and the commit span. Rows count BBs, not branches. `BBRowDepth`
+equals `MaxBPUHistoryDepth`. One depth bounds rows and checkpoints.
+The parity depth is 64. `CkDepth` equals `BBRowDepth`. One
+checkpoint pairs with one row.
 
 The one-cycle configuration is the default. `L2Enable` false selects
 that configuration. `L2Enable` true selects the multi-cycle
@@ -130,8 +132,9 @@ The TAGE engine needs `L2Enable` true. The TAGE engine needs
 `predict_latency` 4. Construction rejects another TAGE latency. No
 one-cycle TAGE configuration exists. TAGEv2 §2 states the geometry.
 
-One `maxFTPerCycle` value serves all configurations. The value is 1
-(Frontend §2). The in-flight bound is `predict_latency` windows.
+Frontend §2 states the `maxFTPerCycle` bound.
+The bound covers the whole frontend. The in-flight bound
+is `predict_latency` windows.
 The in-flight skid depth equals that bound.
 
 ## 3. Decomposition
@@ -147,7 +150,7 @@ owns its mechanism. This file does not restate a sub-block mechanism.
 | RAS | Return address prediction |
 | IndirectPred | Indirect target prediction |
 
-BTBv2 §4 owns window storage and admission. CPredv2 §4 owns the
+BTBv2 §4 owns window storage and install agreement evaluation. CPredv2 §4 owns the
 counter index rule. CPredv2 §4 owns counter training writes.
 TAGEv2 §4 owns provider selection and useful updates. RAS §4 owns
 push and pop state. IndirectPred §4 owns indirect target state.
@@ -238,17 +241,14 @@ retiring instruction event. The event names its BB row.
 | `valid` | 1 | The event is valid |
 | `tid` | `ThreadIdWidth` | Thread of the instruction |
 | `bb_idx` | `BBRowIdxWidth` | BB row of the instruction |
-| `pc` | `AddrWidth` | Start address of the instruction |
-| `inst_size` | 1 | Size code of the instruction |
-| `train_taken` | 1 | Actual direction of the instruction |
 
 The commit event trains nothing. The event releases rows only
 (§6.3). No counter write occurs on this port. No BTB install occurs
 on this port. Resolve training is the only training (§6.5).
 
 Member identity derives from the row bitmap. No per-instruction
-member flag exists. The test uses the last-2-byte key. The key
-conversion runs once at this edge (BACv2 §0.1).
+member flag exists. No address field stands on this port. No size
+code stands on this port. No direction field stands on this port.
 
 ### 4.3 Squash port
 
@@ -734,6 +734,12 @@ resolves at the producer. Commit owns wrong-path authority at
 assembly. BACv2 owns the two counted drop classes (BACv2 §5.3).
 
 ### 6.6 Finalize and retry, multi-cycle configuration
+
+BPredUnitv2 owns the multi-cycle transport. BPredUnitv2 owns the
+in-flight window records. BPredUnitv2 owns finalize and retry.
+BTBv2 owns the arrays, window storage, replacement state, and
+install agreement evaluation (BTBv2 §1). No transport state
+lives in BTBv2.
 
 Stage 1 allocates nothing. Stage 1 reads the L1 and L2 arrays. Stage
 1 batch-predicts on lookahead views. Stage 1 forms the provisional

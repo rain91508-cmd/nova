@@ -34,8 +34,8 @@ FT contains a branch.
 
 The terminal facts stand in `ftq_term_kind` and `ftq_term_slot`.
 
-The exit test is `is_exit = pc + inst_size >= end_pc`. The test names
-the instruction at the exclusive FT end. A member FT ends at `l2b + 2`
+The exit test is positional. Fetch §4.8 states the test by `term_slot`.
+No address form decides the exit. A member FT ends at `l2b + 2`
 for its last member. A fall-through FT ends at the window edge. The
 window edge is not always an instruction boundary.
 
@@ -225,7 +225,7 @@ geometry and transport parameters.
 | `maxTakenPredPerCycle` | — | Shared parameter (Frontend §2 `maxTakenPredPerCycle`) |
 | `FTQEntries` | — | Shared parameter (Frontend §2 `FTQEntries`) |
 | `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
-| `BBRowIdxWidth` | `log2(BBRowDepth)` | Width of a BB row index |
+| `BBRowIdxWidth` | — | Shared width (BPredUnitv2 §4 `BBRowIdxWidth`) |
 | `L2Enable` | — | Shared parameter (BPredUnitv2 §2 `L2Enable`) |
 | `predict_latency` | — | Shared parameter (BPredUnitv2 §2 `predict_latency`) |
 
@@ -243,11 +243,9 @@ never exceeds the cap. No over-cap truncation case exists.
 A lower cap value is not a supported configuration. §6.1 states
 the generation consequence.
 
-One `maxFTPerCycle` value serves all configurations. The value is 1. No
-configuration makes more than one FT in a cycle. One FT has at most one
+Frontend §2 states the `maxFTPerCycle` bound.
+The bound covers the whole frontend. One FT has at most one
 terminal. The taken prediction count is therefore at most 1.
-
-Frontend §2 states the same shared bound.
 
 The multi-cycle configuration sets `L2Enable`. The TAGE configuration
 sets `L2Enable` too. The TAGE configuration uses `predict_latency` 4.

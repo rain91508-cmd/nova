@@ -63,14 +63,15 @@ space. Shared frontend parameters stand in Frontend §2.
 |---|---|---|---|
 | `FTQEntries` | — | — | Shared parameter (Frontend §2 `FTQEntries`) |
 | `MaxThreads` | — | — | Shared parameter (Frontend §2 `MaxThreads`) |
-| `BasicBlockIdxWidth` | 8 | fixed | BB row index width |
+| `BBRowIdxWidth` | — | derived | Shared width (BPredUnitv2 §4 `BBRowIdxWidth`) |
 | `AddrWidth` | — | — | Shared parameter (Frontend §2 `AddrWidth`) |
 | `fetchTargetWidth` | — | — | Shared parameter (Frontend §2 `fetchTargetWidth`) |
 
 The local capacity name is `FTQSize`. `FTQSize` equals
 `FTQEntries`. Capacity is at least `BPULatency` times
-`maxFTPerCycle`. `maxFTPerCycle` is 1 (Frontend §2). No
-configuration inserts more than one FT in a cycle.
+`maxFTPerCycle`. Frontend §2 states the bound.
+The bound covers the whole frontend. No configuration
+inserts more than one FT in a cycle in total.
 
 The local window name is `FT_SIZE`. `fetchTargetWidth` is
 `next_pow2(MaxWidth * 4)`. The value is 32
@@ -94,7 +95,7 @@ one cycle after BACv2 makes it. One entry arrives in a cycle at most.
 | `ftq_is_branch` | 1 | The FT ends its BB |
 | `ftq_term_kind` | 2 | How the FT ends |
 | `ftq_term_slot` | 4 | Last granule of the FT |
-| `ftq_bb_idx` | `BasicBlockIdxWidth` | BB row of the FT |
+| `ftq_bb_idx` | `BBRowIdxWidth` | BB row of the FT |
 | `ftq_window_base` | `AddrWidth` | Window base of the FT |
 | `ftq_slots_valid` | 16 | Member bitmap of the window |
 
@@ -224,7 +225,7 @@ The raising callee makes a resurrected caller loud.
 | `is_branch` | 1 | The FT ends its BB |
 | `term_kind` | 2 | `NO_TERMINAL` or `TAKEN` |
 | `term_slot` | 4 | Last granule, absolute window slot |
-| `bb_idx` | `BasicBlockIdxWidth` | BB row, or `None` |
+| `bb_idx` | `BBRowIdxWidth` | BB row, or `None` |
 | `window_base` | `AddrWidth` | Aligned base of the window |
 | `slots_valid` | 16 | Member bitmap of the window |
 
@@ -259,8 +260,12 @@ absolute window slot. The keying matches `slots_valid`. A value of
 `bb_idx` is the row the predictor returned for the FT. Every FT
 carries its own returned row. A branch-less FT carries the open BB
 row. No propagation supplies a row. No fallback value supplies a
-row. `None` states no known row. A wire value of -1 is not a row.
-The value -1 collides with a legal index.
+row. `None` states no known row. Absence is out of band.
+Validity stands apart from the index. No sentinel value
+states absence. A wire value of -1 is not a row.
+The checkpoint index value -1 is a separate encoding.
+That encoding states no checkpoint allocation
+(BPredUnitv2 §3).
 
 `window_base` is `align_down(start_pc, FT_SIZE)`. The FT lies in
 that one window. Fetch and Decode compute slot indices from the
@@ -457,7 +462,8 @@ The record holds a sequence number. The number increments by 1
 at each squash. A consumer tells a new record from an old record.
 Each squash overwrites the record. Records do not accumulate.
 
-The mask width covers the full row range. Rows are 8 bits wide.
+The mask width equals `BBRowDepth`. One bit stands for
+one row. The parity mask width is 64 bits.
 `get_sq_flush(tid)` returns the mask and the sequence. The getter
 reads committed state. The getter is the only supported view.
 BPredUnitv2 pairs the flush set with its squash set. The pairing

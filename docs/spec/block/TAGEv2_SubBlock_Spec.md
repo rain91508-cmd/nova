@@ -193,16 +193,17 @@ enter the checkpoint. Only the terminal snapshot is stored.
 |---|---|---|
 | `path` | 400 | Pre-window raw path |
 | `H_i` | 80 | Eight path folds |
-| `ghr` | 20 | L1 history image |
+| `ghr` | `GHRWidth` | L1 history image |
 | `provider` | 28 | Terminal provider identity |
 | `alternate` | 28 | Terminal alternate identity |
 | `sat` | 1 | Saturation sample |
 | `base` | 11 | Base prediction and index |
 | `valid` and spare | remainder | Validity and padding |
 
-Total payload is 568 bits plus valid. Rounded store width is 576
+Total payload is 568 bits plus valid at parity `GHRWidth`.
+Rounded store width is 576
 bits. One entry serves one row. Depth equals `BBRowDepth`. Default
-depth is 32 for each thread. CPredv2 §2 states the store contract.
+depth is 64 for each thread. CPredv2 §2 states the store contract.
 
 Allocation writes path, folds, and GHR. Raw path is committed front
 state. That state precedes the finalize advance. Folds are the
