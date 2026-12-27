@@ -1,0 +1,314 @@
+# BTBv2 — Branch Target Buffer Sub-Block Specification
+
+All statements in this file are requirements. Words in the prose of
+this file have the meanings in the project dictionary. Notation —
+tuples, formulas, tables, and identifiers — is exact and is not prose.
+
+**Contents:** 0. Concepts and Invariants. 1. Scope and Role.
+2. Parameters and Configuration. 3. Interfaces. 4. Mechanisms.
+5. Timing. 6. Prohibitions.
+
+BTBv2 stores branch records in windows. One window read returns one
+window of records. BACv2 filters records for one FT. Resolve installs
+records through BPredUnitv2 admission.
+
+BPredUnitv2 §3 gives the decomposition. Frontend §3 gives the shared
+decomposition. BACv2 §0.1 gives last-2-byte addressing.
+
+## 0. Concepts and Invariants (normative)
+
+The dictionary defines window, member, and granule. The dictionary
+defines last-2-byte address and member bitmap. This section states
+the BTBv2 invariants for those concepts. This section does not
+restate the dictionary definitions.
+
+One entry stores one window of records. One record sits at one
+granule slot. The slot is the last-2-byte address of the branch. No
+record stores a branch start address. No record stores a separate
+key field.
+
+The window is a key range. The range holds 16 granules at default
+geometry. The range is `[window_base, window_base + FT_SIZE)`. One
+read names the complete member set. A straddling branch belongs to
+its key window (BACv2 §0.1).
+
+Only slot-consumer classes hold target slots. The consumers are
+`DirectCond`, `DirectUncond`, and `CallDirect`. Returns hold record
+metadata only. Indirect branches hold record metadata only. RAS
+serves return targets. IndirectPred serves indirect targets.
+
+The branch class field is authoritative. Boolean flags are a
+convenience copy. A flags-only record can be ambiguous. Consumers
+prefer the class field. Consumers fall back to flags only without a
+class.
+
+## 1. Scope and Role
+
+BTBv2 is a sub-block of BPredUnitv2 (BPredUnitv2 §3). BTBv2 owns
+window storage. BTBv2 owns target slot accounting. BTBv2 owns
+replacement state. BTBv2 owns install agreement evaluation (§4.4).
+
+BPredUnitv2 owns install admission. BPredUnitv2 §6.5 states the
+admission conditions. BACv2 owns member filtering. BACv2 owns
+terminal selection. CPredv2 owns direction counters.
+
+The multi-cycle configuration has two arrays. L1 is the stage-1
+array. L2 is the authoritative array. Both arrays share window
+organization. BPredUnitv2 §6.6 states the transport. The subset law
+is `L1 ⊆ L2`.
+
+## 2. Parameters and Configuration
+
+Frontend §2 gives the shared frontend parameters. Each default below
+is the source default. Each range below is the configuration space.
+BPredUnitv2 §2 gives shared predictor parameters.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `BTBEntries` | 4096 | BTB capacity (Frontend §2) |
+| `btbWindows` | 64 | Window entries in one array |
+| `ways` | 4 | Ways in one set |
+| `cfg_tag_bits` | 16 | Tag width, enforced |
+| `FT_SIZE` | 32 | Window bytes |
+| `cfg_slots` | 16 | Granule slots in one window |
+| `L2Entries` | `16 * L1Entries` | L2 capacity |
+| `L2Ways` | 4 | L2 ways, equal to L1 ways |
+| `btb_num_banks` | 1 | L1 bank count |
+| `btb_l2_num_banks` | 1 | L2 bank count |
+| `btb_install_buf_depth` | 8 | Install buffer records for each bank |
+| `btb_fill_buf_depth` | 1 | Refill buffer windows for each bank |
+
+`cfg_slots` equals `FT_SIZE / minInstSize`. The default value is 16.
+`L2Ways` is at least `L1Ways`. Construction checks that relation.
+Fewer L2 ways can replace an L1 window. The refill cannot remove
+that window. Equal ways are the shipped geometry.
+
+Bank counts are independent for L1 and L2. Each count is a power of
+2. Each count is at most the set count. One bank owns whole sets.
+The target pool is set-local. Replacement state is set-local. Slot
+claims are set-local. No bank splits one set.
+
+Buffer depths are per bank. Install and refill buffers are separate.
+One install entry holds one record. One refill entry holds one
+window. A refill never waits on install traffic. An install can
+drop. A refill never drops.
+
+## 3. Interfaces
+
+### 3.1 Window read
+
+BACv2 calls `btb_window_req` once for each FT. The request holds
+`start_pc` and `tid`. The read covers the aligned window. The
+response holds `window_base`, `records`, and `count`. Records are
+raw and unfiltered. BACv2 filters records for the FT.
+
+| Record field | Width | Meaning |
+|---|---|---|
+| `valid` | 1 | The record is valid |
+| `offset` | 4 | Last-2-byte granule slot |
+| `target` | `AddrWidth` | Slot-resolved target address |
+| `br_type` | 3 | Branch class |
+| `is_call` | 1 | The branch is a call |
+| `is_return` | 1 | The branch is a return |
+| `is_indirect` | 1 | The branch is indirect |
+| `is_uncond` | 1 | The branch is unconditional |
+| `inst_size` | 1 | Size code, 0 is 2 bytes, 1 is 4 bytes |
+
+The size code is one convention everywhere. Every key path consumes
+the code directly. No raw byte size alternative exists. Address
+length conversion uses one helper. The FT end needs no size value.
+The end is `l2b + 2` for both sizes.
+
+Branch class values are fixed notation.
+
+| Value | Name | Target slot |
+|---|---|---|
+| 0 | `NoBranch` | none |
+| 1 | `Return` | no |
+| 2 | `CallDirect` | yes |
+| 3 | `CallIndirect` | no |
+| 4 | `DirectCond` | yes |
+| 5 | `DirectUncond` | yes |
+| 6 | `IndirectCond` | no |
+| 7 | `IndirectUncond` | no |
+
+One read buffers one replacement update. Readiness means a buffer
+entry is free. That readiness is structurally true. Exactly one
+window read runs in one cycle. The update depth is 1 for each bank.
+
+### 3.2 Install port
+
+`btb_update_req` installs one branch record. The first field is
+`key`. The key is the last-2-byte address. A start-address producer
+converts once at the edge. An L2 refill record needs no conversion.
+Its slot address is already the key.
+
+| Field | Meaning |
+|---|---|
+| `key` | Last-2-byte address of the branch |
+| `target` | Target address of the branch |
+| `tid` | Thread of the branch |
+| `br_type` | Branch class |
+| `is_call` | The branch is a call |
+| `is_return` | The branch is a return |
+| `is_indirect` | The branch is indirect |
+| `is_uncond` | The branch is unconditional |
+| `inst_size` | Size code of the branch |
+
+At most 8 installs pend in one cycle. Same-window writes coalesce
+(§4.3). Visibility is one cycle after accept. The port is polled. A
+full buffer drops the request. The caller checks readiness first.
+BPredUnitv2 §6.5 states the retry law.
+
+Each port belongs to one bank. The request address selects the bank.
+The bank is the low set index bits. The requester performs bank
+selection. A shared guard cannot select a bank. A request for a
+foreign set is a caller error. That request is never a miss.
+
+An out-of-slot install address asserts. No silent record loss
+exists. The row derives from the key alone. The slot derives from
+the key alone.
+
+### 3.3 Flush port
+
+`btb_flush` invalidates all ways. The flush is global. The flush
+carries no thread index. The flush carries no address. No bank
+selection applies. The flush fans out to L1 and L2. An L1-only flush
+is not a flush. A stale L2 window would reinstall at probe.
+
+BACv2 drives one flush pulse (BACv2 §3.4). One serialize-after
+redirect gives one pulse. Each such redirect flushes the arrays.
+The bank latches the flush in the redirect cycle. The flush commits
+at the cycle edge. The first later read sees an empty array. A
+same-cycle read answers from committed state. No post-redirect read
+runs in the redirect cycle.
+
+## 4. Mechanisms
+
+### 4.1 Storage and indexing
+
+Storage is sets of ways. One entry holds valid, tag, and records.
+Records number `cfg_slots` in one entry. One target pool serves one
+set. The pool holds `cfg_slots + 1` addresses. Pool index 0 is a
+reserved null slot. A record with slot 0 has no target. Index 0 is
+never handed out. Usable pool slots number 16 at default geometry.
+
+One set hosts `ways` windows. Slot consumers can reach 64 at 4 ways.
+The pool holds 16 usable slots. Admission evicts ways for slots
+(§4.3). A whole-window rebuild can destroy sibling records. That
+destruction is intended behavior. The written window never destroys
+itself.
+
+Indexing uses the window number. The formulas are notation.
+
+```
+win = pc >> log2(FT_SIZE)
+index = win % num_sets
+tag = (win >> log2(num_sets)) & ((1 << cfg_tag_bits) - 1)
+```
+
+The tag compare is enforced. An aligned base index alone is wrong.
+Window number indexing spreads windows across sets.
+
+Occupancy recomputes from live records. Each admission pass
+recomputes occupancy. No reference counts exist. Eviction releases
+slots with no bookkeeping. Overwrite releases slots likewise. Flush
+releases slots likewise.
+
+### 4.2 Window read mechanism
+
+The read is a pure array read. The read buffers one replacement
+update. The update promotes the read way. The promotion applies in
+the update pass. A held predict cycle reads nothing. A held cycle
+takes no promotion (BPredUnitv2 §4.6).
+
+The L1 read and L2 probe share one cycle. Both use the same window
+key. An L1 hit does not cancel the L2 probe. Discarding the L2
+response breaks subset law.
+
+### 4.3 Admission and eviction
+
+Admission runs in the update pass. Writes touch next state only.
+Pending installs group by set and tag. Groups process in pending
+order. One merged window write serves one group.
+
+A way hit overwrites records in place. Sibling records stay intact.
+The written window is never its own victim. A short pool takes slots
+from other ways. Victim order is least-recently-used first. The
+write lands in the hit way. Hit records stay intact.
+
+A way miss selects a victim way. An invalid way is the first victim.
+Otherwise evictions accumulate in replacement order. Eviction stops
+at sufficient free slots. Victim sibling records die with the way.
+That loss is intended behavior.
+
+Needed slots count new slot consumers. The bound is `needed <= 16`.
+A bound violation asserts. A bound violation never drops a record.
+The bound makes eviction always succeed. Own slot holders plus
+needed fit the usable pool. Freeing each other way covers the need.
+
+No random demotion exists. Invalid ways take victim preference.
+Replacement order decides other victims. One merged write runs for
+each bank in one cycle. One buffered promotion runs for each bank.
+
+### 4.4 Agreement evaluation
+
+Agreement evaluation sits in the array. The array holds the stored
+record. Resolve emits on each taken resolution. The array drops an
+agreeing group before admission. Agreement covers target, class, and
+flags. Every group member must agree.
+
+A dropped group writes no cell. A dropped group marks no way. A
+dropped group promotes no replacement state. A repair keeps ordinary
+install behavior. A repair promotes its way. BPredUnitv2 §6.5 states
+condition 5b.
+
+Row residency cannot test agreement. A resident row can name an
+evicted record. A terminal offset sits in the bitmap by construction.
+Target repair cases therefore look resident. Agreement gates the
+write, not residency. The compare uses the resolved outcome. The row
+stores no predicted target.
+
+### 4.5 Reset and flush
+
+Reset invalidates each way. Flush clears all ways (§3.3). Occupancy
+recomputation releases each pool slot. No slot bookkeeping survives
+a flush.
+
+## 5. Timing
+
+Array ports are `1R1W` for each bank. Ports are read-first. A
+same-cycle read takes committed state. Install visibility is next
+cycle. Pending state becomes next state. Next state becomes
+committed state.
+
+One window read runs in one cycle. One merged write runs for each
+bank. Refill priority precedes update priority. A lost update
+recovers through refill. A refill never drops. BPredUnitv2 §7.1
+states shared port priority.
+
+Bank count changes cycle count only. The committed stream is
+independent of bank count. More banks retire work in fewer cycles.
+Bank count is a performance parameter.
+
+A way-hit eviction counts in `way_hit_evictions`. The count is per
+array. The count sums across banks. The array owns that count. No
+requester call reads that count.
+
+Refusal counts name their resource. `btb_l1_fill_port_lost` counts a
+lost L1 update. `btb_dual_install_queue_full` counts a refused dual
+install. One count covers both legs. Both legs lose together. A BTB
+write loss recovers through refill. A BTB write loss also recovers
+through install retry.
+
+## 6. Prohibitions
+
+No `bacResteer` interface exists. Fetch does not resteer BACv2. No
+`branchPlaceholder` operation exists. No placeholder row exists. No
+`seqnum` comparison finds a BTB entry. The window key names each
+entry. No `ftq_branch_taken` field exists. The FT end kind names how
+an FT ends.
+
+No record stores a branch start address. No record stores a separate
+key field. No reference count tracks pool slots. No random demotion
+exists. No L1-only flush exists. No silent install loss exists.

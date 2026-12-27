@@ -1,0 +1,1022 @@
+# Fetch — Fetch Block Specification
+
+All statements in this file are requirements. Words in the prose of
+this file have the meanings in the project dictionary. Notation —
+tuples, formulas, tables, and identifiers — is exact and is not prose.
+
+**Contents:** 0. Concepts and Invariants. 1. Scope and Role.
+2. Parameters and Configuration. 3. Interfaces (3.1 FTQ ports.
+3.2 Fetch to Decode. 3.3 Instruction fields. 3.4 Instruction-cache
+port. 3.5 Backward bus and Decode squash). 4. Mechanisms
+(4.1 Assemble stages and assembly pointer. 4.2 Ledger.
+4.3 Requester. 4.4 Fill and stage motion. 4.5 Walk.
+4.6 Straddle. 4.7 Pre-decode. 4.8 Instruction build and attach.
+4.9 Fetch queue and drain. 4.10 Squash. 4.11 Fault and fault seal.
+4.12 Thread selection and interrupt. 4.13 Status machine.
+4.14 Reset). 5. Timing and Flows. 6. Prohibitions.
+
+Fetch consumes fetch targets from the FTQ head. Fetch requests one
+window for each FT. Fetch assembles instructions from two assemble
+stages. Fetch gives pre-decoded instructions to Decode. Fetch
+corrects no prediction and steers nothing.
+
+## 0. Concepts and Invariants (normative)
+
+One FT is one instruction-cache request. One FT is one ledger
+entry. One FT is one assemble-stage fill. The fill frees the ledger
+entry and the FTQ head together. No other event frees an FTQ entry
+for Fetch (FTQ §3.3).
+
+Fetch holds no copy of the FTQ head entry. The request cursor
+presentation is the only Fetch read of the queue (FTQ §3.2). A
+stamp carries the FT facts with the FT bytes. The stamp states the
+terminal kind and the terminal slot. The stamp is the only FT view
+the walk reads.
+
+The assembly pointer names a stage and a granule. The pointer is
+the only assembly position. An instruction address describes the
+pointer position. No address decides the next assembly position.
+Fetch computes no program counter for steering.
+
+A terminal states that an FT is finished. The next FT in the queue
+is the predicted path. Fetch jumps nowhere at a terminal.
+`pred_target` is instruction data for Decode. Fetch never reads
+`pred_target` as a decision.
+
+A cycle with no usable stage writes no status. The refusal stands
+at the request port. No wait state parks the thread. A squash
+cancels the whole thread stream. Only a squash un-seals a fault
+seal.
+
+## 1. Scope and Role
+
+Fetch is a Frontend child (Frontend §3). Fetch owns instruction
+fetch and pre-decode. Fetch owns the ledger and the assemble
+stages. Fetch owns the fetch queue. BAC owns FT generation and
+terminal selection. The FTQ owns entry storage and the request
+cursor. Decode owns full decode and early mispredict detection.
+The instruction cache is a neighbour block. Translation stands in
+the external memory system. Fetch sees virtual addresses only.
+
+Fetch sends BAC nothing. Every frontend correction starts in
+Decode or in Commit. A control miss is a Decode correction. A
+target disagreement is a Decode correction. A stream discontinuity
+is a Decode correction. A retired mispredict is a Commit squash.
+
+Fetch carries each prediction as stated data. Fetch compares no
+prediction with a pre-decode. Fetch manipulates no predictor state.
+All frontend work uses architectural names only (Frontend §0).
+
+## 2. Parameters and Configuration
+
+Each default is the source default. Shared frontend parameters
+stand in Frontend §2. `maxFTPerCycle` is 1 (Frontend §2). No
+configuration requests more than one FT in a cycle for one thread.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `fetchWidth` | 8 | Instructions assembled in one cycle, all threads |
+| `decodeWidth` | 8 | Instructions drained to Decode in one cycle |
+| `fetchQueueSize` | 16 | Fetch queue soft quota for each thread |
+| `numThreads` | 1 | Hardware threads, at most `MaxThreads` |
+| `numFetchingThreads` | `numThreads` | Threads fetched in one cycle |
+| `fetchPolicy` | `RoundRobin` | Thread selection policy |
+| `minInstSize` | 2 or 4 | Smallest instruction size, set by `misa.C` |
+| `maxInstSize` | 4 | Largest instruction size in bytes |
+| `cacheBlkSize` | 64 | Instruction-cache block size in bytes |
+| `maxOutstandingIcacheReqs` | 4 | Ledger soft quota for each thread |
+| `commitToFetchDelay` | 1 | Commit to Fetch delay in cycles |
+| `decodeToFetchDelay` | 1 | Decode to Fetch delay in cycles |
+
+The window width name is `FT_SIZE`. `FT_SIZE` is
+`next_pow2(MaxWidth * 4)`. The value is 32 at `MaxWidth` 8.
+`FT_SIZE` is at most `cacheBlkSize`. The bound binds at
+`MaxWidth` 16 for a 64-byte block. Construction raises on a wider
+window. Two stages give a readable span of `2 * FT_SIZE`. No
+second geometry bound exists.
+
+`fetchQueueSize` is at least `2 * MaxWidth`. The ledger depth is
+`maxOutstandingIcacheReqs * numThreads`. The depth counts fetch
+targets, not cache lines. The FTQ depth stands above the ledger
+depth (FTQ §2).
+
+## 3. Interfaces
+
+### 3.1 FTQ ports
+
+Fetch reads the presentation at the request cursor. The seat
+states and the cursor rules stand in FTQ §3.2. Fetch raises the
+advance, the reset, and the pop request.
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `ftq_peek_peek[MaxThreads]` | `FTQHeadEntry` | FT at the cursor seat |
+| `ftq_peek_valid[MaxThreads]` | `MaxThreads` | The cursor names an entry |
+| `ftq_peek_advance[MaxThreads]` | `MaxThreads` | Consume the presented FT |
+| `ftq_peek_reset[MaxThreads]` | `MaxThreads` | Re-seat the cursor on the head |
+| `pop_head_req_valid` | 1 | Request to pop the head entry |
+| `pop_head_req_tid` | `ThreadIdWidth` | Thread list to pop |
+| `pop_head_req_end_pc` | `AddrWidth` | End PC report of the fill |
+
+A fill raises `pop_head_req_valid`. No other event raises the
+request. Consumption raises no pop. Abandonment raises no pop. A
+fault retirement raises no pop. The pop contract stands in
+FTQ §3.3. The end PC field is a report only. The report chooses
+no entry and refuses no entry.
+
+Fetch raises `ftq_peek_advance` in one cycle only. That cycle
+allocates the ledger entry for the presented FT. That cycle raises
+the instruction-cache request for the FT. The advance is the
+accept of the presentation. The advance is never a step over an
+entry.
+
+`ftq_peek_reset` re-seats the cursor on the current head. The
+reset is idempotent for each thread. The re-seat is a standing
+request. The request takes effect when a head exists. A squash
+raises the re-seat. A ledger destroy raises the re-seat.
+
+No head delivery to Fetch exists. No head-ready gate stands in
+Fetch. `ftq_peek_valid` is 0 for an empty queue. `ftq_peek_valid`
+is 0 for a parked cursor. Fetch distinguishes neither case.
+
+### 3.2 Fetch to Decode
+
+`fetch_to_decode` is registered. The bundle latency is one cycle.
+Decode selects one thread in each cycle. Fetch drains the selected
+thread queue. All instructions in one beat share one thread.
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `fd_valid[MaxWidth]` | `MaxWidth` | Valid bit for each instruction |
+| `fd_insts[MaxWidth]` | `DynInstWidth` | Instruction data of §3.3 |
+| `fd_size` | `log2(MaxWidth+1)` | Valid instructions in the beat |
+| `fd_tid` | `ThreadIdWidth` | Thread of the beat |
+| `fd_tid_not_empty[MaxThreads]` | `MaxThreads` | Thread queue holds an entry |
+| `fd_tid_count[MaxThreads]` | count | Thread queue occupancy |
+| `fd_tid_not_full[MaxThreads]` | `MaxThreads` | Thread queue has room |
+| `fd_tid_sel_valid` | 1 | Decode selection is valid |
+| `fd_tid_sel` | `ThreadIdWidth` | Thread Decode selects |
+
+The occupancy signals serve Decode selection and backpressure.
+Fetch stops the drain at `decodeWidth` instructions. Fetch stops
+the drain at an empty thread queue. No block signal comes from
+Decode. Queue capacity alone gives backpressure.
+
+### 3.3 Instruction fields
+
+Fetch sets the fields it can produce. Decode sets the remaining
+fields. An unset field carries 0 or false.
+
+| Field | Width | Meaning | Set by |
+|---|---|---|---|
+| `fd_inst_seqnum` | `SeqNumWidth` | Sequence number, assigned at drain | Fetch |
+| `fd_inst_tid` | `ThreadIdWidth` | Thread of the instruction | Fetch |
+| `fd_inst_pc` | `AddrWidth` | Address of the pointer position | Fetch |
+| `fd_inst_pred_pc` | `AddrWidth` | Predicted next PC of §4.8 | Fetch |
+| `fd_inst_pred_taken` | 1 | Taken prediction on the exit only | Fetch |
+| `fd_inst_fault` | `FaultWidth` | Fetch fault, or `NoFault` | Fetch |
+| `fd_inst_bb_idx` | 8 | BB row of the completing FT | Fetch |
+| `fd_inst_size` | 8 | Instruction size in bytes | Fetch |
+| `fd_inst_fetch_tick` | `TickWidth` | Carried at 0, assigned nowhere | Fetch |
+| `fd_inst_is_macroop` | 1 | Part of a macro-op sequence | Fetch |
+| `fd_inst_is_branch` | 1 | Instruction is a branch | Fetch |
+| `fd_inst_is_call` | 1 | Instruction is a call | Fetch |
+| `fd_inst_is_return` | 1 | Instruction is a return | Fetch |
+| `fd_inst_is_uncond` | 1 | Instruction is unconditional | Fetch |
+| `fd_inst_branch_type` | 3 | Branch type encoding | Fetch |
+| `fd_inst_static_opcode` | `OpcodeWidth` | Decoded static opcode | Decode |
+| `fd_inst_op_class` | 4 | Operation class | Decode |
+| `fd_inst_num_srcs` | count | Source register count | Decode |
+| `fd_inst_num_dests` | count | Destination register count | Decode |
+| `fd_inst_flat_dest_reg[MaxDestRegs]` | `RegIdWidth` | Architectural destination registers | Decode |
+| `fd_inst_is_nop` | 1 | Instruction is a NOP | Decode |
+
+`fd_inst_pc` describes the assembly pointer position. The value
+is the stage window base plus the granule offset. No assembly
+decision reads the value. `fd_inst_bb_idx` comes from the stamp of
+the completing FT. The row is the row of the requested generation.
+A re-formed range keeps the requested row. Fetch notices no
+re-form.
+
+The sequence number counter starts at 1. The build carries 0 as a
+placeholder. The drain assigns the number. `fd_inst_fetch_tick`
+carries 0 through Decode unchanged. The field is no timestamp.
+
+### 3.4 Instruction-cache port
+
+Fetch requests one window for each FT. The request granularity is
+the window, not the cache line. The cache line is no Fetch
+concept. No Fetch decision names a line.
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `icache_req_valid` | 1 | Request is valid |
+| `icache_req_ready` | 1 | Cache accepts the request |
+| `icache_req_vaddr` | `AddrWidth` | Window-aligned virtual address |
+| `icache_req_size` | count | Requested width, `FT_SIZE` |
+| `icache_req_tid` | `ThreadIdWidth` | Thread of the request |
+| `icache_req_txn_id` | `TxnIdWidth` | Ledger entry index |
+| `icache_resp_valid` | 1 | Response is valid |
+| `icache_resp_ready` | 1 | Fetch accepts the response |
+| `icache_resp_data` | `CacheLineWidth` | Window bytes of the line |
+| `icache_resp_txn_id` | `TxnIdWidth` | Ledger entry index |
+| `icache_resp_fault` | `FaultWidth` | Translation fault, or 0 |
+| `icache_resp_fault_addr` | `AddrWidth` | Faulted window base address |
+
+The request address is `align_down(start_pc, FT_SIZE)`. The
+request size is a memory fact. The cache learns no FT fact. The
+cache learns no BB row and no prediction. The FT byte count comes
+from the stamp in Fetch.
+
+The response data is the window of the full line. A shift and a
+mask extract the window. A memory fill always moves a whole line.
+The response stamps nothing. The stamp in Fetch carries the byte
+count.
+
+Two FTs can name one window. Each FT gets its own request. Each
+FT gets its own ledger entry. Duplicate window requests are legal
+traffic. Fetch suppresses no duplicate request. Coalescing stands
+inside the cache only.
+
+A refused request stays in one pending slot. The slot keeps the
+request and its `txn_id` unchanged. Fetch re-presents the request
+until the cache accepts it. One slot has one writer. While the
+slot is full, each requester reads `pt_icache_req_blocked`. A
+blocked requester allocates nothing. A blocked requester advances
+no cursor. The presented FT waits for a later cycle.
+
+A squash of the holding thread clears the hold. The squash frees
+the entry of the unsent request. No response drains that entry.
+The entry therefore frees at the squash.
+
+Fetch never sees a physical address. Fetch tracks no translation
+state. A translation fault arrives in `icache_resp_fault`.
+
+### 3.5 Backward bus and Decode squash
+
+Commit drives the backward bus. The bus delay is one cycle.
+Decode drives an internal frontend squash. The squash delay is
+one cycle.
+
+| Signal | Source | Meaning |
+|---|---|---|
+| `commitInfo[tid].squash` | Commit | Squash the thread |
+| `commitInfo[tid].pc` | Commit | Corrected next PC |
+| `commitInfo[tid].mispredictInst` | Commit | Mispredicting branch |
+| `commitInfo[tid].doneSeqNum` | Commit | Latest retired sequence number |
+| `commitInfo[tid].branchTaken` | Commit | Branch outcome |
+| `commitInfo[tid].interruptPending` | Commit | Interrupt is pending |
+| `commitInfo[tid].clearInterrupt` | Commit | Clear the interrupt |
+| `commitInfo[tid].trapPending` | Commit | Trap is pending |
+| `dec_squash_valid` | Decode | Early mispredict squash |
+| `dec_squash_next_pc` | Decode | Corrected PC |
+| `dec_squash_seqnum` | Decode | Mispredicted instruction |
+| `dec_squash_tid` | Decode | Thread to squash |
+| `wakeFromQuiesce(tid)` | CPU | Set the thread `Running` |
+
+One thread squashes from Decode in one cycle at most. Fetch
+stores no corrected PC from either source. The next presented FT
+names the resumed position. The fill of that FT seats the pointer.
+
+## 4. Mechanisms
+
+### 4.1 Assemble stages and assembly pointer
+
+Each thread holds two assemble stages. `AB0` holds the older FT.
+`AB1` holds the successor FT. The roles are fixed. No index names
+an active stage. Each stage holds one window of bytes. Each stage
+holds the stamp of its FT. Each stage holds its window base and
+its fault.
+
+The stamp holds `start_pc` and `end_pc`. The stamp holds
+`bb_idx` and `window_base`. The stamp holds `slots_valid`, the
+member bitmap. The stamp holds `pred_target` and `is_branch`. The
+stamp holds `term_kind` and `term_slot`. The stamp forms at
+request time. The stamp travels with the bytes.
+
+`term_kind` is `TAKEN` or `NO_TERMINAL`. `term_slot` is a 4-bit
+field. The field holds a window slot from 0 to 15. No sentinel
+value is live in the encoding. A stamp with no boundary in view
+carries `NO_TERMINAL`. Its slot is inert. No exit test reads an
+inert slot as a position. Exit tests gate on `term_kind` first.
+
+A terminal-less FT is a different case. Its boundary is the window
+edge. Its `term_slot` is the last window granule. An all-not-taken
+ending FT carries `is_branch` 1. Its `pred_target` is 0. Its
+`term_kind` is `NO_TERMINAL`. The next FT is the fall-through path.
+`is_branch` means a BTB record hit in the window. `is_branch` is
+not terminal-ness.
+
+A stage stored state is `E` or `V`. `E` holds no valid
+information. `V` holds one FT. `C` is a combinational used mark.
+`C` clears at the top of each cycle. `C` is never registered. A
+fill moves `E` or `V` to `V`. A used stage with no fill moves to
+`E`. Only a squash forces a stage to `E` directly.
+
+Abandonment counts as used. Reaching the stated terminal marks
+the stage used. Walking off the stage marks the stage used.
+Spending the whole successor FT marks `AB1` used. A retired fault
+marks the stage used.
+
+The assembly pointer names a stage and a granule. The pointer
+advances by the assembled instruction width. A fill of `AB0` seats
+the pointer. Seating names the first granule of the FT. An FT can
+start inside a window. Seating therefore names no fixed granule.
+A shift of an unentered FT seats the pointer. A shift of an
+entered FT translates the pointer. Translation moves the position
+by one stage. A squash un-seats the pointer. Reset un-seats the
+pointer.
+
+No stored assembly PC exists. No stored fetch offset exists. The
+offset reads off the pointer granule. Bytes live in `AB0` and
+`AB1` only. No third byte store exists.
+
+Per-thread state also holds `fetchStatus`. State holds `macroop`
+and `delayedCommit`. State holds the fault seal of §4.11. State
+holds `fault_pending_valid` and `fault_pending_data`. State holds
+`stalls[tid].decode`. State holds `issuePipelinedIfetch`. Global
+state holds `instSeqNum` and `numInst`. Global state holds
+`wroteToTimeBuffer` and `interruptPending`. Global state holds
+`globalStatus` of §4.13.
+
+### 4.2 Ledger
+
+The ledger records each requested FT. The ledger also stores the
+FT bytes. One FT has one transaction and one entry. Entries stand
+in FT order for each thread. A staged FT has no ledger entry. The
+fill freed the entry.
+
+All threads share one entry pool. Each thread holds a linked list
+in the pool. The soft quota is `maxOutstandingIcacheReqs` entries.
+A thread can pass its quota. Passing needs room under other
+quotas. `count[tid]` counts the live chain only. Discarded entries
+stand outside the count.
+
+| Component | Meaning |
+|---|---|
+| `data[N]` | Address, window bytes, fault, fault address, stamp |
+| `next[N]` | Next-entry link |
+| `state[N]` | Entry state of the table below |
+| `head[tid]` | Oldest entry, the fill source |
+| `tail[tid]` | Newest entry |
+| `count[tid]` | Live chain length |
+
+| State | Code | Meaning |
+|---|---|---|
+| `Free` | 00 | Entry is available |
+| `Allocated` | 01 | Request sent, response outstanding |
+| `DataValid` | 10 | Response bytes are in hand |
+| `Discarded` | 11 | Squashed, waits for its response |
+
+`Allocated` is coverage. The FT has been asked for. A stage with
+bytes is not coverage. The stamp forms before the bytes exist.
+Allocation writes the stamp into the entry. The allocated entry
+index is the `txn_id`. A response therefore names its entry by
+lookup. No inference matches a response to an FT.
+
+A response marks its own entry and nothing else. A response writes
+no stage. A response frees no entry. Bytes reach a stage by the
+fill only. A non-head response records data and claims nothing. A
+response for a `Discarded` entry frees the entry. That response
+delivers no data. That response creates no fault instruction. A
+stale response names no entry and does nothing.
+
+The head response can wake the walk. A fault-free head response
+sets `IcacheAccessComplete`. A faulted head response records the
+fault only. A faulted head response sets no wake status. A
+non-head response sets no wake status.
+
+No entry frees under an outstanding transaction. A freed index
+could name a younger FT. The late response would then write old
+bytes into a young entry. The pop therefore waits for delivery.
+An outstanding transaction blocks no new request. A completed
+transaction blocks no new request.
+
+A squash destroys the whole ledger chain. The squash marks each
+live entry `Discarded`. The squash starts a fresh empty chain.
+`DataValid` entries free at the squash. Their responses already
+arrived. Nothing drains them later. `Allocated` entries free on
+their responses. A squash drops no pending response. A dropped
+response would orphan its entry. The free list would stay empty.
+Fetch would stall without end.
+
+A committed store destroys no ledger chain. A committed store
+flushes no instruction cache from Fetch. Without `fence.i`, store
+visibility to fetch is eventual. `fence.i` reaches Fetch as a
+squash. The squash rules above then apply.
+
+### 4.3 Requester
+
+One requester raises every instruction-cache request. The
+requester reads the cursor presentation only. The requester reads
+no FTQ head. Cold start uses the presentation rule. Post-squash
+recovery uses the presentation rule. Steady prefetch uses the
+presentation rule. An unseated cursor names the head (FTQ §3.2).
+
+A seated cursor is an unconsumed presentation. A grant allocates
+the ledger entry in one cycle. The grant raises the request in
+that cycle. The grant consumes the presentation in that cycle. A
+refused cycle leaves the cursor in place. A presentation is held
+and never double-claimed. Asking moves the cursor. No FT is asked
+for twice through one presentation.
+
+The requester runs after the walk in the cycle. The requester runs
+before the stage motion of §4.4. The requester is the only writer
+of the request slot. One request leaves for one thread in one
+cycle at most.
+
+Vetoes stop the request and hold the cursor. The veto order is
+the order below. A vetoed FT waits for a later cycle. No veto
+skips an FT.
+
+1. `pt_icache_req_blocked` stops the request first. A blocked
+cycle changes no state. The cycle allocates nothing. The cycle
+advances no cursor. The cycle raises no request.
+2. A same-cycle squash re-arm stops the request. The presented
+queue is under destruction. Asking would append an orphan entry.
+3. A pending re-arm seats the cursor and returns. The re-arm is a
+standing request. The request stands until a head exists.
+4. A presentation with no entry stops the request. The queue is
+empty or the cursor is parked.
+5. `QuiescePending` stops the request. `TrapPending` stops the
+request.
+6. An empty free list stops the request. A free slot is the only
+capacity bound.
+
+No address test gates the request. Two FTs on one window each get
+a request. No outstanding-transaction test gates the request. The
+requested window is the start window of the FT. The window is
+`align_down(start_pc, FT_SIZE)`. The end PC names no window.
+
+Coverage is a cursor protocol fact. No ledger lookup tests
+coverage. No boundary value tests coverage. No address signature
+tests coverage. The seat alone states coverage.
+
+The pop consults no cursor position (FTQ §3.3). A pop of the
+cursor entry moves the cursor. The cursor then names the new
+head. No read stall reports from the pop. Re-seat requests from
+two sources merge. Both sources name the head. The duplicate
+request drops. No request stacks.
+
+The pairing counts hold in every run. Consumed presentations equal
+ledger allocations. Ledger allocations equal cache requests. Fills
+equal pop releases. The counts state acts, not placement. The
+case table of §4.4 states placement.
+
+### 4.4 Fill and stage motion
+
+Stage motion runs once in each cycle. Motion runs at the end of
+the cycle. Motion runs after a walk or after no walk. Motion
+reads cycle-entry stage states. Motion reads the used marks of
+the cycle. A fault seal blocks no motion. The seal blocks
+assembly only.
+
+```
+shift   = (AB0 is E or C) and (AB1 is V and not C)
+fillAB0 = (AB0 is E) or (AB0 is C and (AB1 is E or C))
+fillAB1 = (AB0 is not E) and ((AB0 is C and AB1 is V and not C)
+                              or (AB0 is not C and AB1 is E))
+if fillAB0: shift = false
+```
+
+`fillAB0` and `fillAB1` never hold together. One fill lands in
+one cycle at most. The `E` and `V` row fills only. That row
+writes no stage twice in one cycle.
+
+A shift copies `AB1` into `AB0`. The shift empties `AB1`. The
+shift is a move, not a copy. One FT never stands in two stages.
+A shift of an entered FT translates the pointer. A shift of an
+unentered FT seats the pointer.
+
+A fill takes the ledger head entry. The head must hold bytes. An
+`Allocated` head fills nothing. A `Discarded` head fills nothing.
+The fill moves bytes, window, fault, and stamp. The fill frees
+the ledger head. The fill raises the FTQ pop in that cycle. The
+three acts are one act. A fill of `AB0` seats the pointer. A fill
+of `AB1` stages the successor. Both fills pop.
+
+A used stage with no landed fill becomes `E`. An empty stage is a
+stall, not a bypass. The fill of the same cycle can end the
+stall. No carried bytes pass around an empty stage.
+
+Consumption touches the queue never again. A terminal stop marks
+the stage used. A walk off the stage marks the stage used. A
+spent successor marks `AB1` used. A retired fault marks the stage
+used. None of these acts pops.
+
+### 4.5 Walk
+
+The walk assembles instructions from `AB0`. The walk continues
+into `AB1` for a straddle only. The walk starts at the assembly
+pointer. The pointer advances by each assembled width. The walk
+emits no instruction past the stated terminal. The fetch queue
+therefore holds in-range instructions only.
+
+A usable stage meets three conditions. `AB0` is `V`. `AB0`
+carries a stamp. The thread stands under no fault seal. No range
+test gates the stage. No head name gates the stage. An unseated
+pointer seats on the FT first granule. The walk latches the stamp
+as the cycle FT view. The latch is a pure predicate. The latch
+fills nothing.
+
+An interrupt with no `delayedCommit` stops the walk. The status
+becomes `TrapPending`. An empty `AB0` stops the walk. The cycle
+writes no status. An unstamped `AB0` stops the walk. The machine
+produces no unstamped stage. A sealed thread stops the walk. The
+seal count increments. The cycle writes no status.
+
+One test bounds the walk. A pointer in the other stage ends the
+walk. A granule past `term_slot` ends the walk. Either case marks
+`AB0` used. Leaving the stage is the window edge. Passing
+`term_slot` is the FT end. No address comparison bounds the walk.
+A pointer inside a stage is never below the stage.
+
+The walk stops at `fetchWidth` instructions. The walk stops at a
+full fetch queue. The walk stops under decode backpressure. The
+walk stops under quiesce. A taken terminal ends the cycle walk.
+The pointer then stands past the terminal. Slot motion decides
+the next `AB0` content. The walk jumps nowhere.
+
+After the walk, one mark can remain. A pointer past the terminal
+marks `AB0` used. A pointer in the other stage marks `AB0` used.
+The mark raises no pop. The pop left at the fill.
+
+No enough-data gate stands before the walk. Status selects the
+ticked thread. The usable-stage test gates assembly. The straddle
+wait gates the straddle. Data sufficiency has no other test.
+
+Whether staged FTs form a legal stream is a Decode question.
+Fetch judges no stream continuity. Fetch raises no correction.
+
+### 4.6 Straddle
+
+A straddle is a 4-byte instruction at the terminal slot. Its head
+granule is the last claimed granule. Its key granule stands in the
+successor FT. The key is the last-2-byte address (BACv2 §0.1).
+The trigger is positional. The granule equals `term_slot`. The
+instruction size is 4.
+
+The successor FT completes the instruction. The tail bytes stand
+in `AB1` granule 0. The member record stands in the successor
+window. The BB row is the successor row. The prediction is the
+successor prediction. The fault is the successor fault. Fetch
+emits the instruction in the predecessor cycle. The instruction
+carries the successor facts. The predecessor supplies no ending
+instruction for the straddle. Exit-ness fires at completion only.
+
+Room gates the straddle first. A full budget emits no half
+instruction. A full fetch queue emits no half instruction. The
+boundary returns in a later cycle. The predecessor stage stays in
+place.
+
+The successor must be in hand. `AB1` must be valid. `AB1` granule
+0 must be the key granule. The `AB1` window must number the key.
+A missing successor waits. The walk stops and emits nothing. The
+wait guesses no bytes. The wait attributes no row. The request
+port stands open during the wait.
+
+Emission enters the look-ahead. The pointer seats on successor
+granule 1. The first successor granule is spent. The end-of-cycle
+shift translates the position. The position becomes `AB0` granule
+1. The straddled instruction emits exactly once. The walk resumes
+one granule into the successor.
+
+A spent successor is finished-with. `term_slot` 0 states the spent
+case. The stated last granule is the first granule. Fetch marks
+`AB1` used. The mark moves no pointer. The fill can then replace
+`AB1`. The successor terminal steers nothing here. No jump reads
+the successor target. No jump reads the successor end PC.
+
+Fetch marks `AB0` used after emission. The straddle ends the cycle
+walk. A mid-window straddle successor cannot present. An FT ends
+at a taken terminal or the window edge. At a taken terminal, the
+successor is the target. The walk steps over the terminal key
+granule. The walk starts no instruction at that granule. At the
+window edge, the successor starts a window. Its stage base equals
+the key. The base check guards hand-made overruns only.
+
+A member-free FT can select no exit. Its last slot can start a
+4-byte instruction. That instruction belongs to the successor. No
+BB ends at that FT. The empty selection is correct.
+
+### 4.7 Pre-decode
+
+Pre-decode reads window bytes at the pointer granule. Pre-decode
+takes no PC input. No address is a decision input. Pre-decode
+gives instruction size. Pre-decode gives branch, call, and return
+facts. Pre-decode gives the unconditional fact. Pre-decode gives
+the branch type. Fetch records the facts on the instruction.
+Pre-decode acts on no fact.
+
+| Signal | Direction | Width | Meaning |
+|---|---|---|---|
+| `dec_bytes_in` | input | `FT_SIZE` | Window bytes at the pointer |
+| `dec_bytes_valid` | input | 1 | Bytes are valid |
+| `dec_inst_ready` | output | 1 | Instruction is complete |
+| `dec_inst_size` | output | 2 | Size 2 or 4 in bytes |
+| `dec_is_branch` | output | 1 | Branch fact |
+| `dec_is_call` | output | 1 | Call fact |
+| `dec_is_return` | output | 1 | Return fact |
+| `dec_is_uncond` | output | 1 | Unconditional fact |
+| `dec_branch_type` | output | 3 | Branch type encoding |
+
+Register fields stand outside Fetch. Decode produces register
+counts and indices. Decode produces the operation class. Decode
+produces the static opcode and the NOP fact.
+
+`misa.C` sets the legal instruction size. Fetch reads `misa.C`
+from the CSR file each cycle. With `misa.C` 1, `minInstSize` is
+2. A 2-mod-4 position holds a legal compressed instruction. A
+4-byte instruction can start at an even position. With `misa.C`
+0, `minInstSize` is 4. Only 4-aligned positions are fetchable. A
+2-mod-4 fetch is a misaligned fault. The fault cause is 0. The
+fault name is `FAULT_TYPE_MISALIGNED_FETCH`.
+
+The misaligned fault is a synchronous fetch fault. Fetch builds
+one fault instruction at the position. The status becomes
+`TrapPending`. The fault seals the assembly. The pointer moves
+past the fault by 4 bytes. The seal stops a fault each cycle.
+Only the trap squash un-seals. A branch target fault stands at
+resolve. Fetch catches a sequential misaligned fetch only.
+
+### 4.8 Instruction build and attach
+
+The build creates one instruction per assembled position. The
+build pushes the instruction to the fetch queue. The build sets
+thread, address, and size. The build sets the pre-decode facts.
+The build sets `delayedCommit` from the static instruction. The
+build assigns no sequence number. The build carries
+`fd_inst_fetch_tick` at 0.
+
+Two facts derive per instruction. One mark sets per instruction.
+
+```
+key       = pc + inst_size - 2
+slot      = (key - window_base) >> 1
+is_member = slots_valid[slot]
+is_exit   = term_kind gates, and slot >= term_slot
+bb_idx    = row of the completing FT
+```
+
+`slot` is the absolute window slot. The slot range is 0 to 15.
+The key forms before the bitmap test. A test at `pc` reads one
+slot low. Every 32-bit member would read as not resident. The
+bitmap marks the last-2-byte granule (BACv2 §0.1). Fetch tests
+that same granule.
+
+`is_exit` is a greater-or-equal test. The exit instruction ends on
+the FT end. A crossing instruction also is the exit. An equality
+test can select no instruction. A terminal-less FT needs no
+tiling by instructions. The two tests agree on a terminal FT.
+They differ on terminal-less FTs only.
+
+The prediction attaches to the exit only. Interior members carry
+`bb_idx`, `is_member`, and `slot`. Interior members inherit no
+`pred_target`. Interior members inherit no `term_kind`. A non-exit
+instruction carries no taken prediction.
+
+`pred_taken` and `pred_pc` form one pair. A taken exit carries
+the predicted target. Every other instruction carries fall-through.
+Fall-through is the first byte plus the width. A terminal-less FT
+carries no taken prediction. Its `pred_target` is 0. Its pair
+stays at fall-through. A taken terminal with no target is no
+prediction. The producer demotes that terminal (BACv2 §6.1). Fetch
+repairs no demotion case. The demotion count is
+`ftq_term_taken_no_target`. The count want is 0.
+
+The BB-end mark needs two facts. The mark is `is_exit` and
+`is_branch` together. `is_exit` alone marks nothing. A branch-less
+FT releases no BB row. An all-not-taken member FT still marks.
+Its BB truly ends there.
+
+No `k_cnt` field attaches to the instruction. The predictor
+derives the count from the retained row. No ROB field carries the
+count.
+
+Address arguments are instruction data. Decode reads the address.
+The predictor reads the address. The resolver reads the address.
+No Fetch site reads an address back. No address decides assembly.
+
+### 4.9 Fetch queue and drain
+
+The fetch queue is a shared instruction pool. Each thread holds a
+linked list in the pool. The total depth is `fetchQueueSize *
+numThreads`. The soft quota is `fetchQueueSize` per thread. A
+thread can pass its quota. Passing needs room under other quotas.
+The payload is the field bundle of §3.3.
+
+`push_tail(tid, inst)` appends at the thread tail. `pop_head(tid)`
+removes the oldest instruction. `flush_all(tid)` clears the thread
+list. Flush resets head, tail, and count. A background pass clears
+valid bits. No entry identifier stands in the queue. Drain order
+is program order.
+
+Decode selects the drain thread. Fetch drains that thread only.
+The drain moves at most `decodeWidth` instructions. The drain
+assigns sequence numbers in order. The counter is global across
+threads. The counter increases without reuse.
+
+`isDrained()` tests two facts. Every thread list is empty. No
+deferred fault waits. No status condition stands in the test. No
+interrupt condition stands in the test. No ledger condition
+stands in the test.
+
+### 4.10 Squash
+
+Commit squash and Decode squash share one cleanup. Signal
+processing runs in priority order. The order below is the chain
+order. Numbers 5 and 7 name no live arm.
+
+| Priority | Condition | Action |
+|---|---|---|
+| 1 | decode block or unblock | Update `stalls[tid].decode` |
+| 2 | commit squash | Cleanup and remove non-ROB instructions |
+| 3 | trap pending | Set `TrapPending` |
+| 3a | trap cleared, no live squash transient | Set `Running` |
+| 4 | Decode squash, not already squashing | Cleanup and remove younger instructions |
+| 6 | `Squashing` | Set `Running`, clear `delayedCommit` |
+| 8 | `Idle` and a presentation stands | Set `Running` |
+
+Priority 3a needs a fetch-eligible thread. The thread must tick to
+take the transition. Priority 6 reads the committed status. The
+`Squashing` transient survives one edge. A same-cycle commit
+squash wins over priority 6. A live transient defers `TrapPending`.
+Priority 8 reads the cursor presentation. The presentation is the
+only availability signal Fetch sees.
+
+Cleanup un-seats the assembly pointer. Cleanup un-seals the fault
+seal. Cleanup clears `macroop`. Cleanup resets the pre-decoder.
+Cleanup sets `Squashing`. Cleanup flushes the fetch queue.
+Cleanup sets `delayedCommit`. Cleanup forces both stages to `E`.
+Every stage field clears with the stage. Bytes, window, fault,
+and stamp all clear. Cleanup cancels the deferred fault. Cleanup
+destroys the ledger chain of §4.2. Cleanup raises the cursor
+re-arm. The re-arm is a standing request.
+
+Cleanup stores no corrected PC. Cleanup allocates no ledger
+entry. The requester asks in a later cycle. A squash is
+whole-thread. Fetch carries no squash position. No head copy
+needs clearing. Fetch holds no head copy.
+
+Only a squash forces a stage to `E` directly. Every other empty
+stage comes through the used mark. A squash is the only event
+that destroys fetch-side bytes. No residue survives a squash. No
+store event destroys fetch-side bytes.
+
+### 4.11 Fault and fault seal
+
+A translation fault arrives with the window response. The fault
+stands in the ledger entry. The fill moves the fault with the
+stamp. The walk reaches the fault at the pointer position. Fetch
+embeds the fault in a fault instruction. The instruction flows to
+Commit. Commit handles the trap.
+
+A synchronous fetch fault is an exit. Surfacing a fault seals the
+thread. Delivering a held fault seals the thread. Assembly runs
+never while sealed. Only a squash un-seals. Reset also un-seals.
+The successor behind a fault is unreachable. That successor often
+carries the same fault. Assembly on it would emit fault after
+fault. Each fault would be younger than the parked fault. A
+synchronous exception permits no such stream.
+
+The seal is separate state. The seal is not `TrapPending`.
+Priority 3a releases `TrapPending` in one cycle. A status cannot
+hold assembly across the trap wait. The seal holds until the trap
+squash arrives. Sealed cycles count in `fetch_fault_seal_cycles`.
+The count want is not 0. The count states a fault consequence.
+The count separates a fault wait from a deadlock.
+
+Delivery of a held fault runs under the seal. The seal blocks no
+delivery. A blocked delivery would hide the awaited fault. The
+requester also runs under the seal. A sealed thread still
+prefetches. Stage motion runs under the seal. Only assembly
+stops.
+
+Surfacing marks the stage used. A full fetch queue parks the
+fault. `delayedCommit` parks the fault. Parking stops the cycle
+walk. Parking seals nothing. Parking sets no `TrapPending`.
+Surfacing builds the fault instruction. Surfacing sets
+`TrapPending`. Surfacing seals the assembly. Surfacing stops the
+cycle walk.
+
+A parked fault delivers when conditions clear. The queue must
+have room. `delayedCommit` must be clear. Delivery runs before
+the walk. Delivery builds the fault instruction. Delivery clears
+the parked fault. Delivery seals the assembly. Delivery sets no
+`TrapPending` status. The seal alone blocks assembly.
+
+A surfaced fault takes the full stage stamp. A parked fault takes
+the delivery-time `AB0` stamp. The delivery stage can differ from
+the parking stage. A parked fault forces terminal-ness inert. Its
+`term_kind` is `NO_TERMINAL`. Its slot is inert. A fault invents
+no taken pair. A fault is a trap, not a redirect.
+
+The fault address identity is the window base. The surfaced fault
+stamps `FaultInfo.fault_addr`. The value is `max(inst_pc,
+window_base)`. The value is the faulting access address. The value
+reaches `mtval` or `stval`. A straddle fault keeps the window
+base. The base is the tail parcel address.
+
+A fault is a property of the faulted window. A faulted line gives
+two faulted windows. The trap fires at the first reached window.
+No stitch decides the trap cause. The misaligned fault of §4.7 is
+a surfaced fault. The seal law covers it alike.
+
+### 4.12 Thread selection and interrupt
+
+`RoundRobin` is the only selection policy. The order is fixed list
+order. Each thread gets one turn in a cycle. No rotation carries
+across cycles. The priority index resets each selection.
+`IQCount` is no live policy. `LSQCount` is no live policy. The
+`iewInfo` inputs serve no live selection. Fetch consumes neither
+occupancy input.
+
+Tick eligibility names the ticked threads. `Running` is eligible.
+`IcacheAccessComplete` is eligible. `Idle` is eligible.
+`Squashing` is eligible. `TrapPending` is eligible. Eligibility
+is not walk selection. A ticked thread assembles under §4.5 only.
+
+`Squashing` eligibility lets the transient exit. Exclusion would
+deadlock the thread. `TrapPending` eligibility lets priority 3a
+fire. Exclusion would strand the thread. `Idle` eligibility lets
+the presentation arm fire. An un-ticked thread sees no
+presentation.
+
+Walk selection scans eligible threads in list order. The first
+thread with a usable stage assembles. No usable stage means no
+assembly. The cycle is a stall, not a wait state. `fetchWidth` is
+one budget across threads. The instruction sum never passes the
+budget.
+
+An interrupt pending with no `delayedCommit` stalls Fetch. Commit
+handles the interrupt. `bc_clear_interrupt` resumes Fetch.
+`delayedCommit` defers interrupt handling. Micro-op sequences
+finish first.
+
+### 4.13 Status machine
+
+| State | Encoding | Meaning |
+|---|---|---|
+| `Running` | 0 | Normal assembly from `AB0` |
+| `Idle` | 1 | No work, waits for a presentation |
+| `Squashing` | 2 | Cleanup done, exits next cycle |
+| `TrapPending` | 5 | Fault or trap waits for Commit |
+| `QuiescePending` | 6 | Quiesce waits for wake |
+| `IcacheAccessComplete` | 10 | Head bytes delivered, transient |
+
+`IcacheAccessComplete` means head delivery. A non-head response
+reaches no such state. The state resolves to `Running` at the
+next edge. The walk falls through in the same cycle. Reset gives
+`Idle`, not `Running`. Activation is a separate transition.
+
+| Current | Condition | Next | Action |
+|---|---|---|---|
+| `Running` | `AB0` empty or unstamped | `Running` | No status write |
+| `Running` | Fault seal stands | `Running` | Count the sealed cycle |
+| `Running` | Requester grants | `Running` | One cache request |
+| `Running` | Head response arrives | `IcacheAccessComplete` | Mark the head entry |
+| `Running` | Fault surfaces | `TrapPending` | Build fault, seal assembly |
+| `Running` | Commit or Decode squash | `Squashing` | Run cleanup |
+| `Running` | Quiesce instruction | `QuiescePending` | Halt fetch |
+| `IcacheAccessComplete` | Next cycle edge | `Running` | Fall through to walk |
+| `Squashing` | Next cycle, no new squash | `Running` | Clear `delayedCommit` |
+| `Idle` | Presentation stands | `Running` | Start assembly path |
+| `Idle` | `clearStates(tid)` | `Idle` | Partial reset only |
+| `TrapPending` | Commit squash | `Squashing` | Squash wins |
+| `TrapPending` | Trap cleared, no transient | `Running` | Seal stands unchanged |
+| `QuiescePending` | `wakeFromQuiesce(tid)` | `Running` | Wake the thread |
+| Any | `bc_trap_pending[tid]` | `TrapPending` | Defer under live transient |
+
+A parked fault seals with no status change. The table row for a
+surfaced fault sets `TrapPending`. A `TrapPending` exit clears no
+seal. The seal and the status are separate state.
+
+`Active` means one thread is `Running`. `Squashing` also counts
+active. `IcacheAccessComplete` also counts active. `TrapPending`
+also counts active. `Inactive` means every thread is `Idle`.
+`QuiescePending` also counts inactive. A `TrapPending` thread must
+tick. The tick lets priority 3a fire.
+
+### 4.14 Reset
+
+| State | Reset value |
+|---|---|
+| `fetchStatus[tid]` at `reset_stage` | `Idle` |
+| `fetchStatus[tid]` at `clear_states` | Untouched |
+| Assembly pointer at `reset_stage` | Un-seated |
+| Assembly pointer at `clear_states` | Untouched |
+| Fault seal | Unsealed |
+| `fetchBufPC[0..1]` | 0 |
+| `fetchBufValid[0..1]` | `E` and `E` |
+| `abUsed[0..1]` | False |
+| `macroop[tid]` | Null |
+| `delayedCommit[tid]` | False |
+| `stalls[tid].decode` | False |
+| `fault_pending_valid[tid]` | False |
+| Fetch queue | Empty |
+| Ledger | Empty |
+| `instSeqNum` | 1 |
+| `interruptPending` | False |
+
+`clearStates(tid)` is a partial reset. The act clears stages and
+ledger. The act leaves status untouched. The act leaves the
+pointer untouched. The next fill re-seats the pointer. `Running`
+comes from the presentation arm. `Running` comes from a wake.
+No stored start PC resets. The arriving FT names the position.
+
+## 5. Timing and Flows
+
+One cycle runs six phases in order. Phase 1 processes backward
+signals. Phase 1 updates thread status. Phase 2 processes cache
+responses. Each response marks its entry only. Phase 3 runs the
+walk. Phase 4 runs the requester. Phase 5 runs stage motion.
+Phase 6 drains the fetch queue. The drain serves Decode selection
+in round order.
+
+Thread select and stage check take one cycle. Pre-decode, build,
+and pointer advance take one cycle. Slot motion takes the same
+cycle end. Motion is no extra pipeline stage. No buffer swap
+stands in the walk. No merge stands in the walk.
+
+A cache hit answers in 2 to 3 cycles. A cache miss answers in
+variable cycles. Other FTs proceed during a miss. The missing
+entry stays `Allocated`. Requests pipeline at one per cycle.
+Responses arrive out of order. The `txn_id` matches each response.
+An unfilled head waits for the fill. The wait is no wait state.
+The request port stands open during the wait.
+
+Commit to Fetch delay is 1 cycle. Decode to Fetch delay is 1
+cycle. IEW to Fetch delay is 1 cycle. Squash to resume takes 2
+cycles at least. One cycle processes the squash. One cycle moves
+to `Running`.
+
+A commit squash lands in the next cycle. Cleanup flushes the
+queue. Both stages force to `E`. The pointer un-seats. The seal
+clears. The following cycle assembles the redirected FT. A Decode
+correction lands in the next cycle. Cleanup runs the same way.
+BAC takes the correction on its own path. The anchor row comes
+from the causing instruction. Training follows the correction
+kind in Decode and BAC.
+
+Normal flow runs in FT order. BAC writes the FT to the FTQ. The
+cursor presents the FT. The requester allocates and stamps. The
+requester requests the window and consumes. The response marks
+its entry. The fill moves bytes and stamp. The fill pops the
+pair. The walk seats and assembles. The drain gives instructions
+to Decode.
+
+A miss flow stalls assembly only. The walk writes no status. The
+requester asks for later FTs. A free slot bounds each request. An
+outstanding transaction bounds no request. Another thread can
+assemble meanwhile. The response marks its entry. A fault-free
+head response wakes the walk. The fill stages the FT that cycle.
+The walk assembles in the next cycle.
+
+A disagreement flow raises nothing in Fetch. A control miss goes
+to Decode. Decode squashes the younger stream. Decode anchors on
+the exit row. Decode trains no predictor for a control miss. A
+target mismatch goes to Decode. A discontinuity goes to Decode.
+A match needs no owner. The FT claim left at its fill.
+
+A fault flow seals assembly. A surfaced fault builds and seals. A
+parked fault waits and then delivers. Delivery seals alike.
+Sealed cycles assemble nothing. The fault instruction flows to
+Commit. The trap squash un-seals and un-seats.
+
+The request path is one combinational chain. Cursor read, stamp
+build, and allocate stand in the chain. The cache request stands
+in the chain. The fill reads the ledger in the same cycle. The
+fill frees the head and raises the pop. Hardware staging registers
+the presentation. A one-cycle handshake credit absorbs the cycle.
+The staging is no cached head view. Fetch holds no head copy.
+
+Fill throughput is one fill in a cycle. One slow head stalls
+fills. The stall starts after both stages exhaust. Miss latency
+bounds the stall length. The stall is no deadlock. The head
+response arrives or a squash discards. Anchor walks take bounded
+cycles or parallel comparators. No walk gates a fill. No walk
+gates a request in its cycle.
+
+## 6. Prohibitions
+
+No `bacResteer` interface exists. Fetch sends BAC nothing.
+No `branchPlaceholder` operation exists. No placeholder row exists.
+No `seqnum` comparison finds a frontend entry. The BB row index
+names each entry. No `ftq_branch_taken` field exists. The FT end
+kind names how an FT ends.
+
+No cached FTQ head exists in Fetch. No head delivery port exists.
+No assembly PC exists. No fetch offset register exists. No active
+stage index exists. No merge register exists. No FT carry buffer
+exists. Bytes live in `AB0` and `AB1` only.
+
+No demand requester exists in the walk. No second request source
+exists. No coverage lookup exists in the ledger. No address
+signature test exists. No stop-and-jump exists at a terminal. No
+Fetch correction of a prediction exists. No drain-stall flag
+exists. `StallFlags` carries `decode` only.
+
+No wait state parks a thread for the FTQ. No wait state parks a
+thread for translation. No wait state parks a thread for a cache
+response. A stalled cycle writes no status. No `k_cnt` field
+exists on the instruction. No line-shaped path exists in Fetch.

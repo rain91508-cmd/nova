@@ -17,23 +17,14 @@ every cross-set reference.
 | set name | level | folder | reference prefix | contents |
 |---|---|---|---|---|
 | Top | top | `docs/spec/top/` | `Top` | Empty (placeholder only). No top-level spec exists yet; the O3 Execution parent spec named by block specs is not in this repo. |
-| Block | block | `docs/spec/block/` | `Block` | 19 files: the LSQv2 block spec, its sub-block specs, the DTLBProbe sub-block spec, the testbench-injection spec, the Frontend parent spec, the BACv2 spec, and the FTQ spec. Sub-block specs live in this folder. Cross-references in the set use the form `Block §<section>` for the LSQv2 block spec, `Frontend §<section>` for the Frontend parent, `BACv2 §<section>` and `FTQ §<section>` for those specs, and the sub-block name (for example `PSQ §<section>`, `Parent §<section>`) within the set. |
+| Block | block | `docs/spec/block/` | `Block` | 26 files: the LSQv2 block spec, its sub-block specs, the DTLBProbe sub-block spec, the testbench-injection spec, the Frontend parent spec, the BACv2 spec, the BPredUnitv2 spec with its BTBv2, CPredv2, TAGEv2, RAS, and IndirectPred sub-block specs, the FTQ spec, and the Fetch spec. Sub-block specs live in this folder. Cross-references in the set use the form `Block §<section>` for the LSQv2 block spec, `Frontend §<section>` for the Frontend parent, `BACv2 §<section>`, `BPredUnitv2 §<section>`, `BTBv2 §<section>`, `CPredv2 §<section>`, `TAGEv2 §<section>`, `RAS §<section>`, `IndirectPred §<section>`, `FTQ §<section>`, and `Fetch §<section>` for those specs, and the sub-block name (for example `PSQ §<section>`, `Parent §<section>`) within the set. |
 | SubBlock | subblock | `docs/spec/subblock/` | `SubBlock` | Empty (placeholder only). Sub-block specs currently live in the Block set folder; no file has moved here yet. |
 
 ## Planned Block files
 
-These files are planned. They are not in the set yet. Each planned
-name is its reference prefix when the file lands.
-
-| planned file | reference prefix | parent |
-|---|---|---|
-| `BPredUnitv2_Block_Spec.md` | `BPredUnitv2` | Frontend |
-| `BTBv2_SubBlock_Spec.md` | `BTBv2` | BPredUnitv2 |
-| `CPredv2_SubBlock_Spec.md` | `CPredv2` | BPredUnitv2 |
-| `TAGEv2_SubBlock_Spec.md` | `TAGEv2` | BPredUnitv2 |
-| `RAS_SubBlock_Spec.md` | `RAS` | BPredUnitv2 |
-| `IndirectPred_SubBlock_Spec.md` | `IndirectPred` | BPredUnitv2 |
-| `Fetch_Block_Spec.md` | `Fetch` | Frontend |
+No planned Block files stand open. The Frontend child specs are
+in the set. Decode and ICache are neighbours. Neither is a
+planned file in this registry yet.
 
 ## Pointers
 

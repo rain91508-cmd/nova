@@ -487,10 +487,10 @@ A `hist_full` response rejects the prediction. A reject has no side
 effect. §6.1 states the reject protocol. BPredUnitv2 owns the
 predict response fields.
 
-The update request is `update_req{valid, tid, bb_idx}`. Train fields can
-ride the request in commit mode. Readiness means a train entry is free
-in commit mode. Readiness is true outside commit mode. §5.6
-states the commit trigger rule.
+The update request is `update_req{valid, tid, bb_idx}`. The request
+releases the row only. The request trains nothing and installs
+nothing. §5.6 states the commit trigger rule. BPredUnitv2 states the
+resolve training rule.
 
 The squash request carries type, thread, and row index. The request
 carries `pc`, `target`, and `taken`. The request carries `br_type` and
@@ -1049,11 +1049,11 @@ No flush scheduler exists.
 ### 5.6 Commit update trigger
 
 P2 sends `update_req` for each retiring event. The request carries the
-retiring row index. BPredUnitv2 owns the release decision. BPredUnitv2
-owns train-mode event handling. BACv2 keeps no release walk state.
+retiring row index. BPredUnitv2 owns the release decision. The event
+releases only. BACv2 keeps no release walk state.
 
-`bc_commit_bb_idx` names the retiring row. Train fields can ride the
-event in commit mode. §3.4 states the request form.
+`bc_commit_bb_idx` names the retiring row. §3.4 states the request
+form.
 
 BACv2 checks readiness before the call. A refused update loses the
 release event. The commit event lasts one cycle. A refusal therefore

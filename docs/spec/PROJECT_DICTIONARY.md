@@ -2,7 +2,7 @@
 
 This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-The dictionary is complete for the LSQv2 set, the Frontend parent spec, the BACv2 spec, and the FTQ spec. The other Frontend child specs are not yet in the set. Their terms stand in the frontend section below. A new term is added here when a spec first uses it.
+The dictionary is complete for the LSQv2 set and the Frontend set. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -185,9 +185,8 @@ The dictionary is complete for the LSQv2 set, the Frontend parent spec, the BACv
 
 ## Frontend terms
 
-These terms serve the Frontend parent spec. They also serve the
-planned child specs of the frontend set. Each home names the spec
-that owns the mechanism. A planned home is not yet in the set.
+These terms serve the Frontend parent spec and its child specs.
+Each home names the spec that owns the mechanism.
 
 | Term | Part of speech | Meaning | Home |
 |---|---|---|---|
@@ -229,7 +228,7 @@ that owns the mechanism. A planned home is not yet in the set.
 | live row | noun | A BB row that no squash or release has freed yet. | BACv2 |
 | resolve | noun | The event that reports the true outcome of one branch. The event is not LSQv2 verdict resolution. | BACv2 |
 | fall-through FT | noun | An FT with no member. Fetch continues at the FT end. | BACv2 |
-| straddle | verb | For one member to cross a window edge. One window owns the member. | BACv2 |
+| straddle | verb | For one member to cross a window edge. One window owns the member. The noun use names that crossing. | BACv2 |
 | control miss | noun | A taken exit that is not a control instruction. | Fetch |
 | filtered | adjective | Describing a training presentation that a filter drops by class. | BACv2 |
 | stale | adjective | Describing a training presentation for a row that is no longer live. | BACv2 |
@@ -247,11 +246,50 @@ that owns the mechanism. A planned home is not yet in the set.
 | stamp | noun | The FT facts latched at request. The facts travel to assembly. | Fetch |
 | ledger | noun | The Fetch queue of requested FTs. | Fetch |
 | assemble stage | noun | The Fetch stage that holds filled bytes and stamp. | Fetch |
+| provider | noun | The longest matching tagged table for one branch. The base table is the provider of last resort. | TAGEv2 |
+| alternate | noun | The next-longest matching tagged table after the provider. The base table can be the alternate. | TAGEv2 |
+| useful bit | noun | The per-entry 2-bit field that gates allocation candidacy in a tagged table. | TAGEv2 |
+| tagged table | noun | A counter table that a branch reaches by tag match. | TAGEv2 |
+| base table | noun | The untagged counter table that a branch reaches by PC index. | TAGEv2 |
+| path history | noun | The raw branch-key history. Table folds derive from the path history. | TAGEv2 |
+| snapshot | noun | The per-slot provider, alternate, and saturation record of one lookup stage. | TAGEv2 |
+| saturation bitmap | noun | The row bitmap of strict saturation for each member of one BB. | BPredUnitv2 |
+| saturation filter | noun | The withholding of one training write. The decision precedes table addressing. | BPredUnitv2 |
+| install admission | noun | The class-only condition set that gates one BTB install at resolve. | BPredUnitv2 |
+| agreement | noun | A stored record that matches the resolved target, class, and flags. | BTBv2 |
+| target pool | noun | The per-set shared target-address slots. Index 0 is the reserved null slot. | BTBv2 |
+| slot consumer | noun | A branch class that holds one target-pool slot. | BTBv2 |
+| occurrence | noun | One training write event that a bank train buffer retains. | CPredv2 |
+| buffer merge | noun | A counter read that composes the array value with buffered occurrences. | CPredv2 |
+| read-first | adjective | Describing a same-cycle read that a shared port serves before the write. | CPredv2 |
+| refill | noun | An L2-to-L1 window or counter repair write. The write is not a Fetch fill. | BPredUnitv2 |
+| terminal triple | noun | The terminal index, end PC, and predicted target that finalize compares. | BPredUnitv2 |
+| abstention | noun | An empty-L2 finalize that adopts the stage-1 triple. No compare or retry follows. | BPredUnitv2 |
+| in-flight window | noun | An accepted window that multi-cycle transport has not finalized yet. | BPredUnitv2 |
+| front view | noun | The committed history view in predictor transport. | BPredUnitv2 |
+| lookahead view | noun | The speculative history view in predictor transport. | BPredUnitv2 |
+| bulk squash | noun | A type-0 squash that truncates younger rows without history repair. | BPredUnitv2 |
+| gshare | noun | The conditional counter engine that folds history into the index. | CPredv2 |
+| bimodal | noun | The conditional counter engine that indexes by address only. | CPredv2 |
+| window read | noun | One read of all granule counters or records in one window. | BTBv2 |
+| assembly pointer | noun | The Fetch pointer that names the next byte span for assembly. | Fetch |
+| fault seal | noun | The Fetch state that seals delivery after a fault. The seal is not a trap-pending state. | Fetch |
+| pre-decode | noun | The Fetch examination of instruction boundaries before Decode. | Fetch |
+| fetch queue | noun | The Fetch queue of assembled instruction groups for Decode. | Fetch |
+| exit instruction | noun | The instruction at the exit slot of one FT. | Fetch |
+| presentation | noun | One offered transfer form at a block boundary. The receiver decides acceptance. | Fetch |
+| look-ahead | noun | The Fetch examination of bytes past the current window. | Fetch |
+| seat | verb | For a pointer or cursor to name its own entry. The sense matches the FTQ seat states. | Fetch |
+| translate | verb | For a pointer to move to the successor entry or granule. | Fetch |
+| un-seat | verb | For a pointer or cursor to stop naming its own entry. | Fetch |
+| used mark | noun | The mark that records that one slot or entry has a consumer. | Fetch |
+| DynInst | noun | The dynamic instruction record that Fetch presents to Decode. | Fetch |
 
 The verb squash keeps its registered meaning in the main table.
 A frontend squash cancels a fetch target range and all younger work.
-The noun bank keeps its registered load-queue meaning.
-No frontend spec uses bank for a predictor structure.
+The noun bank keeps its registered load-queue meaning in the main table.
+In the frontend, a bank is an array partition with its own ports and buffers.
+A frontend bank owns whole sets or rows. The CPredv2 spec is the home.
 The verb commit keeps its registered meaning in the main table.
 A BB row frees at the commit of its BB end.
 The noun head keeps its registered load-queue meaning in the main table.
@@ -280,7 +318,7 @@ Each entry gives the name and the prohibition home.
 | `C_DR`, `C_BC`, `C_NK`, `C_WF`, `C_MF` | Block §1; LRQ §5 |
 | `MSHR` | Block §1; LoadUnit §5 |
 | `WPU` | Block §1; LoadUnit §5 |
-| `bacResteer` | Frontend §5; BACv2 §9; FTQ §6 |
-| `branchPlaceholder` | Frontend §5; BACv2 §9; FTQ §6 |
-| `seqnum` | Frontend §5; BACv2 §9; FTQ §6 |
-| `ftq_branch_taken` | Frontend §5; BACv2 §9; FTQ §6 |
+| `bacResteer` | Frontend §5; BACv2 §9; FTQ §6; BPredUnitv2, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred, Fetch prohibitions |
+| `branchPlaceholder` | Frontend §5; BACv2 §9; FTQ §6; BPredUnitv2, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred, Fetch prohibitions |
+| `seqnum` | Frontend §5; BACv2 §9; FTQ §6; BPredUnitv2, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred, Fetch prohibitions |
+| `ftq_branch_taken` | Frontend §5; BACv2 §9; FTQ §6; BPredUnitv2, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred, Fetch prohibitions |

@@ -59,12 +59,12 @@ re-derivation.
 Migration items are separate from the parity counts above. The
 parity total stays 125 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
-Three migration slices remain open. M1 and M2 stand landed, pending owner review.
+One migration slice remains open. M1 to M4 stand landed, pending owner review.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|
 | M1 | B | landed-pending-review | landing_2026-12-27-spec-migration-m1-m2.md | BACv2 spec | BAC child spec from the live v2 source |
 | M2 | B | landed-pending-review | landing_2026-12-27-spec-migration-m1-m2.md | FTQ spec | FTQ base with the v2 delta folded in |
-| M3 | B | open | none | BPredUnitv2 and sub-blocks | BPU core, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred |
-| M4 | B | open | none | Fetch spec | Fetch base with the v2 delta folded in |
+| M3 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | BPredUnitv2 and sub-blocks | BPU core, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred |
+| M4 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | Fetch spec | Fetch base with the v2 delta folded in |
 | M5 | B | open | none | Closure audit | Reference, dictionary, and queue cross-checks |
