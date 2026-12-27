@@ -50,7 +50,7 @@ BTB target slot serves an indirect branch.
 ## 2. Parameters and Configuration
 
 Frontend §2 gives the shared frontend parameters. Each default below
-is the source default. Each range below is the configuration space.
+is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -75,8 +75,8 @@ lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
 | Queries | empty and head state | Drain and debug checks |
 
 Lookup returns a hit flag. A hit returns the target address. Lookup
-returns the allocated checkpoint index. A miss gives no target.
-BPredUnitv2 then demotes or falls through (BPredUnitv2 §3).
+returns the allocated checkpoint index. A miss gives no target. The producer demotes that terminal
+(BACv2 §6.1).
 
 Speculative update carries predicted direction. The update carries
 predicted target and branch class. Correct carries actual direction.

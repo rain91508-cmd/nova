@@ -53,7 +53,7 @@ slot serves a return.
 ## 2. Parameters and Configuration
 
 Frontend §2 gives the shared frontend parameters. Each default below
-is the source default. Each range below is the configuration space.
+is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -77,8 +77,8 @@ lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
 
 Push returns the allocated checkpoint index. Pop returns the target
 address. Pop returns an empty flag. Pop returns the allocated
-checkpoint index. An empty pop gives no target. BPredUnitv2 then
-demotes or falls through (BPredUnitv2 §3).
+checkpoint index. An empty pop gives no target. The producer demotes that terminal
+(BACv2 §6.1).
 
 Commit releases one checkpoint. Squash restores checkpoint state.
 Squash truncates strictly younger checkpoints. Queries report list

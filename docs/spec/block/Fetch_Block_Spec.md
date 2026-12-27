@@ -69,7 +69,7 @@ All frontend work uses architectural names only (Frontend §0).
 
 ## 2. Parameters and Configuration
 
-Each default is the source default. Shared frontend parameters
+Each default is the parity default. Shared frontend parameters
 stand in Frontend §2. `maxFTPerCycle` is 1 (Frontend §2). No
 configuration requests more than one FT in a cycle for one thread.
 
@@ -198,8 +198,8 @@ the completing FT. The row is the row of the requested generation.
 A re-formed range keeps the requested row. Fetch notices no
 re-form.
 
-The sequence number counter starts at 1. The build carries 0 as a
-placeholder. The drain assigns the number. `fd_inst_fetch_tick`
+The sequence number counter starts at 1. The build carries 0 before
+the drain assigns a number. The drain assigns the number. `fd_inst_fetch_tick`
 carries 0 through Decode unchanged. The field is no timestamp.
 
 ### 3.4 Instruction-cache port
@@ -304,7 +304,7 @@ A terminal-less FT is a different case. Its boundary is the window
 edge. Its `term_slot` is the last window granule. An all-not-taken
 ending FT carries `is_branch` 1. Its `pred_target` is 0. Its
 `term_kind` is `NO_TERMINAL`. The next FT is the fall-through path.
-`is_branch` means a BTB record hit in the window. `is_branch` is
+`is_branch` means the FT ends the BB (FTQ §4.1). `is_branch` is
 not terminal-ness.
 
 A stage stored state is `E` or `V`. `E` holds no valid

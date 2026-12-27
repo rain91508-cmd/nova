@@ -56,7 +56,7 @@ one assemble-stage fill. The fill is the only pop producer.
 
 ## 2. Parameters and Configuration
 
-Each default is the source default. Each range is the configuration
+Each default is the parity default. Each range is the configuration
 space. Shared frontend parameters stand in Frontend §2.
 
 | Parameter | Default | Range | Meaning |

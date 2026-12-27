@@ -53,7 +53,7 @@ conform to one port surface. No training mode configuration exists.
 ## 2. Parameters and Configuration
 
 Frontend §2 gives the shared frontend parameters. Each default below
-is the source default. Each range below is the configuration space.
+is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|

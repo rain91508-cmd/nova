@@ -20,7 +20,7 @@ BB row. One BB row has one checkpoint. All branches of one BB share
 one history image.
 
 BAC makes FTs ahead of Fetch. The FTQ holds FTs in program order.
-Fetch consumes FTs from the FTQ head. Decode gives instructions to
+Fetch takes FTs by FTQ peek presentation (FTQ §3.2). Decode gives instructions to
 Rename in program order.
 
 A squash cancels an FT range and all younger work. A redirect
@@ -45,7 +45,7 @@ from Fetch.
 ## 2. Parameters and Configuration
 
 The parameters below are the shared frontend parameters. Each
-default is the source default. Each range is the configuration
+default is the parity default. Each range is the configuration
 space. A child spec owns its local parameters.
 
 | Parameter | Default | Meaning |
@@ -94,7 +94,7 @@ spec. The instruction cache is a neighbour spec.
 ### 4.1 Prediction and fetch
 
 BAC asks BPredUnitv2 for a prediction. BAC makes one FT from the
-prediction. BAC writes the FT to the FTQ. Fetch reads the FTQ head.
+prediction. BAC writes the FT to the FTQ. Fetch peeks at the FTQ head entry.
 Fetch fetches the bytes of the FT. Fetch gives instructions to
 Decode.
 

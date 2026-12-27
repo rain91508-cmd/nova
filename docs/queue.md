@@ -59,7 +59,12 @@ re-derivation.
 Migration items are separate from the parity counts above. The
 parity total stays 125 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
-One migration slice remains open. M1 to M4 stand landed, pending owner review.
+M5 closure audit stands landed as partial. Residue splits into
+M6 (fact-once conform batch) and M7 (owner decisions). M1 to M4
+close only when M6 and M7 close.
+A1 count note: the 22 moved issues enumerate 23 legs. The F42 knob
+leg already stood in Category B batch B1. The leg is not a new move.
+Totals hold at 125 open, 14 Category A, 111 Category B.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|
@@ -67,4 +72,6 @@ One migration slice remains open. M1 to M4 stand landed, pending owner review.
 | M2 | B | landed-pending-review | landing_2026-12-27-spec-migration-m1-m2.md | FTQ spec | FTQ base with the v2 delta folded in |
 | M3 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | BPredUnitv2 and sub-blocks | BPU core, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred |
 | M4 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | Fetch spec | Fetch base with the v2 delta folded in |
-| M5 | B | open | none | Closure audit | Reference, dictionary, and queue cross-checks |
+| M5 | B | landed-partial | audit_2026-12-27-spec-migration-frontend-closure.md | Closure audit | Reference, dictionary, and queue cross-checks. Verdict partial. Residue in M6 and M7 |
+| M6 | B | open | none | Fact-once conform batch | Prohibition boilerplate, concept restatements, interface tables, parameter tables, identifier-form references, dual BAC/BTB/TAGE naming |
+| M7 | A | open | none | Spec decisions from closure audit | BTB capacity meaning, history depth 64 vs 32, update_req payload, multi-cycle BTB read ownership, CPred table size, IndirectPred geometry, row index width, thread scope of maxFTPerCycle, exit-test form |

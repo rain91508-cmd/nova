@@ -158,9 +158,9 @@ shared release flow.
 
 BPredUnitv2 owns the release walk and its rate bound.
 
-No end-of-BB discriminator exists. No ROB entry bit names a BB end for
-release. No commit interface bit names a BB end. No predictor update bit
-names a BB end. No fetch mark names a BB end.
+No end-of-BB discriminator exists beyond `ftq_is_branch` and its
+stamp form. No ROB entry bit names a BB end for release. No commit
+interface bit names a BB end. No predictor update bit names a BB end.
 
 No commit mark names a BB end. No mispredict mark names a BB end.
 Release uses row index disagreement only.
@@ -212,7 +212,7 @@ from Fetch. Frontend §1 states the frontend boundary.
 ## 2. Parameters and Configuration
 
 Frontend §2 gives the shared frontend parameters. Each default below is
-the source default. Each range below is the configuration space. This
+the parity default. Each range below is the configuration space. This
 section gives the BACv2 local parameters. BPredUnitv2 owns predictor
 geometry and transport parameters.
 
@@ -1430,7 +1430,7 @@ The BB row index names each entry. No `ftq_branch_taken` field exists.
 The FT end kind names how an FT ends. Frontend §5 states the same
 prohibitions.
 
-No end-of-BB bit exists. No `k_cnt` field exists on a BACv2 port. No
+No end-of-BB bit exists beyond `ftq_is_branch`. No `k_cnt` field exists on a BACv2 port. No
 `bc_k_cnt` field exists. No `bc_is_call` field exists. No
 `ftq_slot_size` field exists.
 

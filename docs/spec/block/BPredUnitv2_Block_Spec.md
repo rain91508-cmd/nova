@@ -92,7 +92,7 @@ BTB record predicts not taken.
 ## 2. Parameters and Configuration
 
 Frontend §2 gives the shared frontend parameters. Each default below
-is the source default. Each range below is the configuration space.
+is the parity default. Each range below is the configuration space.
 A sub-block spec owns its local geometry.
 
 | Parameter | Default | Meaning |
@@ -171,8 +171,7 @@ activation cycle.
 | `IndirectCond` | none | lookup | no | no |
 | `IndirectUncond` | none | lookup | no | no |
 
-An all-not-taken member set ends at its last leading member. That
-member is conditional. No RAS or IndirectPred allocation occurs for
+An all-not-taken member set ends at the window edge (BACv2 §6.1). No RAS or IndirectPred allocation occurs for
 that BB end. A corrective allocates independently (§6.4). The
 corrective allocation follows the truncation. The new checkpoint
 lands after the anchor checkpoint.
@@ -508,7 +507,7 @@ FT is never an ending FT.
 Member keys derive from record offsets. The key formula is
 `window_base + 2*offset`. The slot address is the counter key. The
 slot address is the BTB index address. `inst_size` takes no part in
-key derivation. No branch start address forms in this block.
+key derivation. No branch start address forms for record key derivation.
 
 CPredv2 batch lookup reads all member counters. The read uses the
 history image of the BB. CPredv2 §3.1 states the lookup. Always-taken
@@ -519,9 +518,8 @@ The terminal target comes from the provider order (§3). A call pushes
 the return address on RAS. The return address is `key + 2`. The row
 records the RAS checkpoint index. A return pops RAS. A nonempty RAS
 gives the target. An indirect terminal looks up IndirectPred. A hit
-gives the target. Other terminals take the record target. A taken
-terminal always has a provider. Fall-through is impossible for a
-taken terminal.
+gives the target. Other terminals take the record target. A taken terminal with no
+target demotes (BACv2 §6.1).
 
 History pushes follow terminal selection. Conditional records up to
 the terminal push in order. Each push carries its predicted

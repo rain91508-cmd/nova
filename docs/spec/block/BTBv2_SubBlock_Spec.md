@@ -60,7 +60,7 @@ is `L1 ⊆ L2`.
 ## 2. Parameters and Configuration
 
 Frontend §2 gives the shared frontend parameters. Each default below
-is the source default. Each range below is the configuration space.
+is the parity default. Each range below is the configuration space.
 BPredUnitv2 §2 gives shared predictor parameters.
 
 | Parameter | Default | Meaning |
@@ -115,7 +115,7 @@ raw and unfiltered. BACv2 filters records for the FT.
 | `inst_size` | 1 | Size code, 0 is 2 bytes, 1 is 4 bytes |
 
 The size code is one convention everywhere. Every key path consumes
-the code directly. No raw byte size alternative exists. Address
+the code directly. No raw byte size alternative exists on a key path. Address
 length conversion uses one helper. The FT end needs no size value.
 The end is `l2b + 2` for both sizes.
 
