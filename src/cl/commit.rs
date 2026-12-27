@@ -63,6 +63,7 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
     int_pending: [bool; NT],
     int_cause: [u8; NT],
     sq_after_seqnum: [u64; NT],
+    active_squash_seqnum: [u64; NT],
     sq_after_pc: [u64; NT],
     sq_after_rob_idx: [usize; NT],
     sq_after_alloc_no: [i64; NT],
@@ -387,6 +388,8 @@ pub struct CommitCL<
     // SquashAfter (serialize_after) Phase 1 -> Phase 2 latches.
     #[state(default = [0; NT])]
     state_sq_after_seqnum: [u64; NT],
+    #[state(default = [!0u64; NT])]
+    state_active_squash_seqnum: [u64; NT],
     #[state(default = [0; NT])]
     state_sq_after_pc: [u64; NT],
     #[state(default = [0; NT])]
@@ -511,6 +514,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         let mut int_pending = self.state_int_pending;
         let mut int_cause = self.state_int_cause;
         let mut sq_seq = self.state_sq_after_seqnum;
+        let mut active_sq_seq = self.state_active_squash_seqnum;
         let mut sq_pc = self.state_sq_after_pc;
         let mut sq_ridx = self.state_sq_after_rob_idx;
         let mut sq_ano = self.state_sq_after_alloc_no;
@@ -579,6 +583,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     }
                     pc[tid] = trap_pc[tid];
                     status[tid] = COMMIT_STATUS_ROB_SQUASHING;
+                    active_sq_seq[tid] = 0;
                     out.trap_squash[tid] = true;
                     out.rename_squash[tid] = true;
                     out.fetch_squash[tid] = true;
@@ -623,6 +628,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 }
                 pc[tid] = sq_pc[tid];
                 status[tid] = COMMIT_STATUS_ROB_SQUASHING;
+                active_sq_seq[tid] = sq_seq[tid];
                 out.trap_squash[tid] = true;
                 out.rename_squash[tid] = true;
                 out.fetch_squash[tid] = true;
@@ -649,6 +655,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     if head_resp.done_squashing_per_thread[tid] {
                         status[tid] = COMMIT_STATUS_RUNNING;
                         out.rob_squashing[tid] = false;
+                        active_sq_seq[tid] = !0u64;
                     }
                 }
                 // D1: Check ADR-0057 per-source IEW squash slots (branch vs. LSQ; older wins).
@@ -673,8 +680,14 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         } else {
                             pure::empty_rob_find_resp()
                         };
-                        if fresp.found && fresp.inst.seqnum == lsq.seqnum && fresp.inst.status != 2 {
-                            let inc = lsq.include_anchor;
+                        let inc = lsq.include_anchor;
+                        let cand_bnd = if inc {
+                            lsq.seqnum.wrapping_sub(1)
+                        } else {
+                            lsq.seqnum
+                        };
+                        let older_ok = !was_squashing || cand_bnd < active_sq_seq[tid];
+                        if older_ok && fresp.found && fresp.inst.seqnum == lsq.seqnum && fresp.inst.status != 2 {
                             if self.rob_squash.rdy() {
                                 let _ = self.rob_squash.call(ROBSquashReq {
                                     tid,
@@ -689,6 +702,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             }
                             pc[tid] = lsq.next_pc;
                             status[tid] = COMMIT_STATUS_ROB_SQUASHING;
+                            active_sq_seq[tid] = cand_bnd;
                             out.rename_squash[tid] = true;
                             out.fetch_squash[tid] = true;
                             out.decode_squash[tid] = true;
@@ -729,7 +743,8 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         } else {
                             pure::empty_rob_find_resp()
                         };
-                        if fresp.found && fresp.inst.seqnum == br.seqnum && fresp.inst.status != 2 {
+                        let older_ok = !was_squashing || br.seqnum < active_sq_seq[tid];
+                        if older_ok && fresp.found && fresp.inst.seqnum == br.seqnum && fresp.inst.status != 2 {
                             if self.rob_squash.rdy() {
                                 let _ = self.rob_squash.call(ROBSquashReq {
                                     tid,
@@ -741,6 +756,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             }
                             pc[tid] = br.next_pc;
                             status[tid] = COMMIT_STATUS_ROB_SQUASHING;
+                            active_sq_seq[tid] = br.seqnum;
                             out.rename_squash[tid] = true;
                             out.fetch_squash[tid] = true;
                             out.decode_squash[tid] = true;
@@ -1116,6 +1132,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             int_pending,
             int_cause,
             sq_after_seqnum: sq_seq,
+            active_squash_seqnum: active_sq_seq,
             sq_after_pc: sq_pc,
             sq_after_rob_idx: sq_ridx,
             sq_after_alloc_no: sq_ano,
@@ -1147,6 +1164,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             self.state_int_pending = d.int_pending;
             self.state_int_cause = d.int_cause;
             self.state_sq_after_seqnum = d.sq_after_seqnum;
+            self.state_active_squash_seqnum = d.active_squash_seqnum;
             self.state_sq_after_pc = d.sq_after_pc;
             self.state_sq_after_rob_idx = d.sq_after_rob_idx;
             self.state_sq_after_alloc_no = d.sq_after_alloc_no;
