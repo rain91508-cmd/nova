@@ -1,0 +1,411 @@
+# ICache — Instruction Cache Block Specification
+
+All statements in this file are requirements. Words in the prose of
+this file have the meanings in the project dictionary. Notation —
+tuples, formulas, tables, and identifiers — is exact and is not prose.
+
+**Contents:** 0. Concepts and Invariants. 1. Scope and Role.
+2. Parameters and Configuration. 3. Interfaces (3.1 Fetch request
+port. 3.2 Fetch response port. 3.3 Memory ports. 3.4 Translation
+ports. 3.5 Flush port).
+
+4. Mechanisms (4.1 Lookup. 4.2 Translation
+contract. 4.3 Parking. 4.4 Miss entry and coalescing. 4.5 Line
+fill.
+
+4.6 Replacement. 4.7 Flush. 4.8 Backpressure. 4.9 Reset).
+5. Timing and Flows. 6. Prohibitions.
+
+ICache serves instruction windows to Fetch (Fetch §3.4). ICache
+owns the instruction cache lines. ICache owns miss tracking and
+request coalescing. ICache translates each request through the
+neighbour translation interface. ICache predicts nothing and
+steers nothing.
+
+## 0. Concepts and Invariants (normative)
+
+The dictionary defines cache line, cache set, cache way, tag,
+miss entry, waiter, and line fill. This section states the ICache
+invariants for those concepts. This section does not restate the
+dictionary definitions.
+
+The cache is virtually indexed and physically tagged. The set
+index comes from the virtual address. The tag compare uses the
+physical tag. Translation runs on every access. Translation runs
+in parallel with the set lookup.
+
+One request names one window. The window lies inside one cache
+line. No request straddles a line. Storage and tags stay
+line-granular. The response carries the requested window bytes.
+
+Every accepted request gets exactly one response. No accepted
+request is lost. A response names its request by `txn_id`.
+Responses can arrive out of order.
+
+The execute permission comes from the fresh translation. No
+permission stands in the tag. No address-space identity stands
+in the tag. A stale permission cannot survive a fence.
+
+The cache holds no dirty line. Invalidation needs no writeback.
+Eviction is silent. No eviction notice exists.
+
+## 1. Scope and Role
+
+ICache is a neighbour of the frontend. ICache is not a frontend
+child (Frontend §1). Fetch is the only request source. The
+translation neighbour owns the instruction TLB. The memory
+neighbour owns the backing store.
+
+ICache owns line storage and tag storage. ICache owns the
+replacement state. ICache owns each miss entry and waiter list.
+ICache owns the translation-wait buffer. ICache owns the flush
+epoch.
+
+ICache does not own translation. ICache does not own the page
+walk. ICache does not own fetch steering. ICache learns no fetch
+target fact. ICache learns no prediction fact.
+
+A reserved maintenance interface exists by name only. The ports
+`cache_ctrl_cmd_icache` and `cache_ctrl_ack_icache` are reserved.
+No such port is implemented. The flush port is the only
+maintenance path.
+
+## 2. Parameters and Configuration
+
+Each default is the parity default. A shared parameter stands at
+its home spec. This table references that home.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `NumSets` | 4 | Cache sets in the array |
+| `Assoc` | 2 | Ways in one set |
+| `CacheLineWidth` | 64 | Bytes in one cache line |
+| `CacheSize` | 512 | Total bytes, derived below |
+| `NumMissEntries` | 4 | Miss entries in the tracker |
+| `MaxWaiters` | 8 | Waiters on one miss entry |
+| `TWBSize` | 4 | Translation-wait buffer slots |
+| `PageOffsetWidth` | 12 | Page offset bits |
+| `AddrWidth` | 64 | Address width |
+| `ASIDWidth` | 16 | Address-space identity width |
+| `VMIDWidth` | 14 | Virtual-machine identity width |
+| `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
+| `ThreadIdWidth` | — | Shared parameter (Frontend §2 `ThreadIdWidth`) |
+
+`CacheSize` equals `NumSets * Assoc * CacheLineWidth`. The value
+is derived. No configuration sets it directly. `NumSets`, `Assoc`,
+and `CacheLineWidth` are powers of two.
+
+`IndexWidth` equals `log2(NumSets)`. `BlockOffsetWidth` equals
+`log2(CacheLineWidth)`. The physical tag width is derived. It
+equals `AddrWidth - IndexWidth - BlockOffsetWidth`.
+
+The geometry constraint is `IndexWidth + BlockOffsetWidth <=
+PageOffsetWidth`. Construction refuses a violation. The
+constraint removes the synonym hazard. No synonym detection
+exists.
+
+The window constraint is `FT_SIZE <= CacheLineWidth`. Construction
+refuses a violation. One request then lies in one line. No
+runtime split exists.
+
+## 3. Interfaces
+
+### 3.1 Fetch request port
+
+Fetch issues one window-aligned request for each fetch target.
+The request carries the virtual-machine context. The translation
+neighbour needs no other state. Fetch privilege is the actual
+privilege. Modified-privilege controls do not apply to fetch.
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `icache_req_valid` | 1 | Request is valid |
+| `icache_req_ready` | 1 | ICache accepts the request |
+| `icache_req_vaddr` | `AddrWidth` | Window-aligned virtual address |
+| `icache_req_size` | count | Requested width in bytes |
+| `icache_req_tid` | `ThreadIdWidth` | Thread of the request |
+| `icache_req_txn_id` | `TxnIdWidth` | Transaction identity |
+| `icache_req_cur_priv` | 2 | Current privilege |
+| `icache_req_satp` | 64 | First-stage translation root |
+| `icache_req_mxr` | 1 | Make-executable-readable control |
+| `icache_req_sum` | 1 | Supervisor user-access control |
+| `icache_req_v` | 1 | Virtualization mode |
+| `icache_req_force_virt` | 1 | Force-virtualized fetch |
+| `icache_req_vsatp` | 64 | Virtual-supervisor translation root |
+| `icache_req_hgatp` | 64 | Guest translation root |
+| `icache_req_hade_m` | 1 | Machine access delegation |
+| `icache_req_hade_h` | 1 | Hypervisor access delegation |
+
+The all-ones `txn_id` is reserved. The flush path uses that
+identity. ICache never accepts that identity from Fetch.
+
+The ready level falls for that identity. No translation starts.
+No response follows. The presentation is a protocol violation.
+
+### 3.2 Fetch response port
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `icache_resp_valid` | 1 | Response is valid |
+| `icache_resp_ready` | 1 | Fetch accepts the response |
+| `icache_resp_data` | `CacheLineWidth` | Window bytes of the line |
+| `icache_resp_txn_id` | `TxnIdWidth` | Transaction identity |
+| `icache_resp_fault` | `FaultWidth` | Fault cause, or 0 |
+| `icache_resp_fault_addr` | `AddrWidth` | Fault address, or 0 |
+
+A fault value of 12 is an instruction page fault. A fault value
+of 1 is an instruction access fault. Guest fault values pass
+through from translation. The fault address is the request
+address. No fault address stands on a data response.
+
+### 3.3 Memory ports
+
+A memory fetch always moves one whole line. The fetch names the
+physical line address. The response names its miss entry.
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `mem_req_valid` | 1 | Fetch request is valid |
+| `mem_req_ready` | 1 | Memory accepts the fetch |
+| `mem_req_paddr` | `AddrWidth` | Physical line address |
+| `mem_req_size` | count | Requested width, one line |
+| `mem_req_mshr_id` | `MissIdWidth` | Miss entry identity |
+| `mem_req_tid` | `ThreadIdWidth` | Thread of the allocator |
+| `mem_resp_valid` | 1 | Fetch response is valid |
+| `mem_resp_ready` | 1 | ICache accepts the response |
+| `mem_resp_data` | `CacheLineWidth` | Line bytes |
+| `mem_resp_mshr_id` | `MissIdWidth` | Miss entry identity |
+| `mem_resp_error` | 1 | Fetch failed |
+
+### 3.4 Translation ports
+
+ICache issues one translation for each accepted request. The
+request copies the virtual-machine context. The response can
+arrive late. The response can arrive out of order.
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `itlb_req_valid` | 1 | Translation request is valid |
+| `itlb_req_ready` | 1 | Neighbour accepts the request |
+| `itlb_req_txn_id` | `TxnIdWidth` | Transaction identity |
+| `itlb_req_vaddr` | `AddrWidth` | Virtual address |
+| `itlb_req_tid` | `ThreadIdWidth` | Thread of the request |
+| `itlb_req_type` | 2 | Access type, execute is 0 |
+| `itlb_resp_valid` | 1 | Translation response is valid |
+| `itlb_resp_ready` | 1 | ICache accepts the response |
+| `itlb_resp_txn_id` | `TxnIdWidth` | Transaction identity |
+| `itlb_resp_paddr` | `AddrWidth` | Physical address |
+| `itlb_resp_perm` | 3 | Read, write, execute permission |
+| `itlb_resp_fault` | `FaultWidth` | Fault cause, or 0 |
+| `itlb_resp_fault_addr` | `AddrWidth` | Fault address, or 0 |
+
+The context fields ride the translation request. Their names
+replace the `icache_req_` prefix with `itlb_req_`. Their widths
+and meanings match §3.1.
+
+### 3.5 Flush port
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `flush_req_valid` | 1 | Flush request is valid |
+| `flush_req_type` | 2 | Flush form, §4.7 |
+| `flush_req_vaddr` | `AddrWidth` | First virtual address |
+| `flush_req_vaddr_end` | `AddrWidth` | Last virtual address |
+| `flush_req_tid` | `ThreadIdWidth` | Thread of the request |
+| `flush_req_fence_form` | 2 | Fence form, §4.7 |
+| `flush_req_fence_scope` | fields | Fence scope fields |
+| `flush_ack` | 1 | Flush is complete |
+
+The context fields ride the flush request. Their names replace
+the `icache_req_` prefix with `flush_req_`. Their widths and
+meanings match §3.1. No flush ready signal exists.
+
+## 4. Mechanisms
+
+### 4.1 Lookup
+
+The accept cycle issues the translation only. The nominal next
+cycle brings the translation response. A fault response makes a
+fault response to Fetch. No set read follows a fault.
+
+A missing execute permission makes an access fault. The fault
+cause is 1. The fault address is the request address. No set
+read follows that fault.
+
+Otherwise ICache reads the set fresh. The set index comes from
+the virtual address. The tag compare uses the physical tag. The
+compare runs in the response step. No set read is held across
+cycles.
+
+A hit extracts the requested window. The hit updates replacement
+state. The hit schedules the response. A miss allocates a miss
+entry. The physical address is already known at allocation.
+
+### 4.2 Translation contract
+
+Translation runs on every access. The neighbour owns the
+instruction TLB. The neighbour owns the page walk. This spec
+states the contract only.
+
+The response gives one physical address. The response gives the
+permission bits. The response gives a fault cause on failure.
+Large pages translate at native size. The offset splice follows
+the page size.
+
+At most one TLB entry matches one request. A multi-hit is a
+violation. No priority rule decides a multi-hit. The thread
+identity carries no address-space state. The context fields name
+the address space.
+
+The context is latched at acceptance. A later control change
+does not move the walk. A walk fault fills no TLB entry. A walk
+fault makes a fault response to Fetch.
+
+### 4.3 Parking
+
+A late translation parks the request. The park slot is a
+translation-wait buffer slot. The slot is pinned by `txn_id`. No
+cache state is captured at parking.
+
+The translation arrival re-runs the full lookup. The re-lookup
+reads the set fresh. A concurrent line fill stays correct. A
+concurrent eviction stays correct. No revalidation step exists.
+
+A request without a miss entry also parks. The retry reads the
+set fresh. A full waiter list also parks the request. A parked request is never lost.
+
+### 4.4 Miss entry and coalescing
+
+One miss entry tracks one physical line. The coalescing key is
+the physical line. The key also names the requested width. Equal
+widths coalesce. A narrower request never joins a wider entry.
+
+Two virtual names of one line coalesce. One line fill serves
+both names. Each waiter keeps its own virtual address. Each
+waiter gets the window its address names.
+
+The miss entry holds the waiter list. The entry holds the set
+index and physical tag. The entry holds the flush epoch. The
+memory fetch issues when memory is ready. The fetch waits for
+readiness. The fetch is never dropped.
+
+### 4.5 Line fill
+
+The memory response fills one line. The victim way comes from
+replacement state (§4.6). The fill writes tag and data. The
+fill marks the way valid. The fill updates replacement state.
+
+The fill answers every waiter. Each answer carries its own
+window. The miss entry then frees. A memory error answers every
+waiter with an access fault. The error installs no line. The
+miss entry then frees.
+
+A stale-epoch fill installs nothing (§4.7). The stale fill still
+answers every waiter. The answers carry pre-fence bytes. The
+miss entry then frees.
+
+### 4.6 Replacement
+
+Replacement is tree pseudo-LRU. One set holds `Assoc - 1` tree
+bits. The victim walk follows the tree bits. A zero bit goes
+left. A one bit goes right.
+
+An access updates the tree bits. The bits point away from the
+accessed way. A hit updates the bits. A line fill updates the
+bits.
+
+### 4.7 Flush
+
+Flush form 0 invalidates every line. Form 0 also issues the
+named fence. Fence form 0 is no TLB fence. Fence form 1 is a
+virtual-memory fence. Fence form 2 is a virtualized fence. Fence
+form 3 is a guest fence.
+
+The fence scope names the address and identity fields. The
+scope forms follow the architecture. The fence drains in-scope
+walks first. The sweep then clears the TLB structures. A fill
+inside the drain dies at the sweep. The acknowledge waits for
+fence completion.
+
+Flush form 1 invalidates by virtual address. The address
+translates first. The set index comes from the virtual address.
+The physical tag must match in that set. A translation fault
+acknowledges with no invalidation.
+
+Flush form 2 invalidates by virtual range. Each page translates
+in turn. Each covered set is scanned. A fault page is skipped.
+Forms 1 and 2 touch cache lines only. The fence fields are
+ignored there.
+
+A zero translation root means identity translation. Flush
+translations share the translation port. Flush work serializes
+against fetch work. The reserved identity names flush work.
+
+The flush epoch is monotonic. The epoch increments at flush
+acceptance. The increment precedes invalidation. A miss entry
+records its allocation epoch. An older epoch is stale at fill
+time. Flush wins over an in-flight fill.
+
+Flush touches no miss entry. Flush touches no parked request.
+In-flight fetch adds no flush latency. The acknowledge follows
+invalidation and fence completion.
+
+### 4.8 Backpressure
+
+Full miss entries deassert the request ready level. A full
+waiter list deasserts that level. A full translation-wait buffer
+deasserts that level. Fetch holds and re-presents the request
+(Fetch §3.4).
+
+Backpressure names unaccepted requests only. An accepted
+request parks or completes. No outstanding transaction blocks a
+new request. Only full capacity blocks acceptance.
+
+### 4.9 Reset
+
+Reset invalidates every tag. Reset clears the replacement bits.
+Reset frees every miss entry. Reset empties every park slot.
+Reset clears the flush state. The neighbour resets its TLB.
+
+## 5. Timing and Flows
+
+Cycle 0 accepts and issues translation. Cycle 1 brings the
+nominal translation response. Cycle 1 compares tags on a hit
+path. Cycle 2 sends the hit response. Hit latency is two cycles.
+
+A miss adds the memory latency. A translation miss adds the walk
+latency. Translation latency hides inside the hit path. No
+serial translation step exists.
+
+Throughput is one request each cycle. The rate holds on hits.
+The rate holds on misses with capacity. Full capacity gives a
+zero rate. A translation miss blocks no other request.
+
+The phase order is fixed each cycle. Acceptance and issue run
+first. Translation responses run second.
+
+Hit response and miss
+allocation run third. Memory response and line fill run fourth.
+Response send runs fifth. Flush runs last.
+
+A hit flow reads one set and answers. A miss flow allocates,
+fetches, fills, and answers. A late-translation flow parks and
+re-looks-up.
+
+A fault flow answers with cause and address. A
+coalescing flow answers each waiter from one fill. A flush flow
+invalidates, fences, and acknowledges.
+
+## 6. Prohibitions
+
+No dirty line exists. No writeback path exists. No permission
+stands in a tag. No address-space identity stands in a tag. No
+synonym detection exists. No runtime request split exists.
+
+No separate guard signal exists beside ready. No flush ready
+signal exists. No eviction notice exists. No coherence snoop
+port exists. No implemented maintenance port exists. The
+reserved maintenance names name no mechanism.
+
+No accepted request is dropped. No memory fetch is dropped. No
+waiter is answered twice. No stale-epoch fill installs a line.

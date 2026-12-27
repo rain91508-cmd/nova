@@ -54,7 +54,7 @@ re-derivation.
 | B11 | B | open | none | Testbench geometry | unified parameter issue (ICache/L1D/PL2/ROB testbench geometry, store drain width) |
 | B12 | B | open | none | Knob legs | lq F21, icache F7, MM20 RV64E, F42 knob leg |
 
-## Spec migration — BAC v2 and fetch
+## Spec migration — BAC v2, fetch, and ICache
 
 Migration items are separate from the parity counts above. The
 parity total stays 125 open. M0 (dictionary, registry, Frontend
@@ -76,3 +76,5 @@ Totals hold at 125 open, 14 Category A, 111 Category B.
 | M6 | B | landed | landing_2026-12-27-spec-migration-m6-residue.md | Fact-once conform batch | Boilerplate, parameters, naming, dictionary, interface collapses, concept dedup, window senses, identifier references landed. G4 FTQ level names ruled keep ftq_full forms with pairing sentences and landed. G1 cap under misa.C=0 ruled structural 16 and landed. G2 instShiftAmt ruled shared constant 2 un-derived and landed. G3 ready naming ruled keep spec short name and landed |
 | M7 | A | landed | landing_2026-12-27-m7-10-shared-ghr-width.md | Spec decisions from closure audit | All items ruled and landed (M7-1 to M7-10). Closure re-audit closes M1 to M4 with residue in M8 |
 | M8 | B | landed | landing_2026-12-27-spec-migration-m8-residue.md | Closure re-audit residue | BACv2 §9 repeated paragraph; window width naming (`FT_SIZE` derivation in three files, `fetchTargetWidth` second name, `MaxWidth` without a parameter row); latency naming (`BPULatency` range against `bpuLatency` and `predict_latency` 4 for TAGE, no pairing); BTBv2 `L1Entries` and `L1Ways` without parameter rows |
+| M9 | B | landed | landing_2026-12-27-spec-migration-m9-icache.md | ICache spec | Neighbour instruction-cache spec, translation contract, flush port |
+| M10 | A | open | none | ICache source divergences | Flush fence fields absent in code; flush ack drain gating; accept gating; response fault fields; duplicate-tag hazard; width encodings |

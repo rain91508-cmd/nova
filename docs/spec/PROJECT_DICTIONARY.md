@@ -2,7 +2,7 @@
 
 This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-The dictionary is complete for the LSQv2 set and the Frontend set. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
+The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache spec. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -321,7 +321,7 @@ Regular inflection of a registered term is permitted.
 | Decode | noun | The neighbour block that decodes fetched instructions. The neighbour spec is outside this set. | Frontend |
 | Commit | noun | The neighbour block that retires instructions. The neighbour spec is outside this set. | Frontend |
 | Control | noun | The neighbour source of control redirects. The neighbour spec is outside this set. | Frontend |
-| ICache | noun | The neighbour instruction cache block. The neighbour spec is outside this set. | Frontend |
+| ICache | noun | The neighbour instruction cache block. | ICache |
 | Frontend | noun | The frontend parent block. The Frontend spec is the parent spec of this set. | Frontend |
 | BACv2 | noun | The branch address calculation block. BACv2 makes FTs and selects terminals. | Frontend |
 | BPredUnitv2 | noun | The branch predictor unit block. BPredUnitv2 owns prediction, BB rows, checkpoints, and resolve training. | Frontend |
@@ -368,6 +368,26 @@ Regular inflection of a registered term is permitted.
 | decoupled mode | noun | The mode where BACv2 runs ahead of Fetch. | Frontend |
 | exit test | noun | The test that decides whether an FT exits its window. | BACv2 |
 | bare bitmap | noun | Prohibited form. Frontend text qualifies bitmap as member, row, or saturation. | Frontend |
+
+## ICache terms
+
+These terms serve the ICache spec. Each home names the spec that
+owns the mechanism.
+
+| Term | Part of speech | Meaning | Home |
+|---|---|---|---|
+| cache line | noun | The line-granular storage unit of the instruction cache. | ICache |
+| cache set | noun | The group of ways that one set index names. | ICache |
+| cache way | noun | One line slot inside one cache set. | ICache |
+| tag | noun | The physical address part that one way compares. | ICache |
+| miss entry | noun | The tracker entry of one outstanding line fetch. | ICache |
+| waiter | noun | One request that waits on one miss entry. | ICache |
+| line fill | noun | The install of one fetched line into one way. | ICache |
+| translation-wait buffer | noun | The buffer that parks one request for translation. | ICache |
+| flush epoch | noun | The monotonic counter that dates one flush. | ICache |
+| coalescing | noun | The join of equal-width requests on one miss entry. | ICache |
+| synonym | noun | A second virtual name of one physical line. | ICache |
+| victim way | noun | The way that replacement selects for one fill. | ICache |
 
 ## Prohibited terms
 

@@ -38,7 +38,7 @@ frontend owns full decode and early mispredict detection.
 The boundary to Control is the `decode_to_rename` interface.
 Instructions at the boundary have architectural metadata only. The
 ICache is not a frontend child. Fetch sends instruction
-requests to the external I-side interface.
+requests to ICache (ICache §3.1).
 
 Decoupled mode is the frontend contract. BACv2 runs ahead of Fetch.
 Prediction stays off the Fetch critical path. The FTQ decouples BACv2
@@ -111,7 +111,7 @@ This file does not restate a child mechanism.
 
 BTBv2, CPredv2, and TAGEv2 are sub-blocks of BPredUnitv2. RAS and
 IndirectPred are sub-blocks of BPredUnitv2. Decode is a neighbour
-spec. ICache is a neighbour spec.
+spec. ICache is a neighbour spec (ICache §1).
 
 ## 4. Shared Flows
 

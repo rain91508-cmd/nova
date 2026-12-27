@@ -17,14 +17,14 @@ every cross-set reference.
 | set name | level | folder | reference prefix | contents |
 |---|---|---|---|---|
 | Top | top | `docs/spec/top/` | `Top` | Empty (placeholder only). No top-level spec exists yet; the O3 Execution parent spec named by block specs is not in this repo. |
-| Block | block | `docs/spec/block/` | `Block` | 26 files: the LSQv2 block spec, its sub-block specs, the DTLBProbe sub-block spec, the testbench-injection spec, the Frontend parent spec, the BACv2 spec, the BPredUnitv2 spec with its BTBv2, CPredv2, TAGEv2, RAS, and IndirectPred sub-block specs, the FTQ spec, and the Fetch spec. Sub-block specs live in this folder. Cross-references in the set use the form `Block §<section>` for the LSQv2 block spec, `Frontend §<section>` for the Frontend parent, `BACv2 §<section>`, `BPredUnitv2 §<section>`, `BTBv2 §<section>`, `CPredv2 §<section>`, `TAGEv2 §<section>`, `RAS §<section>`, `IndirectPred §<section>`, `FTQ §<section>`, and `Fetch §<section>` for those specs, and the sub-block name (for example `PSQ §<section>`, `Parent §<section>`) within the set. |
+| Block | block | `docs/spec/block/` | `Block` | 27 files: the LSQv2 block spec, its sub-block specs, the DTLBProbe sub-block spec, the testbench-injection spec, the Frontend parent spec, the BACv2 spec, the BPredUnitv2 spec with its BTBv2, CPredv2, TAGEv2, RAS, and IndirectPred sub-block specs, the FTQ spec, the Fetch spec, and the ICache spec. Sub-block specs live in this folder. Cross-references in the set use the form `Block §<section>` for the LSQv2 block spec, `Frontend §<section>` for the Frontend parent, `BACv2 §<section>`, `BPredUnitv2 §<section>`, `BTBv2 §<section>`, `CPredv2 §<section>`, `TAGEv2 §<section>`, `RAS §<section>`, `IndirectPred §<section>`, `FTQ §<section>`, and `Fetch §<section>`, and `ICache §<section>` for those specs, and the sub-block name (for example `PSQ §<section>`, `Parent §<section>`) within the set. |
 | SubBlock | subblock | `docs/spec/subblock/` | `SubBlock` | Empty (placeholder only). Sub-block specs currently live in the Block set folder; no file has moved here yet. |
 
 ## Planned Block files
 
 No planned Block files stand open. The Frontend child specs are
-in the set. Decode and ICache are neighbours. Neither is a
-planned file in this registry yet.
+in the set. The ICache neighbour spec is in the set. Decode is a
+neighbour. Decode is not a planned file in this registry yet.
 
 ## Pointers
 
