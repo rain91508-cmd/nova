@@ -14,8 +14,9 @@ Totals at seeding: 125 open issues — 36 Category A gated by 7 grouped
 decisions, 89 Category B in mechanism batches. A1 ruled 2026-12-27
 ("(b) Parity to source defaults/testbench geometry",
 `docs/adr/ADR-0003-configuration-parity.md`): its 22 issues moved to
-Category B batches B8–B12, still open. Totals now: 125 open —
-14 Category A (A2–A7), 111 Category B.
+Category B batches B8–B12, still open. Totals now: 126 open —
+14 Category A (A2–A7), 112 Category B (111 at seeding, plus B13
+added 2026-12-27 by M10-1 ruling).
 
 ## Category A — decisions (grill, in order)
 
@@ -31,8 +32,9 @@ Category B batches B8–B12, still open. Totals now: 125 open —
 
 ## Category B — judgment batches
 
-111 judgment carries: 89 batched by mechanism as grouped in the
-source record, plus 22 from the A1 ruling in B8–B12 (plan:
+112 judgment carries: 89 batched by mechanism as grouped in the
+source record, plus 22 from the A1 ruling in B8–B12, plus 1
+M10-1 code gap in B13 (plan:
 `docs/plans/2026-12-27-configuration-parity-plan.md`). Batch order within Category B is not ruled; the one stated
 ordering constraint is H21 before/with MM5 wiring, and the
 diagnostic-assert rows (B7, a held subset of the batches above, not
@@ -53,18 +55,20 @@ re-derivation.
 | B10 | B | open | none | Geometry defaults (BPU) | MM10 composed BPU geometry below source defaults |
 | B11 | B | open | none | Testbench geometry | unified parameter issue (ICache/L1D/PL2/ROB testbench geometry, store drain width) |
 | B12 | B | open | none | Knob legs | lq F21, icache F7, MM20 RV64E, F42 knob leg |
+| B13 | B | open | none | ICache flush fence code gap (M10-1) | Implement `flush_req_fence_form`/`flush_req_fence_scope` on Fetch→ICache flush and `mmu_fence` forward to MMU, drain-then-sweep, ack after fence completion. Spec normative per M10-1 ruling (b); code carries neither field |
 
 ## Spec migration — BAC v2, fetch, and ICache
 
-Migration items are separate from the parity counts above. The
-parity total stays 125 open. M0 (dictionary, registry, Frontend
+Migration items are separate from the parity counts above,
+except code gaps a migration ruling queues into Category B
+(B13). The parity total is 126 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
 M5 closure audit landed as partial. Residue split into
 M6 (fact-once conform batch) and M7 (owner decisions).
 The closure re-audit closes M1 to M5 with residue in M8.
 A1 count note: the 22 moved issues enumerate 23 legs. The F42 knob
 leg already stood in Category B batch B1. The leg is not a new move.
-Totals hold at 125 open, 14 Category A, 111 Category B.
+Totals hold at 126 open, 14 Category A, 112 Category B.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|
@@ -77,4 +81,4 @@ Totals hold at 125 open, 14 Category A, 111 Category B.
 | M7 | A | landed | landing_2026-12-27-m7-10-shared-ghr-width.md | Spec decisions from closure audit | All items ruled and landed (M7-1 to M7-10). Closure re-audit closes M1 to M4 with residue in M8 |
 | M8 | B | landed | landing_2026-12-27-spec-migration-m8-residue.md | Closure re-audit residue | BACv2 §9 repeated paragraph; window width naming (`FT_SIZE` derivation in three files, `fetchTargetWidth` second name, `MaxWidth` without a parameter row); latency naming (`BPULatency` range against `bpuLatency` and `predict_latency` 4 for TAGE, no pairing); BTBv2 `L1Entries` and `L1Ways` without parameter rows |
 | M9 | B | landed | landing_2026-12-27-spec-migration-m9-icache.md | ICache spec | Neighbour instruction-cache spec, translation contract, flush port |
-| M10 | A | open | none | ICache source divergences | Flush fence fields absent in code; flush ack drain gating; accept gating; response fault fields; duplicate-tag hazard; width encodings |
+| M10 | A | landed | landing_2026-12-27-m10-6-width-encodings.md | ICache source divergences | All items ruled and landed (M10-1 to M10-6). M10-1 ruled (b) spec keeps fence fields, code gap queued B13. M10-2 ruled (a) ack waits miss-entry drain. M10-3 ruled (a) spec conforms to code accept gating. M10-4 ruled (a) fault tails added to spec. M10-5 ruled (a) duplicate-tag invariant by coalescing, no detection. M10-6 ruled (a) FaultWidth 16, size byte count derived width |

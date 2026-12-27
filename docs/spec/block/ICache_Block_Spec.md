@@ -88,12 +88,19 @@ its home spec. This table references that home.
 | `AddrWidth` | 64 | Address width |
 | `ASIDWidth` | 16 | Address-space identity width |
 | `VMIDWidth` | 14 | Virtual-machine identity width |
+| `FaultWidth` | 16 | Fault cause width |
 | `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
 | `ThreadIdWidth` | — | Shared parameter (Frontend §2 `ThreadIdWidth`) |
 
 `CacheSize` equals `NumSets * Assoc * CacheLineWidth`. The value
 is derived. No configuration sets it directly. `NumSets`, `Assoc`,
 and `CacheLineWidth` are powers of two.
+
+Size fields carry a byte count. No log encoding stands on
+any size field. The width of a size field is derived. The
+width holds the largest count of that field. The request
+size width is `log2(FT_SIZE) + 1`. The memory size width
+is `log2(CacheLineWidth) + 1`.
 
 `IndexWidth` equals `log2(NumSets)`. `BlockOffsetWidth` equals
 `log2(CacheLineWidth)`. The physical tag width is derived. It
@@ -122,7 +129,7 @@ privilege. Modified-privilege controls do not apply to fetch.
 | `icache_req_valid` | 1 | Request is valid |
 | `icache_req_ready` | 1 | ICache accepts the request |
 | `icache_req_vaddr` | `AddrWidth` | Window-aligned virtual address |
-| `icache_req_size` | count | Requested width in bytes |
+| `icache_req_size` | `log2(FT_SIZE) + 1` | Requested byte count |
 | `icache_req_tid` | `ThreadIdWidth` | Thread of the request |
 | `icache_req_txn_id` | `TxnIdWidth` | Transaction identity |
 | `icache_req_cur_priv` | 2 | Current privilege |
@@ -152,11 +159,16 @@ No response follows. The presentation is a protocol violation.
 | `icache_resp_txn_id` | `TxnIdWidth` | Transaction identity |
 | `icache_resp_fault` | `FaultWidth` | Fault cause, or 0 |
 | `icache_resp_fault_addr` | `AddrWidth` | Fault address, or 0 |
+| `icache_resp_fault_addr2` | `AddrWidth` | Second fault address, or 0 |
+| `icache_resp_fault_inst` | `AddrWidth` | Fault instruction value, or 0 |
 
 A fault value of 12 is an instruction page fault. A fault value
 of 1 is an instruction access fault. Guest fault values pass
-through from translation. The fault address is the request
-address. No fault address stands on a data response.
+through from translation. The second address and instruction
+value pass through with a guest fault. A synthesized fault
+carries zero in both tail fields.
+
+The fault address is the request address. No fault field stands on a data response.
 
 ### 3.3 Memory ports
 
@@ -168,7 +180,7 @@ physical line address. The response names its miss entry.
 | `mem_req_valid` | 1 | Fetch request is valid |
 | `mem_req_ready` | 1 | Memory accepts the fetch |
 | `mem_req_paddr` | `AddrWidth` | Physical line address |
-| `mem_req_size` | count | Requested width, one line |
+| `mem_req_size` | `log2(CacheLineWidth) + 1` | Requested byte count, one line |
 | `mem_req_mshr_id` | `MissIdWidth` | Miss entry identity |
 | `mem_req_tid` | `ThreadIdWidth` | Thread of the allocator |
 | `mem_resp_valid` | 1 | Fetch response is valid |
@@ -198,6 +210,8 @@ arrive late. The response can arrive out of order.
 | `itlb_resp_perm` | 3 | Read, write, execute permission |
 | `itlb_resp_fault` | `FaultWidth` | Fault cause, or 0 |
 | `itlb_resp_fault_addr` | `AddrWidth` | Fault address, or 0 |
+| `itlb_resp_fault_addr2` | `AddrWidth` | Second fault address, or 0 |
+| `itlb_resp_fault_inst` | `AddrWidth` | Fault instruction value, or 0 |
 
 The context fields ride the translation request. Their names
 replace the `icache_req_` prefix with `itlb_req_`. Their widths
@@ -284,6 +298,11 @@ Two virtual names of one line coalesce. One line fill serves
 both names. Each waiter keeps its own virtual address. Each
 waiter gets the window its address names.
 
+One set holds at most one way for one physical tag. The
+physical-line key gives that invariant. A second miss for a
+resident line does not allocate. No duplicate-tag detection
+exists.
+
 The miss entry holds the waiter list. The entry holds the set
 index and physical tag. The entry holds the flush epoch. The
 memory fetch issues when memory is ready. The fetch waits for
@@ -347,19 +366,24 @@ records its allocation epoch. An older epoch is stale at fill
 time. Flush wins over an in-flight fill.
 
 Flush touches no miss entry. Flush touches no parked request.
-In-flight fetch adds no flush latency. The acknowledge follows
-invalidation and fence completion.
+The acknowledge waits for miss-entry drain. In-flight entries
+add flush latency until they drain. A post-flush fetch never
+coalesces onto a pre-flush miss entry. The acknowledge follows
+invalidation, fence completion, and miss-entry drain.
 
 ### 4.8 Backpressure
 
 Full miss entries deassert the request ready level. A full
 waiter list deasserts that level. A full translation-wait buffer
+deasserts that level. A flush that owns the translation port
 deasserts that level. Fetch holds and re-presents the request
 (Fetch §3.4).
 
 Backpressure names unaccepted requests only. An accepted
-request parks or completes. No outstanding transaction blocks a
-new request. Only full capacity blocks acceptance.
+request parks or completes. No outstanding fetch transaction
+blocks a new request. Full capacity blocks acceptance. Flush
+ownership of the translation port blocks acceptance. The
+reserved flush identity is never accepted (§3.1).
 
 ### 4.9 Reset
 
@@ -400,7 +424,7 @@ invalidates, fences, and acknowledges.
 
 No dirty line exists. No writeback path exists. No permission
 stands in a tag. No address-space identity stands in a tag. No
-synonym detection exists. No runtime request split exists.
+synonym or duplicate-tag detection exists. No runtime request split exists.
 
 No separate guard signal exists beside ready. No flush ready
 signal exists. No eviction notice exists. No coherence snoop

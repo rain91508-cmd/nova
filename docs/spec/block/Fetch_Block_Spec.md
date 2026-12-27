@@ -87,6 +87,7 @@ than one FT in a cycle in total.
 | `maxOutstandingIcacheReqs` | 4 | Ledger soft quota for each thread |
 | `commitToFetchDelay` | 1 | Commit to Fetch delay in cycles |
 | `decodeToFetchDelay` | 1 | Decode to Fetch delay in cycles |
+| `FaultWidth` | — | Shared parameter (ICache §2 `FaultWidth`) |
 
 The window width name is `FT_SIZE`. BACv2 §2 `FT_SIZE` states
 the derivation and the cache-block bound. Construction raises on
@@ -203,7 +204,7 @@ concept. No Fetch decision names a line.
 | `icache_req_valid` | 1 | Request is valid |
 | `icache_req_ready` | 1 | Cache accepts the request |
 | `icache_req_vaddr` | `AddrWidth` | Window-aligned virtual address |
-| `icache_req_size` | count | Requested width, `FT_SIZE` |
+| `icache_req_size` | `log2(FT_SIZE) + 1` | Requested byte count, `FT_SIZE` |
 | `icache_req_tid` | `ThreadIdWidth` | Thread of the request |
 | `icache_req_txn_id` | `TxnIdWidth` | Ledger entry index |
 | `icache_resp_valid` | 1 | Response is valid |
