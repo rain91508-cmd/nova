@@ -18,7 +18,7 @@ use crate::cl::lsq_v2::dtlb_probe::{
     DTLB_TRANSLATE_REQ_EMPTY,
 };
 use crate::cl::lsq_v2::load_unit::{
-    LoadPaReq, LoadPaResp, VecExecLoadReq, LOAD_PA_REQ_EMPTY, VEC_EXEC_LOAD_EMPTY,
+    LoadPaReq, LoadPaResp, LoadUnitCL, VecExecLoadReq, LOAD_PA_REQ_EMPTY, VEC_EXEC_LOAD_EMPTY,
 };
 use crate::cl::lsq_v2::merge_buffer::{
     MbCreateVecLoadOut, MbVrfWriteBatch, MB_CREATE_VEC_LOAD_EMPTY, MB_IDX_NONE,
@@ -29,10 +29,13 @@ use crate::cl::lsq_v2::parent::{
     ParentViolationSignal,
 };
 use crate::cl::lsq_v2::psq::{
-    PsqAsyncFaultOut, PsqDcacheRespIn, PsqDrainPaReq, PSQ_DRAIN_PA_REQ_EMPTY,
+    PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDrainPaReq,
+    PSQ_DRAIN_PA_REQ_EMPTY,
 };
+use crate::cl::lsq_v2::vsq::{VirtualStoreQueueCL, VsqEntry, VsqEntryRef};
 use crate::cl::lsq_v2::store_unit::{
-    self, ExecStoreDataReq, VecExecStoreReq, EXEC_STORE_DATA_EMPTY, VEC_EXEC_STORE_EMPTY,
+    self, ExecStoreDataReq, StoreUnitCL, VecExecStoreReq, EXEC_STORE_DATA_EMPTY,
+    VEC_EXEC_STORE_EMPTY,
 };
 use crate::cl::lsq_v2::types::{
     BankByteEntry, PmaTable, VecLsqUop, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_LD, CMD_ST,
@@ -109,6 +112,9 @@ pub struct CoreLqEntry {
     v2_lq_pos: u64,
     vec_uop: VecLsqUop,
     sib_total: u8,
+    v2_exec_pending: bool,
+    v2_exec_sent: bool,
+    v2_exec_req: VecExecLoadReq,
     vec_payload: VecLsuPayload,
     vec_elem_idx: usize,
     vec_in_flight: bool,
@@ -162,6 +168,9 @@ const CORE_LQ_EMPTY: CoreLqEntry = CoreLqEntry {
     v2_lq_pos: 0,
     vec_uop: VEC_LSQ_UOP_EMPTY,
     sib_total: 1,
+    v2_exec_pending: false,
+    v2_exec_sent: false,
+    v2_exec_req: VEC_EXEC_LOAD_EMPTY,
     vec_payload: VEC_LSU_PAYLOAD_EMPTY,
     vec_elem_idx: 0,
     vec_in_flight: false,
@@ -224,6 +233,10 @@ pub struct CoreSqEntry {
     v2_vsq_pos: u64,
     vec_uop: VecLsqUop,
     v2_cmt_sent: bool,
+    v2_exec_pending: bool,
+    v2_exec_sent: bool,
+    v2_exec_req: VecExecStoreReq,
+    v2_std_req: ExecStoreDataReq,
     vec_payload: VecLsuPayload,
     vec_elem_idx: usize,
     vec_in_flight: bool,
@@ -280,6 +293,10 @@ const CORE_SQ_EMPTY: CoreSqEntry = CoreSqEntry {
     v2_vsq_pos: 0,
     vec_uop: VEC_LSQ_UOP_EMPTY,
     v2_cmt_sent: false,
+    v2_exec_pending: false,
+    v2_exec_sent: false,
+    v2_exec_req: VEC_EXEC_STORE_EMPTY,
+    v2_std_req: EXEC_STORE_DATA_EMPTY,
     vec_payload: VEC_LSU_PAYLOAD_EMPTY,
     vec_elem_idx: 0,
     vec_in_flight: false,
@@ -329,6 +346,12 @@ struct CoreIssueDelta {
     v2_vec_resp_sent: usize,
     v2_st_cmt_cnt: usize,
     v2_st_cmt: [usize; 4],
+    v2_st_done_cnt: usize,
+    v2_st_done: [usize; 4],
+    v2_vec_ld_exec_valid: bool,
+    v2_vec_ld_exec_slot: usize,
+    v2_vec_st_exec_valid: bool,
+    v2_vec_st_exec_slot: usize,
     v2_squash_sent: [bool; 4],
     v2_mb_free: usize,
 }
@@ -361,6 +384,12 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     v2_vec_resp_sent: 0,
     v2_st_cmt_cnt: 0,
     v2_st_cmt: [0; 4],
+    v2_st_done_cnt: 0,
+    v2_st_done: [0; 4],
+    v2_vec_ld_exec_valid: false,
+    v2_vec_ld_exec_slot: 0,
+    v2_vec_st_exec_valid: false,
+    v2_vec_st_exec_slot: 0,
     v2_squash_sent: [false; 4],
     v2_mb_free: 8,
 };
@@ -706,6 +735,10 @@ pub struct LsqV2CoreBridgeCL<
     v2_sq_enq_shadow: [u64; NT],
     #[state(default = 8)]
     v2_mb_free: usize,
+    #[state(default = 0)]
+    v2_vec_ld_cooldown: u8,
+    #[state(default = 0)]
+    v2_vec_st_cooldown: u8,
 
     // Layer-1 buffered inputs from core & memory hierarchy.
     #[pending(vis = bypass)]
@@ -805,6 +838,14 @@ pub struct LsqV2CoreBridgeCL<
     pub v2_snoop: Caller<u64, bool>,
     #[caller]
     pub v2_mb_free_port: Caller<(), usize>,
+    #[caller]
+    pub v2_psq_drained: Caller<(usize, u64), bool>,
+    #[caller]
+    pub v2_lu_vec_busy: Caller<(), bool>,
+    #[caller]
+    pub v2_su_vec_busy: Caller<(), bool>,
+    #[caller]
+    pub v2_vsq_entry_read: Caller<VsqEntryRef, VsqEntry>,
 
     pub lq_pt: usize,
     pub sq_pt: usize,
@@ -1042,79 +1083,57 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
 
-        // Route incoming vector load/store executes into LsqV2ParentCL (W2/W2a).
-        for vl in self.pending_exec_vec_load.iter() {
-            if !vl.squashed && vl.lq_idx < LQ_SZ && self.lq[vl.lq_idx].valid && self.lq[vl.lq_idx].v2_routed {
-                let e = self.lq[vl.lq_idx];
-                let mut req = VEC_EXEC_LOAD_EMPTY;
-                req.valid = true;
-                req.tid = e.tid;
-                req.rob_idx = e.rob_idx as u32;
-                req.uop_idx = e.vec_uop.uop_idx;
-                req.lq_idx = e.v2_lq_idx;
-                req.lq_pos = e.v2_lq_pos;
-                req.mb_index = MB_IDX_NONE;
-                req.base_vaddr = vl.base_vaddr;
-                req.stride = vl.stride;
-                req.idx_operand = vl.idx_operand;
-                req.vma_mask = vl.vma_mask;
-                req.old_vd = vl.old_vd;
-                req.vec_mode = e.vec_uop.vec_mode;
-                req.sew = e.vec_uop.sew;
-                req.eew = e.vec_uop.eew;
-                req.nf = e.vec_uop.nf;
-                req.vl = e.vec_uop.vl;
-                req.vstart = e.vec_uop.vstart;
-                req.field_idx = e.vec_uop.field_idx;
-                req.chunk_idx = e.vec_uop.chunk_idx;
-                req.ordered = e.vec_uop.ordered;
-                req.idx_eew = e.vec_uop.idx_eew;
-
-                req.cluster_id = vl.cluster_id;
-                req.iq_local_id = vl.iq_local_id;
-                let _ = self.v2_exec_vec_load.try_call(req);
+        // Issue oldest ready v2_routed vector load once LoadUnit is not busy and older SQ stores have drained.
+        if self.v2_vec_ld_cooldown == 0 && !self.v2_lu_vec_busy.call(()) {
+            let mut best_li = LQ_SZ;
+            let mut best_alloc = i64::MAX;
+            let mut li = 0usize;
+            while li < LQ_SZ {
+                let e = self.lq[li];
+                if e.valid && e.v2_routed && e.v2_exec_pending && !e.v2_exec_sent && !e.completed {
+                    let mut blocked_by_store = false;
+                    let mut si = 0usize;
+                    while si < SQ_SZ {
+                        let s = self.sq[si];
+                        if s.valid && s.tid == e.tid && s.sq_alloc < e.sq_snap && !s.drain_completed {
+                            blocked_by_store = true;
+                            break;
+                        }
+                        si = si.wrapping_add(1);
+                    }
+                    if !blocked_by_store && e.alloc_no < best_alloc {
+                        best_alloc = e.alloc_no;
+                        best_li = li;
+                    }
+                }
+                li = li.wrapping_add(1);
+            }
+            if best_li < LQ_SZ {
+                let _ = self.v2_exec_vec_load.try_call(self.lq[best_li].v2_exec_req);
+                delta.v2_vec_ld_exec_valid = true;
+                delta.v2_vec_ld_exec_slot = best_li;
             }
         }
-        for vs in self.pending_exec_vec_store.iter() {
-            if !vs.squashed && vs.sq_idx < SQ_SZ && self.sq[vs.sq_idx].valid && self.sq[vs.sq_idx].v2_routed {
-                let s = self.sq[vs.sq_idx];
-                let mut sd = EXEC_STORE_DATA_EMPTY;
-                sd.valid = true;
-                sd.tid = s.tid;
-                sd.vsq_id = s.v2_vsq_id;
-                sd.vsq_pos = s.v2_vsq_pos;
-                sd.uop_idx = s.vec_uop.uop_idx;
-                sd.is_vec = true;
-                sd.vec_value = vs.vec_value;
-                let _ = self.v2_exec_store_data.try_call(sd);
-
-                let mut st = VEC_EXEC_STORE_EMPTY;
-                st.valid = true;
-                st.tid = s.tid;
-                st.rob_idx = s.rob_idx as u32;
-                st.uop_idx = s.vec_uop.uop_idx;
-                st.vsq_id = s.v2_vsq_id;
-                st.vsq_pos = s.v2_vsq_pos;
-                st.base_vaddr = vs.base_vaddr;
-                st.stride = vs.stride;
-                st.idx_operand = vs.idx_operand;
-                st.vma_mask = vs.vma_mask;
-                st.vec_mode = s.vec_uop.vec_mode;
-                st.sew = s.vec_uop.sew;
-                st.eew = s.vec_uop.eew;
-                st.nf = s.vec_uop.nf;
-                st.vl = s.vec_uop.vl;
-                st.vstart = s.vec_uop.vstart;
-                st.ns_ls_elem = s.vec_uop.ns_ls_elem;
-                st.field_idx = s.vec_uop.field_idx;
-                st.chunk_idx = s.vec_uop.chunk_idx;
-                st.ordered = s.vec_uop.ordered;
-                st.idx_eew = s.vec_uop.idx_eew;
-                st.force_virt = s.force_virt;
-                st.priv_mode = vs.priv_mode;
-                st.cluster_id = vs.cluster_id;
-                st.iq_local_id = vs.iq_local_id;
-                let _ = self.v2_exec_vec_store.try_call(st);
+        // Issue oldest ready v2_routed vector store once StoreUnit is not busy.
+        if self.v2_vec_st_cooldown == 0 && !self.v2_su_vec_busy.call(()) {
+            let mut best_si = SQ_SZ;
+            let mut best_alloc = i64::MAX;
+            let mut si = 0usize;
+            while si < SQ_SZ {
+                let s = self.sq[si];
+                if s.valid && s.v2_routed && s.v2_exec_pending && !s.v2_exec_sent {
+                    if s.alloc_no < best_alloc {
+                        best_alloc = s.alloc_no;
+                        best_si = si;
+                    }
+                }
+                si = si.wrapping_add(1);
+            }
+            if best_si < SQ_SZ {
+                let _ = self.v2_exec_store_data.try_call(self.sq[best_si].v2_std_req);
+                let _ = self.v2_exec_vec_store.try_call(self.sq[best_si].v2_exec_req);
+                delta.v2_vec_st_exec_valid = true;
+                delta.v2_vec_st_exec_slot = best_si;
             }
         }
 
@@ -1484,7 +1503,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     if s.valid && s.tid == e.tid && s.sq_alloc < e.sq_snap {
                         let is_own_sq = e.has_amo_sq && e.amo_sq_idx == si;
                         if !is_own_sq {
-                            if e.is_lr || e.is_atomic || (s.is_fence_store && s.barrier) {
+                            if e.is_lr || e.is_atomic || s.is_vec || (s.is_fence_store && s.barrier) {
                                 blocked = true;
                                 break;
                             }
@@ -1712,7 +1731,15 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     continue;
                 }
                 if s.is_vec && s.v2_routed {
-                    if !s.v2_cmt_sent && delta.v2_st_cmt_cnt < 4 {
+                    let ve = self.v2_vsq_entry_read.call(VsqEntryRef {
+                        tid: t,
+                        pos: s.v2_vsq_pos,
+                    });
+                    if !s.v2_cmt_sent
+                        && s.v2_exec_sent
+                        && ve.executed
+                        && delta.v2_st_cmt_cnt < 4
+                    {
                         let mut rh = [0u32; 8];
                         rh[0] = s.rob_idx as u32;
                         let _ = self.v2_commit_stores.try_call(ParentCommitStoresReq {
@@ -1724,6 +1751,15 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         });
                         delta.v2_st_cmt[delta.v2_st_cmt_cnt] = hidx;
                         delta.v2_st_cmt_cnt = delta.v2_st_cmt_cnt.wrapping_add(1);
+                    } else if s.v2_cmt_sent
+                        && !s.drain_completed
+                        && delta.v2_st_done_cnt < 4
+                        && ((ve.zero_participation && ve.retired)
+                            || !ve.allocated
+                            || self.v2_psq_drained.call((t, s.v2_vsq_pos)))
+                    {
+                        delta.v2_st_done[delta.v2_st_done_cnt] = hidx;
+                        delta.v2_st_done_cnt = delta.v2_st_done_cnt.wrapping_add(1);
                     }
                     break;
                 } else if s.is_vec {
@@ -2355,7 +2391,37 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 self.lq[idx].vec_payload = vl.payload;
                 self.lq[idx].vec_elem_idx = 0;
                 self.lq[idx].vec_in_flight = false;
-                if !self.lq[idx].v2_routed {
+                if self.lq[idx].v2_routed {
+                    let e = self.lq[idx];
+                    let mut req = VEC_EXEC_LOAD_EMPTY;
+                    req.valid = true;
+                    req.tid = e.tid;
+                    req.rob_idx = e.rob_idx as u32;
+                    req.uop_idx = e.vec_uop.uop_idx;
+                    req.lq_idx = e.v2_lq_idx;
+                    req.lq_pos = e.v2_lq_pos;
+                    req.mb_index = MB_IDX_NONE;
+                    req.base_vaddr = vl.base_vaddr;
+                    req.stride = vl.stride;
+                    req.idx_operand = vl.idx_operand;
+                    req.vma_mask = vl.vma_mask;
+                    req.old_vd = vl.old_vd;
+                    req.vec_mode = e.vec_uop.vec_mode;
+                    req.sew = e.vec_uop.sew;
+                    req.eew = e.vec_uop.eew;
+                    req.nf = e.vec_uop.nf;
+                    req.vl = e.vec_uop.vl;
+                    req.vstart = e.vec_uop.vstart;
+                    req.field_idx = e.vec_uop.field_idx;
+                    req.chunk_idx = e.vec_uop.chunk_idx;
+                    req.ordered = e.vec_uop.ordered;
+                    req.idx_eew = e.vec_uop.idx_eew;
+                    req.cluster_id = vl.cluster_id;
+                    req.iq_local_id = vl.iq_local_id;
+                    self.lq[idx].v2_exec_req = req;
+                    self.lq[idx].v2_exec_pending = true;
+                    self.lq[idx].v2_exec_sent = false;
+                } else {
                     self.lq[idx].vec_accum = vl.payload.old_vd;
                 }
             }
@@ -2372,6 +2438,49 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 self.sq[idx].vec_payload = vs.payload;
                 self.sq[idx].vec_elem_idx = 0;
                 self.sq[idx].vec_in_flight = false;
+                if self.sq[idx].v2_routed {
+                    let s = self.sq[idx];
+                    let mut sd = EXEC_STORE_DATA_EMPTY;
+                    sd.valid = true;
+                    sd.tid = s.tid;
+                    sd.vsq_id = s.v2_vsq_id;
+                    sd.vsq_pos = s.v2_vsq_pos;
+                    sd.uop_idx = s.vec_uop.uop_idx;
+                    sd.is_vec = true;
+                    sd.vec_value = vs.vec_value;
+
+                    let mut st = VEC_EXEC_STORE_EMPTY;
+                    st.valid = true;
+                    st.tid = s.tid;
+                    st.rob_idx = s.rob_idx as u32;
+                    st.uop_idx = s.vec_uop.uop_idx;
+                    st.vsq_id = s.v2_vsq_id;
+                    st.vsq_pos = s.v2_vsq_pos;
+                    st.base_vaddr = vs.base_vaddr;
+                    st.stride = vs.stride;
+                    st.idx_operand = vs.idx_operand;
+                    st.vma_mask = vs.vma_mask;
+                    st.vec_mode = s.vec_uop.vec_mode;
+                    st.sew = s.vec_uop.sew;
+                    st.eew = s.vec_uop.eew;
+                    st.nf = s.vec_uop.nf;
+                    st.vl = s.vec_uop.vl;
+                    st.vstart = s.vec_uop.vstart;
+                    st.ns_ls_elem = s.vec_uop.ns_ls_elem;
+                    st.field_idx = s.vec_uop.field_idx;
+                    st.chunk_idx = s.vec_uop.chunk_idx;
+                    st.ordered = s.vec_uop.ordered;
+                    st.idx_eew = s.vec_uop.idx_eew;
+                    st.force_virt = s.force_virt;
+                    st.priv_mode = vs.priv_mode;
+                    st.cluster_id = vs.cluster_id;
+                    st.iq_local_id = vs.iq_local_id;
+
+                    self.sq[idx].v2_std_req = sd;
+                    self.sq[idx].v2_exec_req = st;
+                    self.sq[idx].v2_exec_pending = true;
+                    self.sq[idx].v2_exec_sent = false;
+                }
             }
         }
 
@@ -2514,9 +2623,26 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let si = d.v2_st_cmt[k];
                 if si < SQ_SZ && self.sq[si].valid {
                     self.sq[si].v2_cmt_sent = true;
+                }
+                k = k.wrapping_add(1);
+            }
+            let mut k = 0;
+            while k < d.v2_st_done_cnt {
+                let si = d.v2_st_done[k];
+                if si < SQ_SZ && self.sq[si].valid {
                     self.sq[si].drain_completed = true;
                 }
                 k = k.wrapping_add(1);
+            }
+            self.v2_vec_ld_cooldown = self.v2_vec_ld_cooldown.saturating_sub(1);
+            self.v2_vec_st_cooldown = self.v2_vec_st_cooldown.saturating_sub(1);
+            if d.v2_vec_ld_exec_valid && d.v2_vec_ld_exec_slot < LQ_SZ && self.lq[d.v2_vec_ld_exec_slot].valid {
+                self.lq[d.v2_vec_ld_exec_slot].v2_exec_sent = true;
+                self.v2_vec_ld_cooldown = 2;
+            }
+            if d.v2_vec_st_exec_valid && d.v2_vec_st_exec_slot < SQ_SZ && self.sq[d.v2_vec_st_exec_slot].valid {
+                self.sq[d.v2_vec_st_exec_slot].v2_exec_sent = true;
+                self.v2_vec_st_cooldown = 2;
             }
             if d.v2_mmu_sent > 0 {
                 let rem = self.v2_mmu_len.saturating_sub(d.v2_mmu_sent);
@@ -3046,6 +3172,10 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut b.v2_squash, &sub.parent, ParT::<NT>::ic_squash_ref());
             bind(&mut b.v2_snoop, &sub.parent, ParT::<NT>::snoop_inv_ref());
             bind(&mut b.v2_mb_free_port, &sub.parent, ParT::<NT>::mb_free_read_ref());
+            bind(&mut b.v2_psq_drained, &sub.psq, PhysicalStoreQueueCL::<MINIMAL_PSQ_SIZE, MINIMAL_ORB_SIZE, MINIMAL_VSQ_SIZE, NT>::is_uop_globally_drained_ref());
+            bind(&mut b.v2_lu_vec_busy, &sub.load_unit, LoadUnitCL::<NT>::vec_busy_ref());
+            bind(&mut b.v2_su_vec_busy, &sub.store_unit, StoreUnitCL::<NT>::vec_busy_ref());
+            bind(&mut b.v2_vsq_entry_read, &sub.vsq, VirtualStoreQueueCL::<MINIMAL_VSQ_SIZE, NT>::entry_read_ref());
         }
         {
             type BrT<const N: usize> = LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, N>;

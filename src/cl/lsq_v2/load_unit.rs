@@ -429,7 +429,7 @@ pub mod pure {
 
         let mut step = 0usize;
         while step < fcnt {
-            let e = if ordered { fcnt - 1 - step } else { step };
+            let e = step;
             let global_e = chunk_base + e;
             let active = global_e >= (vstart as usize)
                 && global_e < (vl as usize)
@@ -737,6 +737,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn kill_cflow(&mut self, req: LrqKillCflowReq<32>) {
         self.pending_kill.set(req);
+    }
+
+    #[callee]
+    pub fn vec_busy(&self) -> bool {
+        self.vec_active.valid && self.vec_cursor < self.vec_plan.count
     }
 
     #[callee]
@@ -1178,6 +1183,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
         let mut sc_used = 0usize;
         let mut inst = 0usize;
         while inst < LOAD_PORTS {
+            if self.s0_l[inst].valid {
+                inst += 1;
+                continue;
+            }
             let has_reissue = reissues[inst].valid;
             let has_vec = inst == 0 && self.vec_active.valid && self.vec_cursor < self.vec_plan.count;
             let has_scalar = sc_used < sc_len;

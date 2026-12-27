@@ -1713,6 +1713,38 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 self.lanes_matched += 1;
                 continue;
             }
+            // Coalesced vector store beats (e.g. indexed vsuxei/vsoxei on one cache line)
+            // write all present lanes simultaneously in one D-Cache beat, so intra-instruction
+            // byte order can differ from Sail's element-index emission order.
+            let mut sn_end = sk + 1;
+            while sn_end < self.sail_lanes.len() && self.sail_lanes[sn_end].commit_idx == a.commit_idx {
+                sn_end += 1;
+            }
+            let n = sn_end - sk;
+            if n > 1 {
+                if ck + n > self.cl_lanes.len() {
+                    if !strict {
+                        break;
+                    }
+                } else {
+                    let mut s_set: Vec<(u64, u8)> = self.sail_lanes[sk..sk + n]
+                        .iter()
+                        .map(|l| (l.pa, l.byte))
+                        .collect();
+                    let mut c_set: Vec<(u64, u8)> = self.cl_lanes[ck..ck + n]
+                        .iter()
+                        .map(|l| (l.pa, l.byte))
+                        .collect();
+                    s_set.sort_unstable();
+                    c_set.sort_unstable();
+                    if s_set == c_set {
+                        self.sail_lane_pos += n;
+                        self.cl_lane_pos += n;
+                        self.lanes_matched += n;
+                        continue;
+                    }
+                }
+            }
             if tail_matches(&self.sail_lanes, sk + 1, &self.cl_lanes, ck, 16) {
                 let txt = format!("pa={:#x} byte={:#04x}", a.pa, a.byte);
                 self.push_mismatch(

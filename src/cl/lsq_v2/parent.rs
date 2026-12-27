@@ -1110,7 +1110,22 @@ impl<
         }
         if self.staged_vec_resp.valid {
             let vr = self.staged_vec_resp;
-            if self.ext_vec_resp.try_call(vr).is_some() {
+            let mut live_in_lq = false;
+            let mut pj = 0usize;
+            while pj < VLQ_SZ {
+                let rec = self.state_pending_lq[pj];
+                if rec.valid && rec.tid == vr.tid && rec.lq_pos == vr.lq_pos {
+                    live_in_lq = true;
+                    break;
+                }
+                pj = pj.wrapping_add(1);
+            }
+            let sq_now = self.pending_squash.valid()
+                && self.pending_squash.peek().tid == vr.tid
+                && vr.lq_pos >= self.pending_squash.peek().lq_snap_pos;
+            if !live_in_lq || sq_now {
+                self.staged_vec_resp_next.set(MB_CREATE_VEC_LOAD_EMPTY);
+            } else if self.ext_vec_resp.try_call(vr).is_some() {
                 let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
                 marks[0] = VlqMarkItem {
                     tid: vr.tid,
@@ -2014,11 +2029,17 @@ impl<
                     } else {
                         types::pure::is_after(rec.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
                     };
-                    if killed {
+                    if killed || rec.lq_pos >= sq.lq_snap_pos {
                         self.state_pending_lq[j] = PENDING_LQ_EMPTY;
                     }
                 }
                 j += 1;
+            }
+            if self.staged_vec_resp.valid
+                && self.staged_vec_resp.tid == sq.tid
+                && self.staged_vec_resp.lq_pos >= sq.lq_snap_pos
+            {
+                self.staged_vec_resp = MB_CREATE_VEC_LOAD_EMPTY;
             }
         }
 
@@ -2105,7 +2126,19 @@ impl<
         }
         for mc in self.fb_mb_create.drain() {
             if mc.valid {
-                self.staged_vec_resp = mc;
+                let mut live = false;
+                let mut pj = 0usize;
+                while pj < VLQ_SZ {
+                    let rec = self.state_pending_lq[pj];
+                    if rec.valid && rec.tid == mc.tid && rec.lq_pos == mc.lq_pos {
+                        live = true;
+                        break;
+                    }
+                    pj = pj.wrapping_add(1);
+                }
+                if live {
+                    self.staged_vec_resp = mc;
+                }
             }
         }
         for mv in self.fb_mb_vrf.drain() {

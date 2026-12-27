@@ -134,6 +134,7 @@ pub struct PsqUopMeta {
     pub ordered: bool,
     pub barrier: bool,
     pub link_head: u32,
+    pub link_tail: u32,
 }
 
 pub const PSQ_UOP_META_EMPTY: PsqUopMeta = PsqUopMeta {
@@ -149,6 +150,7 @@ pub const PSQ_UOP_META_EMPTY: PsqUopMeta = PsqUopMeta {
     ordered: false,
     barrier: false,
     link_head: PSQ_IDX_NONE,
+    link_tail: PSQ_IDX_NONE,
 };
 
 /// One slot in the 16-entry global store TLB transaction table (PSQ §2).
@@ -855,6 +857,33 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     }
 
     #[callee]
+    pub fn is_uop_globally_drained(&self, key: (usize, u64)) -> bool {
+        let (tid, vsq_pos) = key;
+        if tid >= NT {
+            return true;
+        }
+        let pt = self.vsq_pt();
+        let mi = tid.wrapping_mul(pt).wrapping_add((vsq_pos as usize).wrapping_rem(pt));
+        if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == vsq_pos {
+            if !self.uop_meta[mi].can_wb
+                || !self.uop_meta[mi].sta_done
+                || self.uop_meta[mi].link_head != PSQ_IDX_NONE
+            {
+                return false;
+            }
+        }
+        let mut i = 0usize;
+        while i < PSQ_SZ {
+            let ob = self.outstanding_beats[i];
+            if ob.valid && ob.tid == tid && ob.vsq_pos == vsq_pos {
+                return false;
+            }
+            i = i.wrapping_add(1);
+        }
+        true
+    }
+
+    #[callee]
     pub fn free_credits_read(&self) -> usize {
         self.cur_free_credits()
     }
@@ -1114,6 +1143,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos >= rc.vsq_snap_pos {
                     self.uop_meta[mi].sta_done = false;
                     self.uop_meta[mi].link_head = PSQ_IDX_NONE;
+                    self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
                 }
                 m_i += 1;
             }
@@ -1481,6 +1511,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         // Accept-pop: advance link_head, free slot, return 1 credit + increment eorn (§3.0, §3.5).
                         let next_link = e.link_next;
                         self.uop_meta[best_mi].link_head = next_link;
+                        if next_link == PSQ_IDX_NONE {
+                            self.uop_meta[best_mi].link_tail = PSQ_IDX_NONE;
+                        }
                         self.entries[head_idx].allocated = false;
                         self.entries[head_idx].addr_valid = false;
                         self.entries[head_idx].data_valid = false;
@@ -1582,6 +1615,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     self.outstanding_credits[rs.tid] -= rem;
                     self.uop_meta[mi].ns_ls_elem_resv = 0;
                     self.uop_meta[mi].link_head = PSQ_IDX_NONE;
+                    self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
                     self.uop_meta[mi].sta_done = false;
                     self.uop_meta[mi].addr_arrived_cnt = 0;
                     self.uop_meta[mi].replay_freed = true;
@@ -1618,6 +1652,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     ordered: it.ordered,
                     barrier: it.barrier,
                     link_head: PSQ_IDX_NONE,
+                    link_tail: PSQ_IDX_NONE,
                 };
                 if it.vsq_pos + 1 > self.psq_resv_ptr[rc.tid] {
                     self.psq_resv_ptr[rc.tid] = it.vsq_pos + 1;
@@ -1636,7 +1671,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             let slot = lq_support::pure::fl_allocate_slot(&self.free_list, 0, alloc_confirmed);
             alloc_confirmed += 1;
             let new_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & 0x7;
-            let prev_head = self.uop_meta[mi].link_head;
             let bp = types::pure::expand_bank_map_to_line_mask(&wa.bank_map);
 
             self.entries[slot] = PsqEntry {
@@ -1645,7 +1679,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 tid: wa.tid,
                 vsq_id: wa.vsq_id,
                 vsq_pos: wa.vsq_pos,
-                link_next: prev_head,
+                link_next: PSQ_IDX_NONE,
                 vaddr: wa.vaddr,
                 line_paddr: wa.line_paddr,
                 bank_map: wa.bank_map,
@@ -1673,7 +1707,14 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 alloc_gen: new_gen,
                 cancel_marked: false,
             };
-            self.uop_meta[mi].link_head = slot as u32;
+            if self.uop_meta[mi].link_head == PSQ_IDX_NONE {
+                self.uop_meta[mi].link_head = slot as u32;
+                self.uop_meta[mi].link_tail = slot as u32;
+            } else {
+                let old_tail = self.uop_meta[mi].link_tail as usize;
+                self.entries[old_tail].link_next = slot as u32;
+                self.uop_meta[mi].link_tail = slot as u32;
+            }
             self.uop_meta[mi].addr_arrived_cnt += 1;
 
             if wa.is_release_call {

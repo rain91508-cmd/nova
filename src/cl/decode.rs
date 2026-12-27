@@ -734,19 +734,20 @@ pub mod pure {
                 }
                 crate::isa::pure::Category::CatVecStore => {
                     opc = OPCLASS_MEM_WRITE;
+                    let vs3 = (mach.wrapping_shr(7) & 0x1F) as usize;
                     src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
                     if dec.tag == crate::isa::pure::Tag::TagVssseg {
                         src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
-                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: vs3 };
                         num_srcs = 3;
                     } else if dec.tag == crate::isa::pure::Tag::TagVsuxseg
                         || dec.tag == crate::isa::pure::Tag::TagVsoxseg
                     {
                         src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
-                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: vs3 };
                         num_srcs = 3;
                     } else {
-                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: vs3 };
                         num_srcs = 2;
                     }
                     num_dests = 0;

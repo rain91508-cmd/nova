@@ -573,6 +573,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
     }
 
     #[callee]
+    pub fn vec_busy(&self) -> bool {
+        self.vec_active.valid && self.vec_cursor < self.vec_plan.count
+    }
+
+    #[callee]
     pub fn read_sta_s1(&self, lane: usize) -> StaPassLatch {
         assert!(lane < STA_LANES, "StoreUnit::read_sta_s1 lane OOB");
         self.sta_s1[lane]
@@ -632,6 +637,17 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     self.state_rsv[sq.tid] = RESERVATION_EMPTY;
                 }
             }
+            if self.vec_active.valid && self.vec_active.tid == sq.tid {
+                let killed = if sq.include_inst {
+                    types::pure::is_not_before(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                } else {
+                    types::pure::is_after(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                };
+                if killed {
+                    self.vec_active = VEC_EXEC_STORE_EMPTY;
+                    self.vec_cursor = 0;
+                }
+            }
         }
         // Snoop-clear wins over same-cycle set_reservation against newly set addr (§3.4 #5).
         if let Some(snoop_addr) = self.pending_snoop.try_consume() {
@@ -658,9 +674,24 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 pure::compute_amo_rmw(ao.amo_op, ao.old_data, ao.rs2_data, ao.size);
         }
 
-        // 3. Advance STA s0 -> s1.
+        // 3. Advance STA s0 -> s1 (reclaim VStd record after final vector cflow leaves sta_s1, §3.5 #2).
         let mut l = 0;
         while l < STA_LANES {
+            let prev = self.sta_s1[l];
+            if prev.valid && prev.is_vec && prev.is_last_cflow {
+                let mut vi = 0usize;
+                while vi < VSTD_CAP {
+                    let r = self.vstd[vi];
+                    if r.valid
+                        && r.tid == prev.tid
+                        && r.uop_id.entry_id == prev.vsq_id
+                        && r.uop_id.uop_idx == prev.uop_idx
+                    {
+                        self.vstd[vi] = VSTD_RECORD_EMPTY;
+                    }
+                    vi = vi.wrapping_add(1);
+                }
+            }
             self.sta_s1[l] = self.sta_s0[l];
             self.sta_s0[l] = STA_PASS_LATCH_EMPTY;
             l += 1;
@@ -700,6 +731,18 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         vsq_pos: vreq.vsq_pos,
                         ns_ls_elem: vreq.ns_ls_elem,
                     };
+                    let mut vi = 0usize;
+                    while vi < VSTD_CAP {
+                        let r = self.vstd[vi];
+                        if r.valid
+                            && r.tid == vreq.tid
+                            && r.uop_id.entry_id == vreq.vsq_id
+                            && r.uop_id.uop_idx == vreq.uop_idx
+                        {
+                            self.vstd[vi] = VSTD_RECORD_EMPTY;
+                        }
+                        vi = vi.wrapping_add(1);
+                    }
                 } else {
                     self.vec_plan = plan;
                     self.vec_active = vreq;
@@ -922,13 +965,29 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 continue;
             }
             if sd.is_vec {
-                // Allocate VStd record (§3.5 #1).
+                // Skip allocating VStd if this uop already completed vacuously (zero-participation).
+                if self.zero_part_fired
+                    && self.zero_part_event.tid == sd.tid
+                    && self.zero_part_event.uop_id.entry_id == sd.vsq_id
+                    && self.zero_part_event.uop_id.uop_idx == sd.uop_idx
+                {
+                    continue;
+                }
+                // Allocate or overwrite VStd record (§3.5 #1).
                 let mut free_i = VSTD_CAP;
                 let mut i = 0;
                 while i < VSTD_CAP {
-                    if !self.vstd[i].valid {
+                    let r = self.vstd[i];
+                    if r.valid
+                        && r.tid == sd.tid
+                        && r.uop_id.entry_id == sd.vsq_id
+                        && r.uop_id.uop_idx == sd.uop_idx
+                    {
                         free_i = i;
                         break;
+                    }
+                    if !r.valid && free_i == VSTD_CAP {
+                        free_i = i;
                     }
                     i += 1;
                 }
