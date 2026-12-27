@@ -12,6 +12,7 @@ use nova::cl::types::{
     DispatchBackwardContrib, DispatchSquashReq, IQDepReq, IQDispatchBatchReq, IQDispatchBatchResp,
     InstCategory, LSQInsertLoadReq, LSQInsertStoreReq, PhysRegId, RenameInstRecord, RenameToIEWReq,
     FAULT_ILLEGAL_INSTRUCTION, IQ_DISPATCH_BATCH_REQ_EMPTY, IQ_DISPATCH_BATCH_RESP_EMPTY,
+    LSQ_INSERT_LOAD_REQ_EMPTY, LSQ_INSERT_STORE_REQ_EMPTY,
     REG_CLASS_INT, RENAME_INST_RECORD_EMPTY, RENAME_TO_IEW_REQ_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -74,11 +75,11 @@ struct MockLSQ {
     pub stall_load: bool,
     #[state(default = false)]
     pub stall_store: bool,
-    #[state(default = [LSQInsertLoadReq { seqnum: 0, tid: 0, pc: 0, rob_idx: 0, alloc_no: 0, dispatch_slot: 0, sre_id: None, mem_size: 0, is_lr: false, is_atomic: false, dest_phys_reg: 0, dest_valid: false, is_signed: false, is_acquire: false, sq_idx: None, force_virt: false }; 16])]
+    #[state(default = [LSQ_INSERT_LOAD_REQ_EMPTY; 16])]
     pub loads: [LSQInsertLoadReq; 16],
     #[state(default = 0)]
     pub load_len: usize,
-    #[state(default = [LSQInsertStoreReq { seqnum: 0, tid: 0, pc: 0, rob_idx: 0, alloc_no: 0, dispatch_slot: 0, is_atomic: false, mem_size: 0, is_sc: false, is_release: false, barrier: false, is_fence_store: false, cache_maintenance: false, cbo_type: 0, force_virt: false, dest_phys_reg: 0, dest_valid: false, amo_op: 0 }; 16])]
+    #[state(default = [LSQ_INSERT_STORE_REQ_EMPTY; 16])]
     pub stores: [LSQInsertStoreReq; 16],
     #[state(default = 0)]
     pub store_len: usize,

@@ -341,6 +341,8 @@ pub mod pure {
         rec.amo_op = amo_op;
         rec.uop_idx = dr.uop_idx;
         rec.is_last_uop = dr.is_last_uop;
+        rec.vec_uop = dr.vec_uop;
+        rec.vec_uop_count = dr.vec_uop_count;
         rec.is_acquire = is_acq;
         rec.is_release = is_rel;
         rec.force_virt = dr.force_virt;

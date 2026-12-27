@@ -340,3 +340,90 @@ fn test_early_mispredict_case1_case2_and_continuity_squash() {
     let _ = std::fs::remove_file(&path);
     let _ = &h.bc_in;
 }
+
+
+#[test]
+fn test_decode_vec_lsu_s1_split_plan_and_uop_contracts() {
+    use nova::cl::decode::pure::{build_vec_lsq_uop, vec_lsu_split_plan};
+    use nova::cl::lsq_v2::types::{
+        VEC_MODE_INDEXED, VEC_MODE_SEGMENT, VEC_MODE_SEGMENT_INDEXED, VEC_MODE_SEGMENT_STRIDED,
+        VEC_MODE_STRIDED, VEC_MODE_UNIT_STRIDE, VEC_MODE_UNIT_STRIDE_WHOLE,
+    };
+    use nova::cl::lsq_v2::vector_lsq::pure::validate_vec_uop;
+    use nova::isa::pure::Tag;
+
+    // vtype: SEW=32 (vsew=2 -> 0x10), LMUL=2 (vlmul=1), vta=1 (0x40), vma=1 (0x80)
+    let vt_e32_m2: u64 = (1 << 7) | (1 << 6) | (2 << 3) | 1;
+    // Unit-stride load vle32.v (nf_fields=1, eew=4B): 2 uops, 2 chunks/field.
+    let (ill, n, ch, idx) = vec_lsu_split_plan(Tag::TagVlseg, 1, 4, vt_e32_m2);
+    assert!(!ill && n == 2 && ch == 2 && !idx);
+    let u_ld = build_vec_lsq_uop(Tag::TagVlseg, true, 1, 4, 1, ch, vt_e32_m2, 8, 0);
+    validate_vec_uop(u_ld, true);
+    assert_eq!(u_ld.vec_mode, VEC_MODE_UNIT_STRIDE);
+    assert_eq!(u_ld.ns_ls_elem, 4); // VLEN/32 = 4
+    assert_eq!((u_ld.field_idx, u_ld.chunk_idx, u_ld.nf), (0, 1, 0));
+
+    // Unit-stride store vse32.v: OPT-6 store credit arm reserves ceil(VLENB/64)+1 = 2.
+    let u_st = build_vec_lsq_uop(Tag::TagVsseg, false, 1, 4, 0, ch, vt_e32_m2, 8, 0);
+    validate_vec_uop(u_st, false);
+    assert_eq!(u_st.vec_mode, VEC_MODE_UNIT_STRIDE);
+    assert_eq!(u_st.ns_ls_elem, 2);
+
+    // Whole-register load vl2re64.v (EEW=64) -> UNIT_STRIDE_WHOLE, Q-16(a) vl=4, vstart=0.
+    let (ill, n, ch, _) = vec_lsu_split_plan(Tag::TagVlre, 2, 8, 1u64 << 63); // ignores vill
+    assert!(!ill && n == 2 && ch == 2);
+    let u_wh64 = build_vec_lsq_uop(Tag::TagVlre, true, 2, 8, 1, ch, 1u64 << 63, 0, 5);
+    validate_vec_uop(u_wh64, true);
+    assert_eq!(u_wh64.vec_mode, VEC_MODE_UNIT_STRIDE_WHOLE);
+    assert_eq!((u_wh64.eew, u_wh64.ns_ls_elem, u_wh64.vl, u_wh64.vstart), (64, 2, 4, 0));
+
+    // Whole-register load vl2re8.v (EEW=8) -> UNIT_STRIDE (VEC-1 avoids 8B straddle).
+    let u_wh8 = build_vec_lsq_uop(Tag::TagVlre, true, 2, 1, 0, 2, 0, 0, 0);
+    validate_vec_uop(u_wh8, true);
+    assert_eq!(u_wh8.vec_mode, VEC_MODE_UNIT_STRIDE);
+    assert_eq!((u_wh8.eew, u_wh8.ns_ls_elem, u_wh8.vl), (8, 16, 32));
+
+    // Whole-register store vs2r.v -> UNIT_STRIDE eew=8, OPT-6 ns_ls_elem=2 (never UNIT_STRIDE_WHOLE).
+    let u_ws = build_vec_lsq_uop(Tag::TagVsre, false, 2, 1, 1, 2, 0, 0, 0);
+    validate_vec_uop(u_ws, false);
+    assert_eq!(u_ws.vec_mode, VEC_MODE_UNIT_STRIDE);
+    assert_eq!((u_ws.eew, u_ws.ns_ls_elem), (8, 2));
+
+    // Mask load vlm.v: evl = ceil(17/8) = 3, UNIT_STRIDE eew=8.
+    let u_lm = build_vec_lsq_uop(Tag::TagVlm, true, 1, 1, 0, 1, vt_e32_m2, 17, 0);
+    validate_vec_uop(u_lm, true);
+    assert_eq!((u_lm.vec_mode, u_lm.eew, u_lm.vl, u_lm.ns_ls_elem), (VEC_MODE_UNIT_STRIDE, 8, 3, 16));
+
+    // Segment unit-stride fault-only-first vlseg3e32ff.v at LMUL=2 -> 3*2 = 6 uops.
+    let (ill, n, ch, _) = vec_lsu_split_plan(Tag::TagVlsegff, 3, 4, vt_e32_m2);
+    assert!(!ill && n == 6 && ch == 2);
+    let u_seg = build_vec_lsq_uop(Tag::TagVlsegff, true, 3, 4, 5, ch, vt_e32_m2, 6, 0);
+    validate_vec_uop(u_seg, true);
+    assert_eq!(u_seg.vec_mode, VEC_MODE_SEGMENT);
+    assert!(u_seg.fof);
+    assert_eq!((u_seg.nf, u_seg.field_idx, u_seg.chunk_idx), (2, 2, 1));
+
+    // Strided segment vlsseg2e32.v & ordered indexed segment vloxseg2ei16.v.
+    let u_sseg = build_vec_lsq_uop(Tag::TagVlsseg, true, 2, 4, 3, 2, vt_e32_m2, 8, 0);
+    validate_vec_uop(u_sseg, true);
+    assert_eq!((u_sseg.vec_mode, u_sseg.nf, u_sseg.field_idx, u_sseg.chunk_idx), (VEC_MODE_SEGMENT_STRIDED, 1, 1, 1));
+
+    let u_iseg = build_vec_lsq_uop(Tag::TagVloxseg, true, 2, 2, 2, 2, vt_e32_m2, 8, 0);
+    validate_vec_uop(u_iseg, true);
+    assert_eq!(u_iseg.vec_mode, VEC_MODE_SEGMENT_INDEXED);
+    assert!(u_iseg.ordered);
+    assert_eq!((u_iseg.eew, u_iseg.idx_eew, u_iseg.nf, u_iseg.field_idx, u_iseg.chunk_idx), (32, 16, 1, 1, 0));
+
+    // Plain strided & unordered indexed.
+    let u_str = build_vec_lsq_uop(Tag::TagVlsseg, true, 1, 4, 0, 2, vt_e32_m2, 8, 0);
+    validate_vec_uop(u_str, true);
+    assert_eq!(u_str.vec_mode, VEC_MODE_STRIDED);
+    let u_idx = build_vec_lsq_uop(Tag::TagVluxseg, true, 1, 2, 0, 2, vt_e32_m2, 8, 0);
+    validate_vec_uop(u_idx, true);
+    assert_eq!((u_idx.vec_mode, u_idx.ordered, u_idx.idx_eew), (VEC_MODE_INDEXED, false, 16));
+
+    // Block §2.1 reject (not clamp): nf=4 * LMUL=4 = 16 > 8 must be illegal.
+    let vt_e32_m4: u64 = (2 << 3) | 2;
+    let (ill_ovf, _, _, _) = vec_lsu_split_plan(Tag::TagVlseg, 4, 4, vt_e32_m4);
+    assert!(ill_ovf, "segment uopNum > 8 must be rejected as illegal");
+}

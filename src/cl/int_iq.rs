@@ -584,6 +584,8 @@ impl<
                 uop_type: MemUopType::None,
                 lq_idx: None,
                 sq_idx: None,
+                mb_index: None,
+                fs_idx: None,
                 rob_idx: e.rob_idx,
                 alloc_no: e.alloc_no,
                 sre_id: e.sre_id,

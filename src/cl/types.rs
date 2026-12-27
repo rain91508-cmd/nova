@@ -6,6 +6,7 @@ use crate::cl::params::{
     ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, FT_SIZE_SLOTS, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS,
     MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
+use crate::cl::lsq_v2::types::{VecLsqUop, VEC_LSQ_UOP_EMPTY};
 use ratchet::{Bits, ClTrace};
 
 // ---- Register class constants (Spec §3.4, D9) ----
@@ -1300,6 +1301,8 @@ pub struct InstSnapshot {
     pub csr_write_valid: bool,
     pub uop_idx: u8,
     pub is_last_uop: bool,
+    pub vec_uop: VecLsqUop,
+    pub vec_uop_count: u8,
 
     // Dispatch stamps.
     pub seqnum: u64,
@@ -1364,6 +1367,8 @@ pub const INST_SNAPSHOT_EMPTY: InstSnapshot = InstSnapshot {
     csr_write_valid: false,
     uop_idx: 0,
     is_last_uop: true,
+    vec_uop: VEC_LSQ_UOP_EMPTY,
+    vec_uop_count: 1,
     seqnum: 0,
     tid: 0,
     rob_idx: 0,
@@ -1415,6 +1420,8 @@ pub struct IQIssueReq {
     pub uop_type: MemUopType,
     pub lq_idx: Option<usize>,
     pub sq_idx: Option<usize>,
+    pub mb_index: Option<usize>,
+    pub fs_idx: Option<usize>,
     pub rob_idx: usize,
     pub alloc_no: i64,
     pub sre_id: Option<usize>,
@@ -1427,6 +1434,8 @@ pub const IQ_ISSUE_REQ_EMPTY: IQIssueReq = IQIssueReq {
     uop_type: MemUopType::None,
     lq_idx: None,
     sq_idx: None,
+    mb_index: None,
+    fs_idx: None,
     rob_idx: 0,
     alloc_no: 0,
     sre_id: None,
@@ -1451,6 +1460,8 @@ pub struct FUOperandReq {
     pub uop_type: MemUopType,
     pub lq_idx: Option<usize>,
     pub sq_idx: Option<usize>,
+    pub mb_index: Option<usize>,
+    pub fs_idx: Option<usize>,
     pub rob_idx: usize,
     pub alloc_no: i64,
     pub sre_id: Option<usize>,
@@ -1469,6 +1480,8 @@ pub const FU_OPERAND_REQ_EMPTY: FUOperandReq = FUOperandReq {
     uop_type: MemUopType::None,
     lq_idx: None,
     sq_idx: None,
+    mb_index: None,
+    fs_idx: None,
     rob_idx: 0,
     alloc_no: 0,
     sre_id: None,
@@ -1912,6 +1925,8 @@ pub struct IQDispatchReq {
     pub is_non_speculative: bool,
     pub lq_idx: Option<usize>,
     pub sq_idx: Option<usize>,
+    pub mb_index: Option<usize>,
+    pub fs_idx: Option<usize>,
     pub pending_src_count: usize,
     pub sre_id: Option<usize>,
 }
@@ -1931,6 +1946,8 @@ pub const IQ_DISPATCH_REQ_EMPTY: IQDispatchReq = IQDispatchReq {
     is_non_speculative: false,
     lq_idx: None,
     sq_idx: None,
+    mb_index: None,
+    fs_idx: None,
     pending_src_count: 0,
     sre_id: None,
 };
@@ -2040,6 +2057,8 @@ pub struct RenameInstRecord {
     pub amo_op: u8,
     pub uop_idx: u8,
     pub is_last_uop: bool,
+    pub vec_uop: VecLsqUop,
+    pub vec_uop_count: u8,
     pub fault: u64,
     pub fault_addr: u64,
     pub fault_addr2: u64,
@@ -2084,6 +2103,8 @@ pub const RENAME_INST_RECORD_EMPTY: RenameInstRecord = RenameInstRecord {
     amo_op: 0,
     uop_idx: 0,
     is_last_uop: true,
+    vec_uop: VEC_LSQ_UOP_EMPTY,
+    vec_uop_count: 1,
     fault: 0,
     fault_addr: 0,
     fault_addr2: 0,
@@ -2136,7 +2157,34 @@ pub struct LSQInsertLoadReq {
     pub is_acquire: bool,
     pub sq_idx: Option<usize>,
     pub force_virt: bool,
+    pub vec_uop: VecLsqUop,
+    pub sib_total: u8,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
 }
+
+pub const LSQ_INSERT_LOAD_REQ_EMPTY: LSQInsertLoadReq = LSQInsertLoadReq {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    dispatch_slot: 0,
+    sre_id: None,
+    mem_size: 0,
+    is_lr: false,
+    is_atomic: false,
+    dest_phys_reg: 0,
+    dest_valid: false,
+    is_signed: false,
+    is_acquire: false,
+    sq_idx: None,
+    force_virt: false,
+    vec_uop: VEC_LSQ_UOP_EMPTY,
+    sib_total: 1,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LSQInsertStoreReq {
@@ -2158,7 +2206,34 @@ pub struct LSQInsertStoreReq {
     pub dest_phys_reg: usize,
     pub dest_valid: bool,
     pub amo_op: u8,
+    pub vec_uop: VecLsqUop,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
 }
+
+pub const LSQ_INSERT_STORE_REQ_EMPTY: LSQInsertStoreReq = LSQInsertStoreReq {
+    seqnum: 0,
+    tid: 0,
+    pc: 0,
+    rob_idx: 0,
+    alloc_no: 0,
+    dispatch_slot: 0,
+    is_atomic: false,
+    mem_size: 0,
+    is_sc: false,
+    is_release: false,
+    barrier: false,
+    is_fence_store: false,
+    cache_maintenance: false,
+    cbo_type: 0,
+    force_virt: false,
+    dest_phys_reg: 0,
+    dest_valid: false,
+    amo_op: 0,
+    vec_uop: VEC_LSQ_UOP_EMPTY,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct DispatchSquashReq {
@@ -3097,11 +3172,15 @@ pub struct DynInstDecodeRename {
     pub inst_size: u8,
     pub uop_idx: u8,
     pub is_last_uop: bool,
+    pub vec_uop: VecLsqUop,
+    pub vec_uop_count: u8,
 }
 
 pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
     uop_idx: 0,
     is_last_uop: true,
+    vec_uop: VEC_LSQ_UOP_EMPTY,
+    vec_uop_count: 1,
     seqnum: 0,
     tid: 0,
     pc: 0,
