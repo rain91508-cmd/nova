@@ -65,11 +65,11 @@ BPredUnitv2 §2 gives shared predictor parameters.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `BTBEntries` | 4096 | BTB capacity (Frontend §2) |
+| `BTBEntries` | — | Shared parameter (Frontend §2 `BTBEntries`) |
 | `btbWindows` | 64 | Window entries in one array |
 | `ways` | 4 | Ways in one set |
 | `cfg_tag_bits` | 16 | Tag width, enforced |
-| `FT_SIZE` | 32 | Window bytes |
+| `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
 | `cfg_slots` | 16 | Granule slots in one window |
 | `L2Entries` | `16 * L1Entries` | L2 capacity |
 | `L2Ways` | 4 | L2 ways, equal to L1 ways |
@@ -146,14 +146,9 @@ Its slot address is already the key.
 | Field | Meaning |
 |---|---|
 | `key` | Last-2-byte address of the branch |
-| `target` | Target address of the branch |
 | `tid` | Thread of the branch |
-| `br_type` | Branch class |
-| `is_call` | The branch is a call |
-| `is_return` | The branch is a return |
-| `is_indirect` | The branch is indirect |
-| `is_uncond` | The branch is unconditional |
-| `inst_size` | Size code of the branch |
+
+The other field meanings stand in §3.1 `target`.
 
 At most 8 installs pend in one cycle. Same-window writes coalesce
 (§4.3). Visibility is one cycle after accept. The port is polled. A
@@ -264,7 +259,7 @@ install behavior. A repair promotes its way. BPredUnitv2 §6.5 states
 condition 5b.
 
 Row residency cannot test agreement. A resident row can name an
-evicted record. A terminal offset sits in the bitmap by construction.
+evicted record. A terminal offset sits in the member bitmap by construction.
 Target repair cases therefore look resident. Agreement gates the
 write, not residency. The compare uses the resolved outcome. The row
 stores no predicted target.
@@ -303,11 +298,7 @@ through install retry.
 
 ## 6. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2. No
-`branchPlaceholder` operation exists. No placeholder row exists. No
-`seqnum` comparison finds a BTB entry. The window key names each
-entry. No `ftq_branch_taken` field exists. The FT end kind names how
-an FT ends.
+Frontend §5 states the frontend prohibitions. The window key names each entry.
 
 No record stores a branch start address. No record stores a separate
 key field. No reference count tracks pool slots. No random demotion

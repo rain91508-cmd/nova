@@ -44,7 +44,7 @@ is the predicted path. Fetch jumps nowhere at a terminal.
 `pred_target` as a decision.
 
 A cycle with no usable stage writes no status. The refusal stands
-at the request port. No wait state parks the thread. A squash
+at the request port. No wait state holds the thread. A squash
 cancels the whole thread stream. Only a squash un-seals a fault
 seal.
 
@@ -52,13 +52,13 @@ seal.
 
 Fetch is a Frontend child (Frontend §3). Fetch owns instruction
 fetch and pre-decode. Fetch owns the ledger and the assemble
-stages. Fetch owns the fetch queue. BAC owns FT generation and
+stages. Fetch owns the fetch queue. BACv2 owns FT generation and
 terminal selection. The FTQ owns entry storage and the request
 cursor. Decode owns full decode and early mispredict detection.
-The instruction cache is a neighbour block. Translation stands in
+ICache is a neighbour block. Translation stands in
 the external memory system. Fetch sees virtual addresses only.
 
-Fetch sends BAC nothing. Every frontend correction starts in
+Fetch sends BACv2 nothing. Every frontend correction starts in
 Decode or in Commit. A control miss is a Decode correction. A
 target disagreement is a Decode correction. A stream discontinuity
 is a Decode correction. A retired mispredict is a Commit squash.
@@ -108,15 +108,7 @@ Fetch reads the presentation at the request cursor. The seat
 states and the cursor rules stand in FTQ §3.2. Fetch raises the
 advance, the reset, and the pop request.
 
-| Signal | Width | Meaning |
-|---|---|---|
-| `ftq_peek_peek[MaxThreads]` | `FTQHeadEntry` | FT at the cursor seat |
-| `ftq_peek_valid[MaxThreads]` | `MaxThreads` | The cursor names an entry |
-| `ftq_peek_advance[MaxThreads]` | `MaxThreads` | Consume the presented FT |
-| `ftq_peek_reset[MaxThreads]` | `MaxThreads` | Re-seat the cursor on the head |
-| `pop_head_req_valid` | 1 | Request to pop the head entry |
-| `pop_head_req_tid` | `ThreadIdWidth` | Thread list to pop |
-| `pop_head_req_end_pc` | `AddrWidth` | End PC report of the fill |
+The peek signals stand in FTQ §3.2 `ftq_peek_peek`. The pop signals stand in FTQ §3.3 `pop_head_req_valid`.
 
 A fill raises `pop_head_req_valid`. No other event raises the
 request. Consumption raises no pop. Abandonment raises no pop. A
@@ -437,7 +429,7 @@ queue is under destruction. Asking would append an orphan entry.
 3. A pending re-arm seats the cursor and returns. The re-arm is a
 standing request. The request stands until a head exists.
 4. A presentation with no entry stops the request. The queue is
-empty or the cursor is parked.
+empty or the cursor is a parked cursor.
 5. `QuiescePending` stops the request. `TrapPending` stops the
 request.
 6. An empty free list stops the request. A free slot is the only
@@ -659,9 +651,9 @@ bb_idx    = row of the completing FT
 ```
 
 `slot` is the absolute window slot. The slot range is 0 to 15.
-The key forms before the bitmap test. A test at `pc` reads one
+The key forms before the member bitmap test. A test at `pc` reads one
 slot low. Every 32-bit member would read as not resident. The
-bitmap marks the last-2-byte granule (BACv2 §0.1). Fetch tests
+member bitmap marks the last-2-byte granule (BACv2 §0.1). Fetch tests
 that same granule.
 
 `is_exit` is a greater-or-equal test. The exit instruction ends on
@@ -792,9 +784,9 @@ requester also runs under the seal. A sealed thread still
 prefetches. Stage motion runs under the seal. Only assembly
 stops.
 
-Surfacing marks the stage used. A full fetch queue parks the
-fault. `delayedCommit` parks the fault. Parking stops the cycle
-walk. Parking seals nothing. Parking sets no `TrapPending`.
+Surfacing marks the stage used. A full fetch queue holds the
+fault as a parked fault. `delayedCommit` holds the fault as a parked fault. The hold stops the cycle
+walk. The hold seals nothing. The hold sets no `TrapPending`.
 Surfacing builds the fault instruction. Surfacing sets
 `TrapPending`. Surfacing seals the assembly. Surfacing stops the
 cycle walk.
@@ -807,7 +799,7 @@ the parked fault. Delivery seals the assembly. Delivery sets no
 
 A surfaced fault takes the full stage stamp. A parked fault takes
 the delivery-time `AB0` stamp. The delivery stage can differ from
-the parking stage. A parked fault forces terminal-ness inert. Its
+the parked-fault stage. A parked fault forces terminal-ness inert. Its
 `term_kind` is `NO_TERMINAL`. Its slot is inert. A fault invents
 no taken pair. A fault is a trap, not a redirect.
 
@@ -954,11 +946,11 @@ A commit squash lands in the next cycle. Cleanup flushes the
 queue. Both stages force to `E`. The pointer un-seats. The seal
 clears. The following cycle assembles the redirected FT. A Decode
 correction lands in the next cycle. Cleanup runs the same way.
-BAC takes the correction on its own path. The anchor row comes
+BACv2 takes the correction on its own path. The anchor row comes
 from the causing instruction. Training follows the correction
-kind in Decode and BAC.
+kind in Decode and BACv2.
 
-Normal flow runs in FT order. BAC writes the FT to the FTQ. The
+Normal flow runs in FT order. BACv2 writes the FT to the FTQ. The
 cursor presents the FT. The requester allocates and stamps. The
 requester requests the window and consumes. The response marks
 its entry. The fill moves bytes and stamp. The fill pops the
@@ -999,11 +991,7 @@ gates a request in its cycle.
 
 ## 6. Prohibitions
 
-No `bacResteer` interface exists. Fetch sends BAC nothing.
-No `branchPlaceholder` operation exists. No placeholder row exists.
-No `seqnum` comparison finds a frontend entry. The BB row index
-names each entry. No `ftq_branch_taken` field exists. The FT end
-kind names how an FT ends.
+Frontend §5 states the frontend prohibitions. The BB row index names each entry.
 
 No cached FTQ head exists in Fetch. No head delivery port exists.
 No assembly PC exists. No fetch offset register exists. No active
@@ -1016,7 +1004,7 @@ signature test exists. No stop-and-jump exists at a terminal. No
 Fetch correction of a prediction exists. No drain-stall flag
 exists. `StallFlags` carries `decode` only.
 
-No wait state parks a thread for the FTQ. No wait state parks a
-thread for translation. No wait state parks a thread for a cache
+No wait state holds a thread for the FTQ. No wait state holds a
+thread for translation. No wait state holds a thread for a cache
 response. A stalled cycle writes no status. No `k_cnt` field
 exists on the instruction. No line-shaped path exists in Fetch.

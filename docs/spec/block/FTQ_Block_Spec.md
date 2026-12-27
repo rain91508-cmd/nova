@@ -12,7 +12,7 @@ status. 3.5 Queries). 4. Mechanisms (4.1 Entry. 4.2 Storage.
 read. 4.7 Reset and invalidate. 4.8 Status machine and arbitration.
 4.9 Counters). 5. Flows. 6. Prohibitions.
 
-The FTQ holds fetch targets in program order. BAC writes one FT in
+The FTQ holds fetch targets in program order. BACv2 writes one FT in
 a cycle at most. Fetch reads FTs through the request cursor. Fetch
 frees the head FT at its assemble-stage fill. A squash discards
 every FT of one thread at once.
@@ -41,12 +41,12 @@ no queue position of its own.
 
 ## 1. Scope and Role
 
-The FTQ is the queue between BAC and Fetch (Frontend §3). The FTQ
-decouples BAC from Fetch (Frontend §1). BAC makes FTs ahead of
+The FTQ is the queue between BACv2 and Fetch (Frontend §3). The FTQ
+decouples BACv2 from Fetch (Frontend §1). BACv2 makes FTs ahead of
 Fetch. Fetch consumes FTs in program order.
 
 The FTQ owns entry storage and list order. The FTQ owns the request
-cursor. The FTQ owns full and ready status. BAC owns FT generation
+cursor. The FTQ owns full and ready status. BACv2 owns FT generation
 and terminal selection. Fetch owns instruction fetch and assembly.
 BPredUnitv2 owns BB rows and checkpoints.
 
@@ -61,11 +61,11 @@ space. Shared frontend parameters stand in Frontend §2.
 
 | Parameter | Default | Range | Meaning |
 |---|---|---|---|
-| `FTQEntries` | 8 | 4 to 16 | Total entries, shared across threads |
-| `MaxThreads` | 1 | power of 2 | Maximum hardware threads |
+| `FTQEntries` | — | — | Shared parameter (Frontend §2 `FTQEntries`) |
+| `MaxThreads` | — | — | Shared parameter (Frontend §2 `MaxThreads`) |
 | `BasicBlockIdxWidth` | 8 | fixed | BB row index width |
-| `AddrWidth` | 64 | fixed | PC and target address width |
-| `fetchTargetWidth` | 32 | derived | Bytes in one window |
+| `AddrWidth` | — | — | Shared parameter (Frontend §2 `AddrWidth`) |
+| `fetchTargetWidth` | — | — | Shared parameter (Frontend §2 `fetchTargetWidth`) |
 
 The local capacity name is `FTQSize`. `FTQSize` equals
 `FTQEntries`. Capacity is at least `BPULatency` times
@@ -81,8 +81,8 @@ One entry stores one FT. The queue never names the window width.
 
 ### 3.1 Insert bundle
 
-BAC drives `bac_to_ftq`. The bundle is registered. An FT arrives
-one cycle after BAC makes it. One entry arrives in a cycle at most.
+BACv2 drives `bac_to_ftq`. The bundle is registered. An FT arrives
+one cycle after BACv2 makes it. One entry arrives in a cycle at most.
 
 | Signal | Width | Meaning |
 |---|---|---|
@@ -173,10 +173,10 @@ report states whether the order held.
 | `ftq_head_ready[MaxThreads]` | `MaxThreads` | Ready and non-empty |
 | `ftq_entry_count` | count | Committed entry count |
 
-BAC drives `ftq_squash`. BAC calls `reset_state` through its
+BACv2 drives `ftq_squash`. BACv2 calls `reset_state` through its
 caller interface. No frontend block calls `invalidate_ifc`. The
 invalidate port is part of the block contract. `ftq_full` and
-`ftq_ready` give BAC flow control. Both signals are combinational.
+`ftq_ready` give BACv2 flow control. Both signals are combinational.
 
 `ftq_head_ready` gates nothing. Fetch holds no head entry. The
 frontend wait is the assemble stage wait. The wait is not a queue
@@ -228,7 +228,7 @@ The raising callee makes a resurrected caller loud.
 | `window_base` | `AddrWidth` | Aligned base of the window |
 | `slots_valid` | 16 | Member bitmap of the window |
 
-`end_pc` is valid at insert. BAC finalizes the FT before insert.
+`end_pc` is valid at insert. BACv2 finalizes the FT before insert.
 `MaxAddr` encodes a null end PC. A null end PC does not occur in
 normal operation.
 
@@ -247,7 +247,7 @@ is predicted taken. The FT runs out at its last granule. `TAKEN`
 states the granule at `term_slot` jumps. The jump target is
 `pred_target`.
 
-`TAKEN` with `pred_target` 0 is illegal. BAC demotes a taken
+`TAKEN` with `pred_target` 0 is illegal. BACv2 demotes a taken
 terminal with no target (Frontend §4.1). The FTQ counts an illegal
 arrival in `ftq_term_taken_no_target`. The count is diagnostic
 only.
@@ -268,14 +268,14 @@ stated base. Fetch still sizes requests by the window width.
 
 `slots_valid` is a 16-bit member bitmap. Bit `i` marks a member
 last granule at offset `2i`. The offset is from `window_base`.
-Indexing is absolute in the window. The bitmap equals the BB row
+Indexing is absolute in the window. The member bitmap equals the BB row
 member bitmap bit for bit. No conversion exists at any boundary.
 No packing exists at any boundary. No re-indexing exists at any
 boundary.
 
 A 16-bit member starts at offset `2i`. A 32-bit member starts at
 offset `2i - 2`. A member can stand in a window partly. That
-window fetched only the trailing half. BAC owns the ownership rule
+window fetched only the trailing half. BACv2 owns the ownership rule
 for that instruction.
 
 The entry holds no thread field. List membership states the
@@ -301,14 +301,14 @@ Capacity is shared across threads.
 | `count[tid]` | count | Live entries of the thread |
 | `ftqStatus[tid]` | 1 bit | `Invalid` 0 or `Valid` 1 |
 | `peek_head[tid]` | index | Cursor entry, or invalid |
-| `peek_parked[tid]` | 1 bit | The cursor is parked |
+| `peek_parked[tid]` | 1 bit | The cursor is a parked cursor |
 | `_pending_reset_state[tid]` | 1 bit | A reset request waits |
 
 An invalid `peek_head` has two meanings. A clear `peek_parked`
-states never-seated. A set `peek_parked` states parked. The two
+states never-seated. A set `peek_parked` states parked cursor. The two
 states name different entries. The states are never one state.
 
-Storage has one write port. BAC enqueue drives the write port.
+Storage has one write port. BACv2 enqueue drives the write port.
 Storage has one head read port. The pop reads the head port. The
 cursor presentation reads the same head. Storage has one cursor
 read port. Fetch reads the queue through that port only.
@@ -320,13 +320,13 @@ next entry is readable at once after a pop.
 ### 4.3 Insert
 
 Insert appends one FT at the thread tail. The trigger is
-`ftq_entry_valid` 1. BAC gates prediction on `ftq_full`. BAC gates
+`ftq_entry_valid` 1. BACv2 gates prediction on `ftq_full`. BACv2 gates
 prediction on `ftq_ready`. The precondition is count below
 capacity. The precondition is status not `Invalid`.
 
 Insert copies every bundle field verbatim. `window_base` copies
 verbatim. `slots_valid` copies verbatim. Insert derives no field.
-Insert defaults no field. BAC filters slots below `start_pc`
+Insert defaults no field. BACv2 filters slots below `start_pc`
 before insert.
 
 ```
@@ -415,14 +415,14 @@ state. The entry is gone at the storage commit.
 
 ### 4.5 Squash and flush record
 
-A squash discards every FT of one thread. BAC calls the squash in
-its own squash sequence. BAC squashes the predictor at the causing
-row first. That order is a BAC contract. The queue states no
+A squash discards every FT of one thread. BACv2 calls the squash in
+its own squash sequence. BACv2 squashes the predictor at the causing
+row first. That order is a BACv2 contract. The queue states no
 precondition of its own.
 
 The squash anchor is the causing instruction row. The anchor is
 never the oldest queued row. The anchor is never the newest
-predictor row. BAC validates the anchor against the predictor.
+predictor row. BACv2 validates the anchor against the predictor.
 
 ```
 squash(tid):
@@ -463,8 +463,8 @@ reads committed state. The getter is the only supported view.
 BPredUnitv2 pairs the flush set with its squash set. The pairing
 finds stranded history rows. A reset leaves the record unchanged.
 
-Recovery takes three cycles at most. BAC asserts the squash in
-cycle N. The queue is `Valid` and empty in cycle N. BAC resumes in
+Recovery takes three cycles at most. BACv2 asserts the squash in
+cycle N. The queue is `Valid` and empty in cycle N. BACv2 resumes in
 cycle N+1. The first new FT enqueues in cycle N+2.
 
 ### 4.6 Covering read
@@ -478,7 +478,7 @@ the first case. The queue is empty in the second case. The
 covering row is `None` in the third case. The read coerces no
 absent value to -1. The read coerces no absent value to 0.
 
-BAC calls the covering read as an anchor rung. The walk source
+BACv2 calls the covering read as an anchor rung. The walk source
 matches the flush record walk. The covering row and the flush set
 cannot disagree.
 
@@ -593,7 +593,7 @@ suppressed pop is the one legal difference.
 
 ## 5. Flows
 
-BAC makes one FT from a prediction. BAC drives the registered
+BACv2 makes one FT from a prediction. BACv2 drives the registered
 bundle. The FTQ appends the FT at the tail. The cursor presents an
 FT to Fetch. Fetch allocates and requests in that cycle. Fetch
 advances the cursor in that cycle.
@@ -607,21 +607,21 @@ The stamp travels with the requested FT. An assembled instruction
 carries the stamp row. The row is the requested generation row.
 No clear event detaches a row from a live entry.
 
-A squash discards the thread list at once. BAC anchors at the
+A squash discards the thread list at once. BACv2 anchors at the
 causing row (§4.5). The flush record states the discarded rows.
 The cursor re-seats by reset alone. Fetch discards its ledger.
 Fetch re-arms its cursor. New FTs enqueue from the corrected PC.
 
-Fullness asserts from the effective count. BAC reads `ftq_full`.
-BAC stops FT production while full. A fill pop frees the head.
-The count falls after the pop applies. Fullness then clears. BAC
+Fullness asserts from the effective count. BACv2 reads `ftq_full`.
+BACv2 stops FT production while full. A fill pop frees the head.
+The count falls after the pop applies. Fullness then clears. BACv2
 resumes prediction.
 
 Fullness does not stall assembly directly. An empty stage starves
 assembly. An empty queue does not starve assembly. An FT entry
 frees at its fill only. Bytes that never land free no entry.
 Memory latency therefore reaches FTQ occupancy. Fullness stalls
-BAC production in that case.
+BACv2 production in that case.
 
 Fetch marks an unusable target used. Abandonment counts in Fetch.
 The stage slot then takes a replacement. The queue head is not
@@ -635,11 +635,7 @@ Entries in `Invalid` stay readable until a squash.
 
 ## 6. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BAC.
-No `branchPlaceholder` operation exists. No placeholder row exists.
-No `seqnum` comparison finds a queue entry. List order and the BB
-row name each entry. No `ftq_branch_taken` field exists. The FT
-end kind names how an FT ends.
+Frontend §5 states the frontend prohibitions. List order and the BB row name each entry.
 
 No head register exists. No head copy exists in Fetch. No lookup
 keys on the BB row. No entry field changes after insert. No pop

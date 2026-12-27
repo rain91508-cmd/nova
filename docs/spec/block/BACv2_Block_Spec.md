@@ -90,7 +90,7 @@ at byte offset `2i`. The address at bit `i` is a last-2-byte address. A
 16-bit member starts at byte offset `2i`. A 32-bit member starts at byte
 offset `2i - 2`.
 
-The bitmap encoding equals the BB row bitmap encoding. No conversion
+The member bitmap encoding equals the BB row bitmap encoding. No conversion
 stands between the two encodings. Leading members below an offset push a
 zero direction. The ending FT predict cycle writes the row bitmap.
 BPredUnitv2 owns that row bitmap write.
@@ -221,13 +221,13 @@ geometry and transport parameters.
 | `FT_SIZE` | 32 | Window bytes and maximum FT bytes |
 | `minInstSize` | 2 | Smallest instruction size in bytes |
 | `cfg_ft_max_branches` | 16 | Maximum members in one FT |
-| `maxFTPerCycle` | 1 | Maximum FTs made in one cycle |
-| `maxTakenPredPerCycle` | 1 | Maximum taken predictions in one cycle |
-| `FTQEntries` | 8 | Total FTQ entries across threads |
-| `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
+| `maxFTPerCycle` | — | Shared parameter (Frontend §2 `maxFTPerCycle`) |
+| `maxTakenPredPerCycle` | — | Shared parameter (Frontend §2 `maxTakenPredPerCycle`) |
+| `FTQEntries` | — | Shared parameter (Frontend §2 `FTQEntries`) |
+| `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
 | `BBRowIdxWidth` | `log2(BBRowDepth)` | Width of a BB row index |
-| `L2Enable` | false | Multi-cycle predictor transport enable |
-| `predict_latency` | 2 | Multi-cycle prediction latency in cycles |
+| `L2Enable` | — | Shared parameter (BPredUnitv2 §2 `L2Enable`) |
+| `predict_latency` | — | Shared parameter (BPredUnitv2 §2 `predict_latency`) |
 
 `FT_SIZE` is a derived value. The derivation is `next_pow2(MaxWidth*4)`.
 The default derivation gives 32 bytes. A window never exceeds one cache
@@ -257,10 +257,10 @@ BPredUnitv2 rejects another TAGE latency value. BACv2 couples to the
 transport through `ready` only. §6.2 states the multi-cycle
 generation rules.
 
-Per-thread state exists for each thread index. The train buffer depth
+Per-thread state exists for each thread index. The resolve train buffer depth
 has one formula. The depth is `IssueWidth_Branch * CPredTrainBufDepth`.
 The default depth is 4 entries for each thread. §5.3 states the
-train buffer rules.
+resolve train buffer rules.
 
 ## 3. Interfaces
 
@@ -469,17 +469,15 @@ multi-cycle transport form.
 | `bpu_retry_pending` | BACv2 pull | Retry notice pull |
 | `btb_flush_req` | BACv2 to BTBv2 | Serialize-after flush pulse |
 
-The window request is `BTBWindowReq{start_pc, tid}`. The response is
-`BTBWindowResp{window_base, records, count}`. The response holds at most
-16 records. BACv2 makes exactly one window read for each FT. The
-response holds raw window records.
+BTBv2 §3.1 `btb_window_req` states the window read and record fields.
+BACv2 makes exactly one window read for each FT.
 
 BACv2 filters the records for the FT. Readiness means an MRU entry is
 free. That readiness is structurally true. BTBv2 owns the window storage
 mechanism.
 
-The predict request is `BPUPredictFTReq`. The predict response is
-`BPUPredictFTResp`. BACv2 calls `predict_ft` once for each FT. BACv2
+BPredUnitv2 §4.1 `predict_ft` states the request and response fields.
+BACv2 calls `predict_ft` once for each FT. BACv2
 calls the port for a zero member count too. The call allocates a BB row
 at a BB start.
 
@@ -492,21 +490,14 @@ releases the row only. The request trains nothing and installs
 nothing. §5.6 states the commit trigger rule. BPredUnitv2 states the
 resolve training rule.
 
-The squash request carries type, thread, and row index. The request
-carries `pc`, `target`, and `taken`. The request carries `br_type` and
-`inst_size`. The request carries `is_call` and `is_uncond`. The response
-is `squash_resp{valid, bb_idx}`.
+BPredUnitv2 §4.3 `squash_req` states the squash fields and response.
 
 One port serves type 0 and type 1. At most one squash is outstanding for
 each thread. A false readiness value means retry. BACv2 never drops a
 squash request. §5.4 states the merge and retry rules.
 
-The resolve request is `resolve_req(BranchResolve)`. One call carries
-one resolved branch. The payload carries `bc_resolve_bb_idx`. That
-anchor field is mandatory. The payload carries actual direction and
-target.
-
-The payload carries actual branch type. BACv2 checks readiness before
+BPredUnitv2 §4.4 `resolve_req` states the resolve fields. One call carries
+one resolved branch. BACv2 checks readiness before
 each call. A full resolve entry fails the run. BACv2 never drops a
 resolve silently. §5.3 states the metering rules.
 
@@ -526,20 +517,15 @@ pull. The pull clears the record after the return. The record is held
 state in BPredUnitv2.
 
 An unconsumed record survives across cycles. BACv2 pulls at the head of
-training intake. The pull precedes the train buffer drain. §5.3
+training intake. The pull precedes the resolve train buffer drain. §5.3
 states the invalidation rule.
 
 The resolve readiness pull takes one thread index. A true value means
-the thread skid is free. The skid depth is 1 for each thread. One thread
-skid never blocks another thread. §5.3 states the drain gate.
+the thread resolve skid is free. The resolve skid depth is 1 for each thread. One thread
+resolve skid never blocks another thread. §5.3 states the drain gate.
 
-The covering query takes a thread index and a PC. The query returns a
-row index or none. The row comes from the queued FT with the PC. The FT
-range test is `start_pc <= pc < end_pc`. None means no FT covers the PC.
-
-None also means the queue is empty. None also means the covering row is
-absent. The query walks at most `FTQEntries` entries. The walk starts at
-the FTQ committed head. The first match wins.
+FTQ §4.6 `bb_idx_covering_pc` states the covering query. The query
+returns a row index or none.
 
 The covering row and flush set therefore agree. The hardware form is an
 8-entry range compare. §5.2 states the anchor cascade use.
@@ -562,7 +548,7 @@ The pull therefore precedes that cycle window issue. One committed PC
 reset can supersede the notice. §6.2 states the retry count
 rule.
 
-The flush request is `BTBFlushReq{valid}`. One pulse serves one
+BTBv2 §3.3 `btb_flush` states the flush port. One pulse serves one
 serialize-after redirect. Readiness is the AND across BTB levels. A
 false value means a flush is already buffered. That buffered pulse
 flushes the same global array.
@@ -626,7 +612,7 @@ from the flush. BACv2 never substitutes a newest row anchor.
 | `pending_squash[tid]` | entry or none | Oldest un-issued squash |
 | `issued_tick[tid]` | 1 | Squash issue budget for the tick |
 | `_num_taken` | 1 | Taken budget for the tick |
-| train buffer[tid] | 4 entries at default | Resolve training buffer |
+| resolve train buffer[tid] | 4 entries at default | Resolve training buffer |
 | companion hold[tid] | entry or none | Companion resolve hold |
 | `lookaheadPC[tid]` | `AddrWidth` | Speculative FT address |
 | `windows_in_flight[tid]` | count | Accepted un-inserted windows |
@@ -668,7 +654,7 @@ flag. Slot occupancy never derives the budget.
 top. The value stays in the range 0 to 1. One FT in one cycle gives that
 bound. The value is not a register.
 
-The train buffer is per thread. The companion hold has one entry for
+The resolve train buffer is per thread. The companion hold has one entry for
 each thread. The hold keys to the pending squash lifecycle. §5.3
 states both lifecycles.
 
@@ -691,7 +677,7 @@ A residue strands the equality assert. The count has an in-flight bound.
 Excess over the bound fails the run. Excess is not a stall.
 
 `consumed_record` holds the last finalized record. The record marks a
-skid entry as consumed. The consume leg does not insert that record
+in-flight skid entry as consumed. The consume leg does not insert that record
 again. A new finalized record overwrites the entry.
 
 The retry counts form one count set. Each retry notice is consumed or
@@ -847,7 +833,7 @@ Intake runs in `Squashing` state too. A resolve is not a redirect.
 Suppression in `Squashing` loses ordinary training.
 
 The intake order is fixed. The released rows pull runs first. Companion
-delivery runs second. Train buffer drain runs third. Presentation intake
+delivery runs second. Resolve train buffer drain runs third. Presentation intake
 runs fourth.
 
 Companion receipt occurs at P1. §5.2 states the P1 leg.
@@ -863,14 +849,14 @@ backstop only.
 
 A held companion delivers before buffer drain. Delivery requires
 per-thread resolve readiness. Delivery occurs in the first drain cycle
-after squash. The companion never enters the train buffer. No buffer
+after squash. The companion never enters the resolve train buffer. No buffer
 drop class reaches the companion.
 
 A released row hit removes the companion. That removal counts in the
 stale class. No delivery occurs after that removal.
 
-The train buffer drains one entry each cycle. The drain rate is one for
-each thread. The drain target is the BPredUnitv2 skid. The skid depth is
+The resolve train buffer drains one entry each cycle. The drain rate is one for
+each thread. The drain target is the BPredUnitv2 resolve skid. The resolve skid depth is
 1 for each thread. `resolve_rdy_tid` gates the drain.
 
 The oldest drain entry can name an unreachable row. That entry drops in the stale
@@ -897,7 +883,7 @@ TAGE work is always owed in that configuration. The filter is a metering
 decision. The filter is not the training decision. BPredUnitv2 reapplies
 the predicate at drain. That reapplication decides the training work.
 
-A passing event enters the train buffer. The buffer is per thread.
+A passing event enters the resolve train buffer. The buffer is per thread.
 §2 gives the buffer depth formula. A full buffer can evict one
 resident. The victim is the oldest resident by allocation position.
 
@@ -918,7 +904,7 @@ counter. A corrective installs no record. Resolve training is the sole
 training site. A mispredict train is not redundant.
 
 A squash issues in its arrival cycle. The squash never waits on the
-train buffer. At squash issue, BACv2 clears younger entries. Younger
+resolve train buffer. At squash issue, BACv2 clears younger entries. Younger
 means younger than the squash boundary. Each cleared entry counts in the
 stale class.
 
@@ -1126,7 +1112,7 @@ address. A record passes at an address at or after `bacPC`. Equality
 names a real member. That member can straddle from the previous FT.
 
 §0.1 states the membership law. BACv2 pre-filters bits below
-`start_pc`. §3.1 states the bitmap form.
+`start_pc`. §3.1 states the member bitmap form.
 
 The predict call runs third. BACv2 calls `predict_ft` for every FT. A
 zero member count still takes the call. The member count never exceeds
@@ -1422,9 +1408,7 @@ No BTB-miss transition exists. No retry state exists.
 
 ## 9. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2. No
-`branchPlaceholder` operation exists. No placeholder row exists. No
-`seqnum` comparison finds a frontend entry.
+Frontend §5 states the frontend prohibitions. The BB row index names each entry.
 
 The BB row index names each entry. No `ftq_branch_taken` field exists.
 The FT end kind names how an FT ends. Frontend §5 states the same
@@ -1440,4 +1424,3 @@ squash anchor exists.
 
 No drain leg exists in the priority chain. No placeholder squash path
 exists. BACv2 holds no predictor state. BACv2 holds no BB row state.
-Fetch does not correct a prediction.

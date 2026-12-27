@@ -57,9 +57,9 @@ is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `cfg_cpred_l2_type` | `gshare` | `TAGE` selects this engine |
-| `L2Enable` | false | Transport enable, true for TAGE |
-| `predict_latency` | 2 | 4 for TAGE, no other value |
+| `cfg_cpred_l2_type` | — | Shared parameter (BPredUnitv2 §2 `cfg_cpred_l2_type`) |
+| `L2Enable` | — | Shared parameter (BPredUnitv2 §2 `L2Enable`) |
+| `predict_latency` | — | Shared parameter (BPredUnitv2 §2 `predict_latency`) |
 | `TAGENumTables` | 8 | Tagged table count |
 | `TAGEHistLengths` | `[4, 8, 16, 32, 64, 128, 256, 400]` | History length for each table |
 | `TAGETaggedTableSize` | 1024 | Entries in each tagged table |
@@ -252,7 +252,7 @@ Stage 4 vets each member. Stage 4 forms the L2 triple. Stage 4 runs
 retry and refill. Stage 4 writes terminal checkpoint fields. Stage
 4 emits the finalized record.
 
-Latency is 4 cycles. In-flight bound is 4 windows. Skid depth is 4.
+Latency is 4 cycles. In-flight bound is 4 windows. In-flight skid depth is 4.
 Readiness falls at the bound. BPredUnitv2 §6.6 states stall law.
 
 The provider is the longest match. The alternate is the next match.
@@ -380,11 +380,7 @@ resolve meaning. BPredUnitv2 §6.5 states that meaning.
 
 ## 6. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2. No
-`branchPlaceholder` operation exists. No placeholder row exists. No
-`seqnum` comparison finds a TAGE entry. Index and tag name each
-entry. No `ftq_branch_taken` field exists. The FT end kind names how
-an FT ends.
+Frontend §5 states the frontend prohibitions. Index and tag name each entry.
 
 No one-cycle TAGE configuration exists. No second checkpoint list
 exists. No global useful reset exists. No interior snapshot storage

@@ -31,7 +31,7 @@ conditional members push bits (BPredUnitv2 §0). Lookup reads the live
 GHR image. Training reads the checkpoint image. Both images are the
 BB history image.
 
-A counter read merges the train buffer. The array value alone is not
+A counter read merges the bank train buffer. The array value alone is not
 the read value. A buffered occurrence composes into the read. A
 prediction can depend on an unlanded write.
 
@@ -39,7 +39,7 @@ prediction can depend on an unlanded write.
 
 CPredv2 is a sub-block of BPredUnitv2 (BPredUnitv2 §3). CPredv2 owns
 direction counters. CPredv2 owns the GHR registers. CPredv2 owns the
-conditional checkpoint list. CPredv2 owns train buffer state.
+conditional checkpoint list. CPredv2 owns bank train buffer state.
 
 BPredUnitv2 owns training admission. BPredUnitv2 §6.5 states the
 training predicate. BPredUnitv2 owns the saturation filter decision.
@@ -57,16 +57,16 @@ is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `GshareGHRWidth` | 20 | GHR width (Frontend §2) |
-| `cfg_cpred_type` | `gshare` | L1 engine selection |
-| `cfg_cpred_l2_type` | `gshare` | L2 engine selection |
+| `GshareGHRWidth` | — | Shared parameter (Frontend §2 `GshareGHRWidth`) |
+| `cfg_cpred_type` | — | Shared parameter (BPredUnitv2 §2 `cfg_cpred_type`) |
+| `cfg_cpred_l2_type` | — | Shared parameter (BPredUnitv2 §2 `cfg_cpred_l2_type`) |
 | `instShiftAmt` | 2 | Key shift for counter grouping |
 | `SLOT_FOLD_MASK` | `0x01000193` | Odd slot fold constant, fixed |
 | `cpred_table_ports` | `2R1W` L1, `1RW` L2 | Port class for each bank |
 | `cpred_num_banks` | 16 | L1 bank count |
 | `cpred_l2_num_banks` | 32 | L2 bank count |
-| `cpred_train_buf_depth` | 2 L1, 4 L2 | Train buffer entries for each bank |
-| `CkDepth` | `BBRowDepth` | Checkpoint list depth |
+| `cpred_train_buf_depth` | 2 L1, 4 L2 | Bank train buffer entries for each bank |
+| `CkDepth` | — | Shared parameter (BPredUnitv2 §2 `CkDepth`) |
 
 The fold constant is not a knob. Oddness is the required property.
 Reduction modulo a power-of-2 table size is never zero. The constant
@@ -78,10 +78,7 @@ window peaks at one L2 bank. The bank field is the low index bits.
 Raising bank count spends index bits. Re-aliasing changes
 predictions and cycle counts.
 
-The checkpoint payload widens for TAGE. TAGEv2 §4.3 states the
-payload map. The widened width is part of this store contract. A
-gshare or bimodal L2 reads the GHR field only. Path fields are zero
-in that configuration. No reader reads those zero fields.
+TAGEv2 §4.3 states the checkpoint payload map.
 
 ## 3. Interfaces
 
@@ -224,7 +221,7 @@ Both engines share the bank field. The field needs no history. A
 bimodal engine banks under the same law. Two engines never disagree
 on bank ownership.
 
-### 4.3 Training write and train buffer
+### 4.3 Training write and bank train buffer
 
 A training write is a read-modify-write. The write occupies a read
 port and a write port. A shared-port bank serves prediction first.
@@ -335,11 +332,7 @@ law. A refill has no resolve behind it.
 
 ## 6. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2. No
-`branchPlaceholder` operation exists. No placeholder row exists. No
-`seqnum` comparison finds a counter entry. The counter index names
-each entry. No `ftq_branch_taken` field exists. The FT end kind
-names how an FT ends.
+Frontend §5 states the frontend prohibitions. The counter index names each entry.
 
 No training mode knob exists. No squash flag rides a train request.
 No filter field rides a train request. No second key conversion

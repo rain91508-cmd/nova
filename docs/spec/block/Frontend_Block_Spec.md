@@ -16,10 +16,11 @@ a physical register mapping.
 ## 0. Concepts and Invariants (normative)
 
 A fetch target is one FT. An ending FT ends one BB. One BB has one
-BB row. One BB row has one checkpoint. All branches of one BB share
-one history image.
+BB row. One BB row has one conditional checkpoint. RAS and
+IndirectPred hold separate checkpoint lists. All branches of one BB
+share one history image (BPredUnitv2 §0 `history image`).
 
-BAC makes FTs ahead of Fetch. The FTQ holds FTs in program order.
+BACv2 makes FTs ahead of Fetch. The FTQ holds FTs in program order.
 Fetch takes FTs by FTQ peek presentation (FTQ §3.2). Decode gives instructions to
 Rename in program order.
 
@@ -35,11 +36,11 @@ frontend owns full decode and early mispredict detection.
 
 The boundary to Control is the `decode_to_rename` interface.
 Instructions at the boundary have architectural metadata only. The
-instruction cache is not a frontend child. Fetch sends instruction
+ICache is not a frontend child. Fetch sends instruction
 requests to the external I-side interface.
 
-Decoupled mode is the frontend contract. BAC runs ahead of Fetch.
-Prediction stays off the Fetch critical path. The FTQ decouples BAC
+Decoupled mode is the frontend contract. BACv2 runs ahead of Fetch.
+Prediction stays off the Fetch critical path. The FTQ decouples BACv2
 from Fetch.
 
 ## 2. Parameters and Configuration
@@ -50,7 +51,8 @@ space. A child spec owns its local parameters.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `FTQEntries` | 8 | Total FTQ entries, shared across threads |
+| `FTQEntries` | 8 | Total FTQ entries, shared across threads, 4 to 16 |
+| `AddrWidth` | 64 | PC, target, and return address width, fixed |
 | `MaxBPUHistoryDepth` | 64 | History depth of the BB rows and checkpoints |
 | `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
 | `BPULatency` | 1 | Predictor pipeline depth, 1 or 2 cycles |
@@ -81,27 +83,27 @@ This file does not restate a child mechanism.
 | TAGEv2 | Tagged conditional direction prediction |
 | RAS | Return address prediction |
 | IndirectPred | Indirect target prediction |
-| FTQ | FT queue between BAC and Fetch |
+| FTQ | FT queue between BACv2 and Fetch |
 | Fetch | Instruction fetch, pre-decode, fetch queue |
 | Decode | Full decode and early mispredict detection |
 
 BTBv2, CPredv2, and TAGEv2 are sub-blocks of BPredUnitv2. RAS and
 IndirectPred are sub-blocks of BPredUnitv2. Decode is a neighbour
-spec. The instruction cache is a neighbour spec.
+spec. ICache is a neighbour spec.
 
 ## 4. Shared Flows
 
 ### 4.1 Prediction and fetch
 
-BAC asks BPredUnitv2 for a prediction. BAC makes one FT from the
-prediction. BAC writes the FT to the FTQ. Fetch peeks at the FTQ head entry.
+BACv2 asks BPredUnitv2 for a prediction. BACv2 makes one FT from the
+prediction. BACv2 writes the FT to the FTQ. Fetch peeks at the FTQ head entry.
 Fetch fetches the bytes of the FT. Fetch gives instructions to
 Decode.
 
 Fetch does not ask the predictor. Fetch reads the prediction from
 the FT. The FT carries the terminal and its predicted target. A
-taken terminal always carries a target. BAC demotes a taken
-terminal with no target.
+taken terminal always carries a target. BACv2 §6.1 `demote` states
+the demote rule.
 
 ### 4.2 Squash and redirect
 
@@ -110,7 +112,7 @@ Commit detects a late mispredict. Commit squashes the frontend on
 the backward control bus. Each squash names its BB row. The squash
 frees younger BB rows and checkpoints together.
 
-A redirect steers BAC to the corrected PC. BAC makes new FTs from
+A redirect steers BACv2 to the corrected PC. BACv2 makes new FTs from
 the corrected PC. The FTQ drops the squashed FTs. Fetch drops the
 squashed instructions.
 
@@ -133,7 +135,7 @@ and Decode mechanism.
 
 ## 5. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BAC.
+No `bacResteer` interface exists. Fetch does not resteer BACv2.
 No `branchPlaceholder` operation exists. No placeholder row exists.
 No `seqnum` comparison finds a frontend entry. The BB row index
 names each entry. No `ftq_branch_taken` field exists. The FT end

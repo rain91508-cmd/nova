@@ -73,5 +73,5 @@ Totals hold at 125 open, 14 Category A, 111 Category B.
 | M3 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | BPredUnitv2 and sub-blocks | BPU core, BTBv2, CPredv2, TAGEv2, RAS, IndirectPred |
 | M4 | B | landed-pending-review | landing_2026-12-27-spec-migration-m3-m4.md | Fetch spec | Fetch base with the v2 delta folded in |
 | M5 | B | landed-partial | audit_2026-12-27-spec-migration-frontend-closure.md | Closure audit | Reference, dictionary, and queue cross-checks. Verdict partial. Residue in M6 and M7 |
-| M6 | B | open | none | Fact-once conform batch | Prohibition boilerplate, concept restatements, interface tables, parameter tables, identifier-form references, dual BAC/BTB/TAGE naming |
+| M6 | B | landed-partial | landing_2026-12-27-spec-migration-m6-fact-once.md | Fact-once conform batch | Boilerplate, parameters, naming, dictionary, and scriptable interface collapses landed. Residue: concept clusters, identifier references, minInstSize and instShiftAmt rulings, W1/W3/W10 naming |
 | M7 | A | open | none | Spec decisions from closure audit | BTB capacity meaning, history depth 64 vs 32, update_req payload, multi-cycle BTB read ownership, CPred table size, IndirectPred geometry, row index width, thread scope of maxFTPerCycle, exit-test form |

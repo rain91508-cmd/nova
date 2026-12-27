@@ -57,10 +57,10 @@ is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `RASDepth` | 32 | Stack entries for each thread |
+| `RASDepth` | — | Shared parameter (Frontend §2 `RASDepth`) |
 | `RasHistDepth` | `BBRowDepth` | Checkpoint list depth |
-| `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
-| `AddrWidth` | 64 | Return address width |
+| `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
+| `AddrWidth` | — | Shared parameter (Frontend §2 `AddrWidth`) |
 
 Checkpoint depth pairs with BB rows. Allocation and release run in
 lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
@@ -142,11 +142,7 @@ update. Checkpoint restore repairs each squash.
 
 ## 6. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2. No
-`branchPlaceholder` operation exists. No placeholder row exists. No
-`seqnum` comparison finds a RAS entry. The checkpoint index names
-each entry. No `ftq_branch_taken` field exists. The FT end kind
-names how an FT ends.
+Frontend §5 states the frontend prohibitions. The checkpoint index names each entry.
 
 No BTB target slot serves a return. No second return address formula
 exists. No commit gate delays speculative state. No row holds two

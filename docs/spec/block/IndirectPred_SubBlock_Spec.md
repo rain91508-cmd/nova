@@ -54,10 +54,10 @@ is the parity default. Each range below is the configuration space.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `IndirectGHRWidth` | 12 | Indirect history width (Frontend §2) |
+| `IndirectGHRWidth` | — | Shared parameter (Frontend §2 `IndirectGHRWidth`) |
 | `IndHistDepth` | `BBRowDepth` | Checkpoint list depth |
-| `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
-| `AddrWidth` | 64 | Target address width |
+| `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
+| `AddrWidth` | — | Shared parameter (Frontend §2 `AddrWidth`) |
 | `instShiftAmt` | 2 | Address shift for indexing |
 
 Checkpoint depth pairs with BB rows. Allocation and release run in
@@ -145,11 +145,7 @@ update. Checkpoint restore repairs each squash.
 
 ## 6. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2. No
-`branchPlaceholder` operation exists. No placeholder row exists. No
-`seqnum` comparison finds an indirect entry. The checkpoint index
-names each entry. No `ftq_branch_taken` field exists. The FT end
-kind names how an FT ends.
+Frontend §5 states the frontend prohibitions. The checkpoint index names each entry.
 
 No BTB target slot serves an indirect branch. No slot fold applies
 to indirect indexing. No commit gate delays speculative state. No

@@ -61,7 +61,7 @@ ft_off = 0 when align_down(key, FT_SIZE) != row.ft_wbase
 k_cnt = popcount(row.ft_bitmap[0 : ft_off])
 ```
 
-The derivation uses the key. The bitmap bit position is the key
+The derivation uses the key. The member bitmap bit position is the key
 granule (BACv2 §0.1). The count is 5 bits at the default cap.
 
 In the multi-cycle configuration, no row exists at stage 1. The
@@ -83,7 +83,7 @@ multi-cycle transport (§6.6).
 
 BACv2 owns FT generation and terminal selection. The FTQ owns FT
 storage and list order. Fetch owns instruction fetch and assembly.
-Decode owns full decode. The instruction cache is a neighbour spec.
+Decode owns full decode. ICache is a neighbour spec.
 
 Prediction needs a BTB record. The `requiresBTBHit` parameter is
 true. A branch with no BTB record is not a member. A branch with no
@@ -99,11 +99,11 @@ A sub-block spec owns its local geometry.
 |---|---|---|
 | `BBRowDepth` | 32 | BB rows in the history list |
 | `CkDepth` | `BBRowDepth` | Conditional checkpoints, one for each row |
-| `MaxBPUHistoryDepth` | 64 | History depth bound (Frontend §2) |
-| `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
-| `FT_SIZE` | 32 | Window bytes (BACv2 §2) |
+| `MaxBPUHistoryDepth` | — | Shared parameter (Frontend §2 `MaxBPUHistoryDepth`) |
+| `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
+| `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
 | `minInstSize` | 2 | Smallest instruction size in bytes |
-| `cfg_ft_max_branches` | 16 | Maximum members in one FT |
+| `cfg_ft_max_branches` | — | Shared parameter (BACv2 §2 `cfg_ft_max_branches`) |
 | `requiresBTBHit` | true | Prediction needs a BTB record |
 | `cfg_update_btb_at_resolve` | true | Resolve installs BTB records (§6.5) |
 | `bpuLatency` | 1 | One-cycle configuration latency |
@@ -111,7 +111,7 @@ A sub-block spec owns its local geometry.
 | `predict_latency` | 2 | Multi-cycle latency and in-flight bound |
 | `cfg_cpred_type` | `gshare` | L1 engine is `gshare` or `bimodal` |
 | `cfg_cpred_l2_type` | `gshare` | L2 engine is `gshare`, `bimodal`, or `TAGE` |
-| `maxFTPerCycle` | 1 | Maximum FTs made in one cycle |
+| `maxFTPerCycle` | — | Shared parameter (Frontend §2 `maxFTPerCycle`) |
 
 The member cap equals `FT_SIZE / minInstSize`. The default cap is
 16. Each FT slot can hold one member. No over-cap case exists at the
@@ -132,7 +132,7 @@ one-cycle TAGE configuration exists. TAGEv2 §2 states the geometry.
 
 One `maxFTPerCycle` value serves all configurations. The value is 1
 (Frontend §2). The in-flight bound is `predict_latency` windows.
-The skid depth equals that bound.
+The in-flight skid depth equals that bound.
 
 ## 3. Decomposition
 
@@ -309,11 +309,11 @@ field. The field selects the following corrective only.
 
 BACv2 meters resolve events into this port (BACv2 §5.3). Presentation
 width is `IssueWidth_Branch` each cycle machine-wide. Consumption is
-one resolve for each thread in each pass. A depth-1 skid holds the
+one resolve for each thread in each pass. A depth-1 resolve skid holds the
 arrival for each thread.
 
-`resolve_rdy_tid` reports skid readiness for one thread. The query is
-a pure read. One thread skid never blocks another thread.
+`resolve_rdy_tid` reports resolve skid readiness for one thread. The query is
+a pure read. One thread resolve skid never blocks another thread.
 
 `train_filter_query` reports owed training work. The response names
 counter write owed. The response names install owed. The response
@@ -391,14 +391,14 @@ threads. One thread makes that reduction exact.
 
 An in-flight record holds `in_flight_id` and `window_base`. The
 record holds `tag_image` and `saved_tos`. The identifier is a local
-skid slot index. Order comes from the pipeline FIFO structure. Row
+in-flight skid slot index. Order comes from the pipeline FIFO structure. Row
 identity stays the BB row index.
 
 ## 5. State
 
 ### 5.1 BB row
 
-One row is one fixed record. The row holds pointers and bitmaps. The
+One row is one fixed record. The row holds pointers and member and saturation bitmaps. The
 row holds no branch identity data. The row holds no member list. The
 row holds no terminal fields. The row holds no ownership flags. A
 row owns exactly the checkpoints it names.
@@ -420,8 +420,8 @@ granule `i`. The encoding equals the FTQ member bitmap encoding
 (FTQ §4.1). No conversion stands between the encodings.
 
 One member-bearing FT exists in one BB. The ending FT is that FT.
-The bitmap is a predict-time snapshot. No consumer re-derives the
-bitmap from the BTB. A retrained BTB cannot change the snapshot.
+The member bitmap is a predict-time snapshot. No consumer re-derives the
+member bitmap from the BTB. A retrained BTB cannot change the snapshot.
 The snapshot lifetime equals the row lifetime.
 
 Leading members below an offset pushed zero. Formation enforces that
@@ -639,7 +639,7 @@ mutates no history. Speculative advance ran at predict. The
 corrective repairs that advance (§6.4).
 
 Row residency derives from the row bitmap. The branch window must
-equal the row window. The bitmap bit at the branch granule must be
+equal the row window. The member bitmap bit at the branch granule must be
 set. Residency is a row property. Array agreement is a BTBv2
 property (BTBv2 §4.4).
 
@@ -657,7 +657,7 @@ independently. The filter never withholds an install.
 A training event and a training write differ. The event always
 counts. The event releases and installs what it owes. The filter
 withholds the write before table addressing. A mispredict is exempt
-from the filter. An out-of-window branch borrows no bitmap bit. The
+from the filter. An out-of-window branch borrows no member bitmap bit. The
 correct direction equals the row direction. No direction field rides
 the row.
 
@@ -725,7 +725,7 @@ older corrective can follow a younger training. That pollution is
 accepted and counted.
 
 Counter ports are read-first. A same-cycle read takes the old array
-value. The write lands through the train buffer. CPredv2 §4.3 states
+value. The write lands through the bank train buffer. CPredv2 §4.3 states
 buffer merge and refusal. A full buffer refuses the write. No
 training write drops silently. Collisions count and never assert.
 
@@ -782,7 +782,7 @@ triple_compared + l2_abstain_fallback == finalize_count + retry_total
 One kill law has two causes. A squash voids the in-flight set. A
 front reset voids the in-flight set. A retry voids the in-flight
 set. Only a squash discards an emitted record. Retry elders sit on
-the committed path. The skid entry survives a retry. A resolve voids
+the committed path. The in-flight skid entry survives a retry. A resolve voids
 nothing.
 
 The terminal triple subsumes each trigger. A direction disagreement
@@ -942,8 +942,8 @@ state. Stage 1 fills to the bound, then stalls. Retrying lasts one
 cycle. Retry never squashes committed state.
 
 The in-flight bound is exact. The bound is `predict_latency` windows.
-Response validation tests skid occupancy. A killed window response
-drops. A global squash clears the skid. A global squash clears each
+Response validation tests in-flight skid occupancy. A killed window response
+drops. A global squash clears the in-flight skid. A global squash clears each
 in-flight record. Busy exists in multi-cycle mode only.
 
 Three failure conditions raise. A resolve names an absent row. A
@@ -962,11 +962,7 @@ retries. No silent fallback exists. No compatibility shim exists.
 
 ## 9. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2. No
-`branchPlaceholder` operation exists. No placeholder row exists. No
-`seqnum` comparison finds a predictor entry. The BB row index names
-each entry. No `ftq_branch_taken` field exists. The FT end kind
-names how an FT ends. Frontend §5 states the same prohibitions.
+Frontend §5 states the frontend prohibitions. The BB row index names each entry.
 
 No `k_cnt` field exists on any port. No `ft_off` field exists on any
 port. No per-branch predict port exists. No fused lookup and
