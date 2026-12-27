@@ -88,12 +88,10 @@ than one FT in a cycle in total.
 | `commitToFetchDelay` | 1 | Commit to Fetch delay in cycles |
 | `decodeToFetchDelay` | 1 | Decode to Fetch delay in cycles |
 
-The window width name is `FT_SIZE`. `FT_SIZE` is
-`next_pow2(MaxWidth * 4)`. The value is 32 at `MaxWidth` 8.
-`FT_SIZE` is at most `cacheBlkSize`. The bound binds at
-`MaxWidth` 16 for a 64-byte block. Construction raises on a wider
-window. Two stages give a readable span of `2 * FT_SIZE`. No
-second geometry bound exists.
+The window width name is `FT_SIZE`. BACv2 §2 `FT_SIZE` states
+the derivation and the cache-block bound. Construction raises on
+a wider window. Two stages give a readable span of `2 * FT_SIZE`.
+No second geometry bound exists.
 
 `fetchQueueSize` is at least `2 * MaxWidth`. The ledger depth is
 `maxOutstandingIcacheReqs * numThreads`. The depth counts fetch

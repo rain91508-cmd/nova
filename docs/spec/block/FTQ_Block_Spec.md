@@ -72,10 +72,9 @@ The local capacity name is `FTQSize`. `FTQSize` equals
 whole-frontend bound. No configuration
 inserts more than one FT in a cycle in total.
 
-The local window name is `FT_SIZE`. `fetchTargetWidth` is
-`next_pow2(MaxWidth * 4)`. The value is 32
-at `MaxWidth` 8. The window width is at most the cache block size.
-One entry stores one FT. The queue never names the window width.
+The local window name is `FT_SIZE`. `fetchTargetWidth` equals
+`FT_SIZE` (BACv2 §2 `FT_SIZE`). One entry stores one FT. The
+queue never names the window width.
 
 ## 3. Interfaces
 

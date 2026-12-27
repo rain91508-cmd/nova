@@ -1413,10 +1413,6 @@ No BTB-miss transition exists. No retry state exists.
 
 Frontend §5 states the frontend prohibitions. The BB row index names each entry.
 
-The BB row index names each entry. No `ftq_branch_taken` field exists.
-The FT end kind names how an FT ends. Frontend §5 states the same
-prohibitions.
-
 No end-of-BB bit exists beyond `ftq_is_branch`. No `k_cnt` field exists on a BACv2 port. No
 `bc_k_cnt` field exists. No `bc_is_call` field exists. No
 `ftq_slot_size` field exists.

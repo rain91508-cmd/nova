@@ -88,7 +88,8 @@ No configuration sets `BTBEntries` directly.
 `FT_SIZE / minInstSize` at the parity value 2
 (Frontend §2 `minInstSize`). The default value is 16.
 `misa.C` does not change the count.
-`L2Ways` is at least `L1Ways`. Construction checks that relation.
+`L1Entries` is `BTBEntries`. `L1Ways` is `ways`. `L2Ways` is at
+least `L1Ways`. Construction checks that relation.
 Fewer L2 ways can replace an L1 window. The refill cannot remove
 that window. Equal ways are the shipped geometry.
 

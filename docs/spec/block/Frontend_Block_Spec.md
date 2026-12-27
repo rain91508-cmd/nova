@@ -56,8 +56,9 @@ space. A child spec owns its local parameters.
 | `AddrWidth` | 64 | PC, target, and return address width, fixed |
 | `MaxBPUHistoryDepth` | 64 | History depth of the BB rows and checkpoints |
 | `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
-| `BPULatency` | 1 | Predictor pipeline depth, 1 or 2 cycles |
-| `fetchTargetWidth` | 32 | Maximum bytes in one FT |
+| `BPULatency` | 1 | Predictor pipeline depth in cycles (BPredUnitv2 §2 `BPULatency`) |
+| `MaxWidth` | 8 | Maximum dispatch width, instructions in one cycle |
+| `fetchTargetWidth` | 32 | Maximum bytes in one FT, equal to `FT_SIZE` (BACv2 §2 `FT_SIZE`) |
 | `minInstSize` | 2 | Smallest instruction size in bytes, 2 or 4 by `misa.C` |
 | `instShiftAmt` | 2 | Address and key shift for predictor index rules |
 | `maxFTPerCycle` | 1 | Maximum FTs made in one cycle, whole frontend |

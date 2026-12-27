@@ -129,6 +129,10 @@ The TAGE engine needs `L2Enable` true. The TAGE engine needs
 `predict_latency` 4. TAGEv2 §2 states the geometry and latency
 rejection rules.
 
+`BPULatency` (Frontend §2 `BPULatency`) is the pipeline depth
+name. The one-cycle value is `bpuLatency` 1. The multi-cycle
+value is `predict_latency`, 2 by default and 4 for TAGE.
+
 Frontend §2 `maxFTPerCycle` states the whole-frontend bound.
 The in-flight bound
 is `predict_latency` windows.
