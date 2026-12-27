@@ -223,6 +223,7 @@ Each home names the spec that owns the mechanism.
 | provisional response | noun | A predictor response that a later response can replace. | BACv2 |
 | finalized record | noun | The predictor record that closes one BB. The record is not an LSQv2 completion record. | BACv2 |
 | reject | noun | A predictor refusal to accept new history. The refusal is not an LSQv2 NACK. | BACv2 |
+| ready | noun | The short name of the predict guard level. The level is the `predict_ft_accept.rdy()` read. No separate guard signal exists. | BPredUnitv2 |
 | serialize-after | adjective | Describing work that must wait for an older flush to complete. | BACv2 |
 | covering FT | noun | The queued FT whose byte range contains a given PC. | BACv2 |
 | covering entry | noun | The queued FTQ entry whose byte range contains a given PC. | FTQ |

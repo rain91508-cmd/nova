@@ -24,7 +24,7 @@ defines checkpoint, history image, and resolve training. This
 section states the BPredUnitv2 invariants for those concepts. This
 section does not restate the dictionary definitions.
 
-One BB has one BB row. One BB row has one conditional checkpoint.
+Frontend §0 states the BB row and conditional checkpoint counts.
 All branches of one BB share one history image. The image is the GHR
 value at the first predict of the BB.
 
@@ -32,7 +32,7 @@ The checkpoint of a row stores that image. The stored image equals
 the live GHR at each predict of the BB. One image serves all lookups
 of the BB. One image serves all trainings of the BB.
 
-A retained row outlives the predict window of its BB. The row frees
+A retained row outlives the predict cycles of its BB. The row frees
 at the commit of its BB end. A consumer of a retained row reads the
 checkpoint image. No consumer reads the live GHR for a retained row.
 
@@ -71,9 +71,8 @@ The first window image therefore equals the member window image.
 
 ## 1. Scope and Role
 
-BPredUnitv2 is a child of Frontend (Frontend §3). BACv2 asks
-BPredUnitv2 for one prediction for each FT. BPredUnitv2 returns the
-terminal and its predicted target. BPredUnitv2 returns the BB row
+BPredUnitv2 is a child of Frontend (Frontend §3). BPredUnitv2
+returns the terminal and its predicted target. BPredUnitv2 returns the BB row
 index of the FT.
 
 BPredUnitv2 owns BB row allocation. BPredUnitv2 owns checkpoint
@@ -81,9 +80,7 @@ allocation and truncation. BPredUnitv2 owns resolve training.
 BPredUnitv2 owns BTB install admission (§6.5). BPredUnitv2 owns the
 multi-cycle transport (§6.6).
 
-BACv2 owns FT generation and terminal selection. The FTQ owns FT
-storage and list order. Fetch owns instruction fetch and assembly.
-Decode owns full decode. ICache is a neighbour spec.
+The FTQ owns FT storage and list order. Decode owns full decode.
 
 Prediction needs a BTB record. The `requiresBTBHit` parameter is
 true. A branch with no BTB record is not a member. A branch with no
@@ -102,7 +99,7 @@ A sub-block spec owns its local geometry.
 | `MaxBPUHistoryDepth` | — | Shared parameter (Frontend §2 `MaxBPUHistoryDepth`) |
 | `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
 | `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
-| `minInstSize` | 2 | Smallest instruction size in bytes |
+| `minInstSize` | — | Shared parameter (Frontend §2 `minInstSize`) |
 | `cfg_ft_max_branches` | — | Shared parameter (BACv2 §2 `cfg_ft_max_branches`) |
 | `requiresBTBHit` | true | Prediction needs a BTB record |
 | `cfg_update_btb_at_resolve` | true | Resolve installs BTB records (§6.5) |
@@ -113,9 +110,9 @@ A sub-block spec owns its local geometry.
 | `cfg_cpred_l2_type` | `gshare` | L2 engine is `gshare`, `bimodal`, or `TAGE` |
 | `maxFTPerCycle` | — | Shared parameter (Frontend §2 `maxFTPerCycle`) |
 
-The member cap equals `FT_SIZE / minInstSize`. The default cap is
-16. Each FT slot can hold one member. No over-cap case exists at the
-default geometry.
+BACv2 §2 `cfg_ft_max_branches` states the structural
+member cap. Each FT slot can hold one member. No
+over-cap case exists at the default geometry.
 
 `BBRowDepth` bounds rows in flight. The depth covers the FTQ span
 and the commit span. Rows count BBs, not branches. `BBRowDepth`
@@ -129,11 +126,11 @@ configuration (§6.6). The L1 stage is one cycle in both
 configurations. The L1 stage is not a knob.
 
 The TAGE engine needs `L2Enable` true. The TAGE engine needs
-`predict_latency` 4. Construction rejects another TAGE latency. No
-one-cycle TAGE configuration exists. TAGEv2 §2 states the geometry.
+`predict_latency` 4. TAGEv2 §2 states the geometry and latency
+rejection rules.
 
-Frontend §2 states the `maxFTPerCycle` bound.
-The bound covers the whole frontend. The in-flight bound
+Frontend §2 `maxFTPerCycle` states the whole-frontend bound.
+The in-flight bound
 is `predict_latency` windows.
 The in-flight skid depth equals that bound.
 
@@ -158,7 +155,7 @@ push and pop state. IndirectPred §4 owns indirect target state.
 The target provider order is fixed. RAS serves a return first.
 IndirectPred serves an indirect branch second. The BTB record target
 serves third. No provider gives a fall-through target. A taken
-terminal with no target demotes (BACv2 §6.1).
+terminal with no target demotes (BACv2 §6.1 `demote`).
 
 Sub-predictor activation follows the BB-end branch class. The table
 states the activation for each class. The ending FT cycle is the
@@ -271,10 +268,9 @@ history image.
 | `is_uncond` | 1 | The branch is unconditional |
 | `inst_size` | 1 | Size code of the branch |
 
-The anchor names the causing instruction row. BACv2 §3.6 states the
-anchor contract. An absent anchor fails the run. A negative anchor
-fails the run. An unreachable anchor fails the run. No fallback row
-exists.
+The anchor names the causing instruction row. BACv2 §3.6
+`squash_req.bb_idx` states the anchor contract and its failure
+cases. No fallback row exists.
 
 The response is `squash_resp{valid, bb_idx}`. The response computes
 in the call cycle. A bulk squash always succeeds. Readiness is false
@@ -319,9 +315,8 @@ a pure read. One thread resolve skid never blocks another thread.
 counter write owed. The response names install owed. The response
 names TAGE work owed. The query reads the live row of the resolve.
 The query is a pure read. An invalid anchor answers all owed. The
-query never drops work on uncertainty. BACv2 calls the query at
-presentation. BACv2 calls the query at companion receipt. The drain
-reapplication is authoritative (§6.5).
+query never drops work on uncertainty. The drain reapplication is
+authoritative (§6.5).
 
 `released_rows_tid` returns freed row indices. The pull takes one
 thread index. The pull returns rows since the last pull. The pull
@@ -355,23 +350,25 @@ a row index at stage 1. §6.6 states the transport mechanism.
 
 | Message | Direction | Payload |
 |---|---|---|
-| `predict_req` | BACv2 to BPredUnitv2 | `window_base` and `tid` |
-| Provisional response | BPredUnitv2 to BACv2 | `in_flight_id`, `window_base`, `terminal_idx`, `end_pc`, `pred_target` |
-| Finalized record | BPredUnitv2 to BACv2 | FTQ insert shape and terminal triple |
-| `retry` | BPredUnitv2 to BACv2 | `in_flight_id` and `window_base` |
-| `ready` | BPredUnitv2 to BACv2 | Predict readiness level |
+| `predict_ft_accept` | BACv2 to BPredUnitv2 | `window_base` and `tid` |
+| `predict_ft_accept` response | BPredUnitv2 to BACv2 | `in_flight_id`, `window_base`, `terminal_idx`, `end_pc`, `pred_target` |
+| `finalized_record` | BPredUnitv2 to BACv2 | FTQ insert shape and terminal triple |
+| `retry_pending` | BPredUnitv2 to BACv2 | `in_flight_id` and `window_base` |
+| `predict_ft_accept.rdy()` | BPredUnitv2 to BACv2 | Predict readiness level |
 
 The provisional response advances the lookahead PC only. The response
 carries no row index. The response carries no slot fields. The
 finalized record touches committed state. That record alone advances
 the committed PC. That record alone writes the FTQ.
 
-The retry message crosses a connected port pair. BACv2 pulls the
-retry notice. The pull precedes FT generation (BACv2 §3.4). One
-committed PC reset supersedes a retry notice. Each retry is consumed
+The `retry_pending` message crosses a connected port pair. BACv2
+pulls the retry notice through `bpu_retry_pending`. The pull
+precedes FT generation (BACv2 §3.4). One committed PC reset
+supersedes a retry notice. Each retry is consumed
 or superseded. The count equation is exact.
 
-`ready` is the predict guard. No separate guard signal exists. The
+`predict_ft_accept.rdy()` is the predict guard. The short name
+for that level is `ready`. No separate guard signal exists. The
 level falls at the in-flight bound. The level falls while finalize
 stalls. BACv2 issues no window read while the level is low. BACv2
 issues no predict while the level is low.
@@ -519,7 +516,7 @@ the return address on RAS. The return address is `key + 2`. The row
 records the RAS checkpoint index. A return pops RAS. A nonempty RAS
 gives the target. An indirect terminal looks up IndirectPred. A hit
 gives the target. Other terminals take the record target. A taken terminal with no
-target demotes (BACv2 §6.1).
+target demotes (BACv2 §6.1 `demote`).
 
 History pushes follow terminal selection. Conditional records up to
 the terminal push in order. Each push carries its predicted
@@ -572,7 +569,7 @@ Each commit release writes the released record. The record holds the
 freed head index. BACv2 pulls that record (§4.4).
 
 A live row is a pre-rename prediction. The row can sit unnamed by the
-backend. The history depth is a lookahead window. A `hist_full`
+backend. The history depth is a lookahead span. A `hist_full`
 reject is expected backpressure. No per-row holder count exists. No
 discard notification exists.
 
@@ -746,17 +743,18 @@ Stage 1 allocates nothing. Stage 1 reads the L1 and L2 arrays. Stage
 FT. Stage 1 records the in-flight window. Stage 1 mutates lookahead
 state only.
 
-Finalize runs strictly in order. One window finalizes in one cycle.
+Finalize runs strictly in order. One in-flight window finalizes
+in one cycle.
 The oldest in-flight window finalizes first. Short pools stall
 finalize. A full FTQ stalls finalize. The stall deasserts `ready`.
-No predict reject exists in this configuration. A stalled window
-touches no committed state.
+No predict reject exists in this configuration. A stalled
+in-flight window touches no committed state.
 
 Finalize compares two terminal triples. The L2 triple can differ from
 the provisional triple. A difference raises a retry. Retry restores
-lookahead views from front views. Retry kills that window and each
-younger window. Retry repairs both arrays for that window. The BTB
-repair is the L2 window refill. The counter repair installs L2
+lookahead views from front views. Retry kills that in-flight
+window and each younger in-flight window. Retry repairs both arrays for that
+window. The BTB repair is the L2 window refill. The counter repair installs L2
 member counters. The install uses the carried window image. The
 window re-forms from computed L2 results. No second lookup runs.
 
@@ -771,11 +769,12 @@ install. Fill priority orders install against training (§7.1). The
 install key uses the carried image. The install never uses the live
 register.
 
-An empty L2 window abstains. Abstention is not a fall-through answer.
+An empty L2 window entry abstains. Abstention is not a
+fall-through answer.
 Finalize adopts the stage-1 triple. Finalize emits that triple. No
 compare runs. No retry raises. The abstention counts in
 `l2_abstain_fallback`. Abstention permits no array divergence. A
-window in L1 only still violates subset law. The violation counter
+window entry in L1 only still violates subset law. The violation counter
 must read zero.
 
 The count law is exact. Compared triples plus abstentions equal
@@ -941,15 +940,17 @@ succeeds. No other backpressure exists in that mode.
 | Drained | All lists empty | Quiescence reports true |
 
 The multi-cycle configuration adds three states. Busy means one
-window is in flight. Stage 1 accepts one window each cycle. The
-bound caps accepted windows. FinalizeStall means finalize holds.
+in-flight window exists. Stage 1 accepts one in-flight window each
+cycle. The bound caps accepted in-flight windows. FinalizeStall
+means finalize holds.
 Short pools or a full FTQ cause that state. `ready` falls in that
 state. Stage 1 fills to the bound, then stalls. Retrying lasts one
 cycle. Retry never squashes committed state.
 
-The in-flight bound is exact. The bound is `predict_latency` windows.
-Response validation tests in-flight skid occupancy. A killed window response
-drops. A global squash clears the in-flight skid. A global squash clears each
+The in-flight bound is exact. The bound is `predict_latency`
+in-flight windows.
+Response validation tests in-flight skid occupancy. A killed
+in-flight window response drops. A global squash clears the in-flight skid. A global squash clears each
 in-flight record. Busy exists in multi-cycle mode only.
 
 Three failure conditions raise. A resolve names an absent row. A

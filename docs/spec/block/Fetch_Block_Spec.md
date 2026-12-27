@@ -25,7 +25,7 @@ corrects no prediction and steers nothing.
 One FT is one instruction-cache request. One FT is one ledger
 entry. One FT is one assemble-stage fill. The fill frees the ledger
 entry and the FTQ head together. No other event frees an FTQ entry
-for Fetch (FTQ §3.3).
+for Fetch (FTQ §3.3 `pop_head_req_valid`).
 
 Fetch holds no copy of the FTQ head entry. The request cursor
 presentation is the only Fetch read of the queue (FTQ §3.2). A
@@ -52,11 +52,10 @@ seal.
 
 Fetch is a Frontend child (Frontend §3). Fetch owns instruction
 fetch and pre-decode. Fetch owns the ledger and the assemble
-stages. Fetch owns the fetch queue. BACv2 owns FT generation and
-terminal selection. The FTQ owns entry storage and the request
-cursor. Decode owns full decode and early mispredict detection.
-ICache is a neighbour block. Translation stands in
-the external memory system. Fetch sees virtual addresses only.
+stages. Fetch owns the fetch queue. The FTQ owns entry storage
+and the request cursor. Decode owns full decode and early
+mispredict detection. ICache is a neighbour block. Translation
+stands in the external memory system. Fetch sees virtual addresses only.
 
 Fetch sends BACv2 nothing. Every frontend correction starts in
 Decode or in Commit. A control miss is a Decode correction. A
@@ -82,7 +81,7 @@ than one FT in a cycle in total.
 | `numThreads` | 1 | Hardware threads, at most `MaxThreads` |
 | `numFetchingThreads` | `numThreads` | Threads fetched in one cycle |
 | `fetchPolicy` | `RoundRobin` | Thread selection policy |
-| `minInstSize` | 2 or 4 | Smallest instruction size, set by `misa.C` |
+| `minInstSize` | — | Shared parameter (Frontend §2 `minInstSize`) |
 | `maxInstSize` | 4 | Largest instruction size in bytes |
 | `cacheBlkSize` | 64 | Instruction-cache block size in bytes |
 | `maxOutstandingIcacheReqs` | 4 | Ledger soft quota for each thread |
@@ -221,8 +220,9 @@ request size is a memory fact. The cache learns no FT fact. The
 cache learns no BB row and no prediction. The FT byte count comes
 from the stamp in Fetch.
 
-The response data is the window of the full line. A shift and a
-mask extract the window. A memory fill always moves a whole line.
+The response data is the window bytes of the full line. A shift
+and a mask extract the window bytes. A memory fill always moves
+a whole line.
 The response stamps nothing. The stamp in Fetch carries the byte
 count.
 
@@ -277,7 +277,7 @@ names the resumed position. The fill of that FT seats the pointer.
 
 Each thread holds two assemble stages. `AB0` holds the older FT.
 `AB1` holds the successor FT. The roles are fixed. No index names
-an active stage. Each stage holds one window of bytes. Each stage
+an active stage. Each stage holds one window span of bytes. Each stage
 holds the stamp of its FT. Each stage holds its window base and
 its fault.
 
@@ -483,7 +483,7 @@ unentered FT seats the pointer.
 
 A fill takes the ledger head entry. The head must hold bytes. An
 `Allocated` head fills nothing. A `Discarded` head fills nothing.
-The fill moves bytes, window, fault, and stamp. The fill frees
+The fill moves bytes, window base, fault, and stamp. The fill frees
 the ledger head. The fill raises the FTQ pop in that cycle. The
 three acts are one act. A fill of `AB0` seats the pointer. A fill
 of `AB1` stages the successor. Both fills pop.
@@ -673,7 +673,7 @@ the predicted target. Every other instruction carries fall-through.
 Fall-through is the first byte plus the width. A terminal-less FT
 carries no taken prediction. Its `pred_target` is 0. Its pair
 stays at fall-through. A taken terminal with no target is no
-prediction. The producer demotes that terminal (BACv2 §6.1). Fetch
+prediction. The producer demotes that terminal (BACv2 §6.1 `demote`). Fetch
 repairs no demotion case. The demotion count is
 `ftq_term_taken_no_target`. The count want is 0.
 
@@ -741,7 +741,7 @@ Cleanup un-seats the assembly pointer. Cleanup un-seals the fault
 seal. Cleanup clears `macroop`. Cleanup resets the pre-decoder.
 Cleanup sets `Squashing`. Cleanup flushes the fetch queue.
 Cleanup sets `delayedCommit`. Cleanup forces both stages to `E`.
-Every stage field clears with the stage. Bytes, window, fault,
+Every stage field clears with the stage. Bytes, window base, fault,
 and stamp all clear. Cleanup cancels the deferred fault. Cleanup
 destroys the ledger chain of §4.2. Cleanup raises the cursor
 re-arm. The re-arm is a standing request.
@@ -810,8 +810,9 @@ window_base)`. The value is the faulting access address. The value
 reaches `mtval` or `stval`. A straddle fault keeps the window
 base. The base is the tail parcel address.
 
-A fault is a property of the faulted window. A faulted line gives
-two faulted windows. The trap fires at the first reached window.
+A fault is a property of the faulted fetch window. A faulted line
+gives two faulted fetch windows. The trap fires at the first
+reached fetch window.
 No stitch decides the trap cause. The misaligned fault of §4.7 is
 a surfaced fault. The seal law covers it alike.
 

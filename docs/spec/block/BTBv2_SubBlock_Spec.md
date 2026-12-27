@@ -13,7 +13,7 @@ window of records. BACv2 filters records for one FT. Resolve installs
 records through BPredUnitv2 admission.
 
 BPredUnitv2 §3 gives the decomposition. Frontend §3 gives the shared
-decomposition. BACv2 §0.1 gives last-2-byte addressing.
+decomposition. BACv2 §0.1 `l2b` gives last-2-byte addressing.
 
 ## 0. Concepts and Invariants (normative)
 
@@ -50,14 +50,12 @@ replacement state. BTBv2 owns install agreement evaluation (§4.4).
 
 BPredUnitv2 owns install admission. BPredUnitv2 §6.5 states the
 admission conditions. BACv2 owns member filtering. BACv2 owns
-terminal selection. CPredv2 owns direction counters.
+terminal selection.
 
 The multi-cycle configuration has two arrays. L1 is the stage-1
 array. L2 is the authoritative array. Both arrays share window
-organization. BPredUnitv2 owns the multi-cycle transport.
-BPredUnitv2 owns the in-flight window records. BPredUnitv2 owns
-finalize and retry (BPredUnitv2 §6.6). BTBv2 owns the arrays
-only. The subset law is `L1 ⊆ L2`.
+organization. BPredUnitv2 §6.6 states transport, in-flight window
+records, finalize, and retry. BTBv2 owns the arrays only.
 
 ## 2. Parameters and Configuration
 
@@ -86,7 +84,10 @@ BPredUnitv2 §2 gives shared predictor parameters.
 The parity value is `64 * 16 * 4 = 4096` window entries.
 No configuration sets `BTBEntries` directly.
 
-`cfg_slots` equals `FT_SIZE / minInstSize`. The default value is 16.
+`cfg_slots` is structural. The count equals
+`FT_SIZE / minInstSize` at the parity value 2
+(Frontend §2 `minInstSize`). The default value is 16.
+`misa.C` does not change the count.
 `L2Ways` is at least `L1Ways`. Construction checks that relation.
 Fewer L2 ways can replace an L1 window. The refill cannot remove
 that window. Equal ways are the shipped geometry.

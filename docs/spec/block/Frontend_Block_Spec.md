@@ -21,7 +21,8 @@ IndirectPred hold separate checkpoint lists. All branches of one BB
 share one history image (BPredUnitv2 §0 `history image`).
 
 BACv2 makes FTs ahead of Fetch. The FTQ holds FTs in program order.
-Fetch takes FTs by FTQ peek presentation (FTQ §3.2). Decode gives instructions to
+Fetch takes FTs by FTQ peek presentation (FTQ §3.2
+`ftq_peek_peek`). Decode gives instructions to
 Rename in program order.
 
 A squash cancels an FT range and all younger work. A redirect
@@ -57,6 +58,8 @@ space. A child spec owns its local parameters.
 | `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
 | `BPULatency` | 1 | Predictor pipeline depth, 1 or 2 cycles |
 | `fetchTargetWidth` | 32 | Maximum bytes in one FT |
+| `minInstSize` | 2 | Smallest instruction size in bytes, 2 or 4 by `misa.C` |
+| `instShiftAmt` | 2 | Address and key shift for predictor index rules |
 | `maxFTPerCycle` | 1 | Maximum FTs made in one cycle, whole frontend |
 | `maxTakenPredPerCycle` | 1 | Maximum taken predictions in one cycle |
 | `commitWidth` | 8 | Maximum branches committed in one cycle |
@@ -72,6 +75,15 @@ than one FT in a cycle in total. Frontend structures are
 single instances. Thread partition governs list capacity
 accounting and status. Partition does not multiply FT
 throughput. FTQ storage has one write port (FTQ §4.2).
+
+The `minInstSize` parity default is 2. The configuration value
+is 2 or 4 by `misa.C`. Fetch §4.7 `misa.C` states the dynamic
+selection. BACv2 §2 states the structural granule count
+and member cap. The dynamic selection does not change
+that cap.
+
+`instShiftAmt` is one shared value. The value is 2. CPredv2 and
+IndirectPred read that one value for address and key shifts.
 
 One GHR serves all predictors. `GHRWidth` is its width.
 Each predictor reads a view or a fold of the GHR.

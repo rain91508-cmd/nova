@@ -45,7 +45,7 @@ not depend on BTB residency.
 All branches of one BB use one history image. The image is the GHR value
 at the first BB cycle. A retained BB row keeps that image in its
 checkpoint. Each consumer of a retained row reads the checkpoint image.
-No consumer reads the live GHR for a retained row.
+BPredUnitv2 §0 `history image` states the retained-row rule.
 
 BPredUnitv2 owns the checkpoint and the training mechanism.
 
@@ -199,15 +199,12 @@ never maintains that row index.
 BACv2 holds no physical register mapping. All BACv2 work uses
 architectural names only.
 
-Fetch does not ask BACv2 for a prediction. Fetch reads the prediction
-from the FT. Decode detects an early mispredict. Commit detects a late
-mispredict. Each correction reaches BACv2 as a squash.
+Fetch does not ask BACv2 for a prediction. Each correction reaches
+BACv2 as a squash.
 
 Frontend §4.2 states the shared squash flow.
 
-Decoupled mode is the frontend contract. BACv2 runs ahead of Fetch.
-Prediction stays off the Fetch critical path. The FTQ decouples BACv2
-from Fetch. Frontend §1 states the frontend boundary.
+Frontend §1 states the decoupled frontend contract and boundary.
 
 ## 2. Parameters and Configuration
 
@@ -219,7 +216,7 @@ geometry and transport parameters.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `FT_SIZE` | 32 | Window bytes and maximum FT bytes |
-| `minInstSize` | 2 | Smallest instruction size in bytes |
+| `minInstSize` | — | Shared parameter (Frontend §2 `minInstSize`) |
 | `cfg_ft_max_branches` | 16 | Maximum members in one FT |
 | `maxFTPerCycle` | — | Shared parameter (Frontend §2 `maxFTPerCycle`) |
 | `maxTakenPredPerCycle` | — | Shared parameter (Frontend §2 `maxTakenPredPerCycle`) |
@@ -233,18 +230,24 @@ geometry and transport parameters.
 The default derivation gives 32 bytes. A window never exceeds one cache
 block. The bound is `FT_SIZE <= cfg_cache_blk_size`.
 
-The granule count is `FT_SIZE / minInstSize`. The default granule count
-is 16.
+The granule count is `FT_SIZE / minInstSize` at the parity value
+2. The default granule count is 16.
 
-The member cap is structural. The cap equals `FT_SIZE / minInstSize`. A
-window holds at most 16 granules at default geometry. The member count
-never exceeds the cap. No over-cap truncation case exists.
+The member cap is structural. The cap is
+`cfg_ft_max_branches`. The cap equals `FT_SIZE / minInstSize`
+at the parity value 2. The default cap is 16.
+`misa.C` does not change the cap. A dynamic minimum of 4
+does not halve the cap.
+
+A window holds at most 16 granules
+at default geometry. The member count never exceeds the cap.
+No over-cap truncation case exists.
 
 A lower cap value is not a supported configuration. §6.1 states
 the generation consequence.
 
-Frontend §2 states the `maxFTPerCycle` bound.
-The bound covers the whole frontend. One FT has at most one
+Frontend §2 `maxFTPerCycle` states the whole-frontend bound.
+One FT has at most one
 terminal. The taken prediction count is therefore at most 1.
 
 The multi-cycle configuration sets `L2Enable`. The TAGE configuration
@@ -264,8 +267,9 @@ resolve train buffer rules.
 
 ### 3.1 FTQ insert
 
-BACv2 sends `ftq_insert(FTQInsertReq)` to the FTQ. The insert is
-registered. The insert latency is 1 cycle. BACv2 inserts at most one FT
+BACv2 sends `ftq_insert(FTQInsertReq)` to the FTQ. The FTQ callee
+name for that bundle is `bac_to_ftq` (FTQ §3.1 `bac_to_ftq`).
+The insert is registered. The insert latency is 1 cycle. BACv2 inserts at most one FT
 in one cycle. §6.1 states the insert order and refusal rule.
 
 | Field | Width | Meaning |
@@ -336,13 +340,16 @@ pop mechanisms.
 
 BACv2 sends `ftq_squash(tid)` to the FTQ. The call clears every queued
 FT of the thread. The call carries no PC. A full clear is correct for a
-redirect. BACv2 sends `ftq_reset_state(tid)` at reset.
+redirect. BACv2 sends `ftq_reset_state(tid)` at reset. The FTQ callee
+names are `squash` and `reset_state` (FTQ §3.4 `reset_state`).
 
 §5.7 states the reset sequence.
 
 The FTQ returns `ftq_full[tid]` to BACv2. The FTQ returns
-`ftq_ready[tid]` to BACv2. A true `ftq_ready` value means status is
-valid. Status validity gates FT generation. §5.2 states the
+`ftq_ready[tid]` to BACv2. Those level names state the `is_full`
+and `is_ready` reads. The BACv2 caller names for the reads are
+`ftq_is_full` and `ftq_is_ready` (FTQ §3.5 `is_full`). A true
+`ftq_ready` value means status is valid. Status validity gates FT generation. §5.2 states the
 status legs.
 
 No squash anchor comes from the status port. The status port carries
@@ -464,6 +471,8 @@ multi-cycle transport form.
 | `ftq_bb_idx_covering` | BACv2 to FTQ | Covering FT row query |
 | `bpu_void_inflight` | BACv2 to BPredUnitv2 | Void one in-flight window |
 | `bpu_notify_ftq_full` | BACv2 to BPredUnitv2 | FTQ full level notice |
+| `predict_ft_accept` | BACv2 to BPredUnitv2 | Multi-cycle predict accept |
+| `finalized_record` | BACv2 pull | Finalized FT record pull |
 | `bpu_retry_pending` | BACv2 pull | Retry notice pull |
 | `btb_flush_req` | BACv2 to BTBv2 | Serialize-after flush pulse |
 
@@ -475,13 +484,11 @@ free. That readiness is structurally true. BTBv2 owns the window storage
 mechanism.
 
 BPredUnitv2 §4.1 `predict_ft` states the request and response fields.
-BACv2 calls `predict_ft` once for each FT. BACv2
-calls the port for a zero member count too. The call allocates a BB row
-at a BB start.
+BACv2 calls the port for a zero member count too. The call
+allocates a BB row at a BB start.
 
-A `hist_full` response rejects the prediction. A reject has no side
-effect. §6.1 states the reject protocol. BPredUnitv2 owns the
-predict response fields.
+A `hist_full` response rejects the prediction. §6.1 states the
+reject protocol. BPredUnitv2 owns the predict response fields.
 
 The update request is `update_req{valid, tid, bb_idx}`. The request
 releases the row only. The request trains nothing and installs
@@ -490,9 +497,9 @@ resolve training rule.
 
 BPredUnitv2 §4.3 `squash_req` states the squash fields and response.
 
-One port serves type 0 and type 1. At most one squash is outstanding for
-each thread. A false readiness value means retry. BACv2 never drops a
-squash request. §5.4 states the merge and retry rules.
+One port serves type 0 and type 1. BPredUnitv2 §4.3 `squash_req`
+states the outstanding and readiness rules. §5.4 states the merge
+and retry rules.
 
 BPredUnitv2 §4.4 `resolve_req` states the resolve fields. One call carries
 one resolved branch. BACv2 checks readiness before
@@ -503,16 +510,15 @@ The filter query takes one `BranchResolve`. The response names three
 owed work kinds. The kinds are counter write and install. The third kind
 is TAGE work. The query reads the live row of the resolve.
 
-The query is a pure read. BACv2 calls the query at presentation. BACv2
-calls the query at companion receipt. BPredUnitv2 reapplies the
+BACv2 calls the query at presentation. BACv2 calls the query at
+companion receipt. BPredUnitv2 reapplies the
 predicate at drain. That reapplication is authoritative.
 
 §5.3 states the filter decision rules.
 
 The released rows pull takes one thread index. The pull returns freed
 row indices for that thread. The return set covers rows since the last
-pull. The pull clears the record after the return. The record is held
-state in BPredUnitv2.
+pull. The record is held state in BPredUnitv2.
 
 An unconsumed record survives across cycles. BACv2 pulls at the head of
 training intake. The pull precedes the resolve train buffer drain. §5.3
@@ -542,8 +548,8 @@ and `window_base`. BACv2 pulls the notice at the tick top. The pull
 precedes FT generation. A BPU level from one pass is readable next
 cycle.
 
-The pull therefore precedes that cycle window issue. One committed PC
-reset can supersede the notice. §6.2 states the retry count
+The pull therefore precedes that cycle in-flight window issue.
+One committed PC reset can supersede the notice. §6.2 states the retry count
 rule.
 
 BTBv2 §3.3 `btb_flush` states the flush port. One pulse serves one
@@ -613,7 +619,7 @@ from the flush. BACv2 never substitutes a newest row anchor.
 | resolve train buffer[tid] | 4 entries at default | Resolve training buffer |
 | companion hold[tid] | entry or none | Companion resolve hold |
 | `lookaheadPC[tid]` | `AddrWidth` | Speculative FT address |
-| `windows_in_flight[tid]` | count | Accepted un-inserted windows |
+| `windows_in_flight[tid]` | count | Accepted un-inserted in-flight windows |
 | `consumed_record[tid]` | record or none | Last consumed finalized record |
 | `retry_consumes` | count | Consumed retry notices |
 | `retry_superseded` | count | Superseded retry notices |
@@ -661,13 +667,13 @@ none. `lookaheadPC` is the speculative FT address. Provisional responses
 advance `lookaheadPC`. A retry restores `lookaheadPC` to `bacPC`.
 
 One-cycle mode asserts equality at generation. Multi-cycle divergence
-needs an in-flight window. A split with no window fails the run. A split
-means a lost consume or PC skew. Committed `bacPC` advances on finalized
+needs an in-flight window. A split with no in-flight window
+fails the run. A split means a lost consume or PC skew. Committed `bacPC` advances on finalized
 records only.
 
 No provisional value enters `bacPC`.
 
-`windows_in_flight` counts accepted windows. A provisional accept
+`windows_in_flight` counts accepted in-flight windows. A provisional accept
 increments the count. A finalized consume decrements the count. A retry
 zeroes the count. A void zeroes the count.
 
@@ -1191,14 +1197,13 @@ Committed history advances on finalized records only. A retry restore is
 therefore exact. The restore target is `lookaheadPC` from `bacPC`.
 
 The FTQ insert uses the finalized record form. BACv2 inserts that
-`FTQInsertReq` verbatim. §3.1 states the insert fields. A full
-FTQ stalls finalize. That stall deasserts `ready` in turn.
+`FTQInsertReq` verbatim. §3.1 states the insert fields.
 
 Fullness checks at finalize in this mode. §6.1 states the
 one-cycle fullness rule.
 
-Short pools stall finalize in this mode. The stall deasserts `ready`.
-`ready` is the stall signal. Generation gates on `ready`. The
+Short pools stall finalize in this mode. `ready` is the stall
+signal. Generation gates on `ready`. The
 `hist_full` reject protocol does not apply.
 
 An unfinalized window touches no committed state. No fall-through FT can
@@ -1244,7 +1249,7 @@ the pull timing.
 
 Squash law does not change in multi-cycle mode. The anchor names a
 finalize-created row. §3.6 states the anchor contract. The tick
-phase order keeps its shape. A provisional step issues `predict_req`.
+phase order keeps its shape. A provisional step issues `predict_ft_accept`.
 
 That step consumes an older window response. A finalize step latches
 `bacPC` and FTQ insert. A retry step runs before generation. Finalize

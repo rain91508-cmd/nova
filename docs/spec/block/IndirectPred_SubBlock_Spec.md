@@ -31,7 +31,8 @@ One row holds at most one IndirectPred checkpoint index. The value
 row owns the checkpoint it names.
 
 Indirect indexing is independent. No slot fold applies here. CPredv2
-§4.1 states the counter index rule. That rule excludes this block.
+§4.1 `cfg_inst_shift` states the counter index rule. That rule
+excludes this block.
 One FT has at most one terminal. Indirect targets are not per-slot
 counters.
 
@@ -58,7 +59,7 @@ is the parity default. Each range below is the configuration space.
 | `IndHistDepth` | `BBRowDepth` | Checkpoint list depth |
 | `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
 | `AddrWidth` | — | Shared parameter (Frontend §2 `AddrWidth`) |
-| `instShiftAmt` | 2 | Address shift for indexing |
+| `instShiftAmt` | — | Shared parameter (Frontend §2 `instShiftAmt`) |
 | `IndNumEntries` | 256 | Target cache entries in total |
 | `IndAssoc` | 4 | Target cache ways in one set |
 | `IndTagBits` | 12 | Target cache tag width in bits |
@@ -86,7 +87,7 @@ lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
 
 Lookup returns a hit flag. A hit returns the target address. Lookup
 returns the allocated checkpoint index. A miss gives no target. The producer demotes that terminal
-(BACv2 §6.1).
+(BACv2 §6.1 `demote`).
 
 Speculative update carries predicted direction. The update carries
 predicted target and branch class. Correct carries actual direction.

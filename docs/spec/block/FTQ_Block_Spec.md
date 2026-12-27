@@ -42,13 +42,12 @@ no queue position of its own.
 ## 1. Scope and Role
 
 The FTQ is the queue between BACv2 and Fetch (Frontend §3). The FTQ
-decouples BACv2 from Fetch (Frontend §1). BACv2 makes FTs ahead of
-Fetch. Fetch consumes FTs in program order.
+decouples BACv2 from Fetch (Frontend §1). Fetch consumes FTs in
+program order.
 
 The FTQ owns entry storage and list order. The FTQ owns the request
-cursor. The FTQ owns full and ready status. BACv2 owns FT generation
-and terminal selection. Fetch owns instruction fetch and assembly.
-BPredUnitv2 owns BB rows and checkpoints.
+cursor. The FTQ owns full and ready status. BPredUnitv2 owns BB
+rows and checkpoints.
 
 One FT corresponds to one prefetch entry in Fetch. One FT
 corresponds to one instruction-cache request. One FT corresponds to
@@ -69,8 +68,8 @@ space. Shared frontend parameters stand in Frontend §2.
 
 The local capacity name is `FTQSize`. `FTQSize` equals
 `FTQEntries`. Capacity is at least `BPULatency` times
-`maxFTPerCycle`. Frontend §2 states the bound.
-The bound covers the whole frontend. No configuration
+`maxFTPerCycle`. Frontend §2 `maxFTPerCycle` states the
+whole-frontend bound. No configuration
 inserts more than one FT in a cycle in total.
 
 The local window name is `FT_SIZE`. `fetchTargetWidth` is
@@ -82,8 +81,9 @@ One entry stores one FT. The queue never names the window width.
 
 ### 3.1 Insert bundle
 
-BACv2 drives `bac_to_ftq`. The bundle is registered. An FT arrives
-one cycle after BACv2 makes it. One entry arrives in a cycle at most.
+BACv2 drives `bac_to_ftq`. The BACv2 caller name for that bundle
+is `ftq_insert` (BACv2 §3.1 `ftq_insert`). The bundle is
+registered. An FT arrives one cycle after BACv2 makes it. One entry arrives in a cycle at most.
 
 | Signal | Width | Meaning |
 |---|---|---|
@@ -174,7 +174,8 @@ report states whether the order held.
 | `ftq_head_ready[MaxThreads]` | `MaxThreads` | Ready and non-empty |
 | `ftq_entry_count` | count | Committed entry count |
 
-BACv2 drives `ftq_squash`. BACv2 calls `reset_state` through its
+BACv2 drives `ftq_squash`. The FTQ callee name is `squash`.
+BACv2 calls `reset_state` through its
 caller interface. No frontend block calls `invalidate_ifc`. The
 invalidate port is part of the block contract. `ftq_full` and
 `ftq_ready` give BACv2 flow control. Both signals are combinational.
@@ -187,25 +188,25 @@ wait.
 
 | Operation | Output | Rule |
 |---|---|---|
-| `isFull(tid)` | `ftq_full[tid]` | `count_eff[tid] >= FTQSize` |
-| `isEmpty(tid)` | `ftq_empty[tid]` | `count[tid] == 0` |
-| `isReady(tid)` | `ftq_ready[tid]` | `ftqStatus[tid] != Invalid` |
-| `isHeadReady(tid)` | `ftq_head_ready[tid]` | ready and `count[tid] > 0` |
-| `numFreeEntries(tid)` | count | `FTQSize - count_eff[tid]` |
+| `is_full(tid)` | `ftq_full[tid]` | `count_eff[tid] >= FTQSize` |
+| `is_empty(tid)` | `ftq_empty[tid]` | `count[tid] == 0` |
+| `is_ready(tid)` | `ftq_ready[tid]` | `ftqStatus[tid] != Invalid` |
+| `is_head_ready(tid)` | `ftq_head_ready[tid]` | ready and `count[tid] > 0` |
+| `num_free_entries(tid)` | count | `FTQSize - count_eff[tid]` |
 | `size(tid)` | `ftq_entry_count` | `count[tid]` |
 | `get_sq_flush(tid)` | pair | Flush record of §4.5 |
 | `bb_idx_covering_pc(tid, pc)` | row or `None` | Covering read of §4.6 |
 
 `count_eff[tid]` adds pending inserts to the committed count. Both
-insert ports contribute pending inserts. `isFull` reads
-`count_eff`. `numFreeEntries` reads `count_eff`. A buffered insert
+insert ports contribute pending inserts. `is_full` reads
+`count_eff`. `num_free_entries` reads `count_eff`. A buffered insert
 that reaches capacity asserts full in that cycle.
 
 A buffered pop does not reduce `count_eff`. The storage apply pass
 commits an append before a pop. A pop in the same pass makes no
 room. The freed capacity appears after the pop applies.
 
-`isEmpty` reads committed state only. `isHeadReady` reads
+`is_empty` reads committed state only. `is_head_ready` reads
 committed state only. `size` reads committed state only. A
 buffered operation is visible after the commit edge. The covering
 read walks the committed list.

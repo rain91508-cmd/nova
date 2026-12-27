@@ -13,7 +13,7 @@ parallel. One base table reads in parallel. The longest matching
 table provides the counter. Path history indexes each table.
 
 BPredUnitv2 §3 gives the decomposition. BPredUnitv2 §6.6 gives the
-transport. CPredv2 §4.1 gives the shared slot fold.
+transport. CPredv2 §4.1 `SLOT_FOLD_MASK` gives the shared slot fold.
 
 ## 0. Concepts and Invariants (normative)
 
@@ -25,7 +25,7 @@ restate the dictionary definitions.
 The path is the only TAGE history. Raw path state is authoritative.
 Folded images derive from raw path state. A fold never substitutes
 for raw state. A fold cannot advance by itself. Slices leaving a
-history window are absent from a fold.
+history span are absent from a fold.
 
 The provider is the longest matching tagged table. The alternate is
 the next matching tagged table. The base is the alternate without a
@@ -103,7 +103,7 @@ debug read only. That read is never a refill source. That read is
 never a triple source.
 
 A squash flushes the pipeline at the kill. A retry flushes the
-pipeline too. A retry drops the younger window accept. Generation can
+pipeline too. A retry drops the younger in-flight window accept. Generation can
 precede retry knowledge. Flush clears stages 1 to 3. Flush clears a
 pending accept.
 
@@ -111,7 +111,7 @@ Accept capture runs at the predict call. The window read issues after
 finalize in that pass. The stage-1 register enters in the accepted
 cycle. Admission needs a free stage now. Admission also accepts a
 consuming finalize. That finalize must be due and unstalled. A due
-but stalled finalize refuses accept. A refused window readiness is a
+but stalled finalize refuses accept. A refused in-flight window readiness is a
 construction error. That refusal is never backpressure.
 
 ## 4. Mechanisms
@@ -341,7 +341,7 @@ Stage 1 advances lookahead path. Predicted branch keys advance that
 state. The in-flight record carries folds and GHR. The window read
 hashes the prediction path. Raw path never rides the record. The
 checkpoint path is committed front state. In-order finalize makes
-that value the pre-image. Retry kills younger windows instead.
+that value the pre-image. Retry kills younger in-flight windows instead.
 
 Stage 4 writes pre-window raw path. Stage 4 writes carried folds and
 GHR. Stage 4 writes the terminal snapshot. Front path then advances.
@@ -371,7 +371,7 @@ cycle of slack sits before stage 4. Transport latency owns that
 slack.
 
 Array ports are `1RW` for each bank. Sixteen banks activate for one
-window. Sixteen banks stay idle. Reads number 144 for one window.
+window read. Sixteen banks stay idle. Reads number 144 for one window read.
 Write buffers hold 4 entries for each bank. Bypass merges the newest
 matching write.
 

@@ -12,8 +12,9 @@ CPredv2 predicts conditional branch direction. CPredv2 owns the GHR.
 Two engines share one port surface. The engines are gshare and
 bimodal. One engine serves L1. One engine can serve L2.
 
-BPredUnitv2 §3 gives the decomposition. BPredUnitv2 §0 gives the
-history image invariants. BACv2 §0.1 gives last-2-byte addressing.
+BPredUnitv2 §3 gives the decomposition. BPredUnitv2 §0
+`history image` gives the history image invariants. BACv2 §0.1
+`l2b` gives last-2-byte addressing.
 
 ## 0. Concepts and Invariants (normative)
 
@@ -60,7 +61,7 @@ is the parity default. Each range below is the configuration space.
 | `GHRWidth` | — | Shared parameter (Frontend §2 `GHRWidth`) |
 | `cfg_cpred_type` | — | Shared parameter (BPredUnitv2 §2 `cfg_cpred_type`) |
 | `cfg_cpred_l2_type` | — | Shared parameter (BPredUnitv2 §2 `cfg_cpred_l2_type`) |
-| `instShiftAmt` | 2 | Key shift for counter grouping |
+| `instShiftAmt` | — | Shared parameter (Frontend §2 `instShiftAmt`) |
 | `SLOT_FOLD_MASK` | `0x01000193` | Odd slot fold constant, fixed |
 | `cpred_num_counters` | 4096 | L1 counters, gshare or bimodal engine |
 | `cpred_l2_num_counters` | 8192 | L2 counters, gshare engine, multi-cycle only |

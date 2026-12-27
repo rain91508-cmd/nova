@@ -37,7 +37,7 @@ key = last2byte_key(pc, inst_size)
 ```
 
 The predict leg and corrective leg share that formula. No second
-formula exists for one address. BACv2 §0.1 states key addressing.
+formula exists for one address. BACv2 §0.1 `l2b` states key addressing.
 
 ## 1. Scope and Role
 
@@ -78,7 +78,7 @@ lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
 Push returns the allocated checkpoint index. Pop returns the target
 address. Pop returns an empty flag. Pop returns the allocated
 checkpoint index. An empty pop gives no target. The producer demotes that terminal
-(BACv2 §6.1).
+(BACv2 §6.1 `demote`).
 
 Commit releases one checkpoint. Squash restores checkpoint state.
 Squash truncates strictly younger checkpoints. Queries report list
