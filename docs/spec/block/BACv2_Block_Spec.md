@@ -280,6 +280,7 @@ in one cycle. §6.1 states the insert order and refusal rule.
 | `ftq_end_pc` | `AddrWidth` | Exclusive FT end address |
 | `ftq_window_base` | `AddrWidth` | Aligned window base of the FT |
 | `ftq_pred_target` | `AddrWidth` | Predicted target of the terminal |
+| `ftq_pred_target_valid` | 1 | A terminal target exists |
 | `ftq_is_branch` | 1 | This FT ends the BB |
 | `ftq_term_kind` | 2 | FT end kind |
 | `ftq_term_slot` | 4 | Last FT granule in window granules |
@@ -297,10 +298,14 @@ form exists.
 
 §0.1 states the address convention.
 
-A zero `ftq_pred_target` means no terminal. `ftq_term_kind` is
+`ftq_pred_target_valid` 0 means no terminal target. The
+`ftq_pred_target` field then carries no meaning. No sentinel
+value in `ftq_pred_target` states absence.
+
+`ftq_term_kind` is
 `NO_TERMINAL` or `TAKEN`. `TAKEN` means the granule at `ftq_term_slot`
-is taken. `TAKEN` requires a non-zero `ftq_pred_target`. BACv2 demotes a
-taken terminal with no target.
+is taken. `TAKEN` requires `ftq_pred_target_valid` 1. BACv2 demotes a
+taken terminal with no valid target.
 
 §6.1 states the demote step. The target field is payload for
 Fetch. Fetch does not use the target as a decision input.
@@ -724,14 +729,19 @@ numbers.
 
 ### 5.2 Priority chain
 
-Resolve training intake runs first. Intake runs above every row
-truncation leg. §5.3 states the intake order. The chain then runs
-in the order below.
+Resolve training intake runs after P8 and P0a. Intake runs above
+every row truncation leg. §5.3 states the intake order. The chain
+then runs in the order below.
+
+The order is a timing choice. P8 and P0a are short status and
+retry legs. Resolve intake carries anchor validation, the filter
+query, and buffer work. The short legs do not wait on that path.
+Resolve intake still precedes every leg that truncates rows.
 
 ```
-resolve intake
 P8   Squashing to Running, before the chain
 P0a  pending squash retry
+resolve intake
 P2   commit event update_req
 P1   commit squash
 P3a  decode squash
@@ -829,7 +839,8 @@ PC.
 
 ### 5.3 Resolve training intake
 
-Training intake runs above row truncation legs. A branch train sees its
+Training intake runs after P8 and P0a, above row truncation legs.
+A branch train sees its
 anchor row alive. A branch train sees its history image alive. Status
 never defers training intake. Status never drops training intake.
 
@@ -1089,17 +1100,18 @@ presp = predict_ft(start=bacPC, wbase, recs, len(recs), tid)
 if not presp.valid:
     return
 term = presp.terminal_idx
-if term >= 0 and presp.pred_target != 0:
+if term >= 0 and presp.pred_target_valid:
     end_pc = wbase + 2*recs[term].offset + 2
     next_pc = presp.pred_target
     is_branch = 1
     term_kind = TAKEN
+    pred_target_valid = 1
 else:
     end_pc = wbase + FT_SIZE
     next_pc = end_pc
     is_branch = (len(recs) > 0)
     term_kind = NO_TERMINAL
-    pred_target = 0
+    pred_target_valid = 0
 assert ftq_insert.rdy()
 ftq_insert(bundle with slots(recs))
 bacPC = next_pc
@@ -1141,16 +1153,16 @@ A terminal with no target demotes. BACv2 demotes that terminal at the
 FTQ boundary. The demoted FT has no terminal. The demoted FT ends at the
 window edge. The next PC is the window edge.
 
-The next PC is never 0 from a demote. `ftq_pred_target` is 0 for that
-FT. `ftq_term_kind` is `NO_TERMINAL` for that FT. Frontend §4.1 states
+The next PC is never 0 from a demote. `ftq_pred_target_valid` is 0
+for that FT. `ftq_term_kind` is `NO_TERMINAL` for that FT. Frontend §4.1 states
 the demote contract.
 
 No terminal also ends at the window edge. That case covers all-not-taken
 members. That case covers a branch-less FT. `ftq_is_branch` reports
 member presence. A member FT ends its BB at the edge.
 
-A branch-less FT does not end its BB. `ftq_pred_target` is 0 with no
-terminal. `ftq_term_kind` is `NO_TERMINAL` with no terminal.
+A branch-less FT does not end its BB. `ftq_pred_target_valid` is 0
+with no terminal. `ftq_term_kind` is `NO_TERMINAL` with no terminal.
 
 The insert runs after an accepted predict. BACv2 asserts insert
 readiness before the call. A refused insert is a lost FT. A refusal

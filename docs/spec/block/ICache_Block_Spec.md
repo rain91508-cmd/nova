@@ -252,7 +252,7 @@ compare runs in the response step. No set read is held across
 cycles.
 
 A hit extracts the requested window. The hit updates replacement
-state. The hit schedules the response. A miss allocates a miss
+state. The hit sends the response in that cycle. A miss allocates a miss
 entry. The physical address is already known at allocation.
 
 ### 4.2 Translation contract
@@ -305,8 +305,14 @@ exists.
 
 The miss entry holds the waiter list. The entry holds the set
 index and physical tag. The entry holds the flush epoch. The
-memory fetch issues when memory is ready. The fetch waits for
-readiness. The fetch is never dropped.
+memory fetch issues in the cycle after allocation. The fetch
+then waits for memory readiness. The fetch is never dropped.
+
+The registered issue breaks the allocation path. Same-cycle
+issue chains translation, tag compare, and coalesce lookup
+into the memory port. That path exceeds the high-tier budget.
+
+The cost is one cycle on miss latency only.
 
 ### 4.5 Line fill
 
@@ -371,6 +377,9 @@ add flush latency until they drain. A post-flush fetch never
 coalesces onto a pre-flush miss entry. The acknowledge follows
 invalidation, fence completion, and miss-entry drain.
 
+Flush work starts in the cycle after acceptance. The added
+cycle is a rare-event cost.
+
 ### 4.8 Backpressure
 
 Full miss entries deassert the request ready level. A full
@@ -395,11 +404,16 @@ Reset clears the flush state. The neighbour resets its TLB.
 
 Cycle 0 accepts and issues translation. Cycle 1 brings the
 nominal translation response. Cycle 1 compares tags on a hit
-path. Cycle 2 sends the hit response. Hit latency is two cycles.
+path. Cycle 1 sends the hit response. Hit latency is one cycle.
+No registered hit stage exists.
 
-A miss adds the memory latency. A translation miss adds the walk
-latency. Translation latency hides inside the hit path. No
-serial translation step exists.
+A miss adds the memory latency. The memory fetch issues one
+cycle after miss allocation. A translation miss adds the walk
+latency.
+
+Translation latency hides inside the hit path. No serial
+translation step exists. Flush adds one cycle before flush
+work starts.
 
 Throughput is one request each cycle. The rate holds on hits.
 The rate holds on misses with capacity. Full capacity gives a

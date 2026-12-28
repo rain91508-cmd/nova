@@ -223,7 +223,13 @@ record format.
 | `bb_idx` | `BBRowIdxWidth` | BB row index of the FT |
 | `taken_mask` | 16 | Direction of each record |
 | `terminal_idx` | 5 | First taken record index, or -1 |
-| `pred_target` | `AddrWidth` | Terminal target, or 0 |
+| `pred_target` | `AddrWidth` | Terminal target |
+| `pred_target_valid` | 1 | A terminal target exists |
+
+`pred_target_valid` 0 states no terminal target exists. The
+`pred_target` field then carries no meaning. No sentinel value
+in `pred_target` states absence. BACv2 keys the demote rule on
+`pred_target_valid` (BACv2 §6.1 `demote`).
 
 A `hist_full` response is a reject. The reject has no side effect.
 Nothing allocates on a reject. No lookup runs on a reject. No push
@@ -355,7 +361,7 @@ a row index at stage 1. §6.6 states the transport mechanism.
 | Message | Direction | Payload |
 |---|---|---|
 | `predict_ft_accept` | BACv2 to BPredUnitv2 | `window_base` and `tid` |
-| `predict_ft_accept` response | BPredUnitv2 to BACv2 | `in_flight_id`, `window_base`, `terminal_idx`, `end_pc`, `pred_target` |
+| `predict_ft_accept` response | BPredUnitv2 to BACv2 | `in_flight_id`, `window_base`, `terminal_idx`, `end_pc`, `pred_target`, `pred_target_valid` |
 | `finalized_record` | BPredUnitv2 to BACv2 | FTQ insert shape and terminal triple |
 | `retry_pending` | BPredUnitv2 to BACv2 | `in_flight_id` and `window_base` |
 | `predict_ft_accept.rdy()` | BPredUnitv2 to BACv2 | Predict readiness level |

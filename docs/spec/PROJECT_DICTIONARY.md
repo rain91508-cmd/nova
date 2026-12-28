@@ -202,7 +202,7 @@ Each home names the spec that owns the mechanism.
 | checkpoint | noun | In the frontend, the saved predictor state of one BB row. The checkpoint holds the history image of the BB. RAS and IndirectPred hold separate checkpoint lists. The sense differs from a rename checkpoint. | BPredUnitv2 |
 | redirect | verb | To send fetch to a corrected PC after a squash. | Frontend |
 | steer | verb | To set the next fetch PC from a prediction or a correction. | BACv2 |
-| demote | verb | To change a taken terminal with no target into a no-terminal FT end. The producer demotes at the FTQ boundary. | BACv2 |
+| demote | verb | To change a taken terminal with no valid target into a no-terminal FT end. The producer demotes at the FTQ boundary. | BACv2 |
 | resolve training | noun | Predictor training at branch resolve time. Training uses the history image of the branch BB. | BPredUnitv2 |
 | GHR | noun | The global history register. The register holds recent conditional branch directions. | CPredv2 |
 | history depth | noun | The count of predictor history rows that the frontend retains. The depth bounds rows in flight. | BPredUnitv2 |
@@ -267,7 +267,7 @@ Each home names the spec that owns the mechanism.
 | buffer merge | noun | A counter read that composes the array value with buffered occurrences. | BPredUnitv2 |
 | read-first | adjective | Describing a same-cycle read that a shared port serves before the write. | CPredv2 |
 | refill | noun | An L2-to-L1 window or counter repair write. The write is not a Fetch fill. | BPredUnitv2 |
-| terminal triple | noun | The terminal index, end PC, and predicted target that finalize compares. | BPredUnitv2 |
+| terminal triple | noun | The terminal index, end PC, and predicted target with its valid bit that finalize compares. | BPredUnitv2 |
 | abstention | noun | An empty-L2 finalize that adopts the stage-1 triple. No compare or retry follows. | BPredUnitv2 |
 | in-flight window | noun | An accepted window that multi-cycle transport has not finalized yet. | BPredUnitv2 |
 | front view | noun | The committed history view in predictor transport. | BPredUnitv2 |

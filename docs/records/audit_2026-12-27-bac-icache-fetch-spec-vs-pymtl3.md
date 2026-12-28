@@ -58,9 +58,18 @@ Code file: `bac_v2_cl.py`, unless another file is named.
   `pred_target==0` is missing on all code paths.
   `BACv2_Block_Spec.md:300-303,1092-1102` against
   `bac_v2_cl.py:1898-1917,1881-1885,1184-1197`.
+  Disposition (owner, 2026-12-27): ruling (c) add
+  `target_valid` BPred→BAC and FTQ, drop sentinel
+  (supersedes c2 tap). Spec amended; code fix queued
+  as B19. See
+  `landing_2026-12-27-audit-high6-target-valid.md`.
 - H2 [timing, High] Resolve intake order differs after P8/P0a.
   `BACv2_Block_Spec.md:727-745,832-841` against
   `bac_v2_cl.py:2152-2176`.
+  Disposition (owner, 2026-12-27): ruling (b) spec conforms,
+  resolve after P8/P0a, timing consideration. Spec amended;
+  no queue item. See
+  `landing_2026-12-27-audit-high7-resolve-order.md`.
 - M1 [contradiction, Medium] Companion hold is not cleared by
   `clear_states`. The census breaks.
   `BACv2_Block_Spec.md:1056-1058` against
@@ -173,6 +182,9 @@ Code file: `icache_v2_cl.py`, unless another file is named.
   response is same-cycle. The spec states two cycles.
   `ICache_Block_Spec.md:396-398` against
   `icache_v2_cl.py:610-620,1105-1115`.
+  Disposition: High-8 ruling (b) 2026-12-27, spec conforms
+  to same-cycle hit response; see
+  `landing_2026-12-27-audit-high8-icache-hit.md`.
 - F10 [timing, Medium] Phase order is permuted.
   `ICache_Block_Spec.md:408-413` against
   `icache_v2_cl.py:800-1119`.
@@ -183,6 +195,9 @@ Code file: `icache_v2_cl.py`, unless another file is named.
 - F12 [timing, Low] Memory issue and flush take one extra
   cycle. `ICache_Block_Spec.md:306-309,415-421` against
   `icache_v2_cl.py:993-1090`.
+  Disposition: F12 ruling (a) 2026-12-27, keep +1 miss
+  issue, timing wins; spec conforms. See
+  `landing_2026-12-27-timing-f12-miss-issue.md`.
 - F13 [contradiction, Medium] A reserved `txn_id` wedges the
   port. `ICache_Block_Spec.md:146-150` against
   `icache_v2_cl.py:692-709,860-868`.
@@ -223,16 +238,25 @@ unless another file is named.
 
 - C1 [contradiction, High] Queue capacity gives no
   backpressure. Entries drop. See also queue B1.
+  Disposition (owner, 2026-12-27): "(a) Spec stands, queue
+  Fetch backpressure fix". Code fix queued as B14; see
+  `landing_2026-12-27-audit-high1-fetch-backpressure.md`.
   `Fetch_Block_Spec.md:151-154,526-528` against
   `per_thread_fetch_cl.py:1580-1582`,
   `fetch_cl.py:794-800,1456-1466`.
 - C2 [contradiction, High] Squashed entries drain in the same
   cycle. `Fetch_Block_Spec.md:706-746` against
   `fetch_cl.py:678-809,1361-1415`.
+  Disposition (owner, 2026-12-27): ruling (a) spec stands;
+  code fix queued as B15. See
+  `landing_2026-12-27-audit-high2-squash-drain.md`.
 - C3 [contradiction, High] A straddle fault has no seal and
   no `TrapPending`. The fault repeats.
   `Fetch_Block_Spec.md:551-557,766-798` against
   `per_thread_fetch_cl.py:2955-3016`.
+  Disposition (owner, 2026-12-27): ruling (a) spec stands;
+  code fix queued as B16. See
+  `landing_2026-12-27-audit-high3-straddle-fault.md`.
 - C4 [contradiction, Medium] `clear_states` does not re-arm.
   Per-thread leftovers stand.
   `Fetch_Block_Spec.md:124-127,914-918` against
@@ -288,6 +312,9 @@ unless another file is named.
   Responses broadcast. `Fetch_Block_Spec.md:341-367` against
   `per_thread_fetch_cl.py:2752-2760`,
   `fetch_cl.py:413-422,759-765`.
+  Disposition (owner, 2026-12-27): ruling (a) spec stands;
+  code fix queued as B17. See
+  `landing_2026-12-27-audit-high4-txn-id.md`.
 - P3 [parameter, Medium] Spec parameters have no code
   counterpart. `Fetch_Block_Spec.md:76-100` against
   `fetch_cl.py:95-105,154-169`,
@@ -300,6 +327,9 @@ unless another file is named.
   No shift or mask stands.
   `Fetch_Block_Spec.md:196-224,277-281` against
   `per_thread_fetch_cl.py:402,515,1652,3476-3497`.
+  Disposition (owner, 2026-12-27): ruling (a) spec stands;
+  code fix queued as B18. See
+  `landing_2026-12-27-audit-high5-window-shift.md`.
 - I1 [interface, Medium] Widths and encodings are absent.
   `bb_idx` can be None. The opclass mask is undefined.
   `Fetch_Block_Spec.md:156-183,653-657` against
@@ -321,6 +351,9 @@ unless another file is named.
 - T1 [timing, Medium] The ICache response is buffered one
   extra cycle. `Fetch_Block_Spec.md:922-966` against
   `fetch_cl.py:413-430,759-765,1643-1665`.
+  Disposition: owner ruled 2026-12-27 "(a) Keep buffer:
+  timing wins, +1 common". Spec conformed; see
+  `landing_2026-12-27-timing-t1-response-buffer.md`.
 - T2 [timing, Medium] An assembled entry cannot drain in the
   walk cycle. `Fetch_Block_Spec.md:133-137,922-932` against
   `per_thread_fetch_cl.py:2586-2588`,

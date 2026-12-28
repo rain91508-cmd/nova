@@ -14,9 +14,13 @@ Totals at seeding: 125 open issues — 36 Category A gated by 7 grouped
 decisions, 89 Category B in mechanism batches. A1 ruled 2026-12-27
 ("(b) Parity to source defaults/testbench geometry",
 `docs/adr/ADR-0003-configuration-parity.md`): its 22 issues moved to
-Category B batches B8–B12, still open. Totals now: 126 open —
-14 Category A (A2–A7), 112 Category B (111 at seeding, plus B13
-added 2026-12-27 by M10-1 ruling).
+Category B batches B8–B12, still open. Totals now: 132 open —
+14 Category A (A2–A7), 118 Category B (111 at seeding, plus B13
+added 2026-12-27 by M10-1 ruling, plus B14 added 2026-12-27 by
+High-1 ruling, plus B15 added 2026-12-27 by High-2 ruling, plus
+B16 added 2026-12-27 by High-3 ruling, plus B17 added
+2026-12-27 by High-4 ruling, plus B18 added 2026-12-27 by
+High-5 ruling, plus B19 added 2026-12-27 by High-6 ruling).
 
 ## Category A — decisions (grill, in order)
 
@@ -32,9 +36,12 @@ added 2026-12-27 by M10-1 ruling).
 
 ## Category B — judgment batches
 
-112 judgment carries: 89 batched by mechanism as grouped in the
+118 judgment carries: 89 batched by mechanism as grouped in the
 source record, plus 22 from the A1 ruling in B8–B12, plus 1
-M10-1 code gap in B13 (plan:
+M10-1 code gap in B13, plus 1 High-1 code fix in B14, plus 1
+High-2 code fix in B15, plus 1 High-3 code fix in B16, plus 1
+High-4 code fix in B17, plus 1
+High-5 code fix in B18, plus 1 High-6 code fix in B19 (plan:
 `docs/plans/2026-12-27-configuration-parity-plan.md`). Batch order within Category B is not ruled; the one stated
 ordering constraint is H21 before/with MM5 wiring, and the
 diagnostic-assert rows (B7, a held subset of the batches above, not
@@ -56,19 +63,25 @@ re-derivation.
 | B11 | B | open | none | Testbench geometry | unified parameter issue (ICache/L1D/PL2/ROB testbench geometry, store drain width) |
 | B12 | B | open | none | Knob legs | lq F21, icache F7, MM20 RV64E, F42 knob leg |
 | B13 | B | open | none | ICache flush fence code gap (M10-1) | Implement `flush_req_fence_form`/`flush_req_fence_scope` on Fetch→ICache flush and `mmu_fence` forward to MMU, drain-then-sweep, ack after fence completion. Spec normative per M10-1 ruling (b); code carries neither field |
+| B14 | B | open | none | Fetch queue backpressure code fix (audit High-1, Fetch C1) | Queue capacity backpressures assembly; no entry drops on shared-queue-full. Spec normative per High-1 ruling (a); code drops entries. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C1 |
+| B15 | B | open | none | Fetch squash-drain code fix (audit High-2, Fetch C2) | Squash cleanup orders before drain; squashed entries never drain to Decode in the squash cycle. Spec normative per High-2 ruling (a); code drains same-cycle. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C2 |
+| B16 | B | open | none | Fetch straddle-fault seal code fix (audit High-3, Fetch C3) | Straddle fault seals once and enters `TrapPending`; fault never repeats. Spec normative per High-3 ruling (a); code has no seal. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C3 |
+| B17 | B | open | none | Fetch txn_id uniqueness code fix (audit High-4, Fetch P2) | `txn_id` globally unique across threads; ICache responses match owning thread, no broadcast aliasing at MaxThreads>1. Spec normative per High-4 ruling (a); code txn_id per-thread, responses broadcast. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` P2 |
+| B18 | B | open | none | Fetch window shift/mask code fix (audit High-5, Fetch P5) | Window bytes shifted/masked from full-line storage; upper-half window reads its own half. Spec normative per High-5 ruling (a); code full-line storage, no window shift/mask, conditional on FT_SIZE < CacheBlkSize. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` P5 |
+| B19 | B | open | none | Target-valid code fix (audit High-6, BACv2 H1) | Add `pred_target_valid` on BPredUnitv2→BACv2 response and `ftq_pred_target_valid` on FTQ insert/entry; BACv2 demotes taken terminal with valid 0; Fetch keys on valid, no zero sentinel. Spec normative per High-6 ruling (c); code has no valid bit and no demote. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` H1 |
 
 ## Spec migration — BAC v2, fetch, and ICache
 
 Migration items are separate from the parity counts above,
 except code gaps a migration ruling queues into Category B
-(B13). The parity total is 126 open. M0 (dictionary, registry, Frontend
+(B13, B14, B15, B16, B17, B18, B19). The parity total is 132 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
 M5 closure audit landed as partial. Residue split into
 M6 (fact-once conform batch) and M7 (owner decisions).
 The closure re-audit closes M1 to M5 with residue in M8.
 A1 count note: the 22 moved issues enumerate 23 legs. The F42 knob
 leg already stood in Category B batch B1. The leg is not a new move.
-Totals hold at 126 open, 14 Category A, 112 Category B.
+Totals hold at 132 open, 14 Category A, 118 Category B.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|

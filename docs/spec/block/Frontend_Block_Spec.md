@@ -124,7 +124,8 @@ Decode.
 
 Fetch does not ask the predictor. Fetch reads the prediction from
 the FT. The FT carries the terminal and its predicted target. A
-taken terminal always carries a target. BACv2 §6.1 `demote` states
+taken terminal always carries a valid target. The FT carries
+`pred_target_valid` for that target. BACv2 §6.1 `demote` states
 the demote rule.
 
 ### 4.2 Squash and redirect

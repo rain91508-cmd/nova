@@ -91,6 +91,7 @@ registered. An FT arrives one cycle after BACv2 makes it. One entry arrives in a
 | `ftq_start_pc` | `AddrWidth` | Start PC of the FT |
 | `ftq_end_pc` | `AddrWidth` | End PC of the FT, exclusive |
 | `ftq_pred_target` | `AddrWidth` | Predicted target PC |
+| `ftq_pred_target_valid` | 1 | A terminal target exists |
 | `ftq_is_branch` | 1 | The FT ends its BB |
 | `ftq_term_kind` | 2 | How the FT ends |
 | `ftq_term_slot` | 4 | Last granule of the FT |
@@ -222,6 +223,7 @@ The raising callee makes a resurrected caller loud.
 | `start_pc` | `AddrWidth` | Start address of the FT |
 | `end_pc` | `AddrWidth` | End address, exclusive |
 | `pred_target` | `AddrWidth` | Predicted target address |
+| `pred_target_valid` | 1 | A terminal target exists |
 | `is_branch` | 1 | The FT ends its BB |
 | `term_kind` | 2 | `NO_TERMINAL` or `TAKEN` |
 | `term_slot` | 4 | Last granule, absolute window slot |
@@ -233,9 +235,11 @@ The raising callee makes a resurrected caller loud.
 `MaxAddr` encodes a null end PC. A null end PC does not occur in
 normal operation.
 
-`pred_target` is 0 for an FT with no terminal. A non-zero
-`pred_target` states a terminal exists. Fetch keys on the
-non-zero sentinel. Fetch does not key on `is_branch`.
+`pred_target_valid` 1 states a terminal target exists.
+`pred_target_valid` 0 states no terminal target. The
+`pred_target` field then carries no meaning. No sentinel
+value in `pred_target` states absence. Fetch keys on
+`pred_target_valid`. Fetch does not key on `is_branch`.
 
 `is_branch` states the FT ends its BB. At least one member stands
 in the window. `is_branch` does not state terminal-ness. An ending
@@ -248,8 +252,8 @@ is predicted taken. The FT runs out at its last granule. `TAKEN`
 states the granule at `term_slot` jumps. The jump target is
 `pred_target`.
 
-`TAKEN` with `pred_target` 0 is illegal. BACv2 demotes a taken
-terminal with no target (Frontend §4.1). The FTQ counts an illegal
+`TAKEN` with `pred_target_valid` 0 is illegal. BACv2 demotes a
+taken terminal with no valid target (Frontend §4.1). The FTQ counts an illegal
 arrival in `ftq_term_taken_no_target`. The count is diagnostic
 only.
 
@@ -576,7 +580,7 @@ append then fails. The second request is consumed and dropped
 
 | Counter | Counts |
 |---|---|
-| `ftq_term_taken_no_target` | `TAKEN` arrivals with target 0 |
+| `ftq_term_taken_no_target` | `TAKEN` arrivals with `pred_target_valid` 0 |
 | `pop_name_mismatch` | Pop reports unlike the head end PC |
 | `ftq_pops_suppressed` | Pops suppressed by squash or reset |
 | `ftq_pops_dropped` | Applied pops with no head |

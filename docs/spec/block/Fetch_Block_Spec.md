@@ -282,7 +282,8 @@ its fault.
 
 The stamp holds `start_pc` and `end_pc`. The stamp holds
 `bb_idx` and `window_base`. The stamp holds `slots_valid`, the
-member bitmap. The stamp holds `pred_target` and `is_branch`. The
+member bitmap. The stamp holds `pred_target`, `pred_target_valid`,
+and `is_branch`. The
 stamp holds `term_kind` and `term_slot`. The stamp forms at
 request time. The stamp travels with the bytes.
 
@@ -294,7 +295,7 @@ inert slot as a position. Exit tests gate on `term_kind` first.
 
 A terminal-less FT is a different case. Its boundary is the window
 edge. Its `term_slot` is the last window granule. An all-not-taken
-ending FT carries `is_branch` 1. Its `pred_target` is 0. Its
+ending FT carries `is_branch` 1. Its `pred_target_valid` is 0. Its
 `term_kind` is `NO_TERMINAL`. The next FT is the fall-through path.
 `is_branch` means the FT ends the BB (FTQ §4.1). `is_branch` is
 not terminal-ness.
@@ -367,8 +368,14 @@ index is the `txn_id`. A response therefore names its entry by
 lookup. No inference matches a response to an FT.
 
 A response marks its own entry and nothing else. A response writes
-no stage. A response frees no entry. Bytes reach a stage by the
-fill only. A non-head response records data and claims nothing. A
+no stage. A response frees no entry. The response data waits one
+cycle in the entry. Bytes reach a stage by the fill only. The
+fill runs in the cycle after the response. The buffer breaks the
+response path. The path chains the `txn_id` compare, the ledger
+write mux, and the stage read mux. The chain exceeds the stage
+budget at the high timing tier. The buffer costs one cycle on
+each response. Lookahead hides the cost in steady state. Refill
+and redirect show the cost. A non-head response records data and claims nothing. A
 response for a `Discarded` entry frees the entry. That response
 delivers no data. That response creates no fault instruction. A
 stale response names no entry and does nothing.
@@ -670,7 +677,7 @@ instruction carries no taken prediction.
 `pred_taken` and `pred_pc` form one pair. A taken exit carries
 the predicted target. Every other instruction carries fall-through.
 Fall-through is the first byte plus the width. A terminal-less FT
-carries no taken prediction. Its `pred_target` is 0. Its pair
+carries no taken prediction. Its `pred_target_valid` is 0. Its pair
 stays at fall-through. A taken terminal with no target is no
 prediction. The producer demotes that terminal (BACv2 §6.1 `demote`). Fetch
 repairs no demotion case. The demotion count is
@@ -921,8 +928,9 @@ No stored start PC resets. The arriving FT names the position.
 
 One cycle runs six phases in order. Phase 1 processes backward
 signals. Phase 1 updates thread status. Phase 2 processes cache
-responses. Each response marks its entry only. Phase 3 runs the
-walk. Phase 4 runs the requester. Phase 5 runs stage motion.
+responses. Each response marks its entry only. The response data
+waits one cycle in the entry. Phase 3 runs the walk. The walk
+sees no response from the same cycle. Phase 4 runs the requester. Phase 5 runs stage motion.
 Phase 6 drains the fetch queue. The drain serves Decode selection
 in round order.
 
@@ -962,8 +970,8 @@ A miss flow stalls assembly only. The walk writes no status. The
 requester asks for later FTs. A free slot bounds each request. An
 outstanding transaction bounds no request. Another thread can
 assemble meanwhile. The response marks its entry. A fault-free
-head response wakes the walk. The fill stages the FT that cycle.
-The walk assembles in the next cycle.
+head response wakes the walk. The fill stages the FT in the
+next cycle. The walk assembles after the fill.
 
 A disagreement flow raises nothing in Fetch. A control miss goes
 to Decode. Decode squashes the younger stream. Decode anchors on
