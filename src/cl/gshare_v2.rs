@@ -18,6 +18,7 @@ use crate::cl::bimodal_v2::{
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_BPU_HISTORY_DEPTH, MAX_THREADS};
 use crate::cl::types::{
     CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq, CPredFillReqV2,
+    CPredWindowReq, CPredWindowResp,
     CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, TageCheckpoint,
 };
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
@@ -316,6 +317,26 @@ impl<
             taken_mask: mask,
             sat_mask,
         }
+    }
+
+    /// L2 prediction reads final counter values at the carried history image.
+    #[callee(rdy = self.pending_batch_reads.len() + FT_SIZE_SLOTS <= CPRED_DEMAND_CAP
+                 && self.pending_batch_bypass_hits.len() + FT_SIZE_SLOTS <= CPRED_DEMAND_CAP)]
+    pub fn window_at(&mut self, req: CPredWindowReq) -> CPredWindowResp {
+        let mut counters = [0; FT_SIZE_SLOTS];
+        let mut slot = 0;
+        while slot < FT_SIZE_SLOTS && slot < req.count {
+            let idx = pure::counter_index(req.keys[slot], req.ghr, INST_SHIFT, NUM_COUNTERS, NUM_BANKS);
+            let bank = idx & (NUM_BANKS - 1);
+            self.pending_batch_reads.push(bank);
+            let counter = self.buf_lookup(idx);
+            if counter != self.state_counters[idx] {
+                self.pending_batch_bypass_hits.push(bank);
+            }
+            counters[slot] = counter;
+            slot += 1;
+        }
+        CPredWindowResp { counters }
     }
 
     #[callee(rdy = self.pending_hist.len() < CPRED_PENDING_CAP)]

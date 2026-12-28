@@ -144,6 +144,18 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
         self.free_count > 0 && self.count[tid] < ENTRIES
     }
 
+    /// Committed capacity used when BAC reserves a finalized window.
+    #[callee]
+    pub fn window_capacity(&self, tid: usize) -> usize {
+        let entries = ENTRIES;
+        let thread_space = entries.wrapping_sub(self.count[tid]);
+        if self.free_count < thread_space {
+            self.free_count
+        } else {
+            thread_space
+        }
+    }
+
     /// Complement of pending-inclusive `is_full`.
     #[callee]
     pub fn num_free_entries(&self, tid: usize) -> usize {

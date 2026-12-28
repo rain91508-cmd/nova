@@ -26,3 +26,22 @@ revision as applicable. Report the executed suites and predictor modes.
 Record each verified ruling before closing its queue item. The queue
 includes PyMTL3 findings. Close an item only after checking its remaining
 scope, and link implementation evidence for the Nova portion otherwise.
+
+## Follow-up after merging main
+
+The follow-up starts from merge `594f5db`. The one-cycle path
+uses the fixed-slot BTB read and parallel counter window read.
+The remaining work splits by hardware ownership.
+
+| Slice | Depends on | Verification seam |
+|---|---|---|
+| L1 counter banking | Fixed-slot prediction | A composed FT reads each of the 16 banks once. A same-bank training access fits the second read port. |
+| Paired BTB clear | Existing L1 bank ports | A conflict at either level cancels both clears. A simultaneous miss excludes that level from write arbitration. |
+| L2 window read and in-flight storage | Fixed-slot prediction | Read counter values at the carried image. Keep provisional rows unnamed, finalize in order, retain an older finalized record across retry, and void on redirect. |
+| BAC multi-cycle control | Provisional, finalized, and retry messages | Advance lookahead on acceptance. Advance the committed PC on insert. Preserve replay suppression across a retry. |
+| BPU multi-cycle effects and composition | L2 window transport, paired clear, BAC control | Couple finalize to row allocation and front history. Vet the L2 triple, perform mandatory repairs, and connect the selected engines and both arrays. |
+| High-tier timing validation | Hardware mapping and implementation libraries | Measure each common path against its stage budget. |
+
+The L2-enabled composition requires the engine selection and
+configuration rules in B9. The default one-cycle configuration
+remains the common-path verification target until the L2 ports are wired.

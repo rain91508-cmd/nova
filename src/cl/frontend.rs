@@ -23,7 +23,10 @@ use crate::cl::fetch::FetchCL;
 use crate::cl::ftq::FTQ;
 use crate::cl::gshare_v2::GshareV2CL;
 use crate::cl::indirect_pred::SimpleIndirectPredictor;
-use crate::cl::params::{FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::params::{
+    CPRED_L1_BANKS, CPRED_L1_COUNTERS, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS,
+    MAX_THREADS,
+};
 use crate::cl::ras::RAS;
 use crate::cl::types::{
     BACBackwardCtrlBus, BranchType, DecodeBPUCorrectionReq, DecodeBackwardCtrl, FetchBackwardCtrl,
@@ -193,6 +196,9 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
     }
 }
 
+type GshT<const C: usize, const G: u32, const H: usize> =
+    GshareV2CL<C, G, 2, 1, H, CPRED_L1_BANKS>;
+
 /// Composed FrontendV2 subsystem handles (all 10 blocks wired inside `Sim`).
 pub struct FrontendV2<
     const NT: usize = 1,
@@ -204,13 +210,13 @@ pub struct FrontendV2<
     const DR_CAP: usize = 16,
     const HIST_DEPTH: usize = 16,
     const GHR_WIDTH: u32 = 10,
-    const GSH_CTRS: usize = 256,
+    const GSH_CTRS: usize = CPRED_L1_COUNTERS,
 > {
     pub bridge: CompHandle<FrontendBridgeCL<NT>>,
     pub bac: CompHandle<BACV2<NT>>,
     pub bpu: CompHandle<BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>>,
     pub btb: CompHandle<BTBBankV2<16, 16, 4, 16, FT_SIZE, FT_SIZE_SLOTS, 17, 1>>,
-    pub gsh: CompHandle<GshareV2CL<GSH_CTRS, GHR_WIDTH, 2, 1, HIST_DEPTH>>,
+    pub gsh: CompHandle<GshT<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>>,
     pub ras: CompHandle<RAS<HIST_DEPTH, NT, HIST_DEPTH>>,
     pub ipred: CompHandle<SimpleIndirectPredictor<16, NT, HIST_DEPTH>>,
     pub ftq: CompHandle<FTQ<FTQ_N, NT>>,
@@ -235,7 +241,6 @@ impl<
         type BacT<const N: usize> = BACV2<N>;
         type BpuT<const H: usize, const N: usize, const G: u32> = BPredUnitV2CL<H, N, G>;
         type BtbT = BTBBankV2<16, 16, 4, 16, FT_SIZE, FT_SIZE_SLOTS, 17, 1>;
-        type GshT<const C: usize, const G: u32, const H: usize> = GshareV2CL<C, G, 2, 1, H>;
         type RasT<const H: usize, const N: usize> = RAS<H, N, H>;
         type IpredT<const N: usize, const H: usize> = SimpleIndirectPredictor<16, N, H>;
         type FtqT<const F: usize, const N: usize> = FTQ<F, N>;

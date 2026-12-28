@@ -12,7 +12,8 @@ use nova::cl::tage_v2::{
 };
 use nova::cl::types::{
     CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq, CPredFillReqV2,
-    CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, PredSide,
+    CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, CPredWindowReq,
+    PredSide,
 };
 use ratchet::{bind, Bits, Caller, Sim};
 
@@ -44,6 +45,41 @@ fn mk_window_lookup(members: &[u64], window: &[u64]) -> CPredBatchLookupReq {
         window_keys: wk,
         window_count: window.len().min(FT_SIZE_SLOTS),
     }
+}
+
+#[test]
+fn gshare_window_reads_final_counters_at_carried_history() {
+    type L2 = GshareV2CL<256, 10, 2, 1, 8, 32, true, 4>;
+    let mut sim = Sim::new();
+    let gshare = sim.add_named("l2", L2::construct());
+    let mut fill = Caller::unbound();
+    let mut read = Caller::unbound();
+    bind(&mut fill, &gshare, L2::fill_req_ref());
+    bind(&mut read, &gshare, L2::window_at_ref());
+    sim.declare_external(&fill);
+    sim.declare_external(&read);
+    sim.elaborate().expect("elaborate L2 gshare");
+
+    sim.tick_with(|| {
+        fill.call(CPredFillReqV2 { key: 0x1000, value: 3, ghr: 5 });
+        fill.call(CPredFillReqV2 { key: 0x1002, value: 2, ghr: 5 });
+    });
+    let mut window = CPredWindowReq { count: 2, ghr: 5, ..CPredWindowReq::default() };
+    window.keys[..2].copy_from_slice(&[0x1002, 0x1000]);
+    let mut carried = None;
+    sim.tick_with(|| carried = Some(read.call(window)));
+    assert_eq!(carried.unwrap().counters[..3], [2, 3, 0]);
+    {
+        let l2 = gshare.borrow();
+        assert_eq!(l2.state_ghr[0], 0);
+        assert_eq!(l2.perf.port_reads, 2);
+        assert_eq!(l2.perf.port_read_collisions, 0);
+    }
+
+    let mut live = None;
+    window.ghr = 0;
+    sim.tick_with(|| live = Some(read.call(window)));
+    assert_eq!(live.unwrap().counters[..2], [0, 0]);
 }
 
 // ===========================================================================
@@ -384,27 +420,38 @@ fn test_cpred_bank_ports_2r1w_vs_1rw_and_window_charge() {
         assert_eq!(h.borrow().perf.port_writes_landed, 1);
     }
 
-    // Whole-window charge: 16 slots over 16 banks on 2R1W -> 16 reads, 0 collisions!
+    // One prediction read per bank leaves a read port for same-bank training.
     {
         type GW = GshareV2CL<4096, 8, 2, 1, 16, 16, false, 2>;
         let mut sim = Sim::new();
         let h = sim.add_named("gw", GW::construct());
         let mut l = Caller::unbound();
+        let mut t = Caller::unbound();
         bind(&mut l, &h, GW::batch_lookup_req_ref());
+        bind(&mut t, &h, GW::train_req_ref());
         sim.declare_external(&l);
+        sim.declare_external(&t);
         sim.elaborate().unwrap();
         let win: Vec<u64> = (0..16).map(|i| 0x1000 + 2 * i).collect();
         let members = &win[4..7];
         let lc = l.clone();
         sim.tick_with(|| {
             lc.call(mk_window_lookup(members, &win));
+            t.call(CPredTrainReqV2 {
+                key: 0x1000,
+                taken: true,
+                ckpt_idx: 0,
+            });
         });
         sim.tick();
         let p = h.borrow().perf;
-        assert_eq!(p.port_reads, 16);
+        assert_eq!(p.port_reads, 17);
+        assert_eq!(p.port_read_accesses, 17);
+        assert_eq!(p.port_rmw_reads, 1);
         assert_eq!(p.port_read_collisions, 0);
-        let sum: u64 = p.bank_reads[..16].iter().sum();
-        assert_eq!(sum, 16);
+        assert_eq!(p.port_writes_landed, 1);
+        assert_eq!(p.bank_reads[0], 2);
+        assert_eq!(p.bank_reads[1..16], [1; 15]);
     }
 
     // Ensure bimodal_pure & gshare_pure bank_field agree on 4B spread and 2B pair separation.

@@ -66,9 +66,29 @@ pub const BTB_WAY_EMPTY: BTBWayV2 = BTBWayV2 {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
-struct TargetedClearMatch {
-    key: u64,
-    way: usize,
+pub(super) struct TargetedClearMatch {
+    pub(super) key: u64,
+    pub(super) way: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ClearBankUse {
+    Read,
+    Write { matched: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClearBankCheck {
+    pub(super) key: u64,
+    pub(super) use_port: ClearBankUse,
+}
+
+#[derive(Clone, Copy, ClTrace)]
+struct BankWritePlan {
+    installs: [BTBUpdateReqV2; BTB_V2_UPDATE_PENDING],
+    write_set: Option<usize>,
+    refill_writes: bool,
+    install_leader: Option<usize>,
 }
 
 #[ratchet::cl_pure]
@@ -201,16 +221,20 @@ pub struct BTBBankV2<
     pub way_hit_evictions: u64,
 
     // Per-bank input pending ports (1R1W).
-    #[pending]
+    #[pending(vis = bypass)]
     pending_prediction_read: Pending<(usize, Option<usize>)>,
     #[pending]
     pending_clear: Pending<u64>,
     #[pending]
+    pending_paired_clear: Pending<TargetedClearMatch>,
+    #[pending(vis = bypass)]
     pending_flush: Pending<()>,
-    #[pending]
+    #[pending(vis = bypass)]
     pending_installs: PendingBatch<BTBUpdateReqV2, BTB_V2_UPDATE_PENDING>,
-    #[pending]
+    #[pending(vis = bypass)]
     pending_fill: Pending<BTBWindowResp<SLOTS>>,
+    #[pending(vis = bypass)]
+    write_plan: Pending<BankWritePlan>,
 
     // Construct-time address geometry (read-only).
     pub bank_id: usize,
@@ -352,6 +376,141 @@ impl<
             self.targets[set_idx][old.slot as usize] == inst.target
         } else {
             true
+        }
+    }
+
+    fn fill_records(&self, resp: BTBWindowResp<SLOTS>) -> [BTBUpdateReqV2; SLOTS] {
+        let mut records = [BTB_UPDATE_EMPTY; SLOTS];
+        let mut slot = 0;
+        while slot < SLOTS && slot < resp.count {
+            let rec = resp.records[slot];
+            records[slot] = BTBUpdateReqV2 {
+                valid: true,
+                key: resp.window_base.wrapping_add(
+                    BTB_V2_MIN_INST_SIZE * rec.offset as u64,
+                ),
+                target: rec.target,
+                tid: 0,
+                br_type: rec.br_type,
+                is_call: rec.is_call,
+                is_return: rec.is_return,
+                is_indirect: rec.is_indirect,
+                is_uncond: rec.is_uncond,
+            };
+            slot += 1;
+        }
+        records
+    }
+
+    fn fill_agrees(
+        &self,
+        records: &[BTBUpdateReqV2; SLOTS],
+        set_idx: usize,
+        way: Option<usize>,
+    ) -> bool {
+        let Some(way) = way else {
+            return false;
+        };
+        let mut slot = 0;
+        while slot < SLOTS {
+            let inst = records[slot];
+            if inst.valid {
+                let off = pure::slot_of_key(inst.key, FT_SZ as u64, SLOTS);
+                if !self.record_agrees(self.records[set_idx][way][off], inst, set_idx) {
+                    return false;
+                }
+            }
+            slot += 1;
+        }
+        true
+    }
+
+    fn place_installs(
+        &self,
+        incoming: &[BTBUpdateReqV2],
+    ) -> [BTBUpdateReqV2; BTB_V2_UPDATE_PENDING] {
+        let mut installs = self.install_buf;
+        let mut slot = 0;
+        for req in incoming {
+            while slot < BTB_V2_UPDATE_PENDING && installs[slot].valid {
+                slot += 1;
+            }
+            assert!(slot < BTB_V2_UPDATE_PENDING, "BTBBankV2: install_buf overflow");
+            installs[slot] = *req;
+            slot += 1;
+        }
+        installs
+    }
+
+    /// Arbiter result before a clear. A fill wins, then the first install
+    /// group with a changed record, in install-buffer order.
+    fn plan_write(
+        &self,
+        installs: [BTBUpdateReqV2; BTB_V2_UPDATE_PENDING],
+        fill: &[BTBUpdateReqV2; SLOTS],
+    ) -> BankWritePlan {
+        let mut plan = BankWritePlan {
+            installs,
+            write_set: None,
+            refill_writes: false,
+            install_leader: None,
+        };
+        if fill[0].valid {
+            let key = fill[0].key;
+            let set_idx = self.win_index(key);
+            if !self.fill_agrees(fill, set_idx, self.find_way(set_idx, self.win_tag(key))) {
+                plan.write_set = Some(set_idx);
+                plan.refill_writes = true;
+                return plan;
+            }
+        }
+
+        let mut windows = [None; BTB_V2_UPDATE_PENDING];
+        let mut changed = [false; BTB_V2_UPDATE_PENDING];
+        let mut i = 0;
+        while i < BTB_V2_UPDATE_PENDING {
+            let inst = installs[i];
+            if inst.valid {
+                let set_idx = self.win_index(inst.key);
+                let tag = self.win_tag(inst.key);
+                windows[i] = Some((set_idx, tag));
+                changed[i] = match self.find_way(set_idx, tag) {
+                    Some(way) => {
+                        let offset = pure::slot_of_key(inst.key, FT_SZ as u64, SLOTS);
+                        !self.record_agrees(self.records[set_idx][way][offset], inst, set_idx)
+                    }
+                    None => true,
+                };
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while i < BTB_V2_UPDATE_PENDING {
+            if let Some((set_idx, _)) = windows[i] {
+                let mut j = i;
+                while j < BTB_V2_UPDATE_PENDING {
+                    if windows[i] == windows[j] && changed[j] {
+                        plan.write_set = Some(set_idx);
+                        plan.install_leader = Some(i);
+                        return plan;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        plan
+    }
+
+    fn clear_match_at(&self, key: u64) -> Option<TargetedClearMatch> {
+        let set_idx = self.win_index(key);
+        let way = self.find_way(set_idx, self.win_tag(key))?;
+        let offset = pure::slot_of_key(key, FT_SZ as u64, SLOTS);
+        if self.records[set_idx][way][offset].valid {
+            Some(TargetedClearMatch { key, way })
+        } else {
+            None
         }
     }
 
@@ -592,12 +751,82 @@ impl<
         self.pending_clear.set(key);
     }
 
+    /// Paired clear observes the selected bank after the high-priority
+    /// users have offered their requests for this cycle.
+    #[callee]
+    pub(super) fn check_clear_port(&self, check: ClearBankCheck) -> bool {
+        if self.pending_flush.valid() {
+            return false;
+        }
+        let read = match check.use_port {
+            ClearBankUse::Read => true,
+            ClearBankUse::Write { .. } => false,
+        };
+        if read && self.pending_prediction_read.valid() {
+            return false;
+        }
+
+        let plan = self.write_plan.peek();
+        for inst in &plan.installs {
+            if inst.valid && inst.key == check.key {
+                return false;
+            }
+        }
+        if let ClearBankUse::Write { matched: false } = check.use_port {
+            return true;
+        }
+
+        if read {
+            plan.write_set != Some(self.win_index(check.key))
+        } else {
+            plan.write_set.is_none()
+        }
+    }
+
+    /// Read the selected record after both levels grant the offer.
+    #[callee]
+    pub(super) fn paired_clear_read(&self, key: u64) -> Option<usize> {
+        if let Some(matched) = self.clear_match_at(key) {
+            Some(matched.way)
+        } else {
+            None
+        }
+    }
+
+    /// Authorize a write after both levels grant completion.
+    #[callee]
+    pub(super) fn paired_clear_write(&mut self, matched: TargetedClearMatch) {
+        self.pending_paired_clear.set(matched);
+    }
+
+    #[once]
+    pub fn up_plan_write(&mut self) {
+        let installs = self.place_installs(self.pending_installs.as_slice());
+        let fill = if self.pending_fill.valid() {
+            self.fill_records(self.pending_fill.peek())
+        } else {
+            self.fill_buf
+        };
+        let plan = self.plan_write(installs, &fill);
+        self.write_plan.set(plan);
+    }
+
     // ---- COMMIT: flush > (fill -> update -> clear) write pass > read MRU ----
 
     #[commit]
     pub fn commit(&mut self) {
         let prediction_read = self.pending_prediction_read.try_consume();
         let clear_offer = self.pending_clear.try_consume();
+        let paired_clear = self.pending_paired_clear.try_consume();
+        let write_plan = match self.write_plan.try_consume() {
+            Some(plan) => plan,
+            None => BankWritePlan {
+                installs: self.install_buf,
+                write_set: None,
+                refill_writes: false,
+                install_leader: None,
+            },
+        };
         if self.pending_flush.try_consume().is_some() {
             let mut s = 0;
             while s < BANK_SETS {
@@ -640,17 +869,19 @@ impl<
 
         // The offer reads committed state before this edge's writes. A prediction,
         // including a miss, owns the read port instead if it ran in that cycle.
-        let mut clear_write = self.clear_match;
+        assert!(
+            paired_clear.is_none() || self.clear_match.is_none(),
+            "BTBBankV2: paired and local clear must share one requester"
+        );
+        let mut clear_write = if paired_clear.is_some() {
+            paired_clear
+        } else {
+            self.clear_match
+        };
         let mut clear_read = None;
         if let Some(key) = clear_offer {
             if prediction_read.is_none() {
-                let set_idx = self.win_index(key);
-                if let Some(way) = self.find_way(set_idx, self.win_tag(key)) {
-                    let offset = pure::slot_of_key(key, FT_SZ as u64, SLOTS);
-                    if self.records[set_idx][way][offset].valid {
-                        clear_read = Some(TargetedClearMatch { key, way });
-                    }
-                }
+                clear_read = self.clear_match_at(key);
             }
         }
 
@@ -673,44 +904,13 @@ impl<
                 !self.fill_buf_valid,
                 "BTBBankV2 §3.9/D1: fill arrived while fill_buf occupied"
             );
-            let wbase = resp.window_base;
-            let mut k = 0;
-            while k < SLOTS {
-                if k < resp.count {
-                    let rec = resp.records[k];
-                    self.fill_buf[k] = BTBUpdateReqV2 {
-                        valid: true,
-                        key: wbase + BTB_V2_MIN_INST_SIZE * (rec.offset as u64),
-                        target: rec.target,
-                        tid: 0,
-                        br_type: rec.br_type,
-                        is_call: rec.is_call,
-                        is_return: rec.is_return,
-                        is_indirect: rec.is_indirect,
-                        is_uncond: rec.is_uncond,
-                    };
-                } else {
-                    self.fill_buf[k] = BTB_UPDATE_EMPTY;
-                }
-                k += 1;
-            }
+            self.fill_buf = self.fill_records(resp);
             self.fill_buf_valid = resp.count > 0;
         }
 
         // 2. Absorb incoming pending_installs into free slots of install_buf.
-        for req in self.pending_installs.drain() {
-            let mut placed = false;
-            let mut i = 0;
-            while i < BTB_V2_UPDATE_PENDING {
-                if !self.install_buf[i].valid {
-                    self.install_buf[i] = req;
-                    placed = true;
-                    break;
-                }
-                i += 1;
-            }
-            assert!(placed, "BTBBankV2: install_buf overflow");
-        }
+        self.install_buf = write_plan.installs;
+        self.pending_installs.clear();
 
         // A matching real install cancels either stage even if the write pass
         // later removes the install as an agreement no-op.
@@ -744,27 +944,7 @@ impl<
             let tag = self.win_tag(wbase);
             let way_opt = self.find_way(set_idx, tag);
 
-            let mut no_op = false;
-            if let Some(way) = way_opt {
-                no_op = true;
-                let mut k = 0;
-                while k < SLOTS {
-                    if self.fill_buf[k].valid {
-                        let off = pure::slot_of_key(self.fill_buf[k].key, FT_SZ as u64, SLOTS);
-                        if !self.record_agrees(
-                            self.records[set_idx][way][off],
-                            self.fill_buf[k],
-                            set_idx,
-                        ) {
-                            no_op = false;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-            }
-
-            if no_op {
+            if !write_plan.refill_writes {
                 let mut k = 0;
                 while k < SLOTS {
                     self.fill_buf[k] = BTB_UPDATE_EMPTY;
@@ -966,10 +1146,13 @@ impl<
                 if is_leader {
                     let way_opt = self.find_way(set_idx, tag);
 
-                    // S6 pre-admission no-op: drop group if every member already agrees.
-                    let mut group_agrees = false;
-                    if let Some(way) = way_opt {
-                        group_agrees = true;
+                    // Before the selected write, only its chosen group can
+                    // differ. After a write, recheck any deferred group against
+                    // the array view, since that write may have evicted a way.
+                    let group_agrees = if written_set.is_none() {
+                        write_plan.install_leader != Some(i)
+                    } else if let Some(way) = way_opt {
+                        let mut agrees = true;
                         let mut k = 0;
                         while k < BTB_V2_UPDATE_PENDING {
                             if self.install_buf[k].valid {
@@ -986,14 +1169,17 @@ impl<
                                         self.install_buf[k],
                                         set_idx,
                                     ) {
-                                        group_agrees = false;
+                                    agrees = false;
                                         break;
                                     }
                                 }
                             }
                             k += 1;
                         }
-                    }
+                        agrees
+                    } else {
+                        false
+                    };
 
                     if group_agrees {
                         let mut k = 0;
@@ -1207,6 +1393,11 @@ impl<
 
         // 4. Clear only on a free write port. The held physical match is valid
         // because a write to its set in the read cycle cancels it below.
+        assert_eq!(written_set, write_plan.write_set);
+        assert!(
+            paired_clear.is_none() || (clear_write.is_some() && written_set.is_none()),
+            "BTBBankV2: paired clear grant disagrees with write arbitration"
+        );
         if let Some(matched) = clear_write {
             if written_set.is_none() {
                 let set_idx = self.win_index(matched.key);

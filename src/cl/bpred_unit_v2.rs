@@ -32,6 +32,17 @@ use crate::cl::types::{
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
+pub mod transport;
+
+#[derive(Clone, Copy)]
+pub struct SlotSelection {
+    pub terminal_idx: i8,
+    pub taken_mask: u16,
+    pub member_prefix: u16,
+    pub sat_bitmap: u16,
+    pub conditional_mask: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ANBRow {
     pub valid: bool,
@@ -77,11 +88,11 @@ struct BPUStepDelta<const HIST_DEPTH: usize, const NT: usize> {
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::ANBRow;
+    use super::{ANBRow, SlotSelection};
     use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
     use crate::cl::types::{
-        BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType,
-        CPredBatchLookupReq,
+        BTBFixedWindowResp, BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType,
+        CPredBatchLookupReq, CPredBatchLookupResp,
     };
 
     /// ADR-0051: last-2-byte key from instruction start PC and `inst_size` (1=32-bit, 0=16-bit).
@@ -122,6 +133,37 @@ pub mod pure {
             count: FT_SIZE_SLOTS,
             window_keys: keys,
             window_count: FT_SIZE_SLOTS,
+        }
+    }
+
+    /// Both levels select the first taken key in absolute slot order.
+    pub fn select_slots(
+        window: &BTBFixedWindowResp<FT_SIZE_SLOTS>,
+        direction: CPredBatchLookupResp,
+    ) -> SlotSelection {
+        let mut forced_taken = 0u16;
+        let mut slot = 0;
+        while slot < FT_SIZE_SLOTS {
+            let rec = window.records[slot];
+            let always = is_always_taken(rec.br_type, rec.is_uncond, rec.is_call, rec.is_return);
+            forced_taken |= (always as u16).wrapping_shl(slot as u32);
+            slot += 1;
+        }
+        let taken = window.slots_valid & (forced_taken | direction.taken_mask);
+        let terminal_idx = if taken == 0 { -1 } else { taken.trailing_zeros() as i8 };
+        let all_slots = u16::MAX;
+        let prefix = if taken == 0 {
+            all_slots
+        } else {
+            all_slots.wrapping_shr(15u32.wrapping_sub(terminal_idx as u32))
+        };
+        let member_prefix = window.slots_valid & prefix;
+        SlotSelection {
+            terminal_idx,
+            taken_mask: taken & prefix,
+            member_prefix,
+            sat_bitmap: member_prefix & direction.sat_mask,
+            conditional_mask: member_prefix & !forced_taken,
         }
     }
 
@@ -702,35 +744,17 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         start_pc: req.start_pc,
                         suppress_start: req.suppress_start,
                     });
-                    let mut forced_taken = 0u16;
-                    let mut slot = 0;
-                    while slot < FT_SIZE_SLOTS {
-                        let rec = window.records[slot];
-                        let always = pure::is_always_taken(
-                            rec.br_type, rec.is_uncond, rec.is_call, rec.is_return,
-                        );
-                        forced_taken |= (always as u16).wrapping_shl(slot as u32);
-                        slot += 1;
-                    }
-                    let taken = window.slots_valid & (forced_taken | lookup_resp.taken_mask);
-                    let terminal_idx = if taken == 0 { -1 } else { taken.trailing_zeros() as i8 };
-                    let all_slots = u16::MAX;
-                    let prefix = if taken == 0 {
-                        all_slots
-                    } else {
-                        all_slots.wrapping_shr(15u32.wrapping_sub(terminal_idx as u32))
-                    };
-                    let ft_bitmap = window.slots_valid & prefix;
-                    let sat_bitmap = ft_bitmap & lookup_resp.sat_mask;
+                    let selection = pure::select_slots(&window, lookup_resp);
+                    let terminal_idx = selection.terminal_idx;
                     let mut pred_target = 0;
                     let mut pred_target_valid = false;
 
-                    let mut conditional = ft_bitmap & !forced_taken;
+                    let mut conditional = selection.conditional_mask;
                     while conditional != 0 {
                         let slot = conditional.trailing_zeros();
                         if self.cpred_update_hist.rdy() {
                             self.cpred_update_hist.call(CPredUpdateHistReqV2 {
-                                taken_bit: taken.wrapping_shr(slot) & 1 != 0,
+                                taken_bit: selection.taken_mask.wrapping_shr(slot) & 1 != 0,
                             });
                         }
                         conditional &= conditional.wrapping_sub(1);
@@ -787,8 +811,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         }
                     }
 
-                    row.ft_bitmap = ft_bitmap;
-                    row.sat_bitmap = sat_bitmap;
+                    row.ft_bitmap = selection.member_prefix;
+                    row.sat_bitmap = selection.sat_bitmap;
 
                     if need_alloc {
                         rows[row_idx] = row;
@@ -812,7 +836,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     resp.valid = true;
                     resp.hist_full = false;
                     resp.bb_idx = row_idx;
-                    resp.taken_mask = taken & prefix;
+                    resp.taken_mask = selection.taken_mask;
                     resp.slots_valid = window.slots_valid;
                     resp.terminal_idx = terminal_idx;
                     resp.pred_target = pred_target;

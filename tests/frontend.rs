@@ -112,8 +112,7 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     let mut sim = Sim::new();
     sim.set_sched_seed(42);
 
-    let fe: FrontendV2<1, 4, 8, 16, 4, 16, 16, 16, 10, 256> =
-        FrontendV2::build(&mut sim, "fe", false);
+    let fe: FrontendV2<1, 4, 8, 16, 4> = FrontendV2::build(&mut sim, "fe", false);
     let ic_sink = sim.add_named("ic_sink", ICacheReqSink::construct());
     let ren_sink = sim.add_named("ren_sink", RenameSink::construct());
     let csr = sim.add_named("csr", CsrStub::construct());
@@ -155,6 +154,14 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     assert!(ic_sink.borrow().len >= 1);
     let req0 = ic_sink.borrow().items[0];
     assert_eq!(req0.vaddr, 0x1000);
+
+    let windows = fe.bac.borrow().state_perf_fts_inserted;
+    let counters = fe.gsh.borrow().perf;
+    assert!(windows > 0);
+    assert_eq!(counters.port_reads, 16 * windows);
+    assert_eq!(counters.port_read_accesses, counters.port_reads);
+    assert_eq!(counters.port_read_collisions, 0);
+    assert_eq!(counters.bank_reads[..16], [windows; 16]);
 
     // 2. Return 2 instructions at 0x1000:
     //    0x1000: addi x1, x2, 5    (0x0051_0093)

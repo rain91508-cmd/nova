@@ -6,7 +6,13 @@
 //! The predictor answers in-cycle. The second action pairs that answer
 //! with the window and enqueues the FT. Only the clock edge advances PC
 //! and exposes the FTQ entry to Fetch.
+//! In multi-cycle mode a provisional answer updates the lookahead PC.
+//! The control action reserves a finalized record before launching the
+//! next request, and the insert action writes the reserved record.
 
+use crate::cl::bpred_unit_v2::transport::{
+    FinalizedWindow, Provisional, TerminalTriple, WindowRetry,
+};
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::types::{
     BACBackwardCtrlBus, BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp,
@@ -52,6 +58,7 @@ struct BACWindow {
     tid: usize,
     start_pc: u64,
     window_base: u64,
+    suppress_start: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -59,6 +66,13 @@ struct BACInsertDelta {
     tid: usize,
     next_pc: u64,
     full: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct ReservedFinalizedWindow {
+    entry: FTQInsertReq,
+    next_pc: u64,
+    fills_ftq: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -100,12 +114,31 @@ struct BACStepDelta<const NT: usize> {
     companion_ready: [bool; NT],
     train_census: TrainingCensus,
     perf_squashes: u64,
+    l2: BACMultiState<NT>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BACMultiState<const NT: usize> {
+    pub lookahead_pc: [u64; NT],
+    pub replay_in_flight: [bool; NT],
+    pub retry_consumed: u64,
+    pub retry_superseded: u64,
+}
+
+impl<const NT: usize> BACMultiState<NT> {
+    const EMPTY: Self = Self {
+        lookahead_pc: [0; NT],
+        replay_in_flight: [false; NT],
+        retry_consumed: 0,
+        retry_superseded: 0,
+    };
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{BufferedTrain, TRAIN_DEPTH};
+    use super::{BufferedTrain, FinalizedWindow, TerminalTriple, TRAIN_DEPTH};
     use crate::cl::params::FT_SIZE;
+    use crate::cl::types::{FTQInsertReq, TermKind};
 
     pub(super) fn remove_train(
         mut buffer: [Option<BufferedTrain>; TRAIN_DEPTH],
@@ -129,6 +162,38 @@ pub mod pure {
         pc & !mask
     }
 
+    pub(super) fn finalize_insert(record: FinalizedWindow) -> FTQInsertReq {
+        let prediction = record.prediction;
+        let bytes = prediction.end_pc.wrapping_sub(record.window_base);
+        assert!(bytes >= 2 && bytes <= FT_SIZE as u64 && bytes & 1 == 0);
+        let taken = prediction.terminal_idx >= 0 && prediction.target.is_some();
+        FTQInsertReq {
+            tid: record.tid,
+            start_pc: record.start_pc,
+            end_pc: prediction.end_pc,
+            pred_target: match prediction.target {
+                Some(target) => target,
+                None => 0,
+            },
+            pred_target_valid: prediction.target.is_some(),
+            is_branch: record.is_branch,
+            term_kind: if taken { TermKind::Taken } else { TermKind::NoTerminal },
+            term_slot: Some(bytes.wrapping_shr(1).wrapping_sub(1) as u8),
+            bb_idx: Some(record.bb_idx),
+            window_base: record.window_base,
+            slots_valid: record.slots_valid,
+        }
+    }
+
+    pub(super) fn next_window_pc(prediction: TerminalTriple) -> u64 {
+        if prediction.terminal_idx >= 0 {
+            if let Some(target) = prediction.target {
+                return target;
+            }
+        }
+        prediction.end_pc
+    }
+
     pub fn size_bytes_to_enum(nbytes: u8) -> u8 {
         if nbytes == 4 {
             1
@@ -142,6 +207,9 @@ pub mod pure {
 
 #[cl_component]
 pub struct BACV2<const NT: usize = MAX_THREADS> {
+    l2_enabled: bool,
+    #[state(default = BACMultiState::<NT>::EMPTY)]
+    pub state_l2: BACMultiState<NT>,
     #[state(default = [0; NT])]
     pub state_bac_pc: [u64; NT],
     #[state(default = [BAC_STATUS_IDLE; NT])]
@@ -181,6 +249,12 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     pending_window: Pending<BACWindow>,
     #[pending(vis = bypass)]
     pending_pred_resp: Pending<BPUPredictFTResp>,
+    #[pending(vis = bypass)]
+    pending_provisional: Pending<(usize, Provisional)>,
+    #[pending(vis = bypass)]
+    pending_finalized: Pending<ReservedFinalizedWindow>,
+    #[pending]
+    next_lookahead: Pending<(usize, u64, bool)>,
 
     #[pending]
     next_insert: Pending<BACInsertDelta>,
@@ -198,6 +272,18 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     pub btb_clear_req: Caller<u64, ()>,
     #[caller]
     pub bpu_predict_ft: Caller<BPUPredictFTReq, ()>,
+    #[caller]
+    pub bpu_predict_ft_accept: Vec<Caller<BPUPredictFTReq, ()>>,
+    #[caller]
+    pub bpu_finalized_record: Vec<Caller<usize, Option<FinalizedWindow>>>,
+    #[caller]
+    pub bpu_consume_finalized: Vec<Caller<usize, ()>>,
+    #[caller]
+    pub bpu_retry_pending: Vec<Caller<usize, Option<WindowRetry>>>,
+    #[caller]
+    pub bpu_void_inflight: Vec<Caller<usize, ()>>,
+    #[caller]
+    pub bpu_notify_ftq_full: Vec<Caller<(usize, bool), ()>>,
     #[caller]
     pub bpu_update: Caller<BPUUpdateReq, ()>,
     #[caller]
@@ -223,6 +309,8 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     #[caller]
     pub ftq_window_space: Caller<usize, bool>,
     #[caller]
+    pub ftq_window_capacity: Vec<Caller<usize, usize>>,
+    #[caller]
     pub ftq_is_ready: Caller<usize, bool>,
     #[caller]
     pub ftq_bb_idx_covering: Caller<(usize, u64), Option<usize>>,
@@ -230,9 +318,26 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
 
 impl<const NT: usize> BACV2<NT> {
     pub fn construct() -> Self {
+        Self::construct_with_l2(false)
+    }
+
+    pub fn construct_multi_cycle() -> Self {
+        Self::construct_with_l2(true)
+    }
+
+    fn construct_with_l2(l2_enabled: bool) -> Self {
         assert!(NT >= 1);
-        let mut bac = Self::cl_new();
+        let mut bac = Self::cl_new(l2_enabled);
         bac.bpu_resolve = (0..NT).map(|_| Caller::unbound()).collect();
+        if l2_enabled {
+            bac.bpu_predict_ft_accept = vec![Caller::unbound()];
+            bac.bpu_finalized_record = vec![Caller::unbound()];
+            bac.bpu_consume_finalized = vec![Caller::unbound()];
+            bac.bpu_retry_pending = vec![Caller::unbound()];
+            bac.bpu_void_inflight = vec![Caller::unbound()];
+            bac.bpu_notify_ftq_full = vec![Caller::unbound()];
+            bac.ftq_window_capacity = vec![Caller::unbound()];
+        }
         bac
     }
 }
@@ -260,6 +365,11 @@ impl<const NT: usize> BACV2<NT> {
         self.pending_pred_resp.set(resp);
     }
 
+    #[callee(vis = bypass)]
+    pub fn predict_provisional_in(&mut self, resp: (usize, Provisional)) {
+        self.pending_provisional.set(resp);
+    }
+
     /// Registered response from BPredUnitV2CL::squash_resp (breaks §5 cycle).
     #[callee(rdy = !self.pending_squash_resp.valid())]
     pub fn squash_resp_in(&mut self, resp: BPUSquashResp) {
@@ -282,6 +392,8 @@ impl<const NT: usize> BACV2<NT> {
         let mut companion_ready = self.state_companion_ready;
         let mut train_census = self.state_train_census;
         let mut perf_sq = self.state_perf_squashes;
+        let mut l2 = self.state_l2;
+        let mut inserted_l2 = false;
 
         let clear_states = self.pending_clear_states.try_consume();
         let set_pc = self.pending_set_pc.try_consume();
@@ -323,6 +435,15 @@ impl<const NT: usize> BACV2<NT> {
         while tid < NT {
             if let Some((cleared_tid, _)) = clear_states {
                 if cleared_tid == tid {
+                    if self.l2_enabled {
+                        self.bpu_void_inflight[0].call(tid);
+                        l2.lookahead_pc[tid] = bac_pc[tid];
+                        l2.replay_in_flight[tid] = false;
+                        if self.bpu_retry_pending[0].call(tid).is_some() {
+                            l2.retry_superseded = l2.retry_superseded.wrapping_add(1);
+                        }
+                        self.bpu_notify_ftq_full[0].call((tid, !self.ftq_window_space.call(tid)));
+                    }
                     status[tid] = BAC_STATUS_RUNNING;
                     self.ftq_reset_state.call(tid);
                     tid += 1;
@@ -637,8 +758,79 @@ impl<const NT: usize> BACV2<NT> {
                 }
             }
 
-            // 5. §3.3 Combined-FT generation: when Running, no in-flight predict, and FTQ not full.
-            if !squashed_now
+            if self.l2_enabled {
+                let seeded = match set_pc {
+                    Some((seeded_tid, _)) => seeded_tid == tid,
+                    None => false,
+                };
+                let voided = squashed_now || seeded;
+                let capacity = self.ftq_window_capacity[0].call(tid);
+                let mut full = capacity == 0 || (capacity == 1 && inserted_l2);
+                let mut held = false;
+                if voided {
+                    self.bpu_void_inflight[0].call(tid);
+                    l2.lookahead_pc[tid] = bac_pc[tid];
+                    l2.replay_in_flight[tid] = false;
+                } else if let Some(record) = self.bpu_finalized_record[0].call(tid) {
+                    if status[tid] == BAC_STATUS_RUNNING && !full && !inserted_l2 {
+                        assert!(record.tid == tid && record.start_pc == bac_pc[tid]);
+                        let next_pc = pure::next_window_pc(record.prediction);
+                        full = capacity == 1;
+                        self.pending_finalized.set(ReservedFinalizedWindow {
+                            entry: pure::finalize_insert(record),
+                            next_pc,
+                            fills_ftq: full,
+                        });
+                        self.bpu_consume_finalized[0].call(tid);
+                        inserted_l2 = true;
+                        bac_pc[tid] = next_pc;
+                        l2.replay_in_flight[tid] = false;
+                        suppress_start[tid] = false;
+                        if full {
+                            status[tid] = BAC_STATUS_FTQ_FULL;
+                        }
+                    } else {
+                        held = true;
+                    }
+                }
+                // The retry names the first window after any finalized elder.
+                if !held {
+                    if let Some(retry) = self.bpu_retry_pending[0].call(tid) {
+                        if voided {
+                            l2.retry_superseded = l2.retry_superseded.wrapping_add(1);
+                        } else {
+                            assert!(
+                                retry.window_base == pure::align_down_ft(bac_pc[tid]),
+                                "BAC retry did not name the committed front window"
+                            );
+                            l2.lookahead_pc[tid] = bac_pc[tid];
+                            l2.replay_in_flight[tid] = false;
+                            l2.retry_consumed = l2.retry_consumed.wrapping_add(1);
+                        }
+                    }
+                }
+                self.bpu_notify_ftq_full[0].call((tid, full));
+                if !voided && !held && status[tid] == BAC_STATUS_RUNNING
+                    && !full && !l2.replay_in_flight[tid] && !self.pending_window.valid()
+                    && self.bpu_predict_ft_accept[0].rdy()
+                {
+                    let start_pc = l2.lookahead_pc[tid];
+                    let window_base = pure::align_down_ft(start_pc);
+                    self.bpu_predict_ft_accept[0].call(BPUPredictFTReq {
+                        valid: true,
+                        tid,
+                        start_pc,
+                        window_base,
+                        suppress_start: suppress_start[tid],
+                    });
+                    self.pending_window.set(BACWindow {
+                        tid,
+                        start_pc,
+                        window_base,
+                        suppress_start: suppress_start[tid],
+                    });
+                }
+            } else if !squashed_now
                 && status[tid] == BAC_STATUS_RUNNING
                 && !self.pending_window.valid()
                 && self.bpu_predict_ft.rdy()
@@ -656,6 +848,7 @@ impl<const NT: usize> BACV2<NT> {
                     tid,
                     start_pc,
                     window_base: wbase,
+                    suppress_start: false,
                 });
             }
 
@@ -673,15 +866,38 @@ impl<const NT: usize> BACV2<NT> {
             companion_ready,
             train_census,
             perf_squashes: perf_sq,
+            l2,
         });
     }
 
     #[once]
     pub fn up_insert(&mut self) {
+        if let Some(finalized) = self.pending_finalized.try_consume() {
+            self.ftq_insert.call(finalized.entry);
+            let full = self.ftq_is_full.call(finalized.entry.tid);
+            self.next_insert.set(BACInsertDelta {
+                tid: finalized.entry.tid,
+                next_pc: finalized.next_pc,
+                full: full || finalized.fills_ftq,
+            });
+        }
         let Some(window) = self.pending_window.try_consume() else {
             assert!(!self.pending_pred_resp.valid(), "BAC got an unpaired predict response");
+            assert!(!self.pending_provisional.valid(), "BAC got an unpaired provisional response");
             return;
         };
+        if self.l2_enabled {
+            let Some((tid, provisional)) = self.pending_provisional.try_consume() else {
+                panic!("BAC provisional prediction did not answer in the issue cycle");
+            };
+            assert!(tid == window.tid && provisional.window_base == window.window_base);
+            self.next_lookahead.set((
+                tid,
+                pure::next_window_pc(provisional.prediction),
+                window.suppress_start,
+            ));
+            return;
+        }
         let Some(prediction) = self.pending_pred_resp.try_consume() else {
             panic!("BAC prediction did not answer in the issue cycle");
         };
@@ -737,6 +953,11 @@ impl<const NT: usize> BACV2<NT> {
             self.state_companion_ready = d.companion_ready;
             self.state_train_census = d.train_census;
             self.state_perf_squashes = d.perf_squashes;
+            self.state_l2 = d.l2;
+        }
+        if let Some((tid, pc, replay)) = self.next_lookahead.try_consume() {
+            self.state_l2.lookahead_pc[tid] = pc;
+            self.state_l2.replay_in_flight[tid] = replay;
         }
         if let Some(insert) = self.next_insert.try_consume() {
             self.state_bac_pc[insert.tid] = insert.next_pc;

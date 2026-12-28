@@ -38,3 +38,22 @@ Fetch, Frontend, and the two O3 core suites. The Fetch start-mask test
 covers every width mask and initial parcel position. The BTB test
 covers sparse absolute slots, replay filtering, and a later visit.
 The pinned Ratchet release driver passed at revision `4a547593`.
+
+## High-tier timing review
+
+The banking follow-up gives each CPred bank 256 counters. The
+hardware guidelines estimate about 8 FO4 for a RAM at that depth.
+The CPred read also needs index generation before the RAM and
+masking, priority selection, and target selection after it.
+The BTB array and CPred bank delays overlap. The serial logic
+on either leg still consumes part of the same 8–10 FO4 stage.
+
+The Fetch start mask has four dependent prefix rounds. Each
+round composes two one-bit transforms with mux logic. Applying
+the stop mask and forming queue write enables follow that
+prefix. Pre-decode overlaps the prefix. The registered target
+sum is outside the walk stage.
+
+These paths need mapped circuit measurements for the high tier.
+The workspace has the cycle model and the Ratchet checks. It has
+no mapped netlist or timing libraries for these blocks.

@@ -978,6 +978,18 @@ pub struct CPredBatchLookupResp {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredWindowReq {
+    pub keys: [u64; FT_SIZE_SLOTS],
+    pub count: usize,
+    pub ghr: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CPredWindowResp {
+    pub counters: [u8; FT_SIZE_SLOTS],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct CPredUpdateHistReqV2 {
     pub taken_bit: bool,
 }

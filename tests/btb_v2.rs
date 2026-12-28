@@ -5,7 +5,7 @@ use nova::cl::btb_bank_v2::{
     pure as bank_pure, BTBBankV2, BTB_V2_TYPE_CALL, BTB_V2_TYPE_COND, BTB_V2_TYPE_DIRECT,
     BTB_V2_TYPE_INDIRECT, BTB_V2_TYPE_RETURN,
 };
-use nova::cl::btb_v2::{pure as btb_pure, BTBv2};
+use nova::cl::btb_v2::{pure as btb_pure, BTBTargetedClearPair, BTBv2};
 use nova::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
 use nova::cl::types::{
     BTBFixedWindowReq, BTBFlushReq, BTBUpdateReqV2, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType,
@@ -21,6 +21,36 @@ struct BankIo {
     agrees_committed: Caller<BTBUpdateReqV2, bool>,
     update_req: Caller<BTBUpdateReqV2, ()>,
     fill_req: Caller<BTBWindowResp<SLOTS>, ()>,
+}
+
+impl BankIo {
+    fn external<
+        const NS: usize, const BS: usize, const W: usize, const TB: usize, const NB: usize,
+    >(
+        sim: &mut Sim,
+        bank: &CompHandle<BTBBankV2<NS, BS, W, TB, FT_SIZE, SLOTS, { SLOTS + 1 }, NB>>,
+    ) -> Self {
+        type Bank<const S: usize, const B: usize, const WW: usize, const T: usize, const N: usize> =
+            BTBBankV2<S, B, WW, T, FT_SIZE, SLOTS, { SLOTS + 1 }, N>;
+        let mut io = Self {
+            window_req: Caller::unbound(),
+            committed_window: Caller::unbound(),
+            agrees_committed: Caller::unbound(),
+            update_req: Caller::unbound(),
+            fill_req: Caller::unbound(),
+        };
+        bind(&mut io.window_req, bank, Bank::<NS, BS, W, TB, NB>::window_req_ref());
+        bind(&mut io.committed_window, bank, Bank::<NS, BS, W, TB, NB>::committed_window_ref());
+        bind(&mut io.agrees_committed, bank, Bank::<NS, BS, W, TB, NB>::agrees_committed_ref());
+        bind(&mut io.update_req, bank, Bank::<NS, BS, W, TB, NB>::update_req_ref());
+        bind(&mut io.fill_req, bank, Bank::<NS, BS, W, TB, NB>::fill_req_ref());
+        sim.declare_external(&io.window_req);
+        sim.declare_external(&io.committed_window);
+        sim.declare_external(&io.agrees_committed);
+        sim.declare_external(&io.update_req);
+        sim.declare_external(&io.fill_req);
+        io
+    }
 }
 
 struct ArrayHarness<
@@ -42,8 +72,6 @@ impl<const NS: usize, const BS: usize, const W: usize, const TB: usize, const NB
     ArrayHarness<NS, BS, W, TB, NB>
 {
     fn new(seed: Option<u64>) -> Self {
-        type Bank<const S: usize, const B: usize, const WW: usize, const T: usize, const N: usize> =
-            BTBBankV2<S, B, WW, T, FT_SIZE, SLOTS, { SLOTS + 1 }, N>;
         type Top<const S: usize, const B: usize, const WW: usize, const T: usize, const N: usize> =
             BTBv2<S, B, WW, T, FT_SIZE, SLOTS, { SLOTS + 1 }, N>;
 
@@ -53,47 +81,7 @@ impl<const NS: usize, const BS: usize, const W: usize, const TB: usize, const NB
         }
         let top = Top::<NS, BS, W, TB, NB>::build(&mut sim, "btb");
         let banks: Vec<_> = top.borrow().banks.clone();
-        let mut bank_io = Vec::with_capacity(NB);
-        for b in 0..NB {
-            let mut bio = BankIo {
-                window_req: Caller::unbound(),
-                committed_window: Caller::unbound(),
-                agrees_committed: Caller::unbound(),
-                update_req: Caller::unbound(),
-                fill_req: Caller::unbound(),
-            };
-            bind(
-                &mut bio.window_req,
-                &banks[b],
-                Bank::<NS, BS, W, TB, NB>::window_req_ref(),
-            );
-            bind(
-                &mut bio.committed_window,
-                &banks[b],
-                Bank::<NS, BS, W, TB, NB>::committed_window_ref(),
-            );
-            bind(
-                &mut bio.agrees_committed,
-                &banks[b],
-                Bank::<NS, BS, W, TB, NB>::agrees_committed_ref(),
-            );
-            bind(
-                &mut bio.update_req,
-                &banks[b],
-                Bank::<NS, BS, W, TB, NB>::update_req_ref(),
-            );
-            bind(
-                &mut bio.fill_req,
-                &banks[b],
-                Bank::<NS, BS, W, TB, NB>::fill_req_ref(),
-            );
-            sim.declare_external(&bio.window_req);
-            sim.declare_external(&bio.committed_window);
-            sim.declare_external(&bio.agrees_committed);
-            sim.declare_external(&bio.update_req);
-            sim.declare_external(&bio.fill_req);
-            bank_io.push(bio);
-        }
+        let bank_io = banks.iter().map(|bank| BankIo::external(&mut sim, bank)).collect();
         let mut flush_all = Caller::unbound();
         bind(&mut flush_all, &top, Top::<NS, BS, W, TB, NB>::flush_req_ref());
         sim.declare_external(&flush_all);
@@ -559,6 +547,188 @@ fn test_targeted_clear_drops_at_flush_or_reset() {
         dut.install_key(key, 0x9000, BranchType::DirectUncond);
         assert_eq!(dut.read(key).records[0].target, 0x9000);
     }
+}
+
+const PAIR_BASE: u64 = 0x1060;
+const PAIR_KEY: u64 = PAIR_BASE + 2;
+
+#[derive(Clone)]
+struct ClearPairIo {
+    bank: [BankIo; 2],
+    clear: Caller<u64, ()>,
+    flush: [Caller<BTBFlushReq, ()>; 2],
+}
+
+struct ClearPairHarness {
+    sim: Sim,
+    io: ClearPairIo,
+}
+
+impl ClearPairHarness {
+    fn new(seed: u64) -> Self {
+        type L1 = BTBv2<16, 8, 4, 16, FT_SIZE, SLOTS, { SLOTS + 1 }, 2>;
+        type L2 = BTBv2<32, 8, 4, 16, FT_SIZE, SLOTS, { SLOTS + 1 }, 4>;
+        let mut sim = Sim::new();
+        sim.set_sched_seed(seed);
+        let l1 = L1::build(&mut sim, "l1");
+        let l2 = L2::build(&mut sim, "l2");
+        let l1_banks = l1.borrow().banks.clone();
+        let l2_banks = l2.borrow().banks.clone();
+        let pair = BTBTargetedClearPair::build(&mut sim, "clear_pair", &l1_banks, &l2_banks);
+        // PAIR_KEY maps to distinct bank indices at these two geometries.
+        let bank = [
+            BankIo::external(&mut sim, &l1_banks[1]),
+            BankIo::external(&mut sim, &l2_banks[3]),
+        ];
+        let mut clear = Caller::unbound();
+        bind(&mut clear, &pair, BTBTargetedClearPair::clear_req_ref());
+        sim.declare_external(&clear);
+        let mut flush = [Caller::unbound(), Caller::unbound()];
+        bind(&mut flush[0], &l1, L1::flush_req_ref());
+        bind(&mut flush[1], &l2, L2::flush_req_ref());
+        sim.declare_external(&flush[0]);
+        sim.declare_external(&flush[1]);
+        sim.elaborate().expect("elaborate paired BTB clear");
+        Self { sim, io: ClearPairIo { bank, clear, flush } }
+    }
+
+    fn cycle(&mut self, action: impl FnOnce(&ClearPairIo)) {
+        let inputs = self.io.clone();
+        let mut action = Some(action);
+        self.sim.tick_with(|| action.take().unwrap()(&inputs));
+    }
+
+    fn install(&mut self, levels: [bool; 2]) {
+        self.cycle(|io| {
+            for level in 0..2 {
+                if levels[level] {
+                    io.bank[level].update_req.call(mk_upd_slot(PAIR_BASE, 1, 0x8000));
+                    io.bank[level].update_req.call(mk_upd_slot(PAIR_BASE, 2, 0x9000));
+                }
+            }
+        });
+    }
+
+    fn counts(&mut self) -> [usize; 2] {
+        let mut counts = [0; 2];
+        self.cycle(|io| {
+            for (count, bank) in counts.iter_mut().zip(&io.bank) {
+                *count = bank.committed_window.call(PAIR_BASE).count;
+            }
+        });
+        counts
+    }
+}
+
+#[test]
+fn paired_clear_writes_matched_levels_at_one_edge() {
+    for (seed, levels) in [[true, true], [false, true], [true, false], [false, false]]
+        .into_iter().enumerate()
+    {
+        let mut dut = ClearPairHarness::new(seed as u64);
+        dut.install(levels);
+        dut.cycle(|io| io.clear.call(PAIR_KEY));
+        assert_eq!(dut.counts(), levels.map(|present| usize::from(present) * 2));
+        assert_eq!(dut.counts(), levels.map(usize::from));
+        dut.cycle(|io| {
+            for (level, bank) in io.bank.iter().enumerate() {
+                let remaining = bank.committed_window.call(PAIR_BASE);
+                if levels[level] {
+                    assert_eq!(remaining.records[0].offset, 2);
+                    assert_eq!(remaining.records[0].target, 0x9000);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn paired_clear_cancels_when_either_bank_conflicts() {
+    const OTHER_SET_SAME_BANK: u64 = PAIR_BASE + 4 * FT_SIZE as u64;
+    for level in 0..2 {
+        let mut dut = ClearPairHarness::new(level as u64 + 7);
+        dut.install([true; 2]);
+
+        dut.cycle(|io| {
+            io.clear.call(PAIR_KEY);
+            let response = io.bank[level].window_req.call(BTBWindowReq {
+                start_pc: OTHER_SET_SAME_BANK, tid: 0,
+            });
+            assert_eq!(response.count, 0);
+        });
+        dut.sim.tick();
+        assert_eq!(dut.counts(), [2, 2]);
+
+        dut.cycle(|io| {
+            io.clear.call(PAIR_KEY);
+            io.bank[level].update_req.call(mk_upd_slot(PAIR_BASE, 2, 0xa000));
+        });
+        dut.sim.tick();
+        assert_eq!(dut.counts(), [2, 2]);
+
+        dut.cycle(|io| io.clear.call(PAIR_KEY));
+        dut.cycle(|io| {
+            io.bank[level].update_req.call(mk_upd_slot(OTHER_SET_SAME_BANK, 1, 0xb000));
+        });
+        assert_eq!(dut.counts(), [2, 2]);
+
+        dut.cycle(|io| io.clear.call(PAIR_KEY));
+        dut.cycle(|io| {
+            io.bank[level].update_req.call(mk_upd_slot(PAIR_BASE, 1, 0x8000));
+        });
+        assert_eq!(dut.counts(), [2, 2]);
+
+        dut.cycle(|io| io.clear.call(PAIR_KEY));
+        dut.cycle(|io| {
+            let mut fill = io.bank[level].committed_window.call(PAIR_BASE);
+            fill.records[0].target = 0xc000;
+            io.bank[level].fill_req.call(fill);
+        });
+        assert_eq!(dut.counts(), [2, 2]);
+
+        dut.cycle(|io| io.clear.call(PAIR_KEY));
+        dut.cycle(|io| io.flush[level].call(BTBFlushReq { valid: true }));
+        let mut survived = [2, 2];
+        survived[level] = 0;
+        assert_eq!(dut.counts(), survived);
+    }
+}
+
+#[test]
+fn paired_clear_uses_read_first_ports_without_claiming_other_sets() {
+    const OTHER_SET_SAME_BANK: u64 = PAIR_BASE + 4 * FT_SIZE as u64;
+    let mut dut = ClearPairHarness::new(17);
+    dut.install([true; 2]);
+
+    dut.cycle(|io| {
+        io.clear.call(PAIR_KEY);
+        io.bank[0].update_req.call(mk_upd_slot(OTHER_SET_SAME_BANK, 1, 0x5000));
+    });
+    dut.cycle(|io| {
+        for bank in &io.bank {
+            let resp = bank.window_req.call(BTBWindowReq { start_pc: PAIR_BASE, tid: 0 });
+            assert_eq!(resp.count, 2);
+            assert_eq!(resp.records[0].target, 0x8000);
+        }
+        // An agreeing install to the sibling key consumes no write port.
+        io.bank[1].update_req.call(mk_upd_slot(PAIR_BASE, 2, 0x9000));
+    });
+    assert_eq!(dut.counts(), [1, 1]);
+}
+
+#[test]
+fn paired_clear_discards_a_same_set_successor_and_resets_its_token() {
+    let mut dut = ClearPairHarness::new(21);
+    dut.install([true; 2]);
+    dut.cycle(|io| io.clear.call(PAIR_KEY));
+    dut.cycle(|io| io.clear.call(PAIR_BASE + 4));
+    assert_eq!(dut.counts(), [1, 1]);
+    assert_eq!(dut.counts(), [1, 1]);
+
+    dut.cycle(|io| io.clear.call(PAIR_BASE + 4));
+    dut.sim.tick_reset();
+    dut.install([true; 2]);
+    assert_eq!(dut.counts(), [2, 2]);
 }
 
 #[test]

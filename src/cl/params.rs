@@ -215,6 +215,8 @@ pub const MAX_CHECKPOINTS: usize =
     (CHECKPOINT_WINDOW_COUNT * ROB_PARTITION_SIZE - 1) / SQUASH_CHECKPOINT_INTERVAL;
 
 pub const MAX_BPU_HISTORY_DEPTH: usize = 64;
+pub const CPRED_L1_COUNTERS: usize = 4096;
+pub const CPRED_L1_BANKS: usize = 16;
 pub const RAS_DEPTH: usize = 32;
 pub const BTB_ENTRIES: usize = 4096;
 pub const BTB_WAYS: usize = 4;

@@ -8,10 +8,10 @@
 //! - `flush_req` broadcasts invalidate-all to every bank. `clear_req` routes
 //!   a single last-2-byte key to the bank that owns its set.
 
-use crate::cl::btb_bank_v2::BTBBankV2;
+use crate::cl::btb_bank_v2::{BTBBankV2, ClearBankCheck, ClearBankUse, TargetedClearMatch};
 use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
 use crate::cl::types::BTBFlushReq;
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Next, Pending, Sim};
 
 #[ratchet::cl_pure]
 pub mod pure {
@@ -137,6 +137,178 @@ impl<
             );
         }
         sim.add_named(name, s)
+    }
+}
+
+#[derive(Clone, Copy, ClTrace)]
+struct PairedClearMatch {
+    key: u64,
+    l1_way: Option<usize>,
+    l2_way: Option<usize>,
+}
+
+/// Shared grant for two BTB levels. Prediction, refill, install, and flush
+/// stay connected to the bank ports. The pair owns only the clear token.
+/// In a two-level composition, route all clear offers to this component.
+#[cl_component]
+pub struct BTBTargetedClearPair {
+    #[pending(vis = bypass)]
+    pending_clear: Pending<u64>,
+    #[state(default = None)]
+    matched: Option<PairedClearMatch>,
+    #[next]
+    matched_next: Next<Option<PairedClearMatch>>,
+
+    #[caller]
+    check_bank: Vec<Caller<ClearBankCheck, bool>>,
+    #[caller]
+    read_bank: Vec<Caller<u64, Option<usize>>>,
+    #[caller]
+    write_bank: Vec<Caller<TargetedClearMatch, ()>>,
+
+    ft_size: u64,
+    l1_sets: usize,
+    l1_banks: usize,
+    l2_sets: usize,
+    l2_banks: usize,
+}
+
+impl BTBTargetedClearPair {
+    pub fn build<
+        const L1_SETS: usize,
+        const L1_BANK_SETS: usize,
+        const L1_WAYS: usize,
+        const L1_TAG_BITS: usize,
+        const L1_BANKS: usize,
+        const L2_SETS: usize,
+        const L2_BANK_SETS: usize,
+        const L2_WAYS: usize,
+        const L2_TAG_BITS: usize,
+        const L2_BANKS: usize,
+        const FT_SZ: usize,
+        const SLOTS: usize,
+        const POOL: usize,
+    >(
+        sim: &mut Sim,
+        name: &str,
+        l1: &[CompHandle<BTBBankV2<
+            L1_SETS, L1_BANK_SETS, L1_WAYS, L1_TAG_BITS, FT_SZ, SLOTS, POOL, L1_BANKS,
+        >>],
+        l2: &[CompHandle<BTBBankV2<
+            L2_SETS, L2_BANK_SETS, L2_WAYS, L2_TAG_BITS, FT_SZ, SLOTS, POOL, L2_BANKS,
+        >>],
+    ) -> CompHandle<Self> {
+        assert_eq!(l1.len(), L1_BANKS);
+        assert_eq!(l2.len(), L2_BANKS);
+        let mut pair = Self::cl_new(FT_SZ as u64, L1_SETS, L1_BANKS, L2_SETS, L2_BANKS);
+        for bank in l1 {
+            pair.bind_bank(bank);
+        }
+        for bank in l2 {
+            pair.bind_bank(bank);
+        }
+        sim.add_named(name, pair)
+    }
+
+    fn bind_bank<
+        const SETS: usize,
+        const BANK_SETS: usize,
+        const WAYS: usize,
+        const TAG_BITS: usize,
+        const FT_SZ: usize,
+        const SLOTS: usize,
+        const POOL: usize,
+        const BANKS: usize,
+    >(
+        &mut self,
+        bank: &CompHandle<BTBBankV2<SETS, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, BANKS>>,
+    ) {
+        type Bank<
+            const S: usize, const B: usize, const W: usize, const T: usize,
+            const F: usize, const G: usize, const P: usize, const N: usize,
+        > = BTBBankV2<S, B, W, T, F, G, P, N>;
+        let mut check = Caller::unbound();
+        let mut read = Caller::unbound();
+        let mut write = Caller::unbound();
+        bind(
+            &mut check, bank,
+            Bank::<SETS, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, BANKS>::check_clear_port_ref(),
+        );
+        bind(
+            &mut read, bank,
+            Bank::<SETS, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, BANKS>::paired_clear_read_ref(),
+        );
+        bind(
+            &mut write, bank,
+            Bank::<SETS, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, BANKS>::paired_clear_write_ref(),
+        );
+        self.check_bank.push(check);
+        self.read_bank.push(read);
+        self.write_bank.push(write);
+    }
+}
+
+#[cl_impl]
+impl BTBTargetedClearPair {
+    #[callee(vis = bypass)]
+    pub fn clear_req(&mut self, key: u64) {
+        self.pending_clear.set(key);
+    }
+
+    #[once]
+    pub fn up_clear(&mut self) {
+        let mut completed = None;
+        if let Some(matched) = self.matched {
+            let l1 = pure::bank_of(matched.key, self.ft_size, self.l1_sets, self.l1_banks);
+            let l2 = self.l1_banks + pure::bank_of(matched.key, self.ft_size, self.l2_sets, self.l2_banks);
+            let l1_grant = self.check_bank[l1].call(ClearBankCheck {
+                key: matched.key,
+                use_port: ClearBankUse::Write { matched: matched.l1_way.is_some() },
+            });
+            let l2_grant = self.check_bank[l2].call(ClearBankCheck {
+                key: matched.key,
+                use_port: ClearBankUse::Write { matched: matched.l2_way.is_some() },
+            });
+            if l1_grant && l2_grant {
+                if let Some(way) = matched.l1_way {
+                    self.write_bank[l1].call(TargetedClearMatch { key: matched.key, way });
+                }
+                if let Some(way) = matched.l2_way {
+                    self.write_bank[l2].call(TargetedClearMatch { key: matched.key, way });
+                }
+                completed = Some(matched);
+            }
+        }
+
+        // The preceding clear can consume the write port while a new one
+        // reads. A write to a selected set invalidates that new attempt.
+        let mut next_match = None;
+        if let Some(key) = self.pending_clear.try_consume() {
+            let mut hits_written_set = false;
+            if let Some(prior) = completed {
+                hits_written_set = (prior.l1_way.is_some()
+                    && pure::global_set_of(key, self.ft_size, self.l1_sets)
+                        == pure::global_set_of(prior.key, self.ft_size, self.l1_sets))
+                    || (prior.l2_way.is_some()
+                        && pure::global_set_of(key, self.ft_size, self.l2_sets)
+                            == pure::global_set_of(prior.key, self.ft_size, self.l2_sets));
+            }
+            if !hits_written_set {
+                let l1 = pure::bank_of(key, self.ft_size, self.l1_sets, self.l1_banks);
+                let l2 = self.l1_banks + pure::bank_of(key, self.ft_size, self.l2_sets, self.l2_banks);
+                let check = ClearBankCheck { key, use_port: ClearBankUse::Read };
+                let l1_grant = self.check_bank[l1].call(check);
+                let l2_grant = self.check_bank[l2].call(check);
+                if l1_grant && l2_grant {
+                    let l1_way = self.read_bank[l1].call(key);
+                    let l2_way = self.read_bank[l2].call(key);
+                    if l1_way.is_some() || l2_way.is_some() {
+                        next_match = Some(PairedClearMatch { key, l1_way, l2_way });
+                    }
+                }
+            }
+        }
+        self.matched_next.set(next_match);
     }
 }
 
