@@ -43,4 +43,6 @@ Model defects across three layers:
   * `Vls64-vssseg4e32.v-00.elf` — **PASS Green** (`commits=20286, mismatches=0, exit=Some(1)`).
 * **Ratchet compiler check:** `/workspace/ratchet/compiler/check.sh --manifest-path Cargo.toml` — **PASS** (`exit 0`).
 * **Record index gate:** `python3 tools/record_index.py` — **PASS** (`exit 0`).
-* **Not yet run locally:** Full 2,839-ELF ACT4 suite across `Vf64`, `Vx{8,32,64}`, and `Vls{8,16,32}` (ELFs not present locally; deferred to GitHub Actions `nova-ci.yaml` after push).
+* **GitHub Actions CI (`nova-ci.yaml`, run `52325885867`, `pyo3-ci` `1336027`, Nova SHA `83c097fa74da71194a08c524d0356738dc07d419`, `ACT4` `filter=all`, `cosim=True`, 20 shards × 4x parallel):**
+  * **2,839 / 2,839 PASS (100%, 0 failures)** across all 36 RV64GCV extensions (`Vf32`/`Vf64`: 167/167, `Vx8`/`Vx16`/`Vx32`/`Vx64`: 831/831, `Vls8`/`Vls16`/`Vls32`/`Vls64`: 1,240/1,240, scalar/FP/bitmanip/crypto/priv: 601/601).
+* **Not run in CI dispatch `52325885867`:** `riscv-tests`, `benchmarks`, `random` (uncached AAPG + `rand_vec`), and `block` were `skipped`.
