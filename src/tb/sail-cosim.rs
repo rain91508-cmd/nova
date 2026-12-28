@@ -1698,7 +1698,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
         }
     }
 
-    fn match_stores(&mut self, strict: bool) {
+    fn match_stores(&mut self, check_skew: bool, at_halt: bool) {
         if !self.cfg.strict_mem_writes {
             return;
         }
@@ -1723,7 +1723,9 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             let n = sn_end - sk;
             if n > 1 {
                 if ck + n > self.cl_lanes.len() {
-                    if !strict {
+                    if !at_halt
+                        && self.compared_steps.saturating_sub(a.commit_idx) < self.cfg.skew_window
+                    {
                         break;
                     }
                 } else {
@@ -1780,7 +1782,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             }
         }
 
-        if strict && self.sail_lane_pos < self.sail_lanes.len() {
+        if check_skew && self.sail_lane_pos < self.sail_lanes.len() {
             let oldest = &self.sail_lanes[self.sail_lane_pos];
             if self.compared_steps.saturating_sub(oldest.commit_idx) >= self.cfg.skew_window {
                 let lag = self.compared_steps - oldest.commit_idx;
@@ -2382,7 +2384,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             }
             prev_cmt_status = now_cmt_status;
 
-            self.match_stores(retired_any);
+            self.match_stores(retired_any, false);
             if self.cfg.stop_at_sail_eof && self.golden.is_halted() {
                 break;
             }
@@ -2412,7 +2414,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                     "Sail did not halt within term_bound after Nova halted",
                 );
             }
-            self.match_stores(true);
+            self.match_stores(true, true);
             if self.cfg.strict_mem_writes && self.sail_lane_pos < self.sail_lanes.len() {
                 let rem = self.sail_lanes.len() - self.sail_lane_pos;
                 let first = &self.sail_lanes[self.sail_lane_pos];

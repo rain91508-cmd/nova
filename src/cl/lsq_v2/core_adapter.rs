@@ -10,8 +10,9 @@
 //! `LSQExecuteRespBundle`, `IEWCommitLsqSquash`, and E1 `snoop_inv`).
 
 use crate::cl::lsq_v2::config::{
-    LRSC_RSV_SET_EXP_DEFAULT, MINIMAL_LRQ_SIZE, MINIMAL_MERGE_BUFFER_SIZE, MINIMAL_ORB_SIZE,
-    MINIMAL_PSQ_SIZE, MINIMAL_RAR_SIZE, MINIMAL_RAW_SIZE, MINIMAL_VLQ_SIZE, MINIMAL_VSQ_SIZE,
+    LOAD_INSERT_PORTS, LRSC_RSV_SET_EXP_DEFAULT, MINIMAL_LRQ_SIZE, MINIMAL_MERGE_BUFFER_SIZE,
+    MINIMAL_ORB_SIZE, MINIMAL_PSQ_SIZE, MINIMAL_RAR_SIZE, MINIMAL_RAW_SIZE, MINIMAL_VLQ_SIZE,
+    MINIMAL_VSQ_SIZE, STORE_INSERT_PORTS,
 };
 use crate::cl::lsq_v2::dtlb_probe::{
     DtlbMmuResp, DtlbProbeV2CL, DtlbTranslateReq, DtlbVaProbePa, DtlbVaProbeReq, DtlbVaProbeResp,
@@ -860,7 +861,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
     }
 
-    #[callee(rdy = !self.v2_recovering[0] && self.v2_mb_free > self.pending_ins_load.len() && self.lq_count[0].wrapping_add(self.pending_ins_load.len()) < self.lq_pt, vis = bypass)]
+    #[callee(rdy = !self.v2_recovering[0] && self.pending_ins_load.len() < LOAD_INSERT_PORTS && self.v2_mb_free > self.pending_ins_load.len() && self.lq_count[0].wrapping_add(self.pending_ins_load.len()) < self.lq_pt, vis = bypass)]
     pub fn insert_load(&mut self, req: LSQInsertLoadReq) -> usize {
         let tid = req.tid;
         let base = tid.wrapping_mul(self.lq_pt);
@@ -871,7 +872,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         slot
     }
 
-    #[callee(rdy = !self.v2_recovering[0] && self.v2_psq_free >= 16usize.wrapping_mul(self.pending_ins_store.len().wrapping_add(1)) && self.sq_count[0].wrapping_add(self.pending_ins_store.len()) < self.sq_pt, vis = bypass)]
+    #[callee(rdy = !self.v2_recovering[0] && self.pending_ins_store.len() < STORE_INSERT_PORTS && self.v2_psq_free >= 16usize.wrapping_mul(self.pending_ins_store.len().wrapping_add(1)) && self.sq_count[0].wrapping_add(self.pending_ins_store.len()) < self.sq_pt, vis = bypass)]
     pub fn insert_store(&mut self, req: LSQInsertStoreReq) -> usize {
         let tid = req.tid;
         let base = tid.wrapping_mul(self.sq_pt);
