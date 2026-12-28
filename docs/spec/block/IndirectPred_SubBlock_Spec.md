@@ -60,11 +60,13 @@ is the parity default. Each range below is the configuration space.
 | `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
 | `AddrWidth` | — | Shared parameter (Frontend §2 `AddrWidth`) |
 | `instShiftAmt` | — | Shared parameter (Frontend §2 `instShiftAmt`) |
+| `ipred_enabled` | — | Shared parameter (BPredUnitv2 §2 `ipred_enabled`) |
 | `IndNumEntries` | 256 | Target cache entries in total |
 | `IndAssoc` | 4 | Target cache ways in one set |
 | `IndTagBits` | 12 | Target cache tag width in bits |
 | `IndPathHistWidth` | 12 | Path history width in bits |
 
+The geometry rows apply when `ipred_enabled` is true.
 The set count is derived. The set count equals
 `IndNumEntries / IndAssoc`. The parity set count is 64.
 The division is exact. The set count is a power of two.
@@ -107,7 +109,7 @@ Speculative update runs at predict time. Path history takes the
 predicted outcome. Later lookups read that history. No commit gate
 delays that update.
 
-Activation needs a BTB record. `requiresBTBHit` is true
+Activation needs a BTB record. No configuration removes that need.
 (BPredUnitv2 §2). A branch-less FT activates no lookup. An
 all-not-taken BB end allocates no checkpoint. BPredUnitv2 §3 states
 class activation.

@@ -14,13 +14,17 @@ Totals at seeding: 125 open issues — 36 Category A gated by 7 grouped
 decisions, 89 Category B in mechanism batches. A1 ruled 2026-12-27
 ("(b) Parity to source defaults/testbench geometry",
 `docs/adr/ADR-0003-configuration-parity.md`): its 22 issues moved to
-Category B batches B8–B12, still open. Totals now: 132 open —
-14 Category A (A2–A7), 118 Category B (111 at seeding, plus B13
+Category B batches B8–B12, still open. Totals now: 147 open —
+14 Category A (A2–A7), 133 Category B (111 at seeding, plus B13
 added 2026-12-27 by M10-1 ruling, plus B14 added 2026-12-27 by
 High-1 ruling, plus B15 added 2026-12-27 by High-2 ruling, plus
 B16 added 2026-12-27 by High-3 ruling, plus B17 added
 2026-12-27 by High-4 ruling, plus B18 added 2026-12-27 by
-High-5 ruling, plus B19 added 2026-12-27 by High-6 ruling).
+High-5 ruling, plus B19 added 2026-12-27 by High-6 ruling, plus
+B20–B23 added 2026-12-27 by timing-verdict application, plus
+B24 added 2026-12-27 by F17 ruling, plus B25–B33 added
+2026-12-27 by interface batch, plus B34 added
+2026-12-27 by parameter batch).
 
 ## Category A — decisions (grill, in order)
 
@@ -36,12 +40,15 @@ High-5 ruling, plus B19 added 2026-12-27 by High-6 ruling).
 
 ## Category B — judgment batches
 
-118 judgment carries: 89 batched by mechanism as grouped in the
+133 judgment carries: 89 batched by mechanism as grouped in the
 source record, plus 22 from the A1 ruling in B8–B12, plus 1
 M10-1 code gap in B13, plus 1 High-1 code fix in B14, plus 1
 High-2 code fix in B15, plus 1 High-3 code fix in B16, plus 1
 High-4 code fix in B17, plus 1
-High-5 code fix in B18, plus 1 High-6 code fix in B19 (plan:
+High-5 code fix in B18, plus 1 High-6 code fix in B19, plus 4
+timing code fixes in B20–B23, plus 1
+F17 code fix in B24, plus 9 interface code fixes in
+B25–B33, plus 1 parameter code fix in B34 (plan:
 `docs/plans/2026-12-27-configuration-parity-plan.md`). Batch order within Category B is not ruled; the one stated
 ordering constraint is H21 before/with MM5 wiring, and the
 diagnostic-assert rows (B7, a held subset of the batches above, not
@@ -58,8 +65,8 @@ re-derivation.
 | B6 | B | open | none | Misc | MM21 dead constant, MM25 registry, stale core signature defaults, README status staleness |
 | B7 | B | open | none | Diagnostic-assert rows (held: ledger recovery or row re-derivation first) | bpred F31/F33–F36/F40, l1d F14/F15, lq F24, lsq F19/F21 |
 | B8 | B | open | none | BPU L2/TAGE transport | F15–F25 transport legs, F26 dual install + refusal counters |
-| B9 | B | open | none | Predictor selection / parameter branches | F27 cpred type, F28 L2 type + TAGE checks, F29 knobs/validation, MM17 checkpoint-image ports, MM24 parameter branches |
-| B10 | B | open | none | Geometry defaults (BPU) | MM10 composed BPU geometry below source defaults |
+| B9 | B | open | none | Predictor selection / parameter branches | F27 cpred type, F28 L2 type + TAGE checks, F29 knobs/validation, MM17 checkpoint-image ports, MM24 parameter branches; parameter batch adds: one default source for `l2_enable`/`predict_latency`/`cpred_l2_type`/`cpred_type` across Core/Frontend/BAC/BPred (align `BPredUnitV2Cfg` bank defaults 1/2 to 16/32 first), `train_buf_depth>=1` and `MaxThreads` power-of-two construction checks |
+| B10 | B | open | none | Geometry defaults (BPU) | MM10 composed BPU geometry below source defaults; parameter batch targets: history/BBRow/checkpoint depth 64, BTB `btbWindows` 64 and `BTBEntries` 4096, indirect entries 256, `L2Ways` 4 (not stale unread `params.py` 8) |
 | B11 | B | open | none | Testbench geometry | unified parameter issue (ICache/L1D/PL2/ROB testbench geometry, store drain width) |
 | B12 | B | open | none | Knob legs | lq F21, icache F7, MM20 RV64E, F42 knob leg |
 | B13 | B | open | none | ICache flush fence code gap (M10-1) | Implement `flush_req_fence_form`/`flush_req_fence_scope` on Fetch→ICache flush and `mmu_fence` forward to MMU, drain-then-sweep, ack after fence completion. Spec normative per M10-1 ruling (b); code carries neither field |
@@ -68,20 +75,38 @@ re-derivation.
 | B16 | B | open | none | Fetch straddle-fault seal code fix (audit High-3, Fetch C3) | Straddle fault seals once and enters `TrapPending`; fault never repeats. Spec normative per High-3 ruling (a); code has no seal. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C3 |
 | B17 | B | open | none | Fetch txn_id uniqueness code fix (audit High-4, Fetch P2) | `txn_id` globally unique across threads; ICache responses match owning thread, no broadcast aliasing at MaxThreads>1. Spec normative per High-4 ruling (a); code txn_id per-thread, responses broadcast. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` P2 |
 | B18 | B | open | none | Fetch window shift/mask code fix (audit High-5, Fetch P5) | Window bytes shifted/masked from full-line storage; upper-half window reads its own half. Spec normative per High-5 ruling (a); code full-line storage, no window shift/mask, conditional on FT_SIZE < CacheBlkSize. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` P5 |
-| B19 | B | open | none | Target-valid code fix (audit High-6, BACv2 H1) | Add `pred_target_valid` on BPredUnitv2→BACv2 response and `ftq_pred_target_valid` on FTQ insert/entry; BACv2 demotes taken terminal with valid 0; Fetch keys on valid, no zero sentinel. Spec normative per High-6 ruling (c); code has no valid bit and no demote. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` H1 |
+| B19 | B | open | none | Target-valid code fix (audit High-6, BACv2 H1) | Add `pred_target_valid` on BPredUnitv2→BACv2 response and `ftq_pred_target_valid` on FTQ insert/entry; BACv2 demotes taken terminal with valid 0; Fetch keys on valid, no zero sentinel. Also carry target valid on BPU finalized record or demote at finalize, else multi-cycle TAKEN derivation has no valid input (interface BAC M3). Spec normative per High-6 ruling (c); code has no valid bit and no demote. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` H1 |
+| B20 | B | open | none | BACv2 per-tid readiness code fix (audit BAC M9, timing) | Readiness per thread; one thread does not release another at MaxThreads>1. Spec normative per timing verdict spec-better; code readiness any-tid, latent SMT. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` M9 |
+| B21 | B | open | none | Fetch SMT walk/fill arbitration code fix (audit Fetch T3, timing) | One arbitrated walk/fill serves threads; no sequential multi-walk/fill chain. Spec normative per timing verdict spec-better; code sequential, latent SMT. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` T3 |
+| B22 | B | open | none | Fetch interrupt/trap timing symmetry code fix (audit Fetch T4, timing) | Interrupt and trap resume timing symmetric. Spec normative per timing verdict spec-better; code asymmetric, interrupt resume +1. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` T4 |
+| B23 | B | open | none | Fetch conditional delay code fix (audit Fetch T5, timing) | Conditional backward and decode delays implemented; delay registers break squash control path. Spec normative per timing verdict spec-better; code delays absent. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` T5 |
+| B24 | B | open | none | ICache parked-priority and victim-at-allocation code fix (audit ICache F17, timing) | Parked translation-miss requests resolve before new responses, depth-1 resolution skid bounds wait; cache-miss victim way determined at allocation and stored in miss entry, fill uses stored way with coalesce/epoch guard. Spec normative per F17 ruling (a); code one resolution per cycle, head-of-line starvation, victim chosen at fill. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` F17 |
+| B25 | B | open | none | BACv2 dead is_call and drain deletion code fix (audit BAC M4/L4, interface) | Delete dead `is_call` chain (`BPUSquashReq.bpu_squash_is_call`, both BAC producer arms, `dec_bpu_is_call` and its decode/frontend producers) and callerless BAC `drain_complete()` wrapper; call identity from `branch_type`, `bpu_drain_complete(tid)` stands as caller port, `bpu_squash_is_uncond` not in scope. Spec normative per interface BAC landing; code carries dead field and wrapper. See `landing_2026-12-27-interface-bac.md` M4/L4 |
+| B26 | B | open | none | BACv2 absent-anchor encoding code fix (audit BAC M8, interface) | `bc_bb_idx` and `dec_bpu_bb_idx` Optional, default None, serializer preserves None unmasked, same form on backward bus, decode no-squash arms set None not 0; row 0 never states absence, BAC assert fails absent anchor. Spec normative per interface BAC landing; code defaults 0 and absent -1 serializes to 255. See `landing_2026-12-27-interface-bac.md` M8 |
+| B27 | B | open | none | ICache request-size default code fix (audit ICache F3, interface) | Request-size default and `from_dict` default become `P.FtSize`; block-test whole-line legs re-base to window sizes, two-width coalesce leg uses two window widths; `_extract_window` range aligns to field. Spec normative per interface ICache landing, byte count at most `FT_SIZE`; code default whole line exceeds field width. See `landing_2026-12-27-interface-icache.md` F3 |
+| B28 | B | open | none | ICache width-enforcement code fix (audit ICache F5, interface) | Masks or declared widths at serialization boundary for every field in ICache spec section 3, and `cfg_fault_width` default 16; no behavior change for in-range values. Spec widths normative per interface ICache landing; code plain ints serialize unmasked and fault width defaults 8. See `landing_2026-12-27-interface-icache.md` F5 |
+| B29 | B | open | none | ICache memory-data and dead-ready code fix (audit ICache F7, interface) | `mem_resp_data` carries full line (`_uLine` mask and declared line width, response form); dead ready data fields leave fetch and translation dataclasses and call sites, ready stands as `rdy()` mechanism only. Spec normative per interface ICache landing; code truncates line data on round-trip and carries unread ready fields. See `landing_2026-12-27-interface-icache.md` F7 |
+| B30 | B | open | none | ICache stale VIVT interface deletion code fix (audit ICache F8, interface) | Delete `icache_itlb_ifc.py` with v1 `ICacheCL` retirement, block-test imports included; `txn_id`-keyed translation port stands, no miss-entry identity on translation ports. Spec normative per interface ICache landing; stale file has no v2 consumer. See `landing_2026-12-27-interface-icache.md` F8 |
+| B31 | B | open | none | Fetch operation-class code fix (interface Q-IF1) | Remove Fetch operation-class assignment or align its map with Decode map, and widen class mask to `0x7F` in `fetch_decode_ifc.py`, `decode_rename_ifc.py`, and `rename_types.py`; one Decode encoding, values 0 to 70, width 7. Spec normative per interface Fetch landing; code Fetch map has no reader and mask truncates classes 32 to 70. See `landing_2026-12-27-interface-fetch.md` I1/Q-IF1 |
+| B32 | B | open | none | Fetch occupancy and fd_tid deletion code fix (interface Q-IF2+Q-IF3) | Delete `fd_tid_count`, `fd_tid_not_full`, and `fd_tid` from `FetchToDecodeReq` and drain build, with one test fixture; split selection fields out of beat type so one dataclass carries one direction. Occupancy query and beat `fd_tid_not_empty` stand. Spec normative per interface Fetch landing; code fields have no consumer. See `landing_2026-12-27-interface-fetch.md` I3/I4/Q-IF2/Q-IF3 |
+| B33 | B | open | none | Fetch internal-interface dead-field deletion code fix (interface Q-IF4) | Delete dead and prohibited fields from `PerThreadFetchTickResp` and `PerThreadFetchTickReq` with producers: state mirrors, position and translation fields, `pt_new_predicted_branch`, `pt_dyninsts`, `pt_status_change`, tick-request `pt_interrupt_pending`; serialized shape changes. Spec section 3.6 live fields only per interface Fetch landing; code fields have producer and no consumer. See `landing_2026-12-27-interface-fetch.md` I5/Q-IF4 |
+
+| B34 | B | open | none | Fetch dead parameter deletion code fix (audit Fetch P3/P4, parameter) | Delete `FetchCfg.ft_size` (request size is `FT_SIZE`), Fetch-leg `cache_blk_size` chain, dead `fetch_buffer_size` chain, and Fetch-leg `initial_pc`; `inst_size` fixed 4 at consumers. Spec homes BACv2 `FT_SIZE` and ICache `CacheLineWidth` per parameter Fetch landing; code knobs have no live consumer or desync geometry. See `landing_2026-12-27-parameter-fetch.md` P3/P4 |
 
 ## Spec migration — BAC v2, fetch, and ICache
 
 Migration items are separate from the parity counts above,
 except code gaps a migration ruling queues into Category B
-(B13, B14, B15, B16, B17, B18, B19). The parity total is 132 open. M0 (dictionary, registry, Frontend
+(B13, B14, B15, B16, B17, B18, B19, B20, B21, B22, B23, B24,
+B25, B26, B27, B28, B29, B30, B31, B32, B33, B34). The parity
+total is 147 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
 M5 closure audit landed as partial. Residue split into
 M6 (fact-once conform batch) and M7 (owner decisions).
 The closure re-audit closes M1 to M5 with residue in M8.
 A1 count note: the 22 moved issues enumerate 23 legs. The F42 knob
 leg already stood in Category B batch B1. The leg is not a new move.
-Totals hold at 132 open, 14 Category A, 118 Category B.
+Totals hold at 147 open, 14 Category A, 133 Category B.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|

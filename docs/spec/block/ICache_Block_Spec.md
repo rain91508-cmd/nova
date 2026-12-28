@@ -73,7 +73,9 @@ maintenance path.
 ## 2. Parameters and Configuration
 
 Each default is the parity default. A shared parameter stands at
-its home spec. This table references that home.
+its home spec. This table references that home. The width
+parameters name interface field widths. No width parameter
+is a separate configuration input.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -84,27 +86,38 @@ its home spec. This table references that home.
 | `NumMissEntries` | 4 | Miss entries in the tracker |
 | `MaxWaiters` | 8 | Waiters on one miss entry |
 | `TWBSize` | 4 | Translation-wait buffer slots |
+| `ResponseDepth` | 36 | Response ring slots |
 | `PageOffsetWidth` | 12 | Page offset bits |
 | `AddrWidth` | 64 | Address width |
-| `ASIDWidth` | 16 | Address-space identity width |
-| `VMIDWidth` | 14 | Virtual-machine identity width |
 | `FaultWidth` | 16 | Fault cause width |
+| `TxnIdWidth` | 16 | Transaction identity width |
 | `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
-| `ThreadIdWidth` | — | Shared parameter (Frontend §2 `ThreadIdWidth`) |
+| `ThreadIdWidth` | — | Shared parameter (Fetch §3 `ThreadIdWidth`) |
 
 `CacheSize` equals `NumSets * Assoc * CacheLineWidth`. The value
 is derived. No configuration sets it directly. `NumSets`, `Assoc`,
-and `CacheLineWidth` are powers of two.
+and `CacheLineWidth` are powers of two. `NumSets` is
+the configuration input. Construction refuses a `NumSets`,
+`Assoc`, or `CacheLineWidth` that is not a power of two.
+Construction refuses `NumMissEntries`, `MaxWaiters`, or
+`TWBSize` below 1.
 
 Size fields carry a byte count. No log encoding stands on
 any size field. The width of a size field is derived. The
 width holds the largest count of that field. The request
 size width is `log2(FT_SIZE) + 1`. The memory size width
-is `log2(CacheLineWidth) + 1`.
+is `log2(CacheLineWidth) + 1`. The request byte count is
+at most `FT_SIZE`.
 
 `IndexWidth` equals `log2(NumSets)`. `BlockOffsetWidth` equals
 `log2(CacheLineWidth)`. The physical tag width is derived. It
 equals `AddrWidth - IndexWidth - BlockOffsetWidth`.
+
+`MissIdWidth` equals `log2(NumMissEntries)`. The parity width
+is 2. `WaiterCountWidth` equals `log2(MaxWaiters) + 1`. The
+parity width is 4. `ResponseDepth` is at least
+`NumMissEntries * MaxWaiters + TWBSize`. Construction
+refuses a smaller value.
 
 The geometry constraint is `IndexWidth + BlockOffsetWidth <=
 PageOffsetWidth`. Construction refuses a violation. The
@@ -155,7 +168,7 @@ No response follows. The presentation is a protocol violation.
 |---|---|---|
 | `icache_resp_valid` | 1 | Response is valid |
 | `icache_resp_ready` | 1 | Fetch accepts the response |
-| `icache_resp_data` | `CacheLineWidth` | Window bytes of the line |
+| `icache_resp_data` | `CacheLineWidth * 8` | Window bytes of the line |
 | `icache_resp_txn_id` | `TxnIdWidth` | Transaction identity |
 | `icache_resp_fault` | `FaultWidth` | Fault cause, or 0 |
 | `icache_resp_fault_addr` | `AddrWidth` | Fault address, or 0 |
@@ -185,7 +198,7 @@ physical line address. The response names its miss entry.
 | `mem_req_tid` | `ThreadIdWidth` | Thread of the allocator |
 | `mem_resp_valid` | 1 | Fetch response is valid |
 | `mem_resp_ready` | 1 | ICache accepts the response |
-| `mem_resp_data` | `CacheLineWidth` | Line bytes |
+| `mem_resp_data` | `CacheLineWidth * 8` | Line bytes |
 | `mem_resp_mshr_id` | `MissIdWidth` | Miss entry identity |
 | `mem_resp_error` | 1 | Fetch failed |
 
@@ -217,11 +230,18 @@ The context fields ride the translation request. Their names
 replace the `icache_req_` prefix with `itlb_req_`. Their widths
 and meanings match §3.1.
 
+The permission bit order is read, write, execute. The bits are
+0, 1, and 2 in that order. ICache reads the execute bit only.
+
+The transaction identity names each translation pair. No
+miss-entry identity stands on the translation ports.
+
 ### 3.5 Flush port
 
 | Signal | Width | Meaning |
 |---|---|---|
 | `flush_req_valid` | 1 | Flush request is valid |
+| `flush_req_ready` | 1 | ICache accepts the flush request |
 | `flush_req_type` | 2 | Flush form, §4.7 |
 | `flush_req_vaddr` | `AddrWidth` | First virtual address |
 | `flush_req_vaddr_end` | `AddrWidth` | Last virtual address |
@@ -232,7 +252,8 @@ and meanings match §3.1.
 
 The context fields ride the flush request. Their names replace
 the `icache_req_` prefix with `flush_req_`. Their widths and
-meanings match §3.1. No flush ready signal exists.
+meanings match §3.1. One flush request waits in the port.
+The ready level falls while that request waits.
 
 ## 4. Mechanisms
 
@@ -288,6 +309,18 @@ concurrent eviction stays correct. No revalidation step exists.
 A request without a miss entry also parks. The retry reads the
 set fresh. A full waiter list also parks the request. A parked request is never lost.
 
+A parked translation-miss request has resolution priority. The
+oldest parked request resolves before a new translation
+response. One resolution runs each cycle. Priority bounds the
+parked wait by the park-slot count.
+
+A depth-1 resolution skid holds one new translation response
+behind a parked resolution. The skid adds one cycle to that
+response only. No skid entry waits behind a second parked
+resolution in sequence. Parked priority and the skid together
+give bounded wait on both paths. No parallel resolution
+datapath exists.
+
 ### 4.4 Miss entry and coalescing
 
 One miss entry tracks one physical line. The coalescing key is
@@ -308,6 +341,12 @@ index and physical tag. The entry holds the flush epoch. The
 memory fetch issues in the cycle after allocation. The fetch
 then waits for memory readiness. The fetch is never dropped.
 
+Allocation determines the victim way. The victim comes from
+replacement state at allocation (§4.6). The miss entry holds
+the victim way. A cache-miss refill reads no tag state. The
+refill reads no replacement state. The stored way is the
+refill way.
+
 The registered issue breaks the allocation path. Same-cycle
 issue chains translation, tag compare, and coalesce lookup
 into the memory port. That path exceeds the high-tier budget.
@@ -316,9 +355,17 @@ The cost is one cycle on miss latency only.
 
 ### 4.5 Line fill
 
-The memory response fills one line. The victim way comes from
-replacement state (§4.6). The fill writes tag and data. The
-fill marks the way valid. The fill updates replacement state.
+The memory response fills one line. The fill uses the victim
+way stored at allocation (§4.4). The fill writes tag and data.
+The fill marks the way valid. The fill updates replacement
+state.
+
+Two guards apply at fill. The coalescing key still names the
+line. A resident line with that tag takes no second way. The
+flush epoch still matches (§4.7). A stale epoch installs
+nothing. Replacement state may move while the miss waits. The
+stored way does not move. A worse replacement choice is the
+accepted cost. No fill-time victim re-determination exists.
 
 The fill answers every waiter. Each answer carries its own
 window. The miss entry then frees. A memory error answers every
@@ -419,12 +466,39 @@ Throughput is one request each cycle. The rate holds on hits.
 The rate holds on misses with capacity. Full capacity gives a
 zero rate. A translation miss blocks no other request.
 
-The phase order is fixed each cycle. Acceptance and issue run
-first. Translation responses run second.
+Resolution throughput is one each cycle. A parked
+translation-miss request resolves before a new response. The
+resolution skid holds the new response one cycle. The parked
+wait is bounded. Starvation does not occur.
 
-Hit response and miss
-allocation run third. Memory response and line fill run fourth.
-Response send runs fifth. Flush runs last.
+The phase order is fixed each cycle. Memory response and
+line fill run first. Acceptance and translation issue run
+second. Translation response and lookup run third. Parked
+retry runs fourth.
+
+Flush runs fifth. Memory issue runs sixth. Response send
+runs seventh.
+
+Each phase reads the state at the start of the cycle. Each
+phase writes next state only. State changes at the cycle
+edge. A phase does not see a same-cycle state change.
+
+Four exceptions apply. A same-cycle translation response
+can resolve a just-accepted request. Lookup skips a miss
+entry that a same-cycle fill frees. That request parks
+and retries in the next cycle. Flush acknowledge counts
+a same-cycle miss-entry free. Response send can carry a
+same-cycle response.
+
+At the edge, flush invalidation applies after line fill.
+Flush wins over a same-cycle fill.
+
+The order keeps each phase inside one register boundary. A
+merged order chains tag compare, data select, window
+shift, and coalesce lookup. That path exceeds the
+high-tier budget. The cost is one parked cycle in the rare
+coincident case. Common-case latency does not change.
+Throughput does not change.
 
 A hit flow reads one set and answers. A miss flow allocates,
 fetches, fills, and answers. A late-translation flow parks and
@@ -440,10 +514,10 @@ No dirty line exists. No writeback path exists. No permission
 stands in a tag. No address-space identity stands in a tag. No
 synonym or duplicate-tag detection exists. No runtime request split exists.
 
-No separate guard signal exists beside ready. No flush ready
-signal exists. No eviction notice exists. No coherence snoop
-port exists. No implemented maintenance port exists. The
-reserved maintenance names name no mechanism.
+No separate guard signal exists beside ready. No eviction
+notice exists. No coherence snoop port exists. No implemented
+maintenance port exists. The reserved maintenance names name
+no mechanism.
 
 No accepted request is dropped. No memory fetch is dropped. No
 waiter is answered twice. No stale-epoch fill installs a line.

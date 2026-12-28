@@ -238,6 +238,7 @@ Each home names the spec that owns the mechanism.
 | `drop_oldest` | noun | The train buffer policy that drops the oldest presentation first. | BACv2 |
 | drop-arrival | noun | The train buffer policy that drops the new presentation. | BACv2 |
 | resolve skid | noun | The depth-1 entry that holds one resolve event. The bare form skid is prohibited in frontend text. | BPredUnitv2 |
+| resolution skid | noun | The depth-1 entry that holds one new translation response behind a parked resolution. | ICache |
 | in-flight skid | noun | The multi-cycle transport entry set. The depth equals the in-flight bound. | BPredUnitv2 |
 | request cursor | noun | The FTQ read position that presents FTs to Fetch. The cursor has three seat states. | FTQ |
 | seated | adjective | Describing a request cursor that names its own entry. | FTQ |

@@ -52,11 +52,10 @@ space. A child spec owns its local parameters.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `FTQEntries` | 8 | Total FTQ entries, shared across threads, 4 to 16 |
+| `FTQEntries` | 8 | Total FTQ entries, shared across threads, a power of two |
 | `AddrWidth` | 64 | PC, target, and return address width, fixed |
 | `MaxBPUHistoryDepth` | 64 | History depth of the BB rows and checkpoints |
 | `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
-| `BPULatency` | 1 | Predictor pipeline depth in cycles (BPredUnitv2 §2 `BPULatency`) |
 | `MaxWidth` | 8 | Maximum dispatch width, instructions in one cycle |
 | `fetchTargetWidth` | 32 | Maximum bytes in one FT, equal to `FT_SIZE` (BACv2 §2 `FT_SIZE`) |
 | `minInstSize` | 2 | Smallest instruction size in bytes, 2 or 4 by `misa.C` |

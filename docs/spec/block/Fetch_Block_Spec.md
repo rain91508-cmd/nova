@@ -75,29 +75,31 @@ than one FT in a cycle in total.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `fetchWidth` | 8 | Instructions assembled in one cycle, all threads |
-| `decodeWidth` | 8 | Instructions drained to Decode in one cycle |
-| `fetchQueueSize` | 16 | Fetch queue soft quota for each thread |
-| `numThreads` | 1 | Hardware threads, at most `MaxThreads` |
-| `numFetchingThreads` | `numThreads` | Threads fetched in one cycle |
-| `fetchPolicy` | `RoundRobin` | Thread selection policy |
+| `fetchWidth` | `MaxWidth` | Instructions assembled in one cycle, all threads |
+| `decodeWidth` | `MaxWidth` | Instructions drained to Decode in one cycle |
+| `fetchQueueSize` | 16 | Fetch queue entries for each thread |
+| `MaxThreads` | — | Shared parameter (Frontend §2 `MaxThreads`) |
+| `MaxWidth` | — | Shared parameter (Frontend §2 `MaxWidth`) |
 | `minInstSize` | — | Shared parameter (Frontend §2 `minInstSize`) |
-| `maxInstSize` | 4 | Largest instruction size in bytes |
-| `cacheBlkSize` | 64 | Instruction-cache block size in bytes |
-| `maxOutstandingIcacheReqs` | 4 | Ledger soft quota for each thread |
-| `commitToFetchDelay` | 1 | Commit to Fetch delay in cycles |
-| `decodeToFetchDelay` | 1 | Decode to Fetch delay in cycles |
+| `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
+| `CacheLineWidth` | — | Shared parameter (ICache §2 `CacheLineWidth`) |
+| `maxOutstandingIcacheReqs` | 8 | Ledger entries for each thread, derived below |
 | `FaultWidth` | — | Shared parameter (ICache §2 `FaultWidth`) |
 
-The window width name is `FT_SIZE`. BACv2 §2 `FT_SIZE` states
-the derivation and the cache-block bound. Construction raises on
-a wider window. Two stages give a readable span of `2 * FT_SIZE`.
-No second geometry bound exists.
+The window width is `FT_SIZE`. BACv2 §2 `FT_SIZE` states
+the derivation. The bound is `FT_SIZE <= CacheLineWidth`.
+Construction raises on a wider window. Two stages give a
+readable span of `2 * FT_SIZE`. No Fetch parameter sets
+the window width. No Fetch parameter sets the cache line
+width.
 
-`fetchQueueSize` is at least `2 * MaxWidth`. The ledger depth is
-`maxOutstandingIcacheReqs * numThreads`. The depth counts fetch
-targets, not cache lines. The FTQ depth stands above the ledger
-depth (FTQ §2).
+`fetchQueueSize` is a power of two. Construction raises
+on another value. The ledger depth for each thread is
+`maxOutstandingIcacheReqs`. The default depth is
+`4 * CacheLineWidth / FT_SIZE`. The depth counts fetch
+targets, not cache lines. The total ledger depth is
+`maxOutstandingIcacheReqs * MaxThreads`. No depth
+relation stands between the FTQ and the ledger.
 
 ## 3. Interfaces
 
@@ -136,19 +138,43 @@ is 0 for a parked cursor. Fetch distinguishes neither case.
 Decode selects one thread in each cycle. Fetch drains the selected
 thread queue. All instructions in one beat share one thread.
 
-| Signal | Width | Meaning |
-|---|---|---|
-| `fd_valid[MaxWidth]` | `MaxWidth` | Valid bit for each instruction |
-| `fd_insts[MaxWidth]` | `DynInstWidth` | Instruction data of §3.3 |
-| `fd_size` | `log2(MaxWidth+1)` | Valid instructions in the beat |
-| `fd_tid` | `ThreadIdWidth` | Thread of the beat |
-| `fd_tid_not_empty[MaxThreads]` | `MaxThreads` | Thread queue holds an entry |
-| `fd_tid_count[MaxThreads]` | count | Thread queue occupancy |
-| `fd_tid_not_full[MaxThreads]` | `MaxThreads` | Thread queue has room |
-| `fd_tid_sel_valid` | 1 | Decode selection is valid |
-| `fd_tid_sel` | `ThreadIdWidth` | Thread Decode selects |
+An instruction assembled in a cycle drains in a later cycle. The
+drain in a cycle serves entries in the queue at the start of the
+cycle. No same-cycle walk-to-drain path exists.
 
-The occupancy signals serve Decode selection and backpressure.
+The walk chains up to 8 granule reads in series. Each read is a wide mux. The chain
+also carries pointer advance, instruction build, queue-head mux,
+and sequence assignment. The chain exceeds the stage budget at the
+high timing tier. The queue is the buffer boundary. The cost is
+one cycle when the queue is empty. Throughput is unchanged with
+entries in the queue.
+
+| Signal | Width | Direction | Meaning |
+|---|---|---|---|
+| `fd_valid[decodeWidth]` | `decodeWidth` | Fetch to Decode | Valid bit for each instruction |
+| `fd_insts[decodeWidth]` | §3.3 bundle | Fetch to Decode | Instruction data of §3.3 |
+| `fd_size` | `log2(decodeWidth+1)` | Fetch to Decode | Valid instructions in the beat |
+| `fd_tid_not_empty[MaxThreads]` | `MaxThreads` | Fetch to Decode | Thread queue holds an entry after the drain |
+| `fd_tid_sel_valid` | 1 | Decode to Fetch | Decode selection is valid |
+| `fd_tid_sel` | `ThreadIdWidth` | Decode to Fetch | Thread Decode selects |
+| `get_fd_tid_not_empty(tid)` | 1 | Query | Thread queue holds an entry now |
+
+A beat exists in a cycle with a drain only. A drain of zero
+instructions makes no beat. `fd_size` is 1 to `decodeWidth` in a
+beat. `fd_valid[i]` is 1 for `i < fd_size`. `fd_valid[i]` is 0 for
+`i >= fd_size`. Entries at or after `fd_size` carry no meaning.
+The beat thread is `fd_inst_tid` of each valid entry. No beat
+thread field exists. The selection signals travel from Decode to
+Fetch. The beat fields travel from Fetch to Decode. No bundle
+carries both directions.
+
+`fd_tid_not_empty` in a beat states the queue after the drain.
+The beat value is no continuous signal. `get_fd_tid_not_empty(tid)`
+is the continuous selection signal. The query reads the committed
+queue count. Decode selection reads the query. No occupancy count
+field exists. No not-full field exists. No consumer reads either
+field.
+
 Fetch stops the drain at `decodeWidth` instructions. Fetch stops
 the drain at an empty thread queue. No block signal comes from
 Decode. Queue capacity alone gives backpressure.
@@ -160,26 +186,27 @@ fields. An unset field carries 0 or false.
 
 | Field | Width | Meaning | Set by |
 |---|---|---|---|
-| `fd_inst_seqnum` | `SeqNumWidth` | Sequence number, assigned at drain | Fetch |
+| `fd_inst_seqnum` | 48 | Sequence number, assigned at drain | Fetch |
 | `fd_inst_tid` | `ThreadIdWidth` | Thread of the instruction | Fetch |
 | `fd_inst_pc` | `AddrWidth` | Address of the pointer position | Fetch |
 | `fd_inst_pred_pc` | `AddrWidth` | Predicted next PC of §4.8 | Fetch |
 | `fd_inst_pred_taken` | 1 | Taken prediction on the exit only | Fetch |
 | `fd_inst_fault` | `FaultWidth` | Fetch fault, or `NoFault` | Fetch |
-| `fd_inst_bb_idx` | 8 | BB row of the completing FT | Fetch |
-| `fd_inst_size` | 8 | Instruction size in bytes | Fetch |
-| `fd_inst_fetch_tick` | `TickWidth` | Carried at 0, assigned nowhere | Fetch |
+| `fd_inst_bb_idx` | `BBRowIdxWidth` | BB row of the completing FT, or absent | Fetch |
+| `fd_inst_size` | 3 | Instruction size in bytes, 2 or 4 | Fetch |
+| `fd_inst_fetch_tick` | 48 | Carried at 0, assigned nowhere | Fetch |
 | `fd_inst_is_macroop` | 1 | Part of a macro-op sequence | Fetch |
 | `fd_inst_is_branch` | 1 | Instruction is a branch | Fetch |
+| `fd_inst_ftq_is_branch` | 1 | Stamp `is_branch` of the FT | Fetch |
 | `fd_inst_is_call` | 1 | Instruction is a call | Fetch |
 | `fd_inst_is_return` | 1 | Instruction is a return | Fetch |
 | `fd_inst_is_uncond` | 1 | Instruction is unconditional | Fetch |
-| `fd_inst_branch_type` | 3 | Branch type encoding | Fetch |
-| `fd_inst_static_opcode` | `OpcodeWidth` | Decoded static opcode | Decode |
-| `fd_inst_op_class` | 4 | Operation class | Decode |
-| `fd_inst_num_srcs` | count | Source register count | Decode |
-| `fd_inst_num_dests` | count | Destination register count | Decode |
-| `fd_inst_flat_dest_reg[MaxDestRegs]` | `RegIdWidth` | Architectural destination registers | Decode |
+| `fd_inst_branch_type` | 3 | Branch type encoding below | Fetch |
+| `fd_inst_static_opcode` | 32 | Raw instruction encoding | Fetch |
+| `fd_inst_op_class` | 7 | Operation class, 0 to 70 | Decode |
+| `fd_inst_num_srcs` | 3 | Source register count, 0 to 4 | Decode |
+| `fd_inst_num_dests` | 2 | Destination register count, 0 to 2 | Decode |
+| `fd_inst_flat_dest_reg[MaxDestRegs]` | 4 + 5 | Destination register class and index | Decode |
 | `fd_inst_is_nop` | 1 | Instruction is a NOP | Decode |
 
 `fd_inst_pc` describes the assembly pointer position. The value
@@ -192,6 +219,34 @@ re-form.
 The sequence number counter starts at 1. The build carries 0 before
 the drain assigns a number. The drain assigns the number. `fd_inst_fetch_tick`
 carries 0 through Decode unchanged. The field is no timestamp.
+
+`ThreadIdWidth` is 4. `BBRowIdxWidth` is `log2(BBRowDepth)`
+(BPredUnitv2 §4). The parity value is 6. `fd_inst_bb_idx` can be
+absent. Absence is out of band. Validity stands apart from the
+index. Row 0 is a legal row. No sentinel value states absence.
+
+| Code | `fd_inst_branch_type` |
+|---|---|
+| 0 | `NoBranch` |
+| 1 | `Return` |
+| 2 | `CallDirect` |
+| 3 | `CallIndirect` |
+| 4 | `DirectCond` |
+| 5 | `DirectUncond` |
+| 6 | `IndirectCond` |
+| 7 | `IndirectUncond` |
+
+Decode preserves `fd_inst_static_opcode`. Decode sets the
+operation class in `fd_inst_op_class`. The encoding is the Decode
+encoding. Values run 0 to 70. Fetch sets no operation class. The
+unset value is 0. Decode sets the class before a consumer reads
+the field. A 5-bit form truncates classes 32 to 70. No 5-bit form
+is legal.
+
+`slot`, `is_member`, and `is_exit` are internal facts. No
+instruction field carries `slot`. No instruction field carries
+`is_member`. No instruction field carries `is_exit`. §4.8 states
+the derivation.
 
 ### 3.4 Instruction-cache port
 
@@ -209,7 +264,7 @@ concept. No Fetch decision names a line.
 | `icache_req_txn_id` | `TxnIdWidth` | Ledger entry index |
 | `icache_resp_valid` | 1 | Response is valid |
 | `icache_resp_ready` | 1 | Fetch accepts the response |
-| `icache_resp_data` | `CacheLineWidth` | Window bytes of the line |
+| `icache_resp_data` | `CacheLineWidth * 8` | Window bytes of the line |
 | `icache_resp_txn_id` | `TxnIdWidth` | Ledger entry index |
 | `icache_resp_fault` | `FaultWidth` | Translation fault, or 0 |
 | `icache_resp_fault_addr` | `AddrWidth` | Faulted window base address |
@@ -269,6 +324,31 @@ one cycle.
 One thread squashes from Decode in one cycle at most. Fetch
 stores no corrected PC from either source. The next presented FT
 names the resumed position. The fill of that FT seats the pointer.
+
+### 3.6 Internal per-thread boundary
+
+The per-thread tick response carries the fields below only.
+
+| Field | Width | Meaning |
+|---|---|---|
+| `pt_activity` | 1 | The thread did work in the cycle |
+| `pt_icache_req_valid` | 1 | A cache request stands |
+| `pt_icache_req_vaddr` | `AddrWidth` | Window address of the request |
+| `pt_icache_req_txn_id` | `TxnIdWidth` | Ledger entry index |
+| `pt_ftq_pop_req` | 1 | A fill raises the pop request |
+| `pt_ftq_pop_end_pc` | `AddrWidth` | End PC report of the fill |
+| `pt_ftq_peek_advance` | 1 | The request cursor advances |
+| `pt_ftq_peek_reset` | 1 | The request cursor re-seats |
+| `pt_new_num_inst` | `log2(fetchWidth+1)` | Instructions assembled in the cycle |
+
+Per-thread state stays in the per-thread block. No state mirror
+field crosses the boundary. No PC field crosses the boundary. No
+fetch offset field crosses the boundary. No buffer PC field
+crosses the boundary. No translation request crosses the boundary.
+Translation stands in the external memory system. No instruction
+list crosses in the response. The fetch queue drain moves
+instructions. No status-change field exists. No predicted-branch
+field exists. The tick request carries no interrupt-pending field.
 
 ## 4. Mechanisms
 
@@ -339,11 +419,12 @@ FT bytes. One FT has one transaction and one entry. Entries stand
 in FT order for each thread. A staged FT has no ledger entry. The
 fill freed the entry.
 
-All threads share one entry pool. Each thread holds a linked list
-in the pool. The soft quota is `maxOutstandingIcacheReqs` entries.
-A thread can pass its quota. Passing needs room under other
-quotas. `count[tid]` counts the live chain only. Discarded entries
-stand outside the count.
+Each thread holds one entry pool. The pool depth is
+`maxOutstandingIcacheReqs` entries. No thread borrows an
+entry from another thread. A free entry bounds each
+request. `count[tid]` counts the live chain only.
+Discarded entries stand outside the count. A discarded
+entry holds its pool slot until its response.
 
 | Component | Meaning |
 |---|---|
@@ -647,7 +728,7 @@ The build sets `delayedCommit` from the static instruction. The
 build assigns no sequence number. The build carries
 `fd_inst_fetch_tick` at 0.
 
-Two facts derive per instruction. One mark sets per instruction.
+Three facts derive per instruction. The facts are internal.
 
 ```
 key       = pc + inst_size - 2
@@ -670,9 +751,11 @@ tiling by instructions. The two tests agree on a terminal FT.
 They differ on terminal-less FTs only.
 
 The prediction attaches to the exit only. Interior members carry
-`bb_idx`, `is_member`, and `slot`. Interior members inherit no
-`pred_target`. Interior members inherit no `term_kind`. A non-exit
-instruction carries no taken prediction.
+`bb_idx` only. Interior members inherit no `pred_target`. Interior
+members inherit no `term_kind`. A non-exit instruction carries no
+taken prediction. Each instruction carries the stamp `is_branch`
+as `fd_inst_ftq_is_branch`. Decode reads that field for BTB miss
+detection.
 
 `pred_taken` and `pred_pc` form one pair. A taken exit carries
 the predicted target. Every other instruction carries fall-through.
@@ -683,10 +766,10 @@ prediction. The producer demotes that terminal (BACv2 §6.1 `demote`). Fetch
 repairs no demotion case. The demotion count is
 `ftq_term_taken_no_target`. The count want is 0.
 
-The BB-end mark needs two facts. The mark is `is_exit` and
-`is_branch` together. `is_exit` alone marks nothing. A branch-less
-FT releases no BB row. An all-not-taken member FT still marks.
-Its BB truly ends there.
+No BB-end mark exists. `is_exit` is an internal fact only. No
+field carries `is_exit`. No field carries a BB-end mark. Row
+release keys on row disagreement alone (BPredUnitv2 §6.3). A
+branch-less FT and an ending FT take the same release path.
 
 No `k_cnt` field attaches to the instruction. The predictor
 derives the count from the retained row. No ROB field carries the
@@ -698,11 +781,11 @@ No Fetch site reads an address back. No address decides assembly.
 
 ### 4.9 Fetch queue and drain
 
-The fetch queue is a shared instruction pool. Each thread holds a
-linked list in the pool. The total depth is `fetchQueueSize *
-numThreads`. The soft quota is `fetchQueueSize` per thread. A
-thread can pass its quota. Passing needs room under other quotas.
-The payload is the field bundle of §3.3.
+The fetch queue is a shared instruction pool. Each thread
+holds a linked list in the pool. The total depth is
+`fetchQueueSize * MaxThreads`. No thread holds more than
+`fetchQueueSize` entries. The payload is the field bundle
+of §3.3.
 
 `push_tail(tid, inst)` appends at the thread tail. `pop_head(tid)`
 removes the oldest instruction. `flush_all(tid)` clears the thread
@@ -713,7 +796,9 @@ is program order.
 Decode selects the drain thread. Fetch drains that thread only.
 The drain moves at most `decodeWidth` instructions. The drain
 assigns sequence numbers in order. The counter is global across
-threads. The counter increases without reuse.
+threads. The counter increases without reuse. An entry pushed in
+a cycle drains in a later cycle. The drain set of a cycle is the
+queue at the start of the cycle.
 
 `isDrained()` tests two facts. Every thread list is empty. No
 deferred fault waits. No status condition stands in the test. No
@@ -932,7 +1017,8 @@ responses. Each response marks its entry only. The response data
 waits one cycle in the entry. Phase 3 runs the walk. The walk
 sees no response from the same cycle. Phase 4 runs the requester. Phase 5 runs stage motion.
 Phase 6 drains the fetch queue. The drain serves Decode selection
-in round order.
+in round order. The drain set is the queue at the start of the
+cycle. An entry assembled in Phase 3 drains in a later cycle.
 
 Thread select and stage check take one cycle. Pre-decode, build,
 and pointer advance take one cycle. Slot motion takes the same
@@ -963,8 +1049,8 @@ Normal flow runs in FT order. BACv2 writes the FT to the FTQ. The
 cursor presents the FT. The requester allocates and stamps. The
 requester requests the window and consumes. The response marks
 its entry. The fill moves bytes and stamp. The fill pops the
-pair. The walk seats and assembles. The drain gives instructions
-to Decode.
+pair. The walk seats and assembles. The drain gives the
+instructions to Decode in a later cycle.
 
 A miss flow stalls assembly only. The walk writes no status. The
 requester asks for later FTs. A free slot bounds each request. An

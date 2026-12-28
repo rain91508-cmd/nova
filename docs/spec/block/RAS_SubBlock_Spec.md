@@ -97,7 +97,7 @@ target. Pop allocates one checkpoint. The row records that index.
 An empty stack gives the empty flag. No target comes from an empty
 stack.
 
-Activation needs a BTB record. `requiresBTBHit` is true
+Activation needs a BTB record. No configuration removes that need.
 (BPredUnitv2 §2). A branch-less FT activates no RAS operation. An
 all-not-taken BB end allocates no checkpoint. BPredUnitv2 §3 states
 class activation.

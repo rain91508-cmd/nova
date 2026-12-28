@@ -67,8 +67,9 @@ space. Shared frontend parameters stand in Frontend §2.
 | `fetchTargetWidth` | — | — | Shared parameter (Frontend §2 `fetchTargetWidth`) |
 
 The local capacity name is `FTQSize`. `FTQSize` equals
-`FTQEntries`. Capacity is at least `BPULatency` times
-`maxFTPerCycle`. Frontend §2 `maxFTPerCycle` states the
+`FTQEntries`. Capacity is at least `predict_latency` times
+`maxFTPerCycle`. BPredUnitv2 §2 `predict_latency`
+states the latency value. Frontend §2 `maxFTPerCycle` states the
 whole-frontend bound. No configuration
 inserts more than one FT in a cycle in total.
 
@@ -83,10 +84,11 @@ queue never names the window width.
 BACv2 drives `bac_to_ftq`. The BACv2 caller name for that bundle
 is `ftq_insert` (BACv2 §3.1 `ftq_insert`). The bundle is
 registered. An FT arrives one cycle after BACv2 makes it. One entry arrives in a cycle at most.
+No separate insert valid field stands on the bundle. The insert call
+is the valid strobe. A cycle with no insert call makes no FT entry.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `ftq_entry_valid` | 1 | The entry is valid this cycle |
 | `ftq_tid` | `ThreadIdWidth` | Thread of the FT |
 | `ftq_start_pc` | `AddrWidth` | Start PC of the FT |
 | `ftq_end_pc` | `AddrWidth` | End PC of the FT, exclusive |
@@ -328,8 +330,8 @@ next entry is readable at once after a pop.
 
 ### 4.3 Insert
 
-Insert appends one FT at the thread tail. The trigger is
-`ftq_entry_valid` 1. BACv2 gates prediction on `ftq_full`. BACv2 gates
+Insert appends one FT at the thread tail. The insert call is
+the trigger. BACv2 gates prediction on `ftq_full`. BACv2 gates
 prediction on `ftq_ready`. The precondition is count below
 capacity. The precondition is status not `Invalid`.
 

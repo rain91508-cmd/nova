@@ -82,8 +82,8 @@ multi-cycle transport (§6.6).
 
 The FTQ owns FT storage and list order. Decode owns full decode.
 
-Prediction needs a BTB record. The `requiresBTBHit` parameter is
-true. A branch with no BTB record is not a member. A branch with no
+Prediction needs a BTB record. No configuration removes
+that need. A branch with no BTB record is not a member. A branch with no
 BTB record predicts not taken.
 
 ## 2. Parameters and Configuration
@@ -101,9 +101,8 @@ A sub-block spec owns its local geometry.
 | `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
 | `minInstSize` | — | Shared parameter (Frontend §2 `minInstSize`) |
 | `cfg_ft_max_branches` | — | Shared parameter (BACv2 §2 `cfg_ft_max_branches`) |
-| `requiresBTBHit` | true | Prediction needs a BTB record |
+| `ipred_enabled` | false | Indirect prediction use enable |
 | `cfg_update_btb_at_resolve` | true | Resolve installs BTB records (§6.5) |
-| `bpuLatency` | 1 | One-cycle configuration latency |
 | `L2Enable` | false | Multi-cycle transport enable |
 | `predict_latency` | 2 | Multi-cycle latency and in-flight bound |
 | `cfg_cpred_type` | `gshare` | L1 engine is `gshare` or `bimodal` |
@@ -129,9 +128,9 @@ The TAGE engine needs `L2Enable` true. The TAGE engine needs
 `predict_latency` 4. TAGEv2 §2 states the geometry and latency
 rejection rules.
 
-`BPULatency` (Frontend §2 `BPULatency`) is the pipeline depth
-name. The one-cycle value is `bpuLatency` 1. The multi-cycle
-value is `predict_latency`, 2 by default and 4 for TAGE.
+The one-cycle configuration has a pipeline depth of 1.
+The multi-cycle depth is `predict_latency`. The default
+depth is 2. The TAGE depth is 4.
 
 Frontend §2 `maxFTPerCycle` states the whole-frontend bound.
 The in-flight bound

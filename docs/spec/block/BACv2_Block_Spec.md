@@ -225,10 +225,13 @@ geometry and transport parameters.
 | `BBRowIdxWidth` | — | Shared width (BPredUnitv2 §4 `BBRowIdxWidth`) |
 | `L2Enable` | — | Shared parameter (BPredUnitv2 §2 `L2Enable`) |
 | `predict_latency` | — | Shared parameter (BPredUnitv2 §2 `predict_latency`) |
+| `train_buf_depth` | 4 | Resolve train buffer entries, derived below |
 
 `FT_SIZE` is a derived value. The derivation is `next_pow2(MaxWidth*4)`.
 The default derivation gives 32 bytes. A window never exceeds one cache
-block. The bound is `FT_SIZE <= cfg_cache_blk_size`.
+block. The bound is `FT_SIZE <= CacheLineWidth`.
+ICache §2 `CacheLineWidth` states the line width.
+Fetch construction raises on a wider window.
 
 The granule count is `FT_SIZE / minInstSize` at the parity value
 2. The default granule count is 16.
@@ -243,6 +246,7 @@ A window holds at most 16 granules
 at default geometry. The member count never exceeds the cap.
 No over-cap truncation case exists.
 
+No configuration sets the cap. The cap is derived only.
 A lower cap value is not a supported configuration. §6.1 states
 the generation consequence.
 
@@ -259,7 +263,10 @@ transport through `ready` only. §6.2 states the multi-cycle
 generation rules.
 
 Per-thread state exists for each thread index. The resolve train buffer depth
-has one formula. The depth is `IssueWidth_Branch * CPredTrainBufDepth`.
+has one formula. The depth is `train_buf_depth`.
+The formula is `IssueWidth_Branch * CPredTrainBufDepth`.
+`IssueWidth_Branch` is 2. CPredv2 §2
+`cpred_train_buf_depth` states the L1 depth value 2.
 The default depth is 4 entries for each thread. §5.3 states the
 resolve train buffer rules.
 
@@ -271,10 +278,11 @@ BACv2 sends `ftq_insert(FTQInsertReq)` to the FTQ. The FTQ callee
 name for that bundle is `bac_to_ftq` (FTQ §3.1 `bac_to_ftq`).
 The insert is registered. The insert latency is 1 cycle. BACv2 inserts at most one FT
 in one cycle. §6.1 states the insert order and refusal rule.
+No separate insert valid field stands on the bundle. The insert call
+is the valid strobe. A cycle with no insert call makes no FT entry.
 
 | Field | Width | Meaning |
 |---|---|---|
-| `ftq_entry_valid` | 1 | An FT insert occurs in this cycle |
 | `ftq_tid` | `ThreadIdWidth` | Thread index of the FT |
 | `ftq_start_pc` | `AddrWidth` | FT start address |
 | `ftq_end_pc` | `AddrWidth` | Exclusive FT end address |
@@ -409,6 +417,17 @@ forwards the payload to `squash_req`.
 1 value on `squash_req`. Conversion occurs at that one boundary. No
 `bc_is_call` field exists. Call identity comes from `branch_type`.
 
+The model bundle nests the commit fields in one record for each
+thread. That record is `commit_info[tid]`. The field `pc` in that
+record is `bc_commit_pc`. That same field is the corrective target
+`bc_target`. No second target field stands in the record. The field
+`branchTaken` in that record is `bc_branch_taken`. A present
+`mispredictInst` record is a present `bc_mispredict_inst` value. The
+fields in that record are `bc_pc`, `bc_br_type`, `bc_inst_size`, and
+`bc_is_uncond`. Nesting is a model form only. The hardware form is
+flat wires with the same bits. Other fields in that record are
+shared bus fields. BACv2 reads no other field in that record.
+
 The values are `CallDirect` and `CallIndirect`. No consumer reads a
 hardcoded call bit. No `bc_k_cnt` field exists. BPredUnitv2 derives the
 count from the row bitmap. BACv2 neither computes nor carries that
@@ -444,7 +463,14 @@ buffer. §5.3 states the companion lifecycle.
 Decode sends one squash bundle to BACv2. The bundle is `dec_bpu_squash`.
 The bundle carries `tid` and `next_pc`. The bundle carries
 `branch_mispredict` and `bb_idx`. The bundle carries the corrective
-payload fields.
+payload fields. The bundle is scalar. One decode squash serves one
+thread in one cycle. The `tid` field names that thread.
+
+The decode size field is a 0 or 1 value. That value is the
+`squash_req` size encoding. BACv2 forwards that value with no
+conversion. Conversion applies to the commit raw byte count only.
+No decode call field stands in the normative bundle. Call identity
+comes from the decode branch type field.
 
 Decode correction is a type mismatch correction. §5.2 states the
 decode squash leg. No BTB-miss squash bundle exists.
@@ -471,6 +497,7 @@ multi-cycle transport form.
 | `squash_req` | BACv2 to BPredUnitv2 | One squash request |
 | `resolve_req` | BACv2 to BPredUnitv2 | One resolve training event |
 | `train_filter_query` | BACv2 to BPredUnitv2 | Training work query |
+| `resolve_entry_not_younger` | BACv2 to BPredUnitv2 | Resolve age order query |
 | `released_rows_tid` | BACv2 pull | Freed row set for one thread |
 | `resolve_rdy_tid` | BACv2 pull | Resolve readiness for one thread |
 | `ftq_bb_idx_covering` | BACv2 to FTQ | Covering FT row query |
@@ -520,6 +547,12 @@ companion receipt. BPredUnitv2 reapplies the
 predicate at drain. That reapplication is authoritative.
 
 §5.3 states the filter decision rules.
+
+The age order query takes a resolve row and PC. The query takes a
+squash bound row and PC. A true value means the resolve is not
+younger than the bound. BACv2 calls the query at squash issue.
+§5.3 states the selective clear use. BPredUnitv2 owns the row
+order mechanism.
 
 The released rows pull takes one thread index. The pull returns freed
 row indices for that thread. The return set covers rows since the last
@@ -575,6 +608,16 @@ control and status signals. The bundle carries backward control signals.
 thread PC. §5.7 states the clear effects. No `updatepc` port
 exists. No pre-decode update port exists.
 
+The pending squash query is `get_pending_squash(tid)`. That query
+returns the un-issued squash entry or none. The query serves the
+forward progress check only. The query changes no state.
+
+The drain query takes one thread index. That query is the
+`bpu_drain_complete` caller port. No BACv2 drain wrapper port
+exists. Test accessors read PC, status, and the training census.
+One test accessor sets status. Those accessors are test access
+only. No hardware port stands for a test accessor.
+
 No last valid row query port exists.
 
 ### 3.6 Anchor contract
@@ -602,7 +645,9 @@ Failure of both steps fails the run. No third cascade step exists.
 
 BACv2 validates every squash anchor. An absent value fails the run. A
 negative value fails the run. An unreachable value fails the run. The
-failure names the origin stage.
+failure names the origin stage. An absent anchor value is none.
+Row 0 is a legal row. Row 0 never states absence. A bundle default
+value never supplies an anchor.
 
 No valid-zero escape exists. No repair-only mode exists. A stage with a
 truncation duty names a row. A row index names an FT row. A non-control
@@ -819,6 +864,8 @@ value. P7 moves `FTQFull` to `Running`. The condition is a false
 The condition is a true `ftq_full` value. P10 moves `Idle` to `Running`.
 The condition is a true `ftq_ready` value. Deactivate runs after the
 status legs. Multi-cycle consume legs run after deactivate.
+The finalize consume leg runs only in `Running` state.
+The retry consume leg has no `Running` gate.
 
 Generation runs after every chain leg. §6.2 states the consume
 legs.
@@ -1025,6 +1072,12 @@ corrective payload. Type 0 carries the simple payload. BPredUnitv2
 truncates predictor structures internally. BACv2 never calls a
 truncation port directly.
 
+The type 0 simple payload is anchor, thread index, and redirect PC.
+The redirect PC rides the target field. Every other payload field
+is inert in type 0. BPredUnitv2 reads no inert field in type 0.
+BACv2 can carry bundle values in an inert field. No zeroing gate
+stands on an inert field.
+
 No second bulk squash port exists. §7.3 states the squash
 latencies.
 
@@ -1093,6 +1146,8 @@ one cycle. The step order below is normative.
 if ftq_full[tid]:
     status = FTQFull
     return
+if not predict_ft.rdy():
+    return
 wbase = align_down(bacPC, FT_SIZE)
 resp = btb_window_req(bacPC, tid)
 recs = [r in resp.records | wbase + 2*r.offset >= bacPC]
@@ -1123,14 +1178,23 @@ The entry test runs first. A full FTQ makes no FT in the cycle. Status
 becomes `FTQFull` at the entry test. P7 re-arms generation after full
 clears. §5.2 states the P7 leg.
 
-The window read runs second. The record filter uses the last-2-byte
+The predict guard test runs second. BACv2 reads `predict_ft.rdy()`
+before the window read. A false guard value ends generation for
+the tick. BACv2 makes no window read in that tick. BACv2 makes
+no predict call in that tick. `bacPC` stays unchanged. Status
+stays `Running`. BACv2 retries the identical generation next
+cycle. The guard protects the pending predict buffer from
+overwrite. The guard also prevents an MRU promotion in a held
+tick.
+
+The window read runs third. The record filter uses the last-2-byte
 address. A record passes at an address at or after `bacPC`. Equality
 names a real member. That member can straddle from the previous FT.
 
 §0.1 states the membership law. BACv2 pre-filters bits below
 `start_pc`. §3.1 states the member bitmap form.
 
-The predict call runs third. BACv2 calls `predict_ft` for every FT. A
+The predict call runs fourth. BACv2 calls `predict_ft` for every FT. A
 zero member count still takes the call. The member count never exceeds
 the cap. No truncation branch stands in generation.
 
@@ -1208,19 +1272,47 @@ records only.
 Committed history advances on finalized records only. A retry restore is
 therefore exact. The restore target is `lookaheadPC` from `bacPC`.
 
-The FTQ insert uses the finalized record form. BACv2 inserts that
-`FTQInsertReq` verbatim. §3.1 states the insert fields.
+The FTQ insert uses the finalized record form. BACv2 inserts the
+carried record fields verbatim. The carried fields are start PC,
+end PC, target, branch flag, row index, window base, and member
+bitmap. §3.1 states the insert fields.
 
-Fullness checks at finalize in this mode. §6.1 states the
-one-cycle fullness rule.
+BACv2 forms two insert fields at the consume leg. The record
+carries no term kind field. The record carries no term slot field.
+A present terminal with a valid target gives `TAKEN`. Every other
+record gives `NO_TERMINAL`. The term slot value is the §3.1
+formula value. That formula uses end PC and window base. No other
+record field takes a new derivation at the consume leg.
+
+Fullness checks run at two points in this mode. The
+generation entry test runs before the window read. §6.1
+states that entry test. A true full value at entry sets
+`FTQFull`. BACv2 makes no FT in that tick. The finalize
+consume leg checks fullness after the insert. That check
+includes the buffered insert. A true full value after the
+insert latches `FTQFull`.
+
+The finalize consume leg runs only in `Running` state.
+In `FTQFull`, `Squashing`, or `Idle` state, BACv2 takes
+no delivery in that tick. The FTQ takes no insert from
+that record. `bacPC` does not advance on that record.
+A record that no squash or reset discards stays in the
+in-flight skid. P7 re-arms the thread to `Running` after
+full clears. The consume leg can take the held record in
+that same tick. §5.2 states the P7 leg and the leg order.
 
 Short pools stall finalize in this mode. `ready` is the stall
-signal. Generation gates on `ready`. The
-`hist_full` reject protocol does not apply.
+signal. Generation gates on `ready` before the window read.
+A false `ready` value ends generation for the tick.
+BACv2 makes no window read in that tick. `lookaheadPC`
+stays unchanged. The `hist_full` reject protocol does
+not apply in this mode.
 
 An unfinalized window touches no committed state. No fall-through FT can
-pass that window. One-cycle `ready` is always true. One-cycle
-backpressure is the `hist_full` reject.
+pass that window. One-cycle generation gates on the
+`predict_ft.rdy()` guard. §6.1 states that guard test.
+One-cycle backpressure after the predict call is the
+`hist_full` reject.
 
 A retry restores `lookaheadPC` to `bacPC`. BACv2 discards younger
 in-flight window records. `bacPC` stays untouched by the retry. The FTQ

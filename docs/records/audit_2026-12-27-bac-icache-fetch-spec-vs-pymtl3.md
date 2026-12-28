@@ -83,14 +83,30 @@ Code file: `bac_v2_cl.py`, unless another file is named.
   `BACv2_Block_Spec.md:1199-1200,461-477` against
   `interfaces/bpu_predict_ifc_v2.py:210-239`,
   `bac_v2_cl.py:1162,1193-1228`.
+  Disposition (interface batch, 2026-12-27): spec conforms;
+  carried fields verbatim, BAC forms term kind/slot at
+  consume. No new queue item; B19 carries target valid.
+  See `landing_2026-12-27-interface-bac.md`.
 - M4 [interface, Medium] `is_call` forwarding is inconsistent.
   `BACv2_Block_Spec.md:403-408` against
   `bac_v2_cl.py:1649,1513`.
+  Disposition (interface batch, 2026-12-27): spec stands;
+  dead `is_call` field deletion queued (proposal in
+  landing record; coordinator adds row). See
+  `landing_2026-12-27-interface-bac.md`.
 - M5 [interface, Medium] Type 0 carries the full payload.
   Decode `inst_size` is unconverted.
   `BACv2_Block_Spec.md:775-776,403-405` against
   `bac_v2_cl.py:1487-1650`.
+  Disposition (interface batch, 2026-12-27): spec conforms;
+  type 0 inert payload stated, decode size is the 0/1
+  encoding at the producer. No queue item. See
+  `landing_2026-12-27-interface-bac.md`.
 - M6 [parameter, Medium] BPU geometry is hardcoded in code.
+  Disposition (parameter batch, 2026-12-27): spec stands;
+  `ipred_enabled` false added, dead latency/BTB-hit rows
+  removed, B9/B10 amended. See
+  `landing_2026-12-27-parameter-bac.md` M6.
   Code has `l2_ways` 4. Parameters state `L2Ways` 8 and
   indirect prediction off. See also queue B10.
   `BACv2_Block_Spec.md:211-214` against
@@ -102,6 +118,10 @@ Code file: `bac_v2_cl.py`, unless another file is named.
 - M8 [interface, Medium] An absent anchor reads as row 0.
   `BACv2_Block_Spec.md:586-604` against
   `interfaces/bac_ctrl_ifc.py:65-67,89`, `bac_v2_cl.py:613-704`.
+  Disposition (interface batch, 2026-12-27): spec stands;
+  absent-anchor encoding fix queued (proposal in landing
+  record; coordinator adds row). See
+  `landing_2026-12-27-interface-bac.md`.
 - M9 [timing, Medium] Readiness is any-tid. This is a latent
   SMT divergence. `BACv2_Block_Spec.md:527-529` against
   `bac_v2_cl.py:2073,1785-1805`.
@@ -109,16 +129,27 @@ Code file: `bac_v2_cl.py`, unless another file is named.
   `BACv2_Block_Spec.md:1210-1211` against
   `bac_v2_cl.py:1793-1817`.
 - L2 [parameter, Low] Shared parameters are duplicated as
+  Disposition (parameter batch, 2026-12-27): spec already
+  deduplicated; code dedup queued in B9. See
+  `landing_2026-12-27-parameter-bac.md` L2.
   literals. The parameter file is unread.
   `bac_v2_cl.py:155-157` against `params.py:260,266,276`.
   Spec side: `BACv2_Block_Spec.md:211-214`.
 - L3 [interface, Low] No `ftq_entry_valid` signal exists.
   `BACv2_Block_Spec.md:275-277` against
   `interfaces/ftq_ctrl_ifc.py:39-71`.
+  Disposition (interface batch, 2026-12-27): spec conforms;
+  insert call is the valid strobe, no valid field.
+  No queue item. FTQ spec restatement flagged. See
+  `landing_2026-12-27-interface-bac.md`.
 - L4 [interface, Low] Extra ports and accessors stand in code.
   The `drain_complete` signature differs.
   `BACv2_Block_Spec.md:461-477` against
   `bac_v2_cl.py:447-526,1967-2054`.
+  Disposition (interface batch, 2026-12-27): spec conforms
+  for used ports and test accessors; dead drain wrapper
+  deletion queued with M4 proposal. See
+  `landing_2026-12-27-interface-bac.md`.
 - L5 [code-ahead, Low] Drain carries multi stale and delivery
   behavior. The spec does not state it.
   `BACv2_Block_Spec.md:862-868` against `bac_v2_cl.py:895-913`.
@@ -134,11 +165,17 @@ Code file: `bac_v2_cl.py`, unless another file is named.
   `BACv2_Block_Spec.md:704-715` against
   `bac_v2_cl.py:2068-2072,2256-2261`.
 - L9 [parameter, Low] Configuration bounds are unenforced.
+  Disposition (parameter batch, 2026-12-27): spec conforms
+  on bounds; validation queued in B9. See
+  `landing_2026-12-27-parameter-bac.md` L9.
   `BACv2_Block_Spec.md:229-264` against
   `bac_v2_cl.py:72-81,163`.
 - L10 [interface, Low] The backward bundle structure differs.
   `BACv2_Block_Spec.md:374-442` against
   `bac_v2_cl.py:1245,1479-1527`.
+  Disposition (interface batch, 2026-12-27): spec conforms;
+  nested model record mapping stated. No queue item.
+  See `landing_2026-12-27-interface-bac.md`.
 - L11 [contradiction, Low] An invalid response and count
   underflow are silent in code.
   `BACv2_Block_Spec.md:1127-1134,676-681` against
@@ -150,16 +187,26 @@ Spec file: `docs/spec/block/ICache_Block_Spec.md`.
 Code file: `icache_v2_cl.py`, unless another file is named.
 
 - F1 [parameter, Medium] Parity geometry is inverted. The
+  Disposition (parameter batch, 2026-12-27): spec geometry
+  stands; 256 B construct default unused, 16 KiB leg
+  remains B11. See `landing_2026-12-27-parameter-icache.md` F1.
   default is 2 sets of 256 B. The spec states 4x2x64 = 512.
   The testbench geometry is 16 KiB. See also queue B11.
   `ICache_Block_Spec.md:80-97` against `icache_v2_cl.py:151-189`.
 - F2 [parameter, Medium] Construction refusal is incomplete.
+  Disposition (parameter batch, 2026-12-27): spec removes
+  ASID/VMID widths, adds `ResponseDepth`, states refusal
+  set. See `landing_2026-12-27-parameter-icache.md` F2.
   Dead and missing parameters stand.
   `ICache_Block_Spec.md:95-116` against `icache_v2_cl.py:225-252`.
 - F3 [interface, Medium] The request size default is a whole
   line. It exceeds the field width. `FT_SIZE` is global.
   `ICache_Block_Spec.md:99-132` against
   `interfaces/fetch_icache_ifc.py:51,91`, `icache_v2_cl.py:241`.
+  Disposition (interface batch, 2026-12-27): spec stands;
+  request count bound stated. Code fix is a queue proposal
+  in the landing record. See
+  `landing_2026-12-27-interface-icache.md`.
 - F4 [contradiction, Medium] Size and alignment raise a late
   exception. The power-of-two rule differs.
   `ICache_Block_Spec.md:37-43` against
@@ -167,17 +214,32 @@ Code file: `icache_v2_cl.py`, unless another file is named.
 - F5 [interface, Medium] Widths are unenforced. Plain ints
   carry the values. `ICache_Block_Spec.md:127-235` against
   `icache_v2_cl.py:205,423-441,863-864`.
+  Disposition (interface batch, 2026-12-27): spec widths
+  stand. Code enforcement is a queue proposal in the
+  landing record. See
+  `landing_2026-12-27-interface-icache.md`.
 - F6 [interface, Low] Encodings are undefined. The gaps cover
   `TxnIdWidth`, `MissIdWidth`, data width, permission bits,
   and waiter count. `ICache_Block_Spec.md:85,134,158,184,210`
   against `icache_v2_cl.py:160,197`.
+  Disposition (interface batch, 2026-12-27): spec conforms;
+  widths and permission bits defined. No queue item.
+  See `landing_2026-12-27-interface-icache.md`.
 - F7 [interface, Medium] The ready form diverges. Memory data
   truncates through `_u64`.
   `ICache_Block_Spec.md:181-235,429-430` against
   `interfaces/icache_mem_ifc.py:21-66`, `icache_v2_cl.py:714-752`.
+  Disposition (interface batch, 2026-12-27): spec conforms
+  on flush ready. Memory-data and dead-ready-field code
+  fix is a queue proposal in the landing record. See
+  `landing_2026-12-27-interface-icache.md`.
 - F8 [interface, Low] `icache_itlb_ifc.py` is stale VIVT.
   `ICache_Block_Spec.md:32-35,194-218` against
   `interfaces/icache_itlb_ifc.py` (whole file).
+  Disposition (interface batch, 2026-12-27): spec conforms;
+  transaction-keyed pair stated. Stale-file removal is a
+  queue proposal in the landing record. See
+  `landing_2026-12-27-interface-icache.md`.
 - F9 [timing, High] No registered hit stage exists. The hit
   response is same-cycle. The spec states two cycles.
   `ICache_Block_Spec.md:396-398` against
@@ -218,6 +280,11 @@ Code file: `icache_v2_cl.py`, unless another file is named.
   head-of-line starvation.
   `ICache_Block_Spec.md:404-406` against
   `icache_v2_cl.py:762-765,963-968`.
+  Disposition 2026-12-27: owner ruled (a) parked-priority
+  plus resolution skid for translation miss, victim way
+  determined at allocation for cache miss. Spec normative,
+  code fix queued B24. See
+  `landing_2026-12-27-timing-f17-parked-priority.md`.
 - F18 [contradiction, Medium] The fault address passes
   through. It is not the request address.
   `ICache_Block_Spec.md:171,245-247` against
@@ -305,6 +372,9 @@ unless another file is named.
   `Fetch_Block_Spec.md:326-332,993-1011` against
   `fetch_cl.py:1810-1873`, `per_thread_fetch_cl.py:3464-3474`.
 - P1 [parameter, Medium] The ledger is 8 hard per thread.
+  Disposition (parameter batch, 2026-12-27): spec conforms
+  to 8 hard per-thread derived ledger. See
+  `landing_2026-12-27-parameter-fetch.md` P1.
   The spec states 4 soft shared. The FTQ is not deeper.
   `Fetch_Block_Spec.md:76-100,341-345` against
   `params.py:22-29,156`, `per_thread_fetch_cl.py:311,399-401`.
@@ -316,10 +386,16 @@ unless another file is named.
   code fix queued as B17. See
   `landing_2026-12-27-audit-high4-txn-id.md`.
 - P3 [parameter, Medium] Spec parameters have no code
+  Disposition (parameter batch, 2026-12-27): unused rows
+  removed, defaults deduplicated, dead code knobs B34.
+  See `landing_2026-12-27-parameter-fetch.md` P3.
   counterpart. `Fetch_Block_Spec.md:76-100` against
   `fetch_cl.py:95-105,154-169`,
   `per_thread_fetch_cl.py:303-312,385-388`.
 - P4 [parameter, Medium] `ft_size` and `cache_blk_size` are
+  Disposition (parameter batch, 2026-12-27): geometry homes
+  BACv2/ICache, Fetch rows shared references, B34. See
+  `landing_2026-12-27-parameter-fetch.md` P4.
   not the actual geometry.
   `Fetch_Block_Spec.md:85-95` against
   `per_thread_fetch_cl.py:183-190,353,382-402,515`.
@@ -335,19 +411,55 @@ unless another file is named.
   `Fetch_Block_Spec.md:156-183,653-657` against
   `interfaces/fetch_decode_ifc.py:35-103`,
   `per_thread_fetch_cl.py:2494-2557`.
+  Disposition (owner method, 2026-12-27): determined.
+  Widths by used value range and encodings landed in
+  Fetch §3.3. `bb_idx` absence is out of band, row 0
+  legal, width `BBRowIdxWidth`. Operation class is
+  the Decode encoding, 0 to 70, width 7. Fetch sets
+  no class. Code mask and Fetch class assignment are
+  a queue proposal in
+  `landing_2026-12-27-interface-fetch.md`. Queue
+  arithmetic untouched by this stream.
 - I2 [interface, Medium] `is_exit` and basic-block end are
   not carried. `Fetch_Block_Spec.md:643-686` against
   `per_thread_fetch_cl.py:2511-2573`.
+  Disposition (owner method, 2026-12-27): determined,
+  spec conforms. `is_exit`, `slot`, and `is_member`
+  are internal facts. No BB-end field exists. Row
+  release keys on row disagreement alone. The live
+  stamp field `fd_inst_ftq_is_branch` stands in
+  Fetch §3.3. See
+  `landing_2026-12-27-interface-fetch.md`.
 - I3 [interface, Medium] Occupancy signals are not
   continuous. `Fetch_Block_Spec.md:139-154` against
   `fetch_cl.py:469-479,1346-1414`.
+  Disposition (owner method, 2026-12-27): determined,
+  spec conforms. Beat `fd_tid_not_empty` states the
+  queue after the drain. The continuous selection
+  signal is the `get_fd_tid_not_empty(tid)` query.
+  Count and not-full fields have no consumer and do
+  not exist in the spec. Code deletion is a queue
+  proposal in `landing_2026-12-27-interface-fetch.md`.
 - I4 [interface, Low] The decode beat shape differs.
   `Fetch_Block_Spec.md:133-154` against
   `fetch_cl.py:1374-1415`, `interfaces/fetch_decode_ifc.py:195-235`.
+  Disposition (owner method, 2026-12-27): determined,
+  spec conforms. The beat is `decodeWidth` wide. A
+  beat exists on a drain only. Valid bits form a
+  prefix under `fd_size`. Directions stand apart. No
+  beat thread field exists. See
+  `landing_2026-12-27-interface-fetch.md`.
 - I5 [interface, Low] The internal interface carries
   prohibited and dead fields.
   `Fetch_Block_Spec.md:53-58,322-324` against
   `interfaces/per_thread_fetch_ifc.py:160-211`.
+  Disposition (owner method, 2026-12-27): determined.
+  Fetch §3.6 states the live tick response fields
+  only. State mirror, position, translation, and
+  dead fields do not exist in the spec. Code
+  deletion is a queue proposal in
+  `landing_2026-12-27-interface-fetch.md`. Queue
+  arithmetic untouched by this stream.
 - T1 [timing, Medium] The ICache response is buffered one
   extra cycle. `Fetch_Block_Spec.md:922-966` against
   `fetch_cl.py:413-430,759-765,1643-1665`.
@@ -469,3 +581,19 @@ finding coverage.
 The stray untracked file `=` in the Nova tree was left
 untouched. The only tree changes from this record are this
 file and the regenerated index. Both stand uncommitted.
+  Disposition: timing verdict code-better 2026-12-27, spec conforms. See
+  `landing_2026-12-27-timing-bac-m2.md`.
+  Disposition: timing verdict spec-better 2026-12-27, code fix queued B20. See
+  `landing_2026-12-27-timing-verdicts-queue.md`.
+  Disposition: timing verdict code-better 2026-12-27, spec conforms. See
+  `landing_2026-12-27-timing-bac-l1.md`.
+  Disposition: timing verdict code-better 2026-12-27, spec conforms. See
+  `landing_2026-12-27-timing-icache-f10.md`.
+  Disposition: timing verdict code-better 2026-12-27, spec conforms. See
+  `landing_2026-12-27-timing-fetch-t2.md`.
+  Disposition: timing verdict spec-better 2026-12-27, code fix queued B21. See
+  `landing_2026-12-27-timing-verdicts-queue.md`.
+  Disposition: timing verdict spec-better 2026-12-27, code fix queued B22. See
+  `landing_2026-12-27-timing-verdicts-queue.md`.
+  Disposition: timing verdict spec-better 2026-12-27, code fix queued B23. See
+  `landing_2026-12-27-timing-verdicts-queue.md`.
