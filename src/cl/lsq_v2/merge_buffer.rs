@@ -778,6 +778,22 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                 }
                 q_i += 1;
             }
+
+            let mut f_i = 0;
+            while f_i < VLQ_SZ {
+                let fs = self.instr_fault_state[f_i];
+                if fs.valid && fs.tid == sq.tid {
+                    let killed = if sq.include_inst {
+                        types::pure::is_not_before(fs.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    } else {
+                        types::pure::is_after(fs.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    };
+                    if killed {
+                        self.instr_fault_state[f_i] = INSTR_FAULT_STATE_EMPTY;
+                    }
+                }
+                f_i += 1;
+            }
         }
         if drop_batch.len > 0 {
             self.staged_drop_name = drop_batch;

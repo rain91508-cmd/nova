@@ -585,6 +585,8 @@ pub struct LoadPassLatch {
     pub raw_alloc_id: u32,
     pub queried_s2: bool,
     pub dcache_sent: bool,
+    pub tlb_sent: bool,
+    pub tlb_done: bool,
 }
 
 pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
@@ -613,6 +615,8 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     raw_alloc_id: RAW_ALLOC_NONE,
     queried_s2: false,
     dcache_sent: false,
+    tlb_sent: false,
+    tlb_done: false,
 };
 
 /// Redirect kill filter state pushed by Parent each cycle.
@@ -760,7 +764,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn peek_s0_translate_req(&self, lane: usize, tag_idx_w: usize) -> (bool, DtlbTranslateReq) {
         let p = self.s0_l[lane];
-        if !p.valid || p.fault.fault_valid {
+        if !p.valid || p.fault.fault_valid || p.tlb_sent {
             return (
                 false,
                 DtlbTranslateReq {
@@ -1069,75 +1073,136 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
 
         // ---- Advance s1 -> s2 (consume translate_result by tlb_hint == lrq_entry_id) ----
+        let mut tlb_used = [false; DTLB_PORTS];
         let mut hold_s1 = [false; LOAD_PORTS];
         let mut l1 = 0usize;
         while l1 < LOAD_PORTS {
-            if hold_s2[l1] {
-                hold_s1[l1] = self.s1_l[l1].valid;
-            } else {
-                let mut p = self.s1_l[l1];
-                if p.valid {
-                    let killed = self.is_killed(redir, p.uop.tid, p.uop.rob_idx);
-                    if killed {
+            let mut p = self.s1_l[l1];
+            if p.valid {
+                if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
+                    self.s1_l[l1] = LOAD_PASS_LATCH_EMPTY;
+                    if !hold_s2[l1] {
                         self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
-                    } else if p.fault.fault_valid || p.replay_valid {
-                        self.s2_l[l1] = p;
-                    } else {
-                        let mut matched_tlb = false;
-                        let mut t_i = 0;
-                        while t_i < tlb_cnt {
-                            let tr = tlb_resps[t_i];
-                            if !tr.is_sq && (tr.tlb_hint as usize) == p.lrq_entry_id {
-                                matched_tlb = true;
-                                if tr.miss {
-                                    p.replay_valid = true;
-                                    p.replay_cause = C_TM;
-                                } else if tr.fault.fault_valid {
-                                    p.fault = tr.fault;
-                                } else {
-                                    p.line_paddr = tr.paddr;
-                                    p.memory_type = tr.memory_type;
-                                    p.l1_hit = tr.l1_hit;
-                                    // NC/MMIO AMO faults (Block §5.3, LoadUnit §3.9).
-                                    if p.uop.is_amo_half
-                                        && !types::pure::is_cacheable(tr.memory_type)
-                                    {
-                                        p.fault = FaultInfo {
-                                            fault_valid: true,
-                                            fault_code: 5, // Load access fault
-                                            fault_addr: p.vaddr,
-                                            fault_addr2: 0,
-                                            fault_inst: 0,
-                                        };
-                                    }
-                                }
-                                break;
-                            }
-                            t_i += 1;
-                        }
-                        if matched_tlb {
-                            self.s2_l[l1] = p;
-                        } else {
-                            // Hold in s1 waiting for DtlbProbeV2CL / MMU response.
-                            hold_s1[l1] = true;
-                            self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
-                        }
                     }
+                    l1 += 1;
+                    continue;
+                }
+                if !p.tlb_done && !p.fault.fault_valid && !p.replay_valid {
+                    let mut t_i = 0;
+                    while t_i < tlb_cnt {
+                        let tr = tlb_resps[t_i];
+                        if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == p.lrq_entry_id {
+                            tlb_used[t_i] = true;
+                            p.tlb_done = true;
+                            if tr.miss {
+                                p.replay_valid = true;
+                                p.replay_cause = C_TM;
+                            } else if tr.fault.fault_valid {
+                                p.fault = tr.fault;
+                            } else {
+                                p.line_paddr = tr.paddr;
+                                p.memory_type = tr.memory_type;
+                                p.l1_hit = tr.l1_hit;
+                                // NC/MMIO AMO faults (Block §5.3, LoadUnit §3.9).
+                                if p.uop.is_amo_half
+                                    && !types::pure::is_cacheable(tr.memory_type)
+                                {
+                                    p.fault = FaultInfo {
+                                        fault_valid: true,
+                                        fault_code: 5, // Load access fault
+                                        fault_addr: p.vaddr,
+                                        fault_addr2: 0,
+                                        fault_inst: 0,
+                                    };
+                                }
+                            }
+                            break;
+                        }
+                        t_i += 1;
+                    }
+                }
+                if hold_s2[l1] {
+                    self.s1_l[l1] = p;
+                    hold_s1[l1] = true;
+                } else if p.tlb_done || p.fault.fault_valid || p.replay_valid {
+                    self.s2_l[l1] = p;
                 } else {
+                    // Hold in s1 waiting for DtlbProbeV2CL / MMU response.
+                    self.s1_l[l1] = p;
+                    hold_s1[l1] = true;
                     self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
                 }
+            } else if !hold_s2[l1] {
+                self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
             }
             l1 += 1;
         }
 
-        // ---- Advance s0 -> s1 ----
+        // ---- Advance s0 -> s1 (latch any TLB response arriving for a held s0 entry) ----
         let mut l0 = 0usize;
         while l0 < LOAD_PORTS {
-            if !hold_s1[l0] {
-                self.s1_l[l0] = self.s0_l[l0];
-                self.s0_l[l0] = LOAD_PASS_LATCH_EMPTY;
+            let mut p = self.s0_l[l0];
+            if p.valid {
+                if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
+                    self.s0_l[l0] = LOAD_PASS_LATCH_EMPTY;
+                    if !hold_s1[l0] {
+                        self.s1_l[l0] = LOAD_PASS_LATCH_EMPTY;
+                    }
+                    l0 += 1;
+                    continue;
+                }
+                if p.tlb_sent && !p.tlb_done && !p.fault.fault_valid && !p.replay_valid {
+                    let mut t_i = 0;
+                    while t_i < tlb_cnt {
+                        let tr = tlb_resps[t_i];
+                        if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == p.lrq_entry_id {
+                            tlb_used[t_i] = true;
+                            p.tlb_done = true;
+                            if tr.miss {
+                                p.replay_valid = true;
+                                p.replay_cause = C_TM;
+                            } else if tr.fault.fault_valid {
+                                p.fault = tr.fault;
+                            } else {
+                                p.line_paddr = tr.paddr;
+                                p.memory_type = tr.memory_type;
+                                p.l1_hit = tr.l1_hit;
+                                if p.uop.is_amo_half
+                                    && !types::pure::is_cacheable(tr.memory_type)
+                                {
+                                    p.fault = FaultInfo {
+                                        fault_valid: true,
+                                        fault_code: 5,
+                                        fault_addr: p.vaddr,
+                                        fault_addr2: 0,
+                                        fault_inst: 0,
+                                    };
+                                }
+                            }
+                            break;
+                        }
+                        t_i += 1;
+                    }
+                }
+                if !p.fault.fault_valid {
+                    p.tlb_sent = true;
+                }
+                if !hold_s1[l0] {
+                    self.s1_l[l0] = p;
+                    self.s0_l[l0] = LOAD_PASS_LATCH_EMPTY;
+                } else {
+                    self.s0_l[l0] = p;
+                }
+            } else if !hold_s1[l0] {
+                self.s1_l[l0] = LOAD_PASS_LATCH_EMPTY;
             }
             l0 += 1;
+        }
+        if self.vec_active.valid
+            && self.is_killed(redir, self.vec_active.tid, self.vec_active.rob_idx)
+        {
+            self.vec_active = VEC_EXEC_LOAD_EMPTY;
+            self.vec_cursor = 0;
         }
 
         // ---- s0a: Vector coalesce intake ----
@@ -1248,7 +1313,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         isvec: true,
                         ..LRQ_UOP_INFO_EMPTY
                     },
-                    lrq_entry_id: self.vec_cursor,
+                    lrq_entry_id: ((v.mb_index as usize) << 4) | (self.vec_cursor & 0xF),
                     vaddr: cf.line_vaddr,
                     bank_map: cf.bank_map,
                     byte_present: bp,

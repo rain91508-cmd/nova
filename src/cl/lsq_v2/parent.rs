@@ -1476,18 +1476,20 @@ impl<
                     j = j.wrapping_add(1);
                 }
             }
-            let _ = self.c_lu_exec_vec.try_call(v);
-            let _ = self.c_mb_ctx.try_call(MbExecContextReq {
-                tid: v.tid,
-                mb_index: v.mb_index,
-                vma_mask: v.vma_mask,
-                old_vd: v.old_vd,
-            });
-            let _ = self.c_vlsq_fl.try_call(VecFreeLoadReq {
-                tid: v.tid,
-                entry_id: v.lq_idx,
-                uop_idx: v.uop_idx,
-            });
+            if v.mb_index != MB_IDX_NONE {
+                let _ = self.c_lu_exec_vec.try_call(v);
+                let _ = self.c_mb_ctx.try_call(MbExecContextReq {
+                    tid: v.tid,
+                    mb_index: v.mb_index,
+                    vma_mask: v.vma_mask,
+                    old_vd: v.old_vd,
+                });
+                let _ = self.c_vlsq_fl.try_call(VecFreeLoadReq {
+                    tid: v.tid,
+                    entry_id: v.lq_idx,
+                    uop_idx: v.uop_idx,
+                });
+            }
         }
         for sta in self.pending_exec_sta.iter() {
             let _ = self.c_su_sta.try_call(*sta);
@@ -1521,6 +1523,11 @@ impl<
             }
         }
 
+        // Batch VSQ set_executed notifications from zero-participation + STA s1 lanes into one call.
+        let mut vsq_exec_items = [VSQ_EXEC_ITEM_EMPTY; VSQ_EXEC_MAX];
+        let mut vsq_exec_cnt = 0usize;
+        let mut vsq_exec_tid = 0usize;
+
         // Poll StoreUnit zero-participation vector store completions (StoreUnit §3.1a, W19b).
         let zp = self.c_su_zero_part.call(());
         if zp.valid {
@@ -1528,19 +1535,17 @@ impl<
                 tid: zp.tid,
                 vsq_pos: zp.vsq_pos,
             });
-            let mut vitems = [VSQ_EXEC_ITEM_EMPTY; VSQ_EXEC_MAX];
-            vitems[0] = VsqExecItem {
-                tid: zp.tid,
-                pos: zp.vsq_pos,
-                uop_idx: zp.uop_id.uop_idx,
-                zero_participation: true,
-                fault: VSQ_FAULT_NONE,
-            };
-            let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
-                tid: zp.tid,
-                len: 1,
-                items: vitems,
-            });
+            if vsq_exec_cnt < VSQ_EXEC_MAX {
+                vsq_exec_tid = zp.tid;
+                vsq_exec_items[vsq_exec_cnt] = VsqExecItem {
+                    tid: zp.tid,
+                    pos: zp.vsq_pos,
+                    uop_idx: zp.uop_id.uop_idx,
+                    zero_participation: true,
+                    fault: VSQ_FAULT_NONE,
+                };
+                vsq_exec_cnt = vsq_exec_cnt.wrapping_add(1);
+            }
             let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
                 tid: zp.tid,
                 uop_id: zp.uop_id,
@@ -1601,23 +1606,21 @@ impl<
                         });
                     }
                     if st.is_last_cflow {
-                        let mut vitems = [VSQ_EXEC_ITEM_EMPTY; VSQ_EXEC_MAX];
-                        vitems[0] = VsqExecItem {
-                            tid: st.tid,
-                            pos: st.vsq_pos,
-                            uop_idx: st.uop_idx,
-                            zero_participation: false,
-                            fault: VsqFaultRec {
-                                valid: st.fault.fault_valid,
-                                elem: st.fault_elem,
-                                fault_info: st.fault,
-                            },
-                        };
-                        let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
-                            tid: st.tid,
-                            len: 1,
-                            items: vitems,
-                        });
+                        if vsq_exec_cnt < VSQ_EXEC_MAX {
+                            vsq_exec_tid = st.tid;
+                            vsq_exec_items[vsq_exec_cnt] = VsqExecItem {
+                                tid: st.tid,
+                                pos: st.vsq_pos,
+                                uop_idx: st.uop_idx,
+                                zero_participation: false,
+                                fault: VsqFaultRec {
+                                    valid: st.fault.fault_valid,
+                                    elem: st.fault_elem,
+                                    fault_info: st.fault,
+                                },
+                            };
+                            vsq_exec_cnt = vsq_exec_cnt.wrapping_add(1);
+                        }
                         if has_vstd {
                             let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
                                 tid: st.tid,
@@ -1631,6 +1634,13 @@ impl<
                 }
             }
             s_lane = s_lane.wrapping_add(1);
+        }
+        if vsq_exec_cnt > 0 {
+            let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
+                tid: vsq_exec_tid,
+                len: vsq_exec_cnt,
+                items: vsq_exec_items,
+            });
         }
         for dlr in self.pending_dc_load_resp.iter() {
             let _ = self.c_lu_dc_resp.try_call(*dlr);

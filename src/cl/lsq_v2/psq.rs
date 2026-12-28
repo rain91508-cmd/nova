@@ -726,6 +726,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     #[callee]
     pub fn write_addr(&mut self, req: PsqWriteAddrReq) -> PsqWriteAddrResp {
         assert!(req.tid < NT, "PSQ::write_addr tid out of range");
+        let pt = self.vsq_pt();
+        let mi = req.tid * pt + ((req.vsq_pos as usize) % pt);
+        if !self.uop_meta[mi].live
+            || self.uop_meta[mi].vsq_pos != req.vsq_pos
+            || self.uop_meta[mi].replay_freed
+        {
+            return PsqWriteAddrResp {
+                ok: false,
+                ps_idx: PSQ_IDX_NONE,
+            };
+        }
         let prior = self.pending_waddr.len();
         if !lq_support::pure::fl_can_allocate(&self.free_list, 0, prior, false, MAX_FLOW_NUM) {
             return PsqWriteAddrResp {
@@ -885,6 +896,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
     #[callee]
     pub fn free_credits_read(&self) -> usize {
+        self.cur_free_credits()
+    }
+
+    #[callee]
+    pub fn free_credits_read_ext(&self) -> usize {
         self.cur_free_credits()
     }
 
@@ -1082,7 +1098,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         }
 
         // 2. redirect_clean mark & frontier re-base (PSQ §3.7).
-        if let Some(rc) = self.pending_redirect.try_consume() {
+        let redir_opt = self.pending_redirect.try_consume();
+        if let Some(rc) = redir_opt {
             // Re-base reservation pointer by I19 min-rule.
             if rc.vsq_snap_pos < self.psq_resv_ptr[rc.tid] {
                 self.psq_resv_ptr[rc.tid] = rc.vsq_snap_pos;
@@ -1664,9 +1681,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         // 12. write_addr STA allocation + STA credit release + settle_record push (§3.1).
         let mut sta_pipe_idx = 0usize;
         for wa in self.pending_waddr.drain() {
+            if let Some(rc) = redir_opt {
+                if wa.tid == rc.tid && wa.vsq_pos >= rc.vsq_snap_pos {
+                    continue; // Drop write_addr for same-cycle redirected uop
+                }
+            }
             let mi = wa.tid * pt + ((wa.vsq_pos as usize) % pt);
-            if self.uop_meta[mi].replay_freed {
-                continue; // Drop write_addr for replay_freed uop (§3.1)
+            if !self.uop_meta[mi].live
+                || self.uop_meta[mi].vsq_pos != wa.vsq_pos
+                || self.uop_meta[mi].replay_freed
+            {
+                continue; // Drop write_addr for canceled/replay_freed uop (§3.1)
             }
             let slot = lq_support::pure::fl_allocate_slot(&self.free_list, 0, alloc_confirmed);
             alloc_confirmed += 1;
@@ -1790,7 +1815,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
             } else if wd.form == WD_FORM_RESOLVE {
                 let eid = wd.entry_or_vsq;
-                assert!(eid < PSQ_SZ && self.entries[eid].allocated, "PSQ::write_data resolve on unallocated entry");
+                if eid >= PSQ_SZ || !self.entries[eid].allocated {
+                    continue;
+                }
                 if !self.entries[eid].cancel_marked {
                     self.entries[eid].sc_state = wd.sc_outcome;
                     self.entries[eid].data_valid = true;
@@ -1798,7 +1825,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             } else {
                 // WD_FORM_CFLOW
                 let eid = wd.entry_or_vsq;
-                assert!(eid < PSQ_SZ && self.entries[eid].allocated, "PSQ::write_data cflow on unallocated entry");
+                if eid >= PSQ_SZ || !self.entries[eid].allocated {
+                    continue;
+                }
                 if !self.entries[eid].cancel_marked {
                     if wd.cbo_zero {
                         self.entries[eid].data = [0u8; VLENB];
