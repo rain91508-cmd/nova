@@ -80,6 +80,12 @@ struct DecodeStepDelta<const NT: usize, const PB_CAP: usize, const DR_CAP: usize
 pub mod pure {
     use super::DecodeBranchFlags;
     use crate::cl::csr_file::{FP_FCSR, FP_FFLAGS, FP_FRM};
+    use crate::cl::lsq_v2::config::VLEN;
+    use crate::cl::lsq_v2::types::{
+        VecLsqUop, VEC_MODE_INDEXED, VEC_MODE_SEGMENT, VEC_MODE_SEGMENT_INDEXED,
+        VEC_MODE_SEGMENT_STRIDED, VEC_MODE_STRIDED, VEC_MODE_UNIT_STRIDE,
+        VEC_MODE_UNIT_STRIDE_WHOLE,
+    };
     use crate::cl::params::{MAX_DEST_REGS, MAX_SRC_REGS};
     use crate::cl::types::{
         BranchType, DecodeRenamePopResp, DynInstDecodeRename, DynInstFetchDecode, RegId,
@@ -728,19 +734,20 @@ pub mod pure {
                 }
                 crate::isa::pure::Category::CatVecStore => {
                     opc = OPCLASS_MEM_WRITE;
+                    let vs3 = (mach.wrapping_shr(7) & 0x1F) as usize;
                     src_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
                     if dec.tag == crate::isa::pure::Tag::TagVssseg {
                         src_regs[1] = RegId { reg_class: REG_CLASS_INT, index: d_rs2 };
-                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: vs3 };
                         num_srcs = 3;
                     } else if dec.tag == crate::isa::pure::Tag::TagVsuxseg
                         || dec.tag == crate::isa::pure::Tag::TagVsoxseg
                     {
                         src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rs2 };
-                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        src_regs[2] = RegId { reg_class: REG_CLASS_VEC, index: vs3 };
                         num_srcs = 3;
                     } else {
-                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: d_rd };
+                        src_regs[1] = RegId { reg_class: REG_CLASS_VEC, index: vs3 };
                         num_srcs = 2;
                     }
                     num_dests = 0;
@@ -1000,6 +1007,245 @@ pub mod pure {
             && !inst.serialize_after
             && !inst.is_branch
             && !inst.is_return
+    }
+
+    /// LSQv2 VectorLSQ §2 / Block §2.1 kind-split `uopNum` plan for `CatVecLoad` / `CatVecStore`.
+    /// Returns `(illegal, uop_count, chunks_per_field, is_indexed)`.
+    pub fn vec_lsu_split_plan(
+        tag: crate::isa::pure::Tag,
+        nf_fields: u8,
+        mem_size_bytes: u8,
+        vtype: u64,
+    ) -> (bool, u8, u8, bool) {
+        let fields = if nf_fields == 0 { 1u8 } else { nf_fields };
+        if tag == crate::isa::pure::Tag::TagVlre || tag == crate::isa::pure::Tag::TagVsre {
+            let ok = fields == 1 || fields == 2 || fields == 4 || fields == 8;
+            if !ok {
+                return (true, 1, 1, false);
+            }
+            return (false, fields, fields, false);
+        }
+        if tag == crate::isa::pure::Tag::TagVlm || tag == crate::isa::pure::Tag::TagVsm {
+            return (false, 1, 1, false);
+        }
+        if vtype.wrapping_shr(63) != 0 {
+            return (true, 1, 1, false);
+        }
+        let vlmul = vtype & 0x7;
+        let vsew = vtype.wrapping_shr(3) & 0x7;
+        if vsew > 3 || vlmul == 4 {
+            return (true, 1, 1, false);
+        }
+        let lmul_pow: i32 = match vlmul {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            5 => -3,
+            6 => -2,
+            7 => -1,
+            _ => return (true, 1, 1, false),
+        };
+        let sew_pow: i32 = vsew as i32;
+        let eew_pow: i32 = match mem_size_bytes {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => return (true, 1, 1, false),
+        };
+        let emul_pow = lmul_pow.wrapping_add(eew_pow).wrapping_sub(sew_pow);
+        if emul_pow < -3 || emul_pow > 3 {
+            return (true, 1, 1, false);
+        }
+        let is_indexed = tag == crate::isa::pure::Tag::TagVluxseg
+            || tag == crate::isa::pure::Tag::TagVloxseg
+            || tag == crate::isa::pure::Tag::TagVsuxseg
+            || tag == crate::isa::pure::Tag::TagVsoxseg;
+        let data_mul_pow = if is_indexed { lmul_pow } else { emul_pow };
+        let chunks: u8 = match data_mul_pow {
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => 1,
+        };
+        let uop_count = fields.wrapping_mul(chunks);
+        if uop_count == 0 || uop_count > 8 {
+            return (true, 1, 1, is_indexed);
+        }
+        (false, uop_count, chunks, is_indexed)
+    }
+
+    /// Build a spec-compliant `VecLsqUop` (Block §3.5(a), VectorLSQ §2 & §3.1 #1, Q-16(a), OPT-6).
+    pub fn build_vec_lsq_uop(
+        tag: crate::isa::pure::Tag,
+        is_load: bool,
+        nf_fields: u8,
+        mem_size_bytes: u8,
+        uop_idx: u8,
+        chunks_per_field: u8,
+        vtype: u64,
+        vl_csr: u64,
+        vstart_csr: u64,
+    ) -> crate::cl::lsq_v2::types::VecLsqUop {
+
+
+        let vlen: usize = VLEN;
+        let fields = if nf_fields == 0 { 1u8 } else { nf_fields };
+        let chunks = if chunks_per_field == 0 { 1u8 } else { chunks_per_field };
+
+        // Whole-register load/store (Q-16(a) decode override + VEC-1 EEW=64 guard).
+        if tag == crate::isa::pure::Tag::TagVlre || tag == crate::isa::pure::Tag::TagVsre {
+            let (vec_mode, eew, sew) = if is_load && mem_size_bytes == 8 {
+                (VEC_MODE_UNIT_STRIDE_WHOLE, 64u8, 64u8)
+            } else {
+                (VEC_MODE_UNIT_STRIDE, 8u8, 8u8)
+            };
+            let elems_per_reg = vlen.wrapping_div(eew as usize) as u16;
+            let vl_eff = elems_per_reg.wrapping_mul(fields as u16);
+            let vl_clamped = if (vl_eff as usize) > VLEN { VLEN as u16 } else { vl_eff };
+            let ns_ls_elem = crate::cl::lsq_v2::vector_lsq::pure::flow_num(vec_mode, eew, sew, is_load);
+            return VecLsqUop {
+                isvec: true,
+                ns_ls_elem,
+                vl: vl_clamped,
+                vstart: 0,
+                sew,
+                lmul_x8: fields.wrapping_mul(8),
+                eew,
+                idx_eew: 0,
+                nf: 0,
+                uop_idx,
+                field_idx: 0,
+                chunk_idx: uop_idx,
+                vec_mode,
+                ordered: false,
+                vma: false,
+                vta: false,
+                fof: false,
+                sext: false,
+                entry_id: 0,
+                dest_vec_reg: 0,
+            };
+        }
+
+        // Mask load/store (Q-16(a) override: UNIT_STRIDE, eew=8, sew=8, evl=ceil(vl/8)).
+        if tag == crate::isa::pure::Tag::TagVlm || tag == crate::isa::pure::Tag::TagVsm {
+            let evl = vl_csr.wrapping_add(7).wrapping_div(8);
+            let vl_clamped = if evl > vlen.wrapping_div(8) as u64 {
+                vlen.wrapping_div(8) as u16
+            } else {
+                evl as u16
+            };
+            let ns_ls_elem = crate::cl::lsq_v2::vector_lsq::pure::flow_num(VEC_MODE_UNIT_STRIDE, 8, 8, is_load);
+            return VecLsqUop {
+                isvec: true,
+                ns_ls_elem,
+                vl: vl_clamped,
+                vstart: 0,
+                sew: 8,
+                lmul_x8: 8,
+                eew: 8,
+                idx_eew: 0,
+                nf: 0,
+                uop_idx: 0,
+                field_idx: 0,
+                chunk_idx: 0,
+                vec_mode: VEC_MODE_UNIT_STRIDE,
+                ordered: false,
+                vma: false,
+                vta: false,
+                fof: false,
+                sext: false,
+                entry_id: 0,
+                dest_vec_reg: 0,
+            };
+        }
+
+        let sew: u8 = match vtype.wrapping_shr(3) & 0x7 {
+            0 => 8,
+            1 => 16,
+            2 => 32,
+            _ => 64,
+        };
+        let lmul_x8: u8 = match vtype & 0x7 {
+            0 => 8,
+            1 => 16,
+            2 => 32,
+            3 => 64,
+            5 => 1,
+            6 => 2,
+            7 => 4,
+            _ => 8,
+        };
+        let vta = (vtype.wrapping_shr(6) & 1) != 0;
+        let vma = (vtype.wrapping_shr(7) & 1) != 0;
+        let enc_eew: u8 = match mem_size_bytes {
+            1 => 8,
+            2 => 16,
+            4 => 32,
+            _ => 64,
+        };
+        let nf_enc = fields.saturating_sub(1);
+        let is_seg = nf_enc > 0;
+        let is_indexed = tag == crate::isa::pure::Tag::TagVluxseg
+            || tag == crate::isa::pure::Tag::TagVloxseg
+            || tag == crate::isa::pure::Tag::TagVsuxseg
+            || tag == crate::isa::pure::Tag::TagVsoxseg;
+        let is_strided = tag == crate::isa::pure::Tag::TagVlsseg
+            || tag == crate::isa::pure::Tag::TagVssseg;
+        let ordered = tag == crate::isa::pure::Tag::TagVloxseg
+            || tag == crate::isa::pure::Tag::TagVsoxseg;
+        let fof = tag == crate::isa::pure::Tag::TagVlsegff;
+
+        let vec_mode = if is_indexed {
+            if is_seg { VEC_MODE_SEGMENT_INDEXED } else { VEC_MODE_INDEXED }
+        } else if is_strided {
+            if is_seg { VEC_MODE_SEGMENT_STRIDED } else { VEC_MODE_STRIDED }
+        } else if is_seg {
+            VEC_MODE_SEGMENT
+        } else {
+            VEC_MODE_UNIT_STRIDE
+        };
+
+        let data_eew = if is_indexed { sew } else { enc_eew };
+        let idx_eew = if is_indexed { enc_eew } else { 0 };
+        let vl_clamped = if vl_csr > (VLEN as u64) {
+            VLEN as u16
+        } else {
+            vl_csr as u16
+        };
+        let vstart_clamped = if vstart_csr > (vl_clamped as u64) {
+            vl_clamped
+        } else {
+            vstart_csr as u16
+        };
+        let ns_ls_elem = crate::cl::lsq_v2::vector_lsq::pure::flow_num(vec_mode, data_eew, sew, is_load);
+        let field_idx = uop_idx.wrapping_div(chunks);
+        let chunk_idx = uop_idx.wrapping_rem(chunks);
+
+        VecLsqUop {
+            isvec: true,
+            ns_ls_elem,
+            vl: vl_clamped,
+            vstart: vstart_clamped,
+            sew,
+            lmul_x8,
+            eew: data_eew,
+            idx_eew,
+            nf: nf_enc,
+            uop_idx,
+            field_idx,
+            chunk_idx,
+            vec_mode,
+            ordered,
+            vma,
+            vta,
+            fof,
+            sext: false,
+            entry_id: 0,
+            dest_vec_reg: 0,
+        }
     }
 
     pub fn empty_dr_pop_resp<const W: usize>() -> DecodeRenamePopResp<W> {
@@ -1445,8 +1691,10 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 let mut cur_uop_idx = cur_uop_idx_init;
                 let mut cur_uop_count = cur_uop_count_init;
                 let mut cur_split_mode = cur_split_mode_init;
-                if !next_split_active[sel]
-                    && inst.fault == 0
+                let mut cur_vec_uop = crate::cl::lsq_v2::types::VEC_LSQ_UOP_EMPTY;
+                let mut cur_vec_chunks: u8 = 1;
+                let mut cur_vec_indexed = false;
+                if inst.fault == 0
                     && ((mach & 0x7F) == 0x07 || (mach & 0x7F) == 0x27)
                     && { let f3 = (mach >> 12) & 0x7; f3 == 0 || f3 == 5 || f3 == 6 || f3 == 7 }
                 {
@@ -1458,52 +1706,30 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             || dec_v.category == crate::isa::pure::Category::CatVecStore)
                         && self.csr_read.rdy()
                     {
-                        let n_regs: u8 = if dec_v.tag == crate::isa::pure::Tag::TagVlre
-                            || dec_v.tag == crate::isa::pure::Tag::TagVsre
-                        {
-                            if dec_v.nf == 2 || dec_v.nf == 4 || dec_v.nf == 8 {
-                                dec_v.nf
-                            } else {
-                                1
-                            }
-                        } else if dec_v.tag == crate::isa::pure::Tag::TagVlm
-                            || dec_v.tag == crate::isa::pure::Tag::TagVsm
-                        {
-                            1
-                        } else {
-                            let vt = self.csr_read.call((sel, 0xC21));
-                            let vill = (vt >> 63) & 1;
-                            let vlmul = vt & 0x7;
-                            let vsew = (vt >> 3) & 0x7;
-                            let lmul_pow: i32 = match vlmul {
-                                0 => 0, 1 => 1, 2 => 2, 3 => 3,
-                                5 => -3, 6 => -2, 7 => -1, _ => 0,
-                            };
-                            let sew_pow_b: i32 = vsew as i32;
-                            let is_idx = dec_v.tag == crate::isa::pure::Tag::TagVluxseg
-                                || dec_v.tag == crate::isa::pure::Tag::TagVloxseg
-                                || dec_v.tag == crate::isa::pure::Tag::TagVsuxseg
-                                || dec_v.tag == crate::isa::pure::Tag::TagVsoxseg;
-                            let emul_pow: i32 = if is_idx {
-                                lmul_pow
-                            } else {
-                                let eew_pow: i32 = match dec_v.mem_size {
-                                    1 => 0, 2 => 1, 4 => 2, _ => 3,
-                                };
-                                lmul_pow + eew_pow - sew_pow_b
-                            };
-                            if vill == 0 {
-                                match emul_pow {
-                                    1 => 2, 2 => 4, 3 => 8, _ => 1,
-                                }
-                            } else {
-                                1
-                            }
-                        };
-                        if n_regs > 1 {
+                        let vt = self.csr_read.call((sel, 0xC21));
+                        let vl_csr = self.csr_read.call((sel, 0xC20));
+                        let vstart_csr = self.csr_read.call((sel, 0x008));
+                        let (illegal, n_uops, chunks, is_idx) =
+                            pure::vec_lsu_split_plan(dec_v.tag, dec_v.nf, dec_v.mem_size, vt);
+                        cur_vec_chunks = chunks;
+                        cur_vec_indexed = is_idx;
+                        if !next_split_active[sel] && !illegal && n_uops > 1 {
                             cur_uop_idx = 0;
-                            cur_uop_count = n_regs;
-                            cur_split_mode = 0;
+                            cur_uop_count = n_uops;
+                            cur_split_mode = if is_idx { 11 } else { 0 };
+                        }
+                        if !illegal {
+                            cur_vec_uop = pure::build_vec_lsq_uop(
+                                dec_v.tag,
+                                dec_v.category == crate::isa::pure::Category::CatVecLoad,
+                                dec_v.nf,
+                                dec_v.mem_size,
+                                cur_uop_idx,
+                                chunks,
+                                vt,
+                                vl_csr,
+                                vstart_csr,
+                            );
                         }
                     }
                 } else if !next_split_active[sel] && inst.fault == 0 && (mach & 0x7F) == 0x57 {
@@ -1718,6 +1944,8 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 dr_inst.seqnum = dr_inst.seqnum.wrapping_add(next_uop_seq_offset[sel]);
                 dr_inst.uop_idx = cur_uop_idx;
                 dr_inst.is_last_uop = is_last;
+                dr_inst.vec_uop = cur_vec_uop;
+                dr_inst.vec_uop_count = cur_uop_count;
                 if !is_last {
                     dr_inst.serialize_after = false;
                 }
@@ -1747,6 +1975,9 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                                 if si == 0 { 0 } else { k }
                             } else if cur_split_mode == 9 {
                                 0
+                            } else if cur_split_mode == 11 && cur_vec_indexed && si == 1 {
+                                let ch = if cur_vec_chunks == 0 { 1usize } else { cur_vec_chunks as usize };
+                                k.wrapping_rem(ch)
                             } else {
                                 k
                             };

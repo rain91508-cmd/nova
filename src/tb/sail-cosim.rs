@@ -502,6 +502,31 @@ pub fn drain_cl_store_events(
     }
     for req in &ag.st_st_reqs[..len] {
         let pa = norm_pa(req.phys_addr);
+        if req.use_bank_map && req.cbo_type == 0 && pa != exit_norm {
+            let line_pa = pa & !63u64;
+            let mut lanes: Vec<(usize, u8)> = Vec::with_capacity(16);
+            for n in 0..16usize {
+                if req.bank_map[n].present {
+                    let off = n + 16 * (req.bank_map[n].bankaddr as usize);
+                    if off < 64 {
+                        lanes.push((off, req.beat_data[n]));
+                    }
+                }
+            }
+            lanes.sort_by_key(|&(off, _)| off);
+            for (off, byte) in lanes {
+                let seq = *next_store_seq;
+                *next_store_seq += 1;
+                out.push(CLStoreEvent {
+                    seq,
+                    pa_norm: line_pa.wrapping_add(off as u64),
+                    size: 1,
+                    data: byte as u64,
+                    kind: CLStoreKind::Store,
+                });
+            }
+            continue;
+        }
         let (kind, pa_out, size, data) = if pa == exit_norm {
             (CLStoreKind::Exit, pa, req.size as usize, req.data)
         } else if req.cbo_type == 4 {
@@ -1687,6 +1712,38 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 self.cl_lane_pos += 1;
                 self.lanes_matched += 1;
                 continue;
+            }
+            // Coalesced vector store beats (e.g. indexed vsuxei/vsoxei on one cache line)
+            // write all present lanes simultaneously in one D-Cache beat, so intra-instruction
+            // byte order can differ from Sail's element-index emission order.
+            let mut sn_end = sk + 1;
+            while sn_end < self.sail_lanes.len() && self.sail_lanes[sn_end].commit_idx == a.commit_idx {
+                sn_end += 1;
+            }
+            let n = sn_end - sk;
+            if n > 1 {
+                if ck + n > self.cl_lanes.len() {
+                    if !strict {
+                        break;
+                    }
+                } else {
+                    let mut s_set: Vec<(u64, u8)> = self.sail_lanes[sk..sk + n]
+                        .iter()
+                        .map(|l| (l.pa, l.byte))
+                        .collect();
+                    let mut c_set: Vec<(u64, u8)> = self.cl_lanes[ck..ck + n]
+                        .iter()
+                        .map(|l| (l.pa, l.byte))
+                        .collect();
+                    s_set.sort_unstable();
+                    c_set.sort_unstable();
+                    if s_set == c_set {
+                        self.sail_lane_pos += n;
+                        self.cl_lane_pos += n;
+                        self.lanes_matched += n;
+                        continue;
+                    }
+                }
             }
             if tail_matches(&self.sail_lanes, sk + 1, &self.cl_lanes, ck, 16) {
                 let txt = format!("pa={:#x} byte={:#04x}", a.pa, a.byte);

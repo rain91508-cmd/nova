@@ -930,6 +930,16 @@ impl O3CoreBareMetalTb {
                 self.mem_write(block_addr, sz, 0);
             } else if req.cbo_type >= 1 && req.cbo_type <= 3 {
                 // CBO.INVAL/CLEAN/FLUSH: cache-hint no-op.
+            } else if req.use_bank_map {
+                let line_pa = pa & !63u64;
+                for n in 0..16usize {
+                    if req.bank_map[n].present {
+                        let off = n + 16 * (req.bank_map[n].bankaddr as usize);
+                        if off < 64 {
+                            self.mem_write(line_pa.wrapping_add(off as u64), 1, req.beat_data[n] as u64);
+                        }
+                    }
+                }
             } else {
                 self.mem_write(pa, req.size as usize, req.data);
             }
@@ -948,7 +958,21 @@ impl O3CoreBareMetalTb {
         // 3d. D-Cache loads AFTER stores.
         for req in &ld_reqs[..ld_len] {
             let pa = Self::norm_addr(req.paddr);
-            let data = self.mem_read(pa, req.size as usize);
+            let (data, beat_data) = if req.use_bank_map {
+                let line_pa = pa & !63u64;
+                let mut beat = DCACHE_BEAT_ZERO;
+                for n in 0..16usize {
+                    if req.bank_map[n].present {
+                        let off = n + 16 * (req.bank_map[n].bankaddr as usize);
+                        if off < 64 {
+                            beat[n] = self.mem_read(line_pa.wrapping_add(off as u64), 1) as u8;
+                        }
+                    }
+                }
+                (0u64, beat)
+            } else {
+                (self.mem_read(pa, req.size as usize), DCACHE_BEAT_ZERO)
+            };
             self.ld_resp_q.push_back((
                 LoadDCacheResp {
                     idx: req.idx,
@@ -956,7 +980,7 @@ impl O3CoreBareMetalTb {
                     data,
                     fault: 0,
                     cflow_hint: req.cflow_hint,
-                    beat_data: DCACHE_BEAT_ZERO,
+                    beat_data,
                     exok: req.excl,
                 },
                 mem_ready,

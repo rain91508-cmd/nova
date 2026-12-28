@@ -34,6 +34,10 @@ pub struct CoalescedCflow {
     pub bank_map: [BankByteEntry; VLENB],
     /// Destination/source byte mask in the VLENB register (one bit per byte).
     pub reg_byte_mask: u16,
+    /// For each active reg byte `rb` in `reg_byte_mask`, source bank `0..VLENB` in the cflow beat.
+    pub reg_to_bank: [u8; VLENB],
+    /// For each present bank `bk` in `bank_map`, source reg byte `0..VLENB` for vector stores.
+    pub bank_to_reg: [u8; VLENB],
     /// Element indices mapped into this cflow (ascending, for PSQ `elem_set`).
     pub elem_set: [u8; MAX_FLOW_NUM],
     pub elem_count: u8,
@@ -46,6 +50,8 @@ pub const COALESCED_CFLOW_EMPTY: CoalescedCflow = CoalescedCflow {
     line_vaddr: 0,
     bank_map: [BANK_BYTE_EMPTY; VLENB],
     reg_byte_mask: 0,
+    reg_to_bank: [0; VLENB],
+    bank_to_reg: [0; VLENB],
     elem_set: [0; MAX_FLOW_NUM],
     elem_count: 0,
     misaligned: false,
@@ -423,7 +429,7 @@ pub mod pure {
 
         let mut step = 0usize;
         while step < fcnt {
-            let e = if ordered { fcnt - 1 - step } else { step };
+            let e = step;
             let global_e = chunk_base + e;
             let active = global_e >= (vstart as usize)
                 && global_e < (vl as usize)
@@ -504,9 +510,11 @@ pub mod pure {
                             present: true,
                             bankaddr,
                         };
-                        let reg_byte = e * sew_bytes + b;
+                        let reg_byte = e.wrapping_mul(sew_bytes).wrapping_add(b);
                         if reg_byte < VLENB {
                             plan.cflows[target].reg_byte_mask |= 1u16.wrapping_shl(reg_byte as u32);
+                            plan.cflows[target].reg_to_bank[reg_byte] = bank as u8;
+                            plan.cflows[target].bank_to_reg[bank] = reg_byte as u8;
                         }
                         b += 1;
                     }
@@ -564,6 +572,7 @@ pub struct LoadPassLatch {
     pub mb_index: u16,
     pub mb_valid: bool,
     pub vec_reg_byte_mask: u16,
+    pub vec_reg_to_bank: [u8; VLENB],
     pub cluster_id: usize,
     pub iq_local_id: usize,
     pub committed: bool,
@@ -591,6 +600,7 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     mb_index: 0,
     mb_valid: false,
     vec_reg_byte_mask: 0,
+    vec_reg_to_bank: [0; VLENB],
     cluster_id: 0,
     iq_local_id: 0,
     committed: false,
@@ -727,6 +737,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn kill_cflow(&mut self, req: LrqKillCflowReq<32>) {
         self.pending_kill.set(req);
+    }
+
+    #[callee]
+    pub fn vec_busy(&self) -> bool {
+        self.vec_active.valid && self.vec_cursor < self.vec_plan.count
     }
 
     #[callee]
@@ -971,7 +986,20 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                     p.uop.size,
                                     p.uop.is_signed,
                                 );
-                                out.vec_beat_data = beat_data;
+                                if p.uop.isvec {
+                                    let mut vec_data = [0u8; VLENB];
+                                    let mut rb = 0usize;
+                                    while rb < VLENB {
+                                        if (p.vec_reg_byte_mask.wrapping_shr(rb as u32) & 1) != 0 {
+                                            let bk = (p.vec_reg_to_bank[rb] as usize) & (VLENB - 1);
+                                            vec_data[rb] = beat_data[bk];
+                                        }
+                                        rb = rb.wrapping_add(1);
+                                    }
+                                    out.vec_beat_data = vec_data;
+                                } else {
+                                    out.vec_beat_data = beat_data;
+                                }
                                 if p.uop.is_lr && is_cacheable {
                                     out.fire_set_reservation = true;
                                     out.rsv_paddr = p.line_paddr;
@@ -1155,6 +1183,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
         let mut sc_used = 0usize;
         let mut inst = 0usize;
         while inst < LOAD_PORTS {
+            if self.s0_l[inst].valid {
+                inst += 1;
+                continue;
+            }
             let has_reissue = reissues[inst].valid;
             let has_vec = inst == 0 && self.vec_active.valid && self.vec_cursor < self.vec_plan.count;
             let has_scalar = sc_used < sc_len;
@@ -1223,6 +1255,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     mb_index: v.mb_index,
                     mb_valid: true,
                     vec_reg_byte_mask: cf.reg_byte_mask,
+                    vec_reg_to_bank: cf.reg_to_bank,
                     cluster_id: v.cluster_id,
                     iq_local_id: v.iq_local_id,
                     fault: flt,

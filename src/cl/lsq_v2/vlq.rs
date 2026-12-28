@@ -179,7 +179,7 @@ pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
     #[pending]
     pending_amo_rel: PendingBatch<VlqEntryRef, 4>,
     #[pending]
-    pending_free_edge: PendingBatch<VlqEntryRef, 16>,
+    pending_free_edge: PendingBatch<VlqEntryRef, 160>,
     #[pending]
     pending_retire: Pending<VlqRetirePosReq>,
     #[pending]

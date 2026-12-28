@@ -49,6 +49,12 @@ pub struct FUPipelineSlot {
     pub uop_type: MemUopType,
     pub vec_is_lsu: bool,
     pub vec_payload: VecLsuPayload,
+    pub vec_base_vaddr: u64,
+    pub vec_stride: i64,
+    pub vec_idx_operand: u128,
+    pub vec_vma_mask: u16,
+    pub vec_bytes: [u8; 16],
+    pub vec_priv_mode: u8,
 }
 
 pub const FU_PIPELINE_SLOT_EMPTY: FUPipelineSlot = FUPipelineSlot {
@@ -56,6 +62,12 @@ pub const FU_PIPELINE_SLOT_EMPTY: FUPipelineSlot = FUPipelineSlot {
     uop_type: MemUopType::None,
     vec_is_lsu: false,
     vec_payload: VEC_LSU_PAYLOAD_EMPTY,
+    vec_base_vaddr: 0,
+    vec_stride: 0,
+    vec_idx_operand: 0,
+    vec_vma_mask: 0xFFFF,
+    vec_bytes: [0u8; 16],
+    vec_priv_mode: 3,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -84,6 +96,30 @@ pub mod pure {
 
     pub fn op_bit(op: FUOpClass) -> u32 {
         1u32.wrapping_shl(op as u32)
+    }
+
+    pub fn u128_to_le_bytes_16(v: u128) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            out[i] = (v.wrapping_shr((i.wrapping_mul(8)) as u32) & 0xFF) as u8;
+            i = i.wrapping_add(1);
+        }
+        out
+    }
+
+    pub fn slice_vma_mask(mask_128: u128, vm: bool, sew: u8, chunk_idx: u8) -> u16 {
+        if vm {
+            return 0xFFFF;
+        }
+        let s = if sew >= 8 { sew as usize } else { 8usize };
+        let elems = 128usize.wrapping_div(s);
+        let shift = (chunk_idx as usize).wrapping_mul(elems);
+        if shift < 128 {
+            (mask_128.wrapping_shr(shift as u32) & 0xFFFF) as u16
+        } else {
+            0u16
+        }
     }
 
     pub fn is_mem_skip(uop: MemUopType) -> bool {
@@ -1066,7 +1102,18 @@ pub mod pure {
                                 slot.vec_payload.elem_size = eff.elem_size;
                                 slot.vec_payload.old_vd = eff.old_vd;
                                 slot.vec_payload.active_mask = (eff.mask & 0xFFFF) as u16;
-                                eff_addr = eff.addrs[0];
+                                slot.vec_base_vaddr = base_addr;
+                                slot.vec_stride = stride_val as i64;
+                                slot.vec_idx_operand = index_128;
+                                slot.vec_vma_mask = slice_vma_mask(
+                                    mask_128,
+                                    dec.vm,
+                                    inst.vec_uop.sew,
+                                    inst.vec_uop.chunk_idx,
+                                );
+                                slot.vec_bytes = u128_to_le_bytes_16(old_vd_128);
+                                slot.vec_priv_mode = inst.priv_mode;
+                                eff_addr = base_addr;
                             }
                             Err(f) => {
                                 fault_detect = true;
@@ -1114,7 +1161,18 @@ pub mod pure {
                                 slot.vec_payload.store_data = eff.data;
                                 slot.vec_payload.count = (eff.count as usize).min(16);
                                 slot.vec_payload.elem_size = eff.elem_size;
-                                eff_addr = eff.addrs[0];
+                                slot.vec_base_vaddr = base_addr;
+                                slot.vec_stride = stride_val as i64;
+                                slot.vec_idx_operand = index_128;
+                                slot.vec_vma_mask = slice_vma_mask(
+                                    mask_128,
+                                    dec.vm,
+                                    inst.vec_uop.sew,
+                                    inst.vec_uop.chunk_idx,
+                                );
+                                slot.vec_bytes = u128_to_le_bytes_16(data_128);
+                                slot.vec_priv_mode = inst.priv_mode;
+                                eff_addr = base_addr;
                             }
                             Err(f) => {
                                 fault_detect = true;
@@ -1821,6 +1879,12 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                                             squashed: false,
                                             cluster_id: b.wbinfo.cluster_id,
                                             iq_local_id: b.wbinfo.iq_local_id,
+                                            base_vaddr: slot.vec_base_vaddr,
+                                            stride: slot.vec_stride,
+                                            idx_operand: slot.vec_idx_operand,
+                                            vma_mask: slot.vec_vma_mask,
+                                            old_vd: slot.vec_bytes,
+                                            priv_mode: slot.vec_priv_mode,
                                         });
                                     } else {
                                         self.fu_complete_lsq_load.call(LSQExecLoadReq {
@@ -1845,6 +1909,14 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                                             payload: slot.vec_payload,
                                             tid: b.tid,
                                             squashed: false,
+                                            cluster_id: b.wbinfo.cluster_id,
+                                            iq_local_id: b.wbinfo.iq_local_id,
+                                            base_vaddr: slot.vec_base_vaddr,
+                                            stride: slot.vec_stride,
+                                            idx_operand: slot.vec_idx_operand,
+                                            vma_mask: slot.vec_vma_mask,
+                                            vec_value: slot.vec_bytes,
+                                            priv_mode: slot.vec_priv_mode,
                                         });
                                     } else {
                                         self.fu_complete_lsq_store.call(LSQExecStoreReq {

@@ -157,6 +157,8 @@ pub mod pure {
         inst.is_floating = rec.is_floating;
         inst.uop_idx = rec.uop_idx;
         inst.is_last_uop = rec.is_last_uop;
+        inst.vec_uop = rec.vec_uop;
+        inst.vec_uop_count = rec.vec_uop_count;
         inst.is_lr = rec.is_lr;
         inst.is_non_speculative = rec.is_non_speculative;
         inst.is_release = rec.is_release;
@@ -452,6 +454,9 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             dest_phys_reg: dest_phys,
                             dest_valid,
                             amo_op: rec.amo_op,
+                            vec_uop: rec.vec_uop,
+                            cluster_id: cid,
+                            iq_local_id: 0,
                         });
                         sq_idx_opt = Some(sidx);
                         iq_req.sq_idx = Some(sidx);
@@ -476,6 +481,9 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             dest_phys_reg: 0,
                             dest_valid: false,
                             amo_op: 0,
+                            vec_uop: crate::cl::lsq_v2::types::VEC_LSQ_UOP_EMPTY,
+                            cluster_id: cid,
+                            iq_local_id: 0,
                         });
                         sq_idx_opt = Some(sidx);
                         iq_req.sq_idx = Some(sidx);
@@ -508,6 +516,9 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                 dest_phys_reg: 0,
                                 dest_valid: false,
                                 amo_op: 0,
+                                vec_uop: crate::cl::lsq_v2::types::VEC_LSQ_UOP_EMPTY,
+                                cluster_id: cid,
+                                iq_local_id: 0,
                             });
                             load_sq_idx = Some(ps);
                         }
@@ -528,6 +539,14 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             is_acquire: rec.is_acquire,
                             sq_idx: load_sq_idx,
                             force_virt: rec.force_virt,
+                            vec_uop: {
+                                let mut vu = rec.vec_uop;
+                                vu.dest_vec_reg = dest_phys;
+                                vu
+                            },
+                            sib_total: rec.vec_uop_count,
+                            cluster_id: cid,
+                            iq_local_id: 0,
                         });
                         iq_req.lq_idx = Some(lidx);
                     }

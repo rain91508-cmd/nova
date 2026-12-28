@@ -374,3 +374,30 @@ fn test_capacity_sre_lazy_squash_seed_and_trace() {
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
 }
+
+
+#[test]
+fn test_mem_iq_preserves_vec_mb_index_and_fs_idx_to_issue() {
+    let mut h = Harness::<8, 24>::new(None);
+    let mut req = mk_mem_req(1, true, false, false, true, false);
+    req.inst.category = InstCategory::VecLsuUnitStrideLoad;
+    req.lq_idx = Some(3);
+    req.mb_index = Some(5);
+    req.fs_idx = Some(2);
+    let mut b = IQ_DISPATCH_BATCH_REQ_EMPTY;
+    b.count = 1;
+    b.reqs[0] = req;
+    let d = h.dispatch.clone();
+    let mut resp_cnt = 0usize;
+    h.sim.tick_with(|| {
+        resp_cnt = d.call(b).count;
+    });
+    assert_eq!(resp_cnt, 1);
+    h.sim.tick();
+    let issued = h.issued();
+    assert_eq!(issued.len(), 1);
+    let iss = issued[0];
+    assert_eq!(iss.lq_idx, Some(3));
+    assert_eq!(iss.mb_index, Some(5));
+    assert_eq!(iss.fs_idx, Some(2));
+}

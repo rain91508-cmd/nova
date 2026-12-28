@@ -179,6 +179,24 @@ pub struct AmoOldValueReq {
     pub size: u8,
 }
 
+/// Zero-participation vector store completion event (StoreUnit §3.1a, VectorLSQ §3.3 #3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ZeroPartEvent {
+    pub valid: bool,
+    pub tid: usize,
+    pub uop_id: UopId,
+    pub vsq_pos: u64,
+    pub ns_ls_elem: u8,
+}
+
+pub const ZERO_PART_EVENT_EMPTY: ZeroPartEvent = ZeroPartEvent {
+    valid: false,
+    tid: 0,
+    uop_id: UopId { entry_id: 0, uop_idx: 0 },
+    vsq_pos: 0,
+    ns_ls_elem: 0,
+};
+
 /// Per-thread LL/SC reservation state (StoreUnit §2, §3.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct ReservationState {
@@ -233,6 +251,7 @@ pub struct StaPassLatch {
     pub is_last_cflow: bool,
     pub vaddr: u64,
     pub bank_map: [BankByteEntry; VLENB],
+    pub bank_to_reg: [u8; VLENB],
     pub elem_set: [u8; MAX_FLOW_NUM],
     pub size: u8,
     pub cbo_class: u8,
@@ -259,6 +278,7 @@ pub const STA_PASS_LATCH_EMPTY: StaPassLatch = StaPassLatch {
     is_last_cflow: false,
     vaddr: 0,
     bank_map: [BANK_BYTE_EMPTY; VLENB],
+    bank_to_reg: [0; VLENB],
     elem_set: [0; MAX_FLOW_NUM],
     size: 0,
     cbo_class: CBO_NONE,
@@ -419,6 +439,8 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     pub zero_part_fired: bool,
     #[state(default = UopId { entry_id: 0, uop_idx: 0 })]
     pub zero_part_uop_id: UopId,
+    #[state(default = ZERO_PART_EVENT_EMPTY)]
+    pub zero_part_event: ZeroPartEvent,
 
     // Folded VStd pooled table (VStdEntries = 8).
     #[state(default = [VSTD_RECORD_EMPTY; VSTD_CAP])]
@@ -551,14 +573,43 @@ impl<const NT: usize> StoreUnitCL<NT> {
     }
 
     #[callee]
+    pub fn vec_busy(&self) -> bool {
+        self.vec_active.valid && self.vec_cursor < self.vec_plan.count
+    }
+
+    #[callee]
     pub fn read_sta_s1(&self, lane: usize) -> StaPassLatch {
         assert!(lane < STA_LANES, "StoreUnit::read_sta_s1 lane OOB");
         self.sta_s1[lane]
     }
 
+    #[callee]
+    pub fn read_zero_part(&self) -> ZeroPartEvent {
+        self.zero_part_event
+    }
+
+    #[callee]
+    pub fn read_vstd_for_uop(&self, key: (usize, u32, u8)) -> (bool, [u8; VLENB]) {
+        let (tid, vsq_id, uop_idx) = key;
+        let mut i = 0usize;
+        while i < VSTD_CAP {
+            let r = self.vstd[i];
+            if r.valid
+                && r.tid == tid
+                && r.uop_id.entry_id == vsq_id
+                && r.uop_id.uop_idx == uop_idx
+            {
+                return (true, r.vs_value);
+            }
+            i = i.wrapping_add(1);
+        }
+        (false, [0u8; VLENB])
+    }
+
     #[commit]
     pub fn commit_state(&mut self) {
         self.zero_part_fired = false;
+        self.zero_part_event = ZERO_PART_EVENT_EMPTY;
         self.amo_res_valid = false;
 
         // 1. Reservation updates: set_reservation (age-guarded) -> squash clear -> snoop clear (wins!) -> explicit clear.
@@ -584,6 +635,17 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 };
                 if killed {
                     self.state_rsv[sq.tid] = RESERVATION_EMPTY;
+                }
+            }
+            if self.vec_active.valid && self.vec_active.tid == sq.tid {
+                let killed = if sq.include_inst {
+                    types::pure::is_not_before(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                } else {
+                    types::pure::is_after(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                };
+                if killed {
+                    self.vec_active = VEC_EXEC_STORE_EMPTY;
+                    self.vec_cursor = 0;
                 }
             }
         }
@@ -612,9 +674,24 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 pure::compute_amo_rmw(ao.amo_op, ao.old_data, ao.rs2_data, ao.size);
         }
 
-        // 3. Advance STA s0 -> s1.
+        // 3. Advance STA s0 -> s1 (reclaim VStd record after final vector cflow leaves sta_s1, §3.5 #2).
         let mut l = 0;
         while l < STA_LANES {
+            let prev = self.sta_s1[l];
+            if prev.valid && prev.is_vec && prev.is_last_cflow {
+                let mut vi = 0usize;
+                while vi < VSTD_CAP {
+                    let r = self.vstd[vi];
+                    if r.valid
+                        && r.tid == prev.tid
+                        && r.uop_id.entry_id == prev.vsq_id
+                        && r.uop_id.uop_idx == prev.uop_idx
+                    {
+                        self.vstd[vi] = VSTD_RECORD_EMPTY;
+                    }
+                    vi = vi.wrapping_add(1);
+                }
+            }
             self.sta_s1[l] = self.sta_s0[l];
             self.sta_s0[l] = STA_PASS_LATCH_EMPTY;
             l += 1;
@@ -641,11 +718,31 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 );
                 if plan.count == 0 {
                     // Zero-participation store uop: vacuous completion at s0a (§3.1a).
-                    self.zero_part_fired = true;
-                    self.zero_part_uop_id = UopId {
+                    let uid = UopId {
                         entry_id: vreq.vsq_id,
                         uop_idx: vreq.uop_idx,
                     };
+                    self.zero_part_fired = true;
+                    self.zero_part_uop_id = uid;
+                    self.zero_part_event = ZeroPartEvent {
+                        valid: true,
+                        tid: vreq.tid,
+                        uop_id: uid,
+                        vsq_pos: vreq.vsq_pos,
+                        ns_ls_elem: vreq.ns_ls_elem,
+                    };
+                    let mut vi = 0usize;
+                    while vi < VSTD_CAP {
+                        let r = self.vstd[vi];
+                        if r.valid
+                            && r.tid == vreq.tid
+                            && r.uop_id.entry_id == vreq.vsq_id
+                            && r.uop_id.uop_idx == vreq.uop_idx
+                        {
+                            self.vstd[vi] = VSTD_RECORD_EMPTY;
+                        }
+                        vi = vi.wrapping_add(1);
+                    }
                 } else {
                     self.vec_plan = plan;
                     self.vec_active = vreq;
@@ -687,6 +784,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 is_last_cflow: is_last,
                 vaddr: cf.line_vaddr,
                 bank_map: cf.bank_map,
+                bank_to_reg: cf.bank_to_reg,
                 elem_set: cf.elem_set,
                 size: v.eew / 8,
                 cbo_class: CBO_NONE,
@@ -745,6 +843,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_last_cflow: true,
                         vaddr: sr.vaddr,
                         bank_map: [BANK_BYTE_EMPTY; VLENB],
+                        bank_to_reg: [0; VLENB],
                         elem_set: [0; MAX_FLOW_NUM],
                         size: sr.size,
                         cbo_class: sr.cbo_class,
@@ -785,6 +884,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_last_cflow: false,
                         vaddr: hi_vaddr,
                         bank_map: bm_hi,
+                        bank_to_reg: [0; VLENB],
                         elem_set: [0; MAX_FLOW_NUM],
                         size: hi_bytes as u8,
                         cbo_class: sr.cbo_class,
@@ -810,6 +910,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_last_cflow: true,
                         vaddr: sr.vaddr,
                         bank_map: bm_lo,
+                        bank_to_reg: [0; VLENB],
                         elem_set: [0; MAX_FLOW_NUM],
                         size: lo_bytes as u8,
                         cbo_class: sr.cbo_class,
@@ -837,6 +938,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_last_cflow: true,
                         vaddr: sr.vaddr,
                         bank_map: bm,
+                        bank_to_reg: [0; VLENB],
                         elem_set: [0; MAX_FLOW_NUM],
                         size: sr.size,
                         cbo_class: sr.cbo_class,
@@ -863,13 +965,29 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 continue;
             }
             if sd.is_vec {
-                // Allocate VStd record (§3.5 #1).
+                // Skip allocating VStd if this uop already completed vacuously (zero-participation).
+                if self.zero_part_fired
+                    && self.zero_part_event.tid == sd.tid
+                    && self.zero_part_event.uop_id.entry_id == sd.vsq_id
+                    && self.zero_part_event.uop_id.uop_idx == sd.uop_idx
+                {
+                    continue;
+                }
+                // Allocate or overwrite VStd record (§3.5 #1).
                 let mut free_i = VSTD_CAP;
                 let mut i = 0;
                 while i < VSTD_CAP {
-                    if !self.vstd[i].valid {
+                    let r = self.vstd[i];
+                    if r.valid
+                        && r.tid == sd.tid
+                        && r.uop_id.entry_id == sd.vsq_id
+                        && r.uop_id.uop_idx == sd.uop_idx
+                    {
                         free_i = i;
                         break;
+                    }
+                    if !r.valid && free_i == VSTD_CAP {
+                        free_i = i;
                     }
                     i += 1;
                 }

@@ -2,7 +2,7 @@
 //! `instr_fault_state` first-fault tracking, vacuous/vstart-resume completion,
 //! and `state_completion_q` arbitration (`docs/spec/block/LSQv2_MergeBuffer_SubBlock_Spec.md`).
 
-use crate::cl::lsq_v2::config::{LOAD_PORTS, UOP_NUM_MAX, VLEN, VLENB, VLOAD_PORTS};
+use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, UOP_NUM_MAX, VLEN, VLENB, VLOAD_PORTS};
 use crate::cl::lsq_v2::types;
 use crate::cl::types::{FaultInfo, FAULT_NONE};
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
@@ -166,6 +166,12 @@ pub struct MbAllocSlotReq {
     pub lq_pos: u64,
     pub fs_idx: u32,
     pub sib_total: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct PendingMbAlloc {
+    pub slot_idx: usize,
+    pub req: MbAllocSlotReq,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -419,29 +425,10 @@ pub mod pure {
         }
         let vstart = slot.vstart as usize;
 
-        let mut out = slot.old_vd;
-        let mut i = 0usize;
-        while i < elems {
-            let e = chunk_base + i;
-            let fill_ones = if e < vstart {
-                false
-            } else if e >= eff_lim {
-                slot.vta
-            } else if (slot.mask_bits.wrapping_shr(i as u32) & 1) == 0 {
-                slot.vma
-            } else {
-                slot.vta
-            };
-            if fill_ones {
-                let mut b = 0usize;
-                while b < sew_bytes {
-                    out[i * sew_bytes + b] = 0xFF;
-                    b += 1;
-                }
-            }
-            i += 1;
-        }
-        out
+        // RVV 1.0 permits agnostic (vta/vma) elements to remain undisturbed (old_vd);
+        // matching upstream RISC-V Sail and Nova's Sail-generated vector ALU.
+        let _ = (sew_bytes, elems, chunk_base, eff_lim, vstart);
+        slot.old_vd
     }
 
     /// Find minimum participating global element in this chunk, or `MB_E_FIRST_NONE`.
@@ -502,7 +489,7 @@ pub struct MergeBufferCL<
 
     // Layer-1 buffered inputs.
     #[pending]
-    pending_alloc: Pending<MbAllocSlotReq>,
+    pending_alloc: PendingBatch<PendingMbAlloc, LOAD_INSERT_PORTS>,
     #[pending]
     pending_ctx: Pending<MbExecContextReq>,
     #[pending]
@@ -540,9 +527,18 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
         let mut i = 0;
         while i < MB_SZ {
             if !self.slots[i].valid && !self.slots[i].marked_dead {
-                return Some(i);
+                let mut claimed = false;
+                for pa in self.pending_alloc.iter() {
+                    if pa.slot_idx == i {
+                        claimed = true;
+                        break;
+                    }
+                }
+                if !claimed {
+                    return Some(i);
+                }
             }
-            i += 1;
+            i = i.wrapping_add(1);
         }
         None
     }
@@ -551,9 +547,18 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
         let mut i = 0;
         while i < VLQ_SZ {
             if !self.instr_fault_state[i].valid {
-                return Some(i);
+                let mut claimed = false;
+                for pa in self.pending_alloc.iter() {
+                    if pa.req.uop_idx == 0 && (pa.req.fs_idx as usize) == i {
+                        claimed = true;
+                        break;
+                    }
+                }
+                if !claimed {
+                    return Some(i);
+                }
             }
-            i += 1;
+            i = i.wrapping_add(1);
         }
         None
     }
@@ -563,6 +568,13 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
     #[callee]
     pub fn alloc_slot(&mut self, req: MbAllocSlotReq) -> MbAllocSlotResp {
         assert!(req.tid < NT, "MergeBuffer::alloc_slot tid out of range");
+        if self.pending_alloc.len() >= LOAD_INSERT_PORTS {
+            return MbAllocSlotResp {
+                ok: false,
+                mb_index: MB_IDX_NONE,
+                fs_idx: MB_FS_IDX_NONE,
+            };
+        }
         let slot_idx = match self.find_free_slot() {
             Some(i) => i,
             None => {
@@ -594,7 +606,10 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
 
         let mut latched = req;
         latched.fs_idx = fs_idx;
-        self.pending_alloc.set(latched);
+        self.pending_alloc.push(PendingMbAlloc {
+            slot_idx,
+            req: latched,
+        });
 
         MbAllocSlotResp {
             ok: true,
@@ -895,11 +910,7 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                     if !fault_drop {
                         let trunc_tail = instr_vn != MB_VL_NEW_NONE && (e as u16) >= instr_vn;
                         if trunc_tail {
-                            out_data[b] = if self.slots[idx].vta {
-                                0xFF
-                            } else {
-                                self.slots[idx].old_vd[b]
-                            };
+                            out_data[b] = self.slots[idx].old_vd[b];
                         } else {
                             out_data[b] = bt.data[b];
                         }
@@ -1186,8 +1197,9 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
         }
 
         // 9. Apply pending_alloc (slot + instr_fault_state birth, §1.1, §2).
-        if let Some(al) = self.pending_alloc.try_consume() {
-            let slot_idx = self.find_free_slot().expect("MergeBuffer: slot vanished");
+        for pa in self.pending_alloc.drain() {
+            let slot_idx = pa.slot_idx;
+            let al = pa.req;
             let fs_i = al.fs_idx as usize;
             if al.uop_idx == 0 {
                 self.instr_fault_state[fs_i] = InstrFaultState {
@@ -1201,7 +1213,8 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                     sib_dispatched: 1,
                 };
             } else if fs_i < VLQ_SZ && self.instr_fault_state[fs_i].valid {
-                self.instr_fault_state[fs_i].sib_dispatched += 1;
+                self.instr_fault_state[fs_i].sib_dispatched =
+                    self.instr_fault_state[fs_i].sib_dispatched.wrapping_add(1);
             }
             self.slots[slot_idx] = MbSlot {
                 valid: true,

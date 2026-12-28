@@ -1,0 +1,88 @@
+---
+kind: deviation-record
+date: 2026-12-27
+topic: lsqv2-vector-lsu-cutover
+branch: feat/lsqv2-vector-lsu-cutover
+parent-plan: docs/plans/2026-12-27-lsqv2-vector-lsu-cutover-plan.md
+blocks:
+  - LSQv2_MergeBuffer
+  - LSQv2_VectorLSQ
+  - LSQv2_VirtualLoadQueue
+  - LSQv2_PhysicalStoreQueue
+  - LSQv2_LSQParentCL
+  - LsqV2CoreBridgeCL
+---
+
+# Spec Deviation Record — LSQv2 Vector LSU Cutover (Phase 3, Slices S1–S4)
+
+This record documents every intentional deviation between the operative LSQv2 block/sub-block specifications (`docs/spec/block/LSQv2_*.md`) and the `nova` implementation on branch `feat/lsqv2-vector-lsu-cutover`, along with rationale, impact, and follow-up disposition.
+
+---
+
+## DEV-01 — `MergeBufferCL` Agnostic (`vma` / `vta`) Fill Policy
+
+- **Spec reference:** `LSQv2_MergeBuffer_SubBlock_Spec.md` §3.1 #2, §3.4 (tail-agnostic `vta = 1` and mask-agnostic `vma = 1` elements filled with `0xFF`).
+- **Implementation (`src/cl/lsq_v2/merge_buffer.rs`):** `pure::build_policy_fill` and `fof` truncation tail fill preserve `old_vd` (undisturbed) for `vta = 1` and `vma = 1` elements.
+- **Rationale:** RVV 1.0 permits agnostic elements to remain undisturbed or be overwritten with all-ones. Upstream RISC-V Sail (`sail_riscv_sim` with `rv64d_v128_e64.json`) and Nova's Sail-generated vector ALU both use undisturbed (`old_vd`). Filling `0xFF` causes lockstep `--cosim` register mismatches against Sail on masked/tail-agnostic loads.
+- **Disposition:** Retain for Sail lockstep parity; reversible via a single policy constant if the golden model is switched to agnostic-ones.
+
+## DEV-02 — Split-uop Sibling `fs_idx` Matching by `rob_idx || pc`
+
+- **Spec reference:** `LSQv2_VectorLSQ_SubBlock_Spec.md` §3.1 #3, `LSQv2_LSQParentCL_SubBlock_Spec.md` (all split uops of one vector instruction share one `rob_idx`).
+- **Implementation (`src/cl/lsq_v2/vector_lsq.rs`, `src/cl/lsq_v2/parent.rs`):** `FsIdxLatch` in `VectorLsqCL` and `state_fs_pc_shadow` in `LsqV2ParentCL` additionally latch `pc` and match `uop_idx > 0` siblings on `rob_idx == req.rob_idx || pc == req.pc`.
+- **Rationale:** Nova's `DecodeCL` / `ROB` allocates a distinct sequential `rob_idx` per split uop for `LMUL > 1` vector instructions while keeping `pc` identical across siblings.
+- **Disposition:** **Accepted permanent deviation (owner-approved 2026-12-27).** Keeping 1 ROB entry per split uop avoids widening `ROBEntry` to 8 non-contiguous `phys_dest_reg`s (or adding a separate vector-dest side pool) for commit and ADR-0005 Phase-2/Phase-3 squash recovery. `VectorLsqCL` and `LsqV2ParentCL` retain `rob_idx || pc` sibling matching for `fs_idx`.
+
+## DEV-03 — Dual-Path Scalar/Vector Coexistence & Conservative Store-to-Load Drain Gate
+
+- **Spec reference:** `LSQv2_LoadUnit_SubBlock_Spec.md` §3.2, `LSQv2_PhysicalStoreQueue_SubBlock_Spec.md` §3.3, `LSQv2_LSQParentCL_SubBlock_Spec.md` (speculative vector load execution with live `PSQ::forward_query` STLF and `RAW` violation replay; unified scalar + vector LSQv2).
+- **Implementation (`src/cl/lsq_v2/core_adapter.rs`, `src/cl/lsq_v2/psq.rs`):**
+  - Scalar loads/stores continue executing on `LsqV2CoreBridgeCL`'s scalar LQ/SQ while vector loads/stores execute through the 13-component `LsqV2Subsystem`.
+  - Added `PhysicalStoreQueueCL::is_uop_globally_drained((tid, vsq_pos)) -> bool`.
+  - `LsqV2CoreBridgeCL` latches incoming `execute_vec_load` requests and holds `v2_exec_vec_load` until all older SQ stores (`sq_alloc < sq_snap`) have globally drained (`drain_completed == true`), and holds scalar loads behind older undrained vector stores.
+- **Rationale:** Guarantees exact cross-domain (scalar↔vector) and intra-vector store-to-load ordering during incremental cutover before full `PSQ::forward_query` + `RAW` violation replay are wired end-to-end across scalar and vector paths.
+- **Impact:** Architecturally exact; conservative latency on store-followed-by-load sequences.
+- **Disposition:** Interim Phase 3 cutover simplification; to be retired when scalar + vector paths are unified on live `PSQ::forward_query` + `RAW`.
+
+## DEV-04 — `LsqV2ParentCL` Cancel-Hole `deliver_lq_free_edge` for Non-LRQ Loads
+
+- **Spec reference:** `LSQv2_VirtualLoadQueue_SubBlock_Spec.md` §3.3, `LSQv2_LoadQueueReplay_SubBlock_Spec.md` §3.5 (`LRQ` delivers `lq_free_edge` for Class 2 cancel-marked holes).
+- **Implementation (`src/cl/lsq_v2/parent.rs`, `src/cl/lsq_v2/vlq.rs`):**
+  - On `pending_squash`, `LsqV2ParentCL` emits `c_vlq_fe` (`deliver_lq_free_edge`) for each cancelled `state_pending_lq` entry (`rec.lq_pos >= sq.lq_snap_pos`).
+  - `VirtualLoadQueueCL::pending_free_edge` batch capacity enlarged from `16` to `160` (`>= VLQ_SZ`).
+  - `VLQ`'s 1-cycle `!fresh_cancel` stop in the mark pass is preserved.
+- **Rationale:** Speculative loads cancelled before ever entering `LRQ` have no `LRQ` residency and would otherwise never receive `echo_released = true`, stalling `deq_ptr` permanently and tripping `VLQ::pop_by_retire_pos` on younger retirements.
+- **Disposition:** Spec gap fix; candidate to fold back into `LSQv2_LSQParentCL_SubBlock_Spec.md` / `LSQv2_VirtualLoadQueue_SubBlock_Spec.md`.
+
+## DEV-05 — Unified `insert_load` `rdy` Gate on `MergeBuffer` Free Count
+
+- **Spec reference:** `LSQv2_LSQParentCL_SubBlock_Spec.md` §1.1 (scalar load admission does not require a `MergeBuffer` slot; only vector loads do).
+- **Implementation (`src/cl/lsq_v2/parent.rs`, `src/cl/lsq_v2/core_adapter.rs`):**
+  - `LsqV2ParentCL` exposes `#[callee] mb_free_read(&self) -> usize` (avoiding a Ratchet §3 dual-caller violation on `MergeBufferCL::mb_free_count`).
+  - `LsqV2CoreBridgeCL::insert_load` gates `rdy` on `!self.v2_recovering[0] && self.v2_mb_free > self.pending_ins_load.len() && self.lq_count[0] + self.pending_ins_load.len() < self.lq_pt`.
+- **Rationale:** `DispatchCL` uses a single `lsq_insert_load` caller whose `rdy` predicate cannot inspect whether the incoming request is vector or scalar. Without gating `rdy`, speculative bursts before `vsetvl` commit overflow the 8-entry `MergeBuffer`.
+- **Impact:** May briefly backpressure scalar loads when all 8 `MergeBuffer` slots are full.
+- **Disposition:** Interim seam constraint until `DispatchCL` checks a dedicated vector-load readiness/credit query.
+
+## DEV-06 — `PhysicalStoreQueueCL` FIFO `link_head` / `link_tail` Cflow Chain
+
+- **Spec reference:** `LSQv2_PhysicalStoreQueue_SubBlock_Spec.md` §2 & §3.5 (`uop_meta` lists `link_head` without prescribing LIFO vs. FIFO insertion; Phase 1 prepended at `link_head`).
+- **Implementation (`src/cl/lsq_v2/psq.rs`, `src/cl/lsq_v2/load_unit.rs`):** Added `link_tail: u32` to `PsqUopMeta` so `write_addr` appends cflows in FIFO order and drain pops in FIFO order, and updated `coalesce_vec_flows` to iterate forward (`0..fcnt`) under `ordered = true` to match FIFO drain.
+- **Rationale:** Required for ordered indexed vector stores (`vsoxei*`) and element-order D-Cache drain matching Sail's ordered store-stream comparator.
+- **Disposition:** Spec clarification / correctness improvement; candidate to add `link_tail` to `LSQv2_PhysicalStoreQueue_SubBlock_Spec.md` §2.
+
+## DEV-07 — `LsqV2ParentCL` Auto-W46 `fault_state_free` on `commit_loads`
+
+- **Spec reference:** `LSQv2_LSQParentCL_SubBlock_Spec.md` §1.2b W46 (`CommitCL` explicitly invokes `fault_state_free(tid, fs_idx)` on sibling-0 retirement).
+- **Implementation (`src/cl/lsq_v2/parent.rs`):** `PendingLqRecord` latches `fs_idx`, and `LsqV2ParentCL` automatically fires `c_mb_fs_free` for retiring sibling-0 vector loads (`uop_idx == 0`) inside `pending_cmt_loads` (while keeping the explicit `fault_state_free` callee intact).
+- **Rationale:** Preserves `CommitCL`'s frozen `LQCommitLoadsReq` interface while ensuring `instr_fault_state` slots are reclaimed on long vector load streams.
+- **Disposition:** Seam simplification; `CommitCL` can wire explicit W46 later if `LQCommitLoadsReq` is expanded.
+
+## DEV-08 — `LoadUnitCL` / `StoreUnitCL` `vec_busy` Pacing & `LsqV2CoreBridgeCL` Launch Cooldown
+
+- **Spec reference:** `LSQv2_LoadUnit_SubBlock_Spec.md` §3.1a, `LSQv2_StoreUnit_SubBlock_Spec.md` §3.1a, `LSQv2_VectorLSQ_SubBlock_Spec.md` (`VectorLSQ` issue-queue / split-pipeline backpressure prevents a second vector uop from entering s0a while a multi-cflow `vec_plan` is still streaming).
+- **Implementation (`src/cl/lsq_v2/load_unit.rs`, `src/cl/lsq_v2/store_unit.rs`, `src/cl/lsq_v2/core_adapter.rs`):**
+  - Added combinational `#[callee] pub fn vec_busy(&self) -> bool` on `LoadUnitCL` and `StoreUnitCL`.
+  - `LsqV2CoreBridgeCL` latches incoming `execute_vec_load` / `execute_vec_store` requests onto `CoreLqEntry` / `CoreSqEntry` and paces launches into `LsqV2ParentCL` using `!vec_busy()` plus a 2-cycle launch cooldown (`v2_vec_ld_cooldown`, `v2_vec_st_cooldown`) spanning the 2-cycle `core_adapter -> parent -> load/store_unit` transit latency.
+- **Rationale:** Because `MemIQ` / `FUPoolCL` currently issue vector memory ops without querying `LoadUnitCL`/`StoreUnitCL` s0a occupancy, back-to-back vector loads/stores would otherwise overwrite an active multi-cflow `vec_plan` (e.g., 2-cflow `vlse32.v`) before its second cflow emits.
+- **Disposition:** Interim seam pacing until `MemIQ` / `VectorLSQ` enforce s0a busy backpressure natively.

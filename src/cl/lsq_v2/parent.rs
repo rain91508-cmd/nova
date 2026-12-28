@@ -17,16 +17,16 @@ use crate::cl::lsq_v2::lrq::{
 };
 use crate::cl::lsq_v2::merge_buffer::{
     MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem, MbCreateVecLoadOut,
-    MbDropNameBatch, MbDstInitBatch, MbExecContextReq, MbSquashReq,
-    MbVrfWriteBatch, MergeBufferCL, MB_CREATE_VEC_LOAD_EMPTY, MB_FS_IDX_NONE,
+    MbDropNameBatch, MbDstInitBatch, MbExecContextReq, MbFaultStateFreeReq, MbSquashReq,
+    MbVrfWriteBatch, MergeBufferCL, MB_CREATE_VEC_LOAD_EMPTY, MB_FS_IDX_NONE, MB_IDX_NONE,
     MB_VRF_WRITE_BATCH_EMPTY,
 };
 use crate::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut, PsqDrainPaReq,
     PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReserveCreditsReq, PsqReserveItem,
     PsqSetCanWbReq, PsqSettlePulsesIn, PsqTlbRespIn, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq,
-    PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY,
-    PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW,
+    PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY,
+    PSQ_DRAIN_PA_REQ_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_VEC_UOP,
 };
 use crate::cl::lsq_v2::rar::{
     LoadQueueRarCL, RarSquashReq,
@@ -40,11 +40,11 @@ use crate::cl::lsq_v2::store_set::{
     SsSquashReq, SsStoreKey, SsViolationReq, StoreSetV2CL, SS_ALLOC_ITEM_EMPTY,
 };
 use crate::cl::lsq_v2::store_unit::{
-    AmoOldValueReq, ExecStoreDataReq, ScalarExecStoreAddrReq, SetReservationReq, StoreSquashReq,
-    StoreUnitCL, VecExecStoreReq,
+    AmoOldValueReq, ExecStoreDataReq, ScalarExecStoreAddrReq, SetReservationReq, StaPassLatch,
+    StoreSquashReq, StoreUnitCL, VecExecStoreReq, ZeroPartEvent, STA_LANES,
 };
 use crate::cl::lsq_v2::types::{
-    self, PmaTable, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP, CMD_ATOM_W, CMD_ST,
+    self, PmaTable, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP, CMD_ATOM_W, CMD_ST,
     VEC_LSQ_UOP_EMPTY, VIOL_BREAKER, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
 };
 use crate::cl::lsq_v2::vector_lsq::{
@@ -58,9 +58,9 @@ use crate::cl::lsq_v2::vlq::{
 };
 use crate::cl::lsq_v2::vsq::{
     VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp, VsqEnqItem,
-    VsqEntryRef, VsqFreeNotifyReq, VsqRedirectCleanReq, VsqRetireWalkReq,
-    VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE,
-    VSQ_RETIRE_HEADS_MAX,
+    VsqEntryRef, VsqExecItem, VsqFaultRec, VsqFreeNotifyReq, VsqRedirectCleanReq,
+    VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY,
+    VSQ_EXEC_MAX, VSQ_FAULT_NONE, VSQ_RETIRE_HEADS_MAX,
 };
 use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch, Sim};
@@ -243,6 +243,7 @@ pub struct PendingLqRecord {
     pub is_vector_uop: bool,
     pub amo_sq_phys_idx: u32,
     pub mb_index: u16,
+    pub fs_idx: u32,
     pub amo_std_done: bool,
     pub force_virt: bool,
 }
@@ -264,6 +265,7 @@ pub const PENDING_LQ_EMPTY: PendingLqRecord = PendingLqRecord {
     is_vector_uop: false,
     amo_sq_phys_idx: 0,
     mb_index: 0,
+    fs_idx: MB_FS_IDX_NONE,
     amo_std_done: false,
     force_virt: false,
 };
@@ -289,6 +291,27 @@ pub const VIOLATION_HOLD_EMPTY: ViolationHold = ViolationHold {
 };
 
 /// Owed StoreSet W7 training carrier (Parent §2, §3.5 rule 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct InsVecMeta {
+    pub mb_index: [u16; LOAD_INSERT_PORTS],
+    pub fs_idx: [u32; LOAD_INSERT_PORTS],
+    pub len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct FreeShadows<const NT: usize = 1> {
+    pub vlq_free: [usize; NT],
+    pub vsq_free: [usize; NT],
+    pub psq_credits: usize,
+    pub mb_free: usize,
+}
+
+const INS_VEC_META_EMPTY: InsVecMeta = InsVecMeta {
+    mb_index: [MB_IDX_NONE; LOAD_INSERT_PORTS],
+    fs_idx: [MB_FS_IDX_NONE; LOAD_INSERT_PORTS],
+    len: 0,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct TrainHold {
     pub owed: bool,
@@ -428,6 +451,17 @@ pub struct LsqV2ParentCL<
     #[next]
     staged_vrf_write_next: Next<MbVrfWriteBatch>,
 
+    #[state(default = [MB_FS_IDX_NONE; NT])]
+    state_fs_idx_shadow: [u32; NT],
+    #[state(default = [0; NT])]
+    state_fs_rob_shadow: [u32; NT],
+    #[state(default = [0; NT])]
+    state_fs_pc_shadow: [u64; NT],
+    #[pending]
+    next_ins_vec_meta: Pending<InsVecMeta>,
+    #[pending]
+    next_free_shadows: Pending<FreeShadows<NT>>,
+
     #[state(default = PSQ_ASYNC_FAULT_EMPTY)]
     staged_async_fault: PsqAsyncFaultOut,
     #[next]
@@ -456,6 +490,8 @@ pub struct LsqV2ParentCL<
     pending_non_spec: PendingBatch<(usize, u32), 4>,
     #[pending(vis = bypass)]
     pending_squash: Pending<ParentSquashReq>,
+    #[pending(vis = bypass)]
+    pending_fs_free: PendingBatch<MbFaultStateFreeReq, 4>,
     #[pending]
     pending_viol_ack: PendingBatch<usize, 4>,
     #[pending]
@@ -590,6 +626,10 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_psq_settle: Caller<PsqSettlePulsesIn, ()>,
     #[caller]
+    pub c_psq_zero_part: Caller<PsqUopKey, ()>,
+    #[caller]
+    pub c_psq_is_sta_done: Caller<(usize, u64), bool>,
+    #[caller]
     pub c_psq_free_credits: Caller<(), usize>,
 
     #[caller]
@@ -602,6 +642,8 @@ pub struct LsqV2ParentCL<
     pub c_mb_fault: Caller<MbCflowFaultItem, ()>,
     #[caller]
     pub c_mb_squash: Caller<MbSquashReq, ()>,
+    #[caller]
+    pub c_mb_fs_free: Caller<MbFaultStateFreeReq, ()>,
     #[caller]
     pub c_mb_free: Caller<(), usize>,
 
@@ -654,6 +696,12 @@ pub struct LsqV2ParentCL<
     pub c_su_amo: Caller<AmoOldValueReq, ()>,
     #[caller]
     pub c_su_squash: Caller<StoreSquashReq, ()>,
+    #[caller]
+    pub c_su_sta_s1: Caller<usize, StaPassLatch>,
+    #[caller]
+    pub c_su_zero_part: Caller<(), ZeroPartEvent>,
+    #[caller]
+    pub c_su_vstd: Caller<(usize, u32, u8), (bool, [u8; VLENB])>,
 
     // ---- External outbound callers (Block §3.1) ----
     #[caller]
@@ -763,13 +811,24 @@ impl<
     // ---- External CalleeIfcCL ports (Block §3.1) ----
 
     #[callee]
+    pub fn mb_free_read(&self) -> usize {
+        self.state_mb_free_shadow
+    }
+
+    #[callee]
     pub fn insert_load(&mut self, req: ParentInsertLoadReq) -> ParentInsertLoadResp {
         assert!(req.tid < NT, "LSQv2Parent::insert_load tid out of range");
         let pending_cnt = self.pending_ins_load.len();
+        let mut pending_vec_cnt = 0usize;
+        for pl in self.pending_ins_load.iter() {
+            if pl.vec_uop.isvec {
+                pending_vec_cnt = pending_vec_cnt.wrapping_add(1);
+            }
+        }
         let need_mb = req.vec_uop.isvec;
         if self.state_recovery[req.tid]
             || self.state_free_lq[req.tid] <= pending_cnt
-            || (need_mb && self.state_mb_free_shadow == 0)
+            || (need_mb && self.state_mb_free_shadow <= pending_vec_cnt)
         {
             return ParentInsertLoadResp {
                 accepted: false,
@@ -869,6 +928,12 @@ impl<
     pub fn ic_squash(&mut self, req: ParentSquashReq) {
         assert!(req.tid < NT, "LSQv2Parent::ic_squash tid out of range");
         self.pending_squash.set(req);
+    }
+
+    #[callee]
+    pub fn fault_state_free(&mut self, req: MbFaultStateFreeReq) {
+        assert!(req.tid < NT, "LSQv2Parent::fault_state_free tid out of range");
+        self.pending_fs_free.push(req);
     }
 
     #[callee]
@@ -1044,7 +1109,36 @@ impl<
             }
         }
         if self.staged_vec_resp.valid {
-            if self.ext_vec_resp.try_call(self.staged_vec_resp).is_some() {
+            let vr = self.staged_vec_resp;
+            let mut live_in_lq = false;
+            let mut pj = 0usize;
+            while pj < VLQ_SZ {
+                let rec = self.state_pending_lq[pj];
+                if rec.valid && rec.tid == vr.tid && rec.lq_pos == vr.lq_pos {
+                    live_in_lq = true;
+                    break;
+                }
+                pj = pj.wrapping_add(1);
+            }
+            let sq_now = self.pending_squash.valid()
+                && self.pending_squash.peek().tid == vr.tid
+                && vr.lq_pos >= self.pending_squash.peek().lq_snap_pos;
+            if !live_in_lq || sq_now {
+                self.staged_vec_resp_next.set(MB_CREATE_VEC_LOAD_EMPTY);
+            } else if self.ext_vec_resp.try_call(vr).is_some() {
+                let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
+                marks[0] = VlqMarkItem {
+                    tid: vr.tid,
+                    pos: vr.lq_pos,
+                    rob_idx: vr.rob_idx,
+                    fault_echo_hold: false,
+                    debug_paddr: 0,
+                };
+                let _ = self.c_vlq_mark.try_call(VlqMarkCommittedReq {
+                    tid: vr.tid,
+                    len: 1,
+                    marks,
+                });
                 self.staged_vec_resp_next.set(MB_CREATE_VEC_LOAD_EMPTY);
             }
         }
@@ -1162,6 +1256,17 @@ impl<
                 boundary_pos: sq.lq_snap_pos,
                 include_inst: sq.include_inst,
             });
+            let mut pj = 0usize;
+            while pj < VLQ_SZ {
+                let rec = self.state_pending_lq[pj];
+                if rec.valid && rec.tid == sq.tid && rec.lq_pos >= sq.lq_snap_pos {
+                    let _ = self.c_vlq_fe.try_call(VlqEntryRef {
+                        tid: rec.tid,
+                        pos: rec.lq_pos,
+                    });
+                }
+                pj = pj.wrapping_add(1);
+            }
             let _ = self.c_vsq_cancel.try_call(VsqCancelAfterReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
@@ -1355,8 +1460,22 @@ impl<
         for ex in self.pending_exec_load.iter() {
             let _ = self.c_lu_exec.try_call(*ex);
         }
+        for ff in self.pending_fs_free.iter() {
+            let _ = self.c_mb_fs_free.try_call(*ff);
+        }
         if self.pending_exec_vec_load.valid() {
-            let v = self.pending_exec_vec_load.peek();
+            let mut v = self.pending_exec_vec_load.peek();
+            if v.mb_index == MB_IDX_NONE {
+                let mut j = 0;
+                while j < VLQ_SZ {
+                    let rec = self.state_pending_lq[j];
+                    if rec.valid && rec.tid == v.tid && rec.lq_idx == v.lq_idx {
+                        v.mb_index = rec.mb_index;
+                        break;
+                    }
+                    j = j.wrapping_add(1);
+                }
+            }
             let _ = self.c_lu_exec_vec.try_call(v);
             let _ = self.c_mb_ctx.try_call(MbExecContextReq {
                 tid: v.tid,
@@ -1378,6 +1497,140 @@ impl<
         }
         for std in self.pending_exec_std.iter() {
             let _ = self.c_su_std.try_call(*std);
+            if std.valid && std.is_vec {
+                let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
+                    tid: std.tid,
+                    form: WD_FORM_VEC_UOP,
+                    entry_or_vsq: std.vsq_pos as usize,
+                    vsq_id: std.vsq_id,
+                    byte_lanes: 0xFFFF,
+                    data: std.vec_value,
+                    sc_outcome: 0,
+                    amo_is_capture: false,
+                    cbo_zero: false,
+                });
+                if self.c_psq_is_sta_done.call((std.tid, std.vsq_pos)) {
+                    let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                        tid: std.tid,
+                        uop_id: UopId {
+                            entry_id: std.vsq_id,
+                            uop_idx: std.uop_idx,
+                        },
+                    });
+                }
+            }
+        }
+
+        // Poll StoreUnit zero-participation vector store completions (StoreUnit §3.1a, W19b).
+        let zp = self.c_su_zero_part.call(());
+        if zp.valid {
+            let _ = self.c_psq_zero_part.try_call(PsqUopKey {
+                tid: zp.tid,
+                vsq_pos: zp.vsq_pos,
+            });
+            let mut vitems = [VSQ_EXEC_ITEM_EMPTY; VSQ_EXEC_MAX];
+            vitems[0] = VsqExecItem {
+                tid: zp.tid,
+                pos: zp.vsq_pos,
+                uop_idx: zp.uop_id.uop_idx,
+                zero_participation: true,
+                fault: VSQ_FAULT_NONE,
+            };
+            let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
+                tid: zp.tid,
+                len: 1,
+                items: vitems,
+            });
+            let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                tid: zp.tid,
+                uop_id: zp.uop_id,
+            });
+        }
+
+        // Poll StoreUnit STA s1 lanes -> PSQ write_addr (+ VStd scatter / VSQ set_executed / W19b).
+        let mut s_lane = 0usize;
+        while s_lane < STA_LANES {
+            let st = self.c_su_sta_s1.call(s_lane);
+            if st.valid {
+                let wr = self.c_psq_waddr.call(PsqWriteAddrReq {
+                    tid: st.tid,
+                    vsq_id: st.vsq_id,
+                    vsq_pos: st.vsq_pos,
+                    ns_ls_elem: st.ns_ls_elem,
+                    ps_ls_elem: st.ps_ls_elem,
+                    is_release_call: st.is_release_call,
+                    vaddr: st.vaddr,
+                    line_paddr: st.vaddr & !0x3F,
+                    bank_map: st.bank_map,
+                    bank_to_reg: st.bank_to_reg,
+                    elem_set: st.elem_set,
+                    size: st.size,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                    has_exception: st.fault.fault_valid,
+                    nack: false,
+                    cbo_class: st.cbo_class,
+                    is_sc: st.is_sc,
+                    is_atom_w: st.is_atomic,
+                    force_virt: st.force_virt,
+                    priv_mode: st.priv_mode,
+                });
+                if st.is_vec && wr.ok {
+                    let (has_vstd, vs_val) = self.c_su_vstd.call((st.tid, st.vsq_id, st.uop_idx));
+                    if has_vstd {
+                        let mut beat_data = [0u8; VLENB];
+                        let mut blanes = 0u16;
+                        let mut b = 0usize;
+                        while b < VLENB {
+                            if st.bank_map[b].present {
+                                let rb = (st.bank_to_reg[b] as usize) & (VLENB - 1);
+                                beat_data[b] = vs_val[rb];
+                                blanes |= 1u16.wrapping_shl(b as u32);
+                            }
+                            b = b.wrapping_add(1);
+                        }
+                        let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
+                            tid: st.tid,
+                            form: WD_FORM_CFLOW,
+                            entry_or_vsq: wr.ps_idx as usize,
+                            vsq_id: st.vsq_id,
+                            byte_lanes: blanes,
+                            data: beat_data,
+                            sc_outcome: 0,
+                            amo_is_capture: false,
+                            cbo_zero: false,
+                        });
+                    }
+                    if st.is_last_cflow {
+                        let mut vitems = [VSQ_EXEC_ITEM_EMPTY; VSQ_EXEC_MAX];
+                        vitems[0] = VsqExecItem {
+                            tid: st.tid,
+                            pos: st.vsq_pos,
+                            uop_idx: st.uop_idx,
+                            zero_participation: false,
+                            fault: VsqFaultRec {
+                                valid: st.fault.fault_valid,
+                                elem: st.fault_elem,
+                                fault_info: st.fault,
+                            },
+                        };
+                        let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
+                            tid: st.tid,
+                            len: 1,
+                            items: vitems,
+                        });
+                        if has_vstd {
+                            let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                                tid: st.tid,
+                                uop_id: UopId {
+                                    entry_id: st.vsq_id,
+                                    uop_idx: st.uop_idx,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            s_lane = s_lane.wrapping_add(1);
         }
         for dlr in self.pending_dc_load_resp.iter() {
             let _ = self.c_lu_dc_resp.try_call(*dlr);
@@ -1396,6 +1649,25 @@ impl<
                 rob_idx: cl.rob_idx,
                 commit_priv: cl.commit_priv,
             });
+            if cl.retire_pos >= 0 {
+                let mut pj = 0usize;
+                while pj < VLQ_SZ {
+                    let rec = self.state_pending_lq[pj];
+                    if rec.valid
+                        && rec.tid == cl.tid
+                        && rec.is_vector_uop
+                        && rec.uop_idx == 0
+                        && rec.fs_idx != MB_FS_IDX_NONE
+                        && (rec.lq_pos as i64) <= cl.retire_pos
+                    {
+                        let _ = self.c_mb_fs_free.try_call(MbFaultStateFreeReq {
+                            tid: rec.tid,
+                            fs_idx: rec.fs_idx,
+                        });
+                    }
+                    pj = pj.wrapping_add(1);
+                }
+            }
         }
         if self.pending_cmt_stores.valid() {
             let cs = self.pending_cmt_stores.peek();
@@ -1410,50 +1682,78 @@ impl<
             });
         }
 
+
+
         // Forward buffered dispatch inserts to VLQ / VSQ / PSQ / StoreSet / MergeBuffer / VectorLSQ.
         if !self.pending_ins_load.is_empty() {
             let mut vlq_items = [VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS];
+            let mut vec_meta = INS_VEC_META_EMPTY;
+            let mut cur_fs = self.state_fs_idx_shadow;
+            let mut cur_fs_rob = self.state_fs_rob_shadow;
+            let mut cur_fs_pc = self.state_fs_pc_shadow;
             let mut tid0 = 0usize;
             let mut cnt = 0usize;
             for il in self.pending_ins_load.iter() {
                 tid0 = il.tid;
+                let lq_pos = self.state_vlq_enq_shadow[il.tid].wrapping_add(cnt as u64);
+                let lq_idx = types::pure::age_key(lq_pos, self.lq_id_w);
                 let mut fs_idx = VLQ_FS_IDX_INVALID;
+                let mut mb_idx = MB_IDX_NONE;
                 if il.vec_uop.isvec {
+                    let in_fs = if il.vec_uop.uop_idx == 0 {
+                        MB_FS_IDX_NONE
+                    } else if cur_fs_rob[il.tid] == il.rob_idx || cur_fs_pc[il.tid] == il.pc {
+                        cur_fs[il.tid]
+                    } else {
+                        MB_FS_IDX_NONE
+                    };
+                    let mut stamped_uop = il.vec_uop;
+                    stamped_uop.entry_id = lq_idx;
                     let mb_r = self.c_mb_alloc.call(MbAllocSlotReq {
                         tid: il.tid,
                         rob_idx: il.rob_idx,
-                        uop_idx: il.vec_uop.uop_idx,
-                        field_idx: il.vec_uop.field_idx,
-                        chunk_idx: il.vec_uop.chunk_idx,
+                        uop_idx: stamped_uop.uop_idx,
+                        field_idx: stamped_uop.field_idx,
+                        chunk_idx: stamped_uop.chunk_idx,
                         seqnum: il.seqnum,
-                        dest_vec_reg: il.vec_uop.dest_vec_reg,
-                        ns_ls_elem: il.vec_uop.ns_ls_elem,
-                        sew: il.vec_uop.sew,
-                        eew: il.vec_uop.eew,
-                        vma: il.vec_uop.vma,
-                        vta: il.vec_uop.vta,
-                        vl: il.vec_uop.vl,
-                        vstart: il.vec_uop.vstart,
-                        fof: il.vec_uop.fof,
-                        sext: il.vec_uop.sext,
-                        entry_id: il.vec_uop.entry_id,
-                        lq_pos: self.state_vlq_enq_shadow[il.tid] + (cnt as u64),
-                        fs_idx: MB_FS_IDX_NONE,
+                        dest_vec_reg: stamped_uop.dest_vec_reg,
+                        ns_ls_elem: stamped_uop.ns_ls_elem,
+                        sew: stamped_uop.sew,
+                        eew: stamped_uop.eew,
+                        vma: stamped_uop.vma,
+                        vta: stamped_uop.vta,
+                        vl: stamped_uop.vl,
+                        vstart: stamped_uop.vstart,
+                        fof: stamped_uop.fof,
+                        sext: stamped_uop.sext,
+                        entry_id: lq_idx,
+                        lq_pos,
+                        fs_idx: in_fs,
                         sib_total: il.sib_total,
                     });
                     if mb_r.ok {
                         fs_idx = mb_r.fs_idx;
+                        mb_idx = mb_r.mb_index;
+                        if stamped_uop.uop_idx == 0 {
+                            cur_fs[il.tid] = fs_idx;
+                            cur_fs_rob[il.tid] = il.rob_idx;
+                            cur_fs_pc[il.tid] = il.pc;
+                        }
+                        let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
+                            tid: il.tid,
+                            rob_idx: il.rob_idx,
+                            pc: il.pc,
+                            is_load: true,
+                            cluster_id: il.cluster_id,
+                            iq_local_id: il.iq_local_id,
+                            uop: stamped_uop,
+                            fs_idx,
+                        });
                     }
-                    let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
-                        tid: il.tid,
-                        rob_idx: il.rob_idx,
-                        pc: il.pc,
-                        is_load: true,
-                        cluster_id: il.cluster_id,
-                        iq_local_id: il.iq_local_id,
-                        uop: il.vec_uop,
-                        fs_idx,
-                    });
+                }
+                if cnt < LOAD_INSERT_PORTS {
+                    vec_meta.mb_index[cnt] = mb_idx;
+                    vec_meta.fs_idx[cnt] = fs_idx;
                 }
                 vlq_items[cnt] = VlqEnqItem {
                     tid: il.tid,
@@ -1462,8 +1762,10 @@ impl<
                     is_amo: il.is_atomic,
                     fs_idx,
                 };
-                cnt += 1;
+                cnt = cnt.wrapping_add(1);
             }
+            vec_meta.len = cnt;
+            self.next_ins_vec_meta.set(vec_meta);
             let _ = self.c_vlq_enq.try_call(VlqEnqAllocReq {
                 tid: tid0,
                 len: cnt,
@@ -1531,6 +1833,8 @@ impl<
                     resv_cnt += 1;
                 }
                 if is.vec_uop.isvec {
+                    let mut stamped_uop = is.vec_uop;
+                    stamped_uop.entry_id = vsq_id;
                     let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
                         tid: is.tid,
                         rob_idx: is.rob_idx,
@@ -1538,7 +1842,7 @@ impl<
                         is_load: false,
                         cluster_id: is.cluster_id,
                         iq_local_id: is.iq_local_id,
-                        uop: is.vec_uop,
+                        uop: stamped_uop,
                         fs_idx: VLSQ_FS_IDX_NONE,
                     });
                 }
@@ -1578,6 +1882,22 @@ impl<
             }
             step += 1;
         }
+
+        // Sample live child free-count shadows for next cycle admission checks.
+        let mut vf = [0usize; NT];
+        let mut sf = [0usize; NT];
+        let mut ft = 0usize;
+        while ft < NT {
+            vf[ft] = self.c_vlq_free.call(ft);
+            sf[ft] = self.c_vsq_free.call(ft);
+            ft = ft.wrapping_add(1);
+        }
+        self.next_free_shadows.set(FreeShadows {
+            vlq_free: vf,
+            vsq_free: sf,
+            psq_credits: self.c_psq_free_credits.call(()),
+            mb_free: self.c_mb_free.call(()),
+        });
 
         // Silence unused helper callers reserved for full core wiring.
         let _ = (
@@ -1681,6 +2001,9 @@ impl<
         // Process squash: mark recovery, drop NSQ suffix (order 7b), clear pending table (order 7c).
         if let Some(sq) = self.pending_squash.try_consume() {
             self.state_recovery[sq.tid] = true;
+            self.state_fs_idx_shadow[sq.tid] = MB_FS_IDX_NONE;
+            self.state_fs_rob_shadow[sq.tid] = 0;
+            self.state_fs_pc_shadow[sq.tid] = 0;
             self.state_redirect_active[sq.tid] = true;
             self.state_redirect_rob_idx[sq.tid] = sq.boundary_rob_idx;
             self.state_redirect_include[sq.tid] = sq.include_inst;
@@ -1706,11 +2029,17 @@ impl<
                     } else {
                         types::pure::is_after(rec.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
                     };
-                    if killed {
+                    if killed || rec.lq_pos >= sq.lq_snap_pos {
                         self.state_pending_lq[j] = PENDING_LQ_EMPTY;
                     }
                 }
                 j += 1;
+            }
+            if self.staged_vec_resp.valid
+                && self.staged_vec_resp.tid == sq.tid
+                && self.staged_vec_resp.lq_pos >= sq.lq_snap_pos
+            {
+                self.staged_vec_resp = MB_CREATE_VEC_LOAD_EMPTY;
             }
         }
 
@@ -1797,7 +2126,19 @@ impl<
         }
         for mc in self.fb_mb_create.drain() {
             if mc.valid {
-                self.staged_vec_resp = mc;
+                let mut live = false;
+                let mut pj = 0usize;
+                while pj < VLQ_SZ {
+                    let rec = self.state_pending_lq[pj];
+                    if rec.valid && rec.tid == mc.tid && rec.lq_pos == mc.lq_pos {
+                        live = true;
+                        break;
+                    }
+                    pj = pj.wrapping_add(1);
+                }
+                if live {
+                    self.staged_vec_resp = mc;
+                }
             }
         }
         for mv in self.fb_mb_vrf.drain() {
@@ -1823,10 +2164,32 @@ impl<
         for _ in self.fb_dtlb_res.drain() {}
 
         // Advance shadow enqueue pointers & latch pending_lq / NSQ holders from accepted inserts.
+        let ins_meta = match self.next_ins_vec_meta.try_consume() {
+            Some(m) => m,
+            None => INS_VEC_META_EMPTY,
+        };
+        let mut ins_i = 0usize;
+        let mut ld_ins_cnt = [0usize; NT];
+        let mut vec_ld_ins_cnt = 0usize;
         for il in self.pending_ins_load.drain() {
             let pos = self.state_vlq_enq_shadow[il.tid];
             let lq_idx = types::pure::age_key(pos, self.lq_id_w);
-            let slot = il.tid * vlq_pt + ((pos as usize) % vlq_pt);
+            let slot = il.tid.wrapping_mul(vlq_pt).wrapping_add((pos as usize).wrapping_rem(vlq_pt));
+            let mb_idx = if ins_i < ins_meta.len {
+                ins_meta.mb_index[ins_i]
+            } else {
+                MB_IDX_NONE
+            };
+            let fs_idx = if ins_i < ins_meta.len {
+                ins_meta.fs_idx[ins_i]
+            } else {
+                MB_FS_IDX_NONE
+            };
+            if il.vec_uop.isvec && il.vec_uop.uop_idx == 0 && fs_idx != MB_FS_IDX_NONE {
+                self.state_fs_idx_shadow[il.tid] = fs_idx;
+                self.state_fs_rob_shadow[il.tid] = il.rob_idx;
+                self.state_fs_pc_shadow[il.tid] = il.pc;
+            }
             self.state_pending_lq[slot] = PendingLqRecord {
                 valid: true,
                 tid: il.tid,
@@ -1843,12 +2206,19 @@ impl<
                 pc: il.pc,
                 is_vector_uop: il.vec_uop.isvec,
                 amo_sq_phys_idx: il.amo_sq_phys_idx,
-                mb_index: 0,
+                mb_index: mb_idx,
+                fs_idx,
                 amo_std_done: false,
                 force_virt: il.force_virt,
             };
-            self.state_vlq_enq_shadow[il.tid] = pos + 1;
+            self.state_vlq_enq_shadow[il.tid] = pos.wrapping_add(1);
+            ld_ins_cnt[il.tid] = ld_ins_cnt[il.tid].wrapping_add(1);
+            if il.vec_uop.isvec {
+                vec_ld_ins_cnt = vec_ld_ins_cnt.wrapping_add(1);
+            }
+            ins_i = ins_i.wrapping_add(1);
         }
+        let mut st_ins_cnt = [0usize; NT];
 
         for is in self.pending_ins_store.drain() {
             let pos = self.state_vsq_enq_shadow[is.tid];
@@ -1876,7 +2246,18 @@ impl<
                     barrier: is.barrier,
                 };
             }
-            self.state_vsq_enq_shadow[is.tid] = pos + 1;
+            self.state_vsq_enq_shadow[is.tid] = pos.wrapping_add(1);
+            st_ins_cnt[is.tid] = st_ins_cnt[is.tid].wrapping_add(1);
+        }
+        if let Some(fs) = self.next_free_shadows.try_consume() {
+            let mut ft = 0usize;
+            while ft < NT {
+                self.state_free_lq[ft] = fs.vlq_free[ft].saturating_sub(ld_ins_cnt[ft]);
+                self.state_free_sq[ft] = fs.vsq_free[ft].saturating_sub(st_ins_cnt[ft]);
+                ft = ft.wrapping_add(1);
+            }
+            self.state_free_credits_shadow = fs.psq_credits;
+            self.state_mb_free_shadow = fs.mb_free.saturating_sub(vec_ld_ins_cnt);
         }
 
         // Drain remaining external buffers.
@@ -1885,9 +2266,21 @@ impl<
         for _ in self.pending_exec_sta.drain() {}
         let _ = self.pending_exec_vec_sta.try_consume();
         for _ in self.pending_exec_std.drain() {}
-        for _ in self.pending_cmt_loads.drain() {}
+        for cl in self.pending_cmt_loads.drain() {
+            if cl.retire_pos >= 0 {
+                let mut pj = 0usize;
+                while pj < VLQ_SZ {
+                    let rec = self.state_pending_lq[pj];
+                    if rec.valid && rec.tid == cl.tid && (rec.lq_pos as i64) <= cl.retire_pos {
+                        self.state_pending_lq[pj] = PENDING_LQ_EMPTY;
+                    }
+                    pj = pj.wrapping_add(1);
+                }
+            }
+        }
         let _ = self.pending_cmt_stores.try_consume();
         for _ in self.pending_non_spec.drain() {}
+        for _ in self.pending_fs_free.drain() {}
         for tid in self.pending_tlbi.drain() {
             self.tlbi_pending[tid] = true;
             self.tlbi_sync_comp_out[tid] = true;
@@ -2054,6 +2447,8 @@ impl<
             bind(&mut p.c_psq_dc_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::dcache_store_resp_ref());
             bind(&mut p.c_psq_tlb_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::tlb_resp_ref());
             bind(&mut p.c_psq_settle, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::settle_pulses_ref());
+            bind(&mut p.c_psq_zero_part, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::zero_participation_release_ref());
+            bind(&mut p.c_psq_is_sta_done, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::is_sta_done_ref());
             bind(&mut p.c_psq_free_credits, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::free_credits_read_ref());
 
             bind(&mut p.c_mb_alloc, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::alloc_slot_ref());
@@ -2061,6 +2456,7 @@ impl<
             bind(&mut p.c_mb_beat, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_beat_ref());
             bind(&mut p.c_mb_fault, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_fault_ref());
             bind(&mut p.c_mb_squash, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::squash_ref());
+            bind(&mut p.c_mb_fs_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::fault_state_free_ref());
             bind(&mut p.c_mb_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::mb_free_count_ref());
 
             bind(&mut p.c_vlsq_acc, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::accept_vec_uop_ref());
@@ -2087,6 +2483,9 @@ impl<
             bind(&mut p.c_su_std, &store_unit, StoreUnitCL::<NT>::execute_store_data_ref());
             bind(&mut p.c_su_set_rsv, &store_unit, StoreUnitCL::<NT>::set_reservation_ref());
             bind(&mut p.c_su_snoop, &store_unit, StoreUnitCL::<NT>::snoop_inv_ref());
+            bind(&mut p.c_su_sta_s1, &store_unit, StoreUnitCL::<NT>::read_sta_s1_ref());
+            bind(&mut p.c_su_zero_part, &store_unit, StoreUnitCL::<NT>::read_zero_part_ref());
+            bind(&mut p.c_su_vstd, &store_unit, StoreUnitCL::<NT>::read_vstd_for_uop_ref());
             bind(&mut p.c_su_amo, &store_unit, StoreUnitCL::<NT>::amo_old_value_ref());
             bind(&mut p.c_su_squash, &store_unit, StoreUnitCL::<NT>::squash_ref());
         }
