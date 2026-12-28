@@ -1025,3 +1025,55 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
     assert_eq!(psq.borrow().free_credits, 24);
     assert_eq!(psq.borrow().free_list.count, 16);
 }
+
+#[test]
+fn store_unit_squash_reclaims_vstd_and_decode_allows_gt8_indexed_seg_uops() {
+    use nova::cl::decode::pure::vec_lsu_split_plan;
+    use nova::cl::lsq_v2::store_unit::{
+        ExecStoreDataReq, StoreSquashReq, StoreUnitCL, EXEC_STORE_DATA_EMPTY,
+    };
+    use nova::isa::pure::Tag;
+
+    // Bucket B: vloxseg8ei64 at SEW=32, LMUL=1 -> fields=8, data_regs=1 (8<=8 legal), idx_regs=2 -> 16 uops.
+    let vt_e32_m1 = 2u64 << 3;
+    let (ill, uops, ch, is_idx) = vec_lsu_split_plan(Tag::TagVloxseg, 8, 8, vt_e32_m1);
+    assert!(!ill && is_idx && ch == 2 && uops == 16);
+    // vloxseg8ei64 at SEW=32, LMUL=2 -> fields*data_regs = 16 > 8 (illegal).
+    let vt_e32_m2 = (2u64 << 3) | 1;
+    let (ill2, _, _, _) = vec_lsu_split_plan(Tag::TagVloxseg, 8, 8, vt_e32_m2);
+    assert!(ill2);
+
+    // Bucket A: repeatedly dispatching vector store data then squashing must not overflow VSTD_CAP (8).
+    let mut sim = Sim::new();
+    let su = sim.add_named("su_vstd_sq", StoreUnitCL::<1>::construct(6, 6));
+    let mut std_c: Caller<ExecStoreDataReq, ()> = Caller::unbound();
+    let mut sq_c: Caller<StoreSquashReq, ()> = Caller::unbound();
+    bind(&mut std_c, &su, StoreUnitCL::<1>::execute_store_data_ref());
+    bind(&mut sq_c, &su, StoreUnitCL::<1>::squash_ref());
+    let id_std = sim.declare_external(&std_c);
+    let id_sq = sim.declare_external(&sq_c);
+    sim.elaborate().expect("elaborate StoreUnit");
+
+    for k in 0u64..12u64 {
+        sim.tick_parts(&mut [(id_std, &mut || {
+            let mut req = EXEC_STORE_DATA_EMPTY;
+            req.valid = true;
+            req.is_vec = true;
+            req.tid = 0;
+            req.vsq_id = k as u32;
+            req.vsq_pos = k;
+            req.uop_idx = 0;
+            std_c.call(req);
+        })]);
+        sim.tick_parts(&mut [(id_sq, &mut || {
+            sq_c.call(StoreSquashReq {
+                tid: 0,
+                boundary_rob_idx: 0,
+                vsq_snap_pos: k,
+                include_inst: true,
+            });
+        })]);
+    }
+    sim.tick();
+    assert_eq!(su.borrow().vstd.iter().filter(|r| r.valid).count(), 0);
+}

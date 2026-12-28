@@ -310,6 +310,7 @@ pub struct ScPollResp {
 pub struct StoreSquashReq {
     pub tid: usize,
     pub boundary_rob_idx: u32,
+    pub vsq_snap_pos: u64,
     pub include_inst: bool,
 }
 
@@ -625,7 +626,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 };
             }
         }
-        if let Some(sq) = self.pending_squash.try_consume() {
+        let sq_opt = self.pending_squash.try_consume();
+        if let Some(sq) = sq_opt {
             let cur = self.state_rsv[sq.tid];
             if cur.valid {
                 let killed = if sq.include_inst {
@@ -638,15 +640,40 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 }
             }
             if self.vec_active.valid && self.vec_active.tid == sq.tid {
-                let killed = if sq.include_inst {
-                    types::pure::is_not_before(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
-                } else {
-                    types::pure::is_after(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
-                };
+                let killed = self.vec_active.vsq_pos >= sq.vsq_snap_pos
+                    || if sq.include_inst {
+                        types::pure::is_not_before(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    } else {
+                        types::pure::is_after(self.vec_active.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    };
                 if killed {
                     self.vec_active = VEC_EXEC_STORE_EMPTY;
                     self.vec_cursor = 0;
                 }
+            }
+            let mut l = 0usize;
+            while l < STA_LANES {
+                if self.sta_s0[l].valid
+                    && self.sta_s0[l].tid == sq.tid
+                    && self.sta_s0[l].vsq_pos >= sq.vsq_snap_pos
+                {
+                    self.sta_s0[l] = STA_PASS_LATCH_EMPTY;
+                }
+                if self.sta_s1[l].valid
+                    && self.sta_s1[l].tid == sq.tid
+                    && self.sta_s1[l].vsq_pos >= sq.vsq_snap_pos
+                {
+                    self.sta_s1[l] = STA_PASS_LATCH_EMPTY;
+                }
+                l = l.wrapping_add(1);
+            }
+            let mut vi = 0usize;
+            while vi < VSTD_CAP {
+                let r = self.vstd[vi];
+                if r.valid && r.tid == sq.tid && r.vsq_pos >= sq.vsq_snap_pos {
+                    self.vstd[vi] = VSTD_RECORD_EMPTY;
+                }
+                vi = vi.wrapping_add(1);
             }
         }
         // Snoop-clear wins over same-cycle set_reservation against newly set addr (§3.4 #5).
@@ -699,7 +726,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
 
         // 4. Vector STA s0a coalesce intake (§3.1a).
         if let Some(vreq) = self.pending_sta_vec.try_consume() {
-            if vreq.valid {
+            let vreq_killed = match sq_opt {
+                Some(sq) => vreq.tid == sq.tid && vreq.vsq_pos >= sq.vsq_snap_pos,
+                None => false,
+            };
+            if vreq.valid && !vreq_killed {
                 let plan = load_unit::pure::coalesce_vec_flows(
                     vreq.vec_mode,
                     vreq.base_vaddr,
@@ -963,6 +994,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
         for sd in self.pending_std.drain() {
             if !sd.valid {
                 continue;
+            }
+            if let Some(sq) = sq_opt {
+                if sd.tid == sq.tid && sd.vsq_pos >= sq.vsq_snap_pos {
+                    continue;
+                }
             }
             if sd.is_vec {
                 // Skip allocating VStd if this uop already completed vacuously (zero-participation).

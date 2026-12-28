@@ -1310,6 +1310,7 @@ impl<
             let _ = self.c_su_squash.try_call(StoreSquashReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
+                vsq_snap_pos: sq.vsq_snap_pos,
                 include_inst: sq.include_inst,
             });
         }

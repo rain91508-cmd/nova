@@ -4265,7 +4265,7 @@ function vec_run_slide_perm(tag : Tag, ops : VecComputeOperands, sew : int,
                   let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
                   out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
                 };
-              } else if s == 0 then {
+              } else if s == regs - 1 then {
                 out = out & ~(elem_mask << sh);
               };
             } else if is_s1up then {
@@ -4288,7 +4288,7 @@ function vec_run_slide_perm(tag : Tag, ops : VecComputeOperands, sew : int,
                   let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
                   out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
                 };
-              } else if s == 0 then {
+              } else if s == regs - 1 then {
                 let e = vec_mask_sew(ops.scalar, sew);
                 out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
               };
@@ -5323,7 +5323,7 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
                 let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
                 out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
               };
-            } else if s == 0 then {
+            } else if s == regs - 1 then {
               out = (out & ~(elem_mask << sh)) | (zero_extend(fs_e) << sh);
             };
           };

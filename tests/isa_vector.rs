@@ -685,3 +685,32 @@ fn vec_vi_shifts_zero_extend_uimm5_for_sew64() {
     let res = compute_vec_compute(Tag::TagVsllVi, ops, c).expect("vsll.vi ok");
     assert_eq!(res.result & 0xffff_ffff_ffff_ffff, 1u128 << 16);
 }
+
+#[test]
+fn vec_slide1down_in_place_lmul2_preserves_shifted_lanes() {
+    // vslide1down.vx v4, v4, x10 at SEW=64, LMUL=2, vl=4 (vd == vs2):
+    // v4 = [0x11, 0x22], v5 = [0x33, 0x44], scalar = 0x55.
+    // Expected: v4 = [0x22, 0x33], v5 = [0x44, 0x55].
+    // Previously s == 0 wrote 0x55 into v5[1] on uop 2 (d=1,s=0) before uop 3 (d=1,s=1) read v5[1].
+    let word = arith(0b001111, 1, 4, 10, 0b110, 4);
+    let d = dec(word, 64);
+    assert_eq!(d.tag, Tag::TagVslide1downVx);
+    let mut c = ctx();
+    c.mstatus.bits = 0b11 << 9;
+    c.vtype.bits = vtype(64, 1); // e64, m2
+    c.vl = 4;
+    let mut regs = [0x0000_0000_0000_0011u128 | (0x22u128 << 64),
+                    0x0000_0000_0000_0033u128 | (0x44u128 << 64)];
+    for k in 0u8..4u8 {
+        let di = (k >> 1) as usize;
+        let si = (k & 1) as usize;
+        let ops = VecComputeOperands {
+            vs2: regs[si], old_vd: regs[di], scalar: 0x55,
+            uop_idx: k, word, elem_hi: 4, ..compute_ops()
+        };
+        let r = compute_vec_compute(Tag::TagVslide1downVx, ops, c).expect("vslide1down ok");
+        regs[di] = r.result;
+    }
+    assert_eq!(regs[0], 0x22u128 | (0x33u128 << 64));
+    assert_eq!(regs[1], 0x44u128 | (0x55u128 << 64));
+}

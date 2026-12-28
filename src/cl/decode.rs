@@ -1062,6 +1062,17 @@ pub mod pure {
             || tag == crate::isa::pure::Tag::TagVloxseg
             || tag == crate::isa::pure::Tag::TagVsuxseg
             || tag == crate::isa::pure::Tag::TagVsoxseg;
+        let data_mul_pow = if is_indexed { lmul_pow } else { emul_pow };
+        let data_regs: u8 = match data_mul_pow {
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => 1,
+        };
+        let total_data_regs = fields.wrapping_mul(data_regs);
+        if total_data_regs == 0 || total_data_regs > 8 {
+            return (true, 1, 1, is_indexed);
+        }
         let eff_mul_pow = if is_indexed {
             if emul_pow > lmul_pow { emul_pow } else { lmul_pow }
         } else {
@@ -1074,7 +1085,7 @@ pub mod pure {
             _ => 1,
         };
         let uop_count = fields.wrapping_mul(chunks);
-        if uop_count == 0 || uop_count > 8 {
+        if uop_count == 0 || uop_count > 64 {
             return (true, 1, 1, is_indexed);
         }
         (false, uop_count, chunks, is_indexed)
