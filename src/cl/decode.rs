@@ -1742,7 +1742,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         && dec_v.tag != crate::isa::pure::Tag::TagVfmvSf
                         && self.csr_read.rdy()
                     {
-                        let mode: u8 = match dec_v.tag {
+                        let mut mode: u8 = match dec_v.tag {
                             crate::isa::pure::Tag::TagVmadcVvm
                             | crate::isa::pure::Tag::TagVmsbcVvm
                             | crate::isa::pure::Tag::TagVmadcVv
@@ -1890,20 +1890,20 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             | crate::isa::pure::Tag::TagVmxnorMm
                             | crate::isa::pure::Tag::TagVmsbfM
                             | crate::isa::pure::Tag::TagVmsifM
-                            | crate::isa::pure::Tag::TagVmsofM
-                            | crate::isa::pure::Tag::TagVslideupVx
+                            | crate::isa::pure::Tag::TagVmsofM => 10,
+                            crate::isa::pure::Tag::TagVslideupVx
                             | crate::isa::pure::Tag::TagVslideupVi
                             | crate::isa::pure::Tag::TagVslidedownVx
                             | crate::isa::pure::Tag::TagVslidedownVi
                             | crate::isa::pure::Tag::TagVslide1upVx
                             | crate::isa::pure::Tag::TagVslide1downVx
                             | crate::isa::pure::Tag::TagVrgatherVv
-                            | crate::isa::pure::Tag::TagVrgatherei16Vv
                             | crate::isa::pure::Tag::TagVrgatherVx
                             | crate::isa::pure::Tag::TagVrgatherVi
-                            | crate::isa::pure::Tag::TagVcompressVm
                             | crate::isa::pure::Tag::TagVfslide1upVf
-                            | crate::isa::pure::Tag::TagVfslide1downVf => 10,
+                            | crate::isa::pure::Tag::TagVfslide1downVf => 12,
+                            crate::isa::pure::Tag::TagVcompressVm => 13,
+                            crate::isa::pure::Tag::TagVrgatherei16Vv => 14,
                             _ => 0,
                         };
                         let regs: u8 = if dec_v.tag == crate::isa::pure::Tag::TagVmvNrV {
@@ -1911,22 +1911,47 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         } else {
                             let vtype_val = self.csr_read.call((sel, 0xC21));
                             let vill = (vtype_val >> 63) != 0;
+                            let lmul_f = vtype_val & 0x7;
+                            let sew_f = (vtype_val >> 3) & 0x7;
+                            let base_regs: u8 = match lmul_f {
+                                1 => 2,
+                                2 => 4,
+                                3 => 8,
+                                _ => 1,
+                            };
                             if vill || mode == 10 {
                                 1
+                            } else if mode == 12 || mode == 13 {
+                                base_regs.wrapping_mul(base_regs)
+                            } else if mode == 14 {
+                                if sew_f == 0 {
+                                    if lmul_f == 0 || lmul_f == 1 || lmul_f == 2 {
+                                        mode = 16;
+                                        base_regs.wrapping_mul(base_regs).wrapping_mul(2)
+                                    } else {
+                                        1
+                                    }
+                                } else if sew_f == 1 {
+                                    mode = 12;
+                                    base_regs.wrapping_mul(base_regs)
+                                } else if sew_f == 2 {
+                                    mode = 14;
+                                    base_regs.wrapping_mul(base_regs)
+                                } else if sew_f == 3 {
+                                    mode = 15;
+                                    base_regs.wrapping_mul(base_regs)
+                                } else {
+                                    1
+                                }
                             } else if mode == 2 || mode == 3 || mode == 4 {
-                                match vtype_val & 0x7 {
+                                match lmul_f {
                                     0 => 2,
                                     1 => 4,
                                     2 => 8,
                                     _ => 1,
                                 }
                             } else {
-                                match vtype_val & 0x7 {
-                                    1 => 2,
-                                    2 => 4,
-                                    3 => 8,
-                                    _ => 1,
-                                }
+                                base_regs
                             }
                         };
                         if regs > 1 {
@@ -1951,6 +1976,26 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 }
                 if cur_uop_idx > 0 {
                     let k = cur_uop_idx as usize;
+                    let (wg_shift, wg_mask): (usize, usize) = if cur_split_mode == 16 {
+                        if cur_uop_count == 8 {
+                            (1, 1)
+                        } else if cur_uop_count == 32 {
+                            (2, 3)
+                        } else {
+                            (0, 0)
+                        }
+                    } else if cur_uop_count == 4 {
+                        (1, 1)
+                    } else if cur_uop_count == 16 {
+                        (2, 3)
+                    } else if cur_uop_count == 64 {
+                        (3, 7)
+                    } else {
+                        (0, 0)
+                    };
+                    let wg_dh: usize = k.wrapping_shr(wg_shift as u32);
+                    let wg_d: usize = if cur_split_mode == 16 { wg_dh >> 1 } else { wg_dh };
+                    let wg_s: usize = k & wg_mask;
                     let mut si = 0usize;
                     while si < dr_inst.num_srcs && si < crate::cl::params::MAX_SRC_REGS {
                         if dr_inst.flat_src_reg[si].reg_class == crate::cl::types::REG_CLASS_VEC {
@@ -1978,6 +2023,23 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             } else if cur_split_mode == 11 && cur_vec_indexed && si == 1 {
                                 let ch = if cur_vec_chunks == 0 { 1usize } else { cur_vec_chunks as usize };
                                 k.wrapping_rem(ch)
+                            } else if cur_split_mode == 12 {
+                                if si == 0
+                                    && dr_inst.num_srcs >= 2
+                                    && dr_inst.flat_src_reg[1].reg_class == crate::cl::types::REG_CLASS_VEC
+                                {
+                                    wg_d
+                                } else {
+                                    wg_s
+                                }
+                            } else if cur_split_mode == 13 {
+                                if si == 0 { 0 } else { wg_s }
+                            } else if cur_split_mode == 14 {
+                                if si == 0 { wg_d >> 1 } else { wg_s }
+                            } else if cur_split_mode == 15 {
+                                if si == 0 { wg_d >> 2 } else { wg_s }
+                            } else if cur_split_mode == 16 {
+                                if si == 0 { wg_dh } else { wg_s }
                             } else {
                                 k
                             };
@@ -1991,7 +2053,13 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         && dr_inst.num_dests > 0
                         && dr_inst.flat_dest_reg[0].reg_class == crate::cl::types::REG_CLASS_VEC
                     {
-                        let d_off: usize = if cur_split_mode == 4 { k >> 1 } else { k };
+                        let d_off: usize = if cur_split_mode == 4 {
+                            k >> 1
+                        } else if cur_split_mode >= 12 && cur_split_mode <= 16 {
+                            wg_d
+                        } else {
+                            k
+                        };
                         dr_inst.flat_dest_reg[0].index =
                             (dr_inst.flat_dest_reg[0].index.wrapping_add(d_off)) & 31;
                     }

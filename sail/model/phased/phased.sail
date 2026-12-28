@@ -4177,27 +4177,56 @@ function vec_run_int_red(tag : Tag, ops : VecComputeOperands, sew : int,
 }
 
 function vec_run_slide_perm(tag : Tag, ops : VecComputeOperands, sew : int,
-                            vl_int : int, vlmax : int) -> bits(128) = {
+                            vl_int : int, vlmax : int, regs : int, lmul_pow : int) -> bits(128) = {
   let num_elem : int = match sew { 8 => 16, 16 => 8, 32 => 4, _ => 2 };
+  let elem_mask : bits(128) = match sew {
+    8  => zero_extend(0xFF : bits(8)),
+    16 => zero_extend(0xFFFF : bits(16)),
+    32 => zero_extend(0xFFFFFFFF : bits(32)),
+    _  => zero_extend(0xFFFFFFFFFFFFFFFF : bits(64))
+  };
   let lim : int = if vl_int < vlmax then vl_int else vlmax;
+  let dh_b : bits(8) = match regs {
+    2 => zero_extend(ops.uop_idx[7..1]),
+    4 => zero_extend(ops.uop_idx[7..2]),
+    8 => zero_extend(ops.uop_idx[7..3]),
+    _ => ops.uop_idx
+  };
+  let s : int = match regs {
+    2 => unsigned(ops.uop_idx[0..0]),
+    4 => unsigned(ops.uop_idx[1..0]),
+    8 => unsigned(ops.uop_idx[2..0]),
+    _ => 0
+  };
+  let is_gei16 = tag == TagVrgatherei16Vv;
+  let is_gei16_e8_split = is_gei16 & (sew == 8) & (lmul_pow >= 0);
+  let d_b : bits(8) = if is_gei16_e8_split then zero_extend(dh_b[7..1]) else dh_b;
+  let d : int = unsigned(d_b);
+  let half : int = if is_gei16_e8_split then unsigned(dh_b[0..0]) else 0;
+  let base_d : int = d * num_elem;
+  let base_s : int = s * num_elem;
   if tag == TagVcompressVm then {
-    var out : bits(128) = zeros();
-    var dst_i : int = 0;
-    foreach (i from 0 to 15) {
-      if i < num_elem & i < lim then {
-        if vec_bit128(ops.vs1, i) then {
-          let e = vec_get_elem128(ops.vs2, i, sew);
-          let sh = dst_i * sew;
-          out = out | (zero_extend(e) << sh);
-          dst_i = dst_i + 1;
+    var out : bits(128) = ops.old_vd;
+    var dst_idx : int = 0;
+    foreach (j from 0 to 127) {
+      if j < base_s & j < lim then {
+        if vec_bit128(ops.vs1, j) then {
+          dst_idx = dst_idx + 1;
         };
       };
     };
     foreach (i from 0 to 15) {
-      if i < num_elem & i >= dst_i then {
-        let old_e = vec_get_elem128(ops.old_vd, i, sew);
-        let sh = i * sew;
-        out = out | (zero_extend(old_e) << sh);
+      if i < num_elem then {
+        let src_g = base_s + i;
+        if src_g < lim & vec_bit128(ops.vs1, src_g) then {
+          if dst_idx >= base_d & dst_idx < base_d + num_elem then {
+            let di = dst_idx - base_d;
+            let e = vec_get_elem128(ops.vs2, i, sew);
+            let sh = di * sew;
+            out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+          };
+          dst_idx = dst_idx + 1;
+        };
       };
     };
     out
@@ -4214,39 +4243,77 @@ function vec_run_slide_perm(tag : Tag, ops : VecComputeOperands, sew : int,
     let is_s1up = tag == TagVslide1upVx;
     let is_s1dn = tag == TagVslide1downVx;
     let is_gvv = tag == TagVrgatherVv;
-    let is_gei16 = tag == TagVrgatherei16Vv;
-    var out : bits(128) = zeros();
+    var out : bits(128) = ops.old_vd;
     foreach (i from 0 to 15) {
-      if i < num_elem then {
-        let old_e = vec_get_elem128(ops.old_vd, i, sew);
-        let elem_val : bits(64) =
-          if i >= lim then old_e
-          else if is_sup & i < off_u then old_e
-          else {
-            let active = ops.vm | vec_bit128(ops.mask, i);
-            if not(active) then old_e
-            else if is_sup then {
-              vec_get_elem128(ops.vs2, i - off_u, sew)
+      let lane_ok : bool = if is_gei16_e8_split then (i >= half * 8 & i < half * 8 + 8) else (i < num_elem);
+      if lane_ok then {
+        let g = base_d + i;
+        if g < lim then {
+          let active = ops.vm | vec_bit128(ops.mask, g);
+          if active & not(is_sup & g < off_u) then {
+            let sh = i * sew;
+            if is_sup then {
+              let src_g = g - off_u;
+              if src_g >= base_s & src_g < base_s + num_elem then {
+                let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
+                out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+              };
             } else if is_sdn then {
-              let src_i = i + off_u;
-              if src_i < vlmax & src_i < num_elem then vec_get_elem128(ops.vs2, src_i, sew)
-              else zeros()
+              let src_g = g + off_u;
+              if src_g < vlmax then {
+                if src_g >= base_s & src_g < base_s + num_elem then {
+                  let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
+                  out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+                };
+              } else if s == 0 then {
+                out = out & ~(elem_mask << sh);
+              };
             } else if is_s1up then {
-              if i == 0 then vec_mask_sew(ops.scalar, sew)
-              else vec_get_elem128(ops.vs2, i - 1, sew)
+              if g == 0 then {
+                if s == 0 then {
+                  let e = vec_mask_sew(ops.scalar, sew);
+                  out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+                };
+              } else {
+                let src_g = g - 1;
+                if src_g >= base_s & src_g < base_s + num_elem then {
+                  let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
+                  out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+                };
+              };
             } else if is_s1dn then {
-              if i + 1 < lim then vec_get_elem128(ops.vs2, i + 1, sew)
-              else vec_mask_sew(ops.scalar, sew)
+              if g + 1 < lim then {
+                let src_g = g + 1;
+                if src_g >= base_s & src_g < base_s + num_elem then {
+                  let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
+                  out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+                };
+              } else if s == 0 then {
+                let e = vec_mask_sew(ops.scalar, sew);
+                out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+              };
             } else {
               let idx : int = if is_gvv then vec_zext_elem(vec_get_elem128(ops.vs1, i, sew), sew)
-                              else if is_gei16 then vec_zext_elem(vec_get_elem128(ops.vs1, i, 16), 16)
-                              else off_u;
-              if idx < vlmax & idx < num_elem then vec_get_elem128(ops.vs2, idx, sew)
-              else zeros()
-            }
+                              else if is_gei16 then {
+                                let idx_lane : int = match sew {
+                                  8  => if lmul_pow >= 0 then i - half * 8 else i,
+                                  16 => i,
+                                  32 => unsigned(d_b[0..0]) * 4 + i,
+                                  _  => unsigned(d_b[1..0]) * 2 + i
+                                };
+                                vec_zext_elem(vec_get_elem128(ops.vs1, idx_lane, 16), 16)
+                              } else off_u;
+              if idx < vlmax then {
+                if idx >= base_s & idx < base_s + num_elem then {
+                  let e = vec_get_elem128(ops.vs2, idx - base_s, sew);
+                  out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+                };
+              } else if s == 0 then {
+                out = out & ~(elem_mask << sh);
+              };
+            };
           };
-        let sh = i * sew;
-        out = out | (zero_extend(elem_val) << sh);
+        };
       };
     };
     out
@@ -5164,16 +5231,27 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
     let vs1_b = ops.word[19..15];
     let vs2_b = ops.word[24..20];
     let vd_i = unsigned(vd_b);
+    let vs1_i = unsigned(vs1_b);
+    let vs2_i = unsigned(vs2_b);
+    let is_gvv = tag == TagVrgatherVv;
+    let is_gei16 = tag == TagVrgatherei16Vv;
+    let emul_vs1_pow : int = lmul_pow + 4 - sew_pow;
+    let gei16_emul_bad : bool = is_gei16 & (emul_vs1_pow < -3 | emul_vs1_pow > 3);
+    let vs1_regs : int = if is_gei16 then (match emul_vs1_pow { 1 => 2, 2 => 4, 3 => 8, _ => 1 })
+                         else if is_gvv then regs else 1;
+    let align_bad = not(vec_reg_aligned(vd_b, regs))
+                  | not(vec_reg_aligned(vs2_b, regs))
+                  | ((is_gvv | is_gei16) & not(vec_reg_aligned(vs1_b, vs1_regs)));
     let no_overlap = tag == TagVslideupVx | tag == TagVslideupVi | tag == TagVslide1upVx
-                   | tag == TagVrgatherVv | tag == TagVrgatherei16Vv
+                   | is_gvv | is_gei16
                    | tag == TagVrgatherVx | tag == TagVrgatherVi
                    | tag == TagVcompressVm;
-    let compress_overlap = (tag == TagVcompressVm) & (vd_b == vs1_b);
-    let gather_vv_overlap = (tag == TagVrgatherVv | tag == TagVrgatherei16Vv) & (vd_b == vs1_b);
-    if (no_overlap & (vd_b == vs2_b)) | compress_overlap | gather_vv_overlap
+    let compress_overlap = (tag == TagVcompressVm) & (vs1_i >= vd_i & vs1_i < vd_i + regs);
+    let gather_vv_overlap = (is_gvv | is_gei16) & (vd_i < vs1_i + vs1_regs & vs1_i < vd_i + regs);
+    if gei16_emul_bad | align_bad | (no_overlap & (vd_i == vs2_i)) | compress_overlap | gather_vv_overlap
        | (tag != TagVcompressVm & not(ops.vm) & (vd_i == 0))
     then return ErrVecCompute(IllegalInst());
-    let out = vec_run_slide_perm(tag, ops, sew, vl_int, vlmax);
+    let out = vec_run_slide_perm(tag, ops, sew, vl_int, vlmax, regs, lmul_pow);
     OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
   } else if tag == TagVfmvSf then {
     let sew_ok = (sew == 16 & ctx.enables.cur.zvfh)
@@ -5194,26 +5272,62 @@ function compute_vec_compute(tag : Tag, ops : VecComputeOperands,
     let vd_b = ops.word[11..7];
     let vs2_b = ops.word[24..20];
     if not(sew_ok) | ctx.mstatus[FS] == 0b00
+       | not(vec_reg_aligned(vd_b, regs)) | not(vec_reg_aligned(vs2_b, regs))
        | ((tag == TagVfslide1upVf) & (vd_b == vs2_b))
        | (not(ops.vm) & (unsigned(vd_b) == 0))
     then return ErrVecCompute(IllegalInst());
     let fs_e = vec_fp_unbox_scalar(ops.fscalar, sew);
     let num_elem : int = match sew { 16 => 8, 32 => 4, _ => 2 };
+    let elem_mask : bits(128) = match sew {
+      16 => zero_extend(0xFFFF : bits(16)),
+      32 => zero_extend(0xFFFFFFFF : bits(32)),
+      _  => zero_extend(0xFFFFFFFFFFFFFFFF : bits(64))
+    };
     let lim : int = if vl_int < vlmax then vl_int else vlmax;
-    var out : bits(128) = zeros();
+    let d : int = match regs {
+      2 => unsigned(ops.uop_idx[7..1]),
+      4 => unsigned(ops.uop_idx[7..2]),
+      8 => unsigned(ops.uop_idx[7..3]),
+      _ => 0
+    };
+    let s : int = match regs {
+      2 => unsigned(ops.uop_idx[0..0]),
+      4 => unsigned(ops.uop_idx[1..0]),
+      8 => unsigned(ops.uop_idx[2..0]),
+      _ => 0
+    };
+    let base_d : int = d * num_elem;
+    let base_s : int = s * num_elem;
+    var out : bits(128) = ops.old_vd;
     foreach (i from 0 to 7) {
       if i < num_elem then {
-        let old_e = vec_get_elem128(ops.old_vd, i, sew);
-        let elem_val : bits(64) =
-          if i >= lim then old_e
-          else if not(ops.vm | vec_bit128(ops.mask, i)) then old_e
-          else if tag == TagVfslide1upVf then {
-            if i == 0 then fs_e else vec_get_elem128(ops.vs2, i - 1, sew)
+        let g = base_d + i;
+        if g < lim & (ops.vm | vec_bit128(ops.mask, g)) then {
+          let sh = i * sew;
+          if tag == TagVfslide1upVf then {
+            if g == 0 then {
+              if s == 0 then {
+                out = (out & ~(elem_mask << sh)) | (zero_extend(fs_e) << sh);
+              };
+            } else {
+              let src_g = g - 1;
+              if src_g >= base_s & src_g < base_s + num_elem then {
+                let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
+                out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+              };
+            };
           } else {
-            if i + 1 < lim then vec_get_elem128(ops.vs2, i + 1, sew) else fs_e
+            if g + 1 < lim then {
+              let src_g = g + 1;
+              if src_g >= base_s & src_g < base_s + num_elem then {
+                let e = vec_get_elem128(ops.vs2, src_g - base_s, sew);
+                out = (out & ~(elem_mask << sh)) | (zero_extend(e) << sh);
+              };
+            } else if s == 0 then {
+              out = (out & ~(elem_mask << sh)) | (zero_extend(fs_e) << sh);
+            };
           };
-        let sh = i * sew;
-        out = out | (zero_extend(elem_val) << sh);
+        };
       };
     };
     OkVecCompute(struct { result = out, flags = zeros(), delta = delta })
