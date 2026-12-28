@@ -932,3 +932,96 @@ fn lsqv2_eew_ne_sew_and_indexed_sub_uop_geometry() {
     assert_eq!(mb_pure::participation_mask(&islot), 0x00F0);
     assert_eq!(mb_pure::elem_valid_from_bytes(0x00F0, islot.eew), 0x00F0);
 }
+
+#[test]
+fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
+    use nova::cl::lsq_v2::psq::{
+        PhysicalStoreQueueCL, PsqRedirectCleanReq, PsqReserveCreditsReq, PsqReserveItem,
+        PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp, PSQ_RESERVE_ITEM_EMPTY,
+    };
+    use nova::cl::lsq_v2::types::BANK_BYTE_EMPTY;
+
+    let mut sim = Sim::new();
+    let psq = sim.add_named("psq_leak", PhysicalStoreQueueCL::<16, 8, 32, 1>::construct(7));
+    let sink = sim.add_named("psq_leak_sink", PsqSinkCL::construct());
+    {
+        let mut p = psq.borrow_mut();
+        bind(&mut p.out_drain_pa, &sink, PsqSinkCL::recv_drain_ref());
+        bind(&mut p.out_uop_drained, &sink, PsqSinkCL::recv_drained_ref());
+        bind(&mut p.out_reissue_tlb, &sink, PsqSinkCL::recv_reissue_ref());
+        bind(&mut p.out_deferred_raw, &sink, PsqSinkCL::recv_def_raw_ref());
+        bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
+        bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
+    }
+
+    let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+    let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+    let mut redir: Caller<PsqRedirectCleanReq, ()> = Caller::unbound();
+    let mut cret: Caller<PsqUopKey, ()> = Caller::unbound();
+
+    bind(&mut resv, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::reserve_credits_ref());
+    bind(&mut waddr, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::write_addr_ref());
+    bind(&mut redir, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::redirect_clean_ref());
+    bind(&mut cret, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::cancel_return_ref());
+
+    let id_resv = sim.declare_external(&resv);
+    let id_wa = sim.declare_external(&waddr);
+    let id_rc = sim.declare_external(&redir);
+    let id_cr = sim.declare_external(&cret);
+    sim.elaborate().expect("elaborate PSQ");
+
+    // Reserve a 2-cflow vector store at vsq_pos=5.
+    sim.tick_parts(&mut [(id_resv, &mut || {
+        let mut items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+        items[0] = PsqReserveItem { vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ordered: false, barrier: false };
+        resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items });
+    })]);
+    sim.tick();
+    assert_eq!(psq.borrow().free_credits, 22);
+
+    // Cflow 0 arrives, then redirect_clean squashes vsq_pos >= 5 on the next cycle.
+    let mut bm = [BANK_BYTE_EMPTY; 16];
+    bm[0].present = true;
+    let mut wa_ok0 = false;
+    sim.tick_parts(&mut [(id_wa, &mut || {
+        let r = waddr.call(PsqWriteAddrReq {
+            tid: 0, vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ps_ls_elem: 2, is_release_call: true,
+            vaddr: 0x1000, line_paddr: 0x1000, bank_map: bm, bank_to_reg: [0; 16], elem_set: [0; 16],
+            size: 8, memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
+            cbo_class: 0, is_sc: false, is_atom_w: false, force_virt: false, priv_mode: 3,
+        });
+        wa_ok0 = r.ok;
+    })]);
+    sim.tick();
+    assert!(wa_ok0);
+    assert_eq!(psq.borrow().stores_in_flight, 1);
+
+    sim.tick_parts(&mut [(id_rc, &mut || {
+        redir.call(PsqRedirectCleanReq { tid: 0, vsq_snap_pos: 0 });
+    })]);
+    sim.tick();
+    assert_eq!(psq.borrow().stores_in_flight, 0);
+
+    // Late cflow 1 arrives from StoreUnit.sta_s1 before cancel_return: MUST be rejected!
+    let mut wa_ok1 = true;
+    sim.tick_parts(&mut [(id_wa, &mut || {
+        let r = waddr.call(PsqWriteAddrReq {
+            tid: 0, vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ps_ls_elem: 2, is_release_call: false,
+            vaddr: 0x1040, line_paddr: 0x1040, bank_map: bm, bank_to_reg: [0; 16], elem_set: [0; 16],
+            size: 8, memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
+            cbo_class: 0, is_sc: false, is_atom_w: false, force_virt: false, priv_mode: 3,
+        });
+        wa_ok1 = r.ok;
+    })]);
+    sim.tick();
+    assert!(!wa_ok1, "late cflow after redirect_clean must not allocate a PSQ entry");
+
+    // cancel_return pays remaining 1 credit and clears meta; zero entries leaked.
+    sim.tick_parts(&mut [(id_cr, &mut || {
+        cret.call(PsqUopKey { tid: 0, vsq_pos: 0 });
+    })]);
+    sim.tick();
+    assert_eq!(psq.borrow().stores_in_flight, 0);
+    assert_eq!(psq.borrow().free_credits, 24);
+    assert_eq!(psq.borrow().free_list.count, 16);
+}

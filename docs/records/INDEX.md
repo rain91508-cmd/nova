@@ -22,6 +22,7 @@ Do not edit; frontmatter is the source.
 - 2026-12-27 landing [landing_2026-12-27-lsqv2-vector-lsu-s2-vec-mb-parent.md](landing_2026-12-27-lsqv2-vector-lsu-s2-vec-mb-parent.md); queue-id VL-04; blocks: LSQv2_VectorLSQ, LSQv2_MergeBuffer, LSQv2_LSQParentCL
 - 2026-12-27 landing [landing_2026-12-27-lsqv2-vector-lsu-s3-coalesce-psq.md](landing_2026-12-27-lsqv2-vector-lsu-s3-coalesce-psq.md); queue-id VL-05; blocks: LSQv2_LoadUnit, LSQv2_StoreUnit, LSQv2_PhysicalStoreQueue, LSQv2_LSQParentCL
 - 2026-12-28 landing [landing_2026-12-28-lsqv2-eew-ne-sew.md](landing_2026-12-28-lsqv2-eew-ne-sew.md); blocks: DecodeCL, FUPoolCL, LSQv2_VectorLSQ, LSQv2_LoadUnit, LSQv2_MergeBuffer, LSQv2_LSQParentCL
+- 2026-12-28 landing [landing_2026-12-28-psq-redirect-cflow-leak.md](landing_2026-12-28-psq-redirect-cflow-leak.md); blocks: LSQv2_PhysicalStoreQueue, LSQv2_LSQParentCL
 
 ## lsqv2-vector-lsu-cutover-s4-s6
 
@@ -219,6 +220,7 @@ Do not edit; frontmatter is the source.
 - 2026-12-28 [landing_2026-12-28-bac-fetch-boundary-replay.md](landing_2026-12-28-bac-fetch-boundary-replay.md)
 - 2026-12-28 [landing_2026-12-28-branch-ownership-predecode.md](landing_2026-12-28-branch-ownership-predecode.md)
 - 2026-12-28 [landing_2026-12-28-lsqv2-eew-ne-sew.md](landing_2026-12-28-lsqv2-eew-ne-sew.md)
+- 2026-12-28 [landing_2026-12-28-psq-redirect-cflow-leak.md](landing_2026-12-28-psq-redirect-cflow-leak.md)
 
 ### landing-record (1)
 

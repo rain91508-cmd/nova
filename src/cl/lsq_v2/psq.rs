@@ -878,6 +878,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == vsq_pos {
             if !self.uop_meta[mi].can_wb
                 || !self.uop_meta[mi].sta_done
+                || self.uop_meta[mi].addr_arrived_cnt < self.uop_meta[mi].ps_ls_elem_latched
                 || self.uop_meta[mi].link_head != PSQ_IDX_NONE
             {
                 return false;
@@ -1153,12 +1154,16 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
                 i += 1;
             }
-            // Clear sta_done & link_head on canceled meta records.
+            // Clear sta_done & link_head and mark replay_freed on canceled meta records
+            // so in-flight STA cflows from StoreUnit.sta_s1 arriving before cancel_return
+            // cannot allocate orphaned PSQ entries.
             let mut m_i = 0;
             while m_i < pt {
                 let mi = rc.tid * pt + m_i;
                 if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos >= rc.vsq_snap_pos {
                     self.uop_meta[mi].sta_done = false;
+                    self.uop_meta[mi].addr_arrived_cnt = 0;
+                    self.uop_meta[mi].replay_freed = true;
                     self.uop_meta[mi].link_head = PSQ_IDX_NONE;
                     self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
                 }
@@ -1546,7 +1551,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             self.eorn += 1;
                         }
 
-                        if next_link == PSQ_IDX_NONE && uop_drained_out.len < NT {
+                        let all_arrived = self.uop_meta[best_mi].sta_done
+                            && self.uop_meta[best_mi].addr_arrived_cnt
+                                >= self.uop_meta[best_mi].ps_ls_elem_latched;
+                        if next_link == PSQ_IDX_NONE && all_arrived && uop_drained_out.len < NT {
                             uop_drained_out.items[uop_drained_out.len] = PsqUopKey {
                                 tid: t,
                                 vsq_pos: self.uop_meta[best_mi].vsq_pos,
@@ -1579,6 +1587,25 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         for cr in self.pending_cancel_return.drain() {
             let mi = cr.tid * pt + ((cr.vsq_pos as usize) % pt);
             if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == cr.vsq_pos {
+                if !self.uop_meta[mi].can_wb {
+                    let mut cur = self.uop_meta[mi].link_head;
+                    let mut hops = 0usize;
+                    while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
+                        let idx = cur as usize;
+                        cur = self.entries[idx].link_next;
+                        if self.entries[idx].allocated {
+                            self.entries[idx].allocated = false;
+                            self.entries[idx].addr_valid = false;
+                            self.entries[idx].data_valid = false;
+                            self.entries[idx].in_flight = false;
+                            self.entries[idx].cancel_marked = true;
+                            free_mask = lq_support::pure::mask_set(free_mask, idx);
+                        }
+                        hops = hops.wrapping_add(1);
+                    }
+                    self.uop_meta[mi].link_head = PSQ_IDX_NONE;
+                    self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
+                }
                 let rem = self.uop_meta[mi].ns_ls_elem_resv as usize;
                 self.uop_meta[mi].ns_ls_elem_resv = 0;
                 self.free_credits += rem;
