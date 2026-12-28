@@ -907,6 +907,18 @@ impl<const SLOTS: usize> Default for BTBWindowResp<SLOTS> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BTBFixedWindowReq {
+    pub start_pc: u64,
+    pub suppress_start: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct BTBFixedWindowResp<const SLOTS: usize = FT_SIZE_SLOTS> {
+    pub records: [BTBWindowRecord; SLOTS],
+    pub slots_valid: u16,
+}
+
 /// Per-branch BTB install (§1.6.1, ADR-0051: addressed by last-2-byte `key`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct BTBUpdateReqV2 {
@@ -3876,8 +3888,7 @@ pub struct BPUPredictFTReq {
     pub tid: usize,
     pub start_pc: u64,
     pub window_base: u64,
-    pub count: usize,
-    pub records: [BTBWindowRecord; FT_SIZE_SLOTS],
+    pub suppress_start: bool,
 }
 
 pub const BPU_PREDICT_FT_REQ_EMPTY: BPUPredictFTReq = BPUPredictFTReq {
@@ -3885,8 +3896,7 @@ pub const BPU_PREDICT_FT_REQ_EMPTY: BPUPredictFTReq = BPUPredictFTReq {
     tid: 0,
     start_pc: 0,
     window_base: 0,
-    count: 0,
-    records: [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
+    suppress_start: false,
 };
 
 impl Default for BPUPredictFTReq {
@@ -3903,7 +3913,8 @@ pub struct BPUPredictFTResp {
     pub hist_full: bool,
     pub bb_idx: usize,
     pub taken_mask: u16,
-    pub terminal_idx: i8, // -1 = none
+    pub terminal_idx: i8, // Absolute terminal slot, -1 = none
+    pub slots_valid: u16,
     pub pred_target: u64,
     pub pred_target_valid: bool,
 }
@@ -3915,6 +3926,7 @@ pub const BPU_PREDICT_FT_RESP_EMPTY: BPUPredictFTResp = BPUPredictFTResp {
     bb_idx: 0,
     taken_mask: 0,
     terminal_idx: -1,
+    slots_valid: 0,
     pred_target: 0,
     pred_target_valid: false,
 };

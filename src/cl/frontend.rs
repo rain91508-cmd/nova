@@ -283,7 +283,6 @@ impl<
         // 2. BAC <-> BTB, BPU, FTQ.
         {
             let mut b = bac.borrow_mut();
-            bind(&mut b.btb_window_req, &btb, BtbT::window_req_ref());
             bind(&mut b.btb_clear_req, &btb, BtbT::clear_req_ref());
             bind(&mut b.bpu_predict_ft, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::predict_ft_ref());
             bind(&mut b.bpu_update, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::update_ref());
@@ -309,6 +308,7 @@ impl<
             let mut p = bpu.borrow_mut();
             bind(&mut p.predict_resp, &bac, BacT::<NT>::predict_resp_in_ref());
             bind(&mut p.squash_resp, &bac, BacT::<NT>::squash_resp_in_ref());
+            bind(&mut p.btb_window_req, &btb, BtbT::fixed_window_req_ref());
             bind(&mut p.btb_update, &btb, BtbT::update_req_ref());
             bind(&mut p.btb_flush, &btb, BtbT::flush_req_ref());
             bind(&mut p.cpred_batch_lookup, &gsh, GshT::<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>::batch_lookup_req_ref());

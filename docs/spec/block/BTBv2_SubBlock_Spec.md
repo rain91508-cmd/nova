@@ -9,8 +9,8 @@ tuples, formulas, tables, and identifiers — is exact and is not prose.
 5. Timing. 6. Prohibitions.
 
 BTBv2 stores branch records in windows. One window read returns one
-window of records. BACv2 filters records for one FT. Resolve installs
-records through BPredUnitv2 admission.
+window of records. The one-cycle read returns eligible slots for
+one FT. Resolve installs records through BPredUnitv2 admission.
 
 BPredUnitv2 §3 gives the decomposition. Frontend §3 gives the shared
 decomposition. BACv2 §0.1 `l2b` gives last-2-byte addressing.
@@ -107,10 +107,16 @@ drop. A refill never drops.
 
 ### 3.1 Window read
 
-BACv2 calls `btb_window_req` once for each FT. The request holds
-`start_pc` and `tid`. The read covers the aligned window. The
-response holds `window_base`, `records`, and `count`. Records are
-raw and unfiltered. BACv2 filters records for the FT.
+In one-cycle mode BPredUnitv2 calls `fixed_window_req` once for
+each accepted FT. The request holds `start_pc` and `suppress_start`.
+The read covers the aligned window. The BTB compares the window tag
+and masks slots below the first usable slot (BACv2 §6.1). The
+response holds one record position per granule and the `slots_valid`
+bitmap. Each eligible record remains in its absolute slot.
+
+The raw `btb_window_req` view holds `window_base`, `records`, and
+`count`. The raw view carries unfiltered records for refill and
+multi-cycle transport.
 
 | Record field | Width | Meaning |
 |---|---|---|

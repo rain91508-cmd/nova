@@ -338,8 +338,8 @@ capacity. The precondition is status not `Invalid`.
 
 Insert copies every bundle field verbatim. `window_base` copies
 verbatim. `slots_valid` copies verbatim. Insert derives no field.
-Insert defaults no field. BACv2 filters slots below `start_pc`
-before insert.
+Insert defaults no field. The incoming bitmap excludes slots below
+`start_pc`. In one-cycle mode the BTB window read applies this mask.
 
 ```
 insert(tid, entry):

@@ -773,9 +773,11 @@ complete instruction.
 
 ### 4.7 Pre-decode
 
-Pre-decode reads window bytes at the pointer granule. Pre-decode
-gives instruction size. Pre-decode gives branch, call, and return
-facts. Pre-decode gives the unconditional fact.
+Pre-decode reads the candidate parcel positions in parallel. The start
+mask from §4.5 selects the instruction starts at or after the pointer.
+The last parcel uses the separate straddle path when it starts a wide
+instruction. Pre-decode gives instruction size and the branch, call,
+return, and unconditional facts.
 
 Pre-decode gives
 the branch type. Fetch records the facts on the instruction.

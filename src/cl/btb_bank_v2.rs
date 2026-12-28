@@ -14,7 +14,7 @@
 
 use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
 use crate::cl::types::{
-    BTBFlushReq, BTBUpdateReqV2, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType,
+    BTBFixedWindowReq, BTBFixedWindowResp, BTBFlushReq, BTBUpdateReqV2, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType,
     BTB_UPDATE_EMPTY, BTB_WINDOW_REC_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
@@ -355,6 +355,36 @@ impl<
         }
     }
 
+    fn read_record(&self, set_idx: usize, way: usize, off: usize) -> BTBWindowRecord {
+        let rec = self.records[set_idx][way][off];
+        if !rec.valid {
+            return BTB_WINDOW_REC_EMPTY;
+        }
+        if pure::wants_slot(rec.br_type, rec.is_call, rec.is_return, rec.is_indirect) {
+            assert!(
+                rec.is_valid && rec.slot >= 1,
+                "BTBBankV2: slot-consuming record holds no slot claim in set {} offset {}",
+                set_idx,
+                off
+            );
+        }
+        let tgt = if rec.slot >= 1 && (rec.slot as usize) < POOL {
+            self.targets[set_idx][rec.slot as usize]
+        } else {
+            0
+        };
+        BTBWindowRecord {
+            valid: true,
+            offset: rec.offset,
+            target: tgt,
+            br_type: rec.br_type,
+            is_call: rec.is_call,
+            is_return: rec.is_return,
+            is_indirect: rec.is_indirect,
+            is_uncond: rec.is_uncond,
+        }
+    }
+
     fn read_window_committed(&self, wbase: u64, set_idx: usize, way: usize) -> BTBWindowResp<SLOTS> {
         let mut resp = BTBWindowResp {
             window_base: wbase,
@@ -363,31 +393,9 @@ impl<
         };
         let mut off = 0;
         while off < SLOTS {
-            let rec = self.records[set_idx][way][off];
+            let rec = self.read_record(set_idx, way, off);
             if rec.valid {
-                if pure::wants_slot(rec.br_type, rec.is_call, rec.is_return, rec.is_indirect) {
-                    assert!(
-                        rec.is_valid && rec.slot >= 1,
-                        "BTBBankV2: slot-consuming record holds no slot claim in set {} offset {}",
-                        set_idx,
-                        off
-                    );
-                }
-                let tgt = if rec.slot >= 1 && (rec.slot as usize) < POOL {
-                    self.targets[set_idx][rec.slot as usize]
-                } else {
-                    0
-                };
-                resp.records[resp.count] = BTBWindowRecord {
-                    valid: true,
-                    offset: rec.offset,
-                    target: tgt,
-                    br_type: rec.br_type,
-                    is_call: rec.is_call,
-                    is_return: rec.is_return,
-                    is_indirect: rec.is_indirect,
-                    is_uncond: rec.is_uncond,
-                };
+                resp.records[resp.count] = rec;
                 resp.count += 1;
             }
             off += 1;
@@ -497,6 +505,34 @@ impl<
             },
             Some(way) => self.read_window_committed(wbase, set_idx, way),
         }
+    }
+
+    /// Prediction view. Each record keeps its absolute slot after start filtering.
+    #[callee]
+    pub fn fixed_window_req(&mut self, req: BTBFixedWindowReq) -> BTBFixedWindowResp<SLOTS> {
+        assert!(SLOTS <= 16, "fixed BTB window exceeds its slot mask");
+        let wbase = pure::align_down(req.start_pc, FT_SZ as u64);
+        let first = (req.start_pc.wrapping_sub(wbase).wrapping_shr(1) as usize)
+            .wrapping_add(req.suppress_start as usize);
+        let set_idx = self.win_index(wbase);
+        let way = self.find_way(set_idx, self.win_tag(wbase));
+        self.pending_prediction_read.set((set_idx, way));
+        let mut resp = BTBFixedWindowResp {
+            records: [BTB_WINDOW_REC_EMPTY; SLOTS],
+            slots_valid: 0,
+        };
+        if let Some(way) = way {
+            let mut slot = 0;
+            while slot < SLOTS {
+                if slot >= first {
+                    let rec = self.read_record(set_idx, way, slot);
+                    resp.records[slot] = rec;
+                    resp.slots_valid |= (rec.valid as u16).wrapping_shl(slot as u32);
+                }
+                slot += 1;
+            }
+        }
+        resp
     }
 
     /// 2A.4' T5 pure committed window read with NO MRU side effect.

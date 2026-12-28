@@ -61,7 +61,6 @@ impl Harness {
         // Wire BAC <-> BTB, BPU, FTQ.
         {
             let mut b = bac.borrow_mut();
-            bind(&mut b.btb_window_req, &btb, BtbDUT::window_req_ref());
             bind(&mut b.btb_clear_req, &busy_clear, BusyRepairPort::clear_ref());
             bind(&mut b.bpu_predict_ft, &bpu, BpuDUT::predict_ft_ref());
             bind(&mut b.bpu_update, &bpu, BpuDUT::update_ref());
@@ -85,6 +84,7 @@ impl Harness {
             let mut p = bpu.borrow_mut();
             bind(&mut p.predict_resp, &bac, BacDUT::predict_resp_in_ref());
             bind(&mut p.squash_resp, &bac, BacDUT::squash_resp_in_ref());
+            bind(&mut p.btb_window_req, &btb, BtbDUT::fixed_window_req_ref());
             bind(&mut p.btb_update, &btb, BtbDUT::update_req_ref());
             bind(&mut p.btb_flush, &btb, BtbDUT::flush_req_ref());
             bind(&mut p.cpred_batch_lookup, &gsh, GshDUT::batch_lookup_req_ref());

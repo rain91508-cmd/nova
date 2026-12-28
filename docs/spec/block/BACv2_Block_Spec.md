@@ -482,7 +482,8 @@ multi-cycle transport form.
 
 | Port | Direction | Meaning |
 |---|---|---|
-| `btb_window_req` | BACv2 to BTBv2 | One window read for one FT |
+| `fixed_window_req` | BPredUnitv2 to BTBv2 | One window read for one FT in one-cycle mode |
+| `btb_window_req` | BACv2 to BTBv2 | Raw window read in multi-cycle mode |
 | `predict_ft` | BACv2 to BPredUnitv2 | One prediction for one FT |
 | `update_req` | BACv2 to BPredUnitv2 | One commit event |
 | `squash_req` | BACv2 to BPredUnitv2 | One squash request |
@@ -500,12 +501,11 @@ multi-cycle transport form.
 | `btb_flush_req` | BACv2 to BTBv2 | Serialize-after flush pulse |
 | `btb_clear_req` | BACv2 to BTBv2 | Targeted clear of one key (BTBv2 §3.4) |
 
-BTBv2 §3.1 `btb_window_req` states the window read and record fields.
-BACv2 makes exactly one window read for each FT.
-
-BACv2 filters the records for the FT. Readiness means an MRU entry is
-free. That readiness is structurally true. BTBv2 owns the window storage
-mechanism.
+BTBv2 §3.1 states the window read and record fields. In one-cycle
+mode BPredUnitv2 reads the BTB and counter window in parallel. The BTB
+applies the start filter and retains absolute slot positions.
+Readiness means an MRU entry is free. That readiness is structurally
+true.
 
 BPredUnitv2 §4.1 `predict_ft` states the request and response fields.
 BACv2 calls the port for a zero member count too. The call
@@ -1147,17 +1147,17 @@ if ftq_full[tid]:
 if not predict_ft.rdy():
     return
 wbase = align_down(bacPC, FT_SIZE)
-resp = btb_window_req(bacPC, tid)
-first_slot = ((bacPC - wbase) >> 1) + suppress_start[tid]
-recs = [r in resp.records | r.offset >= first_slot]
-presp = predict_ft(start=bacPC, wbase, recs, len(recs), tid)
+presp = predict_ft(start=bacPC, wbase, suppress_start[tid], tid)
+# Accepted request launches both reads in BPredUnitv2:
+# BTB masks slots below ((bacPC - wbase) >> 1) + suppress_start[tid].
+# CPred reads the whole aligned window.
 assert presp is not None
 assert presp.valid != presp.hist_full
 if presp.hist_full:
     return
 term = presp.terminal_idx
 if term >= 0 and presp.pred_target_valid:
-    end_pc = wbase + 2*recs[term].offset + 2
+    end_pc = wbase + 2*term + 2
     next_pc = presp.pred_target
     is_branch = 1
     term_kind = TAKEN
@@ -1165,11 +1165,11 @@ if term >= 0 and presp.pred_target_valid:
 else:
     end_pc = wbase + FT_SIZE
     next_pc = end_pc
-    is_branch = (len(recs) > 0)
+    is_branch = (presp.slots_valid != 0)
     term_kind = NO_TERMINAL
     pred_target_valid = 0
 assert ftq_insert.rdy()
-ftq_insert(bundle with slots(recs))
+ftq_insert(bundle with presp.slots_valid)
 suppress_start[tid] = 0
 bacPC = next_pc
 if ftq_full[tid]:
@@ -1209,8 +1209,9 @@ arrays. A stall, a rejected prediction or a squash issue
 retry preserves the bit. The first replay insert consumes
 it. A later visit uses ordinary membership.
 
-The predict call runs fourth. BACv2 calls `predict_ft` for every FT. A
-zero member count still takes the call. The member count never exceeds
+BACv2 calls `predict_ft` after the guard test. An accepted prediction
+reads one BTB window and one counter window. A window with zero
+members still takes the call. The member count never exceeds
 the cap. No truncation branch stands in generation.
 
 §2 states the structural cap.

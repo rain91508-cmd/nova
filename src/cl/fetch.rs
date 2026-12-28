@@ -24,7 +24,7 @@ use crate::cl::params::{
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
     FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, ICacheFlushReq,
-    ICacheToFetchResp, PopHeadReq, TermKind, VMContext, DYN_INST_FD_EMPTY, FAULT_MISALIGNED_FETCH,
+    ICacheToFetchResp, PopHeadReq, TermKind, VMContext, DYN_INST_FD_EMPTY,
     FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
     ICACHE_FLUSH_REQ_EMPTY, VM_CONTEXT_M_BARE,
 };
@@ -132,9 +132,45 @@ struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize
     perf_fault_seal_cycles: u64,
 }
 
+#[derive(Clone, Copy)]
+struct WalkCandidate {
+    opcode: u32,
+    size: u8,
+    key_slot: usize,
+    branch_type: crate::cl::types::BranchType,
+    is_call: bool,
+    is_return: bool,
+    addend: Option<u64>,
+    clear: bool,
+    fault: u64,
+    straddled: bool,
+    wait: bool,
+    replay: bool,
+    stop: bool,
+}
+
+const WALK_CANDIDATE_EMPTY: WalkCandidate = WalkCandidate {
+    opcode: 0,
+    size: 2,
+    key_slot: 0,
+    branch_type: crate::cl::types::BranchType::NoBranch,
+    is_call: false,
+    is_return: false,
+    addend: None,
+    clear: false,
+    fault: 0,
+    straddled: false,
+    wait: false,
+    replay: false,
+    stop: false,
+};
+
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{PdbEntry, PDB_ENTRY_EMPTY, WINDOW_GRANULES};
+    use super::{
+        AssembleStage, PdbEntry, WalkCandidate, PDB_ENTRY_EMPTY, WALK_CANDIDATE_EMPTY,
+        WINDOW_GRANULES,
+    };
     use crate::cl::params::FT_SIZE;
     use crate::cl::types::{
         BranchType, DynInstFetchDecode, FTQHeadEntry, FetchTargetStamp, FetchToICacheReq, TermKind, VMContext,
@@ -195,6 +231,92 @@ pub mod pure {
             }
         }
         (BranchType::NoBranch, false, false, None)
+    }
+
+    /// Prefix of unary transforms. A narrow preceding parcel forces the
+    /// next position to be a start. A wide one flips the preceding start.
+    pub fn instruction_starts(wide: u16, first: usize) -> u16 {
+        let all_slots = u16::MAX;
+        let mut zero = all_slots.wrapping_shl(first as u32);
+        let mut one = (zero & !wide.wrapping_shl(1)) | 1u16.wrapping_shl(first as u32);
+        let mut distance = 1;
+        while distance < WINDOW_GRANULES {
+            let active = all_slots.wrapping_shl(distance as u32);
+            let prior_zero = zero.wrapping_shl(distance as u32);
+            let prior_one = one.wrapping_shl(distance as u32);
+            let next_zero = (zero & !active) | (((one & prior_zero) | (zero & !prior_zero)) & active);
+            one = (one & !active) | (((one & prior_one) | (zero & !prior_one)) & active);
+            zero = next_zero;
+            distance = distance.wrapping_mul(2);
+        }
+        zero
+    }
+
+    pub(super) fn walk_candidate(
+        ab0: AssembleStage,
+        ab1: AssembleStage,
+        term: usize,
+        g: usize,
+        compressed: bool,
+    ) -> WalkCandidate {
+        let mut out = WALK_CANDIDATE_EMPTY;
+        out.key_slot = g;
+        let pc = ab0.pc.wrapping_add((g as u64).wrapping_mul(2));
+        if !compressed && pc & 3 == 2 {
+            out.fault = crate::cl::types::FAULT_MISALIGNED_FETCH;
+            out.stop = true;
+            return out;
+        }
+
+        let low = read_hw(ab0.data, g);
+        out.opcode = low as u32;
+        if low & 3 == 3 {
+            out.size = 4;
+            if ab0.stamp.term_kind == TermKind::Taken && g == term {
+                out.replay = true;
+                out.stop = true;
+                out.clear = true;
+                return out;
+            }
+            let upper = g.wrapping_add(1);
+            let high = if upper < WINDOW_GRANULES {
+                out.key_slot = upper;
+                read_hw(ab0.data, upper)
+            } else {
+                if !ab1.valid || !ab1.stamp.valid || ab1.pc != pc.wrapping_add(2)
+                    || ab1.stamp.start_pc != ab1.pc
+                {
+                    out.wait = true;
+                    out.stop = true;
+                    return out;
+                }
+                out.key_slot = 0;
+                out.straddled = true;
+                if ab1.fault != 0 {
+                    out.fault = ab1.fault as u64;
+                    out.stop = true;
+                    return out;
+                }
+                read_hw(ab1.data, 0)
+            };
+            out.opcode |= (high as u32).wrapping_shl(16);
+        }
+        let stamp = if out.straddled { ab1.stamp } else { ab0.stamp };
+        let boundary = if out.straddled { terminal_granule(&stamp) } else { term };
+        let exit = stamp.term_kind == TermKind::Taken && out.key_slot == boundary;
+        let member = stamp.slots_valid.wrapping_shr(out.key_slot as u32) & 1 != 0;
+        let (branch_type, call, ret, immediate) = predecode_control(out.opcode);
+        out.branch_type = branch_type;
+        out.is_call = call;
+        out.is_return = ret;
+        if exit && branch_type == BranchType::NoBranch {
+            out.addend = Some(out.size as u64);
+            out.clear = true;
+        } else if !member && !exit {
+            out.addend = immediate;
+        }
+        out.stop = out.straddled || out.key_slot >= term || out.addend.is_some();
+        out
     }
 
     pub(super) fn free_pdb_entry(next: usize) -> PdbEntry {
@@ -734,149 +856,144 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 } else {
                     1
                 };
-                let mut assembled = 0usize;
-                while assembled < W && fq_count[tid] < FQ_CAP {
-                    let g = ptr[tid] as usize;
-                    if g >= WINDOW_GRANULES || g > term {
-                        used_head[tid] = true;
-                        break;
-                    }
-                    let pc = ab0.pc.wrapping_add((g as u64).wrapping_mul(2));
-                    if misa_c == 0 && (pc & 0x3) == 0x2 {
-                        let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
-                        fq_data[tid][tail] = pure::build_fault_inst(
-                            tid,
-                            pc,
-                            FAULT_MISALIGNED_FETCH,
-                            pc,
-                            0,
-                            0,
-                            &ab0.stamp,
-                        );
-                        fq_count[tid] = fq_count[tid].wrapping_add(1);
-                        sealed[tid] = true;
-                        used_head[tid] = true;
-                        status[tid] = FETCH_STATUS_TRAP_PENDING;
-                        break;
-                    }
+                let first = ptr[tid] as usize;
+                if first > term || first >= WINDOW_GRANULES {
+                    used_head[tid] = true;
+                    continue;
+                }
 
-                    let hw0 = pure::read_hw(ab0.data, g);
-                    let is_rvc = (hw0 & 0x3) != 0x3;
-                    if !is_rvc && ab0.stamp.term_kind == TermKind::Taken && g == term {
-                        resteer = Some(ResteerOperands {
-                            tid,
-                            pc,
-                            addend: 0,
-                            bb_idx: match ab0.stamp.bb_idx {
-                                Some(row) => Some(row as usize),
-                                None => None,
-                            },
-                            clear_key: Some(pc),
-                            cause_slot: None,
-                        });
-                        break;
+                let ab1 = stages[tid][1];
+                let mut wide = 0u16;
+                let mut granule = 0;
+                while granule < WINDOW_GRANULES {
+                    wide |= ((pure::read_hw(ab0.data, granule) & 3 == 3) as u16)
+                        .wrapping_shl(granule as u32);
+                    granule += 1;
+                }
+                let all_slots = u16::MAX;
+                let window_last = 15u32;
+                let in_window = all_slots.wrapping_shr(window_last.saturating_sub(term as u32));
+                let starts = pure::instruction_starts(wide, first) & in_window;
+
+                // Candidate classification has no dependency on a younger or older lane.
+                let mut candidates = [WALK_CANDIDATE_EMPTY; WINDOW_GRANULES];
+                let mut stops = 0u16;
+                granule = 0;
+                while granule < WINDOW_GRANULES {
+                    let bit = 1u16.wrapping_shl(granule as u32);
+                    if granule.wrapping_add(1) < WINDOW_GRANULES || starts & bit != 0 {
+                        let c = pure::walk_candidate(ab0, ab1, term, granule, misa_c != 0);
+                        candidates[granule] = c;
+                        stops |= (c.stop as u16).wrapping_shl(granule as u32);
                     }
-                    let ab1 = stages[tid][1];
-                    let (mach, inst_size, key_slot, stamp, straddled) = if is_rvc {
-                        (hw0 as u32, 2u8, g, ab0.stamp, false)
-                    } else if g.wrapping_add(1) < WINDOW_GRANULES {
-                        let hw1 = pure::read_hw(ab0.data, g.wrapping_add(1));
-                        let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);
-                        (word, 4u8, g.wrapping_add(1), ab0.stamp, false)
-                    } else if ab1.valid && ab1.stamp.valid
-                        && ab1.pc == pc.wrapping_add(2) && ab1.stamp.start_pc == ab1.pc
-                    {
-                        if ab1.fault != 0 {
-                            // The high half of this straddling instruction lives in
-                            // the next window, which faulted: report a fetch fault
-                            // for this instruction with tval = the faulting access
-                            // (the high half's VA).
-                            let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
-                            fq_data[tid][tail] = pure::build_fault_inst(
-                                tid,
-                                pc,
-                                ab1.fault as u64,
-                                ab1.pc,
-                                ab1.fault_addr2,
-                                ab1.fault_inst,
-                                &ab1.stamp,
-                            );
-                            fq_count[tid] = fq_count[tid].wrapping_add(1);
-                            sealed[tid] = true;
-                            used_head[tid] = true;
-                            used_successor[tid] = true;
-                            status[tid] = FETCH_STATUS_TRAP_PENDING;
-                            break;
+                    granule += 1;
+                }
+
+                let stop = (starts & stops).trailing_zeros();
+                let through_stop = if stop < 16 {
+                    all_slots.wrapping_shr(window_last.wrapping_sub(stop))
+                } else {
+                    u16::MAX
+                };
+                let offered = starts & through_stop;
+                let queue_capacity = FQ_CAP;
+                let room = queue_capacity.wrapping_sub(fq_count[tid]);
+                let budget = if room < W { room } else { W };
+                let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
+                let mut accepted = 0u16;
+                granule = 0;
+                while granule < WINDOW_GRANULES {
+                    let bit = 1u16.wrapping_shl(granule as u32);
+                    let rank = (starts & bit.wrapping_sub(1)).count_ones() as usize;
+                    if offered & bit != 0 && rank < budget {
+                        let c = candidates[granule];
+                        let pc = ab0.pc.wrapping_add((granule as u64).wrapping_mul(2));
+                        let stamp = if c.straddled { ab1.stamp } else { ab0.stamp };
+                        let slot = tail.wrapping_add(rank) % FQ_CAP;
+                        if !c.wait && !c.replay {
+                            let mut inst = if c.fault != 0 {
+                                let fault_addr = if c.straddled { ab1.pc } else { pc };
+                                pure::build_fault_inst(
+                                    tid, pc, c.fault, fault_addr,
+                                    if c.straddled { ab1.fault_addr2 } else { 0 },
+                                    if c.straddled { ab1.fault_inst } else { 0 },
+                                    &stamp,
+                                )
+                            } else {
+                                let boundary = pure::terminal_granule(&stamp);
+                                let exit = stamp.term_kind == TermKind::Taken && c.key_slot == boundary;
+                                pure::build_inst(tid, pc, c.opcode, c.size, &stamp, exit)
+                            };
+                            inst.branch_type = c.branch_type;
+                            inst.is_branch = c.branch_type != crate::cl::types::BranchType::NoBranch;
+                            inst.is_call = c.is_call;
+                            inst.is_return = c.is_return;
+                            inst.is_uncond = inst.is_branch
+                                && c.branch_type != crate::cl::types::BranchType::DirectCond;
+                            if c.addend.is_some() {
+                                inst.pred_taken = !c.clear;
+                            }
+                            fq_data[tid][slot] = inst;
+                            accepted |= bit;
                         }
-                        // Cross-window straddle: low half from AB0[15], high half from AB1[0].
-                        let hw1 = pure::read_hw(ab1.data, 0);
-                        let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);
-                        (word, 4u8, 0, ab1.stamp, true)
-                    } else {
-                        // Wait for AB1 to arrive.
-                        break;
-                    };
+                    }
+                    granule += 1;
+                }
+                fq_count[tid] = fq_count[tid].wrapping_add(accepted.count_ones() as usize);
 
-                    let completing_term = pure::terminal_granule(&stamp);
-                    let is_exit = stamp.term_kind == TermKind::Taken && key_slot == completing_term;
-                    let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
-                    let mut inst = pure::build_inst(tid, pc, mach, inst_size, &stamp, is_exit);
-
-                    let (branch_type, call, ret, direct_addend) = pure::predecode_control(mach);
-                    inst.branch_type = branch_type;
-                    inst.is_branch = branch_type != crate::cl::types::BranchType::NoBranch;
-                    inst.is_call = call;
-                    inst.is_return = ret;
-                    inst.is_uncond = inst.is_branch
-                        && branch_type != crate::cl::types::BranchType::DirectCond;
-
-                    let non_control_exit = is_exit && !inst.is_branch;
-                    let member = stamp.slots_valid.wrapping_shr(key_slot as u32) & 1 != 0;
-                    let correction = if non_control_exit {
-                        Some(inst_size as u64)
-                    } else if !member && !is_exit {
-                        direct_addend
-                    } else {
-                        None
-                    };
-                    if let Some(addend) = correction {
-                        inst.pred_taken = !non_control_exit;
+                if stop < WINDOW_GRANULES as u32 {
+                    let c = candidates[stop as usize];
+                    let older = starts & 1u16.wrapping_shl(stop).wrapping_sub(1);
+                    let rank = older.count_ones() as usize;
+                    if rank < budget && (c.replay || c.addend.is_some()) {
+                        let pc = ab0.pc.wrapping_add((stop as u64).wrapping_mul(2));
+                        let stamp = if c.straddled { ab1.stamp } else { ab0.stamp };
+                        let clear_key = if c.replay {
+                            Some(pc)
+                        } else if c.clear {
+                            Some(stamp.window_base.wrapping_add((c.key_slot as u64).wrapping_mul(2)))
+                        } else {
+                            None
+                        };
                         resteer = Some(ResteerOperands {
                             tid,
                             pc,
-                            addend,
+                            addend: match c.addend { Some(n) => n, None => 0 },
                             bb_idx: match stamp.bb_idx {
                                 Some(row) => Some(row as usize),
                                 None => None,
                             },
-                            clear_key: if non_control_exit {
-                                Some(stamp.window_base.wrapping_add((key_slot as u64).wrapping_mul(2)))
-                            } else {
+                            clear_key,
+                            cause_slot: if c.replay {
                                 None
+                            } else {
+                                Some(tail.wrapping_add(rank) % FQ_CAP)
                             },
-                            cause_slot: Some(tail),
                         });
                     }
-                    fq_data[tid][tail] = inst;
-                    fq_count[tid] = fq_count[tid].wrapping_add(1);
-                    assembled = assembled.wrapping_add(1);
+                }
 
-                    if straddled {
+                if accepted != 0 {
+                    let last = 15usize.wrapping_sub(accepted.leading_zeros() as usize);
+                    let c = candidates[last];
+                    let next = c.key_slot.wrapping_add(1);
+                    if c.fault != 0 {
+                        sealed[tid] = true;
+                        status[tid] = FETCH_STATUS_TRAP_PENDING;
+                        used_head[tid] = true;
+                        used_successor[tid] = c.straddled;
+                    } else if c.straddled {
                         perf_straddles = perf_straddles.wrapping_add(1);
                         used_head[tid] = true;
-                        used_successor[tid] = completing_term == 0;
+                        used_successor[tid] = pure::terminal_granule(&ab1.stamp) == 0;
                         consumed_tail[tid] = true;
-                        break;
-                    }
-                    if correction.is_some() {
-                        break;
-                    }
-                    let next_g = key_slot.wrapping_add(1);
-                    if next_g > term || next_g >= WINDOW_GRANULES {
+                    } else if c.addend.is_some() {
+                        ptr[tid] = last as i32;
+                    } else if next > term || next >= WINDOW_GRANULES {
                         used_head[tid] = true;
-                        break;
+                    } else {
+                        ptr[tid] = next as i32;
                     }
-                    ptr[tid] = next_g as i32;
                 }
             }
         }

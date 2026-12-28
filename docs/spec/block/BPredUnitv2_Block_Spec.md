@@ -195,9 +195,10 @@ Widths are notation. `AddrWidth` is the address width.
 
 ### 4.1 Predict port
 
-BACv2 calls `predict_ft` once for each FT. The call order is fixed.
-The window read precedes the predict call (BACv2 §3.4). The request
-is `BPUPredictFTReq`. The response is `BPUPredictFTResp`.
+BACv2 calls `predict_ft` once for each FT in one-cycle mode.
+BPredUnitv2 starts the BTB and counter reads from the request in
+the same cycle. The request is `BPUPredictFTReq`. The response is
+`BPUPredictFTResp`.
 
 | Request field | Width | Meaning |
 |---|---|---|
@@ -205,21 +206,21 @@ is `BPUPredictFTReq`. The response is `BPUPredictFTResp`.
 | `tid` | `ThreadIdWidth` | Thread of the FT |
 | `start_pc` | `AddrWidth` | FT start address |
 | `window_base` | `AddrWidth` | Aligned window base of the FT |
-| `count` | 5 | Member count, 0 to the cap |
-| `records[16]` | `BTBWindowRecord` | Filtered member records in FT order |
+| `suppress_start` | 1 | Exclude the start key on replay |
 
-Records past `count` carry no meaning. A zero count is a branch-less
-FT. That call still returns the BB row. Each record `offset` is the
-absolute last-2-byte granule (BACv2 §0.1). BTBv2 §3.1 states the
-record format.
+The BTB returns records in absolute last-2-byte granule order.
+The counter batch has the same slot order. The BPU applies the BTB
+mask and selects the first taken slot. An empty member mask still
+returns a BB row.
 
 | Response field | Width | Meaning |
 |---|---|---|
 | `valid` | 1 | A prediction exists |
 | `hist_full` | 1 | Allocation pools are short |
 | `bb_idx` | `BBRowIdxWidth` | BB row index of the FT |
-| `taken_mask` | 16 | Direction of each record |
-| `terminal_idx` | 5 | First taken record index, or -1 |
+| `slots_valid` | 16 | Eligible BTB slots |
+| `taken_mask` | 16 | Taken bitmap in absolute slot order through the terminal |
+| `terminal_idx` | 5 | Absolute slot of the first taken record, or -1 |
 | `pred_target` | `AddrWidth` | Terminal target |
 | `pred_target_valid` | 1 | A terminal target exists |
 
@@ -511,10 +512,11 @@ Member keys derive from record offsets. The key formula is
 slot address is the BTB index address. `inst_size` takes no part in
 key derivation. No branch start address forms for record key derivation.
 
-CPredv2 batch lookup reads all member counters. The read uses the
-history image of the BB. CPredv2 §3.1 states the lookup. Always-taken
-classes force a taken direction. The terminal is the lowest taken
-record index.
+CPredv2 batch lookup reads the full counter window in parallel with
+the BTB read. The read uses the history image of the BB. CPredv2 §3.1
+states the lookup. Always-taken classes force a taken direction. The
+BTB bitmap masks the directions. The terminal is the lowest eligible
+taken slot.
 
 The terminal target comes from the provider order (§3). A call pushes
 the return address on RAS. The return address is `key + 2`. The row
@@ -846,10 +848,10 @@ is zero.
 
 ### 7.1 Cycle timing
 
-The window read precedes the predict call. Predict steps form one
-combinational chain. No intermediate latch sits in that chain. The
-response is readable in the call cycle. BACv2 writes the FTQ insert
-in that cycle. The insert bundle is registered (FTQ §3.1).
+In one-cycle mode the predict request launches both window reads.
+The reads run in parallel and feed terminal selection. The response
+is readable in the call cycle. BACv2 writes the FTQ insert in that
+cycle. The insert bundle is registered (FTQ §3.1).
 
 Update passes drain allocations in the same tick. The conditional
 update pass drains history pushes. The GHR commits at the cycle edge.

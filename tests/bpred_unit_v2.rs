@@ -5,12 +5,13 @@
 //! and FST trace.
 
 use nova::cl::bpred_unit_v2::BPredUnitV2CL;
+use nova::cl::btb_bank_v2::BTBBankV2;
 use nova::cl::gshare_v2::GshareV2CL;
 use nova::cl::indirect_pred::SimpleIndirectPredictor;
 use nova::cl::ras::RAS;
 use nova::cl::types::{
     BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp, BPUUpdateReq, BTBFlushReq,
-    BTBUpdateReqV2, BTBWindowRecord, BranchResolve, BranchType, BPU_PREDICT_FT_REQ_EMPTY,
+    BTBUpdateReqV2, BranchResolve, BranchType, BPU_PREDICT_FT_REQ_EMPTY,
     BPU_PREDICT_FT_RESP_EMPTY, BTB_UPDATE_EMPTY, SQUASH_TYPE_CORRECTIVE,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -125,6 +126,7 @@ struct Harness {
     upd_in: Caller<BPUUpdateReq, ()>,
     sq_in: Caller<BPUSquashReq, ()>,
     resolve_in: Caller<BranchResolve, ()>,
+    install_in: Caller<BTBUpdateReqV2, ()>,
 }
 
 impl Harness {
@@ -134,6 +136,7 @@ impl Harness {
             sim.set_sched_seed(s);
         }
         let bpu = sim.add_named("bpu", BpuDUT::construct(true));
+        let btb = sim.add_named("btb", BTBBankV2::<16, 16>::construct(0));
         let gsh = sim.add_named("gsh", GshDUT::construct());
         let ras = sim.add_named("ras", RasDUT::construct());
         let ipred = sim.add_named("ipred", IpredDUT::construct_default());
@@ -147,6 +150,7 @@ impl Harness {
             bind(&mut b.squash_resp, &sq_sink, SquashRespSink::recv_ref());
             bind(&mut b.btb_update, &btb_up, BtbUpdateSink::recv_ref());
             bind(&mut b.btb_flush, &btb_up, BtbUpdateSink::flush_ref());
+            bind(&mut b.btb_window_req, &btb, BTBBankV2::<16, 16>::fixed_window_req_ref());
             bind(&mut b.cpred_batch_lookup, &gsh, GshDUT::batch_lookup_req_ref());
             bind(&mut b.cpred_update_hist, &gsh, GshDUT::update_hist_req_ref());
             bind(&mut b.cpred_train, &gsh, GshDUT::train_req_ref());
@@ -168,6 +172,8 @@ impl Harness {
         }
 
         let mut pred_in = Caller::unbound();
+        let mut install_in = Caller::unbound();
+        bind(&mut install_in, &btb, BTBBankV2::<16, 16>::update_req_ref());
         let mut upd_in = Caller::unbound();
         let mut sq_in = Caller::unbound();
         let mut resolve_in = Caller::unbound();
@@ -177,6 +183,7 @@ impl Harness {
         bind(&mut resolve_in, &bpu, BpuDUT::resolve_ref(0));
 
         sim.declare_external(&pred_in);
+        sim.declare_external(&install_in);
         sim.declare_external(&upd_in);
         sim.declare_external(&sq_in);
         sim.declare_external(&resolve_in);
@@ -192,6 +199,7 @@ impl Harness {
             upd_in,
             sq_in,
             resolve_in,
+            install_in,
         }
     }
 }
@@ -208,23 +216,25 @@ fn test_bpu_v2_call_ras_push_ret_pop_corrective_squash_and_commit() {
     r0.valid = true;
     r0.start_pc = 0x1000;
     r0.window_base = 0x1000;
-    r0.count = 1;
-    r0.records[0] = BTBWindowRecord {
+    let install = h.install_in.clone();
+    h.sim.tick_with(|| install.call(BTBUpdateReqV2 {
         valid: true,
-        offset: 1,
+        key: 0x1002,
         target: 0x2000,
+        tid: 0,
         br_type: BranchType::CallDirect,
         is_call: true,
         is_return: false,
         is_indirect: false,
         is_uncond: true,
-    };
+    }));
     h.sim.tick_with(|| pred.call(r0));
     h.sim.tick();
     assert_eq!(h.pred_sink.borrow().len, 1);
     let p0 = h.pred_sink.borrow().items[0];
     assert!(p0.valid && !p0.hist_full);
-    assert_eq!(p0.terminal_idx, 0);
+    assert_eq!(p0.terminal_idx, 1);
+    assert_eq!(p0.slots_valid, 1 << 1);
     assert_eq!(p0.pred_target, 0x2000);
     let bb0 = p0.bb_idx;
 
@@ -233,17 +243,17 @@ fn test_bpu_v2_call_ras_push_ret_pop_corrective_squash_and_commit() {
     r1.valid = true;
     r1.start_pc = 0x2000;
     r1.window_base = 0x2000;
-    r1.count = 1;
-    r1.records[0] = BTBWindowRecord {
+    h.sim.tick_with(|| install.call(BTBUpdateReqV2 {
         valid: true,
-        offset: 1,
+        key: 0x2002,
         target: 0xDEAD,
+        tid: 0,
         br_type: BranchType::Return,
         is_call: false,
         is_return: true,
         is_indirect: true,
         is_uncond: true,
-    };
+    }));
     h.sim.tick_with(|| pred.call(r1));
     h.sim.tick();
     assert_eq!(h.pred_sink.borrow().len, 2);

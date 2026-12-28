@@ -976,3 +976,18 @@ fn taken_non_control_straddle_clears_the_completing_key() {
     assert!(!beat.insts[0].pred_taken);
     assert_eq!(beat.insts[0].pred_pc, 0x1022);
 }
+
+#[test]
+fn parallel_start_mask_matches_sequential_parcel_walk() {
+    for wide in 0..=u16::MAX {
+        for first in 0..16 {
+            let mut expected = 0;
+            let mut slot = first;
+            while slot < 16 {
+                expected |= 1 << slot;
+                slot += if wide & (1 << slot) != 0 { 2 } else { 1 };
+            }
+            assert_eq!(nova::cl::fetch::pure::instruction_starts(wide, first), expected);
+        }
+    }
+}

@@ -24,7 +24,7 @@
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::types::{
     BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp, BPUUpdateReq, BTBFlushReq,
-    BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType, CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq,
+    BTBFixedWindowReq, BTBFixedWindowResp, BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType, CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq,
     CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, IPredCommitReq,
     IPredCorrectReq, IPredLookupReq, IPredLookupResp, IPredSpecUpdateReq, IPredSquashToReq,
     RASCommitReq, RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq,
@@ -80,7 +80,7 @@ pub mod pure {
     use super::ANBRow;
     use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
     use crate::cl::types::{
-        BPUPredictFTReq, BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType,
+        BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType,
         CPredBatchLookupReq,
     };
 
@@ -110,24 +110,18 @@ pub mod pure {
             || bt == BranchType::Return
     }
 
-    pub fn build_cpred_lookup(req: &BPUPredictFTReq) -> CPredBatchLookupReq {
+    pub fn build_cpred_lookup(window_base: u64) -> CPredBatchLookupReq {
         let mut keys = [0u64; FT_SIZE_SLOTS];
-        let cnt = if req.count < FT_SIZE_SLOTS {
-            req.count
-        } else {
-            FT_SIZE_SLOTS
-        };
-        let mut i = 0;
-        while i < cnt {
-            let off = req.records[i].offset as u64;
-            keys[i] = req.window_base.wrapping_add(off.wrapping_mul(2));
-            i += 1;
+        let mut slot = 0;
+        while slot < FT_SIZE_SLOTS {
+            keys[slot] = window_base.wrapping_add((slot as u64).wrapping_mul(2));
+            slot += 1;
         }
         CPredBatchLookupReq {
             keys,
-            count: cnt,
+            count: FT_SIZE_SLOTS,
             window_keys: keys,
-            window_count: cnt,
+            window_count: FT_SIZE_SLOTS,
         }
     }
 
@@ -250,6 +244,8 @@ pub struct BPredUnitV2CL<
     pub btb_flush: Caller<BTBFlushReq, ()>,
     #[caller]
     pub cpred_batch_lookup: Caller<CPredBatchLookupReq, CPredBatchLookupResp>,
+    #[caller]
+    pub btb_window_req: Caller<BTBFixedWindowReq, BTBFixedWindowResp<FT_SIZE_SLOTS>>,
     #[caller]
     pub cpred_update_hist: Caller<CPredUpdateHistReqV2, ()>,
     #[caller]
@@ -699,107 +695,96 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         r
                     };
 
-                    let cnt = if req.count < FT_SIZE_SLOTS {
-                        req.count
-                    } else {
-                        FT_SIZE_SLOTS
-                    };
-                    let lookup_resp = if cnt > 0 && self.cpred_batch_lookup.rdy() {
-                        self.cpred_batch_lookup.call(pure::build_cpred_lookup(&req))
-                    } else {
-                        CPredBatchLookupResp {
-                            taken_mask: 0,
-                            sat_mask: 0,
-                        }
-                    };
-
-                    let mut taken_mask: u16 = 0;
-                    let mut terminal_idx: i8 = -1;
-                    let mut pred_target: u64 = 0;
-                    let mut pred_target_valid = false;
-                    let mut ft_bitmap: u16 = 0;
-                    let mut sat_bitmap: u16 = 0;
-
-                    let mut i = 0;
-                    while i < cnt {
-                        let rec = req.records[i];
-                        let key = req.window_base.wrapping_add((rec.offset as u64).wrapping_mul(2));
+                    // Both read addresses are available from the request. The
+                    // counter read covers every slot before BTB membership is applied.
+                    let lookup_resp = self.cpred_batch_lookup.call(pure::build_cpred_lookup(req.window_base));
+                    let window = self.btb_window_req.call(BTBFixedWindowReq {
+                        start_pc: req.start_pc,
+                        suppress_start: req.suppress_start,
+                    });
+                    let mut forced_taken = 0u16;
+                    let mut slot = 0;
+                    while slot < FT_SIZE_SLOTS {
+                        let rec = window.records[slot];
                         let always = pure::is_always_taken(
-                            rec.br_type,
-                            rec.is_uncond,
-                            rec.is_call,
-                            rec.is_return,
+                            rec.br_type, rec.is_uncond, rec.is_call, rec.is_return,
                         );
-                        let dir_bit = ((lookup_resp.taken_mask.wrapping_shr(i as u32)) & 1) != 0;
-                        let sat_bit = ((lookup_resp.sat_mask.wrapping_shr(i as u32)) & 1) != 0;
-                        let taken = always || dir_bit;
+                        forced_taken |= (always as u16).wrapping_shl(slot as u32);
+                        slot += 1;
+                    }
+                    let taken = window.slots_valid & (forced_taken | lookup_resp.taken_mask);
+                    let terminal_idx = if taken == 0 { -1 } else { taken.trailing_zeros() as i8 };
+                    let all_slots = u16::MAX;
+                    let prefix = if taken == 0 {
+                        all_slots
+                    } else {
+                        all_slots.wrapping_shr(15u32.wrapping_sub(terminal_idx as u32))
+                    };
+                    let ft_bitmap = window.slots_valid & prefix;
+                    let sat_bitmap = ft_bitmap & lookup_resp.sat_mask;
+                    let mut pred_target = 0;
+                    let mut pred_target_valid = false;
 
-                        if rec.offset < 16 {
-                            ft_bitmap |= 1u16.wrapping_shl(rec.offset as u32);
-                            if sat_bit {
-                                sat_bitmap |= 1u16.wrapping_shl(rec.offset as u32);
+                    let mut conditional = ft_bitmap & !forced_taken;
+                    while conditional != 0 {
+                        let slot = conditional.trailing_zeros();
+                        if self.cpred_update_hist.rdy() {
+                            self.cpred_update_hist.call(CPredUpdateHistReqV2 {
+                                taken_bit: taken.wrapping_shr(slot) & 1 != 0,
+                            });
+                        }
+                        conditional &= conditional.wrapping_sub(1);
+                    }
+                    if terminal_idx >= 0 {
+                        let slot = terminal_idx as usize;
+                        let rec = window.records[slot];
+                        let key = req.window_base.wrapping_add((slot as u64).wrapping_mul(2));
+                        pred_target_valid = crate::cl::btb_bank_v2::pure::wants_slot(
+                            rec.br_type, rec.is_call, rec.is_return, rec.is_indirect,
+                        );
+                        pred_target = rec.target;
+                        if rec.is_return && self.ras_pop.rdy() {
+                            let pr = self.ras_pop.call(RASPopReq { valid: true, tid });
+                            row.ras_ck = Some(pr.bb_idx);
+                            if !pr.empty {
+                                pred_target = pr.target;
+                                pred_target_valid = true;
                             }
-                        }
-                        if taken {
-                            taken_mask |= 1u16.wrapping_shl(i as u32);
-                        }
-
-                        if !always && self.cpred_update_hist.rdy() {
-                            self.cpred_update_hist
-                                .call(CPredUpdateHistReqV2 { taken_bit: taken });
-                        }
-
-                        if taken {
-                            terminal_idx = i as i8;
-                            pred_target_valid = crate::cl::btb_bank_v2::pure::wants_slot(
-                                rec.br_type, rec.is_call, rec.is_return, rec.is_indirect,
-                            );
-                            pred_target = rec.target;
-                            if rec.is_return && self.ras_pop.rdy() {
-                                let pr = self.ras_pop.call(RASPopReq { valid: true, tid });
-                                row.ras_ck = Some(pr.bb_idx);
-                                if !pr.empty {
-                                    pred_target = pr.target;
-                                    pred_target_valid = true;
-                                }
-                            } else if pure::is_indirect_class(rec.br_type)
-                                && self.ipred_enabled
-                                && self.ipred_lookup.rdy()
-                            {
-                                let ir = self.ipred_lookup.call(IPredLookupReq {
+                        } else if pure::is_indirect_class(rec.br_type)
+                            && self.ipred_enabled
+                            && self.ipred_lookup.rdy()
+                        {
+                            let ir = self.ipred_lookup.call(IPredLookupReq {
+                                valid: true,
+                                pc: key,
+                                tid,
+                            });
+                            row.ind_ck = Some(ir.bb_idx);
+                            if ir.hit {
+                                pred_target = ir.target;
+                                pred_target_valid = true;
+                            }
+                            if pred_target_valid && self.ipred_spec_update.rdy() {
+                                self.ipred_spec_update.call(IPredSpecUpdateReq {
                                     valid: true,
                                     pc: key,
                                     tid,
+                                    taken: true,
+                                    target: pred_target,
+                                    br_type: rec.br_type,
+                                    bb_idx: ir.bb_idx,
                                 });
-                                row.ind_ck = Some(ir.bb_idx);
-                                if ir.hit {
-                                    pred_target = ir.target;
-                                    pred_target_valid = true;
-                                }
-                                if pred_target_valid && self.ipred_spec_update.rdy() {
-                                    self.ipred_spec_update.call(IPredSpecUpdateReq {
-                                        valid: true,
-                                        pc: key,
-                                        tid,
-                                        taken: true,
-                                        target: pred_target,
-                                        br_type: rec.br_type,
-                                        bb_idx: ir.bb_idx,
-                                    });
-                                }
                             }
-
-                            if rec.is_call && self.ras_push.rdy() {
-                                let push_r = self.ras_push.call(RASPushReq {
-                                    valid: true,
-                                    tid,
-                                    return_addr: key.wrapping_add(2),
-                                });
-                                row.ras_ck = Some(push_r.bb_idx);
-                            }
-                            break;
                         }
-                        i += 1;
+
+                        if rec.is_call && self.ras_push.rdy() {
+                            let push_r = self.ras_push.call(RASPushReq {
+                                valid: true,
+                                tid,
+                                return_addr: key.wrapping_add(2),
+                            });
+                            row.ras_ck = Some(push_r.bb_idx);
+                        }
                     }
 
                     row.ft_bitmap = ft_bitmap;
@@ -821,13 +806,14 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         rows[row_idx] = row;
                     }
                     cur_bb[tid] = Some(row_idx);
-                    anb_armed[tid] = cnt > 0;
+                    anb_armed[tid] = window.slots_valid != 0;
                     perf_pred = perf_pred.wrapping_add(1);
 
                     resp.valid = true;
                     resp.hist_full = false;
                     resp.bb_idx = row_idx;
-                    resp.taken_mask = taken_mask;
+                    resp.taken_mask = taken & prefix;
+                    resp.slots_valid = window.slots_valid;
                     resp.terminal_idx = terminal_idx;
                     resp.pred_target = pred_target;
                     resp.pred_target_valid = pred_target_valid;

@@ -10,7 +10,7 @@
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::types::{
     BACBackwardCtrlBus, BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp,
-    BPUUpdateReq, BTBFlushReq, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchResolve,
+    BPUUpdateReq, BTBFlushReq, BranchResolve,
     BranchTrainWork, BranchType, FTQInsertReq, FetchResteerReq, TermKind, BAC_STATUS_FTQ_FULL,
     BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING, SQUASH_TYPE_BULK,
     SQUASH_TYPE_CORRECTIVE,
@@ -52,9 +52,6 @@ struct BACWindow {
     tid: usize,
     start_pc: u64,
     window_base: u64,
-    count: usize,
-    records: [BTBWindowRecord; FT_SIZE_SLOTS],
-    slots_valid: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -108,8 +105,7 @@ struct BACStepDelta<const NT: usize> {
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{BufferedTrain, TRAIN_DEPTH};
-    use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
-    use crate::cl::types::{BTBWindowRecord, BTBWindowResp, BTB_WINDOW_REC_EMPTY};
+    use crate::cl::params::FT_SIZE;
 
     pub(super) fn remove_train(
         mut buffer: [Option<BufferedTrain>; TRAIN_DEPTH],
@@ -141,34 +137,7 @@ pub mod pure {
         }
     }
 
-    /// Filter BTB keys below the first usable granule, excluding the replay key if requested.
-    pub fn filter_window(
-        win: &BTBWindowResp<FT_SIZE_SLOTS>,
-        wbase: u64,
-        start_pc: u64,
-        suppress_start: bool,
-    ) -> ([BTBWindowRecord; FT_SIZE_SLOTS], usize, u16) {
-        let mut recs = [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS];
-        let mut n = 0usize;
-        let mut slots_valid = 0u16;
-        let first_slot = (start_pc.wrapping_sub(wbase).wrapping_shr(1) as usize)
-            .wrapping_add(suppress_start as usize);
-        let mut i = 0;
-        while i < FT_SIZE_SLOTS {
-            if i < win.count {
-                let r = win.records[i];
-                if r.valid && (r.offset as usize) >= first_slot {
-                    recs[n] = r;
-                    n = n.wrapping_add(1);
-                    if r.offset < 16 {
-                        slots_valid |= 1u16.wrapping_shl(r.offset as u32);
-                    }
-                }
-            }
-            i += 1;
-        }
-        (recs, n, slots_valid)
-    }
+
 }
 
 #[cl_component]
@@ -225,8 +194,6 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     next_step: Pending<BACStepDelta<NT>>,
 
     // Outbound Caller ports to BTB, BPU, and FTQ.
-    #[caller]
-    pub btb_window_req: Caller<BTBWindowReq, BTBWindowResp<FT_SIZE_SLOTS>>,
     #[caller]
     pub btb_clear_req: Caller<u64, ()>,
     #[caller]
@@ -675,30 +642,20 @@ impl<const NT: usize> BACV2<NT> {
                 && status[tid] == BAC_STATUS_RUNNING
                 && !self.pending_window.valid()
                 && self.bpu_predict_ft.rdy()
-                && self.btb_window_req.rdy()
             {
                 let start_pc = bac_pc[tid];
                 let wbase = pure::align_down_ft(start_pc);
-                let win = self
-                    .btb_window_req
-                    .call(BTBWindowReq { start_pc, tid });
-                let (recs, count, slots_valid) = pure::filter_window(&win, wbase, start_pc, suppress_start[tid]);
-
                 self.bpu_predict_ft.call(BPUPredictFTReq {
                     valid: true,
                     tid,
                     start_pc,
                     window_base: wbase,
-                    count,
-                    records: recs,
+                    suppress_start: suppress_start[tid],
                 });
                 self.pending_window.set(BACWindow {
                     tid,
                     start_pc,
                     window_base: wbase,
-                    count,
-                    records: recs,
-                    slots_valid,
                 });
             }
 
@@ -735,11 +692,14 @@ impl<const NT: usize> BACV2<NT> {
             return;
         }
         let index = prediction.terminal_idx;
-        assert!(index >= -1 && (index < 0 || (index as usize) < window.count),
-            "BAC prediction terminal index is outside the request");
+        assert!(
+            index >= -1 && (index < 0 || ((index as usize) < FT_SIZE_SLOTS
+                && prediction.slots_valid.wrapping_shr(index as u32) & 1 != 0)),
+            "BAC prediction terminal is outside the eligible slots"
+        );
         let taken = index >= 0 && prediction.pred_target_valid;
         let term_slot = if taken {
-            window.records[index as usize].offset
+            index as u8
         } else {
             (FT_SIZE_SLOTS - 1) as u8
         };
@@ -751,12 +711,12 @@ impl<const NT: usize> BACV2<NT> {
             end_pc,
             pred_target: if taken { prediction.pred_target } else { 0 },
             pred_target_valid: taken,
-            is_branch: window.count > 0,
+            is_branch: prediction.slots_valid != 0,
             term_kind: if taken { TermKind::Taken } else { TermKind::NoTerminal },
             term_slot: Some(term_slot),
             bb_idx: Some(prediction.bb_idx),
             window_base: window.window_base,
-            slots_valid: window.slots_valid,
+            slots_valid: prediction.slots_valid,
         });
         self.next_insert.set(BACInsertDelta {
             tid: window.tid,

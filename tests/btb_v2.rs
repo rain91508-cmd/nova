@@ -8,7 +8,7 @@ use nova::cl::btb_bank_v2::{
 use nova::cl::btb_v2::{pure as btb_pure, BTBv2};
 use nova::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
 use nova::cl::types::{
-    BTBFlushReq, BTBUpdateReqV2, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType,
+    BTBFixedWindowReq, BTBFlushReq, BTBUpdateReqV2, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType,
 };
 use ratchet::{bind, Caller, CompHandle, Sim};
 
@@ -629,4 +629,50 @@ fn test_fst_trace_smoke() {
     let bytes = std::fs::read(&path).expect("fst readable");
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
+}
+
+
+#[test]
+fn fixed_window_preserves_absolute_slots_and_masks_the_replay_key() {
+    type Bank = BTBBankV2<16, 16>;
+    let mut sim = Sim::new();
+    let bank = sim.add(Bank::construct(0));
+    let mut install = Caller::unbound();
+    let mut read = Caller::unbound();
+    bind(&mut install, &bank, Bank::update_req_ref());
+    bind(&mut read, &bank, Bank::fixed_window_req_ref());
+    sim.declare_external(&install);
+    sim.declare_external(&read);
+    sim.elaborate().unwrap();
+
+    sim.tick_with(|| {
+        for slot in [2, 9, 13] {
+            install.call(mk_upd_slot(0x1000, slot, 0x2000 + slot));
+        }
+    });
+    sim.tick_with(|| {
+        let window = read.call(BTBFixedWindowReq {
+            start_pc: 0x100c,
+            suppress_start: false,
+        });
+        assert_eq!(window.slots_valid, (1 << 9) | (1 << 13));
+        assert!(!window.records[2].valid);
+        assert_eq!(window.records[9].target, 0x2009);
+        assert_eq!(window.records[13].target, 0x200d);
+    });
+    sim.tick_with(|| {
+        let window = read.call(BTBFixedWindowReq {
+            start_pc: 0x1012,
+            suppress_start: true,
+        });
+        assert_eq!(window.slots_valid, 1 << 13);
+        assert_eq!(window.records[13].offset, 13);
+    });
+    sim.tick_with(|| {
+        let window = read.call(BTBFixedWindowReq {
+            start_pc: 0x1012,
+            suppress_start: false,
+        });
+        assert_eq!(window.slots_valid, (1 << 9) | (1 << 13));
+    });
 }
