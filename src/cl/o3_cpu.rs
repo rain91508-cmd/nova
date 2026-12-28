@@ -6,13 +6,14 @@
 //! - `L1DCacheCL` (VIPT write-through/store-buffer L1 data cache)
 //! - `PL2CacheCL` (private unified L2 cache with MSHRs & writebacks)
 //! - `CacheCtrlCL` (coherency / cache-control / release FIFO coordinator)
-//! - `O3CpuBridgeCL` (registered response-channel pipeline bridge breaking all
-//!   §5 cycles across Core <-> ICache <-> MMU <-> L1D <-> PL2, plus
+//! - `O3CpuBridgeCL` (zero-drop registered FIFO response-channel bridge breaking
+//!   all §5 cycles across Core <-> ICache <-> MMU <-> L1D <-> PL2, plus
 //!   `StoreDCacheResp` -> `SQStoreCompleteReq` adaptation)
 //! Total: 41 native Ratchet v0.22 CL components wired in a single `Sim`,
 //! exposing only external backing-memory ports (`icache.mem_req`,
-//! `pl2.pl2_mem_req`, `mmu.mmu_pl2_req`, `mmu.mmu_pl2_ad_write`) and
-//! `core.frontend.bac.set_pc` for system/testbench integration.
+//! `pl2.pl2_mem_req`, `mmu.mmu_pl2_req`, `mmu.mmu_pl2_ad_write`),
+//! `cache_ctrl.cache_ctrl_cmd`, and `core.frontend.bac.set_pc` for
+//! system/testbench integration.
 
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::frontend::FrontendBridgeCL;
@@ -25,32 +26,106 @@ use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_
 use crate::cl::pl2_cache::PL2CacheCL;
 use crate::cl::types::{
     CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheToFetchResp, ITLBResp, L1DPL2LoadResp,
-    L1DPL2StoreResp, LoadDCacheResp, PL2RefillPush, SQStoreCompleteReq, StoreDCacheResp,
-    TranslateResult, VAProbeResp, WBFaultEvent, DCACHE_BEAT_ZERO, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_RESP_EMPTY,
-    PL2_REFILL_PUSH_EMPTY, TRANSLATE_RESULT_EMPTY,
+    L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush, SQStoreCompleteReq,
+    StoreDCacheResp, StoreToDCacheReq, TranslateReq, TranslateResult, VAProbeResp, WBFaultEvent,
+    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_RESP_EMPTY,
+    PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Pending, PendingBatch, Sim};
 
-/// Registered response-channel bridge and boundary acknowledgement sink for
-/// `O3Cpu`. Every request->response feedback loop across the memory hierarchy
-/// crosses a `#[pending]` -> `#[commit]` -> `#[state]` register here,
-/// guaranteeing zero §5 combinational cycles.
+pub const BRIDGE_Q: usize = 16;
+
+const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {
+    paddr: 0,
+    size: 0,
+    idx: 0,
+    is_frag1: false,
+    memory_type: 0,
+    cflow_hint: 0,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
+};
+
+const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {
+    phys_addr: 0,
+    size: 0,
+    data: 0,
+    cbo_type: 0,
+    idx: 0,
+    is_frag1: false,
+    memory_type: 0,
+    barrier: false,
+    beat_data: DCACHE_BEAT_ZERO,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct BridgePopCounts {
+    ic: usize,
+    itlb: usize,
+    dtrans_req: usize,
+    dtrans: usize,
+    st_req: usize,
+    ld_req: usize,
+    ld: usize,
+    st_comp: usize,
+    pl2_ld: usize,
+    pl2_st: usize,
+    refill: usize,
+    release: usize,
+}
+
+/// Zero-drop registered circular-FIFO bridge and boundary acknowledgement sink
+/// for `O3Cpu`. Every request->response feedback loop across the memory
+/// hierarchy crosses a `#[pending]` -> `#[commit]` -> `#[state]` ring FIFO
+/// here, guaranteeing zero §5 combinational cycles and zero response drops
+/// under downstream backpressure.
 #[cl_component]
 pub struct O3CpuBridgeCL {
-    #[state(default = [ICACHE_TO_FETCH_RESP_EMPTY; 8])]
-    st_ic_resp: [ICacheToFetchResp; 8],
+    #[state(default = [ICACHE_TO_FETCH_RESP_EMPTY; BRIDGE_Q])]
+    st_ic_resp: [ICacheToFetchResp; BRIDGE_Q],
     #[state(default = 0)]
-    st_ic_len: usize,
+    st_ic_head: usize,
+    #[state(default = 0)]
+    st_ic_count: usize,
 
-    #[state(default = [ITLB_RESP_EMPTY; 8])]
-    st_itlb_resp: [ITLBResp; 8],
+    #[state(default = [ITLB_RESP_EMPTY; BRIDGE_Q])]
+    st_itlb_resp: [ITLBResp; BRIDGE_Q],
     #[state(default = 0)]
-    st_itlb_len: usize,
+    st_itlb_head: usize,
+    #[state(default = 0)]
+    st_itlb_count: usize,
 
-    #[state(default = [TRANSLATE_RESULT_EMPTY; 8])]
-    st_dtrans_resp: [TranslateResult; 8],
+    #[state(default = [TRANSLATE_REQ_EMPTY; BRIDGE_Q])]
+    st_dtrans_req: [TranslateReq; BRIDGE_Q],
     #[state(default = 0)]
-    st_dtrans_len: usize,
+    st_dtrans_req_head: usize,
+    #[state(default = 0)]
+    st_dtrans_req_count: usize,
+
+    #[state(default = [STORE_TO_DCACHE_REQ_EMPTY; BRIDGE_Q])]
+    pub st_st_req: [StoreToDCacheReq; BRIDGE_Q],
+    #[state(default = 0)]
+    pub st_st_req_head: usize,
+    #[state(default = 0)]
+    pub st_st_req_count: usize,
+
+    #[state(default = [LOAD_TO_DCACHE_REQ_EMPTY; BRIDGE_Q])]
+    st_ld_req: [LoadToDCacheReq; BRIDGE_Q],
+    #[state(default = 0)]
+    st_ld_req_head: usize,
+    #[state(default = 0)]
+    st_ld_req_count: usize,
+
+    #[state(default = [TRANSLATE_RESULT_EMPTY; BRIDGE_Q])]
+    st_dtrans_resp: [TranslateResult; BRIDGE_Q],
+    #[state(default = 0)]
+    st_dtrans_head: usize,
+    #[state(default = 0)]
+    st_dtrans_count: usize,
 
     #[state(default = [LoadDCacheResp {
         idx: 0,
@@ -60,15 +135,19 @@ pub struct O3CpuBridgeCL {
         cflow_hint: 0,
         beat_data: DCACHE_BEAT_ZERO,
         exok: false,
-    }; 8])]
-    st_ld_resp: [LoadDCacheResp; 8],
+    }; BRIDGE_Q])]
+    st_ld_resp: [LoadDCacheResp; BRIDGE_Q],
     #[state(default = 0)]
-    st_ld_len: usize,
+    st_ld_head: usize,
+    #[state(default = 0)]
+    st_ld_count: usize,
 
-    #[state(default = [SQStoreCompleteReq { tid: 0, idx: 0, fault: 0 }; 8])]
-    st_st_comp: [SQStoreCompleteReq; 8],
+    #[state(default = [SQStoreCompleteReq { tid: 0, idx: 0, fault: 0 }; BRIDGE_Q])]
+    st_st_comp: [SQStoreCompleteReq; BRIDGE_Q],
     #[state(default = 0)]
-    st_st_comp_len: usize,
+    st_st_comp_head: usize,
+    #[state(default = 0)]
+    st_st_comp_count: usize,
 
     #[state(default = [L1DPL2LoadResp {
         idx: 0,
@@ -78,40 +157,62 @@ pub struct O3CpuBridgeCL {
         cflow_hint: 0,
         phys_addr: 0,
         size: 0,
-    }; 8])]
-    st_pl2_ld_resp: [L1DPL2LoadResp; 8],
+    }; BRIDGE_Q])]
+    st_pl2_ld_resp: [L1DPL2LoadResp; BRIDGE_Q],
     #[state(default = 0)]
-    st_pl2_ld_len: usize,
+    st_pl2_ld_head: usize,
+    #[state(default = 0)]
+    st_pl2_ld_count: usize,
 
     #[state(default = [L1DPL2StoreResp {
         idx: 0,
         is_frag1: false,
         fault: 0,
-    }; 8])]
-    st_pl2_st_resp: [L1DPL2StoreResp; 8],
+    }; BRIDGE_Q])]
+    st_pl2_st_resp: [L1DPL2StoreResp; BRIDGE_Q],
     #[state(default = 0)]
-    st_pl2_st_len: usize,
+    st_pl2_st_head: usize,
+    #[state(default = 0)]
+    st_pl2_st_count: usize,
 
-    #[state(default = [PL2_REFILL_PUSH_EMPTY; 8])]
-    st_refill: [PL2RefillPush; 8],
+    #[state(default = [PL2_REFILL_PUSH_EMPTY; BRIDGE_Q])]
+    st_refill: [PL2RefillPush; BRIDGE_Q],
     #[state(default = 0)]
-    st_refill_len: usize,
+    st_refill_head: usize,
+    #[state(default = 0)]
+    st_refill_count: usize,
 
-    #[state(default = [EvictNotify { line_addr: 0 }; 8])]
-    st_release: [EvictNotify; 8],
+    #[state(default = [EvictNotify { line_addr: 0 }; BRIDGE_Q])]
+    st_release: [EvictNotify; BRIDGE_Q],
     #[state(default = 0)]
-    st_release_len: usize,
+    st_release_head: usize,
+    #[state(default = 0)]
+    st_release_count: usize,
 
     #[state(default = 0)]
     pub state_flush_acks: u64,
     #[state(default = 0)]
     pub state_wb_faults: u64,
+    #[state(default = 0)]
+    pub state_release_count: u64,
+    #[state(default = 0)]
+    pub state_ctrl_acks: u64,
+
+    // Pop counts staged by `up_forward` and applied in `commit`.
+    #[pending]
+    next_pops: Pending<BridgePopCounts>,
 
     // Registered incoming batches (NO vis = bypass -> breaks all §5 cycles).
     #[pending]
     q_ic_resp: PendingBatch<ICacheToFetchResp, 8>,
     #[pending]
     q_itlb_resp: PendingBatch<ITLBResp, 8>,
+    #[pending]
+    q_dtrans_req: PendingBatch<TranslateReq, 8>,
+    #[pending]
+    q_st_req: PendingBatch<StoreToDCacheReq, 8>,
+    #[pending]
+    q_ld_req: PendingBatch<LoadToDCacheReq, 8>,
     #[pending]
     q_dtrans_resp: PendingBatch<TranslateResult, 8>,
     #[pending]
@@ -141,6 +242,12 @@ pub struct O3CpuBridgeCL {
     #[caller]
     pub ic_itlb_resp: Caller<ITLBResp, ()>,
     #[caller]
+    pub mmu_translate_req: Caller<TranslateReq, ()>,
+    #[caller]
+    pub l1d_store_pa_req: Caller<StoreToDCacheReq, ()>,
+    #[caller]
+    pub l1d_load_pa_req: Caller<LoadToDCacheReq, ()>,
+    #[caller]
     pub lsq_translate_result: Caller<TranslateResult, ()>,
     #[caller]
     pub lq_dcache_resp: Caller<LoadDCacheResp, ()>,
@@ -164,42 +271,57 @@ impl O3CpuBridgeCL {
 
 #[cl_impl]
 impl O3CpuBridgeCL {
-    #[callee]
+    #[callee(rdy = self.st_ic_count + self.q_ic_resp.len() < BRIDGE_Q)]
     pub fn icache_to_fetch_in(&mut self, resp: ICacheToFetchResp) {
         self.q_ic_resp.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_itlb_count + self.q_itlb_resp.len() < BRIDGE_Q)]
     pub fn mmu_itlb_resp_in(&mut self, resp: ITLBResp) {
         self.q_itlb_resp.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_dtrans_req_count + self.q_dtrans_req.len() < BRIDGE_Q)]
+    pub fn lsq_translate_req_in(&mut self, req: TranslateReq) {
+        self.q_dtrans_req.push(req);
+    }
+
+    #[callee(rdy = self.st_st_req_count + self.q_st_req.len() < BRIDGE_Q)]
+    pub fn lsq_store_pa_req_in(&mut self, req: StoreToDCacheReq) {
+        self.q_st_req.push(req);
+    }
+
+    #[callee(rdy = self.st_ld_req_count + self.q_ld_req.len() < BRIDGE_Q)]
+    pub fn lsq_load_pa_req_in(&mut self, req: LoadToDCacheReq) {
+        self.q_ld_req.push(req);
+    }
+
+    #[callee(rdy = self.st_dtrans_count + self.q_dtrans_resp.len() < BRIDGE_Q)]
     pub fn mmu_translate_result_in(&mut self, resp: TranslateResult) {
         self.q_dtrans_resp.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_ld_count + self.q_ld_resp.len() < BRIDGE_Q)]
     pub fn l1d_load_resp_in(&mut self, resp: LoadDCacheResp) {
         self.q_ld_resp.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_st_comp_count + self.q_st_resp.len() < BRIDGE_Q)]
     pub fn l1d_store_resp(&mut self, resp: StoreDCacheResp) {
         self.q_st_resp.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_pl2_ld_count + self.q_pl2_ld_resp.len() < BRIDGE_Q)]
     pub fn pl2_load_resp_in(&mut self, resp: L1DPL2LoadResp) {
         self.q_pl2_ld_resp.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_pl2_st_count + self.q_pl2_st_resp.len() < BRIDGE_Q)]
     pub fn pl2_store_resp_in(&mut self, resp: L1DPL2StoreResp) {
         self.q_pl2_st_resp.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_refill_count + self.q_refill.len() < BRIDGE_Q)]
     pub fn pl2_refill_push_in(&mut self, push: PL2RefillPush) {
         self.q_refill.push(push);
     }
@@ -214,7 +336,7 @@ impl O3CpuBridgeCL {
         self.q_va_probe.push(resp);
     }
 
-    #[callee]
+    #[callee(rdy = self.st_release_count + self.q_release.len() < BRIDGE_Q)]
     pub fn cache_ctrl_release(&mut self, ev: EvictNotify) {
         self.q_release.push(ev);
     }
@@ -231,145 +353,259 @@ impl O3CpuBridgeCL {
 
     #[once]
     pub fn up_forward(&mut self) {
-        let mut i = 0;
-        while i < self.st_ic_len {
-            if self.fe_icache_resp.rdy() {
-                self.fe_icache_resp.call(self.st_ic_resp[i]);
-            }
-            i += 1;
+        let mut pops = BridgePopCounts {
+            ic: 0,
+            itlb: 0,
+            dtrans_req: 0,
+            dtrans: 0,
+            st_req: 0,
+            ld_req: 0,
+            ld: 0,
+            st_comp: 0,
+            pl2_ld: 0,
+            pl2_st: 0,
+            refill: 0,
+            release: 0,
+        };
+
+        while pops.ic < self.st_ic_count && self.fe_icache_resp.rdy() {
+            let idx = self.st_ic_head.wrapping_add(pops.ic) % BRIDGE_Q;
+            self.fe_icache_resp.call(self.st_ic_resp[idx]);
+            pops.ic = pops.ic.wrapping_add(1);
         }
-        let mut j = 0;
-        while j < self.st_itlb_len {
-            if self.ic_itlb_resp.rdy() {
-                self.ic_itlb_resp.call(self.st_itlb_resp[j]);
-            }
-            j += 1;
+        while pops.itlb < self.st_itlb_count && self.ic_itlb_resp.rdy() {
+            let idx = self.st_itlb_head.wrapping_add(pops.itlb) % BRIDGE_Q;
+            self.ic_itlb_resp.call(self.st_itlb_resp[idx]);
+            pops.itlb = pops.itlb.wrapping_add(1);
         }
-        let mut k = 0;
-        while k < self.st_dtrans_len {
-            if self.lsq_translate_result.rdy() {
-                self.lsq_translate_result.call(self.st_dtrans_resp[k]);
-            }
-            k += 1;
+        while pops.dtrans_req < self.st_dtrans_req_count && self.mmu_translate_req.rdy() {
+            let idx = self.st_dtrans_req_head.wrapping_add(pops.dtrans_req) % BRIDGE_Q;
+            self.mmu_translate_req.call(self.st_dtrans_req[idx]);
+            pops.dtrans_req = pops.dtrans_req.wrapping_add(1);
         }
-        let mut l = 0;
-        while l < self.st_ld_len {
-            if self.lq_dcache_resp.rdy() {
-                self.lq_dcache_resp.call(self.st_ld_resp[l]);
-            }
-            l += 1;
+        while pops.st_req < self.st_st_req_count && self.l1d_store_pa_req.rdy() {
+            let idx = self.st_st_req_head.wrapping_add(pops.st_req) % BRIDGE_Q;
+            self.l1d_store_pa_req.call(self.st_st_req[idx]);
+            pops.st_req = pops.st_req.wrapping_add(1);
         }
-        let mut s = 0;
-        while s < self.st_st_comp_len {
-            if self.sq_store_complete.rdy() {
-                self.sq_store_complete.call(self.st_st_comp[s]);
-            }
-            s += 1;
+        while pops.ld_req < self.st_ld_req_count && self.l1d_load_pa_req.rdy() {
+            let idx = self.st_ld_req_head.wrapping_add(pops.ld_req) % BRIDGE_Q;
+            self.l1d_load_pa_req.call(self.st_ld_req[idx]);
+            pops.ld_req = pops.ld_req.wrapping_add(1);
         }
-        let mut p1 = 0;
-        while p1 < self.st_pl2_ld_len {
-            if self.l1d_pl2_load_resp.rdy() {
-                self.l1d_pl2_load_resp.call(self.st_pl2_ld_resp[p1]);
-            }
-            p1 += 1;
+        while pops.dtrans < self.st_dtrans_count && self.lsq_translate_result.rdy() {
+            let idx = self.st_dtrans_head.wrapping_add(pops.dtrans) % BRIDGE_Q;
+            self.lsq_translate_result.call(self.st_dtrans_resp[idx]);
+            pops.dtrans = pops.dtrans.wrapping_add(1);
         }
-        let mut p2 = 0;
-        while p2 < self.st_pl2_st_len {
-            if self.l1d_pl2_store_resp.rdy() {
-                self.l1d_pl2_store_resp.call(self.st_pl2_st_resp[p2]);
-            }
-            p2 += 1;
+        while pops.ld < self.st_ld_count && self.lq_dcache_resp.rdy() {
+            let idx = self.st_ld_head.wrapping_add(pops.ld) % BRIDGE_Q;
+            self.lq_dcache_resp.call(self.st_ld_resp[idx]);
+            pops.ld = pops.ld.wrapping_add(1);
         }
-        let mut r = 0;
-        while r < self.st_refill_len {
-            if self.l1d_refill_push.rdy() {
-                self.l1d_refill_push.call(self.st_refill[r]);
-            }
-            r += 1;
+        while pops.st_comp < self.st_st_comp_count && self.sq_store_complete.rdy() {
+            let idx = self.st_st_comp_head.wrapping_add(pops.st_comp) % BRIDGE_Q;
+            self.sq_store_complete.call(self.st_st_comp[idx]);
+            pops.st_comp = pops.st_comp.wrapping_add(1);
         }
-        let mut e = 0;
-        while e < self.st_release_len {
-            if self.lsq_snoop_inv.rdy() {
-                self.lsq_snoop_inv.call(self.st_release[e]);
-            }
-            e += 1;
+        while pops.pl2_ld < self.st_pl2_ld_count && self.l1d_pl2_load_resp.rdy() {
+            let idx = self.st_pl2_ld_head.wrapping_add(pops.pl2_ld) % BRIDGE_Q;
+            self.l1d_pl2_load_resp.call(self.st_pl2_ld_resp[idx]);
+            pops.pl2_ld = pops.pl2_ld.wrapping_add(1);
         }
+        while pops.pl2_st < self.st_pl2_st_count && self.l1d_pl2_store_resp.rdy() {
+            let idx = self.st_pl2_st_head.wrapping_add(pops.pl2_st) % BRIDGE_Q;
+            self.l1d_pl2_store_resp.call(self.st_pl2_st_resp[idx]);
+            pops.pl2_st = pops.pl2_st.wrapping_add(1);
+        }
+        while pops.refill < self.st_refill_count && self.l1d_refill_push.rdy() {
+            let idx = self.st_refill_head.wrapping_add(pops.refill) % BRIDGE_Q;
+            self.l1d_refill_push.call(self.st_refill[idx]);
+            pops.refill = pops.refill.wrapping_add(1);
+        }
+        while pops.release < self.st_release_count && self.lsq_snoop_inv.rdy() {
+            let idx = self.st_release_head.wrapping_add(pops.release) % BRIDGE_Q;
+            self.lsq_snoop_inv.call(self.st_release[idx]);
+            pops.release = pops.release.wrapping_add(1);
+        }
+
+        self.next_pops.set(pops);
     }
 
     #[commit]
     pub fn commit(&mut self) {
-        self.st_ic_len = 0;
+        let pops = self.next_pops.try_consume().unwrap_or(BridgePopCounts {
+            ic: 0,
+            itlb: 0,
+            dtrans_req: 0,
+            dtrans: 0,
+            st_req: 0,
+            ld_req: 0,
+            ld: 0,
+            st_comp: 0,
+            pl2_ld: 0,
+            pl2_st: 0,
+            refill: 0,
+            release: 0,
+        });
+
+        // 1. Pop forwarded items from ring FIFOs (O(1) head advance, no compaction).
+        if pops.ic > 0 {
+            self.st_ic_head = self.st_ic_head.wrapping_add(pops.ic) % BRIDGE_Q;
+            self.st_ic_count = self.st_ic_count.wrapping_sub(pops.ic);
+        }
         for m in self.q_ic_resp.drain() {
-            if self.st_ic_len < 8 {
-                self.st_ic_resp[self.st_ic_len] = m;
-                self.st_ic_len = self.st_ic_len.wrapping_add(1);
+            if self.st_ic_count < BRIDGE_Q {
+                let tail = self.st_ic_head.wrapping_add(self.st_ic_count) % BRIDGE_Q;
+                self.st_ic_resp[tail] = m;
+                self.st_ic_count = self.st_ic_count.wrapping_add(1);
             }
         }
-        self.st_itlb_len = 0;
+
+        if pops.itlb > 0 {
+            self.st_itlb_head = self.st_itlb_head.wrapping_add(pops.itlb) % BRIDGE_Q;
+            self.st_itlb_count = self.st_itlb_count.wrapping_sub(pops.itlb);
+        }
         for m in self.q_itlb_resp.drain() {
-            if self.st_itlb_len < 8 {
-                self.st_itlb_resp[self.st_itlb_len] = m;
-                self.st_itlb_len = self.st_itlb_len.wrapping_add(1);
+            if self.st_itlb_count < BRIDGE_Q {
+                let tail = self.st_itlb_head.wrapping_add(self.st_itlb_count) % BRIDGE_Q;
+                self.st_itlb_resp[tail] = m;
+                self.st_itlb_count = self.st_itlb_count.wrapping_add(1);
             }
         }
-        self.st_dtrans_len = 0;
+
+        if pops.dtrans_req > 0 {
+            self.st_dtrans_req_head = self.st_dtrans_req_head.wrapping_add(pops.dtrans_req) % BRIDGE_Q;
+            self.st_dtrans_req_count = self.st_dtrans_req_count.wrapping_sub(pops.dtrans_req);
+        }
+        for m in self.q_dtrans_req.drain() {
+            if self.st_dtrans_req_count < BRIDGE_Q {
+                let tail = self.st_dtrans_req_head.wrapping_add(self.st_dtrans_req_count) % BRIDGE_Q;
+                self.st_dtrans_req[tail] = m;
+                self.st_dtrans_req_count = self.st_dtrans_req_count.wrapping_add(1);
+            }
+        }
+
+        if pops.st_req > 0 {
+            self.st_st_req_head = self.st_st_req_head.wrapping_add(pops.st_req) % BRIDGE_Q;
+            self.st_st_req_count = self.st_st_req_count.wrapping_sub(pops.st_req);
+        }
+        for m in self.q_st_req.drain() {
+            if self.st_st_req_count < BRIDGE_Q {
+                let tail = self.st_st_req_head.wrapping_add(self.st_st_req_count) % BRIDGE_Q;
+                self.st_st_req[tail] = m;
+                self.st_st_req_count = self.st_st_req_count.wrapping_add(1);
+            }
+        }
+
+        if pops.ld_req > 0 {
+            self.st_ld_req_head = self.st_ld_req_head.wrapping_add(pops.ld_req) % BRIDGE_Q;
+            self.st_ld_req_count = self.st_ld_req_count.wrapping_sub(pops.ld_req);
+        }
+        for m in self.q_ld_req.drain() {
+            if self.st_ld_req_count < BRIDGE_Q {
+                let tail = self.st_ld_req_head.wrapping_add(self.st_ld_req_count) % BRIDGE_Q;
+                self.st_ld_req[tail] = m;
+                self.st_ld_req_count = self.st_ld_req_count.wrapping_add(1);
+            }
+        }
+
+        if pops.dtrans > 0 {
+            self.st_dtrans_head = self.st_dtrans_head.wrapping_add(pops.dtrans) % BRIDGE_Q;
+            self.st_dtrans_count = self.st_dtrans_count.wrapping_sub(pops.dtrans);
+        }
         for m in self.q_dtrans_resp.drain() {
-            if self.st_dtrans_len < 8 {
-                self.st_dtrans_resp[self.st_dtrans_len] = m;
-                self.st_dtrans_len = self.st_dtrans_len.wrapping_add(1);
+            if self.st_dtrans_count < BRIDGE_Q {
+                let tail = self.st_dtrans_head.wrapping_add(self.st_dtrans_count) % BRIDGE_Q;
+                self.st_dtrans_resp[tail] = m;
+                self.st_dtrans_count = self.st_dtrans_count.wrapping_add(1);
             }
         }
-        self.st_ld_len = 0;
+
+        if pops.ld > 0 {
+            self.st_ld_head = self.st_ld_head.wrapping_add(pops.ld) % BRIDGE_Q;
+            self.st_ld_count = self.st_ld_count.wrapping_sub(pops.ld);
+        }
         for m in self.q_ld_resp.drain() {
-            if self.st_ld_len < 8 {
-                self.st_ld_resp[self.st_ld_len] = m;
-                self.st_ld_len = self.st_ld_len.wrapping_add(1);
+            if self.st_ld_count < BRIDGE_Q {
+                let tail = self.st_ld_head.wrapping_add(self.st_ld_count) % BRIDGE_Q;
+                self.st_ld_resp[tail] = m;
+                self.st_ld_count = self.st_ld_count.wrapping_add(1);
             }
         }
-        self.st_st_comp_len = 0;
+
+        if pops.st_comp > 0 {
+            self.st_st_comp_head = self.st_st_comp_head.wrapping_add(pops.st_comp) % BRIDGE_Q;
+            self.st_st_comp_count = self.st_st_comp_count.wrapping_sub(pops.st_comp);
+        }
         for r in self.q_st_resp.drain() {
-            if !r.is_frag1 && self.st_st_comp_len < 8 {
-                self.st_st_comp[self.st_st_comp_len] = SQStoreCompleteReq {
+            if !r.is_frag1 && self.st_st_comp_count < BRIDGE_Q {
+                let tail = self.st_st_comp_head.wrapping_add(self.st_st_comp_count) % BRIDGE_Q;
+                self.st_st_comp[tail] = SQStoreCompleteReq {
                     tid: 0,
                     idx: r.idx,
                     fault: r.fault,
                 };
-                self.st_st_comp_len = self.st_st_comp_len.wrapping_add(1);
+                self.st_st_comp_count = self.st_st_comp_count.wrapping_add(1);
             }
         }
-        self.st_pl2_ld_len = 0;
+
+        if pops.pl2_ld > 0 {
+            self.st_pl2_ld_head = self.st_pl2_ld_head.wrapping_add(pops.pl2_ld) % BRIDGE_Q;
+            self.st_pl2_ld_count = self.st_pl2_ld_count.wrapping_sub(pops.pl2_ld);
+        }
         for m in self.q_pl2_ld_resp.drain() {
-            if self.st_pl2_ld_len < 8 {
-                self.st_pl2_ld_resp[self.st_pl2_ld_len] = m;
-                self.st_pl2_ld_len = self.st_pl2_ld_len.wrapping_add(1);
+            if self.st_pl2_ld_count < BRIDGE_Q {
+                let tail = self.st_pl2_ld_head.wrapping_add(self.st_pl2_ld_count) % BRIDGE_Q;
+                self.st_pl2_ld_resp[tail] = m;
+                self.st_pl2_ld_count = self.st_pl2_ld_count.wrapping_add(1);
             }
         }
-        self.st_pl2_st_len = 0;
+
+        if pops.pl2_st > 0 {
+            self.st_pl2_st_head = self.st_pl2_st_head.wrapping_add(pops.pl2_st) % BRIDGE_Q;
+            self.st_pl2_st_count = self.st_pl2_st_count.wrapping_sub(pops.pl2_st);
+        }
         for m in self.q_pl2_st_resp.drain() {
-            if self.st_pl2_st_len < 8 {
-                self.st_pl2_st_resp[self.st_pl2_st_len] = m;
-                self.st_pl2_st_len = self.st_pl2_st_len.wrapping_add(1);
+            if self.st_pl2_st_count < BRIDGE_Q {
+                let tail = self.st_pl2_st_head.wrapping_add(self.st_pl2_st_count) % BRIDGE_Q;
+                self.st_pl2_st_resp[tail] = m;
+                self.st_pl2_st_count = self.st_pl2_st_count.wrapping_add(1);
             }
         }
-        self.st_refill_len = 0;
+
+        if pops.refill > 0 {
+            self.st_refill_head = self.st_refill_head.wrapping_add(pops.refill) % BRIDGE_Q;
+            self.st_refill_count = self.st_refill_count.wrapping_sub(pops.refill);
+        }
         for m in self.q_refill.drain() {
-            if self.st_refill_len < 8 {
-                self.st_refill[self.st_refill_len] = m;
-                self.st_refill_len = self.st_refill_len.wrapping_add(1);
+            if self.st_refill_count < BRIDGE_Q {
+                let tail = self.st_refill_head.wrapping_add(self.st_refill_count) % BRIDGE_Q;
+                self.st_refill[tail] = m;
+                self.st_refill_count = self.st_refill_count.wrapping_add(1);
             }
         }
+
         for _ in self.q_flush_ack.drain() {
             self.state_flush_acks = self.state_flush_acks.wrapping_add(1);
         }
         for _ in self.q_va_probe.drain() {}
-        self.st_release_len = 0;
+
+        if pops.release > 0 {
+            self.st_release_head = self.st_release_head.wrapping_add(pops.release) % BRIDGE_Q;
+            self.st_release_count = self.st_release_count.wrapping_sub(pops.release);
+        }
         for ev in self.q_release.drain() {
-            if self.st_release_len < 8 {
-                self.st_release[self.st_release_len] = ev;
-                self.st_release_len = self.st_release_len.wrapping_add(1);
+            self.state_release_count = self.state_release_count.wrapping_add(1);
+            if self.st_release_count < BRIDGE_Q {
+                let tail = self.st_release_head.wrapping_add(self.st_release_count) % BRIDGE_Q;
+                self.st_release[tail] = ev;
+                self.st_release_count = self.st_release_count.wrapping_add(1);
             }
         }
-        for _ in self.q_ctrl_ack.drain() {}
+        for _ in self.q_ctrl_ack.drain() {
+            self.state_ctrl_acks = self.state_ctrl_acks.wrapping_add(1);
+        }
         for _ in self.q_wb_fault.drain() {
             self.state_wb_faults = self.state_wb_faults.wrapping_add(1);
         }
@@ -448,8 +684,8 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         );
         bind(
             &mut core.iew.lsq.borrow_mut().translate_req,
-            &mmu,
-            MmuT::translate_req_ref(),
+            &bridge,
+            O3CpuBridgeCL::lsq_translate_req_in_ref(),
         );
         {
             let mut m = mmu.borrow_mut();
@@ -468,13 +704,13 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         // 3. LSQ -> L1DCacheCL -> PL2CacheCL & CacheCtrlCL; responses via Bridge.
         bind(
             &mut core.iew.lsq.borrow_mut().dcache_load_req,
-            &l1d,
-            L1dT::lsq_dcache_load_pa_req_ref(),
+            &bridge,
+            O3CpuBridgeCL::lsq_load_pa_req_in_ref(),
         );
         bind(
             &mut core.iew.lsq.borrow_mut().dcache_store_pa_req,
-            &l1d,
-            L1dT::lsq_dcache_store_pa_req_ref(),
+            &bridge,
+            O3CpuBridgeCL::lsq_store_pa_req_in_ref(),
         );
         {
             let mut d = l1d.borrow_mut();
@@ -554,6 +790,17 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
                 FrontendBridgeCL::<NT>::icache_resp_ref(),
             );
             bind(&mut br.ic_itlb_resp, &icache, IcT::itlb_resp_ref());
+            bind(&mut br.mmu_translate_req, &mmu, MmuT::translate_req_ref());
+            bind(
+                &mut br.l1d_store_pa_req,
+                &l1d,
+                L1dT::lsq_dcache_store_pa_req_ref(),
+            );
+            bind(
+                &mut br.l1d_load_pa_req,
+                &l1d,
+                L1dT::lsq_dcache_load_pa_req_ref(),
+            );
             bind(
                 &mut br.lsq_translate_result,
                 &core.iew.lsq,
