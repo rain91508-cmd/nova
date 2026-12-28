@@ -39,7 +39,7 @@ use crate::cl::lsq_v2::store_unit::{
     VEC_EXEC_STORE_EMPTY,
 };
 use crate::cl::lsq_v2::types::{
-    BankByteEntry, PmaTable, VecLsqUop, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_LD, CMD_ST,
+    BankByteEntry, PmaTable, VecLsqUop, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_CBO_M, CMD_LD, CMD_ST,
     PBMT_PMA, VEC_LSQ_UOP_EMPTY,
 };
 use crate::cl::params::{CACHE_BLK_SIZE, MAX_DEST_REGS, MAX_THREADS};
@@ -1258,7 +1258,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 if mis {
                     let flt = FaultInfo {
                         fault_valid: true,
-                        fault_code: 4, // Load address misaligned
+                        fault_code: if e.is_atomic { 7 } else { 5 }, // Store/AMO or Load access fault
                         fault_addr: el.eff_addr,
                         fault_addr2: 0,
                         fault_inst: 0,
@@ -1332,7 +1332,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 if mis {
                     let flt = FaultInfo {
                         fault_valid: true,
-                        fault_code: 6, // Store/AMO address misaligned
+                        fault_code: 7, // Store/AMO access fault
                         fault_addr: es.eff_addr,
                         fault_addr2: 0,
                         fault_inst: 0,
@@ -1350,6 +1350,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     let vctx = self.csr_vm_read.call(e.tid);
                     let cmd = if e.is_atomic || e.is_sc {
                         CMD_ATOM_W
+                    } else if e.cache_maintenance && e.cbo_type != CBO_ZERO {
+                        CMD_CBO_M
                     } else {
                         CMD_ST
                     };

@@ -3412,6 +3412,7 @@ impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
 pub const MMU_CMD_LD: u8 = 0;
 pub const MMU_CMD_ST: u8 = 1;
 pub const MMU_CMD_ATOM_W: u8 = 2;
+pub const MMU_CMD_CBO_M: u8 = 3;
 
 pub const MMU_FENCE_SFENCE_VMA: u8 = 0;
 pub const MMU_FENCE_HFENCE_VVMA: u8 = 1;

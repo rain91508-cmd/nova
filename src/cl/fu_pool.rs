@@ -533,7 +533,7 @@ pub mod pure {
                                 eff_addr = eff.vaddr;
                                 if eff.misaligned {
                                     fault_detect = true;
-                                    fault_type = 6; // Store/AMO address misaligned
+                                    fault_type = 7; // Store/AMO access fault (sail.json misaligned.exceptions.amo=AccessFault)
                                 }
                             }
                             Err(f) => {
@@ -568,6 +568,7 @@ pub mod pure {
                                 eff_addr = value.vaddr;
                             }
                             Err(f) => {
+                                eff_addr = rs1;
                                 fault_detect = true;
                                 fault_type = match crate::isa::pure::fault_cause(f) {
                                     Ok(fc) => fc.result_0,
