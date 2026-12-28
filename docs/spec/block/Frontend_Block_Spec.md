@@ -27,9 +27,8 @@ Rename in program order.
 
 A squash cancels an FT range and all younger work. A redirect
 steers fetch to a corrected PC. A correction comes from Decode or
-from Commit. One correction comes from Fetch. That correction is
-the control-miss resteer (Fetch §4.7). Fetch corrects no other
-prediction.
+from Commit. Fetch sends a resteer for a false terminal or a control
+miss (Fetch §3.5).
 
 ## 1. Scope and Role
 
@@ -119,7 +118,7 @@ spec. ICache is a neighbour spec (ICache §1).
 ### 4.1 Prediction and fetch
 
 BACv2 asks BPredUnitv2 for a prediction. BACv2 makes one FT from the
-prediction. BACv2 writes the FT to the FTQ. Fetch peeks at the FTQ head entry.
+prediction. BACv2 writes the FT to the FTQ. Fetch reads the FTQ cursor presentation.
 Fetch fetches the bytes of the FT. Fetch gives instructions to
 Decode.
 
@@ -131,8 +130,7 @@ the demote rule.
 
 ### 4.2 Squash and redirect
 
-Fetch detects a control miss at pre-decode. Fetch resteers BACv2
-in the next cycle (Fetch §4.7). Decode detects an early
+Fetch §3.5 defines the registered resteer to BACv2. Decode detects an early
 mispredict. Decode squashes Fetch directly. Commit detects a late
 mispredict. Commit squashes the frontend on the backward control
 bus. Each squash and resteer names its BB row. The squash frees
@@ -144,9 +142,8 @@ squashed instructions.
 
 ### 4.3 Commit and release
 
-Commit names the BB row of each committed branch. The frontend
-releases head BB rows up to the named row. The named row stays live
-under commit. A BB row frees at the commit of its BB end.
+Commit names the row of each retiring instruction.
+BPredUnitv2 §6.3 defines the release boundary.
 
 Resolve training trains the predictor at resolve time. Training
 uses the history image of the branch BB. The commit walk does not

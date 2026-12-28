@@ -188,6 +188,14 @@ at the cycle edge. The first later read sees an empty array. A
 same-cycle read answers from committed state. No post-redirect read
 runs in the redirect cycle.
 
+### 3.4 Targeted clear port
+
+BACv2 §5.5 offers at most one `btb_clear_req` per cycle
+across all threads. The call carries one `AddrWidth` key.
+The key selects a window and a granule as in §3.2.
+Each enabled level selects its own bank. The request has
+no response and no retry. It never requests a global flush.
+
 ## 4. Mechanisms
 
 ### 4.1 Storage and indexing
@@ -280,6 +288,36 @@ Reset invalidates each way. Flush clears all ways (§3.3). Occupancy
 recomputation releases each pool slot. No slot bookkeeping survives
 a flush.
 
+### 4.6 Targeted clear
+
+The clear uses the existing bank ports. In the offer cycle
+a prediction read has priority. If any selected bank lacks
+a free read port, the whole clear expires. Otherwise each
+level reads the selected set without a replacement update.
+The match requires the window tag and the valid granule
+at the requested key.
+
+The bank retains the match and slot for the next cycle.
+A conflicting set write in the read cycle cancels the clear.
+Reset or global flush cancels it in either cycle.
+Refills and installs have priority on every write port.
+An install for the same key also cancels the clear if
+agreement suppresses the install write.
+
+In the next cycle every matched level must have a free
+write port. A conflict at either level cancels the entire
+operation. Otherwise all matched levels clear the record
+valid bit at the same edge. A miss changes nothing.
+The first later read sees the change. A concurrent
+prediction reads committed state.
+
+No clear allocates a way, promotes a way or removes a
+sibling record. An empty window loses its valid bit.
+The occupancy rule of §4.1 releases any unused target slot.
+A clear changes no counter, history image or checkpoint.
+It creates no install or refill. A later install or refill
+can populate the slot again.
+
 ## 5. Timing
 
 Array ports are `1R1W` for each bank. Ports are read-first. A
@@ -302,8 +340,8 @@ requester call reads that count.
 
 Refusal counts name their resource. `btb_l1_fill_port_lost` counts a
 lost L1 update. `btb_dual_install_queue_full` counts a refused dual
-install. One count covers both legs. Both legs lose together. A BTB
-write loss recovers through refill. A BTB write loss also recovers
+install. One count covers both legs. Both legs lose together. An install
+loss recovers through refill. A BTB write loss also recovers
 through install retry.
 
 ## 6. Prohibitions

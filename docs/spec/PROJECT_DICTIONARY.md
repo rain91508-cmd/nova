@@ -196,12 +196,12 @@ Each home names the spec that owns the mechanism.
 | member | noun | A BTB-resident branch record inside an FT. | BACv2 |
 | leading member | noun | A direct conditional member that the predictor predicts not taken. Leading members come before the terminal. | BACv2 |
 | ending FT | noun | An FT with at least one member. An ending FT ends its BB. | BACv2 |
-| BB | noun | The leading branch-less FTs of a group plus exactly one ending FT. One BB has one predictor history row. | BACv2 |
+| BB | noun | A group of FTs that ends at an ending FT or a redirect. One BB has one predictor history row. | BACv2 |
 | BB row | noun | The one predictor history row of one BB. Every FT of the BB stamps the same row index. | BPredUnitv2 |
 | window | noun | The aligned byte span that bounds one FT. The window is a key range of last-2-byte granules. | BACv2 |
 | checkpoint | noun | In the frontend, the saved predictor state of one BB row. The checkpoint holds the history image of the BB. RAS and IndirectPred hold separate checkpoint lists. The sense differs from a rename checkpoint. | BPredUnitv2 |
 | redirect | verb | To send fetch to a corrected PC after a squash. | Frontend |
-| resteer | verb | To send BACv2 a corrected next PC from Fetch pre-decode after a control miss. The resteer lands in the next cycle. | Fetch |
+| resteer | verb | To send BACv2 a corrected PC from Fetch after a control miss or false terminal. The resteer lands in the next cycle. | Fetch |
 | steer | verb | To set the next fetch PC from a prediction or a correction. | BACv2 |
 | demote | verb | To change a taken terminal with no valid target into a no-terminal FT end. The producer demotes at the FTQ boundary. | BACv2 |
 | resolve training | noun | Predictor training at branch resolve time. Training uses the history image of the branch BB. | BPredUnitv2 |
@@ -213,7 +213,7 @@ Each home names the spec that owns the mechanism.
 | member bitmap | noun | The absolute last-granule member set of one FT. The set is not the LSQv2 per-element bitmap. | BACv2 |
 | window slot | noun | One absolute granule index inside a window. The index is not an LSQv2 slot. | FTQ |
 | end kind | noun | The way one FT ends. The kinds are no-terminal and taken. | BACv2 |
-| squash anchor | noun | The BB row of the instruction that causes a squash. The anchor is never the oldest queued row. A covering row can anchor a decode squash. | BACv2 |
+| squash anchor | noun | The BB row of the instruction that causes a squash. Queue position never selects the anchor. A covering row can anchor a decode squash. | BACv2 |
 | corrective | noun | The type-1 squash form. A corrective repairs predictor history at a resolved branch. A bulk squash is the type-0 form. | BACv2 |
 | companion | noun | One resolve event that rides a squash beat. | BACv2 |
 | resolve train buffer | noun | The BACv2 buffer that holds resolve events for training intake. The bare form train buffer is prohibited in frontend text. | BACv2 |
@@ -232,6 +232,9 @@ Each home names the spec that owns the mechanism.
 | resolve | noun | The event that reports the true outcome of one branch. The event is not LSQv2 verdict resolution. | BACv2 |
 | fall-through FT | noun | An FT that ends at the window edge with no taken terminal. Fetch continues at the FT end. | BACv2 |
 | straddle | verb | For one member to cross a window edge. One window owns the member. The noun use names that crossing. | BACv2 |
+| targeted clear | noun | An optional removal of one BTB record by key across the enabled levels. | BTBv2 |
+| false terminal | noun | A taken terminal at the first granule of a 4-byte instruction. | Fetch |
+| boundary replay | noun | A resteer to the instruction start that excludes the false terminal for one FT. | Fetch |
 | control miss | noun | A taken exit that is not a control instruction, or a direct control instruction with no member record in its FT. Fetch resteers both forms at pre-decode. | Fetch |
 | filtered | adjective | Describing a training presentation that a filter drops by class. | BACv2 |
 | stale | adjective | Describing a training presentation for a row that is no longer live. | BACv2 |
@@ -279,7 +282,7 @@ Each home names the spec that owns the mechanism.
 | bimodal | noun | The conditional counter engine that indexes by address only. | CPredv2 |
 | window read | noun | One read of all granule counters or records in one window. | BTBv2 |
 | assembly pointer | noun | The Fetch pointer that names the next byte span for assembly. | Fetch |
-| fault seal | noun | The Fetch state that seals delivery after a fault. The seal is not a trap-pending state. | Fetch |
+| fault seal | noun | The Fetch state that stops assembly after a fault. The seal is not a trap-pending state. | Fetch |
 | pre-decode | noun | The Fetch examination of instruction boundaries before Decode. | Fetch |
 | fetch queue | noun | The Fetch queue of assembled instruction groups for Decode. | Fetch |
 | exit instruction | noun | The instruction at the exit slot of one FT. | Fetch |
@@ -296,7 +299,7 @@ The noun bank keeps its registered load-queue meaning in the main table.
 In the frontend, a bank is an array partition with its own ports and buffers.
 A frontend bank owns whole sets or rows. The CPredv2 spec is the home.
 The verb commit keeps its registered meaning in the main table.
-A BB row frees at the commit of its BB end.
+The commit walk releases rows before the named row (BPredUnitv2 §6.3).
 The noun head keeps its registered load-queue meaning in the main table.
 In the frontend, head names the front entry of a thread list.
 The noun slot keeps its registered LSQv2 meaning in the main table.

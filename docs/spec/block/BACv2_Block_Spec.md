@@ -23,7 +23,7 @@ defines checkpoint, history image, steer, and demote. This section
 states the BACv2 invariants for those concepts. This section does not
 restate the dictionary definitions.
 
-One FT lies in at most one window. One BB has exactly one ending FT.
+One FT lies in at most one window. A BB can end at a redirect before its predicted ending FT.
 Every FT of one BB stamps the same BB row index. Branch-less FTs stamp
 the row index too. Duplicate row indices across one BB are correct.
 
@@ -35,9 +35,9 @@ FT contains a branch.
 The terminal facts stand in `ftq_term_kind` and `ftq_term_slot`.
 
 The exit test is positional. Fetch §4.8 states the test by `term_slot`.
-No address form decides the exit. A member FT ends at `l2b + 2`
-for its last member. A fall-through FT ends at the window edge. The
-window edge is not always an instruction boundary.
+A taken FT ends after the selected key granule (§6.1).
+A fall-through FT ends at the window edge. The window edge
+can divide an instruction.
 
 Fetch learns the exit instruction kind from pre-decode. That kind does
 not depend on BTB residency.
@@ -50,8 +50,7 @@ BPredUnitv2 §0 `history image` states the retained-row rule.
 BPredUnitv2 owns the checkpoint and the training mechanism.
 
 A squash anchor is the flush point of the squash. The anchor names the
-BB row of the causing instruction. The anchor never names the live
-in-flight row. §3.6 states the anchor contract in full.
+BB row of the causing instruction. BACv2 never selects an anchor by row age. §3.6 states the anchor contract in full.
 
 ### 0.1 Last-2-byte addressing
 
@@ -95,10 +94,9 @@ stands between the two encodings. Leading members below an offset push a
 zero direction. The ending FT predict cycle writes the row bitmap.
 BPredUnitv2 owns that row bitmap write.
 
-The members of an FT are exact by address range. A record is a member
-when its address is in range. The range is `[start_pc, window_base +
-FT_SIZE)`. One window read therefore names the complete member set. A
-branch with bytes outside the window has no exception.
+The candidate key range is `[start_pc, window_base + FT_SIZE)`.
+Every record in that range is a member except the false key
+on boundary replay (§6.1).
 
 The branch belongs to the FT with its last-2-byte address.
 
@@ -107,31 +105,14 @@ cross a fall-through window edge. BACv2 emits byte ranges only. BACv2
 has no instruction byte access. BACv2 does not decide instruction
 boundaries.
 
-Fetch and Decode own instruction assembly across the edge. Fetch assigns
-the instruction start from the bytes. Fetch attaches the row index of
-the key-owning FT. Fetch does not derive the index from the head-byte
-FT. The two FTs share the index under §3.1.
+Fetch §4.6 assigns a straddle to the FT that supplies the key.
+A branch-less predecessor leaves the BB open. Both FTs then
+carry the same row. A predecessor with only not-taken members
+ends its BB at the edge. The successor then carries a new row.
 
-A predicted-taken non-control instruction is a control miss. A
-direct control instruction with no member record is a control
-miss. Fetch resteers a control miss at pre-decode (Fetch §4.7).
-The resteer path is the same after a straddle. Fetch compares a
-prediction with a pre-decode for control presence only. Fetch
-corrects no other prediction.
-
-Frontend §0 states the correction sources.
-
-A 32-bit branch can straddle a window edge. Two FTs then fetch that
-branch. The second FT predicts that branch. The second FT range is the
-2-byte branch tail. The straddle costs one extra FT.
-
-The straddle costs one extra predict access. The straddle costs one
-extra row read. The successor FT reads the same row again.
-
-A straddle does not change the member vectors. Termination decides the
-BB member placement. One BB never has members in two FTs. A straddling
-branch is granule 0 of its ending FT. The branch is the only member of
-that BB.
+A straddling branch has key slot zero in the successor window.
+Other members can follow it in that window. Fetch §4.7 applies
+to the complete instruction.
 
 BPredUnitv2 writes the row bitmaps by full overwrite.
 
@@ -153,12 +134,9 @@ use the same anchor. Neither pool outlives the other pool. The same
 squash corrects RAS and IndirectPred. BPredUnitv2 owns the row and
 checkpoint truncations.
 
-Commit names the BB row of each committed branch. The release walk frees
-head rows before the named row. The named row stays live under commit. A
-BB row frees at the commit of its BB end. Frontend §4.3 states the
-shared release flow.
-
-BPredUnitv2 owns the release walk and its rate bound.
+BPredUnitv2 §6.3 retains the named row. The commit walk
+releases older rows only. A commit in the same row never
+releases that row.
 
 No end-of-BB discriminator exists beyond `ftq_is_branch` and its
 stamp form. No ROB entry bit names a BB end for release. No commit
@@ -202,8 +180,8 @@ BACv2 holds no physical register mapping. All BACv2 work uses
 architectural names only.
 
 Fetch does not ask BACv2 for a prediction. Each Decode or Commit
-correction reaches BACv2 as a squash. A Fetch control-miss
-correction reaches BACv2 as a resteer (Fetch §3.5).
+correction reaches BACv2 as a squash. A Fetch correction
+reaches BACv2 as a resteer (Fetch §3.5).
 
 Frontend §4.2 states the shared squash flow.
 
@@ -232,7 +210,9 @@ geometry and transport parameters.
 
 `FT_SIZE` is a derived value. The derivation is `next_pow2(MaxWidth*4)`.
 The default derivation gives 32 bytes. A window never exceeds one cache
-block. The bound is `FT_SIZE <= CacheLineWidth`.
+block.
+
+The bound is `FT_SIZE <= CacheLineWidth`.
 ICache §2 `CacheLineWidth` states the line width.
 Fetch construction raises on a wider window.
 
@@ -268,6 +248,7 @@ generation rules.
 Per-thread state exists for each thread index. The resolve train buffer depth
 has one formula. The depth is `train_buf_depth`.
 The formula is `IssueWidth_Branch * CPredTrainBufDepth`.
+
 `IssueWidth_Branch` is 2. CPredv2 §2
 `cpred_train_buf_depth` states the L1 depth value 2.
 The default depth is 4 entries for each thread. §5.3 states the
@@ -280,7 +261,9 @@ resolve train buffer rules.
 BACv2 sends `ftq_insert(FTQInsertReq)` to the FTQ. The FTQ callee
 name for that bundle is `bac_to_ftq` (FTQ §3.1 `bac_to_ftq`).
 The insert is registered. The insert latency is 1 cycle. BACv2 inserts at most one FT
-in one cycle. §6.1 states the insert order and refusal rule.
+in one cycle.
+
+§6.1 states the insert order and refusal rule.
 No separate insert valid field stands on the bundle. The insert call
 is the valid strobe. A cycle with no insert call makes no FT entry.
 
@@ -330,8 +313,7 @@ The row index comes from `predict_ft`. Every FT of one BB carries the
 same index. The index is never a per-FT value. A branch-less FT carries
 the open row index. No inheritance mechanism stands in BACv2.
 
-The FTQ head row index names no unique row. No squash anchor comes from
-the FTQ head.
+§3.6 defines the anchor sources.
 
 Bit `i` of `ftq_slots_valid` names one member. The member address is
 `window_base + 2i`. That address is a last-2-byte address. A bit can
@@ -424,10 +406,12 @@ The model bundle nests the commit fields in one record for each
 thread. That record is `commit_info[tid]`. The field `pc` in that
 record is `bc_commit_pc`. That same field is the corrective target
 `bc_target`. No second target field stands in the record. The field
-`branchTaken` in that record is `bc_branch_taken`. A present
+`branchTaken` in that record is `bc_branch_taken`.
+
+A present
 `mispredictInst` record is a present `bc_mispredict_inst` value. The
 fields in that record are `bc_pc`, `bc_br_type`, `bc_inst_size`, and
-`bc_is_uncond`. Nesting is a model form only. The hardware form is
+`bc_is_uncond`. The model alone nests these fields. The hardware form is
 flat wires with the same bits. Other fields in that record are
 shared bus fields. BACv2 reads no other field in that record.
 
@@ -465,7 +449,9 @@ buffer. §5.3 states the companion lifecycle.
 
 Decode sends one squash bundle to BACv2. The bundle is `dec_bpu_squash`.
 The bundle carries `tid` and `next_pc`. The bundle carries
-`branch_mispredict` and `bb_idx`. The bundle carries the corrective
+`branch_mispredict` and `bb_idx`.
+
+The bundle carries the corrective
 payload fields. The bundle is scalar. One decode squash serves one
 thread in one cycle. The `tid` field names that thread.
 
@@ -475,8 +461,10 @@ conversion. Conversion applies to the commit raw byte count only.
 No decode call field stands in the normative bundle. Call identity
 comes from the decode branch type field.
 
-Decode correction is a type mismatch correction. §5.2 states the
-decode squash leg. No BTB-miss squash bundle exists.
+Fetch §1 assigns correction sources. Decode sends no separate
+BTB-miss bundle. Fetch §3.5 supplies the registered resteer
+inputs. BACv2 samples them once for the named thread.
+§5.2 states the priority of both sources.
 
 The bundle carries `bc_committed_pc`. No BACv2 code reads that field.
 The field is not a reload path. Thread start uses `clear_states(tid,
@@ -510,6 +498,7 @@ multi-cycle transport form.
 | `finalized_record` | BACv2 pull | Finalized FT record pull |
 | `bpu_retry_pending` | BACv2 pull | Retry notice pull |
 | `btb_flush_req` | BACv2 to BTBv2 | Serialize-after flush pulse |
+| `btb_clear_req` | BACv2 to BTBv2 | Targeted clear of one key (BTBv2 §3.4) |
 
 BTBv2 §3.1 `btb_window_req` states the window read and record fields.
 BACv2 makes exactly one window read for each FT.
@@ -578,6 +567,7 @@ The covering row and flush set therefore agree. The hardware form is an
 The void call drops the whole in-flight transport. The drop covers
 each in-flight window. The drop covers an emitted record in the skid.
 BACv2 calls the port on a squash. BACv2 calls the port on `set_pc`.
+
 BACv2 calls the port on `clear_states`. The call occurs in multi-cycle
 mode only. The call crosses a connected port pair. The call is not a
 direct child call. §6.2 states the void and retry path.
@@ -621,6 +611,7 @@ forward progress check only. The query changes no state.
 The drain query takes one thread index. That query is the
 `bpu_drain_complete` caller port. No BACv2 drain wrapper port
 exists. Test accessors read PC, status, and the training census.
+
 One test accessor sets status. Those accessors are test access
 only. No hardware port stands for a test accessor.
 
@@ -629,13 +620,12 @@ No last valid row query port exists.
 ### 3.6 Anchor contract
 
 `squash_req.bb_idx` names the flush point row. The row belongs to the
-causing instruction. The row never names the live in-flight row.
-The row never names `BPU.cur_bb_idx`. The row
-never names an FTQ head row. The row never names an FTQ oldest row.
+causing instruction. BACv2 selects no anchor by current row, head, tail or age.
+A stamped index can equal any of these indices. Only the
+Decode type 0 cascade can query the FTQ for a row.
 
-A commit squash never anchors at `bc_commit_bb_idx`. The covering query
-is the sole FTQ read exception. That query returns the containing FT
-row. That row is not a head row. That row is not an oldest row.
+Fetch supplies `fetch_resteer_bb_idx` directly. No covering
+query or fallback applies to Fetch.
 
 Commit origin anchors at `bc_bb_idx`. Type 1 uses the latch directly.
 Type 0 uses the latch only. Commit type 0 has no covering step. An
@@ -651,7 +641,9 @@ Failure of both steps fails the run. No third cascade step exists.
 
 BACv2 validates every squash anchor. An absent value fails the run. A
 negative value fails the run. An unreachable value fails the run. The
-failure names the origin stage. An absent anchor value is none.
+failure names the origin stage.
+
+An absent anchor value is none.
 Row 0 is a legal row. Row 0 never states absence. A bundle default
 value never supplies an anchor.
 
@@ -660,13 +652,13 @@ truncation duty names a row. A row index names an FT row. A non-control
 exit therefore supplies a row.
 
 A stage with no row owes no truncation. That stage does not issue a
-squash. A newest row anchor frees an empty set. That anchor strands rows
-from the flush. BACv2 never substitutes a newest row anchor.
+squash. An anchor at the newest row has no younger row to free.
 
 ## 4. State
 
 | State | Width | Meaning |
 |---|---|---|
+| `suppress_start[tid]` | 1 | Suppress the start key on boundary replay (§6.1) |
 | `bacPC[tid]` | `AddrWidth` | Next FT start address |
 | `bacStatus[tid]` | 2 | Thread control state |
 | `pending_squash[tid]` | entry or none | Oldest un-issued squash |
@@ -680,26 +672,19 @@ from the flush. BACv2 never substitutes a newest row anchor.
 | `retry_superseded` | count | Superseded retry notices |
 | `_void_tick[tid]` | 1 | Void mark for the tick |
 
-`bacPC` advances by FT generation. A commit squash redirects `bacPC`. A
-decode squash redirects `bacPC`. §6.1 states the advance rule.
-§5.2 states the redirect legs.
+`bacPC` advances by FT generation. §5.2 states the redirect sources.
 
 `bacStatus` has four values. The values are `Idle` and `Running`. The
 values are `Squashing` and `FTQFull`. A predict reject is not a state.
 §8.3 states the control state rules.
 
 `pending_squash` is register state. The entry holds anchor and squash
-type. The entry holds payload and redirect PC. The entry holds source as
-commit or decode. The entry holds the oldest un-issued squash.
+type. The entry holds payload and redirect PC. The source field distinguishes Commit, Decode and Fetch.
+The entry survives refusal.
 
-The entry is the same-origin winner while occupied. A commit event can
-replace an un-issued decode event. A decode event never replaces a
-commit event. The entry survives back-pressured ticks. A same-cycle
-hand-off buffer cannot hold the entry.
-
-A per-tick local cannot hold the entry. Either form can drop the squash.
-The entry clears at squash issue. §5.7 states the other clear
-events. Each tick seeds the next value from the state value.
+§5.4 selects the winner.
+Each tick seeds the next value from the retained entry.
+Issue clears the issued entry. §5.7 states the reset rules.
 
 A reset clear flag suppresses that seed.
 
@@ -725,7 +710,10 @@ records only.
 No provisional value enters `bacPC`.
 
 `windows_in_flight` counts accepted in-flight windows. A provisional accept
-increments the count. A finalized consume decrements the count. A retry
+increments the count. A finalized consume requires a positive count.
+A zero count at consume fails the run.
+
+A consume decrements the count. A retry
 zeroes the count. A void zeroes the count.
 
 A residue strands the equality assert. The count has an in-flight bound.
@@ -752,16 +740,14 @@ BPredUnitv2 owns row and checkpoint state.
 
 ### 5.1 Tick order
 
-BACv2 checks signals for each active thread. BACv2 then generates at
-most one FT for the thread. Generation runs only in `Running` state.
-No global active state exists.
+BACv2 checks signals for every active thread before generation.
+Only a thread in `Running` can generate. One grant serves the
+whole frontend. The grant permits at most `maxFTPerCycle`
+new predictions in total.
 
-```
-tick():
-  for each active tid:
-    checkSignalsAndUpdate(tid)
-    if bacStatus == Running: generateFetchTarget(tid)
-```
+The same bound applies separately
+to finalized inserts. Each grant uses the selected thread's
+readiness. A blocked thread consumes no grant.
 
 Leg numbers are labels. Leg numbers are not an execution sequence. The
 execution order below is normative. Unused leg numbers stay unused. No
@@ -789,6 +775,7 @@ resolve intake
 P2   commit event update_req
 P1   commit squash
 P3a  decode squash
+Fetch resteer
 P6   not ftq_ready to Idle
 P7   not ftq_full and FTQFull to Running
 P9   ftq_full to FTQFull
@@ -799,7 +786,7 @@ generation
 
 P8 moves `Squashing` to `Running`. P8 runs before the chain. A later P8
 can undo a same-cycle P1 squash set. That undo can restore generation in
-the squash cycle. P8 therefore precedes P1 and P3a.
+the squash cycle. P8 precedes all redirect sources.
 
 P8 requires an empty pending squash entry. An un-issued squash holds
 `Squashing` state. Generation cannot run through that squash.
@@ -821,7 +808,7 @@ later commit frees the earlier row.
 Suppression on the squash cycle strands the row. No not-P1 guard stands
 on P2. §5.6 states the update readiness rule.
 
-P1 runs on `bc_commit_squash`. P1 sends `ftq_squash` for the thread. P1
+P1 requires a winning `bc_commit_squash` (§5.4). P1 sends `ftq_squash` for the thread. P1
 sets `bacPC` to `bc_commit_pc`. P1 sets status to `Squashing`. A
 mispredict payload selects type 1.
 
@@ -830,13 +817,12 @@ type 0. Type 0 sends the row index and PC. P1 anchors at `bc_bb_idx`. P1
 never anchors at `bc_commit_bb_idx`.
 
 Commit type 0 has no covering step. The latch names a live row or the
-run fails. §3.6 states the validation rule. P1 ends the chain for
-the cycle. The P1 squash cancels generation.
+run fails. §3.6 states the validation rule. P1 ends the chain for that thread. The P1 squash cancels generation.
 
 P3a runs only when P1 does not run. A serialize-after level rides the P1
 beat. §5.5 states the flush pulse on that beat.
 
-P3a runs on a decode squash. P3a sends `ftq_squash` for the thread. P3a
+P3a requires a winning Decode squash (§5.4). P3a sends `ftq_squash` for the thread. P3a
 sets `bacPC` to the decode next PC. P3a sets status to `Squashing`. Type
 1 anchors at `dec_bpu_bb_idx` directly.
 
@@ -852,8 +838,24 @@ The row names the FT with the branch PC.
 The step requires a live row.
 3. Failure of both steps fails the run.
 No oldest row fallback exists.
-Fetch is not an anchor source.
-Decode P3a is the sole decode source.
+
+The Fetch leg runs after P3a and before P6. A valid Fetch
+resteer competes under §5.4. A winning resteer uses type 0
+with the anchor of §3.6 and `fetch_resteer_next_pc`.
+The anchor row survives even when open. The winner sets
+`suppress_start[tid]` to `fetch_resteer_replay`.
+A winning Commit or Decode redirect clears that bit instead.
+
+The bulk squash truncates younger rows and checkpoints
+(BPredUnitv2 §6.4). It requests no training or corrective
+history push. The first redirected predict allocates a new BB
+row (§7.3). §5.5 governs the optional targeted clear.
+§8.2 governs any later branch resolve.
+
+Every winning redirect ends the chain for that thread.
+§5.4 states the immediate effects. A retained squash blocks
+P6 through P10 and generation. The cycle of a successful
+retry also blocks those legs and generation.
 
 P6 moves the thread to `Idle`. The condition is a false `ftq_ready`
 value. P7 moves `FTQFull` to `Running`. The condition is a false
@@ -875,12 +877,8 @@ P8 requires an empty pending entry.
 That gate holds `Squashing` across retry cycles. §7.3 states the
 redirect latencies.
 
-A P1 squash cancels the cycle prediction. A P3a squash cancels the cycle
-prediction. Each leg sets `Squashing` before generation. The generation
-state test is then false. No separate cancel mechanism exists.
-
-The first redirect FT forms next cycle. That FT starts at the corrected
-PC.
+No redirect cycle generates a prediction for that thread.
+§7.3 states the earliest restart.
 
 ### 5.3 Resolve training intake
 
@@ -923,13 +921,17 @@ does not block stale removal.
 Drain first removes each stale head entry. A stale head entry names an
 absent row. A stale head entry names a negative row. A stale head
 entry names an unreachable row. Each removal counts once in the stale
-class. Each removal occurs in that same cycle. Removal repeats at the
+class.
+
+Each removal occurs in that same cycle. Removal repeats at the
 new head entry. Removal stops at the first reachable head entry.
 Removal also stops at an empty buffer.
 
 BACv2 then delivers that reachable head entry. Delivery needs a true
 `resolve_rdy_tid` value. A false value leaves that entry at the head.
-No delivery occurs in that cycle. A stale removal raises no error. A
+No delivery occurs in that cycle.
+
+A stale removal raises no error. A
 release can overtake a buffered entry. The intake anchor raise does
 not repeat at drain.
 
@@ -961,7 +963,7 @@ The position field is `bc_resolve_alloc_pos`. Commit stamps that
 position at resolve assembly. Arrival order is not age order. The victim
 owes a counter write only. That sole work condition is exact.
 
-Mispredict entries are pinned. Install-owing entries are pinned.
+Mispredict entries are pinned. Entries that owe an install are pinned.
 TAGE-owing entries are pinned. A pinned entry never takes eviction. An
 arrival can displace no resident.
 
@@ -973,7 +975,7 @@ A dropped mispredict train is a counted loss. A corrective writes no
 counter. A corrective installs no record. Resolve training is the sole
 training site. A mispredict train is not redundant.
 
-A squash issues in its arrival cycle. The squash never waits on the
+A squash attempts issue under §5.4. The squash never waits on the
 resolve train buffer. At squash issue, BACv2 clears younger entries. Younger
 means younger than the squash boundary. Each cleared entry counts in the
 stale class.
@@ -1006,72 +1008,44 @@ Every other companion enters the hold. The hold has one entry for each
 thread. The hold keys to the pending squash lifecycle.
 
 The hold survives back-pressure retries. A successful squash issue flips
-the hold state. The new state awaits delivery. Any squash type makes
-that flip. The retry leg makes that flip too.
+the hold state. The new state awaits delivery. Only issue of the associated
+Commit squash makes that change. A retry of that squash
+has the same effect.
 
 The squash issue test never reads the hold.
 
 ### 5.4 Squash merge and retry
 
-Exactly one `squash_req` issues in one cycle. The limit applies for each
-thread. One winner takes that issue. A commit event beats a pending
-decode event. The commit instruction is older.
+At most one `squash_req` issues per thread per cycle.
+The source order is Commit, Decode, Fetch. An older source
+wins over a younger source for the same thread. Within one
+source the retained event wins. A losing event changes no PC,
+anchor, payload or pending entry. It issues no request.
 
-The decode event has not issued. The commit event replaces the decode
-event. Otherwise, a pending event is the winner. That event is
-un-issued. That event is older than same-origin chain events.
+P0a first tries the retained entry. If P0a fails, an older
+incoming winner replaces the unissued entry. If P0a succeeds,
+an older incoming winner occupies the entry for the next cycle.
+In both cases the older redirect takes effect immediately.
+A younger or equal source cannot override the retry in its
+issue cycle. The issue flag retains the source for that cycle.
 
-Otherwise, the oldest chain event is the winner. Same-cycle order is
-commit before decode. The priority chain encodes that order. The chain
-never falls through to a second source.
+With no retained entry, the oldest incoming event wins.
+The winner issues if the port accepts it. Otherwise the
+pending entry holds the complete request. A retry issues only
+the predictor request. It never repeats the local redirect.
 
-A commit event can arrive after a decode issue. P0a can issue the decode
-event in that cycle. BACv2 cannot unsend that BPU event. BACv2 holds the
-commit event in the pending entry. The commit redirect applies
-immediately.
-
-The commit event issues next cycle. BACv2 never drops that commit event.
-
-Every other squash merges into the winner. Same-cycle sources merge into
-the winner. A chain event merges into a pending retry. Same-origin
-events fuse into the older squash. A cross-origin commit replaces
-un-issued decode.
-
-No merged squash queues as a second issue.
-
-The retained anchor frees a superset. The superset covers the discarded
-anchor set. A smaller set strands rows from the discard. A commit
-instruction has retired. That instruction is older than decoded
-wrong-path work.
-
-The commit anchor is at or before the decode anchor. The commit
-truncation set contains the decode set. That order is a stated premise.
-The merge path makes no history list comparison.
-
-The issue budget is an explicit flag. BACv2 sets the budget at the one
+The issue budget is an explicit flag for each thread. BACv2 sets the budget at the one
 issue site. BACv2 clears the budget at each tick top. Slot occupancy
-never derives the budget. A successful retry empties the pending entry.
+never derives the budget. A successful retry removes its entry.
 
-The retry runs before the priority chain. Occupancy derivation then sees
-a free entry. A later chain source can issue a second squash. The
-explicit budget prevents that second issue.
+A successful retry consumes the issue budget even when
+the pending entry becomes empty.
 
-A merged younger corrective does not issue. Its branch is on the wrong
-path. That branch never retires on that path. That branch trains after a
-correct-path refetch. The checkpoint image stays the training authority.
-
-§0 states the history image rule.
-
-The redirect applies in the winner cycle. The winner sends `ftq_squash`
-at once. The winner sets `bacPC` at once. The winner sets status at
-once. Those actions have no readiness gate.
-
-Only `squash_req` issue can wait. A false readiness value defers that
-issue. The winner retries until issue. BACv2 never discards a winner
-squash. A corrective reads its own history image.
-
-A discarded corrective has no reconstruction path. Retry is therefore
-mandatory for every source.
+The winner sends `ftq_squash` and writes the redirect PC
+to `bacPC` immediately. Status becomes `Squashing`.
+In multi-cycle mode the winner also sets `lookaheadPC` to
+that PC and voids the transport (§6.2). No old record inserts
+in that cycle. Only predictor issue can wait.
 
 ### 5.5 Squash handling and BTB flush
 
@@ -1088,6 +1062,16 @@ stands on an inert field.
 
 No second bulk squash port exists. §7.3 states the squash
 latencies.
+
+Only a winning Fetch resteer with `fetch_resteer_clear` set
+offers `btb_clear_req`. The request carries `fetch_resteer_key`
+unchanged. BACv2 offers it once in the redirect cycle.
+A pending squash retry never repeats the offer. Refusal
+blocks neither redirect nor generation. Success never
+cancels the suppression of §6.1.
+
+The clear installs no record and trains no counter.
+BTBv2 §4.6 defines priority and visibility.
 
 A serialize-after level can ride P1. BACv2 then pulses `btb_flush_req`
 once. The pulse occurs in the redirect cycle. The pulse joins the
@@ -1125,9 +1109,16 @@ fails the run. BACv2 never absorbs a refused update.
 
 ### 5.7 Reset and reload
 
+Reset, `clear_states` and `set_pc` clear `suppress_start`
+for the affected thread before prediction.
+
 `clear_states(tid, committed_pc)` resets one thread. Status becomes
 `Running`. `bacPC` becomes `committed_pc`. The pending squash entry
-clears. The companion hold clears with that entry.
+clears.
+
+The companion hold clears with that entry. A cleared
+companion that still owes delivery counts once as stale.
+The clear prevents both seeds in the reset cycle.
 
 BACv2 sends `ftq_reset_state(tid)`. BPredUnitv2 resets separately. That
 reset sets the new BB allocation state. That reset clears the current
@@ -1157,9 +1148,12 @@ if not predict_ft.rdy():
     return
 wbase = align_down(bacPC, FT_SIZE)
 resp = btb_window_req(bacPC, tid)
-recs = [r in resp.records | wbase + 2*r.offset >= bacPC]
+first_slot = ((bacPC - wbase) >> 1) + suppress_start[tid]
+recs = [r in resp.records | r.offset >= first_slot]
 presp = predict_ft(start=bacPC, wbase, recs, len(recs), tid)
-if not presp.valid:
+assert presp is not None
+assert presp.valid != presp.hist_full
+if presp.hist_full:
     return
 term = presp.terminal_idx
 if term >= 0 and presp.pred_target_valid:
@@ -1176,6 +1170,7 @@ else:
     pred_target_valid = 0
 assert ftq_insert.rdy()
 ftq_insert(bundle with slots(recs))
+suppress_start[tid] = 0
 bacPC = next_pc
 if ftq_full[tid]:
     status = FTQFull
@@ -1188,18 +1183,31 @@ clears. §5.2 states the P7 leg.
 The predict guard test runs second. BACv2 reads `predict_ft.rdy()`
 before the window read. A false guard value ends generation for
 the tick. BACv2 makes no window read in that tick. BACv2 makes
-no predict call in that tick. `bacPC` stays unchanged. Status
+no predict call in that tick.
+
+`bacPC` stays unchanged. Status
 stays `Running`. BACv2 retries the identical generation next
 cycle. The guard protects the pending predict buffer from
 overwrite. The guard also prevents an MRU promotion in a held
 tick.
 
-The window read runs third. The record filter uses the last-2-byte
-address. A record passes at an address at or after `bacPC`. Equality
-names a real member. That member can straddle from the previous FT.
+The window read uses the original PC. The filter compares
+window slots at the structural granule size of §2.
+Normally a key equal to the start PC passes. A straddle
+can own that key.
 
-§0.1 states the membership law. BACv2 pre-filters bits below
-`start_pc`. §3.1 states the member bitmap form.
+Boundary replay starts at the first byte of the split
+instruction (Fetch §4.6). Only the key at that byte fails
+the additional test. The next key remains eligible.
+The comparison uses an extra carry bit. At the last
+granule the filtered set is empty. The FT still starts
+at the replay PC and supplies the head bytes.
+
+The filtered set determines prediction, history pushes,
+row bitmaps and FTQ membership. No mask changes the BTB
+arrays. A stall, a rejected prediction or a squash issue
+retry preserves the bit. The first replay insert consumes
+it. A later visit uses ordinary membership.
 
 The predict call runs fourth. BACv2 calls `predict_ft` for every FT. A
 zero member count still takes the call. The member count never exceeds
@@ -1207,8 +1215,11 @@ the cap. No truncation branch stands in generation.
 
 §2 states the structural cap.
 
-A `hist_full` response rejects the predict. BACv2 emits nothing after a
-reject. `bacPC` stays unchanged after a reject. Generation ends for the
+A missing response fails the run. Equal `valid` and
+`hist_full` bits also fail the run. A `hist_full` response rejects the predict. BACv2 emits nothing after a
+reject.
+
+`bacPC` stays unchanged after a reject. Generation ends for the
 tick. Status stays `Running` after a reject.
 
 BACv2 retries the identical call next cycle. A fall-through FT never
@@ -1263,6 +1274,17 @@ deltas. `L2Enable` selects the multi-cycle configuration. BPredUnitv2
 owns transport messages and finalize law. BACv2 owns the lookahead
 address view.
 
+For boundary replay BACv2 passes `suppress_start` with
+the first accepted window. Both array views apply §6.1
+before prediction and triple comparison. No younger window
+of that thread issues until the replay inserts or a redirect
+or reset cancels it. Finalize and retry remain enabled.
+
+A retry restores the replay PC and retains suppression.
+A provisional response or a held finalized record cannot
+clear the bit. The finalized FTQ insert clears it.
+The reset and redirect rules of §5 still apply.
+
 A prediction answer has two parts. An accepted bit arrives first. A
 provisional response arrives with that bit. A finalized record arrives
 later. Only a finalized record carries a row index.
@@ -1286,7 +1308,9 @@ bitmap. §3.1 states the insert fields.
 
 BACv2 forms two insert fields at the consume leg. The record
 carries no term kind field. The record carries no term slot field.
-A present terminal with a valid target gives `TAKEN`. Every other
+A present terminal with a valid target gives `TAKEN`.
+
+Every other
 record gives `NO_TERMINAL`. The term slot value is the §3.1
 formula value. That formula uses end PC and window base. No other
 record field takes a new derivation at the consume leg.
@@ -1294,7 +1318,9 @@ record field takes a new derivation at the consume leg.
 Fullness checks run at two points in this mode. The
 generation entry test runs before the window read. §6.1
 states that entry test. A true full value at entry sets
-`FTQFull`. BACv2 makes no FT in that tick. The finalize
+`FTQFull`.
+
+BACv2 makes no FT in that tick. The finalize
 consume leg checks fullness after the insert. That check
 includes the buffered insert. A true full value after the
 insert latches `FTQFull`.
@@ -1303,6 +1329,7 @@ The finalize consume leg runs only in `Running` state.
 In `FTQFull`, `Squashing`, or `Idle` state, BACv2 takes
 no delivery in that tick. The FTQ takes no insert from
 that record. `bacPC` does not advance on that record.
+
 A record that no squash or reset discards stays in the
 in-flight skid. P7 re-arms the thread to `Running` after
 full clears. The consume leg can take the held record in
@@ -1311,6 +1338,7 @@ that same tick. §5.2 states the P7 leg and the leg order.
 Short pools stall finalize in this mode. `ready` is the stall
 signal. Generation gates on `ready` before the window read.
 A false `ready` value ends generation for the tick.
+
 BACv2 makes no window read in that tick. `lookaheadPC`
 stays unchanged. The `hist_full` reject protocol does
 not apply in this mode.
@@ -1352,7 +1380,9 @@ states the retry count state.
 A void discards the whole in-flight transport. BACv2 calls
 `bpu_void_inflight` on a squash. BACv2 calls `bpu_void_inflight` on
 `set_pc`. BACv2 calls `bpu_void_inflight` on `clear_states`. The void
-call occurs in multi-cycle mode only. BPredUnitv2 drops each in-flight
+call occurs in multi-cycle mode only.
+
+BPredUnitv2 drops each in-flight
 window. BPredUnitv2 drops an emitted record in the skid. §3.4 states
 the void port. BACv2 notifies FTQ fullness each tick.
 
@@ -1392,32 +1422,19 @@ Phase A is combinational. Phase A writes next-state values. Phase B
 reads those values in the same tick. Phase B is one combinational chain.
 The chain has no intermediate latch.
 
-Window read and counter reads fit in Phase B. Terminal select fits in
-Phase B. Target selection fits in Phase B. At most 8 batch counter reads
-occur. Phase C latches the FTQ insert request.
-
-Phase C latches `bacPC` and `bacStatus`. The single-stage form is
-one-cycle mode. §6.2 states the multi-cycle deltas.
+BTB and counter reads run in parallel. CPredv2 §3.1 reads
+`FT_SIZE / minInstSize` counters at the structural granule
+size of §2. The default window has 16 positions. The batch
+covers every position before member selection. Phase B selects
+the first taken member and its target. §6.2 states the
+multi-cycle rules.
 
 ### 7.2 Enqueue to consumption
 
-| Cycle | BACv2 | FTQ | Fetch |
-|---|---|---|---|
-| N | Produce FT | No entry yet | No attach yet |
-| N+1 | No insert action | Insert entry | Read head, start access |
-| N+2 | No insert action | Entry stays queued | Attach branch facts |
-
-Enqueue to consumption takes 2 cycles. Fetch attaches facts for each
-instruction. The granule formula uses the last-2-byte address. The
-formula is `(l2b - window_base) >> 1`. A branch instruction takes
-prediction facts.
-
-Those facts are prediction, size, and row index. The exit takes the
-stated terminal facts. Those facts are term kind and term slot. Fetch
-makes no jump from the FT target. Assembly steers with no address input.
-
-Fetch owns the attach mechanism. §6.2 states the multi-cycle
-floor.
+An insert in cycle N becomes visible to the cursor in N+1
+at the earliest. In multi-cycle mode N is the finalized
+insert cycle. Fetch §5 defines the subsequent request, fill,
+assembly and drain cycles. Fetch §4.8 defines attachment.
 
 ### 7.3 BB boundary and squash latency
 
@@ -1440,27 +1457,17 @@ Later branch-less FTs keep that index. No pushes occur for branch-less
 FTs. The allocation flag stays unchanged. The next ending FT repeats the
 cycle. BPredUnitv2 owns allocation and checkpoint writes.
 
-| Source | Latency | Sequence |
-|---|---|---|
-| Commit | 2 cycles | Signal, squash, Running |
-| Decode | 1 cycle | Signal, Running |
+A Commit or Decode signal sent in N reaches BACv2 in N+1.
+A Fetch detection in N reaches BACv2 in N+1. The winner
+redirects in that cycle. If the predictor accepts the squash
+in cycle S, P8 can restore `Running` in S+1 at the earliest.
+With immediate acceptance, S is N+1. A further winning redirect
+or a pending request prevents that restart.
 
-Commit signal arrives in cycle N. Squash and FTQ flush occur in cycle
-N+1. `bacPC` takes the corrected PC in cycle N+1. `Running` resumes in
-cycle N+2. The first redirect FT forms in cycle N+2.
-
-Decode signal arrives in cycle N. `Running` resumes in cycle N+1. A
-retried squash restores `Running` after landing. P8 makes that restore
-in the next cycle. The restore never occurs in the landing cycle.
-
-§5.2 states the P8 gate.
-
-The squash response is same-tick. The response cost is constant. The
-redirect BB row allocates at first predict. That predict follows the
-redirect. The predict observes the committed GHR set value.
-
-That value commits one cycle after squash issue. BPredUnitv2 owns the
-GHR set mechanism.
+The first accepted predict after the squash starts a new BB.
+The redirected BB receives its own row at allocation.
+A corrective history write becomes visible at the edge after
+issue. BPredUnitv2 §6.4 owns history repair.
 
 ### 7.4 Reject timeline
 
@@ -1486,29 +1493,23 @@ rule in §5.6. This section does not restate those mechanisms.
 
 ### 8.2 BTB-miss branch flow
 
-A branch can have no BTB record. That branch fetches in a branch-less
-FT. That branch can fetch inside an ending FT. Prediction is not-taken
-for that branch. The end flag follows the FT position rule.
+An instruction without a member record retains the row of
+the FT that supplies its key. Fetch §4.7 supplies the
+prediction for a direct control miss. An indirect miss
+receives no Fetch resteer.
 
-The FT stamps its BB row index.
+At execution the branch unit determines direction and target.
+Commit presents the resulting `BranchResolve` to BACv2
+(§5.3). A non-control instruction produces no branch resolve.
+If the targeted clear misses or loses arbitration,
+a false key can recur on a later visit.
 
-A taken resolve trains that branch. Training uses the checkpoint history
-image. The resolve arms a BTB install. The corrective squash follows the
-resolve. The corrective overwrites the history register.
-
-The count comes from the row bitmap. No count field rides the
-corrective. The allocation flag sets for a new BB. Younger rows truncate
-at the anchor. The branch inherits its BB.
-
-The branch becomes its BB end. That commit releases the BB row.
-BPredUnitv2 owns install and truncation.
-
-A not-taken resolve still delivers. That resolve writes nothing. The
-branch has no counter to strengthen. No redirect follows that resolve.
-Only a commit squash redirects after it.
-
-Only a decode squash redirects after it. §5.3 states resolve
-delivery.
+Resolve delivers the actual outcome in both directions.
+BPredUnitv2 §6.5 determines training and installation.
+A direct conditional miss can resolve not taken against
+a taken Fetch prediction. That outcome requires correction
+even when the resolve owes no training. A matching outcome
+and target require no second redirect. §0.2 governs release.
 
 ### 8.3 Control states
 
@@ -1519,7 +1520,7 @@ encoder. §5.2 states every transition leg.
 A predict reject keeps `Running` state. That reject emits no FT. Reject
 stall is not a state.
 
-No BTB-miss transition exists. No retry state exists.
+A Fetch redirect uses the existing `Squashing` state. No retry state exists.
 
 ## 9. Prohibitions
 
@@ -1530,8 +1531,7 @@ No end-of-BB bit exists beyond `ftq_is_branch`. No `k_cnt` field exists on a BAC
 `ftq_slot_size` field exists.
 
 No history valid field stands on the insert. No `updatepc` port exists.
-No FTQ head anchor exists. No FTQ oldest anchor exists. No live-row
-squash anchor exists.
+No queue position or current row supplies a fallback anchor.
 
 No drain leg exists in the priority chain. No placeholder squash path
 exists. BACv2 holds no predictor state. BACv2 holds no BB row state.

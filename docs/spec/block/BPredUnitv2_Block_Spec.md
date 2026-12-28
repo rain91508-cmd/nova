@@ -32,8 +32,7 @@ The checkpoint of a row stores that image. The stored image equals
 the live GHR at each predict of the BB. One image serves all lookups
 of the BB. One image serves all trainings of the BB.
 
-A retained row outlives the predict cycles of its BB. The row frees
-at the commit of its BB end. A consumer of a retained row reads the
+A retained row outlives the predict cycles of its BB. §6.3 defines commit release. A consumer of a retained row reads the
 checkpoint image. No consumer reads the live GHR for a retained row.
 
 Only BTB-resident conditional members push history bits. Unconditional
@@ -48,7 +47,7 @@ cycle. A corrective overwrites the next GHR value. The corrective
 value is the exact re-advanced image (§6.4).
 
 At most one row allocation occurs in one cycle. Each row frees
-exactly once. A marked commit frees a row (§6.3). A squash truncation
+exactly once. The commit walk frees older rows (§6.3). A squash truncation
 frees each wrong-path row (§6.4). No other event frees a row.
 
 The derived leading-member count is `k_cnt`. No port carries a
@@ -82,9 +81,8 @@ multi-cycle transport (§6.6).
 
 The FTQ owns FT storage and list order. Decode owns full decode.
 
-Prediction needs a BTB record. No configuration removes
-that need. A branch with no BTB record is not a member. A branch with no
-BTB record predicts not taken.
+BPredUnitv2 predicts only members. Fetch §4.7 can override
+the fall-through prediction for a direct control miss.
 
 ## 2. Parameters and Configuration
 
@@ -234,7 +232,8 @@ A `hist_full` response is a reject. The reject has no side effect.
 Nothing allocates on a reject. No lookup runs on a reject. No push
 runs on a reject. BACv2 holds its PC and retries unchanged.
 
-Readiness is always true. Backpressure is the `hist_full` flag.
+BACv2 §6.1 checks the port guard before the call.
+Only a call can return `hist_full`.
 §6.1 states the predict mechanism. §6.6 states the multi-cycle form.
 
 ### 4.2 Commit update port
@@ -359,7 +358,7 @@ a row index at stage 1. §6.6 states the transport mechanism.
 
 | Message | Direction | Payload |
 |---|---|---|
-| `predict_ft_accept` | BACv2 to BPredUnitv2 | `window_base` and `tid` |
+| `predict_ft_accept` | BACv2 to BPredUnitv2 | §4.1 request and `suppress_start` (1 bit) |
 | `predict_ft_accept` response | BPredUnitv2 to BACv2 | `in_flight_id`, `window_base`, `terminal_idx`, `end_pc`, `pred_target`, `pred_target_valid` |
 | `finalized_record` | BPredUnitv2 to BACv2 | FTQ insert shape and terminal triple |
 | `retry_pending` | BPredUnitv2 to BACv2 | `in_flight_id` and `window_base` |
@@ -441,11 +440,8 @@ saturation direction is the row direction. The bit key equals the
 member bitmap key. One bit serves the provider pair. The consumer
 withholds both writes or neither write.
 
-Release uniqueness comes from the mark sources. Attach marks one
-instruction of the ending FT. A retiring corrective branch carries a
-commit mark. At most one marked commit names one live row. The two
-sources never coexist on one row. A corrected branch releases its
-inherited row.
+Commit uses the retained row index (§6.3).
+No instruction mark triggers release.
 
 ### 5.2 History list
 
@@ -491,7 +487,7 @@ owns the stack state. IndirectPred owns its history state.
 ### 6.1 Predict, one-cycle configuration
 
 The `ANB` flag is the allocation policy. Reset sets the flag. An
-ending FT predict sets the flag. A corrective squash sets the flag.
+ending FT predict sets the flag. Each squash sets the flag.
 The next predict entry consumes the flag.
 
 Entry allocation runs first. The pools must cover one row. The pools
@@ -540,8 +536,8 @@ one batch. RAS and IndirectPred serialize after terminal selection.
 
 Reset sets `ANB` for each thread. The first predict allocates row
 zero. The checkpoint image is zero. A running BB stamps one row
-index. The ending FT predict sets `ANB` again. A corrective squash
-sets `ANB` again. The corrective value overrides any stale value.
+index. The ending FT predict sets `ANB` again. Both squash types
+set `ANB` for the first redirected predict.
 
 ### 6.3 Commit release
 
@@ -627,7 +623,7 @@ the new RAS checkpoint index.
 
 An indirect `Z` corrects IndirectPred. IndirectPred §4.3 states that
 correction. BTB installation runs at resolve (§6.5). The anchor row
-does not release here. The marked retire commit releases that row.
+does not release here. §6.3 governs its later release.
 
 The ending FT of `Z` can already exist. Post-branch members then die
 untrained. The ending FT can also not exist. The derived count is
@@ -639,8 +635,8 @@ squash does not free the anchor row.
 
 ### 6.5 Resolve training and BTB install admission
 
-Resolve is the only training event. One call trains one branch. The
-event writes counters. The event can install a BTB record. The event
+Resolve is the only training event. One call trains one branch. The event can write counters or install a BTB record.
+A targeted clear (BTBv2 §4.6) performs neither action. The event
 mutates no history. Speculative advance ran at predict. The
 corrective repairs that advance (§6.4).
 
@@ -803,7 +799,10 @@ The terminal triple subsumes each trigger. A direction disagreement
 changes the FT shape. No direction vector travels from L2. A target
 change for one terminal also compares. The L2 triple forms over the
 FT range. Records behind the FT start take no part. The filter tests
-the key address. A key at the start address is a member.
+the key address. BACv2 §6.1 defines start-key eligibility.
+The in-flight window retains `suppress_start`. Both levels
+exclude the same false key before terminal selection.
+Array refill retains the unfiltered window image.
 
 Finalize allocates the row and checkpoints. Allocation uses the
 carried window image. The TAGE checkpoint also takes raw path state.
@@ -862,10 +861,10 @@ history image. Short pools reject and freeze the GHR. A retry stores
 the same correct value.
 
 Commit release applies at the event cycle. Freed slots give headroom
-next cycle. A waiting reject succeeds then at the latest. Squash
+next cycle. A retry still requires the guard and both pools. Squash
 response computes in the call cycle. Truncations apply in the update
 pass. The corrected GHR is visible next cycle. Younger slots enter
-background free. The first redirected FT predicts next cycle.
+background free. BACv2 §7.3 defines restart.
 
 | Operation | Latency |
 |---|---|
@@ -878,7 +877,8 @@ Write priority on a shared port is fixed. An older squash precedes a
 younger squash. A refill precedes an update. Squash writes touch
 history lists only. Squash writes address no array cell. Refill and
 update contend for array ports. A lost update recovers at refill. A
-refill never drops.
+refill never drops. BTBv2 §4.6 gives a targeted clear
+lower priority than either write.
 
 Speculative updates run at predict time. The GHR takes member pushes.
 RAS takes terminal push or pop. IndirectPred takes a speculative
@@ -930,16 +930,12 @@ Commit release frees head rows in order. The walk stops at the named
 row. Each row and checkpoint frees once. A corrective re-advances
 history from the row bitmap. The flag re-arms for the redirected BB.
 Younger rows truncate at the anchor. The corrected branch ends its
-BB. Its marked retire releases the inherited row.
+BB. The anchor remains subject to §6.3.
 
-A BTB-miss branch carries its BB row. The branch carries a not-taken
-prediction. No count field rides with the branch. A not-taken resolve
-does nothing. A taken resolve trains and corrects. Training uses the
-row image. That image is the lookup image.
+BACv2 §8.2 states the BTB-miss flow. Fetch §4.7 determines
+the direct miss prediction. §6.5 governs training at resolve.
 
-Backpressure has one form in one-cycle mode. A reject holds FT
-formation. Release or truncation frees a slot. The retry then
-succeeds. No other backpressure exists in that mode.
+BACv2 §6.1 defines the one-cycle guard and reject cases.
 
 | State | Condition | Behavior |
 |---|---|---|
@@ -992,5 +988,4 @@ squash type exists.
 
 No direction counter gate gates BTB admission. No sticky admission
 state exists. No training write drops silently. No squash request
-drops silently. No fallback anchor row exists. No live-row squash
-anchor exists.
+drops silently. No fallback anchor row exists. No current row supplies a fallback anchor.

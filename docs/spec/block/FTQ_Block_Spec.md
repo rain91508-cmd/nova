@@ -260,8 +260,7 @@ arrival in `ftq_term_taken_no_target`. The count is diagnostic
 only.
 
 `term_slot` is `(end_pc - window_base) / 2 - 1`. The slot is an
-absolute window slot. The keying matches `slots_valid`. A value of
--1 states no boundary is in view.
+absolute window slot. The keying matches `slots_valid`. Every valid entry has a boundary. No slot sentinel exists.
 
 `bb_idx` is the row the predictor returned for the FT. Every FT
 carries its own returned row. A branch-less FT carries the open BB
@@ -428,14 +427,9 @@ state. The entry is gone at the storage commit.
 
 ### 4.5 Squash and flush record
 
-A squash discards every FT of one thread. BACv2 calls the squash in
-its own squash sequence. BACv2 squashes the predictor at the causing
-row first. That order is a BACv2 contract. The queue states no
-precondition of its own.
-
-The squash anchor is the causing instruction row. The anchor is
-never the oldest queued row. The anchor is never the newest
-predictor row. BACv2 validates the anchor against the predictor.
+A squash discards every FT of one thread. BACv2 §5.4
+defines the FTQ redirect independently of predictor readiness.
+BACv2 §3.6 defines the anchor.
 
 ```
 squash(tid):
@@ -477,9 +471,8 @@ reads committed state. The getter is the only supported view.
 BPredUnitv2 pairs the flush set with its squash set. The pairing
 finds stranded history rows. A reset leaves the record unchanged.
 
-Recovery takes three cycles at most. BACv2 asserts the squash in
-cycle N. The queue is `Valid` and empty in cycle N. BACv2 resumes in
-cycle N+1. The first new FT enqueues in cycle N+2.
+BACv2 §7.3 defines the earliest prediction restart.
+BACv2 §7.2 defines visibility of the new insert.
 
 ### 4.6 Covering read
 
@@ -564,15 +557,14 @@ over pop. Pop wins over insert.
 | squash and pop | squash wins, pop suppressed |
 | squash and insert | squash wins, insert dropped |
 | pop and insert | both apply, head freed, tail appended |
-| pop and peek advance | pop re-seat wins, advance suppressed |
+| pop and peek advance | §4.4 re-seat wins only for a pop of the cursor entry |
 | plain insert and bundle insert | both apply, plain first |
 | reset and any signal | reset wins, other signals ignored |
 | squash and peek reset | reset follows the squash |
 
-A pop and a peek advance can share a cycle. The pop re-seats the
-cursor on the new head. The advance is suppressed in that cycle.
-The cursor ends on the new head. The cursor ends no entry past
-the new head.
+A pop suppresses advance only if it removes the cursor
+entry. Otherwise the advance consumes the presented FT
+even when a fill pops an older head in the same cycle.
 
 Two inserts can share one apply pass. The plain insert applies
 first. The bundle insert applies second. Each insert has its own

@@ -14,8 +14,8 @@ Totals at seeding: 125 open issues — 36 Category A gated by 7 grouped
 decisions, 89 Category B in mechanism batches. A1 ruled 2026-12-27
 ("(b) Parity to source defaults/testbench geometry",
 `docs/adr/ADR-0003-configuration-parity.md`): its 22 issues moved to
-Category B batches B8–B12, still open. Totals now: 170 open —
-14 Category A (A2–A7), 156 Category B (111 at seeding, plus B13
+Category B batches B8–B12, still open. Totals now: 171 open —
+14 Category A (A2–A7), 157 Category B (111 at seeding, plus B13
 added 2026-12-27 by M10-1 ruling, plus B14 added 2026-12-27 by
 High-1 ruling, plus B15 added 2026-12-27 by High-2 ruling, plus
 B16 added 2026-12-27 by High-3 ruling, plus B17 added
@@ -30,7 +30,7 @@ B24 added 2026-12-27 by F17 ruling, plus B25–B33 added
 2026-12-27 by contradiction C6 ruling, plus B47–B55 added
 2026-12-27 by code/spec-ahead batch, plus B56 added
 2026-12-27 by BAC M7 ruling, plus B57 added
-2026-12-28 by branch-ownership ruling).
+2026-12-28 by branch-ownership ruling, plus B58 for the successor pointer).
 
 ## Category A — decisions (grill, in order)
 
@@ -46,7 +46,7 @@ B24 added 2026-12-27 by F17 ruling, plus B25–B33 added
 
 ## Category B — judgment batches
 
-156 judgment carries: 89 batched by mechanism as grouped in the
+157 judgment carries: 89 batched by mechanism as grouped in the
 source record, plus 22 from the A1 ruling in B8–B12, plus 1
 M10-1 code gap in B13, plus 1 High-1 code fix in B14, plus 1
 High-2 code fix in B15, plus 1 High-3 code fix in B16, plus 1
@@ -60,7 +60,7 @@ contradiction code fixes in B36–B45, plus 1
 contradiction code fix in B46, plus 9
 code/spec-ahead code fixes in B47–B55, plus 1
 code/spec-ahead code fix in B56, plus 1
-branch-ownership code fix in B57 (plan:
+branch-ownership code fix in B57, plus 1 successor pointer fix in B58 (plan:
 `docs/plans/2026-12-27-configuration-parity-plan.md`). Batch order within Category B is not ruled; the one stated
 ordering constraint is H21 before/with MM5 wiring, and the
 diagnostic-assert rows (B7, a held subset of the batches above, not
@@ -86,7 +86,7 @@ re-derivation.
 | B15 | B | open | none | Fetch squash-drain code fix (audit High-2, Fetch C2) | Squash cleanup orders before drain; squashed entries never drain to Decode in the squash cycle. Spec normative per High-2 ruling (a); code drains same-cycle. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C2 |
 | B16 | B | open | none | Fetch straddle-fault seal code fix (audit High-3, Fetch C3) | Straddle fault seals once and enters `TrapPending`; fault never repeats. Spec normative per High-3 ruling (a); code has no seal. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C3 |
 | B17 | B | open | none | Fetch txn_id uniqueness code fix (audit High-4, Fetch P2) | `txn_id` globally unique across threads; ICache responses match owning thread, no broadcast aliasing at MaxThreads>1. Spec normative per High-4 ruling (a); code txn_id per-thread, responses broadcast. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` P2 |
-| B18 | B | open | none | Fetch window shift/mask code fix (audit High-5, Fetch P5) | Window bytes shifted/masked from full-line storage; upper-half window reads its own half. Spec normative per High-5 ruling (a); code full-line storage, no window shift/mask, conditional on FT_SIZE < CacheBlkSize. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` P5 |
+| B18 | B | open | none | Fetch window shift/mask code fix (audit High-5, Fetch P5) | Window bytes shifted/masked from full-line storage; upper-half window reads its own half. Spec normative per High-5 ruling (a); verify every provider supplies low-aligned window data. Both PyMTL3 caches already extract sized reads. Do not shift twice. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` P5 |
 | B19 | B | open | none | Target-valid code fix (audit High-6, BACv2 H1) | Add `pred_target_valid` on BPredUnitv2→BACv2 response and `ftq_pred_target_valid` on FTQ insert/entry; BACv2 demotes taken terminal with valid 0; Fetch keys on valid, no zero sentinel. Also carry target valid on BPU finalized record or demote at finalize, else multi-cycle TAKEN derivation has no valid input (interface BAC M3). Spec normative per High-6 ruling (c); code has no valid bit and no demote. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` H1 |
 | B20 | B | open | none | BACv2 per-tid readiness code fix (audit BAC M9, timing) | Readiness per thread; one thread does not release another at MaxThreads>1. Spec normative per timing verdict spec-better; code readiness any-tid, latent SMT. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` M9 |
 | B21 | B | open | none | Fetch SMT walk/fill arbitration code fix (audit Fetch T3, timing) | One arbitrated walk/fill serves threads; no sequential multi-walk/fill chain. Spec normative per timing verdict spec-better; code sequential, latent SMT. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` T3 |
@@ -126,7 +126,8 @@ re-derivation.
 | B54 | B | open | none | Fetch bundle dead-field deletion code fix (audit Fetch A3, code-ahead) | Delete fd_inst_slot/is_member/squashed and Decode squashed-skip arm; re-witness attach tests. Live fields stated in Fetch spec. See audit A3 |
 | B55 | B | open | none | Fetch dead/debug state deletion code fix (audit Fetch A4, code-ahead) | Delete _buffer_hit, globalStatus state, wroteToTimeBuffer, _state_num_inst copy, is_drained query with tests. Perf counters testbench-only. See audit A4 |
 | B56 | B | open | none | BACv2 deactivate deletion code fix (audit BAC M7, code-ahead) | Delete deactivate_thread_ifc port, deactivate leg, and its test; no production caller exists and the leg resurrects the thread at PC 0. Spec removes deactivate per M7 ruling (a); SMT thread lifecycle re-adds only under A7 ruling. See audit M7 |
-| B57 | B | open | none | Fetch pre-decode control-miss resteer code fix (audit Fetch S2/A1, branch ownership) | Implement narrow direct-control pre-decode detect and registered resteer bundle to BACv2: direct control with no member record resteers to the direct target next cycle; taken exit with no control instruction resteers to fall-through. No target check in pre-decode. Decode owns target mismatch, branch type, discontinuity, and indirect correction. Spec normative per 2026-12-28 branch-ownership ruling; code pre-decodes branch facts and acts on none. See audit S2/A1 |
+| B57 | B | open | none | Fetch pre-decode control-miss resteer code fix (audit Fetch S2/A1, branch ownership) | Implement narrow direct-control pre-decode detect and registered resteer bundle to BACv2: direct control with no member record resteers to the direct target next cycle; taken exit with no control instruction resteers to fall-through. No target check in pre-decode. Decode owns target mismatch, branch type, discontinuity, and indirect correction. Spec normative per 2026-12-28 branch-ownership ruling; code pre-decodes branch facts and acts on none. See audit S2/A1. Include boundary replay, L1/L2 suppression through retry and the optional targeted clear. Verify winner arbitration, retained queue prefix, cleanup and resolve-only installs. |
+| B58 | B | open | none | Fetch successor pointer | Apply Fetch §4.1 on shift. A taken branch at the window edge must seat the successor at its own start slot. Translate only after actual tail consumption. Test aligned and interior targets, delayed and staged. |
 
 ## Spec migration — BAC v2, fetch, and ICache
 
@@ -134,15 +135,15 @@ Migration items are separate from the parity counts above,
 except code gaps a migration ruling queues into Category B
 (B13, B14, B15, B16, B17, B18, B19, B20, B21, B22, B23, B24,
 B25, B26, B27, B28, B29, B30, B31, B32, B33, B34, B35, B36,
-B37–B57). The parity
-total is 170 open. M0 (dictionary, registry, Frontend
+B37–B58). The parity
+total is 171 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
 M5 closure audit landed as partial. Residue split into
 M6 (fact-once conform batch) and M7 (owner decisions).
 The closure re-audit closes M1 to M5 with residue in M8.
 A1 count note: the 22 moved issues enumerate 23 legs. The F42 knob
 leg already stood in Category B batch B1. The leg is not a new move.
-Totals hold at 170 open, 14 Category A, 156 Category B.
+Totals hold at 171 open, 14 Category A, 157 Category B.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|
