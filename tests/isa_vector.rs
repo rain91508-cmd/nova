@@ -607,3 +607,81 @@ fn vec_crypto_vx_dispatch_reaches_stub() {
     c.vl = 4;
     let _ = compute_vec_compute(d.tag, ops, c);
 }
+
+#[test]
+fn vec_vfmv_fs_dirties_mstatus_fs() {
+    // vfmv.f.s f1, v2 at SEW=32 with mstatus.FS=Clean (0b10), mstatus.VS=Clean (0b10).
+    let word = arith(0b010000, 1, 2, 0, 0b001, 1);
+    let d = dec(word, 32);
+    assert_eq!((d.tag, d.category), (Tag::TagVfmvFs, Category::CatVecExtract));
+    let mut c = ctx();
+    c.mstatus.bits = (0b10 << 13) | (0b10 << 9); // FS=Clean, VS=Clean
+    c.vtype.bits = vtype(32, 0);
+    c.vl = 4;
+    let ops = VecExtractOperands {
+        vs1: 0, vs2: 0x3f80_0000u128, vs3: 0, mask: u128::MAX, old_vd: 0, acc: 0,
+        scalar: 0, fscalar: 0, imm: 0, uop_idx: 0, elem_lo: 0, elem_hi: 4,
+        vm: true, nf: 0, word,
+    };
+    let res = compute_vec_extract(Tag::TagVfmvFs, ops, c).expect("vfmv.f.s ok");
+    assert_eq!(res.result_0, 0xffff_ffff_3f80_0000);
+    // mstatus.FS must become Dirty (0b11) and SD=1.
+    assert_eq!((res.delta.mstatus.bits >> 13) & 0b11, 0b11);
+    assert_eq!((res.delta.mstatus.bits >> 63) & 1, 1);
+}
+
+#[test]
+fn vec_vfncvt_rod_f_f_w_rounds_odd_and_clamps_overflow() {
+    // vfncvt.rod.f.f.w v4, v2 at SEW=32 (f64 -> f32 with round-to-odd):
+    // 1. Overflow above FLT_MAX (1.0e39_f64) must clamp to FLT_MAX (0x7f7f_ffff), not +inf (0x7f80_0000).
+    // 2. Exact f64 -> f32 value (1.0_f64) stays even (0x3f80_0000).
+    // 3. Inexact f64 slightly above 1.0_f64 (1.0 + 2^-50) jams LSB to odd (0x3f80_0001).
+    let word = arith(0b010010, 1, 2, 0b10101, 0b001, 4);
+    let d = dec(word, 32);
+    assert_eq!(d.tag, Tag::TagVfncvtRodFFV);
+    let mut c = ctx();
+    c.mstatus.bits = (0b11 << 13) | (0b11 << 9);
+    c.vtype.bits = vtype(32, 0);
+    c.vl = 2;
+    let big_f64: u64 = (1.0e39_f64).to_bits();
+    let inexact_f64: u64 = (1.0_f64 + f64::from_bits(0x3cd0_0000_0000_0000)).to_bits();
+    let ops = VecComputeOperands {
+        vs2: (big_f64 as u128) | ((inexact_f64 as u128) << 64),
+        word, elem_hi: 2, ..compute_ops()
+    };
+    let res = compute_vec_compute(Tag::TagVfncvtRodFFV, ops, c).expect("vfncvt.rod ok");
+    let lo = (res.result & 0xffff_ffff) as u32;
+    let hi = ((res.result >> 32) & 0xffff_ffff) as u32;
+    assert_eq!(lo, 0x7f7f_ffff, "ROD overflow must produce FLT_MAX");
+    assert_eq!(hi, 0x3f80_0001, "ROD inexact must jam LSB to 1");
+}
+
+#[test]
+fn vec_vi_shifts_zero_extend_uimm5_for_sew64() {
+    // For SEW=64, uimm5=0b10000 (16) must zero-extend to 16 (NOT sign-extend to -16 => 48).
+    let f6s = [
+        (0b100101u32, Tag::TagVsllVi),
+        (0b101000u32, Tag::TagVsrlVi),
+        (0b101001u32, Tag::TagVsraVi),
+        (0b101010u32, Tag::TagVssrlVi),
+        (0b101011u32, Tag::TagVssraVi),
+    ];
+    for (f6, tag) in f6s {
+        let word = arith(f6, 1, 2, 0b10000, 0b011, 4);
+        let d = dec(word, 64);
+        assert_eq!(d.tag, tag);
+        assert_eq!(d.imm, 16u64, "shift .vi uimm5=16 must zero-extend, not sign-extend");
+    }
+    // Verify execution of vsll.vi v4, v2, 16 at SEW=64: 1 << 16 == 0x1_0000.
+    let word = arith(0b100101, 1, 2, 0b10000, 0b011, 4);
+    let d = dec(word, 64);
+    let mut c = ctx();
+    c.mstatus.bits = 0b11 << 9;
+    c.vtype.bits = vtype(64, 0);
+    c.vl = 1;
+    let ops = VecComputeOperands {
+        vs2: 1u128, imm: d.imm, word, elem_hi: 1, ..compute_ops()
+    };
+    let res = compute_vec_compute(Tag::TagVsllVi, ops, c).expect("vsll.vi ok");
+    assert_eq!(res.result & 0xffff_ffff_ffff_ffff, 1u128 << 16);
+}

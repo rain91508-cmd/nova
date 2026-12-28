@@ -778,8 +778,15 @@ function snapshot_word(word : bits(32)) -> Decoded =
       zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
     MOVETYPEX(rs1, vd) => mk_vec(TagVmvVx, CatVecCompute,
       zeros(), regidx_num(rs1), 0, vregidx_num(vd), 0, zeros(), true, 0x00),
-    VITYPE(funct6, vm, vs2, simm, vd) => mk_vec(match funct6 { VI_VADD => TagVaddVi, VI_VRSUB => TagVrsubVi, VI_VAND => TagVandVi, VI_VOR => TagVorVi, VI_VXOR => TagVxorVi, VI_VSADDU => TagVsadduVi, VI_VSADD => TagVsaddVi, VI_VSLL => TagVsllVi, VI_VSRL => TagVsrlVi, VI_VSRA => TagVsraVi, VI_VSSRL => TagVssrlVi, VI_VSSRA => TagVssraVi }, CatVecCompute,
-      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VITYPE(funct6, vm, vs2, simm, vd) => {
+      let imm_v : bits(64) = match funct6 {
+        VI_VSLL => zero_extend(simm), VI_VSRL => zero_extend(simm),
+        VI_VSRA => zero_extend(simm), VI_VSSRL => zero_extend(simm),
+        VI_VSSRA => zero_extend(simm), _ => sign_extend(simm)
+      };
+      mk_vec(match funct6 { VI_VADD => TagVaddVi, VI_VRSUB => TagVrsubVi, VI_VAND => TagVandVi, VI_VOR => TagVorVi, VI_VXOR => TagVxorVi, VI_VSADDU => TagVsadduVi, VI_VSADD => TagVsaddVi, VI_VSLL => TagVsllVi, VI_VSRL => TagVsrlVi, VI_VSRA => TagVsraVi, VI_VSSRL => TagVssrlVi, VI_VSSRA => TagVssraVi }, CatVecCompute,
+        imm_v, 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00)
+    },
     NISTYPE(funct6, vm, vs2, uimm, vd) => mk_vec(match funct6 { NIS_VNSRL => TagVnsrlWi, NIS_VNSRA => TagVnsraWi }, CatVecCompute,
       zero_extend(uimm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
     NITYPE(funct6, vm, vs2, uimm, vd) => mk_vec(match funct6 { NI_VNCLIPU => TagVnclipuWi, NI_VNCLIP => TagVnclipWi }, CatVecCompute,

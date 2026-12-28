@@ -5506,7 +5506,9 @@ function compute_vec_extract(tag : Tag, ops : VecExtractOperands,
         32 => fp_box_s(ops.vs2[31..0]),
         _  => ops.vs2[63..0]
       };
-      OkVecExtract(struct { result_0 = r, flags = zeros(), delta = delta })
+      let ms_fs = set_bit(set_bit(set_bit(delta.mstatus.bits, 13, true), 14, true), 63, true);
+      let delta_fs = { delta with mstatus = Mk_Mstatus(ms_fs) };
+      OkVecExtract(struct { result_0 = r, flags = zeros(), delta = delta_fs })
     },
     _ => internal_error(__FILE__, __LINE__, "vector not implemented: VEC_EXTRACT")
   }

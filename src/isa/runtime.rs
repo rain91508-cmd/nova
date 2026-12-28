@@ -548,6 +548,8 @@ pub mod pure {
             !sign && class != 0 // RUP
         } else if rm == 4 {
             class >= 2 // RMM
+        } else if rm == 6 {
+            !kept_odd && class != 0 // ROD (softfloat_round_odd / JAM)
         } else {
             class == 3 || (class == 2 && kept_odd) // RNE (and fallback)
         }
@@ -644,7 +646,7 @@ pub mod pure {
             .wrapping_add(fp_u128_bit_len(kept) as i32)
             .wrapping_sub(1);
         if e_res > fp_emax(f) {
-            let to_inf = if rm == 1 {
+            let to_inf = if rm == 1 || rm == 6 {
                 false
             } else if rm == 2 {
                 sign
