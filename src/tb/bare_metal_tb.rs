@@ -22,7 +22,7 @@ use crate::cl::o3_core::O3Core;
 use crate::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
     MMUFence, SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
-    FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
+    FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
     ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, PendingBatch, Sim};
@@ -541,6 +541,7 @@ impl O3CoreBareMetalTb {
         hade_m: bool,
         is_fetch: bool,
         is_store: bool,
+        is_cbo_m: bool,
     ) -> Result<(u64, bool), u16> {
         let eff_priv = if !is_fetch && cur_priv == 3 && mprv {
             mpp
@@ -553,7 +554,7 @@ impl O3CoreBareMetalTb {
         }
         let fault_code: u16 = if is_fetch {
             12
-        } else if is_store {
+        } else if is_store || is_cbo_m {
             15
         } else {
             13
@@ -612,6 +613,10 @@ impl O3CoreBareMetalTb {
             }
             if is_fetch {
                 if (pte & PTE_X) == 0 {
+                    return Err(fault_code);
+                }
+            } else if is_cbo_m {
+                if (pte & (PTE_R | PTE_W)) == 0 && !(mxr && (pte & PTE_X) != 0) {
                     return Err(fault_code);
                 }
             } else if is_store {
@@ -812,6 +817,7 @@ impl O3CoreBareMetalTb {
         let tlb_ready = next_cyc + self.cfg.tlb_latency as u64;
         for req in &tlb_reqs[..tlb_len] {
             let is_store = req.cmd == MMU_CMD_ST || req.cmd == MMU_CMD_ATOM_W;
+            let is_cbo_m = req.cmd == MMU_CMD_CBO_M;
             let (paddr, fault) = match self.sv39_translate(
                 req.vaddr,
                 req.cur_priv,
@@ -823,11 +829,12 @@ impl O3CoreBareMetalTb {
                 req.hade_m,
                 false,
                 is_store,
+                is_cbo_m,
             ) {
                 Ok((pa, _)) => {
                     if self.cfg.pma_check && !Self::pma_allows(pa, req.size as u64, false, is_store)
                     {
-                        let code: u64 = if is_store { 7 } else { 5 };
+                        let code: u64 = if is_store || is_cbo_m { 7 } else { 5 };
                         (
                             0,
                             FaultInfo {
@@ -888,6 +895,7 @@ impl O3CoreBareMetalTb {
                 req.satp,
                 req.hade_m,
                 true,
+                false,
                 false,
             ) {
                 Ok((pa, translated)) => {

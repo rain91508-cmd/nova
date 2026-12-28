@@ -472,14 +472,22 @@ pub mod pure {
                     }
                 }
                 crate::isa::pure::Category::CatLsuIntLoad => {
-                    opc = OPCLASS_MEM_READ;
-                    if dec.rs1 >= 0 {
-                        src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
-                        num_srcs += 1;
-                    }
-                    if dec.rd >= 0 {
-                        dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
-                        num_dests = 1;
+                    if dec.tag == crate::isa::pure::Tag::TagPrefetchI
+                        || dec.tag == crate::isa::pure::Tag::TagPrefetchR
+                        || dec.tag == crate::isa::pure::Tag::TagPrefetchW
+                    {
+                        // Zicbop prefetch.* hints never fault and write no registers.
+                        opc = OPCLASS_INT_ALU;
+                    } else {
+                        opc = OPCLASS_MEM_READ;
+                        if dec.rs1 >= 0 {
+                            src_regs[num_srcs] = RegId { reg_class: REG_CLASS_INT, index: d_rs1 };
+                            num_srcs += 1;
+                        }
+                        if dec.rd >= 0 {
+                            dest_regs[0] = RegId { reg_class: REG_CLASS_INT, index: d_rd };
+                            num_dests = 1;
+                        }
                     }
                 }
                 crate::isa::pure::Category::CatLsuIntStore => {

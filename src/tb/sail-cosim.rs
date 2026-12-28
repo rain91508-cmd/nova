@@ -191,11 +191,20 @@ pub fn adr0012_nop_eligible(insn_bits: u32, insn_len: u8) -> bool {
     if insn_len == 4 {
         let op = insn_bits & 0x7F;
         let rd = (insn_bits >> 7) & 0x1F;
-        // IntAlu / IntMult / IntDiv / LUI / AUIPC classes with rd == x0.
+        // IntAlu / IntMult / IntDiv / LUI / AUIPC / Zimop classes with rd == x0.
         let is_alu_op = matches!(op, 0x13 | 0x1B | 0x33 | 0x3B | 0x37 | 0x17);
-        return is_alu_op && rd == 0;
+        let is_zimop = op == 0x73
+            && ((insn_bits >> 12) & 0x7) == 4
+            && ((insn_bits >> 31) & 1) == 1
+            && ((insn_bits >> 28) & 0x3) == 0
+            && ((((insn_bits >> 22) & 0xF) == 0b0111) || (((insn_bits >> 25) & 1) == 1));
+        return (is_alu_op || is_zimop) && rd == 0;
     }
     if insn_len == 2 {
+        // Zcmop c.mop.{1,3,5,7,9,11,13,15}: 0110 0xxx 1000 0001
+        if (insn_bits & 0xF8FF) == 0x6081 {
+            return true;
+        }
         let rd = (insn_bits >> 7) & 0x1F;
         if rd != 0 {
             return false;
