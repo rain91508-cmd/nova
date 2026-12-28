@@ -422,7 +422,10 @@ impl<const NT: usize> BACV2<NT> {
                     perf_rej = perf_rej.wrapping_add(1);
                 } else {
                     let (end_pc, next_pc, is_branch, term_kind, term_slot, pred_target) =
-                        if pr.terminal_idx >= 0 && (pr.terminal_idx as usize) < inf.count {
+                        if pr.terminal_idx >= 0
+                            && (pr.terminal_idx as usize) < inf.count
+                            && pr.pred_target != 0
+                        {
                             let trec = inf.records[pr.terminal_idx as usize];
                             let epc = inf
                                 .window_base

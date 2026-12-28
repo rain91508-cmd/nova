@@ -340,3 +340,28 @@ fn test_fetch_commit_squash_q12_icache_flush_and_fst_trace() {
     let _ = std::fs::remove_file(&path);
     let _ = &h.dsq_in;
 }
+
+#[test]
+fn test_fetch_adr0051_32bit_branch_matches_last2byte_term_slot() {
+    use nova::cl::fetch::pure::{build_inst, stamp_from_ftq};
+    use nova::cl::types::FTQHeadEntry;
+
+    // 32-bit branch at 0x8000_10dc inside window 0x8000_10c0:
+    // last 2 bytes are at 0x8000_10de -> slot 15 (0x0f), slots_valid bit 15 (0x8000).
+    let mut head = FTQHeadEntry::default();
+    head.start_pc = 0x8000_10d0;
+    head.end_pc = 0x8000_10e0;
+    head.window_base = 0x8000_10c0;
+    head.slots_valid = 1u16 << 15;
+    head.pred_target = 0x8000_10b8;
+    head.is_branch = true;
+    head.term_kind = TermKind::Taken;
+    head.term_slot = Some(15);
+
+    let stamp = stamp_from_ftq(&head);
+    let inst = build_inst(0, 0x8000_10dc, 0xfd24_1ee3, 4, &stamp, true);
+    assert_eq!(inst.slot, 15);
+    assert!(inst.is_member);
+    assert!(inst.pred_taken);
+    assert_eq!(inst.pred_pc, 0x8000_10b8);
+}

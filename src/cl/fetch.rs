@@ -194,8 +194,10 @@ pub mod pure {
         d.static_opcode = mach;
         d.bb_idx = stamp.bb_idx;
         d.ftq_is_branch = stamp.is_branch;
-        let slot = if pc >= stamp.window_base {
-            (pc.wrapping_sub(stamp.window_base).wrapping_shr(1) & 0x1F) as u8
+        // ADR-0051: BTB/FTQ slots_valid and term_slot are keyed by the last 2 bytes of the instruction.
+        let last2_pc = pc.wrapping_add(if inst_size == 4 { 2 } else { 0 });
+        let slot = if last2_pc >= stamp.window_base {
+            (last2_pc.wrapping_sub(stamp.window_base).wrapping_shr(1) & 0x1F) as u8
         } else {
             0
         };
@@ -764,21 +766,29 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                         };
 
                         let end_pc_of_inst = pc.wrapping_add(inst_size as u64);
-                        let at_term = match ab0.stamp.term_slot {
+                        // ADR-0051: last 2 bytes of a straddling 32-bit instruction live in AB1[0],
+                        // so AB1's FTQ stamp owns its branch prediction and terminal slot.
+                        let inst_stamp = if straddled {
+                            stages[tid][1].stamp
+                        } else {
+                            ab0.stamp
+                        };
+                        let last2_pc = pc.wrapping_add(if inst_size == 4 { 2 } else { 0 });
+                        let at_term = match inst_stamp.term_slot {
                             Some(ts) => {
-                                let inst_slot = if pc >= ab0.stamp.window_base {
-                                    (pc.wrapping_sub(ab0.stamp.window_base).wrapping_shr(1)) as u8
+                                let inst_slot = if last2_pc >= inst_stamp.window_base {
+                                    (last2_pc.wrapping_sub(inst_stamp.window_base).wrapping_shr(1)) as u8
                                 } else {
                                     0
                                 };
                                 inst_slot == ts
                             }
-                            None => ab0.stamp.end_pc > 0 && end_pc_of_inst >= ab0.stamp.end_pc,
+                            None => inst_stamp.end_pc > 0 && end_pc_of_inst >= inst_stamp.end_pc,
                         };
 
                         let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
                         fq_data[tid][tail] =
-                            pure::build_inst(tid, pc, mach, inst_size, &ab0.stamp, at_term);
+                            pure::build_inst(tid, pc, mach, inst_size, &inst_stamp, at_term);
                         fq_count[tid] = fq_count[tid].wrapping_add(1);
                         assembled = assembled.wrapping_add(1);
                         wrote_to_tb = true;
@@ -786,7 +796,15 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                         if straddled {
                             perf_straddles = perf_straddles.wrapping_add(1);
                             ab0_used = true;
-                            ptr[tid] = 1; // already consumed granule 0 of AB1
+                            if at_term
+                                || (inst_stamp.end_pc > 0 && end_pc_of_inst >= inst_stamp.end_pc)
+                            {
+                                // Straddling terminal branch also terminates AB1 at slot 0.
+                                stages[tid][1] = ASSEMBLE_STAGE_EMPTY;
+                                ptr[tid] = -1;
+                            } else {
+                                ptr[tid] = 1; // already consumed granule 0 of AB1
+                            }
                             break;
                         }
                         if at_term

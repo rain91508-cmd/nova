@@ -35,8 +35,8 @@ enum Tag = {
   TagSha512sig1h, TagSha512sig1l, TagSha512sum0r, TagSha512sum1r, TagSll, TagSllw,
   TagSlt, TagSltu, TagSm4ed, TagSm4ks, TagSra, TagSraw,
   TagSrl, TagSrlw, TagSub, TagSubw, TagXnor, TagXor,
-  TagXperm4, TagXperm8,
-  /* INT_ALU_RI (47) */
+  TagXperm4, TagXperm8, TagMopRr,
+  /* INT_ALU_RI (49) */
   TagAddi, TagAddiw, TagAes64im, TagAes64ks1i, TagAndi, TagBclri,
   TagBexti, TagBinvi, TagBseti, TagCAddi, TagCAddi16sp, TagCAddi4spn,
   TagCAddiw, TagCAndi, TagCSlli, TagCSrai, TagCSrli, TagClzw,
@@ -44,7 +44,7 @@ enum Tag = {
   TagRoriw, TagSha256sig0, TagSha256sig1, TagSha256sum0, TagSha256sum1, TagSha512sig0,
   TagSha512sig1, TagSha512sum0, TagSha512sum1, TagSlli, TagSlliUw, TagSlliw,
   TagSlti, TagSltiu, TagSm3p0, TagSm3p1, TagSrai, TagSraiw,
-  TagSrli, TagSrliw, TagUnzip, TagXori, TagZip,
+  TagSrli, TagSrliw, TagUnzip, TagXori, TagZip, TagMopR, TagCMop,
   /* LUI_AUIPC (4) */
   TagAuipc, TagCLi, TagCLui, TagLui,
   /* INT_ALU_CM_MV (1) */
@@ -548,6 +548,7 @@ function compute_int_alu_rr(tag : Tag, ops : IntAluRrOperands) -> IntAluRrOutcom
     TagXor => OkIntAluRr(struct { result_0 = a ^ b }),
     TagXperm4 => OkIntAluRr(struct { result_0 = phased_xperm4(a, b) }),
     TagXperm8 => OkIntAluRr(struct { result_0 = phased_xperm8(a, b) }),
+    TagMopRr => OkIntAluRr(struct { result_0 = zeros() }),
     _ => ErrIntAluRr(Uncovered(tag))
   }
 }
@@ -617,6 +618,8 @@ function compute_int_alu_ri(tag : Tag, ops : IntAluRiOperands) -> IntAluRiOutcom
     TagUnzip => OkIntAluRi(struct { result_0 = phased_unzip(a) }),
     TagXori => OkIntAluRi(struct { result_0 = a ^ imm }),
     TagZip => OkIntAluRi(struct { result_0 = phased_zip(a) }),
+    TagMopR => OkIntAluRi(struct { result_0 = zeros() }),
+    TagCMop => OkIntAluRi(struct { result_0 = zeros() }),
     _ => ErrIntAluRi(Uncovered(tag))
   }
 }

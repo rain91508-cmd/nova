@@ -518,7 +518,7 @@ phased {
   // Nova phased ISA layer (P1): pure compute/decode over the model.
   // After postlude so encdec/encdec_compressed are complete.
   after postlude
-  requires prelude, core, extensions, sys, postlude
+  requires prelude, core, extensions, sys, postlude, Zimop, Zcmop
 
   files
     phased/phased.sail,

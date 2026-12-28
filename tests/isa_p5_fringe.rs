@@ -396,3 +396,38 @@ fn p5_zcf_rv32_only() {
         LsuFloatLoadOperands { src_val_0: 0, imm: 0, word: 0 }, off),
         Err(Fault::IllegalInst));
 }
+
+#[test]
+fn zimop_and_zcmop_decode_and_return_zero() {
+    use nova::isa::pure::*;
+    let en = nova_enables(1, true);
+    // mop.r.0 x5, x6: 0b1_0_00_00_0111_00_00110_100_00101_1110011 = 0x81c3_42f3
+    let mop_r: u32 = (1 << 31) | (0b0111 << 22) | (6 << 15) | (0b100 << 12) | (5 << 7) | 0b1110011;
+    let d_r = decode_snapshot(mop_r, 1, true, en);
+    assert_eq!((d_r.status, d_r.tag, d_r.category, d_r.rs1, d_r.rd),
+               (DecodeStatus::DecodeAdmitted, Tag::TagMopR, Category::CatIntAluRi, 6, 5));
+    let out_r = compute_int_alu_ri(Tag::TagMopR, IntAluRiOperands {
+        src_val_0: 0xdead_beef, imm: d_r.imm, word: mop_r,
+    }).expect("mop.r ok");
+    assert_eq!(out_r.result_0, 0);
+
+    // mop.rr.0 x5, x6, x7: 0b1_0_00_00_1_00111_00110_100_00101_1110011
+    let mop_rr: u32 = (1 << 31) | (1 << 25) | (7 << 20) | (6 << 15) | (0b100 << 12) | (5 << 7) | 0b1110011;
+    let d_rr = decode_snapshot(mop_rr, 1, true, en);
+    assert_eq!((d_rr.status, d_rr.tag, d_rr.category, d_rr.rs1, d_rr.rs2, d_rr.rd),
+               (DecodeStatus::DecodeAdmitted, Tag::TagMopRr, Category::CatIntAluRr, 6, 7, 5));
+    let out_rr = compute_int_alu_rr(Tag::TagMopRr, IntAluRrOperands {
+        src_val_0: 0x1111, src_val_1: 0x2222, word: mop_rr,
+    }).expect("mop.rr ok");
+    assert_eq!(out_rr.result_0, 0);
+
+    // c.mop.1: 0b01100_000_100000_01 = 0x6081
+    let cmop: u32 = 0x6081;
+    let d_c = decode_snapshot(cmop, 1, true, en);
+    assert_eq!((d_c.status, d_c.tag, d_c.category, d_c.rd, d_c.is_compressed),
+               (DecodeStatus::DecodeAdmitted, Tag::TagCMop, Category::CatIntAluRi, 0, true));
+    let out_c = compute_int_alu_ri(Tag::TagCMop, IntAluRiOperands {
+        src_val_0: 0, imm: d_c.imm, word: cmop,
+    }).expect("c.mop ok");
+    assert_eq!(out_c.result_0, 0);
+}

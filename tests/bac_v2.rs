@@ -176,3 +176,47 @@ fn test_bac_v2_fallthrough_corrective_squash_btb_hit_and_fst() {
     let _ = std::fs::remove_file(&path);
     let _ = &h.ftq_pop_in;
 }
+
+#[test]
+fn test_bac_v2_zero_pred_target_falls_through_instead_of_redirecting_to_zero() {
+    let mut h = Harness::new(Some(7));
+    let tick = h.tick_in.clone();
+    let spc = h.set_pc_in.clone();
+
+    // Seed PC = 0x1000 -> FT0 [0x1000, 0x1020).
+    h.sim.tick_with(|| spc.call((0, 0x1000)));
+    h.sim.tick();
+    h.sim.tick();
+    let head0 = h.ftq.borrow().peek_head(0).expect("FT0 in FTQ");
+    let bb0 = head0.ft_bb_idx.expect("bb_idx");
+
+    // Install an indirect branch at 0x1004 (2B) with target = 0 into BTB via corrective squash.
+    let mut bc = BACBackwardCtrlBus::<1>::default();
+    bc.commit[0].squash = true;
+    bc.commit[0].mispredict = true;
+    bc.commit[0].misp_pc = 0x1004;
+    bc.commit[0].pc = 0x0;
+    bc.commit[0].branch_taken = true;
+    bc.commit[0].misp_branch_type = BranchType::IndirectUncond;
+    bc.commit[0].misp_is_uncond = true;
+    bc.commit[0].misp_inst_size_bytes = 2;
+    bc.commit[0].bb_idx = Some(bb0);
+    h.sim.tick_with(|| tick.call(bc));
+    h.sim.tick();
+
+    // Re-anchor to 0x1000: BTB hits with target == 0 -> BAC must NOT redirect bac_pc to 0x0.
+    let mut bc2 = BACBackwardCtrlBus::<1>::default();
+    bc2.commit[0].squash = true;
+    bc2.commit[0].mispredict = false;
+    bc2.commit[0].pc = 0x1000;
+    bc2.commit[0].bb_idx = Some(bb0);
+    h.sim.tick_with(|| tick.call(bc2));
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+
+    let head1 = h.ftq.borrow().peek_head(0).expect("FT1 in FTQ");
+    assert_eq!(head1.term_kind, TermKind::NoTerminal);
+    assert_eq!(head1.pred_target, 0);
+    assert_ne!(h.bac.borrow().state_bac_pc[0], 0);
+}

@@ -1585,6 +1585,44 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 let mach = raw_inst.static_opcode;
                 let (inst, flags_opt) = pure::populate_d_fields(raw_inst, self.num_arch_int_regs);
 
+                // ADR-0052 D16 step 2: fetch-target stream-continuity check MUST precede
+                // early-mispredict handling so a wrong-path control instruction is squashed
+                // without leaking into Rename/ROB.
+                if next_cont_valid[sel] && inst.fault == 0 {
+                    let expected_next = if next_cont_pred_taken[sel] {
+                        next_cont_pred_pc[sel]
+                    } else {
+                        next_cont_pc[sel].wrapping_add(next_cont_size[sel] as u64)
+                    };
+                    if inst.pc != expected_next {
+                        squash_req = DecodeSquashToFetchReq {
+                            valid: true,
+                            next_pc: expected_next,
+                            seqnum: inst.seqnum,
+                            tid: sel,
+                        };
+                        bpu_req = DecodeBPUCorrectionReq {
+                            squash: true,
+                            branch_mispredict: false,
+                            branch_taken: inst.pred_taken || inst.is_uncond,
+                            tid: sel,
+                            bb_idx: inst.bb_idx,
+                            next_pc: expected_next,
+                            pc: inst.pc,
+                            branch_type: inst.branch_type,
+                            is_call: inst.is_call,
+                            is_uncond: inst.is_uncond,
+                            inst_size: if inst.inst_size == 2 { 0 } else { 1 },
+                        };
+                        next_status[sel] = DECODE_SQUASHING;
+                        pb_head[sel] = 0;
+                        pb_count[sel] = 0;
+                        next_wrote_to_tb = true;
+                        add_continuity_squashes = add_continuity_squashes.wrapping_add(1);
+                        break;
+                    }
+                }
+
                 // Early mispredict check (Spec §3.3).
                 let mut early_misp = false;
                 if let Some(flags) = flags_opt {
@@ -1664,42 +1702,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         dr_count[sel] = dr_count[sel].wrapping_add(1);
                     }
                     break;
-                }
-
-                // ADR-0052 D16 step 2: fetch-target stream-continuity check.
-                if next_cont_valid[sel] && inst.fault == 0 {
-                    let expected_next = if next_cont_pred_taken[sel] {
-                        next_cont_pred_pc[sel]
-                    } else {
-                        next_cont_pc[sel].wrapping_add(next_cont_size[sel] as u64)
-                    };
-                    if inst.pc != expected_next {
-                        squash_req = DecodeSquashToFetchReq {
-                            valid: true,
-                            next_pc: expected_next,
-                            seqnum: inst.seqnum,
-                            tid: sel,
-                        };
-                        bpu_req = DecodeBPUCorrectionReq {
-                            squash: true,
-                            branch_mispredict: false,
-                            branch_taken: inst.pred_taken || inst.is_uncond,
-                            tid: sel,
-                            bb_idx: inst.bb_idx,
-                            next_pc: expected_next,
-                            pc: inst.pc,
-                            branch_type: inst.branch_type,
-                            is_call: inst.is_call,
-                            is_uncond: inst.is_uncond,
-                            inst_size: if inst.inst_size == 2 { 0 } else { 1 },
-                        };
-                        next_status[sel] = DECODE_SQUASHING;
-                        pb_head[sel] = 0;
-                        pb_count[sel] = 0;
-                        next_wrote_to_tb = true;
-                        add_continuity_squashes = add_continuity_squashes.wrapping_add(1);
-                        break;
-                    }
                 }
 
                 // Multi-cycle LMUL > 1 vector uop split computation.
