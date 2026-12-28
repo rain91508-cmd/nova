@@ -293,8 +293,10 @@ The entry holds no thread field. List membership states the
 thread. Every field is written once at insert.
 
 A taken exit that is not a control instruction is a control miss.
-The prediction fact is exit-scoped. No separate terminal bit
-states the fact. Fetch and Decode own the control-miss check.
+A direct control instruction with no member record is a control
+miss. The prediction fact is exit-scoped. No separate terminal
+bit states the fact. Fetch owns the control-miss check at
+pre-decode (Fetch §4.7).
 
 ### 4.2 Storage
 

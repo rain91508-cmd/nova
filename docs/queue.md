@@ -14,8 +14,8 @@ Totals at seeding: 125 open issues — 36 Category A gated by 7 grouped
 decisions, 89 Category B in mechanism batches. A1 ruled 2026-12-27
 ("(b) Parity to source defaults/testbench geometry",
 `docs/adr/ADR-0003-configuration-parity.md`): its 22 issues moved to
-Category B batches B8–B12, still open. Totals now: 147 open —
-14 Category A (A2–A7), 133 Category B (111 at seeding, plus B13
+Category B batches B8–B12, still open. Totals now: 170 open —
+14 Category A (A2–A7), 156 Category B (111 at seeding, plus B13
 added 2026-12-27 by M10-1 ruling, plus B14 added 2026-12-27 by
 High-1 ruling, plus B15 added 2026-12-27 by High-2 ruling, plus
 B16 added 2026-12-27 by High-3 ruling, plus B17 added
@@ -24,7 +24,13 @@ High-5 ruling, plus B19 added 2026-12-27 by High-6 ruling, plus
 B20–B23 added 2026-12-27 by timing-verdict application, plus
 B24 added 2026-12-27 by F17 ruling, plus B25–B33 added
 2026-12-27 by interface batch, plus B34 added
-2026-12-27 by parameter batch).
+2026-12-27 by parameter batch, plus B35 added
+2026-12-27 by contradiction M1 ruling, plus B36–B45 added
+2026-12-27 by contradiction batch, plus B46 added
+2026-12-27 by contradiction C6 ruling, plus B47–B55 added
+2026-12-27 by code/spec-ahead batch, plus B56 added
+2026-12-27 by BAC M7 ruling, plus B57 added
+2026-12-28 by branch-ownership ruling).
 
 ## Category A — decisions (grill, in order)
 
@@ -40,7 +46,7 @@ B24 added 2026-12-27 by F17 ruling, plus B25–B33 added
 
 ## Category B — judgment batches
 
-133 judgment carries: 89 batched by mechanism as grouped in the
+156 judgment carries: 89 batched by mechanism as grouped in the
 source record, plus 22 from the A1 ruling in B8–B12, plus 1
 M10-1 code gap in B13, plus 1 High-1 code fix in B14, plus 1
 High-2 code fix in B15, plus 1 High-3 code fix in B16, plus 1
@@ -48,7 +54,13 @@ High-4 code fix in B17, plus 1
 High-5 code fix in B18, plus 1 High-6 code fix in B19, plus 4
 timing code fixes in B20–B23, plus 1
 F17 code fix in B24, plus 9 interface code fixes in
-B25–B33, plus 1 parameter code fix in B34 (plan:
+B25–B33, plus 1 parameter code fix in B34, plus 1
+contradiction code fix in B35, plus 10
+contradiction code fixes in B36–B45, plus 1
+contradiction code fix in B46, plus 9
+code/spec-ahead code fixes in B47–B55, plus 1
+code/spec-ahead code fix in B56, plus 1
+branch-ownership code fix in B57 (plan:
 `docs/plans/2026-12-27-configuration-parity-plan.md`). Batch order within Category B is not ruled; the one stated
 ordering constraint is H21 before/with MM5 wiring, and the
 diagnostic-assert rows (B7, a held subset of the batches above, not
@@ -92,21 +104,45 @@ re-derivation.
 | B33 | B | open | none | Fetch internal-interface dead-field deletion code fix (interface Q-IF4) | Delete dead and prohibited fields from `PerThreadFetchTickResp` and `PerThreadFetchTickReq` with producers: state mirrors, position and translation fields, `pt_new_predicted_branch`, `pt_dyninsts`, `pt_status_change`, tick-request `pt_interrupt_pending`; serialized shape changes. Spec section 3.6 live fields only per interface Fetch landing; code fields have producer and no consumer. See `landing_2026-12-27-interface-fetch.md` I5/Q-IF4 |
 
 | B34 | B | open | none | Fetch dead parameter deletion code fix (audit Fetch P3/P4, parameter) | Delete `FetchCfg.ft_size` (request size is `FT_SIZE`), Fetch-leg `cache_blk_size` chain, dead `fetch_buffer_size` chain, and Fetch-leg `initial_pc`; `inst_size` fixed 4 at consumers. Spec homes BACv2 `FT_SIZE` and ICache `CacheLineWidth` per parameter Fetch landing; code knobs have no live consumer or desync geometry. See `landing_2026-12-27-parameter-fetch.md` P3/P4 |
+| B35 | B | open | none | BACv2 clear_states companion-hold code fix (audit BAC M1, contradiction) | `clear_states(tid, committed_pc)` clears companion hold with its entry; census holds after clear. Spec normative per contradiction M1 ruling (a); code leaves hold, census breaks. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` M1 |
+| B36 | B | open | none | BACv2 malformed training presentation code fix (audit BAC L6, contradiction) | Occupied `train_presentation` slot for the thread asserts a present resolve with `bc_resolve_valid` set before census intake; malformed occupied slot fails the run, never skips outside the training census. Spec normative per contradiction-batch L6 verdict; code `continue`s silently at `bac_v2_cl.py:1280-1281`. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` L6 |
+| B37 | B | open | none | BACv2 invalid predict response and windows_in_flight underflow code fix (audit BAC L11, contradiction) | Predict response asserts present and (`valid` or `hist_full`); reject/retry only on `hist_full` encoding, any other invalid response fails the run, provisional leg included. Finalized consume asserts `windows_in_flight > 0` before decrement; underflow fails the run, never saturates. Spec normative per contradiction-batch L11 verdict; code folds invalid into reject at `bac_v2_cl.py:1890-1895` and saturates count at `bac_v2_cl.py:1179-1180`. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` L11 |
+| B38 | B | open | none | ICache reserved txn_id rejection code fix (audit ICache F13, contradiction) | A fetch presentation carrying the reserved all-ones `txn_id` is rejected without acceptance, translation, or response, and the pending slot clears so the next legal request proceeds; no port wedge. Remove the unreachable assert and correct the ready comment. Spec normative per contradiction-batch F13 verdict; code buffers the reserved request and never clears it, wedging the port. Test: reserved presentation, then a legal request completes. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` F13 |
+| B39 | B | open | none | ICache range-flush exact invalidation code fix (audit ICache F14, contradiction) | Form 2 invalidates exactly the lines intersecting [`flush_req_vaddr`, `flush_req_vaddr_end`) at any legal geometry (`IndexWidth + BlockOffsetWidth <= PageOffsetWidth`), not only the page-base tag across sets; empty range is a no-op. Spec normative per contradiction-batch F14 verdict; code matches one page-base physical tag, so at parity geometry only the first 256 B of each page invalidates and partial pages over-invalidate. Tests: lines at page offsets 0x100 and 0xF00, partial-page range, page-aligned exclusive end, empty range. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` F14 |
+| B40 | B | open | none | ICache parked-entry flush epoch code fix (audit ICache F15, contradiction) | A parked entry accepted before a flush carries its acceptance epoch; once the epoch increments it does not hit, coalesce, allocate, or install on its pre-flush translation, and it retranslates (fresh permission and physical address) after the flush returns to idle before resolving. Ack still waits miss-entry drain only. Spec normative per contradiction-batch F15 verdict; code stamps allocation with the current epoch, so pre-flush parked entries install as new-epoch on a stale translation. B13 fence fields are separate. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` F15 |
+| B41 | B | open | none | ICache memory-fetch issued-on-send code fix (audit ICache F19, contradiction) | A miss entry is marked issued only when the memory fetch is actually sent; while `mem_req_ready` is low the fetch stays pending and retries, never dropped. Use or delete the dead `_next_mem_req_sent` wire. Spec normative per contradiction-batch F19 verdict; code commits the issued flag from the issue stage, so ready falling before the forward stage loses the fetch and its waiters. Test: ready falls between issue and forward, fetch still sends exactly once. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` F19 |
+| B42 | B | open | none | Fetch clear_states re-arm and leftover code fix (audit Fetch C4, contradiction) | `clear_states(tid)` raises the standing cursor re-arm and clears fault seal, and held-fault stage state; status and assembly pointer stay untouched. Spec normative per contradiction-batch C4 verdict; code destroys the ledger with no re-arm and leaves seal/held state. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C4 |
+| B43 | B | open | none | Fetch head-response status guard code fix (audit Fetch C5, contradiction) | Fault-free head response sets `IcacheAccessComplete` from `Running` only; `TrapPending`, `Idle`, and `Squashing` stand. Spec normative per contradiction-batch C5 verdict; code overwrites any status and resumes to `Running`. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C5 |
+| B44 | B | open | none | Fetch ready-drop hold code fix (audit Fetch C7, contradiction) | Pop, advance, reset, and decode beat hold until `rdy()` accepts; no beat drains from the queue before acceptance. Spec normative per contradiction-batch C7 verdict; code clears pending flags each cycle and drops all four on not-ready. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C7 |
+| B45 | B | open | none | Fetch duplicate-response guard code fix (audit Fetch C8, contradiction) | Response records in an `Allocated` entry only; duplicate response for a `DataValid` entry does nothing and wakes nothing. Spec normative per contradiction-batch C8 verdict; code overwrites data/fault and re-wakes. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C8 |
+| B46 | B | open | none | Fetch dead parked-fault arm deletion code fix (audit Fetch C6, contradiction) | Delete the unreachable parked-fault delivery arm and its fault-pending state; the live stage-hold form is the contract: fault waits in its stage stamp, walk surfaces it when the queue has room, full stage stamp, `TrapPending` and seal at surfacing. Spec conformed per C6 ruling (a); code fault-pending valid is never set, arm cannot execute. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` C6 |
+| B47 | B | open | none | BACv2 dead global-status and num_taken deletion code fix (audit BAC L8, spec-ahead) | Delete callerless update_bac_status and dead num_taken local; spec removes global Active/Inactive state and _num_taken, per-thread bacStatus stands. See `audit_2026-12-27-bac-icache-fetch-spec-vs-pymtl3.md` L8 |
+| B48 | B | open | none | ICache multi-response bypass deletion code fix (audit ICache F11, code-ahead) | Response send delivers at most one response per cycle; cap empty-ring bypass at one forwarded response and ring the rest in PyMTL3 and Nova Rust. Spec states response ring and one-per-cycle delivery. See audit F11 |
+| B49 | B | open | none | ICache unspecified-input refusal code fix (audit ICache F20, code-ahead) | Flush form 3, unknown-identity translation response, and flush-identity response outside translate stage assert instead of aliasing/dropping/moving flush FSM. Spec states protocol violations. See audit F20 |
+| B50 | B | open | none | Fetch macroop/delayedCommit/quiesce/issuePipelined deletion code fix (audit Fetch S1, spec-ahead) | Delete hard-False macroop chain, delayed_commit state, QuiescePending/wake (encoding 6 hole), test pokes. Spec conformed; re-add only on macroop/quiesce ruling. See audit S1 |
+| B51 | B | open | none | Fetch full-decode deletion code fix (audit Fetch A1/S2, code-ahead) | Delete Fetch op_class/num_srcs/num_dests/is_nop/can_issue decode; Decode overwrites before read and owns them. Branch leg conformed 2026-12-28: keep narrow direct-control pre-decode for the control-miss resteer (Fetch §4.7); Decode owns branch facts for target, type, discontinuity, and indirect correction. See audit A1/S2 |
+| B52 | B | open | none | Fetch stalls.decode deletion code fix (audit Fetch S3, spec-ahead) | Delete StallFlags state, priority-1 arm, reader gates; queue capacity only backpressure. No writer set flag. See audit S3 |
+| B53 | B | open | none | Fetch fault-seal counter code fix (audit Fetch S4, spec-ahead) | Add fetch_fault_seal_cycles to Nova Fetch, narrow valid-stamped-AB0 definition. PyMTL3 already counts this form. See audit S4 |
+| B54 | B | open | none | Fetch bundle dead-field deletion code fix (audit Fetch A3, code-ahead) | Delete fd_inst_slot/is_member/squashed and Decode squashed-skip arm; re-witness attach tests. Live fields stated in Fetch spec. See audit A3 |
+| B55 | B | open | none | Fetch dead/debug state deletion code fix (audit Fetch A4, code-ahead) | Delete _buffer_hit, globalStatus state, wroteToTimeBuffer, _state_num_inst copy, is_drained query with tests. Perf counters testbench-only. See audit A4 |
+| B56 | B | open | none | BACv2 deactivate deletion code fix (audit BAC M7, code-ahead) | Delete deactivate_thread_ifc port, deactivate leg, and its test; no production caller exists and the leg resurrects the thread at PC 0. Spec removes deactivate per M7 ruling (a); SMT thread lifecycle re-adds only under A7 ruling. See audit M7 |
+| B57 | B | open | none | Fetch pre-decode control-miss resteer code fix (audit Fetch S2/A1, branch ownership) | Implement narrow direct-control pre-decode detect and registered resteer bundle to BACv2: direct control with no member record resteers to the direct target next cycle; taken exit with no control instruction resteers to fall-through. No target check in pre-decode. Decode owns target mismatch, branch type, discontinuity, and indirect correction. Spec normative per 2026-12-28 branch-ownership ruling; code pre-decodes branch facts and acts on none. See audit S2/A1 |
 
 ## Spec migration — BAC v2, fetch, and ICache
 
 Migration items are separate from the parity counts above,
 except code gaps a migration ruling queues into Category B
 (B13, B14, B15, B16, B17, B18, B19, B20, B21, B22, B23, B24,
-B25, B26, B27, B28, B29, B30, B31, B32, B33, B34). The parity
-total is 147 open. M0 (dictionary, registry, Frontend
+B25, B26, B27, B28, B29, B30, B31, B32, B33, B34, B35, B36,
+B37–B57). The parity
+total is 170 open. M0 (dictionary, registry, Frontend
 parent) is in `landing_2026-12-27-spec-migration-m0-frontend.md`.
 M5 closure audit landed as partial. Residue split into
 M6 (fact-once conform batch) and M7 (owner decisions).
 The closure re-audit closes M1 to M5 with residue in M8.
 A1 count note: the 22 moved issues enumerate 23 legs. The F42 knob
 leg already stood in Category B batch B1. The leg is not a new move.
-Totals hold at 147 open, 14 Category A, 133 Category B.
+Totals hold at 170 open, 14 Category A, 156 Category B.
 
 | id | class | state | closing record | slice | scope |
 |---|---|---|---|---|---|

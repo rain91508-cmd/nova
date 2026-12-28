@@ -795,9 +795,9 @@ triple_compared + l2_abstain_fallback == finalize_count + retry_total
 
 One kill law has two causes. A squash voids the in-flight set. A
 front reset voids the in-flight set. A retry voids the in-flight
-set. Only a squash discards an emitted record. Retry elders sit on
-the committed path. The in-flight skid entry survives a retry. A resolve voids
-nothing.
+set. A squash discards an emitted record. A front reset discards
+an emitted record. Retry elders sit on the committed path. The
+in-flight skid entry survives a retry. A resolve voids nothing.
 
 The terminal triple subsumes each trigger. A direction disagreement
 changes the FT shape. No direction vector travels from L2. A target

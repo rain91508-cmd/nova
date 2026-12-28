@@ -156,6 +156,10 @@ privilege. Modified-privilege controls do not apply to fetch.
 | `icache_req_hade_m` | 1 | Machine access delegation |
 | `icache_req_hade_h` | 1 | Hypervisor access delegation |
 
+The request size is a power of two. The request address is
+aligned to the request size. A presentation that breaks
+either rule is a protocol violation.
+
 The all-ones `txn_id` is reserved. The flush path uses that
 identity. ICache never accepts that identity from Fetch.
 
@@ -181,7 +185,9 @@ through from translation. The second address and instruction
 value pass through with a guest fault. A synthesized fault
 carries zero in both tail fields.
 
-The fault address is the request address. No fault field stands on a data response.
+The translation fault address passes through. A synthesized
+fault carries the request address. No fault field stands on
+a data response.
 
 ### 3.3 Memory ports
 
@@ -236,6 +242,15 @@ The permission bit order is read, write, execute. The bits are
 The transaction identity names each translation pair. No
 miss-entry identity stands on the translation ports.
 
+The translation fault address is the translation request
+address.
+
+Each translation request gets exactly one response.
+A response names a live request identity. The reserved
+identity names live flush work only. A response with
+another identity is a protocol violation. A flush
+response outside flush work is a protocol violation.
+
 ### 3.5 Flush port
 
 | Signal | Width | Meaning |
@@ -244,7 +259,7 @@ miss-entry identity stands on the translation ports.
 | `flush_req_ready` | 1 | ICache accepts the flush request |
 | `flush_req_type` | 2 | Flush form, §4.7 |
 | `flush_req_vaddr` | `AddrWidth` | First virtual address |
-| `flush_req_vaddr_end` | `AddrWidth` | Last virtual address |
+| `flush_req_vaddr_end` | `AddrWidth` | End virtual address, exclusive |
 | `flush_req_tid` | `ThreadIdWidth` | Thread of the request |
 | `flush_req_fence_form` | 2 | Fence form, §4.7 |
 | `flush_req_fence_scope` | fields | Fence scope fields |
@@ -298,16 +313,30 @@ fault makes a fault response to Fetch.
 
 ### 4.3 Parking
 
-A late translation parks the request. The park slot is a
-translation-wait buffer slot. The slot is pinned by `txn_id`. No
-cache state is captured at parking.
+Every accepted request takes a translation-wait buffer
+slot. The slot is pinned by `txn_id`. The slot records
+the flush epoch at acceptance (§4.7). No cache state is
+captured in the slot. Resolution frees the slot at the
+cycle edge. No same-cycle reuse of the slot occurs.
 
 The translation arrival re-runs the full lookup. The re-lookup
 reads the set fresh. A concurrent line fill stays correct. A
 concurrent eviction stays correct. No revalidation step exists.
 
-A request without a miss entry also parks. The retry reads the
-set fresh. A full waiter list also parks the request. A parked request is never lost.
+A request that cannot allocate a miss entry stays
+parked. A request that cannot coalesce also stays
+parked. The parked slot holds the translated physical
+address. Each retry reads the set fresh. A retry issues
+no new translation. A retry makes no permission
+recheck. A parked request is never lost.
+
+An epoch change voids a held translation. The void
+discards the held physical address. The void also
+discards the held permission. A translation from before
+the epoch change is void on arrival. The request
+retranslates after the flush returns to idle.
+Retranslation also waits for the void response. The new
+translation arrival re-runs the full lookup.
 
 A parked translation-miss request has resolution priority. The
 oldest parked request resolves before a new translation
@@ -376,6 +405,17 @@ A stale-epoch fill installs nothing (§4.7). The stale fill still
 answers every waiter. The answers carry pre-fence bytes. The
 miss entry then frees.
 
+The response ring orders generated responses. The ring
+holds `ResponseDepth` responses. Ring order is response
+generation order. Fill answers precede a same-cycle
+resolution answer in the ring.
+
+Delivery sends one response each cycle. The ring head
+sends when Fetch is ready. A fresh response queues
+behind ring entries. An empty ring sends one fresh
+response in its generation cycle. A fresh response that
+does not send enters the ring.
+
 ### 4.6 Replacement
 
 Replacement is tree pseudo-LRU. One set holds `Assoc - 1` tree
@@ -409,6 +449,9 @@ in turn. Each covered set is scanned. A fault page is skipped.
 Forms 1 and 2 touch cache lines only. The fence fields are
 ignored there.
 
+Flush form 3 is a protocol violation. Flush form 3
+aliases no other form. Fence form 3 is a separate field.
+
 A zero translation root means identity translation. Flush
 translations share the translation port. Flush work serializes
 against fetch work. The reserved identity names flush work.
@@ -419,6 +462,7 @@ records its allocation epoch. An older epoch is stale at fill
 time. Flush wins over an in-flight fill.
 
 Flush touches no miss entry. Flush touches no parked request.
+Parked translation void and retranslation follow §4.3.
 The acknowledge waits for miss-entry drain. In-flight entries
 add flush latency until they drain. A post-flush fetch never
 coalesces onto a pre-flush miss entry. The acknowledge follows

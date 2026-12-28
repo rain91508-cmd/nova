@@ -74,6 +74,9 @@ Code file: `bac_v2_cl.py`, unless another file is named.
   `clear_states`. The census breaks.
   `BACv2_Block_Spec.md:1056-1058` against
   `bac_v2_cl.py:2006-2044,2113-2115`.
+  Disposition 2026-12-27: owner ruling (a) spec stands,
+  queue clear_states fix as B35. See
+  `landing_2026-12-27-contradiction-bac-m1.md`.
 - M2 [timing, Medium] Multi-cycle fullness entry test and
   Running-gated consume differ.
   `BACv2_Block_Spec.md:1202-1211` against
@@ -115,6 +118,10 @@ Code file: `bac_v2_cl.py`, unless another file is named.
   state. The spec does not state this.
   `BACv2_Block_Spec.md:810-811` against
   `bac_v2_cl.py:2179-2190`.
+  Disposition (owner, 2026-12-27): "(a) Delete deactivate
+  port/leg/test". Spec removes deactivate; code deletion
+  queued as B56; see
+  `landing_2026-12-27-code-spec-ahead-bac-m7.md`.
 - M8 [interface, Medium] An absent anchor reads as row 0.
   `BACv2_Block_Spec.md:586-604` against
   `interfaces/bac_ctrl_ifc.py:65-67,89`, `bac_v2_cl.py:613-704`.
@@ -153,17 +160,30 @@ Code file: `bac_v2_cl.py`, unless another file is named.
 - L5 [code-ahead, Low] Drain carries multi stale and delivery
   behavior. The spec does not state it.
   `BACv2_Block_Spec.md:862-868` against `bac_v2_cl.py:895-913`.
+  Disposition (code/spec-ahead batch, 2026-12-27): live and
+  correct; spec states multi-stale drain. No queue item.
+  See `landing_2026-12-27-code-spec-ahead-bac.md` L5.
 - L6 [contradiction, Low] Training drops are silent in code.
   `BACv2_Block_Spec.md:504-507` against
   `bac_v2_cl.py:874-913,1276-1281`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands, narrowed to malformed occupied presentation
+  slot; drain/companion drops already counted. Code fix
+  queued B36. See `landing_2026-12-27-contradiction-bac.md` L6.
 - L7 [code-ahead, Low] Void covers the whole transport.
   The spec does not state this scope.
   `BACv2_Block_Spec.md:537-539` against
   `bac_v2_cl.py:1049-1096`.
+  Disposition (code/spec-ahead batch, 2026-12-27): live and
+  correct; spec states whole-transport void. No queue item.
+  See `landing_2026-12-27-code-spec-ahead-bac.md` L7.
 - L8 [spec-ahead, Low] Global Active/Inactive state is
   unmaintained. `_num_taken` is dead.
   `BACv2_Block_Spec.md:704-715` against
   `bac_v2_cl.py:2068-2072,2256-2261`.
+  Disposition (code/spec-ahead batch, 2026-12-27): unneeded;
+  spec removes global state and _num_taken. Deletion queued B47.
+  See `landing_2026-12-27-code-spec-ahead-bac.md` L8.
 - L9 [parameter, Low] Configuration bounds are unenforced.
   Disposition (parameter batch, 2026-12-27): spec conforms
   on bounds; validation queued in B9. See
@@ -180,6 +200,9 @@ Code file: `bac_v2_cl.py`, unless another file is named.
   underflow are silent in code.
   `BACv2_Block_Spec.md:1127-1134,676-681` against
   `bac_v2_cl.py:1179-1180,1890-1895`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands; fail-loud encoding and count. Code fix queued
+  B37. See `landing_2026-12-27-contradiction-bac.md` L11.
 
 ## ICache findings (20)
 
@@ -211,6 +234,10 @@ Code file: `icache_v2_cl.py`, unless another file is named.
   exception. The power-of-two rule differs.
   `ICache_Block_Spec.md:37-43` against
   `icache_v2_cl.py:431-459,610-620`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  conforms; power-of-two size and size alignment stated,
+  producer contract. No queue item. See
+  `landing_2026-12-27-contradiction-icache.md` F4.
 - F5 [interface, Medium] Widths are unenforced. Plain ints
   carry the values. `ICache_Block_Spec.md:127-235` against
   `icache_v2_cl.py:205,423-441,863-864`.
@@ -254,6 +281,10 @@ Code file: `icache_v2_cl.py`, unless another file is named.
   multi-response cycles. The spec does not state it.
   `ICache_Block_Spec.md:154-163,317-318` against
   `icache_v2_cl.py:206-220,1107-1115`.
+  Disposition (code/spec-ahead batch, 2026-12-27): split.
+  Spec states response ring, one response per cycle.
+  Multi-delivery bypass deletion queued B48.
+  See `landing_2026-12-27-code-spec-ahead-icache.md` F11.
 - F12 [timing, Low] Memory issue and flush take one extra
   cycle. `ICache_Block_Spec.md:306-309,415-421` against
   `icache_v2_cl.py:993-1090`.
@@ -263,19 +294,33 @@ Code file: `icache_v2_cl.py`, unless another file is named.
 - F13 [contradiction, Medium] A reserved `txn_id` wedges the
   port. `ICache_Block_Spec.md:146-150` against
   `icache_v2_cl.py:692-709,860-868`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands. Code fix queued B38. See
+  `landing_2026-12-27-contradiction-icache.md` F13.
 - F14 [contradiction, Medium] Range flush over-invalidates
   and under-invalidates.
   `ICache_Block_Spec.md:226-227,354-356` against
   `icache_v2_cl.py:669-683,1018-1075`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands on exact coverage, conforms end-exclusive.
+  Code fix queued B39. See
+  `landing_2026-12-27-contradiction-icache.md` F14.
 - F15 [contradiction, Medium] Flush serializes acceptance
   only. Parked entries install after the flush. See also
   queue B13 for the separate fence gap.
   `ICache_Block_Spec.md:359-372` against
   `icache_v2_cl.py:650-663,860-968`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands; parked acceptance epoch. Code fix queued B40.
+  See `landing_2026-12-27-contradiction-icache.md` F15.
 - F16 [code-ahead, Medium] Every request parks in the TWB.
   Translation is cached with no revalidation.
   `ICache_Block_Spec.md:45-47,280-289` against
   `icache_v2_cl.py:877-885,1198-1204`.
+  Disposition (code/spec-ahead batch, 2026-12-27): live and
+  correct; spec states universal TWB parking and cached
+  translation. Flush leg already queued B40. No new row.
+  See `landing_2026-12-27-code-spec-ahead-icache.md` F16.
 - F17 [timing, Medium] One resolution per cycle gives
   head-of-line starvation.
   `ICache_Block_Spec.md:404-406` against
@@ -289,14 +334,24 @@ Code file: `icache_v2_cl.py`, unless another file is named.
   through. It is not the request address.
   `ICache_Block_Spec.md:171,245-247` against
   `icache_v2_cl.py:936-941`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  conforms; pass-through with translation obligation
+  stated. No queue item. See
+  `landing_2026-12-27-contradiction-icache.md` F18.
 - F19 [contradiction, Medium] A memory fetch is marked issued
   before send. An unsent fetch is lost.
   `ICache_Block_Spec.md:308-309,434` against
   `icache_v2_cl.py:1082-1119,1263-1265`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands; issued on send. Code fix queued B41. See
+  `landing_2026-12-27-contradiction-icache.md` F19.
 - F20 [code-ahead, Low] Unspecified inputs get invented
   handling. `ICache_Block_Spec.md:338-357` against
   `icache_v2_cl.py:571-577,905-1022`.
 
+  Disposition (code/spec-ahead batch, 2026-12-27): dead in
+  composition; spec states protocol violations.
+  Refusal queued B49. See `landing_2026-12-27-code-spec-ahead-icache.md` F20.
 ## Fetch findings (31)
 
 Spec file: `docs/spec/block/Fetch_Block_Spec.md`.
@@ -328,49 +383,101 @@ unless another file is named.
   Per-thread leftovers stand.
   `Fetch_Block_Spec.md:124-127,914-918` against
   `per_thread_fetch_cl.py:3405-3428`, `fetch_cl.py:999-1011`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands. Code fix queued B42. See
+  `landing_2026-12-27-contradiction-fetch.md` C4.
 - C5 [contradiction, Medium] A head response overwrites Trap,
   Quiesce, and Idle state.
   `Fetch_Block_Spec.md:849-891` against
   `per_thread_fetch_cl.py:2212-2213`, `fetch_cl.py:759-765`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands. Code fix queued B43. See
+  `landing_2026-12-27-contradiction-fetch.md` C5.
 - C6 [contradiction, Medium] The parked-fault arm is
   unreachable. Fault identity is weak.
   `Fetch_Block_Spec.md:787-804` against
   `per_thread_fetch_cl.py:1462-1529,1580-1582`.
+  Disposition (owner, 2026-12-27): "(a) Conform
+  stage-hold, delete dead parked arm". Spec conformed to
+  stage-hold form; dead-arm deletion queued B46. See
+  `landing_2026-12-27-contradiction-fetch-c6.md`.
 - C7 [contradiction, Medium] Pop, advance, reset, and decode
   beats drop when not ready.
   `Fetch_Block_Spec.md:112-127,453-488` against
   `fetch_cl.py:652-871,1382-1415`.
+  Disposition (contradiction batch, 2026-12-27): spec
+  stands. Code fix queued B44. See
+  `landing_2026-12-27-contradiction-fetch.md` C7.
 - C8 [contradiction, Low] Duplicate responses stand. Reset
   reuses transaction ids.
   `Fetch_Block_Spec.md:369-385` against
   `per_thread_fetch_cl.py:2752-2803,3377-3394`.
+  Disposition (contradiction batch, 2026-12-27): split.
+  Duplicate leg spec stands, code fix queued B45. Reset
+  leg spec conforms, quiesce assumption stated. See
+  `landing_2026-12-27-contradiction-fetch.md` C8.
 - S1 [spec-ahead, Medium] Macroop, `delayedCommit`, quiesce,
   and `issuePipelined` are absent in code.
   `Fetch_Block_Spec.md:326-332,634-641,849-880` against
   `per_thread_fetch_cl.py:1388-1392,2564,3333-3339`.
+  Disposition (code/spec-ahead batch, 2026-12-27): unneeded;
+  spec removes all four. Deletion queued B50.
+  See `landing_2026-12-27-code-spec-ahead-fetch.md` S1.
 - S2 [spec-ahead, Medium] `dec_*` pre-decode is absent.
   Instruction size is hardcoded from `misa.C`.
   `Fetch_Block_Spec.md:594-625` against
   `per_thread_fetch_cl.py:1652-1653,2429-2476`.
+  Disposition (code/spec-ahead batch, 2026-12-27): dec_* table
+  deleted, size rule inline. Branch-fact ownership ESCALATED:
+  Decode owns (usage form, recommended) or Fetch pre-decode
+  owns (spec-intent form). See `landing_2026-12-27-code-spec-ahead-fetch.md` S2.
+  Disposition (owner, 2026-12-28): pre-decode control-miss
+  resteer, Decode owns the rest. No target check stands in
+  pre-decode. Only a control miss resteers at pre-decode.
+  Code fix queued as B57; B51 branch leg conformed. See
+  `landing_2026-12-28-branch-ownership-predecode.md`.
 - S3 [spec-ahead, Low] `stalls.decode` has no writer.
   `Fetch_Block_Spec.md:718-737` against
   `fetch_cl.py:306,650,1154`.
+  Disposition (code/spec-ahead batch, 2026-12-27): unneeded;
+  spec removes stalls.decode. Deletion queued B52.
+  See `landing_2026-12-27-code-spec-ahead-fetch.md` S3.
 - S4 [spec-ahead, Low] The fault-seal count is narrow.
   `Fetch_Block_Spec.md:514-518,774-779` against
   `per_thread_fetch_cl.py:1165-1175,1904-1920`.
+  Disposition (code/spec-ahead batch, 2026-12-27): spec
+  conforms to narrow count. Nova counter queued B53.
+  See `landing_2026-12-27-code-spec-ahead-fetch.md` S4.
 - A1 [code-ahead, Medium] Fetch does full decode. Decode owns
   that work. `Fetch_Block_Spec.md:156-183` against
   `per_thread_fetch_cl.py:2434-2584`.
+  Disposition (code/spec-ahead batch, 2026-12-27): dead
+  duplicate decode; deletion queued B51, branch leg
+  follows S2 ruling. See `landing_2026-12-27-code-spec-ahead-fetch.md` A1.
+  Disposition (owner, 2026-12-28): branch leg conformed.
+  Narrow direct-control pre-decode stands for the
+  control-miss resteer. Full decode deletion stands in
+  B51. Resteer code fix queued as B57. See
+  `landing_2026-12-28-branch-ownership-predecode.md`.
 - A2 [code-ahead, Medium] VM context and CSR state are
   unwired in FrontendV2.
   `Fetch_Block_Spec.md:53-58,196-245` against
   `fetch_cl.py:543-550,1107-1281`, `frontend_cl.py:143-202`.
+  Disposition (code/spec-ahead batch, 2026-12-27): live and
+  correct; spec states VM context and CSR binding.
+  No queue item. See `landing_2026-12-27-code-spec-ahead-fetch.md` A2.
 - A3 [code-ahead, Low] The bundle carries extra fields.
   `Fetch_Block_Spec.md:161-183` against
   `interfaces/fetch_decode_ifc.py:45-89`.
+  Disposition (code/spec-ahead batch, 2026-12-27): split.
+  Live fields stated in spec; dead fields deletion queued B54.
+  See `landing_2026-12-27-code-spec-ahead-fetch.md` A3.
 - A4 [code-ahead, Low] Dead and debug state stands.
   `Fetch_Block_Spec.md:326-332,993-1011` against
   `fetch_cl.py:1810-1873`, `per_thread_fetch_cl.py:3464-3474`.
+  Disposition (code/spec-ahead batch, 2026-12-27): split.
+  Perf counters stated testbench-only; dead state
+  deletion queued B55. See `landing_2026-12-27-code-spec-ahead-fetch.md` A4.
 - P1 [parameter, Medium] The ledger is 8 hard per thread.
   Disposition (parameter batch, 2026-12-27): spec conforms
   to 8 hard per-thread derived ledger. See

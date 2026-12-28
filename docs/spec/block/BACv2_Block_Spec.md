@@ -112,10 +112,12 @@ the instruction start from the bytes. Fetch attaches the row index of
 the key-owning FT. Fetch does not derive the index from the head-byte
 FT. The two FTs share the index under §3.1.
 
-A predicted-taken non-control instruction is a control miss. Decode
-corrects a control miss with a squash. The correction path is the same
-after a straddle. Fetch does not compare a prediction with pre-decode.
-Fetch does not correct a prediction.
+A predicted-taken non-control instruction is a control miss. A
+direct control instruction with no member record is a control
+miss. Fetch resteers a control miss at pre-decode (Fetch §4.7).
+The resteer path is the same after a straddle. Fetch compares a
+prediction with a pre-decode for control presence only. Fetch
+corrects no other prediction.
 
 Frontend §0 states the correction sources.
 
@@ -199,8 +201,9 @@ never maintains that row index.
 BACv2 holds no physical register mapping. All BACv2 work uses
 architectural names only.
 
-Fetch does not ask BACv2 for a prediction. Each correction reaches
-BACv2 as a squash.
+Fetch does not ask BACv2 for a prediction. Each Decode or Commit
+correction reaches BACv2 as a squash. A Fetch control-miss
+correction reaches BACv2 as a resteer (Fetch §3.5).
 
 Frontend §4.2 states the shared squash flow.
 
@@ -501,7 +504,7 @@ multi-cycle transport form.
 | `released_rows_tid` | BACv2 pull | Freed row set for one thread |
 | `resolve_rdy_tid` | BACv2 pull | Resolve readiness for one thread |
 | `ftq_bb_idx_covering` | BACv2 to FTQ | Covering FT row query |
-| `bpu_void_inflight` | BACv2 to BPredUnitv2 | Void one in-flight window |
+| `bpu_void_inflight` | BACv2 to BPredUnitv2 | Void whole in-flight transport |
 | `bpu_notify_ftq_full` | BACv2 to BPredUnitv2 | FTQ full level notice |
 | `predict_ft_accept` | BACv2 to BPredUnitv2 | Multi-cycle predict accept |
 | `finalized_record` | BACv2 pull | Finalized FT record pull |
@@ -572,9 +575,12 @@ returns a row index or none.
 The covering row and flush set therefore agree. The hardware form is an
 8-entry range compare. §5.2 states the anchor cascade use.
 
-The void call drops one in-flight window entry. BACv2 calls the port
-after a window discard. The call crosses a connected port pair. The call
-is not a direct child call. §6.2 states the void and retry path.
+The void call drops the whole in-flight transport. The drop covers
+each in-flight window. The drop covers an emitted record in the skid.
+BACv2 calls the port on a squash. BACv2 calls the port on `set_pc`.
+BACv2 calls the port on `clear_states`. The call occurs in multi-cycle
+mode only. The call crosses a connected port pair. The call is not a
+direct child call. §6.2 states the void and retry path.
 
 The FTQ full notice carries a thread and a level. BACv2 drives the
 notice at the tick top. BACv2 drives the notice in multi-cycle mode
@@ -601,7 +607,7 @@ flushes the same global array.
 
 The `tick_req_ifc` bundle carries the tick inputs. The bundle carries
 control and status signals. The bundle carries backward control signals.
-`deactivate_thread_ifc` deactivates one thread.
+No deactivate port exists.
 `bpu_drain_complete(tid)` reports quiescence.
 
 `clear_states(tid, committed_pc)` resets one thread. `set_pc` sets one
@@ -665,7 +671,6 @@ from the flush. BACv2 never substitutes a newest row anchor.
 | `bacStatus[tid]` | 2 | Thread control state |
 | `pending_squash[tid]` | entry or none | Oldest un-issued squash |
 | `issued_tick[tid]` | 1 | Squash issue budget for the tick |
-| `_num_taken` | 1 | Taken budget for the tick |
 | resolve train buffer[tid] | 4 entries at default | Resolve training buffer |
 | companion hold[tid] | entry or none | Companion resolve hold |
 | `lookaheadPC[tid]` | `AddrWidth` | Speculative FT address |
@@ -703,10 +708,6 @@ issue. The budget clears at each tick top. The budget is an explicit
 flag. Slot occupancy never derives the budget.
 
 §5.4 states the budget reason.
-
-`_num_taken` is a per-tick local wire. The value seeds to 0 at each tick
-top. The value stays in the range 0 to 1. One FT in one cycle gives that
-bound. The value is not a register.
 
 The resolve train buffer is per thread. The companion hold has one entry for
 each thread. The hold keys to the pending squash lifecycle. §5.3
@@ -753,15 +754,13 @@ BPredUnitv2 owns row and checkpoint state.
 
 BACv2 checks signals for each active thread. BACv2 then generates at
 most one FT for the thread. Generation runs only in `Running` state.
-BACv2 then updates the global active state. The global values are
-`Active` and `Inactive`.
+No global active state exists.
 
 ```
 tick():
   for each active tid:
     checkSignalsAndUpdate(tid)
     if bacStatus == Running: generateFetchTarget(tid)
-  updateBACStatus()
 ```
 
 Leg numbers are labels. Leg numbers are not an execution sequence. The
@@ -794,7 +793,6 @@ P6   not ftq_ready to Idle
 P7   not ftq_full and FTQFull to Running
 P9   ftq_full to FTQFull
 P10  Idle and ready to Running
-deactivate
 multi-cycle finalize consume and retry consume
 generation
 ```
@@ -862,8 +860,8 @@ value. P7 moves `FTQFull` to `Running`. The condition is a false
 `ftq_full` value. P9 moves the thread to `FTQFull`.
 
 The condition is a true `ftq_full` value. P10 moves `Idle` to `Running`.
-The condition is a true `ftq_ready` value. Deactivate runs after the
-status legs. Multi-cycle consume legs run after deactivate.
+The condition is a true `ftq_ready` value. Multi-cycle consume legs
+run after the status legs.
 The finalize consume leg runs only in `Running` state.
 The retry consume leg has no `Running` gate.
 
@@ -917,13 +915,23 @@ drop class reaches the companion.
 A released row hit removes the companion. That removal counts in the
 stale class. No delivery occurs after that removal.
 
-The resolve train buffer drains one entry each cycle. The drain rate is one for
-each thread. The drain target is the BPredUnitv2 resolve skid. The resolve skid depth is
-1 for each thread. `resolve_rdy_tid` gates the drain.
+BACv2 delivers at most one entry for each thread in one cycle. The
+drain target is the BPredUnitv2 resolve skid. The resolve skid depth
+is 1 for each thread. `resolve_rdy_tid` gates delivery only. The gate
+does not block stale removal.
 
-The oldest drain entry can name an unreachable row. That entry drops in the stale
-class. That drop never raises an error. A release can overtake a
-buffered entry. The intake anchor raise does not repeat at drain.
+Drain first removes each stale head entry. A stale head entry names an
+absent row. A stale head entry names a negative row. A stale head
+entry names an unreachable row. Each removal counts once in the stale
+class. Each removal occurs in that same cycle. Removal repeats at the
+new head entry. Removal stops at the first reachable head entry.
+Removal also stops at an empty buffer.
+
+BACv2 then delivers that reachable head entry. Delivery needs a true
+`resolve_rdy_tid` value. A false value leaves that entry at the head.
+No delivery occurs in that cycle. A stale removal raises no error. A
+release can overtake a buffered entry. The intake anchor raise does
+not repeat at drain.
 
 Commit presents training on the shared array. BACv2 takes entries for
 the thread in array order. BACv2 validates each resolve anchor at
@@ -1115,7 +1123,7 @@ fails the run. BACv2 never absorbs a refused update.
 
 §5.2 states the P2 chain position.
 
-### 5.7 Reset, reload, and deactivate
+### 5.7 Reset and reload
 
 `clear_states(tid, committed_pc)` resets one thread. Status becomes
 `Running`. `bacPC` becomes `committed_pc`. The pending squash entry
@@ -1127,13 +1135,12 @@ row index. That reset clears the GHR to 0.
 
 BPredUnitv2 owns those reset values.
 
-`set_pc` clears the pending squash entry. Deactivate clears the pending
-squash entry. Each clear precedes a P0a retry. The clear is a same-tick
+`set_pc` clears the pending squash entry. The clear precedes a P0a retry. The clear is a same-tick
 flag. Tick seeding consumes that flag.
 
 Reset can run before tick seeding. An old squash never reissues on a new
 front. No acknowledge pulse state exists. No resteer buffer state
-exists.
+exists in BACv2. The resteer bundle is registered in Fetch.
 
 ## 6. FT Generation
 
@@ -1342,10 +1349,12 @@ A consumed retry rewinds the lookahead front. A superseded retry meets a
 further restore. Every retry notice stands in one class. §4
 states the retry count state.
 
-A void discards an in-flight window record. BACv2 calls
-`bpu_void_inflight` for that window. BPredUnitv2 drops the in-flight
-entry. §3.4 states the void port. BACv2 notifies FTQ fullness
-each tick.
+A void discards the whole in-flight transport. BACv2 calls
+`bpu_void_inflight` on a squash. BACv2 calls `bpu_void_inflight` on
+`set_pc`. BACv2 calls `bpu_void_inflight` on `clear_states`. The void
+call occurs in multi-cycle mode only. BPredUnitv2 drops each in-flight
+window. BPredUnitv2 drops an emitted record in the skid. §3.4 states
+the void port. BACv2 notifies FTQ fullness each tick.
 
 That notice runs in multi-cycle mode only. §3.4 states the notice
 port. BACv2 pulls retry notices before generation. §3.4 states
@@ -1508,8 +1517,7 @@ The values are `Squashing` and `FTQFull`. The status write is a priority
 encoder. §5.2 states every transition leg.
 
 A predict reject keeps `Running` state. That reject emits no FT. Reject
-stall is not a state. The global state is `Active` or `Inactive`.
-§5.1 states the global update order.
+stall is not a state.
 
 No BTB-miss transition exists. No retry state exists.
 

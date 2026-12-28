@@ -201,6 +201,7 @@ Each home names the spec that owns the mechanism.
 | window | noun | The aligned byte span that bounds one FT. The window is a key range of last-2-byte granules. | BACv2 |
 | checkpoint | noun | In the frontend, the saved predictor state of one BB row. The checkpoint holds the history image of the BB. RAS and IndirectPred hold separate checkpoint lists. The sense differs from a rename checkpoint. | BPredUnitv2 |
 | redirect | verb | To send fetch to a corrected PC after a squash. | Frontend |
+| resteer | verb | To send BACv2 a corrected next PC from Fetch pre-decode after a control miss. The resteer lands in the next cycle. | Fetch |
 | steer | verb | To set the next fetch PC from a prediction or a correction. | BACv2 |
 | demote | verb | To change a taken terminal with no valid target into a no-terminal FT end. The producer demotes at the FTQ boundary. | BACv2 |
 | resolve training | noun | Predictor training at branch resolve time. Training uses the history image of the branch BB. | BPredUnitv2 |
@@ -231,7 +232,7 @@ Each home names the spec that owns the mechanism.
 | resolve | noun | The event that reports the true outcome of one branch. The event is not LSQv2 verdict resolution. | BACv2 |
 | fall-through FT | noun | An FT that ends at the window edge with no taken terminal. Fetch continues at the FT end. | BACv2 |
 | straddle | verb | For one member to cross a window edge. One window owns the member. The noun use names that crossing. | BACv2 |
-| control miss | noun | A taken exit that is not a control instruction. | Fetch |
+| control miss | noun | A taken exit that is not a control instruction, or a direct control instruction with no member record in its FT. Fetch resteers both forms at pre-decode. | Fetch |
 | filtered | adjective | Describing a training presentation that a filter drops by class. | BACv2 |
 | stale | adjective | Describing a training presentation for a row that is no longer live. | BACv2 |
 | pinned | adjective | Describing a training presentation that the buffer must retain. | BACv2 |
@@ -316,7 +317,6 @@ Regular inflection of a registered term is permitted.
 | beat | noun | In the frontend, one cycle group of instructions or squash events. The sense differs from a bank-width transfer. | Fetch |
 | history list | noun | The BB-row linked list that holds checkpoint history entries. | BPredUnitv2 |
 | row bitmap | noun | The member bitmap form that one BB row records. | BPredUnitv2 |
-| parked fault | noun | A fetch fault that waits for its FT to reach the head. | Fetch |
 | priority chain | noun | The ordered list of BACv2 event classes. The first live class wins the tick. | BACv2 |
 | retry notice | noun | The signal that a refused presentation needs a later offer. | BPredUnitv2 |
 | Decode | noun | The neighbour block that decodes fetched instructions. The neighbour spec is outside this set. | Frontend |

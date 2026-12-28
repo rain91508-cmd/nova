@@ -27,7 +27,9 @@ Rename in program order.
 
 A squash cancels an FT range and all younger work. A redirect
 steers fetch to a corrected PC. A correction comes from Decode or
-from Commit. Fetch does not correct a prediction.
+from Commit. One correction comes from Fetch. That correction is
+the control-miss resteer (Fetch §4.7). Fetch corrects no other
+prediction.
 
 ## 1. Scope and Role
 
@@ -129,10 +131,12 @@ the demote rule.
 
 ### 4.2 Squash and redirect
 
-Decode detects an early mispredict. Decode squashes Fetch directly.
-Commit detects a late mispredict. Commit squashes the frontend on
-the backward control bus. Each squash names its BB row. The squash
-frees younger BB rows and checkpoints together.
+Fetch detects a control miss at pre-decode. Fetch resteers BACv2
+in the next cycle (Fetch §4.7). Decode detects an early
+mispredict. Decode squashes Fetch directly. Commit detects a late
+mispredict. Commit squashes the frontend on the backward control
+bus. Each squash and resteer names its BB row. The squash frees
+younger BB rows and checkpoints together.
 
 A redirect steers BACv2 to the corrected PC. BACv2 makes new FTs from
 the corrected PC. The FTQ drops the squashed FTs. Fetch drops the
@@ -157,7 +161,8 @@ and Decode mechanism.
 
 ## 5. Prohibitions
 
-No `bacResteer` interface exists. Fetch does not resteer BACv2.
+No `bacResteer` interface exists. The Fetch resteer bundle of
+Fetch §3.5 is the only Fetch resteer form.
 No `branchPlaceholder` operation exists. No placeholder row exists.
 No `seqnum` comparison finds a frontend entry. The BB row index
 names each entry. No `ftq_branch_taken` field exists. The FT end
