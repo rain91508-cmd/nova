@@ -644,7 +644,51 @@ pub mod pure {
                                     );
                                 } else if csr_num == 0x302 {
                                     rd_val = eff.dest_val as u128;
-                                    new_csr_val = eff.delta.medeleg.bits;
+                                    new_csr_val = eff.delta.medeleg.bits
+                                        & crate::isa::gen::isa_config::MEDELEG_MASK;
+                                } else if csr_num == 0x303 {
+                                    let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
+                                    let src = if (funct3 & 0x4) != 0 {
+                                        ((inst.mach_inst.wrapping_shr(15)) & 0x1F) as u64
+                                    } else {
+                                        rs1
+                                    };
+                                    let old = inst.csr_val;
+                                    let raw = match funct3 & 0x3 {
+                                        1 => src,
+                                        2 => old | src,
+                                        3 => old & !src,
+                                        _ => old,
+                                    };
+                                    rd_val = old as u128;
+                                    new_csr_val = crate::isa::pure::legalize_mideleg(
+                                        crate::isa::pure::Minterrupts { bits: old },
+                                        raw,
+                                        sys.enables,
+                                    )
+                                    .bits
+                                        & crate::isa::gen::isa_config::MIDELEG_MASK;
+                                } else if csr_num == 0x10A {
+                                    let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
+                                    let src = if (funct3 & 0x4) != 0 {
+                                        ((inst.mach_inst.wrapping_shr(15)) & 0x1F) as u64
+                                    } else {
+                                        rs1
+                                    };
+                                    let old = inst.csr_val;
+                                    let raw = match funct3 & 0x3 {
+                                        1 => src,
+                                        2 => old | src,
+                                        3 => old & !src,
+                                        _ => old,
+                                    };
+                                    rd_val = old as u128;
+                                    new_csr_val = crate::isa::pure::legalize_senvcfg(
+                                        crate::isa::pure::SEnvcfg { bits: old },
+                                        raw,
+                                        sys.enables,
+                                    )
+                                    .bits;
                                 } else if csr_num == 0x306 {
                                     let funct3 = inst.mach_inst.wrapping_shr(12) & 0x7;
                                     let src = if (funct3 & 0x4) != 0 {

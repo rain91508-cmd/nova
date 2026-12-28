@@ -112,6 +112,7 @@ pub struct CSRState {
     pub mtvec: u64,
     pub mcounteren: u64,
     pub menvcfg: u64,
+    pub senvcfg: u64,
     pub mstatush: u64,
     pub mcountinhibit: u64,
     pub mscratch: u64,
@@ -169,6 +170,7 @@ pub const CSR_STATE_ZERO: CSRState = CSRState {
     mtvec: 0,
     mcounteren: 0,
     menvcfg: 0,
+    senvcfg: 0,
     mstatush: 0,
     mcountinhibit: 0,
     mscratch: 0,
@@ -298,6 +300,28 @@ pub mod pure {
         let en = enables_for_misa(misa_val);
         crate::isa::pure::legalize_medeleg(
             crate::isa::pure::Medeleg { bits: 0 },
+            value,
+            en,
+        )
+        .bits
+            & crate::isa::gen::isa_config::MEDELEG_MASK
+    }
+
+    pub fn legalize_mideleg_storage(value: u64, misa_val: u64) -> u64 {
+        let en = enables_for_misa(misa_val);
+        crate::isa::pure::legalize_mideleg(
+            crate::isa::pure::Minterrupts { bits: 0 },
+            value,
+            en,
+        )
+        .bits
+            & crate::isa::gen::isa_config::MIDELEG_MASK
+    }
+
+    pub fn legalize_senvcfg_storage(value: u64, misa_val: u64) -> u64 {
+        let en = enables_for_misa(misa_val);
+        crate::isa::pure::legalize_senvcfg(
+            crate::isa::pure::SEnvcfg { bits: 0 },
             value,
             en,
         )
@@ -442,6 +466,7 @@ pub mod pure {
             || csr_num == 0x280
             || csr_num == 0x680
             || csr_num == 0x30A
+            || csr_num == 0x10A
             || csr_num == 0x60A
             || csr_num == 0x600
             || csr_num == MISCREG_PRV_KEY
@@ -488,6 +513,8 @@ pub mod pure {
             state.stvec
         } else if csr_num == 0x106 {
             state.scounteren
+        } else if csr_num == 0x10A {
+            state.senvcfg
         } else if csr_num == 0x140 {
             state.sscratch
         } else if csr_num == 0x141 {
@@ -631,6 +658,9 @@ pub mod pure {
         } else if csr_num == 0x106 {
             state.scounteren = value & crate::isa::gen::isa_config::SCOUNTEREN_WRITABLE_BITS;
             mark_present(state, 19)
+        } else if csr_num == 0x10A {
+            state.senvcfg = value;
+            mark_present(state, 94)
         } else if csr_num == 0x140 {
             state.sscratch = value;
             mark_present(state, 20)
@@ -1058,6 +1088,12 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
         } else if csr_num == 0x302 {
             let misa_val = pure::csr_state_read(st, 0x301);
             value = pure::legalize_medeleg_storage(value, misa_val);
+        } else if csr_num == 0x303 {
+            let misa_val = pure::csr_state_read(st, 0x301);
+            value = pure::legalize_mideleg_storage(value, misa_val);
+        } else if csr_num == 0x10A {
+            let misa_val = pure::csr_state_read(st, 0x301);
+            value = pure::legalize_senvcfg_storage(value, misa_val);
         } else if csr_num == 0x344 {
             let cur = pure::csr_state_read(st, 0x344);
             value = pure::legalize_mip_storage(cur, value);

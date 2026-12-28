@@ -520,7 +520,7 @@ fn test_medeleg_bit0_writable_when_misa_c_clear() {
 fn test_medeleg_masks_to_delegable_set() {
     let mut dut = make_csr();
     dut.cycle(|io| io.write.call((0, 0x302, u64::MAX)));
-    dut.cycle(|io| assert_eq!(io.read.call((0, 0x302)), 0x000C_B3FF));
+    dut.cycle(|io| assert_eq!(io.read.call((0, 0x302)), 0x0000_B3FF));
 }
 
 #[test]
@@ -701,7 +701,7 @@ fn test_medeleg_legalization_under_e() {
         assert_eq!(io.read.call((0, 0x302)), 0xB109);
         io.write.call((0, 0x302, u64::MAX));
     });
-    dut.cycle(|io| assert_eq!(io.read.call((0, 0x302)), 0x000C_B3FF));
+    dut.cycle(|io| assert_eq!(io.read.call((0, 0x302)), 0x0000_B3FF));
 }
 
 #[test]
@@ -795,4 +795,13 @@ fn test_fst_trace_smoke() {
     let bytes = std::fs::read(&path).expect("fst readable");
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_mideleg_and_senvcfg_legalization() {
+    use nova::cl::csr_file::pure::{legalize_mideleg_storage, legalize_senvcfg_storage};
+    use nova::isa::gen::isa_config::MISA_DEFAULT;
+
+    assert_eq!(legalize_mideleg_storage(0x3666, MISA_DEFAULT), 0x0222);
+    assert_eq!(legalize_senvcfg_storage(0xF0, MISA_DEFAULT), 0xF0);
 }
