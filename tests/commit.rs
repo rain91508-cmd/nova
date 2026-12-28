@@ -13,16 +13,16 @@
 use nova::cl::commit::CommitCL;
 use nova::cl::csr_file::CSRFile;
 use nova::cl::free_list::FreeList;
-use nova::cl::params::{ALLOC_WIDTH, MAX_DEST_REGS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES};
+use nova::cl::params::{ALLOC_WIDTH, ISSUE_WIDTH_BRANCH, MAX_DEST_REGS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES};
 use nova::cl::rename_map::RenameMapCL;
 use nova::cl::rob::{ROBCL, ROB_POLICY_DYNAMIC};
 use nova::cl::types::{
     BACCommitInfo, BranchType, CommitOutputBus, FaultInfo, IEWCommitBranchSquash, IEWCommitLsqSquash, IEWToCommitReq,
-    LQCommitLoadsReq, MMUFence, PhysRegId, ROBInsertInst, RegId, RenameCommitFIPWriteReq,
+    LQCommitLoadsReq, MMUFence, MMUFenceScope, PhysRegId, ROBInsertInst, RegId, RenameCommitFIPWriteReq,
     RenameCommitFIPWriteResp, RenameROBInsertReq, RenameROBInsertResp, SQCommitStoresReq,
     WBToROBUpdate, COMMIT_STATUS_ROB_SQUASHING, COMMIT_STATUS_RUNNING,
     COMMIT_STATUS_SQUASH_AFTER_PENDING, COMMIT_STATUS_TRAP_PENDING, FAULT_ILLEGAL_INSTRUCTION,
-    FAULT_NONE, PHYS_REG_ZERO, REG_CLASS_FLOAT, REG_CLASS_INT, RENAME_CMT_FIP_WRITE_EMPTY,
+    FAULT_NONE, MMU_FENCE_SFENCE_VMA, PHYS_REG_ZERO, REG_CLASS_FLOAT, REG_CLASS_INT, RENAME_CMT_FIP_WRITE_EMPTY,
     ROB_INSERT_INST_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -36,6 +36,8 @@ type CsrDUT = CSRFile<1, 32, 2>;
 #[cl_component]
 struct CommitOutSink {
     #[state(default = [CommitOutputBus {
+        train_presentation: [None; ISSUE_WIDTH_BRANCH],
+        train_companion: [None; 1],
         bac_commit: [BACCommitInfo {
             squash: false,
             pc: 0,
@@ -44,14 +46,16 @@ struct CommitOutSink {
             branch_taken: false,
             misp_branch_type: BranchType::NoBranch,
             misp_is_uncond: false,
-            misp_is_call: false,
             misp_inst_size_bytes: 4,
             bb_idx: None,
             commit_bb_idx: None,
             serialize_after_squash: false,
         }; 1],
         fetch_squash: [false; 1],
+        fetch_interrupt_pending: [false; 1],
+        fetch_trap_pending: [false; 1],
         fetch_icache_flush: [false; 1],
+        fetch_icache_fence: [None; 1],
         decode_squash: [false; 1],
         rename_squash: [false; 1],
         trap_squash: [false; 1],
@@ -102,15 +106,11 @@ struct SideSink {
     #[state(default = 0)]
     pub store_commits: usize,
     #[state(default = 0)]
-    pub mmu_fences: usize,
-    #[state(default = 0)]
     pub viol_acks: usize,
     #[pending]
     pub q_ld: PendingBatch<LQCommitLoadsReq, 4>,
     #[pending]
     pub q_st: PendingBatch<SQCommitStoresReq, 4>,
-    #[pending]
-    pub q_mf: PendingBatch<MMUFence, 4>,
     #[pending]
     pub q_va: PendingBatch<usize, 4>,
 }
@@ -132,10 +132,6 @@ impl SideSink {
     #[callee]
     pub fn non_spec(&mut self, _m: usize) {}
     #[callee]
-    pub fn mmu_fence(&mut self, m: MMUFence) {
-        self.q_mf.push(m);
-    }
-    #[callee]
     pub fn viol_ack(&mut self, m: usize) {
         self.q_va.push(m);
     }
@@ -150,9 +146,6 @@ impl SideSink {
         }
         for _ in self.q_st.drain() {
             self.store_commits += 1;
-        }
-        for _ in self.q_mf.drain() {
-            self.mmu_fences += 1;
         }
         for _ in self.q_va.drain() {
             self.viol_acks += 1;
@@ -233,7 +226,7 @@ impl Harness {
             bind(&mut c.csr_read, &csr, CsrDUT::read_ref(0));
             bind(&mut c.csr_trap_write, &csr, CsrDUT::trap_write_ref());
             bind(&mut c.csr_fp_dirty, &csr, CsrDUT::fp_dirty_ref());
-            bind(&mut c.mmu_fence, &side, SideSink::mmu_fence_ref());
+
             bind(&mut c.lsq_commit_loads, &side, SideSink::commit_loads_ref());
             bind(&mut c.lsq_commit_stores, &side, SideSink::commit_stores_ref());
             bind(&mut c.lsq_non_spec_release, &side, SideSink::non_spec_ref());
@@ -350,10 +343,13 @@ fn test_commit_batch_retire_fip_drain_and_serialize_after() {
 
     // Next tick: Phase 2 of SquashAfterPending fires mmu_fence + fetch_icache_flush + serialize_after_squash!
     h.sim.tick();
-    assert_eq!(h.side.borrow().mmu_fences, 1);
     let last_idx = (h.out.borrow().len - 1) % 8;
     let last_out = h.out.borrow().items[last_idx];
     assert!(last_out.fetch_icache_flush[0]);
+    assert_eq!(last_out.fetch_icache_fence[0], Some(MMUFence {
+        form: MMU_FENCE_SFENCE_VMA,
+        scope: MMUFenceScope { addr: None, asid: None, vmid: None },
+    }));
     assert!(last_out.bac_commit[0].serialize_after_squash);
     assert_eq!(h.cmt.borrow().state_commit_status[0], COMMIT_STATUS_ROB_SQUASHING);
 

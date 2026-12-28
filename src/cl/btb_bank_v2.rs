@@ -8,7 +8,7 @@
 //!   branch's last-2-byte address (`key = window_base + 2 * offset`).
 //! - Per-set shared target-slot pool (`POOL = SLOTS + 1`, slot 0 = null slot)
 //!   with occupancy recomputed live from valid slot-consuming records.
-//! - 1R1W per bank: `fill -> update` priority on the single write port;
+//! - 1R1W per bank: `fill -> update -> targeted clear` priority on the single write port;
 //!   deferred install groups stay in `install_buf` and land on subsequent
 //!   cycles; #76 way-hit eviction takes slots only from OTHER ways.
 
@@ -64,6 +64,12 @@ pub const BTB_WAY_EMPTY: BTBWayV2 = BTBWayV2 {
     valid: false,
     tag: 0,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct TargetedClearMatch {
+    key: u64,
+    way: usize,
+}
 
 #[ratchet::cl_pure]
 pub mod pure {
@@ -173,6 +179,8 @@ pub struct BTBBankV2<
     pub lru: [[usize; WAYS]; BANK_SETS],
     #[state(default = true)]
     boot: bool,
+    #[state(default = None)]
+    clear_match: Option<TargetedClearMatch>,
 
     // Persistent write buffers for deferred installs & depth-1 whole-window fills.
     #[state(default = [BTB_UPDATE_EMPTY; BTB_V2_UPDATE_PENDING])]
@@ -194,7 +202,9 @@ pub struct BTBBankV2<
 
     // Per-bank input pending ports (1R1W).
     #[pending]
-    pending_mru: Pending<(usize, usize)>,
+    pending_prediction_read: Pending<(usize, Option<usize>)>,
+    #[pending]
+    pending_clear: Pending<u64>,
     #[pending]
     pending_flush: Pending<()>,
     #[pending]
@@ -471,22 +481,21 @@ impl<
 
     // ---- Ports (§1.2, §1.6.1, ADR-0050 D1) ----
 
-    /// §1.2 window read (pure committed read + 1 buffered MRU promotion per bank).
+    /// A prediction consumes the bank's read port even on a miss.
     #[callee]
     pub fn window_req(&mut self, req: BTBWindowReq) -> BTBWindowResp<SLOTS> {
         let wbase = pure::align_down(req.start_pc, FT_SZ as u64);
         let set_idx = self.win_index(wbase);
         let tag = self.win_tag(wbase);
-        match self.find_way(set_idx, tag) {
+        let way = self.find_way(set_idx, tag);
+        self.pending_prediction_read.set((set_idx, way));
+        match way {
             None => BTBWindowResp {
                 window_base: wbase,
                 records: [BTB_WINDOW_REC_EMPTY; SLOTS],
                 count: 0,
             },
-            Some(way) => {
-                self.pending_mru.set((set_idx, way));
-                self.read_window_committed(wbase, set_idx, way)
-            }
+            Some(way) => self.read_window_committed(wbase, set_idx, way),
         }
     }
 
@@ -541,10 +550,18 @@ impl<
         }
     }
 
-    // ---- COMMIT: flush > (fill -> update) write pass > read MRU ----
+    /// BTBv2 §3.4 best-effort clear of a last-2-byte address.
+    #[callee]
+    pub fn clear_req(&mut self, key: u64) {
+        self.pending_clear.set(key);
+    }
+
+    // ---- COMMIT: flush > (fill -> update -> clear) write pass > read MRU ----
 
     #[commit]
     pub fn commit(&mut self) {
+        let prediction_read = self.pending_prediction_read.try_consume();
+        let clear_offer = self.pending_clear.try_consume();
         if self.pending_flush.try_consume().is_some() {
             let mut s = 0;
             while s < BANK_SETS {
@@ -580,9 +597,25 @@ impl<
             self.fill_buf_valid = false;
             self.pending_installs.clear();
             let _ = self.pending_fill.try_consume();
-            let _ = self.pending_mru.try_consume();
+            self.clear_match = None;
             self.boot = false;
             return;
+        }
+
+        // The offer reads committed state before this edge's writes. A prediction,
+        // including a miss, owns the read port instead if it ran in that cycle.
+        let mut clear_write = self.clear_match;
+        let mut clear_read = None;
+        if let Some(key) = clear_offer {
+            if prediction_read.is_none() {
+                let set_idx = self.win_index(key);
+                if let Some(way) = self.find_way(set_idx, self.win_tag(key)) {
+                    let offset = pure::slot_of_key(key, FT_SZ as u64, SLOTS);
+                    if self.records[set_idx][way][offset].valid {
+                        clear_read = Some(TargetedClearMatch { key, way });
+                    }
+                }
+            }
         }
 
         if self.boot {
@@ -643,8 +676,30 @@ impl<
             assert!(placed, "BTBBankV2: install_buf overflow");
         }
 
+        // A matching real install cancels either stage even if the write pass
+        // later removes the install as an agreement no-op.
+        if clear_read.is_some() || clear_write.is_some() {
+            let mut i = 0;
+            while i < BTB_V2_UPDATE_PENDING {
+                let inst = self.install_buf[i];
+                if inst.valid {
+                    if let Some(matched) = clear_read {
+                        if matched.key == inst.key {
+                            clear_read = None;
+                        }
+                    }
+                    if let Some(matched) = clear_write {
+                        if matched.key == inst.key {
+                            clear_write = None;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
         // 3. Write pass: 1 merged window write per bank per cycle, fills FIRST (§3.9).
-        let mut port_taken = false;
+        let mut written_set = None;
 
         // 3a. Fill leg.
         if self.fill_buf_valid {
@@ -681,7 +736,7 @@ impl<
                 }
                 self.fill_buf_valid = false;
             } else {
-                port_taken = true;
+                written_set = Some(set_idx);
                 let mut needed = 0usize;
                 let mut k = 0;
                 while k < SLOTS {
@@ -916,10 +971,10 @@ impl<
                             }
                             k += 1;
                         }
-                    } else if port_taken {
+                    } else if written_set.is_some() {
                         deferred = true;
                     } else {
-                        port_taken = true;
+                        written_set = Some(set_idx);
                         let mut needed = 0usize;
                         let mut k = 0;
                         while k < BTB_V2_UPDATE_PENDING {
@@ -1114,8 +1169,34 @@ impl<
         }
         self.install_buf_count = cnt;
 
-        // 4. Apply read MRU promotion AFTER the write pass.
-        if let Some((set_idx, way)) = self.pending_mru.try_consume() {
+        // 4. Clear only on a free write port. The held physical match is valid
+        // because a write to its set in the read cycle cancels it below.
+        if let Some(matched) = clear_write {
+            if written_set.is_none() {
+                let set_idx = self.win_index(matched.key);
+                let offset = pure::slot_of_key(matched.key, FT_SZ as u64, SLOTS);
+                self.records[set_idx][matched.way][offset] = BTB_SLOT_REC_EMPTY;
+                let mut any_valid = false;
+                let mut i = 0;
+                while i < SLOTS {
+                    any_valid |= self.records[set_idx][matched.way][i].valid;
+                    i += 1;
+                }
+                if !any_valid {
+                    self.ways[set_idx][matched.way] = BTB_WAY_EMPTY;
+                }
+                written_set = Some(set_idx);
+            }
+        }
+        self.clear_match = None;
+        if let Some(matched) = clear_read {
+            if written_set != Some(self.win_index(matched.key)) {
+                self.clear_match = Some(matched);
+            }
+        }
+
+        // 5. Apply prediction MRU promotion AFTER the write pass.
+        if let Some((set_idx, Some(way))) = prediction_read {
             let old_lru = self.lru[set_idx];
             let mut pos = 0;
             let mut m = 0;

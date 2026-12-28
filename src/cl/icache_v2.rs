@@ -19,7 +19,7 @@
 
 use crate::cl::params::{CACHE_BLK_SIZE, FT_SIZE};
 use crate::cl::types::{
-    FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
+    FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp, MMUFence,
     ICacheToFetchResp, ITLBReq, ITLBResp, FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE,
     FLUSH_INVALIDATE_BY_VA, ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
@@ -36,6 +36,8 @@ pub const FLUSH_IDLE: u8 = 0;
 pub const FLUSH_TRANSLATE: u8 = 1;
 pub const FLUSH_APPLY: u8 = 2;
 pub const FLUSH_DONE: u8 = 3;
+const FLUSH_FENCE_ISSUE: u8 = 4;
+const FLUSH_FENCE_WAIT: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct WaiterEntry {
@@ -379,6 +381,8 @@ pub struct ICacheV2CL<
     pub mem_req: Caller<ICacheMemReq, ()>,
     #[caller]
     pub flush_ack: Caller<ICacheFlushAck, ()>,
+    #[caller]
+    pub mmu_fence: Caller<MMUFence, ()>,
 }
 
 impl<
@@ -791,8 +795,7 @@ impl<
                 flush_ctx = freq;
                 flush_req_sent = false;
                 if freq.flush_type == FLUSH_INVALIDATE_ALL {
-                    flush_apply_all = true;
-                    flush_stage = FLUSH_DONE;
+                    flush_stage = FLUSH_APPLY;
                 } else if freq.flush_type == FLUSH_INVALIDATE_BY_VA {
                     flush_page = freq.vaddr;
                     flush_stage = FLUSH_TRANSLATE;
@@ -812,8 +815,28 @@ impl<
                 ));
                 flush_req_sent = true;
             }
+        } else if self.state_flush_stage == FLUSH_FENCE_ISSUE {
+            let Some(fence) = self.state_flush_ctx.fence else {
+                panic!("ICache fence issue without a fence payload");
+            };
+            if self.mmu_fence.try_call(fence).is_some() {
+                flush_stage = FLUSH_FENCE_WAIT;
+            }
+        } else if self.state_flush_stage == FLUSH_FENCE_WAIT {
+            // The MMU fence port cannot accept another fence until the
+            // accepted walk drain and TLB sweep have both committed.
+            if self.mmu_fence.rdy() {
+                flush_stage = FLUSH_DONE;
+            }
         } else if self.state_flush_stage == FLUSH_APPLY {
-            if self.state_flush_type == FLUSH_INVALIDATE_BY_VA {
+            if self.state_flush_type == FLUSH_INVALIDATE_ALL {
+                flush_apply_all = true;
+                flush_stage = if self.state_flush_ctx.fence.is_some() {
+                    FLUSH_FENCE_ISSUE
+                } else {
+                    FLUSH_DONE
+                };
+            } else if self.state_flush_type == FLUSH_INVALIDATE_BY_VA {
                 let index = pure::extract_index(self.state_flush_vaddr, block_offset_bits, NUM_SETS);
                 flush_inv = Some(FlushInvOp {
                     is_range: false,

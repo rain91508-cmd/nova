@@ -1,7 +1,7 @@
 //! Block-level integration tests for BPredUnitV2CL wired to real GshareV2CL,
 //! RAS, and SimpleIndirectPredictor: ANB row allocation, call->RAS push &
-//! return->RAS pop target resolution, corrective squash training + BTB install
-//! + younger-row truncation, commit-time batch release, seed invariance, reset,
+//! return->RAS pop target resolution, resolve-driven training and BTB install,
+//! corrective truncation, commit-time release, seed invariance, reset,
 //! and FST trace.
 
 use nova::cl::bpred_unit_v2::BPredUnitV2CL;
@@ -10,7 +10,7 @@ use nova::cl::indirect_pred::SimpleIndirectPredictor;
 use nova::cl::ras::RAS;
 use nova::cl::types::{
     BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp, BPUUpdateReq, BTBFlushReq,
-    BTBUpdateReqV2, BTBWindowRecord, BranchType, BPU_PREDICT_FT_REQ_EMPTY,
+    BTBUpdateReqV2, BTBWindowRecord, BranchResolve, BranchType, BPU_PREDICT_FT_REQ_EMPTY,
     BPU_PREDICT_FT_RESP_EMPTY, BTB_UPDATE_EMPTY, SQUASH_TYPE_CORRECTIVE,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -124,6 +124,7 @@ struct Harness {
     pred_in: Caller<BPUPredictFTReq, ()>,
     upd_in: Caller<BPUUpdateReq, ()>,
     sq_in: Caller<BPUSquashReq, ()>,
+    resolve_in: Caller<BranchResolve, ()>,
 }
 
 impl Harness {
@@ -169,13 +170,16 @@ impl Harness {
         let mut pred_in = Caller::unbound();
         let mut upd_in = Caller::unbound();
         let mut sq_in = Caller::unbound();
+        let mut resolve_in = Caller::unbound();
         bind(&mut pred_in, &bpu, BpuDUT::predict_ft_ref());
         bind(&mut upd_in, &bpu, BpuDUT::update_ref());
         bind(&mut sq_in, &bpu, BpuDUT::squash_ref());
+        bind(&mut resolve_in, &bpu, BpuDUT::resolve_ref(0));
 
         sim.declare_external(&pred_in);
         sim.declare_external(&upd_in);
         sim.declare_external(&sq_in);
+        sim.declare_external(&resolve_in);
         sim.elaborate().expect("elaborate BPredUnitV2CL + GshareV2 + RAS + IPred");
 
         Harness {
@@ -187,6 +191,7 @@ impl Harness {
             pred_in,
             upd_in,
             sq_in,
+            resolve_in,
         }
     }
 }
@@ -248,7 +253,7 @@ fn test_bpu_v2_call_ras_push_ret_pop_corrective_squash_and_commit() {
     assert_eq!(h.bpu.borrow().state_count[0], 2);
 
     // 3. Corrective squash anchored at bb0 (taken direct cond branch at 0x1000 -> 0x3000):
-    //    frees younger row bb1, installs into BTB!
+    //    frees younger row bb1. The execution resolve supplies the install.
     h.sim.tick_with(|| {
         sq.call(BPUSquashReq {
             valid: true,
@@ -259,7 +264,6 @@ fn test_bpu_v2_call_ras_push_ret_pop_corrective_squash_and_commit() {
             target: 0x3000,
             taken: true,
             br_type: BranchType::DirectCond,
-            is_call: false,
             is_uncond: false,
             inst_size: 1,
         })
@@ -268,11 +272,29 @@ fn test_bpu_v2_call_ras_push_ret_pop_corrective_squash_and_commit() {
     assert_eq!(h.sq_sink.borrow().len, 1);
     assert!(h.sq_sink.borrow().items[0].valid);
     assert_eq!(h.bpu.borrow().state_count[0], 1); // bb1 truncated!
+    assert_eq!(h.btb_up.borrow().len, 0);
+    let resolve = h.resolve_in.clone();
+    h.sim.tick_with(|| {
+        resolve.call(BranchResolve {
+            tid: 0,
+            rob_idx: 8,
+            alloc_no: 8,
+            bb_idx: bb0,
+            pc: 0x1000,
+            inst_size: 1,
+            taken: true,
+            target: 0x3000,
+            branch_type: BranchType::DirectCond,
+            is_uncond: false,
+            mispredict: true,
+        });
+    });
+    h.sim.tick();
     assert_eq!(h.btb_up.borrow().len, 1);
     assert_eq!(h.btb_up.borrow().items[0].key, 0x1002); // last2byte_key(0x1000, 32-bit)
     assert_eq!(h.btb_up.borrow().items[0].target, 0x3000);
 
-    // 4. Commit-time release of bb0 -> history arena empties cleanly.
+    // 4. A commit naming the oldest row leaves that row live.
     h.sim.tick_with(|| {
         upd.call(BPUUpdateReq {
             valid: true,
@@ -281,8 +303,24 @@ fn test_bpu_v2_call_ras_push_ret_pop_corrective_squash_and_commit() {
         })
     });
     h.sim.tick();
-    assert_eq!(h.bpu.borrow().state_count[0], 0);
-    assert_eq!(h.bpu.borrow().state_total_used, 0);
+    assert!(h.bpu.borrow().is_reachable(0, bb0));
+
+    // 5. Allocation after squash makes a new row. The next commit frees
+    // the old row, keeping the newly committed row live.
+    h.sim.tick_with(|| pred.call(r0));
+    h.sim.tick();
+    let next_row = h.pred_sink.borrow().items[2].bb_idx;
+    assert_ne!(next_row, bb0);
+    h.sim.tick_with(|| {
+        upd.call(BPUUpdateReq {
+            valid: true,
+            bb_idx: Some(next_row),
+            tid: 0,
+        })
+    });
+    h.sim.tick();
+    assert!(!h.bpu.borrow().is_reachable(0, bb0));
+    assert!(h.bpu.borrow().is_reachable(0, next_row));
 
     // Reset + FST trace smoke.
     let path = std::env::temp_dir().join("nova_bpu_v2_trace.fst");

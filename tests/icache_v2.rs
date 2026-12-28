@@ -1,6 +1,7 @@
 //! Block-level tests for ICacheV2CL (VIPT instruction cache),
 //! converted from `o3-block-tests/ICacheV2/test_icache_v2_cl.py`.
 
+use nova::cl::types::{MMUFence, MMUFenceScope, MMU_FENCE_SFENCE_VMA};
 use nova::cl::icache_v2::{pure as ic_pure, ICacheV2CL, FLUSH_TXN_ID};
 use nova::cl::types::{
     FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
@@ -10,7 +11,7 @@ use nova::cl::types::{
     ICACHE_FLUSH_REQ_EMPTY, ICACHE_MEM_REQ_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_PERM_FULL,
     ITLB_REQ_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, Pending, PendingBatch, Sim};
 
 // ---- Test helpers & mock partners ----
 
@@ -138,6 +139,34 @@ impl ITLBReqSink {
     }
 }
 
+#[cl_component]
+struct FenceReceiver {
+    #[state(default = None)]
+    accepted: Option<MMUFence>,
+    #[state(default = 0)]
+    busy: u8,
+    #[pending]
+    pending: Pending<MMUFence>,
+}
+
+#[cl_impl]
+impl FenceReceiver {
+    #[callee(rdy = self.busy == 0)]
+    fn fence(&mut self, req: MMUFence) {
+        self.pending.set(req);
+    }
+
+    #[commit]
+    fn commit(&mut self) {
+        if let Some(req) = self.pending.try_consume() {
+            self.accepted = Some(req);
+            self.busy = 4;
+        } else if self.busy > 0 {
+            self.busy -= 1;
+        }
+    }
+}
+
 fn distinct_line() -> Bits<512> {
     // Upper 32 bytes != lower 32 bytes.
     let lo = Bits::<512>::from_u128(0x0123_4567_89AB_CDEF_1111_2222_3333_4444);
@@ -161,6 +190,7 @@ struct Harness {
     mem_sink: CompHandle<MemReqSink>,
     flush_sink: CompHandle<FlushAckSink>,
     itlb_sink: CompHandle<ITLBReqSink>,
+    fence_receiver: CompHandle<FenceReceiver>,
     fetch_in: Caller<FetchToICacheReq, ()>,
     mem_in: Caller<ICacheMemResp, ()>,
     itlb_in: Caller<ITLBResp, ()>,
@@ -184,12 +214,14 @@ impl Harness {
         let mem_sink = sim.add_named("mem_sink", MemReqSink::construct());
         let flush_sink = sim.add_named("flush_sink", FlushAckSink::construct());
         let itlb_sink = sim.add_named("itlb_sink", ITLBReqSink::construct());
+        let fence_receiver = sim.add_named("fence_receiver", FenceReceiver::cl_new());
 
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.icache_to_fetch, &fetch_sink, FetchRespSink::recv_ref());
             bind(&mut d.mem_req, &mem_sink, MemReqSink::recv_ref());
             bind(&mut d.flush_ack, &flush_sink, FlushAckSink::recv_ref());
+            bind(&mut d.mmu_fence, &fence_receiver, FenceReceiver::fence_ref());
             bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
         }
 
@@ -215,6 +247,7 @@ impl Harness {
             mem_sink,
             flush_sink,
             itlb_sink,
+            fence_receiver,
             fetch_in,
             mem_in,
             itlb_in,
@@ -377,12 +410,18 @@ fn test_1_hit_upper_and_lower_windows() {
     assert!(h.all_fetch_resps().is_empty()); // not before translation!
     let r1 = h.await_resp(1);
     assert_eq!(r1.fault, ICACHE_FAULT_NONE);
-    assert_eq!(r1.data, ic_pure::extract_window(line, 0x1020, 32, 64));
+    assert_eq!(
+        r1.data,
+        Bits::<512>::from_u128(0xFEDC_BA98_7654_3210_AAAA_BBBB_CCCC_DDDD)
+    );
     assert_ne!(r1.data, line);
 
     h.inject_fetch(mk_fetch(2, 0x1000, 32));
     let r2 = h.await_resp(2);
-    assert_eq!(r2.data, ic_pure::extract_window(line, 0x1000, 32, 64));
+    assert_eq!(
+        r2.data,
+        Bits::<512>::from_u128(0x0123_4567_89AB_CDEF_1111_2222_3333_4444)
+    );
     assert_ne!(r1.data, r2.data);
 }
 
@@ -407,8 +446,14 @@ fn test_2_3_miss_phys_tag_synonym_and_coalescing() {
     h.inject_mem_resp(0, line, false);
     let r1 = h.await_resp(1);
     let r2 = h.await_resp(2);
-    assert_eq!(r1.data, ic_pure::extract_window(line, 0x1000, 32, 64));
-    assert_eq!(r2.data, ic_pure::extract_window(line, 0x9020, 32, 64));
+    assert_eq!(
+        r1.data,
+        Bits::<512>::from_u128(0x0123_4567_89AB_CDEF_1111_2222_3333_4444)
+    );
+    assert_eq!(
+        r2.data,
+        Bits::<512>::from_u128(0xFEDC_BA98_7654_3210_AAAA_BBBB_CCCC_DDDD)
+    );
     assert_ne!(r1.data, r2.data);
 
     // Synonym VA 0x9000 (-> PA 0x5000) hits the filled line with 0 new mem reqs!
@@ -632,4 +677,36 @@ fn test_10_11_13_backpressure_plru_reserved_id_seed_and_trace() {
     let bytes = std::fs::read(&path).expect("fst readable");
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
+}
+
+
+#[test]
+fn flush_ack_waits_for_the_named_fence_to_finish() {
+    let mut h = Harness::new(Some(12));
+    let fence = MMUFence {
+        form: MMU_FENCE_SFENCE_VMA,
+        scope: MMUFenceScope { addr: Some(0x5000), asid: Some(7), vmid: None },
+    };
+    let mut flush = ICACHE_FLUSH_REQ_EMPTY;
+    flush.valid = true;
+    flush.fence = Some(fence);
+    let request = h.flush_in.clone();
+    h.sim.tick_with(|| request.call(flush));
+
+    for _ in 0..8 {
+        if h.fence_receiver.borrow().accepted.is_some() {
+            break;
+        }
+        h.sim.tick();
+    }
+    assert_eq!(h.fence_receiver.borrow().accepted, Some(fence));
+    for _ in 0..4 {
+        assert!(h.all_flush_acks().is_empty());
+        h.sim.tick();
+    }
+    for _ in 0..4 {
+        h.sim.tick();
+    }
+    assert_eq!(h.all_flush_acks().len(), 1);
+    assert!(h.all_flush_acks()[0].flush_ack);
 }

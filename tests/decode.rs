@@ -78,7 +78,7 @@ impl SquashSink {
 
 #[cl_component]
 struct BpuCorrSink {
-    #[state(default = [DecodeBPUCorrectionReq { squash: false, branch_mispredict: false, branch_taken: false, tid: 0, bb_idx: None, next_pc: 0, pc: 0, branch_type: BranchType::NoBranch, is_call: false, is_uncond: false, inst_size: 1 }; 8])]
+    #[state(default = [DecodeBPUCorrectionReq { squash: false, branch_mispredict: false, branch_taken: false, tid: 0, bb_idx: None, next_pc: 0, pc: 0, branch_type: BranchType::NoBranch, is_uncond: false, inst_size: 1 }; 8])]
     pub items: [DecodeBPUCorrectionReq; 8],
     #[state(default = 0)]
     pub len: usize,
@@ -306,7 +306,7 @@ fn test_early_mispredict_case1_case2_and_continuity_squash() {
     assert_eq!(h.bpu.borrow().len, 1);
     assert!(h.bpu.borrow().items[0].branch_mispredict);
     assert!(h.bpu.borrow().items[0].branch_taken);
-    assert!(h.bpu.borrow().items[0].is_call);
+    assert_eq!(h.bpu.borrow().items[0].branch_type, BranchType::CallDirect);
     assert_eq!(h.ren.borrow().items[0].size, 1); // branch itself forwarded, younger dropped
     assert_eq!(h.ren.borrow().items[0].insts[0].op_class, OPCLASS_DIRECT_BRANCH);
     assert_eq!(h.dut.borrow().state_status[0], DECODE_SQUASHING);

@@ -20,7 +20,7 @@
 //! - Serialize-after (`fence.i` / CSR / `sfence.vma`): Phase 1 retires the
 //!   serializing instruction and enters `SquashAfterPending`; Phase 2 flushes
 //!   younger instructions, raises `serialize_after_squash` + `fetch_icache_flush`
-//!   (Q12) + `mmu_fence`.
+//!   with the fence scope carried through Fetch to ICache.
 //! - ADR-0057 §4 per-source IEW squash slots (`ic_squash_branch` vs.
 //!   `ic_squash_lsq`): older wins, recovers static metadata via `rob_find`,
 //!   initiates `rob_squash`, acks `lsq_violation_ack` on LSQ squash, and emits
@@ -28,7 +28,7 @@
 
 use crate::cl::params::{ALLOC_WIDTH, COMMIT_WIDTH, MAX_THREADS};
 use crate::cl::types::{
-    CommitFreeListReq, CommitOutputBus, CommitRenameMapReq, CommitRenameMapResp, IEWToCommitReq,
+    BranchResolve, CommitFreeListReq, CommitOutputBus, CommitRenameMapReq, CommitRenameMapResp, IEWToCommitReq,
     LQCommitLoadsReq, MMUFence, MMUFenceScope, PhysRegId, ROBFindReq, ROBFindResp, ROBReadHeadReq,
     ROBReadHeadResp, ROBRetireReq, ROBRetireResp, ROBSquashReq, ROBSquashResp,
     RenameCommitFIPWriteReq, RenameCommitFIPWriteResp, SQCommitStoresReq, TrapUpdateSet,
@@ -94,6 +94,8 @@ pub mod pure {
 
     pub fn empty_output_bus<const NT: usize>() -> CommitOutputBus<NT> {
         CommitOutputBus {
+            train_presentation: [None; crate::cl::params::ISSUE_WIDTH_BRANCH],
+            train_companion: [None; NT],
             bac_commit: [BACCommitInfo {
                 squash: false,
                 pc: 0,
@@ -102,14 +104,16 @@ pub mod pure {
                 branch_taken: false,
                 misp_branch_type: BranchType::NoBranch,
                 misp_is_uncond: false,
-                misp_is_call: false,
                 misp_inst_size_bytes: 4,
                 bb_idx: None,
                 commit_bb_idx: None,
                 serialize_after_squash: false,
             }; NT],
             fetch_squash: [false; NT],
+            fetch_interrupt_pending: [false; NT],
+            fetch_trap_pending: [false; NT],
             fetch_icache_flush: [false; NT],
+            fetch_icache_fence: [None; NT],
             decode_squash: [false; NT],
             rename_squash: [false; NT],
             trap_squash: [false; NT],
@@ -449,8 +453,6 @@ pub struct CommitCL<
     #[caller]
     pub csr_fp_dirty: Caller<usize, ()>,
     #[caller]
-    pub mmu_fence: Caller<MMUFence, ()>,
-    #[caller]
     pub lsq_commit_loads: Caller<LQCommitLoadsReq, ()>,
     #[caller]
     pub lsq_commit_stores: Caller<SQCommitStoresReq, ()>,
@@ -616,16 +618,14 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         boundary_prev: false,
                     });
                 }
-                if self.mmu_fence.rdy() {
-                    self.mmu_fence.call(MMUFence {
-                        form: MMU_FENCE_SFENCE_VMA,
-                        scope: MMUFenceScope {
-                            addr: None,
-                            asid: None,
-                            vmid: None,
-                        },
-                    });
-                }
+                out.fetch_icache_fence[tid] = Some(MMUFence {
+                    form: MMU_FENCE_SFENCE_VMA,
+                    scope: MMUFenceScope {
+                        addr: None,
+                        asid: None,
+                        vmid: None,
+                    },
+                });
                 pc[tid] = sq_pc[tid];
                 status[tid] = COMMIT_STATUS_ROB_SQUASHING;
                 active_sq_seq[tid] = sq_seq[tid];
@@ -1109,9 +1109,62 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 self.cmt_fl_req.call(fl_req);
             }
 
+            out.fetch_interrupt_pending[tid] = int_pending[tid];
+            out.fetch_trap_pending[tid] = status[tid] == COMMIT_STATUS_TRAP_PENDING;
             out.commit_pc[tid] = pc[tid];
             out.last_committed_seqnum[tid] = last_seq[tid];
             tid += 1;
+        }
+
+        if let Some(iew) = iew_opt {
+            let mut slot = 0;
+            while slot < crate::cl::params::ISSUE_WIDTH_BRANCH {
+                if let Some(event) = iew.branch_resolves[slot] {
+                    let tid = event.tid;
+                    let entry = self.rob_find.call(ROBFindReq {
+                        tid,
+                        seqnum: event.seqnum,
+                        rob_idx: event.rob_idx,
+                    });
+                    if entry.found && entry.inst.seqnum == event.seqnum && entry.inst.status != 2
+                        && !entry.inst.fault.fault_valid
+                        && (!out.rob_squashing[tid] || event.seqnum <= out.squash_seqnum[tid]
+                            || !out.fetch_squash[tid] && event.seqnum <= active_sq_seq[tid])
+                    {
+                        let inst = entry.inst;
+                        let kind = pure::branch_type_from_u8(inst.branch_type);
+                        let squash = out.bac_commit[tid].squash;
+                        if kind != crate::cl::types::BranchType::NoBranch
+                            && (!squash || inst.alloc_no <= out.squash_alloc_no[tid])
+                        {
+                            let Some(row) = inst.bb_idx else {
+                                panic!("Commit branch resolve has no row anchor");
+                            };
+                            let resolve = BranchResolve {
+                                tid,
+                                rob_idx: event.rob_idx,
+                                alloc_no: inst.alloc_no,
+                                bb_idx: row as usize,
+                                pc: inst.pc,
+                                inst_size: (inst.inst_size == 4) as u8,
+                                taken: event.taken,
+                                target: event.target,
+                                branch_type: kind,
+                                is_uncond: inst.is_uncond,
+                                mispredict: event.mispredict,
+                            };
+                            if squash && out.bac_commit[tid].mispredict
+                                && inst.alloc_no == out.squash_alloc_no[tid]
+                            {
+                                out.train_companion[tid] = Some(resolve);
+                            } else {
+                                out.train_presentation[slot] = Some(resolve);
+                            }
+                        }
+                    }
+                }
+                slot += 1;
+            }
         }
 
         if self.commit_out.rdy() {

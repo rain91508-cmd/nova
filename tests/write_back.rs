@@ -168,7 +168,7 @@ struct ControlSink {
     pub mispredicts: [WBMispredictEvent; 16],
     #[state(default = 0)]
     pub resolve_count: usize,
-    #[state(default = [WBResolveEvent { tid: 0, rob_idx: 0, taken: false, target: 0, mispredict: false }; 16])]
+    #[state(default = [WBResolveEvent { seqnum: 0, tid: 0, rob_idx: 0, taken: false, target: 0, mispredict: false }; 16])]
     pub resolves: [WBResolveEvent; 16],
     #[state(default = 0)]
     pub fault_count: usize,

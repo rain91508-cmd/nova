@@ -29,7 +29,7 @@ use crate::cl::iq::{self, BranchCluster, FloatCluster, IntCluster, MemCluster, V
 use crate::cl::lsq_v2::core_adapter::{LsqV2Core, LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::params::{
     CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM, CLUSTER_VECTOR, MAX_DEST_REGS,
-    MAX_THREADS, MAX_WIDTH, NUM_CLUSTERS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
+    ISSUE_WIDTH_BRANCH, MAX_THREADS, MAX_WIDTH, NUM_CLUSTERS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
     WRITE_PORTS_FFLAGS,
 };
 use crate::cl::phys_reg_file::PhysRegFile;
@@ -52,6 +52,7 @@ use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, PendingB
 
 #[ratchet::cl_pure]
 pub mod pure {
+    use crate::cl::params::ISSUE_WIDTH_BRANCH;
     use crate::cl::types::{
         DispatchBackwardContrib, IEWBackwardContrib, IEWToCommitReq, IQBackwardContrib,
         IEW_CMT_BRANCH_SQ_EMPTY, IEW_CMT_LSQ_SQ_EMPTY,
@@ -59,6 +60,7 @@ pub mod pure {
 
     pub fn empty_iew_to_commit<const NT: usize>() -> IEWToCommitReq<NT> {
         IEWToCommitReq {
+            branch_resolves: [None; ISSUE_WIDTH_BRANCH],
             ic_squash_branch: [IEW_CMT_BRANCH_SQ_EMPTY; NT],
             ic_squash_lsq: [IEW_CMT_LSQ_SQ_EMPTY; NT],
         }
@@ -104,7 +106,9 @@ pub struct IEWBridgeCL<const NT: usize = MAX_THREADS> {
     #[pending]
     pending_lsq_viol: PendingBatch<IEWCommitLsqSquash, 4>,
     #[pending]
-    pending_resolve: PendingBatch<WBResolveEvent, 4>,
+    pending_resolve: PendingBatch<WBResolveEvent, { ISSUE_WIDTH_BRANCH }>,
+    #[state(default = [None; ISSUE_WIDTH_BRANCH])]
+    state_branch_resolves: [Option<WBResolveEvent>; ISSUE_WIDTH_BRANCH],
     #[pending]
     pending_disp_bc: Pending<DispatchBackwardContrib<NT>>,
     #[pending]
@@ -256,8 +260,9 @@ impl<const NT: usize> IEWBridgeCL<NT> {
             }
             t += 1;
         }
-        if any_slot && self.iew_to_commit.rdy() {
+        if (any_slot || self.state_branch_resolves[0].is_some()) && self.iew_to_commit.rdy() {
             let mut req = pure::empty_iew_to_commit::<NT>();
+            req.branch_resolves = self.state_branch_resolves;
             req.ic_squash_branch = self.state_slot_branch;
             req.ic_squash_lsq = self.state_slot_lsq;
             self.iew_to_commit.call(req);
@@ -311,7 +316,12 @@ impl<const NT: usize> IEWBridgeCL<NT> {
                 }
             }
         }
-        for _ in self.pending_resolve.drain() {}
+        self.state_branch_resolves = [None; ISSUE_WIDTH_BRANCH];
+        let mut slot = 0;
+        for resolve in self.pending_resolve.drain() {
+            self.state_branch_resolves[slot] = Some(resolve);
+            slot += 1;
+        }
 
         self.state_disp_bc_valid = false;
         if let Some(d) = self.pending_disp_bc.try_consume() {

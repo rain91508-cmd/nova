@@ -143,6 +143,7 @@ fn mk_req(start_pc: u64, end_pc: u64, bb_idx: Option<usize>) -> FTQInsertReq {
         start_pc,
         end_pc,
         pred_target: 0,
+        pred_target_valid: false,
         is_branch: false,
         term_kind: TermKind::NoTerminal,
         term_slot: None,

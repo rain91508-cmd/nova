@@ -7,7 +7,7 @@ use nova::cl::bac_v2::BACV2;
 use nova::cl::frontend::FrontendBridgeCL;
 use nova::cl::o3_core::O3Core;
 use nova::cl::types::{
-    FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadToDCacheReq, MMUFence,
+    FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadToDCacheReq,
     StoreToDCacheReq, TranslateReq, WBFaultEvent, FETCH_TO_ICACHE_REQ_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, REG_CLASS_INT,
 };
@@ -23,8 +23,6 @@ struct MemBoundarySink {
     pub q_ic: PendingBatch<FetchToICacheReq, 16>,
     #[pending]
     pub q_fl: PendingBatch<ICacheFlushReq, 16>,
-    #[pending]
-    pub q_mf: PendingBatch<MMUFence, 16>,
     #[pending]
     pub q_mmu: PendingBatch<TranslateReq, 16>,
     #[pending]
@@ -48,10 +46,6 @@ impl MemBoundarySink {
     #[callee]
     pub fn ic_flush(&mut self, r: ICacheFlushReq) {
         self.q_fl.push(r);
-    }
-    #[callee]
-    pub fn mmu_fence(&mut self, r: MMUFence) {
-        self.q_mf.push(r);
     }
     #[callee]
     pub fn mmu_req(&mut self, r: TranslateReq) {
@@ -78,7 +72,6 @@ impl MemBoundarySink {
             self.ic_reqs += 1;
         }
         for _ in self.q_fl.drain() {}
-        for _ in self.q_mf.drain() {}
         for _ in self.q_mmu.drain() {}
         for _ in self.q_ld.drain() {}
         for _ in self.q_st.drain() {}
@@ -112,11 +105,6 @@ fn test_o3_core_35_component_elaborate_execute_retire_reset_and_fst() {
                 bind(&mut f.icache_req, &sink, MemBoundarySink::ic_req_ref());
                 bind(&mut f.icache_flush, &sink, MemBoundarySink::ic_flush_ref());
             }
-            bind(
-                &mut core.control.commit.borrow_mut().mmu_fence,
-                &sink,
-                MemBoundarySink::mmu_fence_ref(),
-            );
             bind(
                 &mut core.iew.lsq.borrow_mut().translate_req,
                 &sink,

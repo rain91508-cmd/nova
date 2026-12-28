@@ -2,58 +2,67 @@
 //! from `bac_v2_cl.py` (`BAC_CL_v2_Block_Spec.md`, ADR-0047 / ADR-0051 /
 //! ADR-0052).
 //!
-//! Architecture & invariants:
-//! - Per-thread 2-bit FSM (`BAC_STATUS_IDLE`, `BAC_STATUS_RUNNING`,
-//!   `BAC_STATUS_SQUASHING`, `BAC_STATUS_FTQ_FULL`), `state_bac_pc`, and
-//!   `state_inflight` window descriptor.
-//! - §3.2 Squash priority chain:
-//!   * Retry any back-pressured `state_pending_squash[tid]` (R9: squashes are
-//!     never dropped on `!bpu_squash.rdy()`).
-//!   * Commit-time BPU release (`bpu_update`) when `commit_bb_idx` is `Some`.
-//!   * Priority 1 Commit squash (corrective if `mispredict`, else bulk;
-//!     C-02: supersedes any un-issued Decode squash; pulses `btb_flush` when
-//!     `serialize_after_squash` is set).
-//!   * Priority 3a Decode squash (corrective if `dec_bpu_branch_mispredict`,
-//!     else bulk with anchor cascade: `dec_bpu_bb_idx` -> `ftq_bb_idx_covering`).
-//!   * `Squashing` -> `Running` transition once pending squash slot is empty.
-//! - §3.3 Combined-FT generation (order normative):
-//!   * Entry test (`!ftq_is_full`), BTB window read (`btb_window_req`),
-//!     start-PC filter (`wbase + 2 * offset >= start_pc`), `bpu_predict_ft`.
-//!   * Registered response intake (`predict_resp_in`, no `vis = bypass` to break
-//!     the `BACV2 <-> BPredUnitV2CL` §5 cycle) -> `FTQInsertReq` (`end_pc =
-//!     wbase + 2 * (term_offset + 1)` on taken terminal, `wbase + FT_SIZE` on
-//!     fall-through) -> advance `bac_pc` -> `FTQFull` check.
+//! The first action arbitrates redirects and presents one eligible window.
+//! The predictor answers in-cycle. The second action pairs that answer
+//! with the window and enqueues the FT. Only the clock edge advances PC
+//! and exposes the FTQ entry to Fetch.
 
-use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::types::{
     BACBackwardCtrlBus, BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp,
-    BPUUpdateReq, BTBFlushReq, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType, FTQInsertReq,
-    TermKind, BAC_STATUS_FTQ_FULL, BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING,
-    BPU_PREDICT_FT_RESP_EMPTY, BTB_WINDOW_REC_EMPTY, SQUASH_TYPE_BULK, SQUASH_TYPE_CORRECTIVE,
+    BPUUpdateReq, BTBFlushReq, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchResolve,
+    BranchTrainWork, BranchType, FTQInsertReq, FetchResteerReq, TermKind, BAC_STATUS_FTQ_FULL,
+    BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING, SQUASH_TYPE_BULK,
+    SQUASH_TYPE_CORRECTIVE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
 
 const SQ_SRC_COMMIT: u8 = 0;
 const SQ_SRC_DECODE: u8 = 1;
+const SQ_SRC_FETCH: u8 = 2;
+const TRAIN_DEPTH: usize = 2 * crate::cl::params::ISSUE_WIDTH_BRANCH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
-pub struct BACInflightWindow {
-    pub valid: bool,
-    pub start_pc: u64,
-    pub window_base: u64,
-    pub count: usize,
-    pub records: [BTBWindowRecord; FT_SIZE_SLOTS],
-    pub slots_valid: u16,
+struct BufferedTrain {
+    resolve: BranchResolve,
+    evictable: bool,
 }
 
-pub const BAC_INFLIGHT_EMPTY: BACInflightWindow = BACInflightWindow {
-    valid: false,
-    start_pc: 0,
-    window_base: 0,
-    count: 0,
-    records: [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
-    slots_valid: 0,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct TrainingCensus {
+    presented: u64,
+    filtered: u64,
+    drop_oldest: u64,
+    drop_arrival: u64,
+    stale: u64,
+    delivered: u64,
+}
+
+const TRAINING_CENSUS_EMPTY: TrainingCensus = TrainingCensus {
+    presented: 0,
+    filtered: 0,
+    drop_oldest: 0,
+    drop_arrival: 0,
+    stale: 0,
+    delivered: 0,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct BACWindow {
+    tid: usize,
+    start_pc: u64,
+    window_base: u64,
+    count: usize,
+    records: [BTBWindowRecord; FT_SIZE_SLOTS],
+    slots_valid: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct BACInsertDelta {
+    tid: usize,
+    next_pc: u64,
+    full: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PendingSquashSlot {
@@ -61,6 +70,7 @@ pub struct PendingSquashSlot {
     pub source: u8,
     pub req: BPUSquashReq,
     pub redirect_pc: u64,
+    pub alloc_no: Option<i64>,
 }
 
 pub const PENDING_SQUASH_EMPTY: PendingSquashSlot = PendingSquashSlot {
@@ -75,30 +85,48 @@ pub const PENDING_SQUASH_EMPTY: PendingSquashSlot = PendingSquashSlot {
         target: 0,
         taken: false,
         br_type: BranchType::NoBranch,
-        is_call: false,
         is_uncond: false,
         inst_size: 1,
     },
     redirect_pc: 0,
+    alloc_no: None,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct BACStepDelta<const NT: usize> {
     bac_pc: [u64; NT],
     status: [u8; NT],
-    inflight: [BACInflightWindow; NT],
+    suppress_start: [bool; NT],
     pending_squash: [PendingSquashSlot; NT],
-    pred_resp_valid: bool,
-    pred_resp: BPUPredictFTResp,
-    perf_fts_inserted: u64,
-    perf_hist_full_rejects: u64,
+    train_buffer: [[Option<BufferedTrain>; TRAIN_DEPTH]; NT],
+    train_companion: [Option<BranchResolve>; NT],
+    companion_ready: [bool; NT],
+    train_census: TrainingCensus,
     perf_squashes: u64,
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
+    use super::{BufferedTrain, TRAIN_DEPTH};
     use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
     use crate::cl::types::{BTBWindowRecord, BTBWindowResp, BTB_WINDOW_REC_EMPTY};
+
+    pub(super) fn remove_train(
+        mut buffer: [Option<BufferedTrain>; TRAIN_DEPTH],
+        index: usize,
+    ) -> [Option<BufferedTrain>; TRAIN_DEPTH] {
+        let mut i = index;
+        while i.wrapping_add(1) < TRAIN_DEPTH {
+            buffer[i] = buffer[i.wrapping_add(1)];
+            i += 1;
+        }
+        buffer[TRAIN_DEPTH - 1] = None;
+        buffer
+    }
+
+    pub fn row_released(mask: [u64; 4], row: usize) -> bool {
+        row < 256 && mask[row / 64].wrapping_shr((row % 64) as u32) & 1 != 0
+    }
 
     pub fn align_down_ft(pc: u64) -> u64 {
         let mask = (FT_SIZE as u64).wrapping_sub(1);
@@ -113,21 +141,23 @@ pub mod pure {
         }
     }
 
-    /// Filter BTB window records to `wbase + 2 * offset >= start_pc` and compute `slots_valid`.
+    /// Filter BTB keys below the first usable granule, excluding the replay key if requested.
     pub fn filter_window(
         win: &BTBWindowResp<FT_SIZE_SLOTS>,
         wbase: u64,
         start_pc: u64,
+        suppress_start: bool,
     ) -> ([BTBWindowRecord; FT_SIZE_SLOTS], usize, u16) {
         let mut recs = [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS];
         let mut n = 0usize;
         let mut slots_valid = 0u16;
+        let first_slot = (start_pc.wrapping_sub(wbase).wrapping_shr(1) as usize)
+            .wrapping_add(suppress_start as usize);
         let mut i = 0;
         while i < FT_SIZE_SLOTS {
             if i < win.count {
                 let r = win.records[i];
-                let key = wbase.wrapping_add((r.offset as u64).wrapping_mul(2));
-                if r.valid && key >= start_pc {
+                if r.valid && (r.offset as usize) >= first_slot {
                     recs[n] = r;
                     n = n.wrapping_add(1);
                     if r.offset < 16 {
@@ -147,16 +177,18 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     pub state_bac_pc: [u64; NT],
     #[state(default = [BAC_STATUS_IDLE; NT])]
     pub state_status: [u8; NT],
-    #[state(default = [BAC_INFLIGHT_EMPTY; NT])]
-    pub state_inflight: [BACInflightWindow; NT],
+    #[state(default = [false; NT])]
+    state_suppress_start: [bool; NT],
     #[state(default = [PENDING_SQUASH_EMPTY; NT])]
     pub state_pending_squash: [PendingSquashSlot; NT],
-
-    // Registered BPU response intake (breaks BACV2 <-> BPredUnitV2CL §5 cycle).
-    #[state(default = false)]
-    state_pred_resp_valid: bool,
-    #[state(default = BPU_PREDICT_FT_RESP_EMPTY)]
-    state_pred_resp: BPUPredictFTResp,
+    #[state(default = [[None; TRAIN_DEPTH]; NT])]
+    state_train_buffer: [[Option<BufferedTrain>; TRAIN_DEPTH]; NT],
+    #[state(default = [None; NT])]
+    state_train_companion: [Option<BranchResolve>; NT],
+    #[state(default = [false; NT])]
+    state_companion_ready: [bool; NT],
+    #[state(default = TRAINING_CENSUS_EMPTY)]
+    state_train_census: TrainingCensus,
 
     // Perf counters.
     #[state(default = 0)]
@@ -170,13 +202,21 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     #[pending(vis = bypass)]
     pending_tick_req: Pending<BACBackwardCtrlBus<NT>>,
     #[pending(vis = bypass)]
-    pending_deactivate: Pending<usize>,
+    pending_fetch_resteer: Pending<FetchResteerReq>,
     #[pending(vis = bypass)]
     pending_set_pc: Pending<(usize, u64)>,
+    #[pending(vis = bypass)]
+    pending_clear_states: Pending<(usize, u64)>,
 
-    // Registered BPU responses (NO vis = bypass).
-    #[pending]
+    #[pending(vis = bypass)]
+    pending_window: Pending<BACWindow>,
+    #[pending(vis = bypass)]
     pending_pred_resp: Pending<BPUPredictFTResp>,
+
+    #[pending]
+    next_insert: Pending<BACInsertDelta>,
+    #[pending]
+    next_hist_full: Pending<()>,
     #[pending]
     pending_squash_resp: Pending<BPUSquashResp>,
 
@@ -188,11 +228,21 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     #[caller]
     pub btb_window_req: Caller<BTBWindowReq, BTBWindowResp<FT_SIZE_SLOTS>>,
     #[caller]
+    pub btb_clear_req: Caller<u64, ()>,
+    #[caller]
     pub bpu_predict_ft: Caller<BPUPredictFTReq, ()>,
     #[caller]
     pub bpu_update: Caller<BPUUpdateReq, ()>,
     #[caller]
     pub bpu_squash: Caller<BPUSquashReq, ()>,
+    #[caller]
+    pub bpu_is_reachable: Caller<(usize, usize), bool>,
+    #[caller]
+    pub bpu_resolve: Vec<Caller<BranchResolve, ()>>,
+    #[caller]
+    pub bpu_train_filter: Caller<BranchResolve, BranchTrainWork>,
+    #[caller]
+    pub bpu_released_rows: Caller<usize, [u64; 4]>,
     #[caller]
     pub bpu_btb_flush: Caller<BTBFlushReq, ()>,
     #[caller]
@@ -200,7 +250,11 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     #[caller]
     pub ftq_squash: Caller<usize, ()>,
     #[caller]
+    pub ftq_reset_state: Caller<usize, ()>,
+    #[caller]
     pub ftq_is_full: Caller<usize, bool>,
+    #[caller]
+    pub ftq_window_space: Caller<usize, bool>,
     #[caller]
     pub ftq_is_ready: Caller<usize, bool>,
     #[caller]
@@ -210,7 +264,9 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
 impl<const NT: usize> BACV2<NT> {
     pub fn construct() -> Self {
         assert!(NT >= 1);
-        Self::cl_new()
+        let mut bac = Self::cl_new();
+        bac.bpu_resolve = (0..NT).map(|_| Caller::unbound()).collect();
+        bac
     }
 }
 
@@ -221,18 +277,18 @@ impl<const NT: usize> BACV2<NT> {
         self.pending_tick_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_deactivate.valid(), vis = bypass)]
-    pub fn deactivate_thread(&mut self, tid: usize) {
-        self.pending_deactivate.set(tid);
-    }
-
     #[callee(rdy = !self.pending_set_pc.valid(), vis = bypass)]
     pub fn set_pc(&mut self, msg: (usize, u64)) {
         self.pending_set_pc.set(msg);
     }
 
-    /// Registered response from BPredUnitV2CL::predict_resp (breaks §5 cycle).
-    #[callee(rdy = !self.pending_pred_resp.valid())]
+    #[callee(vis = bypass)]
+    pub fn clear_states(&mut self, reset: (usize, u64)) {
+        assert!(reset.0 < NT, "BAC clear_states must name a thread");
+        self.pending_clear_states.set(reset);
+    }
+
+    #[callee(vis = bypass)]
     pub fn predict_resp_in(&mut self, resp: BPUPredictFTResp) {
         self.pending_pred_resp.set(resp);
     }
@@ -243,56 +299,177 @@ impl<const NT: usize> BACV2<NT> {
         self.pending_squash_resp.set(resp);
     }
 
+    #[callee(vis = bypass)]
+    pub fn fetch_resteer(&mut self, req: FetchResteerReq) {
+        self.pending_fetch_resteer.set(req);
+    }
+
     #[once]
     pub fn up_tick(&mut self) {
         let mut bac_pc = self.state_bac_pc;
         let mut status = self.state_status;
-        let mut inflight = self.state_inflight;
+        let mut suppress_start = self.state_suppress_start;
         let mut pend_sq = self.state_pending_squash;
-        let mut pred_resp_valid = self.state_pred_resp_valid;
-        let mut pred_resp = self.state_pred_resp;
-        let mut perf_fts = self.state_perf_fts_inserted;
-        let mut perf_rej = self.state_perf_hist_full_rejects;
+        let mut train_buffer = self.state_train_buffer;
+        let mut train_companion = self.state_train_companion;
+        let mut companion_ready = self.state_companion_ready;
+        let mut train_census = self.state_train_census;
         let mut perf_sq = self.state_perf_squashes;
 
-        if let Some((tid, pc)) = self.pending_set_pc.try_consume() {
+        let clear_states = self.pending_clear_states.try_consume();
+        let set_pc = self.pending_set_pc.try_consume();
+        for seed in [set_pc, clear_states] {
+            let Some((tid, pc)) = seed else {
+                continue;
+            };
             if tid < NT {
                 bac_pc[tid] = pc;
-            }
-        }
-        if let Some(tid) = self.pending_deactivate.try_consume() {
-            if tid < NT {
-                status[tid] = BAC_STATUS_IDLE;
-                inflight[tid] = BAC_INFLIGHT_EMPTY;
                 pend_sq[tid] = PENDING_SQUASH_EMPTY;
+                let mut slot = 0;
+                while slot < TRAIN_DEPTH {
+                    if train_buffer[tid][slot].is_some() {
+                        train_census.stale = train_census.stale.wrapping_add(1);
+                    }
+                    slot += 1;
+                }
+                if train_companion[tid].is_some() {
+                    train_census.stale = train_census.stale.wrapping_add(1);
+                }
+                train_buffer[tid] = [None; TRAIN_DEPTH];
+                train_companion[tid] = None;
+                companion_ready[tid] = false;
+                suppress_start[tid] = false;
             }
         }
 
         let tick_opt = self.pending_tick_req.try_consume();
+        if let Some(ref bus) = tick_opt {
+            for slot in bus.train_presentation {
+                if let Some(resolve) = slot {
+                    assert!(resolve.tid < NT, "BAC resolve has an invalid thread");
+                }
+            }
+        }
+        let fetch_resteer = self.pending_fetch_resteer.try_consume();
 
         let mut tid = 0;
         while tid < NT {
+            if let Some((cleared_tid, _)) = clear_states {
+                if cleared_tid == tid {
+                    status[tid] = BAC_STATUS_RUNNING;
+                    self.ftq_reset_state.call(tid);
+                    tid += 1;
+                    continue;
+                }
+            }
             let mut issued_sq = false;
             let mut squashed_now = false;
+            let mut issued_age = None;
 
             // 1. Retry any back-pressured squash slot (R9: never drop).
-            if pend_sq[tid].valid {
+            let retained = pend_sq[tid];
+            if retained.valid {
                 if self.bpu_squash.rdy() {
                     self.bpu_squash.call(pend_sq[tid].req);
                     pend_sq[tid] = PENDING_SQUASH_EMPTY;
                     issued_sq = true;
+                    issued_age = retained.alloc_no;
+                    if retained.source == SQ_SRC_COMMIT && train_companion[tid].is_some() {
+                        companion_ready[tid] = true;
+                    }
                     squashed_now = true;
                 }
             } else if status[tid] == BAC_STATUS_SQUASHING {
                 status[tid] = BAC_STATUS_RUNNING;
             }
 
+            let released = self.bpu_released_rows.call(tid);
+            let mut slot = 0;
+            while slot < TRAIN_DEPTH {
+                if let Some(item) = train_buffer[tid][slot] {
+                    if pure::row_released(released, item.resolve.bb_idx) {
+                        train_buffer[tid] = pure::remove_train(train_buffer[tid], slot);
+                        train_census.stale = train_census.stale.wrapping_add(1);
+                        continue;
+                    }
+                }
+                slot += 1;
+            }
+            let mut train_delivered = false;
+            if let Some(companion) = train_companion[tid] {
+                if pure::row_released(released, companion.bb_idx) {
+                    train_census.stale = train_census.stale.wrapping_add(1);
+                    train_companion[tid] = None;
+                    companion_ready[tid] = false;
+                } else if self.state_companion_ready[tid] && self.bpu_resolve[tid].try_call(companion).is_some() {
+                    train_delivered = true;
+                    train_census.delivered = train_census.delivered.wrapping_add(1);
+                    train_companion[tid] = None;
+                    companion_ready[tid] = false;
+                }
+            }
+            while let Some(item) = train_buffer[tid][0] {
+                if !self.bpu_is_reachable.call((tid, item.resolve.bb_idx)) {
+                    train_buffer[tid] = pure::remove_train(train_buffer[tid], 0);
+                    train_census.stale = train_census.stale.wrapping_add(1);
+                } else {
+                    if !train_delivered && self.bpu_resolve[tid].try_call(item.resolve).is_some() {
+                        train_buffer[tid] = pure::remove_train(train_buffer[tid], 0);
+                        train_census.delivered = train_census.delivered.wrapping_add(1);
+                    }
+                    break;
+                }
+            }
+
             // 2. Process backward-control bus (commit update, P1 commit squash, P3a decode squash).
             if let Some(ref tr) = tick_opt {
                 let ci = tr.commit[tid];
+                for slot in tr.train_presentation {
+                    if let Some(resolve) = slot {
+                        if resolve.tid != tid {
+                            continue;
+                        }
+                        assert!(self.bpu_is_reachable.call((tid, resolve.bb_idx)),
+                            "BAC resolve has no live row anchor");
+                        train_census.presented = train_census.presented.wrapping_add(1);
+                        let work = self.bpu_train_filter.call(resolve);
+                        if !work.counter && !work.install {
+                            train_census.filtered = train_census.filtered.wrapping_add(1);
+                            continue;
+                        }
+                        let mut count = 0;
+                        let mut victim = None;
+                        let mut victim_age = 0;
+                        while count < TRAIN_DEPTH {
+                            let Some(item) = train_buffer[tid][count] else {
+                                break;
+                            };
+                            if item.evictable && (victim.is_none() || item.resolve.alloc_no < victim_age) {
+                                victim = Some(count);
+                                victim_age = item.resolve.alloc_no;
+                            }
+                            count += 1;
+                        }
+                        if count == TRAIN_DEPTH {
+                            if let Some(index) = victim {
+                                train_buffer[tid] = pure::remove_train(train_buffer[tid], index);
+                                count -= 1;
+                                train_census.drop_oldest = train_census.drop_oldest.wrapping_add(1);
+                            } else {
+                                train_census.drop_arrival = train_census.drop_arrival.wrapping_add(1);
+                                continue;
+                            }
+                        }
+                        train_buffer[tid][count] = Some(BufferedTrain {
+                            resolve,
+                            evictable: work.counter && !work.install && !resolve.mispredict,
+                        });
+                    }
+                }
 
                 // Commit-time BPU release walk.
-                if ci.commit_bb_idx.is_some() && self.bpu_update.rdy() {
+                if ci.commit_bb_idx.is_some() {
+                    assert!(self.bpu_update.rdy(), "BAC commit update was refused");
                     self.bpu_update.call(BPUUpdateReq {
                         valid: true,
                         bb_idx: ci.commit_bb_idx,
@@ -301,16 +478,34 @@ impl<const NT: usize> BACV2<NT> {
                 }
 
                 // Priority 1: Commit squash (supersedes un-issued decode squash).
-                if ci.squash {
+                if ci.squash && (!retained.valid || retained.source > SQ_SRC_COMMIT) {
+                    if let Some(resolve) = tr.train_companion[tid] {
+                        assert!(resolve.tid == tid && self.bpu_is_reachable.call((tid, resolve.bb_idx)),
+                            "BAC companion has no live row anchor");
+                        train_census.presented = train_census.presented.wrapping_add(1);
+                        let work = self.bpu_train_filter.call(resolve);
+                        if work.counter || work.install {
+                            if train_companion[tid].is_some() {
+                                train_census.stale = train_census.stale.wrapping_add(1);
+                            }
+                            train_companion[tid] = Some(resolve);
+                            companion_ready[tid] = false;
+                        } else {
+                            train_census.filtered = train_census.filtered.wrapping_add(1);
+                        }
+                    }
                     let sq_type = if ci.mispredict {
                         SQUASH_TYPE_CORRECTIVE
                     } else {
                         SQUASH_TYPE_BULK
                     };
-                    let anchor = match ci.bb_idx {
-                        Some(b) => b,
-                        None => 0,
+                    let Some(anchor) = ci.bb_idx else {
+                        panic!("BAC Commit squash has no row anchor");
                     };
+                    assert!(
+                        self.bpu_is_reachable.call((tid, anchor)),
+                        "BAC Commit squash row anchor is unreachable"
+                    );
                     let req = BPUSquashReq {
                         valid: true,
                         squash_type: sq_type,
@@ -320,52 +515,54 @@ impl<const NT: usize> BACV2<NT> {
                         target: ci.pc,
                         taken: ci.branch_taken,
                         br_type: ci.misp_branch_type,
-                        is_call: ci.misp_is_call,
                         is_uncond: ci.misp_is_uncond,
                         inst_size: pure::size_bytes_to_enum(ci.misp_inst_size_bytes),
                     };
-                    if pend_sq[tid].valid && pend_sq[tid].source == SQ_SRC_DECODE {
+                    if pend_sq[tid].valid && pend_sq[tid].source > SQ_SRC_COMMIT {
                         pend_sq[tid] = PENDING_SQUASH_EMPTY;
                     }
                     if !issued_sq && !pend_sq[tid].valid && self.bpu_squash.rdy() {
                         self.bpu_squash.call(req);
                         issued_sq = true;
+                        issued_age = tr.squash_alloc_no[tid];
+                        companion_ready[tid] = train_companion[tid].is_some();
                     } else if !pend_sq[tid].valid {
                         pend_sq[tid] = PendingSquashSlot {
                             valid: true,
                             source: SQ_SRC_COMMIT,
                             req,
                             redirect_pc: ci.pc,
+                            alloc_no: tr.squash_alloc_no[tid],
                         };
                     }
                     if ci.serialize_after_squash && self.bpu_btb_flush.rdy() {
                         self.bpu_btb_flush.call(BTBFlushReq { valid: true });
                     }
-                    if self.ftq_squash.rdy() {
-                        self.ftq_squash.call(tid);
-                    }
+                    self.ftq_squash.call(tid);
                     bac_pc[tid] = ci.pc;
+                    suppress_start[tid] = false;
                     status[tid] = BAC_STATUS_SQUASHING;
-                    inflight[tid] = BAC_INFLIGHT_EMPTY;
-                    pred_resp_valid = false;
-                    pred_resp = BPU_PREDICT_FT_RESP_EMPTY;
                     perf_sq = perf_sq.wrapping_add(1);
                     squashed_now = true;
-                } else if tr.dec_bpu_squash && tr.dec_bpu_tid == tid && !issued_sq && !pend_sq[tid].valid {
+                } else if !ci.squash && tr.dec_bpu_squash && tr.dec_bpu_tid == tid
+                    && (!retained.valid || retained.source > SQ_SRC_DECODE)
+                {
                     // Priority 3a: Decode squash.
-                    let anchor = match tr.dec_bpu_bb_idx {
-                        Some(b) => b,
-                        None => {
-                            let cov = if self.ftq_bb_idx_covering.rdy() {
-                                self.ftq_bb_idx_covering.call((tid, tr.dec_bpu_pc))
-                            } else {
-                                None
-                            };
-                            match cov {
-                                Some(b) => b,
-                                None => 0,
+                    let mut anchor = None;
+                    if let Some(row) = tr.dec_bpu_bb_idx {
+                        if self.bpu_is_reachable.call((tid, row)) {
+                            anchor = Some(row);
+                        }
+                    }
+                    if anchor.is_none() && !tr.dec_bpu_branch_mispredict {
+                        if let Some(row) = self.ftq_bb_idx_covering.call((tid, tr.dec_bpu_pc)) {
+                            if self.bpu_is_reachable.call((tid, row)) {
+                                anchor = Some(row);
                             }
                         }
+                    }
+                    let Some(anchor) = anchor else {
+                        panic!("BAC Decode squash has no reachable row anchor");
                     };
                     let sq_type = if tr.dec_bpu_branch_mispredict {
                         SQUASH_TYPE_CORRECTIVE
@@ -381,12 +578,12 @@ impl<const NT: usize> BACV2<NT> {
                         target: tr.dec_bpu_next_pc,
                         taken: tr.dec_bpu_branch_taken,
                         br_type: tr.dec_bpu_branch_type,
-                        is_call: tr.dec_bpu_is_call,
                         is_uncond: tr.dec_bpu_is_uncond,
                         inst_size: tr.dec_bpu_inst_size,
                     };
-                    if self.bpu_squash.rdy() {
+                    if !issued_sq && self.bpu_squash.rdy() {
                         self.bpu_squash.call(req);
+                        pend_sq[tid] = PENDING_SQUASH_EMPTY;
                         issued_sq = true;
                     } else {
                         pend_sq[tid] = PendingSquashSlot {
@@ -394,82 +591,76 @@ impl<const NT: usize> BACV2<NT> {
                             source: SQ_SRC_DECODE,
                             req,
                             redirect_pc: tr.dec_bpu_next_pc,
+                            alloc_no: None,
                         };
                     }
-                    if self.ftq_squash.rdy() {
-                        self.ftq_squash.call(tid);
-                    }
+                    self.ftq_squash.call(tid);
                     bac_pc[tid] = tr.dec_bpu_next_pc;
+                    suppress_start[tid] = false;
                     status[tid] = BAC_STATUS_SQUASHING;
-                    inflight[tid] = BAC_INFLIGHT_EMPTY;
-                    pred_resp_valid = false;
-                    pred_resp = BPU_PREDICT_FT_RESP_EMPTY;
                     perf_sq = perf_sq.wrapping_add(1);
                     squashed_now = true;
                 }
             }
 
-            // 3. Consume registered BPU predict response (if any, and not squashed this cycle).
-            if !squashed_now && pred_resp_valid && inflight[tid].valid {
-                let inf = inflight[tid];
-                let pr = pred_resp;
-                pred_resp_valid = false;
-                pred_resp = BPU_PREDICT_FT_RESP_EMPTY;
-                inflight[tid] = BAC_INFLIGHT_EMPTY;
-
-                if pr.hist_full || !pr.valid {
-                    // True backpressure: hold bac_pc, emit nothing.
-                    perf_rej = perf_rej.wrapping_add(1);
-                } else {
-                    let (end_pc, next_pc, is_branch, term_kind, term_slot, pred_target) =
-                        if pr.terminal_idx >= 0 && (pr.terminal_idx as usize) < inf.count {
-                            let trec = inf.records[pr.terminal_idx as usize];
-                            let epc = inf
-                                .window_base
-                                .wrapping_add(((trec.offset as u64).wrapping_add(1)).wrapping_mul(2));
-                            (
-                                epc,
-                                pr.pred_target,
-                                true,
-                                TermKind::Taken,
-                                Some(trec.offset),
-                                pr.pred_target,
-                            )
-                        } else {
-                            let epc = inf.window_base.wrapping_add(FT_SIZE as u64);
-                            (epc, epc, inf.count > 0, TermKind::NoTerminal, None, 0)
+            if let Some(resteer) = fetch_resteer {
+                if resteer.tid == tid && !squashed_now && !retained.valid {
+                    let Some(anchor) = resteer.bb_idx else {
+                        panic!("BAC Fetch resteer has no row anchor");
+                    };
+                    assert!(
+                        self.bpu_is_reachable.call((tid, anchor)),
+                        "BAC Fetch resteer row anchor is unreachable"
+                    );
+                    let req = BPUSquashReq {
+                        valid: true,
+                        squash_type: SQUASH_TYPE_BULK,
+                        bb_idx: anchor,
+                        tid,
+                        pc: 0,
+                        target: resteer.next_pc,
+                        taken: false,
+                        br_type: BranchType::NoBranch,
+                        is_uncond: false,
+                        inst_size: 0,
+                    };
+                    if self.bpu_squash.try_call(req).is_none() {
+                        pend_sq[tid] = PendingSquashSlot {
+                            valid: true,
+                            source: SQ_SRC_FETCH,
+                            req,
+                            redirect_pc: resteer.next_pc,
+                            alloc_no: None,
                         };
-                    if self.ftq_insert.rdy() {
-                        self.ftq_insert.call(FTQInsertReq {
-                            tid,
-                            start_pc: inf.start_pc,
-                            end_pc,
-                            pred_target,
-                            is_branch,
-                            term_kind,
-                            term_slot,
-                            bb_idx: Some(pr.bb_idx),
-                            window_base: inf.window_base,
-                            slots_valid: inf.slots_valid,
-                        });
-                        bac_pc[tid] = next_pc;
-                        perf_fts = perf_fts.wrapping_add(1);
                     }
+                    if let Some(key) = resteer.clear_key {
+                        let _ = self.btb_clear_req.try_call(key);
+                    }
+                    self.ftq_squash.call(tid);
+                    bac_pc[tid] = resteer.next_pc;
+                    suppress_start[tid] = resteer.replay;
+                    status[tid] = BAC_STATUS_SQUASHING;
+                    perf_sq = perf_sq.wrapping_add(1);
+                    squashed_now = true;
                 }
             }
-
+            if let Some(boundary) = issued_age {
+                let mut slot = 0;
+                while slot < TRAIN_DEPTH {
+                    if let Some(item) = train_buffer[tid][slot] {
+                        if item.resolve.alloc_no > boundary {
+                            train_buffer[tid] = pure::remove_train(train_buffer[tid], slot);
+                            train_census.stale = train_census.stale.wrapping_add(1);
+                            continue;
+                        }
+                    }
+                    slot += 1;
+                }
+            }
             // 4. FTQ readiness / fullness FSM transitions (P6, P7, P9, P10).
             if !squashed_now && status[tid] != BAC_STATUS_SQUASHING {
-                let ftq_ready = if self.ftq_is_ready.rdy() {
-                    self.ftq_is_ready.call(tid)
-                } else {
-                    true
-                };
-                let ftq_full = if self.ftq_is_full.rdy() {
-                    self.ftq_is_full.call(tid)
-                } else {
-                    false
-                };
+                let ftq_ready = self.ftq_is_ready.call(tid);
+                let ftq_full = !self.ftq_window_space.call(tid);
                 if !ftq_ready {
                     status[tid] = BAC_STATUS_IDLE;
                 } else if ftq_full {
@@ -482,7 +673,7 @@ impl<const NT: usize> BACV2<NT> {
             // 5. §3.3 Combined-FT generation: when Running, no in-flight predict, and FTQ not full.
             if !squashed_now
                 && status[tid] == BAC_STATUS_RUNNING
-                && !inflight[tid].valid
+                && !self.pending_window.valid()
                 && self.bpu_predict_ft.rdy()
                 && self.btb_window_req.rdy()
             {
@@ -491,7 +682,7 @@ impl<const NT: usize> BACV2<NT> {
                 let win = self
                     .btb_window_req
                     .call(BTBWindowReq { start_pc, tid });
-                let (recs, count, slots_valid) = pure::filter_window(&win, wbase, start_pc);
+                let (recs, count, slots_valid) = pure::filter_window(&win, wbase, start_pc, suppress_start[tid]);
 
                 self.bpu_predict_ft.call(BPUPredictFTReq {
                     valid: true,
@@ -501,14 +692,14 @@ impl<const NT: usize> BACV2<NT> {
                     count,
                     records: recs,
                 });
-                inflight[tid] = BACInflightWindow {
-                    valid: true,
+                self.pending_window.set(BACWindow {
+                    tid,
                     start_pc,
                     window_base: wbase,
                     count,
                     records: recs,
                     slots_valid,
-                };
+                });
             }
 
             let _ = issued_sq;
@@ -518,13 +709,59 @@ impl<const NT: usize> BACV2<NT> {
         self.next_step.set(BACStepDelta {
             bac_pc,
             status,
-            inflight,
+            suppress_start,
             pending_squash: pend_sq,
-            pred_resp_valid,
-            pred_resp,
-            perf_fts_inserted: perf_fts,
-            perf_hist_full_rejects: perf_rej,
+            train_buffer,
+            train_companion,
+            companion_ready,
+            train_census,
             perf_squashes: perf_sq,
+        });
+    }
+
+    #[once]
+    pub fn up_insert(&mut self) {
+        let Some(window) = self.pending_window.try_consume() else {
+            assert!(!self.pending_pred_resp.valid(), "BAC got an unpaired predict response");
+            return;
+        };
+        let Some(prediction) = self.pending_pred_resp.try_consume() else {
+            panic!("BAC prediction did not answer in the issue cycle");
+        };
+        assert!(prediction.tid == window.tid, "BAC predict response names the wrong thread");
+        assert!(prediction.valid != prediction.hist_full, "BAC malformed predict response");
+        if prediction.hist_full {
+            self.next_hist_full.set(());
+            return;
+        }
+        let index = prediction.terminal_idx;
+        assert!(index >= -1 && (index < 0 || (index as usize) < window.count),
+            "BAC prediction terminal index is outside the request");
+        let taken = index >= 0 && prediction.pred_target_valid;
+        let term_slot = if taken {
+            window.records[index as usize].offset
+        } else {
+            (FT_SIZE_SLOTS - 1) as u8
+        };
+        let end_pc = window.window_base.wrapping_add((term_slot as u64).wrapping_add(1).wrapping_mul(2));
+        let next_pc = if taken { prediction.pred_target } else { end_pc };
+        self.ftq_insert.call(FTQInsertReq {
+            tid: window.tid,
+            start_pc: window.start_pc,
+            end_pc,
+            pred_target: if taken { prediction.pred_target } else { 0 },
+            pred_target_valid: taken,
+            is_branch: window.count > 0,
+            term_kind: if taken { TermKind::Taken } else { TermKind::NoTerminal },
+            term_slot: Some(term_slot),
+            bb_idx: Some(prediction.bb_idx),
+            window_base: window.window_base,
+            slots_valid: window.slots_valid,
+        });
+        self.next_insert.set(BACInsertDelta {
+            tid: window.tid,
+            next_pc,
+            full: self.ftq_is_full.call(window.tid),
         });
     }
 
@@ -533,17 +770,26 @@ impl<const NT: usize> BACV2<NT> {
         if let Some(d) = self.next_step.try_consume() {
             self.state_bac_pc = d.bac_pc;
             self.state_status = d.status;
-            self.state_inflight = d.inflight;
+            self.state_suppress_start = d.suppress_start;
             self.state_pending_squash = d.pending_squash;
-            self.state_pred_resp_valid = d.pred_resp_valid;
-            self.state_pred_resp = d.pred_resp;
-            self.state_perf_fts_inserted = d.perf_fts_inserted;
-            self.state_perf_hist_full_rejects = d.perf_hist_full_rejects;
+            self.state_train_buffer = d.train_buffer;
+            self.state_train_companion = d.train_companion;
+            self.state_companion_ready = d.companion_ready;
+            self.state_train_census = d.train_census;
             self.state_perf_squashes = d.perf_squashes;
         }
-        if let Some(pr) = self.pending_pred_resp.try_consume() {
-            self.state_pred_resp_valid = true;
-            self.state_pred_resp = pr;
+        if let Some(insert) = self.next_insert.try_consume() {
+            self.state_bac_pc[insert.tid] = insert.next_pc;
+            self.state_suppress_start[insert.tid] = false;
+            self.state_status[insert.tid] = if insert.full {
+                BAC_STATUS_FTQ_FULL
+            } else {
+                BAC_STATUS_RUNNING
+            };
+            self.state_perf_fts_inserted = self.state_perf_fts_inserted.wrapping_add(1);
+        }
+        if self.next_hist_full.try_consume().is_some() {
+            self.state_perf_hist_full_rejects = self.state_perf_hist_full_rejects.wrapping_add(1);
         }
         let _ = self.pending_squash_resp.try_consume();
     }

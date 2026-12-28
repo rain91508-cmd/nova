@@ -23,7 +23,7 @@ use crate::cl::fetch::FetchCL;
 use crate::cl::ftq::FTQ;
 use crate::cl::gshare_v2::GshareV2CL;
 use crate::cl::indirect_pred::SimpleIndirectPredictor;
-use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::params::{FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::ras::RAS;
 use crate::cl::types::{
     BACBackwardCtrlBus, BranchType, DecodeBPUCorrectionReq, DecodeBackwardCtrl, FetchBackwardCtrl,
@@ -40,7 +40,6 @@ const DEC_BPU_CORR_EMPTY: DecodeBPUCorrectionReq = DecodeBPUCorrectionReq {
     next_pc: 0,
     pc: 0,
     branch_type: BranchType::NoBranch,
-    is_call: false,
     is_uncond: false,
     inst_size: 1,
 };
@@ -51,6 +50,9 @@ pub mod pure {
 
     pub fn empty_bac_bus<const NT: usize>() -> BACBackwardCtrlBus<NT> {
         BACBackwardCtrlBus {
+            train_presentation: [None; crate::cl::params::ISSUE_WIDTH_BRANCH],
+            train_companion: [None; NT],
+            squash_alloc_no: [None; NT],
             commit: [BACCommitInfo {
                 squash: false,
                 pc: 0,
@@ -59,7 +61,6 @@ pub mod pure {
                 branch_taken: false,
                 misp_branch_type: BranchType::NoBranch,
                 misp_is_uncond: false,
-                misp_is_call: false,
                 misp_inst_size_bytes: 4,
                 bb_idx: None,
                 commit_bb_idx: None,
@@ -74,7 +75,6 @@ pub mod pure {
             dec_bpu_inst_size: 1,
             dec_bpu_pc: 0,
             dec_bpu_branch_type: BranchType::NoBranch,
-            dec_bpu_is_call: false,
             dec_bpu_is_uncond: false,
         }
     }
@@ -173,7 +173,6 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
                 bac_bus.dec_bpu_inst_size = c.inst_size;
                 bac_bus.dec_bpu_pc = c.pc;
                 bac_bus.dec_bpu_branch_type = c.branch_type;
-                bac_bus.dec_bpu_is_call = c.is_call;
                 bac_bus.dec_bpu_is_uncond = c.is_uncond;
             }
 
@@ -199,8 +198,8 @@ pub struct FrontendV2<
     const NT: usize = 1,
     const W: usize = 4,
     const FTQ_N: usize = 8,
-    const FQ_CAP: usize = 16,
-    const PDB_CAP: usize = 4,
+    const FQ_CAP: usize = FETCH_QUEUE_DEPTH,
+    const PDB_CAP: usize = FETCH_PDB_ENTRIES,
     const PB_CAP: usize = 16,
     const DR_CAP: usize = 16,
     const HIST_DEPTH: usize = 16,
@@ -285,13 +284,22 @@ impl<
         {
             let mut b = bac.borrow_mut();
             bind(&mut b.btb_window_req, &btb, BtbT::window_req_ref());
+            bind(&mut b.btb_clear_req, &btb, BtbT::clear_req_ref());
             bind(&mut b.bpu_predict_ft, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::predict_ft_ref());
             bind(&mut b.bpu_update, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::update_ref());
             bind(&mut b.bpu_squash, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::squash_ref());
+            bind(&mut b.bpu_is_reachable, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::is_reachable_ref());
+            for tid in 0..NT {
+                bind(&mut b.bpu_resolve[tid], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::resolve_ref(tid));
+            }
+            bind(&mut b.bpu_train_filter, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::train_filter_ref());
+            bind(&mut b.bpu_released_rows, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::released_rows_ref());
             bind(&mut b.bpu_btb_flush, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::btb_flush_req_ref());
             bind(&mut b.ftq_insert, &ftq, FtqT::<FTQ_N, NT>::bac_to_ftq_ref());
             bind(&mut b.ftq_squash, &ftq, FtqT::<FTQ_N, NT>::squash_ref());
+            bind(&mut b.ftq_reset_state, &ftq, FtqT::<FTQ_N, NT>::reset_state_ref());
             bind(&mut b.ftq_is_full, &ftq, FtqT::<FTQ_N, NT>::is_full_ref());
+            bind(&mut b.ftq_window_space, &ftq, FtqT::<FTQ_N, NT>::window_space_ref());
             bind(&mut b.ftq_is_ready, &ftq, FtqT::<FTQ_N, NT>::is_ready_ref());
             bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::<FTQ_N, NT>::bb_idx_covering_pc_ref());
         }
@@ -326,6 +334,7 @@ impl<
         // 4. Fetch <-> FTQ & Decode.
         {
             let mut f = fetch.borrow_mut();
+            bind(&mut f.bac_resteer, &bac, BacT::<NT>::fetch_resteer_ref());
             bind(&mut f.fetch_to_decode, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::fetch_from_ref());
             bind(&mut f.ftq_pop_head, &ftq, FtqT::<FTQ_N, NT>::pop_head_ref());
             bind(&mut f.ftq_peek_peek, &ftq, FtqT::<FTQ_N, NT>::ftq_peek_peek_ref());

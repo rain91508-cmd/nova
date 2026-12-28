@@ -10,7 +10,7 @@
 
 use nova::cl::dispatch::DispatchCL;
 use nova::cl::iew::{IEWBridgeCL, IEW};
-use nova::cl::params::{MAX_DEST_REGS, MAX_WIDTH};
+use nova::cl::params::{ISSUE_WIDTH_BRANCH, MAX_DEST_REGS, MAX_WIDTH};
 use nova::cl::types::{
     IEWBackwardContrib, IEWSquashReq, IEWToCommitReq, InstCategory, LoadToDCacheReq, PhysRegId,
     RenameInstRecord, RenameToIEWReq, SreThreadShadow, StoreToDCacheReq, TranslateReq,
@@ -78,7 +78,7 @@ impl RobWbSink {
 
 #[cl_component]
 struct CommitReqSink {
-    #[state(default = [IEWToCommitReq { ic_squash_branch: [IEW_CMT_BRANCH_SQ_EMPTY; 1], ic_squash_lsq: [IEW_CMT_LSQ_SQ_EMPTY; 1] }; 8])]
+    #[state(default = [IEWToCommitReq { branch_resolves: [None; ISSUE_WIDTH_BRANCH], ic_squash_branch: [IEW_CMT_BRANCH_SQ_EMPTY; 1], ic_squash_lsq: [IEW_CMT_LSQ_SQ_EMPTY; 1] }; 8])]
     pub items: [IEWToCommitReq<1>; 8],
     #[state(default = 0)]
     pub len: usize,
@@ -259,6 +259,11 @@ fn run_iew_end_to_end() {
     assert_eq!(sq_br.rob_idx, 3);
     assert_eq!(sq_br.next_pc, 0x2010);
     assert!(sq_br.branch_taken);
+    let resolve = cmt_sink.borrow().items[0].branch_resolves[0].expect("branch resolve");
+    assert_eq!(resolve.seqnum, sq_br.seqnum);
+    assert_eq!(resolve.rob_idx, 3);
+    assert!(resolve.taken);
+    assert_eq!(resolve.target, 0x2010);
 
     // 3. Issue IEWSquashReq fanout + reset + FST trace smoke.
     sim.tick_with(|| {

@@ -12,7 +12,7 @@ pub const INSERT_WIDTH: usize = if MAX_WIDTH < RENAME_WIDTH {
 };
 
 pub const CACHE_BLK_SIZE: usize = 64;
-pub const FT_SIZE: usize = 32; // next_pow2(MAX_WIDTH * 4)
+pub const FT_SIZE: usize = (MAX_WIDTH * 4).next_power_of_two();
 pub const FT_SIZE_SLOTS: usize = FT_SIZE / 2; // 2-byte granules
 pub const FETCH_LOOKAHEAD_BYTES: usize = 4 * CACHE_BLK_SIZE;
 pub const FETCH_PDB_ENTRIES: usize = FETCH_LOOKAHEAD_BYTES / FT_SIZE;

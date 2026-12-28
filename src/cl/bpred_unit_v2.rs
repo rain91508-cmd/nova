@@ -14,24 +14,23 @@
 //! - `predict_ft` (§3.1): side-effect-free `hist_full` backpressure, ANB row +
 //!   `cpred_chkpt_alloc`, `cpred_batch_lookup`, terminal selection, RAS/iPred
 //!   target resolution, and conditional-only `cpred_update_hist`.
-//! - `update` (§3.3): commit-time batch release walking `head[tid]` up to
-//!   `bb_idx` (`None` = skip, I6), forwarding `cpred_release_head`,
-//!   `ras_commit`, `ipred_commit`.
-//! - `squash` (§3.4): bulk/corrective younger-row truncation +
-//!   `cpred_squash_to`/`ras_squash_to`/`ipred_squash_to`, corrective
-//!   `cpred_train`, `k_cnt` GHR recompute (`cpred_set_ghr`), BTB install
-//!   (`last2byte_key`), and RAS/iPred re-apply.
+//! - `update` latches the newest retired row. The release walk frees
+//!   strictly older heads when their checkpoint ports are ready.
+//! - `resolve` checks residency and prediction confidence before training
+//!   direction and offering a taken install.
+//! - `squash` retains its anchor, truncates younger rows, and restores
+//!   speculative history. Corrective squashes re-apply history only.
 
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::types::{
     BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp, BPUUpdateReq, BTBFlushReq,
-    BTBUpdateReqV2, BranchType, CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq,
+    BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType, CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq,
     CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, IPredCommitReq,
     IPredCorrectReq, IPredLookupReq, IPredLookupResp, IPredSpecUpdateReq, IPredSquashToReq,
     RASCommitReq, RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq,
     BPU_PREDICT_FT_RESP_EMPTY, SQUASH_TYPE_CORRECTIVE,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ANBRow {
@@ -64,18 +63,26 @@ struct BPUStepDelta<const HIST_DEPTH: usize, const NT: usize> {
     head: [Option<usize>; NT],
     tail: [Option<usize>; NT],
     count: [usize; NT],
+    release_target: [Option<usize>; NT],
+    released_rows: [[u64; 4]; NT],
     total_used: usize,
     cur_bb_idx: [Option<usize>; NT],
     anb_armed: [bool; NT],
     perf_predicts: u64,
     perf_squashes: u64,
     perf_updates: u64,
+    counter_refusals: u64,
+    install_refusals: u64,
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use crate::cl::params::FT_SIZE_SLOTS;
-    use crate::cl::types::{BPUPredictFTReq, BTBUpdateReqV2, BranchType, CPredBatchLookupReq};
+    use super::ANBRow;
+    use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
+    use crate::cl::types::{
+        BPUPredictFTReq, BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType,
+        CPredBatchLookupReq,
+    };
 
     /// ADR-0051: last-2-byte key from instruction start PC and `inst_size` (1=32-bit, 0=16-bit).
     pub fn last2byte_key(pc: u64, inst_size: u8) -> u64 {
@@ -146,6 +153,20 @@ pub mod pure {
         }
     }
 
+    pub fn train_work(row: ANBRow, req: BranchResolve) -> BranchTrainWork {
+        let key = last2byte_key(req.pc, req.inst_size);
+        let delta = key.wrapping_sub(row.ft_wbase);
+        let slot = delta.wrapping_shr(1) as u32;
+        let resident = delta < FT_SIZE as u64 && row.ft_bitmap.wrapping_shr(slot) & 1 != 0;
+        let saturated = resident && row.sat_bitmap.wrapping_shr(slot) & 1 != 0;
+        let conditional = req.branch_type == BranchType::DirectCond
+            || req.branch_type == BranchType::IndirectCond;
+        BranchTrainWork {
+            counter: conditional && (resident || req.taken) && (!saturated || req.mispredict),
+            install: req.taken && req.branch_type != BranchType::NoBranch,
+        }
+    }
+
     /// Count conditional branches strictly before `branch_slot` in `ft_bitmap`.
     pub fn count_prior_bits(ft_bitmap: u16, branch_slot: u8) -> u32 {
         if branch_slot == 0 {
@@ -175,6 +196,10 @@ pub struct BPredUnitV2CL<
     pub state_tail: [Option<usize>; NT],
     #[state(default = [0; NT])]
     pub state_count: [usize; NT],
+    #[state(default = [None; NT])]
+    state_release_target: [Option<usize>; NT],
+    #[state(default = [[0; 4]; NT])]
+    state_released_rows: [[u64; 4]; NT],
     #[state(default = 0)]
     pub state_total_used: usize,
 
@@ -191,16 +216,24 @@ pub struct BPredUnitV2CL<
     pub state_perf_squashes: u64,
     #[state(default = 0)]
     pub state_perf_updates: u64,
+    #[state(default = 0)]
+    pub state_perf_counter_refusals: u64,
+    #[state(default = 0)]
+    pub state_perf_install_refusals: u64,
 
     // Layer-1 pending inputs (buffered by #[callee], consumed by #[once] up_process).
     #[pending(vis = bypass)]
     pending_predict_req: Pending<BPUPredictFTReq>,
     #[pending(vis = bypass)]
-    pending_update_req: Pending<BPUUpdateReq>,
+    pending_update_req: PendingBatch<BPUUpdateReq, NT>,
     #[pending(vis = bypass)]
     pending_squash_req: Pending<BPUSquashReq>,
     #[pending(vis = bypass)]
     pending_flush_req: Pending<BTBFlushReq>,
+    #[pending(vis = bypass)]
+    pending_resolve: Vec<Pending<BranchResolve>>,
+    #[pending(vis = bypass)]
+    pending_release_pull: PendingBatch<usize, NT>,
 
     // Staged commit delta.
     #[pending]
@@ -260,13 +293,15 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
     BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>
 {
     pub fn construct(ipred_enabled: bool) -> Self {
-        assert!(HIST_DEPTH >= 2 && NT >= 1 && GHR_WIDTH >= 1 && GHR_WIDTH <= 64);
+        assert!(HIST_DEPTH >= 2 && HIST_DEPTH <= 256 && NT >= 1 && GHR_WIDTH >= 1 && GHR_WIDTH <= 64);
         let ghr_mask = if GHR_WIDTH >= 64 {
             !0u64
         } else {
             (1u64 << GHR_WIDTH) - 1
         };
-        Self::cl_new(ipred_enabled, ghr_mask)
+        let mut predictor = Self::cl_new(ipred_enabled, ghr_mask);
+        predictor.pending_resolve = (0..NT).map(|_| Pending::new()).collect();
+        predictor
     }
 }
 
@@ -285,22 +320,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
     #[callee]
     pub fn is_reachable(&self, tid: usize, bb_idx: usize) -> bool {
-        if tid >= NT || bb_idx >= HIST_DEPTH || !self.state_rows[bb_idx].valid {
-            return false;
-        }
-        let mut cur = self.state_head[tid];
-        let mut steps = 0;
-        while steps < HIST_DEPTH {
-            let Some(i) = cur else {
-                break;
-            };
-            if i == bb_idx {
-                return true;
-            }
-            cur = self.state_rows[i].next;
-            steps += 1;
-        }
-        false
+        tid < NT && bb_idx < HIST_DEPTH && self.state_rows[bb_idx].valid
+            && self.state_rows[bb_idx].tid == tid
     }
 
     #[callee(rdy = !self.pending_predict_req.valid(), vis = bypass)]
@@ -308,9 +329,9 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         self.pending_predict_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_update_req.valid(), vis = bypass)]
+    #[callee(vis = bypass)]
     pub fn update(&mut self, req: BPUUpdateReq) {
-        self.pending_update_req.set(req);
+        self.pending_update_req.push(req);
     }
 
     #[callee(rdy = !self.pending_squash_req.valid(), vis = bypass)]
@@ -323,19 +344,48 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         self.pending_flush_req.set(req);
     }
 
-    /// Unified BPU tick: flush -> commit release (§3.3) -> squash (§3.4) -> predict_ft (§3.1).
+    #[callee]
+    pub fn train_filter(&self, req: BranchResolve) -> BranchTrainWork {
+        if req.bb_idx < HIST_DEPTH && self.state_rows[req.bb_idx].valid
+            && self.state_rows[req.bb_idx].tid == req.tid
+        {
+            pure::train_work(self.state_rows[req.bb_idx], req)
+        } else {
+            BranchTrainWork { counter: true, install: true }
+        }
+    }
+
+    #[callee(family, vis = bypass)]
+    pub fn resolve(&mut self, tid: usize, req: BranchResolve) {
+        assert!(tid == req.tid, "Branch resolve must name its skid owner");
+        self.pending_resolve[tid].set(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn released_rows(&mut self, tid: usize) -> [u64; 4] {
+        self.pending_release_pull.push(tid);
+        self.state_released_rows[tid]
+    }
+
     #[once]
     pub fn up_process(&mut self) {
         let mut rows = self.state_rows;
         let mut head = self.state_head;
         let mut tail = self.state_tail;
         let mut count = self.state_count;
+        let mut release_target = self.state_release_target;
+        let mut released_rows = self.state_released_rows;
+        for tid in self.pending_release_pull.drain() {
+            released_rows[tid] = [0; 4];
+        }
         let mut total_used = self.state_total_used;
         let mut cur_bb = self.state_cur_bb_idx;
         let mut anb_armed = self.state_anb_armed;
         let mut perf_pred = self.state_perf_predicts;
         let mut perf_sq = self.state_perf_squashes;
         let mut perf_upd = self.state_perf_updates;
+        let mut counter_refusals = self.state_perf_counter_refusals;
+        let mut install_refusals = self.state_perf_install_refusals;
 
         // 0. Optional BTB flush pass-through (serialize-after).
         if let Some(fl) = self.pending_flush_req.try_consume() {
@@ -344,64 +394,100 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             }
         }
 
-        // 1. Commit-time batch release (§3.3).
-        if let Some(req) = self.pending_update_req.try_consume() {
-            if req.valid && req.tid < NT {
-                if let Some(target_bb) = req.bb_idx {
-                    let tid = req.tid;
-                    let mut cur = head[tid];
-                    let mut steps = 0;
-                    while steps < HIST_DEPTH {
-                        let Some(i) = cur else {
-                            break;
-                        };
-                        let r = rows[i];
-                        if r.ckpt_idx.is_some() && self.cpred_release_head.rdy() {
-                            self.cpred_release_head.call(tid);
-                        }
-                        if let Some(rck) = r.ras_ck {
-                            if self.ras_commit.rdy() {
-                                self.ras_commit.call(RASCommitReq {
-                                    valid: true,
-                                    tid,
-                                    mispredict: false,
-                                    br_type: BranchType::NoBranch,
-                                    bb_idx: rck,
-                                });
-                            }
-                        }
-                        if let Some(ick) = r.ind_ck {
-                            if self.ipred_commit.rdy() {
-                                self.ipred_commit.call(IPredCommitReq {
-                                    valid: true,
-                                    tid,
-                                    bb_idx: ick,
-                                });
-                            }
-                        }
-                        let nxt = r.next;
-                        rows[i] = ANB_ROW_EMPTY;
-                        if count[tid] > 0 {
-                            count[tid] = count[tid].wrapping_sub(1);
-                        }
-                        if total_used > 0 {
-                            total_used = total_used.wrapping_sub(1);
-                        }
-                        cur = nxt;
-                        steps += 1;
-                        if i == target_bb {
-                            break;
-                        }
-                    }
-                    head[tid] = cur;
-                    if cur.is_none() {
-                        tail[tid] = None;
-                        cur_bb[tid] = None;
-                        anb_armed[tid] = true;
-                    }
-                    perf_upd = perf_upd.wrapping_add(1);
+        // Only the execute resolve writes direction counters or BTB records.
+        let mut resolve_tid = 0;
+        while resolve_tid < NT {
+            let slot = resolve_tid;
+            resolve_tid += 1;
+            let Some(req) = self.pending_resolve[slot].try_consume() else {
+                continue;
+            };
+            assert!(
+                req.bb_idx < HIST_DEPTH && rows[req.bb_idx].valid
+                    && rows[req.bb_idx].tid == req.tid,
+                "BPU resolve lost its row anchor"
+            );
+            let row = rows[req.bb_idx];
+            let work = pure::train_work(row, req);
+            if work.counter {
+                let Some(checkpoint) = row.ckpt_idx else {
+                    panic!("BPU counter training has no checkpoint");
+                };
+                let train = CPredTrainReqV2 {
+                    key: pure::last2byte_key(req.pc, req.inst_size),
+                    taken: req.taken,
+                    ckpt_idx: checkpoint,
+                };
+                if self.cpred_train.try_call(train).is_none() {
+                    counter_refusals = counter_refusals.wrapping_add(1);
                 }
             }
+            if work.install {
+                let call = req.branch_type == BranchType::CallDirect
+                    || req.branch_type == BranchType::CallIndirect;
+                let install = pure::build_btb_update(
+                    req.tid, req.pc, req.target, req.branch_type, req.inst_size, call, req.is_uncond,
+                );
+                if self.btb_update.try_call(install).is_none() {
+                    install_refusals = install_refusals.wrapping_add(1);
+                }
+            }
+        }
+
+        // Commit latches the newest retired row. The walk frees one head
+        // per cycle, bounded by the indirect predictor's release port.
+        for req in self.pending_update_req.drain() {
+            if req.valid {
+                let Some(target) = req.bb_idx else {
+                    panic!("BPU commit update has no row");
+                };
+                assert!(
+                    req.tid < NT && target < HIST_DEPTH && rows[target].valid
+                        && rows[target].tid == req.tid,
+                    "BPU commit names an unreachable row"
+                );
+                release_target[req.tid] = Some(target);
+                perf_upd = perf_upd.wrapping_add(1);
+            }
+        }
+        let mut tid = 0;
+        while tid < NT {
+            if let (Some(oldest), Some(target)) = (head[tid], release_target[tid]) {
+                if oldest != target {
+                    let row = rows[oldest];
+                    let ready = (row.ckpt_idx.is_none() || self.cpred_release_head.rdy())
+                        && (row.ras_ck.is_none() || self.ras_commit.rdy())
+                        && (row.ind_ck.is_none() || self.ipred_commit.rdy());
+                    if ready {
+                        if row.ckpt_idx.is_some() {
+                            self.cpred_release_head.call(tid);
+                        }
+                        if let Some(rck) = row.ras_ck {
+                            self.ras_commit.call(RASCommitReq {
+                                valid: true,
+                                tid,
+                                mispredict: false,
+                                br_type: BranchType::NoBranch,
+                                bb_idx: rck,
+                            });
+                        }
+                        if let Some(ick) = row.ind_ck {
+                            self.ipred_commit.call(IPredCommitReq {
+                                valid: true,
+                                tid,
+                                bb_idx: ick,
+                            });
+                        }
+                        head[tid] = row.next;
+                        rows[oldest] = ANB_ROW_EMPTY;
+                        released_rows[tid][oldest / 64] |= 1u64.wrapping_shl((oldest % 64) as u32);
+                        count[tid] = count[tid].wrapping_sub(1);
+                        total_used = total_used.wrapping_sub(1);
+                        break;
+                    }
+                }
+            }
+            tid += 1;
         }
 
         // 2. Bulk / Corrective squash (§3.4).
@@ -440,20 +526,14 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
                 if req.squash_type == SQUASH_TYPE_CORRECTIVE {
                     let key = pure::last2byte_key(req.pc, req.inst_size);
+                    let is_call = req.br_type == BranchType::CallDirect || req.br_type == BranchType::CallIndirect;
                     let is_cond = !pure::is_always_taken(
                         req.br_type,
                         req.is_uncond,
-                        req.is_call,
+                        is_call,
                         req.br_type == BranchType::Return,
                     );
                     if let Some(ck) = r.ckpt_idx {
-                        if is_cond && self.cpred_train.rdy() {
-                            self.cpred_train.call(CPredTrainReqV2 {
-                                key,
-                                taken: req.taken,
-                                ckpt_idx: ck,
-                            });
-                        }
                         let base_ghr = if self.cpred_chkpt_ghr.rdy() {
                             match self.cpred_chkpt_ghr.call((tid, ck)) {
                                 Some(g) => g,
@@ -478,18 +558,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         }
                     }
 
-                    if req.taken && self.btb_update.rdy() {
-                        self.btb_update.call(pure::build_btb_update(
-                            tid,
-                            req.pc,
-                            req.target,
-                            req.br_type,
-                            req.inst_size,
-                            req.is_call,
-                            req.is_uncond,
-                        ));
-                    }
-                    if req.taken && req.is_call && self.ras_push.rdy() {
+                    if req.taken && is_call && self.ras_push.rdy() {
                         let pr = self.ras_push.call(RASPushReq {
                             valid: true,
                             tid,
@@ -530,6 +599,10 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     };
                     let nxt = rows[i].next;
                     rows[i] = ANB_ROW_EMPTY;
+                    released_rows[tid][i / 64] |= 1u64.wrapping_shl((i % 64) as u32);
+                    if release_target[tid] == Some(i) {
+                        release_target[tid] = Some(anchor);
+                    }
                     if count[tid] > 0 {
                         count[tid] = count[tid].wrapping_sub(1);
                     }
@@ -555,6 +628,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         // 3. Combined-FT prediction (§3.1).
         if let Some(req) = self.pending_predict_req.try_consume() {
             let mut resp = BPU_PREDICT_FT_RESP_EMPTY;
+            resp.tid = req.tid;
             if req.valid && req.tid < NT {
                 let tid = req.tid;
                 let need_alloc = anb_armed[tid] || cur_bb[tid].is_none();
@@ -642,6 +716,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     let mut taken_mask: u16 = 0;
                     let mut terminal_idx: i8 = -1;
                     let mut pred_target: u64 = 0;
+                    let mut pred_target_valid = false;
                     let mut ft_bitmap: u16 = 0;
                     let mut sat_bitmap: u16 = 0;
 
@@ -676,10 +751,17 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
                         if taken {
                             terminal_idx = i as i8;
+                            pred_target_valid = crate::cl::btb_bank_v2::pure::wants_slot(
+                                rec.br_type, rec.is_call, rec.is_return, rec.is_indirect,
+                            );
+                            pred_target = rec.target;
                             if rec.is_return && self.ras_pop.rdy() {
                                 let pr = self.ras_pop.call(RASPopReq { valid: true, tid });
                                 row.ras_ck = Some(pr.bb_idx);
-                                pred_target = if !pr.empty { pr.target } else { rec.target };
+                                if !pr.empty {
+                                    pred_target = pr.target;
+                                    pred_target_valid = true;
+                                }
                             } else if pure::is_indirect_class(rec.br_type)
                                 && self.ipred_enabled
                                 && self.ipred_lookup.rdy()
@@ -690,8 +772,11 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                                     tid,
                                 });
                                 row.ind_ck = Some(ir.bb_idx);
-                                pred_target = if ir.hit { ir.target } else { rec.target };
-                                if self.ipred_spec_update.rdy() {
+                                if ir.hit {
+                                    pred_target = ir.target;
+                                    pred_target_valid = true;
+                                }
+                                if pred_target_valid && self.ipred_spec_update.rdy() {
                                     self.ipred_spec_update.call(IPredSpecUpdateReq {
                                         valid: true,
                                         pc: key,
@@ -702,8 +787,6 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                                         bb_idx: ir.bb_idx,
                                     });
                                 }
-                            } else {
-                                pred_target = rec.target;
                             }
 
                             if rec.is_call && self.ras_push.rdy() {
@@ -747,6 +830,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     resp.taken_mask = taken_mask;
                     resp.terminal_idx = terminal_idx;
                     resp.pred_target = pred_target;
+                    resp.pred_target_valid = pred_target_valid;
                 }
             }
             if self.predict_resp.rdy() {
@@ -759,12 +843,16 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             head,
             tail,
             count,
+            release_target,
+            released_rows,
             total_used,
             cur_bb_idx: cur_bb,
             anb_armed,
             perf_predicts: perf_pred,
             perf_squashes: perf_sq,
             perf_updates: perf_upd,
+            counter_refusals,
+            install_refusals,
         });
     }
 
@@ -775,12 +863,16 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             self.state_head = d.head;
             self.state_tail = d.tail;
             self.state_count = d.count;
+            self.state_release_target = d.release_target;
+            self.state_released_rows = d.released_rows;
             self.state_total_used = d.total_used;
             self.state_cur_bb_idx = d.cur_bb_idx;
             self.state_anb_armed = d.anb_armed;
             self.state_perf_predicts = d.perf_predicts;
             self.state_perf_squashes = d.perf_squashes;
             self.state_perf_updates = d.perf_updates;
+            self.state_perf_counter_refusals = d.counter_refusals;
+            self.state_perf_install_refusals = d.install_refusals;
         }
     }
 }

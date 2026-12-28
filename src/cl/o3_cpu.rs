@@ -433,6 +433,7 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
                 O3CpuBridgeCL::icache_to_fetch_in_ref(),
             );
             bind(&mut ic.itlb_req, &mmu, MmuT::itlb_req_ref());
+            bind(&mut ic.mmu_fence, &mmu, MmuT::mmu_fence_ref());
             bind(
                 &mut ic.flush_ack,
                 &bridge,
@@ -441,11 +442,6 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         }
 
         // 2. Commit & LSQ -> MMUCL (forward requests); responses via Bridge.
-        bind(
-            &mut core.control.commit.borrow_mut().mmu_fence,
-            &mmu,
-            MmuT::mmu_fence_ref(),
-        );
         bind(
             &mut core.iew.lsq.borrow_mut().translate_req,
             &mmu,

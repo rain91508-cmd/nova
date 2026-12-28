@@ -544,7 +544,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                         }
                     }
                     if !is_sq {
-                        let need_resolve = b.is_branch && !b.fault_detect;
+                        let need_resolve = b.is_branch && !b.fault_detect && !b.fault_info.fault_valid;
                         let need_corr = b.branch_mispredict;
                         if need_resolve || need_corr {
                             let gate_ok = match self.wb_report_query.try_call(WBReportQuery {
@@ -555,11 +555,15 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                                 Some(ok) => ok,
                                 None => true,
                             };
-                            if !gate_ok {
+                            if !gate_ok
+                                || (need_resolve && !self.wb_resolve_handler.rdy())
+                                || (need_corr && !self.wb_mispredict_handler.rdy())
+                            {
                                 break;
                             }
                             if need_resolve {
-                                let _ = self.wb_resolve_handler.try_call(WBResolveEvent {
+                                self.wb_resolve_handler.call(WBResolveEvent {
+                                    seqnum: b.seqnum,
                                     tid: b.tid,
                                     rob_idx: b.rob_idx,
                                     taken: b.branch_taken,
@@ -635,7 +639,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                 } else {
                     let reported = self.report_emitted[s] || rep_emitted[s];
                     let mut defer = false;
-                    if b.is_branch && !b.fault_detect && !reported {
+                    if b.is_branch && !b.fault_detect && !b.fault_info.fault_valid && !reported {
                         defer = true;
                     } else if b.branch_mispredict && !reported {
                         let gate_ok = match self.wb_report_query.try_call(WBReportQuery {
@@ -752,15 +756,6 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                                 branch_taken: b.branch_taken,
                                 rob_idx: b.rob_idx,
                                 sre_id: b.sre_id,
-                            });
-                        }
-                        if !reported && b.is_branch && !b.squashed && !b.fault_detect {
-                            let _ = self.wb_resolve_handler.try_call(WBResolveEvent {
-                                tid: b.tid,
-                                rob_idx: b.rob_idx,
-                                taken: b.branch_taken,
-                                target: b.actual_target,
-                                mispredict: b.branch_mispredict,
                             });
                         }
                         if b.fault_detect {

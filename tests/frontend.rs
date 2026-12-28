@@ -158,14 +158,14 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
 
     // 2. Return 2 instructions at 0x1000:
     //    0x1000: addi x1, x2, 5    (0x0051_0093)
-    //    0x1004: jal  x1, +0x100   (0x1000_00EF -> target 0x1104, BTB-missed -> Decode resteer!)
+    //    0x1004: jal  x1, +0x100   (0x1000_00EF -> target 0x1104, BTB miss -> Fetch resteer)
     let mut resp0 = ICACHE_TO_FETCH_RESP_EMPTY;
     resp0.valid = true;
     resp0.txn_id = req0.txn_id;
     resp0.data = pack_words(&[(0, 0x0051_0093), (1, 0x1000_00EF)]);
     sim.tick_with(|| ic_resp_in.call(resp0));
 
-    // Advance pipeline: Fetch assembly -> Decode pull -> Decode->Rename + Decode->BAC resteer.
+    // Advance pipeline: Fetch completes the cause and redirects BAC before forwarding it to Decode.
     for _ in 0..10 {
         sim.tick();
     }
@@ -175,7 +175,8 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     assert!(batch.size >= 2);
     assert_eq!(batch.insts[0].pc, 0x1000);
     assert_eq!(batch.insts[1].pc, 0x1004);
-    // Decode detected the BTB-missed JAL and redirected BAC to 0x1104 (and BAC may have advanced from 0x1104)!
+    assert!(batch.insts[1].pred_taken);
+    assert_eq!(batch.insts[1].pred_pc, 0x1104);
     assert!(fe.bac.borrow().state_perf_squashes >= 1);
     assert!(fe.bac.borrow().state_bac_pc[0] >= 0x1104);
 

@@ -129,6 +129,11 @@ re-derivation.
 | B57 | B | open | none | Fetch pre-decode control-miss resteer code fix (audit Fetch S2/A1, branch ownership) | Implement narrow direct-control pre-decode detect and registered resteer bundle to BACv2: direct control with no member record resteers to the direct target next cycle; taken exit with no control instruction resteers to fall-through. No target check in pre-decode. Decode owns target mismatch, branch type, discontinuity, and indirect correction. Spec normative per 2026-12-28 branch-ownership ruling; code pre-decodes branch facts and acts on none. See audit S2/A1. Include boundary replay, L1/L2 suppression through retry and the optional targeted clear. Verify winner arbitration, retained queue prefix, cleanup and resolve-only installs. |
 | B58 | B | open | none | Fetch successor pointer | Apply Fetch §4.1 on shift. A taken branch at the window edge must seat the successor at its own start slot. Translate only after actual tail consumption. Test aligned and interior targets, delayed and staged. |
 
+The [Nova BACv2 and Fetch implementation record](records/landing_2026-12-28-nova-bac-fetch-l1.md)
+tracks the verified L1 Ratchet changes for the BACv2 and Fetch items
+above. B57 still includes the L2 finalize, retry and cross-level clear
+work. Rows that also cover PyMTL3 retain their source scope.
+
 ## Spec migration — BAC v2, fetch, and ICache
 
 Migration items are separate from the parity counts above,

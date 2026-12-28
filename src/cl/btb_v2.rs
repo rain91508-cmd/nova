@@ -5,8 +5,8 @@
 //! - `BTBv2` owns NO storage and exposes NO array-wide `window_req`,
 //!   `update_req`, or `fill_req` port — callers route directly to
 //!   `banks[pure::bank_of(pc, ...)]` so each bank's `rdy()` is exact.
-//! - The one array-wide port is `flush_req`, which broadcasts invalidate-all
-//!   to every bank in the same cycle.
+//! - `flush_req` broadcasts invalidate-all to every bank. `clear_req` routes
+//!   a single last-2-byte key to the bank that owns its set.
 
 use crate::cl::btb_bank_v2::BTBBankV2;
 use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
@@ -54,9 +54,13 @@ pub struct BTBv2<
 > {
     #[pending(vis = bypass)]
     pending_flush: Pending<BTBFlushReq>,
+    #[pending(vis = bypass)]
+    pending_clear: Pending<u64>,
 
     #[caller]
     pub flush_banks: Vec<Caller<BTBFlushReq, ()>>,
+    #[caller]
+    clear_banks: Vec<Caller<u64, ()>>,
 
     /// Child bank handles (construct/bind/testbench routing only — never
     /// touched in action bodies).
@@ -119,11 +123,17 @@ impl<
 
         let mut s = Self::cl_new(banks);
         s.flush_banks = (0..NUM_BANKS).map(|_| Caller::unbound()).collect();
+        s.clear_banks = (0..NUM_BANKS).map(|_| Caller::unbound()).collect();
         for b in 0..NUM_BANKS {
             bind(
                 &mut s.flush_banks[b],
                 &s.banks[b],
                 Bank::<NUM_SETS_GLOBAL, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, NUM_BANKS>::flush_req_ref(),
+            );
+            bind(
+                &mut s.clear_banks[b],
+                &s.banks[b],
+                Bank::<NUM_SETS_GLOBAL, BANK_SETS, WAYS, TAG_BITS, FT_SZ, SLOTS, POOL, NUM_BANKS>::clear_req_ref(),
             );
         }
         sim.add_named(name, s)
@@ -147,6 +157,20 @@ impl<
     pub fn flush_req(&mut self, req: BTBFlushReq) {
         if req.valid {
             self.pending_flush.set(req);
+        }
+    }
+
+    /// Offer one targeted clear without waiting for the selected bank.
+    #[callee(vis = bypass)]
+    pub fn clear_req(&mut self, key: u64) {
+        self.pending_clear.set(key);
+    }
+
+    #[once]
+    pub fn up_clear(&mut self) {
+        if let Some(key) = self.pending_clear.try_consume() {
+            let bank = pure::bank_of(key, FT_SZ as u64, NUM_SETS_GLOBAL, NUM_BANKS);
+            let _ = self.clear_banks[bank].try_call(key);
         }
     }
 

@@ -594,6 +594,7 @@ pub struct WBMispredictEvent {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct WBResolveEvent {
+    pub seqnum: u64,
     pub tid: usize,
     pub rob_idx: usize,
     pub taken: bool,
@@ -797,6 +798,7 @@ pub struct FTQEntry {
     pub start_pc: u64,
     pub end_pc: u64,
     pub pred_target: u64,
+    pub pred_target_valid: bool,
     pub is_branch: bool,
     pub term_kind: TermKind,
     pub term_slot: Option<u8>,
@@ -811,6 +813,7 @@ pub const FTQ_ENTRY_EMPTY: FTQEntry = FTQEntry {
     start_pc: 0,
     end_pc: 0,
     pred_target: 0,
+    pred_target_valid: false,
     is_branch: false,
     term_kind: TermKind::NoTerminal,
     term_slot: None,
@@ -826,6 +829,7 @@ pub struct FTQInsertReq {
     pub start_pc: u64,
     pub end_pc: u64,
     pub pred_target: u64,
+    pub pred_target_valid: bool,
     pub is_branch: bool,
     pub term_kind: TermKind,
     pub term_slot: Option<u8>,
@@ -840,6 +844,7 @@ pub struct FTQHeadEntry {
     pub start_pc: u64,
     pub end_pc: u64,
     pub pred_target: u64,
+    pub pred_target_valid: bool,
     pub is_branch: bool,
     pub term_kind: TermKind,
     pub term_slot: Option<u8>,
@@ -1621,6 +1626,7 @@ impl Default for ICacheMemResp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ICacheFlushReq {
     pub valid: bool,
+    pub fence: Option<MMUFence>,
     pub flush_type: u8,
     pub vaddr: u64,
     pub vaddr_end: u64,
@@ -1639,6 +1645,7 @@ pub struct ICacheFlushReq {
 
 pub const ICACHE_FLUSH_REQ_EMPTY: ICacheFlushReq = ICacheFlushReq {
     valid: false,
+    fence: None,
     flush_type: FLUSH_INVALIDATE_ALL,
     vaddr: 0,
     vaddr_end: 0,
@@ -3037,10 +3044,7 @@ pub struct DynInstFetchDecode {
     pub tid: usize,
     pub pc: u64,
     pub pred_pc: u64,
-    pub is_macroop: bool,
     pub bb_idx: Option<u8>,
-    pub slot: u8,
-    pub is_member: bool,
     pub static_opcode: u32,
     pub op_class: u8,
     pub num_srcs: usize,
@@ -3068,7 +3072,6 @@ pub struct DynInstFetchDecode {
     pub fault_inst: u64,
     pub fetch_tick: u64,
     pub inst_size: u8,
-    pub squashed: bool,
 }
 
 pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
@@ -3076,10 +3079,7 @@ pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
     tid: 0,
     pc: 0,
     pred_pc: 0,
-    is_macroop: false,
     bb_idx: None,
-    slot: 0,
-    is_member: false,
     static_opcode: 0,
     op_class: OPCLASS_NO_OP,
     num_srcs: 0,
@@ -3107,7 +3107,6 @@ pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
     fault_inst: 0,
     fetch_tick: 0,
     inst_size: 4,
-    squashed: false,
 };
 
 impl Default for DynInstFetchDecode {
@@ -3121,12 +3120,7 @@ pub struct FetchToDecodeReq<const W: usize = MAX_WIDTH, const NT: usize = 1> {
     pub valid: [bool; W],
     pub insts: [DynInstFetchDecode; W],
     pub size: usize,
-    pub tid: usize,
-    pub tid_sel: usize,
-    pub tid_sel_valid: bool,
     pub tid_not_empty: [bool; NT],
-    pub tid_count: [usize; NT],
-    pub tid_not_full: [bool; NT],
 }
 
 impl<const W: usize, const NT: usize> Default for FetchToDecodeReq<W, NT> {
@@ -3135,12 +3129,7 @@ impl<const W: usize, const NT: usize> Default for FetchToDecodeReq<W, NT> {
             valid: [false; W],
             insts: [DYN_INST_FD_EMPTY; W],
             size: 0,
-            tid: 0,
-            tid_sel: 0,
-            tid_sel_valid: false,
             tid_not_empty: [false; NT],
-            tid_count: [0; NT],
-            tid_not_full: [true; NT],
         }
     }
 }
@@ -3275,7 +3264,6 @@ pub struct DecodeBPUCorrectionReq {
     pub next_pc: u64,
     pub pc: u64,
     pub branch_type: BranchType,
-    pub is_call: bool,
     pub is_uncond: bool,
     pub inst_size: u8, // 1 = 32-bit, 0 = 16-bit RVC
 }
@@ -3530,6 +3518,15 @@ pub struct MMUFence {
 // ---- Fetch / PerThreadFetch interface structs (fetch_cl.py, per_thread_fetch_cl.py, per_thread_fetch_ifc.py) ----
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FetchResteerReq {
+    pub tid: usize,
+    pub next_pc: u64,
+    pub bb_idx: Option<usize>,
+    pub replay: bool,
+    pub clear_key: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct FetchTargetStamp {
     pub valid: bool,
     pub start_pc: u64,
@@ -3538,6 +3535,7 @@ pub struct FetchTargetStamp {
     pub window_base: u64,
     pub slots_valid: u16,
     pub pred_target: u64,
+    pub pred_target_valid: bool,
     pub is_branch: bool,
     pub term_kind: TermKind,
     pub term_slot: Option<u8>,
@@ -3551,6 +3549,7 @@ pub const FETCH_TARGET_STAMP_EMPTY: FetchTargetStamp = FetchTargetStamp {
     window_base: 0,
     slots_valid: 0,
     pred_target: 0,
+    pred_target_valid: false,
     is_branch: false,
     term_kind: TermKind::NoTerminal,
     term_slot: None,
@@ -3564,6 +3563,7 @@ pub struct FetchCommitInfo {
     pub clear_interrupt: bool,
     pub trap_pending: bool,
     pub icache_flush: bool,
+    pub icache_fence: Option<MMUFence>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -3581,6 +3581,7 @@ impl<const NT: usize> Default for FetchBackwardCtrl<NT> {
                 clear_interrupt: false,
                 trap_pending: false,
                 icache_flush: false,
+                icache_fence: None,
             }; NT],
         }
     }
@@ -3896,21 +3897,26 @@ impl Default for BPUPredictFTReq {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct BPUPredictFTResp {
+    // Owner of the response on the registered Ratchet transport.
+    pub tid: usize,
     pub valid: bool,
     pub hist_full: bool,
     pub bb_idx: usize,
     pub taken_mask: u16,
     pub terminal_idx: i8, // -1 = none
     pub pred_target: u64,
+    pub pred_target_valid: bool,
 }
 
 pub const BPU_PREDICT_FT_RESP_EMPTY: BPUPredictFTResp = BPUPredictFTResp {
+    tid: 0,
     valid: false,
     hist_full: false,
     bb_idx: 0,
     taken_mask: 0,
     terminal_idx: -1,
     pred_target: 0,
+    pred_target_valid: false,
 };
 
 impl Default for BPUPredictFTResp {
@@ -3929,7 +3935,6 @@ pub struct BPUSquashReq {
     pub target: u64,
     pub taken: bool,
     pub br_type: BranchType,
-    pub is_call: bool,
     pub is_uncond: bool,
     pub inst_size: u8, // 1=32-bit, 0=16-bit
 }
@@ -3964,6 +3969,27 @@ pub const BAC_STATUS_SQUASHING: u8 = 2;
 pub const BAC_STATUS_FTQ_FULL: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BranchTrainWork {
+    pub counter: bool,
+    pub install: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BranchResolve {
+    pub tid: usize,
+    pub rob_idx: usize,
+    pub alloc_no: i64,
+    pub bb_idx: usize,
+    pub pc: u64,
+    pub inst_size: u8,
+    pub taken: bool,
+    pub target: u64,
+    pub branch_type: BranchType,
+    pub is_uncond: bool,
+    pub mispredict: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct BACCommitInfo {
     pub squash: bool,
     pub pc: u64,
@@ -3972,7 +3998,6 @@ pub struct BACCommitInfo {
     pub branch_taken: bool,
     pub misp_branch_type: BranchType,
     pub misp_is_uncond: bool,
-    pub misp_is_call: bool,
     pub misp_inst_size_bytes: u8, // raw bytes (2 or 4), converted to 0/1 enum at BAC
     pub bb_idx: Option<usize>,
     pub commit_bb_idx: Option<usize>,
@@ -3981,6 +4006,9 @@ pub struct BACCommitInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct BACBackwardCtrlBus<const NT: usize = 1> {
+    pub train_presentation: [Option<BranchResolve>; crate::cl::params::ISSUE_WIDTH_BRANCH],
+    pub train_companion: [Option<BranchResolve>; NT],
+    pub squash_alloc_no: [Option<i64>; NT],
     pub commit: [BACCommitInfo; NT],
     pub dec_bpu_squash: bool,
     pub dec_bpu_tid: usize,
@@ -3991,13 +4019,15 @@ pub struct BACBackwardCtrlBus<const NT: usize = 1> {
     pub dec_bpu_inst_size: u8, // 1=32-bit, 0=16-bit
     pub dec_bpu_pc: u64,
     pub dec_bpu_branch_type: BranchType,
-    pub dec_bpu_is_call: bool,
     pub dec_bpu_is_uncond: bool,
 }
 
 impl<const NT: usize> Default for BACBackwardCtrlBus<NT> {
     fn default() -> Self {
         Self {
+            train_presentation: [None; crate::cl::params::ISSUE_WIDTH_BRANCH],
+            train_companion: [None; NT],
+            squash_alloc_no: [None; NT],
             commit: [BACCommitInfo {
                 squash: false,
                 pc: 0,
@@ -4006,7 +4036,6 @@ impl<const NT: usize> Default for BACBackwardCtrlBus<NT> {
                 branch_taken: false,
                 misp_branch_type: BranchType::NoBranch,
                 misp_is_uncond: false,
-                misp_is_call: false,
                 misp_inst_size_bytes: 4,
                 bb_idx: None,
                 commit_bb_idx: None,
@@ -4021,7 +4050,6 @@ impl<const NT: usize> Default for BACBackwardCtrlBus<NT> {
             dec_bpu_inst_size: 1,
             dec_bpu_pc: 0,
             dec_bpu_branch_type: BranchType::NoBranch,
-            dec_bpu_is_call: false,
             dec_bpu_is_uncond: false,
         }
     }
@@ -4099,6 +4127,7 @@ pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct IEWToCommitReq<const NT: usize = 1> {
+    pub branch_resolves: [Option<WBResolveEvent>; crate::cl::params::ISSUE_WIDTH_BRANCH],
     pub ic_squash_branch: [IEWCommitBranchSquash; NT],
     pub ic_squash_lsq: [IEWCommitLsqSquash; NT],
 }
@@ -4106,6 +4135,7 @@ pub struct IEWToCommitReq<const NT: usize = 1> {
 impl<const NT: usize> Default for IEWToCommitReq<NT> {
     fn default() -> Self {
         Self {
+            branch_resolves: [None; crate::cl::params::ISSUE_WIDTH_BRANCH],
             ic_squash_branch: [IEW_CMT_BRANCH_SQ_EMPTY; NT],
             ic_squash_lsq: [IEW_CMT_LSQ_SQ_EMPTY; NT],
         }
@@ -4114,9 +4144,14 @@ impl<const NT: usize> Default for IEWToCommitReq<NT> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct CommitOutputBus<const NT: usize = 1> {
+    pub train_presentation: [Option<BranchResolve>; crate::cl::params::ISSUE_WIDTH_BRANCH],
+    pub train_companion: [Option<BranchResolve>; NT],
     pub bac_commit: [BACCommitInfo; NT],
     pub fetch_squash: [bool; NT],
+    pub fetch_interrupt_pending: [bool; NT],
+    pub fetch_trap_pending: [bool; NT],
     pub fetch_icache_flush: [bool; NT],
+    pub fetch_icache_fence: [Option<MMUFence>; NT],
     pub decode_squash: [bool; NT],
     pub rename_squash: [bool; NT],
     pub trap_squash: [bool; NT],
@@ -4137,6 +4172,8 @@ pub struct CommitOutputBus<const NT: usize = 1> {
 impl<const NT: usize> Default for CommitOutputBus<NT> {
     fn default() -> Self {
         Self {
+            train_presentation: [None; crate::cl::params::ISSUE_WIDTH_BRANCH],
+            train_companion: [None; NT],
             bac_commit: [BACCommitInfo {
                 squash: false,
                 pc: 0,
@@ -4145,14 +4182,16 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
                 branch_taken: false,
                 misp_branch_type: BranchType::NoBranch,
                 misp_is_uncond: false,
-                misp_is_call: false,
                 misp_inst_size_bytes: 4,
                 bb_idx: None,
                 commit_bb_idx: None,
                 serialize_after_squash: false,
             }; NT],
             fetch_squash: [false; NT],
+            fetch_interrupt_pending: [false; NT],
+            fetch_trap_pending: [false; NT],
             fetch_icache_flush: [false; NT],
+            fetch_icache_fence: [None; NT],
             decode_squash: [false; NT],
             rename_squash: [false; NT],
             trap_squash: [false; NT],

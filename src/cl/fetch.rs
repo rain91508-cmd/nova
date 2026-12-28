@@ -14,15 +14,17 @@
 //!   `misa.C == 0` misaligned fetch) emit one faulting `DynInstFetchDecode` and seal
 //!   the thread until squash or reset.
 //! - Persistent `#129` I-cache request hold + Q12 `fence.i` `icache_flush` raise.
-//! - Squash priority: Priority 2 Commit squash > Priority 4 Decode squash.
+//! - Commit and Decode squashes cancel a Fetch resteer before cleanup.
 //! - Spec Change 7 pull-model drain (`decode_drain_sel` + `get_fd_tid_not_empty`)
 //!   assigning monotonically increasing global `seqnum` (starting at 1).
 
-use crate::cl::params::{FETCH_PDB_ENTRIES, FT_SIZE, MAX_THREADS, MAX_WIDTH};
+use crate::cl::params::{
+    CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_THREADS, MAX_WIDTH,
+};
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
-    FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp,
-    PopHeadReq, VMContext, DYN_INST_FD_EMPTY, FAULT_MISALIGNED_FETCH,
+    FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, ICacheFlushReq,
+    ICacheToFetchResp, PopHeadReq, TermKind, VMContext, DYN_INST_FD_EMPTY, FAULT_MISALIGNED_FETCH,
     FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
     ICACHE_FLUSH_REQ_EMPTY, VM_CONTEXT_M_BARE,
 };
@@ -32,6 +34,7 @@ pub const FETCH_STATUS_RUNNING: u8 = 0;
 pub const FETCH_STATUS_IDLE: u8 = 1;
 pub const FETCH_STATUS_SQUASHING: u8 = 2;
 pub const FETCH_STATUS_TRAP_PENDING: u8 = 5;
+pub const FETCH_STATUS_ICACHE_ACCESS_COMPLETE: u8 = 10;
 
 pub const PDB_FREE: u8 = 0;
 pub const PDB_ALLOCATED: u8 = 1;
@@ -44,7 +47,7 @@ const WINDOW_GRANULES: usize = FT_SIZE / 2; // 16 granules of 2 bytes
 pub struct PdbEntry {
     pub state: u8,
     pub vaddr: u64,
-    pub txn_id: u16,
+    pub next: usize,
     pub data: Bits<512>,
     pub fault: u16,
     pub fault_addr: u64,
@@ -56,7 +59,7 @@ pub struct PdbEntry {
 pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     state: PDB_FREE,
     vaddr: 0,
-    txn_id: 0,
+    next: 0,
     data: Bits::<512>::ZERO,
     fault: 0,
     fault_addr: 0,
@@ -89,10 +92,20 @@ pub const ASSEMBLE_STAGE_EMPTY: AssembleStage = AssembleStage {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct ResteerOperands {
+    tid: usize,
+    pc: u64,
+    addend: u64,
+    bb_idx: Option<usize>,
+    clear_key: Option<u64>,
+    cause_slot: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize> {
     seq_num_counter: u64,
     rr_ptr: usize,
-    wrote_to_tb: bool,
+    held_drain_len: usize,
     status: [u8; NT],
     ptr: [i32; NT],
     assembly_sealed: [bool; NT],
@@ -102,10 +115,13 @@ struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize
     stages: [[AssembleStage; 2]; NT],
     pdb: [[PdbEntry; PDB_CAP]; NT],
     pdb_head: [usize; NT],
+    pdb_tail: [usize; NT],
     pdb_count: [usize; NT],
+    pdb_free_head: [usize; NT],
     fq_data: [[DynInstFetchDecode; FQ_CAP]; NT],
     fq_head: [usize; NT],
     fq_count: [usize; NT],
+    resteer: Option<ResteerOperands>,
     held_icache_req_valid: bool,
     held_icache_req: FetchToICacheReq,
     held_flush_valid: bool,
@@ -113,17 +129,77 @@ struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize
     perf_pdb_allocs: u64,
     perf_ab_fills: u64,
     perf_straddle_emitted: u64,
+    perf_fault_seal_cycles: u64,
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::WINDOW_GRANULES;
+    use super::{PdbEntry, PDB_ENTRY_EMPTY, WINDOW_GRANULES};
     use crate::cl::params::FT_SIZE;
     use crate::cl::types::{
-        DynInstFetchDecode, FTQHeadEntry, FetchTargetStamp, FetchToICacheReq, TermKind, VMContext,
+        BranchType, DynInstFetchDecode, FTQHeadEntry, FetchTargetStamp, FetchToICacheReq, TermKind, VMContext,
         DYN_INST_FD_EMPTY, FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY,
     };
     use ratchet::Bits;
+
+    /// Narrow RV64 control pre-decode. The addend is present only for direct control.
+    pub fn predecode_control(mach: u32) -> (BranchType, bool, bool, Option<u64>) {
+        let rd = mach.wrapping_shr(7) & 0x1f;
+        let rs1 = mach.wrapping_shr(15) & 0x1f;
+        let funct3 = mach.wrapping_shr(12) & 7;
+        if mach & 3 == 3 {
+            let call = rd == 1 || rd == 5;
+            let rs1_link = rs1 == 1 || rs1 == 5;
+            match mach & 0x7f {
+                0x6f => {
+                    let kind = if call { BranchType::CallDirect } else { BranchType::DirectUncond };
+                    return (kind, call, false, Some(crate::cl::decode::pure::extract_jal_imm(mach) as u64));
+                }
+                0x63 if funct3 < 2 || funct3 >= 4 => {
+                    return (BranchType::DirectCond, false, false, Some(crate::cl::decode::pure::extract_branch_imm(mach) as u64));
+                }
+                0x67 if funct3 == 0 => {
+                    let ret = rs1_link && (!call || rd != rs1);
+                    let kind = if ret {
+                        BranchType::Return
+                    } else if call {
+                        BranchType::CallIndirect
+                    } else {
+                        BranchType::IndirectUncond
+                    };
+                    return (kind, call, ret, None);
+                }
+                _ => {}
+            }
+        } else {
+            match (mach & 3, mach.wrapping_shr(13) & 7) {
+                (1, 5) => {
+                    return (BranchType::DirectUncond, false, false, Some(crate::cl::decode::pure::extract_c_j_imm(mach) as u64));
+                }
+                (1, 6 | 7) => {
+                    return (BranchType::DirectCond, false, false, Some(crate::cl::decode::pure::extract_c_bnez_imm(mach) as u64));
+                }
+                (2, 4) if rd != 0 && mach & 0x7c == 0 => {
+                    let call = mach & 0x1000 != 0;
+                    let ret = rd == 5 || (!call && rd == 1);
+                    let kind = if ret {
+                        BranchType::Return
+                    } else if call {
+                        BranchType::CallIndirect
+                    } else {
+                        BranchType::IndirectUncond
+                    };
+                    return (kind, call, ret, None);
+                }
+                _ => {}
+            }
+        }
+        (BranchType::NoBranch, false, false, None)
+    }
+
+    pub(super) fn free_pdb_entry(next: usize) -> PdbEntry {
+        PdbEntry { next, ..PDB_ENTRY_EMPTY }
+    }
 
     pub fn window_base_of(vaddr: u64) -> u64 {
         let mask = (FT_SIZE as u64).wrapping_sub(1);
@@ -142,6 +218,7 @@ pub mod pure {
         s.window_base = e.window_base;
         s.slots_valid = e.slots_valid;
         s.pred_target = e.pred_target;
+        s.pred_target_valid = e.pred_target_valid;
         s.is_branch = e.is_branch;
         s.term_kind = e.term_kind;
         s.term_slot = e.term_slot;
@@ -194,18 +271,7 @@ pub mod pure {
         d.static_opcode = mach;
         d.bb_idx = stamp.bb_idx;
         d.ftq_is_branch = stamp.is_branch;
-        let slot = if pc >= stamp.window_base {
-            (pc.wrapping_sub(stamp.window_base).wrapping_shr(1) & 0x1F) as u8
-        } else {
-            0
-        };
-        d.slot = slot;
-        d.is_member = if slot < 16 {
-            ((stamp.slots_valid.wrapping_shr(slot as u32)) & 1) != 0
-        } else {
-            false
-        };
-        let taken = is_terminal && stamp.term_kind != TermKind::NoTerminal && stamp.pred_target != 0;
+        let taken = is_terminal && stamp.term_kind != TermKind::NoTerminal && stamp.pred_target_valid;
         d.pred_taken = taken;
         d.pred_pc = if taken {
             stamp.pred_target
@@ -231,10 +297,26 @@ pub mod pure {
         d.inst_size = 4;
         d.bb_idx = stamp.bb_idx;
         d.fault = fault;
-        d.fault_addr = if fault_addr != 0 { fault_addr } else { pc };
+        d.ftq_is_branch = stamp.is_branch;
+        d.fault_addr = fault_addr;
         d.fault_addr2 = fault_addr2;
         d.fault_inst = fault_inst;
         d
+    }
+
+    pub fn terminal_granule(stamp: &FetchTargetStamp) -> usize {
+        if let Some(slot) = stamp.term_slot {
+            slot as usize
+        } else {
+            // Older fall-through entries carry their boundary only in end_pc.
+            let bytes = stamp.end_pc.wrapping_sub(stamp.window_base);
+            if bytes >= 2 && bytes <= FT_SIZE as u64 {
+                (bytes as usize).wrapping_shr(1).wrapping_sub(1)
+            } else {
+                let granules = WINDOW_GRANULES;
+                granules.wrapping_sub(1)
+            }
+        }
     }
 
     pub fn start_granule(stamp: &FetchTargetStamp, stage_pc: u64) -> i32 {
@@ -255,7 +337,7 @@ pub mod pure {
 pub struct FetchCL<
     const NT: usize = MAX_THREADS,
     const W: usize = MAX_WIDTH,
-    const FQ_CAP: usize = 32,
+    const FQ_CAP: usize = FETCH_QUEUE_DEPTH,
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
 > {
     // Global state.
@@ -263,8 +345,8 @@ pub struct FetchCL<
     pub state_seq_num_counter: u64,
     #[state(default = 0)]
     pub state_rr_ptr: usize,
-    #[state(default = false)]
-    pub state_wrote_to_tb: bool,
+    #[state(default = 0)]
+    state_held_drain_len: usize,
 
     // Per-thread fetch FSM, ADR-0052 D16 pointer, D17 assembly seal, AB0/AB1 stages, PDB, FQ.
     #[state(default = [FETCH_STATUS_IDLE; NT])]
@@ -282,12 +364,16 @@ pub struct FetchCL<
 
     #[state(default = [[ASSEMBLE_STAGE_EMPTY; 2]; NT])]
     pub state_stages: [[AssembleStage; 2]; NT],
-    #[state(default = [[PDB_ENTRY_EMPTY; PDB_CAP]; NT])]
+    #[state(default = [Self::RESET_PDB; NT])]
     pub state_pdb: [[PdbEntry; PDB_CAP]; NT],
     #[state(default = [0; NT])]
     pub state_pdb_head: [usize; NT],
     #[state(default = [0; NT])]
+    pub state_pdb_tail: [usize; NT],
+    #[state(default = [0; NT])]
     pub state_pdb_count: [usize; NT],
+    #[state(default = [0; NT])]
+    state_pdb_free_head: [usize; NT],
 
     #[state(default = [[DYN_INST_FD_EMPTY; FQ_CAP]; NT])]
     state_fq_data: [[DynInstFetchDecode; FQ_CAP]; NT],
@@ -295,6 +381,8 @@ pub struct FetchCL<
     state_fq_head: [usize; NT],
     #[state(default = [0; NT])]
     pub state_fq_count: [usize; NT],
+    #[state(default = None)]
+    state_resteer: Option<ResteerOperands>,
 
     // Persistent #129 I-cache request hold & Q12 fence.i flush hold.
     #[state(default = false)]
@@ -313,14 +401,20 @@ pub struct FetchCL<
     pub state_perf_ab_fills: u64,
     #[state(default = 0)]
     pub state_perf_straddle_emitted: u64,
+    #[state(default = 0)]
+    pub state_perf_fault_seal_cycles: u64,
 
     // Layer-1 pending inputs.
     #[pending(vis = bypass)]
     pending_icache_resps: PendingBatch<ICacheToFetchResp, 4>,
     #[pending(vis = bypass)]
     pending_bc: Pending<FetchBackwardCtrl<NT>>,
-    #[pending(vis = bypass)]
+    #[pending]
     pending_decode_squash: Pending<DecodeSquashToFetchReq>,
+    #[state(default = None)]
+    state_decode_squash: Option<DecodeSquashToFetchReq>,
+    #[pending(vis = bypass)]
+    pending_clear_states: PendingBatch<usize, NT>,
     #[pending(vis = bypass)]
     pending_decode_drain: Pending<DecodeDrainSelReq>,
 
@@ -331,6 +425,8 @@ pub struct FetchCL<
     // Caller outputs.
     #[caller]
     pub fetch_to_decode: Caller<FetchToDecodeReq<W, NT>, ()>,
+    #[caller]
+    pub bac_resteer: Caller<FetchResteerReq, ()>,
     #[caller]
     pub icache_req: Caller<FetchToICacheReq, ()>,
     #[caller]
@@ -354,8 +450,21 @@ pub struct FetchCL<
 impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
     FetchCL<NT, W, FQ_CAP, PDB_CAP>
 {
+    // Free and live entries use the same next link. PDB_CAP ends the free list.
+    const RESET_PDB: [PdbEntry; PDB_CAP] = {
+        let mut slots = [PDB_ENTRY_EMPTY; PDB_CAP];
+        let mut slot = 0;
+        while slot < PDB_CAP {
+            slots[slot].next = slot + 1;
+            slot += 1;
+        }
+        slots
+    };
+
     pub fn construct() -> Self {
-        assert!(NT >= 1 && W >= 1 && FQ_CAP >= W && PDB_CAP >= 2);
+        assert!(NT >= 1 && W >= 1 && FQ_CAP >= W && FQ_CAP.is_power_of_two());
+        assert!(FT_SIZE <= CACHE_BLK_SIZE);
+        assert!(PDB_CAP > 0 && NT <= u16::MAX as usize / PDB_CAP);
         Self::cl_new()
     }
 }
@@ -376,7 +485,7 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         self.pending_bc.set(req);
     }
 
-    #[callee(rdy = !self.pending_decode_squash.valid(), vis = bypass)]
+    #[callee]
     pub fn decode_squash_to_fetch(&mut self, req: DecodeSquashToFetchReq) {
         self.pending_decode_squash.set(req);
     }
@@ -384,6 +493,12 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
     #[callee(rdy = !self.pending_decode_drain.valid(), vis = bypass)]
     pub fn decode_drain_sel(&mut self, req: DecodeDrainSelReq) {
         self.pending_decode_drain.set(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn clear_states(&mut self, tid: usize) {
+        assert!(tid < NT, "Fetch clear_states must name a thread");
+        self.pending_clear_states.push(tid);
     }
 
     /// Combinational query for Decode's pull-model bootstrap.
@@ -400,7 +515,7 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
     pub fn up_dispatch(&mut self) {
         let mut seq_ctr = self.state_seq_num_counter;
         let mut rr_ptr = self.state_rr_ptr;
-        let mut wrote_to_tb = false;
+        let mut held_drain_len = self.state_held_drain_len;
         let mut status = self.state_status;
         let mut ptr = self.state_ptr;
         let mut sealed = self.state_assembly_sealed;
@@ -410,7 +525,9 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         let mut stages = self.state_stages;
         let mut pdb = self.state_pdb;
         let mut pdb_head = self.state_pdb_head;
+        let mut pdb_tail = self.state_pdb_tail;
         let mut pdb_count = self.state_pdb_count;
+        let mut pdb_free_head = self.state_pdb_free_head;
         let mut fq_data = self.state_fq_data;
         let mut fq_head = self.state_fq_head;
         let mut fq_count = self.state_fq_count;
@@ -421,8 +538,15 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         let mut perf_allocs = self.state_perf_pdb_allocs;
         let mut perf_fills = self.state_perf_ab_fills;
         let mut perf_straddles = self.state_perf_straddle_emitted;
+        let mut perf_fault_seal_cycles = self.state_perf_fault_seal_cycles;
 
         let mut squashed_tid = [false; NT];
+        let mut resteered_tid = [false; NT];
+        let mut cleared_tid = [false; NT];
+        for tid in self.pending_clear_states.drain() {
+            cleared_tid[tid] = true;
+        }
+        let mut resteer = None;
 
         // ---- Step 1: Commit squash (Priority 2) & Q12 fence.i flush ----
         if let Some(bc) = self.pending_bc.try_consume() {
@@ -431,51 +555,13 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 let ci = bc.commit_info[t];
                 if ci.squash {
                     squashed_tid[t] = true;
-                    status[t] = FETCH_STATUS_SQUASHING;
-                    ptr[t] = -1;
-                    sealed[t] = false;
-                    peek_rearm[t] = true;
-                    stages[t][0] = ASSEMBLE_STAGE_EMPTY;
-                    stages[t][1] = ASSEMBLE_STAGE_EMPTY;
-                    fq_head[t] = 0;
-                    fq_count[t] = 0;
-                    // Mark in-flight PDB entries Discarded, free ready ones.
-                    let mut p = 0;
-                    while p < PDB_CAP {
-                        if pdb[t][p].state == PDB_ALLOCATED {
-                            pdb[t][p].state = PDB_DISCARDED;
-                        } else if pdb[t][p].state == PDB_DATA_VALID {
-                            pdb[t][p] = PDB_ENTRY_EMPTY;
-                        }
-                        p += 1;
-                    }
-                    // Drop held I-cache request if it belongs to this thread (#129).
-                    if held_ic_valid && held_ic.tid == t {
-                        let slot = (held_ic.txn_id as usize) % PDB_CAP;
-                        pdb[t][slot] = PDB_ENTRY_EMPTY;
-                        held_ic_valid = false;
-                        held_ic = FETCH_TO_ICACHE_REQ_EMPTY;
-                    }
-                    // Compact PDB head/count: if no Discarded left, reset ring.
-                    let mut any_disc = false;
-                    let mut c = 0;
-                    while c < PDB_CAP {
-                        if pdb[t][c].state == PDB_DISCARDED {
-                            any_disc = true;
-                            break;
-                        }
-                        c += 1;
-                    }
-                    if !any_disc {
-                        pdb_head[t] = 0;
-                        pdb_count[t] = 0;
-                    }
                 }
                 if ci.icache_flush && !held_fl_valid {
                     let mut fl = ICACHE_FLUSH_REQ_EMPTY;
                     fl.valid = true;
                     fl.flush_type = FLUSH_INVALIDATE_ALL;
                     fl.tid = t;
+                    fl.fence = ci.icache_fence;
                     held_fl = fl;
                     held_fl_valid = true;
                 }
@@ -485,331 +571,442 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 if ci.clear_interrupt {
                     int_pend[t] = false;
                 }
-                if ci.trap_pending {
-                    trap_pend[t] = true;
-                    status[t] = FETCH_STATUS_TRAP_PENDING;
-                }
+                trap_pend[t] = ci.trap_pending;
                 t += 1;
             }
         }
 
         // ---- Step 2: Decode squash (Priority 4, skipped if Commit squash already fired) ----
-        if let Some(ds) = self.pending_decode_squash.try_consume() {
-            if ds.valid && ds.tid < NT && !squashed_tid[ds.tid] {
+        if let Some(ds) = self.state_decode_squash {
+            if ds.valid && ds.tid < NT && !squashed_tid[ds.tid]
+                && status[ds.tid] != FETCH_STATUS_SQUASHING && !trap_pend[ds.tid]
+            {
                 let t = ds.tid;
                 squashed_tid[t] = true;
-                status[t] = FETCH_STATUS_SQUASHING;
-                ptr[t] = -1;
-                sealed[t] = false;
-                peek_rearm[t] = true;
-                stages[t][0] = ASSEMBLE_STAGE_EMPTY;
-                stages[t][1] = ASSEMBLE_STAGE_EMPTY;
-                fq_head[t] = 0;
-                fq_count[t] = 0;
-                let mut p = 0;
-                while p < PDB_CAP {
-                    if pdb[t][p].state == PDB_ALLOCATED {
-                        pdb[t][p].state = PDB_DISCARDED;
-                    } else if pdb[t][p].state == PDB_DATA_VALID {
-                        pdb[t][p] = PDB_ENTRY_EMPTY;
-                    }
-                    p += 1;
+            }
+        }
+
+        if let Some(cause) = self.state_resteer {
+            let tid = cause.tid;
+            if !squashed_tid[tid] && !cleared_tid[tid] {
+                let next_pc = cause.pc.wrapping_add(cause.addend);
+                if let Some(slot) = cause.cause_slot {
+                    fq_data[tid][slot].pred_pc = next_pc;
                 }
-                if held_ic_valid && held_ic.tid == t {
+                self.bac_resteer.call(FetchResteerReq {
+                    tid,
+                    next_pc,
+                    bb_idx: cause.bb_idx,
+                    replay: cause.cause_slot.is_none(),
+                    clear_key: cause.clear_key,
+                });
+                resteered_tid[tid] = true;
+            }
+        }
+
+        // All redirects detach the live ledger before a response can claim it.
+        // A Fetch redirect retains the queue prefix and its completed cause.
+        let mut tid = 0;
+        while tid < NT {
+            if squashed_tid[tid] || resteered_tid[tid] || cleared_tid[tid] {
+                if squashed_tid[tid] || resteered_tid[tid] {
+                    status[tid] = FETCH_STATUS_SQUASHING;
+                    ptr[tid] = -1;
+                }
+                sealed[tid] = false;
+                peek_rearm[tid] = true;
+                stages[tid] = [ASSEMBLE_STAGE_EMPTY; 2];
+                if squashed_tid[tid] {
+                    fq_head[tid] = 0;
+                    fq_count[tid] = 0;
+                }
+                let mut slot = pdb_head[tid];
+                let mut left = pdb_count[tid];
+                while left > 0 {
+                    let next = pdb[tid][slot].next;
+                    if pdb[tid][slot].state == PDB_ALLOCATED {
+                        pdb[tid][slot].state = PDB_DISCARDED;
+                    } else {
+                        pdb[tid][slot] = pure::free_pdb_entry(pdb_free_head[tid]);
+                        pdb_free_head[tid] = slot;
+                    }
+                    slot = next;
+                    left -= 1;
+                }
+                if held_ic_valid && held_ic.tid == tid {
                     let slot = (held_ic.txn_id as usize) % PDB_CAP;
-                    pdb[t][slot] = PDB_ENTRY_EMPTY;
+                    pdb[tid][slot] = pure::free_pdb_entry(pdb_free_head[tid]);
+                    pdb_free_head[tid] = slot;
                     held_ic_valid = false;
                     held_ic = FETCH_TO_ICACHE_REQ_EMPTY;
                 }
-                let mut any_disc = false;
-                let mut c = 0;
-                while c < PDB_CAP {
-                    if pdb[t][c].state == PDB_DISCARDED {
-                        any_disc = true;
-                        break;
-                    }
-                    c += 1;
-                }
-                if !any_disc {
-                    pdb_head[t] = 0;
-                    pdb_count[t] = 0;
-                }
+                pdb_head[tid] = 0;
+                pdb_tail[tid] = 0;
+                pdb_count[tid] = 0;
             }
+            tid += 1;
         }
 
         // ---- Step 3: Process incoming I-cache responses ----
         for resp in self.pending_icache_resps.drain() {
-            let rtid = ((resp.txn_id.wrapping_shr(8)) as usize) % NT;
-            let slot = (resp.txn_id as usize) % PDB_CAP;
-            if pdb[rtid][slot].state == PDB_ALLOCATED && pdb[rtid][slot].txn_id == resp.txn_id {
+            let index = resp.txn_id as usize;
+            let rtid = index / PDB_CAP;
+            if rtid >= NT || (held_ic_valid && held_ic.txn_id == resp.txn_id) {
+                continue;
+            }
+            let slot = index % PDB_CAP;
+            if pdb[rtid][slot].state == PDB_ALLOCATED {
                 pdb[rtid][slot].state = PDB_DATA_VALID;
                 pdb[rtid][slot].data = resp.data;
                 pdb[rtid][slot].fault = resp.fault;
                 pdb[rtid][slot].fault_addr = resp.fault_addr;
                 pdb[rtid][slot].fault_addr2 = resp.fault_addr2;
                 pdb[rtid][slot].fault_inst = resp.fault_inst;
-            } else if pdb[rtid][slot].state == PDB_DISCARDED
-                && pdb[rtid][slot].txn_id == resp.txn_id
-            {
-                pdb[rtid][slot] = PDB_ENTRY_EMPTY;
+                if slot == pdb_head[rtid] && resp.fault == 0 && status[rtid] == FETCH_STATUS_RUNNING {
+                    status[rtid] = FETCH_STATUS_ICACHE_ACCESS_COMPLETE;
+                }
+            } else if pdb[rtid][slot].state == PDB_DISCARDED {
+                pdb[rtid][slot] = pure::free_pdb_entry(pdb_free_head[rtid]);
+                pdb_free_head[rtid] = slot;
             }
         }
 
-        // Advance PDB head past any Freed/Empty slots left by Discarded drains.
-        let mut ct = 0;
-        while ct < NT {
-            while pdb_count[ct] > 0 && pdb[ct][pdb_head[ct]].state == PDB_FREE {
-                pdb_head[ct] = pdb_head[ct].wrapping_add(1) % PDB_CAP;
-                pdb_count[ct] = pdb_count[ct].wrapping_sub(1);
-            }
-            ct += 1;
-        }
-
-        // ---- Step 4: Per-thread tick (requester + AB0/AB1 stage service + assembly) ----
+        // ---- Step 4: Per-thread status and assembly ----
+        let mut walk_granted = false;
+        let mut used_head = [false; NT];
+        let mut used_successor = [false; NT];
+        let mut consumed_tail = [false; NT];
         let mut ti = 0;
         while ti < NT {
-            let tid = rr_ptr.wrapping_add(ti) % NT;
+            let tid = ti;
             ti += 1;
-            if squashed_tid[tid] {
+            if squashed_tid[tid] || resteered_tid[tid] || cleared_tid[tid] {
                 continue;
             }
-            if status[tid] == FETCH_STATUS_SQUASHING || status[tid] == FETCH_STATUS_TRAP_PENDING {
+            if status[tid] == FETCH_STATUS_SQUASHING {
                 status[tid] = FETCH_STATUS_RUNNING;
-                trap_pend[tid] = false;
+            }
+            if trap_pend[tid] {
+                status[tid] = FETCH_STATUS_TRAP_PENDING;
+            } else if self.state_status[tid] == FETCH_STATUS_ICACHE_ACCESS_COMPLETE
+                || (status[tid] == FETCH_STATUS_TRAP_PENDING
+                    && (!sealed[tid] || self.state_trap_pending[tid]))
+            {
+                status[tid] = FETCH_STATUS_RUNNING;
             }
 
-            // 4a. Request next FT from FTQ peek cursor (if #129 hold slot is free).
-            if !held_ic_valid {
-                let ftq_has_peek = if self.ftq_peek_valid.rdy() {
-                    self.ftq_peek_valid.call(tid)
+            // The first eligible thread owns the walk for this cycle.
+            let ab0 = stages[tid][0];
+            if !ab0.valid || !ab0.stamp.valid {
+                continue;
+            }
+            if sealed[tid] {
+                perf_fault_seal_cycles = perf_fault_seal_cycles.wrapping_add(1);
+                continue;
+            }
+            if walk_granted || fq_count[tid] == FQ_CAP {
+                continue;
+            }
+            walk_granted = true;
+            if ptr[tid] < 0 {
+                ptr[tid] = pure::start_granule(&ab0.stamp, ab0.pc);
+            }
+            let term = pure::terminal_granule(&ab0.stamp);
+            if ab0.fault != 0 {
+                let pc = ab0.pc.wrapping_add((ptr[tid] as u64).wrapping_mul(2));
+                let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
+                fq_data[tid][tail] = pure::build_fault_inst(
+                    tid,
+                    pc,
+                    ab0.fault as u64,
+                    pc,
+                    ab0.fault_addr2,
+                    ab0.fault_inst,
+                    &ab0.stamp,
+                );
+                fq_count[tid] = fq_count[tid].wrapping_add(1);
+                sealed[tid] = true;
+                status[tid] = FETCH_STATUS_TRAP_PENDING;
+                used_head[tid] = true;
+            } else {
+                let misa_c = if self.csr_read.rdy() {
+                    (self.csr_read.call((tid, 0x301)).wrapping_shr(2) & 1) as u8
                 } else {
-                    false
+                    1
                 };
-                if peek_rearm[tid] {
-                    if ftq_has_peek && self.ftq_peek_reset.rdy() {
-                        self.ftq_peek_reset.call(tid);
-                        peek_rearm[tid] = false;
+                let mut assembled = 0usize;
+                while assembled < W && fq_count[tid] < FQ_CAP {
+                    let g = ptr[tid] as usize;
+                    if g >= WINDOW_GRANULES || g > term {
+                        used_head[tid] = true;
+                        break;
                     }
-                } else if ftq_has_peek && pdb_count[tid] < PDB_CAP && self.ftq_peek_peek.rdy() {
-                    if let Some(ftq_e) = self.ftq_peek_peek.call(tid) {
-                        let tail = pdb_head[tid].wrapping_add(pdb_count[tid]) % PDB_CAP;
-                        if pdb[tid][tail].state == PDB_FREE {
-                            let stamp = pure::stamp_from_ftq(&ftq_e);
-                            let vaddr = pure::window_base_of(stamp.start_pc);
-                            let txn_id = ((tid as u16).wrapping_shl(8)) | (tail as u16);
-                            pdb[tid][tail] = PdbEntry {
-                                state: PDB_ALLOCATED,
-                                vaddr,
-                                txn_id,
-                                data: Bits::<512>::ZERO,
-                                fault: 0,
-                                fault_addr: 0,
-                                fault_addr2: 0,
-                                fault_inst: 0,
-                                stamp,
-                            };
-                            pdb_count[tid] = pdb_count[tid].wrapping_add(1);
-                            perf_allocs = perf_allocs.wrapping_add(1);
+                    let pc = ab0.pc.wrapping_add((g as u64).wrapping_mul(2));
+                    if misa_c == 0 && (pc & 0x3) == 0x2 {
+                        let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
+                        fq_data[tid][tail] = pure::build_fault_inst(
+                            tid,
+                            pc,
+                            FAULT_MISALIGNED_FETCH,
+                            pc,
+                            0,
+                            0,
+                            &ab0.stamp,
+                        );
+                        fq_count[tid] = fq_count[tid].wrapping_add(1);
+                        sealed[tid] = true;
+                        used_head[tid] = true;
+                        status[tid] = FETCH_STATUS_TRAP_PENDING;
+                        break;
+                    }
 
-                            let vctx = if self.csr_vm_read.rdy() {
-                                self.csr_vm_read.call(tid)
-                            } else {
-                                VM_CONTEXT_M_BARE
-                            };
-                            held_ic = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
-                            held_ic_valid = true;
-                            if self.ftq_peek_advance.rdy() {
-                                self.ftq_peek_advance.call(tid);
-                            }
-                            status[tid] = FETCH_STATUS_RUNNING;
-                        }
+                    let hw0 = pure::read_hw(ab0.data, g);
+                    let is_rvc = (hw0 & 0x3) != 0x3;
+                    if !is_rvc && ab0.stamp.term_kind == TermKind::Taken && g == term {
+                        resteer = Some(ResteerOperands {
+                            tid,
+                            pc,
+                            addend: 0,
+                            bb_idx: match ab0.stamp.bb_idx {
+                                Some(row) => Some(row as usize),
+                                None => None,
+                            },
+                            clear_key: Some(pc),
+                            cause_slot: None,
+                        });
+                        break;
                     }
-                }
-            }
-
-            // 4b. Fill empty AB0 / AB1 stages from PDB head (raises ftq_pop_head on fill).
-            let mut fill_stage = 0;
-            while fill_stage < 2 {
-                if !stages[tid][fill_stage].valid && pdb_count[tid] > 0 {
-                    let h = pdb_head[tid];
-                    if pdb[tid][h].state == PDB_DATA_VALID {
-                        let ent = pdb[tid][h];
-                        stages[tid][fill_stage] = AssembleStage {
-                            valid: true,
-                            pc: ent.vaddr,
-                            data: ent.data,
-                            fault: ent.fault,
-                            fault_addr: ent.fault_addr,
-                            fault_addr2: ent.fault_addr2,
-                            fault_inst: ent.fault_inst,
-                            stamp: ent.stamp,
-                        };
-                        pdb[tid][h] = PDB_ENTRY_EMPTY;
-                        pdb_head[tid] = pdb_head[tid].wrapping_add(1) % PDB_CAP;
-                        pdb_count[tid] = pdb_count[tid].wrapping_sub(1);
-                        perf_fills = perf_fills.wrapping_add(1);
-                        if self.ftq_pop_head.rdy() {
-                            self.ftq_pop_head.call(PopHeadReq {
-                                tid,
-                                ft_end_pc: ent.stamp.end_pc,
-                            });
-                        }
-                        if fill_stage == 0 && ptr[tid] < 0 {
-                            ptr[tid] = pure::start_granule(&ent.stamp, ent.vaddr);
-                        }
-                    }
-                }
-                fill_stage += 1;
-            }
-
-            // 4c. Assemble instructions from AB0 (with AB0->AB1 straddle) into thread FQ.
-            let mut ab0_used = false;
-            if stages[tid][0].valid && !sealed[tid] && fq_count[tid] < FQ_CAP {
-                let ab0 = stages[tid][0];
-                if ab0.fault != 0 {
-                    let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
-                    // A fetch fault's tval is the faulting instruction's VA. The
-                    // I-cache request (and therefore `ab0.fault_addr`) is issued at
-                    // the FT_SIZE-aligned window base, which can be lower than the
-                    // first fetched instruction, so report the FT start PC instead.
-                    fq_data[tid][tail] = pure::build_fault_inst(
-                        tid,
-                        ab0.stamp.start_pc,
-                        ab0.fault as u64,
-                        ab0.stamp.start_pc,
-                        ab0.fault_addr2,
-                        ab0.fault_inst,
-                        &ab0.stamp,
-                    );
-                    fq_count[tid] = fq_count[tid].wrapping_add(1);
-                    sealed[tid] = true;
-                    ab0_used = true;
-                    wrote_to_tb = true;
-                } else {
-                    let misa_c = if self.csr_read.rdy() {
-                        (self.csr_read.call((tid, 0x301)).wrapping_shr(2) & 1) as u8
-                    } else {
-                        1
-                    };
-                    if ptr[tid] < 0 {
-                        ptr[tid] = pure::start_granule(&ab0.stamp, ab0.pc);
-                    }
-                    let mut assembled = 0usize;
-                    while assembled < W && fq_count[tid] < FQ_CAP {
-                        let g = ptr[tid] as usize;
-                        if g >= WINDOW_GRANULES {
-                            ab0_used = true;
-                            break;
-                        }
-                        let pc = ab0.pc.wrapping_add((g as u64).wrapping_mul(2));
-                        if ab0.stamp.end_pc > 0 && pc >= ab0.stamp.end_pc {
-                            ab0_used = true;
-                            break;
-                        }
-                        if misa_c == 0 && (pc & 0x3) == 0x2 {
+                    let ab1 = stages[tid][1];
+                    let (mach, inst_size, key_slot, stamp, straddled) = if is_rvc {
+                        (hw0 as u32, 2u8, g, ab0.stamp, false)
+                    } else if g.wrapping_add(1) < WINDOW_GRANULES {
+                        let hw1 = pure::read_hw(ab0.data, g.wrapping_add(1));
+                        let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);
+                        (word, 4u8, g.wrapping_add(1), ab0.stamp, false)
+                    } else if ab1.valid && ab1.stamp.valid
+                        && ab1.pc == pc.wrapping_add(2) && ab1.stamp.start_pc == ab1.pc
+                    {
+                        if ab1.fault != 0 {
+                            // The high half of this straddling instruction lives in
+                            // the next window, which faulted: report a fetch fault
+                            // for this instruction with tval = the faulting access
+                            // (the high half's VA).
                             let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
                             fq_data[tid][tail] = pure::build_fault_inst(
                                 tid,
                                 pc,
-                                FAULT_MISALIGNED_FETCH,
-                                pc,
-                                0,
-                                0,
-                                &ab0.stamp,
+                                ab1.fault as u64,
+                                ab1.pc,
+                                ab1.fault_addr2,
+                                ab1.fault_inst,
+                                &ab1.stamp,
                             );
                             fq_count[tid] = fq_count[tid].wrapping_add(1);
                             sealed[tid] = true;
-                            ab0_used = true;
-                            wrote_to_tb = true;
+                            used_head[tid] = true;
+                            used_successor[tid] = true;
+                            status[tid] = FETCH_STATUS_TRAP_PENDING;
                             break;
                         }
+                        // Cross-window straddle: low half from AB0[15], high half from AB1[0].
+                        let hw1 = pure::read_hw(ab1.data, 0);
+                        let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);
+                        (word, 4u8, 0, ab1.stamp, true)
+                    } else {
+                        // Wait for AB1 to arrive.
+                        break;
+                    };
 
-                        let hw0 = pure::read_hw(ab0.data, g);
-                        let is_rvc = (hw0 & 0x3) != 0x3;
-                        let (mach, inst_size, next_g, straddled) = if is_rvc {
-                            (hw0 as u32, 2u8, g.wrapping_add(1), false)
-                        } else if g.wrapping_add(1) < WINDOW_GRANULES {
-                            let hw1 = pure::read_hw(ab0.data, g.wrapping_add(1));
-                            let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);
-                            (word, 4u8, g.wrapping_add(2), false)
-                        } else if stages[tid][1].valid {
-                            if stages[tid][1].fault != 0 {
-                                // The high half of this straddling instruction lives in
-                                // the next window, which faulted: report a fetch fault
-                                // for this instruction with tval = the faulting access
-                                // (the high half's VA).
-                                let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
-                                fq_data[tid][tail] = pure::build_fault_inst(
-                                    tid,
-                                    pc,
-                                    stages[tid][1].fault as u64,
-                                    stages[tid][1].pc,
-                                    stages[tid][1].fault_addr2,
-                                    stages[tid][1].fault_inst,
-                                    &ab0.stamp,
-                                );
-                                fq_count[tid] = fq_count[tid].wrapping_add(1);
-                                sealed[tid] = true;
-                                ab0_used = true;
-                                wrote_to_tb = true;
-                                break;
-                            }
-                            // Cross-window straddle: low half from AB0[15], high half from AB1[0].
-                            let hw1 = pure::read_hw(stages[tid][1].data, 0);
-                            let word = ((hw1 as u32).wrapping_shl(16)) | (hw0 as u32);
-                            (word, 4u8, { let wg = WINDOW_GRANULES; wg.wrapping_add(1) }, true)
-                        } else {
-                            // Wait for AB1 to arrive.
-                            break;
-                        };
+                    let completing_term = pure::terminal_granule(&stamp);
+                    let is_exit = stamp.term_kind == TermKind::Taken && key_slot == completing_term;
+                    let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
+                    let mut inst = pure::build_inst(tid, pc, mach, inst_size, &stamp, is_exit);
 
-                        let end_pc_of_inst = pc.wrapping_add(inst_size as u64);
-                        let at_term = match ab0.stamp.term_slot {
-                            Some(ts) => {
-                                let inst_slot = if pc >= ab0.stamp.window_base {
-                                    (pc.wrapping_sub(ab0.stamp.window_base).wrapping_shr(1)) as u8
-                                } else {
-                                    0
-                                };
-                                inst_slot == ts
-                            }
-                            None => ab0.stamp.end_pc > 0 && end_pc_of_inst >= ab0.stamp.end_pc,
-                        };
+                    let (branch_type, call, ret, direct_addend) = pure::predecode_control(mach);
+                    inst.branch_type = branch_type;
+                    inst.is_branch = branch_type != crate::cl::types::BranchType::NoBranch;
+                    inst.is_call = call;
+                    inst.is_return = ret;
+                    inst.is_uncond = inst.is_branch
+                        && branch_type != crate::cl::types::BranchType::DirectCond;
 
-                        let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
-                        fq_data[tid][tail] =
-                            pure::build_inst(tid, pc, mach, inst_size, &ab0.stamp, at_term);
-                        fq_count[tid] = fq_count[tid].wrapping_add(1);
-                        assembled = assembled.wrapping_add(1);
-                        wrote_to_tb = true;
-
-                        if straddled {
-                            perf_straddles = perf_straddles.wrapping_add(1);
-                            ab0_used = true;
-                            ptr[tid] = 1; // already consumed granule 0 of AB1
-                            break;
-                        }
-                        if at_term
-                            || (ab0.stamp.end_pc > 0 && end_pc_of_inst >= ab0.stamp.end_pc)
-                            || next_g >= WINDOW_GRANULES
-                        {
-                            ab0_used = true;
-                            ptr[tid] = -1;
-                            break;
-                        }
-                        ptr[tid] = next_g as i32;
+                    let non_control_exit = is_exit && !inst.is_branch;
+                    let member = stamp.slots_valid.wrapping_shr(key_slot as u32) & 1 != 0;
+                    let correction = if non_control_exit {
+                        Some(inst_size as u64)
+                    } else if !member && !is_exit {
+                        direct_addend
+                    } else {
+                        None
+                    };
+                    if let Some(addend) = correction {
+                        inst.pred_taken = !non_control_exit;
+                        resteer = Some(ResteerOperands {
+                            tid,
+                            pc,
+                            addend,
+                            bb_idx: match stamp.bb_idx {
+                                Some(row) => Some(row as usize),
+                                None => None,
+                            },
+                            clear_key: if non_control_exit {
+                                Some(stamp.window_base.wrapping_add((key_slot as u64).wrapping_mul(2)))
+                            } else {
+                                None
+                            },
+                            cause_slot: Some(tail),
+                        });
                     }
+                    fq_data[tid][tail] = inst;
+                    fq_count[tid] = fq_count[tid].wrapping_add(1);
+                    assembled = assembled.wrapping_add(1);
+
+                    if straddled {
+                        perf_straddles = perf_straddles.wrapping_add(1);
+                        used_head[tid] = true;
+                        used_successor[tid] = completing_term == 0;
+                        consumed_tail[tid] = true;
+                        break;
+                    }
+                    if correction.is_some() {
+                        break;
+                    }
+                    let next_g = key_slot.wrapping_add(1);
+                    if next_g > term || next_g >= WINDOW_GRANULES {
+                        used_head[tid] = true;
+                        break;
+                    }
+                    ptr[tid] = next_g as i32;
+                }
+            }
+        }
+
+        // ---- Step 5: Requests and fills have independent grants ----
+        let mut ti = 0;
+        while ti < NT {
+            let tid = rr_ptr.wrapping_add(ti) % NT;
+            ti += 1;
+            if squashed_tid[tid] || resteered_tid[tid] || cleared_tid[tid] {
+                continue;
+            }
+            if held_ic_valid || int_pend[tid] || status[tid] == FETCH_STATUS_TRAP_PENDING {
+                continue;
+            }
+            if peek_rearm[tid] {
+                let presented = self.ftq_peek_valid.call(tid);
+                if self.ftq_peek_reset.try_call(tid).is_some() && presented {
+                    peek_rearm[tid] = false;
+                }
+                continue;
+            }
+            if !self.ftq_peek_valid.call(tid) {
+                continue;
+            }
+            if status[tid] == FETCH_STATUS_IDLE {
+                status[tid] = FETCH_STATUS_RUNNING;
+            }
+            let slot = pdb_free_head[tid];
+            if slot == PDB_CAP || !self.ftq_peek_advance.rdy() {
+                continue;
+            }
+            if let Some(entry) = self.ftq_peek_peek.call(tid) {
+                self.ftq_peek_advance.call(tid);
+                pdb_free_head[tid] = pdb[tid][slot].next;
+                let stamp = pure::stamp_from_ftq(&entry);
+                let vaddr = pure::window_base_of(stamp.start_pc);
+                let txn_id = tid.wrapping_mul(PDB_CAP).wrapping_add(slot) as u16;
+                pdb[tid][slot] = PdbEntry {
+                    state: PDB_ALLOCATED,
+                    next: 0,
+                    vaddr,
+                    data: Bits::<512>::ZERO,
+                    fault: 0,
+                    fault_addr: 0,
+                    fault_addr2: 0,
+                    fault_inst: 0,
+                    stamp,
+                };
+                if pdb_count[tid] == 0 {
+                    pdb_head[tid] = slot;
+                } else {
+                    pdb[tid][pdb_tail[tid]].next = slot;
+                }
+                pdb_tail[tid] = slot;
+                pdb_count[tid] = pdb_count[tid].wrapping_add(1);
+                perf_allocs = perf_allocs.wrapping_add(1);
+
+                let vctx = if self.csr_vm_read.rdy() {
+                    self.csr_vm_read.call(tid)
+                } else {
+                    VM_CONTEXT_M_BARE
+                };
+                held_ic = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
+                held_ic_valid = true;
+            }
+        }
+
+        let mut fill_granted = false;
+        let mut ti = 0;
+        while ti < NT {
+            let tid = rr_ptr.wrapping_add(ti) % NT;
+            ti += 1;
+            if squashed_tid[tid] || resteered_tid[tid] || cleared_tid[tid] {
+                continue;
+            }
+            let ab0 = stages[tid][0];
+            let ab1 = stages[tid][1];
+            let shift = (!ab0.valid || used_head[tid]) && ab1.valid && !used_successor[tid];
+            let fill_ab0 = !ab0.valid || (used_head[tid] && (!ab1.valid || used_successor[tid]));
+            let fill_ab1 = ab0.valid && (shift || (!used_head[tid] && !ab1.valid));
+
+            if shift && !fill_ab0 {
+                stages[tid][0] = ab1;
+                ptr[tid] = if consumed_tail[tid] {
+                    1
+                } else {
+                    pure::start_granule(&ab1.stamp, ab1.pc)
+                };
+                stages[tid][1] = ASSEMBLE_STAGE_EMPTY;
+            } else {
+                if used_head[tid] {
+                    stages[tid][0] = ASSEMBLE_STAGE_EMPTY;
+                    ptr[tid] = -1;
+                }
+                if used_successor[tid] {
+                    stages[tid][1] = ASSEMBLE_STAGE_EMPTY;
                 }
             }
 
-            // 4d. Shift AB1 -> AB0 when AB0 is consumed.
-            if ab0_used {
-                stages[tid][0] = stages[tid][1];
-                stages[tid][1] = ASSEMBLE_STAGE_EMPTY;
-                if stages[tid][0].valid && ptr[tid] < 0 {
-                    ptr[tid] = pure::start_granule(&stages[tid][0].stamp, stages[tid][0].pc);
-                } else if !stages[tid][0].valid {
-                    ptr[tid] = -1;
+            let head = pdb_head[tid];
+            if !fill_granted && (fill_ab0 || fill_ab1) && pdb_count[tid] > 0
+                && self.state_pdb[tid][head].state == PDB_DATA_VALID
+                && pdb[tid][head].state == PDB_DATA_VALID
+            {
+                let ent = pdb[tid][head];
+                if self.ftq_pop_head.try_call(PopHeadReq {
+                    tid,
+                    ft_end_pc: ent.stamp.end_pc,
+                }).is_some() {
+                    let dest = if fill_ab0 { 0 } else { 1 };
+                    stages[tid][dest] = AssembleStage {
+                        valid: true,
+                        pc: ent.vaddr,
+                        data: ent.data,
+                        fault: ent.fault,
+                        fault_addr: ent.fault_addr,
+                        fault_addr2: ent.fault_addr2,
+                        fault_inst: ent.fault_inst,
+                        stamp: ent.stamp,
+                    };
+                    pdb[tid][head] = pure::free_pdb_entry(pdb_free_head[tid]);
+                    pdb_free_head[tid] = head;
+                    pdb_head[tid] = ent.next;
+                    pdb_count[tid] = pdb_count[tid].wrapping_sub(1);
+                    perf_fills = perf_fills.wrapping_add(1);
+                    fill_granted = true;
+                    if fill_ab0 {
+                        ptr[tid] = pure::start_granule(&ent.stamp, ent.vaddr);
+                    }
                 }
             }
         }
@@ -818,24 +1015,34 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             rr_ptr = rr_ptr.wrapping_add(1) % NT;
         }
 
-        // ---- Step 5: Pull-model drain to Decode (Spec Change 7) ----
-        if let Some(dreq) = self.pending_decode_drain.try_consume() {
-            if dreq.tid_sel_valid && dreq.tid_sel < NT && self.fetch_to_decode.rdy() {
-                let dtid = dreq.tid_sel;
-                if fq_count[dtid] > 0 {
+        // ---- Step 6: Drain only the cycle-entry queue prefix ----
+        if self.pending_decode_drain.valid() {
+            let dreq = self.pending_decode_drain.peek();
+            let dtid = dreq.tid_sel;
+            if dreq.tid_sel_valid && dtid < NT && !squashed_tid[dtid] {
+                let entry_count = self.state_fq_count[dtid];
+                let size = if held_drain_len > 0 {
+                    held_drain_len
+                } else if entry_count < W {
+                    entry_count
+                } else {
+                    W
+                };
+                if size > 0 && !self.fetch_to_decode.rdy() {
+                    held_drain_len = size;
+                } else {
+                    self.pending_decode_drain.consume();
+                    held_drain_len = 0;
+                }
+                if size > 0 && held_drain_len == 0 {
                     let mut out = FetchToDecodeReq::<W, NT> {
                         valid: [false; W],
                         insts: [DYN_INST_FD_EMPTY; W],
                         size: 0,
-                        tid: dtid,
-                        tid_sel: dtid,
-                        tid_sel_valid: true,
                         tid_not_empty: [false; NT],
-                        tid_count: [0; NT],
-                        tid_not_full: [true; NT],
                     };
                     let mut n = 0usize;
-                    while n < W && fq_count[dtid] > 0 {
+                    while n < size {
                         let mut inst = fq_data[dtid][fq_head[dtid]];
                         fq_head[dtid] = fq_head[dtid].wrapping_add(1) % FQ_CAP;
                         fq_count[dtid] = fq_count[dtid].wrapping_sub(1);
@@ -844,22 +1051,22 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                         out.insts[n] = inst;
                         out.valid[n] = true;
                         n = n.wrapping_add(1);
-                        wrote_to_tb = true;
                     }
                     out.size = n;
                     let mut k = 0;
                     while k < NT {
                         out.tid_not_empty[k] = fq_count[k] > 0;
-                        out.tid_count[k] = fq_count[k];
-                        out.tid_not_full[k] = fq_count[k] < FQ_CAP;
                         k += 1;
                     }
                     self.fetch_to_decode.call(out);
                 }
+            } else {
+                self.pending_decode_drain.consume();
+                held_drain_len = 0;
             }
         }
 
-        // ---- Step 6: Dispatch persistent #129 I-cache req & Q12 fence.i flush ----
+        // ---- Step 7: Dispatch persistent #129 I-cache req & Q12 fence.i flush ----
         if held_ic_valid && self.icache_req.rdy() {
             self.icache_req.call(held_ic);
             held_ic_valid = false;
@@ -874,7 +1081,7 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         self.next_step.set(FetchStepDelta {
             seq_num_counter: seq_ctr,
             rr_ptr,
-            wrote_to_tb,
+            held_drain_len,
             status,
             ptr,
             assembly_sealed: sealed,
@@ -884,10 +1091,13 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             stages,
             pdb,
             pdb_head,
+            pdb_tail,
             pdb_count,
+            pdb_free_head,
             fq_data,
             fq_head,
             fq_count,
+            resteer,
             held_icache_req_valid: held_ic_valid,
             held_icache_req: held_ic,
             held_flush_valid: held_fl_valid,
@@ -895,15 +1105,17 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             perf_pdb_allocs: perf_allocs,
             perf_ab_fills: perf_fills,
             perf_straddle_emitted: perf_straddles,
+            perf_fault_seal_cycles,
         });
     }
 
     #[commit]
     pub fn commit(&mut self) {
+        self.state_decode_squash = self.pending_decode_squash.try_consume();
         if let Some(d) = self.next_step.try_consume() {
             self.state_seq_num_counter = d.seq_num_counter;
             self.state_rr_ptr = d.rr_ptr;
-            self.state_wrote_to_tb = d.wrote_to_tb;
+            self.state_held_drain_len = d.held_drain_len;
             self.state_status = d.status;
             self.state_ptr = d.ptr;
             self.state_assembly_sealed = d.assembly_sealed;
@@ -913,10 +1125,13 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             self.state_stages = d.stages;
             self.state_pdb = d.pdb;
             self.state_pdb_head = d.pdb_head;
+            self.state_pdb_tail = d.pdb_tail;
             self.state_pdb_count = d.pdb_count;
+            self.state_pdb_free_head = d.pdb_free_head;
             self.state_fq_data = d.fq_data;
             self.state_fq_head = d.fq_head;
             self.state_fq_count = d.fq_count;
+            self.state_resteer = d.resteer;
             self.state_held_icache_req_valid = d.held_icache_req_valid;
             self.state_held_icache_req = d.held_icache_req;
             self.state_held_flush_valid = d.held_flush_valid;
@@ -924,6 +1139,7 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             self.state_perf_pdb_allocs = d.perf_pdb_allocs;
             self.state_perf_ab_fills = d.perf_ab_fills;
             self.state_perf_straddle_emitted = d.perf_straddle_emitted;
+            self.state_perf_fault_seal_cycles = d.perf_fault_seal_cycles;
         }
     }
 }

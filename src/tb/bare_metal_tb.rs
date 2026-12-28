@@ -21,7 +21,7 @@ use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ}
 use crate::cl::o3_core::O3Core;
 use crate::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
-    MMUFence, SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
+    SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
     FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
     ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
 };
@@ -97,8 +97,6 @@ pub struct BareMetalAgentCL {
     #[pending]
     q_fl: PendingBatch<ICacheFlushReq, 8>,
     #[pending]
-    q_mf: PendingBatch<MMUFence, 8>,
-    #[pending]
     q_tlb: PendingBatch<TranslateReq, 8>,
     #[pending]
     q_ld: PendingBatch<LoadToDCacheReq, 8>,
@@ -126,11 +124,6 @@ impl BareMetalAgentCL {
     #[callee]
     pub fn icache_flush(&mut self, r: ICacheFlushReq) {
         self.q_fl.push(r);
-    }
-
-    #[callee]
-    pub fn mmu_fence(&mut self, r: MMUFence) {
-        self.q_mf.push(r);
     }
 
     #[callee]
@@ -183,11 +176,11 @@ impl BareMetalAgentCL {
                 self.st_st_len = self.st_st_len.wrapping_add(1);
             }
         }
-        for _ in self.q_fl.drain() {
+        for flush in self.q_fl.drain() {
             self.st_ic_flushes = self.st_ic_flushes.wrapping_add(1);
-        }
-        for _ in self.q_mf.drain() {
-            self.st_mmu_fences = self.st_mmu_fences.wrapping_add(1);
+            if flush.fence.is_some() {
+                self.st_mmu_fences = self.st_mmu_fences.wrapping_add(1);
+            }
         }
         for _ in self.q_flt.drain() {
             self.st_wb_faults = self.st_wb_faults.wrapping_add(1);
@@ -316,11 +309,6 @@ impl O3CoreBareMetalTb {
                 BareMetalAgentCL::icache_flush_ref(),
             );
         }
-        bind(
-            &mut core.control.commit.borrow_mut().mmu_fence,
-            &agent,
-            BareMetalAgentCL::mmu_fence_ref(),
-        );
         bind(
             &mut core.iew.lsq.borrow_mut().translate_req,
             &agent,

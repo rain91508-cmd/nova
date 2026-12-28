@@ -23,6 +23,7 @@ pub mod pure {
             start_pc: e.start_pc,
             end_pc: e.end_pc,
             pred_target: e.pred_target,
+            pred_target_valid: e.pred_target_valid,
             is_branch: e.is_branch,
             term_kind: e.term_kind,
             term_slot: e.term_slot,
@@ -134,6 +135,13 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
             n += 1;
         }
         n >= ENTRIES
+    }
+
+    /// Capacity at the launch boundary. The same-cycle insert reports its
+    /// effective fullness through `is_full` after the prediction answers.
+    #[callee]
+    pub fn window_space(&self, tid: usize) -> bool {
+        self.free_count > 0 && self.count[tid] < ENTRIES
     }
 
     /// Complement of pending-inclusive `is_full`.
@@ -404,7 +412,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
                     self.free_head = self.nxt_ptr[idx];
                     self.free_count -= 1;
                     self.nxt_ptr[idx] = None;
-                    if req.term_kind == TermKind::Taken && req.pred_target == 0 {
+                    if req.term_kind == TermKind::Taken && !req.pred_target_valid {
                         self.perf_term_no_target += 1;
                     }
                     self.entries[idx] = FTQEntry {
@@ -412,6 +420,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
                         start_pc: req.start_pc,
                         end_pc: req.end_pc,
                         pred_target: req.pred_target,
+                        pred_target_valid: req.pred_target_valid,
                         is_branch: req.is_branch,
                         term_kind: req.term_kind,
                         term_slot: req.term_slot,

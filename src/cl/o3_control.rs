@@ -17,7 +17,7 @@
 use crate::cl::commit::CommitCL;
 use crate::cl::free_list::FreeList;
 use crate::cl::params::{
-    ALLOC_WIDTH, COMMIT_WIDTH, MAX_THREADS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
+    ALLOC_WIDTH, COMMIT_WIDTH, ISSUE_WIDTH_BRANCH, MAX_THREADS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
 use crate::cl::rename::RenameCL;
 use crate::cl::rename_map::RenameMapCL;
@@ -31,6 +31,7 @@ use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, Sim};
 
 #[ratchet::cl_pure]
 pub mod pure {
+    use crate::cl::params::ISSUE_WIDTH_BRANCH;
     use crate::cl::types::{
         BACBackwardCtrlBus, BACCommitInfo, BranchType, CommitOutputBus, DecodeBackwardCtrl,
         FetchBackwardCtrl, FetchCommitInfo, FrontendBackwardCtrl, IEWBackwardContrib,
@@ -78,12 +79,21 @@ pub mod pure {
             clear_interrupt: false,
             trap_pending: false,
             icache_flush: false,
+            icache_fence: None,
         }; NT];
+        let mut squash_alloc_no = [None; NT];
         let mut t = 0;
         while t < NT {
+            if cmt.bac_commit[t].squash {
+                squash_alloc_no[t] = Some(cmt.squash_alloc_no[t]);
+            }
             fetch_ci[t].squash = cmt.fetch_squash[t];
             fetch_ci[t].pc = cmt.commit_pc[t];
+            fetch_ci[t].interrupt_pending = cmt.fetch_interrupt_pending[t];
+            fetch_ci[t].clear_interrupt = !cmt.fetch_interrupt_pending[t];
+            fetch_ci[t].trap_pending = cmt.fetch_trap_pending[t];
             fetch_ci[t].icache_flush = cmt.fetch_icache_flush[t];
+            fetch_ci[t].icache_fence = cmt.fetch_icache_fence[t];
             t += 1;
         }
         FrontendBackwardCtrl {
@@ -96,6 +106,9 @@ pub mod pure {
                 commit_squash: cmt.decode_squash,
             },
             bac: BACBackwardCtrlBus {
+                train_presentation: cmt.train_presentation,
+                train_companion: cmt.train_companion,
+                squash_alloc_no,
                 commit: cmt.bac_commit,
                 dec_bpu_squash: false,
                 dec_bpu_tid: 0,
@@ -106,7 +119,6 @@ pub mod pure {
                 dec_bpu_inst_size: 1,
                 dec_bpu_pc: 0,
                 dec_bpu_branch_type: BranchType::NoBranch,
-                dec_bpu_is_call: false,
                 dec_bpu_is_uncond: false,
             },
         }
@@ -114,6 +126,8 @@ pub mod pure {
 
     pub fn empty_commit_bus<const NT: usize>() -> CommitOutputBus<NT> {
         CommitOutputBus {
+            train_presentation: [None; ISSUE_WIDTH_BRANCH],
+            train_companion: [None; NT],
             bac_commit: [BACCommitInfo {
                 squash: false,
                 pc: 0,
@@ -122,14 +136,16 @@ pub mod pure {
                 branch_taken: false,
                 misp_branch_type: BranchType::NoBranch,
                 misp_is_uncond: false,
-                misp_is_call: false,
                 misp_inst_size_bytes: 4,
                 bb_idx: None,
                 commit_bb_idx: None,
                 serialize_after_squash: false,
             }; NT],
             fetch_squash: [false; NT],
+            fetch_interrupt_pending: [false; NT],
+            fetch_trap_pending: [false; NT],
             fetch_icache_flush: [false; NT],
+            fetch_icache_fence: [None; NT],
             decode_squash: [false; NT],
             rename_squash: [false; NT],
             trap_squash: [false; NT],
@@ -158,6 +174,8 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
     #[state(default = [false; NT])]
     state_walk_active: [bool; NT],
     #[state(default = CommitOutputBus {
+        train_presentation: [None; ISSUE_WIDTH_BRANCH],
+        train_companion: [None; NT],
         bac_commit: [BACCommitInfo {
             squash: false,
             pc: 0,
@@ -166,14 +184,16 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
             branch_taken: false,
             misp_branch_type: BranchType::NoBranch,
             misp_is_uncond: false,
-            misp_is_call: false,
             misp_inst_size_bytes: 4,
             bb_idx: None,
             commit_bb_idx: None,
             serialize_after_squash: false,
         }; NT],
         fetch_squash: [false; NT],
+        fetch_interrupt_pending: [false; NT],
+        fetch_trap_pending: [false; NT],
         fetch_icache_flush: [false; NT],
+        fetch_icache_fence: [None; NT],
         decode_squash: [false; NT],
         rename_squash: [false; NT],
         trap_squash: [false; NT],
@@ -412,7 +432,7 @@ impl<
             bind(&mut c.rob_read_head, &rob, RobT::<ROB_SZ, NT, CMT_W, NUM_CKPT>::rob_read_head_ref());
             bind(&mut c.rob_retire, &rob, RobT::<ROB_SZ, NT, CMT_W, NUM_CKPT>::rob_retire_ref());
             bind(&mut c.rob_squash, &rob, RobT::<ROB_SZ, NT, CMT_W, NUM_CKPT>::rob_squash_ref());
-            bind(&mut c.rob_find, &rob, RobT::<ROB_SZ, NT, CMT_W, NUM_CKPT>::rob_find_ref());
+            bind(&mut c.rob_find, &rob, RobT::<ROB_SZ, NT, CMT_W, NUM_CKPT>::rob_peek_ref());
             bind(&mut c.cmt_rmap_req, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::commit_set_req_ref());
             bind(&mut c.cmt_fl_req, &free_list, FlT::<MAX_PHYS>::free_req_ref());
             bind(&mut c.commit_out, &bridge, BridgeT::<NT>::commit_out_in_ref());

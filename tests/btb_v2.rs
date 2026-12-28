@@ -35,6 +35,7 @@ struct ArrayHarness<
     banks: Vec<CompHandle<BTBBankV2<NS, BS, W, TB, FT_SIZE, SLOTS, { SLOTS + 1 }, NB>>>,
     bank_io: Vec<BankIo>,
     flush_all: Caller<BTBFlushReq, ()>,
+    clear: Caller<u64, ()>,
 }
 
 impl<const NS: usize, const BS: usize, const W: usize, const TB: usize, const NB: usize>
@@ -96,6 +97,9 @@ impl<const NS: usize, const BS: usize, const W: usize, const TB: usize, const NB
         let mut flush_all = Caller::unbound();
         bind(&mut flush_all, &top, Top::<NS, BS, W, TB, NB>::flush_req_ref());
         sim.declare_external(&flush_all);
+        let mut clear = Caller::unbound();
+        bind(&mut clear, &top, Top::<NS, BS, W, TB, NB>::clear_req_ref());
+        sim.declare_external(&clear);
         sim.elaborate().expect("elaborate BTBv2");
         ArrayHarness {
             sim,
@@ -103,6 +107,7 @@ impl<const NS: usize, const BS: usize, const W: usize, const TB: usize, const NB
             banks,
             bank_io,
             flush_all,
+            clear,
         }
     }
 
@@ -454,6 +459,106 @@ fn test_misrouted_read_panics() {
             .window_req
             .call(BTBWindowReq { start_pc: 0x1000, tid: 0 });
     });
+}
+
+#[test]
+fn test_targeted_clear_commits_after_read_and_preserves_siblings() {
+    let mut dut = ArrayHarness::<16, 8, 4, 16, 2>::new(None);
+    let base = 0x1020;
+    let key = base + 2;
+    let bank = dut.bank_of(key);
+    dut.install_key(key, 0x8000, BranchType::DirectUncond);
+    dut.install_key(base + 4, 0x9000, BranchType::DirectUncond);
+
+    let clear = dut.clear.clone();
+    dut.cycle(|_, _| clear.call(key));
+    assert_eq!(dut.read(base).count, 2);
+    let response = dut.read(base);
+    assert_eq!(response.count, 1);
+    assert_eq!(response.records[0].offset, 2);
+    assert_eq!(response.records[0].target, 0x9000);
+
+    dut.cycle(|bios, _| {
+        assert_eq!(bios[bank].committed_window.call(base).count, 1);
+        clear.call(base + 4);
+    });
+    assert_eq!(dut.read(base).count, 1);
+    assert_eq!(dut.read(base).count, 0);
+}
+
+#[test]
+fn test_targeted_clear_expires_when_a_prediction_misses_in_its_bank() {
+    let mut dut = ArrayHarness::<16, 8, 4, 16, 2>::new(None);
+    let key = 0x1002;
+    let miss = 0x1040;
+    let bank = dut.bank_of(key);
+    dut.install_key(key, 0x8000, BranchType::DirectUncond);
+
+    let clear = dut.clear.clone();
+    dut.cycle(|bios, _| {
+        clear.call(key);
+        assert_eq!(bios[bank].window_req.call(BTBWindowReq { start_pc: miss, tid: 0 }).count, 0);
+        assert!(!bios[bank].window_req.rdy());
+    });
+    dut.sim.tick();
+    assert_eq!(dut.read(key).records[0].target, 0x8000);
+}
+
+#[test]
+fn test_targeted_clear_expires_on_offer_set_write_and_on_completion_bank_write() {
+    let mut dut = ArrayHarness::<16, 16, 4, 16, 1>::new(None);
+    let key = 0x1002;
+    dut.install_key(key, 0x8000, BranchType::DirectUncond);
+    let clear = dut.clear.clone();
+
+    dut.cycle(|bios, _| {
+        clear.call(key);
+        bios[0].update_req.call(mk_upd_slot(0x1000, 2, 0x9000));
+    });
+    dut.sim.tick();
+    assert_eq!(dut.read(key).count, 2);
+
+    dut.cycle(|_, _| clear.call(key));
+    dut.install_key(0x1040, 0xA000, BranchType::DirectUncond);
+    assert_eq!(dut.read(key).count, 2);
+    assert_eq!(dut.read(0x1040).records[0].target, 0xA000);
+}
+
+#[test]
+fn test_targeted_clear_expires_on_same_key_agreeing_install_or_refill() {
+    let mut dut = ArrayHarness::<16, 16, 4, 16, 1>::new(None);
+    let key = 0x1002;
+    let target = 0x8000;
+    dut.install_key(key, target, BranchType::DirectUncond);
+    let clear = dut.clear.clone();
+
+    dut.cycle(|_, _| clear.call(key));
+    dut.install_key(key, target, BranchType::DirectUncond);
+    assert_eq!(dut.read(key).records[0].target, target);
+
+    let mut refill = dut.read(key);
+    refill.records[0].target = 0x9000;
+    dut.cycle(|_, _| clear.call(key));
+    dut.cycle(|bios, _| bios[0].fill_req.call(refill));
+    assert_eq!(dut.read(key).records[0].target, 0x9000);
+}
+
+#[test]
+fn test_targeted_clear_drops_at_flush_or_reset() {
+    let mut dut = ArrayHarness::<16, 16, 4, 16, 1>::new(None);
+    let key = 0x1002;
+    let clear = dut.clear.clone();
+    for reset in [false, true] {
+        dut.install_key(key, 0x8000, BranchType::DirectUncond);
+        dut.cycle(|_, _| clear.call(key));
+        if reset {
+            dut.tick_reset();
+        } else {
+            dut.cycle(|_, flush| flush.call(BTBFlushReq { valid: true }));
+        }
+        dut.install_key(key, 0x9000, BranchType::DirectUncond);
+        assert_eq!(dut.read(key).records[0].target, 0x9000);
+    }
 }
 
 #[test]

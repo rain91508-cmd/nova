@@ -959,7 +959,6 @@ pub mod pure {
         d.pc = inst.pc;
         d.bb_idx = inst.bb_idx;
         d.pred_pc = inst.pred_pc;
-        d.is_macroop = inst.is_macroop;
         d.static_opcode = inst.static_opcode;
         d.op_class = inst.op_class;
         d.num_srcs = inst.num_srcs;
@@ -1327,7 +1326,7 @@ pub struct DecodeCL<
     // Registered Fetch -> Decode pipeline stage (breaks Decode <-> Fetch §5 cycle).
     #[state(default = false)]
     state_fetch_req_valid: bool,
-    #[state(default = FetchToDecodeReq { valid: [false; W], insts: [DYN_INST_FD_EMPTY; W], size: 0, tid: 0, tid_sel: 0, tid_sel_valid: false, tid_not_empty: [false; NT], tid_count: [0; NT], tid_not_full: [true; NT] })]
+    #[state(default = FetchToDecodeReq { valid: [false; W], insts: [DYN_INST_FD_EMPTY; W], size: 0, tid_not_empty: [false; NT] })]
     state_fetch_req: FetchToDecodeReq<W, NT>,
 
     // Layer-1 pending inputs.
@@ -1455,7 +1454,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             next_pc: 0,
             pc: 0,
             branch_type: BranchType::NoBranch,
-            is_call: false,
             is_uncond: false,
             inst_size: 1,
         };
@@ -1566,11 +1564,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     };
                 step += 1;
 
-                if raw_inst.squashed {
-                    next_split_active[sel] = false;
-                    continue;
-                }
-
                 let mach = raw_inst.static_opcode;
                 let (inst, flags_opt) = pure::populate_d_fields(raw_inst, self.num_arch_int_regs);
 
@@ -1597,7 +1590,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             next_pc: corr,
                             pc: inst.pc,
                             branch_type: inst.branch_type,
-                            is_call: inst.is_call,
                             is_uncond: inst.is_uncond,
                             inst_size: if inst.inst_size == 2 { 0 } else { 1 },
                         };
@@ -1630,7 +1622,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                                     next_pc: actual_target,
                                     pc: inst.pc,
                                     branch_type: inst.branch_type,
-                                    is_call: inst.is_call,
                                     is_uncond: inst.is_uncond,
                                     inst_size: if inst.inst_size == 2 { 0 } else { 1 },
                                 };
@@ -1678,7 +1669,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                             next_pc: expected_next,
                             pc: inst.pc,
                             branch_type: inst.branch_type,
-                            is_call: inst.is_call,
                             is_uncond: inst.is_uncond,
                             inst_size: if inst.inst_size == 2 { 0 } else { 1 },
                         };

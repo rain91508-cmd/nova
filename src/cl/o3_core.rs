@@ -17,7 +17,7 @@ use crate::cl::iew::{IEWBridgeCL, IEW};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::o3_control::{O3Control, O3ControlBridgeCL};
 use crate::cl::params::{
-    COMMIT_WIDTH, MAX_WIDTH, NUM_ARCH_REGS_PER_CLASS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
+    COMMIT_WIDTH, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES, MAX_WIDTH, NUM_ARCH_REGS_PER_CLASS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
     NUM_PHYS_REGS_PER_CLASS, SQUASH_WIDTH, WRITE_PORTS_FFLAGS,
 };
 use crate::cl::rename::RenameCL;
@@ -33,7 +33,7 @@ pub struct O3Core<
     const LQ_SZ: usize = 16,
     const SQ_SZ: usize = 16,
 > {
-    pub frontend: FrontendV2<NT, MAX_WIDTH, 8, 16, 4, 16, 16, 16, 10, 256>,
+    pub frontend: FrontendV2<NT, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16, 16, 10, 256>,
     pub control: O3Control<NT, ROB_SZ, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>,
     pub iew: IEW<NT, LQ_SZ, SQ_SZ>,
 }
@@ -42,7 +42,7 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
     O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
-        type FeT<const N: usize> = FrontendV2<N, MAX_WIDTH, 8, 16, 4, 16, 16, 16, 10, 256>;
+        type FeT<const N: usize> = FrontendV2<N, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16, 16, 10, 256>;
         type CtrlT<const N: usize, const R: usize> = O3Control<N, R, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>;
         type IewT<const N: usize, const L: usize, const S: usize> = IEW<N, L, S>;
         type CsrT<const N: usize> = CSRFile<N, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>;
