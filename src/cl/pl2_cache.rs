@@ -24,7 +24,7 @@ use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LA
 use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq,
     L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH,
-    CBO_INVAL, MEM_TYPE_CACHEABLE,
+    CBO_INVAL, CBO_NONE, CBO_ZERO, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
@@ -486,6 +486,128 @@ impl<
         let mem_id_mask = (1u16.wrapping_shl(id_bits)).wrapping_sub(1);
         let wb_prio_threshold = NUM_WB / 2;
         Self::cl_new(index_bits, assoc_levels, mem_id_mask, wb_prio_threshold)
+    }
+
+    /// Host-side per-byte-lane freshest view of `line_addr`
+    /// `(line_data, byte_cover_mask)` including evicted writeback-buffer lines,
+    /// resident arrays, STORE-class MSHR waiters, and held store intake.
+    /// Read-only (no PLRU touch, no state mutation).
+    pub fn peek_fresh(&self, line_addr: u64) -> Option<(CacheLineBytes, u64)> {
+        let la = line_addr & !(CACHE_BLK_SIZE as u64 - 1);
+        let index = ((la >> 6) as usize) & (NUM_SETS - 1);
+        let tag = la >> (6 + self.index_bits);
+
+        let mut data = CACHE_LINE_ZERO;
+        let mut cover = 0u64;
+
+        // 1. Evicted dirty lines awaiting memory writeback (oldest resident layer).
+        for wb in &self.state_wb_buf {
+            if wb.valid && wb.line_addr == la {
+                data = wb.line_data;
+                cover = u64::MAX;
+                break;
+            }
+        }
+
+        // 2. Resident PL2 data arrays (newer than any earlier eviction).
+        for w in 0..ASSOC {
+            if self.state_valid[index][w] && self.state_tag[index][w] == tag {
+                data = self.state_data[index][w];
+                cover = u64::MAX;
+                break;
+            }
+        }
+
+        let apply_mask = |dst: &mut CacheLineBytes, cov: &mut u64, src: &CacheLineBytes, mask: u64| {
+            if mask == 0 {
+                return;
+            }
+            for i in 0..CACHE_BLK_SIZE {
+                if ((mask >> i) & 1) != 0 {
+                    dst[i] = src[i];
+                }
+            }
+            *cov |= mask;
+        };
+
+        // 3. STORE-class MSHR waiters (accepted; merged at fill install).
+        for m in &self.state_mshr {
+            if !m.valid || m.line_addr != la || m.access_class != CLS_STORE {
+                continue;
+            }
+            let nw = m.num_waiters.min(MAX_W);
+            for wi in 0..nw {
+                let w = &m.waiters[wi];
+                if !w.is_load {
+                    apply_mask(&mut data, &mut cover, &w.line_data, w.drain_mask);
+                }
+            }
+        }
+
+        // 4. Held backpressured store intake (youngest PL2-side store).
+        if let Some(st) = self.state_held_store {
+            if st.memory_type == MEM_TYPE_CACHEABLE && (st.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la {
+                if st.line_mask != 0 {
+                    apply_mask(&mut data, &mut cover, &st.line_data, st.line_mask);
+                } else if st.cbo_type == CBO_ZERO {
+                    data = CACHE_LINE_ZERO;
+                    cover = u64::MAX;
+                } else if st.cbo_type == CBO_NONE {
+                    let off = (st.phys_addr as usize) & (CACHE_BLK_SIZE - 1);
+                    let sz = (st.size as usize).min(8);
+                    for i in 0..sz {
+                        if off + i < CACHE_BLK_SIZE {
+                            data[off + i] = ((st.data >> (i * 8)) & 0xFF) as u8;
+                            cover |= 1u64 << (off + i);
+                        }
+                    }
+                }
+            }
+        }
+
+        if cover != 0 {
+            Some((data, cover))
+        } else {
+            None
+        }
+    }
+
+    /// Host/TB coherent 8-byte update for Svadu A/D CAS writes (`mmu_pl2_ad_write`):
+    /// updates any matching resident PL2 line, writeback buffer entry, or STORE MSHR waiter.
+    pub fn patch_word(&mut self, paddr: u64, val: u64) {
+        let pa = paddr & !0x7u64;
+        let la = pa & !(CACHE_BLK_SIZE as u64 - 1);
+        let off = (pa - la) as usize;
+        let index = ((la >> 6) as usize) & (NUM_SETS - 1);
+        let tag = la >> (6 + self.index_bits);
+        let bytes = val.to_le_bytes();
+
+        for wb in &mut self.state_wb_buf {
+            if wb.valid && wb.line_addr == la {
+                wb.line_data[off..off + 8].copy_from_slice(&bytes);
+            }
+        }
+        for w in 0..ASSOC {
+            if self.state_valid[index][w] && self.state_tag[index][w] == tag {
+                self.state_data[index][w][off..off + 8].copy_from_slice(&bytes);
+                self.state_dirty[index][w] = true;
+            }
+        }
+        for m in &mut self.state_mshr {
+            if !m.valid || m.line_addr != la {
+                continue;
+            }
+            if m.state >= ST_FILL_DONE {
+                m.fill_data[off..off + 8].copy_from_slice(&bytes);
+            }
+            let nw = m.num_waiters.min(MAX_W);
+            for wi in 0..nw {
+                let w = &mut m.waiters[wi];
+                if !w.is_load && ((w.drain_mask >> off) & 0xFF) != 0 {
+                    w.line_data[off..off + 8].copy_from_slice(&bytes);
+                }
+            }
+        }
     }
 }
 
