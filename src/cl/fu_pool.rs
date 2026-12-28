@@ -1105,10 +1105,15 @@ pub mod pure {
                                 slot.vec_base_vaddr = base_addr;
                                 slot.vec_stride = stride_val as i64;
                                 slot.vec_idx_operand = index_128;
+                                let mask_w = if inst.vec_uop.idx_eew > inst.vec_uop.eew {
+                                    inst.vec_uop.idx_eew
+                                } else {
+                                    inst.vec_uop.eew
+                                };
                                 slot.vec_vma_mask = slice_vma_mask(
                                     mask_128,
                                     dec.vm,
-                                    inst.vec_uop.sew,
+                                    mask_w,
                                     inst.vec_uop.chunk_idx,
                                 );
                                 slot.vec_bytes = u128_to_le_bytes_16(old_vd_128);
@@ -1164,10 +1169,15 @@ pub mod pure {
                                 slot.vec_base_vaddr = base_addr;
                                 slot.vec_stride = stride_val as i64;
                                 slot.vec_idx_operand = index_128;
+                                let mask_w = if inst.vec_uop.idx_eew > inst.vec_uop.eew {
+                                    inst.vec_uop.idx_eew
+                                } else {
+                                    inst.vec_uop.eew
+                                };
                                 slot.vec_vma_mask = slice_vma_mask(
                                     mask_128,
                                     dec.vm,
-                                    inst.vec_uop.sew,
+                                    mask_w,
                                     inst.vec_uop.chunk_idx,
                                 );
                                 slot.vec_bytes = u128_to_le_bytes_16(data_128);

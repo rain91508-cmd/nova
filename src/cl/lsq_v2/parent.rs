@@ -1730,6 +1730,7 @@ impl<
                         ns_ls_elem: stamped_uop.ns_ls_elem,
                         sew: stamped_uop.sew,
                         eew: stamped_uop.eew,
+                        idx_eew: stamped_uop.idx_eew,
                         vma: stamped_uop.vma,
                         vta: stamped_uop.vta,
                         vl: stamped_uop.vl,

@@ -248,7 +248,7 @@ fn vector_lsq_flow_num_addressing_and_tracking() {
     assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE, 32, 32, true), 4);
     assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE, 32, 32, false), 2); // cflow bound
     assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE_WHOLE, 64, 64, true), 2);
-    assert_eq!(vlsq_pure::flow_num(VEC_MODE_STRIDED, 16, 32, false), 4);
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_STRIDED, 16, 32, false), 8);
     assert_eq!(vlsq_pure::flow_num(VEC_MODE_INDEXED, 8, 8, true), 16);
     assert_eq!(vlsq_pure::flow_num(VEC_MODE_SEGMENT, 32, 32, true), 4);
 
@@ -452,6 +452,7 @@ fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
             ns_ls_elem: 4,
             sew: 32,
             eew: 32,
+            idx_eew: 0,
             vma: false,
             vta: false,
             vl: 4,
@@ -870,4 +871,64 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
     sim.tick();
     assert_eq!(sink.borrow().def_raw_cnt, 1);
     assert_eq!(sink.borrow().def_raw_log[0].line_paddr, 0x8000_2000);
+}
+
+#[test]
+fn lsqv2_eew_ne_sew_and_indexed_sub_uop_geometry() {
+    use nova::cl::lsq_v2::load_unit::pure::coalesce_vec_flows;
+    use nova::cl::lsq_v2::merge_buffer::{pure as mb_pure, MB_SLOT_EMPTY};
+    use nova::cl::lsq_v2::vector_lsq::pure as vlsq_pure;
+
+    // 1. Unit-stride EEW < SEW (vle32.v under SEW=64): 4 elements/chunk, 4 bytes/elem, no deadlock.
+    assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE, 32, 64, true), 4);
+    let plan_u = coalesce_vec_flows(
+        VEC_MODE_UNIT_STRIDE, 0x1000, 0, 0, 0xFFFF, 64, 32, 0, 0, 1, 0, 0, 0, false,
+    );
+    assert_eq!(plan_u.count, 1);
+    assert_eq!(plan_u.cflows[0].reg_byte_mask, 0x000F); // 4 bytes for elem 0 (not 8 bytes)
+
+    let mut slot = MB_SLOT_EMPTY;
+    slot.sew = 64;
+    slot.eew = 32;
+    slot.idx_eew = 0;
+    slot.vl = 1;
+    slot.vl_eff = 1;
+    slot.mask_bits = 0xFFFF;
+    assert_eq!(mb_pure::participation_mask(&slot), 0x0001);
+    assert_eq!(mb_pure::elem_valid_from_bytes(0x000F, slot.eew), 0x0001);
+
+    // 2. Indexed idx_eew < eew (vluxei32.v under SEW=64, LMUL=2): chunk 1 reads index lanes 2..3.
+    let idx_op: u128 = 0x0000_0008u128
+        | (0x0000_0010u128 << 32)
+        | (0x0000_0018u128 << 64)
+        | (0x0000_0020u128 << 96);
+    assert_eq!(
+        vlsq_pure::compute_flow_vaddr(VEC_MODE_INDEXED, 0x2000, 0, idx_op, 64, 64, 32, 0, 0, 1, 0),
+        0x2018
+    );
+    assert_eq!(
+        vlsq_pure::compute_flow_vaddr(VEC_MODE_INDEXED, 0x2000, 0, idx_op, 64, 64, 32, 0, 0, 1, 1),
+        0x2020
+    );
+
+    // 3. Indexed idx_eew > eew (vluxei32.v under SEW=8, LMUL=1): 4 flows/uop, chunk 1 targets local lanes 4..7.
+    assert_eq!(vlsq_pure::elem_flow_count_with_idx(VEC_MODE_INDEXED, 8, 32), 4);
+    assert_eq!(vlsq_pure::flow_num_with_idx(VEC_MODE_INDEXED, 8, 32, true), 4);
+    let idx_op_cf: u128 = 0x1u128 | (0x2u128 << 32) | (0x3u128 << 64) | (0x4u128 << 96);
+    let plan_i = coalesce_vec_flows(
+        VEC_MODE_INDEXED, 0x3000, 0, idx_op_cf, 0x000F, 8, 8, 32, 0, 8, 0, 0, 1, false,
+    );
+    assert_eq!(plan_i.count, 1);
+    assert_eq!(plan_i.cflows[0].reg_byte_mask, 0x00F0); // bytes 4..7 of vd
+
+    let mut islot = MB_SLOT_EMPTY;
+    islot.sew = 8;
+    islot.eew = 8;
+    islot.idx_eew = 32;
+    islot.chunk_idx = 1;
+    islot.vl = 8;
+    islot.vl_eff = 8;
+    islot.mask_bits = 0x000F;
+    assert_eq!(mb_pure::participation_mask(&islot), 0x00F0);
+    assert_eq!(mb_pure::elem_valid_from_bytes(0x00F0, islot.eew), 0x00F0);
 }

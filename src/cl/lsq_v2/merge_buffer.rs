@@ -2,7 +2,7 @@
 //! `instr_fault_state` first-fault tracking, vacuous/vstart-resume completion,
 //! and `state_completion_q` arbitration (`docs/spec/block/LSQv2_MergeBuffer_SubBlock_Spec.md`).
 
-use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, UOP_NUM_MAX, VLEN, VLENB, VLOAD_PORTS};
+use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, UOP_NUM_MAX, VLENB, VLOAD_PORTS};
 use crate::cl::lsq_v2::types;
 use crate::cl::types::{FaultInfo, FAULT_NONE};
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
@@ -27,6 +27,7 @@ pub struct MbSlot {
     pub ns_ls_elem: u8,
     pub sew: u8,
     pub eew: u8,
+    pub idx_eew: u8,
     pub vma: bool,
     pub vta: bool,
     pub fof: bool,
@@ -65,6 +66,7 @@ pub const MB_SLOT_EMPTY: MbSlot = MbSlot {
     ns_ls_elem: 0,
     sew: 8,
     eew: 8,
+    idx_eew: 0,
     vma: false,
     vta: false,
     fof: false,
@@ -156,6 +158,7 @@ pub struct MbAllocSlotReq {
     pub ns_ls_elem: u8,
     pub sew: u8,
     pub eew: u8,
+    pub idx_eew: u8,
     pub vma: bool,
     pub vta: bool,
     pub vl: u16,
@@ -359,14 +362,32 @@ pub const MB_DROP_NAME_BATCH_EMPTY: MbDropNameBatch = MbDropNameBatch {
 /// Pure helpers for MergeBuffer participation, policy fill, and element-valid derivation.
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{MbSlot, MB_VL_NEW_NONE};
+    use super::MbSlot;
     use crate::cl::lsq_v2::config::{VLEN, VLENB};
+
+    /// Return `(eew_bytes, fcnt, chunk_base, local_e_base)` for `slot`.
+    pub fn slot_flow_geom(slot: &MbSlot) -> (usize, usize, usize, usize) {
+        let eew_bytes = (slot.eew as usize) / 8;
+        let elems_per_reg = VLEN / (slot.eew as usize);
+        let is_idx_sub = slot.idx_eew > slot.eew;
+        let fcnt = if is_idx_sub {
+            VLEN / (slot.idx_eew as usize)
+        } else {
+            elems_per_reg
+        };
+        let chunk_base = (slot.chunk_idx as usize).wrapping_mul(fcnt);
+        let local_e_base = if is_idx_sub {
+            chunk_base % elems_per_reg
+        } else {
+            0
+        };
+        (eew_bytes, fcnt, chunk_base, local_e_base)
+    }
 
     /// Compute the local participation bitmask (`16` bits) for `slot` under
     /// LoadUnit §3.1a #1 / MergeBuffer §2.
     pub fn participation_mask(slot: &MbSlot) -> u16 {
-        let elems_per_chunk = VLEN / (slot.sew as usize);
-        let chunk_base = (slot.chunk_idx as usize) * elems_per_chunk;
+        let (_, fcnt, chunk_base, local_e_base) = slot_flow_geom(slot);
         let lim = if slot.vl < slot.vl_eff {
             slot.vl as usize
         } else {
@@ -375,29 +396,30 @@ pub mod pure {
         let vstart = slot.vstart as usize;
         let mut pmask = 0u16;
         let mut i = 0usize;
-        while i < elems_per_chunk {
-            let e = chunk_base + i;
+        while i < fcnt {
+            let e = chunk_base.wrapping_add(i);
+            let local_e = local_e_base.wrapping_add(i);
             if e >= vstart && e < lim && (slot.mask_bits.wrapping_shr(i as u32) & 1) != 0 {
-                pmask |= 1u16.wrapping_shl(i as u32);
+                pmask |= 1u16.wrapping_shl(local_e as u32);
             }
             i += 1;
         }
         pmask
     }
 
-    /// Derive local `elem_valid` bitmap from `byte_arrived` (16 bits) given `sew`.
-    pub fn elem_valid_from_bytes(byte_arrived: u16, sew: u8) -> u16 {
-        let sew_bytes = (sew as usize) / 8;
-        let elems = VLENB / sew_bytes;
-        let elem_byte_mask = if sew_bytes == 16 {
+    /// Derive local `elem_valid` bitmap from `byte_arrived` (16 bits) given data `eew`.
+    pub fn elem_valid_from_bytes(byte_arrived: u16, eew: u8) -> u16 {
+        let eew_bytes = (eew as usize) / 8;
+        let elems = VLENB / eew_bytes;
+        let elem_byte_mask = if eew_bytes == 16 {
             0xFFFFu16
         } else {
-            1u16.wrapping_shl(sew_bytes as u32).wrapping_sub(1)
+            1u16.wrapping_shl(eew_bytes as u32).wrapping_sub(1)
         };
         let mut ev = 0u16;
         let mut i = 0usize;
         while i < elems {
-            let shift = i * sew_bytes;
+            let shift = i * eew_bytes;
             if (byte_arrived.wrapping_shr(shift as u32) & elem_byte_mask) == elem_byte_mask {
                 ev |= 1u16.wrapping_shl(i as u32);
             }
@@ -406,40 +428,22 @@ pub mod pure {
         ev
     }
 
-    /// Build whole-register policy initialization data for `slot` (MergeBuffer §3.1 #2):
-    /// - below `vstart`: `old_vd`
-    /// - masked off: `0xFF` if `vma` else `old_vd`
-    /// - tail (`e >= min(vl, vl_eff)` or `e >= vl_new`): `0xFF` if `vta` else `old_vd`
-    /// - participating active elements (before arrival): `0xFF` if `vta` else `old_vd`
+    /// Build whole-register policy initialization data for `slot` (MergeBuffer §3.1 #2).
     pub fn build_policy_fill(slot: &MbSlot, instr_vl_new: u16) -> [u8; VLENB] {
-        let sew_bytes = (slot.sew as usize) / 8;
-        let elems = VLENB / sew_bytes;
-        let chunk_base = (slot.chunk_idx as usize) * elems;
-        let mut eff_lim = if slot.vl < slot.vl_eff {
-            slot.vl as usize
-        } else {
-            slot.vl_eff as usize
-        };
-        if instr_vl_new != MB_VL_NEW_NONE && (instr_vl_new as usize) < eff_lim {
-            eff_lim = instr_vl_new as usize;
-        }
-        let vstart = slot.vstart as usize;
-
+        let _ = instr_vl_new;
         // RVV 1.0 permits agnostic (vta/vma) elements to remain undisturbed (old_vd);
         // matching upstream RISC-V Sail and Nova's Sail-generated vector ALU.
-        let _ = (sew_bytes, elems, chunk_base, eff_lim, vstart);
         slot.old_vd
     }
 
     /// Find minimum participating global element in this chunk, or `MB_E_FIRST_NONE`.
     pub fn chunk_first_active_elem(slot: &MbSlot, vma_mask: u16) -> u16 {
-        let elems = VLEN / (slot.sew as usize);
-        let chunk_base = (slot.chunk_idx as usize) * elems;
+        let (_, fcnt, chunk_base, _) = slot_flow_geom(slot);
         let lim = slot.vl as usize;
         let vstart = slot.vstart as usize;
         let mut i = 0usize;
-        while i < elems {
-            let e = chunk_base + i;
+        while i < fcnt {
+            let e = chunk_base.wrapping_add(i);
             if e >= vstart && e < lim && (vma_mask.wrapping_shr(i as u32) & 1) != 0 {
                 return e as u16;
             }
@@ -822,8 +826,8 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                 let pmask = pure::participation_mask(&self.slots[idx]);
                 if pmask == 0 {
                     self.slots[idx].vacuous_pending = true;
-                    let elems = VLEN / (self.slots[idx].sew as usize);
-                    let chunk_end = ((self.slots[idx].chunk_idx as usize) + 1) * elems;
+                    let (_, fcnt, chunk_base, _) = pure::slot_flow_geom(&self.slots[idx]);
+                    let chunk_end = chunk_base.wrapping_add(fcnt);
                     if chunk_end <= (self.slots[idx].vstart as usize) && self.slots[idx].vstart > 0 {
                         self.slots[idx].is_below_vstart_resume = true;
                     }
@@ -913,14 +917,13 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
             };
             let mut out_be = if first_arrival { 0xFFFFu16 } else { 0u16 };
 
-            let sew_bytes = (self.slots[idx].sew as usize) / 8;
-            let elems = VLENB / sew_bytes;
-            let chunk_base = (self.slots[idx].chunk_idx as usize) * elems;
+            let (eew_bytes, _, chunk_base, local_e_base) = pure::slot_flow_geom(&self.slots[idx]);
 
             let mut b = 0usize;
             while b < VLENB {
                 if (bt.dst_byte_mask.wrapping_shr(b as u32) & 1) != 0 {
-                    let e = chunk_base + (b / sew_bytes);
+                    let local_e = b / eew_bytes;
+                    let e = chunk_base.wrapping_add(local_e.saturating_sub(local_e_base));
                     let fault_drop =
                         self.slots[idx].has_fault && (e as u16) >= self.slots[idx].fault_elem;
                     if !fault_drop {
@@ -938,7 +941,7 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
             }
 
             self.slots[idx].elem_valid =
-                pure::elem_valid_from_bytes(self.slots[idx].byte_arrived, self.slots[idx].sew);
+                pure::elem_valid_from_bytes(self.slots[idx].byte_arrived, self.slots[idx].eew);
 
             if first_arrival {
                 self.slots[idx].dst_initialised = true;
@@ -1014,8 +1017,7 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                     } else {
                         MB_VL_NEW_NONE
                     };
-                    let elems = VLEN / (sl.sew as usize);
-                    let chunk_base = (sl.chunk_idx as usize) * elems;
+                    let (_, _, chunk_base, _) = pure::slot_flow_geom(&sl);
                     let dest_alias_old = !sl.is_below_vstart_resume
                         && instr_vn != MB_VL_NEW_NONE
                         && chunk_base >= (instr_vn as usize)
@@ -1245,6 +1247,7 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                 ns_ls_elem: al.ns_ls_elem,
                 sew: al.sew,
                 eew: al.eew,
+                idx_eew: al.idx_eew,
                 vma: al.vma,
                 vta: al.vta,
                 fof: al.fof,

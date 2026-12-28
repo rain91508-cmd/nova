@@ -1062,8 +1062,12 @@ pub mod pure {
             || tag == crate::isa::pure::Tag::TagVloxseg
             || tag == crate::isa::pure::Tag::TagVsuxseg
             || tag == crate::isa::pure::Tag::TagVsoxseg;
-        let data_mul_pow = if is_indexed { lmul_pow } else { emul_pow };
-        let chunks: u8 = match data_mul_pow {
+        let eff_mul_pow = if is_indexed {
+            if emul_pow > lmul_pow { emul_pow } else { lmul_pow }
+        } else {
+            emul_pow
+        };
+        let chunks: u8 = match eff_mul_pow {
             1 => 2,
             2 => 4,
             3 => 8,
@@ -1220,7 +1224,7 @@ pub mod pure {
         } else {
             vstart_csr as u16
         };
-        let ns_ls_elem = crate::cl::lsq_v2::vector_lsq::pure::flow_num(vec_mode, data_eew, sew, is_load);
+        let ns_ls_elem = crate::cl::lsq_v2::vector_lsq::pure::flow_num_with_idx(vec_mode, data_eew, idx_eew, is_load);
         let field_idx = uop_idx.wrapping_div(chunks);
         let chunk_idx = uop_idx.wrapping_rem(chunks);
 
@@ -2020,9 +2024,43 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                                 if si == 0 { 0 } else { k }
                             } else if cur_split_mode == 9 {
                                 0
-                            } else if cur_split_mode == 11 && cur_vec_indexed && si == 1 {
+                            } else if cur_split_mode == 11 && cur_vec_indexed {
                                 let ch = if cur_vec_chunks == 0 { 1usize } else { cur_vec_chunks as usize };
-                                k.wrapping_rem(ch)
+                                let ck = k.wrapping_rem(ch);
+                                let deew = cur_vec_uop.eew;
+                                let ieew = cur_vec_uop.idx_eew;
+                                if si == 1 {
+                                    // Index register vs2: share across multiple data chunks when idx_eew < eew.
+                                    let sh: u32 = if ieew > 0 && deew > ieew {
+                                        if deew == ieew.wrapping_mul(2) {
+                                            1
+                                        } else if deew == ieew.wrapping_mul(4) {
+                                            2
+                                        } else {
+                                            3
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                    ck.wrapping_shr(sh)
+                                } else {
+                                    // Store data register vs3: share across multiple index chunks when idx_eew > eew.
+                                    let sh: u32 = if ieew > deew && deew > 0 {
+                                        if ieew == deew.wrapping_mul(2) {
+                                            1
+                                        } else if ieew == deew.wrapping_mul(4) {
+                                            2
+                                        } else {
+                                            3
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                    let fld = k.wrapping_div(ch);
+                                    let data_ch = ch.wrapping_shr(sh);
+                                    let data_ch_nz = if data_ch == 0 { 1usize } else { data_ch };
+                                    fld.wrapping_mul(data_ch_nz).wrapping_add(ck.wrapping_shr(sh))
+                                }
                             } else if cur_split_mode == 12 {
                                 if si == 0
                                     && dr_inst.num_srcs >= 2
@@ -2055,6 +2093,26 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     {
                         let d_off: usize = if cur_split_mode == 4 {
                             k >> 1
+                        } else if cur_split_mode == 11 && cur_vec_indexed {
+                            let ch = if cur_vec_chunks == 0 { 1usize } else { cur_vec_chunks as usize };
+                            let ck = k.wrapping_rem(ch);
+                            let deew = cur_vec_uop.eew;
+                            let ieew = cur_vec_uop.idx_eew;
+                            let sh: u32 = if ieew > deew && deew > 0 {
+                                if ieew == deew.wrapping_mul(2) {
+                                    1
+                                } else if ieew == deew.wrapping_mul(4) {
+                                    2
+                                } else {
+                                    3
+                                }
+                            } else {
+                                0
+                            };
+                            let fld = k.wrapping_div(ch);
+                            let data_ch = ch.wrapping_shr(sh);
+                            let data_ch_nz = if data_ch == 0 { 1usize } else { data_ch };
+                            fld.wrapping_mul(data_ch_nz).wrapping_add(ck.wrapping_shr(sh))
                         } else if cur_split_mode >= 12 && cur_split_mode <= 16 {
                             wg_d
                         } else {

@@ -129,18 +129,40 @@ pub mod pure {
             let cflow_bound = ((VLENB + 63) / 64) + 1; // 2 at VLEN=128
             return cflow_bound as u8;
         }
-        let max_w = if eew > sew { eew as usize } else { sew as usize };
-        (VLEN / max_w) as u8
+        let _ = sew;
+        (VLEN / (eew as usize)) as u8
     }
 
     /// Per-uop element flow count (used for §3.4 addressing regardless of store unit-stride credit bound).
     pub fn elem_flow_count(vec_mode: u8, eew: u8, sew: u8) -> usize {
+        let _ = sew;
         if vec_mode == VEC_MODE_UNIT_STRIDE_WHOLE {
             VLENB / 8
         } else {
-            let max_w = if eew > sew { eew as usize } else { sew as usize };
-            VLEN / max_w
+            VLEN / (eew as usize)
         }
+    }
+
+    /// Per-uop element flow count accounting for indexed `idx_eew > eew` sub-uop splitting.
+    pub fn elem_flow_count_with_idx(vec_mode: u8, eew: u8, idx_eew: u8) -> usize {
+        if vec_mode == VEC_MODE_UNIT_STRIDE_WHOLE {
+            VLENB / 8
+        } else if (vec_mode == VEC_MODE_INDEXED || vec_mode == VEC_MODE_SEGMENT_INDEXED)
+            && idx_eew > eew
+        {
+            VLEN / (idx_eew as usize)
+        } else {
+            VLEN / (eew as usize)
+        }
+    }
+
+    /// Static flow credit count for `VecLsqUop` (including indexed `idx_eew > eew` sub-uops).
+    pub fn flow_num_with_idx(vec_mode: u8, eew: u8, idx_eew: u8, is_load: bool) -> u8 {
+        if vec_mode == VEC_MODE_UNIT_STRIDE && !is_load {
+            let cflow_bound = ((VLENB + 63) / 64) + 1; // 2 at VLEN=128
+            return cflow_bound as u8;
+        }
+        elem_flow_count_with_idx(vec_mode, eew, idx_eew) as u8
     }
 
     /// Enforce Block §3.5(a) #1–#4 and VectorLSQ §3.1 #1 contract assertions.
@@ -165,7 +187,7 @@ pub mod pure {
                 "VectorLSQ: fof pairs only with unit-stride load kinds"
             );
         }
-        let expected_ns = flow_num(uop.vec_mode, uop.eew, uop.sew, is_load);
+        let expected_ns = flow_num_with_idx(uop.vec_mode, uop.eew, uop.idx_eew, is_load);
         assert!(
             uop.ns_ls_elem == expected_ns,
             "VectorLSQ: nsLsElem contract mismatch"
@@ -205,8 +227,10 @@ pub mod pure {
         chunk_idx: u8,
         e: usize,
     ) -> u64 {
-        let fcnt = elem_flow_count(vec_mode, eew, sew);
-        let global_e = (chunk_idx as usize) * fcnt + e;
+        let _ = sew;
+        let fcnt = elem_flow_count_with_idx(vec_mode, eew, idx_eew);
+        let chunk_base = (chunk_idx as usize).wrapping_mul(fcnt);
+        let global_e = chunk_base.wrapping_add(e);
         let eew_bytes = (eew as u64) / 8;
         let fields = (nf as u64) + 1;
         match vec_mode {
@@ -222,7 +246,9 @@ pub mod pure {
                 base_vaddr.wrapping_add(off)
             }
             VEC_MODE_INDEXED => {
-                let idx_off = extract_index_elem(idx_operand, e, idx_eew);
+                let idx_per_reg = VLEN / (idx_eew as usize);
+                let idx_lane = (chunk_base % idx_per_reg).wrapping_add(e);
+                let idx_off = extract_index_elem(idx_operand, idx_lane, idx_eew);
                 base_vaddr.wrapping_add(idx_off)
             }
             VEC_MODE_SEGMENT => {
@@ -237,7 +263,9 @@ pub mod pure {
                 base_vaddr.wrapping_add(base_off).wrapping_add(fld_off)
             }
             VEC_MODE_SEGMENT_INDEXED => {
-                let idx_off = extract_index_elem(idx_operand, e, idx_eew);
+                let idx_per_reg = VLEN / (idx_eew as usize);
+                let idx_lane = (chunk_base % idx_per_reg).wrapping_add(e);
+                let idx_off = extract_index_elem(idx_operand, idx_lane, idx_eew);
                 let fld_off = (field_idx as u64).wrapping_mul(eew_bytes);
                 base_vaddr.wrapping_add(idx_off).wrapping_add(fld_off)
             }

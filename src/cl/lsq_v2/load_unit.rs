@@ -421,16 +421,20 @@ pub mod pure {
         ordered: bool,
     ) -> CoalescePlan {
         let mut plan = COALESCE_PLAN_EMPTY;
-        let fcnt = crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count(vec_mode, eew, sew);
+        let fcnt = crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count_with_idx(vec_mode, eew, idx_eew);
         let eew_bytes = (eew as usize) / 8;
-        let sew_bytes = (sew as usize) / 8;
-        let elems_per_chunk = VLEN / (sew as usize);
-        let chunk_base = (chunk_idx as usize) * elems_per_chunk;
+        let elems_per_reg = VLEN / (eew as usize);
+        let chunk_base = (chunk_idx as usize).wrapping_mul(fcnt);
+        let is_idx_sub = (vec_mode == crate::cl::lsq_v2::types::VEC_MODE_INDEXED
+            || vec_mode == crate::cl::lsq_v2::types::VEC_MODE_SEGMENT_INDEXED)
+            && idx_eew > eew;
+        let local_e_base = if is_idx_sub { chunk_base % elems_per_reg } else { 0 };
 
         let mut step = 0usize;
         while step < fcnt {
             let e = step;
-            let global_e = chunk_base + e;
+            let local_e = local_e_base.wrapping_add(e);
+            let global_e = chunk_base.wrapping_add(e);
             let active = global_e >= (vstart as usize)
                 && global_e < (vl as usize)
                 && (vma_mask.wrapping_shr(e as u32) & 1) != 0;
@@ -510,7 +514,7 @@ pub mod pure {
                             present: true,
                             bankaddr,
                         };
-                        let reg_byte = e.wrapping_mul(sew_bytes).wrapping_add(b);
+                        let reg_byte = local_e.wrapping_mul(eew_bytes).wrapping_add(b);
                         if reg_byte < VLENB {
                             plan.cflows[target].reg_byte_mask |= 1u16.wrapping_shl(reg_byte as u32);
                             plan.cflows[target].reg_to_bank[reg_byte] = bank as u8;
@@ -520,7 +524,7 @@ pub mod pure {
                     }
                     let ec = plan.cflows[target].elem_count as usize;
                     if ec < MAX_FLOW_NUM {
-                        plan.cflows[target].elem_set[ec] = e as u8;
+                        plan.cflows[target].elem_set[ec] = local_e as u8;
                         plan.cflows[target].elem_count += 1;
                     }
                 }
