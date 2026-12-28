@@ -1310,6 +1310,7 @@ impl<
             let _ = self.c_su_squash.try_call(StoreSquashReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
+                vsq_snap_pos: sq.vsq_snap_pos,
                 include_inst: sq.include_inst,
             });
         }
@@ -2161,7 +2162,21 @@ impl<
         // Drain remaining feedback queues.
         for _ in self.fb_vsq_can_wb.drain() {}
         for _ in self.fb_vsq_redirect.drain() {}
-        for _ in self.fb_vsq_free.drain() {}
+        for fr in self.fb_vsq_free.drain() {
+            let mut k = 0usize;
+            while k < fr.len {
+                let it = fr.items[k];
+                let slot = it.tid.wrapping_mul(vsq_pt).wrapping_add((it.pos as usize).wrapping_rem(vsq_pt));
+                if slot < VSQ_SZ
+                    && self.state_nsq[slot].valid
+                    && self.state_nsq[slot].tid == it.tid
+                    && self.state_nsq[slot].vsq_pos == it.pos
+                {
+                    self.state_nsq[slot] = NSQ_ENTRY_EMPTY;
+                }
+                k = k.wrapping_add(1);
+            }
+        }
         for _ in self.fb_lrq_reissue.drain() {}
         for _ in self.fb_lrq_kill.drain() {}
         for _ in self.fb_lrq_fe.drain() {}

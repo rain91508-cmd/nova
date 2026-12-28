@@ -32,10 +32,82 @@ use std::process::Command;
 
 use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_WRITE_KEYS};
 use crate::cl::rob;
+use crate::cl::o3_core::O3Core;
 use crate::cl::types::{
-    COMMIT_STATUS_TRAP_PENDING, REG_CLASS_FFLAGS, REG_CLASS_FLOAT, REG_CLASS_INT, REG_CLASS_VEC,
+    StoreToDCacheReq, COMMIT_STATUS_TRAP_PENDING, REG_CLASS_FFLAGS, REG_CLASS_FLOAT, REG_CLASS_INT,
+    REG_CLASS_VEC,
 };
 use crate::tb::bare_metal_tb::{BareMetalConfig, O3CoreBareMetalTb};
+use crate::tb::cachehier_tb::{CacheHierConfig, O3CoreCachehierTb};
+
+/// Common testbench surface for lockstep Sail co-simulation across both
+/// `O3CoreBareMetalTb` (core-only) and `O3CoreCachehierTb` (full memory hierarchy).
+pub trait CosimTestbench {
+    fn core(&self) -> &O3Core<1, 32, 16, 16>;
+    fn sim_tick(&mut self);
+    fn exit_addr(&self) -> u64;
+    fn max_cycles(&self) -> u64;
+    fn halted(&self) -> bool;
+    fn exit_code(&self) -> Option<u64>;
+    fn last_ptw_writes(&self) -> &[(u64, u64)];
+    fn last_store_reqs(&self) -> Vec<StoreToDCacheReq>;
+}
+
+impl CosimTestbench for O3CoreBareMetalTb {
+    fn core(&self) -> &O3Core<1, 32, 16, 16> {
+        &self.core
+    }
+    fn sim_tick(&mut self) {
+        O3CoreBareMetalTb::sim_tick(self);
+    }
+    fn exit_addr(&self) -> u64 {
+        self.cfg.exit_addr
+    }
+    fn max_cycles(&self) -> u64 {
+        self.cfg.max_cycles
+    }
+    fn halted(&self) -> bool {
+        self.halted
+    }
+    fn exit_code(&self) -> Option<u64> {
+        self.exit_code
+    }
+    fn last_ptw_writes(&self) -> &[(u64, u64)] {
+        &self.last_ptw_writes
+    }
+    fn last_store_reqs(&self) -> Vec<StoreToDCacheReq> {
+        let ag = self.agent.borrow();
+        let len = ag.st_st_len.min(ag.st_st_reqs.len());
+        ag.st_st_reqs[..len].to_vec()
+    }
+}
+
+impl CosimTestbench for O3CoreCachehierTb {
+    fn core(&self) -> &O3Core<1, 32, 16, 16> {
+        &self.cpu.core
+    }
+    fn sim_tick(&mut self) {
+        O3CoreCachehierTb::sim_tick(self);
+    }
+    fn exit_addr(&self) -> u64 {
+        self.cfg.exit_addr
+    }
+    fn max_cycles(&self) -> u64 {
+        self.cfg.max_cycles
+    }
+    fn halted(&self) -> bool {
+        self.halted
+    }
+    fn exit_code(&self) -> Option<u64> {
+        self.exit_code
+    }
+    fn last_ptw_writes(&self) -> &[(u64, u64)] {
+        &self.last_ptw_writes
+    }
+    fn last_store_reqs(&self) -> Vec<StoreToDCacheReq> {
+        self.last_store_reqs.clone()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Architectural constants & view helpers (M1 / M2 / M3 / P19 / D8 / D16)
@@ -289,11 +361,11 @@ pub struct CLCommitRecord {
 
 /// Pre-tick snapshot of EVERY live ROB entry for `tid`, keyed by `seqnum`.
 /// Pure `.borrow()` read — zero new caller/callee interfaces.
-pub fn capture_retire_window(tb: &O3CoreBareMetalTb, tid: usize) -> BTreeMap<u64, CLHeadSnapshot> {
+pub fn capture_retire_window<T: CosimTestbench>(tb: &T, tid: usize) -> BTreeMap<u64, CLHeadSnapshot> {
     let mut window = BTreeMap::new();
-    let rob_ref = tb.core.control.rob.borrow();
-    let prf_ref = tb.core.iew.prf.borrow();
-    let csr_ref = tb.core.iew.csr_file.borrow();
+    let rob_ref = tb.core().control.rob.borrow();
+    let prf_ref = tb.core().iew.prf.borrow();
+    let csr_ref = tb.core().iew.csr_file.borrow();
 
     let count = rob_ref.state_count[tid];
     if count == 0 {
@@ -481,15 +553,15 @@ pub fn build_cl_commit_record(snap: &CLHeadSnapshot, trapped: bool) -> CLCommitR
 
 /// Drain D-Cache store writebacks emitted on the tick that just finished.
 /// Pure `.borrow()` read on `tb.agent` — zero new interfaces.
-pub fn drain_cl_store_events(
-    tb: &O3CoreBareMetalTb,
+pub fn drain_cl_store_events<T: CosimTestbench>(
+    tb: &T,
     next_store_seq: &mut usize,
 ) -> Vec<CLStoreEvent> {
-    let ag = tb.agent.borrow();
-    let len = ag.st_st_len.min(ag.st_st_reqs.len());
-    let exit_norm = norm_pa(tb.cfg.exit_addr);
-    let mut out = Vec::with_capacity(len + tb.last_ptw_writes.len());
-    for &(pte_pa, new_pte) in &tb.last_ptw_writes {
+    let st_reqs = tb.last_store_reqs();
+    let ptw_writes = tb.last_ptw_writes();
+    let exit_norm = norm_pa(tb.exit_addr());
+    let mut out = Vec::with_capacity(st_reqs.len() + ptw_writes.len());
+    for &(pte_pa, new_pte) in ptw_writes {
         let seq = *next_store_seq;
         *next_store_seq += 1;
         out.push(CLStoreEvent {
@@ -500,7 +572,7 @@ pub fn drain_cl_store_events(
             data: new_pte,
         });
     }
-    for req in &ag.st_st_reqs[..len] {
+    for req in &st_reqs {
         let pa = norm_pa(req.phys_addr);
         if req.use_bank_map && req.cbo_type == 0 && pa != exit_norm {
             let line_pa = pa & !63u64;
@@ -1530,8 +1602,8 @@ fn tail_matches(a: &[StoreLane], ia: usize, b: &[StoreLane], ib: usize, n: usize
 // Online Lockstep CosimDriver (PyMTL3 `CosimDriver` parity)
 // ---------------------------------------------------------------------------
 
-pub struct CosimDriver<'a, G: SailGolden> {
-    tb: &'a mut O3CoreBareMetalTb,
+pub struct CosimDriver<'a, T: CosimTestbench, G: SailGolden> {
+    tb: &'a mut T,
     golden: &'a mut G,
     cfg: &'a SailCosimConfig,
     tid: usize,
@@ -1569,9 +1641,9 @@ pub struct CosimDriver<'a, G: SailGolden> {
     cur_cycle: u64,
 }
 
-impl<'a, G: SailGolden> CosimDriver<'a, G> {
+impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
     pub fn new(
-        tb: &'a mut O3CoreBareMetalTb,
+        tb: &'a mut T,
         golden: &'a mut G,
         cfg: &'a SailCosimConfig,
         events_loaded: usize,
@@ -1610,7 +1682,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
     }
 
     fn in_exit_cell(&self, pa_norm: u64) -> bool {
-        let ex = norm_pa(self.tb.cfg.exit_addr);
+        let ex = norm_pa(self.tb.exit_addr());
         pa_norm >= ex && pa_norm < ex.wrapping_add(8)
     }
 
@@ -1842,7 +1914,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
         let mut map = BTreeMap::new();
         let mideleg = self
             .tb
-            .core
+            .core()
             .iew
             .csr_file
             .borrow()
@@ -2181,7 +2253,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                     }
                     (Some((cval, src)), None) => {
                         // M11 one-sided write settlement
-                        let c_state = self.tb.core.iew.csr_file.borrow().read(0, self.tid, num);
+                        let c_state = self.tb.core().iew.csr_file.borrow().read(0, self.tid, num);
                         if let Some(s_state) = self.golden.read_csr(num) {
                             if c_state == s_state {
                                 self.m11_excused += 1;
@@ -2197,7 +2269,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                         }
                     }
                     (None, Some(sval)) => {
-                        let c_state = self.tb.core.iew.csr_file.borrow().read(0, self.tid, num);
+                        let c_state = self.tb.core().iew.csr_file.borrow().read(0, self.tid, num);
                         // Platform CLINT timer bit MTIP (bit 7 = 0x80) is driven in Sail
                         // but absent in Nova's bare-metal TB; mask it when settling mip.
                         let mip_match = num == CSR_MIP && (c_state & !0x80u64) == (sval & !0x80u64);
@@ -2271,7 +2343,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 // spin-loop instructions (`j write_tohost`) may retire while the store drains.
                 // Allow up to `term_bound` post-EOF commits before flagging `sail-eof`.
                 self.post_eof_commits += 1;
-                if !self.tb.halted
+                if !self.tb.halted()
                     && !self.cfg.stop_at_sail_eof
                     && self.post_eof_commits > self.cfg.term_bound
                 {
@@ -2290,15 +2362,15 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
     pub fn run(mut self) -> SailCosimResult {
         let mut prev_seq = self
             .tb
-            .core
+            .core()
             .control
             .commit
             .borrow()
             .state_last_committed_seqnum[self.tid];
-        let mut prev_cmt_status = self.tb.core.control.commit.borrow().state_commit_status[self.tid];
-        let max_cycles = self.tb.cfg.max_cycles.max(1);
+        let mut prev_cmt_status = self.tb.core().control.commit.borrow().state_commit_status[self.tid];
+        let max_cycles = self.tb.max_cycles().max(1);
 
-        while !self.tb.halted && self.cur_cycle < max_cycles {
+        while !self.tb.halted() && self.cur_cycle < max_cycles {
             // (1) Pre-tick full-window ROB snapshot (zero new interfaces).
             let pre_window = capture_retire_window(self.tb, self.tid);
 
@@ -2309,7 +2381,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             self.drain_cl_stores();
 
             let (now_seq, now_cmt_status) = {
-                let cmt = self.tb.core.control.commit.borrow();
+                let cmt = self.tb.core().control.commit.borrow();
                 (
                     cmt.state_last_committed_seqnum[self.tid],
                     cmt.state_commit_status[self.tid],
@@ -2322,7 +2394,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             if now_seq > prev_seq {
                 let mut refreshed: Vec<CLCommitRecord> = Vec::new();
                 {
-                    let prf_ref = self.tb.core.iew.prf.borrow();
+                    let prf_ref = self.tb.core().iew.prf.borrow();
                     for (&sn, snap) in &pre_window {
                         if sn > prev_seq && sn <= now_seq && !snap.is_squashed {
                             let mut rec = build_cl_commit_record(snap, false);
@@ -2363,7 +2435,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                         rec.csr_writes.clear();
                     }
                     if rec.csr_writes.is_empty() {
-                        let tu = self.tb.core.control.commit.borrow().state_trap_updates[self.tid];
+                        let tu = self.tb.core().control.commit.borrow().state_trap_updates[self.tid];
                         for k in 0..TRAP_WRITE_KEYS.len() {
                             if tu.present[k] {
                                 let cnum = TRAP_WRITE_KEYS[k];
@@ -2394,7 +2466,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
         }
 
         // Termination: drain remaining Sail steps within term_bound & match final stores.
-        if self.tb.halted && self.mismatches.len() < self.cfg.max_report {
+        if self.tb.halted() && self.mismatches.len() < self.cfg.max_report {
             let mut extra = 0usize;
             while !self.golden.is_halted() && extra < self.cfg.term_bound {
                 if let Some(ev) = self.golden.step_one() {
@@ -2409,7 +2481,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
                 self.push_mismatch(
                     0,
                     "termination",
-                    format!("halted exit={:?}", self.tb.exit_code),
+                    format!("halted exit={:?}", self.tb.exit_code()),
                     format!("still running after {} extra steps", self.cfg.term_bound),
                     "Sail did not halt within term_bound after Nova halted",
                 );
@@ -2441,7 +2513,7 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
 
         let verdict = if !self.mismatches.is_empty() {
             CosimVerdict::Mismatch
-        } else if self.tb.halted || self.compared_steps == self.events_loaded {
+        } else if self.tb.halted() || self.compared_steps == self.events_loaded {
             CosimVerdict::Green
         } else {
             CosimVerdict::Error
@@ -2499,8 +2571,8 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
             sc_mismatch: self.sc_mismatch,
             m11_excused: self.m11_excused,
             m14_excused: self.m14_excused,
-            halted: self.tb.halted,
-            exit_code: self.tb.exit_code,
+            halted: self.tb.halted(),
+            exit_code: self.tb.exit_code(),
             mismatches: self.mismatches,
             report,
         }
@@ -2509,8 +2581,8 @@ impl<'a, G: SailGolden> CosimDriver<'a, G> {
 
 /// Run Nova's `O3CoreBareMetalTb` in lockstep against pre-recorded or
 /// freshly captured upstream Sail commit events.
-pub fn run_cosim_with_sail_events(
-    tb: &mut O3CoreBareMetalTb,
+pub fn run_cosim_with_sail_events<T: CosimTestbench>(
+    tb: &mut T,
     cfg: &SailCosimConfig,
     events: &[SailCommitEvent],
 ) -> SailCosimResult {
@@ -2554,6 +2626,49 @@ pub fn run_elf_cosim_with_sail(
     }
 
     let mut tb = O3CoreBareMetalTb::new(tb_cfg);
+    tb.load_elf(elf_path)?;
+    Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+}
+
+
+/// Run Nova's `O3CoreCachehierTb` (41-component `O3Cpu`) in lockstep against
+/// upstream RISC-V Sail.
+pub fn run_elf_cachehier_cosim_with_sail(
+    elf_path: &Path,
+    mut tb_cfg: CacheHierConfig,
+    sail_cfg: &SailCosimConfig,
+) -> Result<SailCosimResult, String> {
+    tb_cfg.pma_check = true;
+    let mut eff_cfg = sail_cfg.clone();
+    if !eff_cfg.extra_args.iter().any(|arg| arg == "--inst-limit") && tb_cfg.max_cycles > 0 {
+        let limit = tb_cfg.max_cycles.saturating_mul(4).max(100_000);
+        eff_cfg.extra_args.push("--inst-limit".to_string());
+        eff_cfg.extra_args.push(limit.to_string());
+    }
+    let (events, trap_loop_aborted) = if let Some(ref trace_path) = eff_cfg.trace_output {
+        if trace_path.exists() {
+            (
+                load_sail_trace(trace_path).map_err(|e| format!("failed to load trace: {e}"))?,
+                false,
+            )
+        } else {
+            run_upstream_sail_trace_with_meta(&eff_cfg, elf_path, trace_path)?
+        }
+    } else {
+        let tmp_trace = std::env::temp_dir().join(format!(
+            "nova_sail-cosim_cachehier_{}.jsonl",
+            std::process::id()
+        ));
+        let res = run_upstream_sail_trace_with_meta(&eff_cfg, elf_path, &tmp_trace);
+        let _ = std::fs::remove_file(&tmp_trace);
+        res?
+    };
+
+    if trap_loop_aborted {
+        eff_cfg.stop_at_sail_eof = true;
+    }
+
+    let mut tb = O3CoreCachehierTb::new(tb_cfg);
     tb.load_elf(elf_path)?;
     Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
 }

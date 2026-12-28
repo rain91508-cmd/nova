@@ -311,6 +311,8 @@ function snapshot_compressed(half : bits(16)) -> Decoded =
       regidx_num(zcmp_sreg(r1s)), regidx_num(zcmp_sreg(r2s)), 10, 11),
     CM_MVSA01(r1s, r2s) => mk_decoded_rs3(TagCmMvsa01, CatZcmpMv,
       10, 11, regidx_num(zcmp_sreg(r1s)), regidx_num(zcmp_sreg(r2s))),
+    ZCMOP(mop) => mk_decoded(TagCMop, CatIntAluRi,
+      zero_extend(mop), 0, 0, 0, true),
     CM_JT(index) => mk_mem(TagCmJt, CatJumpCj,
       zero_extend(index), 0, 0, 0, width_bits(xlen_bytes), true),
     CM_JALT(index) => mk_mem(TagCmJalt, CatJumpJalr,
@@ -523,6 +525,10 @@ function snapshot_word(word : bits(32)) -> Decoded =
       zeros(), regidx_num(rs1), regidx_num(rs2), regidx_num(rd), false),
     SM4KS(_, rs2, rs1, rd) => mk_decoded(TagSm4ks, CatIntAluRr,
       zeros(), regidx_num(rs1), regidx_num(rs2), regidx_num(rd), false),
+    ZIMOP_MOP_R(mop, rs1, rd) => mk_decoded(TagMopR, CatIntAluRi,
+      zero_extend(mop), regidx_num(rs1), 0, regidx_num(rd), false),
+    ZIMOP_MOP_RR(mop, rs2, rs1, rd) => mk_decoded(TagMopRr, CatIntAluRr,
+      zero_extend(mop), regidx_num(rs1), regidx_num(rs2), regidx_num(rd), false),
     ZICOND_RTYPE(rs2, rs1, rd, op) => mk_decoded(
       match op { CZERO_EQZ => TagCzeroEqz, CZERO_NEZ => TagCzeroNez },
       CatIntAluRr, zeros(), regidx_num(rs1), regidx_num(rs2), regidx_num(rd), false),
@@ -778,8 +784,15 @@ function snapshot_word(word : bits(32)) -> Decoded =
       zeros(), regidx_num(rs1), vregidx_num(vs2), vregidx_num(vd), 0, zeros(), false, 0x00),
     MOVETYPEX(rs1, vd) => mk_vec(TagVmvVx, CatVecCompute,
       zeros(), regidx_num(rs1), 0, vregidx_num(vd), 0, zeros(), true, 0x00),
-    VITYPE(funct6, vm, vs2, simm, vd) => mk_vec(match funct6 { VI_VADD => TagVaddVi, VI_VRSUB => TagVrsubVi, VI_VAND => TagVandVi, VI_VOR => TagVorVi, VI_VXOR => TagVxorVi, VI_VSADDU => TagVsadduVi, VI_VSADD => TagVsaddVi, VI_VSLL => TagVsllVi, VI_VSRL => TagVsrlVi, VI_VSRA => TagVsraVi, VI_VSSRL => TagVssrlVi, VI_VSSRA => TagVssraVi }, CatVecCompute,
-      sign_extend(simm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
+    VITYPE(funct6, vm, vs2, simm, vd) => {
+      let imm_v : bits(64) = match funct6 {
+        VI_VSLL => zero_extend(simm), VI_VSRL => zero_extend(simm),
+        VI_VSRA => zero_extend(simm), VI_VSSRL => zero_extend(simm),
+        VI_VSSRA => zero_extend(simm), _ => sign_extend(simm)
+      };
+      mk_vec(match funct6 { VI_VADD => TagVaddVi, VI_VRSUB => TagVrsubVi, VI_VAND => TagVandVi, VI_VOR => TagVorVi, VI_VXOR => TagVxorVi, VI_VSADDU => TagVsadduVi, VI_VSADD => TagVsaddVi, VI_VSLL => TagVsllVi, VI_VSRL => TagVsrlVi, VI_VSRA => TagVsraVi, VI_VSSRL => TagVssrlVi, VI_VSSRA => TagVssraVi }, CatVecCompute,
+        imm_v, 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00)
+    },
     NISTYPE(funct6, vm, vs2, uimm, vd) => mk_vec(match funct6 { NIS_VNSRL => TagVnsrlWi, NIS_VNSRA => TagVnsraWi }, CatVecCompute,
       zero_extend(uimm), 0, vregidx_num(vs2), vregidx_num(vd), 0, zeros(), bit_to_bool(vm), 0x00),
     NITYPE(funct6, vm, vs2, uimm, vd) => mk_vec(match funct6 { NI_VNCLIPU => TagVnclipuWi, NI_VNCLIP => TagVnclipWi }, CatVecCompute,

@@ -1061,6 +1061,17 @@ pub mod pure {
             || tag == crate::isa::pure::Tag::TagVloxseg
             || tag == crate::isa::pure::Tag::TagVsuxseg
             || tag == crate::isa::pure::Tag::TagVsoxseg;
+        let data_mul_pow = if is_indexed { lmul_pow } else { emul_pow };
+        let data_regs: u8 = match data_mul_pow {
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => 1,
+        };
+        let total_data_regs = fields.wrapping_mul(data_regs);
+        if total_data_regs == 0 || total_data_regs > 8 {
+            return (true, 1, 1, is_indexed);
+        }
         let eff_mul_pow = if is_indexed {
             if emul_pow > lmul_pow { emul_pow } else { lmul_pow }
         } else {
@@ -1073,7 +1084,7 @@ pub mod pure {
             _ => 1,
         };
         let uop_count = fields.wrapping_mul(chunks);
-        if uop_count == 0 || uop_count > 8 {
+        if uop_count == 0 || uop_count > 64 {
             return (true, 1, 1, is_indexed);
         }
         (false, uop_count, chunks, is_indexed)
@@ -1567,6 +1578,41 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                 let mach = raw_inst.static_opcode;
                 let (inst, flags_opt) = pure::populate_d_fields(raw_inst, self.num_arch_int_regs);
 
+                // ADR-0052 D16 checks continuity before admitting a control correction.
+                if next_cont_valid[sel] && inst.fault == 0 {
+                    let expected_next = if next_cont_pred_taken[sel] {
+                        next_cont_pred_pc[sel]
+                    } else {
+                        next_cont_pc[sel].wrapping_add(next_cont_size[sel] as u64)
+                    };
+                    if inst.pc != expected_next {
+                        squash_req = DecodeSquashToFetchReq {
+                            valid: true,
+                            next_pc: expected_next,
+                            seqnum: inst.seqnum,
+                            tid: sel,
+                        };
+                        bpu_req = DecodeBPUCorrectionReq {
+                            squash: true,
+                            branch_mispredict: false,
+                            branch_taken: inst.pred_taken || inst.is_uncond,
+                            tid: sel,
+                            bb_idx: inst.bb_idx,
+                            next_pc: expected_next,
+                            pc: inst.pc,
+                            branch_type: inst.branch_type,
+                            is_uncond: inst.is_uncond,
+                            inst_size: if inst.inst_size == 2 { 0 } else { 1 },
+                        };
+                        next_status[sel] = DECODE_SQUASHING;
+                        pb_head[sel] = 0;
+                        pb_count[sel] = 0;
+                        next_wrote_to_tb = true;
+                        add_continuity_squashes = add_continuity_squashes.wrapping_add(1);
+                        break;
+                    }
+                }
+
                 // Early mispredict check (Spec §3.3).
                 let mut early_misp = false;
                 if let Some(flags) = flags_opt {
@@ -1644,41 +1690,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         dr_count[sel] = dr_count[sel].wrapping_add(1);
                     }
                     break;
-                }
-
-                // ADR-0052 D16 step 2: fetch-target stream-continuity check.
-                if next_cont_valid[sel] && inst.fault == 0 {
-                    let expected_next = if next_cont_pred_taken[sel] {
-                        next_cont_pred_pc[sel]
-                    } else {
-                        next_cont_pc[sel].wrapping_add(next_cont_size[sel] as u64)
-                    };
-                    if inst.pc != expected_next {
-                        squash_req = DecodeSquashToFetchReq {
-                            valid: true,
-                            next_pc: expected_next,
-                            seqnum: inst.seqnum,
-                            tid: sel,
-                        };
-                        bpu_req = DecodeBPUCorrectionReq {
-                            squash: true,
-                            branch_mispredict: false,
-                            branch_taken: inst.pred_taken || inst.is_uncond,
-                            tid: sel,
-                            bb_idx: inst.bb_idx,
-                            next_pc: expected_next,
-                            pc: inst.pc,
-                            branch_type: inst.branch_type,
-                            is_uncond: inst.is_uncond,
-                            inst_size: if inst.inst_size == 2 { 0 } else { 1 },
-                        };
-                        next_status[sel] = DECODE_SQUASHING;
-                        pb_head[sel] = 0;
-                        pb_count[sel] = 0;
-                        next_wrote_to_tb = true;
-                        add_continuity_squashes = add_continuity_squashes.wrapping_add(1);
-                        break;
-                    }
                 }
 
                 // Multi-cycle LMUL > 1 vector uop split computation.

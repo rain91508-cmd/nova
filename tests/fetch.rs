@@ -991,3 +991,47 @@ fn parallel_start_mask_matches_sequential_parcel_walk() {
         }
     }
 }
+
+#[test]
+fn test_fetch_adr0051_32bit_branch_matches_last2byte_term_slot() {
+    let mut h = Harness::<1>::new(Some(31));
+    let insert = h.ftq_in.clone();
+    h.sim.tick_with(|| {
+        insert.call(FTQInsertReq {
+            tid: 0,
+            bb_idx: Some(1),
+            start_pc: 0x8000_10dc,
+            end_pc: 0x8000_10e0,
+            pred_target: 0x8000_10b8,
+            pred_target_valid: true,
+            is_branch: true,
+            term_kind: TermKind::Taken,
+            term_slot: Some(15),
+            window_base: 0x8000_10c0,
+            slots_valid: 1 << 15,
+        });
+    });
+    for _ in 0..4 {
+        h.sim.tick();
+    }
+    let mut resp = ICACHE_TO_FETCH_RESP_EMPTY;
+    resp.valid = true;
+    resp.txn_id = h.ic_sink.borrow().items[0].txn_id;
+    resp.data = pack_hws(&[(14, 0x1ee3), (15, 0xfd24)]);
+    let respond = h.ic_resp_in.clone();
+    h.sim.tick_with(|| respond.call(resp));
+    for _ in 0..5 {
+        h.sim.tick();
+    }
+    let drain = h.drain_in.clone();
+    h.sim.tick_with(|| drain.call(DecodeDrainSelReq { tid_sel: 0, tid_sel_valid: true }));
+    h.sim.tick();
+    let beat = h.dec_sink.borrow().items[0];
+    assert_eq!(beat.size, 1);
+    let inst = beat.insts[0];
+    assert_eq!(inst.pc, 0x8000_10dc);
+    assert_eq!(inst.static_opcode, 0xfd24_1ee3);
+    assert!(inst.pred_taken);
+    assert_eq!(inst.pred_pc, 0x8000_10b8);
+    assert!(h.resteer_sink.borrow().last.is_none());
+}

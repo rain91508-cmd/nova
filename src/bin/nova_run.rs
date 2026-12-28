@@ -1,28 +1,38 @@
-//! `nova_run` — CLI runner for Nova `O3CoreBareMetalTb` and upstream RISC-V Sail co-simulation.
+//! `nova_run` — CLI runner for Nova `O3CoreBareMetalTb` / `O3CoreCachehierTb`
+//! and upstream RISC-V Sail co-simulation.
 //!
 //! Examples:
-//!   # Standalone bare-metal ELF execution
+//!   # Standalone bare-metal ELF execution (default)
 //!   cargo run --release --bin nova_run -- --elf /path/to/rv64ui-p-add --max-cycles 20000
 //!
-//!   # Upstream Sail lockstep co-simulation
-//!   cargo run --release --bin nova_run -- --elf /path/to/rv64ui-p-add --cosim \
+//!   # Full memory-hierarchy TB (O3Cpu: ICacheV2 + MMU + L1D + PL2 + CacheCtrl)
+//!   cargo run --release --bin nova_run -- --tb cachehier --elf /path/to/rv64ui-p-add --cosim \
 //!     --sail-sim /workspace/sail-riscv-upstream/build/c_emulator/sail_riscv_sim \
-//!     --sail-config /workspace/gem5/src/cpu/pyo3/arch-test-config/pyo3-o3cl-rv64/sail.json
+//!     --sail-config /workspace/pyo3-ci/act4-config/nova-rv64gcv/sail.json
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use nova::tb::bare_metal_tb::{BareMetalConfig, O3CoreBareMetalTb};
-use nova::tb::sail_cosim::{run_elf_cosim_with_sail, CosimVerdict, SailCosimConfig};
+use nova::tb::cachehier_tb::{CacheHierConfig, O3CoreCachehierTb};
+use nova::tb::sail_cosim::{
+    run_elf_cachehier_cosim_with_sail, run_elf_cosim_with_sail, CosimVerdict, SailCosimConfig,
+};
 
 fn find_elf_symbol(path: &std::path::Path, sym_name: &str) -> Option<u64> {
     let data = std::fs::read(path).ok()?;
     if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
         return None;
     }
-    let rd16 = |o: usize| -> Option<u16> { Some(u16::from_le_bytes(data.get(o..o + 2)?.try_into().ok()?)) };
-    let rd32 = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(data.get(o..o + 4)?.try_into().ok()?)) };
-    let rd64 = |o: usize| -> Option<u64> { Some(u64::from_le_bytes(data.get(o..o + 8)?.try_into().ok()?)) };
+    let rd16 = |o: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(data.get(o..o + 2)?.try_into().ok()?))
+    };
+    let rd32 = |o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(data.get(o..o + 4)?.try_into().ok()?))
+    };
+    let rd64 = |o: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(data.get(o..o + 8)?.try_into().ok()?))
+    };
     let e_shoff = rd64(40)? as usize;
     let e_shentsize = rd16(58)? as usize;
     let e_shnum = rd16(60)? as usize;
@@ -78,11 +88,14 @@ fn usage() {
         "Usage: nova_run --elf <path> [options]\n\
          Options:\n\
          \x20 --elf <path>           RISC-V ELF64 binary to run (required)\n\
+         \x20 --tb <mode>            Testbench: bare_metal (default) or cachehier (or PYO3_TB)\n\
          \x20 --max-cycles <N>       Cycle budget (default: 100000)\n\
          \x20 --exit-addr <addr>     Magic tohost/exit store PA (default: 0x80001000)\n\
-         \x20 --mem-latency <N>      D-Cache latency cycles (default: 0)\n\
-         \x20 --tlb-latency <N>      TLB latency cycles (default: 0)\n\
-         \x20 --ic-rand              Enable 90/9/1 randomized I-Cache latency\n\
+         \x20 --mem-latency <N>      Bare-metal D-Cache latency cycles (default: 0)\n\
+         \x20 --tlb-latency <N>      Bare-metal TLB latency cycles (default: 0)\n\
+         \x20 --ic-mem-lat <N>       Cachehier I-Cache backing mem latency (default: 10 / PYO3_IC_MEM_LAT)\n\
+         \x20 --pl2-mem-lat <N>      Cachehier PL2 backing mem latency (default: 10 / PYO3_PL2_MEM_LAT)\n\
+         \x20 --ic-rand              Enable 90/9/1 randomized I-Cache latency (bare_metal)\n\
          \x20 --ic-rand-seed <N>     PRNG seed for --ic-rand (default: 1)\n\
          \x20 --fst <path>           Dump Ratchet waveform trace to .fst file\n\
          \x20 --cosim                Enable upstream RISC-V Sail lockstep co-simulation\n\
@@ -103,9 +116,16 @@ fn main() -> ExitCode {
     }
 
     let mut elf_path: Option<PathBuf> = None;
+    let mut use_cachehier = std::env::var("PYO3_TB")
+        .map(|v| v.eq_ignore_ascii_case("cachehier"))
+        .unwrap_or(false);
     let mut tb_cfg = BareMetalConfig {
         max_cycles: 100_000,
         ..Default::default()
+    };
+    let mut ch_cfg = CacheHierConfig {
+        max_cycles: 100_000,
+        ..CacheHierConfig::from_env()
     };
     let mut exit_addr_explicit = false;
     let mut fst_path: Option<PathBuf> = None;
@@ -128,13 +148,30 @@ fn main() -> ExitCode {
         };
         let parsed = match flag {
             "--elf" => next_val(&mut i, "--elf").map(|v| elf_path = Some(PathBuf::from(v))),
+            "--tb" => next_val(&mut i, "--tb").and_then(|v| match v.as_str() {
+                "bare_metal" | "bare-metal" | "core" => {
+                    use_cachehier = false;
+                    Ok(())
+                }
+                "cachehier" | "cpu" => {
+                    use_cachehier = true;
+                    Ok(())
+                }
+                other => Err(format!(
+                    "unknown --tb mode '{other}' (expected bare_metal or cachehier)"
+                )),
+            }),
             "--max-cycles" => next_val(&mut i, "--max-cycles")
                 .and_then(|v| parse_u64_arg(&v))
-                .map(|n| tb_cfg.max_cycles = n),
+                .map(|n| {
+                    tb_cfg.max_cycles = n;
+                    ch_cfg.max_cycles = n;
+                }),
             "--exit-addr" => next_val(&mut i, "--exit-addr")
                 .and_then(|v| parse_u64_arg(&v))
                 .map(|a| {
                     tb_cfg.exit_addr = a;
+                    ch_cfg.exit_addr = a;
                     exit_addr_explicit = true;
                 }),
             "--mem-latency" => next_val(&mut i, "--mem-latency")
@@ -143,6 +180,12 @@ fn main() -> ExitCode {
             "--tlb-latency" => next_val(&mut i, "--tlb-latency")
                 .and_then(|v| parse_u64_arg(&v))
                 .map(|n| tb_cfg.tlb_latency = n as usize),
+            "--ic-mem-lat" => next_val(&mut i, "--ic-mem-lat")
+                .and_then(|v| parse_u64_arg(&v))
+                .map(|n| ch_cfg.ic_mem_latency = (n as usize).max(1)),
+            "--pl2-mem-lat" => next_val(&mut i, "--pl2-mem-lat")
+                .and_then(|v| parse_u64_arg(&v))
+                .map(|n| ch_cfg.pl2_mem_latency = (n as usize).max(1)),
             "--ic-rand" => {
                 tb_cfg.ic_rand_en = true;
                 Ok(())
@@ -194,6 +237,7 @@ fn main() -> ExitCode {
     if !exit_addr_explicit {
         if let Some(tohost) = find_elf_symbol(&elf, "tohost") {
             tb_cfg.exit_addr = tohost;
+            ch_cfg.exit_addr = tohost;
         }
     }
 
@@ -213,13 +257,19 @@ fn main() -> ExitCode {
                 scfg.strict_insn = strict_insn;
                 scfg.strict_csr = strict_csr;
                 scfg.strict_mem_writes = strict_mem;
-                match run_elf_cosim_with_sail(&elf, tb_cfg, &scfg) {
+                let cosim_res = if use_cachehier {
+                    run_elf_cachehier_cosim_with_sail(&elf, ch_cfg, &scfg)
+                } else {
+                    run_elf_cosim_with_sail(&elf, tb_cfg, &scfg)
+                };
+                match cosim_res {
                     Ok(res) => {
                         print!("{}", res.report);
                         println!(
-                            "RESULT {}: {:?} (halted={} exit={:?})",
+                            "RESULT {}: {:?} (tb={} halted={} exit={:?})",
                             elf.display(),
                             res.verdict,
+                            if use_cachehier { "cachehier" } else { "bare_metal" },
                             res.halted,
                             res.exit_code
                         );
@@ -231,6 +281,52 @@ fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("ERROR: {e}");
+                        2
+                    }
+                }
+            } else if use_cachehier {
+                let mut tb = O3CoreCachehierTb::new(ch_cfg);
+                if let Err(e) = tb.load_elf(&elf) {
+                    eprintln!("ERROR: failed to load ELF: {e}");
+                    return 2;
+                }
+                if let Some(ref fst) = fst_path {
+                    if let Err(e) = tb.trace_fst(fst) {
+                        eprintln!("ERROR: failed to start FST trace: {e}");
+                        return 2;
+                    }
+                }
+                let rc = tb.run_until_halt();
+                if fst_path.is_some() {
+                    let _ = tb.trace_finish();
+                }
+                match rc {
+                    Ok(exit_code) => {
+                        let status = if exit_code == 0 || exit_code == 1 {
+                            "PASS"
+                        } else {
+                            "FAIL"
+                        };
+                        println!(
+                            "RESULT {}: {status} tb=cachehier exit_code={exit_code:#x} cycles={} insts={} releases={}",
+                            elf.display(),
+                            tb.cycles,
+                            tb.committed_inst_count(),
+                            tb.dcache_release_count()
+                        );
+                        if exit_code == 0 || exit_code == 1 {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ERROR: {e} (tb=cachehier cycles={} insts={} pc={:#x})",
+                            tb.cycles,
+                            tb.committed_inst_count(),
+                            tb.commit_pc()
+                        );
                         2
                     }
                 }

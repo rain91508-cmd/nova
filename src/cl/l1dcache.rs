@@ -531,6 +531,57 @@ impl<
         let sbuf_levels = NUM_SBUF.trailing_zeros() as usize;
         Self::cl_new(index_bits, assoc_levels, sbuf_levels)
     }
+
+    /// §1.16 host-side per-byte-lane freshest view of `line_addr`
+    /// `(line_data, byte_cover_mask)` for out-of-band I-fill / MMU PTW reads.
+    /// Read-only (no PLRU touch, no state mutation).
+    pub fn peek_line(&self, line_addr: u64) -> Option<(CacheLineBytes, u64)> {
+        let la = pure::line_addr_of(line_addr);
+        let index = pure::extract_index(la, NUM_SETS);
+        let tg = pure::extract_tag(la, self.index_bits);
+        let mut arr_line: Option<CacheLineBytes> = None;
+        for w in 0..ASSOC {
+            if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
+                arr_line = Some(self.state_data[index][w]);
+                break;
+            }
+        }
+        let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, self.state_held_store);
+        match arr_line {
+            None => {
+                if fm != 0 {
+                    Some((fd, fm))
+                } else {
+                    None
+                }
+            }
+            Some(line) => Some((pure::overlay_lines(&line, &fd, fm), u64::MAX)),
+        }
+    }
+
+    /// Host/TB coherent 8-byte update for Svadu A/D CAS writes (`mmu_pl2_ad_write`):
+    /// updates any matching resident L1D line and Sbuffer entry so subsequent
+    /// `peek_line` / cache reads observe the updated PTE.
+    pub fn patch_word(&mut self, paddr: u64, val: u64) {
+        let pa = paddr & !0x7u64;
+        let la = pure::line_addr_of(pa);
+        let off = pure::byte_offset(pa);
+        let index = pure::extract_index(la, NUM_SETS);
+        let tg = pure::extract_tag(la, self.index_bits);
+        let bytes = val.to_le_bytes();
+        for w in 0..ASSOC {
+            if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
+                self.state_data[index][w][off..off + 8].copy_from_slice(&bytes);
+            }
+        }
+        let wmask = pure::span_mask(off, 8);
+        for i in 0..NUM_SBUF {
+            if self.state_sbuf[i].valid && self.state_sbuf[i].line_addr == la {
+                self.state_sbuf[i].line_data[off..off + 8].copy_from_slice(&bytes);
+                self.state_sbuf[i].line_mask |= wmask;
+            }
+        }
+    }
 }
 
 #[cl_impl]

@@ -313,3 +313,64 @@ fn clear_states_cancels_a_companion_before_training_is_delivered() {
     assert_eq!(reloaded.term_kind, TermKind::NoTerminal);
     assert_eq!(reloaded.slots_valid, 0);
 }
+
+#[test]
+fn missing_indirect_target_falls_through() {
+    let mut h = Harness::new(Some(7));
+    let tick = h.tick_in.clone();
+    let spc = h.set_pc_in.clone();
+
+    // Seed PC = 0x1000 -> FT0 [0x1000, 0x1020).
+    h.sim.tick_with(|| spc.call((0, 0x1000)));
+    h.sim.tick();
+    h.sim.tick();
+    let head0 = h.ftq.borrow().peek_head(0).expect("FT0 in FTQ");
+    let bb0 = head0.ft_bb_idx.expect("bb_idx");
+
+    // Install the indirect branch via the companion resolve. The harness has
+    // the indirect target provider disabled.
+    let mut bc = BACBackwardCtrlBus::<1>::default();
+    bc.commit[0].squash = true;
+    bc.commit[0].mispredict = true;
+    bc.commit[0].misp_pc = 0x1004;
+    bc.commit[0].pc = 0x0;
+    bc.commit[0].branch_taken = true;
+    bc.commit[0].misp_branch_type = BranchType::IndirectUncond;
+    bc.commit[0].misp_is_uncond = true;
+    bc.commit[0].misp_inst_size_bytes = 2;
+    bc.commit[0].bb_idx = Some(bb0);
+    bc.squash_alloc_no[0] = Some(4);
+    bc.train_companion[0] = Some(BranchResolve {
+        tid: 0,
+        rob_idx: 4,
+        alloc_no: 4,
+        bb_idx: bb0,
+        pc: 0x1004,
+        inst_size: 0,
+        taken: true,
+        target: 0,
+        branch_type: BranchType::IndirectUncond,
+        is_uncond: true,
+        mispredict: true,
+    });
+    h.sim.tick_with(|| tick.call(bc));
+    h.sim.tick();
+
+    // An indirect BTB hit supplies membership. A missing provider has no target.
+    let mut bc2 = BACBackwardCtrlBus::<1>::default();
+    bc2.commit[0].squash = true;
+    bc2.commit[0].mispredict = false;
+    bc2.commit[0].pc = 0x1000;
+    bc2.commit[0].bb_idx = Some(bb0);
+    h.sim.tick_with(|| tick.call(bc2));
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+
+    let head1 = h.ftq.borrow().peek_head(0).expect("FT1 in FTQ");
+    assert_eq!(head1.term_kind, TermKind::NoTerminal);
+    assert_eq!(head1.slots_valid, 1 << 2);
+    assert!(!head1.pred_target_valid);
+    assert_eq!(head1.pred_target, 0);
+    assert_ne!(h.bac.borrow().state_bac_pc[0], 0);
+}
