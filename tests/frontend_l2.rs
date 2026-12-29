@@ -4,12 +4,10 @@
 //! SimpleIndirectPredictor + FTQ + FetchCL + DecodeCL + FrontendBridgeCL).
 
 use nova::cl::bac_v2::BACV2;
-use nova::cl::bpred_unit_v2::BPredConfig;
-use nova::cl::btb_bank_v2::BTBBankV2;
-use nova::cl::frontend::{FrontendBridgeCL, FrontendV2MultiCycle};
-use nova::cl::gshare_v2::GshareV2CL;
+use nova::cl::bpred_unit_v2::{BPredConfig, CPRED_GSHARE};
+use nova::cl::frontend::{BtbL2T, FrontendBridgeCL, FrontendV2, GshL2T};
 use nova::cl::params::{
-    BTB_L2_WAYS, BTB_TAG_BITS, CPRED_L2_BANKS, CPRED_L2_TRAIN_BUF_DEPTH, FT_SIZE, FT_SIZE_SLOTS,
+    BPU_GHR_WIDTH, CPRED_L1_COUNTERS, CPRED_L2_COUNTERS, FT_SIZE_SLOTS, MAX_BPU_HISTORY_DEPTH,
 };
 use nova::cl::types::{
     BTBWindowRecord, BTBWindowResp, BranchType, CPredFillReqV2, DecodeToRenameReq,
@@ -112,9 +110,24 @@ fn pack_words(words: &[(usize, u32)]) -> Bits<512> {
     b
 }
 
-type FeL2 = FrontendV2MultiCycle<1, 4, 8, 16, 4>;
-type BtbL2T = BTBBankV2<64, 64, BTB_L2_WAYS, BTB_TAG_BITS, FT_SIZE, FT_SIZE_SLOTS, 17, 1>;
-type GshL2T = GshareV2CL<8192, 20, 2, 1, 64, CPRED_L2_BANKS, true, CPRED_L2_TRAIN_BUF_DEPTH>;
+type FeL2 = FrontendV2<
+    1,
+    4,
+    8,
+    16,
+    4,
+    16,
+    16,
+    MAX_BPU_HISTORY_DEPTH,
+    BPU_GHR_WIDTH,
+    CPRED_L1_COUNTERS,
+    true,
+    2,
+    CPRED_GSHARE,
+    CPRED_GSHARE,
+>;
+type BtbL2 = BtbL2T<64>;
+type GshL2 = GshL2T<CPRED_L2_COUNTERS, BPU_GHR_WIDTH, MAX_BPU_HISTORY_DEPTH>;
 
 #[test]
 fn test_frontend_v2_multi_cycle_l2_repair_fetch_decode_and_jal_resteer() {
@@ -156,8 +169,8 @@ fn test_frontend_v2_multi_cycle_l2_repair_fetch_decode_and_jal_resteer() {
     bind(&mut set_pc_in, &fe.bac, BACV2::<1>::set_pc_ref());
     bind(&mut ic_resp_in, &fe.bridge, FrontendBridgeCL::<1>::icache_resp_ref());
     bind(&mut bc_in, &fe.bridge, FrontendBridgeCL::<1>::backward_ctrl_ref());
-    bind(&mut l2_btb_seed, &fe.btb_l2, BtbL2T::fill_req_ref());
-    bind(&mut l2_cpred_seed, &fe.gsh_l2, GshL2T::fill_req_ref());
+    bind(&mut l2_btb_seed, fe.btb_l2.as_ref().unwrap(), BtbL2::fill_req_ref());
+    bind(&mut l2_cpred_seed, fe.l2_cpred.as_ref().unwrap().as_gshare().unwrap(), GshL2::fill_req_ref());
     sim.declare_external(&set_pc_in);
     sim.declare_external(&ic_resp_in);
     sim.declare_external(&bc_in);
@@ -201,10 +214,10 @@ fn test_frontend_v2_multi_cycle_l2_repair_fetch_decode_and_jal_resteer() {
         }
     }
 
-    assert_eq!(fe.transport.borrow().retry_total, 1, "expected 1 L2 mismatch retry");
+    assert_eq!(fe.transport.as_ref().unwrap().borrow().retry_total, 1, "expected 1 L2 mismatch retry");
     assert_eq!(fe.bac.borrow().state_l2.retry_consumed, 1);
-    assert!(fe.gsh_l1.borrow().perf.cpred_fills >= 1);
-    assert_eq!(fe.btb_l1.borrow().committed_window(0x1000).count, 1);
+    assert!(fe.l1_cpred.perf().cpred_fills >= 1);
+    assert_eq!(fe.btb.borrow().committed_window(0x1000).count, 1);
     assert!(ic_sink.borrow().len >= 2);
     let req0 = ic_sink.borrow().items[0];
     let req1 = ic_sink.borrow().items[1];
@@ -279,7 +292,7 @@ fn test_frontend_v2_multi_cycle_false_terminal_replays_and_clears_both_btb_level
     bind(&mut set_pc_in, &fe.bac, BACV2::<1>::set_pc_ref());
     bind(&mut ic_resp_in, &fe.bridge, FrontendBridgeCL::<1>::icache_resp_ref());
     bind(&mut bc_in, &fe.bridge, FrontendBridgeCL::<1>::backward_ctrl_ref());
-    bind(&mut l2_btb_seed, &fe.btb_l2, BtbL2T::fill_req_ref());
+    bind(&mut l2_btb_seed, fe.btb_l2.as_ref().unwrap(), BtbL2::fill_req_ref());
     sim.declare_external(&set_pc_in);
     sim.declare_external(&ic_resp_in);
     sim.declare_external(&bc_in);
@@ -316,8 +329,8 @@ fn test_frontend_v2_multi_cycle_false_terminal_replays_and_clears_both_btb_level
     let req0 = ic_sink.borrow().items[0];
     assert_eq!(req0.vaddr, 0x1000);
     // L2 refill populated L1 BTB before Fetch got the finalized FT.
-    assert_eq!(fe.btb_l1.borrow().committed_window(0x1000).count, 1);
-    assert_eq!(fe.btb_l2.borrow().committed_window(0x1000).count, 1);
+    assert_eq!(fe.btb.borrow().committed_window(0x1000).count, 1);
+    assert_eq!(fe.btb_l2.as_ref().unwrap().borrow().committed_window(0x1000).count, 1);
 
     // Return two plain non-branch `addi` instructions at 0x1000 and 0x1004.
     // Fetch detects the false taken terminal at key 0x1006, keeps the 2 instructions,
@@ -334,12 +347,12 @@ fn test_frontend_v2_multi_cycle_false_terminal_replays_and_clears_both_btb_level
 
     // Both L1 and L2 BTB must have cleared the bogus 0x1006 record.
     assert_eq!(
-        fe.btb_l1.borrow().committed_window(0x1000).count,
+        fe.btb.borrow().committed_window(0x1000).count,
         0,
         "paired clear should remove bogus record from L1 BTB"
     );
     assert_eq!(
-        fe.btb_l2.borrow().committed_window(0x1000).count,
+        fe.btb_l2.as_ref().unwrap().borrow().committed_window(0x1000).count,
         0,
         "paired clear should remove bogus record from L2 BTB"
     );

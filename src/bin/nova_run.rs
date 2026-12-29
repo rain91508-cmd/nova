@@ -13,10 +13,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use nova::cl::bpred_unit_v2::{BpuMode, CPRED_BIMODAL, CPRED_GSHARE, CPRED_TAGE};
 use nova::tb::bare_metal_tb::{BareMetalConfig, O3CoreBareMetalTb};
 use nova::tb::cachehier_tb::{CacheHierConfig, O3CoreCachehierTb};
 use nova::tb::sail_cosim::{
-    run_elf_cachehier_cosim_with_sail, run_elf_cosim_with_sail, CosimVerdict, SailCosimConfig,
+    run_elf_cachehier_cosim_with_sail_mode, run_elf_cosim_with_sail_mode, CosimVerdict,
+    SailCosimConfig,
 };
 
 fn find_elf_symbol(path: &std::path::Path, sym_name: &str) -> Option<u64> {
@@ -89,6 +91,7 @@ fn usage() {
          Options:\n\
          \x20 --elf <path>           RISC-V ELF64 binary to run (required)\n\
          \x20 --tb <mode>            Testbench: bare_metal (default) or cachehier (or PYO3_TB)\n\
+         \x20 --bpu-mode <mode>      BPU config: 1c (default), 1c-bimodal, l2-gshare, l2-bimodal, l2-tage (or PYO3_BPU_MODE)\n\
          \x20 --max-cycles <N>       Cycle budget (default: 100000)\n\
          \x20 --exit-addr <addr>     Magic tohost/exit store PA (default: 0x80001000)\n\
          \x20 --mem-latency <N>      Bare-metal D-Cache latency cycles (default: 0)\n\
@@ -108,6 +111,106 @@ fn usage() {
     );
 }
 
+
+fn run_standalone_bare_metal<
+    const L2_ENABLE: bool,
+    const LATENCY: usize,
+    const L1_CPRED: u8,
+    const L2_CPRED: u8,
+>(
+    elf: &std::path::Path,
+    tb_cfg: BareMetalConfig,
+    fst_path: &Option<PathBuf>,
+    bpu_label: &str,
+) -> u8 {
+    let mut tb = O3CoreBareMetalTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::new_configured(tb_cfg);
+    if let Err(e) = tb.load_elf(elf) {
+        eprintln!("ERROR: failed to load ELF: {e}");
+        return 2;
+    }
+    if let Some(ref fst) = fst_path {
+        if let Err(e) = tb.trace_fst(fst) {
+            eprintln!("ERROR: failed to start FST trace: {e}");
+            return 2;
+        }
+    }
+    let rc = tb.run_until_halt();
+    if fst_path.is_some() {
+        let _ = tb.trace_finish();
+    }
+    match rc {
+        Ok(exit_code) => {
+            let status = if exit_code == 0 || exit_code == 1 { "PASS" } else { "FAIL" };
+            println!(
+                "RESULT {}: {status} bpu={bpu_label} exit_code={exit_code:#x} cycles={} insts={}",
+                elf.display(),
+                tb.cycles,
+                tb.committed_inst_count()
+            );
+            if exit_code == 0 || exit_code == 1 { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!(
+                "ERROR: {e} (bpu={bpu_label} cycles={} insts={} pc={:#x})",
+                tb.cycles,
+                tb.committed_inst_count(),
+                tb.commit_pc()
+            );
+            2
+        }
+    }
+}
+
+fn run_standalone_cachehier<
+    const L2_ENABLE: bool,
+    const LATENCY: usize,
+    const L1_CPRED: u8,
+    const L2_CPRED: u8,
+>(
+    elf: &std::path::Path,
+    ch_cfg: CacheHierConfig,
+    fst_path: &Option<PathBuf>,
+    bpu_label: &str,
+) -> u8 {
+    let mut tb = O3CoreCachehierTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::new_configured(ch_cfg);
+    if let Err(e) = tb.load_elf(elf) {
+        eprintln!("ERROR: failed to load ELF: {e}");
+        return 2;
+    }
+    if let Some(ref fst) = fst_path {
+        if let Err(e) = tb.trace_fst(fst) {
+            eprintln!("ERROR: failed to start FST trace: {e}");
+            return 2;
+        }
+    }
+    let rc = tb.run_until_halt();
+    if fst_path.is_some() {
+        let _ = tb.trace_finish();
+    }
+    match rc {
+        Ok(exit_code) => {
+            let status = if exit_code == 0 || exit_code == 1 { "PASS" } else { "FAIL" };
+            println!(
+                "RESULT {}: {status} tb=cachehier bpu={bpu_label} exit_code={exit_code:#x} cycles={} insts={} releases={}",
+                elf.display(),
+                tb.cycles,
+                tb.committed_inst_count(),
+                tb.dcache_release_count()
+            );
+            if exit_code == 0 || exit_code == 1 { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!(
+                "ERROR: {e} (tb=cachehier bpu={bpu_label} cycles={} insts={} pc={:#x})",
+                tb.cycles,
+                tb.committed_inst_count(),
+                tb.commit_pc()
+            );
+            2
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -119,6 +222,10 @@ fn main() -> ExitCode {
     let mut use_cachehier = std::env::var("PYO3_TB")
         .map(|v| v.eq_ignore_ascii_case("cachehier"))
         .unwrap_or(false);
+    let mut bpu_mode = std::env::var("PYO3_BPU_MODE")
+        .ok()
+        .and_then(|v| BpuMode::parse(&v).ok())
+        .unwrap_or_default();
     let mut tb_cfg = BareMetalConfig {
         max_cycles: 100_000,
         ..Default::default()
@@ -148,6 +255,10 @@ fn main() -> ExitCode {
         };
         let parsed = match flag {
             "--elf" => next_val(&mut i, "--elf").map(|v| elf_path = Some(PathBuf::from(v))),
+            "--bpu-mode" => next_val(&mut i, "--bpu-mode").and_then(|v| {
+                bpu_mode = BpuMode::parse(&v)?;
+                Ok(())
+            }),
             "--tb" => next_val(&mut i, "--tb").and_then(|v| match v.as_str() {
                 "bare_metal" | "bare-metal" | "core" => {
                     use_cachehier = false;
@@ -258,18 +369,19 @@ fn main() -> ExitCode {
                 scfg.strict_csr = strict_csr;
                 scfg.strict_mem_writes = strict_mem;
                 let cosim_res = if use_cachehier {
-                    run_elf_cachehier_cosim_with_sail(&elf, ch_cfg, &scfg)
+                    run_elf_cachehier_cosim_with_sail_mode(&elf, ch_cfg, &scfg, bpu_mode)
                 } else {
-                    run_elf_cosim_with_sail(&elf, tb_cfg, &scfg)
+                    run_elf_cosim_with_sail_mode(&elf, tb_cfg, &scfg, bpu_mode)
                 };
                 match cosim_res {
                     Ok(res) => {
                         print!("{}", res.report);
                         println!(
-                            "RESULT {}: {:?} (tb={} halted={} exit={:?})",
+                            "RESULT {}: {:?} (tb={} bpu={} halted={} exit={:?})",
                             elf.display(),
                             res.verdict,
                             if use_cachehier { "cachehier" } else { "bare_metal" },
+                            bpu_mode.as_str(),
                             res.halted,
                             res.exit_code
                         );
@@ -285,95 +397,20 @@ fn main() -> ExitCode {
                     }
                 }
             } else if use_cachehier {
-                let mut tb = O3CoreCachehierTb::new(ch_cfg);
-                if let Err(e) = tb.load_elf(&elf) {
-                    eprintln!("ERROR: failed to load ELF: {e}");
-                    return 2;
-                }
-                if let Some(ref fst) = fst_path {
-                    if let Err(e) = tb.trace_fst(fst) {
-                        eprintln!("ERROR: failed to start FST trace: {e}");
-                        return 2;
-                    }
-                }
-                let rc = tb.run_until_halt();
-                if fst_path.is_some() {
-                    let _ = tb.trace_finish();
-                }
-                match rc {
-                    Ok(exit_code) => {
-                        let status = if exit_code == 0 || exit_code == 1 {
-                            "PASS"
-                        } else {
-                            "FAIL"
-                        };
-                        println!(
-                            "RESULT {}: {status} tb=cachehier exit_code={exit_code:#x} cycles={} insts={} releases={}",
-                            elf.display(),
-                            tb.cycles,
-                            tb.committed_inst_count(),
-                            tb.dcache_release_count()
-                        );
-                        if exit_code == 0 || exit_code == 1 {
-                            0
-                        } else {
-                            1
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "ERROR: {e} (tb=cachehier cycles={} insts={} pc={:#x})",
-                            tb.cycles,
-                            tb.committed_inst_count(),
-                            tb.commit_pc()
-                        );
-                        2
-                    }
+                match bpu_mode {
+                    BpuMode::OneCycleGshare => run_standalone_cachehier::<false, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::OneCycleBimodal => run_standalone_cachehier::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::L2Gshare => run_standalone_cachehier::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::L2Bimodal => run_standalone_cachehier::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::L2Tage => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
                 }
             } else {
-                let mut tb = O3CoreBareMetalTb::new(tb_cfg);
-                if let Err(e) = tb.load_elf(&elf) {
-                    eprintln!("ERROR: failed to load ELF: {e}");
-                    return 2;
-                }
-                if let Some(ref fst) = fst_path {
-                    if let Err(e) = tb.trace_fst(fst) {
-                        eprintln!("ERROR: failed to start FST trace: {e}");
-                        return 2;
-                    }
-                }
-                let rc = tb.run_until_halt();
-                if fst_path.is_some() {
-                    let _ = tb.trace_finish();
-                }
-                match rc {
-                    Ok(exit_code) => {
-                        let status = if exit_code == 0 || exit_code == 1 {
-                            "PASS"
-                        } else {
-                            "FAIL"
-                        };
-                        println!(
-                            "RESULT {}: {status} exit_code={exit_code:#x} cycles={} insts={}",
-                            elf.display(),
-                            tb.cycles,
-                            tb.committed_inst_count()
-                        );
-                        if exit_code == 0 || exit_code == 1 {
-                            0
-                        } else {
-                            1
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "ERROR: {e} (cycles={} insts={} pc={:#x})",
-                            tb.cycles,
-                            tb.committed_inst_count(),
-                            tb.commit_pc()
-                        );
-                        2
-                    }
+                match bpu_mode {
+                    BpuMode::OneCycleGshare => run_standalone_bare_metal::<false, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::OneCycleBimodal => run_standalone_bare_metal::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::L2Gshare => run_standalone_bare_metal::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::L2Bimodal => run_standalone_bare_metal::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::L2Tage => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
                 }
             }
         })

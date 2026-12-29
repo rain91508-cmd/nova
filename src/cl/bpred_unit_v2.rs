@@ -36,12 +36,64 @@ use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending, PendingBatc
 
 pub mod transport;
 
+/// Primitive const-generic predictor engine codes (for `FrontendV2` / `O3Core`).
+pub const CPRED_GSHARE: u8 = 0;
+pub const CPRED_BIMODAL: u8 = 1;
+pub const CPRED_TAGE: u8 = 2;
+
 /// Conditional predictor engine selection (BPredUnitv2 §2 / queue B9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum CPredEngine {
     Gshare,
     Bimodal,
     Tage,
+}
+
+impl CPredEngine {
+    pub const fn from_u8(code: u8) -> Self {
+        match code {
+            CPRED_GSHARE => Self::Gshare,
+            CPRED_BIMODAL => Self::Bimodal,
+            CPRED_TAGE => Self::Tage,
+            _ => panic!("invalid CPredEngine const code"),
+        }
+    }
+}
+
+/// High-level runtime BPU mode selector for `nova_run` and cosim harnesses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BpuMode {
+    #[default]
+    OneCycleGshare,
+    OneCycleBimodal,
+    L2Gshare,
+    L2Bimodal,
+    L2Tage,
+}
+
+impl BpuMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "1c" | "1c-gshare" | "gshare" => Ok(Self::OneCycleGshare),
+            "1c-bimodal" | "bimodal" => Ok(Self::OneCycleBimodal),
+            "l2-gshare" | "l2" => Ok(Self::L2Gshare),
+            "l2-bimodal" => Ok(Self::L2Bimodal),
+            "l2-tage" | "tage" => Ok(Self::L2Tage),
+            other => Err(format!(
+                "unknown --bpu-mode '{other}' (expected 1c, 1c-bimodal, l2-gshare, l2-bimodal, or l2-tage)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OneCycleGshare => "1c-gshare",
+            Self::OneCycleBimodal => "1c-bimodal",
+            Self::L2Gshare => "l2-gshare",
+            Self::L2Bimodal => "l2-bimodal",
+            Self::L2Tage => "l2-tage",
+        }
+    }
 }
 
 /// Shared BPredUnitV2 configuration (BPredUnitv2 §2 / queue B9).

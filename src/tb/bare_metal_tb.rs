@@ -18,6 +18,7 @@ use std::path::Path;
 use crate::cl::bac_v2::BACV2;
 use crate::cl::frontend::FrontendBridgeCL;
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
+use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
 use crate::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
@@ -256,9 +257,14 @@ impl SimpleRng {
 }
 
 /// Bare-metal testbench wrapping the 35-component `O3Core`.
-pub struct O3CoreBareMetalTb {
+pub struct O3CoreBareMetalTb<
+    const L2_ENABLE: bool = false,
+    const LATENCY: usize = 2,
+    const L1_CPRED: u8 = CPRED_GSHARE,
+    const L2_CPRED: u8 = CPRED_GSHARE,
+> {
     pub sim: Sim,
-    pub core: O3Core<1, 32, 16, 16>,
+    pub core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
     pub agent: CompHandle<BareMetalAgentCL>,
     pub cfg: BareMetalConfig,
 
@@ -292,10 +298,22 @@ pub struct O3CoreBareMetalTb {
 
 impl O3CoreBareMetalTb {
     pub fn new(cfg: BareMetalConfig) -> Self {
+        Self::new_configured(cfg)
+    }
+}
+
+impl<
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+    > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+{
+    pub fn new_configured(cfg: BareMetalConfig) -> Self {
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let core: O3Core<1, 32, 16, 16> =
+        let core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED> =
             O3Core::build(&mut sim, "tb_core", cfg.trap_latency, cfg.ipred_enabled);
         let agent = sim.add_named("tb_agent", BareMetalAgentCL::construct());
 

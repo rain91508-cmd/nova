@@ -157,13 +157,13 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
 
     // B10 parity geometry defaults on composed FrontendV2.
     assert_eq!(fe.bpu.borrow().state_rows.len(), 64);
-    assert_eq!(fe.gsh.borrow().state_counters.len(), 4096);
+    assert_eq!(fe.l1_cpred.counter_count(), 4096);
     assert_eq!(fe.ipred.borrow().target_cache.len(), 64);
     assert_eq!(fe.ipred.borrow().target_cache[0].len(), 4);
     assert_eq!(fe.ipred.borrow().ckpt_data.len(), 64);
 
     let windows = fe.bac.borrow().state_perf_fts_inserted;
-    let counters = fe.gsh.borrow().perf;
+    let counters = fe.l1_cpred.perf();
     assert!(windows > 0);
     assert_eq!(counters.port_reads, 16 * windows);
     assert_eq!(counters.port_read_accesses, counters.port_reads);
