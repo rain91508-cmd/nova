@@ -122,7 +122,9 @@ refuses a smaller value.
 The geometry constraint is `IndexWidth + BlockOffsetWidth <=
 PageOffsetWidth`. Construction refuses a violation. The
 constraint removes the synonym hazard. No synonym detection
-exists.
+exists. No aliasing is permitted at any configuration. The
+other parameters are configurable inside their constraints.
+Construction refuses each violation. No dead parameter exists.
 
 The window constraint is `FT_SIZE <= CacheLineWidth`. Construction
 refuses a violation. One request then lies in one line. No
@@ -158,7 +160,9 @@ privilege. Modified-privilege controls do not apply to fetch.
 
 The request size is a power of two. The request address is
 aligned to the request size. A presentation that breaks
-either rule is a protocol violation.
+either rule is a protocol violation. The producer holds this
+contract. No hardware check stands in the request path. An
+assertion fails the run on a violation.
 
 The all-ones `txn_id` is reserved. The flush path uses that
 identity. ICache never accepts that identity from Fetch.
@@ -445,7 +449,9 @@ The physical tag must match in that set. A translation fault
 acknowledges with no invalidation.
 
 Flush form 2 invalidates by virtual range. Each page translates
-in turn. Each covered set is scanned. A fault page is skipped.
+in turn. Exactly the lines that intersect the range invalidate.
+No line outside the range invalidates. An empty range is a
+no-op. A fault page is skipped.
 Forms 1 and 2 touch cache lines only. The fence fields are
 ignored there.
 
@@ -565,3 +571,5 @@ no mechanism.
 
 No accepted request is dropped. No memory fetch is dropped. No
 waiter is answered twice. No stale-epoch fill installs a line.
+A protocol violation fails an assertion. No invented handling
+stands for an unspecified input.
