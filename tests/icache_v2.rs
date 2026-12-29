@@ -735,6 +735,25 @@ fn b27_b30_interface_widths() {
     assert_eq!(m.data, line);
 }
 
+#[test]
+fn b28_mem_resp_miss_id_width_boundaries() {
+    let mut resp = nova::cl::types::ICACHE_MEM_RESP_EMPTY;
+    resp.valid = true;
+    resp.error = true;
+    resp.data = distinct_line();
+    resp.mshr_id = usize::MAX;
+
+    for (entries, expected) in [
+        (1, 0),
+        (2, 1),
+        (4, 3),
+        (8, 7),
+        (1usize << (usize::BITS - 1), usize::MAX >> 1),
+    ] {
+        let normalized = ic_pure::normalize_mem_resp(resp, entries);
+        assert_eq!(normalized, ICacheMemResp { mshr_id: expected, ..resp });
+    }
+}
 
 #[test]
 fn f14_exact_range_and_empty_range() {

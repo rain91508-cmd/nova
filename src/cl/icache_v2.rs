@@ -293,7 +293,8 @@ pub mod pure {
         num_mshrs: usize,
     ) -> crate::cl::types::ICacheMemResp {
         let w = log2_pow2(num_mshrs);
-        resp.mshr_id &= if w == 0 { 0 } else { (1usize << w) - 1 };
+        // log2_pow2 returns at most usize::BITS - 1, so this mask never wraps.
+        resp.mshr_id &= 1usize.wrapping_shl(w).wrapping_sub(1);
         resp
     }
     pub fn make_itlb_req_fetch(req: FetchToICacheReq) -> ITLBReq {
