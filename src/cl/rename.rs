@@ -319,6 +319,7 @@ pub mod pure {
         sb_resp: &RenameScoreboardQueryResp<{ MAX_WIDTH * MAX_SRC_REGS }>,
         sre_id: usize,
         rob_idx: usize,
+        rob_gen: u8,
         alloc_no: i64,
     ) -> RenameInstRecord {
         let mut rec = RENAME_INST_RECORD_EMPTY;
@@ -360,6 +361,7 @@ pub mod pure {
         rec.fault_inst = dr.fault_inst;
         rec.sre_id = Some(sre_id);
         rec.rob_idx = rob_idx;
+        rec.rob_gen = rob_gen;
         rec.alloc_no = alloc_no;
 
         let src_base = inst_idx.wrapping_mul(MAX_SRC_REGS);
@@ -1231,6 +1233,7 @@ impl<
                     &sb_resp,
                     rob_resp.sre_id[di],
                     rob_resp.rob_idx[di],
+                    rob_resp.rob_gen[di],
                     rob_resp.rob_alloc_no[di],
                 );
                 di += 1;

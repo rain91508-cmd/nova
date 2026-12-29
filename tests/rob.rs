@@ -152,6 +152,7 @@ fn test_insert_wb_mechanism2_oldest_fault_peek_and_retire() {
             tid: 0,
             seqnum: 2,
             rob_idx: 1,
+            rob_gen: 0,
         })
     });
     assert!(presp.found);
@@ -317,4 +318,38 @@ fn test_squash_2phase_walk_reclaimed_gate_and_sre_drain() {
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
     let _ = (&h.find, &h.clear_cc, &h.ckpt_save, &h.ckpt_restore);
+}
+
+
+#[test]
+fn test_adr0005_rob_tag_wrap_and_full_rob_prev() {
+    use nova::cl::types::pure::{
+        rob_tag_older, rob_tag_older_or_eq, rob_tag_pack, rob_tag_prev, rob_tag_unpack_gen,
+        rob_tag_unpack_idx,
+    };
+    let max_e = 192usize;
+
+    // Pack / unpack roundtrip across all 4 generations.
+    for g in 0u8..4u8 {
+        for idx in [0usize, 1, 95, 191] {
+            let tag = rob_tag_pack(g, idx);
+            assert_eq!(rob_tag_unpack_gen(tag), g);
+            assert_eq!(rob_tag_unpack_idx(tag), idx);
+        }
+    }
+
+    // Wrap across gen 3 -> 0: (3, 191) is older than (0, 0).
+    assert!(rob_tag_older(3, 191, 0, 0, max_e));
+    assert!(!rob_tag_older(0, 0, 3, 191, max_e));
+    assert!(rob_tag_older_or_eq(3, 191, 3, 191, max_e));
+
+    // Predecessor across gen 0 -> 3 underflow.
+    assert_eq!(rob_tag_prev(0, 0, max_e), (3, 191));
+    assert_eq!(rob_tag_prev(2, 10, max_e), (2, 9));
+
+    // Full-ROB edge case: head=(0, 0), youngest=(0, 191), prev(head)=(3, 191).
+    // prev(head) must still be strictly older than youngest (distance 192 < 2*192).
+    let (pg, pi) = rob_tag_prev(0, 0, max_e);
+    assert!(rob_tag_older(pg, pi, 0, 191, max_e));
+    assert!(!rob_tag_older(0, 191, pg, pi, max_e));
 }

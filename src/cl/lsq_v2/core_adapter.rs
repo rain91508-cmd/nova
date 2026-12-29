@@ -67,6 +67,7 @@ pub struct CoreLqEntry {
     seqnum: u64,
     alloc_no: i64,
     rob_idx: usize,
+    rob_gen: u8,
     sre_id: i8,
     pc: u64,
     dest_phys_reg: usize,
@@ -124,6 +125,7 @@ const CORE_LQ_EMPTY: CoreLqEntry = CoreLqEntry {
     seqnum: 0,
     alloc_no: 0,
     rob_idx: 0,
+    rob_gen: 0,
     sre_id: -1,
     pc: 0,
     dest_phys_reg: 0,
@@ -179,6 +181,7 @@ pub struct CoreSqEntry {
     alloc_no: i64,
     sq_alloc: u64,
     rob_idx: usize,
+    rob_gen: u8,
     pc: u64,
     dest_phys_reg: usize,
     dest_valid: bool,
@@ -240,6 +243,7 @@ const CORE_SQ_EMPTY: CoreSqEntry = CoreSqEntry {
     alloc_no: 0,
     sq_alloc: 0,
     rob_idx: 0,
+    rob_gen: 0,
     pc: 0,
     dest_phys_reg: 0,
     dest_valid: false,
@@ -499,6 +503,7 @@ pub mod pure {
         r.seqnum = e.seqnum;
         r.tid = e.tid;
         r.rob_idx = e.rob_idx;
+        r.rob_gen = e.rob_gen;
         r.alloc_no = e.alloc_no as u64;
         r.result = result;
         r.fault_info = fault;
@@ -537,6 +542,7 @@ pub mod pure {
         r.seqnum = e.seqnum;
         r.tid = e.tid;
         r.rob_idx = e.rob_idx;
+        r.rob_gen = e.rob_gen;
         r.alloc_no = e.alloc_no as u64;
         r.result = result;
         r.fault_info = fault;
@@ -661,6 +667,9 @@ pub struct LsqV2CoreBridgeCL<
 > {
     #[state(default = [CORE_LQ_EMPTY; LQ_SZ])]
     lq: [CoreLqEntry; LQ_SZ],
+    /// Per-LQ-slot 8-bit wrapping generation tag for D-Cache load-response matching (ADR-0005).
+    #[state(default = [0; LQ_SZ])]
+    lq_gen: [u8; LQ_SZ],
     #[state(default = [CORE_SQ_EMPTY; SQ_SZ])]
     sq: [CoreSqEntry; SQ_SZ],
     #[state(default = [0; NT])]
@@ -1609,7 +1618,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             idx: i,
                             is_frag1: false,
                             memory_type: e.memory_type,
-                            cflow_hint: e.seqnum as usize,
+                            cflow_hint: self.lq_gen[i] as usize,
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
                             excl: is_excl,
@@ -1621,7 +1630,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             idx: i,
                             is_frag1: false,
                             memory_type: e.memory_type,
-                            cflow_hint: e.seqnum as usize,
+                            cflow_hint: self.lq_gen[i] as usize,
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
                             excl: false,
@@ -1633,7 +1642,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                                 idx: i,
                                 is_frag1: true,
                                 memory_type: e.memory_type,
-                                cflow_hint: e.seqnum as usize,
+                                cflow_hint: self.lq_gen[i] as usize,
                                 bank_map: DCACHE_BANK_MAP_EMPTY,
                                 use_bank_map: false,
                                 excl: false,
@@ -1832,7 +1841,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && self.lq[resp.idx].valid
                 && self.lq[resp.idx].issued
                 && !self.lq[resp.idx].completed
-                && resp.cflow_hint == (self.lq[resp.idx].seqnum as usize)
+                && resp.cflow_hint == (self.lq_gen[resp.idx] as usize)
             {
                 let e = self.lq[resp.idx];
                 if !e.is_vec {
@@ -2204,12 +2213,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         // 3. Dispatch inserts (LQ and SQ).
         for (slot, sq_snap, req) in self.pending_ins_load.drain() {
             let tid = req.tid;
+            self.lq_gen[slot] = self.lq_gen[slot].wrapping_add(1);
             self.lq[slot] = CoreLqEntry {
                 valid: true,
                 tid,
                 seqnum: req.seqnum,
                 alloc_no: req.alloc_no,
                 rob_idx: req.rob_idx,
+                rob_gen: req.rob_gen,
                 sre_id: req.sre_id.map(|v| v as i8).unwrap_or(-1),
                 pc: req.pc,
                 dest_phys_reg: req.dest_phys_reg,
@@ -2242,6 +2253,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 alloc_no: req.alloc_no,
                 sq_alloc,
                 rob_idx: req.rob_idx,
+                rob_gen: req.rob_gen,
                 pc: req.pc,
                 dest_phys_reg: req.dest_phys_reg,
                 dest_valid: req.dest_valid,
@@ -2754,13 +2766,22 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                                     };
                                     if ov {
                                         let cur = self.state_viol_hold[tid];
-                                        if !cur.valid || l.seqnum < cur.seqnum {
+                                        if !cur.valid
+                                            || crate::cl::types::pure::rob_tag_older(
+                                                l.rob_gen,
+                                                l.rob_idx,
+                                                cur.rob_gen,
+                                                cur.rob_idx,
+                                                crate::cl::params::ROB_PARTITION_SIZE,
+                                            )
+                                        {
                                             self.state_viol_hold[tid] = IEWCommitLsqSquash {
                                                 valid: true,
                                                 seqnum: l.seqnum,
                                                 tid,
                                                 next_pc: l.pc,
                                                 rob_idx: l.rob_idx,
+                                                rob_gen: l.rob_gen,
                                                 sre_id: l.sre_id,
                                                 include_anchor: true,
                                             };
@@ -2781,7 +2802,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && self.lq[resp.idx].valid
                 && self.lq[resp.idx].issued
                 && !self.lq[resp.idx].completed
-                && resp.cflow_hint == (self.lq[resp.idx].seqnum as usize)
+                && resp.cflow_hint == (self.lq_gen[resp.idx] as usize)
             {
                 let idx = resp.idx;
                 let e = self.lq[idx];
@@ -2843,7 +2864,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                                 if y.valid
                                     && y.tid == e.tid
                                     && y.released
-                                    && y.seqnum > e.seqnum
+                                    && crate::cl::types::pure::rob_tag_older(
+                                        e.rob_gen,
+                                        e.rob_idx,
+                                        y.rob_gen,
+                                        y.rob_idx,
+                                        crate::cl::params::ROB_PARTITION_SIZE,
+                                    )
                                     && (y.phys_addr & !63u64) == my_line
                                 {
                                     let cur = self.state_viol_hold[e.tid];
@@ -2854,6 +2881,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                                             tid: e.tid,
                                             next_pc: e.pc.wrapping_add(4),
                                             rob_idx: e.rob_idx,
+                                            rob_gen: e.rob_gen,
                                             sre_id: e.sre_id,
                                             include_anchor: false, // RAR flushAfter preserves anchor!
                                         };

@@ -39,6 +39,7 @@ pub struct IntIQEntry {
     pub is_non_spec: bool,
     pub seqnum: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub consumer_mask: u64,
     pub pending_src_count: usize,
@@ -46,7 +47,7 @@ pub struct IntIQEntry {
     pub acked_mask: u64,
     pub last_ack_mask: u64,
     pub producer_mask: u64,
-    pub producer_seqnums: [i64; GLOBAL_IQ_SLOTS],
+    pub producer_tags: [u16; GLOBAL_IQ_SLOTS],
     pub sre_id: Option<usize>,
     pub was_squashed: bool,
 }
@@ -60,6 +61,7 @@ pub const INT_IQ_ENTRY_EMPTY: IntIQEntry = IntIQEntry {
     is_non_spec: false,
     seqnum: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     consumer_mask: 0,
     pending_src_count: 0,
@@ -67,7 +69,7 @@ pub const INT_IQ_ENTRY_EMPTY: IntIQEntry = IntIQEntry {
     acked_mask: 0,
     last_ack_mask: 0,
     producer_mask: 0,
-    producer_seqnums: [-1; GLOBAL_IQ_SLOTS],
+    producer_tags: [crate::cl::types::ROB_TAG_NONE; GLOBAL_IQ_SLOTS],
     sre_id: None,
     was_squashed: false,
 };
@@ -89,7 +91,7 @@ struct AddConsumerOp {
 struct IncSrcCountOp {
     consumer_local_idx: usize,
     producer_global_id: usize,
-    producer_seqnum: u64,
+    producer_tag: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -199,7 +201,7 @@ pub struct IntIQCL<
     #[state(default = [SRE_THREAD_SHADOW_EMPTY; NT])]
     pub state_sre_shadow: [SreThreadShadow; NT],
     #[state(default = false)]
-    pub state_seqnum_mismatch_error: bool,
+    pub state_tag_mismatch_error: bool,
     #[state(default = 0)]
     pub state_diag_cycle: u64,
 
@@ -351,13 +353,13 @@ impl<
         &mut self,
         consumer_local_idx: usize,
         producer_global_id: usize,
-        producer_seqnum: u64,
+        producer_tag: u16,
     ) {
         if consumer_local_idx < IQ_SIZE && producer_global_id < GLOBAL_IQ_SLOTS {
             self.pending_increment_src_counts.push(IncSrcCountOp {
                 consumer_local_idx,
                 producer_global_id,
-                producer_seqnum,
+                producer_tag,
             });
         }
     }
@@ -429,6 +431,7 @@ impl<
                     self.broadcast_wakeup.call(IQWakeupMsg {
                         producer_gid: base.wrapping_add(p_idx),
                         producer_seqnum: e.seqnum,
+                        producer_tag: crate::cl::types::pure::rob_tag_pack(e.rob_gen, e.rob_idx),
                         mask,
                     });
                 }
@@ -452,6 +455,7 @@ impl<
                     self.broadcast_wakeup.call(IQWakeupMsg {
                         producer_gid: base.wrapping_add(p_idx),
                         producer_seqnum: e.seqnum,
+                        producer_tag: crate::cl::types::pure::rob_tag_pack(e.rob_gen, e.rob_idx),
                         mask,
                     });
                 }
@@ -471,6 +475,7 @@ impl<
                     self.broadcast_nack.call(IQWakeupMsg {
                         producer_gid: base.wrapping_add(p_idx),
                         producer_seqnum: e.seqnum,
+                        producer_tag: crate::cl::types::pure::rob_tag_pack(e.rob_gen, e.rob_idx),
                         mask,
                     });
                 }
@@ -587,6 +592,7 @@ impl<
                 mb_index: None,
                 fs_idx: None,
                 rob_idx: e.rob_idx,
+                rob_gen: e.rob_gen,
                 alloc_no: e.alloc_no,
                 sre_id: e.sre_id,
             });
@@ -636,6 +642,7 @@ impl<
                     is_non_spec: req.is_non_speculative,
                     seqnum: req.inst.seqnum,
                     rob_idx: req.inst.rob_idx,
+                    rob_gen: req.inst.rob_gen,
                     alloc_no: req.inst.alloc_no,
                     consumer_mask: 0,
                     pending_src_count: 0,
@@ -643,7 +650,7 @@ impl<
                     acked_mask: 0,
                     last_ack_mask: 0,
                     producer_mask: 0,
-                    producer_seqnums: [-1; GLOBAL_IQ_SLOTS],
+                    producer_tags: [crate::cl::types::ROB_TAG_NONE; GLOBAL_IQ_SLOTS],
                     sre_id: req.sre_id,
                     was_squashed: false,
                 };
@@ -677,8 +684,8 @@ impl<
                 self.state_entries[c_idx].pending_src_count =
                     self.state_entries[c_idx].pending_src_count.wrapping_add(1);
                 self.state_entries[c_idx].producer_mask |= p_bit;
-                self.state_entries[c_idx].producer_seqnums[ic.producer_global_id] =
-                    ic.producer_seqnum as i64;
+                self.state_entries[c_idx].producer_tags[ic.producer_global_id] =
+                    ic.producer_tag;
                 if self.state_entries[c_idx].pending_src_count > 0 {
                     self.state_entries[c_idx].all_srcs_ready = false;
                 }
@@ -712,9 +719,9 @@ impl<
                     let my_bit = pure::bit64(base.wrapping_add(i));
                     if (w.mask & my_bit) != 0 && (self.state_entries[i].producer_mask & p_bit) != 0
                     {
-                        let exp = self.state_entries[i].producer_seqnums[w.producer_gid];
-                        if exp > 0 && exp != (w.producer_seqnum as i64) {
-                            self.state_seqnum_mismatch_error = true;
+                        let exp = self.state_entries[i].producer_tags[w.producer_gid];
+                        if exp != crate::cl::types::ROB_TAG_NONE && exp != w.producer_tag {
+                            self.state_tag_mismatch_error = true;
                         } else if self.state_entries[i].pending_src_count > 0 {
                             self.state_entries[i].pending_src_count =
                                 self.state_entries[i].pending_src_count.wrapping_sub(1);
@@ -754,9 +761,9 @@ impl<
                     let my_bit = pure::bit64(base.wrapping_add(i));
                     if (nk.mask & my_bit) != 0 && (self.state_entries[i].producer_mask & p_bit) != 0
                     {
-                        let exp = self.state_entries[i].producer_seqnums[nk.producer_gid];
-                        if exp != (nk.producer_seqnum as i64) {
-                            self.state_seqnum_mismatch_error = true;
+                        let exp = self.state_entries[i].producer_tags[nk.producer_gid];
+                        if exp != crate::cl::types::ROB_TAG_NONE && exp != nk.producer_tag {
+                            self.state_tag_mismatch_error = true;
                         } else {
                             self.state_entries[i].pending_src_count =
                                 self.state_entries[i].pending_src_count.wrapping_add(1);

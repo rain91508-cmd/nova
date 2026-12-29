@@ -46,7 +46,7 @@ impl IssueSink {
 
 #[cl_component]
 struct WakeupSink {
-    #[state(default = [IQWakeupMsg { producer_gid: 0, producer_seqnum: 0, mask: 0 }; 32])]
+    #[state(default = [IQWakeupMsg { producer_gid: 0, producer_seqnum: 0, producer_tag: 0, mask: 0 }; 32])]
     pub items: [IQWakeupMsg; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -100,7 +100,7 @@ struct Harness<const SZ: usize, const BASE: usize, const SER_BR: bool> {
     dispatch: Caller<IQDispatchBatchReq, IQDispatchBatchResp>,
     free_count: Caller<(), usize>,
     add_consumer: Caller<(usize, usize), ()>,
-    inc_src: Caller<(usize, usize, u64), ()>,
+    inc_src: Caller<(usize, usize, u16), ()>,
     fu_real: Caller<usize, ()>,
     fu_early: Caller<usize, ()>,
     fu_nack: Caller<usize, ()>,

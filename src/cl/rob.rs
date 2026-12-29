@@ -46,6 +46,7 @@ pub const ROB_STATUS_SQUASHING: u8 = 2;
 pub struct FaultSlot {
     pub seqnum: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub fault: FaultInfo,
     pub trap_updates: Option<TrapUpdateSet>,
 }
@@ -53,6 +54,7 @@ pub struct FaultSlot {
 pub const FAULT_SLOT_EMPTY: FaultSlot = FaultSlot {
     seqnum: 0,
     rob_idx: 0,
+    rob_gen: 0,
     fault: FAULT_NONE,
     trap_updates: None,
 };
@@ -74,6 +76,7 @@ pub const SRE_RECORD_EMPTY: SreRecord = SreRecord {
 pub struct ROBEntry {
     pub seqnum: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub tid: usize,
     pub pc: u64,
     pub bb_idx: Option<u8>,
@@ -115,6 +118,7 @@ pub const ROB_ENTRY_EMPTY: ROBEntry = ROBEntry {
     ckpt_id: 0,
     seqnum: 0,
     rob_idx: 0,
+    rob_gen: 0,
     tid: 0,
     pc: 0,
     bb_idx: None,
@@ -292,6 +296,7 @@ pub mod pure {
         let mut h = ROB_HEAD_INST_EMPTY;
         h.seqnum = entry.seqnum;
         h.rob_idx = entry.rob_idx;
+        h.rob_gen = entry.rob_gen;
         h.alloc_no = alloc_no;
         h.tid = entry.tid;
         h.pc = entry.pc;
@@ -311,7 +316,8 @@ pub mod pure {
         h.phys_dest_reg = entry.phys_dest_reg;
         h.allocated_new = entry.allocated_new;
 
-        let use_slot = slot.fault.fault_valid && slot.rob_idx == entry.rob_idx;
+        let use_slot =
+            slot.fault.fault_valid && slot.rob_idx == entry.rob_idx && slot.rob_gen == entry.rob_gen;
         h.fault = if use_slot { slot.fault } else { entry.fault };
         let tu = if use_slot {
             slot.trap_updates
@@ -357,6 +363,7 @@ pub mod pure {
     pub fn build_entry(
         inst: &ROBInsertInst,
         rob_idx: usize,
+        rob_gen: u8,
         set_can_commit: bool,
         set_executed: bool,
         allocated_new: [bool; MAX_DEST_REGS],
@@ -364,6 +371,7 @@ pub mod pure {
         let mut e = ROB_ENTRY_EMPTY;
         e.seqnum = inst.seqnum;
         e.rob_idx = rob_idx;
+        e.rob_gen = rob_gen;
         e.tid = inst.tid;
         e.pc = inst.pc;
         e.bb_idx = inst.bb_idx;
@@ -1523,10 +1531,20 @@ impl<
                                     self.state_rob_entries[pi].trap_updates = wb.trap_updates[i];
                                     if wb.fault[i].fault_valid {
                                         let slot = self.state_fault_info[target_tid];
-                                        if !slot.fault.fault_valid || wb.seqnum[i] < slot.seqnum {
+                                        let cand_gen = self.state_rob_entries[pi].rob_gen;
+                                        let is_older = !slot.fault.fault_valid
+                                            || crate::cl::types::pure::rob_tag_older(
+                                                cand_gen,
+                                                target_idx,
+                                                slot.rob_gen,
+                                                slot.rob_idx,
+                                                max_e,
+                                            );
+                                        if is_older {
                                             self.state_fault_info[target_tid] = FaultSlot {
                                                 seqnum: wb.seqnum[i],
                                                 rob_idx: target_idx,
+                                                rob_gen: cand_gen,
                                                 fault: wb.fault[i],
                                                 trap_updates: wb.trap_updates[i],
                                             };
@@ -1570,6 +1588,7 @@ impl<
                         self.state_rob_entries[pi] = pure::build_entry(
                             &ireq.inst[i],
                             lp,
+                            vgen,
                             ireq.set_can_commit[i],
                             ireq.set_executed[i],
                             ireq.allocated_new[i],
@@ -1685,7 +1704,9 @@ impl<
                         max_e,
                         self.state_alloc_count[rtid],
                     );
-                    if self.state_fault_info[rtid].rob_idx == e.rob_idx {
+                    if self.state_fault_info[rtid].rob_idx == e.rob_idx
+                        && self.state_fault_info[rtid].rob_gen == e.rob_gen
+                    {
                         self.state_fault_info[rtid] = FAULT_SLOT_EMPTY;
                     }
                     last_seq = e.seqnum;

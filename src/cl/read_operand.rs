@@ -127,6 +127,7 @@ pub mod pure {
         b.seqnum = inst.seqnum;
         b.tid = inst.tid;
         b.rob_idx = rob_idx;
+        b.rob_gen = inst.rob_gen;
         b.alloc_no = if inst.alloc_no < 0 {
             0
         } else {
@@ -650,6 +651,7 @@ impl<const CLUSTER: usize> ReadOperandCL<CLUSTER> {
             mb_index: req.mb_index,
             fs_idx: req.fs_idx,
             rob_idx: req.rob_idx,
+            rob_gen: req.rob_gen,
             alloc_no: req.alloc_no,
             sre_id: req.sre_id,
             wbinfo,
@@ -886,6 +888,7 @@ impl ReadOperandMemCL {
                 mb_index: req.mb_index,
                 fs_idx: req.fs_idx,
                 rob_idx: req.rob_idx,
+                rob_gen: inst.rob_gen,
                 alloc_no: req.alloc_no,
                 sre_id: req.sre_id,
                 wbinfo,

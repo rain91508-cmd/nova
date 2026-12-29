@@ -166,6 +166,7 @@ pub mod pure {
         inst.seqnum = rec.seqnum;
         inst.tid = rec.tid;
         inst.rob_idx = rec.rob_idx;
+        inst.rob_gen = rec.rob_gen;
         inst.alloc_no = rec.alloc_no;
         inst.phys_src_reg = rec.phys_src_reg;
         inst.phys_dest_reg = rec.phys_dest_reg;
@@ -262,9 +263,9 @@ pub struct DispatchCL<
     #[caller]
     pub lsq_insert_store: Caller<LSQInsertStoreReq, usize>,
     #[caller]
-    pub sb_set_producer: Caller<(usize, usize), ()>,
+    pub sb_set_producer: Caller<(usize, usize, u16), ()>,
     #[caller]
-    pub sb_get_producer: Caller<usize, (bool, usize)>,
+    pub sb_get_producer: Caller<usize, (bool, usize, u16)>,
     #[caller]
     pub iq_set_dependency: Caller<IQDepReq, ()>,
     #[caller]
@@ -440,6 +441,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             tid: cur_tid,
                             pc: rec.pc,
                             rob_idx: rec.rob_idx,
+                            rob_gen: rec.rob_gen,
                             alloc_no: rec.alloc_no,
                             dispatch_slot: vidx,
                             is_atomic: rec.is_atomic,
@@ -467,6 +469,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             tid: cur_tid,
                             pc: rec.pc,
                             rob_idx: rec.rob_idx,
+                            rob_gen: rec.rob_gen,
                             alloc_no: rec.alloc_no,
                             dispatch_slot: vidx,
                             is_atomic: false,
@@ -502,6 +505,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                 tid: cur_tid,
                                 pc: rec.pc,
                                 rob_idx: rec.rob_idx,
+                                rob_gen: rec.rob_gen,
                                 alloc_no: rec.alloc_no,
                                 dispatch_slot: vidx,
                                 is_atomic: false,
@@ -527,6 +531,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             tid: cur_tid,
                             pc: rec.pc,
                             rob_idx: rec.rob_idx,
+                            rob_gen: rec.rob_gen,
                             alloc_no: rec.alloc_no,
                             dispatch_slot: vidx,
                             sre_id: rec.sre_id,
@@ -586,7 +591,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             pk += 1;
                         }
                         if !in_batch {
-                            let (ready, _) = self.sb_get_producer.call(sf);
+                            let (ready, _, _) = self.sb_get_producer.call(sf);
                             if ready {
                                 batch_reqs[pbi].insert_ready_bits[s_idx] = true;
                             }
@@ -635,9 +640,10 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                 cid += 1;
             }
 
-            // Intra-batch shadow: small CAM of (dest_flat, producer_gid, producer_seqnum) written this cycle.
+            // Intra-batch shadow: small CAM of (dest_flat, producer_gid, producer_tag, producer_seqnum) written this cycle.
             let mut sh_flat = [0usize; MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_gid = [0usize; MAX_WIDTH * MAX_DEST_REGS];
+            let mut sh_tag = [crate::cl::types::ROB_TAG_NONE; MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_seq = [0u64; MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_len = 0usize;
 
@@ -661,26 +667,26 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     while s_idx < req.num_src_regs && s_idx < MAX_SRC_REGS {
                         if !req.ready_src_idx[s_idx] && !req.insert_ready_bits[s_idx] {
                             let src_flat = req.phys_src_reg[s_idx].flat_index;
-                            let mut shadow_hit: Option<(usize, u64)> = None;
+                            let mut shadow_hit: Option<(usize, u16, u64)> = None;
                             let mut sk = sh_len;
                             while sk > 0 {
                                 sk -= 1;
                                 if sh_flat[sk] == src_flat {
-                                    shadow_hit = Some((sh_gid[sk], sh_seq[sk]));
+                                    shadow_hit = Some((sh_gid[sk], sh_tag[sk], sh_seq[sk]));
                                     break;
                                 }
                             }
-                            let dep_prod: Option<(usize, u64)> = if let Some((pgid, pseq)) = shadow_hit {
-                                Some((pgid, pseq))
+                            let dep_prod: Option<(usize, u16, u64)> = if let Some((pgid, ptag, pseq)) = shadow_hit {
+                                Some((pgid, ptag, pseq))
                             } else {
-                                let (ready, pgid) = self.sb_get_producer.call(src_flat);
+                                let (ready, pgid, ptag) = self.sb_get_producer.call(src_flat);
                                 if !ready {
-                                    Some((pgid, 0))
+                                    Some((pgid, ptag, 0))
                                 } else {
                                     None
                                 }
                             };
-                            if let Some((pgid, pseq)) = dep_prod {
+                            if let Some((pgid, ptag, pseq)) = dep_prod {
                                 if s_idx == 1 {
                                     if let Some(sgid) = std_gid_opt {
                                         self.iq_set_dependency.call(IQDepReq {
@@ -688,6 +694,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                             consumer_gid: sgid,
                                             src_idx: s_idx,
                                             producer_seqnum: pseq,
+                                            producer_tag: ptag,
                                         });
                                         if req.is_load || req.is_sc {
                                             self.iq_set_dependency.call(IQDepReq {
@@ -695,6 +702,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                                 consumer_gid: my_gid,
                                                 src_idx: s_idx,
                                                 producer_seqnum: pseq,
+                                                producer_tag: ptag,
                                             });
                                         }
                                     } else {
@@ -703,6 +711,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                             consumer_gid: my_gid,
                                             src_idx: s_idx,
                                             producer_seqnum: pseq,
+                                            producer_tag: ptag,
                                         });
                                     }
                                 } else {
@@ -711,6 +720,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                         consumer_gid: my_gid,
                                         src_idx: s_idx,
                                         producer_seqnum: pseq,
+                                        producer_tag: ptag,
                                     });
                                 }
                             }
@@ -754,32 +764,33 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                     dup = true;
                                 }
                                 if !dup {
-                                    let mut shadow_hit: Option<(usize, u64)> = None;
+                                    let mut shadow_hit: Option<(usize, u16, u64)> = None;
                                     let mut sk = sh_len;
                                     while sk > 0 {
                                         sk -= 1;
                                         if sh_flat[sk] == ef {
-                                            shadow_hit = Some((sh_gid[sk], sh_seq[sk]));
+                                            shadow_hit = Some((sh_gid[sk], sh_tag[sk], sh_seq[sk]));
                                             break;
                                         }
                                     }
-                                    let dep_prod: Option<(usize, u64)> =
-                                        if let Some((pgid, pseq)) = shadow_hit {
-                                            Some((pgid, pseq))
+                                    let dep_prod: Option<(usize, u16, u64)> =
+                                        if let Some((pgid, ptag, pseq)) = shadow_hit {
+                                            Some((pgid, ptag, pseq))
                                         } else {
-                                            let (ready, pgid) = self.sb_get_producer.call(ef);
+                                            let (ready, pgid, ptag) = self.sb_get_producer.call(ef);
                                             if !ready {
-                                                Some((pgid, 0))
+                                                Some((pgid, ptag, 0))
                                             } else {
                                                 None
                                             }
                                         };
-                                    if let Some((pgid, pseq)) = dep_prod {
+                                    if let Some((pgid, ptag, pseq)) = dep_prod {
                                         self.iq_set_dependency.call(IQDepReq {
                                             producer_gid: pgid,
                                             consumer_gid: my_gid,
                                             src_idx: MAX_SRC_REGS - 1,
                                             producer_seqnum: pseq,
+                                            producer_tag: ptag,
                                         });
                                     }
                                 }
@@ -789,13 +800,15 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     }
 
                     // Register dest regs on Scoreboard + intra-batch shadow.
+                    let my_tag = crate::cl::types::pure::rob_tag_pack(req.inst.rob_gen, req.inst.rob_idx);
                     let mut d_idx = 0;
                     while d_idx < req.num_dest_regs && d_idx < MAX_DEST_REGS {
                         let dest_flat = req.phys_dest_reg[d_idx].flat_index;
-                        self.sb_set_producer.call((dest_flat, my_gid));
+                        self.sb_set_producer.call((dest_flat, my_gid, my_tag));
                         if sh_len < MAX_WIDTH * MAX_DEST_REGS {
                             sh_flat[sh_len] = dest_flat;
                             sh_gid[sh_len] = my_gid;
+                            sh_tag[sh_len] = my_tag;
                             sh_seq[sh_len] = req.inst.seqnum;
                             sh_len = sh_len.wrapping_add(1);
                         }

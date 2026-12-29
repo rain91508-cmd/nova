@@ -121,7 +121,7 @@ struct Harness {
     float_disp: Caller<IQDispatchBatchReq, IQDispatchBatchResp>,
     mem_disp: Caller<IQDispatchBatchReq, IQDispatchBatchResp>,
     int_add_c: Caller<(usize, usize), ()>,
-    float_inc_s: Caller<(usize, usize, u64), ()>,
+    float_inc_s: Caller<(usize, usize, u16), ()>,
     fu_real: Caller<(usize, usize), ()>,
     fu_early: Caller<(usize, usize), ()>,
     fu_nack: Caller<(usize, usize), ()>,

@@ -110,6 +110,7 @@ pub mod pure {
             seqnum: resp.seqnum,
             tid: resp.tid,
             rob_idx: resp.rob_idx,
+            rob_gen: resp.rob_gen,
             alloc_no: resp.alloc_no,
             sre_id: None,
             squashed: resp.squashed,
@@ -457,9 +458,6 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                 && b.branch_mispredict
             {
                 let tid = b.tid;
-                if self.squash_boundary[tid] > 0 && self.squash_pos[tid].is_none() {
-                    panic!("P7: WB prescan active seqnum window without its position twin");
-                }
                 let mut wrong_path = false;
                 if let Some(spos) = self.squash_pos[tid] {
                     let smax = self.squash_max_pos[tid].unwrap();
@@ -566,6 +564,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                                     seqnum: b.seqnum,
                                     tid: b.tid,
                                     rob_idx: b.rob_idx,
+                                    rob_gen: b.rob_gen,
                                     taken: b.branch_taken,
                                     target: b.actual_target,
                                     mispredict: b.branch_mispredict,
@@ -578,6 +577,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                                     actual_target: b.actual_target,
                                     branch_taken: b.branch_taken,
                                     rob_idx: b.rob_idx,
+                                    rob_gen: b.rob_gen,
                                     sre_id: b.sre_id,
                                 });
                             }
@@ -598,6 +598,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
             valid: [false; MAX_W],
             seqnum: [0; MAX_W],
             rob_idx: [0; MAX_W],
+            rob_gen: [0; MAX_W],
             tid: [0; MAX_W],
             dest_reg: [[PHYS_REG_ZERO; MAX_DEST_REGS]; MAX_W],
             result: [[0; MAX_DEST_REGS]; MAX_W],
@@ -755,6 +756,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                                 actual_target: b.actual_target,
                                 branch_taken: b.branch_taken,
                                 rob_idx: b.rob_idx,
+                                rob_gen: b.rob_gen,
                                 sre_id: b.sre_id,
                             });
                         }
@@ -770,6 +772,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                             rob_update.valid[wb_slot] = true;
                             rob_update.seqnum[wb_slot] = b.seqnum;
                             rob_update.rob_idx[wb_slot] = b.rob_idx;
+                            rob_update.rob_gen[wb_slot] = b.rob_gen;
                             rob_update.tid[wb_slot] = b.tid;
                             rob_update.set_completed[wb_slot] = true;
                             rob_update.set_can_commit[wb_slot] = true;
@@ -929,8 +932,6 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                         if b.alloc_no > bpos {
                             b.squashed = true;
                         }
-                    } else if sq.seqnum > 0 {
-                        panic!("P7: WB insert-mark active window without its position twin");
                     }
                 }
             } else if self.rob_squash_hold[btid] {
@@ -1041,7 +1042,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
 
         // 5. Apply squash boundary.
         if let Some(sq) = sq_opt {
-            if (sq.seqnum > 0 || sq.boundary_pos.is_some()) && sq.tid < NUM_THREADS {
+            if sq.boundary_pos.is_some() && sq.tid < NUM_THREADS {
                 self.squash_boundary[sq.tid] = sq.seqnum;
                 self.squash_max_seqnum[sq.tid] = sq.max_seqnum;
                 self.squash_pos[sq.tid] = sq.boundary_pos;

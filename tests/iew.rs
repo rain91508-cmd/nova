@@ -277,7 +277,7 @@ fn run_iew_end_to_end() {
         })
     });
 
-    let path = std::env::temp_dir().join("nova_iew_trace.fst");
+    let path = std::env::temp_dir().join(format!("nova_iew_trace_{}.fst", std::process::id()));
     sim.trace_fst(&path).expect("trace starts");
     sim.tick_reset();
     sim.trace_finish().expect("trace finish");

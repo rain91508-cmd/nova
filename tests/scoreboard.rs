@@ -34,8 +34,8 @@ struct Io {
     insert_ready: Caller<usize, bool>,
     wb_set_req: Caller<usize, ()>,
     wb_set_req_from_lsq: Caller<usize, ()>,
-    set_producer: Caller<(usize, usize), ()>,
-    get_producer: Caller<usize, (bool, usize)>,
+    set_producer: Caller<(usize, usize, u16), ()>,
+    get_producer: Caller<usize, (bool, usize, u16)>,
     sb_reset: Caller<(), ()>,
 }
 
@@ -415,7 +415,7 @@ fn test_state_producer_id_all_zero_after_reset() {
 #[test]
 fn test_set_producer_visible_next_cycle() {
     let mut dut = make_sb();
-    dut.cycle(|io| io.set_producer.call((10, 5)));
+    dut.cycle(|io| io.set_producer.call((10, 5, 1)));
     assert_eq!(dut.handle.borrow().producer_id[10], 0);
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[10], 5);
@@ -424,10 +424,10 @@ fn test_set_producer_visible_next_cycle() {
 #[test]
 fn test_set_producer_overwrites_previous() {
     let mut dut = make_sb();
-    dut.cycle(|io| io.set_producer.call((10, 5)));
+    dut.cycle(|io| io.set_producer.call((10, 5, 1)));
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[10], 5);
-    dut.cycle(|io| io.set_producer.call((10, 30)));
+    dut.cycle(|io| io.set_producer.call((10, 30, 1)));
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[10], 30);
 }
@@ -438,7 +438,7 @@ fn test_get_producer_returns_ready_after_reset() {
     dut.cycle(|io| {
         let mut e = 0;
         while e < NUM_PHYS_REGS {
-            let (ready, _) = io.get_producer.call(e);
+            let (ready, _, _) = io.get_producer.call(e);
             assert!(ready);
             e += 37;
         }
@@ -449,9 +449,9 @@ fn test_get_producer_returns_ready_after_reset() {
 fn test_get_producer_returns_committed_value_when_not_ready() {
     let mut dut = make_sb();
     dut.cycle(|io| io.unset_req.call(unset_one(10)));
-    dut.cycle(|io| io.set_producer.call((10, 7)));
+    dut.cycle(|io| io.set_producer.call((10, 7, 1)));
     dut.cycle(|io| {
-        let (ready, pid) = io.get_producer.call(10);
+        let (ready, pid, _) = io.get_producer.call(10);
         assert!(!ready);
         assert_eq!(pid, 7);
     });
@@ -462,8 +462,8 @@ fn test_get_producer_same_cycle_bypass() {
     let mut dut = make_sb();
     dut.cycle(|io| io.unset_req.call(unset_one(10)));
     dut.cycle(|io| {
-        io.set_producer.call((10, 7));
-        let (ready, pid) = io.get_producer.call(10);
+        io.set_producer.call((10, 7, 1));
+        let (ready, pid, _) = io.get_producer.call(10);
         assert!(!ready);
         assert_eq!(pid, 7);
     });
@@ -473,10 +473,10 @@ fn test_get_producer_same_cycle_bypass() {
 fn test_get_producer_bypass_overrides_stale_state() {
     let mut dut = make_sb();
     dut.cycle(|io| io.unset_req.call(unset_one(10)));
-    dut.cycle(|io| io.set_producer.call((10, 5)));
+    dut.cycle(|io| io.set_producer.call((10, 5, 1)));
     dut.cycle(|io| {
-        io.set_producer.call((10, 99));
-        let (ready, pid) = io.get_producer.call(10);
+        io.set_producer.call((10, 99, 1));
+        let (ready, pid, _) = io.get_producer.call(10);
         assert!(!ready);
         assert_eq!(pid, 99);
     });
@@ -486,9 +486,9 @@ fn test_get_producer_bypass_overrides_stale_state() {
 fn test_get_producer_global_id_zero_is_valid_when_not_ready() {
     let mut dut = make_sb();
     dut.cycle(|io| io.unset_req.call(unset_one(10)));
-    dut.cycle(|io| io.set_producer.call((10, 0)));
+    dut.cycle(|io| io.set_producer.call((10, 0, 1)));
     dut.cycle(|io| {
-        let (ready, pid) = io.get_producer.call(10);
+        let (ready, pid, _) = io.get_producer.call(10);
         assert!(!ready);
         assert_eq!(pid, 0);
     });
@@ -497,7 +497,7 @@ fn test_get_producer_global_id_zero_is_valid_when_not_ready() {
 #[test]
 fn test_wb_set_req_clears_producer_id() {
     let mut dut = make_sb();
-    dut.cycle(|io| io.set_producer.call((20, 15)));
+    dut.cycle(|io| io.set_producer.call((20, 15, 1)));
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[20], 15);
     dut.cycle(|io| io.wb_set_req.call(20));
@@ -509,7 +509,7 @@ fn test_wb_set_req_clears_producer_id() {
 #[test]
 fn test_set_reg_squash_clears_producer_id() {
     let mut dut = make_sb();
-    dut.cycle(|io| io.set_producer.call((30, 12)));
+    dut.cycle(|io| io.set_producer.call((30, 12, 1)));
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[30], 12);
     dut.cycle(|io| io.set_req.call(sq_set_one(30)));
@@ -521,7 +521,7 @@ fn test_set_reg_squash_clears_producer_id() {
 #[test]
 fn test_unset_reg_preserves_producer_id() {
     let mut dut = make_sb();
-    dut.cycle(|io| io.set_producer.call((10, 8)));
+    dut.cycle(|io| io.set_producer.call((10, 8, 1)));
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[10], 8);
     dut.cycle(|io| io.unset_req.call(unset_one(10)));
@@ -534,8 +534,8 @@ fn test_unset_reg_preserves_producer_id() {
 fn test_sim_reset_clears_producer_id() {
     let mut dut = make_sb();
     dut.cycle(|io| {
-        io.set_producer.call((10, 5));
-        io.set_producer.call((20, 10));
+        io.set_producer.call((10, 5, 1));
+        io.set_producer.call((20, 10, 1));
     });
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[10], 5);
@@ -546,7 +546,7 @@ fn test_sim_reset_clears_producer_id() {
 #[test]
 fn test_sb_reset_clears_producer_id() {
     let mut dut = make_sb();
-    dut.cycle(|io| io.set_producer.call((15, 3)));
+    dut.cycle(|io| io.set_producer.call((15, 3, 1)));
     dut.tick();
     assert_eq!(dut.handle.borrow().producer_id[15], 3);
     dut.cycle(|io| io.sb_reset.call(()));
@@ -605,12 +605,12 @@ fn test_int_burst_does_not_touch_float_partition() {
 
 #[test]
 fn test_schedule_seed_invariance() {
-    fn run(seed: Option<u64>) -> Vec<(bool, usize)> {
+    fn run(seed: Option<u64>) -> Vec<(bool, usize, u16)> {
         let mut dut = Harness::new(seed);
         let mut trace = Vec::new();
         dut.cycle(|io| {
             io.unset_req.call(unset_one(10));
-            io.set_producer.call((10, 7));
+            io.set_producer.call((10, 7, 1));
             trace.push(io.get_producer.call(10));
         });
         dut.cycle(|io| {
@@ -633,7 +633,7 @@ fn test_fst_trace_smoke() {
     dut.sim.trace_fst(&path).expect("trace starts");
     dut.cycle(|io| {
         io.unset_req.call(unset_one(10));
-        io.set_producer.call((10, 3));
+        io.set_producer.call((10, 3, 1));
     });
     dut.tick();
     dut.sim.trace_finish().expect("trace finish");

@@ -9,6 +9,74 @@ use crate::cl::params::{
 use crate::cl::lsq_v2::types::{VecLsqUop, VEC_LSQ_UOP_EMPTY};
 use ratchet::{Bits, ClTrace};
 
+/// Sentinel packed 16-bit ROB tag meaning "no producer / unset" (ADR-0005).
+pub const ROB_TAG_NONE: u16 = 0xFFFF;
+
+/// ADR-0005 bounded hardware ROB ordering tag helpers (`RobTag`: 2-bit `rob_gen` + `rob_idx`).
+#[ratchet::cl_pure]
+pub mod pure {
+    /// Pack `(rob_gen & 3, rob_idx & 0x3FF)` into 12 bits of a `u16` (valid tags are `<= 0x0FFF`).
+    pub fn rob_tag_pack(rob_gen: u8, rob_idx: usize) -> u16 {
+        (((rob_gen & 0x3) as u16) << 10) | ((rob_idx as u16) & 0x3FF)
+    }
+
+    pub fn rob_tag_unpack_gen(tag: u16) -> u8 {
+        ((tag >> 10) & 0x3) as u8
+    }
+
+    pub fn rob_tag_unpack_idx(tag: u16) -> usize {
+        (tag & 0x3FF) as usize
+    }
+
+    /// Linearized position in `[0, 4 * max_e)`.
+    pub fn rob_tag_pos(rob_gen: u8, rob_idx: usize, max_e: usize) -> usize {
+        if max_e == 0 {
+            0
+        } else {
+            ((rob_gen & 0x3) as usize)
+                .wrapping_mul(max_e)
+                .wrapping_add(rob_idx % max_e)
+        }
+    }
+
+    /// True iff `(a_gen, a_idx)` is strictly older than `(b_gen, b_idx)` in a circular ROB of size `max_e`.
+    pub fn rob_tag_older(a_gen: u8, a_idx: usize, b_gen: u8, b_idx: usize, max_e: usize) -> bool {
+        if max_e == 0 {
+            return false;
+        }
+        let span = max_e.wrapping_mul(4);
+        let pa = rob_tag_pos(a_gen, a_idx, max_e);
+        let pb = rob_tag_pos(b_gen, b_idx, max_e);
+        let diff = pb.wrapping_add(span).wrapping_sub(pa) % span;
+        diff > 0 && diff < max_e.wrapping_mul(2)
+    }
+
+    /// True iff `(a_gen, a_idx)` is older than or equal to `(b_gen, b_idx)` in a circular ROB of size `max_e`.
+    pub fn rob_tag_older_or_eq(a_gen: u8, a_idx: usize, b_gen: u8, b_idx: usize, max_e: usize) -> bool {
+        if max_e == 0 {
+            return true;
+        }
+        let span = max_e.wrapping_mul(4);
+        let pa = rob_tag_pos(a_gen, a_idx, max_e);
+        let pb = rob_tag_pos(b_gen, b_idx, max_e);
+        let diff = pb.wrapping_add(span).wrapping_sub(pa) % span;
+        diff < max_e.wrapping_mul(2)
+    }
+
+    /// Predecessor tag (for anchor-inclusive squashes: `boundary_prev = true`).
+    pub fn rob_tag_prev(rob_gen: u8, rob_idx: usize, max_e: usize) -> (u8, usize) {
+        if max_e == 0 {
+            return (rob_gen & 0x3, 0);
+        }
+        let idx = rob_idx % max_e;
+        if idx == 0 {
+            (rob_gen.wrapping_sub(1) & 0x3, max_e.wrapping_sub(1))
+        } else {
+            (rob_gen & 0x3, idx.wrapping_sub(1))
+        }
+    }
+}
+
 // ---- Register class constants (Spec §3.4, D9) ----
 
 pub const REG_CLASS_INT: usize = 0;
@@ -388,6 +456,7 @@ pub struct FUCompleteBundle<const D: usize = MAX_DEST_REGS> {
     pub seqnum: u64,
     pub tid: usize,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: u64,
     pub sre_id: Option<usize>,
     pub squashed: bool,
@@ -417,6 +486,7 @@ pub const FU_COMPLETE_EMPTY: FUCompleteBundle<MAX_DEST_REGS> = FUCompleteBundle 
     seqnum: 0,
     tid: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     sre_id: None,
     squashed: false,
@@ -448,6 +518,7 @@ impl<const D: usize> Default for FUCompleteBundle<D> {
             seqnum: 0,
             tid: 0,
             rob_idx: 0,
+            rob_gen: 0,
             alloc_no: 0,
             sre_id: None,
             squashed: false,
@@ -480,6 +551,7 @@ pub struct LSQExecuteRespBundle<const D: usize = MAX_DEST_REGS> {
     pub seqnum: u64,
     pub tid: usize,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: u64,
     pub result: u64,
     pub vec_result: u128,
@@ -500,6 +572,7 @@ pub const LSQ_EXEC_RESP_EMPTY: LSQExecuteRespBundle<MAX_DEST_REGS> = LSQExecuteR
     seqnum: 0,
     tid: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     result: 0,
     vec_result: 0,
@@ -522,6 +595,7 @@ impl<const D: usize> Default for LSQExecuteRespBundle<D> {
             seqnum: 0,
             tid: 0,
             rob_idx: 0,
+            rob_gen: 0,
             alloc_no: 0,
             result: 0,
             vec_result: 0,
@@ -544,6 +618,7 @@ pub struct WBToROBUpdate<const W: usize = MAX_WIDTH, const D: usize = MAX_DEST_R
     pub valid: [bool; W],
     pub seqnum: [u64; W],
     pub rob_idx: [usize; W],
+    pub rob_gen: [u8; W],
     pub tid: [usize; W],
     pub dest_reg: [[PhysRegId; D]; W],
     pub result: [[u128; D]; W],
@@ -565,6 +640,7 @@ impl<const W: usize, const D: usize> Default for WBToROBUpdate<W, D> {
             valid: [false; W],
             seqnum: [0; W],
             rob_idx: [0; W],
+            rob_gen: [0; W],
             tid: [0; W],
             dest_reg: [[PHYS_REG_ZERO; D]; W],
             result: [[0; D]; W],
@@ -589,6 +665,7 @@ pub struct WBMispredictEvent {
     pub actual_target: u64,
     pub branch_taken: bool,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub sre_id: Option<usize>,
 }
 
@@ -597,6 +674,7 @@ pub struct WBResolveEvent {
     pub seqnum: u64,
     pub tid: usize,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub taken: bool,
     pub target: u64,
     pub mispredict: bool,
@@ -1338,6 +1416,7 @@ pub struct InstSnapshot {
     pub seqnum: u64,
     pub tid: usize,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub phys_src_reg: [PhysRegId; MAX_SRC_REGS],
     pub phys_dest_reg: [PhysRegId; MAX_DEST_REGS],
@@ -1402,6 +1481,7 @@ pub const INST_SNAPSHOT_EMPTY: InstSnapshot = InstSnapshot {
     seqnum: 0,
     tid: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: -1,
     phys_src_reg: [PHYS_REG_ZERO; MAX_SRC_REGS],
     phys_dest_reg: [PHYS_REG_ZERO; MAX_DEST_REGS],
@@ -1453,6 +1533,7 @@ pub struct IQIssueReq {
     pub mb_index: Option<usize>,
     pub fs_idx: Option<usize>,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub sre_id: Option<usize>,
 }
@@ -1467,6 +1548,7 @@ pub const IQ_ISSUE_REQ_EMPTY: IQIssueReq = IQIssueReq {
     mb_index: None,
     fs_idx: None,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     sre_id: None,
 };
@@ -1493,6 +1575,7 @@ pub struct FUOperandReq {
     pub mb_index: Option<usize>,
     pub fs_idx: Option<usize>,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub sre_id: Option<usize>,
     pub wbinfo: WBInfo<MAX_DEST_REGS>,
@@ -1513,6 +1596,7 @@ pub const FU_OPERAND_REQ_EMPTY: FUOperandReq = FUOperandReq {
     mb_index: None,
     fs_idx: None,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     sre_id: None,
     wbinfo: WB_INFO_EMPTY,
@@ -2029,6 +2113,7 @@ impl Default for IQDispatchBatchResp {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct IQWakeupMsg {
     pub producer_gid: usize,
+    pub producer_tag: u16,
     pub producer_seqnum: u64,
     pub mask: u64,
 }
@@ -2097,6 +2182,7 @@ pub struct RenameInstRecord {
     pub fault_inst: u64,
     pub sre_id: Option<usize>,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
 }
 
@@ -2143,6 +2229,7 @@ pub const RENAME_INST_RECORD_EMPTY: RenameInstRecord = RenameInstRecord {
     fault_inst: 0,
     sre_id: Some(0),
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
 };
 
@@ -2177,6 +2264,7 @@ pub struct LSQInsertLoadReq {
     pub tid: usize,
     pub pc: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub dispatch_slot: usize,
     pub sre_id: Option<usize>,
@@ -2200,6 +2288,7 @@ pub const LSQ_INSERT_LOAD_REQ_EMPTY: LSQInsertLoadReq = LSQInsertLoadReq {
     tid: 0,
     pc: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     dispatch_slot: 0,
     sre_id: None,
@@ -2224,6 +2313,7 @@ pub struct LSQInsertStoreReq {
     pub tid: usize,
     pub pc: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub dispatch_slot: usize,
     pub is_atomic: bool,
@@ -2248,6 +2338,7 @@ pub const LSQ_INSERT_STORE_REQ_EMPTY: LSQInsertStoreReq = LSQInsertStoreReq {
     tid: 0,
     pc: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     dispatch_slot: 0,
     is_atomic: false,
@@ -2279,6 +2370,7 @@ pub struct IQDepReq {
     pub producer_gid: usize,
     pub consumer_gid: usize,
     pub src_idx: usize,
+    pub producer_tag: u16,
     pub producer_seqnum: u64,
 }
 
@@ -2626,6 +2718,7 @@ impl<const W: usize, const NT: usize> Default for RenameROBInsertResp<W, NT> {
 pub struct ROBHeadInst {
     pub seqnum: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub tid: usize,
     pub pc: u64,
@@ -2666,6 +2759,7 @@ pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
     is_last_uop: true,
     seqnum: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     tid: 0,
     pc: 0,
@@ -2762,6 +2856,7 @@ pub struct ROBFindReq {
     pub tid: usize,
     pub seqnum: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -4122,6 +4217,7 @@ pub struct IEWCommitBranchSquash {
     pub next_pc: u64,
     pub branch_taken: bool,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub sre_id: i8,
 }
 
@@ -4132,6 +4228,7 @@ pub const IEW_CMT_BRANCH_SQ_EMPTY: IEWCommitBranchSquash = IEWCommitBranchSquash
     next_pc: 0,
     branch_taken: false,
     rob_idx: 0,
+    rob_gen: 0,
     sre_id: -1,
 };
 
@@ -4142,6 +4239,7 @@ pub struct IEWCommitLsqSquash {
     pub tid: usize,
     pub next_pc: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub sre_id: i8,
     /// True for RAW nuke / intra-instruction RAR / breaker (squash anchor inclusive);
     /// false for inter-instruction RAR `flushAfter` (preserve anchor load).
@@ -4154,6 +4252,7 @@ pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
     tid: 0,
     next_pc: 0,
     rob_idx: 0,
+    rob_gen: 0,
     sre_id: -1,
     include_anchor: true,
 };

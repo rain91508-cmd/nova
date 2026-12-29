@@ -292,7 +292,15 @@ impl<const NT: usize> IEWBridgeCL<NT> {
         for ev in self.pending_lsq_viol.drain() {
             if ev.valid && ev.tid < NT {
                 let cur = self.state_slot_lsq[ev.tid];
-                if !cur.valid || ev.seqnum < cur.seqnum {
+                if !cur.valid
+                    || crate::cl::types::pure::rob_tag_older(
+                        ev.rob_gen,
+                        ev.rob_idx,
+                        cur.rob_gen,
+                        cur.rob_idx,
+                        crate::cl::params::ROB_PARTITION_SIZE,
+                    )
+                {
                     self.state_slot_lsq[ev.tid] = ev;
                 }
             }
@@ -300,19 +308,28 @@ impl<const NT: usize> IEWBridgeCL<NT> {
         for ev in self.pending_mispredict.drain() {
             if ev.tid < NT {
                 let cur = self.state_slot_branch[ev.tid];
-                if !cur.valid || ev.seqnum < cur.seqnum {
-                self.state_slot_branch[ev.tid] = IEWCommitBranchSquash {
-                    valid: true,
-                    seqnum: ev.seqnum,
-                    tid: ev.tid,
-                    next_pc: ev.actual_target,
-                    branch_taken: ev.branch_taken,
-                    rob_idx: ev.rob_idx,
-                    sre_id: match ev.sre_id {
-                        Some(s) => s as i8,
-                        None => -1,
-                    },
-                };
+                if !cur.valid
+                    || crate::cl::types::pure::rob_tag_older(
+                        ev.rob_gen,
+                        ev.rob_idx,
+                        cur.rob_gen,
+                        cur.rob_idx,
+                        crate::cl::params::ROB_PARTITION_SIZE,
+                    )
+                {
+                    self.state_slot_branch[ev.tid] = IEWCommitBranchSquash {
+                        valid: true,
+                        seqnum: ev.seqnum,
+                        tid: ev.tid,
+                        next_pc: ev.actual_target,
+                        branch_taken: ev.branch_taken,
+                        rob_idx: ev.rob_idx,
+                        rob_gen: ev.rob_gen,
+                        sre_id: match ev.sre_id {
+                            Some(s) => s as i8,
+                            None => -1,
+                        },
+                    };
                 }
             }
         }
@@ -387,7 +404,7 @@ pub struct IEWAdapterCL {
     #[caller]
     pub iq_add_consumer: [Caller<(usize, usize), ()>; NUM_CLUSTERS],
     #[caller]
-    pub iq_inc_src_count: [Caller<(usize, usize, u64), ()>; NUM_CLUSTERS],
+    pub iq_inc_src_count: [Caller<(usize, usize, u16), ()>; NUM_CLUSTERS],
     #[caller]
     pub iq_fu_early: Caller<(usize, usize), ()>,
     #[caller]
@@ -472,7 +489,7 @@ impl IEWAdapterCL {
             }
             if let Some((ccid, clocal)) = iq::pure::resolve_global_id(dep.consumer_gid) {
                 if ccid < NUM_CLUSTERS && self.iq_inc_src_count[ccid].rdy() {
-                    self.iq_inc_src_count[ccid].call((clocal, dep.producer_gid, dep.producer_seqnum));
+                    self.iq_inc_src_count[ccid].call((clocal, dep.producer_gid, dep.producer_tag));
                 }
             }
         }

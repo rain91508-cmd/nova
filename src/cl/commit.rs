@@ -58,14 +58,19 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
     trap_pc: [u64; NT],
     trap_updates: [TrapUpdateSet; NT],
     trap_rob_idx: [usize; NT],
+    trap_rob_gen: [u8; NT],
     trap_alloc_no: [i64; NT],
     trap_bb_idx: [Option<usize>; NT],
     int_pending: [bool; NT],
     int_cause: [u8; NT],
     sq_after_seqnum: [u64; NT],
     active_squash_seqnum: [u64; NT],
+    active_squash_valid: [bool; NT],
+    active_squash_rob_gen: [u8; NT],
+    active_squash_rob_idx: [usize; NT],
     sq_after_pc: [u64; NT],
     sq_after_rob_idx: [usize; NT],
+    sq_after_rob_gen: [u8; NT],
     sq_after_alloc_no: [i64; NT],
     sq_after_bb_idx: [Option<usize>; NT],
     fip_data: [[PhysRegId; FIP_DEPTH]; NT],
@@ -380,6 +385,8 @@ pub struct CommitCL<
     #[state(default = [0; NT])]
     state_trap_rob_idx: [usize; NT],
     #[state(default = [0; NT])]
+    state_trap_rob_gen: [u8; NT],
+    #[state(default = [0; NT])]
     state_trap_alloc_no: [i64; NT],
     #[state(default = [None; NT])]
     state_trap_bb_idx: [Option<usize>; NT],
@@ -394,10 +401,18 @@ pub struct CommitCL<
     state_sq_after_seqnum: [u64; NT],
     #[state(default = [!0u64; NT])]
     state_active_squash_seqnum: [u64; NT],
+    #[state(default = [false; NT])]
+    state_active_squash_valid: [bool; NT],
+    #[state(default = [0; NT])]
+    state_active_squash_rob_gen: [u8; NT],
+    #[state(default = [0; NT])]
+    state_active_squash_rob_idx: [usize; NT],
     #[state(default = [0; NT])]
     state_sq_after_pc: [u64; NT],
     #[state(default = [0; NT])]
     state_sq_after_rob_idx: [usize; NT],
+    #[state(default = [0; NT])]
+    state_sq_after_rob_gen: [u8; NT],
     #[state(default = [0; NT])]
     state_sq_after_alloc_no: [i64; NT],
     #[state(default = [None; NT])]
@@ -511,14 +526,22 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         let mut trap_pc = self.state_trap_pc;
         let mut trap_upd = self.state_trap_updates;
         let mut trap_ridx = self.state_trap_rob_idx;
+        let mut trap_rgen = self.state_trap_rob_gen;
         let mut trap_ano = self.state_trap_alloc_no;
         let mut trap_bb = self.state_trap_bb_idx;
         let mut int_pending = self.state_int_pending;
         let mut int_cause = self.state_int_cause;
         let mut sq_seq = self.state_sq_after_seqnum;
         let mut active_sq_seq = self.state_active_squash_seqnum;
+        let mut active_sq_valid = self.state_active_squash_valid;
+        let mut active_sq_gen = self.state_active_squash_rob_gen;
+        let mut active_sq_idx = self.state_active_squash_rob_idx;
+        let mut out_sq_valid = [false; NT];
+        let mut out_sq_gen = [0u8; NT];
+        let mut out_sq_idx = [0usize; NT];
         let mut sq_pc = self.state_sq_after_pc;
         let mut sq_ridx = self.state_sq_after_rob_idx;
+        let mut sq_rgen = self.state_sq_after_rob_gen;
         let mut sq_ano = self.state_sq_after_alloc_no;
         let mut sq_bb = self.state_sq_after_bb_idx;
         let mut fip_data = self.state_fip_data;
@@ -548,6 +571,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
 
         let iew_opt = self.pending_iew_req.try_consume();
         let mut out = pure::empty_output_bus::<NT>();
+        let mut thread_max_e = [crate::cl::params::ROB_PARTITION_SIZE; NT];
 
         let mut tid = 0;
         while tid < NT {
@@ -557,6 +581,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 pure::empty_rob_read_head_resp::<CMT_W, NT>()
             };
             out.free_rob_entries[tid] = head_resp.free_entries_per_thread[tid];
+            let max_e = if head_resp.max_entries_per_thread[tid] > 0 {
+                head_resp.max_entries_per_thread[tid]
+            } else {
+                crate::cl::params::ROB_PARTITION_SIZE
+            };
+            thread_max_e[tid] = max_e;
             out.rob_empty[tid] = head_resp.is_empty_per_thread[tid];
             out.rob_alloc_ptr[tid] = head_resp.alloc_ptr_per_thread[tid];
             out.rob_gen[tid] = head_resp.gen_per_thread[tid];
@@ -586,6 +616,13 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     pc[tid] = trap_pc[tid];
                     status[tid] = COMMIT_STATUS_ROB_SQUASHING;
                     active_sq_seq[tid] = 0;
+                    let (pg, pi) = crate::cl::types::pure::rob_tag_prev(trap_rgen[tid], trap_ridx[tid], max_e);
+                    active_sq_valid[tid] = true;
+                    active_sq_gen[tid] = pg;
+                    active_sq_idx[tid] = pi;
+                    out_sq_valid[tid] = true;
+                    out_sq_gen[tid] = pg;
+                    out_sq_idx[tid] = pi;
                     out.trap_squash[tid] = true;
                     out.rename_squash[tid] = true;
                     out.fetch_squash[tid] = true;
@@ -629,6 +666,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 pc[tid] = sq_pc[tid];
                 status[tid] = COMMIT_STATUS_ROB_SQUASHING;
                 active_sq_seq[tid] = sq_seq[tid];
+                active_sq_valid[tid] = true;
+                active_sq_gen[tid] = sq_rgen[tid];
+                active_sq_idx[tid] = sq_ridx[tid];
+                out_sq_valid[tid] = true;
+                out_sq_gen[tid] = sq_rgen[tid];
+                out_sq_idx[tid] = sq_ridx[tid];
                 out.trap_squash[tid] = true;
                 out.rename_squash[tid] = true;
                 out.fetch_squash[tid] = true;
@@ -656,6 +699,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         status[tid] = COMMIT_STATUS_RUNNING;
                         out.rob_squashing[tid] = false;
                         active_sq_seq[tid] = !0u64;
+                        active_sq_valid[tid] = false;
                     }
                 }
                 // D1: Check ADR-0057 per-source IEW squash slots (branch vs. LSQ; older wins).
@@ -666,7 +710,13 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     let br = iew.ic_squash_branch[tid];
                     let lsq = iew.ic_squash_lsq[tid];
                     let pick_lsq = if lsq.valid && br.valid {
-                        lsq.seqnum < br.seqnum
+                        crate::cl::types::pure::rob_tag_older(
+                            lsq.rob_gen,
+                            lsq.rob_idx,
+                            br.rob_gen,
+                            br.rob_idx,
+                            max_e,
+                        )
                     } else {
                         lsq.valid
                     };
@@ -676,6 +726,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 tid,
                                 seqnum: lsq.seqnum,
                                 rob_idx: lsq.rob_idx,
+                                rob_gen: lsq.rob_gen,
                             })
                         } else {
                             pure::empty_rob_find_resp()
@@ -686,8 +737,21 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         } else {
                             lsq.seqnum
                         };
-                        let older_ok = !was_squashing || cand_bnd < active_sq_seq[tid];
-                        if older_ok && fresp.found && fresp.inst.seqnum == lsq.seqnum && fresp.inst.status != 2 {
+                        let (cand_gen, cand_idx) = if inc {
+                            crate::cl::types::pure::rob_tag_prev(lsq.rob_gen, lsq.rob_idx, max_e)
+                        } else {
+                            (lsq.rob_gen, lsq.rob_idx)
+                        };
+                        let older_ok = !was_squashing
+                            || !active_sq_valid[tid]
+                            || crate::cl::types::pure::rob_tag_older(
+                                cand_gen,
+                                cand_idx,
+                                active_sq_gen[tid],
+                                active_sq_idx[tid],
+                                max_e,
+                            );
+                        if older_ok && fresp.found && fresp.inst.rob_gen == lsq.rob_gen && fresp.inst.status != 2 {
                             if self.rob_squash.rdy() {
                                 let _ = self.rob_squash.call(ROBSquashReq {
                                     tid,
@@ -703,6 +767,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             pc[tid] = lsq.next_pc;
                             status[tid] = COMMIT_STATUS_ROB_SQUASHING;
                             active_sq_seq[tid] = cand_bnd;
+                            active_sq_valid[tid] = true;
+                            active_sq_gen[tid] = cand_gen;
+                            active_sq_idx[tid] = cand_idx;
+                            out_sq_valid[tid] = true;
+                            out_sq_gen[tid] = cand_gen;
+                            out_sq_idx[tid] = cand_idx;
                             out.rename_squash[tid] = true;
                             out.fetch_squash[tid] = true;
                             out.decode_squash[tid] = true;
@@ -739,12 +809,21 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 tid,
                                 seqnum: br.seqnum,
                                 rob_idx: br.rob_idx,
+                                rob_gen: br.rob_gen,
                             })
                         } else {
                             pure::empty_rob_find_resp()
                         };
-                        let older_ok = !was_squashing || br.seqnum < active_sq_seq[tid];
-                        if older_ok && fresp.found && fresp.inst.seqnum == br.seqnum && fresp.inst.status != 2 {
+                        let older_ok = !was_squashing
+                            || !active_sq_valid[tid]
+                            || crate::cl::types::pure::rob_tag_older(
+                                br.rob_gen,
+                                br.rob_idx,
+                                active_sq_gen[tid],
+                                active_sq_idx[tid],
+                                max_e,
+                            );
+                        if older_ok && fresp.found && fresp.inst.rob_gen == br.rob_gen && fresp.inst.status != 2 {
                             if self.rob_squash.rdy() {
                                 let _ = self.rob_squash.call(ROBSquashReq {
                                     tid,
@@ -757,6 +836,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             pc[tid] = br.next_pc;
                             status[tid] = COMMIT_STATUS_ROB_SQUASHING;
                             active_sq_seq[tid] = br.seqnum;
+                            active_sq_valid[tid] = true;
+                            active_sq_gen[tid] = br.rob_gen;
+                            active_sq_idx[tid] = br.rob_idx;
+                            out_sq_valid[tid] = true;
+                            out_sq_gen[tid] = br.rob_gen;
+                            out_sq_idx[tid] = br.rob_idx;
                             out.rename_squash[tid] = true;
                             out.fetch_squash[tid] = true;
                             out.decode_squash[tid] = true;
@@ -844,6 +929,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         trap_upd[tid] = tu;
                         trap_pc[tid] = target_pc;
                         trap_ridx[tid] = h0.rob_idx;
+                        trap_rgen[tid] = h0.rob_gen;
                         trap_ano[tid] = h0.alloc_no;
                         trap_bb[tid] = match h0.bb_idx {
                             Some(b) => Some(b as usize),
@@ -908,6 +994,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             trap_pc[tid] = target_pc;
                         }
                         trap_ridx[tid] = h0.rob_idx;
+                        trap_rgen[tid] = h0.rob_gen;
                         trap_ano[tid] = h0.alloc_no;
                         trap_bb[tid] = match h0.bb_idx {
                             Some(b) => Some(b as usize),
@@ -1066,6 +1153,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 sq_seq[tid] = last_inst.seqnum;
                                 sq_pc[tid] = next_pc;
                                 sq_ridx[tid] = last_inst.rob_idx;
+                                sq_rgen[tid] = last_inst.rob_gen;
                                 sq_ano[tid] = last_inst.alloc_no;
                                 sq_bb[tid] = match last_inst.bb_idx {
                                     Some(b) => Some(b as usize),
@@ -1121,15 +1209,33 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             while slot < crate::cl::params::ISSUE_WIDTH_BRANCH {
                 if let Some(event) = iew.branch_resolves[slot] {
                     let tid = event.tid;
+                    let max_e = thread_max_e[tid];
                     let entry = self.rob_find.call(ROBFindReq {
                         tid,
                         seqnum: event.seqnum,
                         rob_idx: event.rob_idx,
+                        rob_gen: event.rob_gen,
                     });
-                    if entry.found && entry.inst.seqnum == event.seqnum && entry.inst.status != 2
+                    if entry.found && entry.inst.rob_gen == event.rob_gen && entry.inst.status != 2
                         && !entry.inst.fault.fault_valid
-                        && (!out.rob_squashing[tid] || event.seqnum <= out.squash_seqnum[tid]
-                            || !out.fetch_squash[tid] && event.seqnum <= active_sq_seq[tid])
+                        && (!out.rob_squashing[tid]
+                            || (out_sq_valid[tid]
+                                && crate::cl::types::pure::rob_tag_older_or_eq(
+                                    event.rob_gen,
+                                    event.rob_idx,
+                                    out_sq_gen[tid],
+                                    out_sq_idx[tid],
+                                    max_e,
+                                ))
+                            || (!out.fetch_squash[tid]
+                                && active_sq_valid[tid]
+                                && crate::cl::types::pure::rob_tag_older_or_eq(
+                                    event.rob_gen,
+                                    event.rob_idx,
+                                    active_sq_gen[tid],
+                                    active_sq_idx[tid],
+                                    max_e,
+                                )))
                     {
                         let inst = entry.inst;
                         let kind = pure::branch_type_from_u8(inst.branch_type);
@@ -1180,14 +1286,19 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             trap_pc,
             trap_updates: trap_upd,
             trap_rob_idx: trap_ridx,
+            trap_rob_gen: trap_rgen,
             trap_alloc_no: trap_ano,
             trap_bb_idx: trap_bb,
             int_pending,
             int_cause,
             sq_after_seqnum: sq_seq,
             active_squash_seqnum: active_sq_seq,
+            active_squash_valid: active_sq_valid,
+            active_squash_rob_gen: active_sq_gen,
+            active_squash_rob_idx: active_sq_idx,
             sq_after_pc: sq_pc,
             sq_after_rob_idx: sq_ridx,
+            sq_after_rob_gen: sq_rgen,
             sq_after_alloc_no: sq_ano,
             sq_after_bb_idx: sq_bb,
             fip_data,
@@ -1212,14 +1323,19 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             self.state_trap_pc = d.trap_pc;
             self.state_trap_updates = d.trap_updates;
             self.state_trap_rob_idx = d.trap_rob_idx;
+            self.state_trap_rob_gen = d.trap_rob_gen;
             self.state_trap_alloc_no = d.trap_alloc_no;
             self.state_trap_bb_idx = d.trap_bb_idx;
             self.state_int_pending = d.int_pending;
             self.state_int_cause = d.int_cause;
             self.state_sq_after_seqnum = d.sq_after_seqnum;
             self.state_active_squash_seqnum = d.active_squash_seqnum;
+            self.state_active_squash_valid = d.active_squash_valid;
+            self.state_active_squash_rob_gen = d.active_squash_rob_gen;
+            self.state_active_squash_rob_idx = d.active_squash_rob_idx;
             self.state_sq_after_pc = d.sq_after_pc;
             self.state_sq_after_rob_idx = d.sq_after_rob_idx;
+            self.state_sq_after_rob_gen = d.sq_after_rob_gen;
             self.state_sq_after_alloc_no = d.sq_after_alloc_no;
             self.state_sq_after_bb_idx = d.sq_after_bb_idx;
             self.state_fip_data = d.fip_data;

@@ -32,6 +32,7 @@ pub struct MemIQEntry {
     pub is_non_spec: bool,
     pub seqnum: u64,
     pub rob_idx: usize,
+    pub rob_gen: u8,
     pub alloc_no: i64,
     pub lq_idx: Option<usize>,
     pub sq_idx: Option<usize>,
@@ -43,7 +44,7 @@ pub struct MemIQEntry {
     pub acked_mask: u64,
     pub last_ack_mask: u64,
     pub producer_mask: u64,
-    pub producer_seqnums: [i64; MEM_GLOBAL_IQ_SLOTS],
+    pub producer_tags: [u16; MEM_GLOBAL_IQ_SLOTS],
     pub paired_idx: Option<usize>,
     pub sre_id: Option<usize>,
     pub was_squashed: bool,
@@ -59,6 +60,7 @@ pub const MEM_IQ_ENTRY_EMPTY: MemIQEntry = MemIQEntry {
     is_non_spec: false,
     seqnum: 0,
     rob_idx: 0,
+    rob_gen: 0,
     alloc_no: 0,
     lq_idx: None,
     sq_idx: None,
@@ -70,7 +72,7 @@ pub const MEM_IQ_ENTRY_EMPTY: MemIQEntry = MemIQEntry {
     acked_mask: 0,
     last_ack_mask: 0,
     producer_mask: 0,
-    producer_seqnums: [-1; MEM_GLOBAL_IQ_SLOTS],
+    producer_tags: [crate::cl::types::ROB_TAG_NONE; MEM_GLOBAL_IQ_SLOTS],
     paired_idx: None,
     sre_id: None,
     was_squashed: false,
@@ -94,7 +96,7 @@ struct MemAddConsumerOp {
 struct MemIncSrcCountOp {
     consumer_local_idx: usize,
     producer_global_id: usize,
-    producer_seqnum: u64,
+    producer_tag: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -216,6 +218,7 @@ pub mod pure {
             is_non_spec: req.is_non_speculative,
             seqnum: req.inst.seqnum,
             rob_idx: req.inst.rob_idx,
+            rob_gen: req.inst.rob_gen,
             alloc_no: req.inst.alloc_no,
             lq_idx: req.lq_idx,
             sq_idx: req.sq_idx,
@@ -227,7 +230,7 @@ pub mod pure {
             acked_mask: 0,
             last_ack_mask: 0,
             producer_mask: 0,
-            producer_seqnums: [-1; MEM_GLOBAL_IQ_SLOTS],
+            producer_tags: [crate::cl::types::ROB_TAG_NONE; MEM_GLOBAL_IQ_SLOTS],
             paired_idx: None,
             sre_id: req.sre_id,
             was_squashed: false,
@@ -250,7 +253,7 @@ pub struct MemIQCL<
     #[state(default = [SRE_THREAD_SHADOW_EMPTY; NT])]
     pub state_sre_shadow: [SreThreadShadow; NT],
     #[state(default = false)]
-    pub state_seqnum_mismatch_error: bool,
+    pub state_tag_mismatch_error: bool,
     #[state(default = 0)]
     pub state_diag_cycle: u64,
 
@@ -426,13 +429,13 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
         &mut self,
         consumer_local_idx: usize,
         producer_global_id: usize,
-        producer_seqnum: u64,
+        producer_tag: u16,
     ) {
         if consumer_local_idx < IQ_SIZE && producer_global_id < MEM_GLOBAL_IQ_SLOTS {
             self.pending_increment_src_counts.push(MemIncSrcCountOp {
                 consumer_local_idx,
                 producer_global_id,
-                producer_seqnum,
+                producer_tag,
             });
         }
     }
@@ -500,6 +503,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                     self.broadcast_wakeup.call(IQWakeupMsg {
                         producer_gid: base.wrapping_add(p_idx),
                         producer_seqnum: e.seqnum,
+                        producer_tag: crate::cl::types::pure::rob_tag_pack(e.rob_gen, e.rob_idx),
                         mask,
                     });
                 }
@@ -522,6 +526,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                     self.broadcast_wakeup.call(IQWakeupMsg {
                         producer_gid: base.wrapping_add(p_idx),
                         producer_seqnum: e.seqnum,
+                        producer_tag: crate::cl::types::pure::rob_tag_pack(e.rob_gen, e.rob_idx),
                         mask,
                     });
                 }
@@ -540,6 +545,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                     self.broadcast_nack.call(IQWakeupMsg {
                         producer_gid: base.wrapping_add(p_idx),
                         producer_seqnum: e.seqnum,
+                        producer_tag: crate::cl::types::pure::rob_tag_pack(e.rob_gen, e.rob_idx),
                         mask,
                     });
                 }
@@ -659,6 +665,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                 mb_index: e.mb_index,
                 fs_idx: e.fs_idx,
                 rob_idx: e.rob_idx,
+                rob_gen: e.rob_gen,
                 alloc_no: e.alloc_no,
                 sre_id: e.sre_id,
             });
@@ -766,8 +773,8 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                 self.state_entries[c_idx].pending_src_count =
                     self.state_entries[c_idx].pending_src_count.wrapping_add(1);
                 self.state_entries[c_idx].producer_mask |= p_bit;
-                self.state_entries[c_idx].producer_seqnums[ic.producer_global_id] =
-                    ic.producer_seqnum as i64;
+                self.state_entries[c_idx].producer_tags[ic.producer_global_id] =
+                    ic.producer_tag;
                 if self.state_entries[c_idx].pending_src_count > 0 {
                     self.state_entries[c_idx].all_srcs_ready = false;
                 }
@@ -801,9 +808,9 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                     let my_bit = pure::bit64(base.wrapping_add(i));
                     if (w.mask & my_bit) != 0 && (self.state_entries[i].producer_mask & p_bit) != 0
                     {
-                        let exp = self.state_entries[i].producer_seqnums[w.producer_gid];
-                        if exp > 0 && exp != (w.producer_seqnum as i64) {
-                            self.state_seqnum_mismatch_error = true;
+                        let exp = self.state_entries[i].producer_tags[w.producer_gid];
+                        if exp != crate::cl::types::ROB_TAG_NONE && exp != w.producer_tag {
+                            self.state_tag_mismatch_error = true;
                         } else if self.state_entries[i].pending_src_count > 0 {
                             self.state_entries[i].pending_src_count =
                                 self.state_entries[i].pending_src_count.wrapping_sub(1);
@@ -843,9 +850,9 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                     let my_bit = pure::bit64(base.wrapping_add(i));
                     if (nk.mask & my_bit) != 0 && (self.state_entries[i].producer_mask & p_bit) != 0
                     {
-                        let exp = self.state_entries[i].producer_seqnums[nk.producer_gid];
-                        if exp != (nk.producer_seqnum as i64) {
-                            self.state_seqnum_mismatch_error = true;
+                        let exp = self.state_entries[i].producer_tags[nk.producer_gid];
+                        if exp != crate::cl::types::ROB_TAG_NONE && exp != nk.producer_tag {
+                            self.state_tag_mismatch_error = true;
                         } else {
                             self.state_entries[i].pending_src_count =
                                 self.state_entries[i].pending_src_count.wrapping_add(1);

@@ -262,6 +262,7 @@ pub mod pure {
         b.valid = true;
         b.seqnum = req.seqnum;
         b.rob_idx = req.rob_idx;
+        b.rob_gen = req.rob_gen;
         b.alloc_no = req.alloc_no as u64;
         b.sre_id = req.sre_id;
         b.tid = req.inst.tid;

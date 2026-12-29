@@ -145,15 +145,15 @@ impl MockSB {
 #[cl_impl]
 impl MockSB {
     #[callee]
-    pub fn set_producer(&mut self, flat: usize, gid: usize) {
+    pub fn set_producer(&mut self, flat: usize, gid: usize, _tag: u16) {
         self.set_q.push((flat, gid));
     }
     #[callee]
-    pub fn get_producer(&self, flat: usize) -> (bool, usize) {
+    pub fn get_producer(&self, flat: usize) -> (bool, usize, u16) {
         if flat < 64 {
-            (self.ready[flat], self.prod[flat])
+            (self.ready[flat], self.prod[flat], nova::cl::types::ROB_TAG_NONE)
         } else {
-            (true, 0)
+            (true, 0, nova::cl::types::ROB_TAG_NONE)
         }
     }
     #[commit]
@@ -173,7 +173,7 @@ impl MockSB {
 
 #[cl_component]
 struct DepSink {
-    #[state(default = [IQDepReq { producer_gid: 0, consumer_gid: 0, src_idx: 0, producer_seqnum: 0 }; 32])]
+    #[state(default = [IQDepReq { producer_gid: 0, consumer_gid: 0, src_idx: 0, producer_seqnum: 0, producer_tag: 0 }; 32])]
     pub items: [IQDepReq; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -376,13 +376,15 @@ fn test_adr0033_batched_dispatch_intra_batch_shadow_and_sb_producers() {
         producer_gid: 7,
         consumer_gid: CLUSTER_BASE_INT,
         src_idx: 0,
-        producer_seqnum: 0
+        producer_seqnum: 0,
+        producer_tag: nova::cl::types::ROB_TAG_NONE,
     }));
     assert!(deps.contains(&IQDepReq {
         producer_gid: CLUSTER_BASE_INT,
         consumer_gid: CLUSTER_BASE_FLOAT,
         src_idx: 0,
-        producer_seqnum: 1
+        producer_seqnum: 1,
+        producer_tag: nova::cl::types::pure::rob_tag_pack(0, 1),
     }));
 }
 

@@ -24,7 +24,7 @@ use crate::cl::params::{
 };
 use crate::cl::types::{
     RenameScoreboardQueryReq, RenameScoreboardQueryResp, RenameScoreboardSetReq,
-    RenameScoreboardUnsetReq,
+    RenameScoreboardUnsetReq, ROB_TAG_NONE,
 };
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
@@ -33,6 +33,7 @@ use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 pub struct ProducerWrite {
     pub flat_index: usize,
     pub producer_global_id: usize,
+    pub producer_tag: u16,
 }
 
 #[cl_component]
@@ -49,6 +50,9 @@ pub struct Scoreboard<
     /// Per-phys-reg producer global IQ ID (ADR 0033 §2). Reset all-0.
     #[state(default = [0; TOTAL_REGS])]
     pub producer_id: [usize; TOTAL_REGS],
+    /// Per-phys-reg 12-bit packed producer ROB tag (ADR-0005). Reset ROB_TAG_NONE.
+    #[state(default = [ROB_TAG_NONE; TOTAL_REGS])]
+    pub producer_tag: [u16; TOTAL_REGS],
 
     // Same-cycle bypass inputs.
     #[pending(vis = bypass)]
@@ -322,26 +326,29 @@ impl<
         self.wb_batch_lsq.push(flat_index);
     }
 
-    /// Dispatch -> Scoreboard: record producing instruction's global IQ ID.
+    /// Dispatch -> Scoreboard: record producing instruction's global IQ ID and packed ROB tag.
     #[callee(vis = bypass)]
-    pub fn set_producer(&mut self, flat_index: usize, producer_global_id: usize) {
+    pub fn set_producer(&mut self, flat_index: usize, producer_global_id: usize, producer_tag: u16) {
         self.pending_set_producer.push(ProducerWrite {
             flat_index,
             producer_global_id,
+            producer_tag,
         });
     }
 
-    /// Dispatch -> Scoreboard: combinational `(ready, producer_id)` query with
+    /// Dispatch -> Scoreboard: combinational `(ready, producer_id, producer_tag)` query with
     /// same-cycle `set_producer` (last-writer-wins), `set_req`, and `unset_req` bypass.
     #[callee]
-    pub fn get_producer(&self, flat_index: usize) -> (bool, usize) {
+    pub fn get_producer(&self, flat_index: usize) -> (bool, usize, u16) {
         let mut pid = self.producer_id[flat_index];
+        let mut ptag = self.producer_tag[flat_index];
         let slice = self.pending_set_producer.as_slice();
         let mut j = slice.len();
         while j > 0 {
             j -= 1;
             if slice[j].flat_index == flat_index {
                 pid = slice[j].producer_global_id;
+                ptag = slice[j].producer_tag;
                 break;
             }
         }
@@ -358,7 +365,7 @@ impl<
         let sq_byp = self.sq_contains(sq_opt, flat_index);
         let unset_byp = self.unset_contains(unset_opt, flat_index);
         let ready = (self.reg_scoreboard[flat_index] || sq_byp) && !unset_byp;
-        (ready, pid)
+        (ready, pid, ptag)
     }
 
     /// Explicit CPU control reset pulse (Spec §1.3, §3.6).
@@ -374,6 +381,7 @@ impl<
             while e < TOTAL_REGS {
                 self.reg_scoreboard[e] = true;
                 self.producer_id[e] = 0;
+                self.producer_tag[e] = ROB_TAG_NONE;
                 e += 1;
             }
             let _ = self.pending_unset.try_consume();
@@ -389,6 +397,7 @@ impl<
         for pw in self.pending_set_producer.drain() {
             if pw.flat_index < TOTAL_REGS {
                 self.producer_id[pw.flat_index] = pw.producer_global_id;
+                self.producer_tag[pw.flat_index] = pw.producer_tag;
             }
         }
 
@@ -404,6 +413,7 @@ impl<
                     if e < TOTAL_REGS && !self.is_always_ready(e) {
                         self.reg_scoreboard[e] = true;
                         self.producer_id[e] = 0;
+                        self.producer_tag[e] = ROB_TAG_NONE;
                     }
                 }
                 j += 1;
@@ -479,6 +489,7 @@ impl<
                 if !blocked {
                     self.reg_scoreboard[e] = true;
                     self.producer_id[e] = 0;
+                    self.producer_tag[e] = ROB_TAG_NONE;
                 }
             }
         }
@@ -519,6 +530,7 @@ impl<
                 if !blocked {
                     self.reg_scoreboard[e] = true;
                     self.producer_id[e] = 0;
+                    self.producer_tag[e] = ROB_TAG_NONE;
                 }
             }
         }

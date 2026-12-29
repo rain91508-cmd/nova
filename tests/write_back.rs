@@ -164,11 +164,11 @@ struct ControlSink {
     fault_in: PendingBatch<WBFaultEvent, 16>,
     #[state(default = 0)]
     pub mispredict_count: usize,
-    #[state(default = [WBMispredictEvent { seqnum: 0, tid: 0, actual_target: 0, branch_taken: false, rob_idx: 0, sre_id: None }; 16])]
+    #[state(default = [WBMispredictEvent { seqnum: 0, tid: 0, actual_target: 0, branch_taken: false, rob_idx: 0, rob_gen: 0, sre_id: None }; 16])]
     pub mispredicts: [WBMispredictEvent; 16],
     #[state(default = 0)]
     pub resolve_count: usize,
-    #[state(default = [WBResolveEvent { seqnum: 0, tid: 0, rob_idx: 0, taken: false, target: 0, mispredict: false }; 16])]
+    #[state(default = [WBResolveEvent { seqnum: 0, tid: 0, rob_idx: 0, rob_gen: 0, taken: false, target: 0, mispredict: false }; 16])]
     pub resolves: [WBResolveEvent; 16],
     #[state(default = 0)]
     pub fault_count: usize,
