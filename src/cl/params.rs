@@ -215,12 +215,23 @@ pub const MAX_CHECKPOINTS: usize =
     (CHECKPOINT_WINDOW_COUNT * ROB_PARTITION_SIZE - 1) / SQUASH_CHECKPOINT_INTERVAL;
 
 pub const MAX_BPU_HISTORY_DEPTH: usize = 64;
+pub const BPU_GHR_WIDTH: u32 = 20;
 pub const CPRED_L1_COUNTERS: usize = 4096;
 pub const CPRED_L1_BANKS: usize = 16;
+pub const CPRED_L2_COUNTERS: usize = 8192;
+pub const CPRED_L2_BANKS: usize = 32;
+pub const CPRED_L1_TRAIN_BUF_DEPTH: usize = 2;
+pub const CPRED_L2_TRAIN_BUF_DEPTH: usize = 4;
 pub const RAS_DEPTH: usize = 32;
 pub const BTB_ENTRIES: usize = 4096;
+pub const BTB_WINDOWS: usize = 64;
+pub const BTB_SETS: usize = 16;
 pub const BTB_WAYS: usize = 4;
+pub const BTB_L2_WAYS: usize = 4;
 pub const BTB_TAG_BITS: usize = 16;
+pub const IPRED_ENTRIES: usize = 256;
+pub const IPRED_ASSOC: usize = 4;
+pub const IPRED_SETS: usize = IPRED_ENTRIES / IPRED_ASSOC;
 
 // ---- Cluster IDs & global IQ base offsets (ADR 0033 §1) ----
 

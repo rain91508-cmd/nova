@@ -16,7 +16,7 @@
 //!   `csr_vm_read`) to be bound by the parent (`O3Core` or testbench).
 
 use crate::cl::bac_v2::BACV2;
-use crate::cl::bpred_unit_v2::BPredUnitV2CL;
+use crate::cl::bpred_unit_v2::{BPredConfig, BPredUnitV2CL};
 use crate::cl::btb_bank_v2::BTBBankV2;
 use crate::cl::decode::DecodeCL;
 use crate::cl::fetch::FetchCL;
@@ -24,8 +24,9 @@ use crate::cl::ftq::FTQ;
 use crate::cl::gshare_v2::GshareV2CL;
 use crate::cl::indirect_pred::SimpleIndirectPredictor;
 use crate::cl::params::{
-    CPRED_L1_BANKS, CPRED_L1_COUNTERS, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS,
-    MAX_THREADS,
+    BPU_GHR_WIDTH, BTB_SETS, BTB_TAG_BITS, BTB_WAYS, CPRED_L1_BANKS, CPRED_L1_COUNTERS,
+    FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS, IPRED_ASSOC, IPRED_SETS,
+    MAX_BPU_HISTORY_DEPTH, MAX_THREADS, RAS_DEPTH,
 };
 use crate::cl::ras::RAS;
 use crate::cl::types::{
@@ -208,17 +209,17 @@ pub struct FrontendV2<
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
     const PB_CAP: usize = 16,
     const DR_CAP: usize = 16,
-    const HIST_DEPTH: usize = 16,
-    const GHR_WIDTH: u32 = 10,
+    const HIST_DEPTH: usize = MAX_BPU_HISTORY_DEPTH,
+    const GHR_WIDTH: u32 = BPU_GHR_WIDTH,
     const GSH_CTRS: usize = CPRED_L1_COUNTERS,
 > {
     pub bridge: CompHandle<FrontendBridgeCL<NT>>,
     pub bac: CompHandle<BACV2<NT>>,
     pub bpu: CompHandle<BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>>,
-    pub btb: CompHandle<BTBBankV2<16, 16, 4, 16, FT_SIZE, FT_SIZE_SLOTS, 17, 1>>,
+    pub btb: CompHandle<BTBBankV2<BTB_SETS, BTB_SETS, BTB_WAYS, BTB_TAG_BITS, FT_SIZE, FT_SIZE_SLOTS, 17, 1>>,
     pub gsh: CompHandle<GshT<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>>,
-    pub ras: CompHandle<RAS<HIST_DEPTH, NT, HIST_DEPTH>>,
-    pub ipred: CompHandle<SimpleIndirectPredictor<16, NT, HIST_DEPTH>>,
+    pub ras: CompHandle<RAS<RAS_DEPTH, NT, HIST_DEPTH>>,
+    pub ipred: CompHandle<SimpleIndirectPredictor<IPRED_SETS, IPRED_ASSOC, NT, HIST_DEPTH>>,
     pub ftq: CompHandle<FTQ<FTQ_N, NT>>,
     pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP>>,
     pub decode: CompHandle<DecodeCL<NT, W, PB_CAP, DR_CAP>>,
@@ -238,11 +239,28 @@ impl<
     > FrontendV2<NT, W, FTQ_N, FQ_CAP, PDB_CAP, PB_CAP, DR_CAP, HIST_DEPTH, GHR_WIDTH, GSH_CTRS>
 {
     pub fn build(sim: &mut Sim, prefix: &str, ipred_enabled: bool) -> Self {
+        Self::build_with_config(
+            sim,
+            prefix,
+            BPredConfig {
+                ipred_enabled,
+                ..BPredConfig::default()
+            },
+        )
+    }
+
+    pub fn build_with_config(sim: &mut Sim, prefix: &str, cfg: BPredConfig) -> Self {
+        cfg.validate::<NT>();
+        assert!(
+            !cfg.l2_enable,
+            "FrontendV2 default builder is one-cycle; l2_enable requires multi-cycle composition"
+        );
         type BacT<const N: usize> = BACV2<N>;
         type BpuT<const H: usize, const N: usize, const G: u32> = BPredUnitV2CL<H, N, G>;
-        type BtbT = BTBBankV2<16, 16, 4, 16, FT_SIZE, FT_SIZE_SLOTS, 17, 1>;
-        type RasT<const H: usize, const N: usize> = RAS<H, N, H>;
-        type IpredT<const N: usize, const H: usize> = SimpleIndirectPredictor<16, N, H>;
+        type BtbT = BTBBankV2<BTB_SETS, BTB_SETS, BTB_WAYS, BTB_TAG_BITS, FT_SIZE, FT_SIZE_SLOTS, 17, 1>;
+        type RasT<const H: usize, const N: usize> = RAS<RAS_DEPTH, N, H>;
+        type IpredT<const N: usize, const H: usize> =
+            SimpleIndirectPredictor<IPRED_SETS, IPRED_ASSOC, N, H>;
         type FtqT<const F: usize, const N: usize> = FTQ<F, N>;
         type FetchT<const N: usize, const WW: usize, const FQ: usize, const PDB: usize> =
             FetchCL<N, WW, FQ, PDB>;
@@ -254,7 +272,7 @@ impl<
         let bac = sim.add_named(&format!("{prefix}_bac"), BacT::<NT>::construct());
         let bpu = sim.add_named(
             &format!("{prefix}_bpu"),
-            BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::construct(ipred_enabled),
+            BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::construct_with_config(cfg),
         );
         let btb = sim.add_named(&format!("{prefix}_btb"), BtbT::construct(0));
         let gsh = sim.add_named(

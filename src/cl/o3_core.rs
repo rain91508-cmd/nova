@@ -9,6 +9,7 @@
 //!   `PhysRegFile`, `Scoreboard`, `CSRFile`, `IEWBridgeCL`, `IEWAdapterCL`)
 //! Total: 35 native Ratchet v0.22 CL components wired in a single `Sim`.
 
+use crate::cl::bpred_unit_v2::BPredConfig;
 use crate::cl::commit::CommitCL;
 use crate::cl::csr_file::CSRFile;
 use crate::cl::dispatch::DispatchCL;
@@ -42,6 +43,23 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
     O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
+        Self::build_with_config(
+            sim,
+            prefix,
+            trap_latency,
+            BPredConfig {
+                ipred_enabled,
+                ..BPredConfig::default()
+            },
+        )
+    }
+
+    pub fn build_with_config(
+        sim: &mut Sim,
+        prefix: &str,
+        trap_latency: usize,
+        bpred_cfg: BPredConfig,
+    ) -> Self {
         type FeT<const N: usize> =
             FrontendV2<N, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES>;
         type CtrlT<const N: usize, const R: usize> = O3Control<N, R, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>;
@@ -53,7 +71,7 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         let num_phys = NUM_PHYS_REGS_PER_CLASS;
         let num_arch = NUM_ARCH_REGS_PER_CLASS;
 
-        let frontend = FeT::<NT>::build(sim, &format!("{prefix}_fe"), ipred_enabled);
+        let frontend = FeT::<NT>::build_with_config(sim, &format!("{prefix}_fe"), bpred_cfg);
         let control = CtrlT::<NT, ROB_SZ>::build(
             sim,
             &format!("{prefix}_ctrl"),

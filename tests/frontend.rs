@@ -155,6 +155,13 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     let req0 = ic_sink.borrow().items[0];
     assert_eq!(req0.vaddr, 0x1000);
 
+    // B10 parity geometry defaults on composed FrontendV2.
+    assert_eq!(fe.bpu.borrow().state_rows.len(), 64);
+    assert_eq!(fe.gsh.borrow().state_counters.len(), 4096);
+    assert_eq!(fe.ipred.borrow().target_cache.len(), 64);
+    assert_eq!(fe.ipred.borrow().target_cache[0].len(), 4);
+    assert_eq!(fe.ipred.borrow().ckpt_data.len(), 64);
+
     let windows = fe.bac.borrow().state_perf_fts_inserted;
     let counters = fe.gsh.borrow().perf;
     assert!(windows > 0);
