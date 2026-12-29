@@ -22,7 +22,8 @@ use crate::cl::types::{
     FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp, MMUFence,
     ICacheToFetchResp, ITLBReq, ITLBResp, FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE,
     FLUSH_INVALIDATE_BY_VA, ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
-    ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
+    FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
+
 };
 use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending};
 
@@ -63,6 +64,7 @@ pub struct MSHREntry {
     pub num_waiters: usize,
     pub issued: bool,
     pub epoch: u64,
+    pub victim: usize,
 }
 
 pub const MSHR_ENTRY_EMPTY: MSHREntry = MSHREntry {
@@ -77,6 +79,7 @@ pub const MSHR_ENTRY_EMPTY: MSHREntry = MSHREntry {
     num_waiters: 0,
     issued: false,
     epoch: 0,
+    victim: 0,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -88,6 +91,10 @@ pub struct TWBEntry {
     pub size: usize,
     pub translated: bool,
     pub paddr: u64,
+    pub epoch: u64,
+    pub seq: u64,
+    pub awaiting: bool,
+    pub ctx: FetchToICacheReq,
 }
 
 pub const TWB_ENTRY_EMPTY: TWBEntry = TWBEntry {
@@ -98,6 +105,10 @@ pub const TWB_ENTRY_EMPTY: TWBEntry = TWBEntry {
     size: 0,
     translated: false,
     paddr: 0,
+    epoch: 0,
+    seq: 0,
+    awaiting: false,
+    ctx: FETCH_TO_ICACHE_REQ_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -111,6 +122,7 @@ struct MSHRAllocOp {
     ptag: u64,
     paddr: u64,
     epoch: u64,
+    victim: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -131,6 +143,9 @@ struct FlushInvOp {
     is_range: bool,
     index: usize,
     ptag: u64,
+    va_lo: u64,
+    va_hi: u64,
+    pa_page: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -138,6 +153,11 @@ struct ICacheStepDelta {
     twb_push: Option<TWBEntry>,
     twb_translated: Option<(u16, u64)>,
     twb_remove: Option<u16>,
+    twb_void: Option<u16>,
+    twb_retranslate: Option<u16>,
+    skid_set: Option<ITLBResp>,
+    skid_clear: bool,
+    next_seq: u64,
     mshr_alloc: Option<MSHRAllocOp>,
     mshr_coalesce: Option<MSHRCoalesceOp>,
     mshr_free_id: Option<usize>,
@@ -156,6 +176,7 @@ struct ICacheStepDelta {
     flush_ctx: ICacheFlushReq,
     flush_page: u64,
     flush_ptag: u64,
+    flush_paddr: u64,
     flush_req_sent: bool,
     flush_apply_all: bool,
     flush_inv: Option<FlushInvOp>,
@@ -198,11 +219,8 @@ pub mod pure {
         size: usize,
         line_bytes: usize,
     ) -> Bits<512> {
-        if size == line_bytes {
-            return line_data;
-        }
         assert!(
-            size > 0 && size <= line_bytes && (size & (size - 1)) == 0,
+            size > 0 && size <= crate::cl::params::FT_SIZE && size <= line_bytes && (size & (size - 1)) == 0,
             "ICacheV2CL: invalid window size {size}"
         );
         let offset = (vaddr as usize) & (line_bytes - 1);
@@ -251,6 +269,33 @@ pub mod pure {
         repl_bits
     }
 
+
+    /// B28: mask plain-int fields to spec section 3 widths at intake.
+    /// ThreadIdWidth 4, cur_priv 2, request size log2(FT_SIZE)+1.
+    pub fn normalize_fetch_req(mut req: FetchToICacheReq) -> FetchToICacheReq {
+        req.tid &= 0xF;
+        req.cur_priv &= 0x3;
+        req.size &= (crate::cl::params::FT_SIZE << 1) - 1;
+        req
+    }
+    pub fn normalize_flush_req(mut req: ICacheFlushReq) -> ICacheFlushReq {
+        req.flush_type &= 0x3;
+        req.tid &= 0xF;
+        req.cur_priv &= 0x3;
+        req
+    }
+    pub fn normalize_itlb_resp(mut resp: crate::cl::types::ITLBResp) -> crate::cl::types::ITLBResp {
+        resp.perm &= 0x7;
+        resp
+    }
+    pub fn normalize_mem_resp(
+        mut resp: crate::cl::types::ICacheMemResp,
+        num_mshrs: usize,
+    ) -> crate::cl::types::ICacheMemResp {
+        let w = log2_pow2(num_mshrs);
+        resp.mshr_id &= if w == 0 { 0 } else { (1usize << w) - 1 };
+        resp
+    }
     pub fn make_itlb_req_fetch(req: FetchToICacheReq) -> ITLBReq {
         ITLBReq {
             valid: true,
@@ -351,6 +396,12 @@ pub struct ICacheV2CL<
     state_flush_page: u64,
     #[state(default = 0)]
     state_flush_ptag: u64,
+    #[state(default = 0)]
+    state_flush_paddr: u64,
+    #[state(default = None)]
+    state_skid: Option<ITLBResp>,
+    #[state(default = 0)]
+    state_next_seq: u64,
     #[state(default = false)]
     state_flush_req_sent: bool,
     #[state(default = false)]
@@ -414,7 +465,11 @@ impl<
             index_bits + offset_bits <= PAGE_OFFSET_WIDTH,
             "ICacheV2CL: VIPT geometry violated: IndexWidth({index_bits}) + BlockOffsetWidth({offset_bits}) > {PAGE_OFFSET_WIDTH}"
         );
-        assert!(NUM_MSHRS >= 1 && MAX_WAITERS >= 1 && MAX_WAITERS <= MAX_WAITERS_CAP);
+        assert!(
+            NUM_MSHRS >= 1 && NUM_MSHRS.is_power_of_two(),
+            "ICacheV2CL: NUM_MSHRS ({NUM_MSHRS}) must be a power of two (MissIdWidth)"
+        );
+        assert!(MAX_WAITERS >= 1 && MAX_WAITERS <= MAX_WAITERS_CAP);
         assert!(TWB_SIZE >= 1);
         assert!(
             RESP_DEPTH >= NUM_MSHRS * MAX_WAITERS + TWB_SIZE,
@@ -482,17 +537,29 @@ impl<
         if !req.valid || req.txn_id == FLUSH_TXN_ID {
             return;
         }
+        // F4 producer contract: assertion only, no HW check datapath.
+        let req = pure::normalize_fetch_req(req);
+        assert!(
+            req.size >= 1 && req.size <= FT_SIZE && (req.size & (req.size - 1)) == 0,
+            "ICacheV2CL: protocol violation, request size {} not power of two in [1, {FT_SIZE}]",
+            req.size
+        );
+        assert!(
+            req.vaddr % (req.size as u64) == 0,
+            "ICacheV2CL: protocol violation, vaddr {:#x} not {}-aligned",
+            req.vaddr, req.size
+        );
         self.pending_fetch_req.set(req);
     }
 
     #[callee(rdy = !self.pending_mem_resp.valid(), vis = bypass)]
     pub fn mem_resp(&mut self, resp: ICacheMemResp) {
-        self.pending_mem_resp.set(resp);
+        self.pending_mem_resp.set(pure::normalize_mem_resp(resp, NUM_MSHRS));
     }
 
     #[callee(rdy = !self.pending_itlb_resp.valid(), vis = bypass)]
     pub fn itlb_resp(&mut self, resp: ITLBResp) {
-        self.pending_itlb_resp.set(resp);
+        self.pending_itlb_resp.set(pure::normalize_itlb_resp(resp));
     }
 
     #[callee(rdy = !self.pending_flush_req.valid(), vis = bypass)]
@@ -500,6 +567,12 @@ impl<
         if !req.valid {
             return;
         }
+        let req = pure::normalize_flush_req(req);
+        assert!(
+            req.flush_type <= FLUSH_INVALIDATE_BY_RANGE,
+            "ICacheV2CL: protocol violation, flush form {} undefined",
+            req.flush_type
+        );
         self.pending_flush_req.set(req);
     }
 
@@ -512,6 +585,11 @@ impl<
         let mut twb_push: Option<TWBEntry> = None;
         let mut twb_translated: Option<(u16, u64)> = None;
         let mut twb_remove: Option<u16> = None;
+        let mut twb_void: Option<u16> = None;
+        let mut twb_retranslate: Option<u16> = None;
+        let mut skid_set: Option<ITLBResp> = None;
+        let mut skid_clear = false;
+        let mut next_seq = self.state_next_seq;
         let mut mshr_alloc: Option<MSHRAllocOp> = None;
         let mut mshr_coalesce: Option<MSHRCoalesceOp> = None;
         let mut mshr_free_id: Option<usize> = None;
@@ -529,6 +607,7 @@ impl<
         let mut flush_ctx = self.state_flush_ctx;
         let mut flush_page = self.state_flush_page;
         let mut flush_ptag = self.state_flush_ptag;
+        let mut flush_paddr = self.state_flush_paddr;
         let mut flush_req_sent = self.state_flush_req_sent;
         let mut flush_apply_all = false;
         let mut flush_inv: Option<FlushInvOp> = None;
@@ -601,92 +680,158 @@ impl<
                     size: req.size,
                     translated: false,
                     paddr: 0,
+                    epoch: self.state_flush_epoch,
+                    seq: next_seq,
+                    awaiting: true,
+                    ctx: req,
                 };
+                next_seq = next_seq.wrapping_add(1);
                 twb_push = Some(entry);
                 just_accepted = Some(entry);
                 self.itlb_req.call(pure::make_itlb_req_fetch(req));
             }
         }
 
+        // (b2) F15 retranslation: epoch-voided parked entry, flush idle,
+        // void response already consumed (not awaiting), port free.
+        if just_accepted.is_none()
+            && self.state_flush_stage == FLUSH_IDLE
+            && self.itlb_req.rdy()
+        {
+            let mut i = 0;
+            while i < TWB_SIZE {
+                let e = self.state_twb[i];
+                if e.valid && !e.awaiting && e.epoch != self.state_flush_epoch {
+                    self.itlb_req.call(pure::make_itlb_req_fetch(e.ctx));
+                    twb_retranslate = Some(e.txn_id);
+                    break;
+                }
+                i += 1;
+            }
+        }
+
         // ------------------------------------------------------------
         // (c) Translation response & (d) Parked retry (at most 1 lookup/cycle)
         // ------------------------------------------------------------
-        let mut resolved = false;
+        let resolved = false;
         let mut to_lookup: Option<(TWBEntry, u64)> = None;
 
+        // F17 priority: skid first (never waits behind a second parked
+        // resolution), then oldest parked translated entry, then the new
+        // translation response (skidded behind a parked resolution).
+        let mut parked: Option<TWBEntry> = None;
+        {
+            let mut i = 0;
+            while i < TWB_SIZE {
+                let e = self.state_twb[i];
+                if e.valid && e.translated && e.epoch == self.state_flush_epoch {
+                    let take = match parked {
+                        None => true,
+                        Some(q) => e.seq < q.seq,
+                    };
+                    if take {
+                        parked = Some(e);
+                    }
+                }
+                i += 1;
+            }
+        }
+        let mut new_resp: Option<ITLBResp> = None;
         if let Some(t) = self.pending_itlb_resp.try_consume() {
             if t.valid {
-                if t.txn_id == FLUSH_TXN_ID {
-                    resolved = true;
-                    if t.fault != ITLB_FAULT_NONE {
-                        if self.state_flush_type == FLUSH_INVALIDATE_BY_RANGE {
-                            let next_page = self.state_flush_page.wrapping_add(PAGE_SIZE);
-                            if next_page < self.state_flush_vaddr_end {
-                                flush_page = next_page;
-                                flush_req_sent = false;
-                                flush_stage = FLUSH_TRANSLATE;
-                            } else {
-                                flush_stage = FLUSH_DONE;
-                            }
+                new_resp = Some(t);
+            }
+        }
+        // Flush-identity response is flush work, not a fetch resolution.
+        let mut fetch_resp: Option<ITLBResp> = None;
+        if let Some(t) = new_resp {
+            if t.txn_id == FLUSH_TXN_ID {
+                assert!(
+                    self.state_flush_stage == FLUSH_TRANSLATE && self.state_flush_req_sent,
+                    "ICacheV2CL: protocol violation, flush-identity translation response outside flush translate stage"
+                );
+                if t.fault != ITLB_FAULT_NONE {
+                    if self.state_flush_type == FLUSH_INVALIDATE_BY_RANGE {
+                        let next_page = self.state_flush_page.wrapping_add(PAGE_SIZE);
+                        if next_page < self.state_flush_vaddr_end {
+                            flush_page = next_page;
+                            flush_req_sent = false;
+                            flush_stage = FLUSH_TRANSLATE;
                         } else {
                             flush_stage = FLUSH_DONE;
                         }
                     } else {
-                        flush_stage = FLUSH_APPLY;
-                        flush_ptag = pure::extract_ptag(t.paddr, block_offset_bits, index_bits);
+                        flush_stage = FLUSH_DONE;
                     }
                 } else {
-                    let mut found = self.twb_find(t.txn_id);
-                    if found.is_none() {
-                        if let Some(ja) = just_accepted {
-                            if ja.txn_id == t.txn_id {
-                                found = Some(ja);
-                            }
-                        }
-                    }
-                    if let Some(entry) = found {
-                        resolved = true;
-                        if t.fault != ITLB_FAULT_NONE {
-                            resp_push[resp_push_count] = ICacheToFetchResp {
-                                valid: true,
-                                data: Bits::<512>::ZERO,
-                                txn_id: entry.txn_id,
-                                fault: t.fault,
-                                fault_addr: t.fault_addr,
-                                fault_addr2: t.fault_addr2,
-                                fault_inst: t.fault_inst,
-                            };
-                            resp_push_count = resp_push_count.wrapping_add(1);
-                            twb_remove = Some(entry.txn_id);
-                        } else if (t.perm & ITLB_PERM_X) == 0 {
-                            resp_push[resp_push_count] = ICacheToFetchResp {
-                                valid: true,
-                                data: Bits::<512>::ZERO,
-                                txn_id: entry.txn_id,
-                                fault: ICACHE_FAULT_INSTR_ACCESS,
-                                fault_addr: entry.vaddr,
-                                fault_addr2: 0,
-                                fault_inst: 0,
-                            };
-                            resp_push_count = resp_push_count.wrapping_add(1);
-                            twb_remove = Some(entry.txn_id);
-                        } else {
-                            to_lookup = Some((entry, t.paddr));
-                        }
+                    flush_stage = FLUSH_APPLY;
+                    flush_ptag = pure::extract_ptag(t.paddr, block_offset_bits, index_bits);
+                    flush_paddr = t.paddr;
+                }
+            } else {
+                fetch_resp = Some(t);
+            }
+        }
+        let mut chosen_resp: Option<ITLBResp> = None;
+        if self.state_skid.is_some() {
+            chosen_resp = self.state_skid;
+            skid_clear = true;
+            if let Some(t) = fetch_resp {
+                skid_set = Some(t);
+            }
+        } else if parked.is_some() && !resolved {
+            let e = parked.unwrap();
+            to_lookup = Some((e, e.paddr));
+            if let Some(t) = fetch_resp {
+                skid_set = Some(t);
+            }
+        } else {
+            chosen_resp = fetch_resp;
+        }
+        if let Some(t) = chosen_resp {
+            let mut found = self.twb_find(t.txn_id);
+            if found.is_none() {
+                if let Some(ja) = just_accepted {
+                    if ja.txn_id == t.txn_id {
+                        found = Some(ja);
                     }
                 }
             }
-        }
-
-        if !resolved {
-            let mut i = 0;
-            while i < TWB_SIZE {
-                let e = self.state_twb[i];
-                if e.valid && e.translated {
-                    to_lookup = Some((e, e.paddr));
-                    break;
-                }
-                i += 1;
+            assert!(
+                found.is_some(),
+                "ICacheV2CL: protocol violation, translation response for unknown txn_id {}",
+                t.txn_id
+            );
+            let entry = found.unwrap();
+            if entry.epoch != self.state_flush_epoch {
+                // F15: pre-epoch translation is void on arrival.
+                twb_void = Some(entry.txn_id);
+            } else if t.fault != ITLB_FAULT_NONE {
+                resp_push[resp_push_count] = ICacheToFetchResp {
+                    valid: true,
+                    data: Bits::<512>::ZERO,
+                    txn_id: entry.txn_id,
+                    fault: t.fault,
+                    fault_addr: t.fault_addr,
+                    fault_addr2: t.fault_addr2,
+                    fault_inst: t.fault_inst,
+                };
+                resp_push_count = resp_push_count.wrapping_add(1);
+                twb_remove = Some(entry.txn_id);
+            } else if (t.perm & ITLB_PERM_X) == 0 {
+                resp_push[resp_push_count] = ICacheToFetchResp {
+                    valid: true,
+                    data: Bits::<512>::ZERO,
+                    txn_id: entry.txn_id,
+                    fault: ICACHE_FAULT_INSTR_ACCESS,
+                    fault_addr: entry.vaddr,
+                    fault_addr2: 0,
+                    fault_inst: 0,
+                };
+                resp_push_count = resp_push_count.wrapping_add(1);
+                twb_remove = Some(entry.txn_id);
+            } else {
+                to_lookup = Some((entry, t.paddr));
             }
         }
 
@@ -732,6 +877,7 @@ impl<
                     if mshr_free_id != Some(mi) {
                         let m = self.state_mshr[mi];
                         if m.valid
+                            && m.epoch == self.state_flush_epoch
                             && pure::line_base_paddr(m.paddr, LINE_BYTES) == line
                             && m.size == entry.size
                         {
@@ -764,7 +910,12 @@ impl<
                         index,
                         ptag,
                         paddr: t_paddr,
-                        epoch: self.state_flush_epoch,
+                        epoch: entry.epoch,
+                        victim: pure::plru_replace(
+                            self.state_repl_bits[index],
+                            ASSOC,
+                            pure::log2_pow2(ASSOC),
+                        ),
                     });
                     twb_remove = Some(entry.txn_id);
                 }
@@ -799,6 +950,8 @@ impl<
                 } else if freq.flush_type == FLUSH_INVALIDATE_BY_VA {
                     flush_page = freq.vaddr;
                     flush_stage = FLUSH_TRANSLATE;
+                } else if freq.vaddr_end <= freq.vaddr {
+                    flush_stage = FLUSH_DONE;
                 } else {
                     let ps = PAGE_SIZE;
                     flush_page = freq.vaddr & !(ps.wrapping_sub(1));
@@ -842,13 +995,31 @@ impl<
                     is_range: false,
                     index,
                     ptag: self.state_flush_ptag,
+                    va_lo: self.state_flush_vaddr,
+                    va_hi: self.state_flush_vaddr,
+                    pa_page: self.state_flush_paddr & !(PAGE_SIZE - 1),
                 });
                 flush_stage = FLUSH_DONE;
             } else {
+                // F14 exact: lines intersecting [vaddr, vaddr_end) in this page.
+                let lo = if self.state_flush_vaddr > self.state_flush_page {
+                    self.state_flush_vaddr
+                } else {
+                    self.state_flush_page
+                };
+                let page_end = self.state_flush_page.wrapping_add(PAGE_SIZE);
+                let hi = if self.state_flush_vaddr_end < page_end {
+                    self.state_flush_vaddr_end
+                } else {
+                    page_end
+                };
                 flush_inv = Some(FlushInvOp {
                     is_range: true,
                     index: 0,
                     ptag: self.state_flush_ptag,
+                    va_lo: lo,
+                    va_hi: hi,
+                    pa_page: self.state_flush_paddr & !(PAGE_SIZE - 1),
                 });
                 let next_page = self.state_flush_page.wrapping_add(PAGE_SIZE);
                 if next_page < self.state_flush_vaddr_end {
@@ -896,15 +1067,9 @@ impl<
                 resp_pop = true;
             }
         } else {
-            let mut fi = 0usize;
-            while fi < resp_push_count {
-                if self.icache_to_fetch.rdy() {
-                    self.icache_to_fetch.call(resp_push[fi]);
-                    resp_forwarded = resp_forwarded.wrapping_add(1);
-                } else {
-                    break;
-                }
-                fi += 1;
+            if resp_push_count > 0 && self.icache_to_fetch.rdy() {
+                self.icache_to_fetch.call(resp_push[0]);
+                resp_forwarded = 1;
             }
         }
 
@@ -912,6 +1077,11 @@ impl<
             twb_push,
             twb_translated,
             twb_remove,
+            twb_void,
+            twb_retranslate,
+            skid_set,
+            skid_clear,
+            next_seq,
             mshr_alloc,
             mshr_coalesce,
             mshr_free_id,
@@ -930,6 +1100,7 @@ impl<
             flush_ctx,
             flush_page,
             flush_ptag,
+            flush_paddr,
             flush_req_sent,
             flush_apply_all,
             flush_inv,
@@ -970,11 +1141,42 @@ impl<
                 while i < TWB_SIZE {
                     if self.state_twb[i].valid && self.state_twb[i].txn_id == t_txn {
                         self.state_twb[i].translated = true;
+                        self.state_twb[i].awaiting = false;
                         self.state_twb[i].paddr = t_paddr;
                     }
                     i += 1;
                 }
             }
+            if let Some(void_txn) = d.twb_void {
+                let mut i = 0;
+                while i < TWB_SIZE {
+                    if self.state_twb[i].valid && self.state_twb[i].txn_id == void_txn {
+                        self.state_twb[i].translated = false;
+                        self.state_twb[i].awaiting = false;
+                        self.state_twb[i].paddr = 0;
+                    }
+                    i += 1;
+                }
+            }
+            if let Some(rt_txn) = d.twb_retranslate {
+                let mut i = 0;
+                while i < TWB_SIZE {
+                    if self.state_twb[i].valid && self.state_twb[i].txn_id == rt_txn {
+                        self.state_twb[i].translated = false;
+                        self.state_twb[i].awaiting = true;
+                        self.state_twb[i].epoch = self.state_flush_epoch;
+                    }
+                    i += 1;
+                }
+            }
+            if d.skid_clear {
+                self.state_skid = None;
+            }
+            if let Some(sk) = d.skid_set {
+                assert!(self.state_skid.is_none(), "ICacheV2CL: resolution skid overflow");
+                self.state_skid = Some(sk);
+            }
+            self.state_next_seq = d.next_seq;
             if let Some(rm_txn) = d.twb_remove {
                 let mut i = 0;
                 while i < TWB_SIZE {
@@ -994,13 +1196,24 @@ impl<
             // 3. Cache fill (Spec §3.6).
             if let Some(fill) = d.mshr_fill {
                 let m = self.state_mshr[fill.mshr_id];
-                let victim =
-                    pure::plru_replace(self.state_repl_bits[m.index], ASSOC, assoc_levels);
-                self.state_tag_ptag[m.index][victim] = m.ptag;
-                self.state_tag_valid[m.index][victim] = true;
-                self.state_data[m.index][victim] = fill.data;
-                self.state_repl_bits[m.index] =
-                    pure::plru_update(self.state_repl_bits[m.index], victim, assoc_levels);
+                let victim = m.victim;
+                let mut resident = false;
+                let mut w = 0;
+                while w < ASSOC {
+                    if self.state_tag_valid[m.index][w]
+                        && self.state_tag_ptag[m.index][w] == m.ptag
+                    {
+                        resident = true;
+                    }
+                    w += 1;
+                }
+                if !resident {
+                    self.state_tag_ptag[m.index][victim] = m.ptag;
+                    self.state_tag_valid[m.index][victim] = true;
+                    self.state_data[m.index][victim] = fill.data;
+                    self.state_repl_bits[m.index] =
+                        pure::plru_update(self.state_repl_bits[m.index], victim, assoc_levels);
+                }
             }
 
             // 4. MSHR coalesce.
@@ -1035,6 +1248,7 @@ impl<
                     num_waiters: 1,
                     issued: false,
                     epoch: al.epoch,
+                    victim: al.victim,
                 };
             }
 
@@ -1084,18 +1298,26 @@ impl<
             }
             if let Some(inv) = d.flush_inv {
                 if inv.is_range {
-                    let mut st = 0;
-                    while st < NUM_SETS {
+                    let line_mask = (LINE_BYTES as u64) - 1;
+                    let mut va = inv.va_lo & !line_mask;
+                    while va < inv.va_hi {
+                        let st = pure::extract_index(va, pure::log2_pow2(LINE_BYTES), NUM_SETS);
+                        let pa = inv.pa_page | (va & (PAGE_SIZE - 1));
+                        let ptag = pure::extract_ptag(
+                            pa,
+                            pure::log2_pow2(LINE_BYTES),
+                            pure::log2_pow2(NUM_SETS),
+                        );
                         let mut w = 0;
                         while w < ASSOC {
                             if self.state_tag_valid[st][w]
-                                && self.state_tag_ptag[st][w] == inv.ptag
+                                && self.state_tag_ptag[st][w] == ptag
                             {
                                 self.state_tag_valid[st][w] = false;
                             }
                             w += 1;
                         }
-                        st += 1;
+                        va = va.wrapping_add(LINE_BYTES as u64);
                     }
                 } else {
                     let mut w = 0;
@@ -1119,6 +1341,7 @@ impl<
             self.state_flush_ctx = d.flush_ctx;
             self.state_flush_page = d.flush_page;
             self.state_flush_ptag = d.flush_ptag;
+            self.state_flush_paddr = d.flush_paddr;
             self.state_flush_req_sent = d.flush_req_sent;
             self.state_flush_epoch = d.flush_epoch;
             self.state_stall_coalesce_full = d.stall_coalesce_full;

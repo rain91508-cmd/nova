@@ -52,6 +52,8 @@ struct MemReqSink {
     pub items: [ICacheMemReq; 32],
     #[state(default = 0)]
     pub len: usize,
+    #[state(default = true)]
+    pub accept: bool,
     #[pending]
     pub in_q: PendingBatch<ICacheMemReq, 32>,
 }
@@ -62,7 +64,7 @@ impl MemReqSink {
 }
 #[cl_impl]
 impl MemReqSink {
-    #[callee]
+    #[callee(rdy = self.accept)]
     pub fn recv(&mut self, req: ICacheMemReq) {
         self.in_q.push(req);
     }
@@ -264,6 +266,10 @@ impl Harness {
         self.va_map.push((va, pa, fault, perm));
     }
 
+    fn map_va_replace(&mut self, va: u64, pa: u64, fault: u16, perm: u8) {
+        self.va_map.retain(|&(v, _, _, _)| v != va);
+        self.va_map.push((va, pa, fault, perm));
+    }
     fn translate_req(&self, req: ITLBReq) -> ITLBResp {
         for &(va, pa, fault, perm) in &self.va_map {
             if va == req.vaddr {
@@ -397,6 +403,7 @@ impl Harness {
 }
 
 // ===========================================================================
+
 // Tests
 // ===========================================================================
 
@@ -457,13 +464,13 @@ fn test_2_3_miss_phys_tag_synonym_and_coalescing() {
     assert_ne!(r1.data, r2.data);
 
     // Synonym VA 0x9000 (-> PA 0x5000) hits the filled line with 0 new mem reqs!
-    h.inject_fetch(mk_fetch(3, 0x9000, 64));
+    h.inject_fetch(mk_fetch(3, 0x9000, 32));
     let r3 = h.await_resp(3);
-    assert_eq!(r3.data, line);
+    assert_eq!(r3.data, ic_pure::extract_window(line, 0x1000, 32, 64));
     assert_eq!(h.all_mem_reqs().len(), 1);
 
     // Same set, different ptag (0x1100 -> 0x5100) misses!
-    h.inject_fetch(mk_fetch(4, 0x1100, 64));
+    h.inject_fetch(mk_fetch(4, 0x1100, 32));
     h.run(4);
     assert_eq!(h.all_mem_reqs().len(), 2);
 }
@@ -477,21 +484,21 @@ fn test_4_late_translation_park_relookup_and_ooo() {
 
     // Hold txn 1 in TWB.
     h.hold_txns.push(1);
-    h.inject_fetch(mk_fetch(1, 0x1000, 64));
+    h.inject_fetch(mk_fetch(1, 0x1000, 32));
     h.run(2);
     assert_eq!(h.all_mem_reqs().len(), 0);
 
     // Fill the line via txn 2 while txn 1 is parked.
-    h.inject_fetch(mk_fetch(2, 0x9000, 64));
+    h.inject_fetch(mk_fetch(2, 0x9000, 32));
     h.run(4);
     h.inject_mem_resp(0, line, false);
     let r2 = h.await_resp(2);
-    assert_eq!(r2.data, line);
+    assert_eq!(r2.data, ic_pure::extract_window(line, 0x1000, 32, 64));
 
     // Release txn 1: fresh set read sees the fill and hits without another mem req!
     assert!(h.release_txn(1));
     let r1 = h.await_resp(1);
-    assert_eq!(r1.data, line);
+    assert_eq!(r1.data, ic_pure::extract_window(line, 0x1000, 32, 64));
     assert_eq!(h.all_mem_reqs().len(), 1);
 }
 
@@ -504,14 +511,14 @@ fn test_5_6_7_translation_perm_and_mem_error_faults() {
     h.map_va(0x9020, 0x5020, 0, ITLB_PERM_FULL);
 
     // Translation fault -> mcause 12, no MSHR allocated.
-    h.inject_fetch(mk_fetch(1, 0x2000, 64));
+    h.inject_fetch(mk_fetch(1, 0x2000, 32));
     let r1 = h.await_resp(1);
     assert_eq!(r1.fault, ICACHE_FAULT_INSTR_PAGE_FAULT);
     assert_eq!(r1.fault_addr, 0x2000);
     assert_eq!(h.dut.borrow().state_mshr_free_count, 4);
 
     // Execute-perm denial -> fault 1, no MSHR allocated.
-    h.inject_fetch(mk_fetch(2, 0x3000, 64));
+    h.inject_fetch(mk_fetch(2, 0x3000, 32));
     let r2 = h.await_resp(2);
     assert_eq!(r2.fault, ICACHE_FAULT_INSTR_ACCESS);
     assert_eq!(r2.fault_addr, 0x3000);
@@ -562,12 +569,12 @@ fn test_9_12_flush_types_and_inflight_fill_epoch() {
         h.run(6);
         assert_eq!(h.all_flush_acks().len(), 1);
         // Verify flushed way misses, sibling way survives.
-        h.inject_fetch(mk_fetch(1, 0x1000, 64));
+        h.inject_fetch(mk_fetch(1, 0x1000, 32));
         h.run(4);
         assert_eq!(h.all_mem_reqs().len(), 1);
-        h.inject_fetch(mk_fetch(2, 0x1100, 64));
+        h.inject_fetch(mk_fetch(2, 0x1100, 32));
         let r2 = h.await_resp(2);
-        assert_eq!(r2.data, line);
+        assert_eq!(r2.data, ic_pure::extract_window(line, 0x1000, 32, 64));
         assert_eq!(h.all_mem_reqs().len(), 1);
     }
 
@@ -590,12 +597,12 @@ fn test_9_12_flush_types_and_inflight_fill_epoch() {
         h.run(8);
         assert_eq!(h.all_flush_acks().len(), 1);
 
-        h.inject_fetch(mk_fetch(1, 0x2000, 64));
+        h.inject_fetch(mk_fetch(1, 0x2000, 32));
         h.run(4);
         assert_eq!(h.all_mem_reqs().len(), 1);
-        h.inject_fetch(mk_fetch(2, 0x3000, 64));
+        h.inject_fetch(mk_fetch(2, 0x3000, 32));
         let r2 = h.await_resp(2);
-        assert_eq!(r2.data, line);
+        assert_eq!(r2.data, ic_pure::extract_window(line, 0x1000, 32, 64));
         assert_eq!(h.all_mem_reqs().len(), 1);
     }
 
@@ -605,7 +612,7 @@ fn test_9_12_flush_types_and_inflight_fill_epoch() {
         h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
         let line = distinct_line();
 
-        h.inject_fetch(mk_fetch(1, 0x1000, 64));
+        h.inject_fetch(mk_fetch(1, 0x1000, 32));
         h.run(4);
         assert_eq!(h.all_mem_reqs().len(), 1);
         let ep0 = h.dut.borrow().state_mshr[0].epoch;
@@ -622,12 +629,12 @@ fn test_9_12_flush_types_and_inflight_fill_epoch() {
         // Pre-fence fill answers waiter 1, skips install, drains MSHR -> flush_ack fires!
         h.inject_mem_resp(0, line, false);
         let r1 = h.await_resp(1);
-        assert_eq!(r1.data, line);
+        assert_eq!(r1.data, ic_pure::extract_window(line, 0x1000, 32, 64));
         h.run(2);
         assert_eq!(h.all_flush_acks().len(), 1);
 
         // Refetching 0x1000 MUST miss again (stale fill was never installed!).
-        h.inject_fetch(mk_fetch(2, 0x1000, 64));
+        h.inject_fetch(mk_fetch(2, 0x1000, 32));
         h.run(4);
         assert_eq!(h.all_mem_reqs().len(), 2);
     }
@@ -643,14 +650,14 @@ fn test_10_11_13_backpressure_plru_reserved_id_seed_and_trace() {
     let line = distinct_line();
 
     // Ignored presentations:
-    h.inject_fetch(mk_fetch(FLUSH_TXN_ID, 0x1000, 64));
+    h.inject_fetch(mk_fetch(FLUSH_TXN_ID, 0x1000, 32));
     h.inject_fetch(FETCH_TO_ICACHE_REQ_EMPTY);
     h.run(2);
     assert!(h.all_mem_reqs().is_empty());
 
     // 3 fills into set 0: ways 0 (0x50), 1 (0x51), then evict way 0 -> 0x52!
     for (i, va) in [0x1000u64, 0x1100, 0x1200].into_iter().enumerate() {
-        h.inject_fetch(mk_fetch((i + 1) as u16, va, 64));
+        h.inject_fetch(mk_fetch((i + 1) as u16, va, 32));
         h.run(4);
         h.inject_mem_resp(0, line, false);
         let _ = h.await_resp((i + 1) as u16);
@@ -662,7 +669,7 @@ fn test_10_11_13_backpressure_plru_reserved_id_seed_and_trace() {
     // TWB-full backpressure:
     h.hold_all = true;
     for t in 10..14u16 {
-        h.inject_fetch(mk_fetch(t, 0x1000 + ((t as u64 - 10) << 6), 64));
+        h.inject_fetch(mk_fetch(t, 0x1000 + ((t as u64 - 10) << 6), 32));
         h.run(1);
     }
     assert!(!h.fetch_in.rdy());
@@ -709,4 +716,194 @@ fn flush_ack_waits_for_the_named_fence_to_finish() {
     }
     assert_eq!(h.all_flush_acks().len(), 1);
     assert!(h.all_flush_acks()[0].flush_ack);
+}
+
+#[test]
+fn b27_b30_interface_widths() {
+    assert_eq!(FETCH_TO_ICACHE_REQ_EMPTY.size, 32);
+    let mut r = mk_fetch(1, 0x1000, 0xFF);
+    r.tid = 0x1F; r.cur_priv = 0xFF;
+    let n = ic_pure::normalize_fetch_req(r);
+    assert_eq!((n.tid, n.cur_priv, n.size), (0xF, 3, 63));
+    let line = distinct_line();
+    let hi = ic_pure::extract_window(line, 0x1020, 32, 64);
+    assert_eq!(hi, line >> 256);
+    let mut m = nova::cl::types::ICACHE_MEM_RESP_EMPTY;
+    m.data = line; m.mshr_id = 0xFF;
+    let m = ic_pure::normalize_mem_resp(m, 4);
+    assert_eq!(m.mshr_id, 3);
+    assert_eq!(m.data, line);
+}
+
+
+#[test]
+fn f14_exact_range_and_empty_range() {
+    let mut h = Harness::new(None);
+    h.map_va(0x2000, 0x7000, 0, ITLB_PERM_FULL);
+    for (va, pa) in [(0x2100u64, 0x7100u64), (0x2140, 0x7140), (0x2F00, 0x7F00)] {
+        h.map_va(va, pa, 0, ITLB_PERM_FULL);
+        h.preload_line(va, pa, distinct_line(), 0);
+    }
+    let mut freq = ICACHE_FLUSH_REQ_EMPTY;
+    freq.valid = true;
+    freq.flush_type = FLUSH_INVALIDATE_BY_RANGE;
+    freq.vaddr = 0x2100;
+    freq.vaddr_end = 0x2140;
+    let fl = h.flush_in.clone();
+    h.sim.tick_with(|| fl.call(freq));
+    h.run(8);
+    assert_eq!(h.all_flush_acks().len(), 1);
+    h.inject_fetch(mk_fetch(1, 0x2100, 32));
+    h.run(4);
+    assert_eq!(h.all_mem_reqs().len(), 1, "covered line invalidated");
+    for (txn, va) in [(2u16, 0x2140u64), (3, 0x2F00)] {
+        h.inject_fetch(mk_fetch(txn, va, 32));
+        let r = h.await_resp(txn);
+        assert_eq!(r.fault, ICACHE_FAULT_NONE);
+    }
+    assert_eq!(h.all_mem_reqs().len(), 1, "uncovered lines survive");
+    h.inject_mem_resp(0, distinct_line(), false);
+    h.run(2);
+    // Empty range: no-op ack.
+    let mut freq = ICACHE_FLUSH_REQ_EMPTY;
+    freq.valid = true;
+    freq.flush_type = FLUSH_INVALIDATE_BY_RANGE;
+    freq.vaddr = 0x2140;
+    freq.vaddr_end = 0x2140;
+    let fl = h.flush_in.clone();
+    h.sim.tick_with(|| fl.call(freq));
+    h.run(4);
+    assert_eq!(h.all_flush_acks().len(), 2);
+    h.inject_fetch(mk_fetch(4, 0x2140, 32));
+    assert_eq!(h.await_resp(4).fault, ICACHE_FAULT_NONE);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+}
+
+#[test]
+fn f15_epoch_void_and_retranslate() {
+    let mut h = Harness::new(None);
+    h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+    h.hold_txns.push(1);
+    h.inject_fetch(mk_fetch(1, 0x1000, 32));
+    h.run(2);
+    let mut freq = ICACHE_FLUSH_REQ_EMPTY;
+    freq.valid = true;
+    freq.flush_type = FLUSH_INVALIDATE_ALL;
+    let fl = h.flush_in.clone();
+    h.sim.tick_with(|| fl.call(freq));
+    h.run(4);
+    assert_eq!(h.all_flush_acks().len(), 1);
+    // Pre-epoch translation arrives (old PA), then mapping changes;
+    // retranslation must fetch the fresh PA.
+    assert!(h.release_txn(1));
+    h.map_va_replace(0x1000, 0x6000, 0, ITLB_PERM_FULL);
+    h.run(6);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+    assert_eq!(h.all_mem_reqs()[0].paddr, 0x6000, "fresh translation, not stale 0x5000");
+}
+
+#[test]
+fn f11_one_response_per_cycle_and_f17_stored_victim() {
+    let mut h = Harness::new(None);
+    h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+    h.map_va(0x9020, 0x5020, 0, ITLB_PERM_FULL);
+    h.inject_fetch(mk_fetch(1, 0x1000, 32));
+    h.run(2);
+    h.inject_fetch(mk_fetch(2, 0x9020, 32));
+    h.run(4);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+    // Victim stored at allocation (repl 0 -> way 0); move repl before fill.
+    h.dut.borrow_mut().state_repl_bits[0] = 1;
+    h.inject_mem_resp(0, distinct_line(), false);
+    let after_fill = h.all_fetch_resps().len();
+    assert!(after_fill <= 1, "at most one response in fill cycle, got {after_fill}");
+    let _ = h.await_resp(1);
+    let _ = h.await_resp(2);
+    assert!(h.dut.borrow().state_tag_valid[0][0], "stored victim way 0 installed");
+    assert!(!h.dut.borrow().state_tag_valid[0][1], "fill-time victim way 1 untouched");
+}
+
+#[test]
+fn f19_issued_only_on_send() {
+    let mut h = Harness::new(None);
+    h.mem_sink.borrow_mut().accept = false;
+    h.inject_fetch(mk_fetch(1, 0x1000, 32));
+    h.run(6);
+    assert!(h.all_mem_reqs().is_empty());
+    assert!(!h.dut.borrow().state_mshr[0].issued, "not issued while ready low");
+    h.mem_sink.borrow_mut().accept = true;
+    h.run(3);
+    assert_eq!(h.all_mem_reqs().len(), 1, "fetch sends exactly once when ready rises");
+    assert!(h.dut.borrow().state_mshr[0].issued);
+}
+
+#[test]
+fn f1_f2_configurable_geometry_and_refusals() {
+    // No-alias constraint holds (3+5<=12); other params configurable.
+    let _ = ICacheV2CL::<8, 4, 32, 2, 4, 2, 10>::construct();
+    let _ = ICacheV2CL::<1, 1, 64, 1, 1, 1, 2>::construct();
+}
+#[test]
+#[should_panic(expected = "NUM_MSHRS")]
+fn f2_non_pow2_mshrs_refused() {
+    let _ = ICacheV2CL::<4, 2, 64, 3, 8, 4, 36>::construct();
+}
+#[test]
+#[should_panic(expected = "RESP_DEPTH")]
+fn f2_small_response_ring_refused() {
+    let _ = ICacheV2CL::<4, 2, 64, 4, 8, 4, 35>::construct();
+}
+#[test]
+#[should_panic(expected = "protocol violation, flush form 3")]
+fn f20_flush_form3_asserts() {
+    let mut h = Harness::new(None);
+    let mut freq = ICACHE_FLUSH_REQ_EMPTY;
+    freq.valid = true;
+    freq.flush_type = 3;
+    let fl = h.flush_in.clone();
+    h.sim.tick_with(|| fl.call(freq));
+}
+#[test]
+#[should_panic(expected = "unknown txn_id")]
+fn f20_unknown_translation_asserts() {
+    let mut h = Harness::new(None);
+    let it = h.itlb_in.clone();
+    h.sim.tick_with(|| it.call(ITLBResp {
+        valid: true, txn_id: 77, paddr: 0x1000, perm: ITLB_PERM_FULL,
+        fault: 0, fault_addr: 0, fault_addr2: 0, fault_inst: 0,
+    }));
+    h.run(2);
+}
+#[test]
+#[should_panic(expected = "protocol violation")]
+fn f4_misaligned_request_asserts() {
+    let mut h = Harness::new(None);
+    h.inject_fetch(mk_fetch(1, 0x1008, 32));
+}
+
+#[test]
+fn f17_parked_priority_and_skid() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    h.preload_line(0x1000, 0x1000, line, 0);
+    h.preload_line(0x1100, 0x1100, line, 1);
+    // Parked translated entry (txn 9, hit) already in TWB.
+    {
+        let mut d = h.dut.borrow_mut();
+        d.state_twb[0].valid = true;
+        d.state_twb[0].txn_id = 9;
+        d.state_twb[0].vaddr = 0x1000;
+        d.state_twb[0].size = 32;
+        d.state_twb[0].translated = true;
+        d.state_twb[0].paddr = 0x1000;
+        d.state_twb[0].epoch = 0;
+        d.state_twb[0].seq = 0;
+    }
+    h.inject_fetch(mk_fetch(2, 0x1100, 32));
+    // Parked txn9 resolves in the accept cycle, before txn2 translation.
+    let resps = h.all_fetch_resps();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].txn_id, 9, "parked resolves before new response");
+    let r2 = h.await_resp(2);
+    assert_eq!(r2.fault, ICACHE_FAULT_NONE);
 }

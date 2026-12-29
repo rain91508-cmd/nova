@@ -2,7 +2,7 @@
 //! `gem5/src/cpu/pyo3/pymtl3/o3/interfaces/`.
 
 use crate::cl::params::{
-    CACHE_BLK_SIZE,
+    CACHE_BLK_SIZE, FT_SIZE,
     ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, FT_SIZE_SLOTS, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS,
     MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
@@ -917,6 +917,7 @@ pub struct BTBFixedWindowReq {
 pub struct BTBFixedWindowResp<const SLOTS: usize = FT_SIZE_SLOTS> {
     pub records: [BTBWindowRecord; SLOTS],
     pub slots_valid: u16,
+    pub hit: bool,
 }
 
 /// Per-branch BTB install (§1.6.1, ADR-0051: addressed by last-2-byte `key`).
@@ -1573,7 +1574,7 @@ pub const FETCH_TO_ICACHE_REQ_EMPTY: FetchToICacheReq = FetchToICacheReq {
     hgatp: 0,
     hade_m: false,
     hade_h: false,
-    size: 64,
+    size: FT_SIZE,
 };
 
 impl Default for FetchToICacheReq {
