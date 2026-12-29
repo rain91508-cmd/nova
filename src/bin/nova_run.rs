@@ -101,6 +101,7 @@ fn usage() {
          \x20 --ic-rand              Enable 90/9/1 randomized I-Cache latency (bare_metal)\n\
          \x20 --ic-rand-seed <N>     PRNG seed for --ic-rand (default: 1)\n\
          \x20 --fst <path>           Dump Ratchet waveform trace to .fst file\n\
+         \x20 --fst-range <spec>     FST cycle ROI window start:stop[,...] (or RATCHET_TRACE_RANGE)\n\
          \x20 --cosim                Enable upstream RISC-V Sail lockstep co-simulation\n\
          \x20 --sail-sim <path>      Path to upstream sail_riscv_sim (or PYO3_SAIL_SIM)\n\
          \x20 --sail-config <path>   Path to Sail JSON config (or PYO3_SAIL_CONFIG)\n\
@@ -121,6 +122,7 @@ fn run_standalone_bare_metal<
     elf: &std::path::Path,
     tb_cfg: BareMetalConfig,
     fst_path: &Option<PathBuf>,
+    fst_range: &Option<String>,
     bpu_label: &str,
 ) -> u8 {
     let mut tb = O3CoreBareMetalTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::new_configured(tb_cfg);
@@ -129,6 +131,14 @@ fn run_standalone_bare_metal<
         return 2;
     }
     if let Some(ref fst) = fst_path {
+        let range_res = match fst_range {
+            Some(spec) => tb.trace_ranges_from_spec(spec),
+            None => tb.trace_range_from_env().map(|_| ()),
+        };
+        if let Err(e) = range_res {
+            eprintln!("ERROR: invalid FST trace range: {e}");
+            return 2;
+        }
         if let Err(e) = tb.trace_fst(fst) {
             eprintln!("ERROR: failed to start FST trace: {e}");
             return 2;
@@ -170,6 +180,7 @@ fn run_standalone_cachehier<
     elf: &std::path::Path,
     ch_cfg: CacheHierConfig,
     fst_path: &Option<PathBuf>,
+    fst_range: &Option<String>,
     bpu_label: &str,
 ) -> u8 {
     let mut tb = O3CoreCachehierTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::new_configured(ch_cfg);
@@ -178,6 +189,14 @@ fn run_standalone_cachehier<
         return 2;
     }
     if let Some(ref fst) = fst_path {
+        let range_res = match fst_range {
+            Some(spec) => tb.trace_ranges_from_spec(spec),
+            None => tb.trace_range_from_env().map(|_| ()),
+        };
+        if let Err(e) = range_res {
+            eprintln!("ERROR: invalid FST trace range: {e}");
+            return 2;
+        }
         if let Err(e) = tb.trace_fst(fst) {
             eprintln!("ERROR: failed to start FST trace: {e}");
             return 2;
@@ -236,6 +255,7 @@ fn main() -> ExitCode {
     };
     let mut exit_addr_explicit = false;
     let mut fst_path: Option<PathBuf> = None;
+    let mut fst_range: Option<String> = None;
     let mut cosim = false;
     let mut sail_sim: Option<PathBuf> = std::env::var_os("PYO3_SAIL_SIM").map(PathBuf::from);
     let mut sail_config: Option<PathBuf> = std::env::var_os("PYO3_SAIL_CONFIG").map(PathBuf::from);
@@ -305,6 +325,7 @@ fn main() -> ExitCode {
                 .and_then(|v| parse_u64_arg(&v))
                 .map(|n| tb_cfg.ic_rand_seed = n),
             "--fst" => next_val(&mut i, "--fst").map(|v| fst_path = Some(PathBuf::from(v))),
+            "--fst-range" => next_val(&mut i, "--fst-range").map(|v| fst_range = Some(v)),
             "--cosim" => {
                 cosim = true;
                 Ok(())
@@ -398,19 +419,19 @@ fn main() -> ExitCode {
                 }
             } else if use_cachehier {
                 match bpu_mode {
-                    BpuMode::OneCycleGshare => run_standalone_cachehier::<false, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::OneCycleBimodal => run_standalone_cachehier::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::L2Gshare => run_standalone_cachehier::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::L2Bimodal => run_standalone_cachehier::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::L2Tage => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, ch_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::OneCycleGshare => run_standalone_cachehier::<false, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::OneCycleBimodal => run_standalone_cachehier::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Gshare => run_standalone_cachehier::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Bimodal => run_standalone_cachehier::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Tage => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                 }
             } else {
                 match bpu_mode {
-                    BpuMode::OneCycleGshare => run_standalone_bare_metal::<false, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::OneCycleBimodal => run_standalone_bare_metal::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::L2Gshare => run_standalone_bare_metal::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::L2Bimodal => run_standalone_bare_metal::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
-                    BpuMode::L2Tage => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, tb_cfg, &fst_path, bpu_mode.as_str()),
+                    BpuMode::OneCycleGshare => run_standalone_bare_metal::<false, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::OneCycleBimodal => run_standalone_bare_metal::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Gshare => run_standalone_bare_metal::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Bimodal => run_standalone_bare_metal::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Tage => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                 }
             }
         })

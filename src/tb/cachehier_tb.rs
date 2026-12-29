@@ -938,6 +938,22 @@ impl<
         self.cpu.core.control.commit.borrow().state_pc[0]
     }
 
+    pub fn trace_range(&mut self, start_cycle: u64, stop_cycle: u64) {
+        self.sim.trace_range(start_cycle, stop_cycle);
+    }
+
+    pub fn trace_ranges_from_spec(&mut self, spec: &str) -> Result<(), String> {
+        self.sim.trace_ranges_from_spec(spec)
+    }
+
+    pub fn trace_range_from_env(&mut self) -> Result<bool, String> {
+        self.sim.trace_range_from_env()
+    }
+
+    pub fn trace_range_clear(&mut self) {
+        self.sim.trace_range_clear();
+    }
+
     pub fn trace_fst<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
         self.sim
             .trace_fst(path.as_ref())
