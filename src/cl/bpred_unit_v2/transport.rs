@@ -1,7 +1,7 @@
 //! Records carried between provisional and finalized prediction.
 
 use crate::cl::params::FT_SIZE_SLOTS;
-use crate::cl::types::{BTBWindowResp, BTB_WINDOW_REC_EMPTY};
+use crate::cl::types::{BTBWindowResp, BranchType, BTB_WINDOW_REC_EMPTY};
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -29,6 +29,7 @@ pub struct StageOneWindow {
     pub sat_bitmap: u16,
     pub terminal_is_call: bool,
     pub terminal_is_return: bool,
+    pub terminal_br_type: BranchType,
     pub l2_window: BTBWindowResp<FT_SIZE_SLOTS>,
 }
 
@@ -49,6 +50,7 @@ pub const EMPTY_WINDOW: StageOneWindow = StageOneWindow {
     sat_bitmap: 0,
     terminal_is_call: false,
     terminal_is_return: false,
+    terminal_br_type: BranchType::NoBranch,
     l2_window: BTBWindowResp {
         window_base: 0,
         records: [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],

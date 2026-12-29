@@ -229,6 +229,7 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     )));
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1000);
     assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x1040);
+    assert_eq!(bac.borrow().state_l2.windows_in_flight[0], 2);
     assert!(ftq.borrow().is_empty(0));
 
     // Next tick commits publish and BAC consumes finalized(0x1000, 4) + retry(0x1020);
@@ -310,4 +311,53 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x2000);
     assert_eq!(bac.borrow().state_l2.retry_consumed, 2);
     assert_eq!(bac.borrow().state_l2.retry_superseded, 1);
+    assert_eq!(bac.borrow().state_l2.windows_in_flight[0], 0);
+}
+
+#[test]
+#[should_panic(expected = "zero windows_in_flight")]
+fn finalized_consume_with_zero_windows_in_flight_panics() {
+    let mut sim = Sim::new();
+    let bac = sim.add_named("bac", Bac::construct_multi_cycle());
+    let bpu = sim.add_named("predictor", Predictor::cl_new());
+    let ftq = sim.add_named("ftq", Queue::construct());
+    {
+        let mut b = bac.borrow_mut();
+        bind(&mut b.bpu_predict_ft, &bpu, Predictor::unused_predict_ref());
+        bind(&mut b.bpu_predict_ft_accept[0], &bpu, Predictor::request_ref());
+        bind(&mut b.bpu_finalized_record[0], &bpu, Predictor::finalized_ref());
+        bind(&mut b.bpu_consume_finalized[0], &bpu, Predictor::consume_ref());
+        bind(&mut b.bpu_retry_pending[0], &bpu, Predictor::retry_ref());
+        bind(&mut b.bpu_void_inflight[0], &bpu, Predictor::void_ref());
+        bind(&mut b.bpu_notify_ftq_full[0], &bpu, Predictor::notify_ref());
+        bind(&mut b.bpu_update, &bpu, Predictor::update_ref());
+        bind(&mut b.bpu_squash, &bpu, Predictor::squash_ref());
+        bind(&mut b.bpu_is_reachable, &bpu, Predictor::reachable_ref());
+        bind(&mut b.bpu_resolve[0], &bpu, Predictor::resolve_ref());
+        bind(&mut b.bpu_train_filter, &bpu, Predictor::train_filter_ref());
+        bind(&mut b.bpu_released_rows, &bpu, Predictor::released_rows_ref());
+        bind(&mut b.bpu_btb_flush, &bpu, Predictor::flush_ref());
+        bind(&mut b.btb_clear_req, &bpu, Predictor::clear_ref());
+        bind(&mut b.ftq_insert, &ftq, Queue::bac_to_ftq_ref());
+        bind(&mut b.ftq_squash, &ftq, Queue::squash_ref());
+        bind(&mut b.ftq_reset_state, &ftq, Queue::reset_state_ref());
+        bind(&mut b.ftq_is_full, &ftq, Queue::is_full_ref());
+        bind(&mut b.ftq_window_space, &ftq, Queue::window_space_ref());
+        bind(&mut b.ftq_window_capacity[0], &ftq, Queue::window_capacity_ref());
+        bind(&mut b.ftq_is_ready, &ftq, Queue::is_ready_ref());
+        bind(&mut b.ftq_bb_idx_covering, &ftq, Queue::bb_idx_covering_pc_ref());
+    }
+    bind(&mut bpu.borrow_mut().answer, &bac, Bac::predict_provisional_in_ref());
+
+    sim.elaborate().expect("elaborate BAC underflow test");
+
+    // Put BAC in Running with windows_in_flight == 0 and a spurious finalized record.
+    {
+        let mut b = bac.borrow_mut();
+        b.state_bac_pc[0] = 0x1000;
+        b.state_l2.lookahead_pc[0] = 0x1000;
+        b.state_status[0] = nova::cl::types::BAC_STATUS_RUNNING;
+    }
+    bpu.borrow_mut().record = Some(finalized(0x1000, 0));
+    sim.tick();
 }

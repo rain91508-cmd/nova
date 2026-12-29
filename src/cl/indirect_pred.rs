@@ -197,6 +197,38 @@ impl<const NUM_SETS: usize, const ASSOC: usize, const NUM_THREADS: usize, const 
         cnt
     }
 
+    /// Non-mutating target lookup for multi-cycle Stage 1 lookahead (allocates no checkpoint).
+    #[callee]
+    pub fn peek_lookup(&self, req: IPredLookupReq) -> IPredLookupResp {
+        if !req.valid || req.tid >= NUM_THREADS {
+            return IPredLookupResp {
+                hit: false,
+                target: 0,
+                bb_idx: 0,
+            };
+        }
+        let tid = req.tid;
+        let set_idx = self.compute_index(req.pc, tid);
+        let tag = self.compute_tag(req.pc);
+        let mut w = 0;
+        while w < ASSOC {
+            let entry = self.target_cache[set_idx][w];
+            if entry.valid && entry.tag == tag {
+                return IPredLookupResp {
+                    hit: true,
+                    target: entry.target,
+                    bb_idx: 0,
+                };
+            }
+            w += 1;
+        }
+        IPredLookupResp {
+            hit: false,
+            target: 0,
+            bb_idx: 0,
+        }
+    }
+
     /// Combinational lookup + checkpoint allocation.
     #[callee(rdy = self.ckpt_free_count > self.lookup_allocs.len())]
     pub fn lookup_req(&mut self, req: IPredLookupReq) -> IPredLookupResp {

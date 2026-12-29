@@ -151,6 +151,8 @@ struct BPUStepDelta<const HIST_DEPTH: usize, const NT: usize> {
     l2_counter_refusals: u64,
     l2_install_refusals: u64,
     l2_capacity_refills: u64,
+    i1_violation: u64,
+    release_accounting_mismatch: u64,
 }
 
 #[ratchet::cl_pure]
@@ -433,6 +435,10 @@ pub struct BPredUnitV2CL<
     pub state_perf_l2_install_refusals: u64,
     #[state(default = 0)]
     pub state_perf_l2_capacity_refills: u64,
+    #[state(default = 0)]
+    pub state_i1_violation: u64,
+    #[state(default = 0)]
+    pub state_release_accounting_mismatch: u64,
 
     // Layer-1 pending inputs (buffered by #[callee], consumed by #[once] up_process).
     #[pending(vis = bypass)]
@@ -567,6 +573,8 @@ pub struct BPredUnitV2CL<
     pub tage_train_resolve: Vec<Caller<TageTrainReq, TageTrainResult>>,
     #[caller]
     pub ras_peek_tos: Vec<Caller<usize, Option<u64>>>,
+    #[caller]
+    pub ipred_peek_lookup: Vec<Caller<IPredLookupReq, IPredLookupResp>>,
 
     pub ipred_enabled: bool,
     pub cfg_update_btb_at_resolve: bool,
@@ -641,6 +649,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                 predictor.cpred_l2_release_head = vec![Caller::unbound()];
             }
             predictor.ras_peek_tos = vec![Caller::unbound()];
+            predictor.ipred_peek_lookup = vec![Caller::unbound()];
         }
         predictor
     }
@@ -771,6 +780,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         let mut l2_counter_refusals = self.state_perf_l2_counter_refusals;
         let mut l2_install_refusals = self.state_perf_l2_install_refusals;
         let mut l2_capacity_refills = self.state_perf_l2_capacity_refills;
+        let mut i1_violation = self.state_i1_violation;
+        let mut release_accounting_mismatch = self.state_release_accounting_mismatch;
         let l2_port = 0usize;
         let tage_enabled = self.l2_enabled && self.cpred_l2_type == CPredEngine::Tage;
 
@@ -960,8 +971,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         rows[oldest] = ANB_ROW_EMPTY;
                         released_rows[tid][oldest / 64] |=
                             1u64.wrapping_shl((oldest % 64) as u32);
-                        count[tid] = count[tid].wrapping_sub(1);
-                        total_used = total_used.wrapping_sub(1);
+                        if count[tid] == 0 || total_used == 0 {
+                            release_accounting_mismatch =
+                                release_accounting_mismatch.wrapping_add(1);
+                        } else {
+                            count[tid] = count[tid].wrapping_sub(1);
+                            total_used = total_used.wrapping_sub(1);
+                        }
                         break;
                     }
                 }
@@ -1165,8 +1181,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                 } else {
                     cur_bb[tid].is_some()
                 };
+                let need_ipred_fin = self.ipred_enabled
+                    && w.selected_indirect
+                    && w.provisional.terminal_idx >= 0
+                    && !w.terminal_is_return;
                 let ras_ready = (!w.terminal_is_call || self.ras_push.rdy())
-                    && (!w.terminal_is_return || self.ras_pop.rdy());
+                    && (!w.terminal_is_return || self.ras_pop.rdy())
+                    && (!need_ipred_fin || (self.ipred_lookup.rdy() && self.ipred_spec_update.rdy()));
 
                 if w.l2_window.count == 0 {
                     // L2 abstention: adopt provisional triple without L2 counter read or retry.
@@ -1252,6 +1273,28 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                             return_addr: key.wrapping_add(2),
                         });
                         row.ras_ck = Some(pr.bb_idx);
+                    }
+                    if need_ipred_fin {
+                        let key = w
+                            .window_base
+                            .wrapping_add((w.provisional.terminal_idx as u64).wrapping_mul(2));
+                        let ir = self.ipred_lookup.call(IPredLookupReq {
+                            valid: true,
+                            pc: key,
+                            tid,
+                        });
+                        row.ind_ck = Some(ir.bb_idx);
+                        if let Some(target) = w.provisional.target {
+                            self.ipred_spec_update.call(IPredSpecUpdateReq {
+                                valid: true,
+                                pc: key,
+                                tid,
+                                taken: true,
+                                target,
+                                br_type: w.terminal_br_type,
+                                bb_idx: ir.bb_idx,
+                            });
+                        }
                     }
 
                     if need_alloc {
@@ -1405,6 +1448,28 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                             });
                             row.ras_ck = Some(pr.bb_idx);
                         }
+                        if need_ipred_fin {
+                            let key = w
+                                .window_base
+                                .wrapping_add((w.provisional.terminal_idx as u64).wrapping_mul(2));
+                            let ir = self.ipred_lookup.call(IPredLookupReq {
+                                valid: true,
+                                pc: key,
+                                tid,
+                            });
+                            row.ind_ck = Some(ir.bb_idx);
+                            if let Some(target) = w.provisional.target {
+                                self.ipred_spec_update.call(IPredSpecUpdateReq {
+                                    valid: true,
+                                    pc: key,
+                                    tid,
+                                    taken: true,
+                                    target,
+                                    br_type: w.terminal_br_type,
+                                    bb_idx: ir.bb_idx,
+                                });
+                            }
+                        }
 
                         if need_alloc {
                             rows[row_idx] = row;
@@ -1520,6 +1585,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     let mut selected_indirect = false;
                     let mut terminal_is_call = false;
                     let mut terminal_is_return = false;
+                    let mut terminal_br_type = BranchType::NoBranch;
                     if terminal_idx >= 0 {
                         let slot = terminal_idx as usize;
                         let rec = l1_window.records[slot];
@@ -1533,8 +1599,11 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         selected_indirect = is_indirect;
                         let target = if is_return {
                             saved_tos
-                        } else if is_indirect && self.ipred_enabled && self.ipred_lookup.rdy() {
-                            let ir = self.ipred_lookup.call(IPredLookupReq {
+                        } else if is_indirect
+                            && self.ipred_enabled
+                            && self.ipred_peek_lookup[l2_port].rdy()
+                        {
+                            let ir = self.ipred_peek_lookup[l2_port].call(IPredLookupReq {
                                 valid: true,
                                 pc: key,
                                 tid,
@@ -1562,6 +1631,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                             };
                             terminal_is_call = is_call;
                             terminal_is_return = is_return;
+                            terminal_br_type = rec.br_type;
                         }
                     }
 
@@ -1582,6 +1652,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         sat_bitmap: selection.sat_bitmap,
                         terminal_is_call,
                         terminal_is_return,
+                        terminal_br_type,
                         l2_window,
                     };
                     if tage_enabled && !voided[tid] && !retried[tid]
@@ -1670,6 +1741,16 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         }
                     } else {
                         let mut r = rows[row_idx];
+                        if let Some(ck) = r.ckpt_idx {
+                            if self.cpred_chkpt_ghr.rdy() && self.cpred_curr_ghr.rdy() {
+                                if let Some(ck_ghr) = self.cpred_chkpt_ghr.call((tid, ck)) {
+                                    let live = self.cpred_curr_ghr.call(tid) & self.ghr_mask;
+                                    if (ck_ghr & self.ghr_mask) != live {
+                                        i1_violation = i1_violation.wrapping_add(1);
+                                    }
+                                }
+                            }
+                        }
                         r.ft_wbase = req.window_base;
                         r
                     };
@@ -1811,6 +1892,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             l2_counter_refusals,
             l2_install_refusals,
             l2_capacity_refills,
+            i1_violation,
+            release_accounting_mismatch,
         });
     }
 
@@ -1837,6 +1920,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             self.state_perf_l2_counter_refusals = d.l2_counter_refusals;
             self.state_perf_l2_install_refusals = d.l2_install_refusals;
             self.state_perf_l2_capacity_refills = d.l2_capacity_refills;
+            self.state_i1_violation = d.i1_violation;
+            self.state_release_accounting_mismatch = d.release_accounting_mismatch;
         }
     }
 }

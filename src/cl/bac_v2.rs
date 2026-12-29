@@ -120,6 +120,7 @@ struct BACStepDelta<const NT: usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct BACMultiState<const NT: usize> {
     pub lookahead_pc: [u64; NT],
+    pub windows_in_flight: [usize; NT],
     pub replay_in_flight: [bool; NT],
     pub retry_consumed: u64,
     pub retry_superseded: u64,
@@ -128,6 +129,7 @@ pub struct BACMultiState<const NT: usize> {
 impl<const NT: usize> BACMultiState<NT> {
     const EMPTY: Self = Self {
         lookahead_pc: [0; NT],
+        windows_in_flight: [0; NT],
         replay_in_flight: [false; NT],
         retry_consumed: 0,
         retry_superseded: 0,
@@ -208,6 +210,7 @@ pub mod pure {
 #[cl_component]
 pub struct BACV2<const NT: usize = MAX_THREADS> {
     l2_enabled: bool,
+    l2_in_flight_bound: usize,
     #[state(default = BACMultiState::<NT>::EMPTY)]
     pub state_l2: BACMultiState<NT>,
     #[state(default = [0; NT])]
@@ -318,16 +321,21 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
 
 impl<const NT: usize> BACV2<NT> {
     pub fn construct() -> Self {
-        Self::construct_with_l2(false)
+        Self::construct_with_l2(false, 1)
     }
 
     pub fn construct_multi_cycle() -> Self {
-        Self::construct_with_l2(true)
+        Self::construct_multi_cycle_with_latency(2)
     }
 
-    fn construct_with_l2(l2_enabled: bool) -> Self {
+    pub fn construct_multi_cycle_with_latency(predict_latency: usize) -> Self {
+        assert!(predict_latency >= 2 && predict_latency <= u8::MAX as usize);
+        Self::construct_with_l2(true, predict_latency + 1)
+    }
+
+    fn construct_with_l2(l2_enabled: bool, l2_in_flight_bound: usize) -> Self {
         assert!(NT >= 1);
-        let mut bac = Self::cl_new(l2_enabled);
+        let mut bac = Self::cl_new(l2_enabled, l2_in_flight_bound);
         bac.bpu_resolve = (0..NT).map(|_| Caller::unbound()).collect();
         if l2_enabled {
             bac.bpu_predict_ft_accept = vec![Caller::unbound()];
@@ -439,6 +447,7 @@ impl<const NT: usize> BACV2<NT> {
                     if self.l2_enabled {
                         self.bpu_void_inflight[l2_port].call(tid);
                         l2.lookahead_pc[tid] = bac_pc[tid];
+                        l2.windows_in_flight[tid] = 0;
                         l2.replay_in_flight[tid] = false;
                         if self.bpu_retry_pending[l2_port].call(tid).is_some() {
                             l2.retry_superseded = l2.retry_superseded.wrapping_add(1);
@@ -771,9 +780,14 @@ impl<const NT: usize> BACV2<NT> {
                 if voided {
                     self.bpu_void_inflight[l2_port].call(tid);
                     l2.lookahead_pc[tid] = bac_pc[tid];
+                    l2.windows_in_flight[tid] = 0;
                     l2.replay_in_flight[tid] = false;
                 } else if let Some(record) = self.bpu_finalized_record[l2_port].call(tid) {
                     if status[tid] == BAC_STATUS_RUNNING && !full && !inserted_l2 {
+                        assert!(
+                            l2.windows_in_flight[tid] > 0,
+                            "BAC finalized consume with zero windows_in_flight"
+                        );
                         assert!(record.tid == tid && record.start_pc == bac_pc[tid]);
                         let next_pc = pure::next_window_pc(record.prediction);
                         full = capacity == 1;
@@ -785,6 +799,7 @@ impl<const NT: usize> BACV2<NT> {
                         self.bpu_consume_finalized[l2_port].call(tid);
                         inserted_l2 = true;
                         bac_pc[tid] = next_pc;
+                        l2.windows_in_flight[tid] = l2.windows_in_flight[tid].wrapping_sub(1);
                         l2.replay_in_flight[tid] = false;
                         suppress_start[tid] = false;
                         if full {
@@ -805,6 +820,7 @@ impl<const NT: usize> BACV2<NT> {
                                 "BAC retry did not name the committed front window"
                             );
                             l2.lookahead_pc[tid] = bac_pc[tid];
+                            l2.windows_in_flight[tid] = 0;
                             l2.replay_in_flight[tid] = false;
                             l2.retry_consumed = l2.retry_consumed.wrapping_add(1);
                         }
@@ -815,6 +831,12 @@ impl<const NT: usize> BACV2<NT> {
                     && !full && !l2.replay_in_flight[tid] && !self.pending_window.valid()
                     && self.bpu_predict_ft_accept[l2_port].rdy()
                 {
+                    if l2.windows_in_flight[tid] == 0 {
+                        assert!(
+                            l2.lookahead_pc[tid] == bac_pc[tid],
+                            "BAC lookahead_pc diverged from bac_pc with zero windows_in_flight"
+                        );
+                    }
                     let start_pc = l2.lookahead_pc[tid];
                     let window_base = pure::align_down_ft(start_pc);
                     self.bpu_predict_ft_accept[l2_port].call(BPUPredictFTReq {
@@ -958,6 +980,12 @@ impl<const NT: usize> BACV2<NT> {
         }
         if let Some((tid, pc, replay)) = self.next_lookahead.try_consume() {
             self.state_l2.lookahead_pc[tid] = pc;
+            self.state_l2.windows_in_flight[tid] =
+                self.state_l2.windows_in_flight[tid].wrapping_add(1);
+            assert!(
+                self.state_l2.windows_in_flight[tid] <= self.l2_in_flight_bound,
+                "BAC windows_in_flight exceeded in-flight bound"
+            );
             self.state_l2.replay_in_flight[tid] = replay;
         }
         if let Some(insert) = self.next_insert.try_consume() {
