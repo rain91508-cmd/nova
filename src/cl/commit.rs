@@ -53,10 +53,12 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
     status: [u8; NT],
     pc: [u64; NT],
     last_committed_seqnum: [ProbeVal<u64>; NT],
+    last_committed_bb_idx: [Option<usize>; NT],
     committed_inst_count: [u64; NT],
     trap_count: [usize; NT],
     trap_pc: [u64; NT],
     trap_updates: [TrapUpdateSet; NT],
+    trap_has_rob: [bool; NT],
     trap_rob_idx: [usize; NT],
     trap_rob_gen: [u8; NT],
     trap_alloc_no: [i64; NT],
@@ -373,6 +375,8 @@ pub struct CommitCL<
     pub state_pc: [u64; NT],
     #[state(default = [ProbeVal::new(0); NT])]
     pub state_last_committed_seqnum: [ProbeVal<u64>; NT],
+    #[state(default = [None; NT])]
+    pub state_last_committed_bb_idx: [Option<usize>; NT],
     #[state(default = [0; NT])]
     pub state_committed_inst_count: [u64; NT],
 
@@ -383,6 +387,8 @@ pub struct CommitCL<
     pub state_trap_pc: [u64; NT],
     #[state(default = [TRAP_UPDATE_EMPTY; NT])]
     pub state_trap_updates: [TrapUpdateSet; NT],
+    #[state(default = [false; NT])]
+    state_trap_has_rob: [bool; NT],
     #[state(default = [0; NT])]
     state_trap_rob_idx: [usize; NT],
     #[state(default = [0; NT])]
@@ -522,10 +528,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         let mut status = self.state_commit_status;
         let mut pc = self.state_pc;
         let mut last_seq = self.state_last_committed_seqnum;
+        let mut last_bb = self.state_last_committed_bb_idx;
         let mut inst_cnt = self.state_committed_inst_count;
         let mut trap_cnt = self.state_trap_count;
         let mut trap_pc = self.state_trap_pc;
         let mut trap_upd = self.state_trap_updates;
+        let mut trap_has_rob = self.state_trap_has_rob;
         let mut trap_ridx = self.state_trap_rob_idx;
         let mut trap_rgen = self.state_trap_rob_gen;
         let mut trap_ano = self.state_trap_alloc_no;
@@ -610,29 +618,41 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             tid,
                             seqnum: ProbeVal::new(0),
                             bc_thread_exiting: false,
-                            rob_idx: Some(trap_ridx[tid]),
-                            boundary_prev: true,
+                            rob_idx: if trap_has_rob[tid] {
+                                Some(trap_ridx[tid])
+                            } else {
+                                None
+                            },
+                            boundary_prev: trap_has_rob[tid],
                         });
                     }
                     pc[tid] = trap_pc[tid];
                     status[tid] = COMMIT_STATUS_ROB_SQUASHING;
                     active_sq_seq[tid] = ProbeVal::new(0);
-                    let (pg, pi) = crate::cl::types::pure::rob_tag_prev(trap_rgen[tid], trap_ridx[tid], max_e);
-                    active_sq_valid[tid] = true;
-                    active_sq_gen[tid] = pg;
-                    active_sq_idx[tid] = pi;
-                    out_sq_valid[tid] = true;
-                    out_sq_gen[tid] = pg;
-                    out_sq_idx[tid] = pi;
+                    if trap_has_rob[tid] {
+                        let (pg, pi) = crate::cl::types::pure::rob_tag_prev(trap_rgen[tid], trap_ridx[tid], max_e);
+                        active_sq_valid[tid] = true;
+                        active_sq_gen[tid] = pg;
+                        active_sq_idx[tid] = pi;
+                        out_sq_valid[tid] = true;
+                        out_sq_gen[tid] = pg;
+                        out_sq_idx[tid] = pi;
+                        out.squash_alloc_no[tid] = trap_ano[tid].wrapping_sub(1);
+                        out.squash_instr_rob_idx[tid] = trap_ridx[tid] as i32;
+                        out.squash_boundary_prev[tid] = true;
+                    } else {
+                        active_sq_valid[tid] = false;
+                        out_sq_valid[tid] = false;
+                        out.squash_alloc_no[tid] = trap_ano[tid];
+                        out.squash_instr_rob_idx[tid] = -1;
+                        out.squash_boundary_prev[tid] = false;
+                    }
                     out.trap_squash[tid] = true;
                     out.rename_squash[tid] = true;
                     out.fetch_squash[tid] = true;
                     out.decode_squash[tid] = true;
                     out.rob_squashing[tid] = true;
-                    out.squash_alloc_no[tid] = trap_ano[tid].wrapping_sub(1);
                     out.squash_tail_pos[tid] = head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
-                    out.squash_instr_rob_idx[tid] = trap_ridx[tid] as i32;
-                    out.squash_boundary_prev[tid] = true;
                     out.bac_commit[tid].squash = true;
                     out.bac_commit[tid].pc = trap_pc[tid];
                     out.bac_commit[tid].bb_idx = trap_bb[tid];
@@ -871,8 +891,84 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 }
 
                 // D2: Normal ROB head-batch retirement (up to CMT_W instructions).
+                // Note: an eligible interrupt must also be taken when the ROB is empty
+                // (e.g., right after a serialize_after CSR write that enabled MIE), because
+                // FetchCL pauses new requests while `fetch_interrupt_pending` is asserted.
                 let mut took_interrupt = false;
-                if !was_squashing && !enacted_iew_sq && head_resp.head_valid {
+                let head_is_squashed = head_resp.head_valid && head_resp.head_inst.status == 2;
+                if !was_squashing && !enacted_iew_sq && !head_is_squashed && self.state_int_pending[tid] {
+                    let cur_priv = if self.csr_read.rdy() {
+                        self.csr_read.call((tid, MISCREG_PRV_KEY)) as u8
+                    } else {
+                        3
+                    };
+                    let cur_mstatus = if self.csr_read.rdy() {
+                        self.csr_read.call((tid, CSR_MSTATUS))
+                    } else {
+                        0
+                    };
+                    let medeleg = if self.csr_read.rdy() {
+                        self.csr_read.call((tid, CSR_MEDELEG))
+                    } else {
+                        0
+                    };
+                    let mideleg = if self.csr_read.rdy() {
+                        self.csr_read.call((tid, CSR_MIDELEG))
+                    } else {
+                        0
+                    };
+                    let mtvec = if self.csr_read.rdy() {
+                        self.csr_read.call((tid, CSR_MTVEC))
+                    } else {
+                        0
+                    };
+                    let stvec = if self.csr_read.rdy() {
+                        self.csr_read.call((tid, CSR_STVEC))
+                    } else {
+                        0
+                    };
+                    let epc = if head_resp.head_valid {
+                        head_resp.head_inst.pc
+                    } else {
+                        pc[tid]
+                    };
+                    let (tu, target_pc) = pure::build_trap_entry(
+                        self.state_int_cause[tid],
+                        true,
+                        epc,
+                        0,
+                        cur_priv,
+                        cur_mstatus,
+                        medeleg,
+                        mideleg,
+                        mtvec,
+                        stvec,
+                    );
+                    trap_upd[tid] = tu;
+                    trap_pc[tid] = target_pc;
+                    if head_resp.head_valid {
+                        let h0 = head_resp.head_inst;
+                        trap_has_rob[tid] = true;
+                        trap_ridx[tid] = h0.rob_idx;
+                        trap_rgen[tid] = h0.rob_gen;
+                        trap_ano[tid] = h0.alloc_no;
+                        trap_bb[tid] = match h0.bb_idx {
+                            Some(b) => Some(b as usize),
+                            None => None,
+                        };
+                    } else {
+                        trap_has_rob[tid] = false;
+                        trap_ridx[tid] = 0;
+                        trap_rgen[tid] = 0;
+                        trap_ano[tid] = head_resp.last_retired_alloc_no_per_thread[tid];
+                        trap_bb[tid] = last_bb[tid];
+                    }
+                    trap_cnt[tid] = self.trap_latency;
+                    status[tid] = COMMIT_STATUS_TRAP_PENDING;
+                    int_pending[tid] = false;
+                    int_cause[tid] = 0;
+                    took_interrupt = true;
+                } else if !was_squashing && !enacted_iew_sq && head_resp.head_valid {
                     let h0 = head_resp.head_inst;
                     if h0.status == 2 {
                         // Drain squashed head entries without counting toward minstret.
@@ -883,64 +979,6 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                 squashed_only: true,
                             });
                         }
-                    } else if self.state_int_pending[tid] {
-                        // Registered core-side interrupt take at ROB head (matches PyMTL3).
-                        let cur_priv = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, MISCREG_PRV_KEY)) as u8
-                        } else {
-                            3
-                        };
-                        let cur_mstatus = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, CSR_MSTATUS))
-                        } else {
-                            0
-                        };
-                        let medeleg = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, CSR_MEDELEG))
-                        } else {
-                            0
-                        };
-                        let mideleg = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, CSR_MIDELEG))
-                        } else {
-                            0
-                        };
-                        let mtvec = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, CSR_MTVEC))
-                        } else {
-                            0
-                        };
-                        let stvec = if self.csr_read.rdy() {
-                            self.csr_read.call((tid, CSR_STVEC))
-                        } else {
-                            0
-                        };
-                        let (tu, target_pc) = pure::build_trap_entry(
-                            self.state_int_cause[tid],
-                            true,
-                            h0.pc,
-                            0,
-                            cur_priv,
-                            cur_mstatus,
-                            medeleg,
-                            mideleg,
-                            mtvec,
-                            stvec,
-                        );
-                        trap_upd[tid] = tu;
-                        trap_pc[tid] = target_pc;
-                        trap_ridx[tid] = h0.rob_idx;
-                        trap_rgen[tid] = h0.rob_gen;
-                        trap_ano[tid] = h0.alloc_no;
-                        trap_bb[tid] = match h0.bb_idx {
-                            Some(b) => Some(b as usize),
-                            None => None,
-                        };
-                        trap_cnt[tid] = self.trap_latency;
-                        status[tid] = COMMIT_STATUS_TRAP_PENDING;
-                        int_pending[tid] = false;
-                        int_cause[tid] = 0;
-                        took_interrupt = true;
                     } else if h0.strictly_ordered && !h0.can_commit && self.lsq_non_spec_release.rdy() {
                         self.lsq_non_spec_release.call(h0.rob_idx);
                     } else if h0.can_commit && h0.fault.fault_valid {
@@ -994,6 +1032,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             trap_upd[tid] = tu;
                             trap_pc[tid] = target_pc;
                         }
+                        trap_has_rob[tid] = true;
                         trap_ridx[tid] = h0.rob_idx;
                         trap_rgen[tid] = h0.rob_gen;
                         trap_ano[tid] = h0.alloc_no;
@@ -1145,10 +1184,14 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                             pc[tid] = next_pc;
                             last_seq[tid] = last_inst.seqnum;
                             inst_cnt[tid] = inst_cnt[tid].wrapping_add(arch_retire_cnt);
-                            out.bac_commit[tid].commit_bb_idx = match last_inst.bb_idx {
+                            let cmt_bb = match last_inst.bb_idx {
                                 Some(b) => Some(b as usize),
                                 None => None,
                             };
+                            out.bac_commit[tid].commit_bb_idx = cmt_bb;
+                            if cmt_bb.is_some() {
+                                last_bb[tid] = cmt_bb;
+                            }
 
                             if hit_ser_after {
                                 sq_seq[tid] = last_inst.seqnum;
@@ -1282,10 +1325,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             status,
             pc,
             last_committed_seqnum: last_seq,
+            last_committed_bb_idx: last_bb,
             committed_inst_count: inst_cnt,
             trap_count: trap_cnt,
             trap_pc,
             trap_updates: trap_upd,
+            trap_has_rob,
             trap_rob_idx: trap_ridx,
             trap_rob_gen: trap_rgen,
             trap_alloc_no: trap_ano,
@@ -1319,10 +1364,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             self.state_commit_status = d.status;
             self.state_pc = d.pc;
             self.state_last_committed_seqnum = d.last_committed_seqnum;
+            self.state_last_committed_bb_idx = d.last_committed_bb_idx;
             self.state_committed_inst_count = d.committed_inst_count;
             self.state_trap_count = d.trap_count;
             self.state_trap_pc = d.trap_pc;
             self.state_trap_updates = d.trap_updates;
+            self.state_trap_has_rob = d.trap_has_rob;
             self.state_trap_rob_idx = d.trap_rob_idx;
             self.state_trap_rob_gen = d.trap_rob_gen;
             self.state_trap_alloc_no = d.trap_alloc_no;

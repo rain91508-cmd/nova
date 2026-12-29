@@ -452,7 +452,7 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
     assert_eq!(h.csr.borrow().csr[0].mcause, FAULT_ILLEGAL_INSTRUCTION as u64);
 
     // Reset + FST trace smoke.
-    let path = std::env::temp_dir().join("nova_commit_trace.fst");
+    let path = std::env::temp_dir().join(format!("nova_commit_trace_{}.fst", std::process::id()));
     h.sim.trace_fst(&path).expect("trace starts");
     h.sim.tick_reset();
     h.sim.trace_finish().expect("trace finish");
@@ -460,4 +460,46 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
     let _ = PHYS_REG_ZERO;
+}
+
+
+#[test]
+fn test_commit_interrupt_taken_when_rob_empty() {
+    let mut h = Harness::new(1, None);
+    let cwr = h.csr_wr.clone();
+
+    // Configure vectored mtvec = 0x8000_0401, mip = SSIP (0x2), mie = SSIE (0x2), mstatus.MIE = 1 (0x8).
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x305, 0x8000_0401));
+    });
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x344, 0x2));
+    });
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x304, 0x2));
+    });
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x300, 0x8));
+    });
+
+    // ROB is completely empty: CommitCL must still latch the eligible interrupt and take it
+    // instead of deadlocking with FetchCL's fetch_interrupt_pending pause.
+    // Tick until TRAP_PENDING (1-2 cycles depending on CSR write/read scheduling), then wait
+    // trap_latency + enactment.
+    let mut saw_trap_pending = false;
+    for _ in 0..4 {
+        if h.cmt.borrow().state_commit_status[0] == COMMIT_STATUS_TRAP_PENDING {
+            saw_trap_pending = true;
+            break;
+        }
+        h.sim.tick();
+    }
+    assert!(saw_trap_pending, "CommitCL must enter TRAP_PENDING on empty-ROB interrupt");
+
+    // Wait trap_latency (1 cycle) + trap enactment cycle.
+    h.sim.tick();
+    h.sim.tick();
+    // Vectored SSIP (cause=1) redirects to base + 4*1 = 0x8000_0404.
+    assert_eq!(h.cmt.borrow().state_pc[0], 0x8000_0404);
+    assert_eq!(h.csr.borrow().csr[0].mcause, (1u64 << 63) | 1);
 }
