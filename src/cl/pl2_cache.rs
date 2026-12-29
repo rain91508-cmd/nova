@@ -22,9 +22,10 @@
 
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LAT};
 use crate::cl::types::{
-    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq,
-    L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH,
-    CBO_INVAL, CBO_NONE, CBO_ZERO, MEM_TYPE_CACHEABLE,
+    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, L1DPL2LoadReq, L1DPL2LoadResp,
+    L1DPL2StoreReq, L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO,
+    CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO,
+    MEM_TYPE_CACHEABLE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
@@ -56,6 +57,9 @@ pub struct PL2Waiter {
     pub drain_mask: u64,
     pub resp_issued: bool,
     pub accept_cycle: u64,
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub excl: bool,
 }
 
 pub const PL2_WAITER_EMPTY: PL2Waiter = PL2Waiter {
@@ -71,6 +75,9 @@ pub const PL2_WAITER_EMPTY: PL2Waiter = PL2Waiter {
     drain_mask: 0,
     resp_issued: false,
     accept_cycle: 0,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -126,6 +133,10 @@ pub struct NcSlot {
     pub issued: bool,
     pub done: bool,
     pub resp_data: u64,
+    pub resp_beat_data: [u8; 16],
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub excl: bool,
     pub resp_error: bool,
 }
 
@@ -143,6 +154,10 @@ pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
     issued: false,
     done: false,
     resp_data: 0,
+    resp_beat_data: DCACHE_BEAT_ZERO,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
     resp_error: false,
 };
 
@@ -177,6 +192,10 @@ pub struct RespToken {
     pub ready_cycle: u64,
     pub gate_wb: Option<usize>,
     pub gate_ok: bool,
+    pub beat_data: [u8; 16],
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub exok: bool,
 }
 
 pub const RESP_TOKEN_EMPTY: RespToken = RespToken {
@@ -192,6 +211,10 @@ pub const RESP_TOKEN_EMPTY: RespToken = RespToken {
     ready_cycle: 0,
     gate_wb: None,
     gate_ok: false,
+    beat_data: DCACHE_BEAT_ZERO,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    exok: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -253,7 +276,7 @@ struct PL2StepDelta<
 pub mod pure {
     use super::{MSHREntry, CLS_LOAD, PL2_WAITER_EMPTY, PUSH_ENQ_NONE, ST_ALLOCATED};
     use crate::cl::params::CACHE_BLK_SIZE;
-    use crate::cl::types::{CacheLineBytes, CACHE_LINE_ZERO};
+    use crate::cl::types::{CacheLineBytes, DcacheBankByte, CACHE_LINE_ZERO, DCACHE_BEAT_ZERO};
 
     pub fn mshr_entry_empty<const MAX_W: usize>() -> MSHREntry<MAX_W> {
         MSHREntry {
@@ -303,6 +326,21 @@ pub mod pure {
         while i < size && i < 8 && offset.wrapping_add(i) < CACHE_BLK_SIZE {
             out |= (line[offset.wrapping_add(i)] as u64).wrapping_shl(i.wrapping_mul(8) as u32);
             i += 1;
+        }
+        out
+    }
+
+    pub fn extract_beat_bytes(line: &CacheLineBytes, bm: &[DcacheBankByte; 16]) -> [u8; 16] {
+        let mut out = DCACHE_BEAT_ZERO;
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                let off = n.wrapping_add(16usize.wrapping_mul(bm[n].bankaddr as usize));
+                if off < CACHE_BLK_SIZE {
+                    out[n] = line[off];
+                }
+            }
+            n += 1;
         }
         out
     }
@@ -771,16 +809,19 @@ impl<
                         drain_mask: st.line_mask,
                         resp_issued: false,
                         accept_cycle: cyc,
+                        bank_map: DCACHE_BANK_MAP_EMPTY,
+                        use_bank_map: false,
+                        excl: false,
                     };
                     let mut attached = false;
                     let mut late_conflict = false;
                     let mut k = 0;
                     while k < NUM_MSHRS {
-                        if mshrs[k].valid
-                            && mshrs[k].line_addr == la
-                            && mshrs[k].access_class == CLS_STORE
-                        {
-                            if mshrs[k].state == ST_ALLOCATED || mshrs[k].state == ST_MEM_ISSUED {
+                        if mshrs[k].valid && mshrs[k].line_addr == la {
+                            if mshrs[k].access_class == CLS_STORE
+                                && (mshrs[k].state == ST_ALLOCATED
+                                    || mshrs[k].state == ST_MEM_ISSUED)
+                            {
                                 if mshrs[k].num_waiters < MAX_W {
                                     let nw = mshrs[k].num_waiters;
                                     mshrs[k].waiters[nw] = dw;
@@ -851,6 +892,14 @@ impl<
                                 ready_cycle: cyc,
                                 gate_wb: None,
                                 gate_ok: false,
+
+                                beat_data: DCACHE_BEAT_ZERO,
+
+                                bank_map: DCACHE_BANK_MAP_EMPTY,
+
+                                use_bank_map: false,
+
+                                exok: false,
                             };
                             work_store = None;
                             break;
@@ -929,6 +978,14 @@ impl<
                                     ready_cycle: cyc,
                                     gate_wb: wb_slot,
                                     gate_ok: false,
+
+                                    beat_data: DCACHE_BEAT_ZERO,
+
+                                    bank_map: DCACHE_BANK_MAP_EMPTY,
+
+                                    use_bank_map: false,
+
+                                    exok: false,
                                 };
                                 work_store = None;
                                 break;
@@ -956,6 +1013,10 @@ impl<
                             issued: false,
                             done: false,
                             resp_data: 0,
+                            resp_beat_data: DCACHE_BEAT_ZERO,
+                            bank_map: DCACHE_BANK_MAP_EMPTY,
+                            use_bank_map: false,
+                            excl: false,
                             resp_error: false,
                         };
                         work_store = None;
@@ -988,6 +1049,10 @@ impl<
                                 issued: false,
                                 done: false,
                                 resp_data: 0,
+                                resp_beat_data: DCACHE_BEAT_ZERO,
+                                bank_map: req.bank_map,
+                                use_bank_map: req.use_bank_map,
+                                excl: req.excl,
                                 resp_error: false,
                             };
                             work_loads[li] = None;
@@ -1043,6 +1108,11 @@ impl<
                                 pure::byte_offset(req.phys_addr),
                                 req.size as usize,
                             );
+                            let beat = if req.use_bank_map {
+                                pure::extract_beat_bytes(&line_now, &req.bank_map)
+                            } else {
+                                DCACHE_BEAT_ZERO
+                            };
                             let mut tk = 0;
                             while tk < RESP_SLOTS {
                                 if !toks[tk].valid {
@@ -1059,6 +1129,10 @@ impl<
                                         ready_cycle: cyc.wrapping_add(l2_lat_u64),
                                         gate_wb: None,
                                         gate_ok: false,
+                                        beat_data: beat,
+                                        bank_map: req.bank_map,
+                                        use_bank_map: req.use_bank_map,
+                                        exok: req.excl,
                                     };
                                     break;
                                 }
@@ -1099,16 +1173,18 @@ impl<
                             drain_mask: 0,
                             resp_issued: false,
                             accept_cycle: cyc,
+                            bank_map: req.bank_map,
+                            use_bank_map: req.use_bank_map,
+                            excl: req.excl,
                         };
                         let mut attached = false;
                         let mut late_conflict = false;
                         let mut k = 0;
                         while k < NUM_MSHRS {
-                            if mshrs[k].valid
-                                && mshrs[k].line_addr == la
-                                && mshrs[k].access_class == CLS_LOAD
-                            {
-                                if mshrs[k].state == ST_ALLOCATED || mshrs[k].state == ST_MEM_ISSUED
+                            if mshrs[k].valid && mshrs[k].line_addr == la {
+                                if mshrs[k].access_class == CLS_LOAD
+                                    && (mshrs[k].state == ST_ALLOCATED
+                                        || mshrs[k].state == ST_MEM_ISSUED)
                                 {
                                     if mshrs[k].num_waiters < MAX_W {
                                         let nw = mshrs[k].num_waiters;
@@ -1245,6 +1321,14 @@ impl<
                             ready_cycle: cyc,
                             gate_wb: wb_slot,
                             gate_ok: false,
+
+                            beat_data: DCACHE_BEAT_ZERO,
+
+                            bank_map: DCACHE_BANK_MAP_EMPTY,
+
+                            use_bank_map: false,
+
+                            exok: false,
                         };
                         work_ctrl = None;
                         break;
@@ -1329,6 +1413,11 @@ impl<
                             0
                         } else {
                             pure::extract_bytes(&resp.data, 0, ncs[nk].size as usize)
+                        };
+                        ncs[nk].resp_beat_data = if resp.error || !ncs[nk].use_bank_map {
+                            DCACHE_BEAT_ZERO
+                        } else {
+                            pure::extract_beat_bytes(&resp.data, &ncs[nk].bank_map)
                         };
                         break;
                     }
@@ -1655,9 +1744,19 @@ impl<
                     }
                 } else if let Some(ns) = nc_first {
                     let nc = ncs[ns];
+                    let req_paddr = if nc.is_load && nc.use_bank_map {
+                        pure::line_addr_of(nc.phys_addr)
+                    } else {
+                        nc.phys_addr
+                    };
+                    let req_size = if nc.is_load && nc.use_bank_map {
+                        CACHE_BLK_SIZE as u8
+                    } else {
+                        nc.size
+                    };
                     self.pl2_mem_req.call(PL2MemReq {
-                        paddr: nc.phys_addr,
-                        size: nc.size,
+                        paddr: req_paddr,
+                        size: req_size,
                         is_write: !nc.is_load,
                         data: if nc.is_load {
                             CACHE_LINE_ZERO
@@ -1748,6 +1847,10 @@ impl<
                             cflow_hint: t.cflow_hint,
                             phys_addr: t.phys_addr,
                             size: t.size,
+                            beat_data: t.beat_data,
+                            bank_map: t.bank_map,
+                            use_bank_map: t.use_bank_map,
+                            exok: t.exok,
                         });
                         load_budget = load_budget.wrapping_sub(1);
                         toks[tk] = RESP_TOKEN_EMPTY;
@@ -1781,6 +1884,10 @@ impl<
                             cflow_hint: nc.cflow_hint,
                             phys_addr: nc.phys_addr,
                             size: nc.size,
+                            beat_data: nc.resp_beat_data,
+                            bank_map: nc.bank_map,
+                            use_bank_map: nc.use_bank_map,
+                            exok: nc.excl && fault == 0,
                         });
                         load_budget = load_budget.wrapping_sub(1);
                         ncs[nk2] = NC_SLOT_EMPTY;
@@ -1819,6 +1926,11 @@ impl<
                                     wt.size as usize,
                                 )
                             };
+                            let beat_data = if mshrs[mk3].fault != 0 || !wt.use_bank_map {
+                                DCACHE_BEAT_ZERO
+                            } else {
+                                pure::extract_beat_bytes(&mshrs[mk3].fill_data, &wt.bank_map)
+                            };
                             self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
                                 idx: wt.idx,
                                 is_frag1: wt.is_frag1,
@@ -1827,6 +1939,10 @@ impl<
                                 cflow_hint: wt.cflow_hint,
                                 phys_addr: wt.phys_addr,
                                 size: wt.size,
+                                beat_data,
+                                bank_map: wt.bank_map,
+                                use_bank_map: wt.use_bank_map,
+                                exok: wt.excl && mshrs[mk3].fault == 0,
                             });
                             load_budget = load_budget.wrapping_sub(1);
                             mshrs[mk3].waiters[wi].resp_issued = true;

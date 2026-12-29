@@ -157,6 +157,10 @@ pub struct O3CpuBridgeCL {
         cflow_hint: 0,
         phys_addr: 0,
         size: 0,
+        beat_data: DCACHE_BEAT_ZERO,
+        bank_map: DCACHE_BANK_MAP_EMPTY,
+        use_bank_map: false,
+        exok: false,
     }; BRIDGE_Q])]
     st_pl2_ld_resp: [L1DPL2LoadResp; BRIDGE_Q],
     #[state(default = 0)]
@@ -388,7 +392,10 @@ impl O3CpuBridgeCL {
             self.l1d_store_pa_req.call(self.st_st_req[idx]);
             pops.st_req = pops.st_req.wrapping_add(1);
         }
-        while pops.ld_req < self.st_ld_req_count && self.l1d_load_pa_req.rdy() {
+        while pops.st_req == self.st_st_req_count
+            && pops.ld_req < self.st_ld_req_count
+            && self.l1d_load_pa_req.rdy()
+        {
             let idx = self.st_ld_req_head.wrapping_add(pops.ld_req) % BRIDGE_Q;
             self.l1d_load_pa_req.call(self.st_ld_req[idx]);
             pops.ld_req = pops.ld_req.wrapping_add(1);

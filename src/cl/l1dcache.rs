@@ -251,6 +251,26 @@ pub mod pure {
         out
     }
 
+    /// E3: overlay Sbuffer-fresh bytes onto a PL2-returned VLENB beat using `bank_map`.
+    pub fn overlay_beat_bytes(
+        mut beat: [u8; 16],
+        bm: &[DcacheBankByte; 16],
+        sbuf_data: &CacheLineBytes,
+        sbuf_mask: u64,
+    ) -> [u8; 16] {
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                let off = n.wrapping_add(16usize.wrapping_mul(bm[n].bankaddr as usize));
+                if off < CACHE_BLK_SIZE && ((sbuf_mask.wrapping_shr(off as u32)) & 1) != 0 {
+                    beat[n] = sbuf_data[off];
+                }
+            }
+            n += 1;
+        }
+        beat
+    }
+
     /// E3: merge VLENB (16-byte) beat into 64B cache line using `bank_map`.
     pub fn merge_beat_bytes(
         mut line: CacheLineBytes,
@@ -844,6 +864,9 @@ impl<
                             memory_type: req.memory_type,
                             want_refill: false,
                             cflow_hint: req.cflow_hint,
+                            bank_map: req.bank_map,
+                            use_bank_map: req.use_bank_map,
+                            excl: req.excl,
                         });
                         work_loads[li] = None;
                     }
@@ -919,6 +942,9 @@ impl<
                             memory_type: req.memory_type,
                             want_refill: true,
                             cflow_hint: req.cflow_hint,
+                            bank_map: req.bank_map,
+                            use_bank_map: req.use_bank_map,
+                            excl: req.excl,
                         });
                         work_loads[li] = None;
                     }
@@ -1222,14 +1248,19 @@ impl<
                 let (fd, fm) =
                     pure::sbuf_fresh(pure::line_addr_of(lr.phys_addr), &self.state_sbuf, intake_store_snap);
                 let data = pure::overlay_payload(lr.data, lr.phys_addr, lr.size as usize, &fd, fm);
+                let beat_data = if lr.use_bank_map {
+                    pure::overlay_beat_bytes(lr.beat_data, &lr.bank_map, &fd, fm)
+                } else {
+                    DCACHE_BEAT_ZERO
+                };
                 fifo_push[fifo_push_count] = RespEntry {
                     chan: CHAN_LOAD,
                     key: lr.idx,
                     is_frag1: lr.is_frag1,
                     data,
-                    beat_data: DCACHE_BEAT_ZERO,
-                        exok: false,
-                        hit: false,
+                    beat_data,
+                    exok: lr.exok,
+                    hit: false,
                     fault: lr.fault,
                     cflow_hint: lr.cflow_hint,
                 };

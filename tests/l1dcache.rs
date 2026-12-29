@@ -5,9 +5,9 @@
 use nova::cl::l1dcache::L1DCacheCL;
 use nova::cl::params::CACHE_BLK_SIZE;
 use nova::cl::types::{
-    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
+    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    StoreDCacheResp, StoreToDCacheReq, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
+    StoreDCacheResp, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
     CACHE_LINE_ZERO, CBO_FLUSH, CBO_INVAL, CBO_NONE, L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE,
     MEM_TYPE_NC,
 };
@@ -111,7 +111,7 @@ impl ProbeRespSink {
 
 #[cl_component]
 struct PL2LoadSink {
-    #[state(default = [L1DPL2LoadReq { phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0 }; 16])]
+    #[state(default = [L1DPL2LoadReq { phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false }; 16])]
     pub items: [L1DPL2LoadReq; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -391,6 +391,8 @@ fn test_load_miss_refill_hit_and_clean_evict_notify() {
     });
     h.sim.tick();
     h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
     assert_eq!(h.load_resp.borrow().len, 1);
     let resp = h.load_resp.borrow().items[0];
     assert_eq!(resp.idx, 4);
@@ -480,6 +482,10 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
             cflow_hint: 7,
             phys_addr: 0x2002,
             size: 4,
+                    beat_data: DCACHE_BEAT_ZERO,
+            bank_map: DCACHE_BANK_MAP_EMPTY,
+            use_bank_map: false,
+            exok: false,
         })
     });
     h.sim.tick();
@@ -604,4 +610,90 @@ fn test_vipt_va_probe_cancel_cbo_maintenance_and_fst_trace() {
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
     let _ = &h.pl2_store_resp;
+}
+
+#[test]
+fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
+    let mut h = Harness::new(None);
+    let ld = h.load_in.clone();
+    let st = h.store_in.clone();
+    let pr = h.pl2_load_resp.clone();
+
+    // Non-contiguous bank_map: bank 0 -> offset 0, bank 1 -> offset 17 (1 + 16*1), bank 2 -> offset 34 (2 + 16*2)
+    let mut bm = DCACHE_BANK_MAP_EMPTY;
+    bm[0] = DcacheBankByte { present: true, bankaddr: 0 };
+    bm[1] = DcacheBankByte { present: true, bankaddr: 1 };
+    bm[2] = DcacheBankByte { present: true, bankaddr: 2 };
+
+    // 1. Issue bank-mapped load that misses L1D -> forwarded to PL2 with bank_map & excl.
+    h.sim.tick_with(|| {
+        ld.call(LoadToDCacheReq {
+            paddr: 0x6000,
+            size: 16,
+            idx: 7,
+            is_frag1: false,
+            memory_type: MEM_TYPE_CACHEABLE,
+            cflow_hint: 11,
+            bank_map: bm,
+            use_bank_map: true,
+            excl: true,
+        });
+    });
+    h.sim.tick();
+    assert_eq!(h.pl2_load.borrow().len, 1);
+    let fwd = h.pl2_load.borrow().items[0];
+    assert!(fwd.use_bank_map);
+    assert!(fwd.excl);
+    assert_eq!(fwd.bank_map[1].bankaddr, 1);
+
+    // 2. Stall PL2 store drain and absorb a store to byte offset 17 (0x6011) into Sbuffer.
+    h.pl2_store.borrow_mut().stall = true;
+    h.sim.tick_with(|| {
+        st.call(StoreToDCacheReq {
+            phys_addr: 0x6011,
+            size: 1,
+            data: 0xEE,
+            cbo_type: CBO_NONE,
+            idx: 1,
+            is_frag1: false,
+            memory_type: MEM_TYPE_CACHEABLE,
+            barrier: false,
+            beat_data: DCACHE_BEAT_ZERO,
+            bank_map: DCACHE_BANK_MAP_EMPTY,
+            use_bank_map: false,
+            excl: false,
+        });
+    });
+
+    // 3. Return PL2 beat_data = [0x11, 0x22, 0x33, ...]; Sbuffer must overlay bank 1 (offset 17) -> 0xEE.
+    let mut pl2_beat = DCACHE_BEAT_ZERO;
+    pl2_beat[0] = 0x11;
+    pl2_beat[1] = 0x22;
+    pl2_beat[2] = 0x33;
+    h.sim.tick_with(|| {
+        pr.call(L1DPL2LoadResp {
+            idx: 7,
+            is_frag1: false,
+            data: 0,
+            fault: 0,
+            cflow_hint: 11,
+            phys_addr: 0x6000,
+            size: 16,
+            beat_data: pl2_beat,
+            bank_map: bm,
+            use_bank_map: true,
+            exok: true,
+        });
+    });
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.load_resp.borrow().len, 1);
+    let resp = h.load_resp.borrow().items[0];
+    assert_eq!(resp.idx, 7);
+    assert_eq!(resp.cflow_hint, 11);
+    assert!(resp.exok);
+    assert_eq!(resp.beat_data[0], 0x11);
+    assert_eq!(resp.beat_data[1], 0xEE, "Sbuffer-fresh byte must overlay PL2 beat_data");
+    assert_eq!(resp.beat_data[2], 0x33);
 }

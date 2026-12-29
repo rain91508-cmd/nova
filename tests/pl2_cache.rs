@@ -6,7 +6,7 @@ use nova::cl::params::CACHE_BLK_SIZE;
 use nova::cl::pl2_cache::PL2CacheCL;
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq,
-    L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO, CBO_FLUSH, CBO_NONE,
+    L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, CBO_FLUSH, CBO_NONE,
     MEM_TYPE_CACHEABLE, MEM_TYPE_NC, PL2_MEM_REQ_EMPTY, PL2_REFILL_PUSH_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -16,7 +16,7 @@ type DUT = PL2CacheCL<4, 2, 4, 4, 4, 2, 4, 2, 4, 16>;
 
 #[cl_component]
 struct LoadRespSink {
-    #[state(default = [L1DPL2LoadResp { idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, phys_addr: 0, size: 0 }; 16])]
+    #[state(default = [L1DPL2LoadResp { idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, phys_addr: 0, size: 0, beat_data: DCACHE_BEAT_ZERO, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, exok: false }; 16])]
     pub items: [L1DPL2LoadResp; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -261,6 +261,9 @@ fn test_load_miss_coalesce_fill_push_and_l2_hit_latency() {
             memory_type: MEM_TYPE_CACHEABLE,
             want_refill: true,
             cflow_hint: 11,
+                    bank_map: DCACHE_BANK_MAP_EMPTY,
+            use_bank_map: false,
+            excl: false,
         });
         li.call(L1DPL2LoadReq {
             phys_addr: 0x1004,
@@ -270,6 +273,9 @@ fn test_load_miss_coalesce_fill_push_and_l2_hit_latency() {
             memory_type: MEM_TYPE_CACHEABLE,
             want_refill: false,
             cflow_hint: 22,
+                    bank_map: DCACHE_BANK_MAP_EMPTY,
+            use_bank_map: false,
+            excl: false,
         });
     });
     h.sim.tick();
@@ -316,6 +322,9 @@ fn test_load_miss_coalesce_fill_push_and_l2_hit_latency() {
             memory_type: MEM_TYPE_CACHEABLE,
             want_refill: true,
             cflow_hint: 33,
+                    bank_map: DCACHE_BANK_MAP_EMPTY,
+            use_bank_map: false,
+            excl: false,
         })
     });
     for _ in 0..6 {
@@ -393,6 +402,9 @@ fn test_nc_oneshot_fault_propagation_seed_and_fst_trace() {
             memory_type: MEM_TYPE_NC,
             want_refill: false,
             cflow_hint: 99,
+                    bank_map: DCACHE_BANK_MAP_EMPTY,
+            use_bank_map: false,
+            excl: false,
         })
     });
     h.sim.tick();

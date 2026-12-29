@@ -2378,6 +2378,9 @@ pub struct L1DPL2LoadReq {
     pub memory_type: u8,
     pub want_refill: bool,
     pub cflow_hint: usize,
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub excl: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2389,6 +2392,10 @@ pub struct L1DPL2LoadResp {
     pub cflow_hint: usize,
     pub phys_addr: u64,
     pub size: u8,
+    pub beat_data: [u8; 16],
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub exok: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]

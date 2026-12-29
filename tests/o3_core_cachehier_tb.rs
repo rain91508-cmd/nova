@@ -252,3 +252,125 @@ fn test_cachehier_timeout_when_no_exit_store() {
         assert!(err.contains("did not halt within 30 cycles"));
     });
 }
+
+#[test]
+fn test_cachehier_rvv_cold_load_miss_and_store() {
+    run_on_large_stack(|| {
+        // Enable mstatus.VS = Initial (0x200), configure e64/m1/vl=2,
+        // execute cold-miss vle64.v v1, (x3) from 0x8000_2000, store via
+        // vse64.v v1, (x4) to 0x8000_2040, and read back both 64-bit lanes.
+        let csrs_mstatus = |rs1: u32| -> u32 { (0x300u32 << 20) | (rs1 << 15) | (2 << 12) | 0x73 };
+        let vsetivli_e64_m1_vl2: u32 = (3u32 << 30) | (0xD8u32 << 20) | (2u32 << 15) | (7u32 << 12) | 0x57;
+        let vle64_v = |vd: u32, rs1: u32| -> u32 { (1u32 << 25) | (rs1 << 15) | (7u32 << 12) | (vd << 7) | 0x07 };
+        let vse64_v = |vs3: u32, rs1: u32| -> u32 { (1u32 << 25) | (rs1 << 15) | (7u32 << 12) | (vs3 << 7) | 0x27 };
+
+        let mut prog = vec![
+            addi(1, 0, 0x200),        // 0x00: mstatus.VS = 01
+            csrs_mstatus(1),          // 0x04: csrs mstatus, x1
+            vsetivli_e64_m1_vl2,      // 0x08: vsetivli x0, 2, e64, m1, ta, ma
+            auipc(3, 2),              // 0x0c: x3 = 0x8000_200c
+            addi(3, 3, -12),          // 0x10: x3 = 0x8000_2000 (cold source)
+            addi(4, 3, 0x40),         // 0x14: x4 = 0x8000_2040 (dest)
+            vle64_v(1, 3),            // 0x18: cold L1D+PL2 miss vector load!
+            vse64_v(1, 4),            // 0x1c: store v1 to 0x8000_2040
+            ld(5, 4, 0),              // 0x20: lane 0
+            ld(6, 4, 8),              // 0x24: lane 1
+            (6u32 << 20) | (5u32 << 15) | (0b100u32 << 12) | (11u32 << 7) | 0x33, // xor x11, x5, x6
+            lui(10, 0x80001),         // exit_addr
+            sd(11, 10, 0),            // halt with lane0 ^ lane1
+        ];
+        for _ in 0..16 {
+            prog.push(NOP);
+        }
+        let bytes = words_to_bytes(&prog);
+        let elf = build_minimal_elf(0x8000_0000, &[(0x8000_0000, &bytes, bytes.len())]);
+
+        let mut tb = O3CoreCachehierTb::new(CacheHierConfig {
+            ic_mem_latency: 4,
+            pl2_mem_latency: 4,
+            max_cycles: 3000,
+            ..Default::default()
+        });
+        tb.load_elf_bytes(&elf).unwrap();
+        let lane0 = 0x1122_3344_5566_7788u64;
+        let lane1 = 0xAABB_CCDD_EEFF_0011u64;
+        tb.mem_write(0x8000_2000, 8, lane0);
+        tb.mem_write(0x8000_2008, 8, lane1);
+
+        let rc = tb.run_until_halt().expect("RVV cold-miss ELF should halt");
+        assert_eq!(rc, lane0 ^ lane1, "exit code should equal lane0 ^ lane1");
+        assert_eq!(tb.read_xreg(5), lane0, "RVV cold-miss vle64 lane 0 corrupted");
+        assert_eq!(tb.read_xreg(6), lane1, "RVV cold-miss vle64 lane 1 corrupted");
+    });
+}
+
+#[test]
+fn test_cachehier_rvv_cold_miss_vle_vadd_vse() {
+    run_on_large_stack(|| {
+        let csrs_mstatus = |rs1: u32| (0x300u32 << 20) | (rs1 << 15) | (0b010 << 12) | 0x73;
+        let vsetivli = |rd: u32, uimm: u32, zimm10: u32| {
+            (0b11u32 << 30) | ((zimm10 & 0x3FF) << 20) | ((uimm & 0x1F) << 15) | (0b111 << 12) | (rd << 7) | 0x57
+        };
+        let vle64 = |vd: u32, rs1: u32| (1u32 << 25) | (rs1 << 15) | (0b111 << 12) | (vd << 7) | 0x07;
+        let vadd_vv = |vd: u32, vs2: u32, vs1: u32| {
+            (1u32 << 25) | (vs2 << 20) | (vs1 << 15) | (vd << 7) | 0x57
+        };
+        let vse64 = |vs3: u32, rs1: u32| (1u32 << 25) | (rs1 << 15) | (0b111 << 12) | (vs3 << 7) | 0x27;
+        let add = |rd: u32, rs1: u32, rs2: u32| (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33;
+
+        // Enable mstatus.VS = Dirty (0x600), configure e64/m1 vl=2, load two cold 16B vectors
+        // from 0x8000_2000 and 0x8000_2040 (forcing L1D+PL2 cold misses), add them, store to
+        // 0x8000_2080, reload both lanes via scalar ld, and exit with lane0 + lane1.
+        let mut prog = vec![
+            addi(1, 0, 0x600),              // x1 = 0x600 (VS=Dirty)
+            csrs_mstatus(1),                // csrs mstatus, x1
+            vsetivli(0, 2, 0x0D8),          // vsetivli x0, 2, e64, m1, ta, ma
+            auipc(3, 2),                    // PC=0x8000_000c -> x3 = 0x8000_200c
+            addi(3, 3, -12),                // x3 = 0x8000_2000
+            vle64(1, 3),                    // v1 = [10, 20] (cold L1D+PL2 miss)
+            addi(4, 3, 0x40),               // x4 = 0x8000_2040
+            vle64(2, 4),                    // v2 = [30, 40] (cold L1D+PL2 miss)
+            vadd_vv(3, 1, 2),               // v3 = [40, 60]
+            addi(5, 3, 0x80),               // x5 = 0x8000_2080
+            vse64(3, 5),                    // mem[0x8000_2080..+16] = [40, 60]
+            ld(6, 5, 0),                    // x6 = 40
+            ld(7, 5, 8),                    // x7 = 60
+            add(8, 6, 7),                   // x8 = 100
+            lui(10, 0x80001),
+            sd(8, 10, 0),                   // exit with code 100
+        ];
+        for _ in 0..16 {
+            prog.push(NOP);
+        }
+        let code_bytes = words_to_bytes(&prog);
+        let mut data_seg = vec![0u8; 0x100];
+        data_seg[0x00..0x08].copy_from_slice(&10u64.to_le_bytes());
+        data_seg[0x08..0x10].copy_from_slice(&20u64.to_le_bytes());
+        data_seg[0x40..0x48].copy_from_slice(&30u64.to_le_bytes());
+        data_seg[0x48..0x50].copy_from_slice(&40u64.to_le_bytes());
+
+        let elf = build_minimal_elf(
+            0x8000_0000,
+            &[
+                (0x8000_0000, &code_bytes, code_bytes.len()),
+                (0x8000_2000, &data_seg, data_seg.len()),
+            ],
+        );
+
+        let mut tb = O3CoreCachehierTb::new(CacheHierConfig {
+            ic_mem_latency: 4,
+            pl2_mem_latency: 4,
+            max_cycles: 2500,
+            ..Default::default()
+        });
+        tb.load_elf_bytes(&elf).unwrap();
+        let rc = tb
+            .run_until_halt()
+            .expect("RVV cold-miss vle64/vadd/vse64 ELF should halt");
+        assert_eq!(rc, 100, "RVV cold-miss load must return non-zero beat_data from PL2");
+        assert_eq!(tb.read_xreg(6), 40);
+        assert_eq!(tb.read_xreg(7), 60);
+        assert_eq!(tb.d_fresh_word(0x8000_2080), 40);
+        assert_eq!(tb.d_fresh_word(0x8000_2088), 60);
+    });
+}

@@ -693,6 +693,8 @@ pub struct LsqV2CoreBridgeCL<
     v2_st_pa_q: [PsqDrainPaReq; 8],
     #[state(default = 0)]
     v2_st_pa_len: usize,
+    #[state(default = 0)]
+    v2_st_inflight: usize,
     #[state(default = [MB_CREATE_VEC_LOAD_EMPTY; 4])]
     v2_vec_resp_q: [MbCreateVecLoadOut; 4],
     #[state(default = 0)]
@@ -1467,7 +1469,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             if e.valid && !e.is_vec && pa_ready && !e.issued && !e.completed && !e.fault_info.fault_valid
             {
                 // Check AMO STD gate & AMO-DRAIN / acquire barrier / older store forwarding.
-                let mut blocked = false;
+                let mut blocked = self.v2_st_pa_len > 0 || self.v2_st_inflight > 0;
                 if e.is_atomic && e.has_amo_sq {
                     let sidx = e.amo_sq_idx;
                     if sidx < SQ_SZ && self.sq[sidx].valid && !self.sq[sidx].data_valid {
@@ -1693,6 +1695,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     } else if s.v2_cmt_sent
                         && !s.drain_completed
                         && delta.v2_st_done_cnt < 4
+                        && self.v2_st_pa_len == 0
+                        && self.v2_st_inflight == 0
                         && ((ve.zero_participation && ve.retired)
                             || !ve.allocated
                             || self.v2_psq_drained.call((t, s.v2_vsq_pos)))
@@ -2550,6 +2554,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     r = r.wrapping_add(1);
                 }
                 self.v2_st_pa_len = rem;
+                self.v2_st_inflight = self.v2_st_inflight.wrapping_add(d.v2_st_pa_sent);
             }
             if d.v2_vec_resp_sent > 0 {
                 let rem = self.v2_vec_resp_len.saturating_sub(d.v2_vec_resp_sent);
@@ -2875,6 +2880,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         // 12. Commit D-Cache store completions (advance vec element or mark scalar completed) & FIFO pop.
         for sc in self.pending_dc_store_comp.drain() {
             if (sc.idx & V2_DC_IDX_BIT) != 0 {
+                self.v2_st_inflight = self.v2_st_inflight.saturating_sub(1);
                 continue;
             }
             if sc.idx < SQ_SZ && self.sq[sc.idx].valid {
