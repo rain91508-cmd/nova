@@ -37,9 +37,12 @@ use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::lsq_v2::psq::{PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY};
 use crate::cl::mmu::MMUCL;
+use crate::cl::tlbi_controller::{TidSinkCL, TlbiControllerCL};
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
-use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH};
+use crate::cl::params::{
+    CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH,
+};
 use crate::cl::csr_file::CSRFile;
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
@@ -1240,6 +1243,11 @@ pub struct O3Cpu<
     /// Excluded when `PREFETCH_PORT` is `false`: intake is then
     /// never ready and nothing forwards to PL2.
     pub prefetch_port: CompHandle<PrefetchPortCL<PREFETCH_PORT>>,
+    /// External TLBI barrier controller (MMU spec 3.6/4.14).
+    /// Drive `tlbi_req` on this handle; completion reports land
+    /// in `tlbi_complete_sink` until an external consumer binds.
+    pub tlbi: CompHandle<TlbiControllerCL<NT>>,
+    pub tlbi_complete_sink: CompHandle<TidSinkCL>,
 }
 
 impl<
@@ -1294,6 +1302,14 @@ impl<
         let prefetch_port = sim.add_named(
             &format!("{prefix}_prefetch_port"),
             PrefetchPortCL::<PREFETCH_PORT>::construct(),
+        );
+        let tlbi = sim.add_named(
+            &format!("{prefix}_tlbi"),
+            TlbiControllerCL::<NT>::construct(),
+        );
+        let tlbi_complete_sink = sim.add_named(
+            &format!("{prefix}_tlbi_complete"),
+            TidSinkCL::construct(),
         );
 
         // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
@@ -1592,6 +1608,45 @@ impl<
             O3CpuBridgeCL::wb_fault_ref(),
         );
 
+        // 5. External TLBI barrier: squash trigger to commit,
+        // notice to the queue and the MMU sweep, sync reports
+        // back from commit, queue, and MMU (spec 3.6/4.14).
+        {
+            use crate::cl::commit::CommitCL;
+            let mut tc = tlbi.borrow_mut();
+            bind(
+                &mut tc.tlbi_squash,
+                &core.control.commit,
+                CommitCL::<COMMIT_WIDTH, NT, 32>::tlbi_squash_ref(),
+            );
+            bind(
+                &mut tc.lsq_tlbi_inv,
+                &core.iew.lsq,
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::lsq_tlbi_inv_ref(),
+            );
+            bind(&mut tc.mmu_tlbi_inv, &mmu, MmuT::mmu_tlbi_inv_ref());
+            bind(
+                &mut tc.tlbi_complete,
+                &tlbi_complete_sink,
+                TidSinkCL::recv_ref(),
+            );
+        }
+        bind(
+            &mut core.control.commit.borrow_mut().tlbi_squash_done,
+            &tlbi,
+            TlbiControllerCL::<NT>::tlbi_squash_done_ref(),
+        );
+        bind(
+            &mut core.iew.lsq.borrow_mut().lsq_tlbi_sync_comp,
+            &tlbi,
+            TlbiControllerCL::<NT>::lsq_tlbi_sync_comp_ref(),
+        );
+        bind(
+            &mut mmu.borrow_mut().mmu_tlbi_sweep_done,
+            &tlbi,
+            TlbiControllerCL::<NT>::mmu_tlbi_sweep_done_ref(),
+        );
+
         Self {
             core,
             icache,
@@ -1603,6 +1658,8 @@ impl<
             pl2_service_sink,
             async_fault_recorder,
             prefetch_port,
+            tlbi,
+            tlbi_complete_sink,
         }
     }
 }

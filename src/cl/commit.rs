@@ -29,14 +29,16 @@
 use crate::cl::params::{ALLOC_WIDTH, COMMIT_WIDTH, MAX_THREADS};
 use crate::cl::types::{
     BranchResolve, CommitFreeListReq, CommitOutputBus, CommitRenameMapReq, CommitRenameMapResp, IEWToCommitReq,
-    LQCommitLoadsReq, MMUFence, MMUFenceScope, PhysRegId, ROBFindReq, ROBFindResp, ROBReadHeadReq,
+    LQCommitLoadsReq, MMUFence, PhysRegId, ROBFindReq, ROBFindResp, ROBReadHeadReq,
     ROBReadHeadResp, ROBRetireReq, ROBRetireResp, ROBSquashReq, ROBSquashResp,
     RenameCommitFIPWriteReq, RenameCommitFIPWriteResp, SQCommitStoresReq, TrapUpdateSet,
     COMMIT_STATUS_ROB_SQUASHING, COMMIT_STATUS_RUNNING, COMMIT_STATUS_SQUASH_AFTER_PENDING,
-    COMMIT_STATUS_TRAP_PENDING, FIP_WRITE_WIDTH, MMU_FENCE_SFENCE_VMA, PHYS_REG_ZERO,
+    COMMIT_STATUS_TRAP_PENDING, FIP_WRITE_WIDTH, PHYS_REG_ZERO,
     RMAP_COMMIT_WIDTH, TRAP_UPDATE_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, ProbeState, ProbeVal};
+use ratchet::{
+    cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal,
+};
 
 use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_IDX_MSTATUS, TRAP_IDX_VCSR, TRAP_IDX_VL, TRAP_IDX_VTYPE};
 
@@ -75,6 +77,9 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
     sq_after_rob_gen: [u8; NT],
     sq_after_alloc_no: [i64; NT],
     sq_after_bb_idx: [Option<usize>; NT],
+    sq_after_fence: [Option<MMUFence>; NT],
+    tlbi_squash_pending: [bool; NT],
+    tlbi_squash_active: [bool; NT],
     fip_data: [[PhysRegId; FIP_DEPTH]; NT],
     fip_head: [usize; NT],
     fip_tail: [usize; NT],
@@ -424,6 +429,12 @@ pub struct CommitCL<
     state_sq_after_alloc_no: [i64; NT],
     #[state(default = [None; NT])]
     state_sq_after_bb_idx: [Option<usize>; NT],
+    #[state(default = [None; NT])]
+    state_sq_after_fence: [Option<MMUFence>; NT],
+    #[state(default = [false; NT])]
+    pub state_tlbi_squash_pending: [bool; NT],
+    #[state(default = [false; NT])]
+    pub state_tlbi_squash_active: [bool; NT],
 
     // FIP ring buffer (ADR 0002).
     #[state(default = [[PHYS_REG_ZERO; FIP_DEPTH]; NT])]
@@ -450,6 +461,8 @@ pub struct CommitCL<
     pending_iew_req: Pending<IEWToCommitReq<NT>>,
     #[pending(vis = bypass)]
     pending_fip_write: Pending<RenameCommitFIPWriteReq>,
+    #[pending(vis = bypass)]
+    pending_tlbi_squash: PendingBatch<usize, 4>,
 
     // Staged commit delta.
     #[pending]
@@ -484,6 +497,9 @@ pub struct CommitCL<
     pub lsq_violation_ack: Caller<usize, ()>,
     #[caller]
     pub commit_out: Caller<CommitOutputBus<NT>, ()>,
+    /// TLBI squash-done report to the controller, by thread.
+    #[caller]
+    pub tlbi_squash_done: Caller<usize, ()>,
 
     pub trap_latency: usize,
 }
@@ -523,6 +539,13 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         RenameCommitFIPWriteResp { fip_full: full }
     }
 
+    /// TLBI controller squash trigger for tid (MMU spec 4.14).
+    #[callee(vis = bypass)]
+    pub fn tlbi_squash(&mut self, tid: usize) {
+        assert!(tid < NT, "CommitCL tlbi_squash tid out of range");
+        self.pending_tlbi_squash.push(tid);
+    }
+
     #[once]
     pub fn up_commit(&mut self) {
         let mut status = self.state_commit_status;
@@ -553,6 +576,14 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         let mut sq_rgen = self.state_sq_after_rob_gen;
         let mut sq_ano = self.state_sq_after_alloc_no;
         let mut sq_bb = self.state_sq_after_bb_idx;
+        let mut sq_fence = self.state_sq_after_fence;
+        let mut tlbi_pending = self.state_tlbi_squash_pending;
+        let mut tlbi_active = self.state_tlbi_squash_active;
+        for tid in self.pending_tlbi_squash.drain() {
+            if tid < NT {
+                tlbi_pending[tid] = true;
+            }
+        }
         let mut fip_data = self.state_fip_data;
         let mut fip_head = self.state_fip_head;
         let mut fip_tail = self.state_fip_tail;
@@ -676,14 +707,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         boundary_prev: false,
                     });
                 }
-                out.fetch_icache_fence[tid] = Some(MMUFence {
-                    form: MMU_FENCE_SFENCE_VMA,
-                    scope: MMUFenceScope {
-                        addr: None,
-                        asid: None,
-                        vmid: None,
-                    },
-                });
+                // True fence form and scope only; a non-fence
+                // serialize presents no MMU fence (spec 3.5).
+                out.fetch_icache_fence[tid] = sq_fence[tid];
                 pc[tid] = sq_pc[tid];
                 status[tid] = COMMIT_STATUS_ROB_SQUASHING;
                 active_sq_seq[tid] = sq_seq[tid];
@@ -709,6 +735,49 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                 out.bac_commit[tid].bb_idx = sq_bb[tid];
                 out.bac_commit[tid].serialize_after_squash = true;
             }
+            // --- Case TLBI: external invalidation squash trigger ---
+            // Squash every uncommitted instruction of the thread and
+            // restart fetch at the commit PC. An empty ROB completes
+            // vacuously through the same squash-done report. The
+            // trigger holds while a trap or serialize squash runs.
+            else if status[tid] == COMMIT_STATUS_RUNNING && tlbi_pending[tid] {
+                int_pending[tid] = false;
+                int_cause[tid] = 0;
+                tlbi_pending[tid] = false;
+                tlbi_active[tid] = true;
+                if self.rob_squash.rdy() {
+                    let _ = self.rob_squash.call(ROBSquashReq {
+                        tid,
+                        seqnum: last_seq[tid],
+                        bc_thread_exiting: false,
+                        rob_idx: None,
+                        boundary_prev: false,
+                    });
+                }
+                status[tid] = COMMIT_STATUS_ROB_SQUASHING;
+                active_sq_seq[tid] = last_seq[tid];
+                active_sq_valid[tid] = true;
+                active_sq_gen[tid] = head_resp.gen_per_thread[tid];
+                active_sq_idx[tid] = head_resp.alloc_ptr_per_thread[tid];
+                out_sq_valid[tid] = true;
+                out_sq_gen[tid] = head_resp.gen_per_thread[tid];
+                out_sq_idx[tid] = head_resp.alloc_ptr_per_thread[tid];
+                out.trap_squash[tid] = true;
+                out.rename_squash[tid] = true;
+                out.fetch_squash[tid] = true;
+                out.decode_squash[tid] = true;
+                out.rob_squashing[tid] = true;
+                out.squash_seqnum[tid] = last_seq[tid];
+                out.squash_alloc_no[tid] =
+                    head_resp.last_retired_alloc_no_per_thread[tid];
+                out.squash_tail_pos[tid] =
+                    head_resp.alloc_count_per_thread[tid].wrapping_sub(1);
+                out.squash_instr_rob_idx[tid] = -1;
+                out.squash_boundary_prev[tid] = false;
+                out.bac_commit[tid].squash = true;
+                out.bac_commit[tid].pc = pc[tid];
+                out.bac_commit[tid].bb_idx = last_bb[tid];
+            }
             // --- Case A/D: ROBSquashing or Running ---
             else {
                 let was_squashing = status[tid] == COMMIT_STATUS_ROB_SQUASHING;
@@ -721,6 +790,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         out.rob_squashing[tid] = false;
                         active_sq_seq[tid] = ProbeVal::new(!0u64);
                         active_sq_valid[tid] = false;
+                        if tlbi_active[tid] {
+                            tlbi_active[tid] = false;
+                            if self.tlbi_squash_done.rdy() {
+                                self.tlbi_squash_done.call(tid);
+                            }
+                        }
                     }
                 }
                 // D1: Check ADR-0057 per-source IEW squash slots (branch vs. LSQ; older wins).
@@ -1203,6 +1278,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                     Some(b) => Some(b as usize),
                                     None => None,
                                 };
+                                sq_fence[tid] = last_inst.mmu_fence;
                                 status[tid] = COMMIT_STATUS_SQUASH_AFTER_PENDING;
                             }
                         }
@@ -1347,6 +1423,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             sq_after_rob_gen: sq_rgen,
             sq_after_alloc_no: sq_ano,
             sq_after_bb_idx: sq_bb,
+            sq_after_fence: sq_fence,
+            tlbi_squash_pending: tlbi_pending,
+            tlbi_squash_active: tlbi_active,
             fip_data,
             fip_head,
             fip_tail,
@@ -1386,6 +1465,9 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             self.state_sq_after_rob_gen = d.sq_after_rob_gen;
             self.state_sq_after_alloc_no = d.sq_after_alloc_no;
             self.state_sq_after_bb_idx = d.sq_after_bb_idx;
+            self.state_sq_after_fence = d.sq_after_fence;
+            self.state_tlbi_squash_pending = d.tlbi_squash_pending;
+            self.state_tlbi_squash_active = d.tlbi_squash_active;
             self.state_fip_data = d.fip_data;
             self.state_fip_head = d.fip_head;
             self.state_fip_tail = d.fip_tail;

@@ -67,6 +67,9 @@ Headline at the UVM slice: 17 of 29 clause rows covered,
 7 partial, 5 unmatched because the implementation was absent.
 After S3 the census stands at 19 covered, 6 partial, and
 4 unmatched. The S3 rows cite `tests/mmu_b59.rs`.
+After S4 the census stands at 20 covered, 7 partial, and
+2 unmatched. The S4 rows cite `tests/mmu_b60.rs` and the
+composed barrier test in `tests/o3_cpu.rs`.
 Closure over the defined coverage bins is not spec closure.
 
 | Clause | Check | Status |
@@ -78,8 +81,8 @@ Closure over the defined coverage bins is not spec closure.
 | 3.2 data response | scoreboard, reserved zero illegal bin | covered: memory type is cacheable only, PBMT faults |
 | 3.3 instruction ports | fetch walk, hit, fault, perm bits | covered |
 | 3.4 page table ports | reactive responder, size assert, CAS, fault injection | covered |
-| 3.5 fence port | form and scope as presented, ready gate | partial: no fence producer in core, S4 |
-| 3.6 external ports | none | unmatched: S4, B60 |
+| 3.5 fence port | form and scope as presented, ready gate, producer form and scope | covered: S4 producer presents true form and scope |
+| 3.6 external ports | barrier ports, squash trigger, queue notice, sync aggregation | partial: completion consumer is a sink; fetch restart PC unsourced |
 | 3.7 standalone ports | none | unmatched: S5, B63 |
 | 4.1 regime and identity | bare, machine, MPRV, identity during fence, two-stage roots and bare stages | covered |
 | 4.2 entry match | global, ASID isolation, superpage splice | covered |
@@ -94,7 +97,7 @@ Closure over the defined coverage bins is not spec closure.
 | 4.11 faults | page, access, and guest codes, tail fields, no fill | covered |
 | 4.12 fill and replacement | overlap evict, PLRU victim, one completion | partial: walk-cache victim eviction unobserved |
 | 4.13 fence | scopes, epoch kill, held re-walk, sweep, combined entry | covered |
-| 4.14 external invalidation | none | unmatched: S4, B60 |
+| 4.14 external invalidation | sync conditions, stale sync, queued request, sweep, epoch kill | partial: fetch resume after squash unproven, restart PC unsourced |
 | 4.15 standalone form | none | unmatched: S5, B63 |
 | 4.16 backpressure | response stall, miss queue full, A/D not ready | covered |
 | 4.17 reset | initial state, mid-traffic reset, no response | covered |

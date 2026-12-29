@@ -30,8 +30,10 @@
 //!   (first / virtual-supervisor / guest) and pointer level,
 //!   consulted before each table read at a shared lookup rate;
 //!   the nested guest walk also consults L2 guest-stage rows.
-//!   External TLBI lands in a later slice (B60); see
-//!   docs/plans/mmu-b59-b64-implementation.md.
+//! - External invalidation (B60, spec sections 3.6/4.14): the
+//!   notice gates hits for its thread, epoch-kills queued work for
+//!   that thread, drains its in-flight walks (late fills die at
+//!   the sweep), and sweeps every structure and entry kind.
 
 use crate::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
@@ -39,6 +41,7 @@ use crate::cl::types::{
     ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
     TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
+use crate::cl::params::MAX_THREADS;
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 pub const PAGE_4K: u8 = 0;
@@ -190,6 +193,8 @@ pub struct WalkState {
     pub park_fault_access: bool,
     pub park_fill: bool,
     pub gen: u64,
+    /// External-invalidation generation of the request thread.
+    pub tlbi_gen: u64,
     pub two_stage: bool,
     pub vsatp: u64,
     pub hgatp: u64,
@@ -275,6 +280,7 @@ pub const WALK_STATE_EMPTY: WalkState = WalkState {
     park_fault_access: false,
     park_fill: false,
     gen: 0,
+    tlbi_gen: 0,
     two_stage: false,
     vsatp: 0,
     hgatp: 0,
@@ -321,6 +327,7 @@ pub struct QueuedMiss {
     pub dreq: TranslateReq,
     pub ireq: ITLBReq,
     pub gen: u64,
+    pub tlbi_gen: u64,
     pub joined: bool,
     /// Data lane of origin (last-page update on success).
     pub lane: u8,
@@ -333,6 +340,7 @@ pub const QUEUED_MISS_EMPTY: QueuedMiss = QueuedMiss {
     dreq: TRANSLATE_REQ_EMPTY,
     ireq: ITLB_REQ_EMPTY,
     gen: 0,
+    tlbi_gen: 0,
     joined: false,
     lane: 0,
     l2_done: false,
@@ -349,6 +357,7 @@ struct MMUStepDelta<
     const MISSQ_SZ: usize,
     const RESP_Q_SZ: usize,
     const DTLB_PORTS: usize,
+    const NT: usize,
 > {
     dtlb: [TLBEntry; DTLB_SZ],
     dtlb_plru: [u8; DTLB_SZ],
@@ -384,11 +393,13 @@ struct MMUStepDelta<
     d_resp_q: [TranslateResult; RESP_Q_SZ],
     d_resp_gen: [u64; RESP_Q_SZ],
     d_resp_ident: [bool; RESP_Q_SZ],
+    d_resp_tid: [usize; RESP_Q_SZ],
     d_head: usize,
     d_cnt: usize,
     i_resp_q: [ITLBResp; RESP_Q_SZ],
     i_resp_gen: [u64; RESP_Q_SZ],
     i_resp_ident: [bool; RESP_Q_SZ],
+    i_resp_tid: [usize; RESP_Q_SZ],
     i_head: usize,
     i_cnt: usize,
     fence_gen: u64,
@@ -399,15 +410,23 @@ struct MMUStepDelta<
     fence_idx: usize,
     d_hold_req: [TranslateReq; DTLB_PORTS],
     d_hold_gen: [u64; DTLB_PORTS],
+    d_hold_tlbi_gen: [u64; DTLB_PORTS],
     d_hold_lane: [u8; DTLB_PORTS],
     d_hold_cnt: usize,
     i_hold_valid: bool,
     i_hold_req: ITLBReq,
     i_hold_gen: u64,
+    i_hold_tlbi_gen: u64,
     pl2_hold: [MMUPL2Resp; RESP_Q_SZ],
     pl2_hold_cnt: usize,
     ad_hold: [MMUADResp; RESP_Q_SZ],
     ad_hold_cnt: usize,
+    tlbi_gen: [u64; NT],
+    tlbi_active: [bool; NT],
+    tlbi_notice_pending: [bool; NT],
+    tlbi_sweep_active: bool,
+    tlbi_sweep_tid: usize,
+    tlbi_done_pending: [bool; NT],
 }
 
 #[ratchet::cl_pure]
@@ -1279,6 +1298,10 @@ pub mod pure {
         hi: u64,
         combined: bool,
     ) -> bool {
+        if form == 3 {
+            // External invalidation kills each entry (section 4.14).
+            return true;
+        }
         if form == MMU_FENCE_SFENCE_VMA {
             if combined {
                 return false;
@@ -1324,6 +1347,7 @@ pub struct MMUCL<
     const DTLB_PORTS: usize = 7,
     // WalkCacheLookupsPerCycle: shared lookup bandwidth.
     const WALK_CACHE_LOOKUPS: usize = 1,
+    const NT: usize = MAX_THREADS,
 > {
     #[state(default = [TLB_ENTRY_EMPTY; DTLB_SZ])]
     pub state_dtlb: [TLBEntry; DTLB_SZ],
@@ -1409,12 +1433,16 @@ pub struct MMUCL<
     pub state_d_resp_gen: [u64; RESP_Q_SZ],
     #[state(default = [false; RESP_Q_SZ])]
     pub state_d_resp_ident: [bool; RESP_Q_SZ],
+    #[state(default = [0; RESP_Q_SZ])]
+    pub state_d_resp_tid: [usize; RESP_Q_SZ],
     #[state(default = [ITLB_RESP_EMPTY; RESP_Q_SZ])]
     pub state_i_resp: [ITLBResp; RESP_Q_SZ],
     #[state(default = [0; RESP_Q_SZ])]
     pub state_i_resp_gen: [u64; RESP_Q_SZ],
     #[state(default = [false; RESP_Q_SZ])]
     pub state_i_resp_ident: [bool; RESP_Q_SZ],
+    #[state(default = [0; RESP_Q_SZ])]
+    pub state_i_resp_tid: [usize; RESP_Q_SZ],
     #[state(default = 0)]
     pub state_i_resp_head: usize,
     #[state(default = 0)]
@@ -1441,6 +1469,8 @@ pub struct MMUCL<
     #[state(default = [0; DTLB_PORTS])]
     pub state_d_hold_gen: [u64; DTLB_PORTS],
     #[state(default = [0; DTLB_PORTS])]
+    pub state_d_hold_tlbi_gen: [u64; DTLB_PORTS],
+    #[state(default = [0; DTLB_PORTS])]
     pub state_d_hold_lane: [u8; DTLB_PORTS],
     #[state(default = 0)]
     pub state_d_hold_count: usize,
@@ -1450,6 +1480,8 @@ pub struct MMUCL<
     pub state_i_hold_req: ITLBReq,
     #[state(default = 0)]
     pub state_i_hold_gen: u64,
+    #[state(default = 0)]
+    pub state_i_hold_tlbi_gen: u64,
     #[state(default = [MMU_PL2_RESP_EMPTY; RESP_Q_SZ])]
     pub state_pl2_hold: [MMUPL2Resp; RESP_Q_SZ],
     #[state(default = 0)]
@@ -1458,13 +1490,29 @@ pub struct MMUCL<
     pub state_ad_hold: [MMUADResp; RESP_Q_SZ],
     #[state(default = 0)]
     pub state_ad_hold_count: usize,
+    /// External invalidation per thread (section 4.14): generation
+    /// stamped on requests, gate while active, sweep ownership.
+    #[state(default = [0; NT])]
+    pub state_tlbi_gen: [u64; NT],
+    #[state(default = [false; NT])]
+    pub state_tlbi_active: [bool; NT],
+    #[state(default = [false; NT])]
+    pub state_tlbi_notice_pending: [bool; NT],
+    #[state(default = false)]
+    pub state_tlbi_sweep_active: bool,
+    #[state(default = 0)]
+    pub state_tlbi_sweep_tid: usize,
+    #[state(default = [false; NT])]
+    pub state_tlbi_done_pending: [bool; NT],
 
     #[pending(vis = bypass)]
-    pending_dreq: PendingBatch<(TranslateReq, u64), DTLB_PORTS>,
+    pending_dreq: PendingBatch<(TranslateReq, u64, u64), DTLB_PORTS>,
     #[pending(vis = bypass)]
-    pending_ireq: Pending<(ITLBReq, u64)>,
+    pending_ireq: Pending<(ITLBReq, u64, u64)>,
     #[pending(vis = bypass)]
     pending_fence: Pending<MMUFence>,
+    #[pending(vis = bypass)]
+    pending_tlbi_notice: PendingBatch<usize, 4>,
     #[pending(vis = bypass)]
     pending_pl2_resps: PendingBatch<MMUPL2Resp, NUM_WALKERS>,
     #[pending(vis = bypass)]
@@ -1486,6 +1534,7 @@ pub struct MMUCL<
             MISSQ_SZ,
             RESP_Q_SZ,
             DTLB_PORTS,
+            NT,
         >,
     >,
 
@@ -1497,6 +1546,9 @@ pub struct MMUCL<
     pub mmu_pl2_req: Caller<MMUPL2Req, ()>,
     #[caller]
     pub mmu_pl2_ad_write: Caller<MMUADWrite, ()>,
+    /// Sweep-done report to the TLBI controller, by thread.
+    #[caller]
+    pub mmu_tlbi_sweep_done: Caller<usize, ()>,
 }
 
 impl<
@@ -1515,6 +1567,7 @@ impl<
         const L2_REQ_PER_CYCLE: usize,
         const DTLB_PORTS: usize,
         const WALK_CACHE_LOOKUPS: usize,
+        const NT: usize,
     >
     MMUCL<
         DTLB_SZ,
@@ -1532,6 +1585,7 @@ impl<
         L2_REQ_PER_CYCLE,
         DTLB_PORTS,
         WALK_CACHE_LOOKUPS,
+        NT,
     >
 {
     pub fn construct() -> Self {
@@ -1557,6 +1611,7 @@ impl<
         // Spec section 2: walk cache capacity and lookup rate.
         assert!(MMUTC_SZ >= 1, "WalkCacheEntriesPerLevel >= 1");
         assert!(WALK_CACHE_LOOKUPS >= 1, "WalkCacheLookupsPerCycle >= 1");
+        assert!(NT >= 1, "MMU NT >= 1");
         Self::cl_new()
     }
 }
@@ -1578,6 +1633,7 @@ impl<
         const L2_REQ_PER_CYCLE: usize,
         const DTLB_PORTS: usize,
         const WALK_CACHE_LOOKUPS: usize,
+        const NT: usize,
     >
     MMUCL<
         DTLB_SZ,
@@ -1595,6 +1651,7 @@ impl<
         L2_REQ_PER_CYCLE,
         DTLB_PORTS,
         WALK_CACHE_LOOKUPS,
+        NT,
     >
 {
     /// Data lanes: up to `DTLB_PORTS` requests present in one cycle
@@ -1637,7 +1694,13 @@ impl<
         // pending slot here would close a combinational cycle
         // through the fence producer. A translated request in the
         // fence presentation cycle is pre-fence and epoch-kills.
-        self.pending_dreq.push((req, self.state_fence_gen));
+        let tlbi_gen = if req.tid < NT {
+            self.state_tlbi_gen[req.tid]
+        } else {
+            0
+        };
+        self.pending_dreq
+            .push((req, self.state_fence_gen, tlbi_gen));
     }
 
     #[callee(rdy = !self.pending_ireq.valid() && !self.state_i_hold_valid, vis = bypass)]
@@ -1665,12 +1728,30 @@ impl<
             !translated || pure::is_sv39_canonical(req.vaddr),
             "MMU itlb_req non-canonical vaddr"
         );
-        self.pending_ireq.set((req, self.state_fence_gen));
+        let tlbi_gen = if req.tid < NT {
+            self.state_tlbi_gen[req.tid]
+        } else {
+            0
+        };
+        self.pending_ireq
+            .set((req, self.state_fence_gen, tlbi_gen));
     }
 
-    #[callee(rdy = !self.pending_fence.valid() && !self.state_fence_active, vis = bypass)]
+    #[callee(rdy = !self.pending_fence.valid() && !self.state_fence_active && !self.state_tlbi_sweep_active, vis = bypass)]
     pub fn mmu_fence(&mut self, fence: MMUFence) {
         self.pending_fence.set(fence);
+    }
+
+    /// External invalidation notice for `tid` (section 4.14). The
+    /// invalidation is effective on acceptance in up_mmu: hits for
+    /// the thread gate, queued work for the thread epoch-kills,
+    /// and the sweep runs after its in-flight walks drain and any
+    /// fence sweep ends. Sweep completion reports on
+    /// `mmu_tlbi_sweep_done`.
+    #[callee(vis = bypass)]
+    pub fn mmu_tlbi_inv(&mut self, tid: usize) {
+        assert!(tid < NT, "MMU mmu_tlbi_inv tid out of range");
+        self.pending_tlbi_notice.push(tid);
     }
 
     #[callee(vis = bypass)]
@@ -1763,23 +1844,33 @@ impl<
         let mut d_resp_q = self.state_d_resp;
         let mut d_resp_gen = self.state_d_resp_gen;
         let mut d_resp_ident = self.state_d_resp_ident;
+        let mut d_resp_tid = self.state_d_resp_tid;
         let mut d_resp_tail = d_head.wrapping_add(d_cnt) % RESP_Q_SZ;
         let mut i_resp_q = self.state_i_resp;
         let mut i_resp_gen = self.state_i_resp_gen;
         let mut i_resp_ident = self.state_i_resp_ident;
+        let mut i_resp_tid = self.state_i_resp_tid;
         let mut i_resp_tail = i_head.wrapping_add(i_cnt) % RESP_Q_SZ;
 
         let mut d_hold_req = self.state_d_hold_req;
         let mut d_hold_gen = self.state_d_hold_gen;
+        let mut d_hold_tlbi_gen = self.state_d_hold_tlbi_gen;
         let mut d_hold_lane = self.state_d_hold_lane;
         let mut d_hold_cnt = self.state_d_hold_count;
         let mut i_hold_valid = self.state_i_hold_valid;
         let mut i_hold_req = self.state_i_hold_req;
         let mut i_hold_gen = self.state_i_hold_gen;
+        let mut i_hold_tlbi_gen = self.state_i_hold_tlbi_gen;
         let mut pl2_hold = self.state_pl2_hold;
         let mut pl2_hold_cnt = self.state_pl2_hold_count;
         let mut ad_hold = self.state_ad_hold;
         let mut ad_hold_cnt = self.state_ad_hold_count;
+        let mut tlbi_gen = self.state_tlbi_gen;
+        let mut tlbi_active = self.state_tlbi_active;
+        let mut tlbi_notice_pending = self.state_tlbi_notice_pending;
+        let mut tlbi_sweep_active = self.state_tlbi_sweep_active;
+        let mut tlbi_sweep_tid = self.state_tlbi_sweep_tid;
+        let mut tlbi_done_pending = self.state_tlbi_done_pending;
 
         // Fence epoch: a pending fence increments the generation at
         // acceptance this cycle. Work stamped below the effective
@@ -1791,6 +1882,29 @@ impl<
         } else {
             self.state_fence_gen
         };
+        // External invalidation epoch, per thread: a notice that
+        // activates this cycle increments that thread generation.
+        // Work stamped below it epoch-kills; work stamped at it
+        // holds until the sweep ends. A notice during an active
+        // invalidation queues for the next sweep (section 4.14).
+        let mut tlbi_notice_now = [false; NT];
+        for tid in self.pending_tlbi_notice.iter() {
+            if *tid < NT {
+                tlbi_notice_now[*tid] = true;
+            }
+        }
+        let mut eff_tlbi_gen = tlbi_gen;
+        let mut eff_tlbi_active = tlbi_active;
+        {
+            let mut t = 0;
+            while t < NT {
+                if tlbi_notice_now[t] && !tlbi_active[t] {
+                    eff_tlbi_gen[t] = tlbi_gen[t].wrapping_add(1);
+                    eff_tlbi_active[t] = true;
+                }
+                t += 1;
+            }
+        }
 
         // 1. D-side intake: up to DTLB_PORTS lanes in one cycle.
         // Held lanes (bank-conflict losers, backpressured requests)
@@ -1801,6 +1915,7 @@ impl<
         let d_sets = DTLB_SZ / DTLB_WAYS;
         let mut src_req = [TRANSLATE_REQ_EMPTY; 16];
         let mut src_gen = [0u64; 16];
+        let mut src_tlbi_gen = [0u64; 16];
         let mut src_lane = [0u8; 16];
         let mut src_cnt = 0usize;
         let mut lane_used = 0u32;
@@ -1808,12 +1923,13 @@ impl<
         while hi < d_hold_cnt {
             src_req[src_cnt] = d_hold_req[hi];
             src_gen[src_cnt] = d_hold_gen[hi];
+            src_tlbi_gen[src_cnt] = d_hold_tlbi_gen[hi];
             src_lane[src_cnt] = d_hold_lane[hi];
             lane_used |= 1u32 << d_hold_lane[hi];
             src_cnt += 1;
             hi += 1;
         }
-        for (r, g) in self.pending_dreq.drain() {
+        for (r, g, tg) in self.pending_dreq.drain() {
             let mut lane = 0u8;
             while lane_used & (1u32 << lane) != 0 {
                 lane += 1;
@@ -1821,11 +1937,13 @@ impl<
             lane_used |= 1u32 << lane;
             src_req[src_cnt] = r;
             src_gen[src_cnt] = g;
+            src_tlbi_gen[src_cnt] = tg;
             src_lane[src_cnt] = lane;
             src_cnt += 1;
         }
         let mut next_hold_req = [TRANSLATE_REQ_EMPTY; DTLB_PORTS];
         let mut next_hold_gen = [0u64; DTLB_PORTS];
+        let mut next_hold_tlbi_gen = [0u64; DTLB_PORTS];
         let mut next_hold_lane = [0u8; DTLB_PORTS];
         let mut next_hold_cnt = 0usize;
         let mut bank_used = 0u64;
@@ -1833,6 +1951,7 @@ impl<
         while si < src_cnt {
             let req = src_req[si];
             let d_gen = src_gen[si];
+            let d_tlbi_gen = src_tlbi_gen[si];
             let lane = src_lane[si] as usize;
             si += 1;
             let satp_mode = req.satp.wrapping_shr(60) & 0xF;
@@ -1864,8 +1983,15 @@ impl<
             let mut do_touch = false;
             let mut micro_update = LAST_PAGE_EMPTY;
             let mut do_micro = false;
-            if fence_block && !identity {
-                outcome = if d_gen < eff_gen { 1 } else { 0 };
+            let tlbi_block = req.tid < NT && eff_tlbi_active[req.tid];
+            if (fence_block || tlbi_block) && !identity {
+                outcome = if d_gen < eff_gen
+                    || (tlbi_block && d_tlbi_gen < eff_tlbi_gen[req.tid])
+                {
+                    1
+                } else {
+                    0
+                };
             } else if identity {
                 let is_st = req.cmd == MMU_CMD_ST || req.cmd == MMU_CMD_ATOM_W;
                 if self.pma_check_en && !pure::pma_allows(req.vaddr, req.size as u64, false, is_st)
@@ -2000,6 +2126,7 @@ impl<
                         if w.active
                             && !w.is_i
                             && w.gen == d_gen
+                            && w.tlbi_gen == d_tlbi_gen
                             && pure::same_miss_key_d(&w.dreq, &req)
                         {
                             joined = true;
@@ -2011,7 +2138,7 @@ impl<
                         let mut qi = 0;
                         while qi < mq_d_cnt {
                             let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
-                            if qm.gen == d_gen && pure::same_miss_key_d(&qm.dreq, &req) {
+                            if qm.gen == d_gen && qm.tlbi_gen == d_tlbi_gen && pure::same_miss_key_d(&qm.dreq, &req) {
                                 joined = true;
                                 break;
                             }
@@ -2026,12 +2153,14 @@ impl<
                 assert!(next_hold_cnt < DTLB_PORTS, "MMU D hold queue overflow");
                 next_hold_req[next_hold_cnt] = req;
                 next_hold_gen[next_hold_cnt] = d_gen;
+                next_hold_tlbi_gen[next_hold_cnt] = d_tlbi_gen;
                 next_hold_lane[next_hold_cnt] = lane as u8;
                 next_hold_cnt += 1;
             } else if outcome == 2 {
                 d_resp_q[d_resp_tail] = resp;
                 d_resp_gen[d_resp_tail] = d_gen;
                 d_resp_ident[d_resp_tail] = resp_ident;
+                d_resp_tid[d_resp_tail] = req.tid;
                 d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                 d_cnt = d_cnt.wrapping_add(1);
                 if do_touch {
@@ -2048,6 +2177,7 @@ impl<
                     dreq: req,
                     ireq: ITLB_REQ_EMPTY,
                     gen: d_gen,
+                    tlbi_gen: d_tlbi_gen,
                     joined,
                     lane: lane as u8,
                     l2_done: false,
@@ -2058,6 +2188,7 @@ impl<
         }
         d_hold_req = next_hold_req;
         d_hold_gen = next_hold_gen;
+        d_hold_tlbi_gen = next_hold_tlbi_gen;
         d_hold_lane = next_hold_lane;
         d_hold_cnt = next_hold_cnt;
 
@@ -2067,16 +2198,19 @@ impl<
         let mut i_from_hold = false;
         let mut i_req = ITLB_REQ_EMPTY;
         let mut i_gen = 0u64;
+        let mut i_tlbi_gen = 0u64;
         if i_hold_valid {
             i_src_valid = true;
             i_from_hold = true;
             i_req = i_hold_req;
             i_gen = i_hold_gen;
+            i_tlbi_gen = i_hold_tlbi_gen;
         } else if self.pending_ireq.valid() {
-            let (r, g) = self.pending_ireq.peek();
+            let (r, g, tg) = self.pending_ireq.peek();
             i_src_valid = true;
             i_req = r;
             i_gen = g;
+            i_tlbi_gen = tg;
         }
         if i_src_valid {
             let req = i_req;
@@ -2105,8 +2239,15 @@ impl<
             let mut do_touch = false;
             let mut micro_update = LAST_PAGE_EMPTY;
             let mut do_micro = false;
-            if fence_block && !identity {
-                outcome = if i_gen < eff_gen { 1 } else { 0 };
+            let tlbi_block = req.tid < NT && eff_tlbi_active[req.tid];
+            if (fence_block || tlbi_block) && !identity {
+                outcome = if i_gen < eff_gen
+                    || (tlbi_block && i_tlbi_gen < eff_tlbi_gen[req.tid])
+                {
+                    1
+                } else {
+                    0
+                };
             } else if identity {
                 if self.pma_check_en && !pure::pma_allows(req.vaddr, 4, true, false) {
                     resp = pure::i_fault(&req, 1, 0, 0);
@@ -2194,6 +2335,7 @@ impl<
                         if w.active
                             && w.is_i
                             && w.gen == i_gen
+                            && w.tlbi_gen == i_tlbi_gen
                             && pure::same_miss_key_i(&w.ireq, &req)
                         {
                             joined = true;
@@ -2205,7 +2347,7 @@ impl<
                         let mut qi = 0;
                         while qi < mq_i_cnt {
                             let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
-                            if qm.gen == i_gen && pure::same_miss_key_i(&qm.ireq, &req) {
+                            if qm.gen == i_gen && qm.tlbi_gen == i_tlbi_gen && pure::same_miss_key_i(&qm.ireq, &req) {
                                 joined = true;
                                 break;
                             }
@@ -2222,6 +2364,7 @@ impl<
                     i_hold_valid = true;
                     i_hold_req = req;
                     i_hold_gen = i_gen;
+                    i_hold_tlbi_gen = i_tlbi_gen;
                 }
             } else {
                 if i_from_hold {
@@ -2233,6 +2376,7 @@ impl<
                     i_resp_q[i_resp_tail] = resp;
                     i_resp_gen[i_resp_tail] = i_gen;
                     i_resp_ident[i_resp_tail] = resp_ident;
+                    i_resp_tid[i_resp_tail] = req.tid;
                     i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                     i_cnt = i_cnt.wrapping_add(1);
                     if do_touch {
@@ -2249,6 +2393,7 @@ impl<
                         dreq: TRANSLATE_REQ_EMPTY,
                         ireq: req,
                         gen: i_gen,
+                        tlbi_gen: i_tlbi_gen,
                         joined,
                         lane: 0,
                         l2_done: false,
@@ -2649,7 +2794,9 @@ impl<
         while wi < NUM_WALKERS {
             if walkers[wi].active && walkers[wi].park_kind != 0 {
                 let w = walkers[wi];
-                let killed = w.gen < eff_gen;
+                let w_tid = if w.is_i { w.ireq.tid } else { w.dreq.tid };
+                let killed = w.gen < eff_gen
+                    || (w_tid < NT && w.tlbi_gen < eff_tlbi_gen[w_tid]);
                 // Count waiter answers needed.
                 let mut need = if killed { 0usize } else { 1usize };
                 let mut any_fill_waiter = false;
@@ -2852,6 +2999,7 @@ impl<
                             i_resp_q[i_resp_tail] = resp;
                             i_resp_gen[i_resp_tail] = w.gen;
                             i_resp_ident[i_resp_tail] = false;
+                            i_resp_tid[i_resp_tail] = w.ireq.tid;
                             i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                             i_cnt = i_cnt.wrapping_add(1);
                         } else {
@@ -2884,6 +3032,7 @@ impl<
                             d_resp_q[d_resp_tail] = resp;
                             d_resp_gen[d_resp_tail] = w.gen;
                             d_resp_ident[d_resp_tail] = false;
+                            d_resp_tid[d_resp_tail] = w.dreq.tid;
                             d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                             d_cnt = d_cnt.wrapping_add(1);
                         }
@@ -2926,7 +3075,10 @@ impl<
                                 && qm.gen == w.gen
                                 && pure::same_miss_key_i(&qm.ireq, &w.ireq)
                             {
-                                if killed {
+                                let waiter_killed = qm.gen < eff_gen
+                                    || (qm.ireq.tid < NT
+                                        && qm.tlbi_gen < eff_tlbi_gen[qm.ireq.tid]);
+                                if waiter_killed {
                                     // Epoch-killed waiter: remove.
                                     let mut j = qi;
                                     while j + 1 < mq_i_cnt {
@@ -2936,6 +3088,14 @@ impl<
                                         j += 1;
                                     }
                                     mq_i_cnt -= 1;
+                                } else if killed {
+                                    // Primary epoch-killed, waiter
+                                    // not: re-queue as a normal miss.
+                                    let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                                    mq_i[a].joined = false;
+                                    mq_i[a].l2_done = false;
+                                    mq_i[a].gen = eff_gen;
+                                    qi += 1;
                                 } else if w.park_kind == 1
                                     && pure::i_perm_ok(w.leaf_perm, w.leaf_user, qm.ireq.cur_priv)
                                     && w.leaf_a
@@ -2961,6 +3121,7 @@ impl<
                                     i_resp_q[i_resp_tail] = resp;
                                     i_resp_gen[i_resp_tail] = qm.gen;
                                     i_resp_ident[i_resp_tail] = false;
+                                    i_resp_tid[i_resp_tail] = qm.ireq.tid;
                                     i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                     i_cnt = i_cnt.wrapping_add(1);
                                     let mut j = qi;
@@ -2979,6 +3140,7 @@ impl<
                                     i_resp_q[i_resp_tail] = pure::i_fault(&qm.ireq, code, 0, 0);
                                     i_resp_gen[i_resp_tail] = qm.gen;
                                     i_resp_ident[i_resp_tail] = false;
+                                    i_resp_tid[i_resp_tail] = qm.ireq.tid;
                                     i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                     i_cnt = i_cnt.wrapping_add(1);
                                     let mut j = qi;
@@ -3026,7 +3188,10 @@ impl<
                                 // 2 fault, 3 remove (killed).
                                 let mut answer = 0u8;
                                 let mut code = 0u16;
-                                if killed {
+                                let waiter_killed = qm.gen < eff_gen
+                                    || (qm.dreq.tid < NT
+                                        && qm.tlbi_gen < eff_tlbi_gen[qm.dreq.tid]);
+                                if waiter_killed {
                                     answer = 3;
                                 } else if w.park_kind == 1 {
                                     if !perm_ok {
@@ -3097,6 +3262,7 @@ impl<
                                         d_resp_q[d_resp_tail] = resp;
                                         d_resp_gen[d_resp_tail] = qm.gen;
                                         d_resp_ident[d_resp_tail] = false;
+                                        d_resp_tid[d_resp_tail] = qm.dreq.tid;
                                         d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                         d_cnt = d_cnt.wrapping_add(1);
                                     } else if answer == 2 {
@@ -3108,6 +3274,7 @@ impl<
                                         );
                                         d_resp_gen[d_resp_tail] = qm.gen;
                                         d_resp_ident[d_resp_tail] = false;
+                                        d_resp_tid[d_resp_tail] = qm.dreq.tid;
                                         d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                         d_cnt = d_cnt.wrapping_add(1);
                                     }
@@ -3170,7 +3337,7 @@ impl<
                     let mut qi = 0;
                     while qi < mq_d_cnt && probes < L2_REQ_PER_CYCLE {
                         let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
-                        if qm.joined || qm.l2_done || qm.gen < eff_gen {
+                        if qm.joined || qm.l2_done || qm.gen < eff_gen || (qm.dreq.tid < NT && eff_tlbi_active[qm.dreq.tid]) {
                             qi += 1;
                             continue;
                         }
@@ -3295,6 +3462,7 @@ impl<
                         d_resp_q[d_resp_tail] = resp;
                         d_resp_gen[d_resp_tail] = qm.gen;
                         d_resp_ident[d_resp_tail] = false;
+                        d_resp_tid[d_resp_tail] = qm.dreq.tid;
                         d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                         d_cnt = d_cnt.wrapping_add(1);
                         if success && pma_ok && (qm.lane as usize) < DTLB_PORTS {
@@ -3383,6 +3551,7 @@ impl<
                                 d_resp_q[d_resp_tail] = wresp;
                                 d_resp_gen[d_resp_tail] = wqm.gen;
                                 d_resp_ident[d_resp_tail] = false;
+                                d_resp_tid[d_resp_tail] = wqm.dreq.tid;
                                 d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                 d_cnt = d_cnt.wrapping_add(1);
                                 if answer == 1 && (wqm.lane as usize) < DTLB_PORTS {
@@ -3423,7 +3592,7 @@ impl<
                     let mut qi = 0;
                     while qi < mq_i_cnt && probes < L2_REQ_PER_CYCLE {
                         let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
-                        if qm.joined || qm.l2_done || qm.gen < eff_gen {
+                        if qm.joined || qm.l2_done || qm.gen < eff_gen || (qm.ireq.tid < NT && eff_tlbi_active[qm.ireq.tid]) {
                             qi += 1;
                             continue;
                         }
@@ -3543,6 +3712,7 @@ impl<
                         i_resp_q[i_resp_tail] = resp;
                         i_resp_gen[i_resp_tail] = qm.gen;
                         i_resp_ident[i_resp_tail] = false;
+                        i_resp_tid[i_resp_tail] = qm.ireq.tid;
                         i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                         i_cnt = i_cnt.wrapping_add(1);
                         if success && pma_ok {
@@ -3616,6 +3786,7 @@ impl<
                                 i_resp_q[i_resp_tail] = wresp;
                                 i_resp_gen[i_resp_tail] = wqm.gen;
                                 i_resp_ident[i_resp_tail] = false;
+                                i_resp_tid[i_resp_tail] = wqm.ireq.tid;
                                 i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                 i_cnt = i_cnt.wrapping_add(1);
                                 if answer == 1 {
@@ -3863,7 +4034,7 @@ impl<
                         let mut qi = 0;
                         while qi < mq_d_cnt && !granted {
                             let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
-                            if !qm.joined && qm.l2_done {
+                            if !qm.joined && qm.l2_done && !(qm.dreq.tid < NT && eff_tlbi_active[qm.dreq.tid]) {
                                 let mut j = qi;
                                 while j + 1 < mq_d_cnt {
                                     let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
@@ -3877,6 +4048,7 @@ impl<
                                 nw.is_i = false;
                                 nw.dreq = qm.dreq;
                                 nw.gen = qm.gen;
+                                nw.tlbi_gen = qm.tlbi_gen;
                                 nw.level = 2;
                                 nw.timer = 2;
                                 nw.two_stage = (qm.dreq.v || qm.dreq.force_virt)
@@ -3896,7 +4068,7 @@ impl<
                         let mut qi = 0;
                         while qi < mq_i_cnt && !granted {
                             let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
-                            if !qm.joined && qm.l2_done {
+                            if !qm.joined && qm.l2_done && !(qm.ireq.tid < NT && eff_tlbi_active[qm.ireq.tid]) {
                                 let mut j = qi;
                                 while j + 1 < mq_i_cnt {
                                     let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
@@ -3910,6 +4082,7 @@ impl<
                                 nw.is_i = true;
                                 nw.ireq = qm.ireq;
                                 nw.gen = qm.gen;
+                                nw.tlbi_gen = qm.tlbi_gen;
                                 nw.level = 2;
                                 nw.timer = 2;
                                 nw.two_stage = (qm.ireq.v || qm.ireq.force_virt)
@@ -3941,6 +4114,131 @@ impl<
         let mut next_fence_scope = self.state_fence_scope;
         let mut next_fence_phase = self.state_fence_phase;
         let mut next_fence_idx = self.state_fence_idx;
+        // External invalidation acceptance (section 4.14): gate
+        // and epoch-kill are effective now, even when the sweep
+        // must wait for a fence sweep or an in-flight walk drain.
+        {
+            let mut t = 0;
+            while t < NT {
+                if tlbi_notice_now[t] {
+                    if tlbi_active[t] {
+                        tlbi_notice_pending[t] = true;
+                    } else {
+                        tlbi_active[t] = true;
+                        tlbi_gen[t] = eff_tlbi_gen[t];
+                        // Epoch-kill queued work for the thread:
+                        // responses, misses, and held requests.
+                        // Identity answers continue.
+                        let mut kept = 0usize;
+                        let mut qi = 0;
+                        while qi < d_cnt {
+                            let a = d_head.wrapping_add(qi) % RESP_Q_SZ;
+                            if d_resp_ident[a] || d_resp_tid[a] != t {
+                                let b = d_head.wrapping_add(kept) % RESP_Q_SZ;
+                                d_resp_q[b] = d_resp_q[a];
+                                d_resp_gen[b] = d_resp_gen[a];
+                                d_resp_ident[b] = d_resp_ident[a];
+                                d_resp_tid[b] = d_resp_tid[a];
+                                kept += 1;
+                            }
+                            qi += 1;
+                        }
+                        d_cnt = kept;
+                        let mut kept = 0usize;
+                        let mut qi = 0;
+                        while qi < i_cnt {
+                            let a = i_head.wrapping_add(qi) % RESP_Q_SZ;
+                            if i_resp_ident[a] || i_resp_tid[a] != t {
+                                let b = i_head.wrapping_add(kept) % RESP_Q_SZ;
+                                i_resp_q[b] = i_resp_q[a];
+                                i_resp_gen[b] = i_resp_gen[a];
+                                i_resp_ident[b] = i_resp_ident[a];
+                                i_resp_tid[b] = i_resp_tid[a];
+                                kept += 1;
+                            }
+                            qi += 1;
+                        }
+                        i_cnt = kept;
+                        let mut kept = 0usize;
+                        let mut qi = 0;
+                        while qi < mq_d_cnt {
+                            let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                            if mq_d[a].dreq.tid != t {
+                                let b = mq_d_head.wrapping_add(kept) % MISSQ_SZ;
+                                mq_d[b] = mq_d[a];
+                                kept += 1;
+                            }
+                            qi += 1;
+                        }
+                        mq_d_cnt = kept;
+                        let mut kept = 0usize;
+                        let mut qi = 0;
+                        while qi < mq_i_cnt {
+                            let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                            if mq_i[a].ireq.tid != t {
+                                let b = mq_i_head.wrapping_add(kept) % MISSQ_SZ;
+                                mq_i[b] = mq_i[a];
+                                kept += 1;
+                            }
+                            qi += 1;
+                        }
+                        mq_i_cnt = kept;
+                        let mut kept = 0usize;
+                        let mut qi = 0;
+                        while qi < d_hold_cnt {
+                            if d_hold_req[qi].tid != t
+                                || d_hold_tlbi_gen[qi] >= eff_tlbi_gen[t]
+                            {
+                                d_hold_req[kept] = d_hold_req[qi];
+                                d_hold_gen[kept] = d_hold_gen[qi];
+                                d_hold_tlbi_gen[kept] = d_hold_tlbi_gen[qi];
+                                d_hold_lane[kept] = d_hold_lane[qi];
+                                kept += 1;
+                            }
+                            qi += 1;
+                        }
+                        d_hold_cnt = kept;
+                        if i_hold_valid
+                            && i_hold_req.tid == t
+                            && i_hold_tlbi_gen < eff_tlbi_gen[t]
+                        {
+                            i_hold_valid = false;
+                        }
+                        // An external invalidation invalidates
+                        // each last-page entry (section 4.4).
+                        last_d = [LAST_PAGE_EMPTY; DTLB_PORTS];
+                        last_i = LAST_PAGE_EMPTY;
+                    }
+                }
+                t += 1;
+            }
+            for _ in self.pending_tlbi_notice.drain() {}
+        }
+        // Start the invalidation sweep when the shared sweep
+        // machinery is free: no fence pending or active, and no
+        // invalidation sweep already running. The sweep itself
+        // drains the thread in-flight walks before visiting
+        // structures, so a late fill dies at the sweep.
+        let mut tlbi_sweep_run = false;
+        if !tlbi_sweep_active
+            && !self.pending_fence.valid()
+            && !self.state_fence_active
+        {
+            let mut t = 0;
+            while t < NT {
+                if tlbi_active[t] {
+                    tlbi_sweep_active = true;
+                    tlbi_sweep_tid = t;
+                    next_fence_phase = 0;
+                    next_fence_idx = 0;
+                    break;
+                }
+                t += 1;
+            }
+        }
+        if tlbi_sweep_active && !self.state_fence_active {
+            tlbi_sweep_run = true;
+        }
         if let Some(f) = self.pending_fence.try_consume() {
             next_fence_gen = eff_gen;
             next_fence_active = true;
@@ -3959,6 +4257,7 @@ impl<
                     d_resp_q[b] = d_resp_q[a];
                     d_resp_gen[b] = d_resp_gen[a];
                     d_resp_ident[b] = d_resp_ident[a];
+                    d_resp_tid[b] = d_resp_tid[a];
                     kept += 1;
                 }
                 qi += 1;
@@ -3973,6 +4272,7 @@ impl<
                     i_resp_q[b] = i_resp_q[a];
                     i_resp_gen[b] = i_resp_gen[a];
                     i_resp_ident[b] = i_resp_ident[a];
+                    i_resp_tid[b] = i_resp_tid[a];
                     kept += 1;
                 }
                 qi += 1;
@@ -4021,6 +4321,7 @@ impl<
                     if identity || d_hold_gen[qi] >= next_fence_gen {
                         d_hold_req[kept] = req;
                         d_hold_gen[kept] = d_hold_gen[qi];
+                        d_hold_tlbi_gen[kept] = d_hold_tlbi_gen[qi];
                         d_hold_lane[kept] = d_hold_lane[qi];
                         kept += 1;
                     }
@@ -4040,13 +4341,46 @@ impl<
                     i_hold_valid = false;
                 }
             }
-        } else if next_fence_active {
+        } else if next_fence_active || tlbi_sweep_run {
+            // Shared sweep machinery: a fence sweeps its presented
+            // form and scope; an external invalidation sweeps
+            // form 3 (each entry, each kind) with no scope.
+            let sweep_form = if tlbi_sweep_run && !next_fence_active {
+                3
+            } else {
+                next_fence_form
+            };
+            let sweep_scope = if tlbi_sweep_run && !next_fence_active {
+                MMUFenceScope {
+                    addr: None,
+                    asid: None,
+                    vmid: None,
+                }
+            } else {
+                next_fence_scope
+            };
             let mut any_active = false;
             let mut k = 0;
             while k < NUM_WALKERS {
                 if walkers[k].active {
-                    any_active = true;
-                    break;
+                    if tlbi_sweep_run && !next_fence_active {
+                        // Drain only the invalidation thread
+                        // in-flight walks; other walks continue.
+                        let w_tid = if walkers[k].is_i {
+                            walkers[k].ireq.tid
+                        } else {
+                            walkers[k].dreq.tid
+                        };
+                        if w_tid == tlbi_sweep_tid
+                            && walkers[k].tlbi_gen < tlbi_gen[tlbi_sweep_tid]
+                        {
+                            any_active = true;
+                            break;
+                        }
+                    } else {
+                        any_active = true;
+                        break;
+                    }
                 }
                 k += 1;
             }
@@ -4058,8 +4392,8 @@ impl<
                         if e.valid {
                             let (lo, hi) = pure::entry_range(&e);
                             if pure::fence_in_scope(
-                                next_fence_form,
-                                &next_fence_scope,
+                                sweep_form,
+                                &sweep_scope,
                                 e.vmid,
                                 e.global,
                                 e.asid,
@@ -4084,8 +4418,8 @@ impl<
                         if e.valid {
                             let (lo, hi) = pure::entry_range(&e);
                             if pure::fence_in_scope(
-                                next_fence_form,
-                                &next_fence_scope,
+                                sweep_form,
+                                &sweep_scope,
                                 e.vmid,
                                 e.global,
                                 e.asid,
@@ -4128,8 +4462,8 @@ impl<
                                 };
                                 let (lo, hi) = pure::entry_range(&e);
                                 if pure::fence_in_scope(
-                                    next_fence_form,
-                                    &next_fence_scope,
+                                    sweep_form,
+                                    &sweep_scope,
                                     e.vmid,
                                     e.global,
                                     e.asid,
@@ -4161,14 +4495,15 @@ impl<
                         let slot = next_fence_idx % MMUTC_SZ;
                         let e = wc[arr][slot];
                         if e.valid {
-                            let form_stage = match next_fence_form {
+                            let form_stage = match sweep_form {
                                 1 => 1u8,
                                 2 => 2u8,
+                                3 => e.stage,
                                 _ => 0u8,
                             };
                             let mut in_scope = e.stage == form_stage;
                             if in_scope {
-                                if let Some(addr) = next_fence_scope.addr {
+                                if let Some(addr) = sweep_scope.addr {
                                     let shift =
                                         12u32.wrapping_add((e.level as u32).wrapping_mul(9));
                                     let lo = e.prefix.wrapping_shl(shift);
@@ -4180,14 +4515,14 @@ impl<
                                 }
                             }
                             if in_scope {
-                                if let Some(fa) = next_fence_scope.asid {
+                                if let Some(fa) = sweep_scope.asid {
                                     if e.stage == 2 || e.global || e.asid != fa {
                                         in_scope = false;
                                     }
                                 }
                             }
                             if in_scope {
-                                if let Some(fv) = next_fence_scope.vmid {
+                                if let Some(fv) = sweep_scope.vmid {
                                     if e.stage == 0 || e.vmid != fv {
                                         in_scope = false;
                                     }
@@ -4203,9 +4538,40 @@ impl<
                     if next_fence_idx >= 6 * MMUTC_SZ {
                         next_fence_phase = 0;
                         next_fence_idx = 0;
-                        next_fence_active = false;
+                        if tlbi_sweep_run && !next_fence_active {
+                            let t = tlbi_sweep_tid;
+                            tlbi_sweep_active = false;
+                            tlbi_active[t] = false;
+                            tlbi_done_pending[t] = true;
+                            if tlbi_notice_pending[t] {
+                                // Queued notice starts the next
+                                // invalidation at once; held work
+                                // stamped below the new generation
+                                // epoch-kills at intake.
+                                tlbi_notice_pending[t] = false;
+                                tlbi_active[t] = true;
+                                tlbi_gen[t] = tlbi_gen[t].wrapping_add(1);
+                                last_d = [LAST_PAGE_EMPTY; DTLB_PORTS];
+                                last_i = LAST_PAGE_EMPTY;
+                            }
+                        } else {
+                            next_fence_active = false;
+                        }
                     }
                 }
+            }
+        }
+
+        // Sweep-done reports to the TLBI controller. A report
+        // holds until the caller accepts it.
+        {
+            let mut t = 0;
+            while t < NT {
+                if tlbi_done_pending[t] && self.mmu_tlbi_sweep_done.rdy() {
+                    self.mmu_tlbi_sweep_done.call(t);
+                    tlbi_done_pending[t] = false;
+                }
+                t += 1;
             }
         }
 
@@ -4244,11 +4610,13 @@ impl<
             d_resp_q,
             d_resp_gen,
             d_resp_ident,
+            d_resp_tid,
             d_head,
             d_cnt,
             i_resp_q,
             i_resp_gen,
             i_resp_ident,
+            i_resp_tid,
             i_head,
             i_cnt,
             fence_gen: next_fence_gen,
@@ -4259,15 +4627,23 @@ impl<
             fence_idx: next_fence_idx,
             d_hold_req,
             d_hold_gen,
+            d_hold_tlbi_gen,
             d_hold_lane,
             d_hold_cnt,
             i_hold_valid,
             i_hold_req,
             i_hold_gen,
+            i_hold_tlbi_gen,
             pl2_hold,
             pl2_hold_cnt,
             ad_hold,
             ad_hold_cnt,
+            tlbi_gen,
+            tlbi_active,
+            tlbi_notice_pending,
+            tlbi_sweep_active,
+            tlbi_sweep_tid,
+            tlbi_done_pending,
         });
     }
 
@@ -4308,11 +4684,13 @@ impl<
             self.state_d_resp = d.d_resp_q;
             self.state_d_resp_gen = d.d_resp_gen;
             self.state_d_resp_ident = d.d_resp_ident;
+            self.state_d_resp_tid = d.d_resp_tid;
             self.state_d_resp_head = d.d_head;
             self.state_d_resp_count = d.d_cnt;
             self.state_i_resp = d.i_resp_q;
             self.state_i_resp_gen = d.i_resp_gen;
             self.state_i_resp_ident = d.i_resp_ident;
+            self.state_i_resp_tid = d.i_resp_tid;
             self.state_i_resp_head = d.i_head;
             self.state_i_resp_count = d.i_cnt;
             self.state_fence_gen = d.fence_gen;
@@ -4323,15 +4701,23 @@ impl<
             self.state_fence_idx = d.fence_idx;
             self.state_d_hold_req = d.d_hold_req;
             self.state_d_hold_gen = d.d_hold_gen;
+            self.state_d_hold_tlbi_gen = d.d_hold_tlbi_gen;
             self.state_d_hold_lane = d.d_hold_lane;
             self.state_d_hold_count = d.d_hold_cnt;
             self.state_i_hold_valid = d.i_hold_valid;
             self.state_i_hold_req = d.i_hold_req;
             self.state_i_hold_gen = d.i_hold_gen;
+            self.state_i_hold_tlbi_gen = d.i_hold_tlbi_gen;
             self.state_pl2_hold = d.pl2_hold;
             self.state_pl2_hold_count = d.pl2_hold_cnt;
             self.state_ad_hold = d.ad_hold;
             self.state_ad_hold_count = d.ad_hold_cnt;
+            self.state_tlbi_gen = d.tlbi_gen;
+            self.state_tlbi_active = d.tlbi_active;
+            self.state_tlbi_notice_pending = d.tlbi_notice_pending;
+            self.state_tlbi_sweep_active = d.tlbi_sweep_active;
+            self.state_tlbi_sweep_tid = d.tlbi_sweep_tid;
+            self.state_tlbi_done_pending = d.tlbi_done_pending;
         }
         if let Some(sent) = self.next_d_pop.try_consume() {
             let sent = sent.min(self.state_d_resp_count);

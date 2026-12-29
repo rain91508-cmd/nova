@@ -98,6 +98,7 @@ pub struct ROBEntry {
     pub inst_word: u32,
     pub strictly_ordered: bool,
     pub serialize_after: bool,
+    pub mmu_fence: Option<crate::cl::types::MMUFence>,
     pub num_misc_dests: usize,
     pub dest_misc_reg_idx: [u16; MAX_MISC_REGS],
     pub dest_misc_reg_val: [u64; MAX_MISC_REGS],
@@ -140,6 +141,7 @@ pub const ROB_ENTRY_EMPTY: ROBEntry = ROBEntry {
     inst_word: 0,
     strictly_ordered: false,
     serialize_after: false,
+    mmu_fence: None,
     num_misc_dests: 0,
     dest_misc_reg_idx: [0; MAX_MISC_REGS],
     dest_misc_reg_val: [0; MAX_MISC_REGS],
@@ -350,6 +352,7 @@ pub mod pure {
         h.is_sc = entry.is_sc;
         h.strictly_ordered = entry.strictly_ordered;
         h.serialize_after = entry.serialize_after;
+        h.mmu_fence = entry.mmu_fence;
         h.num_misc_dests = entry.num_misc_dests;
         h.dest_misc_reg_idx = entry.dest_misc_reg_idx;
         h.dest_misc_reg_val = entry.dest_misc_reg_val;
@@ -1530,6 +1533,7 @@ impl<
                                     }
                                     self.state_rob_entries[pi].fault = wb.fault[i];
                                     self.state_rob_entries[pi].trap_updates = wb.trap_updates[i];
+                                    self.state_rob_entries[pi].mmu_fence = wb.mmu_fence[i];
                                     if wb.fault[i].fault_valid {
                                         let slot = self.state_fault_info[target_tid];
                                         let cand_gen = self.state_rob_entries[pi].rob_gen;

@@ -72,3 +72,17 @@ shared lookup rate, and L2 guest-stage rows are in.
 External invalidation, direct data TLB, and the parameter
 census stay with S4 to S6. The UVM census stands at 19 of 29
 rows covered, 6 partial, and 4 unmatched.
+
+## S4 detail
+
+S4 landed uncommitted after S3 commit `6fb755c`, record
+`docs/records/landing_2026-12-29-mmu-s4-b60-tlbi.md`.
+The external barrier controller is driven in the composed
+core. Commit squashes each uncommitted instruction of the
+thread. The queue sync and the MMU sweep report to the
+controller. The fence producer presents the true form and
+scope for each fence instruction. The UVM census stands at
+20 of 29 rows covered, 7 partial, and 2 unmatched.
+Residue: the fetch restart PC is not sourced in the composed
+core, and the completion consumer is a sink. Both stay with
+the frontend and integration work, not with S5.

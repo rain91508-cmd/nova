@@ -3,6 +3,7 @@
 //! sections 3.1, 3.4, 4.5, 4.10, 4.12, 4.13, 4.16.
 
 use nova::cl::mmu::MMUCL;
+use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
     TranslateReq, TranslateResult, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MMU_CMD_CBO_M, MMU_CMD_LD,
@@ -125,12 +126,14 @@ impl Harness {
         let i_resp = sim.add_named("i_resp", IRespSink::construct());
         let pl2_req = sim.add_named("pl2_req", Pl2ReqSink::construct());
         let ad_wr = sim.add_named("ad_wr", AdWriteSink::construct());
+        let tlbi_sink1 = sim.add_named("tlbi_sink1", TidSinkCL::construct());
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.translate_result, &d_resp, DRespSink::recv_ref());
             bind(&mut d.itlb_resp, &i_resp, IRespSink::recv_ref());
             bind(&mut d.mmu_pl2_req, &pl2_req, Pl2ReqSink::recv_ref());
             bind(&mut d.mmu_pl2_ad_write, &ad_wr, AdWriteSink::recv_ref());
+            bind(&mut d.mmu_tlbi_sweep_done, &tlbi_sink1, TidSinkCL::recv_ref());
         }
         let mut d_in = Caller::unbound();
         let mut i_in = Caller::unbound();

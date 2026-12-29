@@ -484,6 +484,10 @@ pub struct FUCompleteBundle<const D: usize = MAX_DEST_REGS> {
     pub wbinfo: WBInfo<D>,
     pub fp_flags: u8,
     pub trap_updates: Option<TrapUpdateSet>,
+    /// True fence form and scope for sfence.vma / hfence.vvma /
+    /// hfence.gvma, computed at execute from the operands
+    /// (MMU spec section 3.5 producer contract).
+    pub mmu_fence: Option<MMUFence>,
 }
 
 pub const FU_COMPLETE_EMPTY: FUCompleteBundle<MAX_DEST_REGS> = FUCompleteBundle {
@@ -514,6 +518,7 @@ pub const FU_COMPLETE_EMPTY: FUCompleteBundle<MAX_DEST_REGS> = FUCompleteBundle 
     wbinfo: WB_INFO_EMPTY,
     fp_flags: 0,
     trap_updates: None,
+    mmu_fence: None,
 };
 
 impl<const D: usize> Default for FUCompleteBundle<D> {
@@ -546,6 +551,7 @@ impl<const D: usize> Default for FUCompleteBundle<D> {
             wbinfo: WBInfo::default(),
             fp_flags: 0,
             trap_updates: None,
+            mmu_fence: None,
         }
     }
 }
@@ -636,6 +642,7 @@ pub struct WBToROBUpdate<const W: usize = MAX_WIDTH, const D: usize = MAX_DEST_R
     pub misc_reg_val: [[u64; MAX_MISC_REGS]; W],
     pub fflags_val: [u8; W],
     pub trap_updates: [Option<TrapUpdateSet>; W],
+    pub mmu_fence: [Option<MMUFence>; W],
     pub size: usize,
 }
 
@@ -658,6 +665,7 @@ impl<const W: usize, const D: usize> Default for WBToROBUpdate<W, D> {
             misc_reg_val: [[0; MAX_MISC_REGS]; W],
             fflags_val: [0; W],
             trap_updates: [None; W],
+            mmu_fence: [None; W],
             size: 0,
         }
     }
@@ -2951,6 +2959,7 @@ pub struct ROBHeadInst {
     pub is_sc: bool,
     pub strictly_ordered: bool,
     pub serialize_after: bool,
+    pub mmu_fence: Option<MMUFence>,
     pub num_misc_dests: usize,
     pub dest_misc_reg_idx: [u16; MAX_MISC_REGS],
     pub dest_misc_reg_val: [u64; MAX_MISC_REGS],
@@ -2992,6 +3001,7 @@ pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
     is_sc: false,
     strictly_ordered: false,
     serialize_after: false,
+    mmu_fence: None,
     num_misc_dests: 0,
     dest_misc_reg_idx: [0; MAX_MISC_REGS],
     dest_misc_reg_val: [0; MAX_MISC_REGS],

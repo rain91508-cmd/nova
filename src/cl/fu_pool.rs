@@ -89,9 +89,10 @@ pub mod pure {
         MAX_DEST_REGS,
     };
     use crate::cl::types::{
-        FUOpClass, FUOperandReq, InstCategory, InstSnapshot, InstSpecialClass, MemUopType,
-        FAULT_BREAKPOINT, FAULT_ECALL_M, FAULT_ECALL_S, FAULT_ECALL_U, FAULT_ILLEGAL_INSTRUCTION,
-        FAULT_MISALIGNED_FETCH, PRV_M, PRV_S, PRV_U, TRAP_UPDATE_EMPTY,
+        FUOpClass, FUOperandReq, InstCategory, InstSnapshot, InstSpecialClass, MMUFence,
+        MMUFenceScope, MemUopType, FAULT_BREAKPOINT, FAULT_ECALL_M, FAULT_ECALL_S, FAULT_ECALL_U,
+        FAULT_ILLEGAL_INSTRUCTION, FAULT_MISALIGNED_FETCH, MMU_FENCE_HFENCE_GVMA,
+        MMU_FENCE_HFENCE_VVMA, MMU_FENCE_SFENCE_VMA, PRV_M, PRV_S, PRV_U, TRAP_UPDATE_EMPTY,
     };
 
     pub fn op_bit(op: FUOpClass) -> u32 {
@@ -1450,6 +1451,45 @@ pub mod pure {
             if is_sfence_vma || is_satp {
                 fault_detect = true;
                 fault_type = FAULT_ILLEGAL_INSTRUCTION;
+            }
+        }
+
+        // 2b. Fence producer contract (MMU spec section 3.5): a
+        // sfence.vma / hfence.vvma / hfence.gvma presents its true
+        // form and scope. rs1 names the address, rs2 the ASID
+        // (sfence/hfence.vvma) or VMID (hfence.gvma); an x0
+        // operand names no scope. A faulting fence presents none.
+        if !fault_detect
+            && inst.category == InstCategory::SystemPriv
+            && (inst.mach_inst & 0x7F) == 0x73
+            && ((inst.mach_inst.wrapping_shr(12)) & 0x7) == 0
+        {
+            let f7 = (inst.mach_inst.wrapping_shr(25)) & 0x7F;
+            let form = match f7 {
+                0x09 => Some(MMU_FENCE_SFENCE_VMA),
+                0x11 => Some(MMU_FENCE_HFENCE_VVMA),
+                0x31 => Some(MMU_FENCE_HFENCE_GVMA),
+                _ => None,
+            };
+            if let Some(form) = form {
+                let rs1_is_x0 = ((inst.mach_inst.wrapping_shr(15)) & 0x1F) == 0;
+                let rs2_is_x0 = ((inst.mach_inst.wrapping_shr(20)) & 0x1F) == 0;
+                b.mmu_fence = Some(MMUFence {
+                    form,
+                    scope: MMUFenceScope {
+                        addr: if rs1_is_x0 { None } else { Some(rs1) },
+                        asid: if rs2_is_x0 || form == MMU_FENCE_HFENCE_GVMA {
+                            None
+                        } else {
+                            Some((rs2 & 0xFFFF) as u16)
+                        },
+                        vmid: if rs2_is_x0 || form != MMU_FENCE_HFENCE_GVMA {
+                            None
+                        } else {
+                            Some((rs2 & 0x3FFF) as u16)
+                        },
+                    },
+                });
             }
         }
 

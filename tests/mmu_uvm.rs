@@ -34,6 +34,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use nova::cl::mmu::MMUCL;
+use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
     TranslateReq, TranslateResult, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_CBO_M,
@@ -821,12 +822,14 @@ fn run_scenario(name: &str, seed: u64, delay: DelayPattern, scenario: Scenario) 
     let i_resp_sink = sim.add_named("i_resp_sink", IRespSink::construct());
     let pl2_req_sink = sim.add_named("pl2_req_sink", Pl2ReqSink::construct());
     let ad_sink = sim.add_named("ad_sink", AdWriteSink::construct());
+    let tlbi_sink1 = sim.add_named("tlbi_sink1", TidSinkCL::construct());
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.translate_result, &d_resp_sink, DRespSink::recv_ref());
         bind(&mut d.itlb_resp, &i_resp_sink, IRespSink::recv_ref());
         bind(&mut d.mmu_pl2_req, &pl2_req_sink, Pl2ReqSink::recv_ref());
         bind(&mut d.mmu_pl2_ad_write, &ad_sink, AdWriteSink::recv_ref());
+        bind(&mut d.mmu_tlbi_sweep_done, &tlbi_sink1, TidSinkCL::recv_ref());
     }
     let mut taps = Taps {
         d_req: None,
@@ -1945,12 +1948,14 @@ macro_rules! mini_env {
         let i_resp = sim.add_named("i_resp", IRespSink::construct());
         let pl2_req = sim.add_named("pl2_req", Pl2ReqSink::construct());
         let ad_wr = sim.add_named("ad_wr", AdWriteSink::construct());
+        let tlbi_sink2 = sim.add_named("tlbi_sink2", TidSinkCL::construct());
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.translate_result, &d_resp, DRespSink::recv_ref());
             bind(&mut d.itlb_resp, &i_resp, IRespSink::recv_ref());
             bind(&mut d.mmu_pl2_req, &pl2_req, Pl2ReqSink::recv_ref());
             bind(&mut d.mmu_pl2_ad_write, &ad_wr, AdWriteSink::recv_ref());
+            bind(&mut d.mmu_tlbi_sweep_done, &tlbi_sink2, TidSinkCL::recv_ref());
         }
         let mut d_in = Caller::<TranslateReq, ()>::unbound();
         bind(&mut d_in, &dut, <$dut>::translate_req_ref());

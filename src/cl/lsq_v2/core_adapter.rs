@@ -703,6 +703,13 @@ pub struct LsqV2CoreBridgeCL<
     sq_alloc_counter: [u64; NT],
     #[state(default = [1; NT])]
     state_epoch: [u64; NT],
+    /// External TLBI sync state (MMU spec section 4.14).
+    #[state(default = [false; NT])]
+    pub tlbi_pending: [bool; NT],
+    #[state(default = [0; NT])]
+    tlbi_epoch_at_inv: [u64; NT],
+    #[state(default = [-1; NT])]
+    tlbi_cmt_alloc: [i64; NT],
     #[state(default = [CORE_RSV_EMPTY; NT])]
     state_rsv: [CoreRsv; NT],
     #[state(default = [IEW_CMT_LSQ_SQ_EMPTY; NT])]
@@ -797,6 +804,10 @@ pub struct LsqV2CoreBridgeCL<
     pending_squash: Pending<LSQSquashReq>,
     #[pending(vis = bypass)]
     pending_snoop: PendingBatch<EvictNotify, 4>,
+    #[pending(vis = bypass)]
+    pending_tlbi_inv: PendingBatch<usize, 4>,
+    #[pending]
+    pending_tlbi_sync_sent: PendingBatch<usize, 4>,
     #[pending]
     next_issue: Pending<CoreIssueDelta>,
     // Layer-1 buffered callbacks from LsqV2Subsystem (no vis=bypass -> cycle-free!).
@@ -842,6 +853,9 @@ pub struct LsqV2CoreBridgeCL<
     /// fire-and-forget, never back-pressured by the recorder.
     #[caller]
     pub async_fault_record: Caller<PsqAsyncFaultOut, ()>,
+    /// TLBI queue sync-complete report to the controller.
+    #[caller]
+    pub lsq_tlbi_sync_comp: Caller<usize, ()>,
 
     // Outbound callers into LsqV2ParentCL & DtlbProbeV2CL (live vector LSU path).
     #[caller]
@@ -870,6 +884,8 @@ pub struct LsqV2CoreBridgeCL<
     pub v2_va_probe_resp: Caller<DtlbVaProbeResp, ()>,
     #[caller]
     pub v2_squash: Caller<ParentSquashReq, ()>,
+    #[caller]
+    pub v2_tlbi_inv: Caller<usize, ()>,
     #[caller]
     pub v2_snoop: Caller<u64, bool>,
     #[caller]
@@ -1009,6 +1025,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         self.pending_squash.set(req);
     }
 
+    /// External invalidation notice for tid (MMU spec 4.14).
+    #[callee(vis = bypass)]
+    pub fn lsq_tlbi_inv(&mut self, tid: usize) {
+        assert!(tid < NT, "LsqV2CoreBridge lsq_tlbi_inv tid out of range");
+        self.pending_tlbi_inv.push(tid);
+    }
+
     #[callee(vis = bypass)]
     pub fn snoop_inv(&mut self, ev: EvictNotify) {
         self.pending_snoop.push(ev);
@@ -1061,6 +1084,57 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 self.lsq_violation_squash.call(self.state_viol_hold[vt]);
             }
             vt += 1;
+        }
+
+        // TLBI notice mirrors into the vector parent; the sync
+        // report fires only when the squash epoch has advanced
+        // past the notice, the queue holds no uncommitted entry
+        // for the thread, and no pre-squash response echo stands.
+        for tid in self.pending_tlbi_inv.iter() {
+            let _ = self.v2_tlbi_inv.try_call(*tid);
+        }
+        {
+            let mut t = 0;
+            while t < NT {
+                if self.tlbi_pending[t]
+                    && self.state_epoch[t] != self.tlbi_epoch_at_inv[t]
+                    && self.lsq_tlbi_sync_comp.rdy()
+                {
+                    let mut any_uncommitted = false;
+                    let mut i = 0;
+                    while i < LQ_SZ {
+                        if self.lq[i].valid
+                            && self.lq[i].tid == t
+                            && self.lq[i].alloc_no > self.tlbi_cmt_alloc[t]
+                        {
+                            any_uncommitted = true;
+                        }
+                        i += 1;
+                    }
+                    let mut i = 0;
+                    while i < SQ_SZ {
+                        if self.sq[i].valid
+                            && self.sq[i].tid == t
+                            && self.sq[i].alloc_no > self.tlbi_cmt_alloc[t]
+                            && !self.sq[i].can_wb
+                        {
+                            any_uncommitted = true;
+                        }
+                        i += 1;
+                    }
+                    let mut any_echo = false;
+                    for tr in self.pending_xlate_res.iter() {
+                        if tr.epoch < self.state_epoch[t] {
+                            any_echo = true;
+                        }
+                    }
+                    if !any_uncommitted && !any_echo {
+                        self.lsq_tlbi_sync_comp.call(t);
+                        self.pending_tlbi_sync_sent.push(t);
+                    }
+                }
+                t += 1;
+            }
         }
 
         let sq_active = self.pending_squash.valid();
@@ -3208,8 +3282,23 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
 
+        for tid in self.pending_tlbi_inv.drain() {
+            if tid < NT {
+                self.tlbi_pending[tid] = true;
+                self.tlbi_epoch_at_inv[tid] = self.state_epoch[tid];
+            }
+        }
+        for tid in self.pending_tlbi_sync_sent.drain() {
+            if tid < NT {
+                self.tlbi_pending[tid] = false;
+            }
+        }
+
         // 9. Commit loads (pop LQ head entries with alloc_no <= up_to_alloc_no).
         if let Some(cl) = self.pending_cmt_loads.try_consume() {
+            if cl.tid < NT && cl.up_to_alloc_no > self.tlbi_cmt_alloc[cl.tid] {
+                self.tlbi_cmt_alloc[cl.tid] = cl.up_to_alloc_no;
+            }
             let tid = cl.tid;
             if tid < NT {
                 let base = tid.wrapping_mul(self.lq_pt);
@@ -3228,6 +3317,9 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // 10. Commit stores (mark can_wb for entries with alloc_no <= up_to_alloc_no).
         if let Some(cs) = self.pending_cmt_stores.try_consume() {
+            if cs.tid < NT && cs.up_to_alloc_no > self.tlbi_cmt_alloc[cs.tid] {
+                self.tlbi_cmt_alloc[cs.tid] = cs.up_to_alloc_no;
+            }
             let tid = cs.tid;
             if tid < NT {
                 let base = tid.wrapping_mul(self.sq_pt);
@@ -3414,6 +3506,7 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut b.v2_dtlb_resp, &sub.dtlb_probe, DtlbProbeV2CL::<NT>::dtlb_resp_ref());
             bind(&mut b.v2_va_probe_resp, &sub.dtlb_probe, DtlbProbeV2CL::<NT>::dcache_va_probe_resp_ref());
             bind(&mut b.v2_squash, &sub.parent, ParT::<NT>::ic_squash_ref());
+            bind(&mut b.v2_tlbi_inv, &sub.parent, ParT::<NT>::tlbi_inv_ref());
             bind(&mut b.v2_snoop, &sub.parent, ParT::<NT>::snoop_inv_ref());
             bind(&mut b.v2_mb_free_port, &sub.parent, ParT::<NT>::mb_free_read_ref());
             bind(&mut b.v2_psq_free_port, &sub.psq, PhysicalStoreQueueCL::<MINIMAL_PSQ_SIZE, MINIMAL_ORB_SIZE, MINIMAL_VSQ_SIZE, NT>::free_credits_read_ext_ref());

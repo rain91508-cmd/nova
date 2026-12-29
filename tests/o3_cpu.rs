@@ -193,3 +193,97 @@ fn test_o3_cpu_41_component_full_system_store_load_alu_and_fst() {
         .expect("spawn o3_cpu test thread");
     handle.join().expect("o3_cpu test thread panicked");
 }
+
+#[test]
+fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
+    let handle = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
+            type MmuT = MMUCL<16, 16, 16, 16, 4, 2, 8, 16, 4, 4, 4, 2, 2, 7>;
+            type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
+
+            let mut sim = Sim::new();
+            sim.set_sched_seed(7);
+            let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
+            let mut ram_init = SimpleRamCL::construct();
+            let prog: [u32; 4] = [0x00a0_0093, 0x0200_8113, 0x2000_0193, 0x0021_b023];
+            for (idx, &w) in prog.iter().enumerate() {
+                ram_init.write_word(0x1000 + (idx as u64) * 4, w);
+            }
+            for idx in prog.len()..64 {
+                ram_init.write_word(0x1000 + (idx as u64) * 4, 0x0000_0013);
+            }
+            let ram = sim.add_named("ram", ram_init);
+            bind(&mut cpu.icache.borrow_mut().mem_req, &ram, SimpleRamCL::ic_mem_req_ref());
+            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, SimpleRamCL::pl2_mem_req_ref());
+            {
+                let mut m = cpu.mmu.borrow_mut();
+                bind(&mut m.mmu_pl2_req, &ram, SimpleRamCL::mmu_pl2_req_ref());
+                bind(&mut m.mmu_pl2_ad_write, &ram, SimpleRamCL::mmu_pl2_ad_write_ref());
+            }
+            {
+                let mut r = ram.borrow_mut();
+                bind(&mut r.ic_mem_resp, &cpu.icache, IcT::mem_resp_ref());
+                bind(&mut r.pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
+                bind(&mut r.mmu_pl2_resp, &cpu.mmu, MmuT::mmu_pl2_resp_ref());
+                bind(&mut r.mmu_pl2_ad_resp, &cpu.mmu, MmuT::mmu_pl2_ad_resp_ref());
+            }
+            let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
+            bind(&mut set_pc_in, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+            sim.declare_external(&set_pc_in);
+            let mut tlbi_req: Caller<usize, ()> = Caller::unbound();
+            bind(
+                &mut tlbi_req,
+                &cpu.tlbi,
+                nova::cl::tlbi_controller::TlbiControllerCL::<1>::tlbi_req_ref(),
+            );
+            sim.declare_external(&tlbi_req);
+            sim.elaborate().expect("elaborate O3Cpu for TLBI test");
+
+            sim.tick_with(|| set_pc_in.call((0, 0x1000)));
+            for _ in 0..60 {
+                sim.tick();
+            }
+            let before = cpu.core.control.commit.borrow().state_committed_inst_count[0];
+            assert!(before >= 4, "program retired before TLBI: {before}");
+
+            // External invalidation: barrier completes only after
+            // squash, queue sync and MMU sweep all report.
+            let tr = tlbi_req.clone();
+            sim.tick_with(|| tr.call(0));
+            let mut done = false;
+            for _ in 0..600 {
+                sim.tick();
+                if cpu.tlbi_complete_sink.borrow().count >= 1 {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done, "TLBI barrier completes in composed core");
+            // NOTE: fetch restart PC is not yet sourced in the
+            // composed core (commit state_pc stays 0; decode pc
+            // is not populated), so resume-after-TLBI is a named
+            // residue, not asserted here. Barrier completion and
+            // a second barrier are the B60 composed checks.
+            for _ in 0..60 {
+                sim.tick();
+            }
+            let after = cpu.core.control.commit.borrow().state_committed_inst_count[0];
+            assert!(after >= before);
+            // A second barrier also completes (no latched state).
+            let tr = tlbi_req.clone();
+            sim.tick_with(|| tr.call(0));
+            let mut done2 = false;
+            for _ in 0..600 {
+                sim.tick();
+                if cpu.tlbi_complete_sink.borrow().count >= 2 {
+                    done2 = true;
+                    break;
+                }
+            }
+            assert!(done2, "second TLBI barrier completes");
+        })
+        .expect("spawn o3_cpu tlbi test thread");
+    handle.join().expect("o3_cpu tlbi test thread panicked");
+}

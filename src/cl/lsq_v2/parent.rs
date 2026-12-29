@@ -761,6 +761,8 @@ pub struct LsqV2ParentCL<
     pub tlbi_pending: [bool; NT],
     #[state(default = [false; NT])]
     pub tlbi_sync_comp_out: [bool; NT],
+    #[state(default = [false; NT])]
+    pub tlbi_squash_seen: [bool; NT],
 
     #[probe(state, layer = "perf", default = 0)]
     pub snoop_seen_count: ProbeState<u64>,
@@ -3537,6 +3539,9 @@ impl<
 
         // Process squash: mark recovery, drop NSQ suffix (order 7b), clear pending table (order 7c).
         if let Some(sq) = self.pending_squash.try_consume() {
+            if self.tlbi_pending[sq.tid] {
+                self.tlbi_squash_seen[sq.tid] = true;
+            }
             self.state_recovery[sq.tid] = true;
             self.state_fs_idx_shadow[sq.tid] = MB_FS_IDX_NONE;
             self.state_fs_rob_shadow[sq.tid] = 0;
@@ -3839,8 +3844,41 @@ impl<
         for _ in self.pending_non_spec.drain() {}
         for _ in self.pending_fs_free.drain() {}
         for tid in self.pending_tlbi.drain() {
+            // Notice only: sync never asserts here. It asserts
+            // below when the squash has been seen and the queue
+            // holds no entry for the thread (MMU spec 4.14).
             self.tlbi_pending[tid] = true;
-            self.tlbi_sync_comp_out[tid] = true;
+            self.tlbi_sync_comp_out[tid] = false;
+            self.tlbi_squash_seen[tid] = false;
+        }
+        {
+            let mut t = 0;
+            while t < NT {
+                if self.tlbi_pending[t] && self.tlbi_squash_seen[t] {
+                    let mut any_entry = false;
+                    let mut i = 0;
+                    while i < VLQ_SZ {
+                        if self.state_pending_lq[i].valid
+                            && self.state_pending_lq[i].tid == t
+                        {
+                            any_entry = true;
+                        }
+                        i += 1;
+                    }
+                    let mut i = 0;
+                    while i < VSQ_SZ {
+                        if self.state_nsq[i].valid && self.state_nsq[i].tid == t {
+                            any_entry = true;
+                        }
+                        i += 1;
+                    }
+                    if !any_entry {
+                        self.tlbi_pending[t] = false;
+                        self.tlbi_sync_comp_out[t] = true;
+                    }
+                }
+                t += 1;
+            }
         }
         for _ in self.pending_dc_load_resp.drain() {}
         for _ in self.pending_dc_store_resp.drain() {}
