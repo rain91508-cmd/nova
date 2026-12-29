@@ -11,7 +11,7 @@
 #   generated lint tools/lint-generated.py — lexical lint of the
 #                 Sail-generated Rust and its hand-written seam.
 #   ste100 check  tools/check_ste100.py — mechanical STE100 rules
-#                 over the migrated frontend, ICache, L1DCache and PL2 specs, coined terms
+#                 over the migrated frontend, ICache, L1DCache, PL2 and MMU specs, coined terms
 #                 allowed by the project dictionary. Scope widens
 #                 as spec sets migrate; the older block set is not
 #                 yet clean under it.
@@ -23,5 +23,5 @@ set -eu
 cd "$(dirname "$0")/.."
 python3 tools/record_index.py
 python3 tools/lint-generated.py
-ste100_out=$(python3 tools/check_ste100.py --dictionary docs/spec/PROJECT_DICTIONARY.md --check-refs docs/spec/block/Frontend_Block_Spec.md docs/spec/block/BACv2_Block_Spec.md docs/spec/block/FTQ_Block_Spec.md docs/spec/block/BPredUnitv2_Block_Spec.md docs/spec/block/BTBv2_SubBlock_Spec.md docs/spec/block/CPredv2_SubBlock_Spec.md docs/spec/block/TAGEv2_SubBlock_Spec.md docs/spec/block/RAS_SubBlock_Spec.md docs/spec/block/IndirectPred_SubBlock_Spec.md docs/spec/block/Fetch_Block_Spec.md docs/spec/block/ICache_Block_Spec.md docs/spec/block/L1DCache_Block_Spec.md docs/spec/block/PL2_Block_Spec.md) || { printf "%s\n" "$ste100_out" | grep -v ": warning:"; exit 1; }
+ste100_out=$(python3 tools/check_ste100.py --dictionary docs/spec/PROJECT_DICTIONARY.md --check-refs docs/spec/block/Frontend_Block_Spec.md docs/spec/block/BACv2_Block_Spec.md docs/spec/block/FTQ_Block_Spec.md docs/spec/block/BPredUnitv2_Block_Spec.md docs/spec/block/BTBv2_SubBlock_Spec.md docs/spec/block/CPredv2_SubBlock_Spec.md docs/spec/block/TAGEv2_SubBlock_Spec.md docs/spec/block/RAS_SubBlock_Spec.md docs/spec/block/IndirectPred_SubBlock_Spec.md docs/spec/block/Fetch_Block_Spec.md docs/spec/block/ICache_Block_Spec.md docs/spec/block/L1DCache_Block_Spec.md docs/spec/block/PL2_Block_Spec.md docs/spec/block/MMU_Block_Spec.md) || { printf "%s\n" "$ste100_out" | grep -v ": warning:"; exit 1; }
 echo "run_gates: record gate + generated lint + ste100 passed"

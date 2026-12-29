@@ -2,7 +2,7 @@
 
 This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, L1DCache and PL2 specs. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
+The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, L1DCache, PL2 and MMU specs. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -447,15 +447,48 @@ The cache set, cache way, tag, synonym, line fill and victim way terms also appl
 | order cut | noun | The boundary between the predecessor and successor operations of a fence. | PL2 §6.3 |
 | return hint | noun | A prediction of the result edge for an identified load. | PL2 §4.2 |
 
-## Prohibited terms
+| coalescing | noun | The join of a duplicate miss to one in-flight walk. | MMU |
+| waiter | noun | One request that waits on one in-flight walk. | MMU |
+| TLB bank | noun | One partition of a TLB array. One bank serves one request in one cycle. | MMU |
+| bank contention | noun | The condition in which two requests name one TLB bank in one cycle. | MMU |
+| identity answer | noun | A translation answer with the virtual address as the physical address. | MMU |
+| superpage | noun | A leaf page larger than the base page. The sizes are 2M and 1G. | MMU |
+| guest stage | noun | One stage of a two-stage translation. | MMU |
+| two-stage | adjective | Describing a translation through both guest stages. | MMU |
+| set-associative | adjective | Describing an array that one index selects and ways compare. | MMU |
+| leaf check | noun | The permission check of a leaf against the access command. | MMU |
+| command union | noun | The access classes of a walker request and each waiter together. | MMU |
+| split release | noun | The per-requester release on a dirty shortage with no delegation. | MMU |
+| invalidation barrier | noun | The per-thread external invalidation sequence with sync completion. | MMU |
+| parked result | noun | One walker completion held until delivery space exists. | MMU |
+| response credit | noun | One reserved response queue slot for one accepted request. | MMU |
 
-A prohibited term names a structure that this set does not have.
-The name may appear only inside a prohibition statement.
-The name must not appear in any other twin text.
-Each entry gives the name and the prohibition home.
+## MMU terms
 
-| Prohibited term | Prohibition home |
-|---|---|
+These terms serve the MMU spec. Each home names the spec that
+owns the mechanism.
+
+| Term | Part of speech | Meaning | Home |
+|---|---|---|---|
+| MMU | noun | The memory management unit. The unit owns translation on both sides. | MMU |
+| instruction TLB | noun | The L1 translation array for fetch addresses. | MMU |
+| data TLB | noun | The L1 translation array for load and store addresses. | MMU |
+| L2 TLB | noun | The shared second-level translation array. The array holds leaf entries only. | MMU |
+| TLB entry | noun | One cached translation with tags, permission, and page size. | MMU |
+| leaf | noun | A page table entry that ends a walk with a translation. | MMU |
+| pointer entry | noun | A walk cache entry that names the next page table. | MMU |
+| walk cache | noun | The cache of pointer entries, one array for each stage and level. | MMU |
+| page walk | noun | The table read sequence that resolves one miss. | MMU |
+| walker | noun | One walk engine slot. One walker serves one miss at a time. | MMU |
+| combined entry | noun | One entry for a two-stage translation, with both identity tags. | MMU |
+| single-stage entry | noun | One entry for a one-stage translation, with no virtual-machine identity. | MMU |
+| tag scope | noun | The set of requests whose tags match one entry. | MMU |
+| last-page entry | noun | The per-lane record of the last answered leaf range. | MMU |
+| allow bit | noun | One pre-decoded permission bit for one class and privilege. | MMU |
+| fence generation | noun | The counter that dates one fence. Queued work carries the counter value. | MMU |
+| epoch kill | noun | The removal of queued work from before a fence or invalidation. | MMU |
+| miss queue | noun | The per-side queue of misses that wait for a walker. | MMU |
+| duplicate miss | noun | A miss with the key of an in-flight walk. The miss joins that walk. | MMU |
 | `UnalignQueue` | Block §0, §1; DTLBProbeCL §0; Parent §1.2b, §5; PSQ §0, §5; RAR §0; StoreUnit §0, §3.6, §5; TestbenchInjection §0; VectorLSQ §0 |
 | `amo_rec` | StoreUnit §3.3 |
 | `preCommitPtr` | Parent §5; PSQ §5; VSQ §5 |
@@ -470,3 +503,19 @@ Each entry gives the name and the prohibition home.
 | `branchPlaceholder` | Frontend §5 |
 | `seqnum` | Frontend §5 |
 | `ftq_branch_taken` | Frontend §5 |
+| `DTLBProbe` | MMU §1, §6 |
+| `UnalignQueue` | Block §0, §1; DTLBProbeCL §0; Parent §1.2b, §5; PSQ §0, §5; RAR §0; StoreUnit §0, §3.6, §5; TestbenchInjection §0; VectorLSQ §0 |
+| `amo_rec` | StoreUnit §3.3 |
+| `preCommitPtr` | Parent §5; PSQ §5; VSQ §5 |
+| `EnsbufferWidth` | VSQ §5 |
+| `uq`, `uq_pending`, `xhold` | StoreUnit §3.6; PSQ §2; Parent §3.4; TestbenchInjection §0 |
+| `LoadQueueUncache` | Block §0 I11, §1 |
+| `C_UNCACHE` | LRQ §0, §5 |
+| `C_DR`, `C_BC`, `C_NK`, `C_WF`, `C_MF` | Block §1; LRQ §5 |
+| `MSHR` | Block §1; LoadUnit §5 |
+| `WPU` | Block §1; LoadUnit §5 |
+| `bacResteer` | Frontend §5 |
+| `branchPlaceholder` | Frontend §5 |
+| `seqnum` | Frontend §5 |
+| `ftq_branch_taken` | Frontend §5 |
+| `DTLBProbe` | MMU §1, §6 |
