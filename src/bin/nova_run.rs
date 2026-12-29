@@ -398,13 +398,15 @@ fn main() -> ExitCode {
                     Ok(res) => {
                         print!("{}", res.report);
                         println!(
-                            "RESULT {}: {:?} (tb={} bpu={} halted={} exit={:?})",
+                            "RESULT {}: {:?} (tb={} bpu={} halted={} exit={:?} cycles={} insts={})",
                             elf.display(),
                             res.verdict,
                             if use_cachehier { "cachehier" } else { "bare_metal" },
                             bpu_mode.as_str(),
                             res.halted,
-                            res.exit_code
+                            res.exit_code,
+                            res.cycles,
+                            res.instructions
                         );
                         match res.verdict {
                             CosimVerdict::Green => 0,

@@ -214,6 +214,10 @@ fn test_nova_sail_cosim_green_store_lanes_and_nop_absorption() {
         assert!(res.halted);
         assert_eq!(res.exit_code, Some(42));
         assert_eq!(res.compared_steps, 6);
+        assert!(res.cycles > 0);
+        assert!(res.instructions > 0);
+        assert_eq!(res.cycles, tb.cycles);
+        assert_eq!(res.instructions, tb.committed_inst_count());
         assert_eq!(res.nop_absorbed, 1);
         assert_eq!(res.lanes_matched, 8);
         assert!(res.mismatches.is_empty(), "unexpected mismatches: {:?}", res.mismatches);
@@ -349,6 +353,8 @@ fn test_nova_sail_cosim_detects_reg_and_store_lane_mismatches() {
         let cfg = SailCosimConfig::from_env_or_default(PathBuf::from("/bin/true"));
         let res = run_cosim_with_sail_events(&mut tb, &cfg, &events);
         assert_eq!(res.verdict, CosimVerdict::Mismatch);
+        assert_eq!(res.cycles, tb.cycles);
+        assert_eq!(res.instructions, tb.committed_inst_count());
         assert!(res.mismatches.iter().any(|m| m.field == "x1"));
         assert!(
             res.mismatches

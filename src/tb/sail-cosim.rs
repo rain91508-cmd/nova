@@ -51,6 +51,7 @@ pub trait CosimTestbench {
     fn sim_tick(&mut self);
     fn exit_addr(&self) -> u64;
     fn max_cycles(&self) -> u64;
+    fn performance_counts(&self) -> (u64, u64);
     fn halted(&self) -> bool;
     fn exit_code(&self) -> Option<u64>;
     fn last_ptw_writes(&self) -> &[(u64, u64)];
@@ -78,6 +79,9 @@ impl<
     }
     fn max_cycles(&self) -> u64 {
         self.cfg.max_cycles
+    }
+    fn performance_counts(&self) -> (u64, u64) {
+        (self.cycles, self.committed_inst_count())
     }
     fn halted(&self) -> bool {
         self.halted
@@ -116,6 +120,9 @@ impl<
     }
     fn max_cycles(&self) -> u64 {
         self.cfg.max_cycles
+    }
+    fn performance_counts(&self) -> (u64, u64) {
+        (self.cycles, self.committed_inst_count())
     }
     fn halted(&self) -> bool {
         self.halted
@@ -900,6 +907,9 @@ impl SailCosimConfig {
 #[derive(Clone, Debug)]
 pub struct SailCosimResult {
     pub verdict: CosimVerdict,
+    /// Actual DUT cycles and committed instructions (same counters as standalone).
+    pub cycles: u64,
+    pub instructions: u64,
     pub events_loaded: usize,
     pub compared_steps: usize,
     pub sail_steps: usize,
@@ -2614,8 +2624,11 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
             );
         }
 
+        let (cycles, instructions) = self.tb.performance_counts();
         SailCosimResult {
             verdict,
+            cycles,
+            instructions,
             events_loaded: self.events_loaded,
             compared_steps: self.compared_steps,
             sail_steps: self.sail_steps,
