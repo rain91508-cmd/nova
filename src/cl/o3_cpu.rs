@@ -1219,7 +1219,7 @@ pub struct O3Cpu<
 > {
     pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>>,
-    pub mmu: CompHandle<MMUCL<16, 16, 16, 16, 4, 2, 8, 16>>,
+    pub mmu: CompHandle<MMUCL<16, 16, 16, 16, 4, 2, 8, 16, 4, 4, 4, 2, 2, 7>>,
     pub l1d: CompHandle<
         L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>,
     >,
@@ -1266,7 +1266,7 @@ impl<
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
-        type MmuT = MMUCL<16, 16, 16, 16, 4, 2, 8, 16>;
+        type MmuT = MMUCL<16, 16, 16, 16, 4, 2, 8, 16, 4, 4, 4, 2, 2, 7>;
         type L1dT =
             L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
         type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;

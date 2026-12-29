@@ -10,7 +10,7 @@ use nova::cl::types::{
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
-type DUT = MMUCL<8, 4, 8, 8, 4, 2, 4, 8>;
+type DUT = MMUCL<8, 4, 8, 8, 4, 2, 4, 8, 4, 2, 4, 2, 2, 7>;
 
 #[cl_component]
 struct DRespSink {

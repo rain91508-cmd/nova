@@ -3,10 +3,14 @@
 //!
 //! Architecture & invariants:
 //! - Unified MMU owning D-side (`translate_req` / `translate_result`) and
-//!   I-side (`itlb_req` / `itlb_resp`) over true-LRU DTLB & ITLB (native
-//!   4K/2M/1G pages, D15 fill-time overlap eviction), walk cache (`MMUTC`),
-//!   and 8-way PLRU shared L2 TLB (2M cap, D18; single-stage / combined /
-//!   G-stage rows).
+//!   I-side (`itlb_req` / `itlb_resp`) over set-associative banked DTLB
+//!   (64/4-way/8-bank default, 7 lanes) and ITLB (16/4-way), each lane
+//!   with a last-page micro-TLB entry, permission allow bits pre-decoded
+//!   at fill, tree-PLRU victims, native 4K/2M/1G pages (large fills
+//!   write one copy per set, fill-time overlap eviction), walk cache
+//!   (`MMUTC`), and a live multi-bank PLRU shared L2 TLB (2M cap;
+//!   single-stage / combined / G-stage rows) probed on each L1 miss at
+//!   `L2_REQ_PER_CYCLE` (1..=7, default 2) before the walker pool.
 //! - Identity fast path (Bare / M-mode with D-side MPRV regime, F5 fetch
 //!   exclusion), hit-time permission & Q3-A A/D checks.
 //! - Multi-walker Sv39 walker pool with work-conserving RR I/D miss
@@ -15,9 +19,10 @@
 //!   drop), Svadu leaf-only A/D CAS (`mmu_pl2_ad_write` /
 //!   `mmu_pl2_ad_resp`) issued only when the port is ready, and
 //!   fence gating with epoch kill plus drain-then-multi-cycle-sweep
-//!   `mmu_fence` (`sfence.vma` / `hfence.vvma` / `hfence.gvma`).
-//!   Two-stage walk, external TLBI, and the banked hit path land in
-//!   later slices (B59-B61); see docs/plans/mmu-b59-b64-implementation.md.
+//!   `mmu_fence` (`sfence.vma` / `hfence.vvma` / `hfence.gvma`), and
+//!   walker completions parked and serialized one per cycle.
+//!   Two-stage walk and external TLBI land in later slices (B59/B60);
+//!   see docs/plans/mmu-b59-b64-implementation.md.
 
 use crate::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
@@ -74,6 +79,10 @@ pub struct TLBEntry {
     pub user: bool,
     pub pbmt: u8,
     pub combined: bool,
+    /// Permission allow bits pre-decoded at fill (spec section 4.3):
+    /// one bit per access class, privilege, SUM and MXR selection.
+    /// The hit path selects one bit; it runs no permission tree.
+    pub allow: u16,
 }
 
 pub const TLB_ENTRY_EMPTY: TLBEntry = TLBEntry {
@@ -90,6 +99,29 @@ pub const TLB_ENTRY_EMPTY: TLBEntry = TLBEntry {
     user: false,
     pbmt: 0,
     combined: false,
+    allow: 0,
+};
+
+/// Last-page micro-TLB entry (spec section 4.4): one per data lane
+/// and one for the instruction lane. Holds the leaf entry copy plus
+/// the root context it was filled under; a context change misses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LastPageEntry {
+    pub valid: bool,
+    pub entry: TLBEntry,
+    pub satp: u64,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub two_stage: bool,
+}
+
+pub const LAST_PAGE_EMPTY: LastPageEntry = LastPageEntry {
+    valid: false,
+    entry: TLB_ENTRY_EMPTY,
+    satp: 0,
+    vsatp: 0,
+    hgatp: 0,
+    two_stage: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -148,6 +180,7 @@ pub struct WalkState {
     pub two_stage: bool,
     pub vsatp: u64,
     pub hgatp: u64,
+    pub lane: u8,
 }
 
 pub const WALK_STATE_EMPTY: WalkState = WalkState {
@@ -182,6 +215,7 @@ pub const WALK_STATE_EMPTY: WalkState = WalkState {
     two_stage: false,
     vsatp: 0,
     hgatp: 0,
+    lane: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -191,6 +225,10 @@ pub struct QueuedMiss {
     pub ireq: ITLBReq,
     pub gen: u64,
     pub joined: bool,
+    /// Data lane of origin (last-page update on success).
+    pub lane: u8,
+    /// L2 TLB probe done; the miss may grant a walker.
+    pub l2_done: bool,
 }
 
 pub const QUEUED_MISS_EMPTY: QueuedMiss = QueuedMiss {
@@ -199,6 +237,8 @@ pub const QUEUED_MISS_EMPTY: QueuedMiss = QueuedMiss {
     ireq: ITLB_REQ_EMPTY,
     gen: 0,
     joined: false,
+    lane: 0,
+    l2_done: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -211,13 +251,14 @@ struct MMUStepDelta<
     const NUM_WALKERS: usize,
     const MISSQ_SZ: usize,
     const RESP_Q_SZ: usize,
+    const DTLB_PORTS: usize,
 > {
     dtlb: [TLBEntry; DTLB_SZ],
-    dtlb_rec: [u64; DTLB_SZ],
-    dtlb_clk: u64,
+    dtlb_plru: [u8; DTLB_SZ],
     itlb: [TLBEntry; ITLB_SZ],
-    itlb_rec: [u64; ITLB_SZ],
-    itlb_clk: u64,
+    itlb_plru: [u8; ITLB_SZ],
+    last_d: [LastPageEntry; DTLB_PORTS],
+    last_i: LastPageEntry,
     mmutc: [MMUTCEntry; MMUTC_SZ],
     mmutc_rec: [u64; MMUTC_SZ],
     mmutc_clk: u64,
@@ -234,6 +275,8 @@ struct MMUStepDelta<
     l2_a: [[bool; L2_WAYS]; L2_SETS],
     l2_d: [[bool; L2_WAYS]; L2_SETS],
     l2_kind: [[u8; L2_WAYS]; L2_SETS],
+    l2_allow: [[u16; L2_WAYS]; L2_SETS],
+    l2_plru: [u8; L2_SETS],
     walkers: [WalkState; NUM_WALKERS],
     mq_d: [QueuedMiss; MISSQ_SZ],
     mq_d_head: usize,
@@ -258,9 +301,10 @@ struct MMUStepDelta<
     fence_scope: MMUFenceScope,
     fence_phase: u8,
     fence_idx: usize,
-    d_hold_valid: bool,
-    d_hold_req: TranslateReq,
-    d_hold_gen: u64,
+    d_hold_req: [TranslateReq; DTLB_PORTS],
+    d_hold_gen: [u64; DTLB_PORTS],
+    d_hold_lane: [u8; DTLB_PORTS],
+    d_hold_cnt: usize,
     i_hold_valid: bool,
     i_hold_req: ITLBReq,
     i_hold_gen: u64,
@@ -472,23 +516,166 @@ pub mod pure {
         }
     }
 
-    pub fn lru_victim<const N: usize>(entries: &[TLBEntry; N], rec: &[u64; N]) -> usize {
-        let mut i = 0;
-        while i < N {
-            if !entries[i].valid {
-                return i;
+    /// Permission pre-decode at fill (spec section 4.3). Bit layout:
+    /// load [priv 0/1][sum][mxr] at bits 0..8, store [priv][sum] at
+    /// bits 8..12, fetch [priv] at bits 12..14. Each bit is the old
+    /// permission tree evaluated for that selection, so the hit path
+    /// is one mux and equivalence holds by construction.
+    pub fn allow_bits(perm: u8, user: bool) -> u16 {
+        let mut allow = 0u16;
+        let mut priv_ = 0u8;
+        while priv_ < 2 {
+            let mut sum = 0u8;
+            while sum < 2 {
+                let mut mxr = 0u8;
+                while mxr < 2 {
+                    if d_perm_ok(perm, user, priv_, sum != 0, mxr != 0, 0) {
+                        allow |= 1u16 << (priv_ * 4 + sum * 2 + mxr);
+                    }
+                    mxr += 1;
+                }
+                if d_perm_ok(perm, user, priv_, sum != 0, false, MMU_CMD_ST) {
+                    allow |= 1u16 << (8 + priv_ * 2 + sum);
+                }
+                sum += 1;
             }
-            i += 1;
-        }
-        let mut best = 0usize;
-        let mut j = 1;
-        while j < N {
-            if rec[j] < rec[best] {
-                best = j;
+            if i_perm_ok(perm, user, priv_) {
+                allow |= 1u16 << (12 + priv_);
             }
-            j += 1;
+            priv_ += 1;
         }
-        best
+        allow
+    }
+
+    /// One-mux allow selection on the hit path. `eff_priv` is 0 or 1
+    /// here; machine privilege identity-translates before any probe.
+    pub fn d_allow_ok(allow: u16, eff_priv: u8, sum: bool, mxr: bool, cmd: u8) -> bool {
+        let priv_ = if eff_priv == 0 { 0u16 } else { 1u16 };
+        let bit = if is_store_class(cmd) {
+            8 + priv_ * 2 + sum as u16
+        } else {
+            priv_ * 4 + (sum as u16) * 2 + mxr as u16
+        };
+        (allow >> bit) & 1 != 0
+    }
+
+    pub fn i_allow_ok(allow: u16, cur_priv: u8) -> bool {
+        let priv_ = if cur_priv == 0 { 0u16 } else { 1u16 };
+        (allow >> (12 + priv_)) & 1 != 0
+    }
+
+    /// Set index from the virtual page number low bits (section 4.3).
+    /// Set count is a power of two by construction refusal.
+    pub fn set_index(vaddr: u64, sets: usize) -> usize {
+        (vaddr.wrapping_shr(12) as usize) & (sets - 1)
+    }
+
+    /// Entry match: tag size-masked, global/ASID, combined/VMID.
+    /// Tag, identity and allow-bit inputs compare in parallel; only
+    /// hit select and the physical address mux serialize after.
+    pub fn entry_matches(e: &TLBEntry, vaddr: u64, asid: u16, vmid: u16) -> bool {
+        if !e.valid || !(e.global || e.asid == asid) {
+            return false;
+        }
+        if is_combined(e.combined, e.vmid) && e.vmid != vmid {
+            return false;
+        }
+        let sh = size_shift(e.size).wrapping_sub(12);
+        let mask = if sh > 0 {
+            !((1u64.wrapping_shl(sh)).wrapping_sub(1))
+        } else {
+            !0u64
+        };
+        (vaddr.wrapping_shr(12) & mask) == (e.vtag & mask)
+    }
+
+    /// Tree-PLRU victim way in one set (section 4.12): an invalid
+    /// way first, else the tree bits walk. No timestamp array and
+    /// no wide minimum tree stand on the fill path; the victim is
+    /// precomputed by the tree state. Ways are 2, 4 or 8; tree bit
+    /// layout is heap order (bit 0 root, then each level).
+    pub fn plru_victim<const N: usize>(
+        entries: &[TLBEntry; N],
+        base: usize,
+        ways: usize,
+        tree: u8,
+    ) -> usize {
+        let mut w = 0;
+        while w < ways {
+            if !entries[base + w].valid {
+                return w;
+            }
+            w += 1;
+        }
+        let mut node = 0usize;
+        let mut lo = 0usize;
+        let mut span = ways;
+        while span > 1 {
+            span /= 2;
+            if (tree >> node) & 1 != 0 {
+                lo += span;
+                node = node * 2 + 2;
+            } else {
+                node = node * 2 + 1;
+            }
+        }
+        lo
+    }
+
+    /// Tree-PLRU touch: point every node on the way path away from
+    /// the accessed way.
+    pub fn plru_touch(ways: usize, tree: u8, way: usize) -> u8 {
+        let mut t = tree;
+        let mut node = 0usize;
+        let mut lo = 0usize;
+        let mut span = ways;
+        while span > 1 {
+            span /= 2;
+            if way < lo + span {
+                t |= 1u8 << node;
+                node = node * 2 + 1;
+            } else {
+                t &= !(1u8 << node);
+                lo += span;
+                node = node * 2 + 2;
+            }
+        }
+        t
+    }
+
+    /// Fill one L1 array (section 4.3/4.12): a 4K fill writes its
+    /// set; a large-page fill writes one copy in each set. Overlap
+    /// eviction precedes the write in each set. Returns nothing;
+    /// the caller invalidates covered last-page entries.
+    pub fn l1_fill<const N: usize>(
+        entries: &mut [TLBEntry; N],
+        plru: &[u8; N],
+        ways: usize,
+        entry: &TLBEntry,
+    ) -> [u8; N] {
+        let mut next_plru = *plru;
+        let sets = N / ways;
+        let home = (entry.vtag as usize) & (sets - 1);
+        let mut s = 0;
+        while s < sets {
+            if entry.size == PAGE_4K && s != home {
+                s += 1;
+                continue;
+            }
+            let base = s * ways;
+            let mut w = 0;
+            while w < ways {
+                if entries[base + w].valid && scope_overlap(&entries[base + w], entry) {
+                    entries[base + w].valid = false;
+                }
+                w += 1;
+            }
+            let vic = plru_victim(entries, base, ways, next_plru[s]);
+            entries[base + vic] = *entry;
+            next_plru[s] = plru_touch(ways, next_plru[s], vic);
+            s += 1;
+        }
+        next_plru
     }
 
     pub fn sv39_parse_pte(
@@ -681,20 +868,29 @@ pub struct MMUCL<
     const NUM_WALKERS: usize = 4,
     const MISSQ_SZ: usize = 8,
     const RESP_Q_SZ: usize = 16,
+    const DTLB_WAYS: usize = 4,
+    const DTLB_BANKS: usize = 8,
+    const ITLB_WAYS: usize = 4,
+    const L2_BANKS: usize = 2,
+    const L2_REQ_PER_CYCLE: usize = 2,
+    const DTLB_PORTS: usize = 7,
 > {
     #[state(default = [TLB_ENTRY_EMPTY; DTLB_SZ])]
     pub state_dtlb: [TLBEntry; DTLB_SZ],
+    /// Tree-PLRU bits per DTLB set (indexed by set).
     #[state(default = [0; DTLB_SZ])]
-    pub state_dtlb_recency: [u64; DTLB_SZ],
-    #[state(default = 0)]
-    pub state_dtlb_clock: u64,
+    pub state_dtlb_plru: [u8; DTLB_SZ],
 
     #[state(default = [TLB_ENTRY_EMPTY; ITLB_SZ])]
     pub state_itlb: [TLBEntry; ITLB_SZ],
     #[state(default = [0; ITLB_SZ])]
-    pub state_itlb_recency: [u64; ITLB_SZ],
-    #[state(default = 0)]
-    pub state_itlb_clock: u64,
+    pub state_itlb_plru: [u8; ITLB_SZ],
+
+    /// Last-page micro-TLB, one entry per data lane (section 4.4).
+    #[state(default = [LAST_PAGE_EMPTY; DTLB_PORTS])]
+    pub state_last_d: [LastPageEntry; DTLB_PORTS],
+    #[state(default = LAST_PAGE_EMPTY)]
+    pub state_last_i: LastPageEntry,
 
     #[state(default = [MMUTC_ENTRY_EMPTY; MMUTC_SZ])]
     pub state_mmutc: [MMUTCEntry; MMUTC_SZ],
@@ -729,6 +925,11 @@ pub struct MMUCL<
     pub state_l2_d: [[bool; L2_WAYS]; L2_SETS],
     #[state(default = [[0; L2_WAYS]; L2_SETS])]
     pub state_l2_kind: [[u8; L2_WAYS]; L2_SETS],
+    #[state(default = [[0; L2_WAYS]; L2_SETS])]
+    pub state_l2_allow: [[u16; L2_WAYS]; L2_SETS],
+    /// Tree-PLRU bits per L2 set.
+    #[state(default = [0; L2_SETS])]
+    pub state_l2_plru: [u8; L2_SETS],
 
     #[state(default = [WALK_STATE_EMPTY; NUM_WALKERS])]
     pub state_walkers: [WalkState; NUM_WALKERS],
@@ -783,12 +984,16 @@ pub struct MMUCL<
     pub state_fence_phase: u8,
     #[state(default = 0)]
     pub state_fence_idx: usize,
-    #[state(default = false)]
-    pub state_d_hold_valid: bool,
-    #[state(default = TRANSLATE_REQ_EMPTY)]
-    pub state_d_hold_req: TranslateReq,
+    /// Held data requests: bank-conflict losers and backpressured
+    /// lanes, oldest first, retry each cycle. Never dropped.
+    #[state(default = [TRANSLATE_REQ_EMPTY; DTLB_PORTS])]
+    pub state_d_hold_req: [TranslateReq; DTLB_PORTS],
+    #[state(default = [0; DTLB_PORTS])]
+    pub state_d_hold_gen: [u64; DTLB_PORTS],
+    #[state(default = [0; DTLB_PORTS])]
+    pub state_d_hold_lane: [u8; DTLB_PORTS],
     #[state(default = 0)]
-    pub state_d_hold_gen: u64,
+    pub state_d_hold_count: usize,
     #[state(default = false)]
     pub state_i_hold_valid: bool,
     #[state(default = ITLB_REQ_EMPTY)]
@@ -805,7 +1010,7 @@ pub struct MMUCL<
     pub state_ad_hold_count: usize,
 
     #[pending(vis = bypass)]
-    pending_dreq: Pending<(TranslateReq, u64)>,
+    pending_dreq: PendingBatch<(TranslateReq, u64), DTLB_PORTS>,
     #[pending(vis = bypass)]
     pending_ireq: Pending<(ITLBReq, u64)>,
     #[pending(vis = bypass)]
@@ -816,7 +1021,7 @@ pub struct MMUCL<
     pending_ad_resps: PendingBatch<MMUADResp, NUM_WALKERS>,
 
     #[pending]
-    next_d_pop: Pending<bool>,
+    next_d_pop: Pending<usize>,
     #[pending]
     next_i_pop: Pending<bool>,
     #[pending]
@@ -830,6 +1035,7 @@ pub struct MMUCL<
             NUM_WALKERS,
             MISSQ_SZ,
             RESP_Q_SZ,
+            DTLB_PORTS,
         >,
     >,
 
@@ -852,11 +1058,46 @@ impl<
         const NUM_WALKERS: usize,
         const MISSQ_SZ: usize,
         const RESP_Q_SZ: usize,
-    > MMUCL<DTLB_SZ, ITLB_SZ, MMUTC_SZ, L2_SETS, L2_WAYS, NUM_WALKERS, MISSQ_SZ, RESP_Q_SZ>
+        const DTLB_WAYS: usize,
+        const DTLB_BANKS: usize,
+        const ITLB_WAYS: usize,
+        const L2_BANKS: usize,
+        const L2_REQ_PER_CYCLE: usize,
+        const DTLB_PORTS: usize,
+    >
+    MMUCL<
+        DTLB_SZ,
+        ITLB_SZ,
+        MMUTC_SZ,
+        L2_SETS,
+        L2_WAYS,
+        NUM_WALKERS,
+        MISSQ_SZ,
+        RESP_Q_SZ,
+        DTLB_WAYS,
+        DTLB_BANKS,
+        ITLB_WAYS,
+        L2_BANKS,
+        L2_REQ_PER_CYCLE,
+        DTLB_PORTS,
+    >
 {
     pub fn construct() -> Self {
-        assert!(L2_SETS.is_power_of_two() && (L2_WAYS == 2 || L2_WAYS == 4 || L2_WAYS == 8));
-        assert!(NUM_WALKERS >= 1 && MISSQ_SZ >= 1 && RESP_Q_SZ >= 4);
+        // Spec section 2 construction refusals for the S2 geometry.
+        assert!(DTLB_WAYS == 2 || DTLB_WAYS == 4 || DTLB_WAYS == 8);
+        assert!(ITLB_WAYS == 2 || ITLB_WAYS == 4 || ITLB_WAYS == 8);
+        assert!(L2_WAYS == 2 || L2_WAYS == 4 || L2_WAYS == 8);
+        assert!(DTLB_SZ % DTLB_WAYS == 0 && ITLB_SZ % ITLB_WAYS == 0);
+        let d_sets = DTLB_SZ / DTLB_WAYS;
+        let i_sets = ITLB_SZ / ITLB_WAYS;
+        assert!(d_sets.is_power_of_two() && i_sets.is_power_of_two());
+        assert!(L2_SETS.is_power_of_two());
+        assert!(DTLB_BANKS.is_power_of_two() && DTLB_BANKS >= 1 && DTLB_BANKS <= d_sets);
+        assert!(L2_BANKS.is_power_of_two() && L2_BANKS >= 1 && L2_BANKS <= L2_SETS);
+        assert!((1..=7).contains(&L2_REQ_PER_CYCLE), "L2ReqPerCycle 1..=7");
+        assert!((1..=8).contains(&NUM_WALKERS), "NumWalkers 1..=8");
+        assert!(DTLB_PORTS >= 1 && DTLB_PORTS <= 16 && MISSQ_SZ >= 1 && RESP_Q_SZ >= 4);
+        assert!(DTLB_BANKS <= 64 && L2_BANKS <= 64);
         Self::cl_new()
     }
 }
@@ -871,9 +1112,37 @@ impl<
         const NUM_WALKERS: usize,
         const MISSQ_SZ: usize,
         const RESP_Q_SZ: usize,
-    > MMUCL<DTLB_SZ, ITLB_SZ, MMUTC_SZ, L2_SETS, L2_WAYS, NUM_WALKERS, MISSQ_SZ, RESP_Q_SZ>
+        const DTLB_WAYS: usize,
+        const DTLB_BANKS: usize,
+        const ITLB_WAYS: usize,
+        const L2_BANKS: usize,
+        const L2_REQ_PER_CYCLE: usize,
+        const DTLB_PORTS: usize,
+    >
+    MMUCL<
+        DTLB_SZ,
+        ITLB_SZ,
+        MMUTC_SZ,
+        L2_SETS,
+        L2_WAYS,
+        NUM_WALKERS,
+        MISSQ_SZ,
+        RESP_Q_SZ,
+        DTLB_WAYS,
+        DTLB_BANKS,
+        ITLB_WAYS,
+        L2_BANKS,
+        L2_REQ_PER_CYCLE,
+        DTLB_PORTS,
+    >
 {
-    #[callee(rdy = !self.pending_dreq.valid() && !self.state_d_hold_valid, vis = bypass)]
+    /// Data lanes: up to `DTLB_PORTS` requests present in one cycle
+    /// (spec sections 3.1/4.3). Held lanes keep their slots, so a
+    /// full hold queue backpressures new presentation.
+    #[callee(
+        rdy = self.pending_dreq.len() + self.state_d_hold_count < DTLB_PORTS,
+        vis = bypass
+    )]
     pub fn translate_req(&mut self, req: TranslateReq) {
         // Producer contract (spec section 3.1): a translated request
         // presents a canonical virtual address.
@@ -891,7 +1160,7 @@ impl<
         // pending slot here would close a combinational cycle
         // through the fence producer. A translated request in the
         // fence presentation cycle is pre-fence and epoch-kills.
-        self.pending_dreq.set((req, self.state_fence_gen));
+        self.pending_dreq.push((req, self.state_fence_gen));
     }
 
     #[callee(rdy = !self.pending_ireq.valid() && !self.state_i_hold_valid, vis = bypass)]
@@ -928,15 +1197,26 @@ impl<
     /// form no combinational loop.
     #[once]
     pub fn up_send(&mut self) {
-        if self.state_d_resp_count > 0
-            && self.translate_result.rdy()
-            && !(self.state_fence_active
-                && self.state_d_resp_gen[self.state_d_resp_head] < self.state_fence_gen
-                && !self.state_d_resp_ident[self.state_d_resp_head])
-        {
-            self.translate_result
-                .call(self.state_d_resp[self.state_d_resp_head]);
-            self.next_d_pop.set(true);
+        // Hit bandwidth matches the lane count: up to DTLB_PORTS
+        // responses send in one cycle, oldest first. The fence gate
+        // stops the drain at the first gated answer.
+        let mut sent = 0usize;
+        while sent < DTLB_PORTS && sent < self.state_d_resp_count {
+            let idx = self.state_d_resp_head.wrapping_add(sent) % RESP_Q_SZ;
+            if self.state_fence_active
+                && self.state_d_resp_gen[idx] < self.state_fence_gen
+                && !self.state_d_resp_ident[idx]
+            {
+                break;
+            }
+            if !self.translate_result.rdy() {
+                break;
+            }
+            self.translate_result.call(self.state_d_resp[idx]);
+            sent += 1;
+        }
+        if sent > 0 {
+            self.next_d_pop.set(sent);
         }
         if self.state_i_resp_count > 0
             && self.itlb_resp.rdy()
@@ -958,11 +1238,11 @@ impl<
         let mut i_cnt = self.state_i_resp_count;
 
         let mut dtlb = self.state_dtlb;
-        let mut dtlb_rec = self.state_dtlb_recency;
-        let mut dtlb_clk = self.state_dtlb_clock;
+        let mut dtlb_plru = self.state_dtlb_plru;
         let mut itlb = self.state_itlb;
-        let mut itlb_rec = self.state_itlb_recency;
-        let mut itlb_clk = self.state_itlb_clock;
+        let mut itlb_plru = self.state_itlb_plru;
+        let mut last_d = self.state_last_d;
+        let mut last_i = self.state_last_i;
         let mut mmutc = self.state_mmutc;
         let mut mmutc_rec = self.state_mmutc_recency;
         let mut mmutc_clk = self.state_mmutc_clock;
@@ -979,6 +1259,8 @@ impl<
         let mut l2_a = self.state_l2_a;
         let mut l2_d = self.state_l2_d;
         let mut l2_kind = self.state_l2_kind;
+        let mut l2_allow = self.state_l2_allow;
+        let mut l2_plru = self.state_l2_plru;
         let mut walkers = self.state_walkers;
         let mut mq_d = self.state_missq_d;
         let mq_d_head = self.state_missq_d_head;
@@ -997,9 +1279,10 @@ impl<
         let mut i_resp_ident = self.state_i_resp_ident;
         let mut i_resp_tail = i_head.wrapping_add(i_cnt) % RESP_Q_SZ;
 
-        let mut d_hold_valid = self.state_d_hold_valid;
         let mut d_hold_req = self.state_d_hold_req;
         let mut d_hold_gen = self.state_d_hold_gen;
+        let mut d_hold_lane = self.state_d_hold_lane;
+        let mut d_hold_cnt = self.state_d_hold_count;
         let mut i_hold_valid = self.state_i_hold_valid;
         let mut i_hold_req = self.state_i_hold_req;
         let mut i_hold_gen = self.state_i_hold_gen;
@@ -1019,26 +1302,49 @@ impl<
             self.state_fence_gen
         };
 
-        // 1. D-side intake. A request that cannot be stored (full
-        // response queue or miss queue, fence gate) holds in the
-        // one-entry skid register; it never drops.
-        let mut d_src_valid = false;
-        let mut d_from_hold = false;
-        let mut d_req = TRANSLATE_REQ_EMPTY;
-        let mut d_gen = 0u64;
-        if d_hold_valid {
-            d_src_valid = true;
-            d_from_hold = true;
-            d_req = d_hold_req;
-            d_gen = d_hold_gen;
-        } else if self.pending_dreq.valid() {
-            let (r, g) = self.pending_dreq.peek();
-            d_src_valid = true;
-            d_req = r;
-            d_gen = g;
+        // 1. D-side intake: up to DTLB_PORTS lanes in one cycle.
+        // Held lanes (bank-conflict losers, backpressured requests)
+        // retry first, oldest first; new lanes take free lane slots.
+        // A last-page hit uses no bank. Two lanes naming one bank:
+        // the oldest wins, the other queues and retries next cycle.
+        // No lane request drops.
+        let d_sets = DTLB_SZ / DTLB_WAYS;
+        let mut src_req = [TRANSLATE_REQ_EMPTY; 16];
+        let mut src_gen = [0u64; 16];
+        let mut src_lane = [0u8; 16];
+        let mut src_cnt = 0usize;
+        let mut lane_used = 0u32;
+        let mut hi = 0;
+        while hi < d_hold_cnt {
+            src_req[src_cnt] = d_hold_req[hi];
+            src_gen[src_cnt] = d_hold_gen[hi];
+            src_lane[src_cnt] = d_hold_lane[hi];
+            lane_used |= 1u32 << d_hold_lane[hi];
+            src_cnt += 1;
+            hi += 1;
         }
-        if d_src_valid {
-            let req = d_req;
+        for (r, g) in self.pending_dreq.drain() {
+            let mut lane = 0u8;
+            while lane_used & (1u32 << lane) != 0 {
+                lane += 1;
+            }
+            lane_used |= 1u32 << lane;
+            src_req[src_cnt] = r;
+            src_gen[src_cnt] = g;
+            src_lane[src_cnt] = lane;
+            src_cnt += 1;
+        }
+        let mut next_hold_req = [TRANSLATE_REQ_EMPTY; DTLB_PORTS];
+        let mut next_hold_gen = [0u64; DTLB_PORTS];
+        let mut next_hold_lane = [0u8; DTLB_PORTS];
+        let mut next_hold_cnt = 0usize;
+        let mut bank_used = 0u64;
+        let mut si = 0;
+        while si < src_cnt {
+            let req = src_req[si];
+            let d_gen = src_gen[si];
+            let lane = src_lane[si] as usize;
+            si += 1;
             let satp_mode = req.satp.wrapping_shr(60) & 0xF;
             let forced = req.v || req.force_virt;
             let vs_active = ((req.vsatp.wrapping_shr(60) & 0xF) == 8)
@@ -1057,14 +1363,17 @@ impl<
             };
             let is_store = pure::is_store_class(req.cmd);
 
-            // Outcome: 0 hold, 1 epoch-kill, 2 identity/fault/hit
-            // response, 3 miss (normal or coalesced).
+            // Outcome: 0 hold, 1 epoch-kill, 2 response, 3 miss.
             let mut outcome = 0u8;
             let mut resp = TRANSLATE_RESULT_EMPTY;
             let mut resp_ident = false;
-            let mut hit_idx = 0usize;
-            let mut hit_found = false;
             let mut joined = false;
+            // Deferred state updates, applied only on enqueue.
+            let mut touch_set = 0usize;
+            let mut touch_way = 0usize;
+            let mut do_touch = false;
+            let mut micro_update = LAST_PAGE_EMPTY;
+            let mut do_micro = false;
             if fence_block && !identity {
                 outcome = if d_gen < eff_gen { 1 } else { 0 };
             } else if identity {
@@ -1078,35 +1387,20 @@ impl<
                 resp_ident = true;
                 outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
             } else {
-                let vpn = req.vaddr.wrapping_shr(12);
-                let mut k = 0;
-                while k < DTLB_SZ {
-                    let e = dtlb[k];
-                    if e.valid
-                        && (e.global || e.asid == asid)
-                        && (!pure::is_combined(e.combined, e.vmid) || e.vmid == vmid)
-                    {
-                        let sh = pure::size_shift(e.size).wrapping_sub(12);
-                        let mask = if sh > 0 {
-                            !((1u64.wrapping_shl(sh)).wrapping_sub(1))
-                        } else {
-                            !0u64
-                        };
-                        if (vpn & mask) == (e.vtag & mask) {
-                            hit_found = true;
-                            hit_idx = k;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                let mut need_walk = !hit_found;
-                if hit_found {
-                    let e = dtlb[hit_idx];
-                    if !pure::d_perm_ok(e.perm, e.user, eff_priv, req.sum, req.mxr, req.cmd) {
+                // Last-page fast path: one compare, no bank.
+                let lp = last_d[lane];
+                let micro_hit = lp.valid
+                    && lp.satp == req.satp
+                    && lp.vsatp == req.vsatp
+                    && lp.hgatp == req.hgatp
+                    && lp.two_stage == two_stage
+                    && pure::entry_matches(&lp.entry, req.vaddr, asid, vmid);
+                let mut need_walk = false;
+                if micro_hit {
+                    let e = lp.entry;
+                    if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
                         resp = pure::d_fault(&req, pcode, 0, 0);
                         outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
-                        need_walk = false;
                     } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
                         need_walk = true;
                     } else {
@@ -1124,9 +1418,76 @@ impl<
                             resp.memory_type = pure::classify_pbmt(e.pbmt);
                             resp.epoch = req.epoch;
                             resp.tlb_hint = req.tlb_hint;
+                            micro_update = lp;
+                            do_micro = true;
                         }
                         outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
-                        need_walk = false;
+                    }
+                } else {
+                    // Banked set-associative probe: ways of one set,
+                    // tag/identity/allow inputs in parallel.
+                    let set = pure::set_index(req.vaddr, d_sets);
+                    let bank = set % DTLB_BANKS;
+                    if bank_used & (1u64 << bank) != 0 {
+                        outcome = 0; // bank conflict: queue and retry
+                    } else {
+                        bank_used |= 1u64 << bank;
+                        let base = set * DTLB_WAYS;
+                        let mut hit_way = 0usize;
+                        let mut hit_found = false;
+                        let mut w = 0;
+                        while w < DTLB_WAYS {
+                            if pure::entry_matches(&dtlb[base + w], req.vaddr, asid, vmid) {
+                                hit_found = true;
+                                hit_way = w;
+                                break;
+                            }
+                            w += 1;
+                        }
+                        if !hit_found {
+                            need_walk = true;
+                        } else {
+                            let e = dtlb[base + hit_way];
+                            if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
+                                resp = pure::d_fault(&req, pcode, 0, 0);
+                                outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
+                            } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
+                                need_walk = true;
+                            } else {
+                                let pa = pure::l1_hit_paddr(&e, req.vaddr);
+                                if self.pma_check_en
+                                    && !pure::pma_allows(pa, req.size as u64, false, is_store)
+                                {
+                                    resp = pure::d_fault(
+                                        &req,
+                                        pure::access_fault_code(false, req.cmd),
+                                        0,
+                                        0,
+                                    );
+                                } else {
+                                    resp = TRANSLATE_RESULT_EMPTY;
+                                    resp.tag = req.tag;
+                                    resp.paddr = pa;
+                                    resp.l1_hit = true;
+                                    resp.memory_type = pure::classify_pbmt(e.pbmt);
+                                    resp.epoch = req.epoch;
+                                    resp.tlb_hint = req.tlb_hint;
+                                    touch_set = set;
+                                    touch_way = hit_way;
+                                    do_touch = true;
+                                    micro_update = LastPageEntry {
+                                        valid: true,
+                                        entry: e,
+                                        satp: req.satp,
+                                        vsatp: req.vsatp,
+                                        hgatp: req.hgatp,
+                                        two_stage,
+                                    };
+                                    do_micro = true;
+                                }
+                                outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
+                            }
+                        }
                     }
                 }
                 if need_walk {
@@ -1161,43 +1522,46 @@ impl<
             }
 
             if outcome == 0 {
-                if !d_from_hold {
-                    let _ = self.pending_dreq.try_consume();
-                    d_hold_valid = true;
-                    d_hold_req = req;
-                    d_hold_gen = d_gen;
+                assert!(next_hold_cnt < DTLB_PORTS, "MMU D hold queue overflow");
+                next_hold_req[next_hold_cnt] = req;
+                next_hold_gen[next_hold_cnt] = d_gen;
+                next_hold_lane[next_hold_cnt] = lane as u8;
+                next_hold_cnt += 1;
+            } else if outcome == 2 {
+                d_resp_q[d_resp_tail] = resp;
+                d_resp_gen[d_resp_tail] = d_gen;
+                d_resp_ident[d_resp_tail] = resp_ident;
+                d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                d_cnt = d_cnt.wrapping_add(1);
+                if do_touch {
+                    dtlb_plru[touch_set] =
+                        pure::plru_touch(DTLB_WAYS, dtlb_plru[touch_set], touch_way);
                 }
-            } else {
-                if d_from_hold {
-                    d_hold_valid = false;
-                } else {
-                    let _ = self.pending_dreq.try_consume();
+                if do_micro {
+                    last_d[lane] = micro_update;
                 }
-                if outcome == 2 {
-                    d_resp_q[d_resp_tail] = resp;
-                    d_resp_gen[d_resp_tail] = d_gen;
-                    d_resp_ident[d_resp_tail] = resp_ident;
-                    d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
-                    d_cnt = d_cnt.wrapping_add(1);
-                    if hit_found && resp.l1_hit {
-                        dtlb_clk = dtlb_clk.wrapping_add(1);
-                        dtlb_rec[hit_idx] = dtlb_clk;
-                    }
-                } else if outcome == 3 {
-                    let tail = mq_d_head.wrapping_add(mq_d_cnt) % MISSQ_SZ;
-                    mq_d[tail] = QueuedMiss {
-                        is_i: false,
-                        dreq: req,
-                        ireq: ITLB_REQ_EMPTY,
-                        gen: d_gen,
-                        joined,
-                    };
-                    mq_d_cnt = mq_d_cnt.wrapping_add(1);
-                }
+            } else if outcome == 3 {
+                let tail = mq_d_head.wrapping_add(mq_d_cnt) % MISSQ_SZ;
+                mq_d[tail] = QueuedMiss {
+                    is_i: false,
+                    dreq: req,
+                    ireq: ITLB_REQ_EMPTY,
+                    gen: d_gen,
+                    joined,
+                    lane: lane as u8,
+                    l2_done: false,
+                };
+                mq_d_cnt = mq_d_cnt.wrapping_add(1);
             }
+            // Outcome 1: epoch-killed, answers nobody.
         }
+        d_hold_req = next_hold_req;
+        d_hold_gen = next_hold_gen;
+        d_hold_lane = next_hold_lane;
+        d_hold_cnt = next_hold_cnt;
 
-        // 2. I-side intake, same hold and epoch rules.
+        // 2. I-side intake: one lane, last-page entry plus banked
+        // set-associative array, same hold and epoch rules.
         let mut i_src_valid = false;
         let mut i_from_hold = false;
         let mut i_req = ITLB_REQ_EMPTY;
@@ -1234,9 +1598,12 @@ impl<
             let mut outcome = 0u8;
             let mut resp = ITLB_RESP_EMPTY;
             let mut resp_ident = false;
-            let mut hit_idx = 0usize;
-            let mut hit_found = false;
             let mut joined = false;
+            let mut touch_set = 0usize;
+            let mut touch_way = 0usize;
+            let mut do_touch = false;
+            let mut micro_update = LAST_PAGE_EMPTY;
+            let mut do_micro = false;
             if fence_block && !identity {
                 outcome = if i_gen < eff_gen { 1 } else { 0 };
             } else if identity {
@@ -1248,32 +1615,39 @@ impl<
                 resp_ident = true;
                 outcome = if i_cnt < RESP_Q_SZ { 2 } else { 0 };
             } else {
-                let vpn = req.vaddr.wrapping_shr(12);
-                let mut k = 0;
-                while k < ITLB_SZ {
-                    let e = itlb[k];
-                    if e.valid
-                        && (e.global || e.asid == asid)
-                        && (!pure::is_combined(e.combined, e.vmid) || e.vmid == vmid)
-                    {
-                        let sh = pure::size_shift(e.size).wrapping_sub(12);
-                        let mask = if sh > 0 {
-                            !((1u64.wrapping_shl(sh)).wrapping_sub(1))
-                        } else {
-                            !0u64
-                        };
-                        if (vpn & mask) == (e.vtag & mask) {
-                            hit_found = true;
-                            hit_idx = k;
+                let lp = last_i;
+                let micro_hit = lp.valid
+                    && lp.satp == req.satp
+                    && lp.vsatp == req.vsatp
+                    && lp.hgatp == req.hgatp
+                    && lp.two_stage == two_stage
+                    && pure::entry_matches(&lp.entry, req.vaddr, asid, vmid);
+                // Resolve a matched entry (micro or array) the same way.
+                let mut matched = TLB_ENTRY_EMPTY;
+                let mut have_match = false;
+                if micro_hit {
+                    matched = lp.entry;
+                    have_match = true;
+                } else {
+                    let i_sets = ITLB_SZ / ITLB_WAYS;
+                    let set = pure::set_index(req.vaddr, i_sets);
+                    let base = set * ITLB_WAYS;
+                    let mut w = 0;
+                    while w < ITLB_WAYS {
+                        if pure::entry_matches(&itlb[base + w], req.vaddr, asid, vmid) {
+                            matched = itlb[base + w];
+                            have_match = true;
+                            touch_set = set;
+                            touch_way = w;
                             break;
                         }
+                        w += 1;
                     }
-                    k += 1;
                 }
-                let mut need_walk = !hit_found;
-                if hit_found {
-                    let e = itlb[hit_idx];
-                    if !pure::i_perm_ok(e.perm, e.user, req.cur_priv) {
+                let mut need_walk = !have_match;
+                if have_match {
+                    let e = matched;
+                    if !pure::i_allow_ok(e.allow, req.cur_priv) {
                         resp = pure::i_fault(&req, pcode, 0, 0);
                         outcome = if i_cnt < RESP_Q_SZ { 2 } else { 0 };
                         need_walk = false;
@@ -1281,10 +1655,10 @@ impl<
                         need_walk = true;
                     } else {
                         let pa = pure::l1_hit_paddr(&e, req.vaddr);
-                        resp = if self.pma_check_en && !pure::pma_allows(pa, 4, true, false) {
-                            pure::i_fault(&req, 1, 0, 0)
+                        if self.pma_check_en && !pure::pma_allows(pa, 4, true, false) {
+                            resp = pure::i_fault(&req, 1, 0, 0);
                         } else {
-                            ITLBResp {
+                            resp = ITLBResp {
                                 valid: true,
                                 txn_id: req.txn_id,
                                 paddr: pa,
@@ -1293,8 +1667,18 @@ impl<
                                 fault_addr: 0,
                                 fault_addr2: 0,
                                 fault_inst: 0,
-                            }
-                        };
+                            };
+                            do_touch = !micro_hit;
+                            micro_update = LastPageEntry {
+                                valid: true,
+                                entry: e,
+                                satp: req.satp,
+                                vsatp: req.vsatp,
+                                hgatp: req.hgatp,
+                                two_stage,
+                            };
+                            do_micro = true;
+                        }
                         outcome = if i_cnt < RESP_Q_SZ { 2 } else { 0 };
                         need_walk = false;
                     }
@@ -1347,9 +1731,12 @@ impl<
                     i_resp_ident[i_resp_tail] = resp_ident;
                     i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                     i_cnt = i_cnt.wrapping_add(1);
-                    if hit_found && resp.fault == ITLB_FAULT_NONE {
-                        itlb_clk = itlb_clk.wrapping_add(1);
-                        itlb_rec[hit_idx] = itlb_clk;
+                    if do_touch {
+                        itlb_plru[touch_set] =
+                            pure::plru_touch(ITLB_WAYS, itlb_plru[touch_set], touch_way);
+                    }
+                    if do_micro {
+                        last_i = micro_update;
                     }
                 } else if outcome == 3 {
                     let tail = mq_i_head.wrapping_add(mq_i_cnt) % MISSQ_SZ;
@@ -1359,6 +1746,8 @@ impl<
                         ireq: req,
                         gen: i_gen,
                         joined,
+                        lane: 0,
+                        l2_done: false,
                     };
                     mq_i_cnt = mq_i_cnt.wrapping_add(1);
                 }
@@ -1546,7 +1935,10 @@ impl<
         // 4. Parked completion delivery: fill and fan out to the
         // primary and coalesced waiters, or stay parked until the
         // response queue has room for every answer. An epoch-killed
-        // completion fills but answers nobody.
+        // completion fills but answers nobody. One completion fills
+        // and fans out in one cycle (section 4.12); excess parked
+        // completions wait in their walkers.
+        let mut completion_done = false;
         let mut wi = 0;
         while wi < NUM_WALKERS {
             if walkers[wi].active && walkers[wi].park_kind != 0 {
@@ -1617,7 +2009,8 @@ impl<
                     } else {
                         d_cnt < RESP_Q_SZ
                     };
-                if space_ok {
+                if space_ok && !completion_done {
+                    completion_done = true;
                     let vaddr = if w.is_i { w.ireq.vaddr } else { w.dreq.vaddr };
                     let satp_src = if w.two_stage {
                         w.vsatp
@@ -1640,24 +2033,31 @@ impl<
                         user: w.leaf_user,
                         pbmt: w.leaf_pbmt,
                         combined: w.two_stage,
+                        allow: pure::allow_bits(w.leaf_perm, w.leaf_user),
                     };
                     let do_fill = w.park_kind == 1 || (w.park_fill && any_fill_waiter);
                     if do_fill {
-                        if w.is_i {
-                            pure::evict_overlap(&mut itlb, &entry);
-                            let vic = pure::lru_victim(&itlb, &itlb_rec);
-                            itlb[vic] = entry;
-                            itlb_clk = itlb_clk.wrapping_add(1);
-                            itlb_rec[vic] = itlb_clk;
-                        } else {
-                            pure::evict_overlap(&mut dtlb, &entry);
-                            let vic = pure::lru_victim(&dtlb, &dtlb_rec);
-                            dtlb[vic] = entry;
-                            dtlb_clk = dtlb_clk.wrapping_add(1);
-                            dtlb_rec[vic] = dtlb_clk;
+                        // Overlap eviction invalidates covered
+                        // last-page entries (section 4.4).
+                        let mut li = 0;
+                        while li < DTLB_PORTS {
+                            if last_d[li].valid && pure::scope_overlap(&last_d[li].entry, &entry) {
+                                last_d[li] = LAST_PAGE_EMPTY;
+                            }
+                            li += 1;
                         }
-                        // L2 fill, capped at the 2M unit, with
-                        // overlap eviction in every set and way.
+                        if last_i.valid && pure::scope_overlap(&last_i.entry, &entry) {
+                            last_i = LAST_PAGE_EMPTY;
+                        }
+                        if w.is_i {
+                            itlb_plru = pure::l1_fill(&mut itlb, &itlb_plru, ITLB_WAYS, &entry);
+                        } else {
+                            dtlb_plru = pure::l1_fill(&mut dtlb, &dtlb_plru, DTLB_WAYS, &entry);
+                        }
+                        // L2 fill, capped at the 2M unit. Overlap
+                        // eviction is set-local: every overlapping
+                        // entry shares the set index above the 2M
+                        // offset. Victim is tree PLRU in the set.
                         let l2_sz = if w.leaf_size == PAGE_1G {
                             PAGE_2M
                         } else {
@@ -1673,48 +2073,51 @@ impl<
                             size: l2_sz,
                             ..entry
                         };
-                        let mut s = 0;
-                        while s < L2_SETS {
-                            let mut wy = 0;
-                            while wy < L2_WAYS {
-                                if l2_valid[s][wy] {
-                                    let old = TLBEntry {
-                                        valid: true,
-                                        vtag: l2_base[s][wy],
-                                        ppn: l2_ppn[s][wy],
-                                        size: l2_size[s][wy],
-                                        asid: l2_asid[s][wy],
-                                        vmid: l2_vmid[s][wy],
-                                        perm: l2_perm[s][wy],
-                                        a: l2_a[s][wy],
-                                        d: l2_d[s][wy],
-                                        global: l2_global[s][wy],
-                                        user: l2_user[s][wy],
-                                        pbmt: l2_pbmt[s][wy],
-                                        combined: l2_kind[s][wy] != 0,
-                                    };
-                                    if pure::scope_overlap(&old, &l2_entry) {
-                                        l2_valid[s][wy] = false;
-                                    }
+                        let l2_s = (vaddr.wrapping_shr(21) as usize) & (L2_SETS - 1);
+                        let mut set_entries = [TLB_ENTRY_EMPTY; 8];
+                        let mut wy = 0;
+                        while wy < L2_WAYS {
+                            if l2_valid[l2_s][wy] {
+                                let old = TLBEntry {
+                                    valid: true,
+                                    vtag: l2_base[l2_s][wy],
+                                    ppn: l2_ppn[l2_s][wy],
+                                    size: l2_size[l2_s][wy],
+                                    asid: l2_asid[l2_s][wy],
+                                    vmid: l2_vmid[l2_s][wy],
+                                    perm: l2_perm[l2_s][wy],
+                                    a: l2_a[l2_s][wy],
+                                    d: l2_d[l2_s][wy],
+                                    global: l2_global[l2_s][wy],
+                                    user: l2_user[l2_s][wy],
+                                    pbmt: l2_pbmt[l2_s][wy],
+                                    combined: l2_kind[l2_s][wy] != 0,
+                                    allow: l2_allow[l2_s][wy],
+                                };
+                                if pure::scope_overlap(&old, &l2_entry) {
+                                    l2_valid[l2_s][wy] = false;
+                                } else {
+                                    set_entries[wy] = old;
                                 }
-                                wy += 1;
                             }
-                            s += 1;
+                            wy += 1;
                         }
-                        let l2_s = (vaddr.wrapping_shr(21) as usize) % L2_SETS;
-                        l2_valid[l2_s][0] = true;
-                        l2_base[l2_s][0] = l2_entry.vtag;
-                        l2_size[l2_s][0] = l2_sz;
-                        l2_ppn[l2_s][0] = l2_entry.ppn;
-                        l2_perm[l2_s][0] = w.leaf_perm;
-                        l2_user[l2_s][0] = w.leaf_user;
-                        l2_pbmt[l2_s][0] = w.leaf_pbmt;
-                        l2_asid[l2_s][0] = entry.asid;
-                        l2_vmid[l2_s][0] = entry.vmid;
-                        l2_global[l2_s][0] = w.leaf_global;
-                        l2_a[l2_s][0] = w.leaf_a;
-                        l2_d[l2_s][0] = w.leaf_d;
-                        l2_kind[l2_s][0] = if w.two_stage { 1 } else { 0 };
+                        let vic = pure::plru_victim(&set_entries, 0, L2_WAYS, l2_plru[l2_s]);
+                        l2_valid[l2_s][vic] = true;
+                        l2_base[l2_s][vic] = l2_entry.vtag;
+                        l2_size[l2_s][vic] = l2_sz;
+                        l2_ppn[l2_s][vic] = l2_entry.ppn;
+                        l2_perm[l2_s][vic] = w.leaf_perm;
+                        l2_user[l2_s][vic] = w.leaf_user;
+                        l2_pbmt[l2_s][vic] = w.leaf_pbmt;
+                        l2_asid[l2_s][vic] = entry.asid;
+                        l2_vmid[l2_s][vic] = entry.vmid;
+                        l2_global[l2_s][vic] = w.leaf_global;
+                        l2_a[l2_s][vic] = w.leaf_a;
+                        l2_d[l2_s][vic] = w.leaf_d;
+                        l2_kind[l2_s][vic] = if w.two_stage { 1 } else { 0 };
+                        l2_allow[l2_s][vic] = entry.allow;
+                        l2_plru[l2_s] = pure::plru_touch(L2_WAYS, l2_plru[l2_s], vic);
                     }
 
                     if !killed {
@@ -1775,6 +2178,31 @@ impl<
                             d_resp_ident[d_resp_tail] = false;
                             d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                             d_cnt = d_cnt.wrapping_add(1);
+                        }
+                    }
+
+                    if !killed && w.park_kind == 1 {
+                        let pma_ok = !self.pma_check_en
+                            || pure::pma_allows(
+                                w.leaf_paddr,
+                                if w.is_i { 4 } else { w.dreq.size as u64 },
+                                w.is_i,
+                                !w.is_i && pure::is_store_class(w.dreq.cmd),
+                            );
+                        if pma_ok {
+                            let lp = LastPageEntry {
+                                valid: true,
+                                entry,
+                                satp: if w.is_i { w.ireq.satp } else { w.dreq.satp },
+                                vsatp: w.vsatp,
+                                hgatp: w.hgatp,
+                                two_stage: w.two_stage,
+                            };
+                            if w.is_i {
+                                last_i = lp;
+                            } else if (w.lane as usize) < DTLB_PORTS {
+                                last_d[w.lane as usize] = lp;
+                            }
                         }
                     }
 
@@ -1857,6 +2285,7 @@ impl<
                                     // Re-queue as a normal miss.
                                     let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
                                     mq_i[a].joined = false;
+                                    mq_i[a].l2_done = false;
                                     mq_i[a].gen = eff_gen;
                                     qi += 1;
                                 }
@@ -1928,6 +2357,7 @@ impl<
                                 if answer == 0 {
                                     let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
                                     mq_d[a].joined = false;
+                                    mq_d[a].l2_done = false;
                                     mq_d[a].gen = eff_gen;
                                     qi += 1;
                                 } else {
@@ -2009,6 +2439,503 @@ impl<
             wi += 1;
         }
 
+        // 5b. L2 TLB probe (section 4.6): each L1 miss probes the
+        // shared L2 before any walker grant. At most L2_REQ_PER_CYCLE
+        // probes run; one bank serves one request; contention queues
+        // and retries, never drops to the walker. A hit refills the
+        // requesting L1 and answers with l1_hit clear; a permission
+        // fault answers with no walk; a deficient A/D bit goes to
+        // the walk; a miss grants a walker and is not probed again.
+        if !fence_block {
+            let mut probes = 0usize;
+            let mut l2_bank_used = 0u64;
+            let mut att = 0;
+            while att < 2 && probes < L2_REQ_PER_CYCLE {
+                let side = rr_side.wrapping_add(att) % 2;
+                att += 1;
+                if side == 0 {
+                    let mut qi = 0;
+                    while qi < mq_d_cnt && probes < L2_REQ_PER_CYCLE {
+                        let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
+                        if qm.joined || qm.l2_done || qm.gen < eff_gen {
+                            qi += 1;
+                            continue;
+                        }
+                        let req = qm.dreq;
+                        let two_stage = (req.v || req.force_virt)
+                            && (((req.vsatp.wrapping_shr(60) & 0xF) == 8)
+                                || ((req.hgatp.wrapping_shr(60) & 0xF) == 8));
+                        let asid = (if two_stage { req.vsatp } else { req.satp }.wrapping_shr(44)
+                            & 0xFFFF) as u16;
+                        let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
+                        let set = (req.vaddr.wrapping_shr(21) as usize) & (L2_SETS - 1);
+                        let bank = set % L2_BANKS;
+                        if l2_bank_used & (1u64 << bank) != 0 {
+                            qi += 1;
+                            continue;
+                        }
+                        let mut hit = TLB_ENTRY_EMPTY;
+                        let mut hit_way = 0usize;
+                        let mut hit_found = false;
+                        let mut wy = 0;
+                        while wy < L2_WAYS {
+                            if l2_valid[set][wy] {
+                                let e = TLBEntry {
+                                    valid: true,
+                                    vtag: l2_base[set][wy],
+                                    ppn: l2_ppn[set][wy],
+                                    size: l2_size[set][wy],
+                                    asid: l2_asid[set][wy],
+                                    vmid: l2_vmid[set][wy],
+                                    perm: l2_perm[set][wy],
+                                    a: l2_a[set][wy],
+                                    d: l2_d[set][wy],
+                                    global: l2_global[set][wy],
+                                    user: l2_user[set][wy],
+                                    pbmt: l2_pbmt[set][wy],
+                                    combined: l2_kind[set][wy] != 0,
+                                    allow: l2_allow[set][wy],
+                                };
+                                if pure::entry_matches(&e, req.vaddr, asid, vmid) {
+                                    hit = e;
+                                    hit_way = wy;
+                                    hit_found = true;
+                                    break;
+                                }
+                            }
+                            wy += 1;
+                        }
+                        if !hit_found {
+                            l2_bank_used |= 1u64 << bank;
+                            probes += 1;
+                            let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                            mq_d[a].l2_done = true;
+                            qi += 1;
+                            continue;
+                        }
+                        let eff_priv = pure::d_eff_priv(&req);
+                        let perm_ok =
+                            pure::d_allow_ok(hit.allow, eff_priv, req.sum, req.mxr, req.cmd);
+                        let ad_ok = pure::ad_hit_ok(hit.a, hit.d, pure::is_store_class(req.cmd));
+                        if perm_ok && !ad_ok {
+                            // Deficient A/D: go to the walk.
+                            l2_bank_used |= 1u64 << bank;
+                            probes += 1;
+                            let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                            mq_d[a].l2_done = true;
+                            qi += 1;
+                            continue;
+                        }
+                        if d_cnt >= RESP_Q_SZ {
+                            qi += 1; // answer holds; probe retries
+                            continue;
+                        }
+                        l2_bank_used |= 1u64 << bank;
+                        probes += 1;
+                        l2_plru[set] = pure::plru_touch(L2_WAYS, l2_plru[set], hit_way);
+                        let success = perm_ok;
+                        if success {
+                            let mut li = 0;
+                            while li < DTLB_PORTS {
+                                if last_d[li].valid && pure::scope_overlap(&last_d[li].entry, &hit)
+                                {
+                                    last_d[li] = LAST_PAGE_EMPTY;
+                                }
+                                li += 1;
+                            }
+                            if last_i.valid && pure::scope_overlap(&last_i.entry, &hit) {
+                                last_i = LAST_PAGE_EMPTY;
+                            }
+                            dtlb_plru = pure::l1_fill(&mut dtlb, &dtlb_plru, DTLB_WAYS, &hit);
+                        }
+                        // Primary answer from the refilled entry.
+                        let pa = pure::l1_hit_paddr(&hit, req.vaddr);
+                        let pma_ok = !self.pma_check_en
+                            || pure::pma_allows(
+                                pa,
+                                req.size as u64,
+                                false,
+                                pure::is_store_class(req.cmd),
+                            );
+                        let resp = if !success {
+                            let code = if two_stage {
+                                pure::guest_fault_code(false, req.cmd)
+                            } else {
+                                pure::page_fault_code(false, req.cmd)
+                            };
+                            pure::d_fault(&req, code, 0, 0)
+                        } else if !pma_ok {
+                            pure::d_fault(&req, pure::access_fault_code(false, req.cmd), 0, 0)
+                        } else {
+                            let mut r = TRANSLATE_RESULT_EMPTY;
+                            r.tag = req.tag;
+                            r.paddr = pa;
+                            r.l1_hit = false;
+                            r.memory_type = pure::classify_pbmt(hit.pbmt);
+                            r.epoch = req.epoch;
+                            r.tlb_hint = req.tlb_hint;
+                            r
+                        };
+                        d_resp_q[d_resp_tail] = resp;
+                        d_resp_gen[d_resp_tail] = qm.gen;
+                        d_resp_ident[d_resp_tail] = false;
+                        d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                        d_cnt = d_cnt.wrapping_add(1);
+                        if success && pma_ok && (qm.lane as usize) < DTLB_PORTS {
+                            last_d[qm.lane as usize] = LastPageEntry {
+                                valid: true,
+                                entry: hit,
+                                satp: req.satp,
+                                vsatp: req.vsatp,
+                                hgatp: req.hgatp,
+                                two_stage,
+                            };
+                        }
+                        // Waiter fan-out, each by its own class.
+                        let mut p_idx = qi;
+                        let mut wqi = 0;
+                        while wqi < mq_d_cnt {
+                            let wqm = mq_d[mq_d_head.wrapping_add(wqi) % MISSQ_SZ];
+                            if !(wqm.joined
+                                && wqm.gen == qm.gen
+                                && pure::same_miss_key_d(&wqm.dreq, &req))
+                            {
+                                wqi += 1;
+                                continue;
+                            }
+                            let wreq = wqm.dreq;
+                            let w_perm = pure::d_allow_ok(
+                                hit.allow,
+                                pure::d_eff_priv(&wreq),
+                                wreq.sum,
+                                wreq.mxr,
+                                wreq.cmd,
+                            );
+                            let w_ad =
+                                pure::ad_hit_ok(hit.a, hit.d, pure::is_store_class(wreq.cmd));
+                            // 0 requeue-probe, 1 success, 2 fault, 3 requeue-walk
+                            let mut answer: u8;
+                            if !w_perm {
+                                answer = 2;
+                            } else if !w_ad {
+                                answer = 3;
+                            } else {
+                                answer = 1;
+                            }
+                            if (answer == 1 || answer == 2) && d_cnt >= RESP_Q_SZ {
+                                answer = 0;
+                            }
+                            if answer == 0 || answer == 3 {
+                                let a = mq_d_head.wrapping_add(wqi) % MISSQ_SZ;
+                                mq_d[a].joined = false;
+                                mq_d[a].l2_done = answer == 3;
+                                mq_d[a].gen = eff_gen;
+                                wqi += 1;
+                            } else {
+                                let wpa = pure::l1_hit_paddr(&hit, wreq.vaddr);
+                                let wresp = if answer == 2 {
+                                    let code = if two_stage {
+                                        pure::guest_fault_code(false, wreq.cmd)
+                                    } else {
+                                        pure::page_fault_code(false, wreq.cmd)
+                                    };
+                                    pure::d_fault(&wreq, code, 0, 0)
+                                } else if self.pma_check_en
+                                    && !pure::pma_allows(
+                                        wpa,
+                                        wreq.size as u64,
+                                        false,
+                                        pure::is_store_class(wreq.cmd),
+                                    )
+                                {
+                                    pure::d_fault(
+                                        &wreq,
+                                        pure::access_fault_code(false, wreq.cmd),
+                                        0,
+                                        0,
+                                    )
+                                } else {
+                                    let mut r = TRANSLATE_RESULT_EMPTY;
+                                    r.tag = wreq.tag;
+                                    r.paddr = wpa;
+                                    r.l1_hit = false;
+                                    r.memory_type = pure::classify_pbmt(hit.pbmt);
+                                    r.epoch = wreq.epoch;
+                                    r.tlb_hint = wreq.tlb_hint;
+                                    r
+                                };
+                                d_resp_q[d_resp_tail] = wresp;
+                                d_resp_gen[d_resp_tail] = wqm.gen;
+                                d_resp_ident[d_resp_tail] = false;
+                                d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                d_cnt = d_cnt.wrapping_add(1);
+                                if answer == 1 && (wqm.lane as usize) < DTLB_PORTS {
+                                    last_d[wqm.lane as usize] = LastPageEntry {
+                                        valid: true,
+                                        entry: hit,
+                                        satp: wreq.satp,
+                                        vsatp: wreq.vsatp,
+                                        hgatp: wreq.hgatp,
+                                        two_stage,
+                                    };
+                                }
+                                let mut j = wqi;
+                                while j + 1 < mq_d_cnt {
+                                    let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
+                                    let b = mq_d_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                    mq_d[a] = mq_d[b];
+                                    j += 1;
+                                }
+                                mq_d_cnt -= 1;
+                                if wqi < p_idx {
+                                    p_idx -= 1;
+                                }
+                            }
+                        }
+                        // Remove the primary.
+                        let mut j = p_idx;
+                        while j + 1 < mq_d_cnt {
+                            let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
+                            let b = mq_d_head.wrapping_add(j + 1) % MISSQ_SZ;
+                            mq_d[a] = mq_d[b];
+                            j += 1;
+                        }
+                        mq_d_cnt -= 1;
+                        qi = p_idx;
+                    }
+                } else {
+                    let mut qi = 0;
+                    while qi < mq_i_cnt && probes < L2_REQ_PER_CYCLE {
+                        let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
+                        if qm.joined || qm.l2_done || qm.gen < eff_gen {
+                            qi += 1;
+                            continue;
+                        }
+                        let req = qm.ireq;
+                        let two_stage = (req.v || req.force_virt)
+                            && (((req.vsatp.wrapping_shr(60) & 0xF) == 8)
+                                || ((req.hgatp.wrapping_shr(60) & 0xF) == 8));
+                        let asid = (if two_stage { req.vsatp } else { req.satp }.wrapping_shr(44)
+                            & 0xFFFF) as u16;
+                        let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
+                        let set = (req.vaddr.wrapping_shr(21) as usize) & (L2_SETS - 1);
+                        let bank = set % L2_BANKS;
+                        if l2_bank_used & (1u64 << bank) != 0 {
+                            qi += 1;
+                            continue;
+                        }
+                        let mut hit = TLB_ENTRY_EMPTY;
+                        let mut hit_way = 0usize;
+                        let mut hit_found = false;
+                        let mut wy = 0;
+                        while wy < L2_WAYS {
+                            if l2_valid[set][wy] {
+                                let e = TLBEntry {
+                                    valid: true,
+                                    vtag: l2_base[set][wy],
+                                    ppn: l2_ppn[set][wy],
+                                    size: l2_size[set][wy],
+                                    asid: l2_asid[set][wy],
+                                    vmid: l2_vmid[set][wy],
+                                    perm: l2_perm[set][wy],
+                                    a: l2_a[set][wy],
+                                    d: l2_d[set][wy],
+                                    global: l2_global[set][wy],
+                                    user: l2_user[set][wy],
+                                    pbmt: l2_pbmt[set][wy],
+                                    combined: l2_kind[set][wy] != 0,
+                                    allow: l2_allow[set][wy],
+                                };
+                                if pure::entry_matches(&e, req.vaddr, asid, vmid) {
+                                    hit = e;
+                                    hit_way = wy;
+                                    hit_found = true;
+                                    break;
+                                }
+                            }
+                            wy += 1;
+                        }
+                        if !hit_found {
+                            l2_bank_used |= 1u64 << bank;
+                            probes += 1;
+                            let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                            mq_i[a].l2_done = true;
+                            qi += 1;
+                            continue;
+                        }
+                        let perm_ok = pure::i_allow_ok(hit.allow, req.cur_priv);
+                        if perm_ok && !hit.a {
+                            l2_bank_used |= 1u64 << bank;
+                            probes += 1;
+                            let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                            mq_i[a].l2_done = true;
+                            qi += 1;
+                            continue;
+                        }
+                        if i_cnt >= RESP_Q_SZ {
+                            qi += 1;
+                            continue;
+                        }
+                        l2_bank_used |= 1u64 << bank;
+                        probes += 1;
+                        l2_plru[set] = pure::plru_touch(L2_WAYS, l2_plru[set], hit_way);
+                        let success = perm_ok;
+                        if success {
+                            let mut li = 0;
+                            while li < DTLB_PORTS {
+                                if last_d[li].valid && pure::scope_overlap(&last_d[li].entry, &hit)
+                                {
+                                    last_d[li] = LAST_PAGE_EMPTY;
+                                }
+                                li += 1;
+                            }
+                            if last_i.valid && pure::scope_overlap(&last_i.entry, &hit) {
+                                last_i = LAST_PAGE_EMPTY;
+                            }
+                            itlb_plru = pure::l1_fill(&mut itlb, &itlb_plru, ITLB_WAYS, &hit);
+                        }
+                        let pa = pure::l1_hit_paddr(&hit, req.vaddr);
+                        let pma_ok = !self.pma_check_en || pure::pma_allows(pa, 4, true, false);
+                        let resp = if !success {
+                            pure::i_fault(
+                                &req,
+                                if two_stage {
+                                    0x14
+                                } else {
+                                    ITLB_FAULT_INSTR_PAGE_FAULT
+                                },
+                                0,
+                                0,
+                            )
+                        } else if !pma_ok {
+                            pure::i_fault(&req, 1, 0, 0)
+                        } else {
+                            ITLBResp {
+                                valid: true,
+                                txn_id: req.txn_id,
+                                paddr: pa,
+                                perm: hit.perm,
+                                fault: ITLB_FAULT_NONE,
+                                fault_addr: 0,
+                                fault_addr2: 0,
+                                fault_inst: 0,
+                            }
+                        };
+                        i_resp_q[i_resp_tail] = resp;
+                        i_resp_gen[i_resp_tail] = qm.gen;
+                        i_resp_ident[i_resp_tail] = false;
+                        i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                        i_cnt = i_cnt.wrapping_add(1);
+                        if success && pma_ok {
+                            last_i = LastPageEntry {
+                                valid: true,
+                                entry: hit,
+                                satp: req.satp,
+                                vsatp: req.vsatp,
+                                hgatp: req.hgatp,
+                                two_stage,
+                            };
+                        }
+                        let mut p_idx = qi;
+                        let mut wqi = 0;
+                        while wqi < mq_i_cnt {
+                            let wqm = mq_i[mq_i_head.wrapping_add(wqi) % MISSQ_SZ];
+                            if !(wqm.joined
+                                && wqm.gen == qm.gen
+                                && pure::same_miss_key_i(&wqm.ireq, &req))
+                            {
+                                wqi += 1;
+                                continue;
+                            }
+                            let wreq = wqm.ireq;
+                            let w_perm = pure::i_allow_ok(hit.allow, wreq.cur_priv);
+                            let mut answer = if !w_perm {
+                                2u8
+                            } else if !hit.a {
+                                3u8
+                            } else {
+                                1u8
+                            };
+                            if (answer == 1 || answer == 2) && i_cnt >= RESP_Q_SZ {
+                                answer = 0;
+                            }
+                            if answer == 0 || answer == 3 {
+                                let a = mq_i_head.wrapping_add(wqi) % MISSQ_SZ;
+                                mq_i[a].joined = false;
+                                mq_i[a].l2_done = answer == 3;
+                                mq_i[a].gen = eff_gen;
+                                wqi += 1;
+                            } else {
+                                let wpa = pure::l1_hit_paddr(&hit, wreq.vaddr);
+                                let wresp = if answer == 2 {
+                                    pure::i_fault(
+                                        &wreq,
+                                        if two_stage {
+                                            0x14
+                                        } else {
+                                            ITLB_FAULT_INSTR_PAGE_FAULT
+                                        },
+                                        0,
+                                        0,
+                                    )
+                                } else if self.pma_check_en
+                                    && !pure::pma_allows(wpa, 4, true, false)
+                                {
+                                    pure::i_fault(&wreq, 1, 0, 0)
+                                } else {
+                                    ITLBResp {
+                                        valid: true,
+                                        txn_id: wreq.txn_id,
+                                        paddr: wpa,
+                                        perm: hit.perm,
+                                        fault: ITLB_FAULT_NONE,
+                                        fault_addr: 0,
+                                        fault_addr2: 0,
+                                        fault_inst: 0,
+                                    }
+                                };
+                                i_resp_q[i_resp_tail] = wresp;
+                                i_resp_gen[i_resp_tail] = wqm.gen;
+                                i_resp_ident[i_resp_tail] = false;
+                                i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                i_cnt = i_cnt.wrapping_add(1);
+                                if answer == 1 {
+                                    last_i = LastPageEntry {
+                                        valid: true,
+                                        entry: hit,
+                                        satp: wreq.satp,
+                                        vsatp: wreq.vsatp,
+                                        hgatp: wreq.hgatp,
+                                        two_stage,
+                                    };
+                                }
+                                let mut j = wqi;
+                                while j + 1 < mq_i_cnt {
+                                    let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
+                                    let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                    mq_i[a] = mq_i[b];
+                                    j += 1;
+                                }
+                                mq_i_cnt -= 1;
+                                if wqi < p_idx {
+                                    p_idx -= 1;
+                                }
+                            }
+                        }
+                        let mut j = p_idx;
+                        while j + 1 < mq_i_cnt {
+                            let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
+                            let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                            mq_i[a] = mq_i[b];
+                            j += 1;
+                        }
+                        mq_i_cnt -= 1;
+                        qi = p_idx;
+                    }
+                }
+            }
+        }
+
         // 6. Issue PTE reads for active walkers and grant misses.
         // Grant gates on the fence; joined waiters never grant.
         let mut wi = 0;
@@ -2049,7 +2976,7 @@ impl<
                         let mut qi = 0;
                         while qi < mq_d_cnt && !granted {
                             let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
-                            if !qm.joined {
+                            if !qm.joined && qm.l2_done {
                                 let mut j = qi;
                                 while j + 1 < mq_d_cnt {
                                     let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
@@ -2071,6 +2998,7 @@ impl<
                                         || ((qm.dreq.hgatp.wrapping_shr(60) & 0xF) == 8));
                                 nw.vsatp = qm.dreq.vsatp;
                                 nw.hgatp = qm.dreq.hgatp;
+                                nw.lane = qm.lane;
                                 walkers[wi] = nw;
                                 rr_side = 1;
                                 granted = true;
@@ -2081,7 +3009,7 @@ impl<
                         let mut qi = 0;
                         while qi < mq_i_cnt && !granted {
                             let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
-                            if !qm.joined {
+                            if !qm.joined && qm.l2_done {
                                 let mut j = qi;
                                 while j + 1 < mq_i_cnt {
                                     let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
@@ -2103,6 +3031,7 @@ impl<
                                         || ((qm.ireq.hgatp.wrapping_shr(60) & 0xF) == 8));
                                 nw.vsatp = qm.ireq.vsatp;
                                 nw.hgatp = qm.ireq.hgatp;
+                                nw.lane = qm.lane;
                                 walkers[wi] = nw;
                                 rr_side = 0;
                                 granted = true;
@@ -2186,19 +3115,31 @@ impl<
                 qi += 1;
             }
             mq_i_cnt = kept;
-            if d_hold_valid && d_hold_gen < next_fence_gen {
+            // A fence invalidates each last-page entry (section 4.4).
+            last_d = [LAST_PAGE_EMPTY; DTLB_PORTS];
+            last_i = LAST_PAGE_EMPTY;
+            {
                 // Held translated work is pre-fence: epoch-kill.
                 // Identity holds carry no stale context and stay.
-                let req = d_hold_req;
-                let satp_mode = req.satp.wrapping_shr(60) & 0xF;
-                let forced = req.v || req.force_virt;
-                let vs_active = ((req.vsatp.wrapping_shr(60) & 0xF) == 8)
-                    || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
-                let bare = pure::d_eff_priv(&req) == 3 && req.cur_priv == 3;
-                let identity = (forced && !vs_active) || (!forced && (bare || satp_mode != 8));
-                if !identity {
-                    d_hold_valid = false;
+                let mut kept = 0usize;
+                let mut qi = 0;
+                while qi < d_hold_cnt {
+                    let req = d_hold_req[qi];
+                    let satp_mode = req.satp.wrapping_shr(60) & 0xF;
+                    let forced = req.v || req.force_virt;
+                    let vs_active = ((req.vsatp.wrapping_shr(60) & 0xF) == 8)
+                        || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
+                    let bare = pure::d_eff_priv(&req) == 3 && req.cur_priv == 3;
+                    let identity = (forced && !vs_active) || (!forced && (bare || satp_mode != 8));
+                    if identity || d_hold_gen[qi] >= next_fence_gen {
+                        d_hold_req[kept] = req;
+                        d_hold_gen[kept] = d_hold_gen[qi];
+                        d_hold_lane[kept] = d_hold_lane[qi];
+                        kept += 1;
+                    }
+                    qi += 1;
                 }
+                d_hold_cnt = kept;
             }
             if i_hold_valid && i_hold_gen < next_fence_gen {
                 let req = i_hold_req;
@@ -2295,6 +3236,7 @@ impl<
                                     user: l2_user[s][wy],
                                     pbmt: l2_pbmt[s][wy],
                                     combined: l2_kind[s][wy] != 0,
+                                    allow: l2_allow[s][wy],
                                 };
                                 let (lo, hi) = pure::entry_range(&e);
                                 if pure::fence_in_scope(
@@ -2353,11 +3295,11 @@ impl<
 
         self.next_step.set(MMUStepDelta {
             dtlb,
-            dtlb_rec,
-            dtlb_clk,
+            dtlb_plru,
             itlb,
-            itlb_rec,
-            itlb_clk,
+            itlb_plru,
+            last_d,
+            last_i,
             mmutc,
             mmutc_rec,
             mmutc_clk,
@@ -2374,6 +3316,8 @@ impl<
             l2_a,
             l2_d,
             l2_kind,
+            l2_allow,
+            l2_plru,
             walkers,
             mq_d,
             mq_d_head,
@@ -2398,9 +3342,10 @@ impl<
             fence_scope: next_fence_scope,
             fence_phase: next_fence_phase,
             fence_idx: next_fence_idx,
-            d_hold_valid,
             d_hold_req,
             d_hold_gen,
+            d_hold_lane,
+            d_hold_cnt,
             i_hold_valid,
             i_hold_req,
             i_hold_gen,
@@ -2415,11 +3360,11 @@ impl<
     pub fn commit(&mut self) {
         if let Some(d) = self.next_step.try_consume() {
             self.state_dtlb = d.dtlb;
-            self.state_dtlb_recency = d.dtlb_rec;
-            self.state_dtlb_clock = d.dtlb_clk;
+            self.state_dtlb_plru = d.dtlb_plru;
             self.state_itlb = d.itlb;
-            self.state_itlb_recency = d.itlb_rec;
-            self.state_itlb_clock = d.itlb_clk;
+            self.state_itlb_plru = d.itlb_plru;
+            self.state_last_d = d.last_d;
+            self.state_last_i = d.last_i;
             self.state_mmutc = d.mmutc;
             self.state_mmutc_recency = d.mmutc_rec;
             self.state_mmutc_clock = d.mmutc_clk;
@@ -2436,6 +3381,8 @@ impl<
             self.state_l2_a = d.l2_a;
             self.state_l2_d = d.l2_d;
             self.state_l2_kind = d.l2_kind;
+            self.state_l2_allow = d.l2_allow;
+            self.state_l2_plru = d.l2_plru;
             self.state_walkers = d.walkers;
             self.state_missq_d = d.mq_d;
             self.state_missq_d_head = d.mq_d_head;
@@ -2460,9 +3407,10 @@ impl<
             self.state_fence_scope = d.fence_scope;
             self.state_fence_phase = d.fence_phase;
             self.state_fence_idx = d.fence_idx;
-            self.state_d_hold_valid = d.d_hold_valid;
             self.state_d_hold_req = d.d_hold_req;
             self.state_d_hold_gen = d.d_hold_gen;
+            self.state_d_hold_lane = d.d_hold_lane;
+            self.state_d_hold_count = d.d_hold_cnt;
             self.state_i_hold_valid = d.i_hold_valid;
             self.state_i_hold_req = d.i_hold_req;
             self.state_i_hold_gen = d.i_hold_gen;
@@ -2471,9 +3419,10 @@ impl<
             self.state_ad_hold = d.ad_hold;
             self.state_ad_hold_count = d.ad_hold_cnt;
         }
-        if self.next_d_pop.try_consume().is_some() && self.state_d_resp_count > 0 {
-            self.state_d_resp_head = self.state_d_resp_head.wrapping_add(1) % RESP_Q_SZ;
-            self.state_d_resp_count = self.state_d_resp_count.wrapping_sub(1);
+        if let Some(sent) = self.next_d_pop.try_consume() {
+            let sent = sent.min(self.state_d_resp_count);
+            self.state_d_resp_head = self.state_d_resp_head.wrapping_add(sent) % RESP_Q_SZ;
+            self.state_d_resp_count = self.state_d_resp_count.wrapping_sub(sent);
         }
         if self.next_i_pop.try_consume().is_some() && self.state_i_resp_count > 0 {
             self.state_i_resp_head = self.state_i_resp_head.wrapping_add(1) % RESP_Q_SZ;

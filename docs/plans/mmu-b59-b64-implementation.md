@@ -37,3 +37,15 @@ test. The test fails before the fix where feasible. An item that is
 already correct gets a guard test and a record note.
 
 Progress lives in `docs/queue.md` state for B62.
+
+## S2 detail
+
+S2 landed after S1 commit `3b10eb0`, record
+`docs/records/landing_2026-12-29-mmu-s2-b61-hit-path.md`.
+Banked set-associative L1 arrays, last-page entries, allow-bit
+pre-decode, seven-lane hit bandwidth, live multi-bank L2 probe
+at the parameterized rate, tree pseudo-LRU victims, one
+completion per cycle, and the walker count bound are in.
+Two-stage walk, external invalidation, direct data TLB, and
+the parameter census stay with S3 to S6. UVM verification
+follows S2 by owner ruling; directed tests only in this slice.
