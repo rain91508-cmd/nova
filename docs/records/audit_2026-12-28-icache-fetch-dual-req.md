@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-12-28
+topic: frontend-two-taken
+queue-id: FE-1
+blocks: [Fetch, FTQ, ICache, MMU]
+supersedes: []
+---
+
 **D2 recorded.** [Decision record](/home/cp/repo/nova/docs/records/adjudication_2026-12-29-fe-4-d2-direction.md)
 
 ## Does Fetch need dual-FT support?

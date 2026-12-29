@@ -209,6 +209,10 @@ The permission bit order is read, write, execute. The bits are
 `txn_id`. Responses can arrive late. Responses can arrive out
 of order.
 
+ICache §4.8a permits two compatible windows to share a successful
+translation. The instruction port still accepts at most one
+translation request per cycle.
+
 ### 3.4 Page table ports
 
 A walker reads one page table entry in one request. The read

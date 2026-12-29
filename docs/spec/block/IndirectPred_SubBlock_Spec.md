@@ -22,7 +22,7 @@ dictionary defines GHR and history image. This section states the
 IndirectPred invariants for those concepts. This section does not
 restate the dictionary definitions.
 
-Indirect state is speculative at all times. No gate delays a
+Indirect state is speculative at all times. No commit gate delays a
 speculative update. Later indirect predictions read speculative path
 history. Checkpoint restore repairs wrong-path state.
 
@@ -80,6 +80,7 @@ lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
 
 | Port | Payload | Meaning |
 |---|---|---|
+| `probe` | `tid`, `pc` to hit and target | Read without allocation |
 | `lookup` | `tid`, `pc` to hit, target, checkpoint index | Predict one indirect target |
 | `spec_update` | Direction, target, class, checkpoint index | Speculative history update |
 | `correct` | `tid`, checkpoint index, `pc`, taken, target | Install a corrected target |
@@ -87,9 +88,9 @@ lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
 | `squash_to` | `tid`, checkpoint index | Restore and truncate state |
 | Queries | empty and head state | Drain and debug checks |
 
-Lookup returns a hit flag. A hit returns the target address. Lookup
-returns the allocated checkpoint index. A miss gives no target. The producer demotes that terminal
-(BACv2 §6.1 `demote`).
+In one-cycle mode lookup returns a hit flag. A hit returns the target
+address. Lookup returns the allocated checkpoint index. A miss gives
+no target. The producer demotes that terminal (BACv2 §6.1 `demote`).
 
 Speculative update carries predicted direction. The update carries
 predicted target and branch class. Correct carries actual direction.
@@ -100,6 +101,14 @@ checkpoints.
 ## 4. Mechanisms
 
 ### 4.1 Lookup and speculative update
+
+Multi-cycle mode probes a scalar indirect target without allocation.
+Hold the probe behind an older pending indirect update. The probe
+does not block the older finalize.
+
+A surviving operation allocates its checkpoint and applies its effect
+once at finalize. A cancelled probe has no effect. The following
+lookup sequence applies to one-cycle mode.
 
 An indirect terminal looks up its target. A hit gives that target. A
 miss gives no target. Lookup allocates one checkpoint. The row
@@ -148,12 +157,14 @@ Reset clears history state. The first lookup sees empty tables.
 
 ## 5. Timing
 
-Lookup answers in the call cycle. Hit, target, and index return in
-that cycle. State applies in the update pass. Restore tail update is
-one cycle. Restored state is visible next cycle. Background entry
-free is multi-cycle. Background free never blocks prediction.
+In one-cycle mode lookup answers in the call cycle. Hit, target, and
+index return in that cycle. State applies in the update pass.
 
-Speculative update runs at predict time. No commit gate delays that
+Restore tail update is one cycle. Restored state is visible next
+cycle. Background entry free is multi-cycle. Background free never
+blocks prediction.
+
+Multi-cycle mode applies §4.1 at finalize. No commit gate delays the
 update. Checkpoint restore repairs each squash.
 
 ## 6. Prohibitions

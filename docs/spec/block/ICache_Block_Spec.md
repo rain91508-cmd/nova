@@ -134,6 +134,10 @@ runtime split exists.
 
 ### 3.1 Fetch request port
 
+The request and response signals in §3.1 and §3.2 apply per
+lane. Frontend §2 defines `fetchFTWidth`. §4.8a defines dual
+service. Each lane has independent valid and ready signals.
+
 Fetch issues one window-aligned request for each fetch target.
 The request carries the virtual-machine context. The translation
 neighbour needs no other state. Fetch privilege is the actual
@@ -243,7 +247,7 @@ and meanings match §3.1.
 The permission bit order is read, write, execute. The bits are
 0, 1, and 2 in that order. ICache reads the execute bit only.
 
-The transaction identity names each translation pair. No
+The transaction identity names a translation request and its reply. No
 miss-entry identity stands on the translation ports.
 
 The translation fault address is the translation request
@@ -317,11 +321,12 @@ fault makes a fault response to Fetch.
 
 ### 4.3 Parking
 
-Every accepted request takes a translation-wait buffer
-slot. The slot is pinned by `txn_id`. The slot records
-the flush epoch at acceptance (§4.7). No cache state is
-captured in the slot. Resolution frees the slot at the
-cycle edge. No same-cycle reuse of the slot occurs.
+Each accepted window reserves a translation-wait buffer slot. The
+slot is pinned by `txn_id`. The slot records the flush epoch at
+acceptance (§4.7).
+
+No cache state is captured in the slot. Resolution frees the slot at
+the cycle edge. No same-cycle reuse of the slot occurs.
 
 The translation arrival re-runs the full lookup. The re-lookup
 reads the set fresh. A concurrent line fill stays correct. A
@@ -341,6 +346,8 @@ the epoch change is void on arrival. The request
 retranslates after the flush returns to idle.
 Retranslation also waits for the void response. The new
 translation arrival re-runs the full lookup.
+
+The resolution limits below apply to scalar service.
 
 A parked translation-miss request has resolution priority. The
 oldest parked request resolves before a new translation
@@ -414,9 +421,9 @@ holds `ResponseDepth` responses. Ring order is response
 generation order. Fill answers precede a same-cycle
 resolution answer in the ring.
 
-Delivery sends one response each cycle. The ring head
+Scalar delivery sends one response per cycle. The ring head
 sends when Fetch is ready. A fresh response queues
-behind ring entries. An empty ring sends one fresh
+behind ring entries. An empty scalar ring sends one fresh
 response in its generation cycle. A fresh response that
 does not send enters the ring.
 
@@ -491,6 +498,52 @@ blocks a new request. Full capacity blocks acceptance. Flush
 ownership of the translation port blocks acceptance. The
 reserved flush identity is never accepted (§3.1).
 
+### 4.8a Dual service
+
+Dual service requires 32-byte windows, 64-byte lines and at least two
+translation-wait slots. Accept the oldest feasible prefix. Two
+requests need distinct `txn_id` values, the same thread, identical
+translation context, matching epoch and one 4 KiB virtual page.
+
+Address bit 5 must differ. Otherwise accept at most the older
+request. A refused lane stays with Fetch.
+
+Use one translation request for the older window. Associate both
+waiters with that translation identity until its response drains.
+Keep each virtual address, context, epoch and response identity.
+A Fetch cancellation cannot release an accepted cache transaction.
+
+Share only a successful mapping that covers both complete windows.
+Form each physical address with its own low 12 bits. Check execute
+permission and access protection independently for each window.
+
+If independent checks are unavailable, translate the second window
+separately. On a translation fault, deliver the exact older fault.
+Translate the younger window separately for its own fault and guest
+metadata. Never copy a fault across lanes.
+
+The epoch checks of §4.3 apply to both waiters. Drain an obsolete response
+before reuse. Retranslate affected requests after the flush.
+The single translation port serves retries and new work with bounded
+wait under downstream progress.
+
+Provide independent tag reads and one data read per 32-byte bank.
+Both hits can complete in one cycle even for different lines. Apply
+same-set replacement updates in request order.
+
+Fills and invalidations update all tag views. A bank conflict retains
+the blocked lookup for a fresh read. Give a parked retry priority
+over a new lookup on its bank. Retain blocked translation replies.
+
+Coalesce same-line misses with distinct waiters. With one free
+allocation port, park the second different-line miss. A younger hit
+can complete before an older miss. Reserve response capacity before
+completion or hold the result.
+
+Serve queued responses first. The response ring and bridge support
+two independent transfers per cycle. Hold each refused response
+stable until acceptance. Each accepted window returns exactly once.
+
 ### 4.9 Reset
 
 Reset invalidates every tag. Reset clears the replacement bits.
@@ -511,6 +564,9 @@ latency.
 Translation latency hides inside the hit path. No serial
 translation step exists. Flush adds one cycle before flush
 work starts.
+
+Dual service can sustain two compatible hits per cycle (§4.8a).
+The following throughput and resolution limits describe scalar service.
 
 Throughput is one request each cycle. The rate holds on hits.
 The rate holds on misses with capacity. Full capacity gives a

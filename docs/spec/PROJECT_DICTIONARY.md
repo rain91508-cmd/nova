@@ -197,7 +197,7 @@ Each home names the spec that owns the mechanism.
 | leading member | noun | A direct conditional member that the predictor predicts not taken. Leading members come before the terminal. | BACv2 |
 | ending FT | noun | An FT with at least one member. An ending FT ends its BB. | BACv2 |
 | BB | noun | A group of FTs that ends at an ending FT or a redirect. One BB has one predictor history row. | BACv2 |
-| BB row | noun | The one predictor history row of one BB. Every FT of the BB stamps the same row index. | BPredUnitv2 |
+| BB row | noun | The one predictor history row of one BB. Each confirmed FT of the BB has the same row index. | BPredUnitv2 |
 | window | noun | The aligned byte span that bounds one FT. The window is a key range of last-2-byte granules. | BACv2 |
 | checkpoint | noun | In the frontend, the saved predictor state of one BB row. The checkpoint holds the history image of the BB. RAS and IndirectPred hold separate checkpoint lists. The sense differs from a rename checkpoint. | BPredUnitv2 |
 | redirect | verb | To send fetch to a corrected PC after a squash. | Frontend |
@@ -221,8 +221,18 @@ Each home names the spec that owns the mechanism.
 | training presentation | noun | One resolve event presented to the predictor for training. | BACv2 |
 | pending squash | noun | The oldest squash that BACv2 has not issued yet. | BACv2 |
 | lookahead PC | noun | The next PC that BACv2 examines before the current FT closes. | BPredUnitv2 |
+| early mode | noun | The multi-cycle configuration that inserts provisional FTs. | Frontend |
+| prediction group | noun | One FT or two consecutive FTs of one thread that share one prediction issue. | BACv2 |
+| paired mode | noun | Early mode with two prediction lanes. | Frontend |
+| pair descriptor | noun | BTB information for a candidate prediction group after an earlier group. | BTBv2 |
+| provisional FT | noun | An FT in the FTQ without confirmation or a BB row. | FTQ |
+| confirmation | noun | The transfer of the final FT facts and valid row to a live FTQ entry. | FTQ |
+| FT token | noun | The thread, slot and generation that identify one FTQ allocation. | FTQ |
+| override | noun | A later prediction for a live provisional FT that changes its path or history. | BPredUnitv2 |
+| statistical corrector | noun | The history-based direction predictor that can change the TAGE provider prediction. | TAGEv2 |
+| SC | noun | The short name of the statistical corrector. | TAGEv2 |
 | provisional response | noun | A predictor response that a later response can replace. | BACv2 |
-| finalized record | noun | The predictor record that closes one BB. The record is not an LSQv2 completion record. | BACv2 |
+| finalized record | noun | The predictor record that finalizes one FT outside early mode. The record is not an LSQv2 completion record. | BACv2 |
 | reject | noun | A predictor refusal to accept new history. The refusal is not an LSQv2 NACK. | BACv2 |
 | ready | noun | The short name of the predict guard level. The level is the `predict_ft_accept.rdy()` read. No separate guard signal exists. | BPredUnitv2 |
 | serialize-after | adjective | Describing work that must wait for an older flush to complete. | BACv2 |
@@ -251,7 +261,7 @@ Each home names the spec that owns the mechanism.
 | flush record | noun | The per-squash record of discarded rows. The record holds a mask and a sequence. | FTQ |
 | pop | noun | The positional free of the FTQ head entry at fill. | FTQ |
 | fill | noun | The assemble-stage move of bytes and stamp. The move frees the ledger and FTQ head. | Fetch |
-| stamp | noun | The FT facts latched at request. The facts travel to assembly. | Fetch |
+| stamp | noun | The final FT facts that Fetch takes at assemble-stage fill. | Fetch |
 | ledger | noun | The Fetch queue of requested FTs. | Fetch |
 | assemble stage | noun | The Fetch stage that holds filled bytes and stamp. | Fetch |
 | provider | noun | In TAGEv2, the longest matching tagged table for one branch. The base table is the provider of last resort. | TAGEv2 |
