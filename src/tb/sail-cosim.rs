@@ -567,20 +567,8 @@ pub fn drain_cl_store_events<T: CosimTestbench>(
     next_store_seq: &mut usize,
 ) -> Vec<CLStoreEvent> {
     let st_reqs = tb.last_store_reqs();
-    let ptw_writes = tb.last_ptw_writes();
     let exit_norm = norm_pa(tb.exit_addr());
-    let mut out = Vec::with_capacity(st_reqs.len() + ptw_writes.len());
-    for &(pte_pa, new_pte) in ptw_writes {
-        let seq = *next_store_seq;
-        *next_store_seq += 1;
-        out.push(CLStoreEvent {
-            seq,
-            kind: CLStoreKind::Store,
-            pa_norm: norm_pa(pte_pa),
-            size: 8,
-            data: new_pte,
-        });
-    }
+    let mut out = Vec::with_capacity(st_reqs.len());
     for req in &st_reqs {
         let pa = norm_pa(req.phys_addr);
         if req.use_bank_map && req.cbo_type == 0 && pa != exit_norm {
@@ -1640,6 +1628,7 @@ pub struct CosimDriver<'a, T: CosimTestbench, G: SailGolden> {
     sail_lane_pos: usize,
     cl_lanes: Vec<StoreLane>,
     cl_lane_pos: usize,
+    cl_ptw_writes: Vec<(u64, u64)>,
     next_store_seq: usize,
 
     // M14 counter-taint shadow (bitmask over x0..x31)
@@ -1682,6 +1671,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
             sail_lane_pos: 0,
             cl_lanes: Vec::new(),
             cl_lane_pos: 0,
+            cl_ptw_writes: Vec::new(),
             next_store_seq: 0,
             tainted_gprs: 0,
             pending_vec_writes: BTreeMap::new(),
@@ -1753,6 +1743,9 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
     }
 
     fn drain_cl_stores(&mut self) {
+        for &(pte_pa, new_pte) in self.tb.last_ptw_writes() {
+            self.cl_ptw_writes.push((norm_pa(pte_pa), new_pte));
+        }
         let events = drain_cl_store_events(self.tb, &mut self.next_store_seq);
         for ev in events {
             match ev.kind {
@@ -1779,21 +1772,59 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
         }
     }
 
+    fn try_match_ptw_write(&mut self, sk: usize) -> bool {
+        if sk + 8 > self.sail_lanes.len() || self.cl_ptw_writes.is_empty() {
+            return false;
+        }
+        let pa0 = self.sail_lanes[sk].pa;
+        if (pa0 & 7) != 0 {
+            return false;
+        }
+        let mut val = 0u64;
+        for i in 0..8usize {
+            let lane = &self.sail_lanes[sk + i];
+            if lane.pa != pa0.wrapping_add(i as u64) {
+                return false;
+            }
+            val |= (lane.byte as u64) << (i * 8);
+        }
+        if let Some(pos) = self.cl_ptw_writes.iter().position(|&(p, v)| p == pa0 && v == val) {
+            self.cl_ptw_writes.remove(pos);
+            self.sail_lane_pos += 8;
+            self.lanes_matched += 8;
+            return true;
+        }
+        false
+    }
+
     fn match_stores(&mut self, check_skew: bool, at_halt: bool) {
         if !self.cfg.strict_mem_writes {
             return;
         }
-        while self.sail_lane_pos < self.sail_lanes.len() && self.cl_lane_pos < self.cl_lanes.len() {
+        while self.sail_lane_pos < self.sail_lanes.len() {
             let sk = self.sail_lane_pos;
+            if self.cl_lane_pos >= self.cl_lanes.len() {
+                if self.try_match_ptw_write(sk) {
+                    continue;
+                }
+                break;
+            }
             let ck = self.cl_lane_pos;
-            let a = &self.sail_lanes[sk];
-            let b = &self.cl_lanes[ck];
-            if a.pa == b.pa && a.byte == b.byte {
+            if self.sail_lanes[sk].pa == self.cl_lanes[ck].pa
+                && self.sail_lanes[sk].byte == self.cl_lanes[ck].byte
+            {
                 self.sail_lane_pos += 1;
                 self.cl_lane_pos += 1;
                 self.lanes_matched += 1;
                 continue;
             }
+            // Svadu hardware PTW A/D updates occur asynchronously/speculatively in OOO MMUCL
+            // relative to SQ store drains; match Sail's 8-byte PTE write against cl_ptw_writes.
+            if self.try_match_ptw_write(sk) {
+                continue;
+            }
+            let a = &self.sail_lanes[sk];
+            let b = &self.cl_lanes[ck];
             // Coalesced vector store beats (e.g. indexed vsuxei/vsoxei on one cache line)
             // write all present lanes simultaneously in one D-Cache beat, so intra-instruction
             // byte order can differ from Sail's element-index emission order.

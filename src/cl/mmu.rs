@@ -16,9 +16,9 @@
 
 use crate::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
-    TranslateReq, TranslateResult, ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_PERM_R,
-    ITLB_PERM_W, ITLB_PERM_X, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_LD,
-    MMU_CMD_ST, MMU_FENCE_SFENCE_VMA, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
+    TranslateReq, TranslateResult, ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_REQ_EMPTY,
+    ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_LD, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
+    TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
@@ -245,8 +245,9 @@ pub mod pure {
     };
     use crate::cl::types::{
         FaultInfo, ITLBReq, ITLBResp, MMUFenceScope, TranslateReq, TranslateResult, FAULT_NONE,
-        ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_PERM_FULL, MEM_TYPE_CACHEABLE,
-        MMU_CMD_ATOM_W, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA, TRANSLATE_RESULT_EMPTY,
+        ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_PERM_FULL, ITLB_PERM_R, ITLB_PERM_W,
+        ITLB_PERM_X, MEM_TYPE_CACHEABLE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_ST,
+        MMU_FENCE_SFENCE_VMA, TRANSLATE_RESULT_EMPTY,
     };
 
     pub fn size_shift(size: u8) -> u32 {
@@ -284,7 +285,7 @@ pub mod pure {
     pub fn access_fault_code(is_i: bool, cmd: u8) -> u16 {
         if is_i {
             1
-        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W {
+        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W || cmd == MMU_CMD_CBO_M {
             7
         } else {
             5
@@ -294,7 +295,7 @@ pub mod pure {
     pub fn page_fault_code(is_i: bool, cmd: u8) -> u16 {
         if is_i {
             ITLB_FAULT_INSTR_PAGE_FAULT
-        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W {
+        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W || cmd == MMU_CMD_CBO_M {
             15
         } else {
             13
@@ -304,11 +305,62 @@ pub mod pure {
     pub fn guest_fault_code(is_i: bool, cmd: u8) -> u16 {
         if is_i {
             0x14
-        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W {
+        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W || cmd == MMU_CMD_CBO_M {
             0x17
         } else {
             0x15
         }
+    }
+
+    pub fn is_sv39_canonical(vaddr: u64) -> bool {
+        let sign_ext = (((vaddr as i64) << 25) >> 25) as u64;
+        sign_ext == vaddr
+    }
+
+    pub fn pma_allows(pa: u64, size: u64, is_fetch: bool, is_store: bool) -> bool {
+        let len = if size == 0 { 1 } else { size };
+        let end = pa.wrapping_add(len);
+        if end < pa {
+            return false;
+        }
+        if pa >= 0x8000_0000 && end <= 0x1_0000_0000 {
+            return true;
+        }
+        if !is_fetch && pa >= 0x0200_0000 && end <= 0x1200_0000 {
+            return true;
+        }
+        if !is_fetch && !is_store && pa >= 0x1000 && end <= 0x2000 {
+            return true;
+        }
+        false
+    }
+
+    pub fn d_perm_ok(perm: u8, user: bool, eff_priv: u8, sum: bool, mxr: bool, cmd: u8) -> bool {
+        if user {
+            if eff_priv == 1 && !sum {
+                return false;
+            }
+        } else if eff_priv == 0 {
+            return false;
+        }
+        if cmd == MMU_CMD_CBO_M {
+            (perm & (ITLB_PERM_R | ITLB_PERM_W)) != 0 || (mxr && (perm & ITLB_PERM_X) != 0)
+        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W {
+            (perm & ITLB_PERM_W) != 0
+        } else {
+            (perm & ITLB_PERM_R) != 0 || (mxr && (perm & ITLB_PERM_X) != 0)
+        }
+    }
+
+    pub fn i_perm_ok(perm: u8, user: bool, cur_priv: u8) -> bool {
+        if user {
+            if cur_priv == 1 {
+                return false;
+            }
+        } else if cur_priv == 0 {
+            return false;
+        }
+        (perm & ITLB_PERM_X) != 0
     }
 
     pub fn l1_vtag(vaddr: u64, size: u8) -> u64 {
@@ -608,6 +660,8 @@ pub struct MMUCL<
     #[state(default = 0)]
     pub state_fence_gen: u64,
     #[state(default = false)]
+    pub pma_check_en: bool,
+    #[state(default = false)]
     pub state_fence_active: bool,
     #[state(default = MMU_FENCE_SFENCE_VMA)]
     pub state_fence_form: u8,
@@ -808,7 +862,19 @@ impl<
 
             if (forced && !two_stage) || (!forced && (bare || satp_mode != 8)) {
                 if d_cnt < RESP_Q_SZ {
-                    d_resp_q[d_resp_tail] = pure::d_identity(&req);
+                    let is_st = req.cmd == MMU_CMD_ST || req.cmd == MMU_CMD_ATOM_W;
+                    if self.pma_check_en && !pure::pma_allows(req.vaddr, req.size as u64, false, is_st) {
+                        let acode = pure::access_fault_code(false, req.cmd);
+                        d_resp_q[d_resp_tail] = pure::d_fault(&req, acode, 0, 0);
+                    } else {
+                        d_resp_q[d_resp_tail] = pure::d_identity(&req);
+                    }
+                    d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                    d_cnt = d_cnt.wrapping_add(1);
+                }
+            } else if !two_stage && !pure::is_sv39_canonical(req.vaddr) {
+                if d_cnt < RESP_Q_SZ {
+                    d_resp_q[d_resp_tail] = pure::d_fault(&req, pcode, 0, 0);
                     d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                     d_cnt = d_cnt.wrapping_add(1);
                 }
@@ -839,13 +905,7 @@ impl<
                 let mut need_walk = hit.is_none();
                 if let Some(h) = hit {
                     let e = dtlb[h];
-                    let s_mode = eff_priv == 1;
-                    let perm_ok = !(e.user && s_mode && !req.sum)
-                        && !(!e.user && eff_priv == 0)
-                        && !(req.cmd == MMU_CMD_LD
-                            && (e.perm & ITLB_PERM_R) == 0
-                            && !(req.mxr && (e.perm & ITLB_PERM_X) != 0))
-                        && !(is_store && (e.perm & ITLB_PERM_W) == 0);
+                    let perm_ok = pure::d_perm_ok(e.perm, e.user, eff_priv, req.sum, req.mxr, req.cmd);
                     if !perm_ok {
                         if d_cnt < RESP_Q_SZ {
                             d_resp_q[d_resp_tail] = pure::d_fault(&req, pcode, 0, 0);
@@ -855,17 +915,27 @@ impl<
                     } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
                         need_walk = true;
                     } else {
-                        let mut r = TRANSLATE_RESULT_EMPTY;
-                        r.tag = req.tag;
-                        r.paddr = pure::l1_hit_paddr(&e, req.vaddr);
-                        r.l1_hit = true;
-                        r.memory_type = pure::classify_pbmt(e.pbmt);
-                        r.epoch = req.epoch;
-                        r.tlb_hint = req.tlb_hint;
-                        if d_cnt < RESP_Q_SZ {
-                            d_resp_q[d_resp_tail] = r;
-                            d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
-                            d_cnt = d_cnt.wrapping_add(1);
+                        let pa = pure::l1_hit_paddr(&e, req.vaddr);
+                        if self.pma_check_en && !pure::pma_allows(pa, req.size as u64, false, is_store) {
+                            if d_cnt < RESP_Q_SZ {
+                                let acode = pure::access_fault_code(false, req.cmd);
+                                d_resp_q[d_resp_tail] = pure::d_fault(&req, acode, 0, 0);
+                                d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                d_cnt = d_cnt.wrapping_add(1);
+                            }
+                        } else {
+                            let mut r = TRANSLATE_RESULT_EMPTY;
+                            r.tag = req.tag;
+                            r.paddr = pa;
+                            r.l1_hit = true;
+                            r.memory_type = pure::classify_pbmt(e.pbmt);
+                            r.epoch = req.epoch;
+                            r.tlb_hint = req.tlb_hint;
+                            if d_cnt < RESP_Q_SZ {
+                                d_resp_q[d_resp_tail] = r;
+                                d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                d_cnt = d_cnt.wrapping_add(1);
+                            }
                         }
                         dtlb_clk = dtlb_clk.wrapping_add(1);
                         dtlb_rec[h] = dtlb_clk;
@@ -903,7 +973,17 @@ impl<
 
             if (forced && !two_stage) || (!forced && (mmode_fetch || satp_mode != 8)) {
                 if i_cnt < RESP_Q_SZ {
-                    i_resp_q[i_resp_tail] = pure::i_identity(&ireq);
+                    if self.pma_check_en && !pure::pma_allows(ireq.vaddr, 4, true, false) {
+                        i_resp_q[i_resp_tail] = pure::i_fault(&ireq, 1, 0, 0);
+                    } else {
+                        i_resp_q[i_resp_tail] = pure::i_identity(&ireq);
+                    }
+                    i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                    i_cnt = i_cnt.wrapping_add(1);
+                }
+            } else if !two_stage && !pure::is_sv39_canonical(ireq.vaddr) {
+                if i_cnt < RESP_Q_SZ {
+                    i_resp_q[i_resp_tail] = pure::i_fault(&ireq, pcode, 0, 0);
                     i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                     i_cnt = i_cnt.wrapping_add(1);
                 }
@@ -933,8 +1013,7 @@ impl<
                 let mut need_walk = hit.is_none();
                 if let Some(h) = hit {
                     let e = itlb[h];
-                    let perm_bad =
-                        (e.user && ireq.cur_priv == 1) || (!e.user && ireq.cur_priv == 0);
+                    let perm_bad = !pure::i_perm_ok(e.perm, e.user, ireq.cur_priv);
                     if perm_bad {
                         if i_cnt < RESP_Q_SZ {
                             i_resp_q[i_resp_tail] = pure::i_fault(&ireq, pcode, 0, 0);
@@ -944,15 +1023,20 @@ impl<
                     } else if !pure::ad_hit_ok(e.a, e.d, false) {
                         need_walk = true;
                     } else {
-                        let resp = ITLBResp {
-                            valid: true,
-                            txn_id: ireq.txn_id,
-                            paddr: pure::l1_hit_paddr(&e, ireq.vaddr),
-                            perm: e.perm,
-                            fault: ITLB_FAULT_NONE,
-                            fault_addr: 0,
-                            fault_addr2: 0,
-                            fault_inst: 0,
+                        let pa = pure::l1_hit_paddr(&e, ireq.vaddr);
+                        let resp = if self.pma_check_en && !pure::pma_allows(pa, 4, true, false) {
+                            pure::i_fault(&ireq, 1, 0, 0)
+                        } else {
+                            ITLBResp {
+                                valid: true,
+                                txn_id: ireq.txn_id,
+                                paddr: pa,
+                                perm: e.perm,
+                                fault: ITLB_FAULT_NONE,
+                                fault_addr: 0,
+                                fault_addr2: 0,
+                                fault_inst: 0,
+                            }
                         };
                         if i_cnt < RESP_Q_SZ {
                             i_resp_q[i_resp_tail] = resp;
@@ -1017,9 +1101,14 @@ impl<
                     walkers[wi].leaf_d = (walkers[wi].leaf_new_pte & PTE_D) != 0;
                     walkers[wi].wait_ad = false;
                     let w = walkers[wi];
-                    let asid = (if w.two_stage { w.vsatp } else { w.dreq.satp }
-                        .wrapping_shr(44)
-                        & 0xFFFF) as u16;
+                    let satp_src = if w.two_stage {
+                        w.vsatp
+                    } else if w.is_i {
+                        w.ireq.satp
+                    } else {
+                        w.dreq.satp
+                    };
+                    let asid = (satp_src.wrapping_shr(44) & 0xFFFF) as u16;
                     let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
                     let vaddr = if w.is_i { w.ireq.vaddr } else { w.dreq.vaddr };
                     let entry = TLBEntry {
@@ -1043,15 +1132,21 @@ impl<
                         itlb_clk = itlb_clk.wrapping_add(1);
                         itlb_rec[vic] = itlb_clk;
                         if i_cnt < RESP_Q_SZ {
-                            i_resp_q[i_resp_tail] = ITLBResp {
-                                valid: true,
-                                txn_id: w.ireq.txn_id,
-                                paddr: w.leaf_paddr,
-                                perm: w.leaf_perm,
-                                fault: ITLB_FAULT_NONE,
-                                fault_addr: 0,
-                                fault_addr2: 0,
-                                fault_inst: 0,
+                            i_resp_q[i_resp_tail] = if self.pma_check_en
+                                && !pure::pma_allows(w.leaf_paddr, 4, true, false)
+                            {
+                                pure::i_fault(&w.ireq, 1, 0, 0)
+                            } else {
+                                ITLBResp {
+                                    valid: true,
+                                    txn_id: w.ireq.txn_id,
+                                    paddr: w.leaf_paddr,
+                                    perm: w.leaf_perm,
+                                    fault: ITLB_FAULT_NONE,
+                                    fault_addr: 0,
+                                    fault_addr2: 0,
+                                    fault_inst: 0,
+                                }
                             };
                             i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                             i_cnt = i_cnt.wrapping_add(1);
@@ -1062,14 +1157,22 @@ impl<
                         dtlb_clk = dtlb_clk.wrapping_add(1);
                         dtlb_rec[vic] = dtlb_clk;
                         if d_cnt < RESP_Q_SZ {
-                            let mut r = TRANSLATE_RESULT_EMPTY;
-                            r.tag = w.dreq.tag;
-                            r.paddr = w.leaf_paddr;
-                            r.l1_hit = false;
-                            r.memory_type = pure::classify_pbmt(w.leaf_pbmt);
-                            r.epoch = w.dreq.epoch;
-                            r.tlb_hint = w.dreq.tlb_hint;
-                            d_resp_q[d_resp_tail] = r;
+                            let is_st = w.dreq.cmd == MMU_CMD_ST || w.dreq.cmd == MMU_CMD_ATOM_W;
+                            if self.pma_check_en
+                                && !pure::pma_allows(w.leaf_paddr, w.dreq.size as u64, false, is_st)
+                            {
+                                let acode = pure::access_fault_code(false, w.dreq.cmd);
+                                d_resp_q[d_resp_tail] = pure::d_fault(&w.dreq, acode, 0, 0);
+                            } else {
+                                let mut r = TRANSLATE_RESULT_EMPTY;
+                                r.tag = w.dreq.tag;
+                                r.paddr = w.leaf_paddr;
+                                r.l1_hit = false;
+                                r.memory_type = pure::classify_pbmt(w.leaf_pbmt);
+                                r.epoch = w.dreq.epoch;
+                                r.tlb_hint = w.dreq.tlb_hint;
+                                d_resp_q[d_resp_tail] = r;
+                            }
                             d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                             d_cnt = d_cnt.wrapping_add(1);
                         }
@@ -1146,9 +1249,14 @@ impl<
                     } else if kind == WALK_TABLE {
                         let shift = 12u32.wrapping_add((w.level as u32).wrapping_mul(9));
                         let prefix = vaddr.wrapping_shr(shift);
-                        let asid = (if w.two_stage { w.vsatp } else { w.dreq.satp }
-                            .wrapping_shr(44)
-                            & 0xFFFF) as u16;
+                        let satp_src = if w.two_stage {
+                            w.vsatp
+                        } else if w.is_i {
+                            w.ireq.satp
+                        } else {
+                            w.dreq.satp
+                        };
+                        let asid = (satp_src.wrapping_shr(44) & 0xFFFF) as u16;
                         mmutc[0] = MMUTCEntry {
                             valid: true,
                             stage: if w.two_stage { 1 } else { 0 },
@@ -1166,6 +1274,11 @@ impl<
                         walkers[wi].timer = 2;
                         walkers[wi].wait_resp = false;
                     } else {
+                        let perm_ok = if w.is_i {
+                            pure::i_perm_ok(perm, user, priv_m)
+                        } else {
+                            pure::d_perm_ok(perm, user, priv_m, sum_, w.dreq.mxr, cmd)
+                        };
                         let is_store = !w.is_i && (cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W);
                         let a_bit = (pr.data & PTE_A) != 0;
                         let d_bit = (pr.data & PTE_D) != 0;
@@ -1175,7 +1288,7 @@ impl<
                         } else {
                             w.dreq.hade_m
                         };
-                        if need_ad && !hade {
+                        if !perm_ok || (need_ad && !hade) {
                             let code = if w.two_stage {
                                 pure::guest_fault_code(w.is_i, cmd)
                             } else {
@@ -1218,9 +1331,14 @@ impl<
                                 });
                             }
                         } else {
-                            let asid = (if w.two_stage { w.vsatp } else { w.dreq.satp }
-                                .wrapping_shr(44)
-                                & 0xFFFF) as u16;
+                            let satp_src = if w.two_stage {
+                                w.vsatp
+                            } else if w.is_i {
+                                w.ireq.satp
+                            } else {
+                                w.dreq.satp
+                            };
+                            let asid = (satp_src.wrapping_shr(44) & 0xFFFF) as u16;
                             let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
                             let entry = TLBEntry {
                                 valid: true,
@@ -1257,15 +1375,21 @@ impl<
                                 itlb_clk = itlb_clk.wrapping_add(1);
                                 itlb_rec[vic] = itlb_clk;
                                 if i_cnt < RESP_Q_SZ {
-                                    i_resp_q[i_resp_tail] = ITLBResp {
-                                        valid: true,
-                                        txn_id: w.ireq.txn_id,
-                                        paddr: addr,
-                                        perm,
-                                        fault: ITLB_FAULT_NONE,
-                                        fault_addr: 0,
-                                        fault_addr2: 0,
-                                        fault_inst: 0,
+                                    i_resp_q[i_resp_tail] = if self.pma_check_en
+                                        && !pure::pma_allows(addr, 4, true, false)
+                                    {
+                                        pure::i_fault(&w.ireq, 1, 0, 0)
+                                    } else {
+                                        ITLBResp {
+                                            valid: true,
+                                            txn_id: w.ireq.txn_id,
+                                            paddr: addr,
+                                            perm,
+                                            fault: ITLB_FAULT_NONE,
+                                            fault_addr: 0,
+                                            fault_addr2: 0,
+                                            fault_inst: 0,
+                                        }
                                     };
                                     i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                     i_cnt = i_cnt.wrapping_add(1);
@@ -1276,14 +1400,21 @@ impl<
                                 dtlb_clk = dtlb_clk.wrapping_add(1);
                                 dtlb_rec[vic] = dtlb_clk;
                                 if d_cnt < RESP_Q_SZ {
-                                    let mut r = TRANSLATE_RESULT_EMPTY;
-                                    r.tag = w.dreq.tag;
-                                    r.paddr = addr;
-                                    r.l1_hit = false;
-                                    r.memory_type = pure::classify_pbmt(pbmt);
-                                    r.epoch = w.dreq.epoch;
-                                    r.tlb_hint = w.dreq.tlb_hint;
-                                    d_resp_q[d_resp_tail] = r;
+                                    if self.pma_check_en
+                                        && !pure::pma_allows(addr, w.dreq.size as u64, false, is_store)
+                                    {
+                                        let acode = pure::access_fault_code(false, w.dreq.cmd);
+                                        d_resp_q[d_resp_tail] = pure::d_fault(&w.dreq, acode, 0, 0);
+                                    } else {
+                                        let mut r = TRANSLATE_RESULT_EMPTY;
+                                        r.tag = w.dreq.tag;
+                                        r.paddr = addr;
+                                        r.l1_hit = false;
+                                        r.memory_type = pure::classify_pbmt(pbmt);
+                                        r.epoch = w.dreq.epoch;
+                                        r.tlb_hint = w.dreq.tlb_hint;
+                                        d_resp_q[d_resp_tail] = r;
+                                    }
                                     d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                     d_cnt = d_cnt.wrapping_add(1);
                                 }

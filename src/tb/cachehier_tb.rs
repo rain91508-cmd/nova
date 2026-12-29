@@ -275,6 +275,8 @@ impl O3CoreCachehierTb {
 
         let cpu: O3Cpu<1, 32, 16, 16> =
             O3Cpu::build(&mut sim, "tb_cpu", cfg.trap_latency, cfg.ipred_enabled);
+        cpu.mmu.borrow_mut().pma_check_en = cfg.pma_check;
+        cpu.mmu.borrow_mut().pma_check_en = cfg.pma_check;
         let mem_agent = sim.add_named("tb_mem_agent", CacheHierMemAgentCL::construct());
 
         // Bind O3Cpu external memory request ports to CacheHierMemAgentCL.
@@ -862,17 +864,25 @@ impl O3CoreCachehierTb {
         // 4d. MMU Svadu leaf A/D CAS writes.
         for req in &ad_reqs[..ad_len] {
             let pa = Self::norm_addr(req.paddr);
-            let cur = self.d_fresh_word(pa);
-            let ok = cur == req.expected_pte;
-            if ok {
-                self.commit_ptw_ad_write(pa, req.new_pte);
-                self.last_ptw_writes.push((pa, req.new_pte));
+            if self.cfg.pma_check && !pma_allows(pa, 8, false, true) {
+                self.mmu_ad_resp_q.push_back(MMUADResp {
+                    id: req.id,
+                    success: false,
+                    fault: 7,
+                });
+            } else {
+                let cur = self.d_fresh_word(pa);
+                let ok = cur == req.expected_pte;
+                if ok {
+                    self.commit_ptw_ad_write(pa, req.new_pte);
+                    self.last_ptw_writes.push((pa, req.new_pte));
+                }
+                self.mmu_ad_resp_q.push_back(MMUADResp {
+                    id: req.id,
+                    success: ok,
+                    fault: 0,
+                });
             }
-            self.mmu_ad_resp_q.push_back(MMUADResp {
-                id: req.id,
-                success: ok,
-                fault: 0,
-            });
         }
 
         self.cycles = next_cyc;

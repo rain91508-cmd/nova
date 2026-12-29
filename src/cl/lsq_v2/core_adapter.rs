@@ -849,6 +849,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         let tag_n = crate::cl::lsq_v2::config::ceil_log2(max_sz) as u32;
         Self::cl_new(lq_pt, sq_pt, tag_n)
     }
+
 }
 
 #[cl_impl]
@@ -1966,6 +1967,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && !s.is_atomic
                 && !s.is_fence_store
                 && !s.exec_resp_sent
+                && !self.state_viol_hold[s.tid].valid
                 && self.lsq_execute_resp.rdy()
             {
                 self.lsq_execute_resp
@@ -1987,6 +1989,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && s.eff_addr_valid
                 && s.data_valid
                 && !s.fault_info.fault_valid
+                && !self.state_viol_hold[s.tid].valid
                 && self.lsq_execute_resp.rdy()
             {
                 let rsv = self.state_rsv[s.tid];

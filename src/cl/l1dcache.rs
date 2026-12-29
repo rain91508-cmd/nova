@@ -443,6 +443,8 @@ pub struct L1DCacheCL<
     pub state_sbuf: [SbufEntry; NUM_SBUF],
     #[state(default = 0)]
     pub state_sbuf_stamp: u64,
+    #[state(default = [SBUF_ENTRY_EMPTY; 2])]
+    state_recent_drain: [SbufEntry; 2],
     #[state(default = 0)]
     pub state_sbuf_sel: u32,
 
@@ -1375,11 +1377,23 @@ impl<
         // ---- Phase B2 (§3.9 (b)): Freshest refill commit + one Sbuffer drain write ----
         let refill_commit = match refill_opt {
             Some(rf) if !refill_suppress => {
+                let mut base = rf.line_data;
+                // Overlay drains from the last 2 cycles (older first, then newer) so a
+                // PL2RefillPush already in flight across O3CpuBridgeCL cannot clobber
+                // a just-drained Sbuffer line.
+                let mut ri = 2usize;
+                while ri > 0 {
+                    ri = ri.wrapping_sub(1);
+                    let rd = self.state_recent_drain[ri];
+                    if rd.valid && rd.line_addr == rf.line_addr {
+                        base = pure::overlay_lines(&base, &rd.line_data, rd.line_mask);
+                    }
+                }
                 let (fd, fm) = pure::sbuf_fresh(rf.line_addr, &self.state_sbuf, intake_store_snap);
                 Some(RefillCommitOp {
                     line_addr: rf.line_addr,
                     victim_way: refill_victim_way,
-                    fresh_data: pure::overlay_lines(&rf.line_data, &fd, fm),
+                    fresh_data: pure::overlay_lines(&base, &fd, fm),
                 })
             }
             _ => None,
@@ -1651,7 +1665,19 @@ impl<
             if let Some(drop_i) = d.sbuf_drop_idx {
                 self.state_sbuf[drop_i].valid = false;
             }
+            // Advance 2-cycle recent-drain overlay shift register.
+            self.state_recent_drain[1] = self.state_recent_drain[0];
+            self.state_recent_drain[0] = SBUF_ENTRY_EMPTY;
             if let Some(dr) = d.sbuf_drain {
+                let dr_la = self.state_sbuf[dr.entry_idx].line_addr;
+                self.state_recent_drain[0] = SbufEntry {
+                    valid: true,
+                    line_addr: dr_la,
+                    line_data: dr.line_data,
+                    line_mask: dr.line_mask,
+                    ordered: false,
+                    stamp: 0,
+                };
                 self.state_sbuf[dr.entry_idx].valid = false;
                 if let Some(mi) = dr.merge_index {
                     if self.state_tag_valid[mi][dr.merge_way] {

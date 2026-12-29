@@ -789,6 +789,15 @@ impl<
                         mask: st.line_mask,
                         data: st.line_data,
                     });
+                    let mut pk = 0;
+                    while pk < PUSH_DEPTH {
+                        if push_q[pk].valid && push_q[pk].line_addr == la {
+                            push_q[pk].line_data =
+                                pure::merge_masked(&push_q[pk].line_data, st.line_mask, &st.line_data);
+                            push_q[pk].upd_cycle = cyc;
+                        }
+                        pk += 1;
+                    }
                     if touch_count < 4 {
                         touches[touch_count] = SetWay { index, way: hw };
                         touch_count = touch_count.wrapping_add(1);
@@ -830,6 +839,19 @@ impl<
                                 }
                             } else {
                                 late_conflict = true;
+                                if mshrs[k].access_class == CLS_LOAD {
+                                    // Suppress stale pre-store refill push from the older load MSHR
+                                    // so it cannot overwrite the drained store bytes in L1D.
+                                    mshrs[k].push_needed = false;
+                                    mshrs[k].push_done = true;
+                                    let mut pk = 0;
+                                    while pk < PUSH_DEPTH {
+                                        if push_q[pk].valid && push_q[pk].line_addr == la {
+                                            push_q[pk] = PUSH_ENTRY_EMPTY;
+                                        }
+                                        pk += 1;
+                                    }
+                                }
                             }
                             break;
                         }
