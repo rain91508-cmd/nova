@@ -1,0 +1,39 @@
+# MMU and TLB implementation plan
+
+Integration branch for this scope is `mmu-s1-b62`, based on
+`origin/main` at `5a4f06d`.
+The source of truth is `docs/spec/block/MMU_Block_Spec.md`.
+Rulings are in
+`docs/records/adjudication_2026-12-29-mmu-tlb-rulings.md`.
+Findings are in
+`docs/records/audit_2026-12-29-mmu-tlb-hw-and-functional.md`.
+Slices serialize on `src/cl/mmu.rs`. No slice merges to main alone.
+Commit, push, and long runs need the owner word for each instance.
+
+| Slice | Starts after | Spec and queue | Seam tests |
+|---|---|---|---|
+| S1 correctness | Base | Sections 3.1, 3.4, 4.5, 4.10, 4.12, 4.13, 4.16. B62: M1, M2, M6, M7, M8, M9, M10, M12, M19, M20, M22, M33 | Leaf permission before dirty update; fence gate and epoch kill; full queue hold; fill tags; CAS retry; held page table responses; coalescing; overlap eviction; fence scope and sweep; canonical address assert |
+| S2 hit path | S1 | Sections 4.3, 4.4, 4.6, 4.12. B61: M11, M23, M24, M25 | Bank conflict retry; seven lane hit rate; L2 request rate; victim choice; one completion each cycle |
+| S3 two-stage | S1 | Sections 4.6, 4.7, 4.9, 4.11. B59: M3, M4, M5, M21 | Nested guest walk; permission fold; fault fields; walk cache hit; live L2 probe |
+| S4 external invalidation | S1 | Sections 3.6, 4.14. B60: M13, M14, M30 | Squash trigger; sync conditions; stale sync; in-flight request |
+| S5 direct data TLB | S1, S4 | Sections 3.7, 4.15, 6. B63: M15 to M18, M26 to M28 | Standalone instruction TLB checks; direct queue connection; no dropped call |
+| S6 parameters and tests | S2 to S5 | Sections 2, 4.1, 4.17. B64: M29, M31, M32, M34 | Geometry census; derived widths; dead state; composed fence test |
+
+Gate for each slice: targeted unit and block tests first, then the
+broader locked Rust test suite when reasonable, then
+`tools/run_gates.sh`. Each report names the exact suite and count.
+A slice closes only with its landing record and queue update.
+Findings that need a new decision return to the queue. A spec defect
+stops the slice. Large unmandated hardware cost stops the slice.
+
+## S1 detail
+
+S1 changes `src/cl/mmu.rs` and MMU tests only. S1 changes no LSQ
+interface. S1 retires no probe block. S1 adds no two-stage walk, no
+external invalidation, and no hit path restructure.
+
+Each B62 item gets a code check first. A real gap gets a directed
+test. The test fails before the fix where feasible. An item that is
+already correct gets a guard test and a record note.
+
+Progress lives in `docs/queue.md` state for B62.

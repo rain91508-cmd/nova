@@ -86,6 +86,7 @@ Do not edit; frontmatter is the source.
 
 - 2026-12-29 adjudication [adjudication_2026-12-29-mmu-tlb-rulings.md](adjudication_2026-12-29-mmu-tlb-rulings.md); queue-id A3,A4,B4,B59-B64; blocks: MMU, ITLB, DTLBProbe, TlbiController
 - 2026-12-29 audit [audit_2026-12-29-mmu-tlb-hw-and-functional.md](audit_2026-12-29-mmu-tlb-hw-and-functional.md); blocks: MMU, ITLB, DTLBProbe, TlbiController
+- 2026-12-29 landing [landing_2026-12-29-mmu-s1-b62-correctness.md](landing_2026-12-29-mmu-s1-b62-correctness.md); queue-id B62; blocks: MMU, ITLB, DTLB
 - 2026-12-29 landing [landing_2026-12-29-mmu-tlb-spec.md](landing_2026-12-29-mmu-tlb-spec.md); queue-id B59-B64; blocks: MMU, ITLB, DTLB, TlbiController
 
 ## neighbour-wiring-composed
@@ -352,6 +353,7 @@ Do not edit; frontmatter is the source.
 - 2026-12-29 [landing_2026-12-29-l1d-block-spec.md](landing_2026-12-29-l1d-block-spec.md)
 - 2026-12-29 [landing_2026-12-29-l1d-pl2-functional-fixes.md](landing_2026-12-29-l1d-pl2-functional-fixes.md)
 - 2026-12-29 [landing_2026-12-29-l1d-pl2-uvm-fixes.md](landing_2026-12-29-l1d-pl2-uvm-fixes.md)
+- 2026-12-29 [landing_2026-12-29-mmu-s1-b62-correctness.md](landing_2026-12-29-mmu-s1-b62-correctness.md)
 - 2026-12-29 [landing_2026-12-29-mmu-tlb-spec.md](landing_2026-12-29-mmu-tlb-spec.md)
 - 2026-12-29 [landing_2026-12-29-neighbour-wiring-composed.md](landing_2026-12-29-neighbour-wiring-composed.md)
 - 2026-12-29 [landing_2026-12-29-neighbour-wiring-lsq-paired.md](landing_2026-12-29-neighbour-wiring-lsq-paired.md)
