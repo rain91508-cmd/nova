@@ -32,7 +32,10 @@ use std::process::Command;
 
 use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_WRITE_KEYS};
 use crate::cl::rob;
-use crate::cl::o3_core::O3Core;
+use crate::cl::bpred_unit_v2::{BpuMode, CPRED_BIMODAL, CPRED_GSHARE, CPRED_TAGE};
+use crate::cl::iew::IEW;
+use crate::cl::o3_control::O3Control;
+use crate::cl::params::{COMMIT_WIDTH, NUM_PHYS_INT_REGS};
 use crate::cl::types::{
     StoreToDCacheReq, COMMIT_STATUS_TRAP_PENDING, REG_CLASS_FFLAGS, REG_CLASS_FLOAT, REG_CLASS_INT,
     REG_CLASS_VEC,
@@ -43,7 +46,8 @@ use crate::tb::cachehier_tb::{CacheHierConfig, O3CoreCachehierTb};
 /// Common testbench surface for lockstep Sail co-simulation across both
 /// `O3CoreBareMetalTb` (core-only) and `O3CoreCachehierTb` (full memory hierarchy).
 pub trait CosimTestbench {
-    fn core(&self) -> &O3Core<1, 32, 16, 16>;
+    fn control(&self) -> &O3Control<1, 32, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>;
+    fn iew(&self) -> &IEW<1, 16, 16>;
     fn sim_tick(&mut self);
     fn exit_addr(&self) -> u64;
     fn max_cycles(&self) -> u64;
@@ -53,9 +57,18 @@ pub trait CosimTestbench {
     fn last_store_reqs(&self) -> Vec<StoreToDCacheReq>;
 }
 
-impl CosimTestbench for O3CoreBareMetalTb {
-    fn core(&self) -> &O3Core<1, 32, 16, 16> {
-        &self.core
+impl<
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+    > CosimTestbench for O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+{
+    fn control(&self) -> &O3Control<1, 32, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS> {
+        &self.core.control
+    }
+    fn iew(&self) -> &IEW<1, 16, 16> {
+        &self.core.iew
     }
     fn sim_tick(&mut self) {
         O3CoreBareMetalTb::sim_tick(self);
@@ -82,9 +95,18 @@ impl CosimTestbench for O3CoreBareMetalTb {
     }
 }
 
-impl CosimTestbench for O3CoreCachehierTb {
-    fn core(&self) -> &O3Core<1, 32, 16, 16> {
-        &self.cpu.core
+impl<
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+    > CosimTestbench for O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+{
+    fn control(&self) -> &O3Control<1, 32, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS> {
+        &self.cpu.core.control
+    }
+    fn iew(&self) -> &IEW<1, 16, 16> {
+        &self.cpu.core.iew
     }
     fn sim_tick(&mut self) {
         O3CoreCachehierTb::sim_tick(self);
@@ -372,9 +394,9 @@ pub struct CLCommitRecord {
 /// Pure `.borrow()` read — zero new caller/callee interfaces.
 pub fn capture_retire_window<T: CosimTestbench>(tb: &T, tid: usize) -> BTreeMap<u64, CLHeadSnapshot> {
     let mut window = BTreeMap::new();
-    let rob_ref = tb.core().control.rob.borrow();
-    let prf_ref = tb.core().iew.prf.borrow();
-    let csr_ref = tb.core().iew.csr_file.borrow();
+    let rob_ref = tb.control().rob.borrow();
+    let prf_ref = tb.iew().prf.borrow();
+    let csr_ref = tb.iew().csr_file.borrow();
 
     let count = rob_ref.state_count[tid];
     if count == 0 {
@@ -1923,8 +1945,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
         let mut map = BTreeMap::new();
         let mideleg = self
             .tb
-            .core()
-            .iew
+            .iew()
             .csr_file
             .borrow()
             .read(0, self.tid, CSR_MIDELEG);
@@ -2262,7 +2283,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
                     }
                     (Some((cval, src)), None) => {
                         // M11 one-sided write settlement
-                        let c_state = self.tb.core().iew.csr_file.borrow().read(0, self.tid, num);
+                        let c_state = self.tb.iew().csr_file.borrow().read(0, self.tid, num);
                         if let Some(s_state) = self.golden.read_csr(num) {
                             if c_state == s_state {
                                 self.m11_excused += 1;
@@ -2278,7 +2299,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
                         }
                     }
                     (None, Some(sval)) => {
-                        let c_state = self.tb.core().iew.csr_file.borrow().read(0, self.tid, num);
+                        let c_state = self.tb.iew().csr_file.borrow().read(0, self.tid, num);
                         // Platform CLINT timer bit MTIP (bit 7 = 0x80) is driven in Sail
                         // but absent in Nova's bare-metal TB; mask it when settling mip.
                         let mip_match = num == CSR_MIP && (c_state & !0x80u64) == (sval & !0x80u64);
@@ -2371,12 +2392,11 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
     pub fn run(mut self) -> SailCosimResult {
         let mut prev_seq = self
             .tb
-            .core()
-            .control
+            .control()
             .commit
             .borrow()
             .state_last_committed_seqnum[self.tid];
-        let mut prev_cmt_status = self.tb.core().control.commit.borrow().state_commit_status[self.tid];
+        let mut prev_cmt_status = self.tb.control().commit.borrow().state_commit_status[self.tid];
         let max_cycles = self.tb.max_cycles().max(1);
 
         while !self.tb.halted() && self.cur_cycle < max_cycles {
@@ -2390,7 +2410,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
             self.drain_cl_stores();
 
             let (now_seq, now_cmt_status) = {
-                let cmt = self.tb.core().control.commit.borrow();
+                let cmt = self.tb.control().commit.borrow();
                 (
                     cmt.state_last_committed_seqnum[self.tid],
                     cmt.state_commit_status[self.tid],
@@ -2403,7 +2423,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
             if now_seq > prev_seq {
                 let mut refreshed: Vec<CLCommitRecord> = Vec::new();
                 {
-                    let prf_ref = self.tb.core().iew.prf.borrow();
+                    let prf_ref = self.tb.iew().prf.borrow();
                     for (&sn, snap) in &pre_window {
                         if sn > prev_seq && sn <= now_seq && !snap.is_squashed {
                             let mut rec = build_cl_commit_record(snap, false);
@@ -2444,7 +2464,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
                         rec.csr_writes.clear();
                     }
                     if rec.csr_writes.is_empty() {
-                        let tu = self.tb.core().control.commit.borrow().state_trap_updates[self.tid];
+                        let tu = self.tb.control().commit.borrow().state_trap_updates[self.tid];
                         for k in 0..TRAP_WRITE_KEYS.len() {
                             if tu.present[k] {
                                 let cnum = TRAP_WRITE_KEYS[k];
@@ -2601,8 +2621,17 @@ pub fn run_cosim_with_sail_events<T: CosimTestbench>(
 
 pub fn run_elf_cosim_with_sail(
     elf_path: &Path,
+    tb_cfg: BareMetalConfig,
+    sail_cfg: &SailCosimConfig,
+) -> Result<SailCosimResult, String> {
+    run_elf_cosim_with_sail_mode(elf_path, tb_cfg, sail_cfg, BpuMode::OneCycleGshare)
+}
+
+pub fn run_elf_cosim_with_sail_mode(
+    elf_path: &Path,
     mut tb_cfg: BareMetalConfig,
     sail_cfg: &SailCosimConfig,
+    bpu_mode: BpuMode,
 ) -> Result<SailCosimResult, String> {
     tb_cfg.pma_check = true;
     let mut eff_cfg = sail_cfg.clone();
@@ -2634,9 +2663,33 @@ pub fn run_elf_cosim_with_sail(
         eff_cfg.stop_at_sail_eof = true;
     }
 
-    let mut tb = O3CoreBareMetalTb::new(tb_cfg);
-    tb.load_elf(elf_path)?;
-    Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+    match bpu_mode {
+        BpuMode::OneCycleGshare => {
+            let mut tb = O3CoreBareMetalTb::<false, 2, CPRED_GSHARE, CPRED_GSHARE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::OneCycleBimodal => {
+            let mut tb = O3CoreBareMetalTb::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2Gshare => {
+            let mut tb = O3CoreBareMetalTb::<true, 2, CPRED_GSHARE, CPRED_GSHARE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2Bimodal => {
+            let mut tb = O3CoreBareMetalTb::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2Tage => {
+            let mut tb = O3CoreBareMetalTb::<true, 4, CPRED_GSHARE, CPRED_TAGE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+    }
 }
 
 
@@ -2644,8 +2697,17 @@ pub fn run_elf_cosim_with_sail(
 /// upstream RISC-V Sail.
 pub fn run_elf_cachehier_cosim_with_sail(
     elf_path: &Path,
+    tb_cfg: CacheHierConfig,
+    sail_cfg: &SailCosimConfig,
+) -> Result<SailCosimResult, String> {
+    run_elf_cachehier_cosim_with_sail_mode(elf_path, tb_cfg, sail_cfg, BpuMode::OneCycleGshare)
+}
+
+pub fn run_elf_cachehier_cosim_with_sail_mode(
+    elf_path: &Path,
     mut tb_cfg: CacheHierConfig,
     sail_cfg: &SailCosimConfig,
+    bpu_mode: BpuMode,
 ) -> Result<SailCosimResult, String> {
     tb_cfg.pma_check = true;
     let mut eff_cfg = sail_cfg.clone();
@@ -2677,7 +2739,31 @@ pub fn run_elf_cachehier_cosim_with_sail(
         eff_cfg.stop_at_sail_eof = true;
     }
 
-    let mut tb = O3CoreCachehierTb::new(tb_cfg);
-    tb.load_elf(elf_path)?;
-    Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+    match bpu_mode {
+        BpuMode::OneCycleGshare => {
+            let mut tb = O3CoreCachehierTb::<false, 2, CPRED_GSHARE, CPRED_GSHARE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::OneCycleBimodal => {
+            let mut tb = O3CoreCachehierTb::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2Gshare => {
+            let mut tb = O3CoreCachehierTb::<true, 2, CPRED_GSHARE, CPRED_GSHARE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2Bimodal => {
+            let mut tb = O3CoreCachehierTb::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2Tage => {
+            let mut tb = O3CoreCachehierTb::<true, 4, CPRED_GSHARE, CPRED_TAGE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+    }
 }

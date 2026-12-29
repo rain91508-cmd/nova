@@ -27,6 +27,7 @@ use crate::cl::bac_v2::BACV2;
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::icache_v2::ICacheV2CL;
 use crate::cl::mmu::MMUCL;
+use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_cpu::O3Cpu;
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT};
 use crate::cl::pl2_cache::PL2CacheCL;
@@ -224,9 +225,14 @@ fn pma_allows(pa: u64, size: u64, is_fetch: bool, is_store: bool) -> bool {
 /// Full cache-hierarchy testbench wrapping the 41-component `O3Cpu`
 /// (`O3Core` + `ICacheV2CL` + `MMUCL` + `L1DCacheCL` + `PL2CacheCL` +
 /// `CacheCtrlCL` + `O3CpuBridgeCL`) + `CacheHierMemAgentCL`.
-pub struct O3CoreCachehierTb {
+pub struct O3CoreCachehierTb<
+    const L2_ENABLE: bool = false,
+    const LATENCY: usize = 2,
+    const L1_CPRED: u8 = CPRED_GSHARE,
+    const L2_CPRED: u8 = CPRED_GSHARE,
+> {
     pub sim: Sim,
-    pub cpu: O3Cpu<1, 32, 16, 16>,
+    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
     pub mem_agent: CompHandle<CacheHierMemAgentCL>,
     pub cfg: CacheHierConfig,
 
@@ -261,7 +267,19 @@ pub struct O3CoreCachehierTb {
 }
 
 impl O3CoreCachehierTb {
-    pub fn new(mut cfg: CacheHierConfig) -> Self {
+    pub fn new(cfg: CacheHierConfig) -> Self {
+        Self::new_configured(cfg)
+    }
+}
+
+impl<
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+{
+    pub fn new_configured(mut cfg: CacheHierConfig) -> Self {
         type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
         type MmuT = MMUCL<16, 16, 16, 16, 4, 2, 8, 16>;
         type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
@@ -273,7 +291,7 @@ impl O3CoreCachehierTb {
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let cpu: O3Cpu<1, 32, 16, 16> =
+        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED> =
             O3Cpu::build(&mut sim, "tb_cpu", cfg.trap_latency, cfg.ipred_enabled);
         let mem_agent = sim.add_named("tb_mem_agent", CacheHierMemAgentCL::construct());
 

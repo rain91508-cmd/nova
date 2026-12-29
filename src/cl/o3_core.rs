@@ -9,7 +9,7 @@
 //!   `PhysRegFile`, `Scoreboard`, `CSRFile`, `IEWBridgeCL`, `IEWAdapterCL`)
 //! Total: 35 native Ratchet v0.22 CL components wired in a single `Sim`.
 
-use crate::cl::bpred_unit_v2::BPredConfig;
+use crate::cl::bpred_unit_v2::{BPredConfig, CPRED_GSHARE};
 use crate::cl::commit::CommitCL;
 use crate::cl::csr_file::CSRFile;
 use crate::cl::dispatch::DispatchCL;
@@ -18,7 +18,7 @@ use crate::cl::iew::{IEWBridgeCL, IEW};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::o3_control::{O3Control, O3ControlBridgeCL};
 use crate::cl::params::{
-    COMMIT_WIDTH, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES, MAX_WIDTH, NUM_ARCH_REGS_PER_CLASS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
+    BPU_GHR_WIDTH, COMMIT_WIDTH, CPRED_L1_COUNTERS, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES, MAX_BPU_HISTORY_DEPTH, MAX_WIDTH, NUM_ARCH_REGS_PER_CLASS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
     NUM_PHYS_REGS_PER_CLASS, SQUASH_WIDTH, WRITE_PORTS_FFLAGS,
 };
 use crate::cl::rename::RenameCL;
@@ -33,24 +33,70 @@ pub struct O3Core<
     const ROB_SZ: usize = 32,
     const LQ_SZ: usize = 16,
     const SQ_SZ: usize = 16,
+    const L2_ENABLE: bool = false,
+    const LATENCY: usize = 2,
+    const L1_CPRED: u8 = CPRED_GSHARE,
+    const L2_CPRED: u8 = CPRED_GSHARE,
 > {
-    pub frontend: FrontendV2<NT, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES>,
+    pub frontend: FrontendV2<
+        NT,
+        MAX_WIDTH,
+        FTQ_ENTRIES,
+        FETCH_QUEUE_DEPTH,
+        FETCH_PDB_ENTRIES,
+        16,
+        16,
+        MAX_BPU_HISTORY_DEPTH,
+        BPU_GHR_WIDTH,
+        CPRED_L1_COUNTERS,
+        L2_ENABLE,
+        LATENCY,
+        L1_CPRED,
+        L2_CPRED,
+    >,
     pub control: O3Control<NT, ROB_SZ, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>,
     pub iew: IEW<NT, LQ_SZ, SQ_SZ>,
 }
 
-impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usize>
-    O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ>
+impl<
+        const NT: usize,
+        const ROB_SZ: usize,
+        const LQ_SZ: usize,
+        const SQ_SZ: usize,
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
+        type FeT<
+            const N: usize,
+            const L2: bool,
+            const LAT: usize,
+            const C1: u8,
+            const C2: u8,
+        > = FrontendV2<
+            N,
+            MAX_WIDTH,
+            FTQ_ENTRIES,
+            FETCH_QUEUE_DEPTH,
+            FETCH_PDB_ENTRIES,
+            16,
+            16,
+            MAX_BPU_HISTORY_DEPTH,
+            BPU_GHR_WIDTH,
+            CPRED_L1_COUNTERS,
+            L2,
+            LAT,
+            C1,
+            C2,
+        >;
         Self::build_with_config(
             sim,
             prefix,
             trap_latency,
-            BPredConfig {
-                ipred_enabled,
-                ..BPredConfig::default()
-            },
+            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::default_bpred_config(ipred_enabled),
         )
     }
 
@@ -60,8 +106,28 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         trap_latency: usize,
         bpred_cfg: BPredConfig,
     ) -> Self {
-        type FeT<const N: usize> =
-            FrontendV2<N, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES>;
+        type FeT<
+            const N: usize,
+            const L2: bool,
+            const LAT: usize,
+            const C1: u8,
+            const C2: u8,
+        > = FrontendV2<
+            N,
+            MAX_WIDTH,
+            FTQ_ENTRIES,
+            FETCH_QUEUE_DEPTH,
+            FETCH_PDB_ENTRIES,
+            16,
+            16,
+            MAX_BPU_HISTORY_DEPTH,
+            BPU_GHR_WIDTH,
+            CPRED_L1_COUNTERS,
+            L2,
+            LAT,
+            C1,
+            C2,
+        >;
         type CtrlT<const N: usize, const R: usize> = O3Control<N, R, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>;
         type IewT<const N: usize, const L: usize, const S: usize> = IEW<N, L, S>;
         type CsrT<const N: usize> = CSRFile<N, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>;
@@ -71,7 +137,7 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         let num_phys = NUM_PHYS_REGS_PER_CLASS;
         let num_arch = NUM_ARCH_REGS_PER_CLASS;
 
-        let frontend = FeT::<NT>::build_with_config(sim, &format!("{prefix}_fe"), bpred_cfg);
+        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::build_with_config(sim, &format!("{prefix}_fe"), bpred_cfg);
         let control = CtrlT::<NT, ROB_SZ>::build(
             sim,
             &format!("{prefix}_ctrl"),

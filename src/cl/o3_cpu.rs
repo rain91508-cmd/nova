@@ -21,6 +21,7 @@ use crate::cl::icache_v2::ICacheV2CL;
 use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::mmu::MMUCL;
+use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH};
 use crate::cl::pl2_cache::PL2CacheCL;
@@ -626,8 +627,12 @@ pub struct O3Cpu<
     const ROB_SZ: usize = 32,
     const LQ_SZ: usize = 16,
     const SQ_SZ: usize = 16,
+    const L2_ENABLE: bool = false,
+    const LATENCY: usize = 2,
+    const L1_CPRED: u8 = CPRED_GSHARE,
+    const L2_CPRED: u8 = CPRED_GSHARE,
 > {
-    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ>,
+    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>>,
     pub mmu: CompHandle<MMUCL<16, 16, 16, 16, 4, 2, 8, 16>>,
     pub l1d: CompHandle<
@@ -638,8 +643,16 @@ pub struct O3Cpu<
     pub bridge: CompHandle<O3CpuBridgeCL>,
 }
 
-impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usize>
-    O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ>
+impl<
+        const NT: usize,
+        const ROB_SZ: usize,
+        const LQ_SZ: usize,
+        const SQ_SZ: usize,
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
@@ -649,7 +662,7 @@ impl<const NT: usize, const ROB_SZ: usize, const LQ_SZ: usize, const SQ_SZ: usiz
         type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
 
-        let core = O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ>::build(
+        let core = O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::build(
             sim,
             &format!("{prefix}_core"),
             trap_latency,
