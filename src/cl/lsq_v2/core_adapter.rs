@@ -319,6 +319,10 @@ struct CoreIssueDelta {
     st_resp: [usize; 8],
     sc_res_cnt: usize,
     sc_res: [(usize, bool); 4],
+    ld_rc_sent_cnt: usize,
+    ld_rc_sent: [usize; 8],
+    sc_rc_sent_cnt: usize,
+    sc_rc_sent: [usize; 4],
     kill_rc_drained: usize,
     v2_ld_ins_cnt: usize,
     v2_ld_ins: [(usize, u32, u64); 4],
@@ -355,6 +359,10 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     st_resp: [0; 8],
     sc_res_cnt: 0,
     sc_res: [(0, false); 4],
+    ld_rc_sent_cnt: 0,
+    ld_rc_sent: [0; 8],
+    sc_rc_sent_cnt: 0,
+    sc_rc_sent: [0; 4],
     kill_rc_drained: 0,
     v2_ld_ins_cnt: 0,
     v2_ld_ins: [(0, 0, 0); 4],
@@ -1190,6 +1198,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         .call(pure::build_vec_load_resp(&e, e.vec_accum, vr.fault_info));
                     if self.fu_real_complete.rdy() {
                         self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                        if delta.ld_rc_sent_cnt < 8 {
+                            delta.ld_rc_sent[delta.ld_rc_sent_cnt] = j;
+                            delta.ld_rc_sent_cnt += 1;
+                        }
                     }
                     if e.dest_valid && !vr.fault_info.fault_valid && self.sb_set_reg.rdy() {
                         self.sb_set_reg.call(e.dest_phys_reg);
@@ -1573,6 +1585,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         }
                         if self.fu_real_complete.rdy() {
                             self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                            if delta.ld_rc_sent_cnt < 8 {
+                                delta.ld_rc_sent[delta.ld_rc_sent_cnt] = i;
+                                delta.ld_rc_sent_cnt += 1;
+                            }
                         }
                         if e.dest_valid && self.sb_set_reg.rdy() {
                             self.sb_set_reg.call(e.dest_phys_reg);
@@ -1592,7 +1608,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             idx: i,
                             is_frag1: false,
                             memory_type: e.memory_type,
-                            cflow_hint: i,
+                            cflow_hint: e.seqnum as usize,
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
                             excl: is_excl,
@@ -1604,7 +1620,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             idx: i,
                             is_frag1: false,
                             memory_type: e.memory_type,
-                            cflow_hint: i,
+                            cflow_hint: e.seqnum as usize,
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
                             excl: false,
@@ -1616,7 +1632,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                                 idx: i,
                                 is_frag1: true,
                                 memory_type: e.memory_type,
-                                cflow_hint: i,
+                                cflow_hint: e.seqnum as usize,
                                 bank_map: DCACHE_BANK_MAP_EMPTY,
                                 use_bank_map: false,
                                 excl: false,
@@ -1803,7 +1819,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 });
                 continue;
             }
-            if resp.idx < LQ_SZ && self.lq[resp.idx].valid && !self.lq[resp.idx].completed {
+            if resp.idx < LQ_SZ
+                && self.lq[resp.idx].valid
+                && self.lq[resp.idx].issued
+                && !self.lq[resp.idx].completed
+                && resp.cflow_hint == (self.lq[resp.idx].seqnum as usize)
+            {
                 let e = self.lq[resp.idx];
                 if !e.is_vec {
                     if !resp.is_frag1 {
@@ -1840,6 +1861,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         }
                         if self.fu_real_complete.rdy() {
                             self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                            if delta.ld_rc_sent_cnt < 8 {
+                                delta.ld_rc_sent[delta.ld_rc_sent_cnt] = resp.idx;
+                                delta.ld_rc_sent_cnt += 1;
+                            }
                         }
                         if e.dest_valid && self.sb_set_reg.rdy() {
                             self.sb_set_reg.call(e.dest_phys_reg);
@@ -1899,6 +1924,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     }
                     if self.fu_real_complete.rdy() {
                         self.fu_real_complete.call((e.cluster_id, e.iq_local_id));
+                        if delta.ld_rc_sent_cnt < 8 {
+                            delta.ld_rc_sent[delta.ld_rc_sent_cnt] = idx;
+                            delta.ld_rc_sent_cnt += 1;
+                        }
                     }
                 }
             } else if is_sq && idx < SQ_SZ && self.sq[idx].valid {
@@ -1916,6 +1945,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     }
                     if s.is_sc && self.fu_real_complete.rdy() {
                         self.fu_real_complete.call((s.cluster_id, s.iq_local_id));
+                        if delta.sc_rc_sent_cnt < 4 {
+                            delta.sc_rc_sent[delta.sc_rc_sent_cnt] = idx;
+                            delta.sc_rc_sent_cnt += 1;
+                        }
                     }
                 }
             }
@@ -1969,6 +2002,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     .call(pure::build_store_resp(&s, rd_val, FAULT_NONE));
                 if self.fu_real_complete.rdy() {
                     self.fu_real_complete.call((s.cluster_id, s.iq_local_id));
+                    if delta.sc_rc_sent_cnt < 4 {
+                        delta.sc_rc_sent[delta.sc_rc_sent_cnt] = sci;
+                        delta.sc_rc_sent_cnt += 1;
+                    }
                 }
                 if s.dest_valid && self.sb_set_reg.rdy() {
                     self.sb_set_reg.call(s.dest_phys_reg);
@@ -2009,6 +2046,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
     #[commit]
     pub fn commit_state(&mut self) {
         let pre_squash_epoch = self.state_epoch;
+        let issue_delta = self.next_issue.try_consume();
         // Clear 1-cycle LSQv2 recovery gate before applying new squash delta.
         let mut rt = 0usize;
         while rt < NT {
@@ -2072,8 +2110,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 while k < self.lq_pt {
                     let idx = lbase.wrapping_add(k);
                     if self.lq[idx].valid && self.lq[idx].alloc_no > sq.boundary_alloc_no {
+                        let mut already_rc = false;
+                        if let Some(d) = issue_delta {
+                            let mut ri = 0usize;
+                            while ri < d.ld_rc_sent_cnt {
+                                if d.ld_rc_sent[ri] == idx {
+                                    already_rc = true;
+                                    break;
+                                }
+                                ri += 1;
+                            }
+                        }
                         if self.lq[idx].exec_received
                             && !self.lq[idx].completed
+                            && !already_rc
                             && self.state_kill_rc_len < 16
                         {
                             self.state_kill_rc[self.state_kill_rc_len] =
@@ -2103,10 +2153,22 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         && !self.sq[idx].can_wb
                         && self.sq[idx].alloc_no > sq.boundary_alloc_no
                     {
+                        let mut already_rc = false;
+                        if let Some(d) = issue_delta {
+                            let mut ri = 0usize;
+                            while ri < d.sc_rc_sent_cnt {
+                                if d.sc_rc_sent[ri] == idx {
+                                    already_rc = true;
+                                    break;
+                                }
+                                ri += 1;
+                            }
+                        }
                         if self.sq[idx].is_sc
                             && self.sq[idx].exec_received
                             && !self.sq[idx].sc_resolved
                             && !self.sq[idx].fault_info.fault_valid
+                            && !already_rc
                             && self.state_kill_rc_len < 16
                         {
                             self.state_kill_rc[self.state_kill_rc_len] =
@@ -2375,7 +2437,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
 
         // 6. Apply exact issue/forward/drain/resp delta recorded by up_process.
-        if let Some(d) = self.next_issue.try_consume() {
+        if let Some(d) = issue_delta {
             if d.kill_rc_drained > 0 {
                 let rem = self.state_kill_rc_len.saturating_sub(d.kill_rc_drained);
                 let mut r = 0usize;
@@ -2704,7 +2766,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // 7. Commit D-Cache load responses (LR reservation, AMO RMW compute, RAR check).
         for resp in self.pending_dc_load_resp.drain() {
-            if resp.idx < LQ_SZ && self.lq[resp.idx].valid && !self.lq[resp.idx].completed {
+            if resp.idx < LQ_SZ
+                && self.lq[resp.idx].valid
+                && self.lq[resp.idx].issued
+                && !self.lq[resp.idx].completed
+                && resp.cflow_hint == (self.lq[resp.idx].seqnum as usize)
+            {
                 let idx = resp.idx;
                 let e = self.lq[idx];
                 if !e.is_vec {
