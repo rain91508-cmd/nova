@@ -175,6 +175,7 @@ pub struct O3CpuBridgeCL {
         idx: 0,
         is_frag1: false,
         fault: 0,
+        exok: false,
     }; BRIDGE_Q])]
     st_pl2_st_resp: [L1DPL2StoreResp; BRIDGE_Q],
     #[state(default = 0)]

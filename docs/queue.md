@@ -71,7 +71,7 @@ re-derivation.
 |---|---|---|---|---|---|
 | B1 | B | open | none | Frontend default-path | H1, H2+F4+F5 release walk, F3/F11/MM16 resolve training, F6–F14, F30–F42 residue |
 | B2 | B | open | none | LSQ bridge | H4, H6–H8+H10 fault/completion/retry cluster, H11 StoreSet wiring, H12 backward bus, H13, H15/H17/H18/H20, MM3/MM5/MM18 residue, medium/low residue |
-| B3 | B | open | none | Caches | H21 before/with MM5 wiring, l1d F5/F6/F8/F10–F16 |
+| B3 | B | open | none | Caches | H21 before/with MM5 wiring, l1d F5/F6/F8/F10–F16. Legacy-structure L1D/PL2 functional fixes verified 2026-12-29 in `landing_2026-12-29-l1d-pl2-functional-fixes.md` (relevant tests 18/18, gates pass; full suite 545 pass with 2 failures outside this diff); UVM findings F1/F2/F3/F5/F7/F8/F9 fixed 2026-12-29 in `landing_2026-12-29-l1d-pl2-uvm-fixes.md` (probes green, cache tests 18/18), F4/F6 then remained for paired/CHI slices; DCache verification V1+V2+V3 done 2026-12-29 in `landing_2026-12-29-dcache-v1-v3-verification.md` (legacy coverage closed: L1D op 37/37, crosses 14/14+8/8, transitions 9/9+9/9; PL2 op 42/42, NCross 12/12, transitions 13/13; full suite 583 pass/7 fail/1 ignored), with new red config findings: L1D assoc=1, sets=1 and response depth < R x 4 accepted (legacy default depth 4 violates at R=3), PL2 zero-capacity (MAX_W/RESP_SLOTS/N_RD=0) accepted and legacy default 512 KiB vs spec 1 MiB; config findings 1-4 fixed and finding 5 human-ruled to spec (`landing_2026-12-29-pl2-default-1mib.md`: PL2 default 2048 sets = 1 MiB, full suite 587/3/1 unchanged); I1 F4+F6 done 2026-12-29 in `landing_2026-12-29-dcache-i1-ordered-fields-exok.md` (ordered beat/bank_map/use_bank_map/excl fields + exok relay, monitor verdict from external endpoint, cacheable exok=0; full suite 589/2/1, remaining decode + read_operand; residue barrier/tid not carried, multi-hart monitor identity in CHI slice), H21 and the F-items above remain open, B3 stays open, no item closes |
 | B4 | B | open | none | MMU | H24, H25 to spec intent, mmu F6/F7/F10–F13; audit M1/M2/M9/M19/M20 semi-auto-ruled 2026-12-29 (spec stands), see adjudication_2026-12-29-mmu-tlb-rulings.md |
 | B5 | B | open | none | Commit | MM2 residue, MM14, MM15 residue, icache F4/F5/F8/F9 |
 | B6 | B | open | none | Misc | MM21 dead constant, MM25 registry, stale core signature defaults, README status staleness |
@@ -131,6 +131,11 @@ work. Rows that also cover PyMTL3 retain their source scope.
 
 ## L1DCache integration
 
+The legacy-structure functional slice is recorded in
+`records/landing_2026-12-29-l1d-pl2-functional-fixes.md`. The paired
+slice (L1D-1) and hierarchy/timing slice (L1D-2) below remain open;
+A5 and A6 remain blockers for the earlier parity questions.
+
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|
 | L1D-1 | B | open | none | Paired load interface | Apply the requested neighbour changes in [ADR-0005](adr/ADR-0005-l1d-paired-load.md) to the LSQv2, DTLBProbe and injection specs. Reconcile the echo and wakeup tables before the B2/B3 cutover. |
@@ -138,7 +143,7 @@ work. Rows that also cover PyMTL3 retain their source scope.
 
 ## PL2 integration
 
-These items extend L1D-1 and L1D-2. A5 and A6 remain open for the earlier implementation and parity questions.
+These items extend L1D-1 and L1D-2. A5 and A6 remain open for the earlier implementation and parity questions. The legacy-structure PL2 functional fixes in `records/landing_2026-12-29-l1d-pl2-functional-fixes.md` do not close any item below: the paired slice (PL2-1), CHI slices (PL2-2 to PL2-5), and timing slice (PL2-6) remain open.
 
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|

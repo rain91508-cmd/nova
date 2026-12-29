@@ -15,7 +15,26 @@
 //!   refresh push if `want_refill` (R2 backpressure if push queue is full).
 //! - Dual-trigger CBO maintenance (store-channel + `cache_ctrl_cmd`): P8 push
 //!   suppression, local valid/dirty clear, dirty writeback capture, and
-//!   completion gated on writeback issue when dirty.
+//!   completion gated on writeback completion when dirty. Maintenance is
+//!   backpressured while a same-line MSHR or writeback is live, so an ack
+//!   cannot precede a fill/install or dirty copy that would undo it.
+//! - Functional-contradiction fixes within the legacy structure: NC/device
+//!   transfers are exact (never widened to a line; a scattered normal-NC
+//!   bank-map beat is sequenced as exact byte transfers, a scattered
+//!   device/exclusive beat faults before issue); a `mem_id` is never reused
+//!   while outstanding (issue stalls if the ID cycle is exhausted); a full
+//!   waiter list backpressures instead of allocating a second same-line
+//!   MSHR; a hit is accepted only with a reserved response token; and a
+//!   zero-mask cacheable scalar/`CBO.ZERO` store completes with a store
+//!   response instead of wedging the store channel.
+//! - Exclusive verdict (§6.3): `excl` is set only for an authorized NC
+//!   LR/SC and is forwarded on the memory port in exclusive form; the
+//!   system reservation monitor's verdict returns in `PL2MemResp.exok`,
+//!   is captured in the NC slot, and is relayed unchanged. No path
+//!   derives `exok` from the request flag: a cacheable access performs
+//!   no monitor operation, so its `exok` is clear, and an NC exclusive
+//!   whose endpoint grants nothing reports unsupported/lost, distinct
+//!   from a fault.
 //! - Memory-port arbitration (§3.10): WB priority when `wb_occ >= NUM_WB / 2`,
 //!   else 3-way RR over WB / FILL / NCIO; I5 (1 outstanding req per line) and
 //!   I6 (WB-before-FILL per line).
@@ -25,7 +44,7 @@ use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO,
     CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO,
-    MEM_TYPE_CACHEABLE,
+    MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
 };
 use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState};
 
@@ -60,6 +79,9 @@ pub struct PL2Waiter {
     pub bank_map: [DcacheBankByte; 16],
     pub use_bank_map: bool,
     pub excl: bool,
+    /// Ordered store waiter (zero-mask scalar / CBO.ZERO): emit a store
+    /// response after install. Drain waiters leave this false.
+    pub resp_needed: bool,
 }
 
 pub const PL2_WAITER_EMPTY: PL2Waiter = PL2Waiter {
@@ -78,6 +100,7 @@ pub const PL2_WAITER_EMPTY: PL2Waiter = PL2Waiter {
     bank_map: DCACHE_BANK_MAP_EMPTY,
     use_bank_map: false,
     excl: false,
+    resp_needed: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -137,7 +160,15 @@ pub struct NcSlot {
     pub bank_map: [DcacheBankByte; 16],
     pub use_bank_map: bool,
     pub excl: bool,
+    /// System monitor verdict captured from `PL2MemResp.exok` (§6.3);
+    /// clear until the endpoint grants it, and on any fault path.
+    pub resp_exok: bool,
     pub resp_error: bool,
+    /// Scattered normal-NC bank-map beat: sequence exact 1-byte transfers
+    /// lane by lane (`beat_next` = lane in flight / next to issue) instead
+    /// of widening to a full-line read.
+    pub seq_beat: bool,
+    pub beat_next: u8,
 }
 
 pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
@@ -158,7 +189,10 @@ pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
     bank_map: DCACHE_BANK_MAP_EMPTY,
     use_bank_map: false,
     excl: false,
+    resp_exok: false,
     resp_error: false,
+    seq_beat: false,
+    beat_next: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -371,6 +405,68 @@ pub mod pure {
         out
     }
 
+    pub fn span_mask(offset: usize, size: usize) -> u64 {
+        let mut mask = 0u64;
+        let mut i = 0;
+        while i < size && offset.wrapping_add(i) < CACHE_BLK_SIZE {
+            mask |= 1u64.wrapping_shl(offset.wrapping_add(i) as u32);
+            i += 1;
+        }
+        mask
+    }
+
+    pub fn scalar_to_line_at(data: u64, offset: usize, size: usize) -> CacheLineBytes {
+        let mut out = CACHE_LINE_ZERO;
+        let mut i = 0;
+        while i < size && i < 8 && offset.wrapping_add(i) < CACHE_BLK_SIZE {
+            out[offset.wrapping_add(i)] =
+                (data.wrapping_shr(i.wrapping_mul(8) as u32) & 0xFF) as u8;
+            i += 1;
+        }
+        out
+    }
+
+    /// Packed bank-map beat summary for exact NC issue:
+    /// bits [7:0] present count, [15:8] lowest byte offset, [23:16] highest
+    /// byte offset, bit 24 = present offsets form one gap-free span,
+    /// bit 25 = a present offset lies outside the line (illegal map).
+    pub fn nc_beat_info(bm: &[DcacheBankByte; 16]) -> u64 {
+        let mut count = 0u64;
+        let mut lo = 64usize;
+        let mut hi = 0usize;
+        let mut bad = false;
+        let mut seen = 0u64;
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                let off = n.wrapping_add(16usize.wrapping_mul(bm[n].bankaddr as usize));
+                count = count.wrapping_add(1);
+                if off >= CACHE_BLK_SIZE {
+                    bad = true;
+                } else {
+                    if off < lo {
+                        lo = off;
+                    }
+                    if off > hi {
+                        hi = off;
+                    }
+                    seen |= 1u64.wrapping_shl(off as u32);
+                }
+            }
+            n += 1;
+        }
+        let mut contiguous = false;
+        if count != 0 && !bad {
+            contiguous = seen == span_mask(lo, hi.wrapping_sub(lo).wrapping_add(1));
+        }
+        let lo_out = if count == 0 { 0 } else { lo };
+        count
+            | (lo_out as u64).wrapping_shl(8)
+            | (hi as u64).wrapping_shl(16)
+            | if contiguous { 1u64.wrapping_shl(24) } else { 0 }
+            | if bad { 1u64.wrapping_shl(25) } else { 0 }
+    }
+
     pub fn plru_walk(bits: u32, levels: usize, assoc: usize) -> usize {
         let mut node = 0usize;
         let mut d = 0;
@@ -395,11 +491,73 @@ pub mod pure {
         }
         bits
     }
+
+    /// §3.3 victim choice: an invalid way first, then a clean way,
+    /// then any eligible way; the tree pseudo-LRU choice breaks ties
+    /// inside the best group present. (The clean-without-L1-copies
+    /// refinement needs presence bits, PL2-2; the legacy structure
+    /// has none, so clean is the finest group available. Way
+    /// reservation is likewise target structure: selection here is
+    /// at install, so no way is reserved.)
+    pub fn victim_way(
+        bits: u32,
+        levels: usize,
+        assoc: usize,
+        valid: &[bool],
+        dirty: &[bool],
+    ) -> usize {
+        let mut best_rank = 2usize;
+        let mut w = 0;
+        while w < assoc {
+            let rank = if !valid[w] {
+                0
+            } else if !dirty[w] {
+                1
+            } else {
+                2
+            };
+            if rank < best_rank {
+                best_rank = rank;
+            }
+            w += 1;
+        }
+        // Tree walk: at each node prefer the pseudo-LRU child subtree
+        // when it contains a best-group way, else take the other.
+        let mut node = 0usize;
+        let mut d = 0;
+        while d < levels {
+            let bit = (bits.wrapping_shr(node as u32) & 1) as usize;
+            let pref = node.wrapping_mul(2).wrapping_add(1).wrapping_add(bit);
+            let other = node.wrapping_mul(2).wrapping_add(2).wrapping_sub(bit);
+            let span = 1usize.wrapping_shl(levels.wrapping_sub(d.wrapping_add(1)) as u32);
+            let level_base = (1usize.wrapping_shl(d.wrapping_add(1) as u32)).wrapping_sub(1);
+            let base = pref.wrapping_sub(level_base).wrapping_mul(span);
+            let mut pref_any = false;
+            let mut i = base;
+            while i < base.wrapping_add(span) && i < assoc {
+                let rank = if !valid[i] {
+                    0
+                } else if !dirty[i] {
+                    1
+                } else {
+                    2
+                };
+                if rank == best_rank {
+                    pref_any = true;
+                    break;
+                }
+                i += 1;
+            }
+            node = if pref_any { pref } else { other };
+            d += 1;
+        }
+        node.wrapping_sub(assoc.wrapping_sub(1))
+    }
 }
 
 #[cl_component]
 pub struct PL2CacheCL<
-    const NUM_SETS: usize = 1024,
+    const NUM_SETS: usize = 2048,
     const ASSOC: usize = 8,
     const NUM_MSHRS: usize = 16,
     const MAX_W: usize = 8,
@@ -517,6 +675,7 @@ impl<
         assert!(ASSOC.is_power_of_two(), "PL2: ASSOC must be pow2");
         assert!(L2_LAT >= L1_HIT_LAT, "I7: L2_LAT >= L1_HIT_LAT");
         assert!(NUM_MSHRS >= 2 && NUM_WB >= 2 && NUM_NC >= 2 && PUSH_DEPTH >= 2);
+        assert!(MAX_W >= 1 && RESP_SLOTS >= 1 && N_RD >= 1, "PL2: shared and protected capacities must be nonzero (spec 7.2)");
         let index_bits = NUM_SETS.trailing_zeros();
         let assoc_levels = ASSOC.trailing_zeros() as usize;
         let id_pool = NUM_MSHRS + NUM_WB + NUM_NC;
@@ -767,8 +926,80 @@ impl<
         // =================================================================
 
         // 1a. Store channel.
-        if let Some(st) = work_store {
-            if st.line_mask != 0 {
+        if let Some(st_in) = work_store {
+            // Zero-mask cacheable ordered store (scalar NONE / CBO.ZERO):
+            // rewrite to the masked form the drain path already applies,
+            // plus a store response. A zero-size store completes with no
+            // transfer; an illegal shape (crossing, >8B scalar, unknown
+            // CBO) faults before any side effect. Neither may wedge the
+            // store channel by falling through unhandled.
+            let mut st = st_in;
+            let mut store_resp_needed = false;
+            let mut store_token_fault: Option<u16> = None;
+            if st.line_mask == 0 && st.memory_type == MEM_TYPE_CACHEABLE {
+                if st.cbo_type == CBO_ZERO {
+                    // §3.8/L1D §3.6: ZERO supplies zero bytes for the
+                    // selected span only. A full block selects the
+                    // aligned line; a partial span masks exactly that
+                    // span, so bytes outside it survive. A zero-size
+                    // ZERO completes with no transfer; a span crossing
+                    // the line faults before any side effect.
+                    let off = pure::byte_offset(st.phys_addr);
+                    if st.size == 0 {
+                        store_token_fault = Some(0);
+                    } else if off.wrapping_add(st.size as usize) > CACHE_BLK_SIZE {
+                        store_token_fault = Some(1);
+                    } else {
+                        st.line_mask = pure::span_mask(off, st.size as usize);
+                        st.line_data = CACHE_LINE_ZERO;
+                        store_resp_needed = true;
+                    }
+                } else if st.cbo_type == CBO_NONE {
+                    let off = pure::byte_offset(st.phys_addr);
+                    if st.size == 0 {
+                        store_token_fault = Some(0);
+                    } else if st.size > 8 || off.wrapping_add(st.size as usize) > CACHE_BLK_SIZE {
+                        store_token_fault = Some(1);
+                    } else {
+                        st.line_mask = pure::span_mask(off, st.size as usize);
+                        st.line_data = pure::scalar_to_line_at(st.data, off, st.size as usize);
+                        store_resp_needed = true;
+                    }
+                } else if st.cbo_type != CBO_INVAL
+                    && st.cbo_type != CBO_CLEAN
+                    && st.cbo_type != CBO_FLUSH
+                {
+                    store_token_fault = Some(1);
+                }
+            }
+            if let Some(tok_fault) = store_token_fault {
+                let mut tk = 0;
+                while tk < RESP_SLOTS {
+                    if !toks[tk].valid {
+                        toks[tk] = RespToken {
+                            valid: true,
+                            kind: TOK_STORE,
+                            idx: st.idx,
+                            is_frag1: st.is_frag1,
+                            cflow_hint: 0,
+                            data: 0,
+                            fault: tok_fault,
+                            phys_addr: 0,
+                            size: 0,
+                            ready_cycle: cyc,
+                            gate_wb: None,
+                            gate_ok: false,
+                            beat_data: DCACHE_BEAT_ZERO,
+                            bank_map: DCACHE_BANK_MAP_EMPTY,
+                            use_bank_map: false,
+                            exok: false,
+                        };
+                        work_store = None;
+                        break;
+                    }
+                    tk += 1;
+                }
+            } else if st.line_mask != 0 {
                 // ADR 0045 kind 1: fire-and-forget Sbuffer drain write.
                 let la = pure::line_addr_of(st.phys_addr);
                 let index = pure::extract_index(la, NUM_SETS);
@@ -782,7 +1013,23 @@ impl<
                     }
                     w += 1;
                 }
+                // An ordered (zero-mask) store hit needs a reserved
+                // response token before the merge side effect.
+                let mut hit_tok: Option<usize> = None;
+                if store_resp_needed {
+                    let mut tk = 0;
+                    while tk < RESP_SLOTS {
+                        if !toks[tk].valid {
+                            hit_tok = Some(tk);
+                            break;
+                        }
+                        tk += 1;
+                    }
+                }
                 if let Some(hw) = hit_way {
+                    if store_resp_needed && hit_tok.is_none() {
+                        // Held for a later cycle; no merge, no drop.
+                    } else {
                     arr_merge = Some(ArrMergeOp {
                         index,
                         way: hw,
@@ -802,12 +1049,33 @@ impl<
                         touches[touch_count] = SetWay { index, way: hw };
                         touch_count = touch_count.wrapping_add(1);
                     }
+                    if let Some(tk) = hit_tok {
+                        toks[tk] = RespToken {
+                            valid: true,
+                            kind: TOK_STORE,
+                            idx: st.idx,
+                            is_frag1: st.is_frag1,
+                            cflow_hint: 0,
+                            data: 0,
+                            fault: 0,
+                            phys_addr: 0,
+                            size: 0,
+                            ready_cycle: cyc,
+                            gate_wb: None,
+                            gate_ok: false,
+                            beat_data: DCACHE_BEAT_ZERO,
+                            bank_map: DCACHE_BANK_MAP_EMPTY,
+                            use_bank_map: false,
+                            exok: false,
+                        };
+                    }
                     work_store = None;
+                    }
                 } else {
                     // Miss: coalesce into ALLOCATED/MEM_ISSUED CLS_STORE MSHR or allocate.
                     let dw = PL2Waiter {
-                        idx: 0,
-                        is_frag1: false,
+                        idx: st.idx,
+                        is_frag1: st.is_frag1,
                         cflow_hint: 0,
                         want_refill: false,
                         memory_type: MEM_TYPE_CACHEABLE,
@@ -821,6 +1089,7 @@ impl<
                         bank_map: DCACHE_BANK_MAP_EMPTY,
                         use_bank_map: false,
                         excl: false,
+                        resp_needed: store_resp_needed,
                     };
                     let mut attached = false;
                     let mut late_conflict = false;
@@ -836,6 +1105,11 @@ impl<
                                     mshrs[k].waiters[nw] = dw;
                                     mshrs[k].num_waiters = nw.wrapping_add(1);
                                     attached = true;
+                                } else {
+                                    // Waiter-full: backpressure the held
+                                    // store; never allocate a second
+                                    // same-line MSHR.
+                                    late_conflict = true;
                                 }
                             } else {
                                 late_conflict = true;
@@ -898,6 +1172,9 @@ impl<
                 // Kind 2: store-channel maintenance op.
                 let la = pure::line_addr_of(st.phys_addr);
                 if st.memory_type != MEM_TYPE_CACHEABLE {
+                    // §6.1: maintenance on an NC/IO address is an
+                    // unsupported shape; fault before any side effect
+                    // instead of completing as a cacheable line op.
                     let mut tk = 0;
                     while tk < RESP_SLOTS {
                         if !toks[tk].valid {
@@ -908,7 +1185,7 @@ impl<
                                 is_frag1: st.is_frag1,
                                 cflow_hint: 0,
                                 data: 0,
-                                fault: 0,
+                                fault: 1,
                                 phys_addr: 0,
                                 size: 0,
                                 ready_cycle: cyc,
@@ -943,8 +1220,15 @@ impl<
                     let is_inval = st.cbo_type == CBO_INVAL;
                     let is_flush = st.cbo_type == CBO_FLUSH;
                     let is_clean = st.cbo_type == CBO_CLEAN;
+                    // §3.8: INVAL discards dirty bytes only with
+                    // explicit destructive permission. The legacy
+                    // command carries none, so a dirty INVAL takes
+                    // flush semantics: write back first, ack gated on
+                    // writeback completion like CLEAN/FLUSH.
                     let need_wb = match way_opt {
-                        Some(wy) => self.state_dirty[index][wy] && (is_clean || is_flush),
+                        Some(wy) => {
+                            self.state_dirty[index][wy] && (is_clean || is_flush || is_inval)
+                        }
                         None => false,
                     };
                     let mut wb_slot: Option<usize> = None;
@@ -958,7 +1242,41 @@ impl<
                             wi += 1;
                         }
                     }
-                    if !need_wb || wb_slot.is_some() {
+                    // Serialize with same-line fills/installs and older
+                    // dirty writebacks: acking now could precede a fill
+                    // that restores the line or dirty bytes not yet in
+                    // memory. Hold the command; both hazards progress
+                    // without the store channel.
+                    let mut maint_hazard = false;
+                    let mut hk = 0;
+                    while hk < NUM_MSHRS {
+                        if mshrs[hk].valid && mshrs[hk].line_addr == la {
+                            maint_hazard = true;
+                            break;
+                        }
+                        hk += 1;
+                    }
+                    let mut hw2 = 0;
+                    while hw2 < NUM_WB {
+                        if wbs[hw2].valid && wbs[hw2].line_addr == la {
+                            maint_hazard = true;
+                            break;
+                        }
+                        hw2 += 1;
+                    }
+                    // Reserve the response token before any side effect;
+                    // otherwise a token-full retry would re-execute on the
+                    // already-cleared line and ack ungated.
+                    let mut maint_tok: Option<usize> = None;
+                    let mut mtk = 0;
+                    while mtk < RESP_SLOTS {
+                        if !toks[mtk].valid {
+                            maint_tok = Some(mtk);
+                            break;
+                        }
+                        mtk += 1;
+                    }
+                    if !maint_hazard && maint_tok.is_some() && (!need_wb || wb_slot.is_some()) {
                         if is_inval || is_flush {
                             if suppressed_count < 2 {
                                 suppressed_lines[suppressed_count] = la;
@@ -984,37 +1302,59 @@ impl<
                                 dirty_clear_count = dirty_clear_count.wrapping_add(1);
                             }
                         }
-                        let mut tk = 0;
-                        while tk < RESP_SLOTS {
-                            if !toks[tk].valid {
-                                toks[tk] = RespToken {
-                                    valid: true,
-                                    kind: TOK_STORE,
-                                    idx: st.idx,
-                                    is_frag1: st.is_frag1,
-                                    cflow_hint: 0,
-                                    data: 0,
-                                    fault: 0,
-                                    phys_addr: 0,
-                                    size: 0,
-                                    ready_cycle: cyc,
-                                    gate_wb: wb_slot,
-                                    gate_ok: false,
-
-                                    beat_data: DCACHE_BEAT_ZERO,
-
-                                    bank_map: DCACHE_BANK_MAP_EMPTY,
-
-                                    use_bank_map: false,
-
-                                    exok: false,
-                                };
-                                work_store = None;
-                                break;
-                            }
-                            tk += 1;
+                        if let Some(tk) = maint_tok {
+                            toks[tk] = RespToken {
+                                valid: true,
+                                kind: TOK_STORE,
+                                idx: st.idx,
+                                is_frag1: st.is_frag1,
+                                cflow_hint: 0,
+                                data: 0,
+                                fault: 0,
+                                phys_addr: 0,
+                                size: 0,
+                                ready_cycle: cyc,
+                                gate_wb: wb_slot,
+                                gate_ok: false,
+                                beat_data: DCACHE_BEAT_ZERO,
+                                bank_map: DCACHE_BANK_MAP_EMPTY,
+                                use_bank_map: false,
+                                exok: false,
+                            };
+                            work_store = None;
                         }
                     }
+                }
+            } else if st.cbo_type != CBO_NONE && st.cbo_type != CBO_ZERO {
+                // Unknown CBO on the NC path: unsupported shape,
+                // fault before issue (§6.1), never a data store.
+                // (Cacheable unknown CBO faults in the rewrite above;
+                // INVAL/CLEAN/FLUSH took the maintenance branch.)
+                let mut tk = 0;
+                while tk < RESP_SLOTS {
+                    if !toks[tk].valid {
+                        toks[tk] = RespToken {
+                            valid: true,
+                            kind: TOK_STORE,
+                            idx: st.idx,
+                            is_frag1: st.is_frag1,
+                            cflow_hint: 0,
+                            data: 0,
+                            fault: 1,
+                            phys_addr: 0,
+                            size: 0,
+                            ready_cycle: cyc,
+                            gate_wb: None,
+                            gate_ok: false,
+                            beat_data: DCACHE_BEAT_ZERO,
+                            bank_map: DCACHE_BANK_MAP_EMPTY,
+                            use_bank_map: false,
+                            exok: false,
+                        };
+                        work_store = None;
+                        break;
+                    }
+                    tk += 1;
                 }
             } else if st.memory_type != MEM_TYPE_CACHEABLE {
                 // Kind 3: NC/IO scalar store one-shot (I4).
@@ -1030,7 +1370,9 @@ impl<
                             is_load: false,
                             phys_addr: st.phys_addr,
                             size: st.size,
-                            data: st.data,
+                            // §3.8/§6.1: an uncached ZERO transfers
+                            // explicit zero bytes, not the payload.
+                            data: if st.cbo_type == CBO_ZERO { 0 } else { st.data },
                             memory_type: st.memory_type,
                             issued: false,
                             done: false,
@@ -1038,9 +1380,31 @@ impl<
                             resp_beat_data: DCACHE_BEAT_ZERO,
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
-                            excl: false,
+                            // §6.3: an NC SC carries its exclusive
+                            // flag to the system monitor; the verdict
+                            // returns on the memory response.
+                            excl: st.excl,
+                            resp_exok: false,
                             resp_error: false,
+                            seq_beat: false,
+                            beat_next: 0,
                         };
+                        if st.size == 0 {
+                            // No bytes: complete with no device transfer.
+                            ncs[ni].done = true;
+                        } else if st.size > 8 && st.cbo_type == CBO_NONE {
+                            // u64 payload cannot carry a wider exact
+                            // store; fault before issue, no truncation.
+                            ncs[ni].done = true;
+                            ncs[ni].resp_error = true;
+                        } else if st.cbo_type == CBO_ZERO
+                            && (st.size as usize) > CACHE_BLK_SIZE
+                        {
+                            // A ZERO span wider than a line is not a
+                            // legal exact transfer; fault before issue.
+                            ncs[ni].done = true;
+                            ncs[ni].resp_error = true;
+                        }
                         work_store = None;
                         break;
                     }
@@ -1054,6 +1418,46 @@ impl<
         while li < N_RD {
             if let Some(req) = work_loads[li] {
                 if req.memory_type != MEM_TYPE_CACHEABLE {
+                    // Exact NC/device shape, decided before any issue:
+                    // a gap-free bank-map span issues as that span only;
+                    // a scattered normal-NC beat sequences exact byte
+                    // transfers; a scattered device/exclusive beat or an
+                    // out-of-line map faults with no transfer. A zero-byte
+                    // request completes with no transfer.
+                    let beat_info = if req.use_bank_map {
+                        pure::nc_beat_info(&req.bank_map)
+                    } else {
+                        0
+                    };
+                    let beat_count = beat_info & 0xFF;
+                    let beat_contig = (beat_info >> 24) & 1 != 0;
+                    let beat_bad = (beat_info >> 25) & 1 != 0;
+                    let mut nc_seq = false;
+                    let mut nc_done = false;
+                    let mut nc_fault = false;
+                    if req.use_bank_map {
+                        if beat_bad {
+                            nc_done = true;
+                            nc_fault = true;
+                        } else if beat_count == 0 {
+                            nc_done = true;
+                        } else if !beat_contig {
+                            if req.memory_type == MEM_TYPE_NC && !req.excl {
+                                nc_seq = true;
+                            } else {
+                                nc_done = true;
+                                nc_fault = true;
+                            }
+                        }
+                    } else if req.size == 0 {
+                        nc_done = true;
+                    } else if req.size > 8 {
+                        // Scalar response data is u64; a wider exact
+                        // transfer could not be delivered, so fault
+                        // before issue instead of truncating.
+                        nc_done = true;
+                        nc_fault = true;
+                    }
                     let mut ni = 0;
                     while ni < NUM_NC {
                         if !ncs[ni].valid {
@@ -1069,13 +1473,16 @@ impl<
                                 data: 0,
                                 memory_type: req.memory_type,
                                 issued: false,
-                                done: false,
+                                done: nc_done,
                                 resp_data: 0,
                                 resp_beat_data: DCACHE_BEAT_ZERO,
                                 bank_map: req.bank_map,
                                 use_bank_map: req.use_bank_map,
                                 excl: req.excl,
-                                resp_error: false,
+                                resp_exok: false,
+                                resp_error: nc_fault,
+                                seq_beat: nc_seq,
+                                beat_next: 0,
                             };
                             work_loads[li] = None;
                             break;
@@ -1118,7 +1525,19 @@ impl<
                                 }
                             }
                         }
-                        if !req.want_refill || push_slot.is_some() {
+                        // Reserve the response token before accepting the
+                        // hit; without one the load stays held instead of
+                        // being consumed with its response dropped.
+                        let mut hit_tok: Option<usize> = None;
+                        let mut htk = 0;
+                        while htk < RESP_SLOTS {
+                            if !toks[htk].valid {
+                                hit_tok = Some(htk);
+                                break;
+                            }
+                            htk += 1;
+                        }
+                        if hit_tok.is_some() && (!req.want_refill || push_slot.is_some()) {
                             let mut line_now = self.state_data[index][hw];
                             if let Some(m) = arr_merge {
                                 if m.index == index && m.way == hw {
@@ -1135,30 +1554,28 @@ impl<
                             } else {
                                 DCACHE_BEAT_ZERO
                             };
-                            let mut tk = 0;
-                            while tk < RESP_SLOTS {
-                                if !toks[tk].valid {
-                                    toks[tk] = RespToken {
-                                        valid: true,
-                                        kind: TOK_LOAD,
-                                        idx: req.idx,
-                                        is_frag1: req.is_frag1,
-                                        cflow_hint: req.cflow_hint,
-                                        data: val,
-                                        fault: 0,
-                                        phys_addr: req.phys_addr,
-                                        size: req.size,
-                                        ready_cycle: cyc.wrapping_add(l2_lat_u64),
-                                        gate_wb: None,
-                                        gate_ok: false,
-                                        beat_data: beat,
-                                        bank_map: req.bank_map,
-                                        use_bank_map: req.use_bank_map,
-                                        exok: req.excl,
-                                    };
-                                    break;
-                                }
-                                tk += 1;
+                            if let Some(tk) = hit_tok {
+                                toks[tk] = RespToken {
+                                    valid: true,
+                                    kind: TOK_LOAD,
+                                    idx: req.idx,
+                                    is_frag1: req.is_frag1,
+                                    cflow_hint: req.cflow_hint,
+                                    data: val,
+                                    fault: 0,
+                                    phys_addr: req.phys_addr,
+                                    size: req.size,
+                                    ready_cycle: cyc.wrapping_add(l2_lat_u64),
+                                    gate_wb: None,
+                                    gate_ok: false,
+                                    beat_data: beat,
+                                    bank_map: req.bank_map,
+                                    use_bank_map: req.use_bank_map,
+                                    // §6.3: exclusive form is NC-only;
+                                    // a cacheable hit performs no
+                                    // monitor operation, verdict clear.
+                                    exok: false,
+                                };
                             }
                             if touch_count < 4 {
                                 touches[touch_count] = SetWay { index, way: hw };
@@ -1198,6 +1615,7 @@ impl<
                             bank_map: req.bank_map,
                             use_bank_map: req.use_bank_map,
                             excl: req.excl,
+                            resp_needed: false,
                         };
                         let mut attached = false;
                         let mut late_conflict = false;
@@ -1216,6 +1634,11 @@ impl<
                                             mshrs[k].push_needed = true;
                                         }
                                         attached = true;
+                                    } else {
+                                        // Waiter-full: backpressure the
+                                        // held load; never allocate a
+                                        // second same-line MSHR.
+                                        late_conflict = true;
                                     }
                                 } else {
                                     late_conflict = true;
@@ -1289,7 +1712,10 @@ impl<
                     dirty_now = true;
                 }
             }
-            let need_wb = dirty_now && (is_clean || is_flush);
+            // §3.8: as store-channel INVAL above, no destructive
+            // permission exists on the legacy command, so a dirty
+            // INVAL writes back (flush semantics) before the ack.
+            let need_wb = dirty_now && (is_clean || is_flush || is_inval);
             let mut wb_slot: Option<usize> = None;
             if need_wb {
                 let mut wi = 0;
@@ -1301,7 +1727,36 @@ impl<
                     wi += 1;
                 }
             }
-            if !need_wb || wb_slot.is_some() {
+            // Same serialization as store-channel maintenance: hold while
+            // a same-line MSHR or older writeback is live, and reserve
+            // the ack token before any side effect.
+            let mut maint_hazard = false;
+            let mut hk = 0;
+            while hk < NUM_MSHRS {
+                if mshrs[hk].valid && mshrs[hk].line_addr == la {
+                    maint_hazard = true;
+                    break;
+                }
+                hk += 1;
+            }
+            let mut hw2 = 0;
+            while hw2 < NUM_WB {
+                if wbs[hw2].valid && wbs[hw2].line_addr == la {
+                    maint_hazard = true;
+                    break;
+                }
+                hw2 += 1;
+            }
+            let mut maint_tok: Option<usize> = None;
+            let mut mtk = 0;
+            while mtk < RESP_SLOTS {
+                if !toks[mtk].valid {
+                    maint_tok = Some(mtk);
+                    break;
+                }
+                mtk += 1;
+            }
+            if !maint_hazard && maint_tok.is_some() && (!need_wb || wb_slot.is_some()) {
                 if is_inval || is_flush {
                     if suppressed_count < 2 {
                         suppressed_lines[suppressed_count] = la;
@@ -1327,35 +1782,26 @@ impl<
                         dirty_clear_count = dirty_clear_count.wrapping_add(1);
                     }
                 }
-                let mut tk = 0;
-                while tk < RESP_SLOTS {
-                    if !toks[tk].valid {
-                        toks[tk] = RespToken {
-                            valid: true,
-                            kind: TOK_ACK,
-                            idx: 0,
-                            is_frag1: false,
-                            cflow_hint: 0,
-                            data: cmd.tag as u64,
-                            fault: 0,
-                            phys_addr: 0,
-                            size: 0,
-                            ready_cycle: cyc,
-                            gate_wb: wb_slot,
-                            gate_ok: false,
-
-                            beat_data: DCACHE_BEAT_ZERO,
-
-                            bank_map: DCACHE_BANK_MAP_EMPTY,
-
-                            use_bank_map: false,
-
-                            exok: false,
-                        };
-                        work_ctrl = None;
-                        break;
-                    }
-                    tk += 1;
+                if let Some(tk) = maint_tok {
+                    toks[tk] = RespToken {
+                        valid: true,
+                        kind: TOK_ACK,
+                        idx: 0,
+                        is_frag1: false,
+                        cflow_hint: 0,
+                        data: cmd.tag as u64,
+                        fault: 0,
+                        phys_addr: 0,
+                        size: 0,
+                        ready_cycle: cyc,
+                        gate_wb: wb_slot,
+                        gate_ok: false,
+                        beat_data: DCACHE_BEAT_ZERO,
+                        bank_map: DCACHE_BANK_MAP_EMPTY,
+                        use_bank_map: false,
+                        exok: false,
+                    };
+                    work_ctrl = None;
                 }
             }
         }
@@ -1420,6 +1866,22 @@ impl<
                             set_wb_err = true;
                         }
                         wbs[wk] = WB_ENTRY_EMPTY;
+                        // Maintenance completion: the ack waits for the
+                        // writeback to complete in memory, not merely to
+                        // issue. (An error still releases the ack; the
+                        // sticky wb error records the failure; a gated
+                        // store token also carries fault=1, while the
+                        // CacheCtrl ack has no fault field.)
+                        let mut tk = 0;
+                        while tk < RESP_SLOTS {
+                            if toks[tk].valid && toks[tk].gate_wb == Some(wk) {
+                                toks[tk].gate_ok = true;
+                                if resp.error {
+                                    toks[tk].fault = 1;
+                                }
+                            }
+                            tk += 1;
+                        }
                         break;
                     }
                     wk += 1;
@@ -1428,19 +1890,75 @@ impl<
             if !matched {
                 let mut nk = 0;
                 while nk < NUM_NC {
-                    if ncs[nk].valid && ncs[nk].issued && ncs[nk].mem_id == resp.id {
-                        ncs[nk].done = true;
-                        ncs[nk].resp_error = resp.error;
-                        ncs[nk].resp_data = if resp.error {
-                            0
+                    if ncs[nk].valid && ncs[nk].issued && !ncs[nk].done && ncs[nk].mem_id == resp.id {
+                        if ncs[nk].seq_beat {
+                            // One exact byte landed for lane `beat_next`.
+                            let lane = ncs[nk].beat_next as usize;
+                            if resp.error {
+                                ncs[nk].done = true;
+                                ncs[nk].resp_error = true;
+                            } else {
+                                if lane < 16 {
+                                    ncs[nk].resp_beat_data[lane] = resp.data[0];
+                                }
+                                // Advance to the next present lane.
+                                let mut nxt = lane.wrapping_add(1);
+                                while nxt < 16 && !ncs[nk].bank_map[nxt].present {
+                                    nxt += 1;
+                                }
+                                if nxt >= 16 {
+                                    ncs[nk].done = true;
+                                } else {
+                                    ncs[nk].beat_next = nxt as u8;
+                                    ncs[nk].issued = false;
+                                }
+                            }
                         } else {
-                            pure::extract_bytes(&resp.data, 0, ncs[nk].size as usize)
-                        };
-                        ncs[nk].resp_beat_data = if resp.error || !ncs[nk].use_bank_map {
-                            DCACHE_BEAT_ZERO
-                        } else {
-                            pure::extract_beat_bytes(&resp.data, &ncs[nk].bank_map)
-                        };
+                            ncs[nk].done = true;
+                            ncs[nk].resp_error = resp.error;
+                            // §6.3: relay the monitor verdict as
+                            // returned; a fault carries no verdict.
+                            ncs[nk].resp_exok = resp.exok && !resp.error;
+                            if resp.error || !ncs[nk].use_bank_map {
+                                ncs[nk].resp_data = if resp.error {
+                                    0
+                                } else {
+                                    pure::extract_bytes(&resp.data, 0, ncs[nk].size as usize)
+                                };
+                                ncs[nk].resp_beat_data = DCACHE_BEAT_ZERO;
+                            } else {
+                                // Exact span response: byte 0 of the
+                                // response is the span's lowest offset.
+                                let info = pure::nc_beat_info(&ncs[nk].bank_map);
+                                let lo = ((info >> 8) & 0xFF) as usize;
+                                let mut beat = DCACHE_BEAT_ZERO;
+                                let mut bn = 0usize;
+                                while bn < 16 {
+                                    if ncs[nk].bank_map[bn].present {
+                                        let off = bn.wrapping_add(
+                                            16usize.wrapping_mul(
+                                                ncs[nk].bank_map[bn].bankaddr as usize,
+                                            ),
+                                        );
+                                        if off >= lo && off.wrapping_sub(lo) < CACHE_BLK_SIZE {
+                                            beat[bn] = resp.data[off.wrapping_sub(lo)];
+                                        }
+                                    }
+                                    bn += 1;
+                                }
+                                ncs[nk].resp_beat_data = beat;
+                                let poff = pure::byte_offset(ncs[nk].phys_addr);
+                                ncs[nk].resp_data = if poff >= lo {
+                                    pure::extract_bytes(
+                                        &resp.data,
+                                        poff.wrapping_sub(lo),
+                                        ncs[nk].size as usize,
+                                    )
+                                } else {
+                                    0
+                                };
+                            }
+                        }
                         break;
                     }
                     nk += 1;
@@ -1474,7 +1992,14 @@ impl<
             }
             let victim = match existing {
                 Some(ew) => ew,
-                None => pure::plru_walk(self.state_repl_bits[index], a_lvls, ASSOC),
+                // §3.3: invalid way first, then clean, tree tie-break.
+                None => pure::victim_way(
+                    self.state_repl_bits[index],
+                    a_lvls,
+                    ASSOC,
+                    &self.state_valid[index],
+                    &self.state_dirty[index],
+                ),
             };
             // Defer if same-tick merge/clear targets the victim way.
             let mut conflict = false;
@@ -1701,7 +2226,7 @@ impl<
         let mut nc_first: Option<usize> = None;
         let mut ni = 0;
         while ni < NUM_NC {
-            if ncs[ni].valid && !ncs[ni].issued && nc_first.is_none() {
+            if ncs[ni].valid && !ncs[ni].issued && !ncs[ni].done && nc_first.is_none() {
                 nc_first = Some(ni);
             }
             ni += 1;
@@ -1730,11 +2255,57 @@ impl<
 
         let mut next_mem_id = self.state_mem_id_alloc;
         let mut next_rr_ptr = self.state_rr_ptr;
-        let mut issued_wb_slot: Option<usize> = None;
 
         if let Some(cls) = chosen {
-            if self.pl2_mem_req.rdy() {
-                let mid = next_mem_id;
+            // Allocate an ID that no outstanding request holds. The ID
+            // cycle can wrap past a long-lived request (and, for some
+            // parameter sets, is smaller than the entry pool), so a blind
+            // counter would alias a live ID and misroute its response.
+            // If every ID in the cycle is live, stall issue this cycle;
+            // an outstanding response frees an ID.
+            let mut free_id: Option<u16> = None;
+            let mut probe = 0u32;
+            while probe <= id_mask as u32 {
+                let cand = self.state_mem_id_alloc.wrapping_add(probe as u16) & id_mask;
+                let mut in_use = false;
+                let mut mk = 0;
+                while mk < NUM_MSHRS {
+                    if mshrs[mk].valid
+                        && mshrs[mk].state == ST_MEM_ISSUED
+                        && mshrs[mk].mem_id == cand
+                    {
+                        in_use = true;
+                        break;
+                    }
+                    mk += 1;
+                }
+                let mut wk = 0;
+                while !in_use && wk < NUM_WB {
+                    if wbs[wk].valid && wbs[wk].issued && wbs[wk].mem_id == cand {
+                        in_use = true;
+                        break;
+                    }
+                    wk += 1;
+                }
+                let mut nk = 0;
+                while !in_use && nk < NUM_NC {
+                    if ncs[nk].valid && ncs[nk].issued && !ncs[nk].done && ncs[nk].mem_id == cand {
+                        in_use = true;
+                        break;
+                    }
+                    nk += 1;
+                }
+                if !in_use {
+                    free_id = Some(cand);
+                    break;
+                }
+                probe = probe.wrapping_add(1);
+            }
+            if self.pl2_mem_req.rdy() && free_id.is_some() {
+                let mid = match free_id {
+                    Some(v) => v,
+                    None => 0,
+                };
                 next_mem_id = mid.wrapping_add(1) & id_mask;
                 next_rr_ptr = cls.wrapping_add(1) % 3;
                 if cls == 0 {
@@ -1746,10 +2317,10 @@ impl<
                             data: wbs[ws].line_data,
                             id: mid,
                             memory_type: MEM_TYPE_CACHEABLE,
+                            excl: false,
                         });
                         wbs[ws].issued = true;
                         wbs[ws].mem_id = mid;
-                        issued_wb_slot = Some(ws);
                     }
                 } else if cls == 1 {
                     if let Some(fs) = fill_first {
@@ -1760,22 +2331,42 @@ impl<
                             data: CACHE_LINE_ZERO,
                             id: mid,
                             memory_type: MEM_TYPE_CACHEABLE,
+                            excl: false,
                         });
                         mshrs[fs].state = ST_MEM_ISSUED;
                         mshrs[fs].mem_id = mid;
                     }
                 } else if let Some(ns) = nc_first {
                     let nc = ncs[ns];
-                    let req_paddr = if nc.is_load && nc.use_bank_map {
-                        pure::line_addr_of(nc.phys_addr)
-                    } else {
-                        nc.phys_addr
-                    };
-                    let req_size = if nc.is_load && nc.use_bank_map {
-                        CACHE_BLK_SIZE as u8
-                    } else {
-                        nc.size
-                    };
+                    // Exact transfer only: a bank-map beat issues as its
+                    // gap-free span, or (scattered normal NC) as one exact
+                    // byte for the current lane. Never a full line.
+                    let mut req_paddr = nc.phys_addr;
+                    let mut req_size = nc.size;
+                    if nc.is_load && nc.use_bank_map {
+                        if nc.seq_beat {
+                            let mut lane = nc.beat_next as usize;
+                            while lane < 16 && !nc.bank_map[lane].present {
+                                lane += 1;
+                            }
+                            if lane < 16 {
+                                let off = lane.wrapping_add(
+                                    16usize.wrapping_mul(nc.bank_map[lane].bankaddr as usize),
+                                );
+                                req_paddr =
+                                    pure::line_addr_of(nc.phys_addr).wrapping_add(off as u64);
+                                req_size = 1;
+                                ncs[ns].beat_next = lane as u8;
+                            }
+                        } else {
+                            let info = pure::nc_beat_info(&nc.bank_map);
+                            let lo = ((info >> 8) & 0xFF) as usize;
+                            let hi = ((info >> 16) & 0xFF) as usize;
+                            req_paddr =
+                                pure::line_addr_of(nc.phys_addr).wrapping_add(lo as u64);
+                            req_size = hi.wrapping_sub(lo).wrapping_add(1) as u8;
+                        }
+                    }
                     self.pl2_mem_req.call(PL2MemReq {
                         paddr: req_paddr,
                         size: req_size,
@@ -1787,21 +2378,13 @@ impl<
                         },
                         id: mid,
                         memory_type: nc.memory_type,
+                        // §6.3 exclusive form: only the NC slot's
+                        // LR/SC flag reaches the system monitor.
+                        excl: nc.excl,
                     });
                     ncs[ns].issued = true;
                     ncs[ns].mem_id = mid;
                 }
-            }
-        }
-
-        // Latch WB issue into gated maintenance tokens.
-        if let Some(ws) = issued_wb_slot {
-            let mut tk = 0;
-            while tk < RESP_SLOTS {
-                if toks[tk].valid && toks[tk].gate_wb == Some(ws) {
-                    toks[tk].gate_ok = true;
-                }
-                tk += 1;
             }
         }
 
@@ -1882,6 +2465,9 @@ impl<
                         idx: t.idx,
                         is_frag1: t.is_frag1,
                         fault: t.fault,
+                        // Token stores are cacheable/maintenance:
+                        // no monitor operation, verdict clear.
+                        exok: t.exok,
                     });
                     store_budget = store_budget.wrapping_sub(1);
                     toks[tk] = RESP_TOKEN_EMPTY;
@@ -1909,7 +2495,7 @@ impl<
                             beat_data: nc.resp_beat_data,
                             bank_map: nc.bank_map,
                             use_bank_map: nc.use_bank_map,
-                            exok: nc.excl && fault == 0,
+                            exok: nc.resp_exok && fault == 0,
                         });
                         load_budget = load_budget.wrapping_sub(1);
                         ncs[nk2] = NC_SLOT_EMPTY;
@@ -1919,6 +2505,7 @@ impl<
                         idx: nc.idx,
                         is_frag1: nc.is_frag1,
                         fault,
+                        exok: nc.resp_exok && fault == 0,
                     });
                     store_budget = store_budget.wrapping_sub(1);
                     ncs[nk2] = NC_SLOT_EMPTY;
@@ -1934,7 +2521,24 @@ impl<
                 let mut wi = 0;
                 while wi < mshrs[mk3].num_waiters && wi < MAX_W {
                     let wt = mshrs[mk3].waiters[wi];
-                    if wt.drain_mask == 0 && !wt.resp_issued {
+                    if wt.resp_needed && !wt.resp_issued {
+                        // Ordered zero-mask store: complete only once the
+                        // merged line is installed (ST_PUSH_PENDING), or
+                        // with the fill fault (also ST_PUSH_PENDING).
+                        if mshrs[mk3].state == ST_PUSH_PENDING
+                            && store_budget > 0
+                            && self.l1d_pl2_store_resp.rdy()
+                        {
+                            self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
+                                idx: wt.idx,
+                                is_frag1: wt.is_frag1,
+                                fault: mshrs[mk3].fault,
+                                exok: false,
+                            });
+                            store_budget = store_budget.wrapping_sub(1);
+                            mshrs[mk3].waiters[wi].resp_issued = true;
+                        }
+                    } else if wt.drain_mask == 0 && !wt.resp_issued {
                         let floor1 = wt.accept_cycle.wrapping_add(l2_lat_u64);
                         let floor2 = mshrs[mk3].fill_done_cycle.wrapping_add(1);
                         let ready = if floor1 > floor2 { floor1 } else { floor2 };
@@ -1964,7 +2568,9 @@ impl<
                                 beat_data,
                                 bank_map: wt.bank_map,
                                 use_bank_map: wt.use_bank_map,
-                                exok: wt.excl && mshrs[mk3].fault == 0,
+                                // Cacheable fill: no monitor
+                                // operation (§6.3 is NC-only).
+                                exok: false,
                             });
                             load_budget = load_budget.wrapping_sub(1);
                             mshrs[mk3].waiters[wi].resp_issued = true;
@@ -1979,6 +2585,12 @@ impl<
                 while rwi < mshrs[mk3].num_waiters && rwi < MAX_W {
                     if mshrs[mk3].waiters[rwi].drain_mask != 0 {
                         if mshrs[mk3].state < ST_PUSH_PENDING {
+                            all_done = false;
+                            break;
+                        }
+                        if mshrs[mk3].waiters[rwi].resp_needed
+                            && !mshrs[mk3].waiters[rwi].resp_issued
+                        {
                             all_done = false;
                             break;
                         }

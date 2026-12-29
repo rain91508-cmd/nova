@@ -2491,6 +2491,12 @@ pub struct L1DPL2LoadResp {
     pub exok: bool,
 }
 
+/// L1D -> PL2 store port (L1DCache spec 1.10). Two forms share the
+/// port: a drain write (`line_mask != 0`, masked line bytes) and an
+/// ordered store or maintenance transfer (`line_mask = 0`) carrying
+/// the store fields of spec 1.5, including `beat_data`, `bank_map`,
+/// `use_bank_map` and `excl`. The ordered fields are empty/clear on
+/// a drain write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2StoreReq {
     pub phys_addr: u64,
@@ -2502,6 +2508,10 @@ pub struct L1DPL2StoreReq {
     pub memory_type: u8,
     pub line_data: CacheLineBytes,
     pub line_mask: u64,
+    pub beat_data: [u8; 16],
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub excl: bool,
 }
 
 pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {
@@ -2514,6 +2524,10 @@ pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {
     memory_type: MEM_TYPE_CACHEABLE,
     line_data: CACHE_LINE_ZERO,
     line_mask: 0,
+    beat_data: DCACHE_BEAT_ZERO,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
 };
 
 impl Default for L1DPL2StoreReq {
@@ -2522,11 +2536,16 @@ impl Default for L1DPL2StoreReq {
     }
 }
 
+/// PL2 -> L1D ordered store result (L1DCache spec 1.11): one per
+/// ordered store or maintenance transfer; `exok` is the system
+/// monitor verdict for an exclusive request, relayed to the LSQ
+/// store response (spec 1.7, 3.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2StoreResp {
     pub idx: usize,
     pub is_frag1: bool,
     pub fault: u16,
+    pub exok: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -2548,6 +2567,11 @@ impl Default for PL2RefillPush {
 
 // ---- PL2 <-> Memory interface structs (pl2_cache_cl.py) ----
 
+/// PL2 -> system memory (legacy flat stand-in for the CHI link,
+/// PL2 spec 5/6.3). `excl` marks the exclusive form of an authorized
+/// NC LR/SC: the system reservation monitor at the memory endpoint
+/// registers (LR) or checks (SC) the reservation; PL2 itself holds
+/// no reservation state and must not derive the verdict locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2MemReq {
     pub paddr: u64,
@@ -2556,6 +2580,7 @@ pub struct PL2MemReq {
     pub data: CacheLineBytes,
     pub id: u16,
     pub memory_type: u8,
+    pub excl: bool,
 }
 
 pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
@@ -2565,6 +2590,7 @@ pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
     data: CACHE_LINE_ZERO,
     id: 0,
     memory_type: MEM_TYPE_CACHEABLE,
+    excl: false,
 };
 
 impl Default for PL2MemReq {
@@ -2573,17 +2599,25 @@ impl Default for PL2MemReq {
     }
 }
 
+/// System memory -> PL2. `exok` is the system monitor verdict for
+/// an exclusive request (PL2 spec 6.3): LR registration granted, or
+/// SC reservation intact (the write is performed only then). It is
+/// clear for non-exclusive transfers, unsupported registration, a
+/// lost reservation, and on `error`. PL2 relays it unchanged into
+/// the load/store response `exok`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2MemResp {
     pub id: u16,
     pub data: CacheLineBytes,
     pub error: bool,
+    pub exok: bool,
 }
 
 pub const PL2_MEM_RESP_EMPTY: PL2MemResp = PL2MemResp {
     id: 0,
     data: CACHE_LINE_ZERO,
     error: false,
+    exok: false,
 };
 
 impl Default for PL2MemResp {

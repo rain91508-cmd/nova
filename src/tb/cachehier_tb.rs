@@ -261,6 +261,14 @@ pub struct O3CoreCachehierTb<
     // Latency-modeled backing memory response queues: (resp, ready_cycle).
     ic_mem_resp_q: VecDeque<(ICacheMemResp, u64)>,
     pl2_mem_resp_q: VecDeque<(PL2MemResp, u64)>,
+    // System reservation monitor (PL2 spec 6.3): the legacy memory
+    // port carries no hart/monitor identity, so one reservation
+    // (addr, size) stands for the single outstanding NC LR the LSQ
+    // allows per hart. An exclusive read registers it and is
+    // granted; an exclusive write succeeds (and is performed) only
+    // on an exact reservation match; any other write overlapping
+    // the reservation revokes it.
+    excl_reservation: Option<(u64, u8)>,
     mmu_pl2_resp_q: VecDeque<MMUPL2Resp>,
     mmu_ad_resp_q: VecDeque<MMUADResp>,
     pending_cctrl_cmds: VecDeque<CacheCtrlCmd>,
@@ -387,6 +395,7 @@ impl<
             store_tap,
             ic_mem_resp_q: VecDeque::new(),
             pl2_mem_resp_q: VecDeque::new(),
+            excl_reservation: None,
             mmu_pl2_resp_q: VecDeque::new(),
             mmu_ad_resp_q: VecDeque::new(),
             pending_cctrl_cmds: VecDeque::new(),
@@ -661,6 +670,7 @@ impl<
         let _ = self.store_tap.drain();
         self.ic_mem_resp_q.clear();
         self.pl2_mem_resp_q.clear();
+        self.excl_reservation = None;
         self.mmu_pl2_resp_q.clear();
         self.mmu_ad_resp_q.clear();
         self.pending_cctrl_cmds.clear();
@@ -805,12 +815,30 @@ impl<
             let pa = Self::norm_addr(req.paddr);
             let sz = (req.size as usize).min(CACHE_BLK_SIZE);
             if req.is_write {
-                self.mem_write_bytes(pa, &req.data[..sz]);
+                // Monitor verdict for an SC: performed only while
+                // the reservation is intact. A plain write that
+                // overlaps the reservation revokes it.
+                let exok = if req.excl {
+                    let ok = self.excl_reservation == Some((pa, req.size));
+                    self.excl_reservation = None;
+                    ok
+                } else {
+                    if let Some((ra, rs)) = self.excl_reservation {
+                        if pa < ra + rs as u64 && ra < pa + sz as u64 {
+                            self.excl_reservation = None;
+                        }
+                    }
+                    false
+                };
+                if !req.excl || exok {
+                    self.mem_write_bytes(pa, &req.data[..sz]);
+                }
                 self.pl2_mem_resp_q.push_back((
                     PL2MemResp {
                         id: req.id,
                         data: CACHE_LINE_ZERO,
                         error: false,
+                        exok,
                     },
                     pl2_ready,
                 ));
@@ -825,11 +853,18 @@ impl<
                 } else {
                     self.mem_read_bytes(pa, sz)
                 };
+                // Monitor verdict for an LR: registration granted
+                // (replacing any prior reservation) unless faulted.
+                let exok = req.excl && !error;
+                if exok {
+                    self.excl_reservation = Some((pa, req.size));
+                }
                 self.pl2_mem_resp_q.push_back((
                     PL2MemResp {
                         id: req.id,
                         data,
                         error,
+                        exok,
                     },
                     pl2_ready,
                 ));

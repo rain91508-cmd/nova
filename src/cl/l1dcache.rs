@@ -8,8 +8,8 @@ use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
     DcacheBankByte, StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq,
-    VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE,
-    DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
+    VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
+    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
@@ -17,6 +17,22 @@ pub const L1D_NUM_SBUF_LINES: usize = 16;
 pub const L1D_EVICT_STAGE_CAP: usize = 3;
 pub const L1D_EVICT_Q_DEPTH: usize = 4;
 pub const L1D_ACK_Q_DEPTH: usize = 2;
+
+/// Outstanding NC/IO/exclusive load keys (§3.1 bypass class). The PL2
+/// response (§1.9) carries no memory-type echo, so the relay (§3.5)
+/// classifies by the key L1DCache itself issued: a bypass key relays
+/// system bytes unmodified, any other key is a cacheable miss whose
+/// bytes take the §3.9 Sbuffer overlay. Depth covers the PL2 NC slot
+/// pool with margin; a full table backpressures bypass issue (rare
+/// case stalls, no CAM growth for queue depth elsewhere).
+pub const L1D_BYPASS_DEPTH: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct BypassEntry {
+    valid: bool,
+    idx: usize,
+    is_frag1: bool,
+}
 
 const CHAN_PROBE: u8 = 0;
 const CHAN_LOAD: u8 = 1;
@@ -117,7 +133,7 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize> {
     inval_count: usize,
     invals: [InvalOp; 2],
     sbuf_absorb: Option<SbufAbsorb>,
-    sbuf_drop_idx: Option<usize>,
+    sbuf_drop_idx: [Option<usize>; 2],
     sbuf_drain: Option<DrainOp>,
     touch_count: usize,
     touches: [TouchOp; N_RD],
@@ -128,6 +144,7 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize> {
     next_held_pl2_store_resp: Option<L1DPL2StoreResp>,
     next_held_ctrl_cmd: Option<CacheCtrlCmd>,
     next_probe_track: [ProbeEntry; N_RD],
+    next_bypass: [BypassEntry; L1D_BYPASS_DEPTH],
 }
 
 #[ratchet::cl_pure]
@@ -295,7 +312,9 @@ pub mod pure {
     }
 
     pub fn is_absorbable(req: &StoreToDCacheReq) -> bool {
+        // §3.2: an exclusive store uses the ordered path, never the Sbuffer.
         req.memory_type == MEM_TYPE_CACHEABLE
+            && !req.excl
             && (req.cbo_type == CBO_NONE || req.cbo_type == CBO_ZERO)
     }
 
@@ -303,6 +322,10 @@ pub mod pure {
     pub fn store_effect(req: &StoreToDCacheReq) -> (usize, usize, u64) {
         if is_zero_block(req) {
             (0, CACHE_BLK_SIZE, 0)
+        } else if req.cbo_type == CBO_ZERO {
+            // §3.6: ZERO supplies zero bytes for the selected span; the
+            // payload data field is not absorbed at any span size.
+            (byte_offset(req.phys_addr), req.size as usize, 0)
         } else {
             (byte_offset(req.phys_addr), req.size as usize, req.data)
         }
@@ -381,7 +404,13 @@ pub mod pure {
             if is_absorbable(&st) && line_addr_of(st.phys_addr) == line_addr {
                 if st.use_bank_map && !is_zero_block(&st) {
                     let sm = bank_map_mask(&st.bank_map);
-                    data = merge_beat_bytes(data, &st.beat_data, &st.bank_map);
+                    // §3.6: a bank-mapped ZERO supplies zero beat bytes.
+                    let beat = if st.cbo_type == CBO_ZERO {
+                        DCACHE_BEAT_ZERO
+                    } else {
+                        st.beat_data
+                    };
+                    data = merge_beat_bytes(data, &beat, &st.bank_map);
                     mask |= sm;
                 } else {
                     let (off, sz, sd) = store_effect(&st);
@@ -473,6 +502,8 @@ pub struct L1DCacheCL<
     // Multi-cycle parked probes & backpressured intake holds (I10 zero-drop).
     #[state(default = [ProbeEntry { valid: false, tag: 0, index: 0 }; N_RD])]
     pub state_probe_track: [ProbeEntry; N_RD],
+    #[state(default = [BypassEntry { valid: false, idx: 0, is_frag1: false }; L1D_BYPASS_DEPTH])]
+    state_bypass: [BypassEntry; L1D_BYPASS_DEPTH],
     #[state(default = [None; N_RD])]
     state_held_load: [Option<LoadToDCacheReq>; N_RD],
     #[state(default = None)]
@@ -539,15 +570,16 @@ impl<
     > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>
 {
     pub fn construct() -> Self {
-        assert!(NUM_SETS.is_power_of_two(), "L1DCacheCL: NUM_SETS must be pow2");
-        assert!(ASSOC.is_power_of_two(), "L1DCacheCL: ASSOC must be pow2");
+        assert!(NUM_SETS.is_power_of_two() && NUM_SETS >= 2, "L1DCacheCL: NUM_SETS must be pow2 and at least two (spec 7.1)");
+        assert!(ASSOC.is_power_of_two() && ASSOC >= 2, "L1DCacheCL: ASSOC must be pow2 and at least two (spec 7.1)");
         assert!(NUM_SBUF.is_power_of_two(), "L1DCacheCL: NUM_SBUF must be pow2");
         assert!(
             NUM_SETS * CACHE_BLK_SIZE <= 4096,
             "L1DCacheCL: no-alias VIPT violated (I2): NUM_SETS*64={} > 4096",
             NUM_SETS * CACHE_BLK_SIZE
         );
-        assert!(RESP_DEPTH >= 1 && N_RD >= 1);
+        assert!(N_RD >= 1, "L1DCacheCL: load width must be positive (spec 7.1)");
+        assert!(RESP_DEPTH >= N_RD * 4, "L1DCacheCL: RESP_DEPTH must hold at least R x 4 entries (spec 7.1)");
         let index_bits = NUM_SETS.trailing_zeros();
         let assoc_levels = ASSOC.trailing_zeros() as usize;
         let sbuf_levels = NUM_SBUF.trailing_zeros() as usize;
@@ -597,6 +629,12 @@ impl<
             }
         }
         let wmask = pure::span_mask(off, 8);
+        for i in 0..2 {
+            if self.state_recent_drain[i].valid && self.state_recent_drain[i].line_addr == la {
+                self.state_recent_drain[i].line_data[off..off + 8].copy_from_slice(&bytes);
+                self.state_recent_drain[i].line_mask |= wmask;
+            }
+        }
         for i in 0..NUM_SBUF {
             if self.state_sbuf[i].valid && self.state_sbuf[i].line_addr == la {
                 self.state_sbuf[i].line_data[off..off + 8].copy_from_slice(&bytes);
@@ -615,17 +653,6 @@ impl<
         const NUM_SBUF: usize,
     > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>
 {
-    fn sbuf_has_free(&self) -> bool {
-        let mut i = 0;
-        while i < NUM_SBUF {
-            if !self.state_sbuf[i].valid {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
     fn held_load_free_slots(&self) -> usize {
         let mut free = 0usize;
         let mut i = 0;
@@ -673,7 +700,7 @@ impl<
         self.pending_load_req.push(msg);
     }
 
-    #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_fifo_count < RESP_DEPTH && self.evict_room(2) && self.sbuf_has_free(), vis = bypass)]
+    #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_fifo_count < RESP_DEPTH && self.evict_room(2), vis = bypass)]
     pub fn lsq_dcache_store_pa_req(&mut self, msg: StoreToDCacheReq) {
         self.pending_store_req.set(msg);
     }
@@ -719,8 +746,6 @@ impl<
     pub fn up_process(&mut self) {
         let idx_bits = self.index_bits;
         let a_lvls = self.assoc_levels;
-        let s_lvls = self.sbuf_levels;
-
         // ---- Staging accumulators for #[commit] ----
         let mut fifo_push = [RespEntry {
             chan: 0,
@@ -748,7 +773,7 @@ impl<
         let mut touch_count = 0usize;
 
         let mut sbuf_absorb: Option<SbufAbsorb> = None;
-        let mut sbuf_drop_idx: Option<usize> = None;
+        let mut sbuf_drop_idx: [Option<usize>; 2] = [None, None];
         let mut sbuf_prio_idx: Option<usize> = None;
         let mut store_beat_used = false;
 
@@ -796,8 +821,72 @@ impl<
             }
         }
 
-        // Snapshot of this tick's intake store for P4 freshest-view overlay on reads/refill.
-        let intake_store_snap = work_store;
+        // §3.1/§3.5 bypass-key table: issue allocates in the work copy,
+        // the relay matches the committed snapshot (a response cannot
+        // return in its issue cycle, and keys are not reused before
+        // their echo returns, §0.3).
+        let bypass_snapshot = self.state_bypass;
+        let mut work_bypass = self.state_bypass;
+
+        // §3.9 absorb eligibility of this tick's intake store, decided before
+        // any reader overlay: rank-1 forwarding applies only to a store that
+        // absorbs this cycle. A blocked absorb (full buffer / barrier against
+        // a live entry / merge into an ordered entry / same-line CacheCtrl
+        // INVAL) holds the store; same-line loads hold with it rather than
+        // complete around an older buffered write.
+        let mut intake_absorbs = false;
+        let mut blocked_absorb_line: Option<u64> = None;
+        if let Some(st) = work_store {
+            if pure::is_absorbable(&st) {
+                let la = pure::line_addr_of(st.phys_addr);
+                let mut cam: Option<usize> = None;
+                let mut free = false;
+                let mut si = 0;
+                while si < NUM_SBUF {
+                    if self.state_sbuf[si].valid && self.state_sbuf[si].line_addr == la {
+                        cam = Some(si);
+                    }
+                    if !self.state_sbuf[si].valid {
+                        free = true;
+                    }
+                    si += 1;
+                }
+                let ctrl_inval_same = match work_ctrl {
+                    Some(cmd) => {
+                        cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == la
+                    }
+                    None => false,
+                };
+                if ctrl_inval_same {
+                    // §3.6: serialize same-line operations. The INVAL (and
+                    // its Sbuffer drop) completes first; absorbing in the
+                    // same cycle would either be discarded by the drop or
+                    // resurrect bytes past the ack, by entry presence.
+                    blocked_absorb_line = Some(la);
+                } else {
+                    match cam {
+                        // §3.9: barrier drains the live entry before
+                        // acceptance; a later store cannot merge into an
+                        // ordered entry. Drain order stays oldest-eligible.
+                        Some(eidx) if st.barrier || self.state_sbuf[eidx].ordered => {
+                            blocked_absorb_line = Some(la);
+                        }
+                        Some(_) => intake_absorbs = true,
+                        None => {
+                            if free {
+                                intake_absorbs = true;
+                            } else {
+                                // Full buffer: hold the alloc until a drain
+                                // frees an entry (a merge above still
+                                // absorbs, §3.9).
+                                blocked_absorb_line = Some(la);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let intake_store_snap = if intake_absorbs { work_store } else { None };
 
         // ---- Phase A (§3.4): Refill staging ----
         let refill_opt = self.pending_refill.try_consume();
@@ -806,21 +895,40 @@ impl<
         let mut refill_suppress = false;
 
         if let Some(rf) = refill_opt {
-            let index = pure::extract_index(rf.line_addr, NUM_SETS);
-            let tg = pure::extract_tag(rf.line_addr, idx_bits);
+            // §1.12: the push names one aligned line; mask defensively so a
+            // stray offset cannot alias tag/index extraction downstream.
+            let rf_la = pure::line_addr_of(rf.line_addr);
+            let index = pure::extract_index(rf_la, NUM_SETS);
+            let tg = pure::extract_tag(rf_la, idx_bits);
             let mut hit_way: Option<usize> = None;
             let mut w = 0;
             while w < ASSOC {
                 if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
-                    hit_way = Some(w);
-                    break;
+                    if hit_way.is_none() {
+                        hit_way = Some(w);
+                    } else if inval_count < 2 {
+                        // §0.2: at most one valid way per line. A duplicate
+                        // (never produced by this block) is invalidated by
+                        // the refresh instead of surviving beside it.
+                        invals[inval_count] = InvalOp { index, way: w };
+                        inval_count = inval_count.wrapping_add(1);
+                    }
                 }
                 w += 1;
             }
             if let Some(mw) = hit_way {
                 refill_victim_way = mw;
             } else {
-                let vw = pure::plru_walk(self.state_repl_bits[index], a_lvls, ASSOC);
+                // §2.2: lowest invalid way first; tree only for a full set.
+                let mut vw = pure::plru_walk(self.state_repl_bits[index], a_lvls, ASSOC);
+                let mut iw = 0;
+                while iw < ASSOC {
+                    if !self.state_tag_valid[index][iw] {
+                        vw = iw;
+                        break;
+                    }
+                    iw += 1;
+                }
                 refill_victim_way = vw;
                 if self.state_tag_valid[index][vw] {
                     let ev_la = pure::line_addr_from(self.state_tag_tag[index][vw], index, idx_bits);
@@ -834,17 +942,27 @@ impl<
             let st_suppress = match work_store {
                 Some(st) => {
                     (st.cbo_type == CBO_INVAL || st.cbo_type == CBO_FLUSH)
-                        && pure::line_addr_of(st.phys_addr) == rf.line_addr
+                        && pure::line_addr_of(st.phys_addr) == rf_la
                 }
                 None => false,
             };
             let cmd_suppress = match work_ctrl {
                 Some(cmd) => {
-                    (cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH) && cmd.line_addr == rf.line_addr
+                    (cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH)
+                        && pure::line_addr_of(cmd.line_addr) == rf_la
                 }
                 None => false,
             };
-            if st_suppress || cmd_suppress {
+            // §3.4: accept only with capacity for a possible departure.
+            // Reserve room for same-cycle held maintenance departures too;
+            // a suppressed push installs nothing and evicts nothing rather
+            // than wrap the departure queue and lose a notice.
+            let maint_reserve = (if work_store.is_some() { 1 } else { 0 })
+                + (if work_ctrl.is_some() { 1 } else { 0 });
+            let room_suppress = refill_evict_line.is_some()
+                && self.state_evict_count.wrapping_add(1).wrapping_add(maint_reserve)
+                    > L1D_EVICT_Q_DEPTH;
+            if st_suppress || cmd_suppress || room_suppress {
                 refill_suppress = true;
                 if refill_evict_line.is_some() {
                     evict_push_count = 0;
@@ -856,8 +974,43 @@ impl<
         let mut li = 0;
         while li < N_RD {
             if let Some(req) = work_loads[li] {
-                if req.memory_type != MEM_TYPE_CACHEABLE {
-                    if self.l1d_pl2_load_req.rdy() {
+                if req.memory_type == MEM_TYPE_CACHEABLE
+                    && (blocked_absorb_line == Some(pure::line_addr_of(req.paddr))
+                        || match work_store {
+                            Some(st) => {
+                                st.cbo_type == CBO_INVAL
+                                    && pure::line_addr_of(st.phys_addr)
+                                        == pure::line_addr_of(req.paddr)
+                            }
+                            None => false,
+                        }
+                        || match work_ctrl {
+                            Some(cmd) => {
+                                cmd.op == CBO_INVAL
+                                    && pure::line_addr_of(cmd.line_addr)
+                                        == pure::line_addr_of(req.paddr)
+                            }
+                            None => false,
+                        })
+                {
+                    // Older same-line store is held before absorption (§3.9);
+                    // completing now could return pre-store bytes.
+                } else if req.memory_type != MEM_TYPE_CACHEABLE || req.excl {
+                    // §1.4/§3.1: NC/IO and exclusive reads bypass arrays and
+                    // Sbuffer; the system monitor (via PL2) owns the verdict,
+                    // so no local hit may fabricate `exok`. Issue records
+                    // the bypass key for the §3.5 relay; a full key table
+                    // holds the load instead of losing the classification.
+                    let mut bypass_slot: Option<usize> = None;
+                    let mut bi = 0;
+                    while bi < L1D_BYPASS_DEPTH {
+                        if !work_bypass[bi].valid {
+                            bypass_slot = Some(bi);
+                            break;
+                        }
+                        bi += 1;
+                    }
+                    if self.l1d_pl2_load_req.rdy() && bypass_slot.is_some() {
                         self.l1d_pl2_load_req.call(L1DPL2LoadReq {
                             phys_addr: req.paddr,
                             size: req.size,
@@ -870,6 +1023,13 @@ impl<
                             use_bank_map: req.use_bank_map,
                             excl: req.excl,
                         });
+                        if let Some(bs) = bypass_slot {
+                            work_bypass[bs] = BypassEntry {
+                                valid: true,
+                                idx: req.idx,
+                                is_frag1: req.is_frag1,
+                            };
+                        }
                         work_loads[li] = None;
                     }
                 } else {
@@ -879,7 +1039,7 @@ impl<
                     let mut hit_array_way: Option<usize> = None;
                     let mut base_line = CACHE_LINE_ZERO;
                     if let Some(rf) = refill_opt {
-                        if rf.line_addr == la {
+                        if !refill_suppress && pure::line_addr_of(rf.line_addr) == la {
                             hit = true;
                             base_line = rf.line_data;
                         }
@@ -921,7 +1081,7 @@ impl<
                                 is_frag1: req.is_frag1,
                                 data: val,
                                 beat_data: beat,
-                                exok: req.excl,
+                                exok: false,
                                 hit: false,
                                 fault: 0,
                                 cflow_hint: req.cflow_hint,
@@ -957,7 +1117,9 @@ impl<
 
         // ---- Phase B.2: Store classification (§3.2 — Sbuffer absorb, P1) ----
         if let Some(st) = work_store {
-            if st.memory_type != MEM_TYPE_CACHEABLE {
+            if st.memory_type != MEM_TYPE_CACHEABLE || st.excl {
+                // §3.2: NC/IO and exclusive stores wait for older Sbuffer
+                // entries to drain, then take the ordered PL2 path.
                 // NC/IO: wait until Sbuffer is empty, then issue scalar beat.
                 let mut sbuf_clear = true;
                 let mut si = 0;
@@ -972,13 +1134,25 @@ impl<
                     self.l1d_pl2_store_req.call(L1DPL2StoreReq {
                         phys_addr: st.phys_addr,
                         size: st.size,
-                        data: st.data,
+                        // §3.6: an uncached ZERO carries explicit zero data.
+                        data: if st.cbo_type == CBO_ZERO { 0 } else { st.data },
                         cbo_type: st.cbo_type,
                         idx: st.idx,
                         is_frag1: st.is_frag1,
                         memory_type: st.memory_type,
                         line_data: CACHE_LINE_ZERO,
                         line_mask: 0,
+                        // Spec 1.10: ordered form carries the 1.5
+                        // store fields; an uncached ZERO supplies
+                        // explicit zero beat bytes (3.6).
+                        beat_data: if st.cbo_type == CBO_ZERO {
+                            DCACHE_BEAT_ZERO
+                        } else {
+                            st.beat_data
+                        },
+                        bank_map: st.bank_map,
+                        use_bank_map: st.use_bank_map,
+                        excl: st.excl,
                     });
                     store_beat_used = true;
                     work_store = None;
@@ -999,7 +1173,7 @@ impl<
                 }
                 if st.cbo_type == CBO_INVAL {
                     if self.l1d_pl2_store_req.rdy() {
-                        sbuf_drop_idx = cam_hit;
+                        sbuf_drop_idx[0] = cam_hit;
                         // Local invalidation reaction (§3.6).
                         let idx = pure::extract_index(la, NUM_SETS);
                         let tg = pure::extract_tag(la, idx_bits);
@@ -1038,6 +1212,12 @@ impl<
                             memory_type: st.memory_type,
                             line_data: CACHE_LINE_ZERO,
                             line_mask: 0,
+                            // Spec 1.10: maintenance carries the
+                            // 1.5 store fields.
+                            beat_data: st.beat_data,
+                            bank_map: st.bank_map,
+                            use_bank_map: st.use_bank_map,
+                            excl: st.excl,
                         });
                         store_beat_used = true;
                         work_store = None;
@@ -1087,6 +1267,12 @@ impl<
                             memory_type: st.memory_type,
                             line_data: CACHE_LINE_ZERO,
                             line_mask: 0,
+                            // Spec 1.10: maintenance carries the
+                            // 1.5 store fields.
+                            beat_data: st.beat_data,
+                            bank_map: st.bank_map,
+                            use_bank_map: st.use_bank_map,
+                            excl: st.excl,
                         });
                         store_beat_used = true;
                         work_store = None;
@@ -1094,7 +1280,11 @@ impl<
                 }
             } else {
                 // NONE / ZERO cacheable data store: absorb + absorb-completion (P1).
-                if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
+                // Blocked absorbs (full/barrier/ordered/INVAL-serialize) hold
+                // in `work_store` with no response until eligible (§3.9).
+                if intake_absorbs
+                    && self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH
+                {
                     let la = pure::line_addr_of(st.phys_addr);
                     let mut eidx_opt: Option<usize> = None;
                     let mut si = 0;
@@ -1133,7 +1323,11 @@ impl<
                         size: sz,
                         data: sd,
                         use_bank_map: use_bm,
-                        beat_data: st.beat_data,
+                        beat_data: if st.cbo_type == CBO_ZERO {
+                            DCACHE_BEAT_ZERO
+                        } else {
+                            st.beat_data
+                        },
                         bank_map: st.bank_map,
                         ordered: st.barrier,
                     });
@@ -1143,7 +1337,7 @@ impl<
                         is_frag1: st.is_frag1,
                         data: 0,
                         beat_data: DCACHE_BEAT_ZERO,
-                        exok: st.excl,
+                        exok: false,
                         hit: false,
                         fault: 0,
                         cflow_hint: 0,
@@ -1173,7 +1367,7 @@ impl<
                     let mut a_hit = false;
                     let mut base_line = CACHE_LINE_ZERO;
                     if let Some(rf) = refill_opt {
-                        if rf.line_addr == la {
+                        if !refill_suppress && pure::line_addr_of(rf.line_addr) == la {
                             a_hit = true;
                             base_line = rf.line_data;
                         }
@@ -1191,10 +1385,14 @@ impl<
                             w += 1;
                         }
                     }
-                    let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
-                    let woff = pure::byte_offset(pa.paddr) & !7usize;
-                    let wspan = pure::span_mask(woff, 8);
-                    if a_hit || (fm & wspan) == wspan {
+                    // §1.3/§3.1: `hit` is the verified line lookup only;
+                    // Sbuffer coverage alone does not set `hit` and
+                    // supplies no probe data. On a verified hit the
+                    // legacy data word carries the freshest bytes
+                    // (§3.9 overlay over the resident/staged line).
+                    if a_hit {
+                        let (fd, fm) =
+                            pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
                         let fresh = pure::overlay_lines(&base_line, &fd, fm);
                         hit = true;
                         word = pure::extract_word(&fresh, pa.paddr);
@@ -1247,14 +1445,42 @@ impl<
         // ---- Phase B.5: PL2 load/store response relay (§3.5) ----
         if let Some(lr) = work_pl2_load {
             if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
+                // §3.5: the Sbuffer overlay applies to a successful
+                // cacheable load. An NC/IO/exclusive response (§3.1
+                // bypass class, matched by issued key) relays the
+                // system bytes unmodified.
+                let mut bypass_at: Option<usize> = None;
+                let mut bi = 0;
+                while bi < L1D_BYPASS_DEPTH {
+                    let be = bypass_snapshot[bi];
+                    if be.valid && be.idx == lr.idx && be.is_frag1 == lr.is_frag1 {
+                        bypass_at = Some(bi);
+                        break;
+                    }
+                    bi += 1;
+                }
+                let overlay = lr.fault == 0 && bypass_at.is_none();
                 let (fd, fm) =
                     pure::sbuf_fresh(pure::line_addr_of(lr.phys_addr), &self.state_sbuf, intake_store_snap);
-                let data = pure::overlay_payload(lr.data, lr.phys_addr, lr.size as usize, &fd, fm);
-                let beat_data = if lr.use_bank_map {
+                let data = if lr.fault != 0 {
+                    0
+                } else if overlay {
+                    pure::overlay_payload(lr.data, lr.phys_addr, lr.size as usize, &fd, fm)
+                } else {
+                    lr.data
+                };
+                let beat_data = if lr.fault != 0 {
+                    DCACHE_BEAT_ZERO
+                } else if lr.use_bank_map && overlay {
                     pure::overlay_beat_bytes(lr.beat_data, &lr.bank_map, &fd, fm)
+                } else if lr.use_bank_map {
+                    lr.beat_data
                 } else {
                     DCACHE_BEAT_ZERO
                 };
+                if let Some(bs) = bypass_at {
+                    work_bypass[bs].valid = false;
+                }
                 fifo_push[fifo_push_count] = RespEntry {
                     chan: CHAN_LOAD,
                     key: lr.idx,
@@ -1278,7 +1504,9 @@ impl<
                     is_frag1: sr.is_frag1,
                     data: 0,
                     beat_data: DCACHE_BEAT_ZERO,
-                    exok: false,
+                    // Spec 3.5: pass the PL2 exclusive verdict
+                    // through unmodified.
+                    exok: sr.exok,
                     hit: false,
                     fault: sr.fault,
                     cflow_hint: 0,
@@ -1290,7 +1518,7 @@ impl<
 
         // ---- Phase B.6: CacheCtrl CBO reaction (§3.6 dual trigger) ----
         if let Some(cmd) = work_ctrl {
-            let la = cmd.line_addr;
+            let la = pure::line_addr_of(cmd.line_addr);
             let mut cam_hit: Option<usize> = None;
             let mut si = 0;
             while si < NUM_SBUF {
@@ -1302,7 +1530,7 @@ impl<
             }
             if cmd.op == CBO_INVAL {
                 if cam_hit.is_some() {
-                    sbuf_drop_idx = cam_hit;
+                    sbuf_drop_idx[1] = cam_hit;
                 }
                 let idx = pure::extract_index(la, NUM_SETS);
                 let tg = pure::extract_tag(la, idx_bits);
@@ -1381,17 +1609,24 @@ impl<
                 // Overlay drains from the last 2 cycles (older first, then newer) so a
                 // PL2RefillPush already in flight across O3CpuBridgeCL cannot clobber
                 // a just-drained Sbuffer line.
+                let rf_la = pure::line_addr_of(rf.line_addr);
+                // A same-cycle INVAL drop of this line discards unsent bytes;
+                // the recent-drain overlay must not resurrect them (§3.6).
+                let dropped_here = sbuf_drop_idx.iter().any(|d| match d {
+                    Some(di) => self.state_sbuf[*di].line_addr == rf_la,
+                    None => false,
+                });
                 let mut ri = 2usize;
                 while ri > 0 {
                     ri = ri.wrapping_sub(1);
                     let rd = self.state_recent_drain[ri];
-                    if rd.valid && rd.line_addr == rf.line_addr {
+                    if !dropped_here && rd.valid && rd.line_addr == rf_la {
                         base = pure::overlay_lines(&base, &rd.line_data, rd.line_mask);
                     }
                 }
-                let (fd, fm) = pure::sbuf_fresh(rf.line_addr, &self.state_sbuf, intake_store_snap);
+                let (fd, fm) = pure::sbuf_fresh(rf_la, &self.state_sbuf, intake_store_snap);
                 Some(RefillCommitOp {
-                    line_addr: rf.line_addr,
+                    line_addr: rf_la,
                     victim_way: refill_victim_way,
                     fresh_data: pure::overlay_lines(&base, &fd, fm),
                 })
@@ -1416,10 +1651,7 @@ impl<
         let mut di = 0;
         while di < NUM_SBUF {
             let e = self.state_sbuf[di];
-            let dropped = match sbuf_drop_idx {
-                Some(d) => d == di,
-                None => false,
-            };
+            let dropped = sbuf_drop_idx[0] == Some(di) || sbuf_drop_idx[1] == Some(di);
             let is_oldest = match oldest_idx {
                 Some(o) => o == di,
                 None => false,
@@ -1431,9 +1663,20 @@ impl<
             di += 1;
         }
         if any_drainable && !store_beat_used && self.l1d_pl2_store_req.rdy() {
+            // §3.9: maintenance prerequisite first, else oldest eligible.
+            let mut oldest_eligible = 0usize;
+            let mut oldest_eligible_stamp = u64::MAX;
+            let mut vi = 0;
+            while vi < NUM_SBUF {
+                if drainable[vi] && self.state_sbuf[vi].stamp < oldest_eligible_stamp {
+                    oldest_eligible = vi;
+                    oldest_eligible_stamp = self.state_sbuf[vi].stamp;
+                }
+                vi += 1;
+            }
             let victim = match sbuf_prio_idx {
                 Some(p) if drainable[p] => p,
-                _ => pure::sbuf_victim(self.state_sbuf_sel, s_lvls, NUM_SBUF, &drainable),
+                _ => oldest_eligible,
             };
             let e = self.state_sbuf[victim];
             let mut eff_data = e.line_data;
@@ -1459,6 +1702,11 @@ impl<
                 memory_type: MEM_TYPE_CACHEABLE,
                 line_data: eff_data,
                 line_mask: eff_mask,
+                // Spec 1.10 drain form: no ordered fields.
+                beat_data: DCACHE_BEAT_ZERO,
+                bank_map: DCACHE_BANK_MAP_EMPTY,
+                use_bank_map: false,
+                excl: false,
             });
             let idx = pure::extract_index(e.line_addr, NUM_SETS);
             let tg = pure::extract_tag(e.line_addr, idx_bits);
@@ -1568,6 +1816,7 @@ impl<
             next_held_pl2_store_resp: work_pl2_store,
             next_held_ctrl_cmd: work_ctrl,
             next_probe_track: work_probes,
+            next_bypass: work_bypass,
         });
     }
 
@@ -1662,12 +1911,28 @@ impl<
                 self.state_sbuf[idx].ordered = self.state_sbuf[idx].ordered || ab.ordered;
                 self.state_sbuf_sel = pure::plru_touch_bits(self.state_sbuf_sel, idx, s_lvls);
             }
-            if let Some(drop_i) = d.sbuf_drop_idx {
-                self.state_sbuf[drop_i].valid = false;
+            let mut drop_lines = [None, None];
+            let mut ddi = 0;
+            while ddi < 2 {
+                if let Some(drop_i) = d.sbuf_drop_idx[ddi] {
+                    drop_lines[ddi] = Some(self.state_sbuf[drop_i].line_addr);
+                    self.state_sbuf[drop_i].valid = false;
+                }
+                ddi += 1;
             }
-            // Advance 2-cycle recent-drain overlay shift register.
+            // Advance 2-cycle recent-drain overlay shift register. An INVAL
+            // drop also retires the overlay for its line (§3.6 discard).
             self.state_recent_drain[1] = self.state_recent_drain[0];
             self.state_recent_drain[0] = SBUF_ENTRY_EMPTY;
+            let mut rdi = 0;
+            while rdi < 2 {
+                if self.state_recent_drain[rdi].valid
+                    && drop_lines.contains(&Some(self.state_recent_drain[rdi].line_addr))
+                {
+                    self.state_recent_drain[rdi] = SBUF_ENTRY_EMPTY;
+                }
+                rdi += 1;
+            }
             if let Some(dr) = d.sbuf_drain {
                 let dr_la = self.state_sbuf[dr.entry_idx].line_addr;
                 self.state_recent_drain[0] = SbufEntry {
@@ -1718,6 +1983,7 @@ impl<
             self.state_held_pl2_store_resp = d.next_held_pl2_store_resp;
             self.state_held_ctrl_cmd = d.next_held_ctrl_cmd;
             self.state_probe_track = d.next_probe_track;
+            self.state_bypass = d.next_bypass;
         }
     }
 }

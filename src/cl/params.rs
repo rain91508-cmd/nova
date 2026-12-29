@@ -138,7 +138,7 @@ pub const VLOAD_PORTS: usize = 1;
 pub const DCACHE_READ_PORTS: usize = 3;
 pub const DCACHE_WRITE_PORTS: usize = 1;
 pub const DTLB_PORTS: usize = 5;
-pub const RESPONSE_BUFFER_DEPTH: usize = 4;
+pub const RESPONSE_BUFFER_DEPTH: usize = 16; // spec 7 default; >= R x 4 (7.1)
 
 pub const NUM_FUS_INT: usize = 6; // 4 IntALU + 1 IntMult + 1 IntDiv
 pub const NUM_FUS_FLOAT: usize = 4; // 2 FPAdd + 1 FPMult + 1 FPDiv

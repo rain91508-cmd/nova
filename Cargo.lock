@@ -42,6 +42,7 @@ name = "nova"
 version = "0.1.0"
 dependencies = [
  "ratchet",
+ "ratchet-verify",
 ]
 
 [[package]]
@@ -65,7 +66,7 @@ dependencies = [
 [[package]]
 name = "ratchet"
 version = "0.1.0"
-source = "git+https://github.com/rain91508-cmd/ratchet.git?rev=a21d446108a33378637f26e0c2b96b3413876e3d#a21d446108a33378637f26e0c2b96b3413876e3d"
+source = "git+https://github.com/rain91508-cmd/ratchet.git?rev=35d2541283dc218f9b3eb67d1b6185aee77e536e#35d2541283dc218f9b3eb67d1b6185aee77e536e"
 dependencies = [
  "fst-writer",
  "ratchet-derive",
@@ -75,7 +76,7 @@ dependencies = [
 [[package]]
 name = "ratchet-derive"
 version = "0.1.0"
-source = "git+https://github.com/rain91508-cmd/ratchet.git?rev=a21d446108a33378637f26e0c2b96b3413876e3d#a21d446108a33378637f26e0c2b96b3413876e3d"
+source = "git+https://github.com/rain91508-cmd/ratchet.git?rev=35d2541283dc218f9b3eb67d1b6185aee77e536e#35d2541283dc218f9b3eb67d1b6185aee77e536e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -85,11 +86,19 @@ dependencies = [
 [[package]]
 name = "ratchet-macros"
 version = "0.1.0"
-source = "git+https://github.com/rain91508-cmd/ratchet.git?rev=a21d446108a33378637f26e0c2b96b3413876e3d#a21d446108a33378637f26e0c2b96b3413876e3d"
+source = "git+https://github.com/rain91508-cmd/ratchet.git?rev=35d2541283dc218f9b3eb67d1b6185aee77e536e#35d2541283dc218f9b3eb67d1b6185aee77e536e"
 dependencies = [
  "proc-macro2",
  "ratchet-derive",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "ratchet-verify"
+version = "0.1.0"
+source = "git+https://github.com/rain91508-cmd/ratchet.git?rev=35d2541283dc218f9b3eb67d1b6185aee77e536e#35d2541283dc218f9b3eb67d1b6185aee77e536e"
+dependencies = [
+ "ratchet",
 ]
 
 [[package]]

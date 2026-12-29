@@ -205,6 +205,7 @@ impl SimpleRamCL {
                         id: req.id,
                         data: CACHE_LINE_ZERO,
                         error: false,
+                        exok: false,
                     };
                     self.st_pl2_len = self.st_pl2_len.wrapping_add(1);
                 }
@@ -213,6 +214,7 @@ impl SimpleRamCL {
                     id: req.id,
                     data: self.mem[line_idx],
                     error: false,
+                    exok: false,
                 };
                 self.st_pl2_len = self.st_pl2_len.wrapping_add(1);
             }
