@@ -174,7 +174,7 @@ fn test_cachehier_store_load_branch_freshness_and_fst() {
         });
         tb.load_elf_bytes(&elf).unwrap();
 
-        let fst_path = std::env::temp_dir().join("nova_cachehier_branch_trace.fst");
+        let fst_path = std::env::temp_dir().join(format!("nova_cachehier_branch_trace_{}.fst", std::process::id()));
         tb.trace_fst(&fst_path).unwrap();
         let rc = tb.run_until_halt().expect("branch+mem ELF should halt");
         tb.trace_finish().unwrap();
@@ -372,5 +372,41 @@ fn test_cachehier_rvv_cold_miss_vle_vadd_vse() {
         assert_eq!(tb.read_xreg(7), 60);
         assert_eq!(tb.d_fresh_word(0x8000_2080), 40);
         assert_eq!(tb.d_fresh_word(0x8000_2088), 60);
+    });
+}
+
+
+#[test]
+fn test_cachehier_cbo_inval_preserves_dirty_data() {
+    run_on_large_stack(|| {
+        // Store 0x5A5A to 0x8000_2000, execute `cbo.inval 0(x1)` on that line,
+        // then reload 0x8000_2000 into x4 and exit with x4.
+        // cbo.inval encoding: funct12=0x000, rs1=x1 (1), funct3=0x2, rd=0, opcode=0x0F.
+        const CBO_INVAL_X1: u32 = (1u32 << 15) | (0x2u32 << 12) | 0x0F;
+        let mut prog = vec![
+            lui(1, 0x80002),          // x1 = 0x8000_2000
+            addi(2, 0, 0x5A5),        // x2 = 0x5A5
+            sd(2, 1, 0),              // *(0x8000_2000) = 0x5A5
+            CBO_INVAL_X1,             // cbo.inval 0(x1) -> must flush dirty line, not discard
+            ld(4, 1, 0),              // x4 = *(0x8000_2000) -> must read back 0x5A5
+            lui(3, 0x80001),          // x3 = 0x8000_1000 (tohost)
+            sd(4, 3, 0),              // halt with exit_code = x4
+        ];
+        for _ in 0..16 {
+            prog.push(NOP);
+        }
+        let code_bytes = words_to_bytes(&prog);
+        let elf = build_minimal_elf(0x8000_0000, &[(0x8000_0000, &code_bytes, code_bytes.len())]);
+
+        let mut tb = O3CoreCachehierTb::new(CacheHierConfig {
+            ic_mem_latency: 4,
+            pl2_mem_latency: 4,
+            max_cycles: 2000,
+            ..Default::default()
+        });
+        tb.load_elf_bytes(&elf).unwrap();
+        let rc = tb.run_until_halt().expect("cbo.inval test ELF should halt");
+        assert_eq!(rc, 0x5A5, "cbo.inval must preserve dirty store data");
+        assert_eq!(tb.read_xreg(4), 0x5A5);
     });
 }

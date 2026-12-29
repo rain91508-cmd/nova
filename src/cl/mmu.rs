@@ -36,7 +36,7 @@ const PTE_A: u64 = 0x040;
 const PTE_D: u64 = 0x080;
 const PTE_N: u64 = 0x8000_0000_0000_0000;
 const PTE_PBMT: u64 = 0x6000_0000_0000_0000;
-const PTE_RSVD: u64 = 0x07C0_0000_0000_0000;
+const PTE_RSVD: u64 = 0x1FC0_0000_0000_0000;
 
 const WALK_TABLE: u8 = 0;
 const WALK_LEAF: u8 = 1;
@@ -527,7 +527,7 @@ pub mod pure {
         } else {
             PAGE_1G
         };
-        let pbmt = (pte.wrapping_shr(59) & 0x3) as u8;
+        let pbmt = (pte.wrapping_shr(61) & 0x3) as u8;
         (WALK_LEAF, paddr, perm, global, size, pbmt, user)
     }
 

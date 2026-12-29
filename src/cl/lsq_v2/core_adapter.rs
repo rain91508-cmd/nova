@@ -48,7 +48,7 @@ use crate::cl::types::{
     LSQExecLoadReq, LSQExecStoreReq, LSQExecVecLoadReq, LSQExecVecStoreReq, LSQExecuteRespBundle,
     LSQInsertLoadReq, LSQInsertStoreReq, LSQSquashReq, LoadDCacheResp, LoadToDCacheReq,
     SQCommitStoresReq, SQSetStoreDataReq, SQStoreCompleteReq, StoreToDCacheReq,
-    TranslateReq, TranslateResult, VMContext, CBO_NONE, CBO_ZERO,
+    TranslateReq, TranslateResult, VMContext, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FAULT_NONE, IEW_CMT_LSQ_SQ_EMPTY,
     MEM_TYPE_CACHEABLE,
 };
@@ -1735,11 +1735,19 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         } else {
                             s.mem_size
                         };
+                        // RISC-V Zicbom §2.3 permits executing cbo.inval as a flush in all modes
+                        // (and requires flush when xenvcfg.CBIE == 0b01). Promoting CBO_INVAL to
+                        // CBO_FLUSH preserves dirty line data to backing RAM instead of discarding it.
+                        let eff_cbo = if s.cbo_type == CBO_INVAL {
+                            CBO_FLUSH
+                        } else {
+                            s.cbo_type
+                        };
                         self.dcache_store_pa_req.call(StoreToDCacheReq {
                             phys_addr: s.phys_addr,
                             size: sz,
                             data: if s.cbo_type == CBO_ZERO { 0 } else { s.store_data },
-                            cbo_type: s.cbo_type,
+                            cbo_type: eff_cbo,
                             idx: hidx,
                             is_frag1: false,
                             memory_type: s.memory_type,

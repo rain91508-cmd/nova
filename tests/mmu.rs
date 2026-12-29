@@ -260,3 +260,32 @@ fn test_mmu_sv39_miss_enqueue_and_walk_issue() {
     assert!(h.pl2_req.borrow().len >= 1);
     assert_eq!(h.pl2_req.borrow().items[0].size, 8);
 }
+
+
+#[test]
+fn test_mmu_sv39_reserved_pte_bits_59_60_fault() {
+    use nova::cl::mmu::pure::sv39_parse_pte;
+
+    // Valid non-leaf (V=1, R=W=X=0) and leaf (V=1, R=1, W=1, A=1, D=1) PTEs.
+    let valid_nleaf: u64 = (0x80001u64 << 10) | 0x01;
+    let valid_leaf: u64 = (0x80002u64 << 10) | 0xC7;
+
+    assert_eq!(sv39_parse_pte(valid_nleaf, 2, 0x1000, true, false, 1).0, 0); // WALK_TABLE
+    assert_eq!(sv39_parse_pte(valid_leaf, 0, 0x1000, true, false, 1).0, 1);  // WALK_LEAF
+
+    // Every reserved/PBMT/N upper bit [63:54] (including bits 59 and 60) must fault on both
+    // non-leaf and leaf PTEs.
+    for bit in 54u32..=63u32 {
+        let mask = 1u64 << bit;
+        assert_eq!(
+            sv39_parse_pte(valid_nleaf | mask, 2, 0x1000, true, false, 1).0,
+            2, // WALK_FAULT
+            "non-leaf PTE with bit {bit} set must fault"
+        );
+        assert_eq!(
+            sv39_parse_pte(valid_leaf | mask, 0, 0x1000, true, false, 1).0,
+            2, // WALK_FAULT
+            "leaf PTE with bit {bit} set must fault"
+        );
+    }
+}
