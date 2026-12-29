@@ -63,15 +63,17 @@ Fences run at quiescence in the random rounds.
 
 ## Clause census
 
-Headline: 17 of 29 clause rows covered, 7 partial,
-5 unmatched because the implementation is absent.
+Headline at the UVM slice: 17 of 29 clause rows covered,
+7 partial, 5 unmatched because the implementation was absent.
+After S3 the census stands at 19 covered, 6 partial, and
+4 unmatched. The S3 rows cite `tests/mmu_b59.rs`.
 Closure over the defined coverage bins is not spec closure.
 
 | Clause | Check | Status |
 |---|---|---|
 | 0 invariants | exactly-once monitor, epoch kill, latched context, fault fills nothing | partial: multi-hit assert not triggered |
 | 1 scope | direct data TLB form absent, standalone form absent | partial: S5 owns both |
-| 2 parameters | config refusal probes, default smoke | partial: F1 fixed, walk-cache parameters absent |
+| 2 parameters | config refusal probes, default smoke, walk-cache refusal probes | partial: geometry census is S6 |
 | 3.1 data request | echo fields, canonical assert in S1 tests, cmd classes | covered |
 | 3.2 data response | scoreboard, reserved zero illegal bin | covered: memory type is cacheable only, PBMT faults |
 | 3.3 instruction ports | fetch walk, hit, fault, perm bits | covered |
@@ -79,19 +81,19 @@ Closure over the defined coverage bins is not spec closure.
 | 3.5 fence port | form and scope as presented, ready gate | partial: no fence producer in core, S4 |
 | 3.6 external ports | none | unmatched: S4, B60 |
 | 3.7 standalone ports | none | unmatched: S5, B63 |
-| 4.1 regime and identity | bare, machine, MPRV, identity during fence | partial: F2 fixed, two-stage roots are S3 |
+| 4.1 regime and identity | bare, machine, MPRV, identity during fence, two-stage roots and bare stages | covered |
 | 4.2 entry match | global, ASID isolation, superpage splice | covered |
 | 4.3 hit path | hit, hit fault, A/D miss, 7 lanes, bank conflict | covered |
 | 4.4 last-page entry | micro hit, offset splice, fence invalidation | covered |
 | 4.5 miss queue and coalescing | duplicate join, waiter fault class, full hold | covered |
 | 4.6 L2 TLB | refill, rate limit, no table read on L2 hit | covered |
-| 4.7 walk cache | legacy pointer cache only | partial: per-stage and per-level form is S3, B59 |
+| 4.7 walk cache | per-stage and per-level arrays, hit read count, fence kill | covered |
 | 4.8 page walk | sizes, encoding faults, grant order | covered |
-| 4.9 two-stage walk | none claimed | unmatched: S3, B59 |
-| 4.10 leaf check and A/D | perm matrix, delegation, CAS retry and bound | covered for one stage |
-| 4.11 faults | page and access codes, fault address, no fill | covered for one stage: guest codes unmatched |
-| 4.12 fill and replacement | overlap evict, PLRU victim, one completion | covered: walk-cache victim unmatched |
-| 4.13 fence | scopes, epoch kill, held re-walk, sweep | covered for one stage: combined entry unmatched |
+| 4.9 two-stage walk | nested walk, fold, superpages, bare stages, isolation | covered |
+| 4.10 leaf check and A/D | perm matrix, delegation, CAS retry and bound, both stages | covered |
+| 4.11 faults | page, access, and guest codes, tail fields, no fill | covered |
+| 4.12 fill and replacement | overlap evict, PLRU victim, one completion | partial: walk-cache victim eviction unobserved |
+| 4.13 fence | scopes, epoch kill, held re-walk, sweep, combined entry | covered |
 | 4.14 external invalidation | none | unmatched: S4, B60 |
 | 4.15 standalone form | none | unmatched: S5, B63 |
 | 4.16 backpressure | response stall, miss queue full, A/D not ready | covered |
@@ -198,7 +200,7 @@ no cosim, no CI.
   (`isa_decode`, `read_operand`).
 - Gates: `tools/run_gates.sh` passes, STE100 0 errors.
 
-Residue: S3 two-stage and walk cache, S4 external TLBI and
-fence producer, S5 standalone form and probe retirement,
-and the S6 parameter census.
+Residue after S3: S4 external TLBI and fence producer, S5
+standalone form and probe retirement, and the S6 parameter
+census.
 Each later slice extends this environment and the census.

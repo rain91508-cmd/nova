@@ -21,13 +21,22 @@
 //!   fence gating with epoch kill plus drain-then-multi-cycle-sweep
 //!   `mmu_fence` (`sfence.vma` / `hfence.vvma` / `hfence.gvma`), and
 //!   walker completions parked and serialized one per cycle.
-//!   Two-stage walk and external TLBI land in later slices (B59/B60);
-//!   see docs/plans/mmu-b59-b64-implementation.md.
+//! - Two-stage walk (B59): a virtualized request walks the
+//!   virtual-supervisor tables; each guest table address and the
+//!   guest leaf address translate through a nested guest walk
+//!   (implicit fetch/store checks, Q30(a) fault taxonomy with tail
+//!   fields), permissions and A/D fold into one combined entry.
+//!   The walk cache holds pointer entries in one array per stage
+//!   (first / virtual-supervisor / guest) and pointer level,
+//!   consulted before each table read at a shared lookup rate;
+//!   the nested guest walk also consults L2 guest-stage rows.
+//!   External TLBI lands in a later slice (B60); see
+//!   docs/plans/mmu-b59-b64-implementation.md.
 
 use crate::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
     TranslateReq, TranslateResult, ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_REQ_EMPTY,
-    ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_LD, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
+    ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
     TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
@@ -79,6 +88,9 @@ pub struct TLBEntry {
     pub user: bool,
     pub pbmt: u8,
     pub combined: bool,
+    /// Entry kind: 0 single-stage, 1 combined, 2 guest-stage (L2
+    /// only). Kinds never match or evict across kinds.
+    pub kind: u8,
     /// Permission allow bits pre-decoded at fill (spec section 4.3):
     /// one bit per access class, privilege, SUM and MXR selection.
     /// The hit path selects one bit; it runs no permission tree.
@@ -99,6 +111,7 @@ pub const TLB_ENTRY_EMPTY: TLBEntry = TLBEntry {
     user: false,
     pbmt: 0,
     combined: false,
+    kind: 0,
     allow: 0,
 };
 
@@ -181,6 +194,56 @@ pub struct WalkState {
     pub vsatp: u64,
     pub hgatp: u64,
     pub lane: u8,
+    /// Walk stage: 0 first, 1 virtual-supervisor, 2 guest.
+    pub stage: u8,
+    /// Guest-stage purpose: 0 final leaf, 1 implicit table fetch,
+    /// 2 implicit A/D store.
+    pub implicit: u8,
+    /// Virtual-supervisor level and next table guest address.
+    pub vs_level: u8,
+    pub vs_table_gpa: u64,
+    /// Guest address under guest-stage translation.
+    pub gpa: u64,
+    /// Walk cache consulted for the current table read.
+    pub wc_done: bool,
+    /// L2 guest-row consult done for this guest translation.
+    pub l2g_done: bool,
+    /// Saved virtual-supervisor leaf.
+    pub vs_leaf_pte: u64,
+    pub vs_leaf_pte_gpa: u64,
+    pub vs_leaf_gpa: u64,
+    pub vs_perm: u8,
+    pub vs_user: bool,
+    pub vs_global: bool,
+    pub vs_size: u8,
+    pub vs_pbmt: u8,
+    pub vs_a: bool,
+    pub vs_d: bool,
+    /// Saved guest leaf.
+    pub g_leaf_pte: u64,
+    pub g_leaf_pte_paddr: u64,
+    pub g_perm: u8,
+    pub g_user: bool,
+    pub g_global: bool,
+    pub g_size: u8,
+    pub g_pbmt: u8,
+    pub g_a: bool,
+    pub g_d: bool,
+    /// A/D compare-and-swap target stage: 0 first, 1 virtual
+    /// supervisor, 2 guest. Next step after success: 0 park
+    /// success, 1 resume implicit fetch, 2 implicit store next,
+    /// 3 guest compare-and-swap next.
+    pub ad_stage: u8,
+    pub ad_next: u8,
+    pub ad_reread_wait: bool,
+    pub ad_mask: u64,
+    /// Implicit guest translation result address.
+    pub aux_paddr: u64,
+    /// Parked fault taxonomy: class 0 page, 1 guest, 2 access,
+    /// plus the tail fields of spec section 4.11.
+    pub park_class: u8,
+    pub park_addr2: u64,
+    pub park_inst: u64,
 }
 
 pub const WALK_STATE_EMPTY: WalkState = WalkState {
@@ -216,6 +279,40 @@ pub const WALK_STATE_EMPTY: WalkState = WalkState {
     vsatp: 0,
     hgatp: 0,
     lane: 0,
+    stage: 0,
+    implicit: 0,
+    vs_level: 2,
+    vs_table_gpa: 0,
+    gpa: 0,
+    wc_done: false,
+    l2g_done: false,
+    vs_leaf_pte: 0,
+    vs_leaf_pte_gpa: 0,
+    vs_leaf_gpa: 0,
+    vs_perm: 0,
+    vs_user: false,
+    vs_global: false,
+    vs_size: PAGE_4K,
+    vs_pbmt: 0,
+    vs_a: false,
+    vs_d: false,
+    g_leaf_pte: 0,
+    g_leaf_pte_paddr: 0,
+    g_perm: 0,
+    g_user: false,
+    g_global: false,
+    g_size: PAGE_4K,
+    g_pbmt: 0,
+    g_a: false,
+    g_d: false,
+    ad_stage: 0,
+    ad_next: 0,
+    ad_reread_wait: false,
+    ad_mask: 0,
+    aux_paddr: 0,
+    park_class: 0,
+    park_addr2: 0,
+    park_inst: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -259,9 +356,8 @@ struct MMUStepDelta<
     itlb_plru: [u8; ITLB_SZ],
     last_d: [LastPageEntry; DTLB_PORTS],
     last_i: LastPageEntry,
-    mmutc: [MMUTCEntry; MMUTC_SZ],
-    mmutc_rec: [u64; MMUTC_SZ],
-    mmutc_clk: u64,
+    wc: [[MMUTCEntry; MMUTC_SZ]; 6],
+    wc_victim: [u8; 6],
     l2_valid: [[bool; L2_WAYS]; L2_SETS],
     l2_base: [[u64; L2_WAYS]; L2_SETS],
     l2_size: [[u8; L2_WAYS]; L2_SETS],
@@ -317,13 +413,13 @@ struct MMUStepDelta<
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{
-        TLBEntry, PAGE_1G, PAGE_2M, PAGE_4K, PTE_A, PTE_D, PTE_G, PTE_N, PTE_PBMT, PTE_R, PTE_RSVD,
-        PTE_U, PTE_V, PTE_W, PTE_X, WALK_FAULT, WALK_LEAF, WALK_TABLE,
+        MMUTCEntry, TLBEntry, WalkState, PAGE_1G, PAGE_2M, PAGE_4K, PTE_A, PTE_D, PTE_G, PTE_N,
+        PTE_PBMT, PTE_R, PTE_RSVD, PTE_U, PTE_V, PTE_W, PTE_X, WALK_FAULT, WALK_LEAF, WALK_TABLE,
     };
     use crate::cl::types::{
         FaultInfo, ITLBReq, ITLBResp, MMUFenceScope, TranslateReq, TranslateResult, FAULT_NONE,
         ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_PERM_FULL, ITLB_PERM_R, ITLB_PERM_W,
-        ITLB_PERM_X, MEM_TYPE_CACHEABLE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_ST,
+        ITLB_PERM_X, MEM_TYPE_CACHEABLE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_LD, MMU_CMD_ST,
         MMU_FENCE_SFENCE_VMA, TRANSLATE_RESULT_EMPTY,
     };
 
@@ -806,6 +902,9 @@ pub mod pure {
     }
 
     pub fn scope_overlap(a: &TLBEntry, b: &TLBEntry) -> bool {
+        if a.kind != b.kind {
+            return false;
+        }
         if !(a.global || b.global || a.asid == b.asid) {
             return false;
         }
@@ -826,6 +925,347 @@ pub mod pure {
                 entries[i].valid = false;
             }
             i += 1;
+        }
+    }
+
+    /// Fault code by taxonomy class (spec section 4.11): class 0
+    /// page, 1 guest page, 2 access.
+    pub fn fault_class_code(class: u8, is_i: bool, cmd: u8) -> u16 {
+        match class {
+            1 => guest_fault_code(is_i, cmd),
+            2 => access_fault_code(is_i, cmd),
+            _ => page_fault_code(is_i, cmd),
+        }
+    }
+
+    /// Walk cache array index: one array per stage (0 first, 1
+    /// virtual supervisor, 2 guest) and pointer level (2, 1).
+    pub fn wc_array(stage: u8, level: u8) -> usize {
+        (stage as usize) * 2 + (2 - level.min(2)) as usize
+    }
+
+    /// Walk cache key prefix: address bits above the covered range.
+    pub fn wc_prefix(addr: u64, level: u8) -> u64 {
+        addr.wrapping_shr(12u32.wrapping_add((level as u32).wrapping_mul(9)))
+    }
+
+    /// Walk cache identity match. A first-stage pointer matches its
+    /// address-space identity; a virtual-supervisor pointer matches
+    /// both identities; a guest pointer matches the virtual-machine
+    /// identity. Stages never alias.
+    pub fn wc_matches(
+        e: &MMUTCEntry,
+        stage: u8,
+        level: u8,
+        prefix: u64,
+        asid: u16,
+        vmid: u16,
+    ) -> bool {
+        if !e.valid || e.stage != stage || e.level != level || e.prefix != prefix {
+            return false;
+        }
+        match stage {
+            0 => e.global || e.asid == asid,
+            1 => (e.global || e.asid == asid) && e.vmid == vmid,
+            _ => e.vmid == vmid,
+        }
+    }
+
+    pub fn walk_cmd(w: &WalkState) -> u8 {
+        if w.is_i {
+            MMU_CMD_LD
+        } else {
+            w.dreq.cmd
+        }
+    }
+    pub fn walk_hade_m(w: &WalkState) -> bool {
+        if w.is_i {
+            w.ireq.hade_m
+        } else {
+            w.dreq.hade_m
+        }
+    }
+    pub fn walk_hade_h(w: &WalkState) -> bool {
+        if w.is_i {
+            w.ireq.hade_h
+        } else {
+            w.dreq.hade_h
+        }
+    }
+    /// Park a fault with its taxonomy class and tail fields.
+    pub fn park_fault(w: &mut WalkState, class: u8, addr2: u64, inst: u64) {
+        w.park_kind = 2;
+        w.park_class = class;
+        w.park_fault_access = class == 2;
+        w.park_code = fault_class_code(class, w.is_i, walk_cmd(w));
+        w.park_addr2 = addr2;
+        w.park_inst = inst;
+    }
+    /// Start a guest-stage translation of `gpa` for `implicit`
+    /// purpose (0 final, 1 table fetch, 2 A/D store).
+    pub fn start_guest(w: &mut WalkState, implicit: u8, gpa: u64) {
+        w.stage = 2;
+        w.implicit = implicit;
+        w.gpa = gpa;
+        w.level = 2;
+        w.ptbase = (w.hgatp & 0x0FFF_FFFF_FFFF).wrapping_shl(12);
+        w.l2g_done = false;
+        w.wc_done = false;
+        w.timer = 2;
+    }
+    fn start_vs_cas(w: &mut WalkState, paddr: u64) {
+        let mut mask = 0u64;
+        if !w.vs_a {
+            mask |= PTE_A;
+        }
+        if !w.is_i && is_store_class(w.dreq.cmd) && !w.vs_d {
+            mask |= PTE_D;
+        }
+        w.leaf_pte = w.vs_leaf_pte;
+        w.leaf_pte_paddr = paddr;
+        w.leaf_new_pte = w.vs_leaf_pte | mask;
+        w.ad_mask = mask;
+        w.ad_stage = 1;
+        w.ad_next = 0;
+        w.ad_retries = 0;
+        w.ad_pending = true;
+    }
+    /// Fold both stage leaves into the combined entry fields and
+    /// decide the A/D update sequence (spec sections 4.9, 4.10).
+    /// Guest compare-and-swap runs first; the virtual-supervisor
+    /// update follows as an implicit store. A shortage without
+    /// delegation faults: accessed shortage faults each requester,
+    /// dirty shortage faults store-class requesters and fills
+    /// dirty-clear for load waiters.
+    pub fn combine_and_ad(w: &mut WalkState) {
+        w.leaf_perm = w.vs_perm & w.g_perm;
+        w.leaf_user = w.vs_user && w.g_user;
+        w.leaf_global = w.vs_global && w.g_global;
+        w.leaf_size = w.vs_size.min(w.g_size);
+        w.leaf_pbmt = w.vs_pbmt | w.g_pbmt;
+        w.leaf_a = w.vs_a && w.g_a;
+        w.leaf_d = w.vs_d && w.g_d;
+        let is_store = !w.is_i && is_store_class(w.dreq.cmd);
+        let need_a = !w.leaf_a;
+        let need_d = is_store && !w.leaf_d;
+        let vs_short = (need_a && !w.vs_a) || (need_d && !w.vs_d);
+        let g_short = (need_a && !w.g_a) || (need_d && !w.g_d);
+        let g_bare = (w.hgatp.wrapping_shr(60) & 0xF) == 0;
+        if need_a && ((!w.vs_a && !walk_hade_h(w)) || (!w.g_a && !walk_hade_m(w))) {
+            park_fault(w, if !w.vs_a { 0 } else { 1 }, 0, 0);
+            return;
+        }
+        if need_d && ((!w.vs_d && !walk_hade_h(w)) || (!w.g_d && !walk_hade_m(w))) {
+            w.park_fill = true;
+            park_fault(w, if !w.vs_d { 0 } else { 1 }, 0, 0);
+            return;
+        }
+        if g_short && !g_bare {
+            let mut mask = 0u64;
+            if need_a && !w.g_a {
+                mask |= PTE_A;
+            }
+            if need_d && !w.g_d {
+                mask |= PTE_D;
+            }
+            w.leaf_pte = w.g_leaf_pte;
+            w.leaf_pte_paddr = w.g_leaf_pte_paddr;
+            w.leaf_new_pte = w.g_leaf_pte | mask;
+            w.ad_mask = mask;
+            w.ad_stage = 2;
+            w.ad_next = if vs_short { 2 } else { 0 };
+            w.ad_retries = 0;
+            w.ad_pending = true;
+            return;
+        }
+        if vs_short {
+            if g_bare {
+                let paddr = w.vs_leaf_pte_gpa;
+                start_vs_cas(w, paddr);
+            } else {
+                let gpa = w.vs_leaf_pte_gpa;
+                start_guest(w, 2, gpa);
+            }
+            return;
+        }
+        w.park_kind = 1;
+    }
+    /// Guest leaf reached (walk or L2 guest row). Returns false
+    /// only when an L2 row lacks A/D bits a delegated update must
+    /// set: the caller then walks to reach the leaf entry.
+    pub fn guest_leaf_done(w: &mut WalkState, from_l2: bool) -> bool {
+        let cmd = walk_cmd(w);
+        let perm_ok = match w.implicit {
+            1 => w.g_perm & ITLB_PERM_R != 0,
+            2 => w.g_perm & ITLB_PERM_W != 0,
+            _ => {
+                if w.is_i {
+                    w.g_perm & ITLB_PERM_X != 0
+                } else if is_store_class(cmd) {
+                    w.g_perm & ITLB_PERM_W != 0
+                } else {
+                    w.g_perm & ITLB_PERM_R != 0 || (w.dreq.mxr && w.g_perm & ITLB_PERM_X != 0)
+                }
+            }
+        };
+        if !perm_ok {
+            match w.implicit {
+                1 => park_fault(w, 1, w.gpa.wrapping_shr(2), 0x3000),
+                2 => park_fault(w, 1, w.vs_leaf_pte_gpa.wrapping_shr(2), 0x3020),
+                _ => park_fault(w, 1, 0, 0),
+            }
+            return true;
+        }
+        if w.implicit == 0 {
+            w.leaf_paddr = w.aux_paddr;
+            if from_l2 {
+                // A delegated A/D update needs the leaf entry.
+                let is_store = !w.is_i && is_store_class(cmd);
+                let need_a = !(w.vs_a && w.g_a);
+                let need_d = is_store && !(w.vs_d && w.g_d);
+                let g_short = (need_a && !w.g_a) || (need_d && !w.g_d);
+                if g_short && walk_hade_m(w) {
+                    return false;
+                }
+            }
+            combine_and_ad(w);
+            return true;
+        }
+        // Implicit fetch needs accessed; implicit store needs both.
+        let need_a = !w.g_a;
+        let need_d = w.implicit == 2 && !w.g_d;
+        if need_a || need_d {
+            if !walk_hade_m(w) {
+                if w.implicit == 1 {
+                    park_fault(w, 1, w.gpa.wrapping_shr(2), 0x3000);
+                } else {
+                    park_fault(w, 1, w.vs_leaf_pte_gpa.wrapping_shr(2), 0x3020);
+                }
+                return true;
+            }
+            if from_l2 {
+                return false;
+            }
+            let mut mask = 0u64;
+            if need_a {
+                mask |= PTE_A;
+            }
+            if need_d {
+                mask |= PTE_D;
+            }
+            w.leaf_pte = w.g_leaf_pte;
+            w.leaf_pte_paddr = w.g_leaf_pte_paddr;
+            w.leaf_new_pte = w.g_leaf_pte | mask;
+            w.ad_mask = mask;
+            w.ad_stage = 2;
+            w.ad_next = if w.implicit == 1 { 1 } else { 4 };
+            w.ad_retries = 0;
+            w.ad_pending = true;
+            return true;
+        }
+        if w.implicit == 1 {
+            w.stage = 1;
+            w.ptbase = w.aux_paddr & !0xFFFu64;
+            w.level = w.vs_level;
+            w.timer = 2;
+        } else {
+            let paddr = w.aux_paddr;
+            start_vs_cas(w, paddr);
+        }
+        true
+    }
+    /// Virtual-supervisor leaf reached: check permission, save the
+    /// leaf, then translate its guest address in the guest stage.
+    pub fn vs_leaf_done(w: &mut WalkState) {
+        let cmd = walk_cmd(w);
+        let perm_ok = if w.is_i {
+            i_perm_ok(w.vs_perm, w.vs_user, w.ireq.cur_priv)
+        } else {
+            d_perm_ok(
+                w.vs_perm,
+                w.vs_user,
+                d_eff_priv(&w.dreq),
+                w.dreq.sum,
+                w.dreq.mxr,
+                cmd,
+            )
+        };
+        if !perm_ok {
+            park_fault(w, 0, 0, 0);
+            return;
+        }
+        if (w.hgatp.wrapping_shr(60) & 0xF) == 0 {
+            w.g_perm = 7;
+            w.g_user = true;
+            w.g_global = true;
+            w.g_size = PAGE_1G;
+            w.g_pbmt = 0;
+            w.g_a = true;
+            w.g_d = true;
+            w.leaf_paddr = w.vs_leaf_gpa;
+            combine_and_ad(w);
+        } else {
+            let gpa = w.vs_leaf_gpa;
+            start_guest(w, 0, gpa);
+        }
+    }
+    /// Transition after a successful A/D compare-and-swap (or a
+    /// re-read that finds the bits already set).
+    pub fn ad_success_next(w: &mut WalkState) {
+        match w.ad_next {
+            1 => {
+                w.stage = 1;
+                w.ptbase = w.aux_paddr & !0xFFFu64;
+                w.level = w.vs_level;
+                w.timer = 2;
+            }
+            2 => {
+                let gpa = w.vs_leaf_pte_gpa;
+                start_guest(w, 2, gpa);
+            }
+            4 => {
+                let paddr = w.aux_paddr;
+                start_vs_cas(w, paddr);
+            }
+            _ => {
+                w.leaf_a = w.vs_a && w.g_a;
+                w.leaf_d = w.vs_d && w.g_d;
+                if w.stage == 0 {
+                    w.leaf_a = (w.leaf_new_pte & PTE_A) != 0;
+                    w.leaf_d = (w.leaf_new_pte & PTE_D) != 0;
+                }
+                w.park_kind = 1;
+            }
+        }
+    }
+
+    /// Root a granted walk. A guest request never walks the
+    /// first-stage tables (section 4.9): a virtualized walk roots
+    /// at the virtual-supervisor tables, or at the guest tables
+    /// when the virtual-supervisor root is bare.
+    pub fn grant_root(w: &mut WalkState) {
+        if !w.two_stage {
+            w.stage = 0;
+            let root = if w.is_i { w.ireq.satp } else { w.dreq.satp };
+            w.ptbase = (root & 0x0FFF_FFFF_FFFF).wrapping_shl(12);
+            w.level = 2;
+        } else if (w.vsatp.wrapping_shr(60) & 0xF) == 0 {
+            w.vs_perm = 7;
+            w.vs_user = true;
+            w.vs_global = true;
+            w.vs_size = PAGE_1G;
+            w.vs_pbmt = 0;
+            w.vs_a = true;
+            w.vs_d = true;
+            let gpa = if w.is_i { w.ireq.vaddr } else { w.dreq.vaddr };
+            start_guest(w, 0, gpa);
+            w.timer = 2;
+        } else {
+            w.stage = 1;
+            w.vs_level = 2;
+            w.vs_table_gpa = (w.vsatp & 0x0FFF_FFFF_FFFF).wrapping_shl(12);
+            w.ptbase = 0;
+            w.level = 2;
         }
     }
 
@@ -869,7 +1309,8 @@ pub mod pure {
 pub struct MMUCL<
     const DTLB_SZ: usize = 64,
     const ITLB_SZ: usize = 16,
-    const MMUTC_SZ: usize = 64,
+    // WalkCacheEntriesPerLevel: entries in each stage/level array.
+    const MMUTC_SZ: usize = 32,
     const L2_SETS: usize = 256,
     const L2_WAYS: usize = 8,
     const NUM_WALKERS: usize = 4,
@@ -881,6 +1322,8 @@ pub struct MMUCL<
     const L2_BANKS: usize = 2,
     const L2_REQ_PER_CYCLE: usize = 2,
     const DTLB_PORTS: usize = 7,
+    // WalkCacheLookupsPerCycle: shared lookup bandwidth.
+    const WALK_CACHE_LOOKUPS: usize = 1,
 > {
     #[state(default = [TLB_ENTRY_EMPTY; DTLB_SZ])]
     pub state_dtlb: [TLBEntry; DTLB_SZ],
@@ -899,12 +1342,12 @@ pub struct MMUCL<
     #[state(default = LAST_PAGE_EMPTY)]
     pub state_last_i: LastPageEntry,
 
-    #[state(default = [MMUTC_ENTRY_EMPTY; MMUTC_SZ])]
-    pub state_mmutc: [MMUTCEntry; MMUTC_SZ],
-    #[state(default = [0; MMUTC_SZ])]
-    pub state_mmutc_recency: [u64; MMUTC_SZ],
-    #[state(default = 0)]
-    pub state_mmutc_clock: u64,
+    /// Walk cache: one array per stage and pointer level
+    /// (section 4.7), precomputed round-robin victim per array.
+    #[state(default = [[MMUTC_ENTRY_EMPTY; MMUTC_SZ]; 6])]
+    pub state_wc: [[MMUTCEntry; MMUTC_SZ]; 6],
+    #[state(default = [0; 6])]
+    pub state_wc_victim: [u8; 6],
 
     #[state(default = [[false; L2_WAYS]; L2_SETS])]
     pub state_l2_valid: [[bool; L2_WAYS]; L2_SETS],
@@ -1071,6 +1514,7 @@ impl<
         const L2_BANKS: usize,
         const L2_REQ_PER_CYCLE: usize,
         const DTLB_PORTS: usize,
+        const WALK_CACHE_LOOKUPS: usize,
     >
     MMUCL<
         DTLB_SZ,
@@ -1087,6 +1531,7 @@ impl<
         L2_BANKS,
         L2_REQ_PER_CYCLE,
         DTLB_PORTS,
+        WALK_CACHE_LOOKUPS,
     >
 {
     pub fn construct() -> Self {
@@ -1109,6 +1554,9 @@ impl<
         assert!(MISSQ_SZ >= NUM_WALKERS, "MissQueueDepth >= NumWalkers");
         assert!(RESP_Q_SZ >= DTLB_PORTS + 1, "RespQueueDepth >= DTLBPorts + 1");
         assert!(DTLB_BANKS <= 64 && L2_BANKS <= 64);
+        // Spec section 2: walk cache capacity and lookup rate.
+        assert!(MMUTC_SZ >= 1, "WalkCacheEntriesPerLevel >= 1");
+        assert!(WALK_CACHE_LOOKUPS >= 1, "WalkCacheLookupsPerCycle >= 1");
         Self::cl_new()
     }
 }
@@ -1129,6 +1577,7 @@ impl<
         const L2_BANKS: usize,
         const L2_REQ_PER_CYCLE: usize,
         const DTLB_PORTS: usize,
+        const WALK_CACHE_LOOKUPS: usize,
     >
     MMUCL<
         DTLB_SZ,
@@ -1145,6 +1594,7 @@ impl<
         L2_BANKS,
         L2_REQ_PER_CYCLE,
         DTLB_PORTS,
+        WALK_CACHE_LOOKUPS,
     >
 {
     /// Data lanes: up to `DTLB_PORTS` requests present in one cycle
@@ -1284,9 +1734,8 @@ impl<
         let mut itlb_plru = self.state_itlb_plru;
         let mut last_d = self.state_last_d;
         let mut last_i = self.state_last_i;
-        let mut mmutc = self.state_mmutc;
-        let mut mmutc_rec = self.state_mmutc_recency;
-        let mut mmutc_clk = self.state_mmutc_clock;
+        let mut wc = self.state_wc;
+        let mut wc_victim = self.state_wc_victim;
         let mut l2_valid = self.state_l2_valid;
         let mut l2_base = self.state_l2_base;
         let mut l2_size = self.state_l2_size;
@@ -1435,6 +1884,7 @@ impl<
                     && lp.vsatp == req.vsatp
                     && lp.hgatp == req.hgatp
                     && lp.two_stage == two_stage
+                    && lp.entry.kind == two_stage as u8
                     && pure::entry_matches(&lp.entry, req.vaddr, asid, vmid);
                 let mut need_walk = false;
                 if micro_hit {
@@ -1482,7 +1932,9 @@ impl<
                         let mut hit_found = false;
                         let mut w = 0;
                         while w < DTLB_WAYS {
-                            if pure::entry_matches(&dtlb[base + w], req.vaddr, asid, vmid) {
+                            if dtlb[base + w].kind == two_stage as u8
+                                && pure::entry_matches(&dtlb[base + w], req.vaddr, asid, vmid)
+                            {
                                 hit_found = true;
                                 hit_way = w;
                                 break;
@@ -1670,6 +2122,7 @@ impl<
                     && lp.vsatp == req.vsatp
                     && lp.hgatp == req.hgatp
                     && lp.two_stage == two_stage
+                    && lp.entry.kind == two_stage as u8
                     && pure::entry_matches(&lp.entry, req.vaddr, asid, vmid);
                 // Resolve a matched entry (micro or array) the same way.
                 let mut matched = TLB_ENTRY_EMPTY;
@@ -1683,7 +2136,9 @@ impl<
                     let base = set * ITLB_WAYS;
                     let mut w = 0;
                     while w < ITLB_WAYS {
-                        if pure::entry_matches(&itlb[base + w], req.vaddr, asid, vmid) {
+                        if itlb[base + w].kind == two_stage as u8
+                            && pure::entry_matches(&itlb[base + w], req.vaddr, asid, vmid)
+                        {
                             matched = itlb[base + w];
                             have_match = true;
                             touch_set = set;
@@ -1834,22 +2289,44 @@ impl<
             ad_hold_cnt -= 1;
             walkers[wi].wait_ad = false;
             if adr.fault != 0 {
-                walkers[wi].park_kind = 2;
-                walkers[wi].park_fault_access = true;
-                walkers[wi].park_code =
-                    pure::access_fault_code(walkers[wi].is_i, walkers[wi].dreq.cmd);
+                // Table write fault carries the access code (4.11).
+                pure::park_fault(&mut walkers[wi], 2, 0, 0);
             } else if adr.success {
                 walkers[wi].leaf_pte = walkers[wi].leaf_new_pte;
-                walkers[wi].leaf_a = (walkers[wi].leaf_new_pte & PTE_A) != 0;
-                walkers[wi].leaf_d = (walkers[wi].leaf_new_pte & PTE_D) != 0;
-                walkers[wi].park_kind = 1;
+                let new_pte = walkers[wi].leaf_new_pte;
+                match walkers[wi].ad_stage {
+                    1 => {
+                        walkers[wi].vs_leaf_pte = new_pte;
+                        walkers[wi].vs_a = (new_pte & PTE_A) != 0;
+                        walkers[wi].vs_d = (new_pte & PTE_D) != 0;
+                    }
+                    2 => {
+                        walkers[wi].g_leaf_pte = new_pte;
+                        walkers[wi].g_a = (new_pte & PTE_A) != 0;
+                        walkers[wi].g_d = (new_pte & PTE_D) != 0;
+                    }
+                    _ => {
+                        walkers[wi].leaf_a = (new_pte & PTE_A) != 0;
+                        walkers[wi].leaf_d = (new_pte & PTE_D) != 0;
+                    }
+                }
+                if walkers[wi].stage == 0 {
+                    walkers[wi].park_kind = 1;
+                } else {
+                    pure::ad_success_next(&mut walkers[wi]);
+                }
             } else {
                 walkers[wi].ad_retries = walkers[wi].ad_retries.wrapping_add(1);
                 if walkers[wi].ad_retries > 4 {
-                    walkers[wi].park_kind = 2;
-                    walkers[wi].park_fault_access = false;
-                    walkers[wi].park_code =
-                        pure::page_fault_code(walkers[wi].is_i, walkers[wi].dreq.cmd);
+                    // Fifth mismatch faults (section 4.10), in the
+                    // taxonomy class of the stage that owns the leaf.
+                    let class = if walkers[wi].ad_stage == 2 { 1 } else { 0 };
+                    let (addr2, inst) = if walkers[wi].ad_stage == 1 && walkers[wi].two_stage {
+                        (walkers[wi].vs_leaf_pte_gpa.wrapping_shr(2), 0x3020)
+                    } else {
+                        (0, 0)
+                    };
+                    pure::park_fault(&mut walkers[wi], class, addr2, inst);
                 } else {
                     walkers[wi].ad_reread = true;
                 }
@@ -1873,110 +2350,290 @@ impl<
             pl2_hold_cnt -= 1;
             walkers[wi].wait_resp = false;
             if pr.fault != 0 {
-                walkers[wi].park_kind = 2;
-                walkers[wi].park_fault_access = true;
-                walkers[wi].park_code =
-                    pure::access_fault_code(walkers[wi].is_i, walkers[wi].dreq.cmd);
-            } else {
-                let w = walkers[wi];
-                let vaddr = if w.is_i { w.ireq.vaddr } else { w.dreq.vaddr };
-                let cmd = if w.is_i { MMU_CMD_LD } else { w.dreq.cmd };
-                let sum_ = if w.is_i { false } else { w.dreq.sum };
-                let priv_m = if w.is_i {
-                    w.ireq.cur_priv
+                // Table read fault carries the access code (4.11).
+                pure::park_fault(&mut walkers[wi], 2, 0, 0);
+                continue;
+            }
+            let w = walkers[wi];
+            if w.ad_reread_wait {
+                // A/D compare-and-swap mismatch re-read (4.10): the
+                // leaf value is the new compare value; bits already
+                // set complete the update with no second swap.
+                walkers[wi].ad_reread_wait = false;
+                let mask = w.ad_mask;
+                walkers[wi].leaf_pte = pr.data;
+                match w.ad_stage {
+                    1 => walkers[wi].vs_leaf_pte = pr.data,
+                    2 => walkers[wi].g_leaf_pte = pr.data,
+                    _ => {}
+                }
+                if pr.data & mask == mask {
+                    match w.ad_stage {
+                        1 => {
+                            walkers[wi].vs_a = (pr.data & PTE_A) != 0;
+                            walkers[wi].vs_d = (pr.data & PTE_D) != 0;
+                        }
+                        2 => {
+                            walkers[wi].g_a = (pr.data & PTE_A) != 0;
+                            walkers[wi].g_d = (pr.data & PTE_D) != 0;
+                        }
+                        _ => {}
+                    }
+                    walkers[wi].leaf_new_pte = pr.data;
+                    if w.stage == 0 {
+                        walkers[wi].leaf_a = (pr.data & PTE_A) != 0;
+                        walkers[wi].leaf_d = (pr.data & PTE_D) != 0;
+                        walkers[wi].park_kind = 1;
+                    } else {
+                        pure::ad_success_next(&mut walkers[wi]);
+                    }
                 } else {
-                    pure::d_eff_priv(&w.dreq)
+                    walkers[wi].leaf_new_pte = pr.data | mask;
+                    walkers[wi].ad_pending = true;
+                }
+                continue;
+            }
+            let vaddr = if w.is_i { w.ireq.vaddr } else { w.dreq.vaddr };
+            let cmd = pure::walk_cmd(&w);
+            // Parse in the address space of the current stage. The
+            // guest stage parses at user privilege, so a guest leaf
+            // without the user bit faults (section 4.9).
+            let (parse_addr, sum_, priv_m) = match w.stage {
+                2 => (w.gpa, false, 0u8),
+                _ => (
+                    vaddr,
+                    if w.is_i { false } else { w.dreq.sum },
+                    if w.is_i {
+                        w.ireq.cur_priv
+                    } else {
+                        pure::d_eff_priv(&w.dreq)
+                    },
+                ),
+            };
+            let (kind, addr, perm, global, size, pbmt, user) =
+                pure::sv39_parse_pte(pr.data, w.level, parse_addr, !w.is_i, sum_, priv_m);
+            if kind == WALK_FAULT {
+                // Encoding fault in the stage taxonomy (4.11): a
+                // virtual-supervisor failure is a page fault with
+                // clear tail fields; a guest failure is a guest
+                // page fault, tail fields filled for an implicit
+                // fetch or store denial.
+                match w.stage {
+                    2 => match w.implicit {
+                        1 => pure::park_fault(&mut walkers[wi], 1, w.gpa.wrapping_shr(2), 0x3000),
+                        2 => pure::park_fault(
+                            &mut walkers[wi],
+                            1,
+                            w.vs_leaf_pte_gpa.wrapping_shr(2),
+                            0x3020,
+                        ),
+                        _ => pure::park_fault(&mut walkers[wi], 1, 0, 0),
+                    },
+                    _ => pure::park_fault(&mut walkers[wi], 0, 0, 0),
+                }
+            } else if kind == WALK_TABLE {
+                // Pointer entry: fill the walk cache array of this
+                // stage and level (section 4.7), then descend. A
+                // virtual-supervisor pointer names the next table
+                // by guest address; its fetch translates nested.
+                let stage = w.stage;
+                let level = w.level;
+                let prefix = pure::wc_prefix(parse_addr, level);
+                let asid = match stage {
+                    0 => {
+                        let root = if w.is_i { w.ireq.satp } else { w.dreq.satp };
+                        (root.wrapping_shr(44) & 0xFFFF) as u16
+                    }
+                    1 => (w.vsatp.wrapping_shr(44) & 0xFFFF) as u16,
+                    _ => 0,
                 };
-                let (kind, addr, perm, global, size, pbmt, user) =
-                    pure::sv39_parse_pte(pr.data, w.level, vaddr, !w.is_i, sum_, priv_m);
-                if kind == WALK_FAULT {
-                    walkers[wi].park_kind = 2;
-                    walkers[wi].park_fault_access = false;
-                    walkers[wi].park_code = if w.two_stage {
-                        pure::guest_fault_code(w.is_i, cmd)
-                    } else {
-                        pure::page_fault_code(w.is_i, cmd)
-                    };
-                } else if kind == WALK_TABLE {
-                    let shift = 12u32.wrapping_add((w.level as u32).wrapping_mul(9));
-                    let prefix = vaddr.wrapping_shr(shift);
-                    let satp_src = if w.two_stage {
-                        w.vsatp
-                    } else if w.is_i {
-                        w.ireq.satp
-                    } else {
-                        w.dreq.satp
-                    };
-                    let asid = (satp_src.wrapping_shr(44) & 0xFFFF) as u16;
-                    mmutc[0] = MMUTCEntry {
-                        valid: true,
-                        stage: if w.two_stage { 1 } else { 0 },
-                        level: w.level,
-                        prefix,
-                        next_ppn: addr.wrapping_shr(12),
-                        asid,
-                        vmid: pure::fill_vmid(w.hgatp, w.two_stage),
-                        global: false,
-                    };
-                    mmutc_clk = mmutc_clk.wrapping_add(1);
-                    mmutc_rec[0] = mmutc_clk;
-                    walkers[wi].ptbase = addr;
-                    walkers[wi].level = w.level.saturating_sub(1);
+                let vmid = if stage == 0 {
+                    0
+                } else {
+                    (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16
+                };
+                let arr = pure::wc_array(stage, level);
+                let mut slot = usize::MAX;
+                let mut si = 0;
+                while si < MMUTC_SZ {
+                    if pure::wc_matches(&wc[arr][si], stage, level, prefix, asid, vmid) {
+                        slot = si;
+                        break;
+                    }
+                    si += 1;
+                }
+                if slot == usize::MAX {
+                    slot = (wc_victim[arr] as usize) % MMUTC_SZ;
+                    wc_victim[arr] = ((slot + 1) % MMUTC_SZ) as u8;
+                }
+                wc[arr][slot] = MMUTCEntry {
+                    valid: true,
+                    stage,
+                    level,
+                    prefix,
+                    next_ppn: addr.wrapping_shr(12),
+                    asid,
+                    vmid,
+                    global: stage == 2,
+                };
+                if stage == 1 {
+                    walkers[wi].vs_table_gpa = addr;
+                    walkers[wi].vs_level = w.level.saturating_sub(1);
+                    walkers[wi].ptbase = 0;
+                    walkers[wi].wc_done = false;
                     walkers[wi].timer = 2;
                 } else {
-                    // Leaf: permission check precedes any A/D update.
-                    let perm_ok = if w.is_i {
-                        pure::i_perm_ok(perm, user, priv_m)
-                    } else {
-                        pure::d_perm_ok(perm, user, priv_m, sum_, w.dreq.mxr, cmd)
+                    walkers[wi].ptbase = addr;
+                    walkers[wi].level = w.level.saturating_sub(1);
+                    walkers[wi].wc_done = false;
+                    walkers[wi].timer = 2;
+                }
+            } else if w.stage == 1 {
+                // Virtual-supervisor leaf: save it, then the guest
+                // stage translates the guest address (4.9). The
+                // leaf entry guest address names the implicit
+                // store target of a later A/D update.
+                let idx = vaddr.wrapping_shr(12u32.wrapping_add((w.level as u32).wrapping_mul(9)))
+                    & 0x1FF;
+                walkers[wi].vs_leaf_pte = pr.data;
+                walkers[wi].vs_leaf_pte_gpa = w.vs_table_gpa.wrapping_add(idx.wrapping_mul(8));
+                walkers[wi].vs_leaf_gpa = addr;
+                walkers[wi].vs_perm = perm;
+                walkers[wi].vs_user = user;
+                walkers[wi].vs_global = global;
+                walkers[wi].vs_size = size;
+                walkers[wi].vs_pbmt = pbmt;
+                walkers[wi].vs_a = (pr.data & PTE_A) != 0;
+                walkers[wi].vs_d = (pr.data & PTE_D) != 0;
+                pure::vs_leaf_done(&mut walkers[wi]);
+            } else if w.stage == 2 {
+                // Guest leaf: save it, fill the L2 guest-stage row
+                // (2M cap), then the implicit or final check.
+                walkers[wi].g_leaf_pte = pr.data;
+                walkers[wi].g_leaf_pte_paddr = w.leaf_pte_paddr;
+                walkers[wi].g_perm = perm;
+                walkers[wi].g_user = user;
+                walkers[wi].g_global = global;
+                walkers[wi].g_size = size;
+                walkers[wi].g_pbmt = pbmt;
+                walkers[wi].g_a = (pr.data & PTE_A) != 0;
+                walkers[wi].g_d = (pr.data & PTE_D) != 0;
+                walkers[wi].aux_paddr = addr;
+                {
+                    let l2_sz = if size == PAGE_1G { PAGE_2M } else { size };
+                    let grow = TLBEntry {
+                        valid: true,
+                        vtag: pure::l1_vtag(w.gpa, l2_sz),
+                        ppn: if size == PAGE_1G {
+                            (addr.wrapping_shr(12)) & !0x1FFu64
+                        } else {
+                            addr.wrapping_shr(12)
+                        },
+                        size: l2_sz,
+                        asid: 0,
+                        vmid: (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16,
+                        perm,
+                        a: (pr.data & PTE_A) != 0,
+                        d: (pr.data & PTE_D) != 0,
+                        global: true,
+                        user,
+                        pbmt,
+                        combined: true,
+                        kind: 2,
+                        allow: pure::allow_bits(perm, user),
                     };
-                    let is_store = !w.is_i && pure::is_store_class(cmd);
-                    let a_bit = (pr.data & PTE_A) != 0;
-                    let d_bit = (pr.data & PTE_D) != 0;
-                    let need_a = !a_bit;
-                    let need_d = is_store && !d_bit;
-                    let hade = if w.is_i { w.ireq.hade_m } else { w.dreq.hade_m };
-                    walkers[wi].leaf_pte = pr.data;
-                    walkers[wi].leaf_paddr = addr;
-                    walkers[wi].leaf_perm = perm;
-                    walkers[wi].leaf_global = global;
-                    walkers[wi].leaf_size = size;
-                    walkers[wi].leaf_pbmt = pbmt;
-                    walkers[wi].leaf_user = user;
-                    walkers[wi].leaf_a = a_bit;
-                    walkers[wi].leaf_d = d_bit;
-                    if !perm_ok || (need_a && !hade) {
-                        walkers[wi].park_kind = 2;
-                        walkers[wi].park_fault_access = false;
-                        walkers[wi].park_code = if w.two_stage {
-                            pure::guest_fault_code(w.is_i, cmd)
-                        } else {
-                            pure::page_fault_code(w.is_i, cmd)
-                        };
-                    } else if need_d && !hade {
-                        // Dirty shortage: store faults; the entry
-                        // fills dirty-clear for load waiters only.
-                        walkers[wi].park_kind = 2;
-                        walkers[wi].park_fault_access = false;
-                        walkers[wi].park_fill = true;
-                        walkers[wi].park_code = if w.two_stage {
-                            pure::guest_fault_code(w.is_i, cmd)
-                        } else {
-                            pure::page_fault_code(w.is_i, cmd)
-                        };
-                    } else if need_a || need_d {
-                        let mut new_pte = pr.data;
-                        if need_a {
-                            new_pte |= PTE_A;
+                    let l2_s = (w.gpa.wrapping_shr(21) as usize) & (L2_SETS - 1);
+                    let mut set_entries = [TLB_ENTRY_EMPTY; 8];
+                    let mut wy = 0;
+                    while wy < L2_WAYS {
+                        if l2_valid[l2_s][wy] {
+                            let old = TLBEntry {
+                                valid: true,
+                                vtag: l2_base[l2_s][wy],
+                                ppn: l2_ppn[l2_s][wy],
+                                size: l2_size[l2_s][wy],
+                                asid: l2_asid[l2_s][wy],
+                                vmid: l2_vmid[l2_s][wy],
+                                perm: l2_perm[l2_s][wy],
+                                a: l2_a[l2_s][wy],
+                                d: l2_d[l2_s][wy],
+                                global: l2_global[l2_s][wy],
+                                user: l2_user[l2_s][wy],
+                                pbmt: l2_pbmt[l2_s][wy],
+                                combined: l2_kind[l2_s][wy] != 0,
+                                kind: l2_kind[l2_s][wy],
+                                allow: l2_allow[l2_s][wy],
+                            };
+                            if pure::scope_overlap(&old, &grow) {
+                                l2_valid[l2_s][wy] = false;
+                            } else {
+                                set_entries[wy] = old;
+                            }
                         }
-                        if need_d {
-                            new_pte |= PTE_D;
-                        }
-                        walkers[wi].leaf_new_pte = new_pte;
-                        walkers[wi].ad_pending = true;
-                    } else {
-                        walkers[wi].park_kind = 1;
+                        wy += 1;
                     }
+                    let vic = pure::plru_victim(&set_entries, 0, L2_WAYS, l2_plru[l2_s]);
+                    l2_valid[l2_s][vic] = true;
+                    l2_base[l2_s][vic] = grow.vtag;
+                    l2_size[l2_s][vic] = l2_sz;
+                    l2_ppn[l2_s][vic] = grow.ppn;
+                    l2_perm[l2_s][vic] = perm;
+                    l2_user[l2_s][vic] = user;
+                    l2_pbmt[l2_s][vic] = pbmt;
+                    l2_asid[l2_s][vic] = 0;
+                    l2_vmid[l2_s][vic] = grow.vmid;
+                    l2_global[l2_s][vic] = true;
+                    l2_a[l2_s][vic] = grow.a;
+                    l2_d[l2_s][vic] = grow.d;
+                    l2_kind[l2_s][vic] = 2;
+                    l2_allow[l2_s][vic] = grow.allow;
+                    l2_plru[l2_s] = pure::plru_touch(L2_WAYS, l2_plru[l2_s], vic);
+                }
+                pure::guest_leaf_done(&mut walkers[wi], false);
+            } else {
+                // First-stage leaf: permission check precedes any
+                // A/D update (section 4.10).
+                let perm_ok = if w.is_i {
+                    pure::i_perm_ok(perm, user, priv_m)
+                } else {
+                    pure::d_perm_ok(perm, user, priv_m, sum_, w.dreq.mxr, cmd)
+                };
+                let is_store = !w.is_i && pure::is_store_class(cmd);
+                let a_bit = (pr.data & PTE_A) != 0;
+                let d_bit = (pr.data & PTE_D) != 0;
+                let need_a = !a_bit;
+                let need_d = is_store && !d_bit;
+                let hade = pure::walk_hade_m(&w);
+                walkers[wi].leaf_pte = pr.data;
+                walkers[wi].leaf_paddr = addr;
+                walkers[wi].leaf_perm = perm;
+                walkers[wi].leaf_global = global;
+                walkers[wi].leaf_size = size;
+                walkers[wi].leaf_pbmt = pbmt;
+                walkers[wi].leaf_user = user;
+                walkers[wi].leaf_a = a_bit;
+                walkers[wi].leaf_d = d_bit;
+                if !perm_ok || (need_a && !hade) {
+                    pure::park_fault(&mut walkers[wi], 0, 0, 0);
+                } else if need_d && !hade {
+                    walkers[wi].park_fill = true;
+                    pure::park_fault(&mut walkers[wi], 0, 0, 0);
+                } else if need_a || need_d {
+                    let mut mask = 0u64;
+                    if need_a {
+                        mask |= PTE_A;
+                    }
+                    if need_d {
+                        mask |= PTE_D;
+                    }
+                    walkers[wi].leaf_new_pte = pr.data | mask;
+                    walkers[wi].ad_mask = mask;
+                    walkers[wi].ad_stage = 0;
+                    walkers[wi].ad_next = 0;
+                    walkers[wi].ad_retries = 0;
+                    walkers[wi].ad_pending = true;
+                } else {
+                    walkers[wi].park_kind = 1;
                 }
             }
         }
@@ -2082,6 +2739,7 @@ impl<
                         user: w.leaf_user,
                         pbmt: w.leaf_pbmt,
                         combined: w.two_stage,
+                        kind: w.two_stage as u8,
                         allow: pure::allow_bits(w.leaf_perm, w.leaf_user),
                     };
                     let do_fill = w.park_kind == 1 || (w.park_fill && any_fill_waiter);
@@ -2141,6 +2799,7 @@ impl<
                                     user: l2_user[l2_s][wy],
                                     pbmt: l2_pbmt[l2_s][wy],
                                     combined: l2_kind[l2_s][wy] != 0,
+                                    kind: l2_kind[l2_s][wy],
                                     allow: l2_allow[l2_s][wy],
                                 };
                                 if pure::scope_overlap(&old, &l2_entry) {
@@ -2164,7 +2823,7 @@ impl<
                         l2_global[l2_s][vic] = w.leaf_global;
                         l2_a[l2_s][vic] = w.leaf_a;
                         l2_d[l2_s][vic] = w.leaf_d;
-                        l2_kind[l2_s][vic] = if w.two_stage { 1 } else { 0 };
+                        l2_kind[l2_s][vic] = entry.kind;
                         l2_allow[l2_s][vic] = entry.allow;
                         l2_plru[l2_s] = pure::plru_touch(L2_WAYS, l2_plru[l2_s], vic);
                     }
@@ -2173,7 +2832,7 @@ impl<
                         // Primary answer.
                         if w.is_i {
                             let resp = if w.park_kind == 2 {
-                                pure::i_fault(&w.ireq, w.park_code, 0, 0)
+                                pure::i_fault(&w.ireq, w.park_code, w.park_addr2, w.park_inst)
                             } else if self.pma_check_en
                                 && !pure::pma_allows(w.leaf_paddr, 4, true, false)
                             {
@@ -2197,7 +2856,7 @@ impl<
                             i_cnt = i_cnt.wrapping_add(1);
                         } else {
                             let resp = if w.park_kind == 2 {
-                                pure::d_fault(&w.dreq, w.park_code, 0, 0)
+                                pure::d_fault(&w.dreq, w.park_code, w.park_addr2, w.park_inst)
                             } else if self.pma_check_en
                                 && !pure::pma_allows(
                                     w.leaf_paddr,
@@ -2385,7 +3044,11 @@ impl<
                                         answer = 1;
                                     } else if !perm_ok {
                                         answer = 2;
-                                        code = pure::page_fault_code(false, qm.dreq.cmd);
+                                        code = if w.two_stage {
+                                            pure::guest_fault_code(false, qm.dreq.cmd)
+                                        } else {
+                                            pure::page_fault_code(false, qm.dreq.cmd)
+                                        };
                                     }
                                 } else if w.park_fault_access {
                                     answer = 2;
@@ -2394,11 +3057,7 @@ impl<
                                     == pure::is_store_class(w.dreq.cmd)
                                 {
                                     answer = 2;
-                                    code = if w.two_stage {
-                                        pure::guest_fault_code(false, qm.dreq.cmd)
-                                    } else {
-                                        pure::page_fault_code(false, qm.dreq.cmd)
-                                    };
+                                    code = pure::fault_class_code(w.park_class, false, qm.dreq.cmd);
                                 }
                                 if answer != 0 && answer != 3 && d_cnt >= RESP_Q_SZ {
                                     answer = 0;
@@ -2441,7 +3100,12 @@ impl<
                                         d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
                                         d_cnt = d_cnt.wrapping_add(1);
                                     } else if answer == 2 {
-                                        d_resp_q[d_resp_tail] = pure::d_fault(&qm.dreq, code, 0, 0);
+                                        d_resp_q[d_resp_tail] = pure::d_fault(
+                                            &qm.dreq,
+                                            code,
+                                            w.park_addr2,
+                                            w.park_inst,
+                                        );
                                         d_resp_gen[d_resp_tail] = qm.gen;
                                         d_resp_ident[d_resp_tail] = false;
                                         d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
@@ -2495,9 +3159,9 @@ impl<
         // requesting L1 and answers with l1_hit clear; a permission
         // fault answers with no walk; a deficient A/D bit goes to
         // the walk; a miss grants a walker and is not probed again.
+        let mut probes = 0usize;
+        let mut l2_bank_used = 0u64;
         if !fence_block {
-            let mut probes = 0usize;
-            let mut l2_bank_used = 0u64;
             let mut att = 0;
             while att < 2 && probes < L2_REQ_PER_CYCLE {
                 let side = rr_side.wrapping_add(att) % 2;
@@ -2543,9 +3207,12 @@ impl<
                                     user: l2_user[set][wy],
                                     pbmt: l2_pbmt[set][wy],
                                     combined: l2_kind[set][wy] != 0,
+                                    kind: l2_kind[set][wy],
                                     allow: l2_allow[set][wy],
                                 };
-                                if pure::entry_matches(&e, req.vaddr, asid, vmid) {
+                                if e.kind == two_stage as u8
+                                    && pure::entry_matches(&e, req.vaddr, asid, vmid)
+                                {
                                     hit = e;
                                     hit_way = wy;
                                     hit_found = true;
@@ -2793,9 +3460,12 @@ impl<
                                     user: l2_user[set][wy],
                                     pbmt: l2_pbmt[set][wy],
                                     combined: l2_kind[set][wy] != 0,
+                                    kind: l2_kind[set][wy],
                                     allow: l2_allow[set][wy],
                                 };
-                                if pure::entry_matches(&e, req.vaddr, asid, vmid) {
+                                if e.kind == two_stage as u8
+                                    && pure::entry_matches(&e, req.vaddr, asid, vmid)
+                                {
                                     hit = e;
                                     hit_way = wy;
                                     hit_found = true;
@@ -2987,6 +3657,14 @@ impl<
 
         // 6. Issue PTE reads for active walkers and grant misses.
         // Grant gates on the fence; joined waiters never grant.
+        // Before each table read the walker consults the walk
+        // cache (section 4.7): at most WALK_CACHE_LOOKUPS lookups
+        // run in one cycle, excess walkers wait and retry, no
+        // lookup drops and no walk restarts. A hit supplies the
+        // next table base and skips that table read. A guest-stage
+        // translation first consults the L2 guest-stage rows under
+        // the same probe rate and bank rule as section 4.6.
+        let mut wc_lookups = 0usize;
         let mut wi = 0;
         while wi < NUM_WALKERS {
             let w = walkers[wi];
@@ -3000,21 +3678,181 @@ impl<
                         });
                         walkers[wi].wait_resp = true;
                         walkers[wi].ad_reread = false;
+                        walkers[wi].ad_reread_wait = true;
                     }
                 } else if w.timer > 1 {
                     walkers[wi].timer = w.timer.wrapping_sub(1);
-                } else if self.mmu_pl2_req.rdy() {
+                } else {
                     let vaddr = if w.is_i { w.ireq.vaddr } else { w.dreq.vaddr };
-                    let shift = 12u32.wrapping_add((w.level as u32).wrapping_mul(9));
-                    let idx = vaddr.wrapping_shr(shift) & 0x1FF;
-                    let pte_pa = w.ptbase.wrapping_add(idx.wrapping_mul(8));
-                    self.mmu_pl2_req.call(MMUPL2Req {
-                        paddr: pte_pa,
-                        size: 8,
-                        id: wi,
-                    });
-                    walkers[wi].leaf_pte_paddr = pte_pa;
-                    walkers[wi].wait_resp = true;
+                    let mut issue_read = false;
+                    if w.stage == 1 && w.ptbase == 0 {
+                        // Virtual-supervisor table fetch: consult the
+                        // walk cache, else translate the table guest
+                        // address nested (or directly, bare guest).
+                        // The bottom level holds leaves, no pointer
+                        // array stands for it.
+                        if w.vs_level == 0 {
+                            if (w.hgatp.wrapping_shr(60) & 0xF) == 0 {
+                                walkers[wi].ptbase = w.vs_table_gpa;
+                                walkers[wi].level = 0;
+                                issue_read = true;
+                            } else {
+                                let gpa = w.vs_table_gpa;
+                                pure::start_guest(&mut walkers[wi], 1, gpa);
+                            }
+                        } else if wc_lookups < WALK_CACHE_LOOKUPS {
+                            wc_lookups += 1;
+                            let arr = pure::wc_array(1, w.vs_level);
+                            let prefix = pure::wc_prefix(vaddr, w.vs_level);
+                            let asid = (w.vsatp.wrapping_shr(44) & 0xFFFF) as u16;
+                            let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
+                            let mut hit_ppn = 0u64;
+                            let mut hit = false;
+                            let mut si = 0;
+                            while si < MMUTC_SZ {
+                                if pure::wc_matches(&wc[arr][si], 1, w.vs_level, prefix, asid, vmid)
+                                {
+                                    hit = true;
+                                    hit_ppn = wc[arr][si].next_ppn;
+                                    break;
+                                }
+                                si += 1;
+                            }
+                            if hit {
+                                walkers[wi].vs_table_gpa = hit_ppn.wrapping_shl(12);
+                                walkers[wi].vs_level = w.vs_level.saturating_sub(1);
+                                walkers[wi].timer = 2;
+                            } else if (w.hgatp.wrapping_shr(60) & 0xF) == 0 {
+                                walkers[wi].ptbase = w.vs_table_gpa;
+                                walkers[wi].level = w.vs_level;
+                                issue_read = true;
+                            } else {
+                                let gpa = w.vs_table_gpa;
+                                pure::start_guest(&mut walkers[wi], 1, gpa);
+                            }
+                        }
+                    } else if w.stage == 2 && !w.l2g_done {
+                        let set = (w.gpa.wrapping_shr(21) as usize) & (L2_SETS - 1);
+                        let bank = set % L2_BANKS;
+                        if probes < L2_REQ_PER_CYCLE && l2_bank_used & (1u64 << bank) == 0 {
+                            probes += 1;
+                            l2_bank_used |= 1u64 << bank;
+                            let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
+                            let mut hit = TLB_ENTRY_EMPTY;
+                            let mut hit_way = 0usize;
+                            let mut hit_found = false;
+                            let mut wy = 0;
+                            while wy < L2_WAYS {
+                                if l2_valid[set][wy] && l2_kind[set][wy] == 2 {
+                                    let e = TLBEntry {
+                                        valid: true,
+                                        vtag: l2_base[set][wy],
+                                        ppn: l2_ppn[set][wy],
+                                        size: l2_size[set][wy],
+                                        asid: l2_asid[set][wy],
+                                        vmid: l2_vmid[set][wy],
+                                        perm: l2_perm[set][wy],
+                                        a: l2_a[set][wy],
+                                        d: l2_d[set][wy],
+                                        global: l2_global[set][wy],
+                                        user: l2_user[set][wy],
+                                        pbmt: l2_pbmt[set][wy],
+                                        combined: true,
+                                        kind: 2,
+                                        allow: l2_allow[set][wy],
+                                    };
+                                    if pure::entry_matches(&e, w.gpa, 0, vmid) {
+                                        hit = e;
+                                        hit_way = wy;
+                                        hit_found = true;
+                                        break;
+                                    }
+                                }
+                                wy += 1;
+                            }
+                            if hit_found {
+                                l2_plru[set] = pure::plru_touch(L2_WAYS, l2_plru[set], hit_way);
+                                walkers[wi].g_perm = hit.perm;
+                                walkers[wi].g_user = hit.user;
+                                walkers[wi].g_global = hit.global;
+                                walkers[wi].g_size = hit.size;
+                                walkers[wi].g_pbmt = hit.pbmt;
+                                walkers[wi].g_a = hit.a;
+                                walkers[wi].g_d = hit.d;
+                                walkers[wi].aux_paddr = pure::l1_hit_paddr(&hit, w.gpa);
+                                if !pure::guest_leaf_done(&mut walkers[wi], true) {
+                                    // Delegated A/D update needs the
+                                    // leaf entry: walk for it.
+                                    walkers[wi].l2g_done = true;
+                                    walkers[wi].timer = 2;
+                                }
+                            } else {
+                                walkers[wi].l2g_done = true;
+                            }
+                        }
+                    } else if !w.wc_done && w.level == 0 {
+                        walkers[wi].wc_done = true;
+                        issue_read = true;
+                    } else if !w.wc_done {
+                        if wc_lookups < WALK_CACHE_LOOKUPS {
+                            wc_lookups += 1;
+                            let addr = if w.stage == 2 { w.gpa } else { vaddr };
+                            let arr = pure::wc_array(w.stage, w.level);
+                            let prefix = pure::wc_prefix(addr, w.level);
+                            let (asid, vmid) = match w.stage {
+                                0 => {
+                                    let root = if w.is_i { w.ireq.satp } else { w.dreq.satp };
+                                    ((root.wrapping_shr(44) & 0xFFFF) as u16, 0u16)
+                                }
+                                _ => (0u16, (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16),
+                            };
+                            let mut hit_ppn = 0u64;
+                            let mut hit = false;
+                            let mut si = 0;
+                            while si < MMUTC_SZ {
+                                if pure::wc_matches(
+                                    &wc[arr][si],
+                                    w.stage,
+                                    w.level,
+                                    prefix,
+                                    asid,
+                                    vmid,
+                                ) {
+                                    hit = true;
+                                    hit_ppn = wc[arr][si].next_ppn;
+                                    break;
+                                }
+                                si += 1;
+                            }
+                            if hit {
+                                walkers[wi].ptbase = hit_ppn.wrapping_shl(12);
+                                walkers[wi].level = w.level.saturating_sub(1);
+                                walkers[wi].timer = 2;
+                            } else {
+                                walkers[wi].wc_done = true;
+                                issue_read = true;
+                            }
+                        }
+                    } else {
+                        issue_read = true;
+                    }
+                    if issue_read && self.mmu_pl2_req.rdy() {
+                        let w = walkers[wi];
+                        let addr = match w.stage {
+                            2 => w.gpa,
+                            _ => vaddr,
+                        };
+                        let shift = 12u32.wrapping_add((w.level as u32).wrapping_mul(9));
+                        let idx = addr.wrapping_shr(shift) & 0x1FF;
+                        let pte_pa = w.ptbase.wrapping_add(idx.wrapping_mul(8));
+                        self.mmu_pl2_req.call(MMUPL2Req {
+                            paddr: pte_pa,
+                            size: 8,
+                            id: wi,
+                        });
+                        walkers[wi].leaf_pte_paddr = pte_pa;
+                        walkers[wi].wait_resp = true;
+                    }
                 }
             } else if !w.active && !fence_block {
                 let mut granted = false;
@@ -3041,13 +3879,13 @@ impl<
                                 nw.gen = qm.gen;
                                 nw.level = 2;
                                 nw.timer = 2;
-                                nw.ptbase = (qm.dreq.satp & 0x0FFF_FFFF_FFFF).wrapping_shl(12);
                                 nw.two_stage = (qm.dreq.v || qm.dreq.force_virt)
                                     && (((qm.dreq.vsatp.wrapping_shr(60) & 0xF) == 8)
                                         || ((qm.dreq.hgatp.wrapping_shr(60) & 0xF) == 8));
                                 nw.vsatp = qm.dreq.vsatp;
                                 nw.hgatp = qm.dreq.hgatp;
                                 nw.lane = qm.lane;
+                                pure::grant_root(&mut nw);
                                 walkers[wi] = nw;
                                 rr_side = 1;
                                 granted = true;
@@ -3074,13 +3912,13 @@ impl<
                                 nw.gen = qm.gen;
                                 nw.level = 2;
                                 nw.timer = 2;
-                                nw.ptbase = (qm.ireq.satp & 0x0FFF_FFFF_FFFF).wrapping_shl(12);
                                 nw.two_stage = (qm.ireq.v || qm.ireq.force_virt)
                                     && (((qm.ireq.vsatp.wrapping_shr(60) & 0xF) == 8)
                                         || ((qm.ireq.hgatp.wrapping_shr(60) & 0xF) == 8));
                                 nw.vsatp = qm.ireq.vsatp;
                                 nw.hgatp = qm.ireq.hgatp;
                                 nw.lane = qm.lane;
+                                pure::grant_root(&mut nw);
                                 walkers[wi] = nw;
                                 rr_side = 0;
                                 granted = true;
@@ -3285,6 +4123,7 @@ impl<
                                     user: l2_user[s][wy],
                                     pbmt: l2_pbmt[s][wy],
                                     combined: l2_kind[s][wy] != 0,
+                                    kind: l2_kind[s][wy],
                                     allow: l2_allow[s][wy],
                                 };
                                 let (lo, hi) = pure::entry_range(&e);
@@ -3310,30 +4149,58 @@ impl<
                         next_fence_idx = 0;
                     }
                 } else if next_fence_phase == 3 {
+                    // Walk cache sweep: each stage/level array in
+                    // turn. A virtual-memory fence kills first-stage
+                    // pointers, a virtualized fence kills
+                    // virtual-supervisor pointers, a guest fence
+                    // kills guest pointers. The covered range names
+                    // the address scope test (section 4.7).
                     let mut n = 0;
-                    while n < 8 && next_fence_idx < MMUTC_SZ {
-                        let e = mmutc[next_fence_idx];
+                    while n < 8 && next_fence_idx < 6 * MMUTC_SZ {
+                        let arr = next_fence_idx / MMUTC_SZ;
+                        let slot = next_fence_idx % MMUTC_SZ;
+                        let e = wc[arr][slot];
                         if e.valid {
-                            let shift = 12u32.wrapping_add((e.level as u32).wrapping_mul(9));
-                            let lo = e.prefix.wrapping_shl(shift);
-                            let hi = lo.wrapping_add(1u64.wrapping_shl(shift)).wrapping_sub(1);
-                            if pure::fence_in_scope(
-                                next_fence_form,
-                                &next_fence_scope,
-                                e.vmid,
-                                e.global,
-                                e.asid,
-                                lo,
-                                hi,
-                                e.stage != 0,
-                            ) {
-                                mmutc[next_fence_idx] = MMUTC_ENTRY_EMPTY;
+                            let form_stage = match next_fence_form {
+                                1 => 1u8,
+                                2 => 2u8,
+                                _ => 0u8,
+                            };
+                            let mut in_scope = e.stage == form_stage;
+                            if in_scope {
+                                if let Some(addr) = next_fence_scope.addr {
+                                    let shift =
+                                        12u32.wrapping_add((e.level as u32).wrapping_mul(9));
+                                    let lo = e.prefix.wrapping_shl(shift);
+                                    let hi =
+                                        lo.wrapping_add(1u64.wrapping_shl(shift)).wrapping_sub(1);
+                                    if !(lo <= addr && addr <= hi) {
+                                        in_scope = false;
+                                    }
+                                }
+                            }
+                            if in_scope {
+                                if let Some(fa) = next_fence_scope.asid {
+                                    if e.stage == 2 || e.global || e.asid != fa {
+                                        in_scope = false;
+                                    }
+                                }
+                            }
+                            if in_scope {
+                                if let Some(fv) = next_fence_scope.vmid {
+                                    if e.stage == 0 || e.vmid != fv {
+                                        in_scope = false;
+                                    }
+                                }
+                            }
+                            if in_scope {
+                                wc[arr][slot] = MMUTC_ENTRY_EMPTY;
                             }
                         }
                         next_fence_idx += 1;
                         n += 1;
                     }
-                    if next_fence_idx >= MMUTC_SZ {
+                    if next_fence_idx >= 6 * MMUTC_SZ {
                         next_fence_phase = 0;
                         next_fence_idx = 0;
                         next_fence_active = false;
@@ -3349,9 +4216,8 @@ impl<
             itlb_plru,
             last_d,
             last_i,
-            mmutc,
-            mmutc_rec,
-            mmutc_clk,
+            wc,
+            wc_victim,
             l2_valid,
             l2_base,
             l2_size,
@@ -3414,9 +4280,8 @@ impl<
             self.state_itlb_plru = d.itlb_plru;
             self.state_last_d = d.last_d;
             self.state_last_i = d.last_i;
-            self.state_mmutc = d.mmutc;
-            self.state_mmutc_recency = d.mmutc_rec;
-            self.state_mmutc_clock = d.mmutc_clk;
+            self.state_wc = d.wc;
+            self.state_wc_victim = d.wc_victim;
             self.state_l2_valid = d.l2_valid;
             self.state_l2_base = d.l2_base;
             self.state_l2_size = d.l2_size;

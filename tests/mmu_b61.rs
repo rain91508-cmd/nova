@@ -447,10 +447,19 @@ fn micro_tlb_invalidated_by_fence() {
 fn micro_tlb_invalidated_by_overlap_fill() {
     let mut h = Harness::new();
     h.fill_d(101, 0x1000); // 4K, ppn 0x80001; lane-0 last page
-                           // A 2M leaf now covers the range with a different base.
-    h.pte_map
-        .push((0x11000, pte(0x80200, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)));
-    h.fill_d(102, 0x2000); // walks, fills 2M copies, evicts overlap
+    // A global 2M leaf under a second root covers the range with
+    // a different base. Changing the first root in place would
+    // leave a legal stale walk-cache pointer, so the overlap
+    // fill arrives from the other context.
+    h.pte_map.push((0x20000, pte(0x21, PTE_V)));
+    h.pte_map.push((
+        0x21000,
+        pte(0x80200, PTE_V | PTE_R | PTE_W | 0x20 | PTE_A | PTE_D),
+    ));
+    let mut q = d_req(102, 0x2000, MMU_CMD_LD);
+    q.satp = (8u64 << 60) | (2u64 << 44) | 0x20;
+    h.send_d(q);
+    h.wait_d(2); // walks, fills 2M copies, evicts overlap
     let r = h.d_item(h.d_len() - 1);
     assert_eq!(r.paddr, 0x8020_2000);
     h.send_d(d_req(1, 0x1040, MMU_CMD_LD));

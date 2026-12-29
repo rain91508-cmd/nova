@@ -61,3 +61,14 @@ Findings F1 to F3 are fixed; the `spec_*` probes stay green
 as regression tests. F3 is owner-ruled: `l1_hit` names the
 fault answer source.
 Each later slice extends the environment and the census.
+
+## S3 detail
+
+S3 landed after UVM commit `6d626c8`, record
+`docs/records/landing_2026-12-29-mmu-s3-b59-two-stage.md`.
+The nested guest walk, the permission and A/D fold, the Q30(a)
+fault taxonomy, the per-stage and per-level walk cache at the
+shared lookup rate, and L2 guest-stage rows are in.
+External invalidation, direct data TLB, and the parameter
+census stay with S4 to S6. The UVM census stands at 19 of 29
+rows covered, 6 partial, and 4 unmatched.

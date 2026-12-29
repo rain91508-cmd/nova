@@ -689,7 +689,7 @@ fn fence_scope_preserved_and_sweeps_all_structures() {
         dut.state_l2_valid.iter().flatten().all(|v| !*v),
         "L2 TLB swept"
     );
-    assert!(dut.state_mmutc.iter().all(|e| !e.valid), "walk cache swept");
+    assert!(dut.state_wc.iter().flatten().all(|e| !e.valid), "walk cache swept");
 }
 
 #[test]
