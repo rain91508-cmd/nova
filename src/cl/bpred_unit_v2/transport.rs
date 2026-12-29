@@ -23,9 +23,12 @@ pub struct StageOneWindow {
     pub selected_indirect: bool,
     pub provisional: TerminalTriple,
     pub slots_valid: u16,
+    pub member_prefix: u16,
     pub conditional_mask: u16,
     pub taken_mask: u16,
     pub sat_bitmap: u16,
+    pub terminal_is_call: bool,
+    pub terminal_is_return: bool,
     pub l2_window: BTBWindowResp<FT_SIZE_SLOTS>,
 }
 
@@ -40,9 +43,12 @@ pub const EMPTY_WINDOW: StageOneWindow = StageOneWindow {
     selected_indirect: false,
     provisional: TerminalTriple { terminal_idx: -1, end_pc: 0, target: None },
     slots_valid: 0,
+    member_prefix: 0,
     conditional_mask: 0,
     taken_mask: 0,
     sat_bitmap: 0,
+    terminal_is_call: false,
+    terminal_is_return: false,
     l2_window: BTBWindowResp {
         window_base: 0,
         records: [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
@@ -278,6 +284,13 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
         } else {
             None
         }
+    }
+
+    /// True when the finalized skid for `tid` can accept a finalized record this cycle.
+    #[callee]
+    pub fn can_finalize(&self, tid: usize) -> bool {
+        let replacing = self.taken_finalized.valid() && self.taken_finalized.peek() == tid;
+        self.finalized[tid].is_none() || replacing
     }
 
     /// The caller allocates and advances front state before offering this result.

@@ -551,6 +551,7 @@ impl<
         }
         if has_set_ghr {
             g = set_val;
+            self.state_ghr_front[0] = set_val;
         }
         self.next_ghr[0] = g;
         self.state_ghr[0] = g;

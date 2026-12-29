@@ -134,6 +134,17 @@ impl<
         false
     }
 
+    /// Non-mutating read of the current top-of-stack return address for stage-1 lookahead.
+    #[callee]
+    pub fn peek_tos(&self, tid: usize) -> Option<u64> {
+        if tid < NUM_THREADS && self.used[tid] > 0 {
+            let pop_idx = (self.tos[tid] + DEPTH - 1) % DEPTH;
+            Some(self.stack[tid][pop_idx])
+        } else {
+            None
+        }
+    }
+
     #[callee]
     pub fn checkpoint_empty_req(&self, tid: usize) -> bool {
         self.ckpt_head[tid].is_none()

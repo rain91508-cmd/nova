@@ -4,35 +4,89 @@
 //!
 //! Architecture & invariants:
 //! - Strict Ratchet §2 phase discipline: `#[callee]` methods (`predict_ft`,
-//!   `update`, `squash`) only buffer into `#[pending(vis = bypass)]` slots;
-//!   `#[once] up_process` performs all sub-predictor `#[caller]` calls
-//!   (`cpred_*`, `ras_*`, `ipred_*`, `btb_update`) and emits `predict_resp` /
-//!   `squash_resp`; `#[commit]` latches the staged `BPUStepDelta`.
-//! - Owns per-thread ANB (Allocate-New-Branch) history buffer (`[ANBRow; HIST_DEPTH]`
-//!   per-thread linked arena) tracking `(ckpt_idx, ras_ck, ind_ck, ft_wbase,
-//!   ft_bitmap, sat_bitmap)` for each live basic-block row.
-//! - `predict_ft` (§3.1): side-effect-free `hist_full` backpressure, ANB row +
-//!   `cpred_chkpt_alloc`, `cpred_batch_lookup`, terminal selection, RAS/iPred
-//!   target resolution, and conditional-only `cpred_update_hist`.
-//! - `update` latches the newest retired row. The release walk frees
-//!   strictly older heads when their checkpoint ports are ready.
-//! - `resolve` checks residency and prediction confidence before training
-//!   direction and offering a taken install.
-//! - `squash` retains its anchor, truncates younger rows, and restores
-//!   speculative history. Corrective squashes re-apply history only.
+//!   `predict_ft_accept`, `update`, `squash`, `void_inflight`, `notify_ftq_full`)
+//!   only buffer into `#[pending(vis = bypass)]` slots; `#[once] up_process`
+//!   performs all sub-predictor `#[caller]` calls and emits responses;
+//!   `#[commit]` latches the staged `BPUStepDelta`.
+//! - Supports both the default one-cycle configuration (`l2_enable = false`) and
+//!   the multi-cycle L2 transport configuration (`l2_enable = true`, §6.6),
+//!   coupling `WindowTransport` to Stage 1 lookahead, in-order finalize row/checkpoint
+//!   allocation, front history advance, L2 vetting, and mandatory L1 BTB + CPred repairs.
 
-use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::bpred_unit_v2::transport::{
+    DueWindow, Provisional, StageOneWindow, TerminalTriple,
+};
+use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::types::{
     BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp, BPUUpdateReq, BTBFlushReq,
-    BTBFixedWindowReq, BTBFixedWindowResp, BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType, CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq,
-    CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, IPredCommitReq,
-    IPredCorrectReq, IPredLookupReq, IPredLookupResp, IPredSpecUpdateReq, IPredSquashToReq,
-    RASCommitReq, RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq,
-    BPU_PREDICT_FT_RESP_EMPTY, SQUASH_TYPE_CORRECTIVE,
+    BTBFixedWindowReq, BTBFixedWindowResp, BTBUpdateReqV2, BTBWindowReq, BTBWindowResp,
+    BranchResolve, BranchTrainWork, BranchType, CPredBatchLookupReq, CPredBatchLookupResp,
+    CPredChkptAllocReq, CPredFillReqV2, CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2,
+    CPredUpdateHistReqV2, CPredWindowReq, CPredWindowResp, IPredCommitReq, IPredCorrectReq,
+    IPredLookupReq, IPredLookupResp, IPredSpecUpdateReq, IPredSquashToReq, RASCommitReq,
+    RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq, BPU_PREDICT_FT_RESP_EMPTY,
+    SQUASH_TYPE_CORRECTIVE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 pub mod transport;
+
+/// Conditional predictor engine selection (BPredUnitv2 §2 / queue B9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub enum CPredEngine {
+    Gshare,
+    Bimodal,
+    Tage,
+}
+
+/// Shared BPredUnitV2 configuration (BPredUnitv2 §2 / queue B9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BPredConfig {
+    pub ipred_enabled: bool,
+    pub cfg_update_btb_at_resolve: bool,
+    pub l2_enable: bool,
+    pub predict_latency: usize,
+    pub cpred_type: CPredEngine,
+    pub cpred_l2_type: CPredEngine,
+    pub train_buf_depth: usize,
+}
+
+impl Default for BPredConfig {
+    fn default() -> Self {
+        Self {
+            ipred_enabled: false,
+            cfg_update_btb_at_resolve: true,
+            l2_enable: false,
+            predict_latency: 2,
+            cpred_type: CPredEngine::Gshare,
+            cpred_l2_type: CPredEngine::Gshare,
+            train_buf_depth: 2,
+        }
+    }
+}
+
+impl BPredConfig {
+    pub fn validate<const NT: usize>(&self) {
+        assert!(NT >= 1 && NT.is_power_of_two(), "MaxThreads must be a power of two");
+        assert!(self.train_buf_depth >= 1, "train_buf_depth must be >= 1");
+        assert!(
+            self.cpred_type != CPredEngine::Tage,
+            "L1 cpred_type must be gshare or bimodal"
+        );
+        if self.cpred_l2_type == CPredEngine::Tage {
+            assert!(
+                self.l2_enable && self.predict_latency == 4,
+                "TAGE requires l2_enable=true and predict_latency=4"
+            );
+        }
+        if self.l2_enable {
+            assert!(
+                self.predict_latency >= 2 && self.predict_latency <= u8::MAX as usize,
+                "multi-cycle predict_latency must be in 2..=255"
+            );
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct SlotSelection {
@@ -48,6 +102,7 @@ pub struct ANBRow {
     pub valid: bool,
     pub tid: usize,
     pub ckpt_idx: Option<usize>,
+    pub l2_ckpt_idx: Option<usize>,
     pub ras_ck: Option<usize>,
     pub ind_ck: Option<usize>,
     pub ft_wbase: u64,
@@ -60,6 +115,7 @@ pub const ANB_ROW_EMPTY: ANBRow = ANBRow {
     valid: false,
     tid: 0,
     ckpt_idx: None,
+    l2_ckpt_idx: None,
     ras_ck: None,
     ind_ck: None,
     ft_wbase: 0,
@@ -79,11 +135,17 @@ struct BPUStepDelta<const HIST_DEPTH: usize, const NT: usize> {
     total_used: usize,
     cur_bb_idx: [Option<usize>; NT],
     anb_armed: [bool; NT],
+    ftq_full: [bool; NT],
+    l2_inflight: [usize; NT],
+    l2_stalled: [bool; NT],
     perf_predicts: u64,
     perf_squashes: u64,
     perf_updates: u64,
     counter_refusals: u64,
     install_refusals: u64,
+    l2_counter_refusals: u64,
+    l2_install_refusals: u64,
+    l2_capacity_refills: u64,
 }
 
 #[ratchet::cl_pure]
@@ -92,7 +154,7 @@ pub mod pure {
     use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
     use crate::cl::types::{
         BTBFixedWindowResp, BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType,
-        CPredBatchLookupReq, CPredBatchLookupResp,
+        CPredBatchLookupReq, CPredBatchLookupResp, CPredWindowReq,
     };
 
     /// ADR-0051: last-2-byte key from instruction start PC and `inst_size` (1=32-bit, 0=16-bit).
@@ -133,6 +195,20 @@ pub mod pure {
             count: FT_SIZE_SLOTS,
             window_keys: keys,
             window_count: FT_SIZE_SLOTS,
+        }
+    }
+
+    pub fn build_cpred_window_req(window_base: u64, ghr: u64) -> CPredWindowReq {
+        let mut keys = [0u64; FT_SIZE_SLOTS];
+        let mut slot = 0;
+        while slot < FT_SIZE_SLOTS {
+            keys[slot] = window_base.wrapping_add((slot as u64).wrapping_mul(2));
+            slot += 1;
+        }
+        CPredWindowReq {
+            keys,
+            count: FT_SIZE_SLOTS,
+            ghr,
         }
     }
 
@@ -245,6 +321,14 @@ pub struct BPredUnitV2CL<
     #[state(default = [true; NT])]
     pub state_anb_armed: [bool; NT],
 
+    // Multi-cycle transport control state (tracked in lockstep with WindowTransport).
+    #[state(default = [false; NT])]
+    pub state_ftq_full: [bool; NT],
+    #[state(default = [0; NT])]
+    pub state_l2_inflight: [usize; NT],
+    #[state(default = [false; NT])]
+    pub state_l2_stalled: [bool; NT],
+
     // Perf counters.
     #[state(default = 0)]
     pub state_perf_predicts: u64,
@@ -256,10 +340,22 @@ pub struct BPredUnitV2CL<
     pub state_perf_counter_refusals: u64,
     #[state(default = 0)]
     pub state_perf_install_refusals: u64,
+    #[state(default = 0)]
+    pub state_perf_l2_counter_refusals: u64,
+    #[state(default = 0)]
+    pub state_perf_l2_install_refusals: u64,
+    #[state(default = 0)]
+    pub state_perf_l2_capacity_refills: u64,
 
     // Layer-1 pending inputs (buffered by #[callee], consumed by #[once] up_process).
     #[pending(vis = bypass)]
     pending_predict_req: Pending<BPUPredictFTReq>,
+    #[pending(vis = bypass)]
+    pending_predict_accept: Pending<BPUPredictFTReq>,
+    #[pending(vis = bypass)]
+    pending_ftq_full: PendingBatch<(usize, bool), NT>,
+    #[pending(vis = bypass)]
+    pending_void: PendingBatch<usize, NT>,
     #[pending(vis = bypass)]
     pending_update_req: PendingBatch<BPUUpdateReq, NT>,
     #[pending(vis = bypass)]
@@ -275,7 +371,7 @@ pub struct BPredUnitV2CL<
     #[pending]
     next_step: Pending<BPUStepDelta<HIST_DEPTH, NT>>,
 
-    // Outbound Caller ports to BAC & sub-predictors.
+    // Outbound Caller ports to BAC & sub-predictors (1-cycle & common).
     #[caller]
     pub predict_resp: Caller<BPUPredictFTResp, ()>,
     #[caller]
@@ -323,7 +419,54 @@ pub struct BPredUnitV2CL<
     #[caller]
     pub ipred_commit: Caller<IPredCommitReq, ()>,
 
+    // Optional multi-cycle L2 Caller ports (length 1 when l2_enabled, empty in 1-cycle mode).
+    #[caller]
+    pub predict_provisional: Vec<Caller<(usize, Provisional), ()>>,
+    #[caller]
+    pub l2_transport_accept: Vec<Caller<StageOneWindow, Provisional>>,
+    #[caller]
+    pub l2_transport_due: Vec<Caller<usize, Option<DueWindow>>>,
+    #[caller]
+    pub l2_transport_can_finalize: Vec<Caller<usize, bool>>,
+    #[caller]
+    pub l2_transport_finalize: Vec<Caller<(usize, usize, usize, Option<TerminalTriple>), ()>>,
+    #[caller]
+    pub l2_transport_retry: Vec<Caller<(usize, usize, TerminalTriple), ()>>,
+    #[caller]
+    pub l2_transport_void: Vec<Caller<usize, ()>>,
+    #[caller]
+    pub btb_fill: Vec<Caller<BTBWindowResp<FT_SIZE_SLOTS>, ()>>,
+    #[caller]
+    pub btb_l2_window_req: Vec<Caller<BTBWindowReq, BTBWindowResp<FT_SIZE_SLOTS>>>,
+    #[caller]
+    pub btb_l2_update: Vec<Caller<BTBUpdateReqV2, ()>>,
+    #[caller]
+    pub btb_l2_flush: Vec<Caller<BTBFlushReq, ()>>,
+    #[caller]
+    pub cpred_fill: Vec<Caller<CPredFillReqV2, ()>>,
+    #[caller]
+    pub cpred_advance_front: Vec<Caller<CPredUpdateHistReqV2, ()>>,
+    #[caller]
+    pub cpred_retry_restore: Vec<Caller<(), ()>>,
+    #[caller]
+    pub cpred_l2_window_at: Vec<Caller<CPredWindowReq, CPredWindowResp>>,
+    #[caller]
+    pub cpred_l2_train: Vec<Caller<CPredTrainReqV2, ()>>,
+    #[caller]
+    pub cpred_l2_chkpt_alloc: Vec<Caller<CPredChkptAllocReq, usize>>,
+    #[caller]
+    pub cpred_l2_squash_to: Vec<Caller<CPredSquashToReqV2, ()>>,
+    #[caller]
+    pub cpred_l2_release_head: Vec<Caller<usize, ()>>,
+    #[caller]
+    pub ras_peek_tos: Vec<Caller<usize, Option<u64>>>,
+
     pub ipred_enabled: bool,
+    pub cfg_update_btb_at_resolve: bool,
+    pub l2_enabled: bool,
+    pub predict_latency: usize,
+    pub cpred_type: CPredEngine,
+    pub cpred_l2_type: CPredEngine,
     pub ghr_mask: u64,
 }
 
@@ -331,14 +474,54 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
     BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>
 {
     pub fn construct(ipred_enabled: bool) -> Self {
-        assert!(HIST_DEPTH >= 2 && HIST_DEPTH <= 256 && NT >= 1 && GHR_WIDTH >= 1 && GHR_WIDTH <= 64);
+        Self::construct_with_config(BPredConfig {
+            ipred_enabled,
+            ..BPredConfig::default()
+        })
+    }
+
+    pub fn construct_with_config(cfg: BPredConfig) -> Self {
+        assert!(
+            HIST_DEPTH >= 2 && HIST_DEPTH <= 256 && GHR_WIDTH >= 1 && GHR_WIDTH <= 64
+        );
+        cfg.validate::<NT>();
         let ghr_mask = if GHR_WIDTH >= 64 {
             !0u64
         } else {
             (1u64 << GHR_WIDTH) - 1
         };
-        let mut predictor = Self::cl_new(ipred_enabled, ghr_mask);
+        let mut predictor = Self::cl_new(
+            cfg.ipred_enabled,
+            cfg.cfg_update_btb_at_resolve,
+            cfg.l2_enable,
+            cfg.predict_latency,
+            cfg.cpred_type,
+            cfg.cpred_l2_type,
+            ghr_mask,
+        );
         predictor.pending_resolve = (0..NT).map(|_| Pending::new()).collect();
+        if cfg.l2_enable {
+            predictor.predict_provisional = vec![Caller::unbound()];
+            predictor.l2_transport_accept = vec![Caller::unbound()];
+            predictor.l2_transport_due = vec![Caller::unbound()];
+            predictor.l2_transport_can_finalize = vec![Caller::unbound()];
+            predictor.l2_transport_finalize = vec![Caller::unbound()];
+            predictor.l2_transport_retry = vec![Caller::unbound()];
+            predictor.l2_transport_void = vec![Caller::unbound()];
+            predictor.btb_fill = vec![Caller::unbound()];
+            predictor.btb_l2_window_req = vec![Caller::unbound()];
+            predictor.btb_l2_update = vec![Caller::unbound()];
+            predictor.btb_l2_flush = vec![Caller::unbound()];
+            predictor.cpred_fill = vec![Caller::unbound()];
+            predictor.cpred_advance_front = vec![Caller::unbound()];
+            predictor.cpred_retry_restore = vec![Caller::unbound()];
+            predictor.cpred_l2_window_at = vec![Caller::unbound()];
+            predictor.cpred_l2_train = vec![Caller::unbound()];
+            predictor.cpred_l2_chkpt_alloc = vec![Caller::unbound()];
+            predictor.cpred_l2_squash_to = vec![Caller::unbound()];
+            predictor.cpred_l2_release_head = vec![Caller::unbound()];
+            predictor.ras_peek_tos = vec![Caller::unbound()];
+        }
         predictor
     }
 }
@@ -347,6 +530,17 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
     BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>
 {
+    fn l2_accept_has_room(&self) -> bool {
+        let mut tid = 0;
+        while tid < NT {
+            if self.state_l2_inflight[tid] >= self.predict_latency || self.state_l2_stalled[tid] {
+                return false;
+            }
+            tid += 1;
+        }
+        true
+    }
+
     #[callee]
     pub fn cur_bb_idx(&self, tid: usize) -> Option<usize> {
         if tid < NT {
@@ -358,13 +552,36 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
     #[callee]
     pub fn is_reachable(&self, tid: usize, bb_idx: usize) -> bool {
-        tid < NT && bb_idx < HIST_DEPTH && self.state_rows[bb_idx].valid
+        tid < NT
+            && bb_idx < HIST_DEPTH
+            && self.state_rows[bb_idx].valid
             && self.state_rows[bb_idx].tid == tid
     }
 
     #[callee(rdy = !self.pending_predict_req.valid(), vis = bypass)]
     pub fn predict_ft(&mut self, req: BPUPredictFTReq) {
         self.pending_predict_req.set(req);
+    }
+
+    /// Multi-cycle Stage 1 predict accept port (§4.6).
+    #[callee(
+        rdy = !self.pending_predict_accept.valid() && self.l2_accept_has_room(),
+        vis = bypass
+    )]
+    pub fn predict_ft_accept(&mut self, req: BPUPredictFTReq) {
+        self.pending_predict_accept.set(req);
+    }
+
+    /// BAC notifies BPU of FTQ-full backpressure per thread (§4.6 / §6.6).
+    #[callee(vis = bypass)]
+    pub fn notify_ftq_full(&mut self, info: (usize, bool)) {
+        self.pending_ftq_full.push(info);
+    }
+
+    /// BAC voids in-flight windows and any held finalized record on redirect (§6.6).
+    #[callee(vis = bypass)]
+    pub fn void_inflight(&mut self, tid: usize) {
+        self.pending_void.push(tid);
     }
 
     #[callee(vis = bypass)]
@@ -384,12 +601,16 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
     #[callee]
     pub fn train_filter(&self, req: BranchResolve) -> BranchTrainWork {
-        if req.bb_idx < HIST_DEPTH && self.state_rows[req.bb_idx].valid
+        if req.bb_idx < HIST_DEPTH
+            && self.state_rows[req.bb_idx].valid
             && self.state_rows[req.bb_idx].tid == req.tid
         {
             pure::train_work(self.state_rows[req.bb_idx], req)
         } else {
-            BranchTrainWork { counter: true, install: true }
+            BranchTrainWork {
+                counter: true,
+                install: true,
+            }
         }
     }
 
@@ -419,16 +640,51 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         let mut total_used = self.state_total_used;
         let mut cur_bb = self.state_cur_bb_idx;
         let mut anb_armed = self.state_anb_armed;
+        let mut ftq_full = self.state_ftq_full;
+        let mut l2_inflight = self.state_l2_inflight;
+        let mut l2_stalled = self.state_l2_stalled;
         let mut perf_pred = self.state_perf_predicts;
         let mut perf_sq = self.state_perf_squashes;
         let mut perf_upd = self.state_perf_updates;
         let mut counter_refusals = self.state_perf_counter_refusals;
         let mut install_refusals = self.state_perf_install_refusals;
+        let mut l2_counter_refusals = self.state_perf_l2_counter_refusals;
+        let mut l2_install_refusals = self.state_perf_l2_install_refusals;
+        let mut l2_capacity_refills = self.state_perf_l2_capacity_refills;
+        let l2_port = 0usize;
+
+        for (tid, full) in self.pending_ftq_full.drain() {
+            if tid < NT {
+                ftq_full[tid] = full;
+            }
+        }
+        let mut voided = [false; NT];
+        for tid in self.pending_void.drain() {
+            if tid < NT {
+                voided[tid] = true;
+            }
+        }
+        if self.l2_enabled {
+            let mut vtid = 0;
+            while vtid < NT {
+                if voided[vtid] {
+                    self.l2_transport_void[l2_port].call(vtid);
+                    l2_inflight[vtid] = 0;
+                    l2_stalled[vtid] = false;
+                }
+                vtid += 1;
+            }
+        }
 
         // 0. Optional BTB flush pass-through (serialize-after).
         if let Some(fl) = self.pending_flush_req.try_consume() {
-            if fl.valid && self.btb_flush.rdy() {
-                self.btb_flush.call(fl);
+            if fl.valid {
+                if self.btb_flush.rdy() {
+                    self.btb_flush.call(fl);
+                }
+                if self.l2_enabled && self.btb_l2_flush[l2_port].rdy() {
+                    self.btb_l2_flush[l2_port].call(fl);
+                }
             }
         }
 
@@ -441,7 +697,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                 continue;
             };
             assert!(
-                req.bb_idx < HIST_DEPTH && rows[req.bb_idx].valid
+                req.bb_idx < HIST_DEPTH
+                    && rows[req.bb_idx].valid
                     && rows[req.bb_idx].tid == req.tid,
                 "BPU resolve lost its row anchor"
             );
@@ -459,15 +716,38 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                 if self.cpred_train.try_call(train).is_none() {
                     counter_refusals = counter_refusals.wrapping_add(1);
                 }
+                if self.l2_enabled {
+                    let l2_ckpt = match row.l2_ckpt_idx {
+                        Some(ck) => ck,
+                        None => checkpoint,
+                    };
+                    let l2_train = CPredTrainReqV2 {
+                        key: train.key,
+                        taken: train.taken,
+                        ckpt_idx: l2_ckpt,
+                    };
+                    if self.cpred_l2_train[l2_port].try_call(l2_train).is_none() {
+                        l2_counter_refusals = l2_counter_refusals.wrapping_add(1);
+                    }
+                }
             }
-            if work.install {
+            if work.install && self.cfg_update_btb_at_resolve {
                 let call = req.branch_type == BranchType::CallDirect
                     || req.branch_type == BranchType::CallIndirect;
                 let install = pure::build_btb_update(
-                    req.tid, req.pc, req.target, req.branch_type, req.inst_size, call, req.is_uncond,
+                    req.tid,
+                    req.pc,
+                    req.target,
+                    req.branch_type,
+                    req.inst_size,
+                    call,
+                    req.is_uncond,
                 );
                 if self.btb_update.try_call(install).is_none() {
                     install_refusals = install_refusals.wrapping_add(1);
+                }
+                if self.l2_enabled && self.btb_l2_update[l2_port].try_call(install).is_none() {
+                    l2_install_refusals = l2_install_refusals.wrapping_add(1);
                 }
             }
         }
@@ -480,7 +760,9 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     panic!("BPU commit update has no row");
                 };
                 assert!(
-                    req.tid < NT && target < HIST_DEPTH && rows[target].valid
+                    req.tid < NT
+                        && target < HIST_DEPTH
+                        && rows[target].valid
                         && rows[target].tid == req.tid,
                     "BPU commit names an unreachable row"
                 );
@@ -493,12 +775,19 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             if let (Some(oldest), Some(target)) = (head[tid], release_target[tid]) {
                 if oldest != target {
                     let row = rows[oldest];
+                    let l2_rel_ready = !self.l2_enabled
+                        || row.l2_ckpt_idx.is_none()
+                        || self.cpred_l2_release_head[l2_port].rdy();
                     let ready = (row.ckpt_idx.is_none() || self.cpred_release_head.rdy())
+                        && l2_rel_ready
                         && (row.ras_ck.is_none() || self.ras_commit.rdy())
                         && (row.ind_ck.is_none() || self.ipred_commit.rdy());
                     if ready {
                         if row.ckpt_idx.is_some() {
                             self.cpred_release_head.call(tid);
+                        }
+                        if self.l2_enabled && row.l2_ckpt_idx.is_some() {
+                            self.cpred_l2_release_head[l2_port].call(tid);
                         }
                         if let Some(rck) = row.ras_ck {
                             self.ras_commit.call(RASCommitReq {
@@ -518,7 +807,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         }
                         head[tid] = row.next;
                         rows[oldest] = ANB_ROW_EMPTY;
-                        released_rows[tid][oldest / 64] |= 1u64.wrapping_shl((oldest % 64) as u32);
+                        released_rows[tid][oldest / 64] |=
+                            1u64.wrapping_shl((oldest % 64) as u32);
                         count[tid] = count[tid].wrapping_sub(1);
                         total_used = total_used.wrapping_sub(1);
                         break;
@@ -544,6 +834,14 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         self.cpred_squash_to.call(CPredSquashToReqV2 { ckpt_idx: ck });
                     }
                 }
+                if self.l2_enabled {
+                    if let Some(l2_ck) = r.l2_ckpt_idx {
+                        if self.cpred_l2_squash_to[l2_port].rdy() {
+                            self.cpred_l2_squash_to[l2_port]
+                                .call(CPredSquashToReqV2 { ckpt_idx: l2_ck });
+                        }
+                    }
+                }
                 if self.ras_squash_to.rdy() {
                     self.ras_squash_to.call(RASSquashToReq {
                         valid: true,
@@ -564,7 +862,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
                 if req.squash_type == SQUASH_TYPE_CORRECTIVE {
                     let key = pure::last2byte_key(req.pc, req.inst_size);
-                    let is_call = req.br_type == BranchType::CallDirect || req.br_type == BranchType::CallIndirect;
+                    let is_call = req.br_type == BranchType::CallDirect
+                        || req.br_type == BranchType::CallIndirect;
                     let is_cond = !pure::is_always_taken(
                         req.br_type,
                         req.is_uncond,
@@ -663,8 +962,388 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             }
         }
 
-        // 3. Combined-FT prediction (§3.1).
-        if let Some(req) = self.pending_predict_req.try_consume() {
+        // 3A. Multi-cycle finalize / retry + Stage 1 provisional predict (§6.6).
+        if self.l2_enabled {
+            let mut retried = [false; NT];
+            let mut ftid = 0;
+            while ftid < NT {
+                let tid = ftid;
+                ftid += 1;
+                if voided[tid] {
+                    continue;
+                }
+                let Some(due) = self.l2_transport_due[l2_port].call(tid) else {
+                    l2_stalled[tid] = false;
+                    continue;
+                };
+                let w = due.window;
+                if ftq_full[tid] || !self.l2_transport_can_finalize[l2_port].call(tid) {
+                    l2_stalled[tid] = true;
+                    continue;
+                }
+
+                let need_alloc = anb_armed[tid] || cur_bb[tid].is_none();
+                let mut free_row = None;
+                if need_alloc && total_used < HIST_DEPTH {
+                    let mut i = 0;
+                    while i < HIST_DEPTH {
+                        if !rows[i].valid {
+                            free_row = Some(i);
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                let pool_ready = if need_alloc {
+                    free_row.is_some()
+                        && self.cpred_chkpt_alloc.rdy()
+                        && self.cpred_l2_chkpt_alloc[l2_port].rdy()
+                } else {
+                    cur_bb[tid].is_some()
+                };
+                let ras_ready = (!w.terminal_is_call || self.ras_push.rdy())
+                    && (!w.terminal_is_return || self.ras_pop.rdy());
+
+                if w.l2_window.count == 0 {
+                    // L2 abstention: adopt provisional triple without L2 counter read or retry.
+                    if !pool_ready || !ras_ready {
+                        l2_stalled[tid] = true;
+                        continue;
+                    }
+                    let row_idx = if need_alloc {
+                        free_row.unwrap()
+                    } else {
+                        cur_bb[tid].unwrap()
+                    };
+                    let mut row = if need_alloc {
+                        let ckpt_idx = Some(
+                            self.cpred_chkpt_alloc
+                                .call(CPredChkptAllocReq { ghr: w.history_image }),
+                        );
+                        let l2_ckpt_idx = Some(
+                            self.cpred_l2_chkpt_alloc[l2_port]
+                                .call(CPredChkptAllocReq { ghr: w.history_image }),
+                        );
+                        ANBRow {
+                            valid: true,
+                            tid,
+                            ckpt_idx,
+                            l2_ckpt_idx,
+                            ras_ck: None,
+                            ind_ck: None,
+                            ft_wbase: w.window_base,
+                            ft_bitmap: w.member_prefix,
+                            sat_bitmap: w.sat_bitmap,
+                            next: None,
+                        }
+                    } else {
+                        let mut r = rows[row_idx];
+                        r.ft_wbase = w.window_base;
+                        r.ft_bitmap = w.member_prefix;
+                        r.sat_bitmap = w.sat_bitmap;
+                        r
+                    };
+
+                    // Advance front GHR in program order.
+                    let mut cond = w.conditional_mask;
+                    while cond != 0 {
+                        let slot = cond.trailing_zeros();
+                        if self.cpred_advance_front[l2_port].rdy() {
+                            self.cpred_advance_front[l2_port].call(CPredUpdateHistReqV2 {
+                                taken_bit: w.taken_mask.wrapping_shr(slot) & 1 != 0,
+                            });
+                        }
+                        cond &= cond.wrapping_sub(1);
+                    }
+                    if w.terminal_is_return {
+                        let pr = self.ras_pop.call(RASPopReq { valid: true, tid });
+                        row.ras_ck = Some(pr.bb_idx);
+                    } else if w.terminal_is_call && w.provisional.terminal_idx >= 0 {
+                        let key = w
+                            .window_base
+                            .wrapping_add((w.provisional.terminal_idx as u64).wrapping_mul(2));
+                        let pr = self.ras_push.call(RASPushReq {
+                            valid: true,
+                            tid,
+                            return_addr: key.wrapping_add(2),
+                        });
+                        row.ras_ck = Some(pr.bb_idx);
+                    }
+
+                    if need_alloc {
+                        rows[row_idx] = row;
+                        if let Some(old_tail) = tail[tid] {
+                            rows[old_tail].next = Some(row_idx);
+                        } else {
+                            head[tid] = Some(row_idx);
+                        }
+                        tail[tid] = Some(row_idx);
+                        count[tid] = count[tid].wrapping_add(1);
+                        total_used = total_used.wrapping_add(1);
+                    } else {
+                        let old_next = rows[row_idx].next;
+                        row.next = old_next;
+                        rows[row_idx] = row;
+                    }
+                    cur_bb[tid] = Some(row_idx);
+                    anb_armed[tid] = w.slots_valid != 0;
+                    perf_pred = perf_pred.wrapping_add(1);
+
+                    self.l2_transport_finalize[l2_port]
+                        .call((tid, due.in_flight_id, row_idx, None));
+                    l2_inflight[tid] = l2_inflight[tid].wrapping_sub(1);
+                    l2_stalled[tid] = false;
+                } else {
+                    if !self.cpred_l2_window_at[l2_port].rdy() {
+                        l2_stalled[tid] = true;
+                        continue;
+                    }
+                    let l2_counters = self.cpred_l2_window_at[l2_port]
+                        .call(pure::build_cpred_window_req(w.window_base, w.history_image));
+                    let vet = transport::pure::vet_l2(&w, &l2_counters, self.ipred_enabled)
+                        .expect("nonempty L2 window must vet");
+                    if vet.triple == w.provisional {
+                        if !pool_ready || !ras_ready {
+                            l2_stalled[tid] = true;
+                            continue;
+                        }
+                        // Capacity-driven L1 BTB refill when L1 missed an L2-resident window.
+                        if w.slots_valid == 0 && self.btb_fill[l2_port].rdy() {
+                            self.btb_fill[l2_port].call(w.l2_window);
+                            l2_capacity_refills = l2_capacity_refills.wrapping_add(1);
+                        }
+                        let row_idx = if need_alloc {
+                            free_row.unwrap()
+                        } else {
+                            cur_bb[tid].unwrap()
+                        };
+                        let mut row = if need_alloc {
+                            let ckpt_idx = Some(
+                                self.cpred_chkpt_alloc
+                                    .call(CPredChkptAllocReq { ghr: w.history_image }),
+                            );
+                            let l2_ckpt_idx = Some(
+                                self.cpred_l2_chkpt_alloc[l2_port]
+                                    .call(CPredChkptAllocReq { ghr: w.history_image }),
+                            );
+                            ANBRow {
+                                valid: true,
+                                tid,
+                                ckpt_idx,
+                                l2_ckpt_idx,
+                                ras_ck: None,
+                                ind_ck: None,
+                                ft_wbase: w.window_base,
+                                ft_bitmap: w.member_prefix,
+                                sat_bitmap: vet.merged_sat_bitmap,
+                                next: None,
+                            }
+                        } else {
+                            let mut r = rows[row_idx];
+                            r.ft_wbase = w.window_base;
+                            r.ft_bitmap = w.member_prefix;
+                            r.sat_bitmap = vet.merged_sat_bitmap;
+                            r
+                        };
+
+                        let mut cond = w.conditional_mask;
+                        while cond != 0 {
+                            let slot = cond.trailing_zeros();
+                            if self.cpred_advance_front[l2_port].rdy() {
+                                self.cpred_advance_front[l2_port].call(CPredUpdateHistReqV2 {
+                                    taken_bit: w.taken_mask.wrapping_shr(slot) & 1 != 0,
+                                });
+                            }
+                            cond &= cond.wrapping_sub(1);
+                        }
+                        if w.terminal_is_return {
+                            let pr = self.ras_pop.call(RASPopReq { valid: true, tid });
+                            row.ras_ck = Some(pr.bb_idx);
+                        } else if w.terminal_is_call && w.provisional.terminal_idx >= 0 {
+                            let key = w
+                                .window_base
+                                .wrapping_add((w.provisional.terminal_idx as u64).wrapping_mul(2));
+                            let pr = self.ras_push.call(RASPushReq {
+                                valid: true,
+                                tid,
+                                return_addr: key.wrapping_add(2),
+                            });
+                            row.ras_ck = Some(pr.bb_idx);
+                        }
+
+                        if need_alloc {
+                            rows[row_idx] = row;
+                            if let Some(old_tail) = tail[tid] {
+                                rows[old_tail].next = Some(row_idx);
+                            } else {
+                                head[tid] = Some(row_idx);
+                            }
+                            tail[tid] = Some(row_idx);
+                            count[tid] = count[tid].wrapping_add(1);
+                            total_used = total_used.wrapping_add(1);
+                        } else {
+                            let old_next = rows[row_idx].next;
+                            row.next = old_next;
+                            rows[row_idx] = row;
+                        }
+                        cur_bb[tid] = Some(row_idx);
+                        anb_armed[tid] = w.slots_valid != 0;
+                        perf_pred = perf_pred.wrapping_add(1);
+
+                        self.l2_transport_finalize[l2_port]
+                            .call((tid, due.in_flight_id, row_idx, Some(vet.triple)));
+                        l2_inflight[tid] = l2_inflight[tid].wrapping_sub(1);
+                        l2_stalled[tid] = false;
+                    } else {
+                        // Mismatch -> mandatory L1 BTB refill + L1 CPred counter fills + retry.
+                        if !self.btb_fill[l2_port].rdy() || !self.cpred_fill[l2_port].rdy() {
+                            l2_stalled[tid] = true;
+                            continue;
+                        }
+                        self.btb_fill[l2_port].call(w.l2_window);
+                        let mut fill_mask = vet.counter_fill_slots;
+                        while fill_mask != 0 {
+                            let slot = fill_mask.trailing_zeros() as usize;
+                            let key = w
+                                .window_base
+                                .wrapping_add((slot as u64).wrapping_mul(2));
+                            if self.cpred_fill[l2_port].rdy() {
+                                self.cpred_fill[l2_port].call(CPredFillReqV2 {
+                                    key,
+                                    value: l2_counters.counters[slot],
+                                    ghr: w.history_image,
+                                });
+                            }
+                            fill_mask &= fill_mask.wrapping_sub(1);
+                        }
+                        self.cpred_retry_restore[l2_port].call(());
+                        self.l2_transport_retry[l2_port]
+                            .call((tid, due.in_flight_id, vet.triple));
+                        l2_inflight[tid] = 0;
+                        l2_stalled[tid] = false;
+                        retried[tid] = true;
+                    }
+                }
+            }
+
+            // Stage 1 provisional predict (mutates lookahead GHR only; no row/ckpt/RAS alloc).
+            if let Some(req) = self.pending_predict_accept.try_consume() {
+                if req.valid && req.tid < NT {
+                    let tid = req.tid;
+                    let history_image = if self.cpred_curr_ghr.rdy() {
+                        self.cpred_curr_ghr.call(tid)
+                    } else {
+                        0
+                    };
+                    let saved_tos = self.ras_peek_tos[l2_port].call(tid);
+                    let lookup_resp = self
+                        .cpred_batch_lookup
+                        .call(pure::build_cpred_lookup(req.window_base));
+                    let l1_window = self.btb_window_req.call(BTBFixedWindowReq {
+                        start_pc: req.start_pc,
+                        suppress_start: req.suppress_start,
+                    });
+                    let l2_window = self.btb_l2_window_req[l2_port].call(BTBWindowReq {
+                        start_pc: req.start_pc,
+                        tid,
+                    });
+                    let selection = pure::select_slots(&l1_window, lookup_resp);
+                    let terminal_idx = selection.terminal_idx;
+
+                    if !voided[tid] && !retried[tid] {
+                        let mut cond = selection.conditional_mask;
+                        while cond != 0 {
+                            let slot = cond.trailing_zeros();
+                            if self.cpred_update_hist.rdy() {
+                                self.cpred_update_hist.call(CPredUpdateHistReqV2 {
+                                    taken_bit: selection.taken_mask.wrapping_shr(slot) & 1 != 0,
+                                });
+                            }
+                            cond &= cond.wrapping_sub(1);
+                        }
+                    }
+
+                    let mut provisional = TerminalTriple {
+                        terminal_idx: -1,
+                        end_pc: req.window_base.wrapping_add(FT_SIZE as u64),
+                        target: None,
+                    };
+                    let mut selected_indirect = false;
+                    let mut terminal_is_call = false;
+                    let mut terminal_is_return = false;
+                    if terminal_idx >= 0 {
+                        let slot = terminal_idx as usize;
+                        let rec = l1_window.records[slot];
+                        let key = req.window_base.wrapping_add((slot as u64).wrapping_mul(2));
+                        let is_return = rec.is_return || rec.br_type == BranchType::Return;
+                        let is_indirect =
+                            rec.is_indirect || pure::is_indirect_class(rec.br_type);
+                        let is_call = rec.is_call
+                            || rec.br_type == BranchType::CallDirect
+                            || rec.br_type == BranchType::CallIndirect;
+                        selected_indirect = is_indirect;
+                        let target = if is_return {
+                            saved_tos
+                        } else if is_indirect && self.ipred_enabled && self.ipred_lookup.rdy() {
+                            let ir = self.ipred_lookup.call(IPredLookupReq {
+                                valid: true,
+                                pc: key,
+                                tid,
+                            });
+                            if ir.hit {
+                                Some(ir.target)
+                            } else {
+                                None
+                            }
+                        } else if crate::cl::btb_bank_v2::pure::wants_slot(
+                            rec.br_type,
+                            rec.is_call,
+                            rec.is_return,
+                            rec.is_indirect,
+                        ) {
+                            Some(rec.target)
+                        } else {
+                            None
+                        };
+                        if target.is_some() {
+                            provisional = TerminalTriple {
+                                terminal_idx,
+                                end_pc: key.wrapping_add(2),
+                                target,
+                            };
+                            terminal_is_call = is_call;
+                            terminal_is_return = is_return;
+                        }
+                    }
+
+                    let stage1 = StageOneWindow {
+                        tid,
+                        start_pc: req.start_pc,
+                        window_base: req.window_base,
+                        suppress_start: req.suppress_start,
+                        history_image,
+                        saved_tos,
+                        selected_slot: provisional.terminal_idx,
+                        selected_indirect,
+                        provisional,
+                        slots_valid: l1_window.slots_valid,
+                        member_prefix: selection.member_prefix,
+                        conditional_mask: selection.conditional_mask,
+                        taken_mask: selection.taken_mask,
+                        sat_bitmap: selection.sat_bitmap,
+                        terminal_is_call,
+                        terminal_is_return,
+                        l2_window,
+                    };
+                    let prov = self.l2_transport_accept[l2_port].call(stage1);
+                    if !voided[tid] && !retried[tid] {
+                        l2_inflight[tid] = l2_inflight[tid].wrapping_add(1);
+                    }
+                    self.predict_provisional[l2_port].call((tid, prov));
+                }
+            }
+        } else if let Some(req) = self.pending_predict_req.try_consume() {
+            // 3B. One-cycle Combined-FT prediction (§3.1).
             let mut resp = BPU_PREDICT_FT_RESP_EMPTY;
             resp.tid = req.tid;
             if req.valid && req.tid < NT {
@@ -724,6 +1403,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                             valid: true,
                             tid,
                             ckpt_idx,
+                            l2_ckpt_idx: None,
                             ras_ck: None,
                             ind_ck: None,
                             ft_wbase: req.window_base,
@@ -739,7 +1419,9 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
                     // Both read addresses are available from the request. The
                     // counter read covers every slot before BTB membership is applied.
-                    let lookup_resp = self.cpred_batch_lookup.call(pure::build_cpred_lookup(req.window_base));
+                    let lookup_resp = self
+                        .cpred_batch_lookup
+                        .call(pure::build_cpred_lookup(req.window_base));
                     let window = self.btb_window_req.call(BTBFixedWindowReq {
                         start_pc: req.start_pc,
                         suppress_start: req.suppress_start,
@@ -764,7 +1446,10 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         let rec = window.records[slot];
                         let key = req.window_base.wrapping_add((slot as u64).wrapping_mul(2));
                         pred_target_valid = crate::cl::btb_bank_v2::pure::wants_slot(
-                            rec.br_type, rec.is_call, rec.is_return, rec.is_indirect,
+                            rec.br_type,
+                            rec.is_call,
+                            rec.is_return,
+                            rec.is_indirect,
                         );
                         pred_target = rec.target;
                         if rec.is_return && self.ras_pop.rdy() {
@@ -858,11 +1543,17 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             total_used,
             cur_bb_idx: cur_bb,
             anb_armed,
+            ftq_full,
+            l2_inflight,
+            l2_stalled,
             perf_predicts: perf_pred,
             perf_squashes: perf_sq,
             perf_updates: perf_upd,
             counter_refusals,
             install_refusals,
+            l2_counter_refusals,
+            l2_install_refusals,
+            l2_capacity_refills,
         });
     }
 
@@ -878,11 +1569,17 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             self.state_total_used = d.total_used;
             self.state_cur_bb_idx = d.cur_bb_idx;
             self.state_anb_armed = d.anb_armed;
+            self.state_ftq_full = d.ftq_full;
+            self.state_l2_inflight = d.l2_inflight;
+            self.state_l2_stalled = d.l2_stalled;
             self.state_perf_predicts = d.perf_predicts;
             self.state_perf_squashes = d.perf_squashes;
             self.state_perf_updates = d.perf_updates;
             self.state_perf_counter_refusals = d.counter_refusals;
             self.state_perf_install_refusals = d.install_refusals;
+            self.state_perf_l2_counter_refusals = d.l2_counter_refusals;
+            self.state_perf_l2_install_refusals = d.l2_install_refusals;
+            self.state_perf_l2_capacity_refills = d.l2_capacity_refills;
         }
     }
 }
