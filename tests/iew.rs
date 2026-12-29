@@ -11,6 +11,7 @@
 use nova::cl::dispatch::DispatchCL;
 use ratchet::ProbeVal;
 use nova::cl::iew::{IEWBridgeCL, IEW};
+use nova::cl::lsq_v2::psq::PsqAsyncFaultOut;
 use nova::cl::params::{ISSUE_WIDTH_BRANCH, MAX_DEST_REGS, MAX_WIDTH};
 use nova::cl::types::{
     IEWBackwardContrib, IEWSquashReq, IEWToCommitReq, InstCategory, LoadToDCacheReq, PhysRegId,
@@ -56,6 +57,8 @@ impl RobWbSink {
     }
     #[callee]
     pub fn mmu_sink(&mut self, _req: TranslateReq) {}
+    #[callee]
+    pub fn afault_sink(&mut self, _req: PsqAsyncFaultOut) {}
     #[callee]
     pub fn dc_ld_sink(&mut self, _req: LoadToDCacheReq) {}
     #[callee]
@@ -200,6 +203,7 @@ fn run_iew_end_to_end() {
     bind(&mut iew.lsq.borrow_mut().translate_req, &rob_sink, RobWbSink::mmu_sink_ref());
     bind(&mut iew.lsq.borrow_mut().dcache_load_req, &rob_sink, RobWbSink::dc_ld_sink_ref());
     bind(&mut iew.lsq.borrow_mut().dcache_store_pa_req, &rob_sink, RobWbSink::dc_st_sink_ref());
+    bind(&mut iew.lsq.borrow_mut().async_fault_record, &rob_sink, RobWbSink::afault_sink_ref());
     {
         let mut br = iew.bridge.borrow_mut();
         bind(&mut br.iew_to_commit, &cmt_sink, CommitReqSink::recv_ref());

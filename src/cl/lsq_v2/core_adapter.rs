@@ -31,7 +31,7 @@ use crate::cl::lsq_v2::parent::{
 };
 use crate::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDrainPaReq,
-    PSQ_DRAIN_PA_REQ_EMPTY,
+    PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY,
 };
 use crate::cl::lsq_v2::vsq::{VirtualStoreQueueCL, VsqEntry, VsqEntryRef};
 use crate::cl::lsq_v2::store_unit::{
@@ -333,6 +333,7 @@ struct CoreIssueDelta {
     v2_st_ins_cnt: usize,
     v2_st_ins: [(usize, u32, u64); 4],
     v2_mmu_sent: usize,
+    v2_afault_sent: usize,
     v2_ld_pa_sent: usize,
     v2_st_pa_sent: usize,
     v2_vec_resp_sent: usize,
@@ -373,6 +374,7 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     v2_st_ins_cnt: 0,
     v2_st_ins: [(0, 0, 0); 4],
     v2_mmu_sent: 0,
+    v2_afault_sent: 0,
     v2_ld_pa_sent: 0,
     v2_st_pa_sent: 0,
     v2_vec_resp_sent: 0,
@@ -716,6 +718,12 @@ pub struct LsqV2CoreBridgeCL<
     v2_vec_resp_q: [MbCreateVecLoadOut; 4],
     #[state(default = 0)]
     v2_vec_resp_len: usize,
+    // Staged async-fault records (LSQ spec 3.8): fire-and-forget,
+    // never back-pressured; drained to `async_fault_record`.
+    #[state(default = [PSQ_ASYNC_FAULT_EMPTY; 8])]
+    v2_afault_q: [PsqAsyncFaultOut; 8],
+    #[state(default = 0)]
+    v2_afault_len: usize,
     #[state(default = [false; NT])]
     v2_recovering: [bool; NT],
     #[state(default = [0; NT])]
@@ -781,6 +789,8 @@ pub struct LsqV2CoreBridgeCL<
     pending_v2_vec_resp: PendingBatch<MbCreateVecLoadOut, 4>,
     #[pending]
     pending_v2_vrf: PendingBatch<MbVrfWriteBatch, 4>,
+    #[pending]
+    pending_v2_afault: PendingBatch<PsqAsyncFaultOut, 8>,
 
     // Outbound callers to core & memory hierarchy.
     #[caller]
@@ -803,6 +813,10 @@ pub struct LsqV2CoreBridgeCL<
     pub sb_set_reg: Caller<usize, ()>,
     #[caller]
     pub lsq_violation_squash: Caller<IEWCommitLsqSquash, ()>,
+    /// Async fault record output (LSQ spec 3.8): core->platform,
+    /// fire-and-forget, never back-pressured by the recorder.
+    #[caller]
+    pub async_fault_record: Caller<PsqAsyncFaultOut, ()>,
 
     // Outbound callers into LsqV2ParentCL & DtlbProbeV2CL (live vector LSU path).
     #[caller]
@@ -992,6 +1006,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
     #[callee]
     pub fn v2_recv_vrf_write(&mut self, r: MbVrfWriteBatch) {
         self.pending_v2_vrf.push(r);
+    }
+    /// Parent `ext_async_fault` intake: always ready (spec 3.8
+    /// fire-and-forget); records stage in `v2_afault_q`.
+    #[callee]
+    pub fn v2_recv_async_fault(&mut self, r: PsqAsyncFaultOut) {
+        self.pending_v2_afault.push(r);
     }
 
     // ---- ONCE: emit requests, completions, forwarding, and mirror events ----
@@ -1196,6 +1216,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             sp_i = sp_i.wrapping_add(1);
         }
         delta.v2_st_pa_sent = sp_i;
+
+        let mut af_i = 0usize;
+        while af_i < self.v2_afault_len && self.async_fault_record.rdy() {
+            self.async_fault_record.call(self.v2_afault_q[af_i]);
+            af_i = af_i.wrapping_add(1);
+        }
+        delta.v2_afault_sent = af_i;
 
         let mut vr_i = 0usize;
         while vr_i < self.v2_vec_resp_len && self.lsq_execute_resp.rdy() {
@@ -2622,6 +2649,15 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
                 self.v2_mmu_len = rem;
             }
+            if d.v2_afault_sent > 0 {
+                let rem = self.v2_afault_len.saturating_sub(d.v2_afault_sent);
+                let mut r = 0usize;
+                while r < rem {
+                    self.v2_afault_q[r] = self.v2_afault_q[r.wrapping_add(d.v2_afault_sent)];
+                    r = r.wrapping_add(1);
+                }
+                self.v2_afault_len = rem;
+            }
             if d.v2_ld_pa_sent > 0 {
                 let rem = self.v2_ld_pa_len.saturating_sub(d.v2_ld_pa_sent);
                 let mut r = 0usize;
@@ -2691,6 +2727,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     }
                 }
                 w = w.wrapping_add(1);
+            }
+        }
+        for af in self.pending_v2_afault.drain() {
+            if af.valid && self.v2_afault_len < 8 {
+                self.v2_afault_q[self.v2_afault_len] = af;
+                self.v2_afault_len = self.v2_afault_len.wrapping_add(1);
             }
         }
         for vr in self.pending_v2_vec_resp.drain() {
@@ -3128,7 +3170,7 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut p.ext_violation, &sink, LsqV2InternalSinkCL::recv_viol_ref());
             bind(&mut p.ext_dcache_load_pa, &bridge, BrT::<NT>::v2_recv_load_pa_ref());
             bind(&mut p.ext_dcache_store_pa, &bridge, BrT::<NT>::v2_recv_store_pa_ref());
-            bind(&mut p.ext_async_fault, &sink, LsqV2InternalSinkCL::recv_afault_ref());
+            bind(&mut p.ext_async_fault, &bridge, BrT::<NT>::v2_recv_async_fault_ref());
         }
         {
             type BrT<const N: usize> = LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, N>;

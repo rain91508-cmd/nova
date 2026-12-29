@@ -7,7 +7,7 @@ use nova::cl::params::CACHE_BLK_SIZE;
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    StoreDCacheResp, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
+    PairedLoadResp, PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
     CACHE_LINE_ZERO, CBO_FLUSH, CBO_INVAL, CBO_NONE, L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE,
     MEM_TYPE_NC,
 };
@@ -243,6 +243,38 @@ fn mk_line(seed: u8) -> CacheLineBytes {
     b
 }
 
+#[cl_component]
+struct PairedStatusSink {
+    #[pending]
+    pub q: PendingBatch<PairedLoadStatus, 16>,
+}
+impl PairedStatusSink {
+    fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl PairedStatusSink {
+    #[callee]
+    pub fn recv(&mut self, msg: PairedLoadStatus) { self.q.push(msg); }
+    #[commit]
+    pub fn commit(&mut self) { for _m in self.q.drain() {} }
+}
+
+#[cl_component]
+struct PairedRespSink {
+    #[pending]
+    pub q: PendingBatch<PairedLoadResp, 16>,
+}
+impl PairedRespSink {
+    fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl PairedRespSink {
+    #[callee]
+    pub fn recv(&mut self, msg: PairedLoadResp) { self.q.push(msg); }
+    #[commit]
+    pub fn commit(&mut self) { for _m in self.q.drain() {} }
+}
+
 struct Harness {
     sim: Sim,
     dut: CompHandle<DUT>,
@@ -279,6 +311,8 @@ impl Harness {
         let pl2_store = sim.add_named("pl2_store", PL2StoreSink::construct());
         let ack = sim.add_named("ack", AckSink::construct());
         let evict = sim.add_named("evict", EvictSink::construct());
+        let paired_status = sim.add_named("paired_status", PairedStatusSink::construct());
+        let paired_resp = sim.add_named("paired_resp", PairedRespSink::construct());
 
         {
             let mut d = dut.borrow_mut();
@@ -289,6 +323,8 @@ impl Harness {
             bind(&mut d.l1d_pl2_store_req, &pl2_store, PL2StoreSink::recv_ref());
             bind(&mut d.cache_ctrl_ack, &ack, AckSink::recv_ref());
             bind(&mut d.evict_notify, &evict, EvictSink::recv_ref());
+            bind(&mut d.lsq_dcache_paired_status, &paired_status, PairedStatusSink::recv_ref());
+            bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp, PairedRespSink::recv_ref());
         }
 
         let mut load_in = Caller::unbound();

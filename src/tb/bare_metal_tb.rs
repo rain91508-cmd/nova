@@ -17,6 +17,7 @@ use std::path::Path;
 
 use crate::cl::bac_v2::BACV2;
 use crate::cl::frontend::FrontendBridgeCL;
+use crate::cl::lsq_v2::psq::PsqAsyncFaultOut;
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
@@ -92,6 +93,8 @@ pub struct BareMetalAgentCL {
     pub st_mmu_fences: u64,
     #[state(default = 0)]
     pub st_wb_faults: u64,
+    #[state(default = 0)]
+    pub st_async_faults: u64,
 
     #[pending]
     q_ic: PendingBatch<FetchToICacheReq, 8>,
@@ -105,6 +108,8 @@ pub struct BareMetalAgentCL {
     q_st: PendingBatch<StoreToDCacheReq, 8>,
     #[pending]
     q_flt: PendingBatch<WBFaultEvent, 8>,
+    #[pending]
+    q_afault: PendingBatch<PsqAsyncFaultOut, 8>,
 }
 
 impl BareMetalAgentCL {
@@ -147,6 +152,12 @@ impl BareMetalAgentCL {
         self.q_flt.push(r);
     }
 
+    /// Async fault record sink (LSQ spec 3.8): counted, always ready.
+    #[callee]
+    pub fn async_fault_record(&mut self, _r: PsqAsyncFaultOut) {
+        self.q_afault.push(_r);
+    }
+
     #[commit]
     pub fn commit(&mut self) {
         self.st_ic_len = 0;
@@ -185,6 +196,9 @@ impl BareMetalAgentCL {
         }
         for _ in self.q_flt.drain() {
             self.st_wb_faults = self.st_wb_faults.wrapping_add(1);
+        }
+        for _ in self.q_afault.drain() {
+            self.st_async_faults = self.st_async_faults.wrapping_add(1);
         }
     }
 }
@@ -346,6 +360,11 @@ impl<
             &mut core.iew.write_back.borrow_mut().wb_fault,
             &agent,
             BareMetalAgentCL::wb_fault_ref(),
+        );
+        bind(
+            &mut core.iew.lsq.borrow_mut().async_fault_record,
+            &agent,
+            BareMetalAgentCL::async_fault_record_ref(),
         );
 
         // Bind external callers into O3Core.

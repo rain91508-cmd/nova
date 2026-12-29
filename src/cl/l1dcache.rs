@@ -2,12 +2,25 @@
 //! Sbuffer (ADR 0045), two-phase VIPT VA-probe + ADR 0059 cancel leg, dual-
 //! trigger CBO maintenance, and push-only PL2 refills, converted from
 //! `l1dcache_cl.py` (`L1DCache_Block_Spec.md`).
+//!
+//! Slice I2 adds the paired VA/PA load path of the target spec
+//! (1.1/1.3/1.4/1.6, 2.4/2.5/2.9, 3.3, 4.2; ADR-0005) beside the
+//! legacy probe trio and independent PA read, which stay live for
+//! the composed path until the LSQ/DTLB cutover. The paired lane
+//! pipeline is a fixed C0-C4 shift register: prologue acceptance
+//! (joint-acceptance refusal is the callee ready condition),
+//! C1 direct-DTLB continuation, C2 hazard/bank arbitration, C3
+//! unconditional status slot, C4 reserved fast return. Demands
+//! that cannot return fast (wrong/no prediction, multi-sector,
+//! bank conflict, Sbuffer cover, hazard retry, miss) hold a
+//! response-pool reservation until their single data echo.
 
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH};
 use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    DcacheBankByte, StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq,
+    DcacheBankByte, PairedLoadContinuation, PairedLoadPrologue, PairedLoadResp,
+    PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq,
     VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
 };
@@ -33,6 +46,166 @@ struct BypassEntry {
     idx: usize,
     is_frag1: bool,
 }
+
+/// PLRU touch staging capacity: legacy PA hits plus paired hits in
+/// one cycle (at most `2 * N_RD`); construct rejects wider configs.
+pub const L1D_TOUCH_CAP: usize = 8;
+
+/// Paired pipeline stages held in state: C1 continuation due,
+/// C2 arbitration due, C3 status due. A C0 prologue enters the
+/// first stage at the acceptance edge; the C4 fast return is
+/// presented from the response pool (spec 2.4/2.5/4.2).
+pub const L1D_PAIRED_STAGES: usize = 3;
+
+const PAIRED_UNDECIDED: u8 = 0;
+const PAIRED_NO_DEMAND: u8 = 1;
+const PAIRED_DEMAND: u8 = 2;
+
+const DEMAND_LOCAL: u8 = 0;
+const DEMAND_NEED_PL2: u8 = 1;
+const DEMAND_WAIT_PL2: u8 = 2;
+const DEMAND_RESULT: u8 = 3;
+
+/// One paired lane pipeline slot (spec 2.4): prologue identity and
+/// byte selection, predicted way, continuation outcome and the
+/// verified lookup result retained through the status slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedSlot {
+    pub valid: bool,
+    /// Holds a response-pool reservation (spec 2.5); released on a
+    /// cancelled/NC continuation or on transfer to the pool.
+    pub reserved: bool,
+    /// Demand already transferred to the response pool (PL2 issued
+    /// at C2); the slot then owes only its C3 status.
+    pub pooled: bool,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub vaddr: u64,
+    pub size: u8,
+    pub use_bank_map: bool,
+    pub bank_map: [DcacheBankByte; 16],
+    pub pred_valid: bool,
+    pub pred_way: usize,
+    pub outcome: u8,
+    pub paddr: u64,
+    pub hit: bool,
+    pub hit_way_valid: bool,
+    pub hit_way: usize,
+    pub staged_hit: bool,
+    pub sbuf_cover: bool,
+    pub miss: bool,
+    /// Superseding invalidation: discard the lookup, repeat it
+    /// from the pool (spec 3.10 local retry form).
+    pub hazard_retry: bool,
+    pub data_on_time: bool,
+}
+
+pub const PAIRED_SLOT_EMPTY: PairedSlot = PairedSlot {
+    valid: false,
+    reserved: false,
+    pooled: false,
+    tid: 0,
+    idx: 0,
+    is_frag1: false,
+    cflow_hint: 0,
+    vaddr: 0,
+    size: 0,
+    use_bank_map: false,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    pred_valid: false,
+    pred_way: 0,
+    outcome: PAIRED_UNDECIDED,
+    paddr: 0,
+    hit: false,
+    hit_way_valid: false,
+    hit_way: 0,
+    staged_hit: false,
+    sbuf_cover: false,
+    miss: false,
+    hazard_retry: false,
+    data_on_time: false,
+};
+
+/// One response-pool demand (spec 2.5): covers the demand through
+/// bank retry, PL2 access and output backpressure until its one
+/// data echo (spec 1.6) is accepted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedDemand {
+    pub valid: bool,
+    pub state: u8,
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub paddr: u64,
+    pub size: u8,
+    pub use_bank_map: bool,
+    pub bank_map: [DcacheBankByte; 16],
+    /// Cycles until presentation eligibility, counting the cycle
+    /// the entry is in state: 1 presents this cycle. Fast entries
+    /// are created at C3 with 1 (present at C4); recovery entries
+    /// with 2 (present no earlier than C5).
+    pub due_in: u8,
+    /// Reserved fast return (spec 4.2): bank grant already held.
+    pub fast: bool,
+    pub hit_way_valid: bool,
+    pub hit_way: usize,
+    pub age: u64,
+    pub data: u64,
+    pub beat_data: [u8; 16],
+    pub fault: u16,
+    pub exok: bool,
+}
+
+pub const PAIRED_DEMAND_EMPTY: PairedDemand = PairedDemand {
+    valid: false,
+    state: DEMAND_LOCAL,
+    lane: 0,
+    tid: 0,
+    idx: 0,
+    is_frag1: false,
+    cflow_hint: 0,
+    paddr: 0,
+    size: 0,
+    use_bank_map: false,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    due_in: 0,
+    fast: false,
+    hit_way_valid: false,
+    hit_way: 0,
+    age: 0,
+    data: 0,
+    beat_data: DCACHE_BEAT_ZERO,
+    fault: 0,
+    exok: false,
+};
+
+/// Way-predictor training update (spec 2.9), applied at commit
+/// only if the physical line still occupies the way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct TrainOp {
+    index: usize,
+    way: usize,
+    tag: u64,
+    fingerprint: u8,
+}
+
+/// Result of one physical demand lookup (spec 3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LookupRes {
+    hit: bool,
+    hit_way_valid: bool,
+    hit_way: usize,
+    staged_hit: bool,
+    sbuf_cover: bool,
+    base_line: CacheLineBytes,
+    fresh_data: CacheLineBytes,
+    fresh_mask: u64,
+}
+
 
 const CHAN_PROBE: u8 = 0;
 const CHAN_LOAD: u8 = 1;
@@ -136,7 +309,7 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize> {
     sbuf_drop_idx: [Option<usize>; 2],
     sbuf_drain: Option<DrainOp>,
     touch_count: usize,
-    touches: [TouchOp; N_RD],
+    touches: [TouchOp; L1D_TOUCH_CAP],
     refill_commit: Option<RefillCommitOp>,
     next_held_load: [Option<LoadToDCacheReq>; N_RD],
     next_held_store: Option<StoreToDCacheReq>,
@@ -145,6 +318,11 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize> {
     next_held_ctrl_cmd: Option<CacheCtrlCmd>,
     next_probe_track: [ProbeEntry; N_RD],
     next_bypass: [BypassEntry; L1D_BYPASS_DEPTH],
+    next_paired_pipe: [[PairedSlot; L1D_PAIRED_STAGES]; N_RD],
+    next_paired_pool: [PairedDemand; RESP_DEPTH],
+    next_paired_stamp: u64,
+    train_count: usize,
+    trains: [TrainOp; N_RD],
 }
 
 #[ratchet::cl_pure]
@@ -423,6 +601,65 @@ pub mod pure {
         (data, mask)
     }
 
+    /// Spec 2.9 microtag fingerprint: XOR of the `MicrotagWidth`
+    /// (8-bit) groups of the virtual page number, high group
+    /// zero-extended. Page offset width is 12 (spec 7).
+    pub fn microtag_fingerprint(vaddr: u64) -> u8 {
+        let mut vpn = vaddr.wrapping_shr(12);
+        let mut fp = 0u8;
+        while vpn != 0 {
+            fp ^= (vpn & 0xFF) as u8;
+            vpn = vpn.wrapping_shr(8);
+        }
+        fp
+    }
+
+    /// Sector mask (16-byte sectors, spec 7) touched by a scalar
+    /// span or a mapped byte selection (spec 3.1).
+    pub fn sector_mask(
+        offset: usize,
+        size: usize,
+        use_bank_map: bool,
+        bank_map: &[DcacheBankByte; 16],
+    ) -> u8 {
+        let mut mask = 0u8;
+        if use_bank_map {
+            let mut n = 0usize;
+            while n < 16 {
+                if bank_map[n].present {
+                    let off = n.wrapping_add(16usize.wrapping_mul(bank_map[n].bankaddr as usize));
+                    if off < CACHE_BLK_SIZE {
+                        mask |= 1u8.wrapping_shl((off / 16) as u32);
+                    }
+                }
+                n += 1;
+            }
+        } else {
+            let mut i = 0usize;
+            while i < size {
+                let off = offset.wrapping_add(i);
+                if off < CACHE_BLK_SIZE {
+                    mask |= 1u8.wrapping_shl((off / 16) as u32);
+                }
+                i += 1;
+            }
+        }
+        mask
+    }
+
+    /// Data RAM bank for `(set, way, sector)` (spec 2.1): the
+    /// XOR-swizzled mapping at the default geometry, the direct
+    /// mapping otherwise.
+    pub fn bank_id(set: usize, way: usize, sector: usize, num_sets: usize, assoc: usize) -> usize {
+        if num_sets == 64 && assoc == 8 {
+            let group = way ^ (set & 0x7) ^ ((set >> 5) & 0x1);
+            let slice = sector ^ ((set >> 3) & 0x3);
+            (group << 2) | slice
+        } else {
+            way.wrapping_mul(4).wrapping_add(sector)
+        }
+    }
+
     /// Overlay PL2 load-miss response payload with freshest Sbuffer bytes over
     /// the echoed `(phys_addr, size)` span.
     pub fn overlay_payload(
@@ -504,6 +741,20 @@ pub struct L1DCacheCL<
     pub state_probe_track: [ProbeEntry; N_RD],
     #[state(default = [BypassEntry { valid: false, idx: 0, is_frag1: false }; L1D_BYPASS_DEPTH])]
     state_bypass: [BypassEntry; L1D_BYPASS_DEPTH],
+
+    // Paired VA/PA load path (I2): per-lane microtag replicas with
+    // shared prediction-valid bits (spec 2.9), fixed lane pipeline
+    // (spec 2.4) and the response pool (spec 2.5).
+    #[state(default = [[[0; ASSOC]; NUM_SETS]; N_RD])]
+    pub state_microtag: [[[u8; ASSOC]; NUM_SETS]; N_RD],
+    #[state(default = [[false; ASSOC]; NUM_SETS])]
+    pub state_microtag_valid: [[bool; ASSOC]; NUM_SETS],
+    #[state(default = [[PAIRED_SLOT_EMPTY; L1D_PAIRED_STAGES]; N_RD])]
+    pub state_paired_pipe: [[PairedSlot; L1D_PAIRED_STAGES]; N_RD],
+    #[state(default = [PAIRED_DEMAND_EMPTY; RESP_DEPTH])]
+    pub state_paired_pool: [PairedDemand; RESP_DEPTH],
+    #[state(default = 0)]
+    pub state_paired_stamp: u64,
     #[state(default = [None; N_RD])]
     state_held_load: [Option<LoadToDCacheReq>; N_RD],
     #[state(default = None)]
@@ -534,6 +785,10 @@ pub struct L1DCacheCL<
     pending_refill: Pending<PL2RefillPush>,
     #[pending(vis = bypass)]
     pending_ctrl_cmd: Pending<CacheCtrlCmd>,
+    #[pending(vis = bypass)]
+    pending_paired_prologue: PendingBatch<PairedLoadPrologue, N_RD>,
+    #[pending(vis = bypass)]
+    pending_paired_cont: PendingBatch<PairedLoadContinuation, N_RD>,
 
     // Staged commit delta.
     #[pending]
@@ -554,6 +809,13 @@ pub struct L1DCacheCL<
     pub cache_ctrl_ack: Caller<CacheCtrlAck, ()>,
     #[caller]
     pub evict_notify: Caller<EvictNotify, ()>,
+    /// Spec 1.3 status slot (paired form; legacy probe response
+    /// above keeps the composed path until cutover).
+    #[caller]
+    pub lsq_dcache_paired_status: Caller<PairedLoadStatus, ()>,
+    /// Spec 1.6 load response echo (paired form, tid/cflow key).
+    #[caller]
+    pub lsq_dcache_paired_load_resp: Caller<PairedLoadResp, ()>,
 
     // Construct-time derived constants.
     pub index_bits: u32,
@@ -580,6 +842,7 @@ impl<
         );
         assert!(N_RD >= 1, "L1DCacheCL: load width must be positive (spec 7.1)");
         assert!(RESP_DEPTH >= N_RD * 4, "L1DCacheCL: RESP_DEPTH must hold at least R x 4 entries (spec 7.1)");
+        assert!(N_RD * 2 <= L1D_TOUCH_CAP, "L1DCacheCL: N_RD too wide for touch staging");
         let index_bits = NUM_SETS.trailing_zeros();
         let assoc_levels = ASSOC.trailing_zeros() as usize;
         let sbuf_levels = NUM_SBUF.trailing_zeros() as usize;
@@ -677,6 +940,94 @@ impl<
         free
     }
 
+    /// Live paired response-pool reservations (spec 2.5): pipeline
+    /// slots still holding a reservation plus pool demands.
+    fn paired_reservations(&self) -> usize {
+        let mut n = 0usize;
+        let mut lane = 0;
+        while lane < N_RD {
+            let mut st = 0;
+            while st < L1D_PAIRED_STAGES {
+                if self.state_paired_pipe[lane][st].valid
+                    && self.state_paired_pipe[lane][st].reserved
+                {
+                    n = n.wrapping_add(1);
+                }
+                st += 1;
+            }
+            lane += 1;
+        }
+        let mut i = 0;
+        while i < RESP_DEPTH {
+            if self.state_paired_pool[i].valid {
+                n = n.wrapping_add(1);
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Spec 3.1 physical demand lookup: staged fill first, then a
+    /// valid resident way with equal physical tag; Sbuffer
+    /// coverage is reported separately and never sets `hit`.
+    fn lookup_line(
+        &self,
+        paddr: u64,
+        size: u8,
+        use_bank_map: bool,
+        bank_map: &[DcacheBankByte; 16],
+        refill: Option<PL2RefillPush>,
+        refill_suppress: bool,
+        refill_victim_way: usize,
+        intake_store: Option<StoreToDCacheReq>,
+    ) -> LookupRes {
+        let la = pure::line_addr_of(paddr);
+        let mut res = LookupRes {
+            hit: false,
+            hit_way_valid: false,
+            hit_way: 0,
+            staged_hit: false,
+            sbuf_cover: false,
+            base_line: CACHE_LINE_ZERO,
+            fresh_data: CACHE_LINE_ZERO,
+            fresh_mask: 0,
+        };
+        if let Some(rf) = refill {
+            if !refill_suppress && pure::line_addr_of(rf.line_addr) == la {
+                res.hit = true;
+                res.staged_hit = true;
+                res.hit_way_valid = true;
+                res.hit_way = refill_victim_way;
+                res.base_line = rf.line_data;
+            }
+        }
+        let index = pure::extract_index(paddr, NUM_SETS);
+        if !res.hit {
+            let tg = pure::extract_tag(paddr, self.index_bits);
+            let mut w = 0;
+            while w < ASSOC {
+                if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
+                    res.hit = true;
+                    res.hit_way_valid = true;
+                    res.hit_way = w;
+                    res.base_line = self.state_data[index][w];
+                    break;
+                }
+                w += 1;
+            }
+        }
+        let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store);
+        res.fresh_data = fd;
+        res.fresh_mask = fm;
+        let span = if use_bank_map {
+            pure::bank_map_mask(bank_map)
+        } else {
+            pure::span_mask(pure::byte_offset(paddr), size as usize)
+        };
+        res.sbuf_cover = span != 0 && (fm & span) == span;
+        res
+    }
+
     fn evict_room(&self, threshold: usize) -> bool {
         let cap = L1D_EVICT_Q_DEPTH;
         cap.wrapping_sub(self.state_evict_count) >= threshold
@@ -718,6 +1069,35 @@ impl<
     #[callee(rdy = self.pending_probe_cancel.len() < N_RD && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
     pub fn lsq_dcache_va_probe_cancel(&mut self, msg: VAProbeCancel) {
         self.pending_probe_cancel.push(msg);
+    }
+
+    /// Spec 1.1 paired VA prologue (C0). One prologue per lane
+    /// per cycle is a sender obligation (the lane is the port
+    /// index); a duplicate lane in one cycle is a protocol error.
+    // Spec 3.3 joint acceptance, L1D side: a demand reservation
+    // must be free and no required tag update may be in flight
+    // (spec 3.8; conservatively any pending refill or CacheCtrl
+    // command, not only a same-set one). The continuation and
+    // status slots are structural (the lane pipeline advances
+    // every cycle) and the DTLB grant is the LSQ/MMU side of the
+    // joint acceptance (Q2 direct broadcast). A refusal creates
+    // no state or response (spec 0.3).
+    #[callee(rdy = self.pending_paired_prologue.len() < N_RD
+        && self.paired_reservations().wrapping_add(self.pending_paired_prologue.len()) < RESP_DEPTH
+        && !self.pending_refill.valid()
+        && !self.pending_ctrl_cmd.valid()
+        && self.state_held_ctrl_cmd.is_none(), vis = bypass)]
+    pub fn lsq_dcache_paired_prologue(&mut self, msg: PairedLoadPrologue) {
+        self.pending_paired_prologue.push(msg);
+    }
+
+    /// Spec 1.4 paired PA continuation (C1, reserved lane, no
+    /// ready in the spec): always accepted into the cycle batch;
+    /// a late or key-mismatched continuation is dropped by the
+    /// pipeline and cannot consume a later slot (ADR-0005).
+    #[callee(rdy = self.pending_paired_cont.len() < N_RD, vis = bypass)]
+    pub fn lsq_dcache_paired_continuation(&mut self, msg: PairedLoadContinuation) {
+        self.pending_paired_cont.push(msg);
     }
 
     #[callee(rdy = !self.pending_pl2_load_resp.valid() && self.state_held_pl2_load_resp.is_none() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
@@ -769,7 +1149,7 @@ impl<
         let mut invals = [InvalOp { index: 0, way: 0 }; 2];
         let mut inval_count = 0usize;
 
-        let mut touches = [TouchOp { index: 0, way: 0 }; N_RD];
+        let mut touches = [TouchOp { index: 0, way: 0 }; L1D_TOUCH_CAP];
         let mut touch_count = 0usize;
 
         let mut sbuf_absorb: Option<SbufAbsorb> = None;
@@ -825,6 +1205,14 @@ impl<
         // the relay matches the committed snapshot (a response cannot
         // return in its issue cycle, and keys are not reused before
         // their echo returns, §0.3).
+        // Paired pipeline/pool work copies (I2); committed via the
+        // step delta. Training ops stage here for commit.
+        let mut work_paired_pipe = self.state_paired_pipe;
+        let mut work_paired_pool = self.state_paired_pool;
+        let mut work_paired_stamp = self.state_paired_stamp;
+        let mut trains = [TrainOp { index: 0, way: 0, tag: 0, fingerprint: 0 }; N_RD];
+        let mut train_count = 0usize;
+
         let bypass_snapshot = self.state_bypass;
         let mut work_bypass = self.state_bypass;
 
@@ -1088,7 +1476,7 @@ impl<
                             };
                             fifo_push_count = fifo_push_count.wrapping_add(1);
                             if let Some(aw) = hit_array_way {
-                                if touch_count < N_RD {
+                                if touch_count < L1D_TOUCH_CAP {
                                     touches[touch_count] = TouchOp { index, way: aw };
                                     touch_count = touch_count.wrapping_add(1);
                                 }
@@ -1444,7 +1832,47 @@ impl<
 
         // ---- Phase B.5: PL2 load/store response relay (§3.5) ----
         if let Some(lr) = work_pl2_load {
-            if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
+            // A paired demand waiting on PL2 consumes its reserved
+            // pool entry first (spec 2.5/3.5); the key is
+            // (idx, is_frag1, cflow_hint) and the pool entry holds
+            // the tid the PL2 port does not carry yet.
+            let mut paired_at: Option<usize> = None;
+            let mut pi = 0usize;
+            while pi < RESP_DEPTH {
+                let e = work_paired_pool[pi];
+                if e.valid && e.state == DEMAND_WAIT_PL2 && e.idx == lr.idx
+                    && e.is_frag1 == lr.is_frag1 && e.cflow_hint == lr.cflow_hint
+                {
+                    paired_at = Some(pi);
+                    break;
+                }
+                pi += 1;
+            }
+            if let Some(at) = paired_at {
+                let (fd, fm) = pure::sbuf_fresh(
+                    pure::line_addr_of(lr.phys_addr), &self.state_sbuf, intake_store_snap,
+                );
+                let mut dem = work_paired_pool[at];
+                dem.state = DEMAND_RESULT;
+                dem.due_in = 2;
+                dem.fast = false;
+                dem.data = if lr.fault != 0 {
+                    0
+                } else {
+                    pure::overlay_payload(lr.data, lr.phys_addr, lr.size as usize, &fd, fm)
+                };
+                dem.beat_data = if lr.fault != 0 {
+                    DCACHE_BEAT_ZERO
+                } else if lr.use_bank_map {
+                    pure::overlay_beat_bytes(lr.beat_data, &lr.bank_map, &fd, fm)
+                } else {
+                    DCACHE_BEAT_ZERO
+                };
+                dem.fault = lr.fault;
+                dem.exok = lr.exok;
+                work_paired_pool[at] = dem;
+                work_pl2_load = None;
+            } else if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
                 // §3.5: the Sbuffer overlay applies to a successful
                 // cacheable load. An NC/IO/exclusive response (§3.1
                 // bypass class, matched by issued key) relays the
@@ -1730,6 +2158,730 @@ impl<
             });
         }
 
+        // ---- Phase P: Paired VA/PA load pipeline (spec 3.3/4.2) ----
+        // Pool service first (entries in state at cycle start),
+        // then C3 status, C2 arbitration, C1 continuation and C0
+        // prologue intake, so allocations made this cycle are not
+        // serviced until a later cycle and predictor training this
+        // cycle suppresses a same-set prologue prediction (2.9).
+        {
+            // P.1 Response-pool service: oldest first, reserved
+            // fast returns claim their bank before recovery reads
+            // (3.8 prior reservations first). One presentation per
+            // lane per cycle.
+            let mut processed = [false; RESP_DEPTH];
+            let mut lane_presented = [false; N_RD];
+            let mut claimed_banks = [0usize; RESP_DEPTH];
+            let mut claimed_count = 0usize;
+            let mut iter = 0usize;
+            while iter < RESP_DEPTH {
+                iter += 1;
+                // Select the next entry: fast first, then age.
+                let mut best: Option<usize> = None;
+                let mut i = 0usize;
+                while i < RESP_DEPTH {
+                    if work_paired_pool[i].valid && !processed[i] {
+                        let better = match best {
+                            None => true,
+                            Some(b) => {
+                                (work_paired_pool[i].fast && !work_paired_pool[b].fast)
+                                    || (work_paired_pool[i].fast == work_paired_pool[b].fast
+                                        && work_paired_pool[i].age < work_paired_pool[b].age)
+                            }
+                        };
+                        if better {
+                            best = Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+                let pi = match best {
+                    Some(v) => v,
+                    None => break,
+                };
+                processed[pi] = true;
+                let mut dem = work_paired_pool[pi];
+                if dem.state == DEMAND_WAIT_PL2 {
+                    continue;
+                }
+                if dem.state == DEMAND_NEED_PL2 {
+                    if self.l1d_pl2_load_req.rdy() {
+                        self.l1d_pl2_load_req.call(L1DPL2LoadReq {
+                            phys_addr: dem.paddr,
+                            size: dem.size,
+                            idx: dem.idx,
+                            is_frag1: dem.is_frag1,
+                            memory_type: MEM_TYPE_CACHEABLE,
+                            want_refill: true,
+                            cflow_hint: dem.cflow_hint,
+                            bank_map: dem.bank_map,
+                            use_bank_map: dem.use_bank_map,
+                            excl: false,
+                        });
+                        dem.state = DEMAND_WAIT_PL2;
+                        work_paired_pool[pi] = dem;
+                    }
+                    continue;
+                }
+                if dem.due_in > 1 {
+                    dem.due_in -= 1;
+                    work_paired_pool[pi] = dem;
+                    continue;
+                }
+                if dem.state == DEMAND_RESULT {
+                    if lane_presented[dem.lane] {
+                        continue;
+                    }
+                    if self.lsq_dcache_paired_load_resp.rdy() {
+                        self.lsq_dcache_paired_load_resp.call(PairedLoadResp {
+                            lane: dem.lane,
+                            tid: dem.tid,
+                            idx: dem.idx,
+                            is_frag1: dem.is_frag1,
+                            cflow_hint: dem.cflow_hint,
+                            data: dem.data,
+                            beat_data: dem.beat_data,
+                            fault: dem.fault,
+                            exok: dem.exok,
+                            retry: false,
+                        });
+                        lane_presented[dem.lane] = true;
+                        work_paired_pool[pi] = PAIRED_DEMAND_EMPTY;
+                    }
+                    continue;
+                }
+                // DEMAND_LOCAL due: repeat the physical lookup so
+                // hazards, refresh and Sbuffer state at result
+                // selection decide the bytes (3.1/3.9/3.10).
+                let la = pure::line_addr_of(dem.paddr);
+                let mut hazard = blocked_absorb_line == Some(la);
+                let mut ii = 0usize;
+                while ii < inval_count {
+                    let iv = invals[ii];
+                    if pure::line_addr_from(self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits) == la {
+                        hazard = true;
+                    }
+                    ii += 1;
+                }
+                if let Some(st) = work_store {
+                    if (st.cbo_type == CBO_INVAL || st.cbo_type == CBO_FLUSH)
+                        && pure::line_addr_of(st.phys_addr) == la
+                    {
+                        hazard = true;
+                    }
+                }
+                if let Some(cmd) = work_ctrl {
+                    if (cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH)
+                        && pure::line_addr_of(cmd.line_addr) == la
+                    {
+                        hazard = true;
+                    }
+                }
+                if hazard {
+                    dem.fast = false;
+                    work_paired_pool[pi] = dem;
+                    continue;
+                }
+                let lk = self.lookup_line(
+                    dem.paddr, dem.size, dem.use_bank_map, &dem.bank_map,
+                    refill_opt, refill_suppress, refill_victim_way, intake_store_snap,
+                );
+                if lk.hit || lk.sbuf_cover {
+                    // Bank grant for a resident read; Sbuffer-only
+                    // cover reads no data RAM. A fast entry holds
+                    // its grant from C2 arbitration.
+                    let mut bank_ok = true;
+                    if lk.hit && lk.hit_way_valid && !lk.staged_hit {
+                        let set = pure::extract_index(dem.paddr, NUM_SETS);
+                        let smask = pure::sector_mask(
+                            pure::byte_offset(dem.paddr), dem.size as usize,
+                            dem.use_bank_map, &dem.bank_map,
+                        );
+                        let mut sec = 0usize;
+                        while sec < 4 {
+                            if (smask >> sec) & 1 != 0 {
+                                let bank = pure::bank_id(set, lk.hit_way, sec, NUM_SETS, ASSOC);
+                                let mut ci = 0usize;
+                                while ci < claimed_count {
+                                    if claimed_banks[ci] == bank {
+                                        bank_ok = false;
+                                    }
+                                    ci += 1;
+                                }
+                            }
+                            sec += 1;
+                        }
+                        if bank_ok && claimed_count < RESP_DEPTH {
+                            let mut sec2 = 0usize;
+                            while sec2 < 4 {
+                                if (smask >> sec2) & 1 != 0
+                                    && claimed_count < RESP_DEPTH
+                                {
+                                    claimed_banks[claimed_count] =
+                                        pure::bank_id(set, lk.hit_way, sec2, NUM_SETS, ASSOC);
+                                    claimed_count += 1;
+                                }
+                                sec2 += 1;
+                            }
+                        }
+                    }
+                    if !bank_ok || lane_presented[dem.lane] {
+                        dem.fast = false;
+                        work_paired_pool[pi] = dem;
+                        continue;
+                    }
+                    let fresh = pure::overlay_lines(&lk.base_line, &lk.fresh_data, lk.fresh_mask);
+                    let data = pure::extract_bytes(
+                        &fresh, pure::byte_offset(dem.paddr), dem.size as usize,
+                    );
+                    let beat = if dem.use_bank_map {
+                        pure::extract_beat_bytes(&fresh, &dem.bank_map)
+                    } else {
+                        DCACHE_BEAT_ZERO
+                    };
+                    if self.lsq_dcache_paired_load_resp.rdy() {
+                        self.lsq_dcache_paired_load_resp.call(PairedLoadResp {
+                            lane: dem.lane,
+                            tid: dem.tid,
+                            idx: dem.idx,
+                            is_frag1: dem.is_frag1,
+                            cflow_hint: dem.cflow_hint,
+                            data,
+                            beat_data: beat,
+                            fault: 0,
+                            exok: false,
+                            retry: false,
+                        });
+                        lane_presented[dem.lane] = true;
+                        work_paired_pool[pi] = PAIRED_DEMAND_EMPTY;
+                    } else {
+                        // Blocked output retains its payload (3.8):
+                        // snapshot into a result entry.
+                        dem.state = DEMAND_RESULT;
+                        dem.data = data;
+                        dem.beat_data = beat;
+                        dem.fault = 0;
+                        dem.exok = false;
+                        dem.fast = false;
+                        work_paired_pool[pi] = dem;
+                    }
+                } else if self.l1d_pl2_load_req.rdy() {
+                    // Local retry found a miss: one PL2 demand with
+                    // refill wanted (3.1). A fast promise revoked
+                    // by a late invalidation lands here (1.3).
+                    self.l1d_pl2_load_req.call(L1DPL2LoadReq {
+                        phys_addr: dem.paddr,
+                        size: dem.size,
+                        idx: dem.idx,
+                        is_frag1: dem.is_frag1,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        want_refill: true,
+                        cflow_hint: dem.cflow_hint,
+                        bank_map: dem.bank_map,
+                        use_bank_map: dem.use_bank_map,
+                        excl: false,
+                    });
+                    dem.state = DEMAND_WAIT_PL2;
+                    dem.fast = false;
+                    work_paired_pool[pi] = dem;
+                } else {
+                    dem.state = DEMAND_NEED_PL2;
+                    dem.fast = false;
+                    work_paired_pool[pi] = dem;
+                }
+            }
+
+            // P.2 C3 status slots and pool transfer. The status
+            // is unconditional (1.3): a bound sink must accept it;
+            // bubbles are absent calls in this encoding.
+            let mut lane = 0usize;
+            while lane < N_RD {
+                let mut slot = work_paired_pipe[lane][2];
+                if slot.valid {
+                    if slot.outcome == PAIRED_DEMAND && slot.hit {
+                        let la = pure::line_addr_of(slot.paddr);
+                        let mut hazard = false;
+                        let mut ii = 0usize;
+                        while ii < inval_count {
+                            let iv = invals[ii];
+                            if pure::line_addr_from(
+                                self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits,
+                            ) == la
+                            {
+                                hazard = true;
+                            }
+                            ii += 1;
+                        }
+                        if let Some(st) = work_store {
+                            if (st.cbo_type == CBO_INVAL || st.cbo_type == CBO_FLUSH)
+                                && pure::line_addr_of(st.phys_addr) == la
+                            {
+                                hazard = true;
+                            }
+                        }
+                        if let Some(cmd) = work_ctrl {
+                            if (cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH)
+                                && pure::line_addr_of(cmd.line_addr) == la
+                            {
+                                hazard = true;
+                            }
+                        }
+                        if let Some(rf) = refill_opt {
+                            if !refill_suppress
+                                && pure::line_addr_of(rf.line_addr) != la
+                                && pure::extract_index(rf.line_addr, NUM_SETS)
+                                    == pure::extract_index(slot.paddr, NUM_SETS)
+                                && slot.hit_way_valid
+                                && refill_victim_way == slot.hit_way
+                            {
+                                hazard = true;
+                            }
+                        }
+                        if hazard {
+                            slot.hit = false;
+                            slot.data_on_time = false;
+                            slot.hazard_retry = true;
+                            slot.miss = false;
+                        }
+                    }
+                    if slot.data_on_time {
+                        // A result already occupying the return lane
+                        // at C4 revokes the fast reservation (3.8).
+                        let mut i = 0usize;
+                        while i < RESP_DEPTH {
+                            let e = work_paired_pool[i];
+                            if e.valid && e.lane == lane
+                                && ((e.state == DEMAND_RESULT && e.due_in <= 2)
+                                    || (e.state == DEMAND_LOCAL && e.due_in <= 1))
+                            {
+                                slot.data_on_time = false;
+                            }
+                            i += 1;
+                        }
+                    }
+                    self.lsq_dcache_paired_status.call(PairedLoadStatus {
+                        valid: true,
+                        lane,
+                        tid: slot.tid,
+                        idx: slot.idx,
+                        is_frag1: slot.is_frag1,
+                        cflow_hint: slot.cflow_hint,
+                        hit: slot.outcome == PAIRED_DEMAND && slot.hit,
+                        data_on_time: slot.data_on_time,
+                    });
+                    if slot.outcome == PAIRED_DEMAND && !slot.pooled {
+                        let mut free_at: Option<usize> = None;
+                        let mut i = 0usize;
+                        while i < RESP_DEPTH {
+                            if !work_paired_pool[i].valid {
+                                free_at = Some(i);
+                                break;
+                            }
+                            i += 1;
+                        }
+                        let at = free_at.expect(
+                            "L1DCacheCL: paired pool allocation without reservation",
+                        );
+                        work_paired_pool[at] = PairedDemand {
+                            valid: true,
+                            state: if slot.miss && !slot.hazard_retry {
+                                DEMAND_NEED_PL2
+                            } else {
+                                DEMAND_LOCAL
+                            },
+                            lane,
+                            tid: slot.tid,
+                            idx: slot.idx,
+                            is_frag1: slot.is_frag1,
+                            cflow_hint: slot.cflow_hint,
+                            paddr: slot.paddr,
+                            size: slot.size,
+                            use_bank_map: slot.use_bank_map,
+                            bank_map: slot.bank_map,
+                            due_in: if slot.data_on_time { 1 } else { 2 },
+                            fast: slot.data_on_time,
+                            hit_way_valid: slot.hit_way_valid,
+                            hit_way: slot.hit_way,
+                            age: work_paired_stamp,
+                            data: 0,
+                            beat_data: DCACHE_BEAT_ZERO,
+                            fault: 0,
+                            exok: false,
+                        };
+                        work_paired_stamp = work_paired_stamp.wrapping_add(1);
+                    }
+                }
+                lane += 1;
+            }
+
+            // P.3 C2 arbitration: hazard recheck, PL2 issue for a
+            // miss before the status (3.3), PLRU touch and
+            // predictor training on a verified hit (2.2/2.9), and
+            // the fast-return bank grant in ascending lane order.
+            let mut fast_claimed = [0usize; N_RD];
+            let mut fast_claimed_count = 0usize;
+            let mut lane = 0usize;
+            while lane < N_RD {
+                let mut slot = work_paired_pipe[lane][1];
+                if slot.valid && slot.outcome == PAIRED_DEMAND {
+                    let la = pure::line_addr_of(slot.paddr);
+                    let mut hazard = false;
+                    let mut ii = 0usize;
+                    while ii < inval_count {
+                        let iv = invals[ii];
+                        if pure::line_addr_from(
+                            self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits,
+                        ) == la
+                        {
+                            hazard = true;
+                        }
+                        ii += 1;
+                    }
+                    if let Some(st) = work_store {
+                        if (st.cbo_type == CBO_INVAL || st.cbo_type == CBO_FLUSH)
+                            && pure::line_addr_of(st.phys_addr) == la
+                        {
+                            hazard = true;
+                        }
+                    }
+                    if let Some(cmd) = work_ctrl {
+                        if (cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH)
+                            && pure::line_addr_of(cmd.line_addr) == la
+                        {
+                            hazard = true;
+                        }
+                    }
+                    if let Some(rf) = refill_opt {
+                        if !refill_suppress
+                            && pure::line_addr_of(rf.line_addr) != la
+                            && pure::extract_index(rf.line_addr, NUM_SETS)
+                                == pure::extract_index(slot.paddr, NUM_SETS)
+                            && slot.hit_way_valid
+                            && refill_victim_way == slot.hit_way
+                        {
+                            hazard = true;
+                        }
+                    }
+                    if hazard && slot.hit {
+                        slot.hit = false;
+                        slot.hazard_retry = true;
+                        slot.miss = false;
+                    }
+                    if slot.miss && !slot.hazard_retry && !slot.pooled {
+                        if self.l1d_pl2_load_req.rdy() {
+                            self.l1d_pl2_load_req.call(L1DPL2LoadReq {
+                                phys_addr: slot.paddr,
+                                size: slot.size,
+                                idx: slot.idx,
+                                is_frag1: slot.is_frag1,
+                                memory_type: MEM_TYPE_CACHEABLE,
+                                want_refill: true,
+                                cflow_hint: slot.cflow_hint,
+                                bank_map: slot.bank_map,
+                                use_bank_map: slot.use_bank_map,
+                                excl: false,
+                            });
+                            let mut free_at: Option<usize> = None;
+                            let mut i = 0usize;
+                            while i < RESP_DEPTH {
+                                if !work_paired_pool[i].valid {
+                                    free_at = Some(i);
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            let at = free_at.expect(
+                                "L1DCacheCL: paired pool allocation without reservation",
+                            );
+                            work_paired_pool[at] = PairedDemand {
+                                valid: true,
+                                state: DEMAND_WAIT_PL2,
+                                lane,
+                                tid: slot.tid,
+                                idx: slot.idx,
+                                is_frag1: slot.is_frag1,
+                                cflow_hint: slot.cflow_hint,
+                                paddr: slot.paddr,
+                                size: slot.size,
+                                use_bank_map: slot.use_bank_map,
+                                bank_map: slot.bank_map,
+                                due_in: 0,
+                                fast: false,
+                                hit_way_valid: false,
+                                hit_way: 0,
+                                age: work_paired_stamp,
+                                data: 0,
+                                beat_data: DCACHE_BEAT_ZERO,
+                                fault: 0,
+                                exok: false,
+                            };
+                            work_paired_stamp = work_paired_stamp.wrapping_add(1);
+                            slot.pooled = true;
+                            slot.reserved = false;
+                        }
+                    }
+                    if slot.hit && !slot.hazard_retry {
+                        let set = pure::extract_index(slot.paddr, NUM_SETS);
+                        if slot.hit_way_valid && !slot.staged_hit {
+                            if touch_count < L1D_TOUCH_CAP {
+                                touches[touch_count] =
+                                    TouchOp { index: set, way: slot.hit_way };
+                                touch_count += 1;
+                            }
+                            if train_count < N_RD {
+                                trains[train_count] = TrainOp {
+                                    index: set,
+                                    way: slot.hit_way,
+                                    tag: pure::extract_tag(slot.paddr, idx_bits),
+                                    fingerprint: pure::microtag_fingerprint(slot.vaddr),
+                                };
+                                train_count += 1;
+                            }
+                        }
+                        // Fast case (4.2): single sector, correct
+                        // prediction, verified resident hit, bank
+                        // grant, free return lane, no blocked older
+                        // store on the line.
+                        let smask = pure::sector_mask(
+                            pure::byte_offset(slot.paddr), slot.size as usize,
+                            slot.use_bank_map, &slot.bank_map,
+                        );
+                        let single_sector = smask != 0 && (smask & (smask - 1)) == 0;
+                        let mut lane_blocked = blocked_absorb_line == Some(la);
+                        let mut i = 0usize;
+                        while i < RESP_DEPTH {
+                            let e = work_paired_pool[i];
+                            if e.valid && e.lane == lane
+                                && (e.state == DEMAND_RESULT
+                                    || (e.state == DEMAND_LOCAL && e.due_in <= 1))
+                            {
+                                lane_blocked = true;
+                            }
+                            i += 1;
+                        }
+                        if single_sector
+                            && slot.pred_valid
+                            && slot.hit_way_valid
+                            && slot.pred_way == slot.hit_way
+                            && !slot.staged_hit
+                            && !lane_blocked
+                        {
+                            let sector = smask.trailing_zeros() as usize;
+                            let bank =
+                                pure::bank_id(set, slot.hit_way, sector, NUM_SETS, ASSOC);
+                            let mut conflict = false;
+                            let mut ci = 0usize;
+                            while ci < fast_claimed_count {
+                                if fast_claimed[ci] == bank {
+                                    conflict = true;
+                                }
+                                ci += 1;
+                            }
+                            if !conflict {
+                                fast_claimed[fast_claimed_count] = bank;
+                                fast_claimed_count += 1;
+                                slot.data_on_time = true;
+                            }
+                        }
+                    }
+                    work_paired_pipe[lane][1] = slot;
+                }
+                lane += 1;
+            }
+
+            // P.4 C1 continuation: consume the reserved slot. An
+            // absent, annulled, faulted or key-mismatched
+            // continuation cancels the prologue; the status slot
+            // still fires at C3 and no demand echo arises (3.3).
+            let mut conts: [Option<PairedLoadContinuation>; N_RD] = [None; N_RD];
+            for cont in self.pending_paired_cont.drain() {
+                if cont.lane < N_RD && conts[cont.lane].is_none() {
+                    conts[cont.lane] = Some(cont);
+                }
+            }
+            let mut lane = 0usize;
+            while lane < N_RD {
+                let mut slot = work_paired_pipe[lane][0];
+                if slot.valid {
+                    let cont = conts[lane];
+                    let live = match cont {
+                        Some(c) => {
+                            c.pa_valid
+                                && c.tid == slot.tid
+                                && c.cflow_hint == slot.cflow_hint
+                                && (c.paddr & 0xFFF) == (slot.vaddr & 0xFFF)
+                        }
+                        None => false,
+                    };
+                    if !live {
+                        slot.outcome = PAIRED_NO_DEMAND;
+                        slot.reserved = false;
+                    } else if let Some(c) = cont {
+                        slot.paddr = c.paddr;
+                        if c.memory_type != MEM_TYPE_CACHEABLE {
+                            // NC/IO: no demand; the LSQ owns any
+                            // later independent read (3.3).
+                            slot.outcome = PAIRED_NO_DEMAND;
+                            slot.reserved = false;
+                        } else {
+                            slot.outcome = PAIRED_DEMAND;
+                            let lk = self.lookup_line(
+                                c.paddr, slot.size, slot.use_bank_map, &slot.bank_map,
+                                refill_opt, refill_suppress, refill_victim_way,
+                                intake_store_snap,
+                            );
+                            slot.hit = lk.hit;
+                            slot.hit_way_valid = lk.hit_way_valid;
+                            slot.hit_way = lk.hit_way;
+                            slot.staged_hit = lk.staged_hit;
+                            slot.sbuf_cover = lk.sbuf_cover;
+                            slot.miss = !lk.hit && !lk.sbuf_cover;
+                            let la = pure::line_addr_of(c.paddr);
+                            let mut hazard = false;
+                            let mut ii = 0usize;
+                            while ii < inval_count {
+                                let iv = invals[ii];
+                                if pure::line_addr_from(
+                                    self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits,
+                                ) == la
+                                {
+                                    hazard = true;
+                                }
+                                ii += 1;
+                            }
+                            if let Some(st) = work_store {
+                                if (st.cbo_type == CBO_INVAL || st.cbo_type == CBO_FLUSH)
+                                    && pure::line_addr_of(st.phys_addr) == la
+                                {
+                                    hazard = true;
+                                }
+                            }
+                            if let Some(cmd) = work_ctrl {
+                                if (cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH)
+                                    && pure::line_addr_of(cmd.line_addr) == la
+                                {
+                                    hazard = true;
+                                }
+                            }
+                            if hazard && slot.hit {
+                                slot.hit = false;
+                                slot.hazard_retry = true;
+                                slot.miss = false;
+                            }
+                        }
+                    }
+                    work_paired_pipe[lane][0] = slot;
+                }
+                lane += 1;
+            }
+
+            // P.5 C0 prologue intake and lane shift. Prediction
+            // reads this lane's microtag replica (2.9): a unique
+            // valid fingerprint match selects the candidate; zero
+            // or multiple matches select none. A predictor/tag
+            // write conflict this cycle suppresses the candidate.
+            let mut next_pipe = [[PAIRED_SLOT_EMPTY; L1D_PAIRED_STAGES]; N_RD];
+            let mut lane = 0usize;
+            while lane < N_RD {
+                next_pipe[lane][1] = work_paired_pipe[lane][0];
+                next_pipe[lane][2] = work_paired_pipe[lane][1];
+                lane += 1;
+            }
+            let mut seen_lane = [false; N_RD];
+            for pro in self.pending_paired_prologue.drain() {
+                assert!(
+                    pro.lane < N_RD,
+                    "L1DCacheCL: paired prologue lane {} out of range",
+                    pro.lane
+                );
+                assert!(
+                    !seen_lane[pro.lane],
+                    "L1DCacheCL: duplicate paired prologue on lane {} in one cycle",
+                    pro.lane
+                );
+                seen_lane[pro.lane] = true;
+                // Byte-selection form (spec 3.1): scalar size in
+                // 1..=8 within the line, or a mapped selection
+                // with at least one selected byte. Sender
+                // obligation; a violation is a protocol error.
+                assert!(
+                    if pro.use_bank_map {
+                        pure::bank_map_mask(&pro.bank_map) != 0
+                    } else {
+                        pro.size >= 1 && pro.size <= 8
+                            && pure::byte_offset(pro.vaddr) + (pro.size as usize)
+                                <= CACHE_BLK_SIZE
+                    },
+                    "L1DCacheCL: paired prologue byte selection out of form"
+                );
+                let set = pure::extract_index(pro.vaddr, NUM_SETS);
+                let fp = pure::microtag_fingerprint(pro.vaddr);
+                let mut matches = 0usize;
+                let mut pred_way = 0usize;
+                let mut w = 0usize;
+                while w < ASSOC {
+                    if self.state_microtag_valid[set][w]
+                        && self.state_microtag[pro.lane][set][w] == fp
+                    {
+                        matches += 1;
+                        pred_way = w;
+                    }
+                    w += 1;
+                }
+                let mut pred_valid = matches == 1;
+                if pred_valid {
+                    let mut ti = 0usize;
+                    while ti < train_count {
+                        if trains[ti].index == set {
+                            pred_valid = false;
+                        }
+                        ti += 1;
+                    }
+                    let mut ii = 0usize;
+                    while ii < inval_count {
+                        if invals[ii].index == set && invals[ii].way == pred_way {
+                            pred_valid = false;
+                        }
+                        ii += 1;
+                    }
+                    if let Some(rf) = refill_opt {
+                        if !refill_suppress
+                            && pure::extract_index(rf.line_addr, NUM_SETS) == set
+                            && refill_victim_way == pred_way
+                        {
+                            pred_valid = false;
+                        }
+                    }
+                }
+                next_pipe[pro.lane][0] = PairedSlot {
+                    valid: true,
+                    reserved: true,
+                    pooled: false,
+                    tid: pro.tid,
+                    idx: pro.idx,
+                    is_frag1: pro.is_frag1,
+                    cflow_hint: pro.cflow_hint,
+                    vaddr: pro.vaddr,
+                    size: pro.size,
+                    use_bank_map: pro.use_bank_map,
+                    bank_map: pro.bank_map,
+                    pred_valid,
+                    pred_way,
+                    outcome: PAIRED_UNDECIDED,
+                    paddr: 0,
+                    hit: false,
+                    hit_way_valid: false,
+                    hit_way: 0,
+                    staged_hit: false,
+                    sbuf_cover: false,
+                    miss: false,
+                    hazard_retry: false,
+                    data_on_time: false,
+                };
+            }
+            work_paired_pipe = next_pipe;
+        }
+
         // ---- Phase C (§2.5/§2.6): Drain committed notifications & response FIFO ----
         let mut ack_pop_count = 0usize;
         if self.state_ack_count > 0 && self.cache_ctrl_ack.rdy() {
@@ -1817,6 +2969,11 @@ impl<
             next_held_ctrl_cmd: work_ctrl,
             next_probe_track: work_probes,
             next_bypass: work_bypass,
+            next_paired_pipe: work_paired_pipe,
+            next_paired_pool: work_paired_pool,
+            next_paired_stamp: work_paired_stamp,
+            train_count,
+            trains,
         });
     }
 
@@ -1875,6 +3032,9 @@ impl<
             while ii < d.inval_count {
                 let iv = d.invals[ii];
                 self.state_tag_valid[iv.index][iv.way] = false;
+                // Replacement/invalidation clears prediction
+                // validity (spec 2.9).
+                self.state_microtag_valid[iv.index][iv.way] = false;
                 ii += 1;
             }
 
@@ -1969,6 +3129,11 @@ impl<
                 let index = pure::extract_index(rc.line_addr, NUM_SETS);
                 let tg = pure::extract_tag(rc.line_addr, idx_bits);
                 let way = rc.victim_way;
+                if self.state_tag_valid[index][way] && self.state_tag_tag[index][way] != tg {
+                    // Replacement clears prediction validity (2.9);
+                    // a same-line refresh keeps it.
+                    self.state_microtag_valid[index][way] = false;
+                }
                 self.state_tag_tag[index][way] = tg;
                 self.state_tag_valid[index][way] = true;
                 self.state_data[index][way] = rc.fresh_data;
@@ -1984,6 +3149,29 @@ impl<
             self.state_held_ctrl_cmd = d.next_held_ctrl_cmd;
             self.state_probe_track = d.next_probe_track;
             self.state_bypass = d.next_bypass;
+            self.state_paired_pipe = d.next_paired_pipe;
+            self.state_paired_pool = d.next_paired_pool;
+            self.state_paired_stamp = d.next_paired_stamp;
+
+            // 8. Predictor training (spec 2.9): update every lane
+            // replica together, only if the physical line still
+            // occupies the way; a conflicting replacement or
+            // invalidation above discards the update.
+            let mut tri = 0;
+            while tri < d.train_count {
+                let tr = d.trains[tri];
+                if self.state_tag_valid[tr.index][tr.way]
+                    && self.state_tag_tag[tr.index][tr.way] == tr.tag
+                {
+                    let mut lane = 0;
+                    while lane < N_RD {
+                        self.state_microtag[lane][tr.index][tr.way] = tr.fingerprint;
+                        lane += 1;
+                    }
+                    self.state_microtag_valid[tr.index][tr.way] = true;
+                }
+                tri += 1;
+            }
         }
     }
 }

@@ -39,7 +39,8 @@ use nova::cl::l1dcache::L1DCacheCL;
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq,
     L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq,
-    PL2RefillPush, StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq,
+    PL2RefillPush, PairedLoadResp, PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq,
+    VAProbeCancel, VAProbePA, VAProbeReq,
     VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
     MEM_TYPE_IO, MEM_TYPE_NC,
@@ -91,6 +92,8 @@ sink!(Pl2LoadSink, L1DPL2LoadReq, L1DPL2LoadReq::default());
 sink!(Pl2StoreSink, L1DPL2StoreReq, L1DPL2StoreReq::default());
 sink!(AckSink, CacheCtrlAck, CacheCtrlAck::default());
 sink!(EvictSink, EvictNotify, EvictNotify::default());
+sink!(PairedStatusSink, PairedLoadStatus, PairedLoadStatus::default());
+sink!(PairedRespSink, PairedLoadResp, PairedLoadResp::default());
 
 // ---------------------------------------------------------------- coverage
 const OP_BINS: &[&str] = &[
@@ -569,8 +572,12 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
     let pl2_store_sink = sim.add_named("pl2_store_sink", Pl2StoreSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
     let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
+    let paired_status_sink = sim.add_named("paired_status_sink", PairedStatusSink::construct());
+    let paired_resp_sink = sim.add_named("paired_resp_sink", PairedRespSink::construct());
     {
         let mut d = dut.borrow_mut();
+        bind(&mut d.lsq_dcache_paired_status, &paired_status_sink, PairedStatusSink::recv_ref());
+        bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp_sink, PairedRespSink::recv_ref());
         bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
         bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
         bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());
@@ -2672,8 +2679,12 @@ macro_rules! mini_env {
         let pl2_store_sink = sim.add_named("pl2_store_sink", Pl2StoreSink::construct());
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
         let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
+        let paired_status_sink = sim.add_named("paired_status_sink", PairedStatusSink::construct());
+        let paired_resp_sink = sim.add_named("paired_resp_sink", PairedRespSink::construct());
         {
             let mut d = dut.borrow_mut();
+            bind(&mut d.lsq_dcache_paired_status, &paired_status_sink, PairedStatusSink::recv_ref());
+            bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp_sink, PairedRespSink::recv_ref());
             bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
             bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
             bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());

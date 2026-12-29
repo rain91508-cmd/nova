@@ -8,29 +8,39 @@
 //! - `CacheCtrlCL` (coherency / cache-control / release FIFO coordinator)
 //! - `O3CpuBridgeCL` (zero-drop registered FIFO response-channel bridge breaking
 //!   all §5 cycles across Core <-> ICache <-> MMU <-> L1D <-> PL2, plus
-//!   `StoreDCacheResp` -> `SQStoreCompleteReq` adaptation)
-//! Total: 41 native Ratchet v0.22 CL components wired in a single `Sim`,
-//! exposing only external backing-memory ports (`icache.mem_req`,
-//! `pl2.pl2_mem_req`, `mmu.mmu_pl2_req`, `mmu.mmu_pl2_ad_write`),
-//! `cache_ctrl.cache_ctrl_cmd`, and `core.frontend.bac.set_pc` for
-//! system/testbench integration.
+//!   `StoreDCacheResp` -> `SQStoreCompleteReq` adaptation and the shared
+//!   async-fault record ring)
+//! - `AsyncFaultRecorderCL` (platform async-fault recorder, LSQ spec
+//!   3.8: always-ready, payload log + count/overflow probes)
+//! ICache fill requests and MMU walker PTE reads / Svadu A/D CAS
+//! writes route to PL2 service ports; PL2 service responses return
+//! through registered bridge FIFOs (+1 cycle). The only external
+//! backing-memory port is `pl2.pl2_mem_req`, plus
+//! `cache_ctrl.cache_ctrl_cmd` and `core.frontend.bac.set_pc` for
+//! system/testbench integration. Residual PL2 outputs (ICache
+//! prefetch push, prefetch feedback, order-cut completion) stay on
+//! the counted service sink until their consumers are wired.
 
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::frontend::FrontendBridgeCL;
 use crate::cl::icache_v2::ICacheV2CL;
 use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
+use crate::cl::lsq_v2::psq::{PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY};
 use crate::cl::mmu::MMUCL;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH};
-use crate::cl::pl2_cache::PL2CacheCL;
+use crate::cl::pl2_cache::{
+    bind_pl2_service_sink_residual, AsyncFault, PL2CacheCL, PL2ServiceSinkCL,
+};
 use crate::cl::types::{
-    CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheToFetchResp, ITLBResp, L1DPL2LoadResp,
-    L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush, SQStoreCompleteReq,
-    StoreDCacheResp, StoreToDCacheReq, TranslateReq, TranslateResult, VAProbeResp, WBFaultEvent,
-    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_RESP_EMPTY,
-    PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
+    CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheMemResp, ICacheToFetchResp, ITLBResp,
+    L1DPL2LoadResp, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUPL2Resp,
+    PL2RefillPush, SQStoreCompleteReq, PairedLoadResp, PairedLoadStatus, StoreDCacheResp,
+    StoreToDCacheReq, TranslateReq, TranslateResult, VAProbeResp, WBFaultEvent,
+    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_MEM_RESP_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY,
+    ITLB_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{
     bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Pending, PendingBatch, ProbeState, Sim,
@@ -79,6 +89,10 @@ struct BridgePopCounts {
     pl2_st: usize,
     refill: usize,
     release: usize,
+    ic_mem: usize,
+    mmu_resp: usize,
+    ad_resp: usize,
+    afault: usize,
 }
 
 /// Zero-drop registered circular-FIFO bridge and boundary acknowledgement sink
@@ -197,6 +211,38 @@ pub struct O3CpuBridgeCL {
     #[state(default = 0)]
     st_release_count: usize,
 
+    // PL2 service responses to ICache/MMU (registered, +1 cycle).
+    #[state(default = [ICACHE_MEM_RESP_EMPTY; BRIDGE_Q])]
+    st_ic_mem_resp: [ICacheMemResp; BRIDGE_Q],
+    #[state(default = 0)]
+    st_ic_mem_head: usize,
+    #[state(default = 0)]
+    st_ic_mem_count: usize,
+
+    #[state(default = [MMUPL2Resp { id: 0, data: 0, fault: 0 }; BRIDGE_Q])]
+    st_mmu_resp: [MMUPL2Resp; BRIDGE_Q],
+    #[state(default = 0)]
+    st_mmu_resp_head: usize,
+    #[state(default = 0)]
+    st_mmu_resp_count: usize,
+
+    #[state(default = [MMUADResp { id: 0, success: false, fault: 0 }; BRIDGE_Q])]
+    st_ad_resp: [MMUADResp; BRIDGE_Q],
+    #[state(default = 0)]
+    st_ad_resp_head: usize,
+    #[state(default = 0)]
+    st_ad_resp_count: usize,
+
+    // Shared async-fault record ring (LSQ + PL2 producers, LSQ
+    // spec 3.8): producers are never back-pressured; a full ring
+    // drops and counts overflow (recorder capacity policy).
+    #[state(default = [PSQ_ASYNC_FAULT_EMPTY; BRIDGE_Q])]
+    st_afault: [PsqAsyncFaultOut; BRIDGE_Q],
+    #[state(default = 0)]
+    st_afault_head: usize,
+    #[state(default = 0)]
+    st_afault_count: usize,
+
     #[probe(state, layer = "perf", default = 0)]
     pub state_flush_acks: ProbeState<u64>,
     #[probe(state, layer = "perf", default = 0)]
@@ -205,6 +251,8 @@ pub struct O3CpuBridgeCL {
     pub state_release_count: ProbeState<u64>,
     #[probe(state, layer = "perf", default = 0)]
     pub state_ctrl_acks: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_afault_overflow: ProbeState<u64>,
 
     // Pop counts staged by `up_forward` and applied in `commit`.
     #[pending]
@@ -237,12 +285,29 @@ pub struct O3CpuBridgeCL {
     q_flush_ack: PendingBatch<ICacheFlushAck, 4>,
     #[pending]
     q_va_probe: PendingBatch<VAProbeResp, 8>,
+    // Paired VA/PA load outputs (I2): bound so the composed path
+    // elaborates; the LSQ cutover (Q1) replaces this sink with
+    // the Parent/LoadUnit status and echo consumers.
+    #[pending]
+    q_paired_status: PendingBatch<PairedLoadStatus, 8>,
+    #[pending]
+    q_paired_resp: PendingBatch<PairedLoadResp, 8>,
     #[pending]
     q_release: PendingBatch<EvictNotify, 8>,
     #[pending]
     q_ctrl_ack: PendingBatch<CacheCtrlAck, 4>,
     #[pending]
     q_wb_fault: PendingBatch<WBFaultEvent, 8>,
+    #[pending]
+    q_ic_mem_resp: PendingBatch<ICacheMemResp, 8>,
+    #[pending]
+    q_mmu_resp: PendingBatch<MMUPL2Resp, 8>,
+    #[pending]
+    q_ad_resp: PendingBatch<MMUADResp, 8>,
+    #[pending]
+    q_afault_lsq: PendingBatch<PsqAsyncFaultOut, 8>,
+    #[pending]
+    q_afault_pl2: PendingBatch<PsqAsyncFaultOut, 8>,
 
     // Outbound registered response callers.
     #[caller]
@@ -269,6 +334,14 @@ pub struct O3CpuBridgeCL {
     pub l1d_pl2_store_resp: Caller<L1DPL2StoreResp, ()>,
     #[caller]
     pub l1d_refill_push: Caller<PL2RefillPush, ()>,
+    #[caller]
+    pub ic_mem_resp_out: Caller<ICacheMemResp, ()>,
+    #[caller]
+    pub mmu_pl2_resp_out: Caller<MMUPL2Resp, ()>,
+    #[caller]
+    pub mmu_ad_resp_out: Caller<MMUADResp, ()>,
+    #[caller]
+    pub async_fault_record_out: Caller<PsqAsyncFaultOut, ()>,
 }
 
 impl O3CpuBridgeCL {
@@ -344,6 +417,16 @@ impl O3CpuBridgeCL {
         self.q_va_probe.push(resp);
     }
 
+    #[callee]
+    pub fn l1d_paired_status(&mut self, status: PairedLoadStatus) {
+        self.q_paired_status.push(status);
+    }
+
+    #[callee]
+    pub fn l1d_paired_load_resp(&mut self, resp: PairedLoadResp) {
+        self.q_paired_resp.push(resp);
+    }
+
     #[callee(rdy = self.st_release_count + self.q_release.len() < BRIDGE_Q)]
     pub fn cache_ctrl_release(&mut self, ev: EvictNotify) {
         self.q_release.push(ev);
@@ -357,6 +440,43 @@ impl O3CpuBridgeCL {
     #[callee]
     pub fn wb_fault(&mut self, ev: WBFaultEvent) {
         self.q_wb_fault.push(ev);
+    }
+
+    #[callee(rdy = self.st_ic_mem_count + self.q_ic_mem_resp.len() < BRIDGE_Q)]
+    pub fn pl2_ic_mem_resp_in(&mut self, resp: ICacheMemResp) {
+        self.q_ic_mem_resp.push(resp);
+    }
+
+    #[callee(rdy = self.st_mmu_resp_count + self.q_mmu_resp.len() < BRIDGE_Q)]
+    pub fn pl2_mmu_resp_in(&mut self, resp: MMUPL2Resp) {
+        self.q_mmu_resp.push(resp);
+    }
+
+    #[callee(rdy = self.st_ad_resp_count + self.q_ad_resp.len() < BRIDGE_Q)]
+    pub fn pl2_ad_resp_in(&mut self, resp: MMUADResp) {
+        self.q_ad_resp.push(resp);
+    }
+
+    /// LSQ async fault record intake (spec 3.8): always ready,
+    /// emission is never back-pressured by the recorder.
+    #[callee]
+    pub fn lsq_async_fault_in(&mut self, ev: PsqAsyncFaultOut) {
+        self.q_afault_lsq.push(ev);
+    }
+
+    /// PL2 async fault intake (PL2 spec 3.9): always ready.
+    /// Converted to the unified record form; `tid` carries the
+    /// all-ones hart sentinel PL2 already stamps (`hart`), `priv`
+    /// is M (platform level), type encoding already matches.
+    #[callee]
+    pub fn pl2_async_fault_in(&mut self, ev: AsyncFault) {
+        self.q_afault_pl2.push(PsqAsyncFaultOut {
+            valid: true,
+            tid: ev.hart,
+            fault_type: ev.kind,
+            addr: ev.line_addr,
+            priv_mode: ev.priv_mode,
+        });
     }
 
     #[once]
@@ -374,6 +494,10 @@ impl O3CpuBridgeCL {
             pl2_st: 0,
             refill: 0,
             release: 0,
+            ic_mem: 0,
+            mmu_resp: 0,
+            ad_resp: 0,
+            afault: 0,
         };
 
         while pops.ic < self.st_ic_count && self.fe_icache_resp.rdy() {
@@ -440,6 +564,28 @@ impl O3CpuBridgeCL {
             pops.release = pops.release.wrapping_add(1);
         }
 
+        while pops.ic_mem < self.st_ic_mem_count && self.ic_mem_resp_out.rdy() {
+            let idx = self.st_ic_mem_head.wrapping_add(pops.ic_mem) % BRIDGE_Q;
+            self.ic_mem_resp_out.call(self.st_ic_mem_resp[idx]);
+            pops.ic_mem = pops.ic_mem.wrapping_add(1);
+        }
+        while pops.mmu_resp < self.st_mmu_resp_count && self.mmu_pl2_resp_out.rdy() {
+            let idx = self.st_mmu_resp_head.wrapping_add(pops.mmu_resp) % BRIDGE_Q;
+            self.mmu_pl2_resp_out.call(self.st_mmu_resp[idx]);
+            pops.mmu_resp = pops.mmu_resp.wrapping_add(1);
+        }
+        while pops.ad_resp < self.st_ad_resp_count && self.mmu_ad_resp_out.rdy() {
+            let idx = self.st_ad_resp_head.wrapping_add(pops.ad_resp) % BRIDGE_Q;
+            self.mmu_ad_resp_out.call(self.st_ad_resp[idx]);
+            pops.ad_resp = pops.ad_resp.wrapping_add(1);
+        }
+        // Recorder is always ready: the shared ring drains fully.
+        while pops.afault < self.st_afault_count && self.async_fault_record_out.rdy() {
+            let idx = self.st_afault_head.wrapping_add(pops.afault) % BRIDGE_Q;
+            self.async_fault_record_out.call(self.st_afault[idx]);
+            pops.afault = pops.afault.wrapping_add(1);
+        }
+
         self.next_pops.set(pops);
     }
 
@@ -458,6 +604,10 @@ impl O3CpuBridgeCL {
             pl2_st: 0,
             refill: 0,
             release: 0,
+            ic_mem: 0,
+            mmu_resp: 0,
+            ad_resp: 0,
+            afault: 0,
         });
 
         // 1. Pop forwarded items from ring FIFOs (O(1) head advance, no compaction).
@@ -601,6 +751,8 @@ impl O3CpuBridgeCL {
             probe!(self.state_flush_acks += 1);
         }
         for _ in self.q_va_probe.drain() {}
+        for _ in self.q_paired_status.drain() {}
+        for _ in self.q_paired_resp.drain() {}
 
         if pops.release > 0 {
             self.st_release_head = self.st_release_head.wrapping_add(pops.release) % BRIDGE_Q;
@@ -620,11 +772,122 @@ impl O3CpuBridgeCL {
         for _ in self.q_wb_fault.drain() {
             probe!(self.state_wb_faults += 1);
         }
+
+        if pops.ic_mem > 0 {
+            self.st_ic_mem_head = self.st_ic_mem_head.wrapping_add(pops.ic_mem) % BRIDGE_Q;
+            self.st_ic_mem_count = self.st_ic_mem_count.wrapping_sub(pops.ic_mem);
+        }
+        for m in self.q_ic_mem_resp.drain() {
+            if self.st_ic_mem_count < BRIDGE_Q {
+                let tail = self.st_ic_mem_head.wrapping_add(self.st_ic_mem_count) % BRIDGE_Q;
+                self.st_ic_mem_resp[tail] = m;
+                self.st_ic_mem_count = self.st_ic_mem_count.wrapping_add(1);
+            }
+        }
+
+        if pops.mmu_resp > 0 {
+            self.st_mmu_resp_head = self.st_mmu_resp_head.wrapping_add(pops.mmu_resp) % BRIDGE_Q;
+            self.st_mmu_resp_count = self.st_mmu_resp_count.wrapping_sub(pops.mmu_resp);
+        }
+        for m in self.q_mmu_resp.drain() {
+            if self.st_mmu_resp_count < BRIDGE_Q {
+                let tail = self.st_mmu_resp_head.wrapping_add(self.st_mmu_resp_count) % BRIDGE_Q;
+                self.st_mmu_resp[tail] = m;
+                self.st_mmu_resp_count = self.st_mmu_resp_count.wrapping_add(1);
+            }
+        }
+
+        if pops.ad_resp > 0 {
+            self.st_ad_resp_head = self.st_ad_resp_head.wrapping_add(pops.ad_resp) % BRIDGE_Q;
+            self.st_ad_resp_count = self.st_ad_resp_count.wrapping_sub(pops.ad_resp);
+        }
+        for m in self.q_ad_resp.drain() {
+            if self.st_ad_resp_count < BRIDGE_Q {
+                let tail = self.st_ad_resp_head.wrapping_add(self.st_ad_resp_count) % BRIDGE_Q;
+                self.st_ad_resp[tail] = m;
+                self.st_ad_resp_count = self.st_ad_resp_count.wrapping_add(1);
+            }
+        }
+
+        if pops.afault > 0 {
+            self.st_afault_head = self.st_afault_head.wrapping_add(pops.afault) % BRIDGE_Q;
+            self.st_afault_count = self.st_afault_count.wrapping_sub(pops.afault);
+        }
+        // Both producers merge into the shared ring; simultaneous
+        // LSQ + PL2 records in one cycle are both kept.
+        for ev in self.q_afault_lsq.drain() {
+            if self.st_afault_count < BRIDGE_Q {
+                let tail = self.st_afault_head.wrapping_add(self.st_afault_count) % BRIDGE_Q;
+                self.st_afault[tail] = ev;
+                self.st_afault_count = self.st_afault_count.wrapping_add(1);
+            } else {
+                probe!(self.state_afault_overflow += 1);
+            }
+        }
+        for ev in self.q_afault_pl2.drain() {
+            if self.st_afault_count < BRIDGE_Q {
+                let tail = self.st_afault_head.wrapping_add(self.st_afault_count) % BRIDGE_Q;
+                self.st_afault[tail] = ev;
+                self.st_afault_count = self.st_afault_count.wrapping_add(1);
+            } else {
+                probe!(self.state_afault_overflow += 1);
+            }
+        }
     }
 }
 
-/// Composed 41-component full-system O3 CPU (`O3Core` [35] + `ICacheV2CL` +
-/// `MMUCL` + `L1DCacheCL` + `PL2CacheCL` + `CacheCtrlCL` + `O3CpuBridgeCL`).
+/// Platform async-fault recorder (LSQ spec 3.8 return path, minus
+/// IRQ raising, which is platform integration): always-ready
+/// intake, payload log of the first `AFAULT_LOG_DEPTH` records,
+/// total count and log-overflow probes. Recording capacity and
+/// overflow policy are the recorder's business per spec; overflow
+/// drops the payload, never back-pressures a producer.
+pub const AFAULT_LOG_DEPTH: usize = 16;
+
+#[cl_component]
+pub struct AsyncFaultRecorderCL {
+    #[state(default = [PSQ_ASYNC_FAULT_EMPTY; AFAULT_LOG_DEPTH])]
+    pub state_log: [PsqAsyncFaultOut; AFAULT_LOG_DEPTH],
+    #[state(default = 0)]
+    pub state_log_len: usize,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_count: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_overflow: ProbeState<u64>,
+    #[pending]
+    q: PendingBatch<PsqAsyncFaultOut, 16>,
+}
+
+impl AsyncFaultRecorderCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl AsyncFaultRecorderCL {
+    #[callee]
+    pub fn record(&mut self, ev: PsqAsyncFaultOut) {
+        self.q.push(ev);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        for ev in self.q.drain() {
+            probe!(self.state_count += 1);
+            if self.state_log_len < AFAULT_LOG_DEPTH {
+                self.state_log[self.state_log_len] = ev;
+                self.state_log_len = self.state_log_len.wrapping_add(1);
+            } else {
+                probe!(self.state_overflow += 1);
+            }
+        }
+    }
+}
+
+/// Composed full-system O3 CPU (`O3Core` [35] + `ICacheV2CL` +
+/// `MMUCL` + `L1DCacheCL` + `PL2CacheCL` + `CacheCtrlCL` +
+/// `O3CpuBridgeCL` + residual service sink + async-fault recorder).
 pub struct O3Cpu<
     const NT: usize = 1,
     const ROB_SZ: usize = 32,
@@ -644,6 +907,14 @@ pub struct O3Cpu<
     pub pl2: CompHandle<PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>>,
     pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
     pub bridge: CompHandle<O3CpuBridgeCL>,
+    /// PL2 residual service boundary sink: ICache prefetch push,
+    /// prefetch feedback, and order-cut completion are counted
+    /// here until their consumers are wired. ICache/MMU service
+    /// responses route to their owners via the bridge.
+    pub pl2_service_sink: CompHandle<PL2ServiceSinkCL>,
+    /// Platform async-fault recorder (LSQ spec 3.8): LSQ and PL2
+    /// records merge in the bridge ring and drain here.
+    pub async_fault_recorder: CompHandle<AsyncFaultRecorderCL>,
 }
 
 impl<
@@ -677,6 +948,13 @@ impl<
         let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct());
         let cache_ctrl = sim.add_named(&format!("{prefix}_cctrl"), CcT::construct());
         let bridge = sim.add_named(&format!("{prefix}_bridge"), O3CpuBridgeCL::construct());
+        let pl2_service_sink =
+            sim.add_named(&format!("{prefix}_pl2_service_sink"), PL2ServiceSinkCL::construct());
+        bind_pl2_service_sink_residual(&pl2, &pl2_service_sink);
+        let async_fault_recorder = sim.add_named(
+            &format!("{prefix}_async_fault_recorder"),
+            AsyncFaultRecorderCL::construct(),
+        );
 
         // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
         {
@@ -698,6 +976,8 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::icache_flush_ack_ref(),
             );
+            // ICache fill requests route to the PL2 service port.
+            bind(&mut ic.mem_req, &pl2, Pl2T::ic_mem_req_ref());
         }
 
         // 2. Commit & LSQ -> MMUCL (forward requests); responses via Bridge.
@@ -718,6 +998,9 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::mmu_itlb_resp_in_ref(),
             );
+            // Walker PTE reads and Svadu A/D CAS route to PL2.
+            bind(&mut m.mmu_pl2_req, &pl2, Pl2T::mmu_pl2_req_ref());
+            bind(&mut m.mmu_pl2_ad_write, &pl2, Pl2T::mmu_pl2_ad_write_ref());
         }
 
         // 3. LSQ -> L1DCacheCL -> PL2CacheCL & CacheCtrlCL; responses via Bridge.
@@ -742,6 +1025,16 @@ impl<
                 &mut d.lsq_dcache_load_resp,
                 &bridge,
                 O3CpuBridgeCL::l1d_load_resp_in_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_paired_status,
+                &bridge,
+                O3CpuBridgeCL::l1d_paired_status_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_paired_load_resp,
+                &bridge,
+                O3CpuBridgeCL::l1d_paired_load_resp_ref(),
             );
             bind(
                 &mut d.lsq_dcache_store_resp,
@@ -783,7 +1076,34 @@ impl<
                 &cache_ctrl,
                 CcT::cache_ctrl_ack_pl2_ref(),
             );
+            // Service responses return via registered bridge FIFOs.
+            bind(
+                &mut l2.ic_mem_resp,
+                &bridge,
+                O3CpuBridgeCL::pl2_ic_mem_resp_in_ref(),
+            );
+            bind(
+                &mut l2.mmu_pl2_resp,
+                &bridge,
+                O3CpuBridgeCL::pl2_mmu_resp_in_ref(),
+            );
+            bind(
+                &mut l2.mmu_pl2_ad_resp,
+                &bridge,
+                O3CpuBridgeCL::pl2_ad_resp_in_ref(),
+            );
+            bind(
+                &mut l2.async_fault,
+                &bridge,
+                O3CpuBridgeCL::pl2_async_fault_in_ref(),
+            );
         }
+        // LSQ async fault records (spec 3.8) into the shared ring.
+        bind(
+            &mut core.iew.lsq.borrow_mut().async_fault_record,
+            &bridge,
+            O3CpuBridgeCL::lsq_async_fault_in_ref(),
+        );
         {
             let mut cc = cache_ctrl.borrow_mut();
             bind(
@@ -851,6 +1171,14 @@ impl<
                 L1dT::l1d_pl2_store_resp_ref(),
             );
             bind(&mut br.l1d_refill_push, &l1d, L1dT::pl2_refill_push_ref());
+            bind(&mut br.ic_mem_resp_out, &icache, IcT::mem_resp_ref());
+            bind(&mut br.mmu_pl2_resp_out, &mmu, MmuT::mmu_pl2_resp_ref());
+            bind(&mut br.mmu_ad_resp_out, &mmu, MmuT::mmu_pl2_ad_resp_ref());
+            bind(
+                &mut br.async_fault_record_out,
+                &async_fault_recorder,
+                AsyncFaultRecorderCL::record_ref(),
+            );
         }
         bind(
             &mut core.iew.write_back.borrow_mut().wb_fault,
@@ -866,6 +1194,8 @@ impl<
             pl2,
             cache_ctrl,
             bridge,
+            pl2_service_sink,
+            async_fault_recorder,
         }
     }
 }

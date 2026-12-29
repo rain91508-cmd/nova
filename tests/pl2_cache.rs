@@ -3,7 +3,7 @@
 //! dual-trigger CBO maintenance, and L2_HIT_LAT floor).
 
 use nova::cl::params::CACHE_BLK_SIZE;
-use nova::cl::pl2_cache::PL2CacheCL;
+use nova::cl::pl2_cache::{bind_pl2_service_sink, PL2CacheCL, PL2ServiceSinkCL};
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO,
@@ -206,6 +206,8 @@ impl Harness {
         let push = sim.add_named("push", PushSink::construct());
         let mem_req = sim.add_named("mem_req", MemReqSink::construct());
         let ack = sim.add_named("ack", AckSink::construct());
+        let svc_sink = sim.add_named("svc_sink", PL2ServiceSinkCL::construct());
+        bind_pl2_service_sink(&dut, &svc_sink);
 
         {
             let mut d = dut.borrow_mut();

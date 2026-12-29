@@ -42,7 +42,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use nova::cl::pl2_cache::PL2CacheCL;
+use nova::cl::pl2_cache::{bind_pl2_service_sink, PL2CacheCL, PL2ServiceSinkCL};
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO,
@@ -682,6 +682,8 @@ fn run_scenario(name: &str, seed: u64, peer_auto: bool, scenario: Scenario)
     let push_sink = sim.add_named("push_sink", PushSink::construct());
     let mem_req_sink = sim.add_named("mem_req_sink", MemReqSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
+    let svc_sink = sim.add_named("svc_sink", PL2ServiceSinkCL::construct());
+    bind_pl2_service_sink(&dut, &svc_sink);
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.l1d_pl2_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
@@ -2585,6 +2587,10 @@ macro_rules! direct_sim {
         let push_sink = sim.add_named("push_sink", PushSink::construct());
         let mem_req_sink = sim.add_named("mem_req_sink", MemReqSink::construct());
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
+        let svc_sink = sim.add_named("svc_sink", PL2ServiceSinkCL::construct());
+        bind_pl2_service_sink(&dut, &svc_sink);
+    let svc_sink = sim.add_named("svc_sink", PL2ServiceSinkCL::construct());
+    bind_pl2_service_sink(&dut, &svc_sink);
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.l1d_pl2_load_resp, &load_resp_sink, LoadRespSink::recv_ref());

@@ -5,6 +5,7 @@
 
 use nova::cl::bac_v2::BACV2;
 use nova::cl::frontend::FrontendBridgeCL;
+use nova::cl::lsq_v2::psq::PsqAsyncFaultOut;
 use nova::cl::o3_core::O3Core;
 use nova::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadToDCacheReq,
@@ -31,6 +32,8 @@ struct MemBoundarySink {
     pub q_st: PendingBatch<StoreToDCacheReq, 16>,
     #[pending]
     pub q_flt: PendingBatch<WBFaultEvent, 16>,
+    #[pending]
+    pub q_afault: PendingBatch<PsqAsyncFaultOut, 16>,
 }
 impl MemBoundarySink {
     fn construct() -> Self {
@@ -63,6 +66,10 @@ impl MemBoundarySink {
     pub fn fault(&mut self, r: WBFaultEvent) {
         self.q_flt.push(r);
     }
+    #[callee]
+    pub fn afault(&mut self, r: PsqAsyncFaultOut) {
+        self.q_afault.push(r);
+    }
     #[commit]
     pub fn commit(&mut self) {
         for r in self.q_ic.drain() {
@@ -76,6 +83,7 @@ impl MemBoundarySink {
         for _ in self.q_ld.drain() {}
         for _ in self.q_st.drain() {}
         for _ in self.q_flt.drain() {}
+        for _ in self.q_afault.drain() {}
     }
 }
 
@@ -126,6 +134,11 @@ fn test_o3_core_35_component_elaborate_execute_retire_reset_and_fst() {
                 MemBoundarySink::fault_ref(),
             );
 
+            bind(
+                &mut core.iew.lsq.borrow_mut().async_fault_record,
+                &sink,
+                MemBoundarySink::afault_ref(),
+            );
             let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
             let mut ic_resp_in: Caller<ICacheToFetchResp, ()> = Caller::unbound();
             bind(&mut set_pc_in, &core.frontend.bac, BACV2::<1>::set_pc_ref());

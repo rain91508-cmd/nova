@@ -722,6 +722,130 @@ pub struct VAProbeResp {
     pub data: u64,
 }
 
+// ---- Paired VA/PA load structs (L1DCache spec 1.1/1.3/1.4/1.6,
+// ADR-0005-l1d-paired-load; slice I2) ----
+//
+// The spec ports are `R` lanes wide; `lane` is the CL encoding of
+// the port index. The load key is `(tid, cflow_hint)` (spec 0.3);
+// `idx`/`is_frag1` route the result. These types are additive: the
+// legacy probe trio and independent PA read above stay in place for
+// the composed path until the LSQ/DTLB cutover (Q1/Q2 rulings).
+
+/// Spec 1.1 VA prologue: starts one speculative load on `lane` at
+/// C0. Joint acceptance (DTLB grant, tag RAM, continuation and
+/// status slots, demand reservation; spec 3.3) is the callee ready
+/// condition; a refusal creates no state or response (spec 0.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadPrologue {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub vaddr: u64,
+    pub size: u8,
+    pub use_bank_map: bool,
+    pub bank_map: [DcacheBankByte; 16],
+}
+
+/// Spec 1.4 PA continuation on the reserved lane at C1: the direct
+/// DTLB broadcast result (Q2: no DTLBProbe join). The spec payload
+/// is `(pa_valid, paddr, memory_type)`; `tid`/`cflow_hint` repeat
+/// the slot key as an encoding guard so a late walk result cannot
+/// consume the continuation slot of a later prologue (ADR-0005).
+/// `pa_valid = 0` covers fast miss, fault and annulled slot alike;
+/// an absent call in the C1 cycle is the same bubble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadContinuation {
+    pub lane: usize,
+    pub tid: usize,
+    pub cflow_hint: usize,
+    pub pa_valid: bool,
+    pub paddr: u64,
+    pub memory_type: u8,
+}
+
+/// Spec 1.3 fixed status slot at C3, consumed unconditionally (no
+/// ready in the spec). The CL encoding emits only `valid = 1`
+/// slots; a bubble is the absence of a call on that lane in that
+/// cycle. `hit` is the verified line lookup, `data_on_time` the
+/// reserved fast return at C4 (spec 3.1/4.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadStatus {
+    pub valid: bool,
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub hit: bool,
+    pub data_on_time: bool,
+}
+
+/// Spec 1.6 load response echo for a paired demand: one per
+/// accepted cacheable continuation, independent of the status
+/// slot. A fault or `retry` supplies no usable data; `exok` has
+/// meaning only for an exclusive request (the paired form is never
+/// exclusive, so it stays clear on this path).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadResp {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub data: u64,
+    pub beat_data: [u8; 16],
+    pub fault: u16,
+    pub exok: bool,
+    pub retry: bool,
+}
+
+/// Direct DTLB fast-lane outcome (ADR-0005, Q2: the LSQ connects
+/// directly to the DTLB; no DTLBProbe join on the paired path).
+/// `Hit` and `Fault` are final for the fast slot; `FastMiss`
+/// cancels the cache attempt at the C1 deadline while the walk
+/// and its translation echo stay live, and the later walk result
+/// arrives as a second `DirectDtlbResp` with a final outcome.
+pub const DIRECT_DTLB_HIT: u8 = 0;
+pub const DIRECT_DTLB_FAULT: u8 = 1;
+pub const DIRECT_DTLB_FAST_MISS: u8 = 2;
+
+/// Direct DTLB request issued jointly with the paired prologue at
+/// C0: joint acceptance is prologue-ready and direct-ready (and
+/// the LSQ key reservation) checked before either call is made,
+/// so a refusal creates no translation or cache obligation.
+/// The key is `(tid, cflow_hint)` as on the paired ports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DirectDtlbReq {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub vaddr: u64,
+    pub size: u8,
+    pub force_virt: bool,
+}
+
+/// Direct DTLB broadcast result. On the fast slot (C1) it drives
+/// the paired continuation (`pa_valid` only for `Hit`) and the
+/// LSQ address checks from the same broadcast. A result that
+/// arrives after a `FastMiss` is the late walk result: it wakes
+/// the replay entry and must never consume a continuation slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DirectDtlbResp {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub outcome: u8,
+    pub paddr: u64,
+    pub memory_type: u8,
+    pub fault: FaultInfo,
+}
+
 // ---- BPU RAS interface structs (bpu_ras_ifc.py) ----
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2581,6 +2705,14 @@ pub struct PL2MemReq {
     pub id: u16,
     pub memory_type: u8,
     pub excl: bool,
+    /// CHI-E.b bridge-seam defaults (PL2 spec 6.1-6.2): Order field
+    /// (0b11 Endpoint Order for ordered NC/device streams, 0b00 for
+    /// independent normal NC and cacheable), Device attribute, and
+    /// the endpoint-record key the order domain was selected by.
+    /// SnpAttr/Cacheable/Allocate/EWA are 0 for every NC transfer.
+    pub chi_order: u8,
+    pub chi_device: bool,
+    pub endpoint: u64,
 }
 
 pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
@@ -2591,6 +2723,9 @@ pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
     id: 0,
     memory_type: MEM_TYPE_CACHEABLE,
     excl: false,
+    chi_order: 0,
+    chi_device: false,
+    endpoint: 0,
 };
 
 impl Default for PL2MemReq {
