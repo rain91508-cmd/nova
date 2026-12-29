@@ -308,3 +308,314 @@ fn multi_cycle_l2_mismatch_repairs_l1_btb_and_cpred_then_finalizes_on_retry() {
     assert_eq!(rig.gsh_l1.borrow().ckpt_count[0], rig.gsh_l2.borrow().ckpt_count[0]);
     assert!(rig.bpu.borrow().state_perf_predicts >= 1);
 }
+
+
+#[test]
+fn multi_cycle_bimodal_l1_l2_mismatch_repairs_and_finalizes() {
+    use nova::cl::bimodal_v2::BimodalV2CL;
+    type BimL1T = BimodalV2CL<256, 2, 1, 16, 16, false, 2>;
+    type BimL2T = BimodalV2CL<256, 2, 1, 16, 32, true, 4>;
+
+    let mut sim = Sim::new();
+    let bac = sim.add_named("bac", BacT::construct_multi_cycle());
+    let bpu = sim.add_named(
+        "bpu",
+        BpuT::construct_with_config(BPredConfig {
+            l2_enable: true,
+            predict_latency: 2,
+            cpred_type: CPredEngine::Bimodal,
+            cpred_l2_type: CPredEngine::Bimodal,
+            ..BPredConfig::default()
+        }),
+    );
+    let transport = sim.add_named("transport", TransportT::construct());
+    let btb_l1 = sim.add_named("btb_l1", BtbL1T::construct(0));
+    let btb_l2 = sim.add_named("btb_l2", BtbL2T::construct(0));
+    let clear_pair = BTBTargetedClearPair::build(
+        &mut sim,
+        "btb_clear_pair",
+        &[btb_l1.clone()],
+        &[btb_l2.clone()],
+    );
+    let bim_l1 = sim.add_named("bim_l1", BimL1T::construct());
+    let bim_l2 = sim.add_named("bim_l2", BimL2T::construct());
+    let ras = sim.add_named("ras", RasT::construct());
+    let ipred = sim.add_named("ipred", IpredT::construct_default());
+    let ftq = sim.add_named("ftq", FtqT::construct());
+
+    {
+        let mut b = bac.borrow_mut();
+        bind(&mut b.bpu_predict_ft, &bpu, BpuT::predict_ft_ref());
+        bind(&mut b.bpu_predict_ft_accept[0], &bpu, BpuT::predict_ft_accept_ref());
+        bind(&mut b.bpu_finalized_record[0], &transport, TransportT::finalized_record_ref());
+        bind(&mut b.bpu_consume_finalized[0], &transport, TransportT::consume_finalized_ref());
+        bind(&mut b.bpu_retry_pending[0], &transport, TransportT::retry_pending_ref());
+        bind(&mut b.bpu_void_inflight[0], &bpu, BpuT::void_inflight_ref());
+        bind(&mut b.bpu_notify_ftq_full[0], &bpu, BpuT::notify_ftq_full_ref());
+        bind(&mut b.bpu_update, &bpu, BpuT::update_ref());
+        bind(&mut b.bpu_squash, &bpu, BpuT::squash_ref());
+        bind(&mut b.bpu_is_reachable, &bpu, BpuT::is_reachable_ref());
+        bind(&mut b.bpu_resolve[0], &bpu, BpuT::resolve_ref(0));
+        bind(&mut b.bpu_train_filter, &bpu, BpuT::train_filter_ref());
+        bind(&mut b.bpu_released_rows, &bpu, BpuT::released_rows_ref());
+        bind(&mut b.bpu_btb_flush, &bpu, BpuT::btb_flush_req_ref());
+        bind(&mut b.btb_clear_req, &clear_pair, BTBTargetedClearPair::clear_req_ref());
+        bind(&mut b.ftq_insert, &ftq, FtqT::bac_to_ftq_ref());
+        bind(&mut b.ftq_squash, &ftq, FtqT::squash_ref());
+        bind(&mut b.ftq_reset_state, &ftq, FtqT::reset_state_ref());
+        bind(&mut b.ftq_is_full, &ftq, FtqT::is_full_ref());
+        bind(&mut b.ftq_window_space, &ftq, FtqT::window_space_ref());
+        bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::window_capacity_ref());
+        bind(&mut b.ftq_is_ready, &ftq, FtqT::is_ready_ref());
+        bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::bb_idx_covering_pc_ref());
+    }
+    {
+        let mut p = bpu.borrow_mut();
+        bind(&mut p.predict_resp, &bac, BacT::predict_resp_in_ref());
+        bind(&mut p.squash_resp, &bac, BacT::squash_resp_in_ref());
+        bind(&mut p.btb_window_req, &btb_l1, BtbL1T::fixed_window_req_ref());
+        bind(&mut p.btb_update, &btb_l1, BtbL1T::update_req_ref());
+        bind(&mut p.btb_flush, &btb_l1, BtbL1T::flush_req_ref());
+        bind(&mut p.cpred_batch_lookup, &bim_l1, BimL1T::batch_lookup_req_ref());
+        bind(&mut p.cpred_update_hist, &bim_l1, BimL1T::update_hist_req_ref());
+        bind(&mut p.cpred_train, &bim_l1, BimL1T::train_req_ref());
+        bind(&mut p.cpred_set_ghr, &bim_l1, BimL1T::set_ghr_req_ref());
+        bind(&mut p.cpred_squash_to, &bim_l1, BimL1T::squash_to_req_ref());
+        bind(&mut p.cpred_chkpt_alloc, &bim_l1, BimL1T::chkpt_alloc_ref());
+        bind(&mut p.cpred_release_head, &bim_l1, BimL1T::release_head_req_ref());
+        bind(&mut p.cpred_curr_ghr, &bim_l1, BimL1T::curr_ghr_ref());
+        bind(&mut p.cpred_chkpt_ghr, &bim_l1, BimL1T::chkpt_ghr_at_ref());
+        bind(&mut p.ras_push, &ras, RasT::push_req_ref());
+        bind(&mut p.ras_pop, &ras, RasT::pop_req_ref());
+        bind(&mut p.ras_squash_to, &ras, RasT::squash_to_req_ref());
+        bind(&mut p.ras_commit, &ras, RasT::commit_req_ref());
+        bind(&mut p.ipred_lookup, &ipred, IpredT::lookup_req_ref());
+        bind(&mut p.ipred_spec_update, &ipred, IpredT::spec_update_req_ref());
+        bind(&mut p.ipred_correct, &ipred, IpredT::correct_req_ref());
+        bind(&mut p.ipred_squash_to, &ipred, IpredT::squash_to_req_ref());
+        bind(&mut p.ipred_commit, &ipred, IpredT::commit_req_ref());
+        bind(&mut p.predict_provisional[0], &bac, BacT::predict_provisional_in_ref());
+        bind(&mut p.l2_transport_accept[0], &transport, TransportT::accept_ref());
+        bind(&mut p.l2_transport_due[0], &transport, TransportT::due_head_ref());
+        bind(&mut p.l2_transport_can_finalize[0], &transport, TransportT::can_finalize_ref());
+        bind(&mut p.l2_transport_finalize[0], &transport, TransportT::finalize_ref());
+        bind(&mut p.l2_transport_retry[0], &transport, TransportT::retry_after_repair_ref());
+        bind(&mut p.l2_transport_void[0], &transport, TransportT::void_inflight_ref());
+        bind(&mut p.btb_fill[0], &btb_l1, BtbL1T::fill_req_ref());
+        bind(&mut p.btb_l2_window_req[0], &btb_l2, BtbL2T::window_req_ref());
+        bind(&mut p.btb_l2_update[0], &btb_l2, BtbL2T::update_req_ref());
+        bind(&mut p.btb_l2_flush[0], &btb_l2, BtbL2T::flush_req_ref());
+        bind(&mut p.cpred_fill[0], &bim_l1, BimL1T::fill_req_ref());
+        bind(&mut p.cpred_advance_front[0], &bim_l1, BimL1T::advance_front_req_ref());
+        bind(&mut p.cpred_retry_restore[0], &bim_l1, BimL1T::retry_restore_req_ref());
+        bind(&mut p.cpred_l2_window_at[0], &bim_l2, BimL2T::window_at_ref());
+        bind(&mut p.cpred_l2_train[0], &bim_l2, BimL2T::train_req_ref());
+        bind(&mut p.cpred_l2_chkpt_alloc[0], &bim_l2, BimL2T::chkpt_alloc_ref());
+        bind(&mut p.cpred_l2_squash_to[0], &bim_l2, BimL2T::squash_to_req_ref());
+        bind(&mut p.cpred_l2_release_head[0], &bim_l2, BimL2T::release_head_req_ref());
+        bind(&mut p.ras_peek_tos[0], &ras, RasT::peek_tos_ref());
+    }
+
+    let mut seed_pc = Caller::unbound();
+    let mut l2_btb_seed = Caller::unbound();
+    let mut l2_cpred_seed = Caller::unbound();
+    bind(&mut seed_pc, &bac, BacT::set_pc_ref());
+    bind(&mut l2_btb_seed, &btb_l2, BtbL2T::fill_req_ref());
+    bind(&mut l2_cpred_seed, &bim_l2, BimL2T::fill_req_ref());
+    sim.declare_external(&seed_pc);
+    sim.declare_external(&l2_btb_seed);
+    sim.declare_external(&l2_cpred_seed);
+    sim.elaborate().expect("elaborate bimodal L1+L2 multi-cycle BPU");
+
+    let mut win = BTBWindowResp {
+        window_base: 0x1000,
+        records: [nova::cl::types::BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
+        count: 1,
+    };
+    win.records[0] = nova::cl::types::BTBWindowRecord {
+        valid: true,
+        offset: 4, // 0x1008
+        br_type: BranchType::DirectCond,
+        target: 0x3000,
+        is_call: false,
+        is_return: false,
+        is_indirect: false,
+        is_uncond: false,
+    };
+    sim.tick_with(|| {
+        l2_btb_seed.call(win);
+        l2_cpred_seed.call(CPredFillReqV2 { key: 0x1008, value: 3, ghr: 0 });
+    });
+    sim.tick_with(|| seed_pc.call((0, 0x1000)));
+    for _ in 0..12 {
+        sim.tick();
+    }
+
+    assert_eq!(transport.borrow().retry_total, 1);
+    assert!(bim_l1.borrow().perf.cpred_fills >= 1);
+    let head = ftq.borrow().peek_head(0).expect("finalized bimodal head");
+    assert_eq!(head.term_kind, TermKind::Taken);
+    assert_eq!(head.pred_target, 0x3000);
+    assert_eq!(head.term_slot, Some(4));
+}
+
+#[test]
+fn multi_cycle_tage_l2_latency4_mismatch_repairs_and_finalizes() {
+    use nova::cl::tage_v2::TageV2CL;
+    type Transport4 = WindowTransport<1, 4>;
+    type TageT = TageV2CL<4>;
+
+    let mut sim = Sim::new();
+    let bac = sim.add_named("bac", BacT::construct_multi_cycle());
+    let bpu = sim.add_named(
+        "bpu",
+        BpuT::construct_with_config(BPredConfig {
+            l2_enable: true,
+            predict_latency: 4,
+            cpred_type: CPredEngine::Gshare,
+            cpred_l2_type: CPredEngine::Tage,
+            ..BPredConfig::default()
+        }),
+    );
+    let transport = sim.add_named("transport", Transport4::construct());
+    let btb_l1 = sim.add_named("btb_l1", BtbL1T::construct(0));
+    let btb_l2 = sim.add_named("btb_l2", BtbL2T::construct(0));
+    let clear_pair = BTBTargetedClearPair::build(
+        &mut sim,
+        "btb_clear_pair",
+        &[btb_l1.clone()],
+        &[btb_l2.clone()],
+    );
+    let gsh_l1 = sim.add_named("gsh_l1", GshL1T::construct());
+    let tage_l2 = sim.add_named("tage_l2", TageT::construct());
+    let ras = sim.add_named("ras", RasT::construct());
+    let ipred = sim.add_named("ipred", IpredT::construct_default());
+    let ftq = sim.add_named("ftq", FtqT::construct());
+
+    {
+        let mut b = bac.borrow_mut();
+        bind(&mut b.bpu_predict_ft, &bpu, BpuT::predict_ft_ref());
+        bind(&mut b.bpu_predict_ft_accept[0], &bpu, BpuT::predict_ft_accept_ref());
+        bind(&mut b.bpu_finalized_record[0], &transport, Transport4::finalized_record_ref());
+        bind(&mut b.bpu_consume_finalized[0], &transport, Transport4::consume_finalized_ref());
+        bind(&mut b.bpu_retry_pending[0], &transport, Transport4::retry_pending_ref());
+        bind(&mut b.bpu_void_inflight[0], &bpu, BpuT::void_inflight_ref());
+        bind(&mut b.bpu_notify_ftq_full[0], &bpu, BpuT::notify_ftq_full_ref());
+        bind(&mut b.bpu_update, &bpu, BpuT::update_ref());
+        bind(&mut b.bpu_squash, &bpu, BpuT::squash_ref());
+        bind(&mut b.bpu_is_reachable, &bpu, BpuT::is_reachable_ref());
+        bind(&mut b.bpu_resolve[0], &bpu, BpuT::resolve_ref(0));
+        bind(&mut b.bpu_train_filter, &bpu, BpuT::train_filter_ref());
+        bind(&mut b.bpu_released_rows, &bpu, BpuT::released_rows_ref());
+        bind(&mut b.bpu_btb_flush, &bpu, BpuT::btb_flush_req_ref());
+        bind(&mut b.btb_clear_req, &clear_pair, BTBTargetedClearPair::clear_req_ref());
+        bind(&mut b.ftq_insert, &ftq, FtqT::bac_to_ftq_ref());
+        bind(&mut b.ftq_squash, &ftq, FtqT::squash_ref());
+        bind(&mut b.ftq_reset_state, &ftq, FtqT::reset_state_ref());
+        bind(&mut b.ftq_is_full, &ftq, FtqT::is_full_ref());
+        bind(&mut b.ftq_window_space, &ftq, FtqT::window_space_ref());
+        bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::window_capacity_ref());
+        bind(&mut b.ftq_is_ready, &ftq, FtqT::is_ready_ref());
+        bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::bb_idx_covering_pc_ref());
+    }
+    {
+        let mut p = bpu.borrow_mut();
+        bind(&mut p.predict_resp, &bac, BacT::predict_resp_in_ref());
+        bind(&mut p.squash_resp, &bac, BacT::squash_resp_in_ref());
+        bind(&mut p.btb_window_req, &btb_l1, BtbL1T::fixed_window_req_ref());
+        bind(&mut p.btb_update, &btb_l1, BtbL1T::update_req_ref());
+        bind(&mut p.btb_flush, &btb_l1, BtbL1T::flush_req_ref());
+        bind(&mut p.cpred_batch_lookup, &gsh_l1, GshL1T::batch_lookup_req_ref());
+        bind(&mut p.cpred_update_hist, &gsh_l1, GshL1T::update_hist_req_ref());
+        bind(&mut p.cpred_train, &gsh_l1, GshL1T::train_req_ref());
+        bind(&mut p.cpred_set_ghr, &gsh_l1, GshL1T::set_ghr_req_ref());
+        bind(&mut p.cpred_squash_to, &gsh_l1, GshL1T::squash_to_req_ref());
+        bind(&mut p.cpred_chkpt_alloc, &gsh_l1, GshL1T::chkpt_alloc_ref());
+        bind(&mut p.cpred_release_head, &gsh_l1, GshL1T::release_head_req_ref());
+        bind(&mut p.cpred_curr_ghr, &gsh_l1, GshL1T::curr_ghr_ref());
+        bind(&mut p.cpred_chkpt_ghr, &gsh_l1, GshL1T::chkpt_ghr_at_ref());
+        bind(&mut p.ras_push, &ras, RasT::push_req_ref());
+        bind(&mut p.ras_pop, &ras, RasT::pop_req_ref());
+        bind(&mut p.ras_squash_to, &ras, RasT::squash_to_req_ref());
+        bind(&mut p.ras_commit, &ras, RasT::commit_req_ref());
+        bind(&mut p.ipred_lookup, &ipred, IpredT::lookup_req_ref());
+        bind(&mut p.ipred_spec_update, &ipred, IpredT::spec_update_req_ref());
+        bind(&mut p.ipred_correct, &ipred, IpredT::correct_req_ref());
+        bind(&mut p.ipred_squash_to, &ipred, IpredT::squash_to_req_ref());
+        bind(&mut p.ipred_commit, &ipred, IpredT::commit_req_ref());
+
+        // Multi-cycle L2 TAGE ports
+        bind(&mut p.predict_provisional[0], &bac, BacT::predict_provisional_in_ref());
+        bind(&mut p.l2_transport_accept[0], &transport, Transport4::accept_ref());
+        bind(&mut p.l2_transport_due[0], &transport, Transport4::due_head_ref());
+        bind(&mut p.l2_transport_can_finalize[0], &transport, Transport4::can_finalize_ref());
+        bind(&mut p.l2_transport_finalize[0], &transport, Transport4::finalize_ref());
+        bind(&mut p.l2_transport_retry[0], &transport, Transport4::retry_after_repair_ref());
+        bind(&mut p.l2_transport_void[0], &transport, Transport4::void_inflight_ref());
+        bind(&mut p.btb_fill[0], &btb_l1, BtbL1T::fill_req_ref());
+        bind(&mut p.btb_l2_window_req[0], &btb_l2, BtbL2T::window_req_ref());
+        bind(&mut p.btb_l2_update[0], &btb_l2, BtbL2T::update_req_ref());
+        bind(&mut p.btb_l2_flush[0], &btb_l2, BtbL2T::flush_req_ref());
+        bind(&mut p.cpred_fill[0], &gsh_l1, GshL1T::fill_req_ref());
+        bind(&mut p.cpred_advance_front[0], &gsh_l1, GshL1T::advance_front_req_ref());
+        bind(&mut p.cpred_retry_restore[0], &gsh_l1, GshL1T::retry_restore_req_ref());
+        bind(&mut p.cpred_chkpt_write[0], &gsh_l1, GshL1T::chkpt_write_ref());
+        bind(&mut p.cpred_chkpt_payload[0], &gsh_l1, GshL1T::chkpt_payload_at_ref());
+        bind(&mut p.tage_window_at[0], &tage_l2, TageT::window_at_req_ref());
+        bind(&mut p.tage_window_result[0], &tage_l2, TageT::window_result_req_ref());
+        bind(&mut p.tage_flush_pipeline[0], &tage_l2, TageT::flush_pipeline_req_ref());
+        bind(&mut p.tage_finalize_path[0], &tage_l2, TageT::finalize_path_req_ref());
+        bind(&mut p.tage_retry_path[0], &tage_l2, TageT::retry_path_req_ref());
+        bind(&mut p.tage_squash_path[0], &tage_l2, TageT::squash_path_req_ref());
+        bind(&mut p.tage_checkpoint_image[0], &tage_l2, TageT::checkpoint_image_req_ref());
+        bind(&mut p.tage_train_resolve[0], &tage_l2, TageT::train_resolve_req_ref());
+        bind(&mut p.ras_peek_tos[0], &ras, RasT::peek_tos_ref());
+    }
+
+    let mut seed_pc = Caller::unbound();
+    let mut l2_btb_seed = Caller::unbound();
+    bind(&mut seed_pc, &bac, BacT::set_pc_ref());
+    bind(&mut l2_btb_seed, &btb_l2, BtbL2T::fill_req_ref());
+    sim.declare_external(&seed_pc);
+    sim.declare_external(&l2_btb_seed);
+    sim.elaborate().expect("elaborate TAGE L2 latency-4 multi-cycle BPU");
+
+    // Seed L2 BTB with an unconditional branch (always taken) at 0x1004 -> 0x2000;
+    // L1 BTB is empty, so Stage 1 predicts fall-through while TAGE+L2 BTB vets taken -> retry.
+    let mut win = BTBWindowResp {
+        window_base: 0x1000,
+        records: [nova::cl::types::BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
+        count: 1,
+    };
+    win.records[0] = nova::cl::types::BTBWindowRecord {
+        valid: true,
+        offset: 2, // 0x1004
+        br_type: BranchType::DirectUncond,
+        target: 0x2000,
+        is_call: false,
+        is_return: false,
+        is_indirect: false,
+        is_uncond: true,
+    };
+    sim.tick_with(|| l2_btb_seed.call(win));
+    sim.tick_with(|| seed_pc.call((0, 0x1000)));
+    for _ in 0..20 {
+        sim.tick();
+    }
+
+    let t = transport.borrow();
+    assert_eq!(t.retry_total, 1, "expected 1 TAGE+L2 mismatch retry");
+    assert!(t.finalize_count >= 1, "expected finalized windows after retry");
+    assert_eq!(t.triple_compared + t.l2_abstain_fallback, t.finalize_count + t.retry_total);
+
+    let head = ftq.borrow().peek_head(0).expect("finalized TAGE head");
+    assert_eq!(head.start_pc, 0x1000);
+    assert_eq!(head.end_pc, 0x1006);
+    assert_eq!(head.term_kind, TermKind::Taken);
+    assert_eq!(head.pred_target, 0x2000);
+    assert_eq!(head.term_slot, Some(2));
+    // TAGE checkpoint payload stored in L1 checkpoint SRAM.
+    let ckpt_idx = bpu.borrow().state_rows[head.ft_bb_idx.unwrap()].ckpt_idx.unwrap();
+    let payload = gsh_l1.borrow().ckpt_entries[ckpt_idx].ckpt;
+    assert!(payload.is_some() && payload.unwrap().valid);
+}

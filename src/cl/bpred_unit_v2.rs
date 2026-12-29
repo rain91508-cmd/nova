@@ -17,6 +17,10 @@ use crate::cl::bpred_unit_v2::transport::{
     DueWindow, Provisional, StageOneWindow, TerminalTriple,
 };
 use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::tage_v2::{
+    TageFinalizePathReq, TageSquashPathReq, TageTrainReq, TageTrainResult, TageWindowReq,
+    TAGE_NUM_TABLES,
+};
 use crate::cl::types::{
     BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp, BPUUpdateReq, BTBFlushReq,
     BTBFixedWindowReq, BTBFixedWindowResp, BTBUpdateReqV2, BTBWindowReq, BTBWindowResp,
@@ -24,10 +28,11 @@ use crate::cl::types::{
     CPredChkptAllocReq, CPredFillReqV2, CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2,
     CPredUpdateHistReqV2, CPredWindowReq, CPredWindowResp, IPredCommitReq, IPredCorrectReq,
     IPredLookupReq, IPredLookupResp, IPredSpecUpdateReq, IPredSquashToReq, RASCommitReq,
-    RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq, BPU_PREDICT_FT_RESP_EMPTY,
-    SQUASH_TYPE_CORRECTIVE,
+    RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq, TageCheckpoint,
+    TageWindowResult, BPU_PREDICT_FT_RESP_EMPTY, PRED_SIDE_BASE, SQUASH_TYPE_CORRECTIVE,
+    TAGE_WINDOW_RESULT_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending, PendingBatch};
 
 pub mod transport;
 
@@ -152,9 +157,13 @@ struct BPUStepDelta<const HIST_DEPTH: usize, const NT: usize> {
 pub mod pure {
     use super::{ANBRow, SlotSelection};
     use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS};
+    use crate::cl::tage_v2::{
+        TageFinalizePathReq, TageSquashPathReq, TageWindowReq, TAGE_NUM_TABLES,
+    };
     use crate::cl::types::{
         BTBFixedWindowResp, BTBUpdateReqV2, BranchResolve, BranchTrainWork, BranchType,
-        CPredBatchLookupReq, CPredBatchLookupResp, CPredWindowReq,
+        CPredBatchLookupReq, CPredBatchLookupResp, CPredWindowReq, CPredWindowResp,
+        TageCheckpoint, TageWindowResult,
     };
 
     /// ADR-0051: last-2-byte key from instruction start PC and `inst_size` (1=32-bit, 0=16-bit).
@@ -290,6 +299,84 @@ pub mod pure {
             (1u16.wrapping_shl(branch_slot as u32)).wrapping_sub(1)
         };
         (ft_bitmap & mask).count_ones()
+    }
+
+    pub fn build_tage_window_req(window_base: u64, conditional_mask: u16) -> TageWindowReq {
+        let mut keys = [0u64; FT_SIZE_SLOTS];
+        let mut slot = 0;
+        while slot < FT_SIZE_SLOTS {
+            keys[slot] = window_base.wrapping_add((slot as u64).wrapping_mul(2));
+            slot += 1;
+        }
+        let mut branch_keys = [0u64; FT_SIZE_SLOTS];
+        let mut branch_count = 0usize;
+        let mut mask = conditional_mask;
+        while mask != 0 && branch_count < FT_SIZE_SLOTS {
+            let s = mask.trailing_zeros() as usize;
+            branch_keys[branch_count] = keys[s];
+            branch_count += 1;
+            mask &= mask.wrapping_sub(1);
+        }
+        TageWindowReq {
+            keys,
+            count: FT_SIZE_SLOTS,
+            h_i: [0; TAGE_NUM_TABLES],
+            path_mode: true,
+            branch_keys,
+            branch_count,
+        }
+    }
+
+    pub fn tage_result_to_window_resp(res: &TageWindowResult) -> CPredWindowResp {
+        let mut counters = [0u8; FT_SIZE_SLOTS];
+        let mut i = 0;
+        while i < FT_SIZE_SLOTS && i < res.count {
+            counters[i] = res.slots[i].value;
+            i += 1;
+        }
+        CPredWindowResp { counters }
+    }
+
+    pub fn build_tage_finalize_path(
+        window_base: u64,
+        conditional_mask: u16,
+    ) -> TageFinalizePathReq {
+        let mut keys = [0u64; FT_SIZE_SLOTS];
+        let mut count = 0usize;
+        let mut mask = conditional_mask;
+        while mask != 0 && count < FT_SIZE_SLOTS {
+            let s = mask.trailing_zeros() as usize;
+            keys[count] = window_base.wrapping_add((s as u64).wrapping_mul(2));
+            count += 1;
+            mask &= mask.wrapping_sub(1);
+        }
+        TageFinalizePathReq { keys, count }
+    }
+
+    pub fn build_tage_squash_path(
+        ckpt: TageCheckpoint,
+        ft_wbase: u64,
+        ft_bitmap: u16,
+        z_key: u64,
+    ) -> TageSquashPathReq {
+        let mut leading_keys = [0u64; FT_SIZE_SLOTS];
+        let mut leading_count = 0usize;
+        let mut mask = ft_bitmap;
+        while mask != 0 && leading_count < FT_SIZE_SLOTS {
+            let s = mask.trailing_zeros() as usize;
+            let k = ft_wbase.wrapping_add((s as u64).wrapping_mul(2));
+            if k < z_key {
+                leading_keys[leading_count] = k;
+                leading_count += 1;
+            }
+            mask &= mask.wrapping_sub(1);
+        }
+        TageSquashPathReq {
+            ckpt,
+            leading_keys,
+            leading_count,
+            z_key,
+        }
     }
 }
 
@@ -459,6 +546,26 @@ pub struct BPredUnitV2CL<
     #[caller]
     pub cpred_l2_release_head: Vec<Caller<usize, ()>>,
     #[caller]
+    pub cpred_chkpt_write: Vec<Caller<(usize, u64, Option<TageCheckpoint>), ()>>,
+    #[caller]
+    pub cpred_chkpt_payload: Vec<Caller<(usize, usize), Option<TageCheckpoint>>>,
+    #[caller]
+    pub tage_window_at: Vec<Caller<TageWindowReq, ()>>,
+    #[caller]
+    pub tage_window_result: Vec<Caller<(), Option<TageWindowResult>>>,
+    #[caller]
+    pub tage_flush_pipeline: Vec<Caller<(), ()>>,
+    #[caller]
+    pub tage_finalize_path: Vec<Caller<TageFinalizePathReq, ()>>,
+    #[caller]
+    pub tage_retry_path: Vec<Caller<(), ()>>,
+    #[caller]
+    pub tage_squash_path: Vec<Caller<TageSquashPathReq, ()>>,
+    #[caller]
+    pub tage_checkpoint_image: Vec<Caller<(), (Bits<400>, [u16; TAGE_NUM_TABLES])>>,
+    #[caller]
+    pub tage_train_resolve: Vec<Caller<TageTrainReq, TageTrainResult>>,
+    #[caller]
     pub ras_peek_tos: Vec<Caller<usize, Option<u64>>>,
 
     pub ipred_enabled: bool,
@@ -515,11 +622,24 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             predictor.cpred_fill = vec![Caller::unbound()];
             predictor.cpred_advance_front = vec![Caller::unbound()];
             predictor.cpred_retry_restore = vec![Caller::unbound()];
-            predictor.cpred_l2_window_at = vec![Caller::unbound()];
-            predictor.cpred_l2_train = vec![Caller::unbound()];
-            predictor.cpred_l2_chkpt_alloc = vec![Caller::unbound()];
-            predictor.cpred_l2_squash_to = vec![Caller::unbound()];
-            predictor.cpred_l2_release_head = vec![Caller::unbound()];
+            if cfg.cpred_l2_type == CPredEngine::Tage {
+                predictor.cpred_chkpt_write = vec![Caller::unbound()];
+                predictor.cpred_chkpt_payload = vec![Caller::unbound()];
+                predictor.tage_window_at = vec![Caller::unbound()];
+                predictor.tage_window_result = vec![Caller::unbound()];
+                predictor.tage_flush_pipeline = vec![Caller::unbound()];
+                predictor.tage_finalize_path = vec![Caller::unbound()];
+                predictor.tage_retry_path = vec![Caller::unbound()];
+                predictor.tage_squash_path = vec![Caller::unbound()];
+                predictor.tage_checkpoint_image = vec![Caller::unbound()];
+                predictor.tage_train_resolve = vec![Caller::unbound()];
+            } else {
+                predictor.cpred_l2_window_at = vec![Caller::unbound()];
+                predictor.cpred_l2_train = vec![Caller::unbound()];
+                predictor.cpred_l2_chkpt_alloc = vec![Caller::unbound()];
+                predictor.cpred_l2_squash_to = vec![Caller::unbound()];
+                predictor.cpred_l2_release_head = vec![Caller::unbound()];
+            }
             predictor.ras_peek_tos = vec![Caller::unbound()];
         }
         predictor
@@ -652,6 +772,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         let mut l2_install_refusals = self.state_perf_l2_install_refusals;
         let mut l2_capacity_refills = self.state_perf_l2_capacity_refills;
         let l2_port = 0usize;
+        let tage_enabled = self.l2_enabled && self.cpred_l2_type == CPredEngine::Tage;
 
         for (tid, full) in self.pending_ftq_full.drain() {
             if tid < NT {
@@ -665,14 +786,19 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             }
         }
         if self.l2_enabled {
+            let mut any_void = false;
             let mut vtid = 0;
             while vtid < NT {
                 if voided[vtid] {
                     self.l2_transport_void[l2_port].call(vtid);
                     l2_inflight[vtid] = 0;
                     l2_stalled[vtid] = false;
+                    any_void = true;
                 }
                 vtid += 1;
+            }
+            if any_void && tage_enabled && self.tage_flush_pipeline[l2_port].rdy() {
+                self.tage_flush_pipeline[l2_port].call(());
             }
         }
 
@@ -716,7 +842,31 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                 if self.cpred_train.try_call(train).is_none() {
                     counter_refusals = counter_refusals.wrapping_add(1);
                 }
-                if self.l2_enabled {
+                if tage_enabled {
+                    if let Some(tckpt) = self.cpred_chkpt_payload[l2_port].call((req.tid, checkpoint)) {
+                        if tckpt.valid {
+                            let predicted_taken = if req.mispredict { !req.taken } else { req.taken };
+                            let treq = TageTrainReq {
+                                valid: true,
+                                key: train.key,
+                                taken: req.taken,
+                                predicted_taken,
+                                h_i: tckpt.h_i,
+                                use_snapshot: false,
+                                provider: PRED_SIDE_BASE,
+                                alternate: PRED_SIDE_BASE,
+                                base_index: tckpt.base_index as usize,
+                                d6_sat: !req.mispredict && tckpt.sat,
+                            };
+                            match self.tage_train_resolve[l2_port].try_call(treq) {
+                                Some(res) if res.accepted => {}
+                                _ => {
+                                    l2_counter_refusals = l2_counter_refusals.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                } else if self.l2_enabled {
                     let l2_ckpt = match row.l2_ckpt_idx {
                         Some(ck) => ck,
                         None => checkpoint,
@@ -776,6 +926,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                 if oldest != target {
                     let row = rows[oldest];
                     let l2_rel_ready = !self.l2_enabled
+                        || tage_enabled
                         || row.l2_ckpt_idx.is_none()
                         || self.cpred_l2_release_head[l2_port].rdy();
                     let ready = (row.ckpt_idx.is_none() || self.cpred_release_head.rdy())
@@ -786,7 +937,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         if row.ckpt_idx.is_some() {
                             self.cpred_release_head.call(tid);
                         }
-                        if self.l2_enabled && row.l2_ckpt_idx.is_some() {
+                        if self.l2_enabled && !tage_enabled && row.l2_ckpt_idx.is_some() {
                             self.cpred_l2_release_head[l2_port].call(tid);
                         }
                         if let Some(rck) = row.ras_ck {
@@ -834,7 +985,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         self.cpred_squash_to.call(CPredSquashToReqV2 { ckpt_idx: ck });
                     }
                 }
-                if self.l2_enabled {
+                if self.l2_enabled && !tage_enabled {
                     if let Some(l2_ck) = r.l2_ckpt_idx {
                         if self.cpred_l2_squash_to[l2_port].rdy() {
                             self.cpred_l2_squash_to[l2_port]
@@ -892,6 +1043,15 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         g_prime &= self.ghr_mask;
                         if self.cpred_set_ghr.rdy() {
                             self.cpred_set_ghr.call(CPredSetGhrReq { g: g_prime });
+                        }
+                        if tage_enabled && self.tage_squash_path[l2_port].rdy() {
+                            if let Some(tckpt) = self.cpred_chkpt_payload[l2_port].call((tid, ck)) {
+                                if tckpt.valid {
+                                    self.tage_squash_path[l2_port].call(
+                                        pure::build_tage_squash_path(tckpt, r.ft_wbase, r.ft_bitmap, key),
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -997,7 +1157,11 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                 let pool_ready = if need_alloc {
                     free_row.is_some()
                         && self.cpred_chkpt_alloc.rdy()
-                        && self.cpred_l2_chkpt_alloc[l2_port].rdy()
+                        && (if tage_enabled {
+                            self.cpred_chkpt_write[l2_port].rdy()
+                        } else {
+                            self.cpred_l2_chkpt_alloc[l2_port].rdy()
+                        })
                 } else {
                     cur_bb[tid].is_some()
                 };
@@ -1006,9 +1170,15 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
 
                 if w.l2_window.count == 0 {
                     // L2 abstention: adopt provisional triple without L2 counter read or retry.
-                    if !pool_ready || !ras_ready {
+                    if !pool_ready
+                        || !ras_ready
+                        || (tage_enabled && !self.tage_window_result[l2_port].rdy())
+                    {
                         l2_stalled[tid] = true;
                         continue;
+                    }
+                    if tage_enabled {
+                        let _ = self.tage_window_result[l2_port].call(());
                     }
                     let row_idx = if need_alloc {
                         free_row.unwrap()
@@ -1020,10 +1190,24 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                             self.cpred_chkpt_alloc
                                 .call(CPredChkptAllocReq { ghr: w.history_image }),
                         );
-                        let l2_ckpt_idx = Some(
-                            self.cpred_l2_chkpt_alloc[l2_port]
-                                .call(CPredChkptAllocReq { ghr: w.history_image }),
-                        );
+                        let l2_ckpt_idx = if tage_enabled {
+                            let (p, _) = self.tage_checkpoint_image[l2_port].call(());
+                            let tckpt = crate::cl::tage_v2::pure::checkpoint_alloc(
+                                p,
+                                w.history_image as u32,
+                            );
+                            self.cpred_chkpt_write[l2_port].call((
+                                ckpt_idx.unwrap(),
+                                w.history_image,
+                                Some(tckpt),
+                            ));
+                            None
+                        } else {
+                            Some(
+                                self.cpred_l2_chkpt_alloc[l2_port]
+                                    .call(CPredChkptAllocReq { ghr: w.history_image }),
+                            )
+                        };
                         ANBRow {
                             valid: true,
                             tid,
@@ -1089,17 +1273,45 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     anb_armed[tid] = w.slots_valid != 0;
                     perf_pred = perf_pred.wrapping_add(1);
 
+                    if tage_enabled && self.tage_finalize_path[l2_port].rdy() {
+                        self.tage_finalize_path[l2_port].call(pure::build_tage_finalize_path(
+                            w.window_base,
+                            w.conditional_mask,
+                        ));
+                    }
                     self.l2_transport_finalize[l2_port]
                         .call((tid, due.in_flight_id, row_idx, None));
                     l2_inflight[tid] = l2_inflight[tid].wrapping_sub(1);
                     l2_stalled[tid] = false;
                 } else {
-                    if !self.cpred_l2_window_at[l2_port].rdy() {
-                        l2_stalled[tid] = true;
-                        continue;
-                    }
-                    let l2_counters = self.cpred_l2_window_at[l2_port]
-                        .call(pure::build_cpred_window_req(w.window_base, w.history_image));
+                    let (l2_counters, tage_res) = if tage_enabled {
+                        if !pool_ready
+                            || !ras_ready
+                            || !self.btb_fill[l2_port].rdy()
+                            || !self.cpred_fill[l2_port].rdy()
+                            || !self.tage_window_result[l2_port].rdy()
+                        {
+                            l2_stalled[tid] = true;
+                            continue;
+                        }
+                        let res = match self.tage_window_result[l2_port].call(()) {
+                            Some(r) => r,
+                            None => TAGE_WINDOW_RESULT_EMPTY,
+                        };
+                        (pure::tage_result_to_window_resp(&res), res)
+                    } else {
+                        if !self.cpred_l2_window_at[l2_port].rdy() {
+                            l2_stalled[tid] = true;
+                            continue;
+                        }
+                        (
+                            self.cpred_l2_window_at[l2_port].call(pure::build_cpred_window_req(
+                                w.window_base,
+                                w.history_image,
+                            )),
+                            TAGE_WINDOW_RESULT_EMPTY,
+                        )
+                    };
                     let vet = transport::pure::vet_l2(&w, &l2_counters, self.ipred_enabled)
                         .expect("nonempty L2 window must vet");
                     if vet.triple == w.provisional {
@@ -1122,10 +1334,33 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                                 self.cpred_chkpt_alloc
                                     .call(CPredChkptAllocReq { ghr: w.history_image }),
                             );
-                            let l2_ckpt_idx = Some(
-                                self.cpred_l2_chkpt_alloc[l2_port]
-                                    .call(CPredChkptAllocReq { ghr: w.history_image }),
-                            );
+                            let l2_ckpt_idx = if tage_enabled {
+                                let (p, _) = self.tage_checkpoint_image[l2_port].call(());
+                                let mut tckpt = crate::cl::tage_v2::pure::checkpoint_alloc(
+                                    p,
+                                    w.history_image as u32,
+                                );
+                                if w.provisional.terminal_idx >= 0 {
+                                    let tslot = w.provisional.terminal_idx as usize;
+                                    if tslot < FT_SIZE_SLOTS {
+                                        tckpt = crate::cl::tage_v2::pure::checkpoint_terminal(
+                                            tckpt,
+                                            tage_res.slots[tslot],
+                                        );
+                                    }
+                                }
+                                self.cpred_chkpt_write[l2_port].call((
+                                    ckpt_idx.unwrap(),
+                                    w.history_image,
+                                    Some(tckpt),
+                                ));
+                                None
+                            } else {
+                                Some(
+                                    self.cpred_l2_chkpt_alloc[l2_port]
+                                        .call(CPredChkptAllocReq { ghr: w.history_image }),
+                                )
+                            };
                             ANBRow {
                                 valid: true,
                                 tid,
@@ -1190,6 +1425,12 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         anb_armed[tid] = w.slots_valid != 0;
                         perf_pred = perf_pred.wrapping_add(1);
 
+                        if tage_enabled && self.tage_finalize_path[l2_port].rdy() {
+                            self.tage_finalize_path[l2_port].call(pure::build_tage_finalize_path(
+                                w.window_base,
+                                w.conditional_mask,
+                            ));
+                        }
                         self.l2_transport_finalize[l2_port]
                             .call((tid, due.in_flight_id, row_idx, Some(vet.triple)));
                         l2_inflight[tid] = l2_inflight[tid].wrapping_sub(1);
@@ -1217,6 +1458,14 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                             fill_mask &= fill_mask.wrapping_sub(1);
                         }
                         self.cpred_retry_restore[l2_port].call(());
+                        if tage_enabled {
+                            if self.tage_flush_pipeline[l2_port].rdy() {
+                                self.tage_flush_pipeline[l2_port].call(());
+                            }
+                            if self.tage_retry_path[l2_port].rdy() {
+                                self.tage_retry_path[l2_port].call(());
+                            }
+                        }
                         self.l2_transport_retry[l2_port]
                             .call((tid, due.in_flight_id, vet.triple));
                         l2_inflight[tid] = 0;
@@ -1335,6 +1584,14 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         terminal_is_return,
                         l2_window,
                     };
+                    if tage_enabled && !voided[tid] && !retried[tid]
+                        && self.tage_window_at[l2_port].rdy()
+                    {
+                        self.tage_window_at[l2_port].call(pure::build_tage_window_req(
+                            req.window_base,
+                            selection.conditional_mask,
+                        ));
+                    }
                     let prov = self.l2_transport_accept[l2_port].call(stage1);
                     if !voided[tid] && !retried[tid] {
                         l2_inflight[tid] = l2_inflight[tid].wrapping_add(1);
