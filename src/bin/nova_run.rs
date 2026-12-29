@@ -91,7 +91,7 @@ fn usage() {
          Options:\n\
          \x20 --elf <path>           RISC-V ELF64 binary to run (required)\n\
          \x20 --tb <mode>            Testbench: bare_metal (default) or cachehier (or PYO3_TB)\n\
-         \x20 --bpu-mode <mode>      BPU config: 1c (default), 1c-bimodal, l2-gshare, l2-bimodal, l2-tage (or PYO3_BPU_MODE)\n\
+         \x20 --bpu-mode <mode>      BPU config: l2-tage (default), 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal (or PYO3_BPU_MODE)\n\
          \x20 --max-cycles <N>       Cycle budget (default: 100000)\n\
          \x20 --exit-addr <addr>     Magic tohost/exit store PA (default: 0x80001000)\n\
          \x20 --mem-latency <N>      Bare-metal D-Cache latency cycles (default: 0)\n\

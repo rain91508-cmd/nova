@@ -63,24 +63,24 @@ impl CPredEngine {
 /// High-level runtime BPU mode selector for `nova_run` and cosim harnesses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BpuMode {
-    #[default]
     OneCycleGshare,
     OneCycleBimodal,
     L2Gshare,
     L2Bimodal,
+    #[default]
     L2Tage,
 }
 
 impl BpuMode {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
-            "1c" | "1c-gshare" | "gshare" => Ok(Self::OneCycleGshare),
+            "1c-gshare" | "1c" | "gshare" => Ok(Self::OneCycleGshare),
             "1c-bimodal" | "bimodal" => Ok(Self::OneCycleBimodal),
             "l2-gshare" | "l2" => Ok(Self::L2Gshare),
             "l2-bimodal" => Ok(Self::L2Bimodal),
             "l2-tage" | "tage" => Ok(Self::L2Tage),
             other => Err(format!(
-                "unknown --bpu-mode '{other}' (expected 1c, 1c-bimodal, l2-gshare, l2-bimodal, or l2-tage)"
+                "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, or l2-tage)"
             )),
         }
     }
