@@ -219,7 +219,7 @@ pub struct WindowTransport<const NT: usize, const LATENCY: usize> {
     #[pending(vis = bypass)]
     taken_finalized: Pending<usize>,
     #[pending(vis = bypass)]
-    taken_retry: Pending<usize>,
+    taken_retry: PendingBatch<usize, NT>,
 }
 
 impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
@@ -232,11 +232,10 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
 
 #[cl_impl]
 impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
-    fn has_room(&self, taking_retry: Option<usize>) -> bool {
+    fn has_slot_room(&self) -> bool {
         let mut tid = 0;
         while tid < NT {
-            let taking = taking_retry == Some(tid);
-            if self.count[tid] == LATENCY || (self.retry[tid].is_some() && !taking) {
+            if self.count[tid] == LATENCY {
                 return false;
             }
             tid += 1;
@@ -244,9 +243,21 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
         true
     }
 
-    #[callee(rdy = !self.issue.valid() && self.has_room(
-        if self.taken_retry.valid() { Some(self.taken_retry.peek()) } else { None }
-    ))]
+    fn retry_count(&self) -> usize {
+        let mut n = 0;
+        let mut tid = 0;
+        while tid < NT {
+            if self.retry[tid].is_some() {
+                n += 1;
+            }
+            tid += 1;
+        }
+        n
+    }
+
+    #[callee(rdy = !self.issue.valid()
+        && self.has_slot_room()
+        && self.taken_retry.len() >= self.retry_count())]
     pub fn accept(&mut self, window: StageOneWindow) -> Provisional {
         let tid = window.tid;
         let in_flight_id = self.head[tid].wrapping_add(self.count[tid]) % LATENCY;
@@ -270,7 +281,7 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
     }
 
     /// The caller allocates and advances front state before offering this result.
-    #[callee(rdy = !self.finish.valid() && !self.repair.valid())]
+    #[callee]
     pub fn finalize(
         &mut self,
         tid: usize,
@@ -300,7 +311,7 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
     }
 
     /// The caller offers this transition after accepting both repair writes.
-    #[callee(rdy = !self.repair.valid() && !self.finish.valid())]
+    #[callee]
     pub fn retry_after_repair(&mut self, tid: usize, in_flight_id: usize, l2: TerminalTriple) {
         assert!(self.count[tid] > 0 && self.head[tid] == in_flight_id);
         let slot = self.slots[tid][in_flight_id];
@@ -320,11 +331,11 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
         self.taken_finalized.set(tid);
     }
 
-    #[callee(rdy = !self.taken_retry.valid())]
+    #[callee(rdy = self.taken_retry.len() < NT)]
     pub fn retry_pending(&mut self, tid: usize) -> Option<WindowRetry> {
         let notice = self.retry[tid];
         if notice.is_some() {
-            self.taken_retry.set(tid);
+            self.taken_retry.push(tid);
         }
         notice
     }
@@ -343,8 +354,8 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
         if let Some(tid) = self.taken_finalized.try_consume() {
             self.finalized[tid] = None;
         }
-        if let Some(tid) = self.taken_retry.try_consume() {
-            self.retry[tid] = None;
+        for rtid in self.taken_retry.drain() {
+            self.retry[rtid] = None;
         }
 
         let mut tid = 0;
@@ -375,6 +386,10 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
                 self.count[tid] = self.count[tid].wrapping_add(1);
             }
         }
+        assert!(
+            !(self.finish.valid() && self.repair.valid()),
+            "WindowTransport cannot finalize and retry in the same cycle"
+        );
         if let Some(fin) = self.finish.try_consume() {
             let tid = fin.entry.tid;
             if !void[tid] {

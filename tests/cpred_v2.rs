@@ -69,6 +69,7 @@ fn gshare_window_reads_final_counters_at_carried_history() {
     let mut carried = None;
     sim.tick_with(|| carried = Some(read.call(window)));
     assert_eq!(carried.unwrap().counters[..3], [2, 3, 0]);
+    sim.tick();
     {
         let l2 = gshare.borrow();
         assert_eq!(l2.state_ghr[0], 0);

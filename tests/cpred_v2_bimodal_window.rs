@@ -32,6 +32,7 @@ fn bimodal_l2_window_reads_counters_and_defers_training_on_shared_port() {
     };
     let expected = [3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     sim.tick_with(|| assert_eq!(read.call(window).counters, expected));
+    sim.tick();
     let perf = bimodal.borrow().perf;
     assert_eq!(perf.port_reads, 16);
     assert_eq!(perf.port_read_accesses, 16);
@@ -50,22 +51,28 @@ fn bimodal_l2_window_reads_counters_and_defers_training_on_shared_port() {
         });
         assert_eq!(read.call(window).counters, expected);
     });
-    let perf = bimodal.borrow().perf;
-    assert_eq!(perf.port_read_accesses, 32);
-    assert_eq!(perf.port_rmw_reads, 1);
-    assert_eq!(perf.port_rw_conflicts, 1);
-    assert_eq!(perf.port_writes_landed, 0);
-
+    // Next tick commits the conflicting read+train (deferring train into train_buf)
+    // and reads through the bypass buffer in the same cycle.
     window.count = 2;
     sim.tick_with(|| {
         let counters = read.call(window).counters;
         assert_eq!(counters[..2], [2, 2]);
         assert_eq!(counters[2..], [0; FT_SIZE_SLOTS - 2]);
     });
+    let perf = bimodal.borrow().perf;
+    assert_eq!(perf.port_read_accesses, 32);
+    assert_eq!(perf.port_rmw_reads, 1);
+    assert_eq!(perf.port_rw_conflicts, 1);
+    assert_eq!(perf.port_writes_landed, 0);
+
+    // First idle tick commits the bypass read (bank 0 busy); second drains train_buf.
+    sim.tick();
     assert_eq!(bimodal.borrow().perf.bypass_hits, 1);
+    assert_eq!(bimodal.borrow().perf.port_writes_landed, 0);
 
     sim.tick();
     assert_eq!(bimodal.borrow().perf.port_writes_landed, 1);
     sim.tick_with(|| assert_eq!(read.call(window).counters[..2], [2, 2]));
+    sim.tick();
     assert_eq!(bimodal.borrow().perf.bypass_hits, 1);
 }

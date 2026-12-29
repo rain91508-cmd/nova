@@ -21,7 +21,7 @@ use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ}
 use crate::cl::o3_core::O3Core;
 use crate::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
-    MMUFence, SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
+    SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
     FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
     ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
 };

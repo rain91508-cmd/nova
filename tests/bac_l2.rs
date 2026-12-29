@@ -103,7 +103,7 @@ impl Predictor {
 
     #[callee]
     fn train_filter(&self, _req: BranchResolve) -> BranchTrainWork {
-        BranchTrainWork::default()
+        BranchTrainWork { counter: false, install: false }
     }
 
     #[callee]
@@ -223,16 +223,20 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     sim.tick_with(|| seed.call((0, 0x1000)));
     sim.tick();
     sim.tick();
-    assert_eq!(bac.borrow().state_bac_pc[0], 0x1000);
-    assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x1040);
-    assert!(ftq.borrow().is_empty(0));
-
     sim.tick_with(|| publish.call((
         Some(finalized(0x1000, 4)),
         Some(WindowRetry { in_flight_id: 1, window_base: 0x1020 }),
     )));
-    let issued = bpu.borrow().issued;
+    assert_eq!(bac.borrow().state_bac_pc[0], 0x1000);
+    assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x1040);
+    assert!(ftq.borrow().is_empty(0));
+
+    // Next tick commits publish and BAC consumes finalized(0x1000, 4) + retry(0x1020);
+    // the following tick commits BAC/FTQ state.
     sim.tick();
+    let issued = bpu.borrow().issued;
+    let held = finalized(0x1020, 6);
+    sim.tick_with(|| publish.call((Some(held), None)));
     assert_eq!(bpu.borrow().issued, issued);
     assert!(bpu.borrow().full);
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1020);
@@ -243,14 +247,15 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     assert_eq!(head.term_slot, Some(15));
     assert_eq!(head.term_kind, TermKind::NoTerminal);
 
-    let held = finalized(0x1020, 6);
-    sim.tick_with(|| publish.call((Some(held), None)));
+    // Held finalized record cannot be consumed while FTQ is full.
+    sim.tick();
     sim.tick();
     assert_eq!(bpu.borrow().record, Some(held));
     assert_eq!(bpu.borrow().issued, issued);
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1020);
     assert_eq!(ftq.borrow().peek_head(0).unwrap().ft_bb_idx, Some(4));
 
+    // Fetch replay resteer voids in-flight/finalized records and flushes FTQ.
     sim.tick_with(|| resteer.call(FetchResteerReq {
         tid: 0,
         next_pc: 0x103e,
@@ -258,17 +263,23 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
         replay: true,
         clear_key: Some(0x103e),
     }));
+    // Next tick commits void/resteer and issues the replay window with suppress_start.
+    sim.tick();
     assert!(bpu.borrow().record.is_none());
+    assert!(ftq.borrow().is_empty(0));
+    // Commit the issued replay window and stage a retry for it.
     sim.tick();
     assert!(bpu.borrow().last.unwrap().suppress_start);
     assert_eq!(bpu.borrow().last.unwrap().start_pc, 0x103e);
-    assert!(ftq.borrow().is_empty(0));
     let replay_issued = bpu.borrow().issued;
     sim.tick_with(|| publish.call((
         None,
         Some(WindowRetry { in_flight_id: replay_issued - 1, window_base: 0x1020 }),
     )));
+    // Replay is in flight, so BAC stalls new issues until retry arrives.
+    sim.tick();
     assert_eq!(bpu.borrow().issued, replay_issued);
+    // Retry was consumed on the previous tick and re-issues the suppressed replay window.
     sim.tick();
     assert_eq!(bpu.borrow().issued, replay_issued + 1);
     assert!(bpu.borrow().last.unwrap().suppress_start);
@@ -276,20 +287,25 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     assert_eq!(bac.borrow().state_bac_pc[0], 0x103e);
     assert_eq!(bac.borrow().state_l2.retry_consumed, 2);
 
+    // Finalize the replay window; FTQ fills (capacity 1) until popped.
     sim.tick_with(|| publish.call((Some(finalized(0x103e, 5)), None)));
+    sim.tick();
     sim.tick();
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1040);
     assert_eq!(bpu.borrow().issued, replay_issued + 1);
     assert_eq!(ftq.borrow().peek_head(0).unwrap().start_pc, 0x103e);
     sim.tick_with(|| pop.call(PopHeadReq { tid: 0, ft_end_pc: 0x1040 }));
     sim.tick();
+    sim.tick();
     assert_eq!(bpu.borrow().last.unwrap().start_pc, 0x1040);
     assert!(!bpu.borrow().last.unwrap().suppress_start);
 
+    // A pending retry superseded by a redirect (set_pc) is counted as superseded.
     sim.tick_with(|| publish.call((
         None, Some(WindowRetry { in_flight_id: 0, window_base: 0x1040 }),
     )));
     sim.tick_with(|| seed.call((0, 0x2000)));
+    sim.tick();
     assert_eq!(bac.borrow().state_bac_pc[0], 0x2000);
     assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x2000);
     assert_eq!(bac.borrow().state_l2.retry_consumed, 2);

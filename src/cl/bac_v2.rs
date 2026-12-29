@@ -393,6 +393,7 @@ impl<const NT: usize> BACV2<NT> {
         let mut train_census = self.state_train_census;
         let mut perf_sq = self.state_perf_squashes;
         let mut l2 = self.state_l2;
+        let l2_port = 0usize;
         let mut inserted_l2 = false;
 
         let clear_states = self.pending_clear_states.try_consume();
@@ -436,13 +437,13 @@ impl<const NT: usize> BACV2<NT> {
             if let Some((cleared_tid, _)) = clear_states {
                 if cleared_tid == tid {
                     if self.l2_enabled {
-                        self.bpu_void_inflight[0].call(tid);
+                        self.bpu_void_inflight[l2_port].call(tid);
                         l2.lookahead_pc[tid] = bac_pc[tid];
                         l2.replay_in_flight[tid] = false;
-                        if self.bpu_retry_pending[0].call(tid).is_some() {
+                        if self.bpu_retry_pending[l2_port].call(tid).is_some() {
                             l2.retry_superseded = l2.retry_superseded.wrapping_add(1);
                         }
-                        self.bpu_notify_ftq_full[0].call((tid, !self.ftq_window_space.call(tid)));
+                        self.bpu_notify_ftq_full[l2_port].call((tid, !self.ftq_window_space.call(tid)));
                     }
                     status[tid] = BAC_STATUS_RUNNING;
                     self.ftq_reset_state.call(tid);
@@ -764,14 +765,14 @@ impl<const NT: usize> BACV2<NT> {
                     None => false,
                 };
                 let voided = squashed_now || seeded;
-                let capacity = self.ftq_window_capacity[0].call(tid);
+                let capacity = self.ftq_window_capacity[l2_port].call(tid);
                 let mut full = capacity == 0 || (capacity == 1 && inserted_l2);
                 let mut held = false;
                 if voided {
-                    self.bpu_void_inflight[0].call(tid);
+                    self.bpu_void_inflight[l2_port].call(tid);
                     l2.lookahead_pc[tid] = bac_pc[tid];
                     l2.replay_in_flight[tid] = false;
-                } else if let Some(record) = self.bpu_finalized_record[0].call(tid) {
+                } else if let Some(record) = self.bpu_finalized_record[l2_port].call(tid) {
                     if status[tid] == BAC_STATUS_RUNNING && !full && !inserted_l2 {
                         assert!(record.tid == tid && record.start_pc == bac_pc[tid]);
                         let next_pc = pure::next_window_pc(record.prediction);
@@ -781,7 +782,7 @@ impl<const NT: usize> BACV2<NT> {
                             next_pc,
                             fills_ftq: full,
                         });
-                        self.bpu_consume_finalized[0].call(tid);
+                        self.bpu_consume_finalized[l2_port].call(tid);
                         inserted_l2 = true;
                         bac_pc[tid] = next_pc;
                         l2.replay_in_flight[tid] = false;
@@ -795,7 +796,7 @@ impl<const NT: usize> BACV2<NT> {
                 }
                 // The retry names the first window after any finalized elder.
                 if !held {
-                    if let Some(retry) = self.bpu_retry_pending[0].call(tid) {
+                    if let Some(retry) = self.bpu_retry_pending[l2_port].call(tid) {
                         if voided {
                             l2.retry_superseded = l2.retry_superseded.wrapping_add(1);
                         } else {
@@ -809,14 +810,14 @@ impl<const NT: usize> BACV2<NT> {
                         }
                     }
                 }
-                self.bpu_notify_ftq_full[0].call((tid, full));
+                self.bpu_notify_ftq_full[l2_port].call((tid, full));
                 if !voided && !held && status[tid] == BAC_STATUS_RUNNING
                     && !full && !l2.replay_in_flight[tid] && !self.pending_window.valid()
-                    && self.bpu_predict_ft_accept[0].rdy()
+                    && self.bpu_predict_ft_accept[l2_port].rdy()
                 {
                     let start_pc = l2.lookahead_pc[tid];
                     let window_base = pure::align_down_ft(start_pc);
-                    self.bpu_predict_ft_accept[0].call(BPUPredictFTReq {
+                    self.bpu_predict_ft_accept[l2_port].call(BPUPredictFTReq {
                         valid: true,
                         tid,
                         start_pc,
