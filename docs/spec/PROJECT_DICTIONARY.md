@@ -2,7 +2,7 @@
 
 This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache spec. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
+The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, L1DCache and PL2 specs. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -119,7 +119,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache s
 | pending-completion queue | noun | The queue of completion records whose slots have released and whose fires wait for arbitration. |
 | pending-free set | noun | The set of entry ids that a `free` call has accepted and that the drain has not yet returned to the allocatable window. |
 | PhysRegFile | noun | The neighbouring physical register file block. Its write ports accept byte-key masked partial writes. |
-| PL2 | noun | The neighbouring cache block below the L1DCache. It buffers and merges store writes and serves the NC bypass. |
+| PL2 | noun | The private level 2 cache and coherent request node for the core. |
 | placeholder | noun | A queue entry that occupies a program-order position for an instruction with no memory access of its own, such as a fence or an acquire-load anchor. |
 | policy value | noun | The value an undisturbed element takes: all-ones, or the saved destination value, per the tail and mask policies. |
 | promotion | noun | The NSQ edge that takes credits for a parked head and makes the uop issuable |
@@ -380,18 +380,72 @@ owns the mechanism.
 
 | Term | Part of speech | Meaning | Home |
 |---|---|---|---|
-| cache line | noun | The line-granular storage unit of the instruction cache. | ICache |
+| cache line | noun | The unit of storage and validity in a cache. | ICache, L1DCache, PL2 |
 | cache set | noun | The group of ways that one set index names. | ICache |
 | cache way | noun | One line slot inside one cache set. | ICache |
 | tag | noun | The physical address part that one way compares. | ICache |
 | miss entry | noun | The tracker entry of one outstanding line fetch. | ICache |
-| waiter | noun | One request that waits on one miss entry. | ICache |
+| waiter | noun | A request that awaits the result of a tracked acquisition. | ICache, PL2 |
 | line fill | noun | The install of one fetched line into one way. | ICache |
 | translation-wait buffer | noun | The buffer that parks one request for translation. | ICache |
 | flush epoch | noun | The monotonic counter that dates one flush. | ICache |
 | coalescing | noun | The join of equal-width requests on one miss entry. | ICache |
 | synonym | noun | A second virtual name of one physical line. | ICache |
 | victim way | noun | The way that replacement selects for one fill. | ICache |
+
+## L1DCache terms
+
+The cache set, cache way, tag, synonym, line fill and victim way terms also apply to L1DCache.
+
+| Term | Part of speech | Meaning | Home |
+|---|---|---|---|
+| CacheCtrl | noun | The controller that routes cache commands and line departure notices. | L1DCache §1.13 |
+| VA prologue | noun | The accepted virtual address and byte selection that start one load on a reserved lane. | L1DCache §1.1 |
+| PA continuation | noun | The fast translation result in the next slot of that load lane. | L1DCache §1.4 |
+| demand | noun | One physical load for which the cache owes a load response. | L1DCache §1.6 |
+| status slot | noun | A fixed cycle and lane for the result of one prologue. | L1DCache §1.3 |
+| replica | noun | A copy of an array that provides an independent read port. | L1DCache §2.1 |
+| RAM bank | noun | One independently enabled memory with one shared read or write port. | L1DCache §2.1 |
+| sector | noun | The portion of one cache line in one data RAM row. | L1DCache §2.1, PL2 §2.1 |
+| touch | noun | An update of the replacement tree for a specified way. | L1DCache §2.2 |
+| staged fill | noun | A line that the cache has accepted from PL2 and has yet to publish. | L1DCache §2.3 |
+| fingerprint | noun | The short hash of the virtual page number for a load. | L1DCache §2.9 |
+| microtag | noun | A stored fingerprint that predicts the way of a line. | L1DCache §2.9 |
+| Sbuffer | noun | The write-combining buffer that holds stores after absorption. | L1DCache §3.9 |
+| drain write | noun | One masked transfer of Sbuffer bytes to PL2. | L1DCache §1.10 |
+| snoop | noun | A physical coherence request from the interconnect. | PL2 §5.3, L1DCache §3.10 |
+| departure | noun | The removal of a valid physical line from the cache. | L1DCache §3.7 |
+
+## PL2 terms
+
+| Term | Part of speech | Meaning | Home |
+|---|---|---|---|
+| PL2 cluster | noun | A group of PL2 banks with local request arbitration and response routing. | PL2 |
+| PL2 bank | noun | A partition of the PL2 sets with its own tag and data RAMs. | PL2 |
+| PL2 tag subbank | noun | An independently accessible RAM that holds the physical tags for a subset of the sets in one PL2 bank. | PL2 |
+| PL2 fast load lane | noun | A direct request path from a load source to the speculative tag lookup in one PL2 cluster. | PL2 |
+| PL2 service port | noun | A request path from the local scheduler to a PL2 cluster for queued reads or writes. | PL2 |
+| speculative PL2 lookup | noun | A physical tag lookup for a load whose need for PL2 service is unresolved. | PL2 |
+| speculative retry slot | noun | A lane entry for a speculative PL2 lookup that lost its first tag arbitration. | PL2 |
+| PL2 resolution | noun | The keep or cancel decision for one speculative PL2 lookup. | PL2 |
+| PL2 transaction entry | noun | A control record for one outstanding PL2 transaction, separate from its line data. | PL2 |
+| PL2 data buffer | noun | An independently allocated slot for temporary line data and its byte mask. | PL2 |
+| reserved way | noun | The PL2 set and way assigned to an outstanding line fill. | PL2 |
+| critical-data bypass | noun | Delivery of requested bytes from a returning line to eligible waiters without allocation of the line in PL2 or L1. | PL2 |
+| inclusive PL2 | noun | A private second-level cache that covers every resident L1 instruction and data line. | PL2 |
+| L1 presence bit | noun | A conservative indication that one specified L1 cache may hold a copy of a PL2 line. | PL2 |
+| back-invalidation | noun | A request from PL2 to remove a copy from an L1 cache before PL2 releases the line. | PL2 |
+| PL2 snoop slot | noun | A control record for one inbound coherence request, independent of the ordinary PL2 transaction table. | PL2 |
+| PL2 PTE update | noun | An atomic comparison and conditional replacement of a page table entry in PL2 on behalf of the MMU. | PL2 |
+| prefetch destination | noun | The cache level and instruction or data target that a prefetcher selects for a line. | PL2 |
+| PL2 way predictor | noun | A table that associates a physical address hash with a predicted PL2 way and a confidence value. | PL2 |
+| PL2 uncached slot | noun | A record for one non-cacheable memory or device access and its outstanding CHI transfers. | PL2 |
+| endpoint address range | noun | A physical address range that identifies one endpoint for CHI ordering. | PL2 |
+| line key | noun | The aligned physical address and address space of a coherent line. | PL2 §0 |
+| dirty generation | noun | The identity of the writes that a snapshot of a dirty line covers. | PL2 §3.3 |
+| protected replay | noun | A retry with reserved resources for completion of an unsatisfied request. | PL2 §3.4 |
+| order cut | noun | The boundary between the predecessor and successor operations of a fence. | PL2 §6.3 |
+| return hint | noun | A prediction of the result edge for an identified load. | PL2 §4.2 |
 
 ## Prohibited terms
 

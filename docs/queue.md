@@ -123,6 +123,26 @@ tracks the verified L1 Ratchet changes for the BACv2 and Fetch items
 above. B57 still includes the L2 finalize, retry and cross-level clear
 work. Rows that also cover PyMTL3 retain their source scope.
 
+## L1DCache integration
+
+| id | class | state | closing record | batch | issues |
+|---|---|---|---|---|---|
+| L1D-1 | B | open | none | Paired load interface | Apply the requested neighbour changes in [ADR-0005](adr/ADR-0005-l1d-paired-load.md) to the LSQv2, DTLBProbe and injection specs. Reconcile the echo and wakeup tables before the B2/B3 cutover. |
+| L1D-2 | B | open | none | Cache hierarchy | Conform the MMU, bridge, CacheCtrl and PL2 interfaces to L1DCache §§1, 3.9 and 3.10. Reconcile A5 and A6 before implementation. Check 1RW arbitration, physical snoop order, and response timing. |
+
+## PL2 integration
+
+These items extend L1D-1 and L1D-2. A5 and A6 remain open for the earlier implementation and parity questions.
+
+| id | class | state | closing record | batch | issues |
+|---|---|---|---|---|---|
+| PL2-1 | B | open | none | PA and result timing | Apply [ADR-0006](adr/ADR-0006-pl2-load-resolution.md) to L1DCache, DTLBProbe, LSQ Parent, LoadUnit, LRQ, MergeBuffer, IQ, bridge and injection. Check C3 on refusal, lost grants, late kills and variable returns. |
+| PL2-2 | B | open | none | Inclusive peers | Apply [ADR-0007](adr/ADR-0007-pl2-inclusive-rnf.md) to ICache §§1, 3.3, 4, 6, L1DCache, CacheCtrl, RAR and StoreUnit. Validate stale-fill suppression and snoop progress under blocked drains. |
+| PL2-3 | B | open | none | Walks and prefetch | Apply ADR-0007 to both MMU channels and I/D prefetchers. Fix refused A/D issue, check D-bit authority and test promotion and destination handling. |
+| PL2-4 | B | open | none | Uncached ordering | Apply [ADR-0008](adr/ADR-0008-pl2-uncached-order.md) to the LSQ, PSQ, L1DCache, MMU and system bridge. Check spans, aliases, exclusives, fence cuts, reordered faults and overlapping IO. |
+| PL2-5 | B | open | none | RN-F integration | Bind the platform map and CHI profile, validate the state and credit matrix, prove receive capacity and snoop progress, and cover lost reservations with full buffers. Preserve ADR-0003 parity fixtures. |
+| PL2-6 | B | open | none | Timing and implementation | Map the 1RW RAMs, check tag fanout, local CAM timing and return routes at 8–10 FO4, measure prediction and buffer pressure, and check the CL model against PL2 §§2–7. |
+
 ## Spec migration — BAC v2, fetch, and ICache
 
 Migration items are separate from the parity counts above,
