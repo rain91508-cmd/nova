@@ -22,6 +22,7 @@ pub struct StageOneWindow {
     pub selected_slot: i8,
     pub selected_indirect: bool,
     pub provisional: TerminalTriple,
+    pub l1_hit: bool,
     pub slots_valid: u16,
     pub member_prefix: u16,
     pub conditional_mask: u16,
@@ -43,6 +44,7 @@ pub const EMPTY_WINDOW: StageOneWindow = StageOneWindow {
     selected_slot: -1,
     selected_indirect: false,
     provisional: TerminalTriple { terminal_idx: -1, end_pc: 0, target: None },
+    l1_hit: false,
     slots_valid: 0,
     member_prefix: 0,
     conditional_mask: 0,
@@ -114,6 +116,7 @@ pub mod pure {
         let mut eligible = BTBFixedWindowResp {
             records: [BTB_WINDOW_REC_EMPTY; FT_SIZE_SLOTS],
             slots_valid: 0,
+            hit: true,
         };
         let mut counter_fill_slots = 0u16;
         let mut directions = 0u16;

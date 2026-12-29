@@ -1363,7 +1363,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                             continue;
                         }
                         // Capacity-driven L1 BTB refill when L1 missed an L2-resident window.
-                        if w.slots_valid == 0 && self.btb_fill[l2_port].rdy() {
+                        if !w.l1_hit && self.btb_fill[l2_port].rdy() {
                             self.btb_fill[l2_port].call(w.l2_window);
                             l2_capacity_refills = l2_capacity_refills.wrapping_add(1);
                         }
@@ -1645,6 +1645,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         selected_slot: provisional.terminal_idx,
                         selected_indirect,
                         provisional,
+                        l1_hit: l1_window.hit,
                         slots_valid: l1_window.slots_valid,
                         member_prefix: selection.member_prefix,
                         conditional_mask: selection.conditional_mask,

@@ -917,6 +917,7 @@ pub struct BTBFixedWindowReq {
 pub struct BTBFixedWindowResp<const SLOTS: usize = FT_SIZE_SLOTS> {
     pub records: [BTBWindowRecord; SLOTS],
     pub slots_valid: u16,
+    pub hit: bool,
 }
 
 /// Per-branch BTB install (§1.6.1, ADR-0051: addressed by last-2-byte `key`).

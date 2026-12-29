@@ -679,6 +679,7 @@ impl<
         let mut resp = BTBFixedWindowResp {
             records: [BTB_WINDOW_REC_EMPTY; SLOTS],
             slots_valid: 0,
+            hit: way.is_some(),
         };
         if let Some(way) = way {
             let mut slot = 0;
