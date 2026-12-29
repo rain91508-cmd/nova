@@ -45,3 +45,20 @@ The remaining work splits by hardware ownership.
 The L2-enabled composition requires the engine selection and
 configuration rules in B9. The default one-cycle configuration
 remains the common-path verification target until the L2 ports are wired.
+
+## Plan-versus-actual reconciliation (Nova)
+
+| Follow-up slice | Status | Landing record / commit |
+|---|---|---|
+| L1 counter banking | Landed, gate-verified, pushed | `landing_2026-12-28-frontend-l1-cpred-banking.md` (`99ad5c7`, `80afe47`) |
+| Paired BTB clear | Landed, gate-verified, pushed | `landing_2026-12-28-frontend-l2-seams.md` (`99ad5c7`, `80afe47`) |
+| L2 window read and in-flight storage | Landed, gate-verified, pushed | `landing_2026-12-28-frontend-l2-seams.md` (`80afe47`) |
+| BAC multi-cycle control | Landed, gate-verified, pushed | `landing_2026-12-28-frontend-l2-seams.md` (`80afe47`) |
+| BPU multi-cycle effects and composition | Landed, gate-verified, pushed | `landing_2026-12-28-frontend-bpu-l2-composition.md` (`82d15c0`), `landing_2026-12-28-frontend-bpu-tage-bimodal.md` (`48eb380`) |
+| B9/B10 geometry defaults and shared `BPredConfig` | Landed, gate-verified, pushed | `landing_2026-12-28-frontend-bpu-geometry-defaults.md` (`7c5c80f`) |
+| High-tier timing validation | Open (requires synthesis / implementation libraries) | Deferred |
+
+Full-core Sail `--cosim` verification on `impl/bac-fetch-spec` (`7c5c80f`):
+`rv64ui-p-add`, `rv64ui-p-jal`, `rv64ui-p-bne`, `rv64uc-p-rvc`,
+`rv64ui-v-bne` (bare_metal) and `rv64ui-p-jal` (cachehier) all passed
+Green with 0 mismatches.
