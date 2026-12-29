@@ -49,3 +49,15 @@ completion per cycle, and the walker count bound are in.
 Two-stage walk, external invalidation, direct data TLB, and
 the parameter census stay with S3 to S6. UVM verification
 follows S2 by owner ruling; directed tests only in this slice.
+
+## UVM verification after S2
+
+Owner ruling: UVM verification follows S2, before S3.
+Record is `docs/records/verification_2026-12-29-mmu-uvm.md`.
+Environment is `tests/mmu_uvm.rs` on Ratchet rev `35d2541`.
+Census is 17 of 29 clause rows covered, 7 partial, 5 unmatched.
+Unmatched rows stay with S3 to S5 and claim no coverage.
+Findings F1 to F3 are fixed; the `spec_*` probes stay green
+as regression tests. F3 is owner-ruled: `l1_hit` names the
+fault answer source.
+Each later slice extends the environment and the census.

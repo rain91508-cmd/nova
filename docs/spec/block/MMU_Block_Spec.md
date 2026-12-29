@@ -188,7 +188,11 @@ arrive out of order.
 | `tlb_hint` | derived | Echo of the request field |
 
 `l1_hit` is true on a data TLB hit only. An L2 TLB hit answers
-with `l1_hit` false. A walk answer carries `l1_hit` false. The
+with `l1_hit` false. A walk answer carries `l1_hit` false.
+`l1_hit` names the answer source on a fault answer too.
+A fault from the data TLB or the last-page entry carries
+`l1_hit` true. A fault from the L2 TLB or a walk carries
+`l1_hit` false. The
 reserved field has no consumer. MMU drives the reserved field
 with zero.
 

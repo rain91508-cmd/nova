@@ -10,8 +10,9 @@ use nova::cl::types::{
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
-// DTLB 8, ITLB 4, MMUTC 8, L2 8x4, 1 walker, missq 4, respq 4.
-type DUT = MMUCL<8, 4, 8, 8, 4, 1, 4, 4, 4, 2, 4, 2, 2, 7>;
+// DTLB 8, ITLB 4, MMUTC 8, L2 8x4, 1 walker, missq 4, respq 8
+// (spec section 2 minimum: DTLBPorts + 1).
+type DUT = MMUCL<8, 4, 8, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7>;
 
 const SATP_ASID1: u64 = (8u64 << 60) | (1u64 << 44) | 0x10;
 const PTE_V: u64 = 0x01;
@@ -447,10 +448,10 @@ fn full_miss_queue_holds_request_no_drop() {
 fn full_response_queue_holds_hit_and_parks_walk() {
     let mut h = Harness::new();
     h.pl2_auto = false; // walk stalls until the response queue is full
-    h.send_d(d_req(6, 0x1000, MMU_CMD_LD));
+    h.send_d(d_req(9, 0x1000, MMU_CMD_LD));
     h.d_resp.borrow_mut().ready = false;
-    // Fill the 4-deep response queue with identity answers.
-    for i in 0..4usize {
+    // Fill the 8-deep response queue with identity answers.
+    for i in 0..8usize {
         let mut req = TRANSLATE_REQ_EMPTY;
         req.tag = i + 1;
         req.vaddr = 0x8000_0000 + (i as u64) * 0x1000;
@@ -460,18 +461,18 @@ fn full_response_queue_holds_hit_and_parks_walk() {
     }
     // One more identity holds; the walk completion parks.
     let mut req = TRANSLATE_REQ_EMPTY;
-    req.tag = 5;
-    req.vaddr = 0x8000_4000;
+    req.tag = 10;
+    req.vaddr = 0x8000_8000;
     req.cur_priv = 3;
     req.satp = 0;
     h.send_d(req);
     h.pl2_auto = true;
     h.ticks(30); // walk completes while response queue is full
     h.d_resp.borrow_mut().ready = true;
-    h.wait_d(6);
-    let mut tags: Vec<usize> = (0..6).map(|i| h.d_item(i).tag).collect();
+    h.wait_d(10);
+    let mut tags: Vec<usize> = (0..10).map(|i| h.d_item(i).tag).collect();
     tags.sort();
-    assert_eq!(tags, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(tags, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 #[test]

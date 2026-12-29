@@ -359,6 +359,13 @@ pub mod pure {
         }
     }
 
+    /// Root mode legality (spec section 4.1): 0 is bare, 8 is
+    /// Sv39, each other mode is a protocol violation.
+    pub fn root_mode_ok(root: u64) -> bool {
+        let mode = root.wrapping_shr(60) & 0xF;
+        mode == 0 || mode == 8
+    }
+
     pub fn access_fault_code(is_i: bool, cmd: u8) -> u16 {
         if is_i {
             1
@@ -1096,7 +1103,11 @@ impl<
         assert!(L2_BANKS.is_power_of_two() && L2_BANKS >= 1 && L2_BANKS <= L2_SETS);
         assert!((1..=7).contains(&L2_REQ_PER_CYCLE), "L2ReqPerCycle 1..=7");
         assert!((1..=8).contains(&NUM_WALKERS), "NumWalkers 1..=8");
-        assert!(DTLB_PORTS >= 1 && DTLB_PORTS <= 16 && MISSQ_SZ >= 1 && RESP_Q_SZ >= 4);
+        assert!(DTLB_PORTS >= 1 && DTLB_PORTS <= 16);
+        // Spec section 2: queue depths refuse below the walker
+        // count and below the data lane count plus one.
+        assert!(MISSQ_SZ >= NUM_WALKERS, "MissQueueDepth >= NumWalkers");
+        assert!(RESP_Q_SZ >= DTLB_PORTS + 1, "RespQueueDepth >= DTLBPorts + 1");
         assert!(DTLB_BANKS <= 64 && L2_BANKS <= 64);
         Self::cl_new()
     }
@@ -1147,6 +1158,22 @@ impl<
         // Producer contract (spec section 3.1): a translated request
         // presents a canonical virtual address.
         let forced = req.v || req.force_virt;
+        // Protocol assert (spec section 4.1): the operative root
+        // mode is bare or Sv39. A root that does not name this
+        // regime carries no requirement: machine privilege
+        // identity-translates with satp inoperative, and the guest
+        // roots are inoperative outside a virtualized request.
+        if forced {
+            assert!(
+                pure::root_mode_ok(req.vsatp) && pure::root_mode_ok(req.hgatp),
+                "MMU translate_req guest root mode is not bare or Sv39"
+            );
+        } else if pure::d_eff_priv(&req) != 3 {
+            assert!(
+                pure::root_mode_ok(req.satp),
+                "MMU translate_req satp mode is not bare or Sv39"
+            );
+        }
         let vs_active =
             ((req.vsatp.wrapping_shr(60) & 0xF) == 8) || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
         let bare = pure::d_eff_priv(&req) == 3 && req.cur_priv == 3;
@@ -1166,6 +1193,20 @@ impl<
     #[callee(rdy = !self.pending_ireq.valid() && !self.state_i_hold_valid, vis = bypass)]
     pub fn itlb_req(&mut self, req: ITLBReq) {
         let forced = req.v || req.force_virt;
+        // Protocol assert (spec section 4.1), as on the data port:
+        // a machine-mode fetch identity-translates with satp
+        // inoperative; guest roots bind a virtualized request only.
+        if forced {
+            assert!(
+                pure::root_mode_ok(req.vsatp) && pure::root_mode_ok(req.hgatp),
+                "MMU itlb_req guest root mode is not bare or Sv39"
+            );
+        } else if req.cur_priv != 3 {
+            assert!(
+                pure::root_mode_ok(req.satp),
+                "MMU itlb_req satp mode is not bare or Sv39"
+            );
+        }
         let vs_active =
             ((req.vsatp.wrapping_shr(60) & 0xF) == 8) || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
         let translated = (forced && vs_active)
@@ -1355,7 +1396,7 @@ impl<
             let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
             let eff_priv = pure::d_eff_priv(&req);
             let bare = eff_priv == 3 && req.cur_priv == 3;
-            let identity = (forced && !two_stage) || (!forced && (bare || satp_mode != 8));
+            let identity = (forced && !two_stage) || (!forced && (bare || satp_mode == 0));
             let pcode = if two_stage {
                 pure::guest_fault_code(false, req.cmd)
             } else {
@@ -1399,7 +1440,10 @@ impl<
                 if micro_hit {
                     let e = lp.entry;
                     if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
+                        // Fault source is the last-page entry:
+                        // l1_hit is source-accurate (spec 3.2).
                         resp = pure::d_fault(&req, pcode, 0, 0);
+                        resp.l1_hit = true;
                         outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
                     } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
                         need_walk = true;
@@ -1410,6 +1454,7 @@ impl<
                         {
                             resp =
                                 pure::d_fault(&req, pure::access_fault_code(false, req.cmd), 0, 0);
+                            resp.l1_hit = true;
                         } else {
                             resp = TRANSLATE_RESULT_EMPTY;
                             resp.tag = req.tag;
@@ -1449,7 +1494,10 @@ impl<
                         } else {
                             let e = dtlb[base + hit_way];
                             if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
+                                // Fault source is the data TLB
+                                // entry: l1_hit true (spec 3.2).
                                 resp = pure::d_fault(&req, pcode, 0, 0);
+                                resp.l1_hit = true;
                                 outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
                             } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
                                 need_walk = true;
@@ -1464,6 +1512,7 @@ impl<
                                         0,
                                         0,
                                     );
+                                    resp.l1_hit = true;
                                 } else {
                                     resp = TRANSLATE_RESULT_EMPTY;
                                     resp.tag = req.tag;
@@ -1593,7 +1642,7 @@ impl<
                 ITLB_FAULT_INSTR_PAGE_FAULT
             };
             let identity =
-                (forced && !two_stage) || (!forced && (req.cur_priv == 3 || satp_mode != 8));
+                (forced && !two_stage) || (!forced && (req.cur_priv == 3 || satp_mode == 0));
 
             let mut outcome = 0u8;
             let mut resp = ITLB_RESP_EMPTY;
@@ -3130,7 +3179,7 @@ impl<
                     let vs_active = ((req.vsatp.wrapping_shr(60) & 0xF) == 8)
                         || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
                     let bare = pure::d_eff_priv(&req) == 3 && req.cur_priv == 3;
-                    let identity = (forced && !vs_active) || (!forced && (bare || satp_mode != 8));
+                    let identity = (forced && !vs_active) || (!forced && (bare || satp_mode == 0));
                     if identity || d_hold_gen[qi] >= next_fence_gen {
                         d_hold_req[kept] = req;
                         d_hold_gen[kept] = d_hold_gen[qi];
@@ -3148,7 +3197,7 @@ impl<
                 let vs_active = ((req.vsatp.wrapping_shr(60) & 0xF) == 8)
                     || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
                 let identity =
-                    (forced && !vs_active) || (!forced && (req.cur_priv == 3 || satp_mode != 8));
+                    (forced && !vs_active) || (!forced && (req.cur_priv == 3 || satp_mode == 0));
                 if !identity {
                     i_hold_valid = false;
                 }
