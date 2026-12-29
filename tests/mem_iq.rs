@@ -7,7 +7,7 @@ use nova::cl::types::{
     MemUopType, SreShadowEntry, SreThreadShadow, INST_SNAPSHOT_EMPTY, IQ_DISPATCH_BATCH_REQ_EMPTY,
     IQ_DISPATCH_REQ_EMPTY, IQ_ISSUE_REQ_EMPTY, SRE_SQUASHING, SRE_THREAD_SHADOW_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 #[cl_component]
 struct IssueSink {
@@ -42,7 +42,7 @@ impl IssueSink {
 
 #[cl_component]
 struct WakeupSink {
-    #[state(default = [IQWakeupMsg { producer_gid: 0, producer_seqnum: 0, producer_tag: 0, mask: 0 }; 32])]
+    #[state(default = [IQWakeupMsg { producer_gid: 0, producer_seqnum: ProbeVal::new(0), producer_tag: 0, mask: 0 }; 32])]
     pub items: [IQWakeupMsg; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -85,7 +85,7 @@ fn mk_mem_req(
     } else {
         InstCategory::LsuIntLoad
     };
-    inst.seqnum = seqnum;
+    inst.seqnum = ProbeVal::new(seqnum);
     inst.tid = 0;
     inst.rob_idx = seqnum as usize;
     inst.alloc_no = seqnum as i64;

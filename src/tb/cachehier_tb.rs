@@ -674,7 +674,7 @@ impl<
     }
 
     pub fn dcache_release_count(&self) -> u64 {
-        self.cpu.bridge.borrow().state_release_count
+        self.cpu.bridge.borrow().state_release_count.get()
     }
 
     pub fn sim_tick(&mut self) {

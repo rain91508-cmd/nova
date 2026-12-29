@@ -11,7 +11,7 @@ use crate::cl::storage_manager::PeekCursor;
 use crate::cl::types::{
     FTQEntry, FTQHeadEntry, FTQInsertReq, PopHeadReq, TermKind, FTQ_ENTRY_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, Pending, PendingBatch, ProbeState};
 
 #[ratchet::cl_pure]
 pub mod pure {
@@ -66,24 +66,24 @@ pub struct FTQ<const ENTRIES: usize = FTQ_ENTRIES, const NUM_THREADS: usize = MA
     pub sq_flush_seq: [u64; NUM_THREADS],
 
     // ADR-0052 D15 / D16 / F-03 accounting counters.
-    #[state(default = 0)]
-    pub perf_inserts: u64,
-    #[state(default = 0)]
-    pub perf_pops: u64,
-    #[state(default = 0)]
-    pub perf_pops_suppressed: u64,
-    #[state(default = 0)]
-    pub perf_pops_dropped: u64,
-    #[state(default = 0)]
-    pub perf_cleared: u64,
-    #[state(default = 0)]
-    pub perf_inserts_refused: u64,
-    #[state(default = 0)]
-    pub perf_inserts_dropped_control: u64,
-    #[state(default = 0)]
-    pub perf_pop_name_mismatch: u64,
-    #[state(default = 0)]
-    pub perf_term_no_target: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_inserts: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_pops: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_pops_suppressed: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_pops_dropped: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_cleared: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_inserts_refused: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_inserts_dropped_control: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_pop_name_mismatch: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_term_no_target: ProbeState<u64>,
 
     // Pending buffers. `pending_insert` is `vis = bypass` so C-01 `is_full`
     // and `num_free_entries` are pending-inclusive in the same cycle.
@@ -355,7 +355,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
                     self.sq_flush_bits[tid] = flush_bits;
                     self.sq_flush_seq[tid] += 1;
                 }
-                self.perf_cleared += self.count[tid] as u64;
+                probe!(self.perf_cleared += self.count[tid] as u64);
                 // Free the whole per-thread chain.
                 let mut curr = self.head[tid];
                 let mut step = 0;
@@ -384,10 +384,10 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
         if let Some(pop) = self.pending_pop.try_consume() {
             let t = pop.tid;
             if squash_seen[t] || reset_seen[t] {
-                self.perf_pops_suppressed += 1;
+                probe!(self.perf_pops_suppressed += 1);
             } else if let Some(idx) = self.head[t] {
                 if pop.ft_end_pc != 0 && self.entries[idx].end_pc != pop.ft_end_pc {
-                    self.perf_pop_name_mismatch += 1;
+                    probe!(self.perf_pop_name_mismatch += 1);
                 }
                 self.head[t] = self.nxt_ptr[idx];
                 if self.head[t].is_none() {
@@ -398,7 +398,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
                 self.free_count += 1;
                 self.entries[idx] = FTQ_ENTRY_EMPTY;
                 self.count[t] -= 1;
-                self.perf_pops += 1;
+                probe!(self.perf_pops += 1);
 
                 let cursor_on_popped = match self.peek_cursor[t] {
                     PeekCursor::At { idx: cur } => cur == idx,
@@ -412,7 +412,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
                     pop_reseat[t] = true;
                 }
             } else {
-                self.perf_pops_dropped += 1;
+                probe!(self.perf_pops_dropped += 1);
             }
         }
 
@@ -425,7 +425,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
                     self.free_count -= 1;
                     self.nxt_ptr[idx] = None;
                     if req.term_kind == TermKind::Taken && !req.pred_target_valid {
-                        self.perf_term_no_target += 1;
+                        probe!(self.perf_term_no_target += 1);
                     }
                     self.entries[idx] = FTQEntry {
                         tid: req.tid,
@@ -450,12 +450,12 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize> FTQ<ENTRIES, NUM_THREADS> {
                         self.peek_cursor[t] = PeekCursor::At { idx };
                     }
                     self.count[t] += 1;
-                    self.perf_inserts += 1;
+                    probe!(self.perf_inserts += 1);
                 } else {
-                    self.perf_inserts_refused += 1;
+                    probe!(self.perf_inserts_refused += 1);
                 }
             } else {
-                self.perf_inserts_dropped_control += 1;
+                probe!(self.perf_inserts_dropped_control += 1);
             }
         }
 

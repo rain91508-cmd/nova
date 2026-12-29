@@ -4,6 +4,7 @@
 //! 2-phase ROB walk + Commit FIP write, seed invariance, reset, and FST trace.
 
 use nova::cl::free_list::FreeList;
+use ratchet::ProbeVal;
 use nova::cl::params::{
     ALLOC_WIDTH, MAX_WIDTH, NUM_RENAMEABLE_CLASSES,
     SQUASH_WIDTH,
@@ -91,7 +92,7 @@ impl FipSink {
 
 fn mk_dr_alu(seq: u64, pc: u64, rd: usize, rs1: usize) -> DynInstDecodeRename {
     let mut d = DYN_INST_DR_EMPTY;
-    d.seqnum = seq;
+    d.seqnum = ProbeVal::new(seq);
     d.tid = 0;
     d.pc = pc;
     d.inst_size = 4;
@@ -111,7 +112,7 @@ fn mk_dr_alu(seq: u64, pc: u64, rd: usize, rs1: usize) -> DynInstDecodeRename {
 
 fn mk_dr_branch(seq: u64, pc: u64, rs1: usize) -> DynInstDecodeRename {
     let mut d = DYN_INST_DR_EMPTY;
-    d.seqnum = seq;
+    d.seqnum = ProbeVal::new(seq);
     d.tid = 0;
     d.pc = pc;
     d.inst_size = 4;
@@ -235,7 +236,7 @@ fn test_rename_intra_bundle_raw_sb_unset_and_c5_branch_ckpt_stop() {
     h.sim.tick();
     assert_eq!(h.iew.borrow().len, 2);
     assert_eq!(h.iew.borrow().items[1].size, 1);
-    assert_eq!(h.iew.borrow().items[1].insts[0].seqnum, 3);
+    assert_eq!(h.iew.borrow().items[1].insts[0].seqnum.probe_value(), 3);
     assert_eq!(h.iew.borrow().items[1].insts[0].rob_idx, 2);
     assert_eq!(h.rob.borrow().state_count[0], 3);
 }
@@ -250,7 +251,7 @@ fn test_trap_squash_2phase_walk_fip_write_and_fst_trace() {
     let mut breq = RenameBackwardCtrl::<1>::default();
     breq.rename_squash[0] = true;
     breq.trap_squash[0] = true;
-    breq.squash_seqnum[0] = 5;
+    breq.squash_seqnum[0] = ProbeVal::new(5);
     h.sim.tick_with(|| bc.call(breq));
     h.sim.tick();
     assert_eq!(h.ren.borrow().state_status[0], RENAME_SQUASHING);
@@ -259,7 +260,7 @@ fn test_trap_squash_2phase_walk_fip_write_and_fst_trace() {
     // 2. Deliver 2-phase ROB squash walk (1 Phase-3 squashed beat with allocated_new=true -> FIP write!).
     let mut wresp = RenameROBSquashWalkResp::<SQUASH_WIDTH>::default();
     wresp.valid[0] = true;
-    wresp.seqnum[0] = 6;
+    wresp.seqnum[0] = ProbeVal::new(6);
     wresp.num_dests[0] = 1;
     wresp.phase[0] = 1; // Phase 3 (free)
     wresp.allocated_new[0][0] = true;

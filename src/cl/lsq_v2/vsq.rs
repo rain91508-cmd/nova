@@ -10,7 +10,8 @@ use crate::cl::lsq_v2::config::{
 };
 use crate::cl::lsq_v2::types;
 use crate::cl::types::{FaultInfo, FAULT_NONE};
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
+use ratchet::{
+    cl_component, cl_impl, probe, Caller, ClTrace, Next, Pending, PendingBatch, ProbeState, ProbeVal};
 
 pub const VSQ_LINK_NONE: u32 = u32::MAX;
 pub const VSQ_EXEC_MAX: usize = 5;
@@ -151,10 +152,10 @@ pub struct VsqEnqAllocResp {
     pub positions: [u64; STORE_INSERT_PORTS],
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct VsqRetireWalkReq {
     pub tid: usize,
-    pub youngest_seqnum: u64,
+    pub youngest_seqnum: ProbeVal<u64>,
     /// Advisory assertion watermark (`-1` is a hard raise per VSQ §1.1).
     pub retire_pos: i64,
     /// Retiring head ROB indices for this cycle (at most commit width).
@@ -305,6 +306,18 @@ pub struct VsqAgeQuery {
 pub mod pure {
     use crate::cl::lsq_v2::config::VLEN;
 
+    /// Whole-array stateful-probe update helpers (probe! targets are
+    /// whole fields; per-thread element updates fold through here).
+    pub fn arr_inc_u64<const NT: usize>(mut a: [u64; NT], i: usize) -> [u64; NT] {
+        a[i] = a[i].wrapping_add(1);
+        a
+    }
+
+    pub fn arr_set_usize<const NT: usize>(mut a: [usize; NT], i: usize, v: usize) -> [usize; NT] {
+        a[i] = v;
+        a
+    }
+
     /// Compute store trap `vstart = chunk_idx * (VLEN / sew)` (VSQ §3.2 #3).
     pub fn store_trap_vstart(chunk_idx: u8, sew: u8) -> u16 {
         assert!(
@@ -332,14 +345,14 @@ pub struct VirtualStoreQueueCL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     pub last_resp_frontier: [u64; NT],
 
     // Observability counters (VSQ §3.4).
-    #[state(default = [0; NT])]
-    pub retire_per_cycle: [usize; NT],
-    #[state(default = [0; NT])]
-    pub dealloc_per_cycle: [usize; NT],
-    #[state(default = [0; NT])]
-    pub cancel_count_total: [u64; NT],
-    #[state(default = [0; NT])]
-    pub retire_hold_check_pending: [u64; NT],
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub retire_per_cycle: ProbeState<[usize; NT]>,
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub dealloc_per_cycle: ProbeState<[usize; NT]>,
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub cancel_count_total: ProbeState<[u64; NT]>,
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub retire_hold_check_pending: ProbeState<[u64; NT]>,
 
     // Staged outbound notifications committed in #[commit] and fired in #[once].
     #[state(default = VSQ_SET_CAN_WB_EMPTY)]
@@ -667,12 +680,8 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         let pt = self.pt();
         let w = self.vsq_id_w();
 
-        let mut t = 0;
-        while t < NT {
-            self.retire_per_cycle[t] = 0;
-            self.dealloc_per_cycle[t] = 0;
-            t += 1;
-        }
+        probe!(self.retire_per_cycle = [0; NT]);
+        probe!(self.dealloc_per_cycle = [0; NT]);
 
         // Apply per-entry side updates arriving this cycle before walk/dealloc.
         if let Some(ex) = self.pending_exec.try_consume() {
@@ -775,7 +784,10 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     );
                     if self.entries[idx].allocated && !self.entries[idx].marked {
                         self.entries[idx].marked = true;
-                        self.cancel_count_total[tid] += 1;
+                        probe!(
+                            self.cancel_count_total =
+                                pure::arr_inc_u64(self.cancel_count_total, tid)
+                        );
                     }
                     p += 1;
                 }
@@ -878,7 +890,10 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     }
                     let ready_ok = e.zero_participation || (p < rw.retire_ready_pos);
                     if !ready_ok {
-                        self.retire_hold_check_pending[tid] += 1;
+                        probe!(
+                            self.retire_hold_check_pending =
+                                pure::arr_inc_u64(self.retire_hold_check_pending, tid)
+                        );
                         break;
                     }
                     self.entries[idx].retired = true;
@@ -894,7 +909,10 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     retired_cnt += 1;
                 }
             }
-            self.retire_per_cycle[tid] = retired_cnt;
+            probe!(
+                self.retire_per_cycle =
+                    pure::arr_set_usize(self.retire_per_cycle, tid, retired_cnt)
+            );
         }
 
         if can_wb_batch.len > 0 {
@@ -946,7 +964,10 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 self.dealloc_ptr[tid_d] <= self.retire_ptr[tid_d],
                 "VSQ invariant violated: dealloc_ptr > retire_ptr"
             );
-            self.dealloc_per_cycle[tid_d] = dealloc_cnt;
+            probe!(
+                self.dealloc_per_cycle =
+                    pure::arr_set_usize(self.dealloc_per_cycle, tid_d, dealloc_cnt)
+            );
             tid_d += 1;
         }
         if free_notify.len > 0 {

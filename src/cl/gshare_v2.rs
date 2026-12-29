@@ -21,7 +21,7 @@ use crate::cl::types::{
     CPredWindowReq, CPredWindowResp,
     CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, TageCheckpoint,
 };
-use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct GshareAllocOp {
@@ -39,6 +39,52 @@ struct GshareCkptWriteOp {
 #[ratchet::cl_pure]
 pub mod pure {
     use super::SLOT_FOLD_MASK;
+
+    /// Fold a cycle-local census delta into the accumulated census
+    /// (stateful-probe update RHS; `fill_burst_peak` is a max, not a sum).
+    pub fn census_merged(
+        cur: super::CPredPerfCensus,
+        d: super::CPredPerfCensus,
+    ) -> super::CPredPerfCensus {
+        let mut out = cur;
+        out.port_reads = out.port_reads.wrapping_add(d.port_reads);
+        out.port_rmw_reads = out.port_rmw_reads.wrapping_add(d.port_rmw_reads);
+        out.port_read_accesses = out.port_read_accesses.wrapping_add(d.port_read_accesses);
+        out.port_read_collisions = out.port_read_collisions.wrapping_add(d.port_read_collisions);
+        out.port_write_collisions = out.port_write_collisions.wrapping_add(d.port_write_collisions);
+        out.port_writes = out.port_writes.wrapping_add(d.port_writes);
+        out.port_writes_landed = out.port_writes_landed.wrapping_add(d.port_writes_landed);
+        out.port_rw_conflicts = out.port_rw_conflicts.wrapping_add(d.port_rw_conflicts);
+        out.port_train_defers = out.port_train_defers.wrapping_add(d.port_train_defers);
+        out.port_ops = out.port_ops.wrapping_add(d.port_ops);
+        out.bypass_hits = out.bypass_hits.wrapping_add(d.bypass_hits);
+        out.cpred_fills = out.cpred_fills.wrapping_add(d.cpred_fills);
+        let mut i = 0;
+        while i < super::CPRED_MAX_BANKS {
+            out.bank_reads[i] = out.bank_reads[i].wrapping_add(d.bank_reads[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < super::CPRED_MAX_BANKS {
+            out.bank_writes[i] = out.bank_writes[i].wrapping_add(d.bank_writes[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < super::CPRED_MAX_BANKS {
+            out.bank_writes_landed[i] =
+                out.bank_writes_landed[i].wrapping_add(d.bank_writes_landed[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < super::CPRED_MAX_BANKS {
+            out.bank_installs[i] = out.bank_installs[i].wrapping_add(d.bank_installs[i]);
+            i += 1;
+        }
+        if d.fill_burst_peak > out.fill_burst_peak {
+            out.fill_burst_peak = d.fill_burst_peak;
+        }
+        out
+    }
 
     pub fn sat_in_dir(counter: u8, taken: bool) -> bool {
         if taken {
@@ -142,9 +188,9 @@ pub struct GshareV2CL<
     #[state(default = [[TRAIN_BUF_EMPTY; TRAIN_BUF_DEPTH]; NUM_BANKS])]
     pub train_buf: [[TrainBufEntry; TRAIN_BUF_DEPTH]; NUM_BANKS],
 
-    // ADR-0050 D2/R10 census.
-    #[state(default = CPRED_PERF_ZERO)]
-    pub perf: CPredPerfCensus,
+    // ADR-0050 D2/R10 census (stateful probe; TB reads borrow().perf.get()).
+    #[probe(state, layer = "perf", default = CPRED_PERF_ZERO)]
+    pub perf: ProbeState<CPredPerfCensus>,
 
     // Pending queues.
     #[pending]
@@ -482,11 +528,6 @@ impl<
         self.ckpt_count[tid]
     }
 
-    #[callee]
-    pub fn get_perf(&self) -> CPredPerfCensus {
-        self.perf
-    }
-
     #[commit]
     pub fn commit(&mut self) {
         if self.boot {
@@ -604,6 +645,8 @@ impl<
             bank_installs[b] += 1;
         }
 
+        let mut perf_delta = CPRED_PERF_ZERO;
+
         // 4. Fold predict reads + bypass hits per bank.
         let mut pdrd = [0u64; NUM_BANKS];
         for b in self.pending_batch_reads.drain() {
@@ -613,10 +656,10 @@ impl<
             pdrd[b] += 1;
         }
         for _ in self.pending_batch_bypass_hits.drain() {
-            self.perf.bypass_hits += 1;
+            perf_delta.bypass_hits += 1;
         }
         for _ in self.pending_cell_bypass_hits.drain() {
-            self.perf.bypass_hits += 1;
+            perf_delta.bypass_hits += 1;
         }
 
         // 5. Gather incoming trains and resolve H0 index from checkpoint SRAM.
@@ -659,27 +702,27 @@ impl<
                 served = if ops >= 2 { 2 } else { ops };
                 over = if ops > 2 { ops - 2 } else { 0 };
             }
-            self.perf.port_reads += rd;
-            self.perf.port_rmw_reads += rmw[b];
-            self.perf.port_read_accesses += served;
-            self.perf.port_read_collisions += over;
+            perf_delta.port_reads += rd;
+            perf_delta.port_rmw_reads += rmw[b];
+            perf_delta.port_read_accesses += served;
+            perf_delta.port_read_collisions += over;
             if w > 1 {
-                self.perf.port_write_collisions += w - 1;
+                perf_delta.port_write_collisions += w - 1;
             }
             if pdrd[b] > 0 && w > 0 {
-                self.perf.port_rw_conflicts += 1;
+                perf_delta.port_rw_conflicts += 1;
             }
             if w > 0 && WRITE_SHARES_PORT && ops > 1 {
-                self.perf.port_train_defers += ops - 1;
+                perf_delta.port_train_defers += ops - 1;
             }
-            self.perf.port_writes += w;
-            self.perf.port_ops += ops;
-            self.perf.bank_reads[b] += rd;
-            self.perf.bank_writes[b] += w;
-            self.perf.bank_installs[b] += bank_installs[b];
-            self.perf.cpred_fills += bank_installs[b];
-            if bank_installs[b] > self.perf.fill_burst_peak {
-                self.perf.fill_burst_peak = bank_installs[b];
+            perf_delta.port_writes += w;
+            perf_delta.port_ops += ops;
+            perf_delta.bank_reads[b] += rd;
+            perf_delta.bank_writes[b] += w;
+            perf_delta.bank_installs[b] += bank_installs[b];
+            perf_delta.cpred_fills += bank_installs[b];
+            if bank_installs[b] > perf_delta.fill_burst_peak {
+                perf_delta.fill_burst_peak = bank_installs[b];
             }
 
             let blocked_by_port = bank_has_fill[b] || (WRITE_SHARES_PORT && pdrd[b] > 0);
@@ -735,10 +778,12 @@ impl<
 
         let mut b2 = 0;
         while b2 < NUM_BANKS {
-            self.perf.port_writes_landed += bank_landed[b2];
-            self.perf.bank_writes_landed[b2] += bank_landed[b2];
+            perf_delta.port_writes_landed += bank_landed[b2];
+            perf_delta.bank_writes_landed[b2] += bank_landed[b2];
             b2 += 1;
         }
+
+        probe!(self.perf = pure::census_merged(self.perf, perf_delta));
 
         let mut wi = 0;
         while wi < NUM_COUNTERS {

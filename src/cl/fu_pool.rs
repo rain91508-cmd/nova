@@ -43,7 +43,7 @@ use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 pub const MAX_FAST_PATH_COMPLETES: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct FUPipelineSlot {
     pub bundle: FUCompleteBundle<MAX_DEST_REGS>,
     pub uop_type: MemUopType,

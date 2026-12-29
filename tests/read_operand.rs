@@ -2,6 +2,7 @@
 //! ReadOperandMemCL, converted from `o3-block-tests/ReadOperand*`.
 
 use nova::cl::csr_file::MISCREG_PRV_KEY;
+use ratchet::ProbeVal;
 use nova::cl::params::MAX_DEST_REGS;
 use nova::cl::read_operand::{ReadOperandIntCL, ReadOperandMemCL, ReadOperandVectorCL};
 use nova::cl::types::{
@@ -402,7 +403,7 @@ fn test_int_ro_bypass_fflags_csr_wbinfo_direct_complete_and_squash() {
     // 1. Int ALU with src0 from RF, src1 from bypass, plus ADR-0033 cluster/iq_local_id.
     let mut inst = INST_SNAPSHOT_EMPTY;
     inst.category = InstCategory::IntAluRr;
-    inst.seqnum = 42;
+    inst.seqnum = ProbeVal::new(42);
     inst.tid = 0;
     inst.alloc_no = 5;
     inst.num_src_regs = 2;
@@ -496,7 +497,7 @@ fn test_int_ro_bypass_fflags_csr_wbinfo_direct_complete_and_squash() {
 
     // 4. direct_complete short-circuit (NoNeedFU) + completion_done(cluster_id, iq_local_id).
     let mut d_inst = INST_SNAPSHOT_EMPTY;
-    d_inst.seqnum = 99;
+    d_inst.seqnum = ProbeVal::new(99);
     d_inst.cluster_id = 3;
     d_inst.iq_local_id = 7;
     d_inst.fault = 12;

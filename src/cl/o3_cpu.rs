@@ -32,7 +32,9 @@ use crate::cl::types::{
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_RESP_EMPTY,
     PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Pending, PendingBatch, Sim};
+use ratchet::{
+    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Pending, PendingBatch, ProbeState, Sim,
+};
 
 pub const BRIDGE_Q: usize = 16;
 
@@ -194,14 +196,14 @@ pub struct O3CpuBridgeCL {
     #[state(default = 0)]
     st_release_count: usize,
 
-    #[state(default = 0)]
-    pub state_flush_acks: u64,
-    #[state(default = 0)]
-    pub state_wb_faults: u64,
-    #[state(default = 0)]
-    pub state_release_count: u64,
-    #[state(default = 0)]
-    pub state_ctrl_acks: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_flush_acks: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_wb_faults: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_release_count: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_ctrl_acks: ProbeState<u64>,
 
     // Pop counts staged by `up_forward` and applied in `commit`.
     #[pending]
@@ -595,7 +597,7 @@ impl O3CpuBridgeCL {
         }
 
         for _ in self.q_flush_ack.drain() {
-            self.state_flush_acks = self.state_flush_acks.wrapping_add(1);
+            probe!(self.state_flush_acks += 1);
         }
         for _ in self.q_va_probe.drain() {}
 
@@ -604,7 +606,7 @@ impl O3CpuBridgeCL {
             self.st_release_count = self.st_release_count.wrapping_sub(pops.release);
         }
         for ev in self.q_release.drain() {
-            self.state_release_count = self.state_release_count.wrapping_add(1);
+            probe!(self.state_release_count += 1);
             if self.st_release_count < BRIDGE_Q {
                 let tail = self.st_release_head.wrapping_add(self.st_release_count) % BRIDGE_Q;
                 self.st_release[tail] = ev;
@@ -612,10 +614,10 @@ impl O3CpuBridgeCL {
             }
         }
         for _ in self.q_ctrl_ack.drain() {
-            self.state_ctrl_acks = self.state_ctrl_acks.wrapping_add(1);
+            probe!(self.state_ctrl_acks += 1);
         }
         for _ in self.q_wb_fault.drain() {
-            self.state_wb_faults = self.state_wb_faults.wrapping_add(1);
+            probe!(self.state_wb_faults += 1);
         }
     }
 }

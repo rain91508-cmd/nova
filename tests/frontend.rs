@@ -162,7 +162,7 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     assert_eq!(fe.ipred.borrow().target_cache[0].len(), 4);
     assert_eq!(fe.ipred.borrow().ckpt_data.len(), 64);
 
-    let windows = fe.bac.borrow().state_perf_fts_inserted;
+    let windows = fe.bac.borrow().state_perf_fts_inserted.get();
     let counters = fe.l1_cpred.perf();
     assert!(windows > 0);
     assert_eq!(counters.port_reads, 16 * windows);
@@ -191,7 +191,7 @@ fn test_frontend_v2_end_to_end_fetch_decode_and_jal_resteer() {
     assert_eq!(batch.insts[1].pc, 0x1004);
     assert!(batch.insts[1].pred_taken);
     assert_eq!(batch.insts[1].pred_pc, 0x1104);
-    assert!(fe.bac.borrow().state_perf_squashes >= 1);
+    assert!(fe.bac.borrow().state_perf_squashes.get() >= 1);
     assert!(fe.bac.borrow().state_bac_pc[0] >= 0x1104);
 
     // Reset + FST trace smoke.

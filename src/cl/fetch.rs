@@ -28,7 +28,9 @@ use crate::cl::types::{
     FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
     ICACHE_FLUSH_REQ_EMPTY, VM_CONTEXT_M_BARE,
 };
-use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending, PendingBatch};
+use ratchet::{
+    cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, Probe, ProbeState, ProbeVal,
+};
 
 pub const FETCH_STATUS_RUNNING: u8 = 0;
 pub const FETCH_STATUS_IDLE: u8 = 1;
@@ -101,9 +103,9 @@ struct ResteerOperands {
     cause_slot: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize> {
-    seq_num_counter: u64,
+    seq_num_counter: ProbeVal<u64>,
     rr_ptr: usize,
     held_drain_len: usize,
     status: [u8; NT],
@@ -463,8 +465,8 @@ pub struct FetchCL<
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
 > {
     // Global state.
-    #[state(default = 1)]
-    pub state_seq_num_counter: u64,
+    #[state(default = ProbeVal::new(1))]
+    pub state_seq_num_counter: ProbeVal<u64>,
     #[state(default = 0)]
     pub state_rr_ptr: usize,
     #[state(default = 0)]
@@ -517,14 +519,14 @@ pub struct FetchCL<
     pub state_held_flush: ICacheFlushReq,
 
     // ADR-0052 D15 / D9.4 perf counters.
-    #[state(default = 0)]
-    pub state_perf_pdb_allocs: u64,
-    #[state(default = 0)]
-    pub state_perf_ab_fills: u64,
-    #[state(default = 0)]
-    pub state_perf_straddle_emitted: u64,
-    #[state(default = 0)]
-    pub state_perf_fault_seal_cycles: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_pdb_allocs: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_ab_fills: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_straddle_emitted: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_fault_seal_cycles: ProbeState<u64>,
 
     // Layer-1 pending inputs.
     #[pending(vis = bypass)]
@@ -657,10 +659,10 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         let mut held_ic = self.state_held_icache_req;
         let mut held_fl_valid = self.state_held_flush_valid;
         let mut held_fl = self.state_held_flush;
-        let mut perf_allocs = self.state_perf_pdb_allocs;
-        let mut perf_fills = self.state_perf_ab_fills;
-        let mut perf_straddles = self.state_perf_straddle_emitted;
-        let mut perf_fault_seal_cycles = self.state_perf_fault_seal_cycles;
+        let mut perf_allocs = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_fills = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_straddles = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_fault_seal_cycles = 0u64; // probe delta (commit folds via probe!)
 
         let mut squashed_tid = [false; NT];
         let mut resteered_tid = [false; NT];
@@ -1253,10 +1255,10 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             self.state_held_icache_req = d.held_icache_req;
             self.state_held_flush_valid = d.held_flush_valid;
             self.state_held_flush = d.held_flush;
-            self.state_perf_pdb_allocs = d.perf_pdb_allocs;
-            self.state_perf_ab_fills = d.perf_ab_fills;
-            self.state_perf_straddle_emitted = d.perf_straddle_emitted;
-            self.state_perf_fault_seal_cycles = d.perf_fault_seal_cycles;
+            probe!(self.state_perf_pdb_allocs += d.perf_pdb_allocs);
+            probe!(self.state_perf_ab_fills += d.perf_ab_fills);
+            probe!(self.state_perf_straddle_emitted += d.perf_straddle_emitted);
+            probe!(self.state_perf_fault_seal_cycles += d.perf_fault_seal_cycles);
         }
     }
 }

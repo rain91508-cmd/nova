@@ -8,7 +8,23 @@
 
 use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, VLOAD_PORTS};
 use crate::cl::lsq_v2::types;
-use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal};
+
+#[ratchet::cl_pure]
+pub mod pure {
+    /// Whole-array stateful-probe update helpers (probe! targets are
+    /// whole fields; per-thread element updates fold through here).
+    pub fn arr_inc_u64<const NT: usize>(mut a: [u64; NT], i: usize) -> [u64; NT] {
+        a[i] = a[i].wrapping_add(1);
+        a
+    }
+
+    pub fn arr_set_usize<const NT: usize>(mut a: [usize; NT], i: usize, v: usize) -> [usize; NT] {
+        a[i] = v;
+        a
+    }
+}
+
 
 pub const VLQ_MARK_MAX: usize = LOAD_PORTS + VLOAD_PORTS; // 4
 pub const VLQ_FS_IDX_INVALID: u32 = u32::MAX;
@@ -120,10 +136,10 @@ pub struct VlqCancelAfterReq {
     pub include_inst: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct VlqRetirePosReq {
     pub tid: usize,
-    pub youngest_seqnum: u64,
+    pub youngest_seqnum: ProbeVal<u64>,
     pub retire_pos: i64,
 }
 
@@ -159,14 +175,14 @@ pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
     boot: bool,
 
     // Observability counters (VLQ §3.6).
-    #[state(default = [0; NT])]
-    pub deq_per_cycle: [usize; NT],
-    #[state(default = [0; NT])]
-    pub enq_per_cycle: [usize; NT],
-    #[state(default = [0; NT])]
-    pub cancel_count_total: [u64; NT],
-    #[state(default = [0; NT])]
-    pub cancel_dropped_marks: [u64; NT],
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub deq_per_cycle: ProbeState<[usize; NT]>,
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub enq_per_cycle: ProbeState<[usize; NT]>,
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub cancel_count_total: ProbeState<[u64; NT]>,
+    #[probe(state, layer = "perf", default = [0; NT])]
+    pub cancel_dropped_marks: ProbeState<[u64; NT]>,
 
     #[pending]
     pending_enq: Pending<VlqEnqAllocReq>,
@@ -397,12 +413,8 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
             self.boot = false;
         }
 
-        let mut t = 0;
-        while t < NT {
-            self.deq_per_cycle[t] = 0;
-            self.enq_per_cycle[t] = 0;
-            t += 1;
-        }
+        probe!(self.deq_per_cycle = [0; NT]);
+        probe!(self.enq_per_cycle = [0; NT]);
 
         // Step 1: Apply pending_cancel_after (logical death mark; forward-only).
         let mut cancel_active = [false; NT];
@@ -425,7 +437,10 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                     let idx = tid * pt + ((p as usize) % pt);
                     if self.entries[idx].allocated {
                         self.entries[idx].allocated = false;
-                        self.cancel_count_total[tid] += 1;
+                        probe!(
+                            self.cancel_count_total =
+                                pure::arr_inc_u64(self.cancel_count_total, tid)
+                        );
                     }
                     p += 1;
                 }
@@ -455,7 +470,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                 self.deq_ptr[tid] += 1;
                 freed += 1;
             }
-            self.deq_per_cycle[tid] = freed;
+            probe!(self.deq_per_cycle = pure::arr_set_usize(self.deq_per_cycle, tid, freed));
             tid += 1;
         }
 
@@ -504,7 +519,10 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                     && item.pos >= cancel_start[tid]
                     && item.pos < cancel_end[tid];
                 if in_fresh_cancel {
-                    self.cancel_dropped_marks[tid] += 1;
+                    probe!(
+                        self.cancel_dropped_marks =
+                            pure::arr_inc_u64(self.cancel_dropped_marks, tid)
+                    );
                 } else {
                     assert!(
                         item.pos >= self.deq_ptr[tid] && item.pos < self.enq_ptr[tid],
@@ -590,7 +608,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                 self.enq_ptr[tid] += 1;
                 i += 1;
             }
-            self.enq_per_cycle[tid] = enq.len;
+            probe!(self.enq_per_cycle = pure::arr_set_usize(self.enq_per_cycle, tid, enq.len));
         }
 
         // Step 6: Update registered pre-scan free count for next cycle's admission.

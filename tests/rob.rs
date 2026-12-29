@@ -14,14 +14,14 @@ use nova::cl::types::{
     RenameROBSquashWalkResp, SreThreadShadow, WBToROBUpdate, REG_CLASS_INT,
     ROB_INSERT_INST_EMPTY, SRE_ACTIVE, SRE_IDLE, SRE_SQUASHING, TRAP_UPDATE_EMPTY,
 };
-use ratchet::{bind, Caller, CompHandle, Sim};
+use ratchet::{bind, Caller, CompHandle, Sim, ProbeVal};
 
 // Small 16-entry ROB, 1 thread, insert=4, commit=4, squash=4, ckpts=8.
 type DUT = ROBCL<16, 1, 4, 4, 4, 8>;
 
 fn mk_inst(seqnum: u64, dest_arch: usize, dest_phys: usize) -> ROBInsertInst {
     let mut inst = ROB_INSERT_INST_EMPTY;
-    inst.seqnum = seqnum;
+    inst.seqnum = ProbeVal::new(seqnum);
     inst.tid = 0;
     inst.pc = 0x1000 + seqnum * 4;
     inst.num_dests = 1;
@@ -150,20 +150,20 @@ fn test_insert_wb_mechanism2_oldest_fault_peek_and_retire() {
     h.sim.tick_with(|| {
         presp = pk.call(ROBFindReq {
             tid: 0,
-            seqnum: 2,
+            seqnum: ProbeVal::new(2),
             rob_idx: 1,
             rob_gen: 0,
         })
     });
     assert!(presp.found);
-    assert_eq!(presp.inst.seqnum, 2);
+    assert_eq!(presp.inst.seqnum.probe_value(), 2);
 
     // Out-of-order WB: younger fault (seqnum 3, rob_idx 2) arrives first,
     // then older fault (seqnum 2, rob_idx 1) overrides Mechanism-2 fault slot,
     // while seqnum 1 (rob_idx 0) completes benignly.
     let mut wreq = WBToROBUpdate::<MAX_WIDTH, MAX_DEST_REGS>::default();
     wreq.valid[0] = true;
-    wreq.seqnum[0] = 3;
+    wreq.seqnum[0] = ProbeVal::new(3);
     wreq.rob_idx[0] = 2;
     wreq.set_completed[0] = true;
     wreq.fault[0] = FaultInfo {
@@ -174,7 +174,7 @@ fn test_insert_wb_mechanism2_oldest_fault_peek_and_retire() {
         fault_inst: 0,
     };
     wreq.valid[1] = true;
-    wreq.seqnum[1] = 2;
+    wreq.seqnum[1] = ProbeVal::new(2);
     wreq.rob_idx[1] = 1;
     wreq.set_completed[1] = true;
     wreq.fault[1] = FaultInfo {
@@ -191,7 +191,7 @@ fn test_insert_wb_mechanism2_oldest_fault_peek_and_retire() {
     tu.values[TRAP_IDX_MSTATUS] = 0x1800;
     wreq.trap_updates[1] = Some(tu);
     wreq.valid[2] = true;
-    wreq.seqnum[2] = 1;
+    wreq.seqnum[2] = ProbeVal::new(1);
     wreq.rob_idx[2] = 0;
     wreq.set_completed[2] = true;
 
@@ -201,7 +201,7 @@ fn test_insert_wb_mechanism2_oldest_fault_peek_and_retire() {
     let mut hresp = ROBReadHeadResp::<4, 1>::default();
     h.sim.tick_with(|| hresp = rh.call(ROBReadHeadReq { tid: 0 }));
     assert!(hresp.head_valid && hresp.head_ready);
-    assert_eq!(hresp.head_inst.seqnum, 1);
+    assert_eq!(hresp.head_inst.seqnum.probe_value(), 1);
     assert!(!hresp.head_inst.fault.fault_valid);
 
     // Retire seqnum 1 -> head becomes seqnum 2, which sees Mechanism-2 fault (code 5) + trap_updates!
@@ -216,7 +216,7 @@ fn test_insert_wb_mechanism2_oldest_fault_peek_and_retire() {
     assert_eq!(rresp.count_actual, 1);
 
     h.sim.tick_with(|| hresp = rh.call(ROBReadHeadReq { tid: 0 }));
-    assert_eq!(hresp.head_inst.seqnum, 2);
+    assert_eq!(hresp.head_inst.seqnum.probe_value(), 2);
     assert!(hresp.head_inst.fault.fault_valid);
     assert_eq!(hresp.head_inst.fault.fault_code, 5);
     assert_eq!(hresp.head_inst.trap_prv, Some(3));
@@ -251,7 +251,7 @@ fn test_squash_2phase_walk_reclaimed_gate_and_sre_drain() {
     h.sim.tick_with(|| {
         let _ = sq.call(ROBSquashReq {
             tid: 0,
-            seqnum: 2,
+            seqnum: ProbeVal::new(2),
             bc_thread_exiting: false,
             rob_idx: Some(1),
             boundary_prev: false,
@@ -274,16 +274,16 @@ fn test_squash_2phase_walk_reclaimed_gate_and_sre_drain() {
         wresp = wk.call(RenameROBSquashWalkReq {
             walk_req: true,
             tid: 0,
-            start_seqnum: 2,
+            start_seqnum: ProbeVal::new(2),
             start_rob_idx: Some(1),
             boundary_prev: false,
-            ckpt_seqnum: 0,
+            ckpt_seqnum: ProbeVal::new(0),
             cmt_fip_full: false,
         });
     });
     assert!(wresp.replay_walk_done && wresp.free_walk_done);
     assert_eq!(wresp.phase, [0, 0, 1, 1]);
-    assert_eq!(wresp.seqnum, [1, 2, 4, 3]);
+    assert_eq!(wresp.seqnum.map(|v| v.probe_value()), [1, 2, 4, 3]);
 
     // Retire survivors (seqnum 1, 2), then squashed_only drain (seqnum 3, 4 now reclaimed!) -> SRE 0 recycles to IDLE!
     let mut r1 = ROBRetireResp::default();

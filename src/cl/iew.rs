@@ -48,7 +48,7 @@ use crate::cl::types::{
     IEW_CMT_LSQ_SQ_EMPTY, LSQ_EXEC_RESP_EMPTY,
 };
 use crate::cl::write_back::{WbSquashReq, WriteBack};
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, PendingBatch, Sim, ProbeVal};
 
 #[ratchet::cl_pure]
 pub mod pure {
@@ -233,7 +233,7 @@ impl<const NT: usize> IEWBridgeCL<NT> {
                     self.sq_wb.call(WbSquashReq {
                         tid: sq.tid,
                         seqnum: sq.seqnum,
-                        max_seqnum: !0u64,
+                        max_seqnum: ProbeVal::new(!0u64),
                         boundary_pos: if sq.boundary_pos >= 0 {
                             Some(sq.boundary_pos as u64)
                         } else {

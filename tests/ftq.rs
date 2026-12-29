@@ -201,8 +201,8 @@ fn test_pending_pop_makes_room_only_after_commit() {
     dut.tick();
     let b = dut.handle.borrow();
     assert_eq!(b.count[0], 8);
-    assert_eq!(b.perf_inserts, 9);
-    assert_eq!(b.perf_inserts_refused, 0);
+    assert_eq!(b.perf_inserts.get(), 9);
+    assert_eq!(b.perf_inserts_refused.get(), 0);
 }
 
 #[test]
@@ -214,9 +214,9 @@ fn test_control_drop_counted_separately_from_capacity_refusal() {
     });
     dut.tick();
     let b = dut.handle.borrow();
-    assert_eq!(b.perf_inserts_dropped_control, 1);
-    assert_eq!(b.perf_inserts_refused, 0);
-    assert_eq!(b.perf_inserts, 0);
+    assert_eq!(b.perf_inserts_dropped_control.get(), 1);
+    assert_eq!(b.perf_inserts_refused.get(), 0);
+    assert_eq!(b.perf_inserts.get(), 0);
     assert_eq!(b.count[0], 0);
 }
 
@@ -287,7 +287,7 @@ fn test_all_not_taken_edge_ft_and_term_no_target_witness() {
         assert_eq!(h.term_kind, TermKind::NoTerminal);
         assert_eq!(h.term_slot, Some(15));
     });
-    assert_eq!(dut.handle.borrow().perf_term_no_target, 0);
+    assert_eq!(dut.handle.borrow().perf_term_no_target.get(), 0);
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn test_same_cycle_pop_and_insert_and_pairing_residual() {
         assert_eq!(io.size.call(0), 1);
     });
     let b = dut.handle.borrow();
-    let residual = b.perf_inserts as i64 - b.perf_pops as i64 - b.perf_cleared as i64 - b.count[0] as i64;
+    let residual = b.perf_inserts.get() as i64 - b.perf_pops.get() as i64 - b.perf_cleared.get() as i64 - b.count[0] as i64;
     assert_eq!(residual, 0);
 }
 
@@ -332,8 +332,8 @@ fn test_squash_flush_record_captures_distinct_bb_idx_bits() {
         assert_eq!(seq, 1);
     });
     let b = dut.handle.borrow();
-    assert_eq!(b.perf_cleared, 3);
-    assert_eq!(b.perf_inserts - b.perf_pops - b.perf_cleared, 0);
+    assert_eq!(b.perf_cleared.get(), 3);
+    assert_eq!(b.perf_inserts.get() - b.perf_pops.get() - b.perf_cleared.get(), 0);
 }
 
 #[test]
@@ -391,9 +391,9 @@ fn test_pop_suppressed_on_same_cycle_squash() {
     });
     dut.tick();
     let b = dut.handle.borrow();
-    assert_eq!(b.perf_pops, 0);
-    assert_eq!(b.perf_pops_suppressed, 1);
-    assert_eq!(b.perf_cleared, 1);
+    assert_eq!(b.perf_pops.get(), 0);
+    assert_eq!(b.perf_pops_suppressed.get(), 1);
+    assert_eq!(b.perf_cleared.get(), 1);
 }
 
 #[test]

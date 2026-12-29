@@ -27,7 +27,7 @@ use crate::cl::types::{
     CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO,
     MEM_TYPE_CACHEABLE,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState};
 
 pub const ST_ALLOCATED: u8 = 0;
 pub const ST_MEM_ISSUED: u8 = 1;
@@ -439,10 +439,10 @@ pub struct PL2CacheCL<
     pub state_mem_id_alloc: u16,
     #[state(default = 0)]
     pub state_rr_ptr: usize,
-    #[state(default = false)]
-    pub state_wb_err_sticky: bool,
-    #[state(default = false)]
-    pub state_drain_err_sticky: bool,
+    #[probe(state, layer = "debug", default = false)]
+    pub state_wb_err_sticky: ProbeState<bool>,
+    #[probe(state, layer = "debug", default = false)]
+    pub state_drain_err_sticky: ProbeState<bool>,
     #[state(default = 0)]
     pub state_cycle: u64,
 
@@ -2067,10 +2067,10 @@ impl<
             self.state_mem_id_alloc = d.next_mem_id_alloc;
             self.state_rr_ptr = d.next_rr_ptr;
             if d.set_wb_err {
-                self.state_wb_err_sticky = true;
+                probe!(self.state_wb_err_sticky = true);
             }
             if d.set_drain_err {
-                self.state_drain_err_sticky = true;
+                probe!(self.state_drain_err_sticky = true);
             }
             self.state_held_loads = d.next_held_loads;
             self.state_held_store = d.next_held_store;

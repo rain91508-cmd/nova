@@ -14,7 +14,7 @@ use nova::cl::types::{
     IQ_DISPATCH_BATCH_REQ_EMPTY, IQ_DISPATCH_REQ_EMPTY, IQ_ISSUE_REQ_EMPTY, SRE_SQUASHING,
     SRE_THREAD_SHADOW_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 #[cl_component]
 struct IssueSink {
@@ -94,7 +94,7 @@ impl BCSink {
 fn mk_req(seqnum: u64, cat: InstCategory, ready: bool, is_load: bool) -> IQDispatchReq {
     let mut inst = INST_SNAPSHOT_EMPTY;
     inst.category = cat;
-    inst.seqnum = seqnum;
+    inst.seqnum = ProbeVal::new(seqnum);
     inst.tid = 0;
     inst.rob_idx = seqnum as usize;
     inst.alloc_no = seqnum as i64;
@@ -286,7 +286,7 @@ fn test_cross_cluster_wakeup_nack_fanout_and_bc_contribution() {
     h.sim.tick();
     // Float consumer woke up and issued!
     assert_eq!(Harness::issued(&h.float_sink).len(), 1);
-    assert_eq!(Harness::issued(&h.float_sink)[0].inst.seqnum, 2);
+    assert_eq!(Harness::issued(&h.float_sink)[0].inst.seqnum.probe_value(), 2);
 
     // Fire fu_nack -> NACK fans out to FloatIQ; then fu_real_complete -> deallocs Int producer!
     let fnk = h.fu_nack.clone();

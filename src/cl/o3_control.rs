@@ -27,10 +27,11 @@ use crate::cl::types::{
     IEWBackwardContrib, IEWSquashReq, IQBackwardContrib, RenameBackwardCtrl,
     RenameROBSquashWalkReq, RenameROBSquashWalkResp,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, Sim, ProbeVal};
 
 #[ratchet::cl_pure]
 pub mod pure {
+    use ratchet::ProbeVal;
     use crate::cl::params::ISSUE_WIDTH_BRANCH;
     use crate::cl::types::{
         BACBackwardCtrlBus, BACCommitInfo, BranchType, CommitOutputBus, DecodeBackwardCtrl,
@@ -149,7 +150,7 @@ pub mod pure {
             decode_squash: [false; NT],
             rename_squash: [false; NT],
             trap_squash: [false; NT],
-            squash_seqnum: [0; NT],
+            squash_seqnum: [ProbeVal::new(0); NT],
             squash_alloc_no: [0; NT],
             squash_tail_pos: [-1; NT],
             squash_instr_rob_idx: [-1; NT],
@@ -160,7 +161,7 @@ pub mod pure {
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
             commit_pc: [0; NT],
-            last_committed_seqnum: [0; NT],
+            last_committed_seqnum: [ProbeVal::new(0); NT],
         }
     }
 }
@@ -197,7 +198,7 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
         decode_squash: [false; NT],
         rename_squash: [false; NT],
         trap_squash: [false; NT],
-        squash_seqnum: [0; NT],
+        squash_seqnum: [ProbeVal::new(0); NT],
         squash_alloc_no: [0; NT],
         squash_tail_pos: [-1; NT],
         squash_instr_rob_idx: [-1; NT],
@@ -208,7 +209,7 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
         free_rob_entries: [0; NT],
         rob_empty: [true; NT],
         commit_pc: [0; NT],
-        last_committed_seqnum: [0; NT],
+        last_committed_seqnum: [ProbeVal::new(0); NT],
     })]
     state_cmt: CommitOutputBus<NT>,
 

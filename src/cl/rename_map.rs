@@ -34,7 +34,7 @@ use crate::cl::types::{
     RMAP_LOOKUP_WIDTH, RMAP_RENAME_RESP_EMPTY, RMAP_RENAME_WIDTH, RMAP_SET_RESP_EMPTY,
     RMAP_SET_WIDTH,
 };
-use ratchet::{cl_component, cl_impl, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, ProbeState, ProbeVal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct BypassApplyOp {
@@ -183,8 +183,8 @@ pub struct RenameMapCL<
     pub state_pin_count: [[[u16; MAX_ARCH]; NUM_RENAMEABLE_CLASSES]; NT],
 
     // Checkpoint tag & status metadata (P8 / P6).
-    #[state(default = [0; NUM_CKPT])]
-    pub state_ckpt_seqnum: [u64; NUM_CKPT],
+    #[state(default = [ProbeVal::new(0); NUM_CKPT])]
+    pub state_ckpt_seqnum: [ProbeVal<u64>; NUM_CKPT],
     #[state(default = [0; NUM_CKPT])]
     pub state_ckpt_tid: [usize; NUM_CKPT],
     #[state(default = [false; NUM_CKPT])]
@@ -202,12 +202,12 @@ pub struct RenameMapCL<
     pub state_ckpt_next_free: usize,
     #[state(default = false)]
     pub state_ckpt_overflow: bool,
-    #[state(default = false)]
-    pub state_restore_done: bool,
-    #[state(default = false)]
-    pub state_save_done: bool,
-    #[state(default = 0)]
-    pub state_save_id: usize,
+    #[probe(state, layer = "debug", default = false)]
+    pub state_restore_done: ProbeState<bool>,
+    #[probe(state, layer = "debug", default = false)]
+    pub state_save_done: ProbeState<bool>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_save_id: ProbeState<usize>,
     #[state(default = true)]
     boot: bool,
 
@@ -281,7 +281,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         }
         s.state_ckpt_valid[0] = true;
         s.state_ckpt_tid[0] = 0;
-        s.state_ckpt_seqnum[0] = 0;
+        s.state_ckpt_seqnum[0] = ProbeVal::new(0);
         s.state_ckpt_robidx[0] = -1;
         s.state_ckpt_gen[0] = 0;
         s.state_ckpt_boot[0] = true;
@@ -649,15 +649,15 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             }
             self.state_ckpt_valid[0] = true;
             self.state_ckpt_tid[0] = 0;
-            self.state_ckpt_seqnum[0] = 0;
+            self.state_ckpt_seqnum[0] = ProbeVal::new(0);
             self.state_ckpt_robidx[0] = -1;
             self.state_ckpt_gen[0] = 0;
             self.state_ckpt_boot[0] = true;
             self.state_ckpt_next_free = 0;
             self.state_ckpt_free_mask = pure::init_free_mask(NUM_CKPT);
             self.state_ckpt_overflow = false;
-            self.state_restore_done = false;
-            self.state_save_done = false;
+            probe!(self.state_restore_done = false);
+            probe!(self.state_save_done = false);
             self.boot = false;
         }
 
@@ -731,7 +731,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             if restore_tid == 0 {
                 self.state_ckpt_valid[0] = true;
                 self.state_ckpt_tid[0] = 0;
-                self.state_ckpt_seqnum[0] = 0;
+                self.state_ckpt_seqnum[0] = ProbeVal::new(0);
                 self.state_ckpt_robidx[0] = -1;
                 self.state_ckpt_gen[0] = 0;
                 self.state_ckpt_boot[0] = true;
@@ -746,7 +746,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                     cl += 1;
                 }
             }
-            self.state_restore_done = true;
+            probe!(self.state_restore_done = true);
         } else if let Some(cr) = ckpt_restore_op {
             // Step 1b: Checkpoint restore (branch mispredict recovery).
             bypass_op = None;
@@ -781,9 +781,9 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                 }
                 m += 1;
             }
-            self.state_restore_done = true;
+            probe!(self.state_restore_done = true);
         } else {
-            self.state_restore_done = false;
+            probe!(self.state_restore_done = false);
         }
 
         // Step 2: clear_bypass discards pending_bypass.
@@ -864,11 +864,11 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             self.state_ckpt_robidx[sid] = sv.rob_idx;
             self.state_ckpt_gen[sid] = sv.gen & 0x3;
             self.state_ckpt_boot[sid] = false;
-            self.state_save_done = true;
-            self.state_save_id = sid;
+            probe!(self.state_save_done = true);
+            probe!(self.state_save_id = sid);
             self.state_ckpt_next_free = self.state_ckpt_next_free.wrapping_add(1) % NUM_CKPT;
         } else {
-            self.state_save_done = false;
+            probe!(self.state_save_done = false);
             self.state_ckpt_overflow = false;
         }
 

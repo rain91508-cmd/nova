@@ -232,10 +232,10 @@ fn multi_cycle_l2_abstention_finalizes_in_order_and_inserts_into_ftq() {
     }
 
     let t = rig.transport.borrow();
-    assert!(t.finalize_count >= 2, "expected finalized windows, got {}", t.finalize_count);
-    assert_eq!(t.retry_total, 0);
-    assert_eq!(t.l2_abstain_fallback, t.finalize_count);
-    assert_eq!(t.triple_compared + t.l2_abstain_fallback, t.finalize_count + t.retry_total);
+    assert!(t.finalize_count.get() >= 2, "expected finalized windows, got {}", t.finalize_count.get());
+    assert_eq!(t.retry_total.get(), 0);
+    assert_eq!(t.l2_abstain_fallback.get(), t.finalize_count.get());
+    assert_eq!(t.triple_compared.get() + t.l2_abstain_fallback.get(), t.finalize_count.get() + t.retry_total.get());
 
     let head = rig.ftq.borrow().peek_head(0).expect("FTQ head present");
     assert_eq!(head.start_pc, 0x1000);
@@ -283,19 +283,19 @@ fn multi_cycle_l2_mismatch_repairs_l1_btb_and_cpred_then_finalizes_on_retry() {
     }
 
     let t = rig.transport.borrow();
-    assert_eq!(t.retry_total, 1, "expected exactly one L2 mismatch retry");
-    assert!(t.triple_compared >= 2, "expected mismatch + post-repair match comparisons");
-    assert_eq!(t.triple_compared + t.l2_abstain_fallback, t.finalize_count + t.retry_total);
+    assert_eq!(t.retry_total.get(), 1, "expected exactly one L2 mismatch retry");
+    assert!(t.triple_compared.get() >= 2, "expected mismatch + post-repair match comparisons");
+    assert_eq!(t.triple_compared.get() + t.l2_abstain_fallback.get(), t.finalize_count.get() + t.retry_total.get());
 
     // Verify L2 remained intact and both mandatory L1 repairs landed.
     assert_eq!(rig.btb_l2.borrow().committed_window(0x1000).count, 1);
     let l1_win = rig.btb_l1.borrow().committed_window(0x1000);
     assert_eq!(l1_win.count, 1);
     assert_eq!(l1_win.records[0].target, 0x2000);
-    assert!(rig.gsh_l1.borrow().perf.cpred_fills >= 1);
+    assert!(rig.gsh_l1.borrow().perf.get().cpred_fills >= 1);
 
     // Verify BAC consumed the retry and finalized the taken branch into FTQ.
-    assert_eq!(rig.bac.borrow().state_l2.retry_consumed, 1);
+    assert_eq!(rig.bac.borrow().retry_consumed.get(), 1);
     let head = rig.ftq.borrow().peek_head(0).expect("finalized FTQ head");
     assert_eq!(head.start_pc, 0x1000);
     assert_eq!(head.end_pc, 0x1006);
@@ -307,7 +307,7 @@ fn multi_cycle_l2_mismatch_repairs_l1_btb_and_cpred_then_finalizes_on_retry() {
     // Verify L1 and L2 checkpoints allocated in lockstep.
     assert!(rig.gsh_l1.borrow().ckpt_count[0] >= 1);
     assert_eq!(rig.gsh_l1.borrow().ckpt_count[0], rig.gsh_l2.borrow().ckpt_count[0]);
-    assert!(rig.bpu.borrow().state_perf_predicts >= 1);
+    assert!(rig.bpu.borrow().state_perf_predicts.get() >= 1);
 }
 
 
@@ -453,8 +453,8 @@ fn multi_cycle_bimodal_l1_l2_mismatch_repairs_and_finalizes() {
         sim.tick();
     }
 
-    assert_eq!(transport.borrow().retry_total, 1);
-    assert!(bim_l1.borrow().perf.cpred_fills >= 1);
+    assert_eq!(transport.borrow().retry_total.get(), 1);
+    assert!(bim_l1.borrow().perf.get().cpred_fills >= 1);
     let head = ftq.borrow().peek_head(0).expect("finalized bimodal head");
     assert_eq!(head.term_kind, TermKind::Taken);
     assert_eq!(head.pred_target, 0x3000);
@@ -607,9 +607,9 @@ fn multi_cycle_tage_l2_latency4_mismatch_repairs_and_finalizes() {
     }
 
     let t = transport.borrow();
-    assert_eq!(t.retry_total, 1, "expected 1 TAGE+L2 mismatch retry");
-    assert!(t.finalize_count >= 1, "expected finalized windows after retry");
-    assert_eq!(t.triple_compared + t.l2_abstain_fallback, t.finalize_count + t.retry_total);
+    assert_eq!(t.retry_total.get(), 1, "expected 1 TAGE+L2 mismatch retry");
+    assert!(t.finalize_count.get() >= 1, "expected finalized windows after retry");
+    assert_eq!(t.triple_compared.get() + t.l2_abstain_fallback.get(), t.finalize_count.get() + t.retry_total.get());
 
     let head = ftq.borrow().peek_head(0).expect("finalized TAGE head");
     assert_eq!(head.start_pc, 0x1000);
@@ -769,7 +769,7 @@ fn multi_cycle_ipred_defers_checkpoint_alloc_from_stage1_to_finalize() {
     sim.tick_with(|| seed_pc.call((0, 0x1000)));
     for _ in 0..5 {
         sim.tick();
-        if transport.borrow().finalize_count == 0 {
+        if transport.borrow().finalize_count.get() == 0 {
             assert_eq!(
                 ipred.borrow().checkpoint_count(0),
                 0,
@@ -787,7 +787,7 @@ fn multi_cycle_ipred_defers_checkpoint_alloc_from_stage1_to_finalize() {
     assert_eq!(ipred.borrow().checkpoint_count(0), 1, "finalize must allocate IPred checkpoint");
     let row = bpu.borrow().state_rows[head.ft_bb_idx.unwrap()];
     assert!(row.ind_ck.is_some());
-    assert_eq!(bpu.borrow().state_i1_violation, 0);
-    assert_eq!(bpu.borrow().state_release_accounting_mismatch, 0);
+    assert_eq!(bpu.borrow().state_i1_violation.get(), 0);
+    assert_eq!(bpu.borrow().state_release_accounting_mismatch.get(), 0);
     let _ = (IPredLookupReq::default(), IPredCorrectReq::default());
 }

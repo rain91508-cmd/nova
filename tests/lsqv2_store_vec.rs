@@ -12,6 +12,7 @@
 //!   + `uop_drained` + `eorn` recovery, Nack + entry-driven `tlb_txn` re-issue + deferred RAW fire,
 //!   3-stage `settle_record` pulse matching, `redirect_clean` + `cancel_return`.
 
+use ratchet::ProbeVal;
 use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
 use nova::cl::lsq_v2::merge_buffer::{
     MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem, MbCreateVecLoadOut,
@@ -447,7 +448,7 @@ fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
             uop_idx: 0,
             field_idx: 0,
             chunk_idx: 0,
-            seqnum: 55,
+            seqnum: ProbeVal::new(55),
             dest_vec_reg: 9,
             ns_ls_elem: 4,
             sew: 32,

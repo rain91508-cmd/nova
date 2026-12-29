@@ -63,14 +63,15 @@ use crate::cl::lsq_v2::vsq::{
     VSQ_EXEC_MAX, VSQ_FAULT_NONE, VSQ_RETIRE_HEADS_MAX,
 };
 use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
-use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch, Sim};
+use ratchet::{
+    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch, ProbeState, Sim, ProbeVal};
 
 // ---- External parent-boundary request/response structs (Block §3.1) ----
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ParentInsertLoadReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub pc: u64,
     pub rob_idx: u32,
     pub sre_id: u32,
@@ -96,10 +97,10 @@ pub struct ParentInsertLoadResp {
     pub lq_pos: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ParentInsertStoreReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub pc: u64,
     pub rob_idx: u32,
     pub mem_size: u8,
@@ -127,19 +128,19 @@ pub struct ParentInsertStoreResp {
     pub parked_in_nsq: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ParentCommitLoadsReq {
     pub tid: usize,
-    pub youngest_seqnum: u64,
+    pub youngest_seqnum: ProbeVal<u64>,
     pub retire_pos: i64,
     pub rob_idx: u32,
     pub commit_priv: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ParentCommitStoresReq {
     pub tid: usize,
-    pub youngest_seqnum: u64,
+    pub youngest_seqnum: ProbeVal<u64>,
     pub retire_pos: i64,
     pub rob_head_len: usize,
     pub rob_heads: [u32; VSQ_RETIRE_HEADS_MAX],
@@ -422,8 +423,8 @@ pub struct LsqV2ParentCL<
     #[state(default = [false; NT])]
     pub tlbi_sync_comp_out: [bool; NT],
 
-    #[state(default = 0)]
-    pub snoop_seen_count: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub snoop_seen_count: ProbeState<u64>,
 
     // Staged outbound external signals emitted in #[once].
     #[state(default = [PARENT_SCALAR_RESP_EMPTY; LOAD_PORTS])]
@@ -1968,7 +1969,7 @@ impl<
 
         // Drain external snoop counter.
         if self.pending_snoop.try_consume().is_some() {
-            self.snoop_seen_count += 1;
+            probe!(self.snoop_seen_count += 1);
         }
 
         // Drain violation acks (sticky+ack, Parent §3.5).

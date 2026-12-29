@@ -31,7 +31,7 @@ use crate::cl::types::{
     DynInstDecodeRename, DynInstFetchDecode, FetchToDecodeReq, DYN_INST_DR_EMPTY,
     DYN_INST_FD_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, ProbeState, ProbeVal};
 
 pub const DECODE_RUNNING: u8 = 0;
 pub const DECODE_IDLE: u8 = 1;
@@ -48,12 +48,11 @@ pub struct DecodeBranchFlags {
     pub is_return: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 struct DecodeStepDelta<const NT: usize, const PB_CAP: usize, const DR_CAP: usize> {
     next_status: [u8; NT],
     next_stalls_rename: [bool; NT],
     next_rr_ptr: usize,
-    next_wrote_to_tb: bool,
     next_tid_sel: usize,
     next_tid_sel_valid: bool,
     next_cont_pc: [u64; NT],
@@ -1292,8 +1291,6 @@ pub struct DecodeCL<
     pub state_stalls_rename: [bool; NT],
     #[state(default = 0)]
     pub state_rr_ptr: usize,
-    #[state(default = false)]
-    pub state_wrote_to_tb: bool,
     #[state(default = 0)]
     pub state_tid_sel: usize,
     #[state(default = false)]
@@ -1310,8 +1307,8 @@ pub struct DecodeCL<
     pub state_cont_pred_pc: [u64; NT],
     #[state(default = [false; NT])]
     pub state_cont_valid: [bool; NT],
-    #[state(default = 0)]
-    pub state_perf_continuity_squashes: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_continuity_squashes: ProbeState<u64>,
 
     // Preload buffer (PB) & Decode-to-Rename buffer (DR) per-thread ring queues.
     #[state(default = [[DYN_INST_FD_EMPTY; PB_CAP]; NT])]
@@ -1435,7 +1432,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         let mut next_status = self.state_status;
         let mut next_stalls_rename = self.state_stalls_rename;
         let mut next_rr_ptr = self.state_rr_ptr;
-        let mut next_wrote_to_tb = false;
         let mut next_tid_sel = 0usize;
         let mut next_tid_sel_valid = false;
         let mut next_cont_pc = self.state_cont_pc;
@@ -1461,7 +1457,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         let mut squash_req = DecodeSquashToFetchReq {
             valid: false,
             next_pc: 0,
-            seqnum: 0,
+            seqnum: ProbeVal::new(0),
             tid: 0,
         };
         let mut bpu_req = DecodeBPUCorrectionReq {
@@ -1498,7 +1494,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     next_split_uop_idx[t] = 0;
                     next_split_uop_count[t] = 0;
                     next_split_mode[t] = 0;
-                    next_wrote_to_tb = true;
                     commit_squash_tid[t] = true;
                 }
                 t += 1;
@@ -1615,7 +1610,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         next_status[sel] = DECODE_SQUASHING;
                         pb_head[sel] = 0;
                         pb_count[sel] = 0;
-                        next_wrote_to_tb = true;
                         add_continuity_squashes = add_continuity_squashes.wrapping_add(1);
                         break;
                     }
@@ -1650,7 +1644,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                         next_status[sel] = DECODE_SQUASHING;
                         pb_head[sel] = 0;
                         pb_count[sel] = 0;
-                        next_wrote_to_tb = true;
                         early_misp = true;
                     } else if flags.is_direct_control
                         && (flags.is_uncond_control || inst.pred_taken)
@@ -1682,7 +1675,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                                 next_status[sel] = DECODE_SQUASHING;
                                 pb_head[sel] = 0;
                                 pb_count[sel] = 0;
-                                next_wrote_to_tb = true;
                                 early_misp = true;
                             }
                         }
@@ -2139,7 +2131,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
                     dr_data[sel][tail] = dr_inst;
                     dr_count[sel] = dr_count[sel].wrapping_add(1);
                     count = count.wrapping_add(1);
-                    next_wrote_to_tb = true;
                     if !is_last {
                         next_split_active[sel] = true;
                         next_split_inst[sel] = raw_inst;
@@ -2277,7 +2268,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             next_status,
             next_stalls_rename,
             next_rr_ptr,
-            next_wrote_to_tb,
             next_tid_sel,
             next_tid_sel_valid,
             next_cont_pc,
@@ -2307,7 +2297,6 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             self.state_status = d.next_status;
             self.state_stalls_rename = d.next_stalls_rename;
             self.state_rr_ptr = d.next_rr_ptr;
-            self.state_wrote_to_tb = d.next_wrote_to_tb;
             self.state_tid_sel = d.next_tid_sel;
             self.state_tid_sel_valid = d.next_tid_sel_valid;
             self.state_cont_pc = d.next_cont_pc;
@@ -2315,9 +2304,7 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
             self.state_cont_pred_taken = d.next_cont_pred_taken;
             self.state_cont_pred_pc = d.next_cont_pred_pc;
             self.state_cont_valid = d.next_cont_valid;
-            self.state_perf_continuity_squashes = self
-                .state_perf_continuity_squashes
-                .wrapping_add(d.add_continuity_squashes);
+            probe!(self.state_perf_continuity_squashes += d.add_continuity_squashes);
             self.state_pb_data = d.next_pb_data;
             self.state_pb_head = d.next_pb_head;
             self.state_pb_count = d.next_pb_count;

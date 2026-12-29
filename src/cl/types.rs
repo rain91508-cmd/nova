@@ -7,7 +7,7 @@ use crate::cl::params::{
     MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
 use crate::cl::lsq_v2::types::{VecLsqUop, VEC_LSQ_UOP_EMPTY};
-use ratchet::{Bits, ClTrace};
+use ratchet::{Bits, ClTrace, ProbeVal};
 
 /// Sentinel packed 16-bit ROB tag meaning "no producer / unset" (ADR-0005).
 pub const ROB_TAG_NONE: u16 = 0xFFFF;
@@ -450,10 +450,10 @@ impl<const D: usize> Default for WBInfo<D> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct FUCompleteBundle<const D: usize = MAX_DEST_REGS> {
     pub valid: bool,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub rob_idx: usize,
     pub rob_gen: u8,
@@ -483,7 +483,7 @@ pub struct FUCompleteBundle<const D: usize = MAX_DEST_REGS> {
 
 pub const FU_COMPLETE_EMPTY: FUCompleteBundle<MAX_DEST_REGS> = FUCompleteBundle {
     valid: false,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     rob_idx: 0,
     rob_gen: 0,
@@ -515,7 +515,7 @@ impl<const D: usize> Default for FUCompleteBundle<D> {
     fn default() -> Self {
         Self {
             valid: false,
-            seqnum: 0,
+            seqnum: ProbeVal::new(0),
             tid: 0,
             rob_idx: 0,
             rob_gen: 0,
@@ -545,10 +545,10 @@ impl<const D: usize> Default for FUCompleteBundle<D> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct LSQExecuteRespBundle<const D: usize = MAX_DEST_REGS> {
     pub valid: bool,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub rob_idx: usize,
     pub rob_gen: u8,
@@ -569,7 +569,7 @@ pub struct LSQExecuteRespBundle<const D: usize = MAX_DEST_REGS> {
 
 pub const LSQ_EXEC_RESP_EMPTY: LSQExecuteRespBundle<MAX_DEST_REGS> = LSQExecuteRespBundle {
     valid: false,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     rob_idx: 0,
     rob_gen: 0,
@@ -592,7 +592,7 @@ impl<const D: usize> Default for LSQExecuteRespBundle<D> {
     fn default() -> Self {
         Self {
             valid: false,
-            seqnum: 0,
+            seqnum: ProbeVal::new(0),
             tid: 0,
             rob_idx: 0,
             rob_gen: 0,
@@ -613,10 +613,10 @@ impl<const D: usize> Default for LSQExecuteRespBundle<D> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct WBToROBUpdate<const W: usize = MAX_WIDTH, const D: usize = MAX_DEST_REGS> {
     pub valid: [bool; W],
-    pub seqnum: [u64; W],
+    pub seqnum: [ProbeVal<u64>; W],
     pub rob_idx: [usize; W],
     pub rob_gen: [u8; W],
     pub tid: [usize; W],
@@ -638,7 +638,7 @@ impl<const W: usize, const D: usize> Default for WBToROBUpdate<W, D> {
     fn default() -> Self {
         Self {
             valid: [false; W],
-            seqnum: [0; W],
+            seqnum: [ProbeVal::new(0); W],
             rob_idx: [0; W],
             rob_gen: [0; W],
             tid: [0; W],
@@ -658,9 +658,9 @@ impl<const W: usize, const D: usize> Default for WBToROBUpdate<W, D> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct WBMispredictEvent {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub actual_target: u64,
     pub branch_taken: bool,
@@ -669,9 +669,9 @@ pub struct WBMispredictEvent {
     pub sre_id: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct WBResolveEvent {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub rob_idx: usize,
     pub rob_gen: u8,
@@ -687,9 +687,9 @@ pub struct WBReportQuery {
     pub need_corrective: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct WBFaultEvent {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub fault_type: u64,
 }
@@ -1385,7 +1385,7 @@ pub enum InstSpecialClass {
     VecFmaVF,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct InstSnapshot {
     pub category: InstCategory,
     pub special_class: InstSpecialClass,
@@ -1413,7 +1413,7 @@ pub struct InstSnapshot {
     pub vec_uop_count: u8,
 
     // Dispatch stamps.
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub rob_idx: usize,
     pub rob_gen: u8,
@@ -1478,7 +1478,7 @@ pub const INST_SNAPSHOT_EMPTY: InstSnapshot = InstSnapshot {
     is_last_uop: true,
     vec_uop: VEC_LSQ_UOP_EMPTY,
     vec_uop_count: 1,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     rob_idx: 0,
     rob_gen: 0,
@@ -1522,7 +1522,7 @@ impl Default for InstSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct IQIssueReq {
     pub inst: InstSnapshot,
     pub fu_idx: i32,
@@ -1559,13 +1559,13 @@ impl Default for IQIssueReq {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct FUOperandReq {
     pub valid: bool,
     pub inst: InstSnapshot,
     pub operands_data: [u128; FU_OPERAND_LANES],
     pub num_operands: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub dest_count: usize,
     pub fu_idx: i32,
     pub squashed: bool,
@@ -1586,7 +1586,7 @@ pub const FU_OPERAND_REQ_EMPTY: FUOperandReq = FUOperandReq {
     inst: INST_SNAPSHOT_EMPTY,
     operands_data: [0; FU_OPERAND_LANES],
     num_operands: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     dest_count: 0,
     fu_idx: 0,
     squashed: false,
@@ -1943,22 +1943,22 @@ impl Default for CommitRenameMapResp {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct RenameMapCheckpointSaveReq {
     pub valid: bool,
     pub ckpt_id: usize,
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: i32,
     pub gen: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct RenameMapCheckpointRestoreReq {
     pub valid: bool,
     pub ckpt_id: usize,
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: i32,
     pub boundary_prev: bool,
     pub boot_squash: bool,
@@ -1967,13 +1967,13 @@ pub struct RenameMapCheckpointRestoreReq {
     pub live_entries: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct RenameMapCheckpointRestoreResp {
     pub done: bool,
     pub ckpt_id: usize,
     pub found: bool,
     pub slot: Option<usize>,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2024,7 +2024,7 @@ impl Default for SreThreadShadow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct IQDispatchReq {
     pub inst: InstSnapshot,
     pub num_src_regs: usize,
@@ -2074,7 +2074,7 @@ impl Default for IQDispatchReq {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct IQDispatchBatchReq {
     pub count: usize,
     pub reqs: [IQDispatchReq; MAX_WIDTH],
@@ -2110,11 +2110,11 @@ impl Default for IQDispatchBatchResp {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct IQWakeupMsg {
     pub producer_gid: usize,
     pub producer_tag: u16,
-    pub producer_seqnum: u64,
+    pub producer_seqnum: ProbeVal<u64>,
     pub mask: u64,
 }
 
@@ -2138,9 +2138,9 @@ impl<const NT: usize> Default for IQBackwardContrib<NT> {
 
 pub const FAULT_ILLEGAL_INSTRUCTION: u64 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct RenameInstRecord {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub pc: u64,
     pub bb_idx: Option<u8>,
@@ -2187,7 +2187,7 @@ pub struct RenameInstRecord {
 }
 
 pub const RENAME_INST_RECORD_EMPTY: RenameInstRecord = RenameInstRecord {
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     pc: 0,
     bb_idx: None,
@@ -2239,7 +2239,7 @@ impl Default for RenameInstRecord {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct RenameToIEWReq {
     pub valid: [bool; MAX_WIDTH],
     pub insts: [RenameInstRecord; MAX_WIDTH],
@@ -2258,9 +2258,9 @@ impl Default for RenameToIEWReq {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct LSQInsertLoadReq {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub pc: u64,
     pub rob_idx: usize,
@@ -2284,7 +2284,7 @@ pub struct LSQInsertLoadReq {
 }
 
 pub const LSQ_INSERT_LOAD_REQ_EMPTY: LSQInsertLoadReq = LSQInsertLoadReq {
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     pc: 0,
     rob_idx: 0,
@@ -2307,9 +2307,9 @@ pub const LSQ_INSERT_LOAD_REQ_EMPTY: LSQInsertLoadReq = LSQInsertLoadReq {
     iq_local_id: 0,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct LSQInsertStoreReq {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub pc: u64,
     pub rob_idx: usize,
@@ -2334,7 +2334,7 @@ pub struct LSQInsertStoreReq {
 }
 
 pub const LSQ_INSERT_STORE_REQ_EMPTY: LSQInsertStoreReq = LSQInsertStoreReq {
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     pc: 0,
     rob_idx: 0,
@@ -2358,20 +2358,20 @@ pub const LSQ_INSERT_STORE_REQ_EMPTY: LSQInsertStoreReq = LSQInsertStoreReq {
     iq_local_id: 0,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct DispatchSquashReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub boundary_pos: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct IQDepReq {
     pub producer_gid: usize,
     pub consumer_gid: usize,
     pub src_idx: usize,
     pub producer_tag: u16,
-    pub producer_seqnum: u64,
+    pub producer_seqnum: ProbeVal<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -2594,9 +2594,9 @@ impl Default for PL2MemResp {
 
 // ---- ROB interface structs (commit_rob_ifc.py, rename_rob_ifc.py) ----
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct ROBInsertInst {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub pc: u64,
     pub bb_idx: Option<u8>,
@@ -2627,7 +2627,7 @@ pub struct ROBInsertInst {
 pub const ROB_INSERT_INST_EMPTY: ROBInsertInst = ROBInsertInst {
     uop_idx: 0,
     is_last_uop: true,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     pc: 0,
     bb_idx: None,
@@ -2659,7 +2659,7 @@ impl Default for ROBInsertInst {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct RenameROBInsertReq<const W: usize = MAX_WIDTH> {
     pub valid: [bool; W],
     pub tid: usize,
@@ -2714,9 +2714,9 @@ impl<const W: usize, const NT: usize> Default for RenameROBInsertResp<W, NT> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct ROBHeadInst {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub rob_gen: u8,
     pub alloc_no: i64,
@@ -2757,7 +2757,7 @@ pub struct ROBHeadInst {
 pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
     uop_idx: 0,
     is_last_uop: true,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     rob_idx: 0,
     rob_gen: 0,
     alloc_no: 0,
@@ -2804,7 +2804,7 @@ pub struct ROBReadHeadReq {
     pub tid: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct ROBReadHeadResp<const CMT_W: usize = 8, const NT: usize = 1> {
     pub head_inst: ROBHeadInst,
     pub head_valid: bool,
@@ -2816,7 +2816,7 @@ pub struct ROBReadHeadResp<const CMT_W: usize = 8, const NT: usize = 1> {
     pub free_entries_per_thread: [usize; NT],
     pub is_empty_per_thread: [bool; NT],
     pub entries_changed: [bool; NT],
-    pub youngest_seqnum: [u64; NT],
+    pub youngest_seqnum: [ProbeVal<u64>; NT],
     pub done_squashing_per_thread: [bool; NT],
     pub alloc_ptr_per_thread: [usize; NT],
     pub gen_per_thread: [u8; NT],
@@ -2839,7 +2839,7 @@ impl<const CMT_W: usize, const NT: usize> Default for ROBReadHeadResp<CMT_W, NT>
             free_entries_per_thread: [0; NT],
             is_empty_per_thread: [false; NT],
             entries_changed: [false; NT],
-            youngest_seqnum: [0; NT],
+            youngest_seqnum: [ProbeVal::new(0); NT],
             done_squashing_per_thread: [true; NT],
             alloc_ptr_per_thread: [0; NT],
             gen_per_thread: [0; NT],
@@ -2851,15 +2851,15 @@ impl<const CMT_W: usize, const NT: usize> Default for ROBReadHeadResp<CMT_W, NT>
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ROBFindReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub rob_gen: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct ROBFindResp {
     pub found: bool,
     pub inst: ROBHeadInst,
@@ -2889,10 +2889,10 @@ pub struct ROBRetireResp {
     pub freed_ckpt_mask: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ROBSquashReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub bc_thread_exiting: bool,
     pub rob_idx: Option<usize>,
     pub boundary_prev: bool,
@@ -2913,10 +2913,10 @@ impl<const NT: usize> Default for ROBSquashResp<NT> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ROBClearCanCommitReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -2924,10 +2924,10 @@ pub struct ROBClearCanCommitResp {
     pub ack: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ROBCkptSaveReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub alloc_no: i64,
     pub ckpt_id: usize,
@@ -2938,10 +2938,10 @@ pub struct ROBCkptSaveResp {
     pub ack: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct ROBCkptRestoreReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: Option<usize>,
     pub rob_idx_prev: bool,
     pub restore_ckpt_id: Option<usize>,
@@ -2952,21 +2952,21 @@ pub struct ROBCkptRestoreResp {
     pub ack: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct RenameROBSquashWalkReq {
     pub walk_req: bool,
     pub tid: usize,
-    pub start_seqnum: u64,
+    pub start_seqnum: ProbeVal<u64>,
     pub start_rob_idx: Option<usize>,
     pub boundary_prev: bool,
-    pub ckpt_seqnum: u64,
+    pub ckpt_seqnum: ProbeVal<u64>,
     pub cmt_fip_full: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct RenameROBSquashWalkResp<const SQ_W: usize = SQUASH_WIDTH> {
     pub valid: [bool; SQ_W],
-    pub seqnum: [u64; SQ_W],
+    pub seqnum: [ProbeVal<u64>; SQ_W],
     pub num_dests: [usize; SQ_W],
     /// 0 = Phase-2 (replay/survivor), 1 = Phase-3 (free/squashed), -1 = none.
     pub phase: [i8; SQ_W],
@@ -2982,7 +2982,7 @@ impl<const SQ_W: usize> Default for RenameROBSquashWalkResp<SQ_W> {
     fn default() -> Self {
         Self {
             valid: [false; SQ_W],
-            seqnum: [0; SQ_W],
+            seqnum: [ProbeVal::new(0); SQ_W],
             num_dests: [0; SQ_W],
             phase: [-1; SQ_W],
             arch_reg: [[REG_ID_ZERO; MAX_DEST_REGS]; SQ_W],
@@ -3048,19 +3048,19 @@ pub struct FUAllocResp {
     pub pipelined: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct FUPoolSquashReq {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub boundary_pos: i64,
     pub max_sn_pos: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct FUEarlyCompleteMsg {
     pub cluster_id: usize,
     pub iq_local_id: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -3165,9 +3165,9 @@ pub const OPCLASS_IPR_ACCESS: u8 = 16;
 pub const OPCLASS_SIMD_ADD: u8 = 18;
 pub const OPCLASS_VECTOR_CONFIG: u8 = 69;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct DynInstFetchDecode {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub pc: u64,
     pub pred_pc: u64,
@@ -3202,7 +3202,7 @@ pub struct DynInstFetchDecode {
 }
 
 pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     pc: 0,
     pred_pc: 0,
@@ -3242,7 +3242,7 @@ impl Default for DynInstFetchDecode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct FetchToDecodeReq<const W: usize = MAX_WIDTH, const NT: usize = 1> {
     pub valid: [bool; W],
     pub insts: [DynInstFetchDecode; W],
@@ -3261,9 +3261,9 @@ impl<const W: usize, const NT: usize> Default for FetchToDecodeReq<W, NT> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct DynInstDecodeRename {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub pc: u64,
     pub pred_pc: u64,
@@ -3311,7 +3311,7 @@ pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
     is_last_uop: true,
     vec_uop: VEC_LSQ_UOP_EMPTY,
     vec_uop_count: 1,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     pc: 0,
     pred_pc: 0,
@@ -3356,7 +3356,7 @@ impl Default for DynInstDecodeRename {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct DecodeToRenameReq<const W: usize = MAX_WIDTH> {
     pub valid: [bool; W],
     pub insts: [DynInstDecodeRename; W],
@@ -3373,11 +3373,11 @@ impl<const W: usize> Default for DecodeToRenameReq<W> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct DecodeSquashToFetchReq {
     pub valid: bool,
     pub next_pc: u64,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
 }
 
@@ -3407,7 +3407,7 @@ pub struct DecodeRenamePopReq {
     pub count: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct DecodeRenamePopResp<const W: usize = MAX_WIDTH> {
     pub insts: [DynInstDecodeRename; W],
     pub count: usize,
@@ -3467,11 +3467,11 @@ pub struct RenameCommitFIPWriteResp {
     pub fip_full: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct RenameBackwardCtrl<const NT: usize = 1> {
     pub rename_squash: [bool; NT],
     pub trap_squash: [bool; NT],
-    pub squash_seqnum: [u64; NT],
+    pub squash_seqnum: [ProbeVal<u64>; NT],
     pub squash_pos: [i64; NT],
     pub squash_instr_rob_idx: [i32; NT],
     pub squash_boundary_prev: [bool; NT],
@@ -3492,7 +3492,7 @@ impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
         Self {
             rename_squash: [false; NT],
             trap_squash: [false; NT],
-            squash_seqnum: [0; NT],
+            squash_seqnum: [ProbeVal::new(0); NT],
             squash_pos: [0; NT],
             squash_instr_rob_idx: [-1; NT],
             squash_boundary_prev: [false; NT],
@@ -3762,10 +3762,10 @@ pub const FWD_FULL: u8 = 1;
 pub const FWD_PARTIAL: u8 = 2;
 pub const FWD_WAIT_DATA: u8 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct LQCoreInsertReq {
     pub lq_idx: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub alloc_no: i64,
     pub sre_id: Option<usize>,
@@ -3791,7 +3791,7 @@ pub struct LQCoreInsertReq {
 
 pub const LQ_CORE_INSERT_EMPTY: LQCoreInsertReq = LQCoreInsertReq {
     lq_idx: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     rob_idx: 0,
     alloc_no: 0,
     sre_id: None,
@@ -3891,10 +3891,10 @@ pub const SQ_FSM_ISSUED: u8 = 3;
 pub const SQ_FSM_COMPLETED: u8 = 4;
 pub const SQ_FSM_FAULTED: u8 = 5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct SQCoreInsertReq {
     pub sq_idx: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub alloc_no: i64,
     pub size: u8,
@@ -3919,7 +3919,7 @@ pub struct SQCoreInsertReq {
 
 pub const SQ_CORE_INSERT_EMPTY: SQCoreInsertReq = SQCoreInsertReq {
     sq_idx: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     rob_idx: 0,
     alloc_no: 0,
     size: 8,
@@ -4209,10 +4209,10 @@ pub const COMMIT_STATUS_ROB_SQUASHING: u8 = 1;
 pub const COMMIT_STATUS_TRAP_PENDING: u8 = 2;
 pub const COMMIT_STATUS_SQUASH_AFTER_PENDING: u8 = 3;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct IEWCommitBranchSquash {
     pub valid: bool,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub next_pc: u64,
     pub branch_taken: bool,
@@ -4223,7 +4223,7 @@ pub struct IEWCommitBranchSquash {
 
 pub const IEW_CMT_BRANCH_SQ_EMPTY: IEWCommitBranchSquash = IEWCommitBranchSquash {
     valid: false,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     next_pc: 0,
     branch_taken: false,
@@ -4232,10 +4232,10 @@ pub const IEW_CMT_BRANCH_SQ_EMPTY: IEWCommitBranchSquash = IEWCommitBranchSquash
     sre_id: -1,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct IEWCommitLsqSquash {
     pub valid: bool,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub next_pc: u64,
     pub rob_idx: usize,
@@ -4248,7 +4248,7 @@ pub struct IEWCommitLsqSquash {
 
 pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
     valid: false,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     next_pc: 0,
     rob_idx: 0,
@@ -4257,7 +4257,7 @@ pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
     include_anchor: true,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct IEWToCommitReq<const NT: usize = 1> {
     pub branch_resolves: [Option<WBResolveEvent>; crate::cl::params::ISSUE_WIDTH_BRANCH],
     pub ic_squash_branch: [IEWCommitBranchSquash; NT],
@@ -4274,7 +4274,7 @@ impl<const NT: usize> Default for IEWToCommitReq<NT> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct CommitOutputBus<const NT: usize = 1> {
     pub train_presentation: [Option<BranchResolve>; crate::cl::params::ISSUE_WIDTH_BRANCH],
     pub train_companion: [Option<BranchResolve>; NT],
@@ -4287,7 +4287,7 @@ pub struct CommitOutputBus<const NT: usize = 1> {
     pub decode_squash: [bool; NT],
     pub rename_squash: [bool; NT],
     pub trap_squash: [bool; NT],
-    pub squash_seqnum: [u64; NT],
+    pub squash_seqnum: [ProbeVal<u64>; NT],
     pub squash_alloc_no: [i64; NT],
     pub squash_tail_pos: [i64; NT],
     pub squash_instr_rob_idx: [i32; NT],
@@ -4298,7 +4298,7 @@ pub struct CommitOutputBus<const NT: usize = 1> {
     pub free_rob_entries: [usize; NT],
     pub rob_empty: [bool; NT],
     pub commit_pc: [u64; NT],
-    pub last_committed_seqnum: [u64; NT],
+    pub last_committed_seqnum: [ProbeVal<u64>; NT],
 }
 
 impl<const NT: usize> Default for CommitOutputBus<NT> {
@@ -4327,7 +4327,7 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
             decode_squash: [false; NT],
             rename_squash: [false; NT],
             trap_squash: [false; NT],
-            squash_seqnum: [0; NT],
+            squash_seqnum: [ProbeVal::new(0); NT],
             squash_alloc_no: [0; NT],
             squash_tail_pos: [-1; NT],
             squash_instr_rob_idx: [-1; NT],
@@ -4338,18 +4338,18 @@ impl<const NT: usize> Default for CommitOutputBus<NT> {
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
             commit_pc: [0; NT],
-            last_committed_seqnum: [0; NT],
+            last_committed_seqnum: [ProbeVal::new(0); NT],
         }
     }
 }
 
 // ---- IEW interface structs (iew_cl.py) ----
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct IEWSquashReq {
     pub tid: usize,
     pub squash: bool,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub boundary_pos: i64,
     pub tail_pos: i64,
     pub rob_squashing: bool,
@@ -4372,7 +4372,7 @@ impl<const NT: usize> Default for IEWBackwardContrib<NT> {
 
 // ---- O3Control & O3Core interface structs (o3_control_cl.py, o3_core_cl.py) ----
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct O3ControlBackwardCtrl<const NT: usize = 1> {
     pub rename: RenameBackwardCtrl<NT>,
     pub fetch: FetchBackwardCtrl<NT>,
@@ -4391,7 +4391,7 @@ impl<const NT: usize> Default for O3ControlBackwardCtrl<NT> {
             iew_squash: [IEWSquashReq {
                 tid: 0,
                 squash: false,
-                seqnum: 0,
+                seqnum: ProbeVal::new(0),
                 boundary_pos: -1,
                 tail_pos: -1,
                 rob_squashing: false,

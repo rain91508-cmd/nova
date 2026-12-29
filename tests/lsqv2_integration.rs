@@ -36,6 +36,7 @@ use nova::cl::lsq_v2::types::{
     VEC_MODE_UNIT_STRIDE,
 };
 use nova::cl::types::{FAULT_NONE, MEM_TYPE_CACHEABLE};
+use ratchet::ProbeVal;
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
 /// External boundary capture sink for `LsqV2Subsystem` integration tests.
@@ -317,7 +318,7 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
         (id_il, &mut || {
             let r = ins_ld.call(ParentInsertLoadReq {
                 tid: 0,
-                seqnum: 1,
+                seqnum: ProbeVal::new(1),
                 pc: 0x8000_0000,
                 rob_idx: 1,
                 sre_id: 1,
@@ -332,7 +333,7 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
         (id_is, &mut || {
             let r = ins_st.call(ParentInsertStoreReq {
                 tid: 0,
-                seqnum: 2,
+                seqnum: ProbeVal::new(2),
                 pc: 0x8000_0004,
                 rob_idx: 2,
                 mem_size: 4,
@@ -426,14 +427,14 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
     assert!(pa_answered, "D-Cache load PA request never reached external sink");
     assert_eq!(sink.borrow().scalar_cnt, 1);
     assert_eq!(sink.borrow().scalar_resps[0].data, 0x1122_3344);
-    assert_eq!(sub.parent.borrow().snoop_seen_count, 1);
+    assert_eq!(sub.parent.borrow().snoop_seen_count.get(), 1);
 
     // Commit load 0 and squash younger store (rob 2) -> verify 1-cycle recovery clears cleanly.
     sim.tick_parts(&mut [
         (id_cl, &mut || {
             cmt_ld.call(ParentCommitLoadsReq {
                 tid: 0,
-                youngest_seqnum: 1,
+                youngest_seqnum: ProbeVal::new(1),
                 retire_pos: 0,
                 rob_idx: 1,
                 commit_priv: 3,
@@ -540,7 +541,7 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
     sim.tick_parts(&mut [(id_il, &mut || {
         r0 = ins_ld.call(ParentInsertLoadReq {
             tid: 0,
-            seqnum: 10,
+            seqnum: ProbeVal::new(10),
             pc: 0x8000_1000,
             rob_idx: 3,
             sre_id: 0,
@@ -560,7 +561,7 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
         });
         r1 = ins_ld.call(ParentInsertLoadReq {
             tid: 0,
-            seqnum: 11,
+            seqnum: ProbeVal::new(11),
             pc: 0x8000_1000,
             rob_idx: 3,
             sre_id: 0,
@@ -635,7 +636,7 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
     }
     assert!(sink.borrow().vrf_cnt >= 1, "vacuous load must emit vrf_partial_write");
     assert!(sink.borrow().vec_cnt >= 1, "vacuous load must emit ext_vec_resp");
-    assert_eq!(sink.borrow().vec_resps[0].seqnum, 10);
+    assert_eq!(sink.borrow().vec_resps[0].seqnum.probe_value(), 10);
     assert_eq!(sink.borrow().vec_resps[0].entry_id, r0.lq_idx);
     assert!(
         sub.vlq.borrow().entries[0].committed,
@@ -709,7 +710,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
     sim.tick_parts(&mut [(id_il, &mut || {
         r_ld = ins_ld.call(ParentInsertLoadReq {
             tid: 0,
-            seqnum: 20,
+            seqnum: ProbeVal::new(20),
             pc: 0x8000_2000,
             rob_idx: 1,
             sre_id: 0,
@@ -826,7 +827,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
     sim.tick_parts(&mut [(id_is, &mut || {
         r_st = ins_st.call(ParentInsertStoreReq {
             tid: 0,
-            seqnum: 21,
+            seqnum: ProbeVal::new(21),
             pc: 0x8000_2004,
             rob_idx: 2,
             mem_size: 4,
@@ -904,7 +905,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
     sim.tick_parts(&mut [(id_is, &mut || {
         r_zp = ins_st.call(ParentInsertStoreReq {
             tid: 0,
-            seqnum: 22,
+            seqnum: ProbeVal::new(22),
             pc: 0x8000_2008,
             rob_idx: 3,
             mem_size: 4,

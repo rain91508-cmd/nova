@@ -242,7 +242,7 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     assert!(bpu.borrow().full);
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1020);
     assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x1020);
-    assert_eq!(bac.borrow().state_l2.retry_consumed, 1);
+    assert_eq!(bac.borrow().retry_consumed.get(), 1);
     let head = ftq.borrow().peek_head(0).unwrap();
     assert_eq!(head.ft_bb_idx, Some(4));
     assert_eq!(head.term_slot, Some(15));
@@ -286,7 +286,7 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     assert!(bpu.borrow().last.unwrap().suppress_start);
     assert_eq!(bpu.borrow().last.unwrap().start_pc, 0x103e);
     assert_eq!(bac.borrow().state_bac_pc[0], 0x103e);
-    assert_eq!(bac.borrow().state_l2.retry_consumed, 2);
+    assert_eq!(bac.borrow().retry_consumed.get(), 2);
 
     // Finalize the replay window; FTQ fills (capacity 1) until popped.
     sim.tick_with(|| publish.call((Some(finalized(0x103e, 5)), None)));
@@ -309,8 +309,8 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     sim.tick();
     assert_eq!(bac.borrow().state_bac_pc[0], 0x2000);
     assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x2000);
-    assert_eq!(bac.borrow().state_l2.retry_consumed, 2);
-    assert_eq!(bac.borrow().state_l2.retry_superseded, 1);
+    assert_eq!(bac.borrow().retry_consumed.get(), 2);
+    assert_eq!(bac.borrow().retry_superseded.get(), 1);
     assert_eq!(bac.borrow().state_l2.windows_in_flight[0], 0);
 }
 

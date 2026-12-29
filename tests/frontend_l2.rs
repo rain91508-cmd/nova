@@ -214,8 +214,8 @@ fn test_frontend_v2_multi_cycle_l2_repair_fetch_decode_and_jal_resteer() {
         }
     }
 
-    assert_eq!(fe.transport.as_ref().unwrap().borrow().retry_total, 1, "expected 1 L2 mismatch retry");
-    assert_eq!(fe.bac.borrow().state_l2.retry_consumed, 1);
+    assert_eq!(fe.transport.as_ref().unwrap().borrow().retry_total.get(), 1, "expected 1 L2 mismatch retry");
+    assert_eq!(fe.bac.borrow().retry_consumed.get(), 1);
     assert!(fe.l1_cpred.perf().cpred_fills >= 1);
     assert_eq!(fe.btb.borrow().committed_window(0x1000).count, 1);
     assert!(ic_sink.borrow().len >= 2);
@@ -246,10 +246,10 @@ fn test_frontend_v2_multi_cycle_l2_repair_fetch_decode_and_jal_resteer() {
     }
 
     assert!(ren_sink.borrow().len >= 1);
-    assert!(fe.bac.borrow().state_perf_squashes >= 1);
+    assert!(fe.bac.borrow().state_perf_squashes.get() >= 1);
     assert!(fe.bac.borrow().state_bac_pc[0] >= 0x1304);
-    assert_eq!(fe.bpu.borrow().state_i1_violation, 0);
-    assert_eq!(fe.bpu.borrow().state_release_accounting_mismatch, 0);
+    assert_eq!(fe.bpu.borrow().state_i1_violation.get(), 0);
+    assert_eq!(fe.bpu.borrow().state_release_accounting_mismatch.get(), 0);
     let _ = (ICACHE_FLUSH_REQ_EMPTY, &bc_in);
 }
 

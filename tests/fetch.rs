@@ -331,18 +331,18 @@ fn test_fetch_ftq_peek_rvc_32bit_straddle_and_pull_drain() {
     let batch = h.dec_sink.borrow().items[0];
     assert_eq!(batch.size, 3);
     // Inst 0: 16-bit RVC at 0x101C
-    assert_eq!(batch.insts[0].seqnum, 1);
+    assert_eq!(batch.insts[0].seqnum.probe_value(), 1);
     assert_eq!(batch.insts[0].pc, 0x101C);
     assert_eq!(batch.insts[0].inst_size, 2);
     assert_eq!(batch.insts[0].static_opcode, 0x0001);
     // Inst 1: 32-bit straddling inst at 0x101E (0x0051_0093)
-    assert_eq!(batch.insts[1].seqnum, 2);
+    assert_eq!(batch.insts[1].seqnum.probe_value(), 2);
     assert_eq!(batch.insts[1].pc, 0x101E);
     assert_eq!(batch.insts[1].inst_size, 4);
     assert_eq!(batch.insts[1].static_opcode, 0x0051_0093);
     assert_eq!(batch.insts[1].bb_idx, Some(2));
     // Inst 2: 32-bit inst at 0x1022
-    assert_eq!(batch.insts[2].seqnum, 3);
+    assert_eq!(batch.insts[2].seqnum.probe_value(), 3);
     assert_eq!(batch.insts[2].pc, 0x1022);
     assert_eq!(batch.insts[2].static_opcode, 0x0000_0013);
 }

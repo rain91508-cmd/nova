@@ -148,7 +148,7 @@ impl<const NS: usize, const BS: usize, const W: usize, const TB: usize, const NB
     }
 
     fn total_port_defer_cycles(&self) -> u64 {
-        self.banks.iter().map(|b| b.borrow().port_defer_cycles).sum()
+        self.banks.iter().map(|b| b.borrow().port_defer_cycles.get()).sum()
     }
 }
 

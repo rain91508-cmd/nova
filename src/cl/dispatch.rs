@@ -26,20 +26,20 @@ use crate::cl::types::{
     LSQInsertLoadReq, LSQInsertStoreReq, RenameInstRecord, RenameToIEWReq,
     IQ_DISPATCH_BATCH_REQ_EMPTY, IQ_DISPATCH_REQ_EMPTY, RENAME_INST_RECORD_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch, ProbeVal};
 
 pub const FSM_IDLE: u8 = 0;
 pub const FSM_RUNNING: u8 = 1;
 pub const FSM_BLOCKED: u8 = 2;
 pub const FSM_SQUASHING: u8 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 struct DispatchStepDelta<const NT: usize, const W: usize> {
     pushed_count: usize,
     pushed_insts: [RenameInstRecord; W],
     pushed_tids: [usize; W],
     drain_all: [bool; NT],
-    drain_seqnum: [u64; NT],
+    drain_seqnum: [ProbeVal<u64>; NT],
     drain_pos: [i64; NT],
     pops: [usize; NT],
     fsm_next: [Option<u8>; NT],
@@ -236,8 +236,8 @@ pub struct DispatchCL<
     pub state_fifo_len: [usize; NT],
     #[state(default = [FSM_RUNNING; NT])]
     pub state_fsm: [u8; NT],
-    #[state(default = [0; NT])]
-    pub state_squash_boundary: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_squash_boundary: [ProbeVal<u64>; NT],
     #[state(default = 0)]
     pub state_rr_tid: usize,
     #[state(default = [false; NT])]
@@ -335,7 +335,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
 
         // 2. Consume same-cycle squashes (P7-D4 position-domain drain).
         let mut drain_all = [false; NT];
-        let mut drain_seqnum = [0u64; NT];
+        let mut drain_seqnum = [ProbeVal::new(0u64); NT];
         let mut drain_pos = [0i64; NT];
         let mut fsm_next: [Option<u8>; NT] = [None; NT];
         for sq in self.pending_squash.drain() {
@@ -644,7 +644,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
             let mut sh_flat = [0usize; MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_gid = [0usize; MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_tag = [crate::cl::types::ROB_TAG_NONE; MAX_WIDTH * MAX_DEST_REGS];
-            let mut sh_seq = [0u64; MAX_WIDTH * MAX_DEST_REGS];
+            let mut sh_seq = [ProbeVal::new(0u64); MAX_WIDTH * MAX_DEST_REGS];
             let mut sh_len = 0usize;
 
             let mut bi = 0;
@@ -667,7 +667,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     while s_idx < req.num_src_regs && s_idx < MAX_SRC_REGS {
                         if !req.ready_src_idx[s_idx] && !req.insert_ready_bits[s_idx] {
                             let src_flat = req.phys_src_reg[s_idx].flat_index;
-                            let mut shadow_hit: Option<(usize, u16, u64)> = None;
+                            let mut shadow_hit: Option<(usize, u16, ProbeVal<u64>)> = None;
                             let mut sk = sh_len;
                             while sk > 0 {
                                 sk -= 1;
@@ -676,12 +676,12 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                     break;
                                 }
                             }
-                            let dep_prod: Option<(usize, u16, u64)> = if let Some((pgid, ptag, pseq)) = shadow_hit {
+                            let dep_prod: Option<(usize, u16, ProbeVal<u64>)> = if let Some((pgid, ptag, pseq)) = shadow_hit {
                                 Some((pgid, ptag, pseq))
                             } else {
                                 let (ready, pgid, ptag) = self.sb_get_producer.call(src_flat);
                                 if !ready {
-                                    Some((pgid, ptag, 0))
+                                    Some((pgid, ptag, ProbeVal::new(0)))
                                 } else {
                                     None
                                 }
@@ -764,7 +764,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                     dup = true;
                                 }
                                 if !dup {
-                                    let mut shadow_hit: Option<(usize, u16, u64)> = None;
+                                    let mut shadow_hit: Option<(usize, u16, ProbeVal<u64>)> = None;
                                     let mut sk = sh_len;
                                     while sk > 0 {
                                         sk -= 1;
@@ -773,13 +773,13 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                                             break;
                                         }
                                     }
-                                    let dep_prod: Option<(usize, u16, u64)> =
+                                    let dep_prod: Option<(usize, u16, ProbeVal<u64>)> =
                                         if let Some((pgid, ptag, pseq)) = shadow_hit {
                                             Some((pgid, ptag, pseq))
                                         } else {
                                             let (ready, pgid, ptag) = self.sb_get_producer.call(ef);
                                             if !ready {
-                                                Some((pgid, ptag, 0))
+                                                Some((pgid, ptag, ProbeVal::new(0)))
                                             } else {
                                                 None
                                             }

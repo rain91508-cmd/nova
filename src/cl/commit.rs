@@ -36,7 +36,7 @@ use crate::cl::types::{
     COMMIT_STATUS_TRAP_PENDING, FIP_WRITE_WIDTH, MMU_FENCE_SFENCE_VMA, PHYS_REG_ZERO,
     RMAP_COMMIT_WIDTH, TRAP_UPDATE_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, ProbeState, ProbeVal};
 
 use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_IDX_MSTATUS, TRAP_IDX_VCSR, TRAP_IDX_VL, TRAP_IDX_VTYPE};
 
@@ -48,11 +48,11 @@ const CSR_MTVEC: u32 = 0x305;
 const CSR_MIP: u32 = 0x344;
 const CSR_STVEC: u32 = 0x105;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
     status: [u8; NT],
     pc: [u64; NT],
-    last_committed_seqnum: [u64; NT],
+    last_committed_seqnum: [ProbeVal<u64>; NT],
     committed_inst_count: [u64; NT],
     trap_count: [usize; NT],
     trap_pc: [u64; NT],
@@ -63,8 +63,8 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
     trap_bb_idx: [Option<usize>; NT],
     int_pending: [bool; NT],
     int_cause: [u8; NT],
-    sq_after_seqnum: [u64; NT],
-    active_squash_seqnum: [u64; NT],
+    sq_after_seqnum: [ProbeVal<u64>; NT],
+    active_squash_seqnum: [ProbeVal<u64>; NT],
     active_squash_valid: [bool; NT],
     active_squash_rob_gen: [u8; NT],
     active_squash_rob_idx: [usize; NT],
@@ -85,6 +85,7 @@ struct CommitStepDelta<const NT: usize, const FIP_DEPTH: usize> {
 
 #[ratchet::cl_pure]
 pub mod pure {
+    use ratchet::ProbeVal;
     use crate::cl::csr_file::{
         TRAP_IDX_MCAUSE, TRAP_IDX_MEPC, TRAP_IDX_MSTATUS, TRAP_IDX_MTVAL, TRAP_IDX_PRV,
         TRAP_IDX_SCAUSE, TRAP_IDX_SEPC, TRAP_IDX_STVAL, TRAP_IDX_VL, TRAP_IDX_VTYPE,
@@ -122,7 +123,7 @@ pub mod pure {
             decode_squash: [false; NT],
             rename_squash: [false; NT],
             trap_squash: [false; NT],
-            squash_seqnum: [0; NT],
+            squash_seqnum: [ProbeVal::new(0); NT],
             squash_alloc_no: [0; NT],
             squash_tail_pos: [-1; NT],
             squash_instr_rob_idx: [-1; NT],
@@ -133,7 +134,7 @@ pub mod pure {
             free_rob_entries: [0; NT],
             rob_empty: [true; NT],
             commit_pc: [0; NT],
-            last_committed_seqnum: [0; NT],
+            last_committed_seqnum: [ProbeVal::new(0); NT],
         }
     }
 
@@ -348,7 +349,7 @@ pub mod pure {
             free_entries_per_thread: [0; NT],
             is_empty_per_thread: [false; NT],
             entries_changed: [false; NT],
-            youngest_seqnum: [0; NT],
+            youngest_seqnum: [ProbeVal::new(0); NT],
             done_squashing_per_thread: [true; NT],
             alloc_ptr_per_thread: [0; NT],
             gen_per_thread: [0; NT],
@@ -370,8 +371,8 @@ pub struct CommitCL<
     pub state_commit_status: [u8; NT],
     #[state(default = [0; NT])]
     pub state_pc: [u64; NT],
-    #[state(default = [0; NT])]
-    pub state_last_committed_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_last_committed_seqnum: [ProbeVal<u64>; NT],
     #[state(default = [0; NT])]
     pub state_committed_inst_count: [u64; NT],
 
@@ -397,10 +398,10 @@ pub struct CommitCL<
     pub state_int_cause: [u8; NT],
 
     // SquashAfter (serialize_after) Phase 1 -> Phase 2 latches.
-    #[state(default = [0; NT])]
-    state_sq_after_seqnum: [u64; NT],
-    #[state(default = [!0u64; NT])]
-    state_active_squash_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    state_sq_after_seqnum: [ProbeVal<u64>; NT],
+    #[state(default = [ProbeVal::new(!0u64); NT])]
+    state_active_squash_seqnum: [ProbeVal<u64>; NT],
     #[state(default = [false; NT])]
     state_active_squash_valid: [bool; NT],
     #[state(default = [0; NT])]
@@ -429,14 +430,14 @@ pub struct CommitCL<
     pub state_fip_count: [usize; NT],
 
     // Architectural perf counters.
-    #[state(default = 0)]
-    pub state_perf_loads: u64,
-    #[state(default = 0)]
-    pub state_perf_lr: u64,
-    #[state(default = 0)]
-    pub state_perf_stores: u64,
-    #[state(default = 0)]
-    pub state_perf_sc: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_loads: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_lr: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_stores: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_sc: ProbeState<u64>,
 
     // Layer-1 pending inputs.
     #[pending(vis = bypass)]
@@ -548,10 +549,10 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         let mut fip_head = self.state_fip_head;
         let mut fip_tail = self.state_fip_tail;
         let mut fip_cnt = self.state_fip_count;
-        let mut perf_ld = self.state_perf_loads;
-        let mut perf_lr = self.state_perf_lr;
-        let mut perf_st = self.state_perf_stores;
-        let mut perf_sc = self.state_perf_sc;
+        let mut perf_ld = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_lr = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_st = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_sc = 0u64; // probe delta (commit folds via probe!)
 
         // 0. Enqueue any Rename FIP write into the per-thread ring buffer.
         if let Some(fw) = self.pending_fip_write.try_consume() {
@@ -607,7 +608,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     if self.rob_squash.rdy() {
                         let _ = self.rob_squash.call(ROBSquashReq {
                             tid,
-                            seqnum: 0,
+                            seqnum: ProbeVal::new(0),
                             bc_thread_exiting: false,
                             rob_idx: Some(trap_ridx[tid]),
                             boundary_prev: true,
@@ -615,7 +616,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     }
                     pc[tid] = trap_pc[tid];
                     status[tid] = COMMIT_STATUS_ROB_SQUASHING;
-                    active_sq_seq[tid] = 0;
+                    active_sq_seq[tid] = ProbeVal::new(0);
                     let (pg, pi) = crate::cl::types::pure::rob_tag_prev(trap_rgen[tid], trap_ridx[tid], max_e);
                     active_sq_valid[tid] = true;
                     active_sq_gen[tid] = pg;
@@ -698,7 +699,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                     if head_resp.done_squashing_per_thread[tid] {
                         status[tid] = COMMIT_STATUS_RUNNING;
                         out.rob_squashing[tid] = false;
-                        active_sq_seq[tid] = !0u64;
+                        active_sq_seq[tid] = ProbeVal::new(!0u64);
                         active_sq_valid[tid] = false;
                     }
                 }
@@ -1342,10 +1343,10 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
             self.state_fip_head = d.fip_head;
             self.state_fip_tail = d.fip_tail;
             self.state_fip_count = d.fip_count;
-            self.state_perf_loads = d.perf_loads;
-            self.state_perf_lr = d.perf_lr;
-            self.state_perf_stores = d.perf_stores;
-            self.state_perf_sc = d.perf_sc;
+            probe!(self.state_perf_loads += d.perf_loads);
+            probe!(self.state_perf_lr += d.perf_lr);
+            probe!(self.state_perf_stores += d.perf_stores);
+            probe!(self.state_perf_sc += d.perf_sc);
         }
     }
 }

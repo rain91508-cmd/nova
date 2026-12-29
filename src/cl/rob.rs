@@ -32,7 +32,7 @@ use crate::cl::types::{
     FAULT_NONE, NUM_SRES, PHYS_REG_ZERO, REG_ID_ZERO, SRE_ACTIVE, SRE_IDLE,
     SRE_SHADOW_EMPTY, SRE_SQUASHING, SRE_THREAD_SHADOW_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal};
 
 pub const ROB_POLICY_DYNAMIC: u8 = 0;
 pub const ROB_POLICY_PARTITIONED: u8 = 1;
@@ -42,9 +42,9 @@ pub const ROB_STATUS_IDLE: u8 = 0;
 pub const ROB_STATUS_RUNNING: u8 = 1;
 pub const ROB_STATUS_SQUASHING: u8 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct FaultSlot {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub rob_gen: u8,
     pub fault: FaultInfo,
@@ -52,7 +52,7 @@ pub struct FaultSlot {
 }
 
 pub const FAULT_SLOT_EMPTY: FaultSlot = FaultSlot {
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     rob_idx: 0,
     rob_gen: 0,
     fault: FAULT_NONE,
@@ -72,9 +72,9 @@ pub const SRE_RECORD_EMPTY: SreRecord = SreRecord {
     boundary_pos: 0,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct ROBEntry {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub rob_gen: u8,
     pub tid: usize,
@@ -116,7 +116,7 @@ pub const ROB_ENTRY_EMPTY: ROBEntry = ROBEntry {
     is_last_uop: true,
     has_ckpt: false,
     ckpt_id: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     rob_idx: 0,
     rob_gen: 0,
     tid: 0,
@@ -157,14 +157,14 @@ struct SreUpdate {
     is_alloc: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 struct PendingReplayWalk {
     tid: usize,
     ptr: usize,
     rem: usize,
     in_progress: bool,
-    sq: u64,
-    ckpt_seqnum: u64,
+    sq: ProbeVal<u64>,
+    ckpt_seqnum: ProbeVal<u64>,
     tail: usize,
     sq_pos: i64,
 }
@@ -177,6 +177,7 @@ struct PendingFreeWalk {
 
 #[ratchet::cl_pure]
 pub mod pure {
+    use ratchet::ProbeVal;
     use super::{FaultSlot, ROBEntry, SreRecord, ROB_ENTRY_EMPTY};
     use crate::cl::csr_file::{TRAP_IDX_MSTATUS, TRAP_IDX_PRV, TRAP_IDX_VCSR, TRAP_IDX_VL, TRAP_IDX_VTYPE};
     use crate::cl::params::{MAX_DEST_REGS, MAX_MISC_REGS};
@@ -198,7 +199,7 @@ pub mod pure {
             free_entries_per_thread: [0; NT],
             is_empty_per_thread: [false; NT],
             entries_changed: [false; NT],
-            youngest_seqnum: [0; NT],
+            youngest_seqnum: [ProbeVal::new(0); NT],
             done_squashing_per_thread: [true; NT],
             alloc_ptr_per_thread: [0; NT],
             gen_per_thread: [0; NT],
@@ -241,7 +242,7 @@ pub mod pure {
     pub fn empty_walk_resp<const SQ_W: usize>() -> RenameROBSquashWalkResp<SQ_W> {
         RenameROBSquashWalkResp {
             valid: [false; SQ_W],
-            seqnum: [0; SQ_W],
+            seqnum: [ProbeVal::new(0); SQ_W],
             num_dests: [0; SQ_W],
             phase: [-1; SQ_W],
             arch_reg: [[REG_ID_ZERO; MAX_DEST_REGS]; SQ_W],
@@ -449,8 +450,8 @@ pub struct ROBCL<
     pub state_count: [usize; NT],
     #[state(default = [ROB_SZ; NT])]
     pub state_max_entries: [usize; NT],
-    #[state(default = [0; NT])]
-    pub state_youngest_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_youngest_seqnum: [ProbeVal<u64>; NT],
 
     // P7 position-domain tracking.
     #[state(default = [0; NT])]
@@ -471,8 +472,8 @@ pub struct ROBCL<
     pub state_rob_status: [u8; NT],
     #[state(default = [true; NT])]
     pub state_done_squashing: [bool; NT],
-    #[state(default = [0; NT])]
-    pub state_squashed_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_squashed_seqnum: [ProbeVal<u64>; NT],
     #[state(default = [0; NT])]
     pub state_squash_it: [usize; NT],
     #[state(default = [false; NT])]
@@ -483,22 +484,22 @@ pub struct ROBCL<
     pub state_replay_walk_ptr: [usize; NT],
     #[state(default = [0; NT])]
     pub state_replay_walk_rem: [usize; NT],
-    #[state(default = [0; NT])]
-    pub state_walk_sq: [u64; NT],
-    #[state(default = [0; NT])]
-    pub state_walk_ckpt_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_walk_sq: [ProbeVal<u64>; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_walk_ckpt_seqnum: [ProbeVal<u64>; NT],
     #[state(default = [0; NT])]
     pub state_walk_tail: [usize; NT],
-    #[state(default = [0; NT])]
-    pub state_ckpt_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_ckpt_seqnum: [ProbeVal<u64>; NT],
     #[state(default = [0; NT])]
     pub state_ckpt_slot_index: [usize; NT],
     #[state(default = [0; NT])]
     pub state_ckpt_gen: [u8; NT],
     #[state(default = [false; NT])]
     pub state_entries_changed: [bool; NT],
-    #[state(default = 0)]
-    pub state_perf_squashes: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_squashes: ProbeState<u64>,
 
     // ROB storage, ADR-0040 Mechanism-2 fault slot, and ADR-0034 SRE pool.
     #[state(default = [ROB_ENTRY_EMPTY; ROB_SZ])]
@@ -509,8 +510,8 @@ pub struct ROBCL<
     pub state_sre_list: [[SreRecord; NUM_SRES]; NT],
     #[state(default = [None; NT])]
     pub state_dispatching_sre_id: [Option<usize>; NT],
-    #[state(default = [0; NT])]
-    pub state_committed_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_committed_seqnum: [ProbeVal<u64>; NT],
 
     // Layer-1 pending buffers (written by #[callee], consumed by #[commit]).
     #[pending]
@@ -1375,7 +1376,7 @@ impl<
         // 3. Initiate squash + ADR-0034 SRE transitions.
         let squash_opt = self.pending_squash.try_consume();
         if let Some((sreq, squash_tail)) = squash_opt {
-            self.state_perf_squashes = self.state_perf_squashes.wrapping_add(1);
+            probe!(self.state_perf_squashes += 1);
             let stid = sreq.tid;
             if stid < NT {
                 self.state_youngest_seqnum[stid] = sreq.seqnum;

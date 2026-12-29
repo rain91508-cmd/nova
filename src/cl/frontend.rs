@@ -40,7 +40,7 @@ use crate::cl::types::{
     BACBackwardCtrlBus, BranchType, DecodeBPUCorrectionReq, DecodeBackwardCtrl, FetchBackwardCtrl,
     FrontendBackwardCtrl, ICacheToFetchResp,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, Sim};
+use ratchet::{bind, cl_component, cl_impl, probe, Caller, CompHandle, Pending, ProbeState, Sim};
 
 const DEC_BPU_CORR_EMPTY: DecodeBPUCorrectionReq = DecodeBPUCorrectionReq {
     squash: false,
@@ -93,8 +93,8 @@ pub mod pure {
 
 #[cl_component]
 pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS> {
-    #[state(default = 0)]
-    pub state_cycle_count: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_cycle_count: ProbeState<u64>,
     #[state(default = false)]
     state_dec_corr_valid: bool,
     #[state(default = DEC_BPU_CORR_EMPTY)]
@@ -195,7 +195,7 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
 
     #[commit]
     pub fn commit(&mut self) {
-        self.state_cycle_count = self.state_cycle_count.wrapping_add(1);
+        probe!(self.state_cycle_count += 1);
         self.state_dec_corr_valid = false;
         if let Some(c) = self.pending_dec_corr.try_consume() {
             self.state_dec_corr_valid = true;
@@ -240,8 +240,8 @@ impl<const C: usize, const G: u32, const H: usize> L1CPredHandle<C, G, H> {
 
     pub fn perf(&self) -> CPredPerfCensus {
         match self {
-            Self::Gshare(h) => h.borrow().perf,
-            Self::Bimodal(h) => h.borrow().perf,
+            Self::Gshare(h) => h.borrow().perf.get(),
+            Self::Bimodal(h) => h.borrow().perf.get(),
         }
     }
 

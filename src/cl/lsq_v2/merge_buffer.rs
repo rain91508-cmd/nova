@@ -5,7 +5,7 @@
 use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, UOP_NUM_MAX, VLENB, VLOAD_PORTS};
 use crate::cl::lsq_v2::types;
 use crate::cl::types::{FaultInfo, FAULT_NONE};
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch, ProbeVal};
 
 pub const MB_IDX_NONE: u16 = u16::MAX;
 pub const MB_FS_IDX_NONE: u32 = u32::MAX;
@@ -13,7 +13,7 @@ pub const MB_VL_NEW_NONE: u16 = u16::MAX;
 pub const MB_E_FIRST_NONE: u16 = u16::MAX;
 
 /// Per-uop MergeBuffer slot state (MergeBuffer §2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct MbSlot {
     pub valid: bool,
     pub marked_dead: bool,
@@ -22,7 +22,7 @@ pub struct MbSlot {
     pub uop_idx: u8,
     pub field_idx: u8,
     pub chunk_idx: u8,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub dest_vec_reg: usize,
     pub ns_ls_elem: u8,
     pub sew: u8,
@@ -61,7 +61,7 @@ pub const MB_SLOT_EMPTY: MbSlot = MbSlot {
     uop_idx: 0,
     field_idx: 0,
     chunk_idx: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     dest_vec_reg: 0,
     ns_ls_elem: 0,
     sew: 8,
@@ -117,7 +117,7 @@ pub const INSTR_FAULT_STATE_EMPTY: InstrFaultState = InstrFaultState {
 };
 
 /// Pending clean-completion queue record (`state_completion_q`, MergeBuffer §2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct MbCompRecord {
     pub valid: bool,
     pub tid: usize,
@@ -126,7 +126,7 @@ pub struct MbCompRecord {
     pub entry_id: u32,
     pub lq_pos: u64,
     pub dest_vec_reg: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub squashed: bool,
     pub dest_alias_old: bool,
 }
@@ -139,21 +139,21 @@ pub const MB_COMP_RECORD_EMPTY: MbCompRecord = MbCompRecord {
     entry_id: 0,
     lq_pos: 0,
     dest_vec_reg: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     squashed: false,
     dest_alias_old: false,
 };
 
 // ---- Callee request/response types (MergeBuffer §1.1) ----
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct MbAllocSlotReq {
     pub tid: usize,
     pub rob_idx: u32,
     pub uop_idx: u8,
     pub field_idx: u8,
     pub chunk_idx: u8,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub dest_vec_reg: usize,
     pub ns_ls_elem: u8,
     pub sew: u8,
@@ -171,7 +171,7 @@ pub struct MbAllocSlotReq {
     pub sib_total: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 struct PendingMbAlloc {
     pub slot_idx: usize,
     pub req: MbAllocSlotReq,
@@ -279,10 +279,10 @@ pub const MB_VRF_WRITE_BATCH_EMPTY: MbVrfWriteBatch = MbVrfWriteBatch {
     writes: [MB_VRF_WRITE_EMPTY; LOAD_PORTS],
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, Default, ClTrace)]
 pub struct MbCreateVecLoadOut {
     pub valid: bool,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub tid: usize,
     pub rob_idx: u32,
     pub uop_idx: u8,
@@ -299,7 +299,7 @@ pub struct MbCreateVecLoadOut {
 
 pub const MB_CREATE_VEC_LOAD_EMPTY: MbCreateVecLoadOut = MbCreateVecLoadOut {
     valid: false,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     tid: 0,
     rob_idx: 0,
     uop_idx: 0,

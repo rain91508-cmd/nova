@@ -14,7 +14,7 @@ use nova::cl::types::{
     WBMispredictEvent, WBReportQuery, WBResolveEvent, WBToROBUpdate,
 };
 use nova::cl::write_back::{pure as wb_pure, WbSquashReq, WriteBack};
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 // ---- Testbench capture sinks ----
 
@@ -164,15 +164,15 @@ struct ControlSink {
     fault_in: PendingBatch<WBFaultEvent, 16>,
     #[state(default = 0)]
     pub mispredict_count: usize,
-    #[state(default = [WBMispredictEvent { seqnum: 0, tid: 0, actual_target: 0, branch_taken: false, rob_idx: 0, rob_gen: 0, sre_id: None }; 16])]
+    #[state(default = [WBMispredictEvent { seqnum: ProbeVal::new(0), tid: 0, actual_target: 0, branch_taken: false, rob_idx: 0, rob_gen: 0, sre_id: None }; 16])]
     pub mispredicts: [WBMispredictEvent; 16],
     #[state(default = 0)]
     pub resolve_count: usize,
-    #[state(default = [WBResolveEvent { seqnum: 0, tid: 0, rob_idx: 0, rob_gen: 0, taken: false, target: 0, mispredict: false }; 16])]
+    #[state(default = [WBResolveEvent { seqnum: ProbeVal::new(0), tid: 0, rob_idx: 0, rob_gen: 0, taken: false, target: 0, mispredict: false }; 16])]
     pub resolves: [WBResolveEvent; 16],
     #[state(default = 0)]
     pub fault_count: usize,
-    #[state(default = [WBFaultEvent { seqnum: 0, tid: 0, fault_type: 0 }; 16])]
+    #[state(default = [WBFaultEvent { seqnum: ProbeVal::new(0), tid: 0, fault_type: 0 }; 16])]
     pub faults: [WBFaultEvent; 16],
     #[state(default = true)]
     pub report_gate_allow: bool,
@@ -237,8 +237,8 @@ struct RobSink<const MAX_W: usize = MAX_WIDTH> {
     pub count: usize,
     #[state(default = [0; 16])]
     pub sizes: [usize; 16],
-    #[state(default = [0; 16])]
-    pub first_seqnum: [u64; 16],
+    #[state(default = [ProbeVal::new(0); 16])]
+    pub first_seqnum: [ProbeVal<u64>; 16],
     #[state(default = [false; 16])]
     pub first_completed: [bool; 16],
     #[state(default = [false; 16])]
@@ -510,7 +510,7 @@ fn make_wb() -> Harness<MAX_WIDTH> {
 fn mk_bundle(seqnum: u64, dests: &[usize], data0: u128) -> FUCompleteBundle<MAX_DEST_REGS> {
     let mut b = FUCompleteBundle::default();
     b.valid = true;
-    b.seqnum = seqnum;
+    b.seqnum = ProbeVal::new(seqnum);
     b.alloc_no = seqnum;
     b.dest_count = dests.len();
     for (d, &flat) in dests.iter().enumerate() {
@@ -540,7 +540,7 @@ fn test_fu_complete_buffers_into_pending() {
     dut.tick();
     let b = dut.dut.borrow();
     assert!(b.completion_buf[0].valid);
-    assert_eq!(b.completion_buf[0].seqnum, 42);
+    assert_eq!(b.completion_buf[0].seqnum.probe_value(), 42);
     assert_eq!(b.completion_buf[0].result_data[0].data, 100);
 }
 
@@ -553,8 +553,8 @@ fn test_multiple_completions_buffered() {
     });
     dut.tick();
     let b = dut.dut.borrow();
-    assert_eq!(b.completion_buf[0].seqnum, 1);
-    assert_eq!(b.completion_buf[1].seqnum, 2);
+    assert_eq!(b.completion_buf[0].seqnum.probe_value(), 1);
+    assert_eq!(b.completion_buf[1].seqnum.probe_value(), 2);
 }
 
 #[test]
@@ -602,14 +602,14 @@ fn test_seqnum_above_boundary_skips_rf_write() {
         io.ro_inst_issued.call(0);
         io.ic_squash.call(WbSquashReq {
             tid: 0,
-            seqnum: 50,
-            max_seqnum: 10_000,
+            seqnum: ProbeVal::new(50),
+            max_seqnum: ProbeVal::new(10_000),
             boundary_pos: Some(50),
             max_sn_pos: Some(10_000),
         });
     });
     dut.tick();
-    assert_eq!(dut.dut.borrow().squash_boundary[0], 50);
+    assert_eq!(dut.dut.borrow().squash_boundary[0].probe_value(), 50);
     dut.cycle(|io| io.fu_complete.call(mk_bundle(60, &[7], 100)));
     dut.tick();
     dut.tick();
@@ -623,23 +623,23 @@ fn test_boundary_cleared_after_all_inflight_drained() {
         io.ro_inst_issued.call(0);
         io.ic_squash.call(WbSquashReq {
             tid: 0,
-            seqnum: 5,
-            max_seqnum: 10_000,
+            seqnum: ProbeVal::new(5),
+            max_seqnum: ProbeVal::new(10_000),
             boundary_pos: Some(5),
             max_sn_pos: Some(10_000),
         });
     });
     dut.tick();
     assert_eq!(dut.dut.borrow().in_flight_count[0], 1);
-    assert_eq!(dut.dut.borrow().squash_boundary[0], 5);
+    assert_eq!(dut.dut.borrow().squash_boundary[0].probe_value(), 5);
 
     dut.cycle(|io| io.fu_complete.call(mk_bundle(10, &[], 0)));
     dut.tick(); // counter->0, bundle in buf (not yet cleared)
     assert_eq!(dut.dut.borrow().in_flight_count[0], 0);
-    assert_eq!(dut.dut.borrow().squash_boundary[0], 5);
+    assert_eq!(dut.dut.borrow().squash_boundary[0].probe_value(), 5);
 
     dut.tick(); // processed slot cleared -> auto-clear boundary
-    assert_eq!(dut.dut.borrow().squash_boundary[0], 0);
+    assert_eq!(dut.dut.borrow().squash_boundary[0].probe_value(), 0);
 }
 
 // ---- TestRfWrite, Crossbar, LSQ, DirectComplete, CSR, Branch, Fault, ROB ----
@@ -683,14 +683,14 @@ fn test_lsq_load_and_store_completions() {
     let mut dut = make_wb();
     let mut load = LSQExecuteRespBundle::default();
     load.valid = true;
-    load.seqnum = 42;
+    load.seqnum = ProbeVal::new(42);
     load.result = 0xDEAD;
     load.dest_count = 1;
     load.wbinfo.dest_phys_reg[0] = 7;
 
     let mut store = LSQExecuteRespBundle::default();
     store.valid = true;
-    store.seqnum = 43;
+    store.seqnum = ProbeVal::new(43);
     store.dest_count = 0;
 
     dut.cycle(|io| {
@@ -707,10 +707,10 @@ fn test_lsq_backpressure_and_recovery() {
     let mut dut: Harness<2> = Harness::<2>::new(None);
     let mut b1 = LSQExecuteRespBundle::default();
     b1.valid = true;
-    b1.seqnum = 1;
+    b1.seqnum = ProbeVal::new(1);
     let mut b2 = LSQExecuteRespBundle::default();
     b2.valid = true;
-    b2.seqnum = 2;
+    b2.seqnum = ProbeVal::new(2);
 
     dut.cycle(|io| {
         assert!(io.lsq_execute_resp.rdy());
@@ -765,7 +765,7 @@ fn test_mispredict_and_fault_and_rob_tval_forwarding() {
     dut.tick();
     dut.tick();
     assert_eq!(dut.ctrl_sink.borrow().mispredict_count, 1);
-    assert_eq!(dut.ctrl_sink.borrow().mispredicts[0].seqnum, 42);
+    assert_eq!(dut.ctrl_sink.borrow().mispredicts[0].seqnum.probe_value(), 42);
     assert_eq!(dut.ctrl_sink.borrow().mispredicts[0].actual_target, 0x2000);
     assert_eq!(dut.ctrl_sink.borrow().resolve_count, 1);
 
@@ -961,7 +961,7 @@ fn test_tp4_jal_report_precedes_completion() {
     dut.tick(); // sinks commit pass 1; pass 2 writes JAL link reg
     assert_eq!(dut.ctrl_sink.borrow().resolve_count, 1);
     assert_eq!(dut.ctrl_sink.borrow().mispredict_count, 1);
-    assert_eq!(dut.ctrl_sink.borrow().mispredicts[0].seqnum, 2);
+    assert_eq!(dut.ctrl_sink.borrow().mispredicts[0].seqnum.probe_value(), 2);
     assert_eq!(dut.all_rf_writes(), vec![(10, 100)]);
     dut.tick(); // sinks commit pass 2
     assert!(dut.all_rf_writes().contains(&(11, 100)));
@@ -993,7 +993,7 @@ fn test_tp7_squashed_bundles_process_free() {
         }
     });
     dut.tick();
-    assert_eq!(dut.dut.borrow().insert_drop_count, 0);
+    assert_eq!(dut.dut.borrow().insert_drop_count.get(), 0);
 }
 
 // ---- Ratchet checklist extras ----

@@ -34,14 +34,15 @@ use crate::cl::types::{
     REG_CLASS_CC, REG_CLASS_FFLAGS, REG_CLASS_FLOAT, REG_CLASS_INT, REG_CLASS_MAT, REG_CLASS_VEC,
     REG_CLASS_VEC_ELEM, REG_CLASS_VEC_PRED,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
+use ratchet::{
+    cl_component, cl_impl, probe, Caller, ClTrace, Next, Pending, PendingBatch, ProbeState, ProbeVal};
 
 /// Buffered `ic_squash` request (P7 position-domain squash window).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct WbSquashReq {
     pub tid: usize,
-    pub seqnum: u64,
-    pub max_seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
+    pub max_seqnum: ProbeVal<u64>,
     pub boundary_pos: Option<u64>,
     pub max_sn_pos: Option<u64>,
 }
@@ -154,17 +155,17 @@ pub struct WriteBack<const MAX_W: usize = MAX_WIDTH, const NUM_THREADS: usize = 
     pub bundle_is_branch: [bool; MAX_W],
     #[state(default = [false; MAX_W])]
     pub report_emitted: [bool; MAX_W],
-    #[state(default = 0)]
-    pub insert_drop_count: usize,
+    #[probe(state, layer = "perf", default = 0)]
+    pub insert_drop_count: ProbeState<usize>,
 
     // Per-thread in-flight counter (signed for standalone tests without ro_inst_issued)
     // and P7 position-domain squash window.
     #[state(default = [0; NUM_THREADS])]
     pub in_flight_count: [i64; NUM_THREADS],
-    #[state(default = [0; NUM_THREADS])]
-    pub squash_boundary: [u64; NUM_THREADS],
-    #[state(default = [0; NUM_THREADS])]
-    pub squash_max_seqnum: [u64; NUM_THREADS],
+    #[state(default = [ProbeVal::new(0); NUM_THREADS])]
+    pub squash_boundary: [ProbeVal<u64>; NUM_THREADS],
+    #[state(default = [ProbeVal::new(0); NUM_THREADS])]
+    pub squash_max_seqnum: [ProbeVal<u64>; NUM_THREADS],
     #[state(default = [None; NUM_THREADS])]
     pub squash_pos: [Option<u64>; NUM_THREADS],
     #[state(default = [None; NUM_THREADS])]
@@ -529,7 +530,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                 let b = buf[s];
                 if !self.completion_processed[s] && !self.report_emitted[s] && !rep_emitted[s] {
                     let mut is_sq = b.squashed;
-                    if !is_sq && self.squash_boundary[tid] > 0 {
+                    if !is_sq && self.squash_pos[tid].is_some() {
                         let spos = match self.squash_pos[tid] {
                             Some(p) => p,
                             None => panic!(
@@ -596,7 +597,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
         let mut control_used = [0usize; NUM_THREADS];
         let mut rob_update = WBToROBUpdate {
             valid: [false; MAX_W],
-            seqnum: [0; MAX_W],
+            seqnum: [ProbeVal::new(0); MAX_W],
             rob_idx: [0; MAX_W],
             rob_gen: [0; MAX_W],
             tid: [0; MAX_W],
@@ -621,7 +622,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
             let b = buf[s];
             if b.valid && !self.completion_processed[s] && !proc[s] {
                 let mut is_sq = b.squashed;
-                if !is_sq && self.squash_boundary[b.tid] > 0 {
+                if !is_sq && self.squash_pos[b.tid].is_some() {
                     let spos = match self.squash_pos[b.tid] {
                         Some(p) => p,
                         None => panic!(
@@ -974,11 +975,11 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                 idx += 1;
             }
             if !placed {
-                self.insert_drop_count += 1;
+                probe!(self.insert_drop_count += 1);
             }
             pi += 1;
         }
-        self.insert_drop_count += extra_drops;
+        probe!(self.insert_drop_count += extra_drops);
 
         // 2. Commit pending processed and report_emitted flags.
         let mut just_committed = [false; MAX_W];
@@ -1064,8 +1065,8 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                     s += 1;
                 }
                 if !has_pending {
-                    self.squash_boundary[tid] = 0;
-                    self.squash_max_seqnum[tid] = 0;
+                    self.squash_boundary[tid] = ProbeVal::new(0);
+                    self.squash_max_seqnum[tid] = ProbeVal::new(0);
                     self.squash_pos[tid] = None;
                     self.squash_max_pos[tid] = None;
                 }

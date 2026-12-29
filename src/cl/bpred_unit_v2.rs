@@ -32,7 +32,9 @@ use crate::cl::types::{
     TageWindowResult, BPU_PREDICT_FT_RESP_EMPTY, PRED_SIDE_BASE, SQUASH_TYPE_CORRECTIVE,
     TAGE_WINDOW_RESULT_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending, PendingBatch};
+use ratchet::{
+    cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState,
+};
 
 pub mod transport;
 
@@ -471,26 +473,26 @@ pub struct BPredUnitV2CL<
     pub state_l2_stalled: [bool; NT],
 
     // Perf counters.
-    #[state(default = 0)]
-    pub state_perf_predicts: u64,
-    #[state(default = 0)]
-    pub state_perf_squashes: u64,
-    #[state(default = 0)]
-    pub state_perf_updates: u64,
-    #[state(default = 0)]
-    pub state_perf_counter_refusals: u64,
-    #[state(default = 0)]
-    pub state_perf_install_refusals: u64,
-    #[state(default = 0)]
-    pub state_perf_l2_counter_refusals: u64,
-    #[state(default = 0)]
-    pub state_perf_l2_install_refusals: u64,
-    #[state(default = 0)]
-    pub state_perf_l2_capacity_refills: u64,
-    #[state(default = 0)]
-    pub state_i1_violation: u64,
-    #[state(default = 0)]
-    pub state_release_accounting_mismatch: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_predicts: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_squashes: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_updates: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_counter_refusals: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_install_refusals: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_l2_counter_refusals: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_l2_install_refusals: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_l2_capacity_refills: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_i1_violation: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_release_accounting_mismatch: ProbeState<u64>,
 
     // Layer-1 pending inputs (buffered by #[callee], consumed by #[once] up_process).
     #[pending(vis = bypass)]
@@ -824,16 +826,16 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         let mut ftq_full = self.state_ftq_full;
         let mut l2_inflight = self.state_l2_inflight;
         let mut l2_stalled = self.state_l2_stalled;
-        let mut perf_pred = self.state_perf_predicts;
-        let mut perf_sq = self.state_perf_squashes;
-        let mut perf_upd = self.state_perf_updates;
-        let mut counter_refusals = self.state_perf_counter_refusals;
-        let mut install_refusals = self.state_perf_install_refusals;
-        let mut l2_counter_refusals = self.state_perf_l2_counter_refusals;
-        let mut l2_install_refusals = self.state_perf_l2_install_refusals;
-        let mut l2_capacity_refills = self.state_perf_l2_capacity_refills;
-        let mut i1_violation = self.state_i1_violation;
-        let mut release_accounting_mismatch = self.state_release_accounting_mismatch;
+        let mut perf_pred = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_sq = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_upd = 0u64; // probe delta (commit folds via probe!)
+        let mut counter_refusals = 0u64; // probe delta (commit folds via probe!)
+        let mut install_refusals = 0u64; // probe delta (commit folds via probe!)
+        let mut l2_counter_refusals = 0u64; // probe delta (commit folds via probe!)
+        let mut l2_install_refusals = 0u64; // probe delta (commit folds via probe!)
+        let mut l2_capacity_refills = 0u64; // probe delta (commit folds via probe!)
+        let mut i1_violation = 0u64; // probe delta (commit folds via probe!)
+        let mut release_accounting_mismatch = 0u64; // probe delta (commit folds via probe!)
         let l2_port = 0usize;
         let tage_enabled = self.l2_enabled && self.cpred_l2_type == CPredEngine::Tage;
 
@@ -1965,16 +1967,16 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             self.state_ftq_full = d.ftq_full;
             self.state_l2_inflight = d.l2_inflight;
             self.state_l2_stalled = d.l2_stalled;
-            self.state_perf_predicts = d.perf_predicts;
-            self.state_perf_squashes = d.perf_squashes;
-            self.state_perf_updates = d.perf_updates;
-            self.state_perf_counter_refusals = d.counter_refusals;
-            self.state_perf_install_refusals = d.install_refusals;
-            self.state_perf_l2_counter_refusals = d.l2_counter_refusals;
-            self.state_perf_l2_install_refusals = d.l2_install_refusals;
-            self.state_perf_l2_capacity_refills = d.l2_capacity_refills;
-            self.state_i1_violation = d.i1_violation;
-            self.state_release_accounting_mismatch = d.release_accounting_mismatch;
+            probe!(self.state_perf_predicts += d.perf_predicts);
+            probe!(self.state_perf_squashes += d.perf_squashes);
+            probe!(self.state_perf_updates += d.perf_updates);
+            probe!(self.state_perf_counter_refusals += d.counter_refusals);
+            probe!(self.state_perf_install_refusals += d.install_refusals);
+            probe!(self.state_perf_l2_counter_refusals += d.l2_counter_refusals);
+            probe!(self.state_perf_l2_install_refusals += d.l2_install_refusals);
+            probe!(self.state_perf_l2_capacity_refills += d.l2_capacity_refills);
+            probe!(self.state_i1_violation += d.i1_violation);
+            probe!(self.state_release_accounting_mismatch += d.release_accounting_mismatch);
         }
     }
 }

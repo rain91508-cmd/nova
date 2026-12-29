@@ -23,6 +23,7 @@
 //!      magic `exit_addr` cell exclusion
 //!   8. Termination bound check (`term_bound`) and structured mismatch report.
 
+use ratchet::ProbeVal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -343,7 +344,7 @@ pub struct CLStoreEvent {
 #[derive(Clone, Debug)]
 pub struct CLHeadSnapshot {
     pub tid: usize,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub pc: u64,
     pub inst_size: u8,
@@ -372,7 +373,7 @@ pub struct CLHeadSnapshot {
 /// Post-tick architectural commit record assembled from a `CLHeadSnapshot`.
 #[derive(Clone, Debug)]
 pub struct CLCommitRecord {
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub pc: u64,
     pub inst_word: u32,
     pub encoding: u32,
@@ -415,7 +416,7 @@ pub fn capture_retire_window<T: CosimTestbench>(tb: &T, tid: usize) -> BTreeMap<
             continue;
         }
         let e = rob_ref.state_rob_entries[pi];
-        if e.seqnum == 0 || window.contains_key(&e.seqnum) {
+        if e.seqnum.probe_value() == 0 || window.contains_key(&e.seqnum.probe_value()) {
             continue;
         }
 
@@ -493,7 +494,7 @@ pub fn capture_retire_window<T: CosimTestbench>(tb: &T, tid: usize) -> BTreeMap<
         }
 
         window.insert(
-            e.seqnum,
+            e.seqnum.probe_value(),
             CLHeadSnapshot {
                 tid,
                 seqnum: e.seqnum,
@@ -2426,7 +2427,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
             .control()
             .commit
             .borrow()
-            .state_last_committed_seqnum[self.tid];
+            .state_last_committed_seqnum[self.tid].probe_value();
         let mut prev_cmt_status = self.tb.control().commit.borrow().state_commit_status[self.tid];
         let max_cycles = self.tb.max_cycles().max(1);
 
@@ -2443,7 +2444,7 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
             let (now_seq, now_cmt_status) = {
                 let cmt = self.tb.control().commit.borrow();
                 (
-                    cmt.state_last_committed_seqnum[self.tid],
+                    cmt.state_last_committed_seqnum[self.tid].probe_value(),
                     cmt.state_commit_status[self.tid],
                 )
             };

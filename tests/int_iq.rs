@@ -7,7 +7,7 @@ use nova::cl::types::{
     SreShadowEntry, SreThreadShadow, INST_SNAPSHOT_EMPTY, IQ_DISPATCH_BATCH_REQ_EMPTY,
     IQ_DISPATCH_REQ_EMPTY, IQ_ISSUE_REQ_EMPTY, SRE_IDLE, SRE_SQUASHING, SRE_THREAD_SHADOW_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 // ---- Mock sinks (§2 compliant) ----
 
@@ -46,7 +46,7 @@ impl IssueSink {
 
 #[cl_component]
 struct WakeupSink {
-    #[state(default = [IQWakeupMsg { producer_gid: 0, producer_seqnum: 0, producer_tag: 0, mask: 0 }; 32])]
+    #[state(default = [IQWakeupMsg { producer_gid: 0, producer_seqnum: ProbeVal::new(0), producer_tag: 0, mask: 0 }; 32])]
     pub items: [IQWakeupMsg; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -78,7 +78,7 @@ impl WakeupSink {
 fn mk_req(seqnum: u64, ready: bool, non_spec: bool, cat: InstCategory) -> IQDispatchReq {
     let mut inst = INST_SNAPSHOT_EMPTY;
     inst.category = cat;
-    inst.seqnum = seqnum;
+    inst.seqnum = ProbeVal::new(seqnum);
     inst.tid = 0;
     inst.rob_idx = seqnum as usize;
     inst.alloc_no = seqnum as i64;
@@ -249,12 +249,12 @@ fn test_batched_dispatch_age_order_issue_and_capacity() {
     // Tick 1: commits inserts, up_process issues oldest (seq 10).
     h.sim.tick();
     assert_eq!(h.issued().len(), 1);
-    assert_eq!(h.issued()[0].inst.seqnum, 10);
+    assert_eq!(h.issued()[0].inst.seqnum.probe_value(), 10);
 
     // Tick 2: marks seq 10 issued, up_process issues seq 11.
     h.sim.tick();
     assert_eq!(h.issued().len(), 2);
-    assert_eq!(h.issued()[1].inst.seqnum, 11);
+    assert_eq!(h.issued()[1].inst.seqnum.probe_value(), 11);
 
     // Both survive until fu_real_complete (ADR 0033 §9)!
     let fc = h.free_count.clone();
@@ -357,7 +357,7 @@ fn test_adr0034_sre_lazy_squash_sticky_and_non_spec_release() {
     h.sim.tick_with(|| ss.call((0, sh)));
     // Seq 12 issues immediately as squashed NOP even though is_non_spec=true!
     assert_eq!(h.issued().len(), 1);
-    assert_eq!(h.issued()[0].inst.seqnum, 12);
+    assert_eq!(h.issued()[0].inst.seqnum.probe_value(), 12);
     assert!(h.issued()[0].squashed);
 
     // Recycle SRE to IDLE and release non-spec seq 5 by rob_idx=5 -> seq 5 issues non-squashed!
@@ -369,7 +369,7 @@ fn test_adr0034_sre_lazy_squash_sticky_and_non_spec_release() {
     });
     h.sim.tick();
     assert_eq!(h.issued().len(), 2);
-    assert_eq!(h.issued()[1].inst.seqnum, 5);
+    assert_eq!(h.issued()[1].inst.seqnum.probe_value(), 5);
     assert!(!h.issued()[1].squashed);
 }
 
@@ -388,7 +388,7 @@ fn test_branch_iq_serialization_and_seed_invariance_and_trace() {
     // Tick 1: br0 issues. Tick 2: br1 MUST WAIT because br0 is not deallocated yet!
     h.sim.tick();
     assert_eq!(h.issued().len(), 1);
-    assert_eq!(h.issued()[0].inst.seqnum, 1);
+    assert_eq!(h.issued()[0].inst.seqnum.probe_value(), 1);
     h.sim.tick();
     assert_eq!(h.issued().len(), 1); // serialized!
 
@@ -397,7 +397,7 @@ fn test_branch_iq_serialization_and_seed_invariance_and_trace() {
     h.sim.tick_with(|| fr.call(br0));
     h.sim.tick();
     assert_eq!(h.issued().len(), 2);
-    assert_eq!(h.issued()[1].inst.seqnum, 2);
+    assert_eq!(h.issued()[1].inst.seqnum.probe_value(), 2);
 
     // Reset + FST trace smoke (and verify BranchIQCL type alias instantiates).
     let _br_alias = BranchIQCL::<1>::construct();

@@ -136,10 +136,10 @@ fn in_order_finalize_retry_and_void_preserve_the_right_records() {
         assert!(retry.call(0).is_none());
     });
     let q = pipe.borrow();
-    assert_eq!(q.finalize_count, 1);
-    assert_eq!(q.retry_total, 1);
+    assert_eq!(q.finalize_count.get(), 1);
+    assert_eq!(q.retry_total.get(), 1);
     assert_eq!(
-        q.triple_compared + q.l2_abstain_fallback,
-        q.finalize_count + q.retry_total,
+        q.triple_compared.get() + q.l2_abstain_fallback.get(),
+        q.finalize_count.get() + q.retry_total.get(),
     );
 }

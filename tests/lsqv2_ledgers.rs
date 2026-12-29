@@ -8,6 +8,7 @@
 //!   VEC_LFST_ENABLE gating, threshold clear & strict decay).
 
 use nova::cl::lsq_v2::config::{LOAD_INSERT_PORTS, STORE_INSERT_PORTS};
+use ratchet::ProbeVal;
 use nova::cl::lsq_v2::store_set::{
     MdpWakeupReq, SsAddrReadyItem, MDP_WAKEUP_EMPTY, SsAllocItem, SsAllocStoreReq, SsCheckReq, SsCheckResp,
     SsMarkAddrReadyReq, SsSquashReq, SsStoreKey, SsViolationReq, StoreSetV2CL,
@@ -287,7 +288,7 @@ fn run_vlq_lifecycle(seed: Option<u64>) -> (u64, u64, u64) {
         (id_ret, &mut || {
             retire.call(VlqRetirePosReq {
                 tid: 0,
-                youngest_seqnum: 2,
+                youngest_seqnum: ProbeVal::new(2),
                 retire_pos: 1,
             });
         }),
@@ -303,9 +304,9 @@ fn run_vlq_lifecycle(seed: Option<u64>) -> (u64, u64, u64) {
     sim.tick_parts(&mut [(id_wb, &mut || final_wb = wb_pos.call(0))]);
     assert_eq!(final_wb, 3);
     let b = vlq.borrow();
-    assert_eq!(b.cancel_count_total[0], 1);
-    assert_eq!(b.cancel_dropped_marks[0], 1);
-    (final_wb, b.cancel_count_total[0], b.cancel_dropped_marks[0])
+    assert_eq!(b.cancel_count_total.get()[0], 1);
+    assert_eq!(b.cancel_dropped_marks.get()[0], 1);
+    (final_wb, b.cancel_count_total.get()[0], b.cancel_dropped_marks.get()[0])
 }
 
 #[test]
@@ -351,7 +352,7 @@ fn vlq_retire_pos_panics_on_uncompleted_non_exempt_entry() {
     sim.tick_parts(&mut [(id_ret, &mut || {
         retire.call(VlqRetirePosReq {
             tid: 0,
-            youngest_seqnum: 1,
+            youngest_seqnum: ProbeVal::new(1),
             retire_pos: 0,
         });
     })]);
@@ -538,7 +539,7 @@ fn vsq_retire_vs_dealloc_placeholders_zero_part_and_cancel() {
         (id_ret, &mut || {
             ret.call(VsqRetireWalkReq {
                 tid: 0,
-                youngest_seqnum: 3,
+                youngest_seqnum: ProbeVal::new(3),
                 retire_pos: 2,
                 rob_head_len: 3,
                 rob_heads: heads,
@@ -667,7 +668,7 @@ fn vsq_cancel_on_can_wb_entry_panics_i4() {
     sim.tick_parts(&mut [(id_ret, &mut || {
         ret.call(VsqRetireWalkReq {
             tid: 0,
-            youngest_seqnum: 1,
+            youngest_seqnum: ProbeVal::new(1),
             retire_pos: 0,
             rob_head_len: 1,
             rob_heads: heads,

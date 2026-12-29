@@ -14,7 +14,7 @@ use nova::cl::types::{
     LSQExecVecStoreReq, MemUopType, TriggerData, FAULT_BREAKPOINT, FU_COMPLETE_EMPTY,
     FU_OPERAND_REQ_EMPTY, PRV_M, PRV_S,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 type DUT = FUPoolCL<NUM_FUS_INT, 4>;
 
@@ -196,7 +196,7 @@ impl PairSink {
 
 #[cl_component]
 struct EarlySink {
-    #[state(default = [FUEarlyCompleteMsg { cluster_id: 0, iq_local_id: 0, seqnum: 0 }; 16])]
+    #[state(default = [FUEarlyCompleteMsg { cluster_id: 0, iq_local_id: 0, seqnum: ProbeVal::new(0) }; 16])]
     pub items: [FUEarlyCompleteMsg; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -347,7 +347,7 @@ fn test_get_unit_int_alu_mult_latency_and_sb_set_reg() {
     let mut req1 = FU_OPERAND_REQ_EMPTY;
     req1.valid = true;
     req1.fu_idx = r_alu.fu_idx as i32;
-    req1.seqnum = 1;
+    req1.seqnum = ProbeVal::new(1);
     req1.dest_count = 1;
     req1.inst.category = InstCategory::IntAluRr;
     req1.operands_data[0] = 10;
@@ -359,7 +359,7 @@ fn test_get_unit_int_alu_mult_latency_and_sb_set_reg() {
     let mut req2 = FU_OPERAND_REQ_EMPTY;
     req2.valid = true;
     req2.fu_idx = r_mul.fu_idx as i32;
-    req2.seqnum = 2;
+    req2.seqnum = ProbeVal::new(2);
     req2.dest_count = 1;
     req2.inst.category = InstCategory::IntAluRr;
     req2.operands_data[0] = 7;
@@ -376,7 +376,7 @@ fn test_get_unit_int_alu_mult_latency_and_sb_set_reg() {
     h.sim.tick();
     h.sim.tick();
     assert_eq!(h.comp.borrow().len, 1);
-    assert_eq!(h.comp.borrow().items[0].seqnum, 1);
+    assert_eq!(h.comp.borrow().items[0].seqnum.probe_value(), 1);
     assert_eq!(h.comp.borrow().items[0].result_data[0].data, 42);
     assert_eq!(h.real_c.borrow().items[0], (CLUSTER_INT, 2));
     assert_eq!(h.sb_reg.borrow().items[0], 15);
@@ -385,7 +385,7 @@ fn test_get_unit_int_alu_mult_latency_and_sb_set_reg() {
     h.sim.tick();
     h.sim.tick();
     assert_eq!(h.comp.borrow().len, 2);
-    assert_eq!(h.comp.borrow().items[1].seqnum, 2);
+    assert_eq!(h.comp.borrow().items[1].seqnum.probe_value(), 2);
     assert_eq!(h.comp.borrow().items[1].result_data[0].data, 15);
     assert_eq!(h.sb_reg.borrow().items[1], 16);
 }
@@ -400,7 +400,7 @@ fn test_adr0030_lsq_handoff_mret_trap_updates_and_mcontrol_trigger() {
     let mut r_ld = FU_OPERAND_REQ_EMPTY;
     r_ld.valid = true;
     r_ld.fu_idx = 0;
-    r_ld.seqnum = 10;
+    r_ld.seqnum = ProbeVal::new(10);
     r_ld.uop_type = MemUopType::Lda;
     r_ld.lq_idx = Some(5);
     r_ld.inst.category = InstCategory::LsuIntLoad;
@@ -413,7 +413,7 @@ fn test_adr0030_lsq_handoff_mret_trap_updates_and_mcontrol_trigger() {
     let mut r_trig = FU_OPERAND_REQ_EMPTY;
     r_trig.valid = true;
     r_trig.fu_idx = 1;
-    r_trig.seqnum = 11;
+    r_trig.seqnum = ProbeVal::new(11);
     r_trig.dest_count = 1;
     r_trig.uop_type = MemUopType::Lda;
     r_trig.lq_idx = Some(6);
@@ -435,7 +435,7 @@ fn test_adr0030_lsq_handoff_mret_trap_updates_and_mcontrol_trigger() {
     let mut r_mret = FU_OPERAND_REQ_EMPTY;
     r_mret.valid = true;
     r_mret.fu_idx = 2;
-    r_mret.seqnum = 12;
+    r_mret.seqnum = ProbeVal::new(12);
     r_mret.inst.category = InstCategory::SystemPriv;
     r_mret.inst.special_class = InstSpecialClass::Mret;
     r_mret.inst.mepc = 0x8000_1234;
@@ -457,7 +457,7 @@ fn test_adr0030_lsq_handoff_mret_trap_updates_and_mcontrol_trigger() {
     // 2 bundles reached WB: MRET and trigger-faulted LDA.
     assert_eq!(h.comp.borrow().len, 2);
     let mret_b = h.comp.borrow().items[0];
-    assert_eq!(mret_b.seqnum, 12);
+    assert_eq!(mret_b.seqnum.probe_value(), 12);
     assert!(mret_b.fault_detect && mret_b.fault_type == 0);
     assert_eq!(mret_b.actual_target, 0x8000_1234);
     let tu = mret_b.trap_updates.expect("MRET TrapUpdateSet");
@@ -465,7 +465,7 @@ fn test_adr0030_lsq_handoff_mret_trap_updates_and_mcontrol_trigger() {
     assert!(tu.present[TRAP_IDX_MSTATUS]);
 
     let trig_b = h.comp.borrow().items[1];
-    assert_eq!(trig_b.seqnum, 11);
+    assert_eq!(trig_b.seqnum.probe_value(), 11);
     assert!(trig_b.fault_detect && trig_b.fault_type == FAULT_BREAKPOINT);
     assert_eq!(trig_b.fault_info.fault_addr, 0x3000);
     let _ = &h.lsq_st;
@@ -481,7 +481,7 @@ fn test_p7_ic_squash_early_complete_q12_fast_path_and_fst_trace() {
     let mut r_b = FU_OPERAND_REQ_EMPTY;
     r_b.valid = true;
     r_b.fu_idx = 4; // IntMult (lat=3)
-    r_b.seqnum = 20;
+    r_b.seqnum = ProbeVal::new(20);
     r_b.alloc_no = 10;
     r_b.dest_count = 1;
     r_b.inst.category = InstCategory::IntAluRr;
@@ -491,7 +491,7 @@ fn test_p7_ic_squash_early_complete_q12_fast_path_and_fst_trace() {
     let mut r_sq = FU_OPERAND_REQ_EMPTY;
     r_sq.valid = true;
     r_sq.fu_idx = 0;
-    r_sq.seqnum = 21;
+    r_sq.seqnum = ProbeVal::new(21);
     r_sq.alloc_no = 11;
     r_sq.squashed = true;
     r_sq.wbinfo.cluster_id = CLUSTER_INT;
@@ -506,7 +506,7 @@ fn test_p7_ic_squash_early_complete_q12_fast_path_and_fst_trace() {
     h.sim.tick_with(|| {
         sq.call(FUPoolSquashReq {
             tid: 0,
-            seqnum: 20,
+            seqnum: ProbeVal::new(20),
             boundary_pos: 10,
             max_sn_pos: None,
         })
@@ -515,7 +515,7 @@ fn test_p7_ic_squash_early_complete_q12_fast_path_and_fst_trace() {
 
     assert_eq!(h.early_c.borrow().len, 1);
     assert_eq!(h.early_c.borrow().items[0].iq_local_id, 7);
-    assert_eq!(h.early_c.borrow().items[0].seqnum, 20);
+    assert_eq!(h.early_c.borrow().items[0].seqnum.probe_value(), 20);
     assert!(h.real_c.borrow().items[..h.real_c.borrow().len].contains(&(CLUSTER_INT, 8)));
 
     // Reset + FST trace smoke.

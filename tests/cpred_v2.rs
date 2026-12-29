@@ -73,8 +73,8 @@ fn gshare_window_reads_final_counters_at_carried_history() {
     {
         let l2 = gshare.borrow();
         assert_eq!(l2.state_ghr[0], 0);
-        assert_eq!(l2.perf.port_reads, 2);
-        assert_eq!(l2.perf.port_read_collisions, 0);
+        assert_eq!(l2.perf.get().port_reads, 2);
+        assert_eq!(l2.perf.get().port_read_collisions, 0);
     }
 
     let mut live = None;
@@ -366,7 +366,7 @@ fn test_cpred_bank_ports_2r1w_vs_1rw_and_window_charge() {
             });
         });
         sim.tick();
-        let p = h.borrow().perf;
+        let p = h.borrow().perf.get();
         assert_eq!(p.port_reads, 2);
         assert_eq!(p.port_rmw_reads, 1);
         assert_eq!(p.port_read_accesses, 2);
@@ -406,7 +406,7 @@ fn test_cpred_bank_ports_2r1w_vs_1rw_and_window_charge() {
             bypassed = cac.call((0x1000, 0));
         });
         assert_eq!(bypassed, 1);
-        let p = h.borrow().perf;
+        let p = h.borrow().perf.get();
         assert_eq!(p.port_reads, 2);
         assert_eq!(p.port_ops, 3);
         assert_eq!(p.port_read_collisions, 2);
@@ -418,7 +418,7 @@ fn test_cpred_bank_ports_2r1w_vs_1rw_and_window_charge() {
         sim.tick();
         let idx = gshare_pure::counter_index(0x1000, 0, 2, 4096, 32);
         assert_eq!(h.borrow().state_counters[idx], 1);
-        assert_eq!(h.borrow().perf.port_writes_landed, 1);
+        assert_eq!(h.borrow().perf.get().port_writes_landed, 1);
     }
 
     // One prediction read per bank leaves a read port for same-bank training.
@@ -445,7 +445,7 @@ fn test_cpred_bank_ports_2r1w_vs_1rw_and_window_charge() {
             });
         });
         sim.tick();
-        let p = h.borrow().perf;
+        let p = h.borrow().perf.get();
         assert_eq!(p.port_reads, 17);
         assert_eq!(p.port_read_accesses, 17);
         assert_eq!(p.port_rmw_reads, 1);

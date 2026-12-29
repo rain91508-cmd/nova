@@ -15,7 +15,7 @@ use nova::cl::types::{
     LSQ_INSERT_LOAD_REQ_EMPTY, LSQ_INSERT_STORE_REQ_EMPTY,
     REG_CLASS_INT, RENAME_INST_RECORD_EMPTY, RENAME_TO_IEW_REQ_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 // ---- Mock partners (§2 compliant) ----
 
@@ -173,7 +173,7 @@ impl MockSB {
 
 #[cl_component]
 struct DepSink {
-    #[state(default = [IQDepReq { producer_gid: 0, consumer_gid: 0, src_idx: 0, producer_seqnum: 0, producer_tag: 0 }; 32])]
+    #[state(default = [IQDepReq { producer_gid: 0, consumer_gid: 0, src_idx: 0, producer_seqnum: ProbeVal::new(0), producer_tag: 0 }; 32])]
     pub items: [IQDepReq; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -238,7 +238,7 @@ fn mk_phys(flat: usize) -> PhysRegId {
 
 fn mk_rec(seqnum: u64, alloc_no: i64, cat: InstCategory) -> RenameInstRecord {
     let mut r = RENAME_INST_RECORD_EMPTY;
-    r.seqnum = seqnum;
+    r.seqnum = ProbeVal::new(seqnum);
     r.tid = 0;
     r.pc = 0x1000 + seqnum * 4;
     r.category = cat;
@@ -372,20 +372,16 @@ fn test_adr0033_batched_dispatch_intra_batch_shadow_and_sb_producers() {
     assert!(sets.contains(&(30, CLUSTER_BASE_FLOAT)));
     // Dependencies: Inst 0 depends on gid=7; Inst 1 depends on Inst 0 (gid=0 via intra-batch shadow)!
     let deps = h.deps();
-    assert!(deps.contains(&IQDepReq {
-        producer_gid: 7,
-        consumer_gid: CLUSTER_BASE_INT,
-        src_idx: 0,
-        producer_seqnum: 0,
-        producer_tag: nova::cl::types::ROB_TAG_NONE,
-    }));
-    assert!(deps.contains(&IQDepReq {
-        producer_gid: CLUSTER_BASE_INT,
-        consumer_gid: CLUSTER_BASE_FLOAT,
-        src_idx: 0,
-        producer_seqnum: 1,
-        producer_tag: nova::cl::types::pure::rob_tag_pack(0, 1),
-    }));
+    assert!(deps.iter().any(|d| d.producer_gid == 7
+        && d.consumer_gid == CLUSTER_BASE_INT
+        && d.src_idx == 0
+        && d.producer_seqnum.probe_value() == 0
+        && d.producer_tag == nova::cl::types::ROB_TAG_NONE));
+    assert!(deps.iter().any(|d| d.producer_gid == CLUSTER_BASE_INT
+        && d.consumer_gid == CLUSTER_BASE_FLOAT
+        && d.src_idx == 0
+        && d.producer_seqnum.probe_value() == 1
+        && d.producer_tag == nova::cl::types::pure::rob_tag_pack(0, 1)));
 }
 
 #[test]
@@ -459,13 +455,13 @@ fn test_p7_d4_squash_drain_fsm_blocking_seed_and_fst_trace() {
     h.sim.tick_with(|| {
         sq.call(DispatchSquashReq {
             tid: 0,
-            seqnum: 10,
+            seqnum: ProbeVal::new(10),
             boundary_pos: 8,
         })
     });
     h.sim.tick();
     assert_eq!(h.dut.borrow().state_fifo_len[0], 1);
-    assert_eq!(h.dut.borrow().state_fifos[0][0].seqnum, 10);
+    assert_eq!(h.dut.borrow().state_fifos[0][0].seqnum.probe_value(), 10);
     assert_eq!(h.dut.borrow().state_fsm[0], FSM_RUNNING);
 
     // Unblock IntIQ -> remaining correct-path instruction dispatches!

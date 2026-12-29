@@ -2,6 +2,7 @@
 //! converted from `o3-block-tests/Rename/test_rename_map_cl.py`.
 
 use nova::cl::free_list::FreeList;
+use ratchet::ProbeVal;
 use nova::cl::params::{ALLOC_WIDTH, NUM_RENAMEABLE_CLASSES};
 use nova::cl::rename_map::{pure as rmap_pure, RenameMapCL};
 use nova::cl::types::{
@@ -293,13 +294,13 @@ fn test_p8_checkpoint_save_restore_cam_and_arch_restore() {
             valid: true,
             ckpt_id: 1,
             tid: 0,
-            seqnum: 10,
+            seqnum: ProbeVal::new(10),
             rob_idx: 4,
             gen: 0,
         });
     });
     h.sim.tick();
-    assert!(h.rmap.borrow().state_save_done);
+    assert!(h.rmap.borrow().state_save_done.get());
     assert_eq!(h.rmap.borrow().state_ckpt_map[1][0][1].index, 10);
 
     // Update spec_map[0][0][1] = 14, save checkpoint slot 2 at (rob_idx=12, gen=0).
@@ -314,7 +315,7 @@ fn test_p8_checkpoint_save_restore_cam_and_arch_restore() {
             valid: true,
             ckpt_id: 2,
             tid: 0,
-            seqnum: 20,
+            seqnum: ProbeVal::new(20),
             rob_idx: 12,
             gen: 0,
         });
@@ -329,7 +330,7 @@ fn test_p8_checkpoint_save_restore_cam_and_arch_restore() {
             valid: true,
             ckpt_id: 0,
             tid: 0,
-            seqnum: 15,
+            seqnum: ProbeVal::new(15),
             rob_idx: 8,
             boundary_prev: false,
             boot_squash: false,
@@ -340,7 +341,7 @@ fn test_p8_checkpoint_save_restore_cam_and_arch_restore() {
     });
     h.sim.tick();
     assert!(rresp.found && rresp.slot == Some(1));
-    assert!(h.rmap.borrow().state_restore_done);
+    assert!(h.rmap.borrow().state_restore_done.get());
     assert_eq!(h.rmap.borrow().state_spec_map[0][0][1].index, 10);
     assert!(h.rmap.borrow().state_ckpt_valid[1]);
     assert!(!h.rmap.borrow().state_ckpt_valid[2]); // younger invalidated!

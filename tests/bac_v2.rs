@@ -149,7 +149,7 @@ fn test_bac_v2_fallthrough_corrective_squash_btb_hit_and_fst() {
     h.sim.tick_with(|| spc.call((0, 0x1000)));
     assert!(h.ftq.borrow().is_empty(0)); // Insert becomes visible at the next edge.
     h.sim.tick();
-    assert_eq!(h.bac.borrow().state_perf_fts_inserted, 1);
+    assert_eq!(h.bac.borrow().state_perf_fts_inserted.get(), 1);
     let head0 = h.ftq.borrow().peek_head(0).expect("FT0 in FTQ");
     assert_eq!(head0.start_pc, 0x1000);
     assert_eq!(head0.end_pc, 0x1020);

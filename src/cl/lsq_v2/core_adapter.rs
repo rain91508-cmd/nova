@@ -52,7 +52,7 @@ use crate::cl::types::{
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FAULT_NONE, IEW_CMT_LSQ_SQ_EMPTY,
     MEM_TYPE_CACHEABLE,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Pending, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Pending, PendingBatch, Sim, ProbeVal};
 
 pub const CORE_LQ_SZ: usize = MINIMAL_VLQ_SIZE; // 24
 pub const CORE_SQ_SZ: usize = MINIMAL_VSQ_SIZE; // 32
@@ -60,11 +60,11 @@ pub const CORE_TRACK_CAP: usize = CORE_LQ_SZ + CORE_SQ_SZ; // 56
 const V2_TAG_BIT: usize = 1usize << 15;
 const V2_DC_IDX_BIT: usize = 1usize << 15;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct CoreLqEntry {
     valid: bool,
     tid: usize,
-    seqnum: u64,
+    seqnum: ProbeVal<u64>,
     alloc_no: i64,
     rob_idx: usize,
     rob_gen: u8,
@@ -122,7 +122,7 @@ pub struct CoreLqEntry {
 const CORE_LQ_EMPTY: CoreLqEntry = CoreLqEntry {
     valid: false,
     tid: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     alloc_no: 0,
     rob_idx: 0,
     rob_gen: 0,
@@ -173,11 +173,11 @@ const CORE_LQ_EMPTY: CoreLqEntry = CoreLqEntry {
     vec_accum: 0,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct CoreSqEntry {
     valid: bool,
     tid: usize,
-    seqnum: u64,
+    seqnum: ProbeVal<u64>,
     alloc_no: i64,
     sq_alloc: u64,
     rob_idx: usize,
@@ -239,7 +239,7 @@ pub struct CoreSqEntry {
 const CORE_SQ_EMPTY: CoreSqEntry = CoreSqEntry {
     valid: false,
     tid: 0,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     alloc_no: 0,
     sq_alloc: 0,
     rob_idx: 0,
@@ -1235,7 +1235,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let base = cl.tid.wrapping_mul(self.lq_pt);
                 let mut found = false;
                 let mut max_pos = 0u64;
-                let mut max_seq = 0u64;
+                let mut max_seq = ProbeVal::new(0u64);
                 let mut last_rob = 0u32;
                 let mut k = 0usize;
                 while k < self.lq_count[cl.tid] {
@@ -3017,10 +3017,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
 /// Internal boundary sink for `LsqV2Subsystem` external callers when composed inside `O3Core`.
 #[cl_component]
-pub struct LsqV2InternalSinkCL {
-    #[state(default = 0)]
-    pub seen_events: u64,
-}
+pub struct LsqV2InternalSinkCL {}
 
 impl LsqV2InternalSinkCL {
     pub fn construct() -> Self {

@@ -21,7 +21,7 @@ use crate::cl::types::{
     BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING, SQUASH_TYPE_BULK,
     SQUASH_TYPE_CORRECTIVE,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, ProbeState};
 
 const SQ_SRC_COMMIT: u8 = 0;
 const SQ_SRC_DECODE: u8 = 1;
@@ -35,13 +35,13 @@ struct BufferedTrain {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
-struct TrainingCensus {
-    presented: u64,
-    filtered: u64,
-    drop_oldest: u64,
-    drop_arrival: u64,
-    stale: u64,
-    delivered: u64,
+pub struct TrainingCensus {
+    pub presented: u64,
+    pub filtered: u64,
+    pub drop_oldest: u64,
+    pub drop_arrival: u64,
+    pub stale: u64,
+    pub delivered: u64,
 }
 
 const TRAINING_CENSUS_EMPTY: TrainingCensus = TrainingCensus {
@@ -114,6 +114,8 @@ struct BACStepDelta<const NT: usize> {
     companion_ready: [bool; NT],
     train_census: TrainingCensus,
     perf_squashes: u64,
+    retry_consumed: u64,
+    retry_superseded: u64,
     l2: BACMultiState<NT>,
 }
 
@@ -122,8 +124,6 @@ pub struct BACMultiState<const NT: usize> {
     pub lookahead_pc: [u64; NT],
     pub windows_in_flight: [usize; NT],
     pub replay_in_flight: [bool; NT],
-    pub retry_consumed: u64,
-    pub retry_superseded: u64,
 }
 
 impl<const NT: usize> BACMultiState<NT> {
@@ -131,8 +131,6 @@ impl<const NT: usize> BACMultiState<NT> {
         lookahead_pc: [0; NT],
         windows_in_flight: [0; NT],
         replay_in_flight: [false; NT],
-        retry_consumed: 0,
-        retry_superseded: 0,
     };
 }
 
@@ -141,6 +139,22 @@ pub mod pure {
     use super::{BufferedTrain, FinalizedWindow, TerminalTriple, TRAIN_DEPTH};
     use crate::cl::params::FT_SIZE;
     use crate::cl::types::{FTQInsertReq, TermKind};
+
+    /// Fold a cycle-local training-census delta into the accumulated
+    /// census (stateful-probe update RHS).
+    pub fn training_census_merged(
+        cur: super::TrainingCensus,
+        d: super::TrainingCensus,
+    ) -> super::TrainingCensus {
+        let mut out = cur;
+        out.presented = out.presented.wrapping_add(d.presented);
+        out.filtered = out.filtered.wrapping_add(d.filtered);
+        out.drop_oldest = out.drop_oldest.wrapping_add(d.drop_oldest);
+        out.drop_arrival = out.drop_arrival.wrapping_add(d.drop_arrival);
+        out.stale = out.stale.wrapping_add(d.stale);
+        out.delivered = out.delivered.wrapping_add(d.delivered);
+        out
+    }
 
     pub(super) fn remove_train(
         mut buffer: [Option<BufferedTrain>; TRAIN_DEPTH],
@@ -227,16 +241,20 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     state_train_companion: [Option<BranchResolve>; NT],
     #[state(default = [false; NT])]
     state_companion_ready: [bool; NT],
-    #[state(default = TRAINING_CENSUS_EMPTY)]
-    state_train_census: TrainingCensus,
+    #[probe(state, layer = "perf", default = TRAINING_CENSUS_EMPTY)]
+    pub state_train_census: ProbeState<TrainingCensus>,
 
     // Perf counters.
-    #[state(default = 0)]
-    pub state_perf_fts_inserted: u64,
-    #[state(default = 0)]
-    pub state_perf_hist_full_rejects: u64,
-    #[state(default = 0)]
-    pub state_perf_squashes: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_fts_inserted: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_hist_full_rejects: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_squashes: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub retry_consumed: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub retry_superseded: ProbeState<u64>,
 
     // Layer-1 pending inputs.
     #[pending(vis = bypass)]
@@ -398,8 +416,10 @@ impl<const NT: usize> BACV2<NT> {
         let mut train_buffer = self.state_train_buffer;
         let mut train_companion = self.state_train_companion;
         let mut companion_ready = self.state_companion_ready;
-        let mut train_census = self.state_train_census;
-        let mut perf_sq = self.state_perf_squashes;
+        let mut train_census = TRAINING_CENSUS_EMPTY; // probe delta
+        let mut perf_sq = 0u64; // probe delta (commit folds via probe!)
+        let mut retry_consumed = 0u64;
+        let mut retry_superseded = 0u64;
         let mut l2 = self.state_l2;
         let l2_port = 0usize;
         let mut inserted_l2 = false;
@@ -450,7 +470,7 @@ impl<const NT: usize> BACV2<NT> {
                         l2.windows_in_flight[tid] = 0;
                         l2.replay_in_flight[tid] = false;
                         if self.bpu_retry_pending[l2_port].call(tid).is_some() {
-                            l2.retry_superseded = l2.retry_superseded.wrapping_add(1);
+                            retry_superseded = retry_superseded.wrapping_add(1);
                         }
                         self.bpu_notify_ftq_full[l2_port].call((tid, !self.ftq_window_space.call(tid)));
                     }
@@ -813,7 +833,7 @@ impl<const NT: usize> BACV2<NT> {
                 if !held {
                     if let Some(retry) = self.bpu_retry_pending[l2_port].call(tid) {
                         if voided {
-                            l2.retry_superseded = l2.retry_superseded.wrapping_add(1);
+                            retry_superseded = retry_superseded.wrapping_add(1);
                         } else {
                             assert!(
                                 retry.window_base == pure::align_down_ft(bac_pc[tid]),
@@ -822,7 +842,7 @@ impl<const NT: usize> BACV2<NT> {
                             l2.lookahead_pc[tid] = bac_pc[tid];
                             l2.windows_in_flight[tid] = 0;
                             l2.replay_in_flight[tid] = false;
-                            l2.retry_consumed = l2.retry_consumed.wrapping_add(1);
+                            retry_consumed = retry_consumed.wrapping_add(1);
                         }
                     }
                 }
@@ -889,6 +909,8 @@ impl<const NT: usize> BACV2<NT> {
             companion_ready,
             train_census,
             perf_squashes: perf_sq,
+            retry_consumed,
+            retry_superseded,
             l2,
         });
     }
@@ -974,8 +996,13 @@ impl<const NT: usize> BACV2<NT> {
             self.state_train_buffer = d.train_buffer;
             self.state_train_companion = d.train_companion;
             self.state_companion_ready = d.companion_ready;
-            self.state_train_census = d.train_census;
-            self.state_perf_squashes = d.perf_squashes;
+            probe!(
+                self.state_train_census =
+                    pure::training_census_merged(self.state_train_census, d.train_census)
+            );
+            probe!(self.state_perf_squashes += d.perf_squashes);
+            probe!(self.retry_consumed += d.retry_consumed);
+            probe!(self.retry_superseded += d.retry_superseded);
             self.state_l2 = d.l2;
         }
         if let Some((tid, pc, replay)) = self.next_lookahead.try_consume() {
@@ -996,10 +1023,10 @@ impl<const NT: usize> BACV2<NT> {
             } else {
                 BAC_STATUS_RUNNING
             };
-            self.state_perf_fts_inserted = self.state_perf_fts_inserted.wrapping_add(1);
+            probe!(self.state_perf_fts_inserted += 1);
         }
         if self.next_hist_full.try_consume().is_some() {
-            self.state_perf_hist_full_rejects = self.state_perf_hist_full_rejects.wrapping_add(1);
+            probe!(self.state_perf_hist_full_rejects += 1);
         }
         let _ = self.pending_squash_resp.try_consume();
     }

@@ -10,7 +10,7 @@ use nova::cl::types::{
     DYN_INST_DR_EMPTY, DYN_INST_FD_EMPTY, FAULT_ILLEGAL_INSTRUCTION, OPCLASS_DIRECT_BRANCH,
     OPCLASS_FLOAT_ADD, OPCLASS_INT_ALU, REG_CLASS_FFLAGS,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 type DUT = DecodeCL<1, 4, 16, 16>;
 
@@ -47,7 +47,7 @@ impl RenameSink {
 
 #[cl_component]
 struct SquashSink {
-    #[state(default = [DecodeSquashToFetchReq { valid: false, next_pc: 0, seqnum: 0, tid: 0 }; 8])]
+    #[state(default = [DecodeSquashToFetchReq { valid: false, next_pc: 0, seqnum: ProbeVal::new(0), tid: 0 }; 8])]
     pub items: [DecodeSquashToFetchReq; 8],
     #[state(default = 0)]
     pub len: usize,
@@ -171,7 +171,7 @@ impl CsrReadStub {
 
 fn mk_fd(seq: u64, pc: u64, mach: u32) -> DynInstFetchDecode {
     let mut inst = DYN_INST_FD_EMPTY;
-    inst.seqnum = seq;
+    inst.seqnum = ProbeVal::new(seq);
     inst.tid = 0;
     inst.pc = pc;
     inst.pred_pc = pc + 4;
@@ -325,7 +325,7 @@ fn test_early_mispredict_case1_case2_and_continuity_squash() {
     h.sim.tick_with(|| fi.call(creq));
     h.sim.tick();
     h.sim.tick();
-    assert_eq!(h.dut.borrow().state_perf_continuity_squashes, 1);
+    assert_eq!(h.dut.borrow().state_perf_continuity_squashes.get(), 1);
     assert_eq!(h.sq.borrow().len, 2);
     assert_eq!(h.sq.borrow().items[1].next_pc, 0x2004);
     assert!(!h.bpu.borrow().items[1].branch_mispredict);

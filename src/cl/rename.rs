@@ -44,7 +44,7 @@ use crate::cl::types::{
     RENAME_CMT_FIP_WRITE_EMPTY, RENAME_TO_IEW_REQ_EMPTY, RMAP_LOOKUP_REQ_EMPTY,
     RMAP_RENAME_REQ_EMPTY, RMAP_SET_REQ_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, ProbeVal};
 
 pub const RENAME_IDLE: u8 = 0;
 pub const RENAME_RUNNING: u8 = 1;
@@ -53,17 +53,17 @@ pub const RENAME_UNBLOCKING: u8 = 3;
 pub const RENAME_SERIALIZE_STALL: u8 = 4;
 pub const RENAME_SQUASHING: u8 = 5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 struct RenameStepDelta<const NT: usize, const Q_CAP: usize> {
     next_status: [u8; NT],
     next_stalls_iew: [bool; NT],
     next_serialize_inst: [Option<DynInstDecodeRename>; NT],
     next_resume_serialize: [bool; NT],
     next_resume_unblocking: [bool; NT],
-    next_squash_seqnum: [u64; NT],
+    next_squash_seqnum: [ProbeVal<u64>; NT],
     next_rob_squashing: [bool; NT],
     next_fip_full: [bool; NT],
-    next_ckpt_seqnum: [u64; NT],
+    next_ckpt_seqnum: [ProbeVal<u64>; NT],
     next_restore_pending: [bool; NT],
     next_ckpt_save_pending: [bool; NT],
     next_ckpt_forced: [bool; NT],
@@ -72,7 +72,6 @@ struct RenameStepDelta<const NT: usize, const Q_CAP: usize> {
     next_free_walk_done: [bool; NT],
     next_ckpt_next_free: usize,
     next_rr_ptr: usize,
-    next_wrote_to_tb: bool,
     next_bc_rename_block: [bool; NT],
     next_bc_rename_unblock: [bool; NT],
     next_insts_data: [[DynInstDecodeRename; Q_CAP]; NT],
@@ -417,16 +416,16 @@ pub struct RenameCL<
     pub state_resume_serialize: [bool; NT],
     #[state(default = [false; NT])]
     pub state_resume_unblocking: [bool; NT],
-    #[state(default = [0; NT])]
-    pub state_squash_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_squash_seqnum: [ProbeVal<u64>; NT],
     #[state(default = [false; NT])]
     pub state_rob_squashing: [bool; NT],
     #[state(default = [false; NT])]
     pub state_fip_full: [bool; NT],
 
     // ADR 0005 checkpoint state.
-    #[state(default = [0; NT])]
-    pub state_ckpt_seqnum: [u64; NT],
+    #[state(default = [ProbeVal::new(0); NT])]
+    pub state_ckpt_seqnum: [ProbeVal<u64>; NT],
     #[state(default = [false; NT])]
     pub state_restore_pending: [bool; NT],
     #[state(default = [false; NT])]
@@ -445,8 +444,6 @@ pub struct RenameCL<
     // Global & backward-bus output latches.
     #[state(default = 0)]
     pub state_rr_ptr: usize,
-    #[state(default = false)]
-    pub state_wrote_to_tb: bool,
     #[state(default = [false; NT])]
     pub state_bc_rename_block: [bool; NT],
     #[state(default = [false; NT])]
@@ -587,7 +584,6 @@ impl<
         let mut next_free_walk_done = self.state_free_walk_done;
         let mut next_ckpt_next_free = self.state_ckpt_next_free;
         let mut next_rr_ptr = self.state_rr_ptr;
-        let mut next_wrote_to_tb = false;
         let mut next_bc_rename_block = [false; NT];
         let mut next_bc_rename_unblock = [false; NT];
         let mut next_rob_ins_d1 = [0usize; NT];
@@ -693,7 +689,6 @@ impl<
 
                     next_replay_walk_done[t] = false;
                     next_free_walk_done[t] = false;
-                    next_wrote_to_tb = true;
                 }
 
                 if bc.iew_block[t] {
@@ -826,7 +821,6 @@ impl<
                             if self.sb_set.rdy() {
                                 self.sb_set.call(sb_set_req);
                             }
-                            next_wrote_to_tb = true;
 
                             if walk.replay_walk_done {
                                 next_replay_walk_done[tid] = true;
@@ -952,7 +946,7 @@ impl<
             let mut collected = [DYN_INST_DR_EMPTY; MAX_WIDTH];
             let mut num_renamed = 0usize;
             let mut ckpt_trig_off: Option<usize> = None;
-            let mut ckpt_trig_seq = 0u64;
+            let mut ckpt_trig_seq = ProbeVal::new(0u64);
             let mut ckpt_pick: Option<usize> = None;
             let mut ckpt_pending_stall = false;
             let mut lq_rem = free_lq[tid];
@@ -1296,7 +1290,6 @@ impl<
                 insts_count[tid] = insts_count[tid].wrapping_sub(num_accepted);
             }
             next_rob_ins_d1[tid] = num_accepted;
-            next_wrote_to_tb = true;
             next_interval_counter[tid] = next_interval_counter[tid].wrapping_add(num_accepted);
             if status == RENAME_IDLE {
                 next_status[tid] = RENAME_RUNNING;
@@ -1331,7 +1324,6 @@ impl<
             next_free_walk_done,
             next_ckpt_next_free,
             next_rr_ptr,
-            next_wrote_to_tb,
             next_bc_rename_block,
             next_bc_rename_unblock,
             next_insts_data: insts_data,
@@ -1377,7 +1369,6 @@ impl<
             self.state_free_walk_done = d.next_free_walk_done;
             self.state_ckpt_next_free = d.next_ckpt_next_free;
             self.state_rr_ptr = d.next_rr_ptr;
-            self.state_wrote_to_tb = d.next_wrote_to_tb;
             self.state_bc_rename_block = d.next_bc_rename_block;
             self.state_bc_rename_unblock = d.next_bc_rename_unblock;
             self.state_insts_data = d.next_insts_data;

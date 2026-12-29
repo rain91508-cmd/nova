@@ -17,7 +17,7 @@ use crate::cl::types::{
     BTBFixedWindowReq, BTBFixedWindowResp, BTBFlushReq, BTBUpdateReqV2, BTBWindowRecord, BTBWindowReq, BTBWindowResp, BranchType,
     BTB_UPDATE_EMPTY, BTB_WINDOW_REC_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
 
 pub const BTB_V2_MIN_INST_SIZE: u64 = 2;
 pub const BTB_V2_UPDATE_PENDING: usize = 8;
@@ -213,12 +213,10 @@ pub struct BTBBankV2<
     pub fill_buf_valid: bool,
 
     // Port censuses.
-    #[state(default = 0)]
-    pub port_defer_cycles: u64,
-    #[state(default = 0)]
-    pub fill_port_defer_cycles: u64,
-    #[state(default = 0)]
-    pub way_hit_evictions: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub port_defer_cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub way_hit_evictions: ProbeState<u64>,
 
     // Per-bank input pending ports (1R1W).
     #[pending(vis = bypass)]
@@ -1023,7 +1021,7 @@ impl<
                                 free >= needed,
                                 "BTBBankV2: way-hit eviction failed (fill)"
                             );
-                            self.way_hit_evictions += 1;
+                            probe!(self.way_hit_evictions += 1);
                         }
                         keep_way
                     }
@@ -1275,7 +1273,7 @@ impl<
                                         free >= needed,
                                         "BTBBankV2: way-hit eviction failed (install)"
                                     );
-                                    self.way_hit_evictions += 1;
+                                    probe!(self.way_hit_evictions += 1);
                                 }
                                 keep_way
                             }
@@ -1378,7 +1376,7 @@ impl<
             i += 1;
         }
         if deferred {
-            self.port_defer_cycles += 1;
+            probe!(self.port_defer_cycles += 1);
         }
 
         // Update install_buf_count for update_req.rdy().

@@ -9,6 +9,7 @@
 //! 3. IEWSquashReq fanout, reset, and FST trace.
 
 use nova::cl::dispatch::DispatchCL;
+use ratchet::ProbeVal;
 use nova::cl::iew::{IEWBridgeCL, IEW};
 use nova::cl::params::{ISSUE_WIDTH_BRANCH, MAX_DEST_REGS, MAX_WIDTH};
 use nova::cl::types::{
@@ -111,7 +112,7 @@ fn mk_addi(seq: u64, rob_idx: usize, src_phys: usize, dst_phys: usize, imm: i32)
     // addi rd, rs1, imm -> ((imm & 0xFFF) << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x13
     let mach = (((imm as u32) & 0xFFF) << 20) | (1 << 15) | (3 << 7) | 0x13;
     let mut r = RENAME_INST_RECORD_EMPTY;
-    r.seqnum = seq;
+    r.seqnum = ProbeVal::new(seq);
     r.tid = 0;
     r.pc = 0x1000 + seq * 4;
     r.num_srcs = 1;
@@ -139,7 +140,7 @@ fn mk_beq_taken_misp(seq: u64, rob_idx: usize, p1: usize, p2: usize) -> RenameIn
     // beq x1, x2, +16: imm=16 -> bit[4:1]=8 -> (8 << 8) | (2 << 20) | (1 << 15) | 0x63
     let mach = (2 << 20) | (1 << 15) | (8 << 8) | 0x63;
     let mut r = RENAME_INST_RECORD_EMPTY;
-    r.seqnum = seq;
+    r.seqnum = ProbeVal::new(seq);
     r.tid = 0;
     r.pc = 0x2000;
     r.pred_pc = 0x2004; // predicted NOT-taken, but regs are equal -> mispredict to 0x2010!
@@ -260,7 +261,7 @@ fn run_iew_end_to_end() {
     assert_eq!(sq_br.next_pc, 0x2010);
     assert!(sq_br.branch_taken);
     let resolve = cmt_sink.borrow().items[0].branch_resolves[0].expect("branch resolve");
-    assert_eq!(resolve.seqnum, sq_br.seqnum);
+    assert_eq!(resolve.seqnum.probe_value(), sq_br.seqnum.probe_value());
     assert_eq!(resolve.rob_idx, 3);
     assert!(resolve.taken);
     assert_eq!(resolve.target, 0x2010);
@@ -270,7 +271,7 @@ fn run_iew_end_to_end() {
         sq_in.call(IEWSquashReq {
             tid: 0,
             squash: true,
-            seqnum: 2,
+            seqnum: ProbeVal::new(2),
             boundary_pos: 2,
             tail_pos: 4,
             rob_squashing: false,

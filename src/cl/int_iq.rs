@@ -13,7 +13,7 @@ use crate::cl::types::{
     InstSnapshot, MemUopType, SreThreadShadow, INST_SNAPSHOT_EMPTY,
     IQ_DISPATCH_BATCH_RESP_EMPTY, IQ_DISPATCH_REQ_EMPTY, SRE_THREAD_SHADOW_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal};
 
 pub const GLOBAL_IQ_SLOTS: usize = 64;
 pub const MAX_PENDING_ADD_CONSUMERS: usize = MAX_WIDTH * (MAX_SRC_REGS + 2);
@@ -29,7 +29,7 @@ pub type BranchIQCL<const NT: usize = MAX_THREADS> =
 pub type VectorIQCL<const NT: usize = MAX_THREADS> =
     IntIQCL<IQ_SIZE_VECTOR, CLUSTER_BASE_VECTOR, 1, false, NT>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct IntIQEntry {
     pub valid: bool,
     pub inst: InstSnapshot,
@@ -37,7 +37,7 @@ pub struct IntIQEntry {
     pub src_ready: [bool; MAX_SRC_REGS],
     pub all_srcs_ready: bool,
     pub is_non_spec: bool,
-    pub seqnum: u64,
+    pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub rob_gen: u8,
     pub alloc_no: i64,
@@ -59,7 +59,7 @@ pub const INT_IQ_ENTRY_EMPTY: IntIQEntry = IntIQEntry {
     src_ready: [false; MAX_SRC_REGS],
     all_srcs_ready: false,
     is_non_spec: false,
-    seqnum: 0,
+    seqnum: ProbeVal::new(0),
     rob_idx: 0,
     rob_gen: 0,
     alloc_no: 0,
@@ -74,7 +74,7 @@ pub const INT_IQ_ENTRY_EMPTY: IntIQEntry = IntIQEntry {
     was_squashed: false,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 struct PendingInsertBatch {
     count: usize,
     indices: [usize; MAX_WIDTH],
@@ -200,10 +200,10 @@ pub struct IntIQCL<
     pub state_age_matrix: [[bool; IQ_SIZE]; IQ_SIZE],
     #[state(default = [SRE_THREAD_SHADOW_EMPTY; NT])]
     pub state_sre_shadow: [SreThreadShadow; NT],
-    #[state(default = false)]
-    pub state_tag_mismatch_error: bool,
-    #[state(default = 0)]
-    pub state_diag_cycle: u64,
+    #[probe(state, layer = "debug", default = false)]
+    pub state_tag_mismatch_error: ProbeState<bool>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_diag_cycle: ProbeState<u64>,
 
     // Layer 1 pending buffers.
     #[pending]
@@ -603,7 +603,7 @@ impl<
 
     #[commit]
     pub fn commit(&mut self) {
-        self.state_diag_cycle = self.state_diag_cycle.wrapping_add(1);
+        probe!(self.state_diag_cycle += 1);
         let base = CLUSTER_BASE;
 
         // 1. Mark issued entries (ADR 0033 §9: survive until fu_real_complete).
@@ -697,8 +697,7 @@ impl<
         for p_idx in self.next_real_dealloc.drain() {
             assert!(
                 !seen_fire[p_idx],
-                "[INTIQ_SINGLEFIRE] cyc={} idx={p_idx} double fu_real_complete in one tick",
-                self.state_diag_cycle
+                "[INTIQ_SINGLEFIRE] idx={p_idx} double fu_real_complete in one tick"
             );
             seen_fire[p_idx] = true;
             self.state_entries[p_idx] = INT_IQ_ENTRY_EMPTY;
@@ -721,7 +720,7 @@ impl<
                     {
                         let exp = self.state_entries[i].producer_tags[w.producer_gid];
                         if exp != crate::cl::types::ROB_TAG_NONE && exp != w.producer_tag {
-                            self.state_tag_mismatch_error = true;
+                            probe!(self.state_tag_mismatch_error = true);
                         } else if self.state_entries[i].pending_src_count > 0 {
                             self.state_entries[i].pending_src_count =
                                 self.state_entries[i].pending_src_count.wrapping_sub(1);
@@ -763,7 +762,7 @@ impl<
                     {
                         let exp = self.state_entries[i].producer_tags[nk.producer_gid];
                         if exp != crate::cl::types::ROB_TAG_NONE && exp != nk.producer_tag {
-                            self.state_tag_mismatch_error = true;
+                            probe!(self.state_tag_mismatch_error = true);
                         } else {
                             self.state_entries[i].pending_src_count =
                                 self.state_entries[i].pending_src_count.wrapping_add(1);

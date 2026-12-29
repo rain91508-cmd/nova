@@ -2,7 +2,7 @@
 
 use crate::cl::params::FT_SIZE_SLOTS;
 use crate::cl::types::{BTBWindowResp, BranchType, BTB_WINDOW_REC_EMPTY};
-use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct TerminalTriple {
@@ -210,14 +210,14 @@ pub struct WindowTransport<const NT: usize, const LATENCY: usize> {
     finalized: [Option<FinalizedWindow>; NT],
     #[state(default = [None; NT])]
     retry: [Option<WindowRetry>; NT],
-    #[state(default = 0)]
-    pub finalize_count: u64,
-    #[state(default = 0)]
-    pub retry_total: u64,
-    #[state(default = 0)]
-    pub triple_compared: u64,
-    #[state(default = 0)]
-    pub l2_abstain_fallback: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub finalize_count: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub retry_total: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub triple_compared: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub l2_abstain_fallback: ProbeState<u64>,
 
     #[pending]
     issue: Pending<StageOneWindow>,
@@ -414,11 +414,11 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
                 self.head[tid] = self.head[tid].wrapping_add(1) % LATENCY;
                 self.count[tid] = self.count[tid].wrapping_sub(1);
                 self.finalized[tid] = Some(fin.entry);
-                self.finalize_count = self.finalize_count.wrapping_add(1);
+                probe!(self.finalize_count += 1);
                 if fin.abstained {
-                    self.l2_abstain_fallback = self.l2_abstain_fallback.wrapping_add(1);
+                    probe!(self.l2_abstain_fallback += 1);
                 } else {
-                    self.triple_compared = self.triple_compared.wrapping_add(1);
+                    probe!(self.triple_compared += 1);
                 }
             }
         }
@@ -428,8 +428,8 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
                 let window_base = self.slots[tid][in_flight_id].window.window_base;
                 self.retry[tid] = Some(WindowRetry { in_flight_id, window_base });
                 self.count[tid] = 0;
-                self.triple_compared = self.triple_compared.wrapping_add(1);
-                self.retry_total = self.retry_total.wrapping_add(1);
+                probe!(self.triple_compared += 1);
+                probe!(self.retry_total += 1);
             }
         }
     }

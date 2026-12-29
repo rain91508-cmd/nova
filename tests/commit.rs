@@ -25,7 +25,7 @@ use nova::cl::types::{
     FAULT_NONE, MMU_FENCE_SFENCE_VMA, PHYS_REG_ZERO, REG_CLASS_FLOAT, REG_CLASS_INT, RENAME_CMT_FIP_WRITE_EMPTY,
     ROB_INSERT_INST_EMPTY,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
 type CommitDUT = CommitCL<4, 1, 32>;
 type RobDUT = ROBCL<16, 1, 4, 4, 4, 8>;
@@ -59,7 +59,7 @@ struct CommitOutSink {
         decode_squash: [false; 1],
         rename_squash: [false; 1],
         trap_squash: [false; 1],
-        squash_seqnum: [0; 1],
+        squash_seqnum: [ProbeVal::new(0); 1],
         squash_alloc_no: [0; 1],
         squash_tail_pos: [-1; 1],
         squash_instr_rob_idx: [-1; 1],
@@ -70,7 +70,7 @@ struct CommitOutSink {
         free_rob_entries: [0; 1],
         rob_empty: [true; 1],
         commit_pc: [0; 1],
-        last_committed_seqnum: [0; 1],
+        last_committed_seqnum: [ProbeVal::new(0); 1],
     }; 8])]
     pub items: [CommitOutputBus<1>; 8],
     #[state(default = 0)]
@@ -155,7 +155,7 @@ impl SideSink {
 
 fn mk_rob_inst(seqnum: u64, pc: u64, dest_arch: usize, dest_phys: usize) -> ROBInsertInst {
     let mut inst = ROB_INSERT_INST_EMPTY;
-    inst.seqnum = seqnum;
+    inst.seqnum = ProbeVal::new(seqnum);
     inst.tid = 0;
     inst.pc = pc;
     inst.inst_size = 4;
@@ -333,8 +333,8 @@ fn test_commit_batch_retire_fip_drain_and_serialize_after() {
     // All 3 retired in one batch; serialize_after moved FSM to SquashAfterPending.
     assert_eq!(h.cmt.borrow().state_committed_inst_count[0], 3);
     assert_eq!(h.cmt.borrow().state_pc[0], 0x100C);
-    assert_eq!(h.cmt.borrow().state_perf_loads, 1);
-    assert_eq!(h.cmt.borrow().state_perf_stores, 1);
+    assert_eq!(h.cmt.borrow().state_perf_loads.get(), 1);
+    assert_eq!(h.cmt.borrow().state_perf_stores.get(), 1);
     assert_eq!(h.cmt.borrow().state_commit_status[0], COMMIT_STATUS_SQUASH_AFTER_PENDING);
     assert_eq!(h.side.borrow().load_commits, 1);
     assert_eq!(h.side.borrow().store_commits, 1);
@@ -385,7 +385,7 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
     let mut ireq = IEWToCommitReq::<1>::default();
     ireq.ic_squash_lsq[0] = IEWCommitLsqSquash {
         valid: true,
-        seqnum: 1,
+        seqnum: ProbeVal::new(1),
         tid: 0,
         next_pc: 0x2000,
         rob_idx: 0,
@@ -395,7 +395,7 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
     };
     ireq.ic_squash_branch[0] = IEWCommitBranchSquash {
         valid: true,
-        seqnum: 2,
+        seqnum: ProbeVal::new(2),
         tid: 0,
         next_pc: 0x3000,
         branch_taken: true,
