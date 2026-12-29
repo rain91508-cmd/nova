@@ -376,6 +376,8 @@ Regular inflection of a registered term is permitted.
 | subset law | noun | The rule that a resident set is a subset of the window set. | BTBv2 |
 | provider order | noun | The priority order of target providers. | BPredUnitv2 |
 | apply pass | noun | One pass that applies queued FTQ operations. | FTQ |
+| request lane | noun | One ordered fetch request position in one cycle. Lane 0 is the older FT. | Fetch |
+| pair entry | noun | One FTQ entry that holds one FT or two FTs in program order. | FTQ |
 | wait state | noun | A Fetch state that waits for an external response. | Fetch |
 | fault instruction | noun | The instruction that carries a fetch fault. | Fetch |
 | parity default | noun | The source default value that parity requires. | Frontend |

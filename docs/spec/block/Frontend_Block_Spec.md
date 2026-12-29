@@ -56,7 +56,7 @@ space. A child spec owns its local parameters.
 | `earlyFTQ` | false | Early mode enable |
 | `pairEnable` | false | Paired mode enable |
 | `dualFetch` | false | Dual Fetch and banked ICache enable |
-| `FTQEntries` | 8 | Total FTQ entries, shared across threads, a power of two |
+| `FTQEntries` | 8 | Total FTQ entries, shared across threads, a power of two. One entry holds up to `maxFetchReqPerCycle` FTs |
 | `AddrWidth` | 64 | PC, target, and return address width, fixed |
 | `MaxBPUHistoryDepth` | 64 | History depth of the BB rows and checkpoints |
 | `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
@@ -65,6 +65,7 @@ space. A child spec owns its local parameters.
 | `minInstSize` | 2 | Smallest instruction size in bytes, 2 or 4 by `misa.C` |
 | `instShiftAmt` | 2 | Address and key shift for predictor index rules |
 | `maxFTPerCycle` | 1 | Maximum FTs made in one cycle, whole frontend |
+| `maxFetchReqPerCycle` | 1 | Maximum fetch requests in one cycle, whole frontend. The value is 1 or 2 |
 | `maxTakenPredPerCycle` | 1 | Maximum taken predictions in one cycle |
 | `commitWidth` | 8 | Maximum branches committed in one cycle |
 | `renameWidth` | 8 | Maximum instructions sent to Rename in one cycle |
@@ -78,7 +79,9 @@ engine.
 
 `dualFetch` selects Fetch width independently of prediction width. A
 single thread supplies each prediction group. Scalar operation uses
-lane A. Lane B is the optional younger FT.
+lane A. Lane B is the optional younger FT. `dualFetch` true selects
+the dual-request form. `maxFetchReqPerCycle` is 2 in that form and
+1 otherwise. `fetchFTWidth` equals `maxFetchReqPerCycle`.
 
 | Quantity | Value |
 |---|---|
@@ -91,6 +94,12 @@ The bounds apply to the whole frontend. Thread count does not
 multiply a bound. The five-stage paired configuration uses 16 FTQ
 entries at minimum. The instruction width stays at `MaxWidth`.
 Construction rejects a smaller queue or an incompatible mode.
+Construction refuses a `maxFetchReqPerCycle` value outside 1 and 2.
+Child specs state the conditional defaults for the dual-request
+form. Both request lanes belong to the granted thread. No lane
+split across threads exists. The grant arbitration selects the
+thread. FTQ storage has one write port (FTQ §4.2). The write
+bundle carries up to `maxFetchReqPerCycle` FTs.
 
 The `minInstSize` parity default is 2. The configuration value
 is 2 or 4 by `misa.C`. Fetch §4.7 `misa.C` states the dynamic
@@ -136,7 +145,10 @@ BACv2 requests one prediction group. BACv2 §6.2a defines early
 insertion. Fetch can request a provisional FT.
 
 FTQ §3.3a defines confirmation. Fetch §4.4 defines the transfer to
-assembly. Fetch gives instructions to Decode in program order.
+assembly. Fetch reads the FTQ cursor presentation. The presentation
+holds up to `maxFetchReqPerCycle` FTs. Fetch fetches the bytes of
+each accepted FT. Fetch gives instructions to Decode in program
+order.
 
 Fetch does not ask the predictor. Fetch reads the prediction from
 the FT. The FT carries the terminal and its predicted target. A

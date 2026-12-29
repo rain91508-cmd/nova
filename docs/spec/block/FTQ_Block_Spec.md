@@ -20,9 +20,16 @@ thread list. An early correction can cut a provisional suffix.
 
 ## 0. Concepts and Invariants (normative)
 
-Each FT occupies one entry. A final insert creates a confirmed entry.
-An early insert creates a provisional entry. Only a provisional entry
-can change.
+One entry is a pair entry. The entry holds one FT or two
+FTs in program order. A count field states the FT count.
+The count is at most `maxFetchReqPerCycle`. In early mode
+(`earlyFTQ`), an early insert creates a provisional entry and
+only a provisional entry can change. A final insert creates a
+confirmed entry. Every confirmed FT record is immutable after
+insert. Consumption and pop masks are queue state. The
+masks are not FT fields. An entry dies when every FT in
+the entry has popped. A squash also frees the entry. No
+other event frees an entry.
 
 Confirmation freezes the entry. Confirmed entries form a prefix. Each
 confirmed FT of a BB has the same row. The row cannot identify one
@@ -31,6 +38,19 @@ FT.
 The head is the front of the thread list. Fetch pops a confirmed
 head prefix in order. A valid pop has no refusal or response.
 A squash clears the list. A retry or override uses §4.5a.
+
+Every FT of one BB carries the same BB row. The BB row is a label
+on the entry. The BB row is not a lookup key. The BB row is not a
+pairing identity. Order in the list is the pairing invariant.
+
+The pop is positional and unconditional. The pop frees up
+to `maxFetchReqPerCycle` head FTs. The pop consults no
+cursor position. The pop has no failure case. The pop has
+no response.
+
+A squash names no entry. A squash discards the whole thread list.
+The request cursor therefore needs no squash position. Fetch holds
+no queue position of its own.
 
 ## 1. Scope and Role
 
@@ -44,6 +64,13 @@ rows and checkpoints.
 
 A live FT owns at most one Fetch ledger entry and one accepted
 window request at a time. Only a fill can produce a pop.
+One FT corresponds to one prefetch entry in Fetch. One FT
+corresponds to one instruction-cache request. One FT corresponds to
+one assemble-stage fill. The fill is the only pop producer.
+The FTQ presents the oldest unconsumed FTs to Fetch. The
+presentation holds up to `maxFetchReqPerCycle` FTs. The
+presentation can cross an entry boundary. Fetch holds no
+copy of a presented FT before acceptance.
 
 ## 2. Parameters and Configuration
 
@@ -57,43 +84,50 @@ space. Shared frontend parameters stand in Frontend §2.
 | `BBRowIdxWidth` | — | derived | Shared width (BPredUnitv2 §4 `BBRowIdxWidth`) |
 | `AddrWidth` | — | — | Shared parameter (Frontend §2 `AddrWidth`) |
 | `fetchTargetWidth` | — | — | Shared parameter (Frontend §2 `fetchTargetWidth`) |
+| `maxFetchReqPerCycle` | — | 1 or 2 | Shared parameter (Frontend §2 `maxFetchReqPerCycle`) |
 
-The local capacity name is `FTQSize`. `FTQSize` equals `FTQEntries`.
-Frontend §2 defines the capacity bound.
-
-BPredUnitv2 §2 `predict_latency` states the latency value. Frontend
-§2 `maxFTPerCycle` states the whole-frontend bound. Fetch uses the
-independent `fetchFTWidth`.
+The local capacity name is `FTQSize`. `FTQSize` equals
+`FTQEntries`. Capacity is at least `predict_latency` times
+`maxFTPerCycle`. BPredUnitv2 §2 `predict_latency`
+states the latency value. Frontend §2 `maxFTPerCycle` states the
+whole-frontend bound. Fetch uses the independent `fetchFTWidth`,
+which equals `maxFetchReqPerCycle` (Frontend §2). No configuration
+inserts more FTs in a cycle than `maxFetchReqPerCycle`.
 
 The local window name is `FT_SIZE`. `fetchTargetWidth` equals
-`FT_SIZE` (BACv2 §2 `FT_SIZE`). One entry stores one FT. The
-queue never names the window width.
+`FT_SIZE` (BACv2 §2 `FT_SIZE`). One entry stores up to
+`maxFetchReqPerCycle` FTs. The queue never names the
+window width. The dual-request form keeps 8 entries. The
+entries then hold up to 16 FTs.
 
 ## 3. Interfaces
 
 ### 3.1 Insert bundle
 
-BACv2 drives `bac_to_ftq`. The BACv2 caller name for that bundle is
-`ftq_insert` (BACv2 §3.1 `ftq_insert`). The bundle is registered. An
-FT arrives one cycle after BACv2 makes it.
-
+BACv2 drives `bac_to_ftq`. The BACv2 caller name for that bundle
+is `ftq_insert` (BACv2 §3.1 `ftq_insert`). The bundle is
+registered. An FT arrives one cycle after BACv2 makes it.
+One entry arrives in a cycle at most. The entry holds up
+to `maxFetchReqPerCycle` FTs. Both FTs name one thread.
 The bundle carries up to `maxFTPerCycle` lanes. No separate insert
 valid field stands on the bundle. The insert call is the valid
 strobe. A cycle with no insert call makes no FT entry.
+The insert is atomic. Ready needs one free entry only.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `ftq_tid` | `ThreadIdWidth` | Thread of the FT |
-| `ftq_start_pc` | `AddrWidth` | Start PC of the FT |
-| `ftq_end_pc` | `AddrWidth` | End PC of the FT, exclusive |
-| `ftq_pred_target` | `AddrWidth` | Predicted target PC |
-| `ftq_pred_target_valid` | 1 | A terminal target exists |
-| `ftq_is_branch` | 1 | The FT ends its BB |
-| `ftq_term_kind` | 2 | How the FT ends |
-| `ftq_term_slot` | 4 | Last granule of the FT |
-| `ftq_bb_idx` | `BBRowIdxWidth` | BB row of the FT |
-| `ftq_window_base` | `AddrWidth` | Window base of the FT |
-| `ftq_slots_valid` | 16 | Member bitmap of the window |
+| `ftq_tid` | `ThreadIdWidth` | Thread of each FT in the entry |
+| `ftq_count` | `log2(maxFetchReqPerCycle + 1)` | FT count in the entry, 1 or 2 |
+| `ftq_start_pc[maxFetchReqPerCycle]` | `AddrWidth` | Start PC of the FT |
+| `ftq_end_pc[maxFetchReqPerCycle]` | `AddrWidth` | End PC of the FT, exclusive |
+| `ftq_pred_target[maxFetchReqPerCycle]` | `AddrWidth` | Predicted target PC |
+| `ftq_pred_target_valid[maxFetchReqPerCycle]` | 1 | A terminal target exists |
+| `ftq_is_branch[maxFetchReqPerCycle]` | 1 | The FT ends its BB |
+| `ftq_term_kind[maxFetchReqPerCycle]` | 2 | How the FT ends |
+| `ftq_term_slot[maxFetchReqPerCycle]` | 4 | Last granule of the FT |
+| `ftq_bb_idx[maxFetchReqPerCycle]` | `BBRowIdxWidth` | BB row of the FT |
+| `ftq_window_base[maxFetchReqPerCycle]` | `AddrWidth` | Window base of the FT |
+| `ftq_slots_valid[maxFetchReqPerCycle]` | 16 | Member bitmap of the window |
 
 Entry field meanings stand in §4.1. The insert mechanism stands in
 §4.3.
@@ -129,22 +163,38 @@ the separate final payload view.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `ftq_peek_peek[MaxThreads]` | `FTQHeadEntry` | Entry at the cursor |
-| `ftq_peek_valid[MaxThreads]` | `MaxThreads` | The cursor names an entry |
-| `ftq_peek_advance[MaxThreads]` | `MaxThreads` | Consume the presented entry |
+| `ftq_peek_peek[MaxThreads][maxFetchReqPerCycle]` | `FTQHeadEntry` | Presented FTs at the cursor, oldest first |
+| `ftq_peek_count[MaxThreads]` | `log2(maxFetchReqPerCycle + 1)` | Presented FT count, 0 to `maxFetchReqPerCycle` |
+| `ftq_peek_valid[MaxThreads]` | `MaxThreads` | The cursor names an FT |
+| `ftq_peek_advance[MaxThreads]` | `log2(maxFetchReqPerCycle + 1)` | Consumed FT count, 0 to the presented count |
 | `ftq_peek_reset[MaxThreads]` | `MaxThreads` | Re-seat the cursor on the head |
 
 The cursor has three seat states. A never-seated cursor names the
-current head. A seated cursor names its own entry. A parked cursor
-names no entry. `ftq_peek_valid` is 0 for a parked cursor.
+current head FT. A seated cursor names its own FT. A parked cursor
+names no FT. `ftq_peek_valid` is 0 for a parked cursor.
+The cursor names one entry and one FT offset in the entry.
+The presentation starts at the cursor FT. The presentation
+holds the oldest unconsumed FTs. A presentation that starts
+at the second FT reads the successor entry. The second
+presented FT then comes from that entry.
 
 A parked cursor advanced past the tail of a non-empty list. The
 next append past the parked position re-seats the cursor. The
-cursor then names the appended entry. A parked cursor never re-names the head.
+cursor then names the first appended FT. A parked cursor never
+re-names the head.
 
 Advance by the prefix that acquires Fetch ledger ownership.
 A held request retains its owner. A refused lane without an owner
 stays at the cursor. No lane can skip an unowned predecessor.
+Fetch raises `ftq_peek_advance` in one cycle only. The
+advance count equals the accepted lane count. That cycle
+allocates one prefetch entry for each accepted FT. That
+cycle raises one instruction-cache request for each
+accepted FT. A seated cursor is an unconsumed presentation.
+The advance is the accept of the accepted prefix. An
+unaccepted presented FT stays unconsumed. The next
+presentation starts at that FT. The advance is never a
+step over an FT.
 
 `ftq_peek_reset` re-seats the cursor on the current head. The
 reset is idempotent for each thread. A squash and a reset each
@@ -163,12 +213,13 @@ Abandonment raises no pop. A terminal stop raises no pop.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `pop_head_req_valid` | 1 | Request to pop the head entry |
+| `pop_head_req_valid` | 1 | Request to pop head FTs |
 | `pop_head_req_tid` | `ThreadIdWidth` | Thread list to pop |
-| `pop_head_req_end_pc` | `AddrWidth` | End PC report of the fill |
+| `pop_head_req_count` | `log2(maxFetchReqPerCycle + 1)` | Popped FT count, 1 to `maxFetchReqPerCycle` |
+| `pop_head_req_end_pc[maxFetchReqPerCycle]` | `AddrWidth` | End PC report of each fill |
 
-The end PC field is a report only. The FTQ compares the report
-with the head end PC. A difference counts in `pop_name_mismatch`.
+Each end PC field is a report only. The FTQ compares each
+report with the matching head FT end PC. A difference counts in `pop_name_mismatch`.
 The comparison chooses nothing. The comparison refuses nothing.
 The comparison retries nothing. A report of 0 is no name. A
 report of 0 counts no mismatch.
@@ -326,6 +377,9 @@ for that instruction.
 
 The entry holds no thread field. List membership states the
 thread. Each entry also holds its generation and provisional bit.
+Every confirmed FT field is written once at insert. The entry
+holds one FT record for each counted FT. A record past the
+count carries no meaning.
 
 A taken exit that is not a control instruction is a control miss.
 A direct control instruction with no member record is a control
@@ -349,6 +403,9 @@ Capacity is shared across threads.
 | `count[tid]` | count | Live entries of the thread |
 | `ftqStatus[tid]` | 1 bit | `Invalid` 0 or `Valid` 1 |
 | `peek_head[tid]` | index | Cursor entry, or invalid |
+| `peek_offset[tid]` | 1 bit | Cursor FT offset in the cursor entry |
+| `consumed[N]` | mask | Per-FT consumed mask of the entry |
+| `popped[N]` | mask | Per-FT popped mask of the entry |
 | `peek_parked[tid]` | 1 bit | The cursor is a parked cursor |
 | `_pending_reset_state[tid]` | 1 bit | A reset request waits |
 
@@ -357,17 +414,23 @@ states never-seated. A set `peek_parked` states parked cursor. The two
 states name different entries. The states are never one state.
 
 Storage supports one group append and one confirmation prefix
-per cycle. Head and cursor reads each cover `fetchFTWidth` entries.
+per cycle. Head and cursor reads each cover `fetchFTWidth` FTs.
 Both use the same committed list order. The head view also takes
 the confirmation bypass. No read bubble follows a pop.
+Storage has one write port. BACv2 enqueue drives the write port.
+The write bundle carries one pair entry. Storage has one
+head read port. The pop reads the head port. Storage has one
+cursor read port. The cursor port reads the cursor
+entry. The cursor port also reads the successor entry.
+Fetch reads the queue through that port only.
+
+The pop and the peek read one committed front. The two reads
+cannot name different heads. No read bubble follows a pop. The
+next FT is readable at once after a pop.
 
 ### 4.3 Insert
 
-Apply the append below once per granted lane in order. A pending
-bundle holds the whole prefix. The plain port is independent of
-the lane count. A composed grant cannot fail for capacity.
-
-Insert appends one FT at the thread tail. The insert call is
+Insert appends one pair entry at the thread tail. The insert call is
 the trigger. BACv2 gates prediction on `ftq_full`. BACv2 gates
 prediction on `ftq_ready`. The precondition is count below
 capacity. The precondition is status not `Invalid`.
@@ -392,9 +455,10 @@ insert(tid, entry):
         peek_parked[tid] = false
 ```
 
-Each lane takes one entry. The entry is visible at the
-storage commit. A parked cursor re-seats on the appended entry.
-The requester then sees the new FT.
+Insert takes one entry in a cycle. The entry is visible at the
+storage commit. A parked cursor re-seats on the first
+appended FT. The requester then sees the new FTs. A pair
+insert is atomic. No partial pair append exists.
 
 A second insert port exists. The plain `insert` port takes a
 thread and a request. No composed producer drives the plain port.
@@ -427,28 +491,34 @@ reset causes a control drop. The FTQ repairs no refused insert.
 
 ### 4.4 Pop
 
-Apply this operation once for each accepted fill in order (§3.3a).
-
-The pop frees the head position of one thread. The trigger is
-`pop_head_req_valid` 1. The request is buffered. The apply pass
-applies the request. The thread holds a head at the pop. A pop
-with no head is a caller error. No refusal path exists.
+The pop frees head FTs of one thread. The trigger is
+`pop_head_req_valid` 1. The count states the FT count.
+The request is buffered. The apply pass
+applies the request. The thread holds a head FT at the pop. A pop
+with no head FT is a caller error. No refusal path exists.
+The pop marks each popped FT in the popped mask. The pop
+can cross an entry boundary. An entry frees when the
+popped mask covers every counted FT. The head then names
+the next live entry. A partial pop keeps the head entry.
 
 ```
 popHead(req):
     assert peek_front(req.tid) != None
-    report_mismatch_if(head.end_pc != req.end_pc
-                       and req.end_pc != 0)
-    head[tid] = next[head[tid]]
-    valid[old] = 0
-    count[tid]--
+    for each popped FT in order:
+        report_mismatch_if(ft.end_pc != req.end_pc[i]
+                           and req.end_pc[i] != 0)
+        set the popped mask bit for the FT
+    free each entry with a full popped mask
+    head[tid] = oldest live entry, or INVALID
+    count[tid] = live entry count
     if count[tid] == 0: tail[tid] = INVALID
-    if cursor seated on old: cursor = new head
+    if cursor seated on a freed entry: cursor = new head
 ```
 
-A pop of the cursor entry re-seats the cursor. The cursor moves
-to the new head. The popped link becomes a free-list link. The
-cursor never follows a free-list link.
+A pop that frees the cursor entry re-seats the cursor. The
+cursor moves to the new head FT. A partial pop of the
+cursor entry keeps the cursor. The popped link becomes a
+free-list link. The cursor never follows a free-list link.
 
 One suppression exists. A same-cycle squash suppresses the pop. A
 same-cycle reset suppresses the pop. The squash already cleared
@@ -493,10 +563,10 @@ before the clear destroys the list. The record states the rows
 the flush discards. A reset writes no flush record.
 
 The record holds a row bitmask. Bit `1 << bb_idx` is set for each
-discarded entry. Distinct rows set distinct bits. The walk starts
+discarded FT. Distinct rows set distinct bits. The walk starts
 at the committed head. The walk covers at most `count[tid]`
-entries. An entry with row `None` sets no bit. `None` is not a
-row.
+entries. The walk reads each counted FT in each entry. An
+FT with row `None` sets no bit. `None` is not a row.
 
 The record holds a sequence number. The number increments by 1
 at each squash. A consumer tells a new record from an old record.
@@ -536,8 +606,9 @@ record. A provisional entry supplies no squash anchor.
 ### 4.6 Covering read
 
 `bb_idx_covering_pc(tid, pc)` reads the committed list. The read
-skips provisional entries and returns the covering confirmed row.
-Coverage is `start_pc <= pc < end_pc`. The end bound is exclusive.
+returns the row of the covering FT. The read tests each
+counted FT in each entry. Coverage is `start_pc <= pc
+< end_pc`. The end bound is exclusive.
 
 The read returns `None` in three cases. No entry covers the PC in
 the first case. The queue is empty in the second case. The
@@ -596,9 +667,9 @@ uses squash directly.
 |---|---|---|---|---|
 | T1 | `Valid` | `ftq_squash` | `Valid` | clear list, re-seat cursor |
 | T2 | `Invalid` | `ftq_squash` | `Valid` | clear list, re-seat cursor |
-| T3 | `Valid` | pop from a fill | `Valid` | free the head position |
+| T3 | `Valid` | pop from fills | `Valid` | free the head FTs |
 | T4 | `Valid` | pop and squash or reset | `Valid` | suppress the pop |
-| T5 | `Invalid` | pop | `Invalid` | free the head position |
+| T5 | `Invalid` | pop | `Invalid` | free the head FTs |
 | T6 | any | `reset_state` | `Valid` | clear list, never-seated |
 | T7 | `Valid` | insert, count 0 | `Valid` | head and tail take the entry |
 | T8 | `Valid` | insert, count above 0 | `Valid` | tail link takes the entry |
@@ -621,9 +692,9 @@ over pop. Pop wins over insert.
 | reset and any signal | reset wins, other signals ignored |
 | squash and peek reset | reset follows the squash |
 
-A pop suppresses advance only if it removes the cursor
-entry. Otherwise the advance consumes the presented FT
-even when a fill pops an older head in the same cycle.
+A pop suppresses advance only if it frees the cursor
+entry. Otherwise the advance consumes the accepted FTs
+even when fills pop older head FTs in the same cycle.
 
 Outside composition two insert ports can share an apply pass. The
 plain insert applies first. The bundle insert applies second.
@@ -651,29 +722,29 @@ operation. A composed caller checks ready before a call.
 Global reset clears the performance counters. One counter is an
 exception. `ftq_term_taken_no_target` survives global reset.
 
-Pairing is a counted identity. The identity is `fill_pop_residual =
-ab_fills - (ftq_pops + ftq_pops_suppressed + ftq_pops_dropped)`. The
-residual is 0.
-
-Each committed append contributes once to the occupancy equation.
-A suffix removal counts only entries that reached storage.
-
-```
-appends = pops + squash_clears + suffix_removals + live_entries
-```
-
-One pop pairs with each fill. A suppressed pop is
-the one legal difference.
+Pairing is a counted identity. The identity is `fill_pop_residual
+= ab_fills - (ftq_pops + ftq_pops_suppressed +
+ftq_pops_dropped)`. The residual is 0. The insert and pop and
+clear and live residual is 0. One popped FT pairs with
+each fill. The pop count states popped FTs. A
+suppressed pop is the one legal difference.
 
 ## 5. Flows
 
-BACv2 appends a granted prefix. Fetch acquires ledger ownership in
-list order. Responses can arrive out of order.
+BACv2 makes FTs from a prediction. BACv2 drives the registered
+bundle. The FTQ appends the pair entry at the tail. The
+cursor presents FTs to Fetch. Fetch allocates and requests
+for each accepted FT in that cycle. Fetch advances the
+cursor by the accepted count in that cycle.
 
-Fetch takes the final stamp from the confirmed head view at fill.
-Each fill frees its ledger and FTQ entry. Assembly consumption
-changes neither list. §4.5a removes cancelled entries independently
-of fill.
+Response bytes land in the named prefetch entry. The response
+marks that entry only. Each fill moves bytes and stamp to a stage.
+Each fill frees one ledger entry. The fills raise one pop
+request. The pop frees the head FTs. Assembly consumption is slot motion only.
+
+The stamp travels with the requested FT. An assembled instruction
+carries the stamp row. The row is the requested generation row.
+No clear event detaches a row from a live entry.
 
 A squash discards the thread list at once. BACv2 anchors at the
 causing row (§4.5). The flush record states the discarded rows.
@@ -681,9 +752,9 @@ The cursor re-seats by reset alone. Fetch discards its ledger.
 Fetch re-arms its cursor. New FTs enqueue from the corrected PC.
 
 Fullness asserts from the effective count. BACv2 reads `ftq_full`.
-BACv2 stops FT production while full. A fill pop frees the head.
-The count falls after the pop applies. Fullness then clears. BACv2
-resumes prediction.
+BACv2 stops FT production while full. A fill pop frees
+head FTs. The entry count falls after an entry frees.
+Fullness then clears. BACv2 resumes prediction.
 
 Fullness does not stall assembly directly. An empty stage starves
 assembly. An empty queue does not starve assembly.
@@ -707,8 +778,7 @@ Entries in `Invalid` stay readable until a squash.
 Frontend §5 states the frontend prohibitions. List order and the FT
 token identify each entry.
 
-No head register exists. No head copy exists in Fetch. No lookup keys
-on the BB row.
-
-No confirmed field changes. No pop refusal exists. No pop response
-exists.
+No head register exists. No head copy exists in Fetch. No lookup
+keys on the BB row. No FT field changes after insert. No pop
+refusal exists. No pop response exists. No early pop
+exists. No FT copy stands in Fetch before acceptance.

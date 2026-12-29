@@ -7,7 +7,7 @@ blocks: [Fetch, FTQ, ICache, MMU]
 supersedes: []
 ---
 
-**D2 recorded.** [Decision record](/home/cp/repo/nova/docs/records/adjudication_2026-12-29-fe-4-d2-direction.md)
+**D2 recorded.** [FE-1 dual-FT architecture adjudication](adjudication_2026-12-29-fe-1-dual-ft-architecture.md) and [FE-4 D2 direction](adjudication_2026-12-29-fe-4-d2-direction.md)
 
 ## Does Fetch need dual-FT support?
 
