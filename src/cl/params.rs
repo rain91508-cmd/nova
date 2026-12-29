@@ -19,6 +19,9 @@ pub const FETCH_PDB_ENTRIES: usize = FETCH_LOOKAHEAD_BYTES / FT_SIZE;
 pub const FETCH_QUEUE_DEPTH: usize = 16;
 pub const FTQ_ENTRIES: usize = 8;
 pub const MAX_FT_PER_CYCLE: usize = 1;
+/// Frontend spec section 2 `maxFetchReqPerCycle`: 1 (parity) or 2 (dual).
+pub const MAX_FETCH_REQ_PER_CYCLE: usize = 1;
+const _: () = assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE == 2);
 pub const MAX_TAKEN_PRED_PER_CYCLE: usize = 1;
 
 // ---- Core sizing ----

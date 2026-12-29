@@ -6,6 +6,7 @@
 
 use nova::cl::fetch::{FetchCL, FETCH_STATUS_SQUASHING};
 use nova::cl::ftq::FTQ;
+use nova::cl::icache_v2::FetchReqLanes;
 use nova::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, FTQInsertReq, FetchBackwardCtrl, FetchResteerReq, FetchToDecodeReq,
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, TermKind, VMContext, DYN_INST_FD_EMPTY,
@@ -65,8 +66,13 @@ impl ICacheReqSink {
 #[cl_impl]
 impl ICacheReqSink {
     #[callee]
-    pub fn recv(&mut self, msg: FetchToICacheReq) {
-        self.q.push(msg);
+    pub fn recv(&mut self, msg: FetchReqLanes) -> usize {
+        let mut i = 0;
+        while i < msg.count {
+            self.q.push(msg.reqs[i]);
+            i += 1;
+        }
+        msg.count
     }
     #[commit]
     pub fn commit(&mut self) {
@@ -197,10 +203,11 @@ impl<const NT: usize> Harness<NT> {
             bind(&mut d.bac_resteer, &resteer_sink, ResteerSink::recv_ref());
             bind(&mut d.icache_req, &ic_sink, ICacheReqSink::recv_ref());
             bind(&mut d.icache_flush, &fl_sink, FlushSink::recv_ref());
-            bind(&mut d.ftq_pop_head, &ftq, FtqDUT::<NT>::pop_head_ref());
+            bind(&mut d.ftq_pop_head, &ftq, FtqDUT::<NT>::pop_head_count_ref());
             bind(&mut d.ftq_peek_peek, &ftq, FtqDUT::<NT>::ftq_peek_peek_ref());
             bind(&mut d.ftq_peek_valid, &ftq, FtqDUT::<NT>::ftq_peek_valid_ref());
-            bind(&mut d.ftq_peek_advance, &ftq, FtqDUT::<NT>::ftq_peek_advance_ref());
+            bind(&mut d.ftq_peek_pair, &ftq, FtqDUT::<NT>::ftq_peek_pair_ref());
+            bind(&mut d.ftq_peek_advance, &ftq, FtqDUT::<NT>::ftq_peek_advance_count_ref());
             bind(&mut d.ftq_peek_reset, &ftq, FtqDUT::<NT>::ftq_peek_reset_ref());
             bind(&mut d.csr_read, &csr, CsrStub::read_ref());
             bind(&mut d.csr_vm_read, &csr, CsrStub::vm_read_ref());

@@ -2,7 +2,7 @@
 //! converted from `o3-block-tests/ICacheV2/test_icache_v2_cl.py`.
 
 use nova::cl::types::{MMUFence, MMUFenceScope, MMU_FENCE_SFENCE_VMA};
-use nova::cl::icache_v2::{pure as ic_pure, ICacheV2CL, FLUSH_TXN_ID};
+use nova::cl::icache_v2::{pure as ic_pure, FetchReqLanes, ICacheV2CL, FLUSH_TXN_ID};
 use nova::cl::types::{
     FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
     ICacheToFetchResp, ITLBReq, ITLBResp, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
@@ -193,7 +193,7 @@ struct Harness {
     flush_sink: CompHandle<FlushAckSink>,
     itlb_sink: CompHandle<ITLBReqSink>,
     fence_receiver: CompHandle<FenceReceiver>,
-    fetch_in: Caller<FetchToICacheReq, ()>,
+    fetch_in: Caller<FetchReqLanes, usize>,
     mem_in: Caller<ICacheMemResp, ()>,
     itlb_in: Caller<ITLBResp, ()>,
     flush_in: Caller<ICacheFlushReq, ()>,
@@ -349,7 +349,7 @@ impl Harness {
 
     fn inject_fetch(&mut self, req: FetchToICacheReq) {
         let f = self.fetch_in.clone();
-        self.sim.tick_with(|| f.call(req));
+        self.sim.tick_with(|| { f.call(FetchReqLanes::single(req)); });
     }
 
     fn inject_mem_resp(&mut self, mshr_id: usize, data: Bits<512>, error: bool) {

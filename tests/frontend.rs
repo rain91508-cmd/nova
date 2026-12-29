@@ -7,6 +7,7 @@
 
 use nova::cl::bac_v2::BACV2;
 use nova::cl::frontend::{FrontendBridgeCL, FrontendV2};
+use nova::cl::icache_v2::FetchReqLanes;
 use nova::cl::types::{
     DecodeToRenameReq, FetchToICacheReq, FrontendBackwardCtrl, ICacheFlushReq, ICacheToFetchResp,
     VMContext, DYN_INST_DR_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FLUSH_REQ_EMPTY,
@@ -31,8 +32,13 @@ impl ICacheReqSink {
 #[cl_impl]
 impl ICacheReqSink {
     #[callee]
-    pub fn recv(&mut self, msg: FetchToICacheReq) {
-        self.q.push(msg);
+    pub fn recv(&mut self, msg: FetchReqLanes) -> usize {
+        let mut i = 0;
+        while i < msg.count {
+            self.q.push(msg.reqs[i]);
+            i += 1;
+        }
+        msg.count
     }
     #[callee]
     pub fn flush(&mut self, _msg: ICacheFlushReq) {}

@@ -17,8 +17,9 @@ use std::path::Path;
 
 use crate::cl::bac_v2::BACV2;
 use crate::cl::frontend::FrontendBridgeCL;
-use crate::cl::lsq_v2::psq::PsqAsyncFaultOut;
+use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
+use crate::cl::lsq_v2::psq::PsqAsyncFaultOut;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
 use crate::cl::types::{
@@ -121,10 +122,15 @@ impl BareMetalAgentCL {
 #[cl_impl]
 impl BareMetalAgentCL {
     #[callee]
-    pub fn icache_req(&mut self, r: FetchToICacheReq) {
-        if r.valid {
-            self.q_ic.push(r);
+    pub fn icache_req(&mut self, r: FetchReqLanes) -> usize {
+        let mut i = 0;
+        while i < r.count {
+            if r.reqs[i].valid {
+                self.q_ic.push(r.reqs[i]);
+            }
+            i += 1;
         }
+        r.count
     }
 
     #[callee]

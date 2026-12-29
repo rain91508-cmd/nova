@@ -29,6 +29,28 @@ use crate::cl::types::{
 use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending};
 
 pub const FLUSH_TXN_ID: u16 = 0xFFFF;
+
+/// FE-1 two-lane ordered Fetch request bundle. Lane 0 is the older FT.
+/// `count` is 1 or 2. Acceptance is a prefix count returned to Fetch:
+/// partial acceptance accepts the older lane only, never the younger
+/// alone. Slice 1 accepts at most one lane; lane 2, banked arrays, and
+/// dual resolution/response are slice 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct FetchReqLanes {
+    pub reqs: [FetchToICacheReq; 2],
+    pub count: usize,
+}
+
+pub const FETCH_REQ_LANES_EMPTY: FetchReqLanes = FetchReqLanes {
+    reqs: [FETCH_TO_ICACHE_REQ_EMPTY; 2],
+    count: 0,
+};
+
+impl FetchReqLanes {
+    pub fn single(req: FetchToICacheReq) -> Self {
+        FetchReqLanes { reqs: [req, FETCH_TO_ICACHE_REQ_EMPTY], count: 1 }
+    }
+}
 pub const PAGE_OFFSET_WIDTH: u32 = 12;
 pub const PAGE_SIZE: u64 = 1u64 << PAGE_OFFSET_WIDTH;
 pub const MAX_WAITERS_CAP: usize = 8;
@@ -542,15 +564,27 @@ impl<
         self.twb_free_count()
     }
 
+    /// Two-lane request intake. Returns the accepted prefix count.
+    /// Slice 1 accepts at most one lane (the older); a refused younger
+    /// lane stays with Fetch (cursor or pending slot), unduplicated.
     #[callee(rdy = !self.pending_fetch_req.valid()
                  && self.twb_free_count() > 0
                  && self.state_mshr_free_count > 0
                  && !self.state_stall_coalesce_full
                  && self.state_flush_stage == FLUSH_IDLE,
              vis = bypass)]
-    pub fn icache_from_fetch(&mut self, req: FetchToICacheReq) {
+    pub fn icache_from_fetch(&mut self, lanes: FetchReqLanes) -> usize {
+        assert!(
+            lanes.count <= 2,
+            "ICacheV2CL: protocol violation, lane count {} above 2",
+            lanes.count
+        );
+        if lanes.count == 0 {
+            return 0;
+        }
+        let req = lanes.reqs[0];
         if !req.valid || req.txn_id == FLUSH_TXN_ID {
-            return;
+            return 0;
         }
         // F4 producer contract: assertion only, no HW check datapath.
         let req = pure::normalize_fetch_req(req);
@@ -566,6 +600,8 @@ impl<
             req.size
         );
         self.pending_fetch_req.set(req);
+        // Slice 1 acceptance cap: one lane per cycle.
+        1
     }
 
     #[callee(rdy = !self.pending_mem_resp.valid(), vis = bypass)]

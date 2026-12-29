@@ -32,7 +32,7 @@ use crate::cl::params::{
     BPU_GHR_WIDTH, BTB_L2_WAYS, BTB_SETS, BTB_TAG_BITS, BTB_WAYS, CPRED_L1_BANKS,
     CPRED_L1_COUNTERS, CPRED_L2_BANKS, CPRED_L2_COUNTERS, CPRED_L2_TRAIN_BUF_DEPTH,
     FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS, IPRED_ASSOC, IPRED_SETS,
-    MAX_BPU_HISTORY_DEPTH, MAX_THREADS, RAS_DEPTH,
+    MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, MAX_THREADS, RAS_DEPTH,
 };
 use crate::cl::ras::RAS;
 use crate::cl::tage_v2::TageV2CL;
@@ -303,6 +303,7 @@ pub struct FrontendV2<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
 > {
     pub bridge: CompHandle<FrontendBridgeCL<NT>>,
     pub bac: CompHandle<BACV2<NT>>,
@@ -315,8 +316,8 @@ pub struct FrontendV2<
     pub l2_cpred: Option<L2CPredHandle<CPRED_L2_COUNTERS, GHR_WIDTH, HIST_DEPTH>>,
     pub ras: CompHandle<RAS<RAS_DEPTH, NT, HIST_DEPTH>>,
     pub ipred: CompHandle<SimpleIndirectPredictor<IPRED_SETS, IPRED_ASSOC, NT, HIST_DEPTH>>,
-    pub ftq: CompHandle<FTQ<FTQ_N, NT>>,
-    pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP>>,
+    pub ftq: CompHandle<FTQ<FTQ_N, NT, LANES>>,
+    pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>>,
     pub decode: CompHandle<DecodeCL<NT, W, PB_CAP, DR_CAP>>,
 }
 
@@ -335,6 +336,7 @@ impl<
         const LATENCY: usize,
         const L1_CPRED: u8,
         const L2_CPRED: u8,
+        const LANES: usize,
     >
     FrontendV2<
         NT,
@@ -351,6 +353,7 @@ impl<
         LATENCY,
         L1_CPRED,
         L2_CPRED,
+        LANES,
     >
 {
     pub const fn default_bpred_config(ipred_enabled: bool) -> BPredConfig {
@@ -413,9 +416,14 @@ impl<
         type RasT<const H: usize, const N: usize> = RAS<RAS_DEPTH, N, H>;
         type IpredT<const N: usize, const H: usize> =
             SimpleIndirectPredictor<IPRED_SETS, IPRED_ASSOC, N, H>;
-        type FtqT<const F: usize, const N: usize> = FTQ<F, N>;
-        type FetchT<const N: usize, const WW: usize, const FQ: usize, const PDB: usize> =
-            FetchCL<N, WW, FQ, PDB>;
+        type FtqT<const F: usize, const N: usize, const L: usize> = FTQ<F, N, L>;
+        type FetchT<
+            const N: usize,
+            const WW: usize,
+            const FQ: usize,
+            const PDB: usize,
+            const L: usize,
+        > = FetchCL<N, WW, FQ, PDB, L>;
         type DecodeT<const N: usize, const WW: usize, const PB: usize, const DR: usize> =
             DecodeCL<N, WW, PB, DR>;
         type BridgeT<const N: usize> = FrontendBridgeCL<N>;
@@ -483,10 +491,10 @@ impl<
             &format!("{prefix}_ipred"),
             IpredT::<NT, HIST_DEPTH>::construct_default(),
         );
-        let ftq = sim.add_named(&format!("{prefix}_ftq"), FtqT::<FTQ_N, NT>::construct());
+        let ftq = sim.add_named(&format!("{prefix}_ftq"), FtqT::<FTQ_N, NT, LANES>::construct());
         let fetch = sim.add_named(
             &format!("{prefix}_fetch"),
-            FetchT::<NT, W, FQ_CAP, PDB_CAP>::construct(),
+            FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::construct(),
         );
         let decode = sim.add_named(
             &format!("{prefix}_decode"),
@@ -496,10 +504,10 @@ impl<
         // 1. Bridge -> Fetch, Decode, BAC.
         {
             let mut br = bridge.borrow_mut();
-            bind(&mut br.call_fetch_bc, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP>::backward_ctrl_ref());
+            bind(&mut br.call_fetch_bc, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::backward_ctrl_ref());
             bind(&mut br.call_decode_bc, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::backward_ctrl_ref());
             bind(&mut br.call_bac_bc, &bac, BacT::<NT>::tick_req_ref());
-            bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP>::icache_resp_ref());
+            bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::icache_resp_ref());
         }
 
         // 2. BAC <-> BTB (or paired clear), BPU, WindowTransport (if L2), FTQ.
@@ -518,7 +526,7 @@ impl<
                 bind(&mut b.bpu_retry_pending[0], tr, TransportT::<NT, LATENCY>::retry_pending_ref());
                 bind(&mut b.bpu_void_inflight[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::void_inflight_ref());
                 bind(&mut b.bpu_notify_ftq_full[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::notify_ftq_full_ref());
-                bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::<FTQ_N, NT>::window_capacity_ref());
+                bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::<FTQ_N, NT, LANES>::window_capacity_ref());
             }
             bind(&mut b.bpu_update, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::update_ref());
             bind(&mut b.bpu_squash, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::squash_ref());
@@ -529,13 +537,13 @@ impl<
             bind(&mut b.bpu_train_filter, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::train_filter_ref());
             bind(&mut b.bpu_released_rows, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::released_rows_ref());
             bind(&mut b.bpu_btb_flush, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::btb_flush_req_ref());
-            bind(&mut b.ftq_insert, &ftq, FtqT::<FTQ_N, NT>::bac_to_ftq_ref());
-            bind(&mut b.ftq_squash, &ftq, FtqT::<FTQ_N, NT>::squash_ref());
-            bind(&mut b.ftq_reset_state, &ftq, FtqT::<FTQ_N, NT>::reset_state_ref());
-            bind(&mut b.ftq_is_full, &ftq, FtqT::<FTQ_N, NT>::is_full_ref());
-            bind(&mut b.ftq_window_space, &ftq, FtqT::<FTQ_N, NT>::window_space_ref());
-            bind(&mut b.ftq_is_ready, &ftq, FtqT::<FTQ_N, NT>::is_ready_ref());
-            bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::<FTQ_N, NT>::bb_idx_covering_pc_ref());
+            bind(&mut b.ftq_insert, &ftq, FtqT::<FTQ_N, NT, LANES>::bac_to_ftq_ref());
+            bind(&mut b.ftq_squash, &ftq, FtqT::<FTQ_N, NT, LANES>::squash_ref());
+            bind(&mut b.ftq_reset_state, &ftq, FtqT::<FTQ_N, NT, LANES>::reset_state_ref());
+            bind(&mut b.ftq_is_full, &ftq, FtqT::<FTQ_N, NT, LANES>::is_full_ref());
+            bind(&mut b.ftq_window_space, &ftq, FtqT::<FTQ_N, NT, LANES>::window_space_ref());
+            bind(&mut b.ftq_is_ready, &ftq, FtqT::<FTQ_N, NT, LANES>::is_ready_ref());
+            bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::<FTQ_N, NT, LANES>::bb_idx_covering_pc_ref());
         }
 
         // 3. BPU <-> BAC, L1/L2 BTB, L1/L2 CPred, RAS, IPred, WindowTransport.
@@ -655,20 +663,21 @@ impl<
             let mut f = fetch.borrow_mut();
             bind(&mut f.bac_resteer, &bac, BacT::<NT>::fetch_resteer_ref());
             bind(&mut f.fetch_to_decode, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::fetch_from_ref());
-            bind(&mut f.ftq_pop_head, &ftq, FtqT::<FTQ_N, NT>::pop_head_ref());
-            bind(&mut f.ftq_peek_peek, &ftq, FtqT::<FTQ_N, NT>::ftq_peek_peek_ref());
-            bind(&mut f.ftq_peek_valid, &ftq, FtqT::<FTQ_N, NT>::ftq_peek_valid_ref());
-            bind(&mut f.ftq_peek_advance, &ftq, FtqT::<FTQ_N, NT>::ftq_peek_advance_ref());
-            bind(&mut f.ftq_peek_reset, &ftq, FtqT::<FTQ_N, NT>::ftq_peek_reset_ref());
+            bind(&mut f.ftq_pop_head, &ftq, FtqT::<FTQ_N, NT, LANES>::pop_head_count_ref());
+            bind(&mut f.ftq_peek_peek, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_peek_ref());
+            bind(&mut f.ftq_peek_pair, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_pair_ref());
+            bind(&mut f.ftq_peek_valid, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_valid_ref());
+            bind(&mut f.ftq_peek_advance, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_advance_count_ref());
+            bind(&mut f.ftq_peek_reset, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_reset_ref());
         }
 
         // 5. Decode <-> Fetch & Bridge.
         {
             let mut d = decode.borrow_mut();
-            bind(&mut d.decode_squash_to_fetch, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP>::decode_squash_to_fetch_ref());
+            bind(&mut d.decode_squash_to_fetch, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_squash_to_fetch_ref());
             bind(&mut d.decode_bpu_correction, &bridge, BridgeT::<NT>::decode_bpu_correction_ref());
-            bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP>::decode_drain_sel_ref());
-            bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP>::get_fd_tid_not_empty_ref());
+            bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_drain_sel_ref());
+            bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::get_fd_tid_not_empty_ref());
         }
 
         Self {

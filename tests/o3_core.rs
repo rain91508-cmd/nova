@@ -6,6 +6,7 @@
 use nova::cl::bac_v2::BACV2;
 use nova::cl::frontend::FrontendBridgeCL;
 use nova::cl::lsq_v2::psq::PsqAsyncFaultOut;
+use nova::cl::icache_v2::FetchReqLanes;
 use nova::cl::o3_core::O3Core;
 use nova::cl::types::{
     FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadToDCacheReq,
@@ -43,8 +44,13 @@ impl MemBoundarySink {
 #[cl_impl]
 impl MemBoundarySink {
     #[callee]
-    pub fn ic_req(&mut self, r: FetchToICacheReq) {
-        self.q_ic.push(r);
+    pub fn ic_req(&mut self, r: FetchReqLanes) -> usize {
+        let mut i = 0;
+        while i < r.count {
+            self.q_ic.push(r.reqs[i]);
+            i += 1;
+        }
+        r.count
     }
     #[callee]
     pub fn ic_flush(&mut self, r: ICacheFlushReq) {
