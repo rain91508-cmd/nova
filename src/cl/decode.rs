@@ -2359,3 +2359,211 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         }
     }
 }
+
+// ---- Phase 1N: Decode Static Template Split, Dynamic Checks & Live Vector Expansion ----
+// Decode_Block_Spec.md §§1–2.1:
+// - Separates static 112-bit `TraceTemplate` generation from dynamic checks
+//   (stream continuity before early mispredict, last-halfword keys, true no-op
+//   absorption, verified direct unconditional target check for Rename §2, and
+//   live `vtype`/`vl`/`vstart` vector expansion across stalls).
+// - Routes faults, fences, serializing ops, vsetvl, and unsupported forms through
+//   ordinary service (`trace_eligible = false`).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeDynInput {
+    pub valid: bool,
+    pub from_trace: bool,
+    pub pc: u64,
+    pub inst: u32,
+    pub is_32bit: bool,
+    pub delivered_next_pc: u64,
+    pub decoded_direct_target: u64,
+    pub is_direct_uncond: bool,
+    pub is_cond_branch: bool,
+    pub is_indirect: bool,
+    pub is_fp: bool,
+    pub is_vector: bool,
+    pub is_serializing_or_fence: bool,
+    pub is_vsetvl: bool,
+    pub fault: bool,
+    pub rd_is_x0_alu: bool,
+    pub vector_uops: u8,
+    pub template: crate::cl::types::TraceTemplate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeDynOutput {
+    pub valid: bool,
+    pub trace_eligible: bool,
+    pub continuity_discontinuity: bool,
+    pub early_mispredict: bool,
+    pub direct_target_verified: bool,
+    pub absorbed_true_nop: bool,
+    pub last2_key: u64,
+    pub uop_count: u8,
+    pub template: crate::cl::types::TraceTemplate,
+}
+
+#[cl_component]
+pub struct DecodeTemplateSplitCL {
+    #[state(default = 0)]
+    pub expected_next_pc: u64,
+    #[state(default = false)]
+    pub expected_pc_valid: bool,
+    #[state(default = 0)]
+    pub live_vl: u16,
+    #[state(default = 0)]
+    pub live_vtype: u64,
+    #[state(default = false)]
+    pub vec_exp_active: bool,
+    #[state(default = 0)]
+    pub vec_exp_idx: u8,
+    #[state(default = 0)]
+    pub vec_exp_total: u8,
+    #[state(default = 0)]
+    pub vec_exp_pc: u64,
+
+    #[pending(vis = bypass)]
+    pending_set_expected_pc: ratchet::Pending<u64>,
+    #[pending(vis = bypass)]
+    pending_set_vec_state: ratchet::Pending<(u16, u64)>,
+    #[pending(vis = bypass)]
+    pending_start_vec: ratchet::Pending<(u64, u8)>,
+    #[pending(vis = bypass)]
+    pending_accept_vec_uops: ratchet::Pending<u8>,
+    #[pending(vis = bypass)]
+    pending_squash: ratchet::Pending<bool>,
+}
+
+impl DecodeTemplateSplitCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl DecodeTemplateSplitCL {
+    /// Evaluate dynamic checks identically for ordinary Decode and TraceCache sources (Decode §1.1).
+    /// Runs D16 stream continuity BEFORE early-mispredict detection!
+    #[callee(vis = bypass)]
+    pub fn check_dynamic(&mut self, inp: DecodeDynInput) -> DecodeDynOutput {
+        let mut out = DecodeDynOutput {
+            valid: inp.valid,
+            trace_eligible: false,
+            continuity_discontinuity: false,
+            early_mispredict: false,
+            direct_target_verified: false,
+            absorbed_true_nop: false,
+            last2_key: if inp.is_32bit {
+                inp.pc.wrapping_add(2)
+            } else {
+                inp.pc
+            },
+            uop_count: 1,
+            template: inp.template,
+        };
+        if !inp.valid {
+            return out;
+        }
+        // Static/dynamic trace eligibility (Decode §1).
+        out.trace_eligible = !inp.fault && !inp.is_serializing_or_fence && !inp.is_vsetvl;
+
+        // 1. Stream continuity check MUST precede early branch correction (Decode §1.1 / ADR-0052 D16).
+        if self.expected_pc_valid && inp.pc != self.expected_next_pc {
+            out.continuity_discontinuity = true;
+            return out;
+        }
+
+        // 2. True no-op absorption (rd == x0 ALU-class).
+        if inp.rd_is_x0_alu && !inp.fault {
+            out.absorbed_true_nop = true;
+            out.uop_count = 0;
+            return out;
+        }
+
+        // 3. Direct unconditional target verification (Decode §1.1 -> Rename §2).
+        if inp.is_direct_uncond {
+            if inp.delivered_next_pc == inp.decoded_direct_target {
+                out.direct_target_verified = true;
+            } else {
+                out.early_mispredict = true;
+            }
+        }
+
+        // 4. Live vector expansion count from current vl/vtype.
+        if inp.is_vector {
+            out.uop_count = if self.live_vl == 0 {
+                0
+            } else if inp.vector_uops > 0 {
+                inp.vector_uops
+            } else {
+                1
+            };
+        }
+
+        out
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_expected_pc(&mut self, pc: u64) {
+        self.pending_set_expected_pc.set(pc);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn update_vec_state(&mut self, vl: u16, vtype: u64) {
+        self.pending_set_vec_state.set((vl, vtype));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn start_vector_expansion(&mut self, pc: u64, total_uops: u8) {
+        self.pending_start_vec.set((pc, total_uops));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn accept_vector_uops(&mut self, accepted: u8) {
+        self.pending_accept_vec_uops.set(accepted);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn squash(&mut self) {
+        self.pending_squash.set(true);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        if self.pending_squash.try_consume().unwrap_or(false) {
+            self.vec_exp_active = false;
+            self.vec_exp_idx = 0;
+            self.vec_exp_total = 0;
+            self.expected_pc_valid = false;
+            let _ = self.pending_start_vec.try_consume();
+            let _ = self.pending_accept_vec_uops.try_consume();
+            return;
+        }
+        if let Some(pc) = self.pending_set_expected_pc.try_consume() {
+            self.expected_next_pc = pc;
+            self.expected_pc_valid = true;
+        }
+        if let Some((vl, vtype)) = self.pending_set_vec_state.try_consume() {
+            self.live_vl = vl;
+            self.live_vtype = vtype;
+        }
+        if let Some((pc, total)) = self.pending_start_vec.try_consume() {
+            self.vec_exp_active = total > 0;
+            self.vec_exp_idx = 0;
+            self.vec_exp_total = total;
+            self.vec_exp_pc = pc;
+        }
+        if let Some(acc) = self.pending_accept_vec_uops.try_consume() {
+            if self.vec_exp_active {
+                let next = self.vec_exp_idx.saturating_add(acc);
+                if next >= self.vec_exp_total {
+                    self.vec_exp_active = false;
+                    self.vec_exp_idx = self.vec_exp_total;
+                } else {
+                    self.vec_exp_idx = next;
+                }
+            }
+        }
+    }
+}

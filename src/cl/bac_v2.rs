@@ -21,7 +21,7 @@ use crate::cl::types::{
     BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING, SQUASH_TYPE_BULK,
     SQUASH_TYPE_CORRECTIVE,
 };
-use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, ProbeState};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState};
 
 const SQ_SRC_COMMIT: u8 = 0;
 const SQ_SRC_DECODE: u8 = 1;
@@ -1029,5 +1029,366 @@ impl<const NT: usize> BACV2<NT> {
             probe!(self.state_perf_hist_full_rejects += 1);
         }
         let _ = self.pending_squash_resp.try_consume();
+    }
+}
+
+// ---- Phase 1A: Paired Early-Mode BAC Scheduler (BACv2 §§3, 6.2a, 7) ----
+// Grants the longest legal A/B prefix at S1, updates `lookahead_pc` from the
+// last admitted FT, retains rejected work, and arbitrates external squash >
+// oldest predictor override/retry (later stage wins for one token) >
+// confirmation (advances `bac_pc` even in `FTQFull`) > new S1 issue.
+// Enforces zero-target demotion, no orphan B, and boundary replay suppression
+// surviving retry.
+
+use crate::cl::types::{
+    FtConfirmBundle, FtOverrideBundle, FtRetryBundle, FtToken, FT_TOKEN_EMPTY,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacLaneProposal {
+    pub valid: bool,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_taken: bool,
+    pub pred_target: u64,
+    pub pred_target_valid: bool,
+}
+
+impl BacLaneProposal {
+    /// Effective next PC with zero-target demotion guard (BACv2 §6.1).
+    pub fn effective_next_pc(&self) -> u64 {
+        if self.pred_taken && self.pred_target_valid && self.pred_target != 0 {
+            self.pred_target
+        } else {
+            self.end_pc
+        }
+    }
+}
+
+/// S1 admission offer from predictor/FTQ capacity check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacPairedOffer {
+    pub tid: usize,
+    pub ftq_has_slot: bool,
+    pub transport_free_windows: usize,
+    pub lane_a: BacLaneProposal,
+    pub lane_b: BacLaneProposal,
+    pub tokens: [FtToken; 2],
+}
+
+/// Synchronous S1 grant decision (0, 1, or 2 lanes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacPairedGrant {
+    pub granted_count: usize,
+    pub next_lookahead_pc: u64,
+    pub tokens: [FtToken; 2],
+    pub suppress_start: bool,
+}
+
+/// External redirect / squash event (highest priority under BACv2 §5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacExternalSquash {
+    pub valid: bool,
+    pub tid: usize,
+    pub redirect_pc: u64,
+    pub is_boundary_replay: bool,
+}
+
+#[cl_component]
+pub struct BacPairedSchedCL<const NT: usize = MAX_THREADS> {
+    #[state(default = [0; NT])]
+    pub lookahead_pc: [u64; NT],
+    #[state(default = [0; NT])]
+    pub bac_pc: [u64; NT],
+    #[state(default = [false; NT])]
+    pub suppress_start: [bool; NT],
+    /// True while a boundary replay is in flight (blocks younger issue until confirm/cancel).
+    #[state(default = [false; NT])]
+    pub replay_blocking: [bool; NT],
+    #[state(default = [false; NT])]
+    pub ftq_full: [bool; NT],
+    /// Last granted count and tokens for standalone observability.
+    #[state(default = [0; NT])]
+    pub last_granted: [usize; NT],
+    #[state(default = [[FT_TOKEN_EMPTY; 2]; NT])]
+    pub last_tokens: [[FtToken; 2]; NT],
+    #[state(default = [0; NT])]
+    pub in_flight_count: [usize; NT],
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_pairs_granted: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_singles_granted: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_refusals: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_overrides: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_retries: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_confirmations: ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_init_pc: Pending<(usize, u64)>,
+    #[pending(vis = bypass)]
+    pending_ext_squash: Pending<BacExternalSquash>,
+    #[pending(vis = bypass)]
+    pending_override: PendingBatch<FtOverrideBundle, 2>,
+    #[pending(vis = bypass)]
+    pending_retry: PendingBatch<FtRetryBundle, 2>,
+    #[pending(vis = bypass)]
+    pending_confirm: PendingBatch<FtConfirmBundle, 2>,
+    #[pending(vis = bypass)]
+    pending_offer: Pending<BacPairedOffer>,
+}
+
+impl<const NT: usize> BacPairedSchedCL<NT> {
+    pub fn construct() -> Self {
+        assert!(NT >= 1 && NT.is_power_of_two());
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const NT: usize> BacPairedSchedCL<NT> {
+    fn eff_next(&self, p: BacLaneProposal) -> u64 {
+        if p.pred_taken && p.pred_target_valid && p.pred_target != 0 {
+            p.pred_target
+        } else {
+            p.end_pc
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_pc(&mut self, tid: usize, pc: u64) {
+        self.pending_init_pc.set((tid, pc));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn external_squash(&mut self, sq: BacExternalSquash) {
+        if sq.valid {
+            self.pending_ext_squash.set(sq);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn submit_override(&mut self, ov: FtOverrideBundle) {
+        if ov.valid {
+            self.pending_override.push(ov);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn submit_retry(&mut self, rt: FtRetryBundle) {
+        if rt.valid {
+            self.pending_retry.push(rt);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn submit_confirm(&mut self, cb: FtConfirmBundle) {
+        if cb.valid {
+            self.pending_confirm.push(cb);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn offer_s1(&mut self, offer: BacPairedOffer) {
+        self.pending_offer.set(offer);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        if let Some((tid, pc)) = self.pending_init_pc.try_consume() {
+            let t = tid % NT;
+            self.lookahead_pc[t] = pc;
+            self.bac_pc[t] = pc;
+            self.suppress_start[t] = false;
+            self.replay_blocking[t] = false;
+            self.ftq_full[t] = false;
+            self.in_flight_count[t] = 0;
+        }
+
+        let mut t = 0usize;
+        while t < NT {
+            self.last_granted[t] = 0;
+            self.last_tokens[t] = [FT_TOKEN_EMPTY; 2];
+            t = t.wrapping_add(1);
+        }
+
+        // 1. External squash / boundary replay (highest priority).
+        let mut ext_squashed = [false; NT];
+        if let Some(sq) = self.pending_ext_squash.try_consume() {
+            let t = sq.tid % NT;
+            ext_squashed[t] = true;
+            self.lookahead_pc[t] = sq.redirect_pc;
+            self.bac_pc[t] = sq.redirect_pc;
+            self.suppress_start[t] = sq.is_boundary_replay;
+            self.replay_blocking[t] = false;
+            self.in_flight_count[t] = 0;
+        }
+
+        // 2. Predictor override / retry arbitration: for one token, later stage wins;
+        //    retry removes the FT and restores orig_start_pc (preserving suppression);
+        //    override updates lookahead_pc to corrected successor (guarding zero target).
+        let mut cut_seen = [false; NT];
+        let mut best_ov: [Option<FtOverrideBundle>; NT] = [None; NT];
+        for ov in self.pending_override.drain() {
+            let t = (ov.token.tid as usize) % NT;
+            if ext_squashed[t] {
+                continue;
+            }
+            let replace = match best_ov[t] {
+                None => true,
+                Some(prev) => {
+                    if prev.token == ov.token {
+                        ov.stage >= prev.stage
+                    } else {
+                        ov.token.offset < prev.token.offset
+                    }
+                }
+            };
+            if replace {
+                best_ov[t] = Some(ov);
+            }
+        }
+        let mut best_rt: [Option<FtRetryBundle>; NT] = [None; NT];
+        for rt in self.pending_retry.drain() {
+            let t = (rt.token.tid as usize) % NT;
+            if ext_squashed[t] {
+                continue;
+            }
+            let replace = match best_rt[t] {
+                None => true,
+                Some(prev) => {
+                    if prev.token == rt.token {
+                        rt.stage >= prev.stage
+                    } else {
+                        rt.token.offset < prev.token.offset
+                    }
+                }
+            };
+            if replace {
+                best_rt[t] = Some(rt);
+            }
+        }
+
+        let mut ti = 0usize;
+        while ti < NT {
+            if !ext_squashed[ti] {
+                match (best_ov[ti], best_rt[ti]) {
+                    (Some(ov), Some(rt)) => {
+                        cut_seen[ti] = true;
+                        let pick_rt = if ov.token == rt.token {
+                            rt.stage >= ov.stage
+                        } else {
+                            rt.token.offset < ov.token.offset
+                        };
+                        if pick_rt {
+                            self.lookahead_pc[ti] = rt.orig_start_pc;
+                            self.suppress_start[ti] = rt.suppress_start;
+                            self.replay_blocking[ti] = false;
+                            probe!(self.perf_retries += 1);
+                        } else {
+                            let next = if ov.pred_target_valid && ov.new_successor != 0 {
+                                ov.new_successor
+                            } else {
+                                ov.end_pc
+                            };
+                            self.lookahead_pc[ti] = next;
+                            probe!(self.perf_overrides += 1);
+                        }
+                    }
+                    (Some(ov), None) => {
+                        cut_seen[ti] = true;
+                        let next = if ov.pred_target_valid && ov.new_successor != 0 {
+                            ov.new_successor
+                        } else {
+                            ov.end_pc
+                        };
+                        self.lookahead_pc[ti] = next;
+                        probe!(self.perf_overrides += 1);
+                    }
+                    (None, Some(rt)) => {
+                        cut_seen[ti] = true;
+                        self.lookahead_pc[ti] = rt.orig_start_pc;
+                        self.suppress_start[ti] = rt.suppress_start;
+                        self.replay_blocking[ti] = false;
+                        probe!(self.perf_retries += 1);
+                    }
+                    (None, None) => {}
+                }
+            }
+            ti = ti.wrapping_add(1);
+        }
+
+        // 3. Confirmations advance `bac_pc` in lane order even in `FTQFull`,
+        //    and release boundary-replay blocking on confirm.
+        for cb in self.pending_confirm.drain() {
+            let t = (cb.token.tid as usize) % NT;
+            if ext_squashed[t] {
+                continue;
+            }
+            let succ = if cb.pred_target_valid && cb.pred_target != 0 {
+                cb.pred_target
+            } else {
+                cb.end_pc
+            };
+            self.bac_pc[t] = succ;
+            self.in_flight_count[t] = self.in_flight_count[t].saturating_sub(1);
+            if self.replay_blocking[t] {
+                self.replay_blocking[t] = false;
+                self.suppress_start[t] = false;
+            }
+            probe!(self.perf_confirmations += 1);
+        }
+
+        // 4. S1 longest legal A/B prefix grant (blocked on squash, cut, FTQ full, or replay_blocking).
+        if let Some(off) = self.pending_offer.try_consume() {
+            let t = off.tid % NT;
+            self.ftq_full[t] = !off.ftq_has_slot;
+            if ext_squashed[t] || cut_seen[t] || self.replay_blocking[t] {
+                probe!(self.perf_refusals += 1);
+                return;
+            }
+            if !off.ftq_has_slot || off.transport_free_windows == 0 || !off.lane_a.valid {
+                probe!(self.perf_refusals += 1);
+                return;
+            }
+            // No orphan B: A must start at lookahead_pc.
+            if off.lane_a.start_pc != self.lookahead_pc[t] {
+                probe!(self.perf_refusals += 1);
+                return;
+            }
+
+            let a_next = self.eff_next(off.lane_a);
+            let is_replay = self.suppress_start[t];
+
+            // Lane B legal iff NOT a boundary replay, transport has >= 2 windows,
+            // lane_b is valid, and lane_b.start_pc matches A's effective next PC.
+            let admit_b = !is_replay
+                && off.transport_free_windows >= 2
+                && off.lane_b.valid
+                && off.lane_b.start_pc == a_next
+                && off.tokens[1].valid;
+
+            if admit_b {
+                let b_next = self.eff_next(off.lane_b);
+                self.lookahead_pc[t] = b_next;
+                self.last_granted[t] = 2;
+                self.last_tokens[t] = off.tokens;
+                self.in_flight_count[t] = self.in_flight_count[t].wrapping_add(2);
+                probe!(self.perf_pairs_granted += 1);
+            } else {
+                self.lookahead_pc[t] = a_next;
+                self.last_granted[t] = 1;
+                self.last_tokens[t] = [off.tokens[0], FT_TOKEN_EMPTY];
+                self.in_flight_count[t] = self.in_flight_count[t].wrapping_add(1);
+                if is_replay {
+                    self.replay_blocking[t] = true;
+                }
+                probe!(self.perf_singles_granted += 1);
+            }
+        }
     }
 }

@@ -850,3 +850,206 @@ impl<
         }
     }
 }
+
+// ---- Phase 1G: Early-Mode GHR Prefix Ops, Rollback & Scalar Indirect Target Check ----
+// CPredv2 §§4.2–4.4, IndirectPred §4.1:
+// - Supports lookahead GHR advance across A/B prefix, exact pre-FT rollback on
+//   override/retry, S5 BB-row/checkpoint allocation (2 new BBs vs open-row reuse
+//   vs 1 remaining checkpoint stalling B), and newly exposed indirect target check
+//   (requiring scalar target lookup + demotion on miss).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct HistoryFinalizeReq {
+    pub tid: usize,
+    pub lane_count: usize,
+    pub lane_new_bb: [bool; 2],
+    pub lane_cond_bits: [u16; 2],
+    pub lane_cond_count: [u8; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct HistoryFinalizeResp {
+    pub finalized_count: usize,
+    pub rows_allocated: usize,
+    pub b_stalled_ckpt: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IndirectExposeCheck {
+    pub is_indirect: bool,
+    pub target_known: bool,
+    pub predicted_target: u64,
+    pub fallthrough_pc: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IndirectExposeResult {
+    pub needs_scalar_lookup: bool,
+    pub demoted_to_fallthrough: bool,
+    pub effective_target: u64,
+}
+
+#[cl_component]
+pub struct HistoryScalarTargetCL<
+    const NUM_THREADS: usize = MAX_THREADS,
+    const MAX_CKPTS: usize = MAX_BPU_HISTORY_DEPTH,
+> {
+    #[state(default = [0; NUM_THREADS])]
+    pub front_ghr: [u64; NUM_THREADS],
+    #[state(default = [0; NUM_THREADS])]
+    pub lookahead_ghr: [u64; NUM_THREADS],
+    #[state(default = [MAX_CKPTS; NUM_THREADS])]
+    pub free_ckpts: [usize; NUM_THREADS],
+    #[state(default = [false; NUM_THREADS])]
+    pub open_row_active: [bool; NUM_THREADS],
+    #[state(default = 0)]
+    pub last_finalized_count: usize,
+    #[state(default = 0)]
+    pub last_rows_allocated: usize,
+    #[state(default = false)]
+    pub last_b_stalled: bool,
+
+    #[pending(vis = bypass)]
+    pending_lookahead: Pending<(usize, u8, u16)>,
+    #[pending(vis = bypass)]
+    pending_rollback: Pending<(usize, u64)>,
+    #[pending(vis = bypass)]
+    pending_finalize: Pending<HistoryFinalizeReq>,
+    #[pending(vis = bypass)]
+    pending_set_free_ckpts: Pending<(usize, usize)>,
+}
+
+impl<const NUM_THREADS: usize, const MAX_CKPTS: usize>
+    HistoryScalarTargetCL<NUM_THREADS, MAX_CKPTS>
+{
+    pub fn construct() -> Self {
+        assert!(NUM_THREADS >= 1 && MAX_CKPTS >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const NUM_THREADS: usize, const MAX_CKPTS: usize>
+    HistoryScalarTargetCL<NUM_THREADS, MAX_CKPTS>
+{
+    fn shift_ghr(&self, mut g: u64, count: u8, bits: u16) -> u64 {
+        let mask = (1u64.wrapping_shl(crate::cl::params::BPU_GHR_WIDTH)).wrapping_sub(1);
+        let n = (count as usize).min(16);
+        let mut i = 0usize;
+        while i < n {
+            let b = ((bits.wrapping_shr(i as u32)) & 1) as u64;
+            g = (g.wrapping_shl(1) | b) & mask;
+            i = i.wrapping_add(1);
+        }
+        g
+    }
+
+    #[callee(vis = bypass)]
+    pub fn advance_lookahead(&mut self, tid: usize, cond_count: u8, cond_bits: u16) {
+        self.pending_lookahead.set((tid, cond_count, cond_bits));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn rollback_lookahead(&mut self, tid: usize, pre_ft_ghr: u64) {
+        self.pending_rollback.set((tid, pre_ft_ghr));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn finalize_group(&mut self, req: HistoryFinalizeReq) {
+        self.pending_finalize.set(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_free_ckpts(&mut self, tid: usize, free: usize) {
+        self.pending_set_free_ckpts.set((tid, free));
+    }
+
+    /// Evaluate a newly exposed indirect branch (IndirectPred §4.1 / BPredUnitv2 §6.6a).
+    #[callee(vis = bypass)]
+    pub fn check_exposed_indirect(&mut self, chk: IndirectExposeCheck) -> IndirectExposeResult {
+        if !chk.is_indirect {
+            return IndirectExposeResult {
+                needs_scalar_lookup: false,
+                demoted_to_fallthrough: false,
+                effective_target: chk.predicted_target,
+            };
+        }
+        if !chk.target_known {
+            IndirectExposeResult {
+                needs_scalar_lookup: true,
+                demoted_to_fallthrough: true,
+                effective_target: chk.fallthrough_pc,
+            }
+        } else if chk.predicted_target == 0 {
+            IndirectExposeResult {
+                needs_scalar_lookup: false,
+                demoted_to_fallthrough: true,
+                effective_target: chk.fallthrough_pc,
+            }
+        } else {
+            IndirectExposeResult {
+                needs_scalar_lookup: false,
+                demoted_to_fallthrough: false,
+                effective_target: chk.predicted_target,
+            }
+        }
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        self.last_finalized_count = 0;
+        self.last_rows_allocated = 0;
+        self.last_b_stalled = false;
+
+        if let Some((tid, free)) = self.pending_set_free_ckpts.try_consume() {
+            self.free_ckpts[tid % NUM_THREADS] = free;
+        }
+
+        // 1. Rollback lookahead GHR (wins over same-cycle lookahead advance).
+        let rb = self.pending_rollback.try_consume();
+        if let Some((tid, pre_ghr)) = rb {
+            let t = tid % NUM_THREADS;
+            self.lookahead_ghr[t] = pre_ghr;
+        }
+        if let Some((tid, cnt, bits)) = self.pending_lookahead.try_consume() {
+            let t = tid % NUM_THREADS;
+            if rb.map(|(rt, _)| rt % NUM_THREADS) != Some(t) {
+                self.lookahead_ghr[t] = self.shift_ghr(self.lookahead_ghr[t], cnt, bits);
+            }
+        }
+
+        // 2. Finalize A then B in order: allocate checkpoint/row ONLY for new BBs;
+        //    reuse open row otherwise; if only 1 checkpoint remains and both need new BBs,
+        //    finalize A and stall B!
+        if let Some(fin) = self.pending_finalize.try_consume() {
+            let t = fin.tid % NUM_THREADS;
+            let n = if fin.lane_count < 2 { fin.lane_count } else { 2 };
+            let mut done = 0usize;
+            let mut allocs = 0usize;
+            let mut i = 0usize;
+            while i < n {
+                let need_new = fin.lane_new_bb[i] || !self.open_row_active[t];
+                if need_new {
+                    if self.free_ckpts[t] == 0 {
+                        if i == 1 {
+                            self.last_b_stalled = true;
+                        }
+                        break;
+                    }
+                    self.free_ckpts[t] = self.free_ckpts[t].wrapping_sub(1);
+                    self.open_row_active[t] = true;
+                    allocs = allocs.wrapping_add(1);
+                }
+                self.front_ghr[t] =
+                    self.shift_ghr(self.front_ghr[t], fin.lane_cond_count[i], fin.lane_cond_bits[i]);
+                if fin.lane_new_bb[i] {
+                    self.open_row_active[t] = false;
+                }
+                done = done.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+            self.last_finalized_count = done;
+            self.last_rows_allocated = allocs;
+        }
+    }
+}

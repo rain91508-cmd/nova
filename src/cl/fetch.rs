@@ -1522,3 +1522,305 @@ impl<
         }
     }
 }
+
+// ---- Phase 1I: Ordinary Fetch Provisional Ledger & Confirmation Binding (Fetch §§3–5, 4.2a) ----
+// - Tracks provisional window requests keyed by `(FtToken, txn_id)`.
+// - Supports arbitrary dual-service reversed replies, first-lane-only acceptance,
+//   override keeping reusable bytes when window_base/context still match,
+//   discarded entries holding txn_id until single response drains (stale faults
+//   never wake walk or set seal), and gating assembly/fill strictly on confirmation.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub enum ProvLedgerState {
+    #[default]
+    Free,
+    Allocated,
+    DataValid,
+    Discarded,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct ProvLedgerEntry {
+    pub state: ProvLedgerState,
+    pub token: crate::cl::types::FtToken,
+    pub txn_id: u16,
+    pub window_base: u64,
+    pub confirmed: bool,
+    pub bb_idx: Option<u16>,
+    pub fault: bool,
+    pub data_word: u64,
+    pub straddle_split: bool,
+}
+
+pub const PROV_LEDGER_ENTRY_EMPTY: ProvLedgerEntry = ProvLedgerEntry {
+    state: ProvLedgerState::Free,
+    token: crate::cl::types::FT_TOKEN_EMPTY,
+    txn_id: 0,
+    window_base: 0,
+    confirmed: false,
+    bb_idx: None,
+    fault: false,
+    data_word: 0,
+    straddle_split: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct ProvAllocReq {
+    pub token: crate::cl::types::FtToken,
+    pub window_base: u64,
+    pub straddle_split: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct ProvReplyMsg {
+    pub txn_id: u16,
+    pub fault: bool,
+    pub data_word: u64,
+}
+
+#[cl_component]
+pub struct FetchProvisionalLedgerCL<const DEPTH: usize = 8, const DECODE_W: usize = 4> {
+    #[state(default = [PROV_LEDGER_ENTRY_EMPTY; DEPTH])]
+    pub entries: [ProvLedgerEntry; DEPTH],
+    #[state(default = 0)]
+    pub head: usize,
+    #[state(default = 0)]
+    pub count: usize,
+    #[state(default = 1)]
+    pub next_txn_id: u16,
+    #[state(default = 0)]
+    pub last_assembled_count: usize,
+    #[state(default = false)]
+    pub fault_surfaced: bool,
+    #[state(default = false)]
+    pub false_terminal_at_split: bool,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_stale_faults_dropped: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_reused_bytes_on_override: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_alloc: ratchet::PendingBatch<ProvAllocReq, 2>,
+    #[pending(vis = bypass)]
+    pending_reply: ratchet::PendingBatch<ProvReplyMsg, 2>,
+    #[pending(vis = bypass)]
+    pending_confirm: ratchet::PendingBatch<(crate::cl::types::FtToken, u16), 2>,
+    #[pending(vis = bypass)]
+    pending_override: ratchet::Pending<(crate::cl::types::FtToken, u64)>,
+    #[pending(vis = bypass)]
+    pending_cancel_suffix: ratchet::Pending<(crate::cl::types::FtToken, bool)>,
+    #[pending(vis = bypass)]
+    pending_try_assemble: ratchet::Pending<bool>,
+}
+
+impl<const DEPTH: usize, const DECODE_W: usize> FetchProvisionalLedgerCL<DEPTH, DECODE_W> {
+    pub fn construct() -> Self {
+        assert!(DEPTH >= 2 && DECODE_W >= 1 && DECODE_W <= 8);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const DEPTH: usize, const DECODE_W: usize> FetchProvisionalLedgerCL<DEPTH, DECODE_W> {
+    #[callee(vis = bypass)]
+    pub fn alloc_lane(&mut self, req: ProvAllocReq) -> Option<u16> {
+        let mut live_or_disc = 0usize;
+        let mut i = 0usize;
+        while i < DEPTH {
+            if self.entries[i].state != ProvLedgerState::Free {
+                live_or_disc = live_or_disc.wrapping_add(1);
+            }
+            i = i.wrapping_add(1);
+        }
+        if live_or_disc.wrapping_add(self.pending_alloc.len()) >= DEPTH {
+            return None;
+        }
+        let tid = self.next_txn_id.wrapping_add(self.pending_alloc.len() as u16);
+        self.pending_alloc.push(req);
+        Some(tid)
+    }
+
+    #[callee(vis = bypass)]
+    pub fn receive_reply(&mut self, msg: ProvReplyMsg) {
+        self.pending_reply.push(msg);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn bind_confirm(&mut self, token: crate::cl::types::FtToken, bb_idx: u16) {
+        self.pending_confirm.push((token, bb_idx));
+    }
+
+    /// Override prediction on `token`; reuses buffered bytes if `new_window_base` matches.
+    #[callee(vis = bypass)]
+    pub fn apply_override(&mut self, token: crate::cl::types::FtToken, new_window_base: u64) {
+        self.pending_override.set((token, new_window_base));
+    }
+
+    /// Detach cancelled suffix from `token` (`inclusive=true` for retry).
+    #[callee(vis = bypass)]
+    pub fn cancel_suffix(&mut self, token: crate::cl::types::FtToken, inclusive: bool) {
+        self.pending_cancel_suffix.set((token, inclusive));
+    }
+
+    /// Attempt to assemble up to 2 ready confirmed head FTs (respects DECODE_W & confirmation gate).
+    #[callee(vis = bypass)]
+    pub fn try_assemble(&mut self) {
+        self.pending_try_assemble.set(true);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        self.last_assembled_count = 0;
+        self.fault_surfaced = false;
+        self.false_terminal_at_split = false;
+
+        // 1. Apply provisional suffix cancel BEFORE responses (Fetch §4.2a).
+        if let Some((tok, inclusive)) = self.pending_cancel_suffix.try_consume() {
+            let mut found = false;
+            let mut i = 0usize;
+            while i < self.count {
+                let pos = (self.head.wrapping_add(i)) % DEPTH;
+                if self.entries[pos].token == tok
+                    && self.entries[pos].state != ProvLedgerState::Free
+                    && self.entries[pos].state != ProvLedgerState::Discarded
+                {
+                    found = true;
+                    if !inclusive {
+                        i = i.wrapping_add(1);
+                        continue;
+                    }
+                }
+                if found {
+                    match self.entries[pos].state {
+                        ProvLedgerState::Allocated => {
+                            // Sent entry stays Discarded until its single response drains (no txn_id reuse).
+                            self.entries[pos].state = ProvLedgerState::Discarded;
+                            self.entries[pos].confirmed = false;
+                        }
+                        ProvLedgerState::DataValid => {
+                            self.entries[pos] = PROV_LEDGER_ENTRY_EMPTY;
+                        }
+                        _ => {}
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 2. Override check: reuse bytes if window_base still matches.
+        if let Some((tok, new_wb)) = self.pending_override.try_consume() {
+            let mut i = 0usize;
+            while i < DEPTH {
+                if self.entries[i].token == tok
+                    && (self.entries[i].state == ProvLedgerState::Allocated
+                        || self.entries[i].state == ProvLedgerState::DataValid)
+                {
+                    if self.entries[i].window_base == new_wb {
+                        probe!(self.perf_reused_bytes_on_override += 1);
+                    } else {
+                        self.entries[i].state = ProvLedgerState::Discarded;
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 3. Process replies (supports reversed replies; discarded fault drops silently).
+        for rep in self.pending_reply.drain() {
+            let mut i = 0usize;
+            while i < DEPTH {
+                if self.entries[i].txn_id == rep.txn_id {
+                    match self.entries[i].state {
+                        ProvLedgerState::Allocated => {
+                            self.entries[i].state = ProvLedgerState::DataValid;
+                            self.entries[i].fault = rep.fault;
+                            self.entries[i].data_word = rep.data_word;
+                        }
+                        ProvLedgerState::Discarded => {
+                            if rep.fault {
+                                probe!(self.perf_stale_faults_dropped += 1);
+                            }
+                            // Single response drained -> free slot now!
+                            self.entries[i] = PROV_LEDGER_ENTRY_EMPTY;
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 4. Bind confirmations.
+        for (tok, bb_idx) in self.pending_confirm.drain() {
+            let mut i = 0usize;
+            while i < DEPTH {
+                if self.entries[i].token == tok
+                    && (self.entries[i].state == ProvLedgerState::Allocated
+                        || self.entries[i].state == ProvLedgerState::DataValid)
+                {
+                    self.entries[i].confirmed = true;
+                    self.entries[i].bb_idx = Some(bb_idx);
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 5. Try assemble head prefix (strictly gated on confirmed && DataValid).
+        if self.pending_try_assemble.try_consume().unwrap_or(false) {
+            let mut assembled = 0usize;
+            while assembled < 2 && self.count > 0 {
+                let h = self.head;
+                let e = self.entries[h];
+                if e.state == ProvLedgerState::Free {
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    continue;
+                }
+                if e.state == ProvLedgerState::DataValid && e.confirmed {
+                    if e.fault {
+                        self.fault_surfaced = true;
+                        self.entries[h] = PROV_LEDGER_ENTRY_EMPTY;
+                        self.head = (h.wrapping_add(1)) % DEPTH;
+                        self.count = self.count.wrapping_sub(1);
+                        break;
+                    }
+                    if e.straddle_split {
+                        self.false_terminal_at_split = true;
+                    }
+                    self.entries[h] = PROV_LEDGER_ENTRY_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    assembled = assembled.wrapping_add(1);
+                } else {
+                    // Unconfirmed or still waiting for data -> STOP (no assembly before confirmation).
+                    break;
+                }
+            }
+            self.last_assembled_count = assembled;
+        }
+
+        // 6. Allocate new provisional lanes.
+        for req in self.pending_alloc.drain() {
+            let pos = (self.head.wrapping_add(self.count)) % DEPTH;
+            if self.entries[pos].state == ProvLedgerState::Free && self.count < DEPTH {
+                let tid = self.next_txn_id;
+                self.next_txn_id = if tid == u16::MAX { 1 } else { tid.wrapping_add(1) };
+                self.entries[pos] = ProvLedgerEntry {
+                    state: ProvLedgerState::Allocated,
+                    token: req.token,
+                    txn_id: tid,
+                    window_base: req.window_base,
+                    confirmed: false,
+                    bb_idx: None,
+                    fault: false,
+                    data_word: 0,
+                    straddle_split: req.straddle_split,
+                };
+                self.count = self.count.wrapping_add(1);
+            }
+        }
+    }
+}
