@@ -411,7 +411,7 @@ The cache set, cache way, tag, synonym, line fill and victim way terms also appl
 |---|---|---|---|
 | CacheCtrl | noun | The controller that routes cache commands and line departure notices. | L1DCache §1.13 |
 | VA prologue | noun | The accepted virtual address and byte selection that start one load on a reserved lane. | L1DCache §1.1 |
-| PA continuation | noun | The fast translation result in the next slot of that load lane. | L1DCache §1.4 |
+| PA continuation | noun | The LSQ transfer of the translation outcome on the reserved lane after a VA prologue. | L1DCache §1.4 |
 | demand | noun | One physical load for which the cache owes a load response. | L1DCache §1.6 |
 | status slot | noun | A fixed cycle and lane for the result of one prologue. | L1DCache §1.3 |
 | replica | noun | A copy of an array that provides an independent read port. | L1DCache §2.1 |

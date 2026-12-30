@@ -9,7 +9,8 @@ It provides buffered write-through to PL2. PL2 owns miss tracking and coherence.
 
 ### 0.1 Addressing
 
-One request names bytes in one physical cache line. The LSQ splits a transfer at each line boundary.
+A cacheable request names bytes in one physical cache line. The LSQ splits cacheable transfers at line boundaries.
+An independent uncached access preserves the authorized span under PL2 §6.1.
 Each fragment has its own translation. The following expressions use the parameters in §7.
 
 | Field | Expression | Default bits |
@@ -35,13 +36,13 @@ The PA continuation preserves the page offset of the prologue.
 
 ### 0.3 Transfer rules
 
-A transfer occurs at a clock edge with both `valid` and `ready` high. A stalled source keeps its payload stable through acceptance.
-The fixed slots in §1.3 and §1.4 have no ready signal.
+An ordinary transfer occurs at a clock edge with both `valid` and `ready` high. A stalled source keeps its payload stable through acceptance.
+The status and the reserved PA continuation transfer at their fixed edges without a ready signal.
 An input refusal creates no state or response. Each lane has independent acceptance.
 
 The load key is `(tid, cflow_hint)`. For loads, `cflow_hint = tlb_hint = lrq_idx`.
 The fields `idx` and `is_frag1` route the result. The store key is `(tid, idx, is_frag1)` for one outstanding store beat.
-The sender retains each key until all its echoes return. A squash does not permit early reuse.
+The sender retains each key until all required status, translation and data responses return. A squash does not permit early reuse.
 
 ## 1. Interfaces and signals
 
@@ -77,11 +78,15 @@ A late kill or invalidation can revoke the use of that return.
 | PA continuation | `(pa_valid, paddr, memory_type)` | Reserved lane at `C1` |
 | Independent PA read | `(tid, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
 
-The forms share `R` lanes. The DTLB sends one result to both the LSQ and L1DCache.
-The PA continuation uses that result and the metadata from §1.1. It supplies both the physical tag and the speculative demand.
-No separate PA probe or probe cancellation port exists. No second PA request follows a successful continuation.
+The forms share `R` lanes. The DTLB returns the translation to the LSQ.
+The LSQ drives the speculative PA read on the lane that accepted the VA prologue.
+L1DCache has no direct DTLB result port.
 
-An independent PA read has no prologue or status slot. It serves a retry with a resolved address or an authorized ordered access.
+The lane and reserved edge identify the prologue. The LSQ preserves its load key and byte selection.
+L1DCache combines the forwarded PA and type with the metadata from §1.1. A valid cacheable continuation supplies the physical tag and starts the demand.
+No separate PA probe or probe cancellation port exists. The LSQ sends no second PA read for the same cacheable attempt.
+
+An independent PA read has no prologue or status slot. It serves a resolved retry or an authorized uncached, exclusive or ordered access.
 The LSQ defers device and exclusive operations until the order rules permit access.
 The LSQ sets `excl` for a noncacheable exclusive read. The system monitor supplies the exclusive verdict.
 
@@ -101,7 +106,6 @@ Each accepted demand has one response. A status transfer does not discharge this
 A local success clears `fault` and `retry`.
 The field `exok` has meaning only for an exclusive request.
 
- A status transfer does not discharge this obligation.
 A successful scalar result has the requested bytes at the low end of `data` and zeros above them.
 A mapped result uses §3.1. A fault or `retry` supplies no usable data.
 
@@ -118,7 +122,9 @@ A store response does not certify that all prior writes reached PL2.
 
 `R × (tid, idx, is_frag1, cflow_hint, phys_addr, size, use_bank_map, bank_map, memory_type, excl, want_refill)`
 
-The port carries the physical demand and its original byte selection.
+The ordinary port carries the physical demand and its original byte selection.
+For a paired load, L1DCache offers the eligible PA read to PL2 under PL2 §1.1.
+The offer uses the LSQ payload on the same edge. PL2 refusal cannot stall the PA read.
 The field `want_refill` is one only for the cacheable miss in §3.1.
 
 ### 1.9 PL2 input `l1d_pl2_load_resp`
@@ -300,7 +306,7 @@ A superseding invalidation excludes the affected copy.
 | Staged hit | Use the staged line. |
 | Resident hit with a correct prediction | Use the selected sector data after verification. |
 | Resident hit without a correct prediction | Discard any incorrect result. Schedule the verified way. |
-| Cacheable miss with incomplete coverage | Send one load to PL2 with `want_refill = 1`. |
+| Cacheable miss with incomplete coverage | Use one PL2 demand under PL2 §3.1 with `want_refill = 1`. A keep supplies that demand. |
 | Authorized independent NC or IO read | Send one load to PL2 with `want_refill = 0`. Bypass the arrays and the Sbuffer. |
 
 The last row takes precedence for NC and IO. Cacheable rows apply in table order.
@@ -322,20 +328,24 @@ Cache block operations follow §3.6.
 
 At `C0` the lane requires a DTLB grant, the selected tag RAM, a free continuation slot and a free status slot.
 It also requires a demand reservation in §2.5. The lane accepts only when all conditions hold.
-It starts the DTLB, tag read and available microtag read together.
+The LSQ starts translation and the VA prologue together. L1DCache starts the tag read and available microtag read.
+A refusal reserves no C1 or C3 slot.
 
-At `C1` the DTLB supplies the translation for that lane.
-A successful translation always presents its PA, even on a data port conflict or a PSQ forwarding hit.
-The DTLB applies access permissions and supplies the memory type. The LSQ receives faults directly.
+The DTLB checks permissions and returns the PA and memory type or a miss or fault to the LSQ.
+At `C1` the LSQ forwards the live result without an extra register stage.
+It does not wait for a cache status, a data grant or the PSQ result.
 
-The signal `pa_valid` is zero on a fast miss, a fault or an annulled slot.
+An absent PA read at the reserved edge has the same effect as `pa_valid = 0`.
+Only the reserved lane can complete this pair. No independent request can take that slot.
+
+The LSQ clears `pa_valid` on a fast miss, a fault or a squash through the C1 edge.
 The LSQ distinguishes these outcomes. L1DCache needs no reason code.
-The signal is one for a successful live translation, even for an NC or IO address.
+The LSQ sets `pa_valid` for each successful live translation, even for an NC or IO address.
 The memory type controls the access to the arrays.
 
 | Condition for an accepted lane | Demand | Status at `C3` |
 |---|---|---|
-| Squash or translation fault before continuation | None | `hit = 0, data_on_time = 0` |
+| Squash or translation fault through C1 | None | `hit = 0, data_on_time = 0` |
 | Live, fault-free lane with `pa_valid = 0` | Fast DTLB miss. Cancel the prologue. | `hit = 0, data_on_time = 0` |
 | PA with NC or IO | None. The LSQ owns any later independent read. | `hit = 0, data_on_time = 0` |
 | Valid ordinary cacheable PA | One speculative demand | Result of §3.1 |
@@ -344,8 +354,12 @@ The first applicable row wins. In the first three rows the slot releases the dem
 No load echo or fill request arises from these rows.
 A translation walk can continue after cancellation. Its eventual result cannot use the continuation slot of a later prologue.
 
-A live demand issues before the status. A late squash leaves the echo obligation intact.
-The demand echo starts at the cacheable continuation or independent PA acceptance.
+A cacheable PA continuation starts the demand before the status. A squash after C1 leaves the echo obligation intact.
+At C3 L1DCache resolves every captured offer under PL2 §3.1.
+If PL2 refused the offer, an uncovered live miss uses the ordinary request port once.
+Cancellation of a PL2 lookup preserves the L1DCache response obligation for an accepted demand.
+
+An accepted independent PA read also requires one data response.
 The LSQ discards killed results and cancels any speculative wakeup that loses its data.
 
 ### 3.4 Line fill
@@ -491,7 +505,7 @@ The lookup pipeline accepts a fresh group each cycle when §3.3 permits it.
 | Edge | Work |
 |---|---|
 | `C0` | Start the lookup in §3.3. Capture the byte selection. |
-| `C1` | Consume the continuation. Compare the fingerprints and the physical tag groups in parallel. |
+| `C1` | Consume the LSQ continuation. Compare the fingerprints and the physical tag groups in parallel. |
 | `C2` | Reduce physical matches and check hazards. Arbitrate the predicted sectors. |
 | `C3` | Deliver the status in §1.3. Read the granted RAM banks. Start recovery for a wrong prediction. |
 | `C4` | Present the fast result to the LSQ. |
@@ -503,7 +517,7 @@ A blocked consumer can delay acceptance of a result. A bank retry, a wrong way o
 
 ### 4.3 Independent transfers
 
-The PA-only path performs a physical lookup before a resident read.
+The independent cacheable path performs a physical lookup before a resident read.
 The maintenance replica accepts one lookup per free cycle. An independent PA read has no fixed latency.
 The load response path and the store response path can transfer in the same cycle.
 

@@ -1,5 +1,7 @@
 # ADR-0005 — Use the DTLB result as the L1D load address
 
+**Amendment** — [ADR-0010](ADR-0010-lsq-pa-continuation.md) supersedes the PA source and paired response wording below.
+
 **Status** — Requested interface update for LSQv2, the MMU and the CPU bridge.
 The [L1DCache block spec](../spec/block/L1DCache_Block_Spec.md) defines the target.
 The adjacent specifications and implementation still need to conform.

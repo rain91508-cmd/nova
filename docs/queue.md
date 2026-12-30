@@ -138,7 +138,7 @@ A5 and A6 remain blockers for the earlier parity questions.
 
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|
-| L1D-1 | B | open | none | Paired load interface | Apply the requested neighbour changes in [ADR-0005](adr/ADR-0005-l1d-paired-load.md) to the LSQv2, DTLBProbe and injection specs. Reconcile the echo and wakeup tables before the B2/B3 cutover. Standalone LSQ paired neighbour slice landed uncommitted 2026-12-29 (`records/landing_2026-12-29-neighbour-wiring-lsq-paired.md`): joint router, direct DTLB types, echo accounting, refusal fallback; composed binding, wakeup correction, and spec tables remain. |
+| L1D-1 | B | open | none | Paired load interface | Follow [ADR-0010](adr/ADR-0010-lsq-pa-continuation.md) for LSQ ownership and B63 for the direct translation path. Apply the remaining neighbour changes in [ADR-0005](adr/ADR-0005-l1d-paired-load.md) to the LSQv2, DTLBProbe and injection specs. Reconcile the echo and wakeup tables before the B2/B3 cutover. Verify the C1 squash against a simultaneous translation hit before enabling the direct MMU binding. Track the composed path under B63. See [the ownership review](records/landing_2026-12-30-lsq-pa-continuation.md).
 | L1D-2 | B | open | none | Cache hierarchy | Conform the MMU, bridge, CacheCtrl and PL2 interfaces to L1DCache §§1, 3.9 and 3.10. Reconcile A5 and A6 before implementation. Check 1RW arbitration, physical snoop order, and response timing. |
 
 ## PL2 integration
@@ -147,7 +147,7 @@ These items extend L1D-1 and L1D-2. A5 and A6 remain open for the earlier implem
 
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|
-| PL2-1 | B | open | none | PA and result timing | Apply [ADR-0006](adr/ADR-0006-pl2-load-resolution.md) to L1DCache, DTLBProbe, LSQ Parent, LoadUnit, LRQ, MergeBuffer, IQ, bridge and injection. Check C3 on refusal, lost grants, late kills and variable returns. |
+| PL2-1 | B | open | none | PA and result timing | Apply [ADR-0006](adr/ADR-0006-pl2-load-resolution.md) to L1DCache, DTLBProbe, LSQ Parent, LoadUnit, LRQ, MergeBuffer, IQ, bridge and injection. Check no C3 on C0 refusal, fixed C3 after PL2 refusal, one demand per keep, late kills and variable returns. |
 | PL2-2 | B | open | none | Inclusive peers | Apply [ADR-0007](adr/ADR-0007-pl2-inclusive-rnf.md) to ICache §§1, 3.3, 4, 6, L1DCache, CacheCtrl, RAR and StoreUnit. Validate stale-fill suppression and snoop progress under blocked drains. |
 | PL2-3 | B | open | none | Walks and prefetch | Apply ADR-0007 to both MMU channels and I/D prefetchers. Fix refused A/D issue, check D-bit authority and test promotion and destination handling. |
 | PL2-4 | B | open | none | Uncached ordering | Apply [ADR-0008](adr/ADR-0008-pl2-uncached-order.md) to the LSQ, PSQ, L1DCache, MMU and system bridge. Check spans, aliases, exclusives, fence cuts, reordered faults and overlapping IO. |

@@ -1,5 +1,7 @@
 # ADR-0006 — Resolve the speculative PL2 lookup on the L1D status edge
 
+**Amendment** — [ADR-0010](ADR-0010-lsq-pa-continuation.md) supersedes the PA source and paired response wording below.
+
 **Status** — Accepted PL2 target. Requested interface changes for L1DCache, LSQv2 and the CPU bridge.
 This extends [ADR-0005](ADR-0005-l1d-paired-load.md). The paired translation and cache echo remain in force.
 
