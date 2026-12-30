@@ -15,27 +15,37 @@
 //!   (`icache_req`, `icache_flush`, `decode_to_rename`, `csr_read`,
 //!   `csr_vm_read`) to be bound by the parent (`O3Core` or testbench).
 
-use crate::cl::bac_v2::BACV2;
-use crate::cl::bpred_unit_v2::transport::WindowTransport;
+use crate::cl::bac_v2::{BacPairedSchedCL, BacPreferencePortCL, BACV2};
+use crate::cl::bpred_unit_v2::transport::{PairedTransportCL, WindowTransport};
 use crate::cl::bimodal_v2::{BimodalV2CL, CPredPerfCensus};
 use crate::cl::bpred_unit_v2::{
-    BPredConfig, BPredUnitV2CL, CPredEngine, CPRED_BIMODAL, CPRED_GSHARE, CPRED_TAGE,
+    BPredConfig, BPredUnitV2CL, BpuEarlyPairedCtrlCL, CPredEngine, CPRED_BIMODAL, CPRED_GSHARE,
+    CPRED_TAGE,
 };
 use crate::cl::btb_bank_v2::BTBBankV2;
-use crate::cl::btb_v2::BTBTargetedClearPair;
-use crate::cl::decode::DecodeCL;
-use crate::cl::fetch::FetchCL;
+use crate::cl::btb_v2::{BTBTargetedClearPair, LookaheadPairedBtbCL};
+use crate::cl::decode::{DecodeArbCL, DecodeCL, DecodeTemplateSplitCL};
+use crate::cl::delivery_queue::DeliveryQueueCL;
+use crate::cl::fetch::{FetchCL, FetchProvisionalLedgerCL, FetchTraceArbCL};
 use crate::cl::ftq::FTQ;
 use crate::cl::gshare_v2::GshareV2CL;
+use crate::cl::icache_v2::ICacheTraceMetaCL;
 use crate::cl::indirect_pred::SimpleIndirectPredictor;
+use crate::cl::pair_predict::PairPredictCL;
 use crate::cl::params::{
-    BPU_GHR_WIDTH, BTB_L2_WAYS, BTB_SETS, BTB_TAG_BITS, BTB_WAYS, CPRED_L1_BANKS,
-    CPRED_L1_COUNTERS, CPRED_L2_BANKS, CPRED_L2_COUNTERS, CPRED_L2_TRAIN_BUF_DEPTH,
-    FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS, IPRED_ASSOC, IPRED_SETS,
-    MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, MAX_THREADS, RAS_DEPTH,
+    FrontendBuildPreset, FrontendTraceConfig, BPU_GHR_WIDTH, BTB_L2_WAYS, BTB_SETS, BTB_TAG_BITS,
+    BTB_WAYS, CPRED_L1_BANKS, CPRED_L1_COUNTERS, CPRED_L2_BANKS, CPRED_L2_COUNTERS,
+    CPRED_L2_TRAIN_BUF_DEPTH, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS,
+    IPRED_ASSOC, IPRED_SETS, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, MAX_THREADS,
+    RAS_DEPTH,
 };
 use crate::cl::ras::RAS;
-use crate::cl::tage_v2::TageV2CL;
+use crate::cl::tage_v2::{TageScUnitCL, TageV2CL};
+use crate::cl::trace_buffer::TraceBufferCL;
+use crate::cl::trace_builder::TraceBuilderCL;
+use crate::cl::trace_cache::TraceCacheCL;
+use crate::cl::trace_confidence::TraceConfidenceCL;
+use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::types::{
     BACBackwardCtrlBus, BranchType, DecodeBPUCorrectionReq, DecodeBackwardCtrl, FetchBackwardCtrl,
     FrontendBackwardCtrl, ICacheToFetchResp,
@@ -343,6 +353,56 @@ pub struct FrontendV2<
     pub ftq: CompHandle<FTQ<FTQ_N, NT, LANES>>,
     pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>>,
     pub decode: CompHandle<DecodeCL<NT, W, PB_CAP, DR_CAP>>,
+    pub trace_cfg: FrontendTraceConfig,
+    pub paired_fe: Option<PairedFrontendExt<NT>>,
+}
+
+/// Phase 4A/4D/4G paired-frontend & decoded-trace CL blocks composed into `FrontendV2`
+/// for non-parity presets (`D`, `E4`, `E5`, `S`, `W4`, `W8`, `T4`, `T8`).
+pub struct PairedFrontendExt<const NT: usize = MAX_THREADS> {
+    pub bac_sched: CompHandle<BacPairedSchedCL<NT>>,
+    pub bac_pref: CompHandle<BacPreferencePortCL<16>>,
+    pub btb_paired: CompHandle<LookaheadPairedBtbCL<64, 2>>,
+    pub pair_pred: CompHandle<PairPredictCL<NT>>,
+    pub tage_sc: CompHandle<TageScUnitCL<4>>,
+    pub paired_transport: CompHandle<PairedTransportCL<NT, 5, 10>>,
+    pub bpu_early: CompHandle<BpuEarlyPairedCtrlCL<NT>>,
+    pub fetch_prov: CompHandle<FetchProvisionalLedgerCL<16>>,
+    pub fetch_arb: CompHandle<FetchTraceArbCL<8>>,
+    pub icache_meta: CompHandle<ICacheTraceMetaCL<64, 4>>,
+    pub tct: CompHandle<TraceConfidenceCL<512, 1, 1, 16, 4>>,
+    pub trace_dir: CompHandle<TraceDirectoryCL<128, 4, 4, 2>>,
+    pub trace_buf: CompHandle<TraceBufferCL<128, 4, NT>>,
+    pub trace_cache: CompHandle<TraceCacheCL<NT>>,
+    pub trace_builder: CompHandle<TraceBuilderCL<32, NT>>,
+    pub decode_split: CompHandle<DecodeTemplateSplitCL>,
+    pub decode_arb: CompHandle<DecodeArbCL<8>>,
+    pub delivery_q: CompHandle<DeliveryQueueCL<24, 8, 2, NT, 8>>,
+}
+
+impl<const NT: usize> PairedFrontendExt<NT> {
+    pub fn build(sim: &mut Sim, prefix: &str, cfg: &FrontendTraceConfig) -> Self {
+        Self {
+            bac_sched: sim.add_named(&format!("{prefix}_bac_sched"), BacPairedSchedCL::<NT>::construct()),
+            bac_pref: sim.add_named(&format!("{prefix}_bac_pref"), BacPreferencePortCL::<16>::construct()),
+            btb_paired: sim.add_named(&format!("{prefix}_btb_paired"), LookaheadPairedBtbCL::<64, 2>::construct()),
+            pair_pred: sim.add_named(&format!("{prefix}_pair_pred"), PairPredictCL::<NT>::construct()),
+            tage_sc: sim.add_named(&format!("{prefix}_tage_sc"), TageScUnitCL::<4>::construct()),
+            paired_transport: sim.add_named(&format!("{prefix}_paired_tr"), PairedTransportCL::<NT, 5, 10>::construct()),
+            bpu_early: sim.add_named(&format!("{prefix}_bpu_early"), BpuEarlyPairedCtrlCL::<NT>::construct()),
+            fetch_prov: sim.add_named(&format!("{prefix}_fetch_prov"), FetchProvisionalLedgerCL::<16>::construct()),
+            fetch_arb: sim.add_named(&format!("{prefix}_fetch_arb"), FetchTraceArbCL::<8>::construct()),
+            icache_meta: sim.add_named(&format!("{prefix}_icache_meta"), ICacheTraceMetaCL::<64, 4>::construct()),
+            tct: sim.add_named(&format!("{prefix}_tct"), TraceConfidenceCL::<512, 1, 1, 16, 4>::construct(cfg.trace_enable && cfg.tct_enable)),
+            trace_dir: sim.add_named(&format!("{prefix}_trace_dir"), TraceDirectoryCL::<128, 4, 4, 2>::construct()),
+            trace_buf: sim.add_named(&format!("{prefix}_trace_buf"), TraceBufferCL::<128, 4, NT>::construct()),
+            trace_cache: sim.add_named(&format!("{prefix}_trace_cache"), TraceCacheCL::<NT>::construct()),
+            trace_builder: sim.add_named(&format!("{prefix}_trace_builder"), TraceBuilderCL::<32, NT>::construct()),
+            decode_split: sim.add_named(&format!("{prefix}_decode_split"), DecodeTemplateSplitCL::construct()),
+            decode_arb: sim.add_named(&format!("{prefix}_decode_arb"), DecodeArbCL::<8>::construct()),
+            delivery_q: sim.add_named(&format!("{prefix}_delivery_q"), DeliveryQueueCL::<24, 8, 2, NT, 8>::construct()),
+        }
+    }
 }
 
 impl<
@@ -393,10 +453,26 @@ impl<
     }
 
     pub fn build(sim: &mut Sim, prefix: &str, ipred_enabled: bool) -> Self {
-        Self::build_with_config(sim, prefix, Self::default_bpred_config(ipred_enabled))
+        Self::build_with_preset(
+            sim,
+            prefix,
+            Self::default_bpred_config(ipred_enabled),
+            FrontendBuildPreset::P,
+        )
     }
 
     pub fn build_with_config(sim: &mut Sim, prefix: &str, cfg: BPredConfig) -> Self {
+        Self::build_with_preset(sim, prefix, cfg, FrontendBuildPreset::P)
+    }
+
+    pub fn build_with_preset(
+        sim: &mut Sim,
+        prefix: &str,
+        cfg: BPredConfig,
+        preset: FrontendBuildPreset,
+    ) -> Self {
+        let trace_cfg = FrontendTraceConfig::preset(preset);
+        trace_cfg.assert_valid();
         const {
             assert!(NT >= 1 && NT.is_power_of_two(), "MaxThreads must be a power of two");
             assert!(
@@ -705,6 +781,12 @@ impl<
             bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::get_fd_tid_not_empty_ref());
         }
 
+        let paired_fe = if preset == FrontendBuildPreset::P {
+            None
+        } else {
+            Some(PairedFrontendExt::<NT>::build(sim, prefix, &trace_cfg))
+        };
+
         Self {
             bridge,
             bac,
@@ -720,6 +802,8 @@ impl<
             ftq,
             fetch,
             decode,
+            trace_cfg,
+            paired_fe,
         }
     }
 }

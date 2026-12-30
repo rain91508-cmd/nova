@@ -380,3 +380,55 @@ fn phase4d_4g_4h_equivalence_and_gating_modes_across_presets() {
     assert_eq!(r_t4_gated.gated_check_reads, 1, "established trace mode gates L1I data read");
     assert_eq!(r_t4_gated.data_reissues, 1, "definite miss at 0x2000 reissues ordinary data");
 }
+
+
+#[test]
+fn phase4a_4b_4d_4g_o3core_top_level_preset_matrix_elaboration() {
+    use nova::cl::bpred_unit_v2::{CPRED_GSHARE, CPRED_TAGE};
+    use nova::cl::frontend::FrontendV2;
+    use nova::cl::o3_core::O3Core;
+    use nova::cl::params::{
+        BPU_GHR_WIDTH, CPRED_L1_COUNTERS, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES,
+        MAX_BPU_HISTORY_DEPTH, MAX_WIDTH,
+    };
+
+    let presets = [
+        FrontendBuildPreset::P,
+        FrontendBuildPreset::D,
+        FrontendBuildPreset::E4,
+        FrontendBuildPreset::E5,
+        FrontendBuildPreset::S,
+        FrontendBuildPreset::W4,
+        FrontendBuildPreset::W8,
+        FrontendBuildPreset::T4,
+        FrontendBuildPreset::T8,
+    ];
+
+    for preset in presets {
+        let mut sim = Sim::new();
+        let bpred_cfg = FrontendV2::<
+            1, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16,
+            MAX_BPU_HISTORY_DEPTH, BPU_GHR_WIDTH, CPRED_L1_COUNTERS, true, 4,
+            CPRED_GSHARE, CPRED_TAGE,
+        >::default_bpred_config(true);
+        let core = O3Core::<1, 32, 16, 16, true, 4, CPRED_GSHARE, CPRED_TAGE>::build_with_preset(
+            &mut sim,
+            "core",
+            4,
+            bpred_cfg,
+            preset,
+        );
+        assert_eq!(core.trace_cfg, FrontendTraceConfig::preset(preset));
+        if preset == FrontendBuildPreset::P {
+            assert!(core.frontend.paired_fe.is_none());
+            assert!(core.control.wide_ctrl.is_none());
+            assert!(core.dispatch_wide.is_none());
+            assert!(core.issue_admit.is_none());
+        } else {
+            assert!(core.frontend.paired_fe.is_some());
+            assert!(core.control.wide_ctrl.is_some());
+            assert!(core.dispatch_wide.is_some());
+            assert!(core.issue_admit.is_some());
+        }
+    }
+}
