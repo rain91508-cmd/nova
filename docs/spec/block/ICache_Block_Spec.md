@@ -19,7 +19,8 @@ fill.
 ICache serves instruction windows to Fetch (Fetch §3.4). ICache
 owns the instruction cache lines. ICache owns miss tracking and
 request coalescing. ICache translates each request through the
-neighbour translation interface. ICache predicts nothing and
+neighbour translation interface. One cycle accepts up to
+`maxFetchReqPerCycle` requests. ICache predicts nothing and
 steers nothing.
 
 ## 0. Concepts and Invariants (normative)
@@ -35,8 +36,11 @@ physical tag. Translation runs on every access. Translation runs
 in parallel with the set lookup.
 
 One request names one window. The window lies inside one cache
-line. No request straddles a line. Storage and tags stay
-line-granular. The response carries the requested window bytes.
+line. No request straddles a line. Validity stays
+line-granular. The dual-request form splits data storage
+into banks. One bank holds one window span of each line
+half. Tag storage stands in each bank of a line pair. The
+response carries the requested window bytes.
 
 Every accepted request gets exactly one response. No accepted
 request is lost. A response names its request by `txn_id`.
@@ -77,6 +81,10 @@ its home spec. This table references that home. The width
 parameters name interface field widths. No width parameter
 is a separate configuration input.
 
+`PageOffsetWidth` is 12.
+`AddrWidth` is 64. `FaultWidth` is 16. `TxnIdWidth` is 16.
+These widths are fixed. No configuration sets a width.
+
 | Parameter | Default | Meaning |
 |---|---|---|
 | `NumSets` | 4 | Cache sets in the array |
@@ -85,14 +93,16 @@ is a separate configuration input.
 | `CacheSize` | 512 | Total bytes, derived below |
 | `NumMissEntries` | 4 | Miss entries in the tracker |
 | `MaxWaiters` | 8 | Waiters on one miss entry |
-| `TWBSize` | 4 | Translation-wait buffer slots |
-| `ResponseDepth` | 36 | Response ring slots |
+| `NumBanks` | 4 in the dual-request form | Data banks. The single-request form has one bank |
+| `TWBSize` | 4, or 8 in the dual-request form | Translation-wait buffer slots |
+| `ResponseDepth` | 36, or 40 in the dual-request form | Response ring slots |
 | `PageOffsetWidth` | 12 | Page offset bits |
 | `AddrWidth` | 64 | Address width |
 | `FaultWidth` | 16 | Fault cause width |
 | `TxnIdWidth` | 16 | Transaction identity width |
 | `FT_SIZE` | — | Shared parameter (BACv2 §2 `FT_SIZE`) |
 | `ThreadIdWidth` | — | Shared parameter (Fetch §3 `ThreadIdWidth`) |
+| `maxFetchReqPerCycle` | — | Shared parameter (Frontend §2 `maxFetchReqPerCycle`) |
 
 `CacheSize` equals `NumSets * Assoc * CacheLineWidth`. The value
 is derived. No configuration sets it directly. `NumSets`, `Assoc`,
@@ -101,6 +111,14 @@ the configuration input. Construction refuses a `NumSets`,
 `Assoc`, or `CacheLineWidth` that is not a power of two.
 Construction refuses `NumMissEntries`, `MaxWaiters`, or
 `TWBSize` below 1.
+
+`CacheLineWidth` is at most 64.
+Construction refuses a larger value. `Assoc` is at most 32.
+Construction refuses a larger value.
+
+`MaxWaiters` is at most 8. Construction refuses a larger value.
+`NumMissEntries` is a power of two. Construction refuses
+another value.
 
 Size fields carry a byte count. No log encoding stands on
 any size field. The width of a size field is derived. The
@@ -130,33 +148,57 @@ The window constraint is `FT_SIZE <= CacheLineWidth`. Construction
 refuses a violation. One request then lies in one line. No
 runtime split exists.
 
+`NumBanks` is a power of two. Construction refuses another
+value. Construction refuses `NumBanks` above
+`NumSets * CacheLineWidth / FT_SIZE`. The bank
+granularity is one `FT_SIZE` window. The bank index is the window chunk index modulo
+`NumBanks`. The chunk index is the virtual address divided
+by `FT_SIZE`. At the dual-request default, address bits
+`[6:5]` name the bank. The bank index comes from the
+virtual address. Bank selection runs in parallel with
+translation. The set index rule does not change. The
+virtual index rule does not change. One line stands as
+two halves in an adjacent bank pair. Each bank of the
+pair holds the tag of the line. Replacement state stands
+once for each set. No bank holds replacement state.
+
 ## 3. Interfaces
 
 ### 3.1 Fetch request port
 
+The request and response signals in §3.1 and §3.2 apply per
+lane. Frontend §2 defines `fetchFTWidth`. §4.8a defines dual
+service. Each lane has independent valid and ready signals.
+
 Fetch issues one window-aligned request for each fetch target.
+Each request lane carries one request. Lane 0 carries the
+older request. Acceptance is a prefix of the lanes. No
+cycle accepts the younger lane and refuses the older lane.
+Two lanes that name one bank conflict. The older lane
+wins the bank. The younger lane stays unaccepted. Fetch
+retains the younger request (Fetch §3.4).
 The request carries the virtual-machine context. The translation
 neighbour needs no other state. Fetch privilege is the actual
 privilege. Modified-privilege controls do not apply to fetch.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `icache_req_valid` | 1 | Request is valid |
-| `icache_req_ready` | 1 | ICache accepts the request |
-| `icache_req_vaddr` | `AddrWidth` | Window-aligned virtual address |
-| `icache_req_size` | `log2(FT_SIZE) + 1` | Requested byte count |
-| `icache_req_tid` | `ThreadIdWidth` | Thread of the request |
-| `icache_req_txn_id` | `TxnIdWidth` | Transaction identity |
-| `icache_req_cur_priv` | 2 | Current privilege |
-| `icache_req_satp` | 64 | First-stage translation root |
-| `icache_req_mxr` | 1 | Make-executable-readable control |
-| `icache_req_sum` | 1 | Supervisor user-access control |
-| `icache_req_v` | 1 | Virtualization mode |
-| `icache_req_force_virt` | 1 | Force-virtualized fetch |
-| `icache_req_vsatp` | 64 | Virtual-supervisor translation root |
-| `icache_req_hgatp` | 64 | Guest translation root |
-| `icache_req_hade_m` | 1 | Machine access delegation |
-| `icache_req_hade_h` | 1 | Hypervisor access delegation |
+| `icache_req_valid[maxFetchReqPerCycle]` | 1 | Request is valid |
+| `icache_req_ready[maxFetchReqPerCycle]` | 1 | ICache accepts the request |
+| `icache_req_vaddr[maxFetchReqPerCycle]` | `AddrWidth` | Window-aligned virtual address |
+| `icache_req_size[maxFetchReqPerCycle]` | `log2(FT_SIZE) + 1` | Requested byte count |
+| `icache_req_tid[maxFetchReqPerCycle]` | `ThreadIdWidth` | Thread of the request |
+| `icache_req_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Transaction identity |
+| `icache_req_cur_priv[maxFetchReqPerCycle]` | 2 | Current privilege |
+| `icache_req_satp[maxFetchReqPerCycle]` | 64 | First-stage translation root |
+| `icache_req_mxr[maxFetchReqPerCycle]` | 1 | Make-executable-readable control |
+| `icache_req_sum[maxFetchReqPerCycle]` | 1 | Supervisor user-access control |
+| `icache_req_v[maxFetchReqPerCycle]` | 1 | Virtualization mode |
+| `icache_req_force_virt[maxFetchReqPerCycle]` | 1 | Force-virtualized fetch |
+| `icache_req_vsatp[maxFetchReqPerCycle]` | 64 | Virtual-supervisor translation root |
+| `icache_req_hgatp[maxFetchReqPerCycle]` | 64 | Guest translation root |
+| `icache_req_hade_m[maxFetchReqPerCycle]` | 1 | Machine access delegation |
+| `icache_req_hade_h[maxFetchReqPerCycle]` | 1 | Hypervisor access delegation |
 
 The request size is a power of two. The request address is
 aligned to the request size. A presentation that breaks
@@ -174,14 +216,14 @@ No response follows. The presentation is a protocol violation.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `icache_resp_valid` | 1 | Response is valid |
-| `icache_resp_ready` | 1 | Fetch accepts the response |
-| `icache_resp_data` | `CacheLineWidth * 8` | Window bytes of the line |
-| `icache_resp_txn_id` | `TxnIdWidth` | Transaction identity |
-| `icache_resp_fault` | `FaultWidth` | Fault cause, or 0 |
-| `icache_resp_fault_addr` | `AddrWidth` | Fault address, or 0 |
-| `icache_resp_fault_addr2` | `AddrWidth` | Second fault address, or 0 |
-| `icache_resp_fault_inst` | `AddrWidth` | Fault instruction value, or 0 |
+| `icache_resp_valid[maxFetchReqPerCycle]` | 1 | Response is valid |
+| `icache_resp_ready[maxFetchReqPerCycle]` | 1 | Fetch accepts the response |
+| `icache_resp_data[maxFetchReqPerCycle]` | `CacheLineWidth * 8` | Window bytes of the line |
+| `icache_resp_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Transaction identity |
+| `icache_resp_fault[maxFetchReqPerCycle]` | `FaultWidth` | Fault cause, or 0 |
+| `icache_resp_fault_addr[maxFetchReqPerCycle]` | `AddrWidth` | Fault address, or 0 |
+| `icache_resp_fault_addr2[maxFetchReqPerCycle]` | `AddrWidth` | Second fault address, or 0 |
+| `icache_resp_fault_inst[maxFetchReqPerCycle]` | `AddrWidth` | Fault instruction value, or 0 |
 
 A fault value of 12 is an instruction page fault. A fault value
 of 1 is an instruction access fault. Guest fault values pass
@@ -189,7 +231,14 @@ through from translation. The second address and instruction
 value pass through with a guest fault. A synthesized fault
 carries zero in both tail fields.
 
-The translation fault address passes through. A synthesized
+Each response lane has its own ready level. Lane 0 sends the
+oldest response. Lane 1 sends the next response. Lane 1 sends
+only in a cycle where lane 0 sends. A low lane 1 ready level
+holds the second response. The first response still sends.
+
+The translation fault address passes through to the lane that
+issued the translation. A shared translation gives the younger
+lane its own request address as the fault address. A synthesized
 fault carries the request address. No fault field stands on
 a data response.
 
@@ -214,27 +263,34 @@ physical line address. The response names its miss entry.
 
 ### 3.4 Translation ports
 
-ICache issues one translation for each accepted request. The
-request copies the virtual-machine context. The response can
+Each accepted request takes one translation. A
+same-page pair with one context shares one translation.
+The shared response serves both requests. A different-page
+pair takes two translations. The neighbour accepts up to
+`maxFetchReqPerCycle` translation requests in one cycle.
+The single-request form takes one translation request.
+The dual-request form takes two translation requests.
+The page walk stays single. A walk serves one miss at a
+time. The request copies the virtual-machine context. The response can
 arrive late. The response can arrive out of order.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `itlb_req_valid` | 1 | Translation request is valid |
-| `itlb_req_ready` | 1 | Neighbour accepts the request |
-| `itlb_req_txn_id` | `TxnIdWidth` | Transaction identity |
-| `itlb_req_vaddr` | `AddrWidth` | Virtual address |
-| `itlb_req_tid` | `ThreadIdWidth` | Thread of the request |
-| `itlb_req_type` | 2 | Access type, execute is 0 |
-| `itlb_resp_valid` | 1 | Translation response is valid |
-| `itlb_resp_ready` | 1 | ICache accepts the response |
-| `itlb_resp_txn_id` | `TxnIdWidth` | Transaction identity |
-| `itlb_resp_paddr` | `AddrWidth` | Physical address |
-| `itlb_resp_perm` | 3 | Read, write, execute permission |
-| `itlb_resp_fault` | `FaultWidth` | Fault cause, or 0 |
-| `itlb_resp_fault_addr` | `AddrWidth` | Fault address, or 0 |
-| `itlb_resp_fault_addr2` | `AddrWidth` | Second fault address, or 0 |
-| `itlb_resp_fault_inst` | `AddrWidth` | Fault instruction value, or 0 |
+| `itlb_req_valid[maxFetchReqPerCycle]` | 1 | Translation request is valid |
+| `itlb_req_ready[maxFetchReqPerCycle]` | 1 | Neighbour accepts the request |
+| `itlb_req_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Transaction identity |
+| `itlb_req_vaddr[maxFetchReqPerCycle]` | `AddrWidth` | Virtual address |
+| `itlb_req_tid[maxFetchReqPerCycle]` | `ThreadIdWidth` | Thread of the request |
+| `itlb_req_type[maxFetchReqPerCycle]` | 2 | Access type, execute is 0 |
+| `itlb_resp_valid[maxFetchReqPerCycle]` | 1 | Translation response is valid |
+| `itlb_resp_ready[maxFetchReqPerCycle]` | 1 | ICache accepts the response |
+| `itlb_resp_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Transaction identity |
+| `itlb_resp_paddr[maxFetchReqPerCycle]` | `AddrWidth` | Physical address |
+| `itlb_resp_perm[maxFetchReqPerCycle]` | 3 | Read, write, execute permission |
+| `itlb_resp_fault[maxFetchReqPerCycle]` | `FaultWidth` | Fault cause, or 0 |
+| `itlb_resp_fault_addr[maxFetchReqPerCycle]` | `AddrWidth` | Fault address, or 0 |
+| `itlb_resp_fault_addr2[maxFetchReqPerCycle]` | `AddrWidth` | Second fault address, or 0 |
+| `itlb_resp_fault_inst[maxFetchReqPerCycle]` | `AddrWidth` | Fault instruction value, or 0 |
 
 The context fields ride the translation request. Their names
 replace the `icache_req_` prefix with `itlb_req_`. Their widths
@@ -243,13 +299,16 @@ and meanings match §3.1.
 The permission bit order is read, write, execute. The bits are
 0, 1, and 2 in that order. ICache reads the execute bit only.
 
-The transaction identity names each translation pair. No
+The transaction identity names a translation request and its reply. No
 miss-entry identity stands on the translation ports.
 
 The translation fault address is the translation request
-address.
+address. For a shared pair, the younger Fetch response carries
+the younger request address. Section 3.2 states that rule.
 
-Each translation request gets exactly one response.
+Each translation request gets exactly one response. A
+shared translation gives one response for the pair. The
+response names both request identities in ICache state.
 A response names a live request identity. The reserved
 identity names live flush work only. A response with
 another identity is a protocol violation. A flush
@@ -287,13 +346,22 @@ cause is 1. The fault address is the request address. No set
 read follows that fault.
 
 Otherwise ICache reads the set fresh. The set index comes from
-the virtual address. The tag compare uses the physical tag. The
+the virtual address. The bank index comes from the virtual
+address (§2 `NumBanks`). The tag compare uses the physical tag. The
 compare runs in the response step. No set read is held across
-cycles.
+cycles. Each lane reads its own bank. Two lanes in
+different banks read in parallel. Two lanes in one bank
+never resolve in one cycle. The older lane resolves
+first. The younger lane stays parked.
 
 A hit extracts the requested window. The hit updates replacement
 state. The hit sends the response in that cycle. A miss allocates a miss
 entry. The physical address is already known at allocation.
+One cycle allocates one miss entry at most. The older
+miss allocates first. A younger different-line miss stays
+parked. The younger miss retries in the next cycle. A
+younger same-line request coalesces as a waiter. The
+coalescing rule stands in §4.4.
 
 ### 4.2 Translation contract
 
@@ -317,11 +385,12 @@ fault makes a fault response to Fetch.
 
 ### 4.3 Parking
 
-Every accepted request takes a translation-wait buffer
-slot. The slot is pinned by `txn_id`. The slot records
-the flush epoch at acceptance (§4.7). No cache state is
-captured in the slot. Resolution frees the slot at the
-cycle edge. No same-cycle reuse of the slot occurs.
+Each accepted window reserves a translation-wait buffer slot. The
+slot is pinned by `txn_id`. The slot records the flush epoch at
+acceptance (§4.7).
+
+No cache state is captured in the slot. Resolution frees the slot at
+the cycle edge. No same-cycle reuse of the slot occurs.
 
 The translation arrival re-runs the full lookup. The re-lookup
 reads the set fresh. A concurrent line fill stays correct. A
@@ -342,17 +411,21 @@ retranslates after the flush returns to idle.
 Retranslation also waits for the void response. The new
 translation arrival re-runs the full lookup.
 
-A parked translation-miss request has resolution priority. The
-oldest parked request resolves before a new translation
-response. One resolution runs each cycle. Priority bounds the
-parked wait by the park-slot count.
+The resolution limits below apply to scalar service.
 
-A depth-1 resolution skid holds one new translation response
-behind a parked resolution. The skid adds one cycle to that
+A parked translation-miss request has resolution priority. The
+oldest parked requests resolve before new translation
+responses. Up to `maxFetchReqPerCycle` resolutions run
+each cycle. Resolutions in one cycle name different
+banks. Priority bounds the parked wait by the park-slot count.
+
+A depth-1 resolution skid stands for each request lane.
+The skid holds one new translation response behind a
+parked resolution. The skid adds one cycle to that
 response only. No skid entry waits behind a second parked
 resolution in sequence. Parked priority and the skid together
-give bounded wait on both paths. No parallel resolution
-datapath exists.
+give bounded wait on both paths. Resolution lanes share
+the miss allocation rule of §4.1.
 
 ### 4.4 Miss entry and coalescing
 
@@ -390,7 +463,8 @@ The cost is one cycle on miss latency only.
 
 The memory response fills one line. The fill uses the victim
 way stored at allocation (§4.4). The fill writes tag and data.
-The fill marks the way valid. The fill updates replacement
+The fill writes both banks of the line pair. The fill
+writes the tag in each bank of the pair. The fill marks the way valid. The fill updates replacement
 state.
 
 Two guards apply at fill. The coalescing key still names the
@@ -414,10 +488,17 @@ holds `ResponseDepth` responses. Ring order is response
 generation order. Fill answers precede a same-cycle
 resolution answer in the ring.
 
-Delivery sends one response each cycle. The ring head
-sends when Fetch is ready. A fresh response queues
-behind ring entries. An empty ring sends one fresh
-response in its generation cycle. A fresh response that
+Acceptance takes ring
+credit. The ring occupancy and the accepted requests
+without a response together name the owed responses. The
+owed responses never exceed `ResponseDepth`. A delivered
+response returns its credit. Ring overflow does not occur.
+
+Delivery sends up to `maxFetchReqPerCycle` responses each
+cycle. The ring head sends first. The next ring entry
+sends second in the dual-request form. Fetch ready gates
+each response lane. A fresh response queues behind ring entries. An empty ring sends fresh
+responses in the generation cycle. A fresh response that
 does not send enters the ring.
 
 ### 4.6 Replacement
@@ -428,7 +509,10 @@ left. A one bit goes right.
 
 An access updates the tree bits. The bits point away from the
 accessed way. A hit updates the bits. A line fill updates the
-bits.
+bits. Two hits in one set in one cycle merge the updates.
+The merge applies the older update first. The merge then
+applies the younger update. One replacement state stands
+for the set after the merge.
 
 ### 4.7 Flush
 
@@ -445,7 +529,8 @@ fence completion.
 
 Flush form 1 invalidates by virtual address. The address
 translates first. The set index comes from the virtual address.
-The physical tag must match in that set. A translation fault
+The physical tag must match in that set. Invalidation
+clears both banks of the line pair. A translation fault
 acknowledges with no invalidation.
 
 Flush form 2 invalidates by virtual range. Each page translates
@@ -459,8 +544,9 @@ Flush form 3 is a protocol violation. Flush form 3
 aliases no other form. Fence form 3 is a separate field.
 
 A zero translation root means identity translation. Flush
-translations share the translation port. Flush work serializes
-against fetch work. The reserved identity names flush work.
+translations share the translation ports. Flush work serializes
+against fetch work. No fetch lane accepts during flush
+ownership. The reserved identity names flush work.
 
 The flush epoch is monotonic. The epoch increments at flush
 acceptance. The increment precedes invalidation. A miss entry
@@ -479,21 +565,125 @@ cycle is a rare-event cost.
 
 ### 4.8 Backpressure
 
-Full miss entries deassert the request ready level. A full
-waiter list deasserts that level. A full translation-wait buffer
-deasserts that level. A flush that owns the translation port
-deasserts that level. Fetch holds and re-presents the request
-(Fetch §3.4).
+Full miss entries deassert the request ready levels. A full
+translation-wait buffer deasserts those levels. A flush that owns
+the translation ports deasserts those levels. A bank conflict
+deasserts the younger lane ready level only. Fetch holds and
+re-presents the request (Fetch §3.4).
+
+A full waiter list alone deasserts no ready level. An unrelated
+request proceeds. A request that coalesces onto a full waiter
+list parks translated. The parked request is not lost. The stall
+deasserts the request ready levels while the request parks. The
+parked request retries after the fill. After a successful fill,
+the retry hits the installed line. After an error fill, the retry
+allocates a new miss entry.
+
+Exhausted ring credit deasserts the request ready levels.
+Partial ring credit accepts the older lane only in the
+dual-request form. The younger lane waits for credit.
+Delivery to Fetch returns credit (§4.5).
 
 Backpressure names unaccepted requests only. An accepted
 request parks or completes. No outstanding fetch transaction
 blocks a new request. Full capacity blocks acceptance. Flush
-ownership of the translation port blocks acceptance. The
+ownership of the translation ports blocks acceptance. The
 reserved flush identity is never accepted (§3.1).
+
+### 4.8a Dual service
+
+Dual service is the dual-request form. `dualFetch` true
+selects that form (Frontend §2). `maxFetchReqPerCycle`
+and `fetchFTWidth` are 2 in that form. The single-request
+form serves one lane.
+
+This section adds no requirement to
+that form.
+
+Acceptance is the oldest feasible prefix of the lanes.
+Two requests need distinct `txn_id` values. Both lanes
+belong to the granted thread. No page relation gates
+acceptance. No context relation gates acceptance.
+
+A refused lane stays with Fetch. Fetch retains the refused
+request and re-presents it (Fetch §3.4). A Fetch
+cancellation cannot release an accepted transaction.
+
+`NumBanks` is a parameter. The dual-request default is
+4. The bank index is the window chunk index modulo
+`NumBanks` (§2). Two lanes that name one bank
+conflict. Acceptance then takes the older lane only.
+Lanes in distinct banks can both accept. A bank
+conflict costs latency, not bandwidth.
+
+The refused
+younger request pairs with the next request at
+re-presentation.
+
+Each lane has a translation port in the dual-request
+form. A different-page pair translates in parallel.
+Each lane gets its own physical address, permission,
+and fault.
+
+A same-page pair with one context shares
+one translation (§3.4). The share is an optimization.
+The share is never an acceptance precondition. The
+shared response serves both requests. Each physical
+address takes its own low 12 bits. Execute permission
+checks independently for each window.
+
+A shared fault
+gives the younger lane its own request address as the
+fault address (§3.2). No separate younger
+translation follows a shared fault.
+
+The page walk stays single. One walk serves one
+instruction miss at a time. A second lane miss queues
+behind the walk. Translation misses serialize at the
+walker.
+
+Translation hits do not serialize. Retries and
+new work share the translation ports with bounded wait
+under downstream progress.
+
+The epoch checks of §4.3 apply to both lanes. An
+epoch change voids a held translation on each lane.
+The request retranslates after the flush. A shared
+pair retranslates as separate lane requests after an
+epoch void.
+
+Each bank gives one tag read and one data read in a
+cycle. Resolutions in one cycle name distinct banks
+(§4.3). Both hits can complete in one cycle, also
+for different lines. Same-set replacement updates
+merge in request order, older first (§4.6). Fills
+and invalidations update both banks of the line pair.
+A parked retry has priority over a new lookup on its
+bank (§4.3).
+
+A same-bank younger resolution parks
+translated and retries with parked priority.
+
+Miss allocation stays single. The older miss allocates
+first. A same-line younger miss coalesces as a waiter
+on that entry. A different-line younger miss parks
+translated and retries. The retry allocates after the
+older allocation.
+
+The memory line port stays single.
+A younger hit can complete before an older miss.
+
+Acceptance takes ring credit (§4.5). Partial ring
+credit accepts the older lane only (§4.8). Queued
+responses send before fresh responses. Each response
+lane has its own ready level (§3.2). Lane 1 sends
+only in a cycle where lane 0 sends. A low lane 1
+ready level holds the second response in the ring.
+Each accepted window returns exactly once.
 
 ### 4.9 Reset
 
-Reset invalidates every tag. Reset clears the replacement bits.
+Reset invalidates every tag in every bank. Reset clears the replacement bits.
 Reset frees every miss entry. Reset empties every park slot.
 Reset clears the flush state. The neighbour resets its TLB.
 
@@ -512,14 +702,16 @@ Translation latency hides inside the hit path. No serial
 translation step exists. Flush adds one cycle before flush
 work starts.
 
-Throughput is one request each cycle. The rate holds on hits.
-The rate holds on misses with capacity. Full capacity gives a
+Throughput is up to `maxFetchReqPerCycle` requests each
+cycle. The rate holds on hits in different banks. A bank
+conflict gives one acceptance in that cycle. The rate holds on misses with capacity. Full capacity gives a
 zero rate. A translation miss blocks no other request.
 
-Resolution throughput is one each cycle. A parked
-translation-miss request resolves before a new response. The
-resolution skid holds the new response one cycle. The parked
-wait is bounded. Starvation does not occur.
+Resolution throughput is up to `maxFetchReqPerCycle` each
+cycle. Parked translation-miss requests resolve before
+new responses. A resolution skid holds a new response
+one cycle. The parked wait is bounded. Starvation does not occur.
+Response delivery throughput matches the request bound.
 
 The phase order is fixed each cycle. Memory response and
 line fill run first. Acceptance and translation issue run

@@ -7,14 +7,14 @@ use nova::cl::params::CACHE_BLK_SIZE;
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    StoreDCacheResp, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
+    PairedLoadResp, PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
     CACHE_LINE_ZERO, CBO_FLUSH, CBO_INVAL, CBO_NONE, L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE,
     MEM_TYPE_NC,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
 
 // Small 4-set x 2-way L1D with 2 read ports, 4-deep resp FIFO, 4-entry Sbuffer for fast exhaustive tests.
-type DUT = L1DCacheCL<4, 2, 2, 4, 4>;
+type DUT = L1DCacheCL<4, 2, 2, 8, 4>;
 
 #[cl_component]
 struct LoadRespSink {
@@ -243,6 +243,38 @@ fn mk_line(seed: u8) -> CacheLineBytes {
     b
 }
 
+#[cl_component]
+struct PairedStatusSink {
+    #[pending]
+    pub q: PendingBatch<PairedLoadStatus, 16>,
+}
+impl PairedStatusSink {
+    fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl PairedStatusSink {
+    #[callee]
+    pub fn recv(&mut self, msg: PairedLoadStatus) { self.q.push(msg); }
+    #[commit]
+    pub fn commit(&mut self) { for _m in self.q.drain() {} }
+}
+
+#[cl_component]
+struct PairedRespSink {
+    #[pending]
+    pub q: PendingBatch<PairedLoadResp, 16>,
+}
+impl PairedRespSink {
+    fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl PairedRespSink {
+    #[callee]
+    pub fn recv(&mut self, msg: PairedLoadResp) { self.q.push(msg); }
+    #[commit]
+    pub fn commit(&mut self) { for _m in self.q.drain() {} }
+}
+
 struct Harness {
     sim: Sim,
     dut: CompHandle<DUT>,
@@ -279,6 +311,8 @@ impl Harness {
         let pl2_store = sim.add_named("pl2_store", PL2StoreSink::construct());
         let ack = sim.add_named("ack", AckSink::construct());
         let evict = sim.add_named("evict", EvictSink::construct());
+        let paired_status = sim.add_named("paired_status", PairedStatusSink::construct());
+        let paired_resp = sim.add_named("paired_resp", PairedRespSink::construct());
 
         {
             let mut d = dut.borrow_mut();
@@ -289,6 +323,8 @@ impl Harness {
             bind(&mut d.l1d_pl2_store_req, &pl2_store, PL2StoreSink::recv_ref());
             bind(&mut d.cache_ctrl_ack, &ack, AckSink::recv_ref());
             bind(&mut d.evict_notify, &evict, EvictSink::recv_ref());
+            bind(&mut d.lsq_dcache_paired_status, &paired_status, PairedStatusSink::recv_ref());
+            bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp, PairedRespSink::recv_ref());
         }
 
         let mut load_in = Caller::unbound();
@@ -665,7 +701,9 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
         });
     });
 
-    // 3. Return PL2 beat_data = [0x11, 0x22, 0x33, ...]; Sbuffer must overlay bank 1 (offset 17) -> 0xEE.
+    // 3. Return PL2 beat_data = [0x11, 0x22, 0x33, ...]. The load is
+    // exclusive: §3.1 bypass class, so the §3.5 relay must NOT overlay
+    // the Sbuffer byte at bank 1 (offset 17); system bytes stand.
     let mut pl2_beat = DCACHE_BEAT_ZERO;
     pl2_beat[0] = 0x11;
     pl2_beat[1] = 0x22;
@@ -694,6 +732,404 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     assert_eq!(resp.cflow_hint, 11);
     assert!(resp.exok);
     assert_eq!(resp.beat_data[0], 0x11);
+    assert_eq!(resp.beat_data[1], 0x22, "exclusive relay must not overlay Sbuffer bytes");
+    assert_eq!(resp.beat_data[2], 0x33);
+
+    // 4. Same span as an ordinary cacheable miss: §3.5 overlay applies,
+    // so the Sbuffer-fresh byte replaces bank 1 (offset 17) -> 0xEE.
+    h.sim.tick_with(|| {
+        ld.call(LoadToDCacheReq {
+            paddr: 0x6000,
+            size: 16,
+            idx: 8,
+            is_frag1: false,
+            memory_type: MEM_TYPE_CACHEABLE,
+            cflow_hint: 12,
+            bank_map: bm,
+            use_bank_map: true,
+            excl: false,
+        });
+    });
+    h.sim.tick();
+    assert_eq!(h.pl2_load.borrow().len, 2);
+    assert!(h.pl2_load.borrow().items[1].want_refill);
+    h.sim.tick_with(|| {
+        pr.call(L1DPL2LoadResp {
+            idx: 8,
+            is_frag1: false,
+            data: 0,
+            fault: 0,
+            cflow_hint: 12,
+            phys_addr: 0x6000,
+            size: 16,
+            beat_data: pl2_beat,
+            bank_map: bm,
+            use_bank_map: true,
+            exok: false,
+        });
+    });
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.load_resp.borrow().len, 2);
+    let resp = h.load_resp.borrow().items[1];
+    assert_eq!(resp.idx, 8);
+    assert_eq!(resp.beat_data[0], 0x11);
     assert_eq!(resp.beat_data[1], 0xEE, "Sbuffer-fresh byte must overlay PL2 beat_data");
     assert_eq!(resp.beat_data[2], 0x33);
+}
+
+fn store_req(addr: u64, data: u64, idx: usize) -> StoreToDCacheReq {
+    StoreToDCacheReq {
+        phys_addr: addr,
+        size: 4,
+        data,
+        cbo_type: CBO_NONE,
+        idx,
+        memory_type: MEM_TYPE_CACHEABLE,
+        ..StoreToDCacheReq::default()
+    }
+}
+
+fn load_req(addr: u64, idx: usize) -> LoadToDCacheReq {
+    LoadToDCacheReq {
+        paddr: addr,
+        size: 4,
+        idx,
+        memory_type: MEM_TYPE_CACHEABLE,
+        cflow_hint: idx,
+        ..LoadToDCacheReq::default()
+    }
+}
+
+#[test]
+fn test_s4_full_sbuffer_merge_held_alloc_and_oldest_drain() {
+    let mut h = Harness::new(None);
+    h.pl2_store.borrow_mut().stall = true;
+    let si = h.store_in.clone();
+    let li = h.load_in.clone();
+    // Fill all 4 Sbuffer entries (drain stalled).
+    for (i, la) in [0x2000u64, 0x2100, 0x2200, 0x2300].iter().enumerate() {
+        h.sim.tick_with(|| si.call(store_req(*la, 0x10 + i as u64, i)));
+        h.sim.tick();
+        h.sim.tick();
+    }
+    assert_eq!(h.store_resp.borrow().len, 4);
+    // §3.9: a full buffer still accepts an eligible merge.
+    h.sim.tick_with(|| si.call(store_req(0x2004, 0xAABB_CCDD, 9)));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.store_resp.borrow().len, 5);
+    assert!(!h.store_resp.borrow().items[4].exok);
+    // A new-line alloc holds with no response; a same-line load holds too.
+    h.sim.tick_with(|| {
+        si.call(store_req(0x2400, 0x1234_5678, 10));
+        li.call(load_req(0x2400, 11));
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.store_resp.borrow().len, 5);
+    assert_eq!(h.load_resp.borrow().len, 0);
+    assert_eq!(h.pl2_load.borrow().len, 0);
+    // Unstall: oldest eligible drains first, merged bytes included.
+    h.pl2_store.borrow_mut().stall = false;
+    for _ in 0..8 {
+        h.sim.tick();
+    }
+    assert!(h.pl2_store.borrow().len >= 2);
+    assert_eq!(h.pl2_store.borrow().items[0].phys_addr, 0x2000);
+    assert_eq!(h.pl2_store.borrow().items[0].line_mask, 0xFF);
+    assert_eq!(h.pl2_store.borrow().items[1].phys_addr, 0x2100);
+    // Held alloc absorbed once an entry freed; held load got its bytes.
+    assert_eq!(h.store_resp.borrow().len, 6);
+    assert_eq!(h.load_resp.borrow().len, 1);
+    assert_eq!(h.load_resp.borrow().items[0].data, 0x1234_5678);
+}
+
+#[test]
+fn test_s4_barrier_drains_entry_first_and_ordered_entry_rejects_merge() {
+    let mut h = Harness::new(None);
+    h.pl2_store.borrow_mut().stall = true;
+    let si = h.store_in.clone();
+    h.sim.tick_with(|| si.call(store_req(0x2000, 0xAAAA, 1)));
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick_with(|| si.call(store_req(0x2100, 0xBBBB, 2)));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.store_resp.borrow().len, 2);
+    // Barrier against the live 0x2100 entry holds (§3.9).
+    let mut barrier = store_req(0x2104, 0xCCCC, 3);
+    barrier.barrier = true;
+    h.sim.tick_with(|| si.call(barrier));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.store_resp.borrow().len, 2);
+    // Unstall: 0x2000 then pre-barrier 0x2100 drain before barrier absorbs.
+    h.pl2_store.borrow_mut().stall = false;
+    for _ in 0..8 {
+        if h.pl2_store.borrow().len == 2 {
+            break;
+        }
+        h.sim.tick();
+    }
+    h.sim.tick(); // barrier absorbs; stall before its ordered entry drains
+    h.pl2_store.borrow_mut().stall = true;
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.pl2_store.borrow().items[0].phys_addr, 0x2000);
+    assert_eq!(h.pl2_store.borrow().items[1].phys_addr, 0x2100);
+    assert_eq!(h.pl2_store.borrow().items[1].line_mask, 0xF);
+    assert_eq!(h.store_resp.borrow().len, 3);
+    // Barrier entry is ordered: a later merge holds until it drains.
+    // (Fresh line, drain stalled from the start for determinism.)
+    for _ in 0..4 {
+        h.sim.tick();
+    }
+    h.pl2_store.borrow_mut().stall = true;
+    let mut barrier2 = store_req(0x2200, 0xEEEE, 5);
+    barrier2.barrier = true;
+    h.sim.tick_with(|| si.call(barrier2));
+    h.sim.tick();
+    h.sim.tick();
+    let resp_before = h.store_resp.borrow().len;
+    h.sim.tick_with(|| si.call(store_req(0x2208, 0xDDDD, 6)));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.store_resp.borrow().len, resp_before);
+    h.pl2_store.borrow_mut().stall = false;
+    for _ in 0..8 {
+        h.sim.tick();
+    }
+    assert_eq!(h.store_resp.borrow().len, resp_before + 1);
+    // Drain order: barrier entry (mask 0xF) before the held merge entry.
+    let n = h.pl2_store.borrow().len;
+    assert_eq!(h.pl2_store.borrow().items[n - 2].phys_addr, 0x2200);
+    assert_eq!(h.pl2_store.borrow().items[n - 2].line_mask, 0xF);
+    assert_eq!(h.pl2_store.borrow().items[n - 1].phys_addr, 0x2200);
+    assert_eq!(h.pl2_store.borrow().items[n - 1].line_mask, 0xF00);
+}
+
+#[test]
+fn test_s4_exclusive_bypasses_local_hit_and_absorb() {
+    let mut h = Harness::new(None);
+    let si = h.store_in.clone();
+    let li = h.load_in.clone();
+    let rf = h.refill_in.clone();
+    let pr = h.pl2_load_resp.clone();
+    let ps = h.pl2_store_resp.clone();
+    h.sim.tick_with(|| {
+        rf.call(PL2RefillPush {
+            line_addr: 0x2000,
+            line_data: mk_line(0x40),
+        })
+    });
+    h.sim.tick();
+    // Cacheable exclusive load must not local-hit with a fabricated verdict.
+    let mut excl_load = load_req(0x2000, 1);
+    excl_load.excl = true;
+    h.sim.tick_with(|| li.call(excl_load));
+    h.sim.tick();
+    assert_eq!(h.load_resp.borrow().len, 0);
+    assert_eq!(h.pl2_load.borrow().len, 1);
+    assert!(h.pl2_load.borrow().items[0].excl);
+    assert!(!h.pl2_load.borrow().items[0].want_refill);
+    h.sim.tick_with(|| {
+        pr.call(L1DPL2LoadResp {
+            idx: 1,
+            data: 0x99,
+            phys_addr: 0x2000,
+            size: 4,
+            exok: true,
+            ..L1DPL2LoadResp::default()
+        })
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.load_resp.borrow().len, 1);
+    assert!(h.load_resp.borrow().items[0].exok);
+    // Exclusive store waits for the Sbuffer, then takes the ordered path.
+    h.pl2_store.borrow_mut().stall = true;
+    h.sim.tick_with(|| si.call(store_req(0x2100, 0x77, 2)));
+    h.sim.tick();
+    h.sim.tick();
+    let mut excl_store = store_req(0x2000, 0x55, 3);
+    excl_store.excl = true;
+    h.sim.tick_with(|| si.call(excl_store));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.store_resp.borrow().len, 1); // only the absorbed store
+    h.pl2_store.borrow_mut().stall = false;
+    for _ in 0..5 {
+        h.sim.tick();
+    }
+    // Drain write first, then the ordered exclusive beat (line_mask = 0).
+    assert_eq!(h.pl2_store.borrow().items[0].phys_addr, 0x2100);
+    assert_ne!(h.pl2_store.borrow().items[0].line_mask, 0);
+    assert_eq!(h.pl2_store.borrow().items[1].phys_addr, 0x2000);
+    assert_eq!(h.pl2_store.borrow().items[1].line_mask, 0);
+    // Spec 1.10: the ordered beat carries excl; the drain does not.
+    assert!(h.pl2_store.borrow().items[1].excl);
+    assert!(!h.pl2_store.borrow().items[0].excl);
+    assert_eq!(h.store_resp.borrow().len, 1);
+    h.sim.tick_with(|| {
+        ps.call(L1DPL2StoreResp {
+            idx: 3,
+            is_frag1: false,
+            fault: 0,
+            exok: true,
+        })
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.store_resp.borrow().len, 2);
+    assert_eq!(h.store_resp.borrow().items[1].idx, 3);
+    // Spec 1.11/3.5: PL2 exok verdict relays, not hardcoded false.
+    assert!(h.store_resp.borrow().items[1].exok);
+}
+
+#[test]
+fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero() {
+    let mut h = Harness::new(None);
+    let li = h.load_in.clone();
+    let rf = h.refill_in.clone();
+    let cc = h.ctrl_cmd.clone();
+    let pr = h.pl2_load_resp.clone();
+    // Set 0 (4 sets): 0x2000 way0, 0x2100 way1. Touch 0x2100 so the tree
+    // points at 0x2000, then invalidate 0x2100.
+    h.sim.tick_with(|| {
+        rf.call(PL2RefillPush {
+            line_addr: 0x2000,
+            line_data: mk_line(0x10),
+        })
+    });
+    h.sim.tick();
+    h.sim.tick_with(|| {
+        rf.call(PL2RefillPush {
+            line_addr: 0x2100,
+            line_data: mk_line(0x20),
+        })
+    });
+    h.sim.tick();
+    h.sim.tick_with(|| li.call(load_req(0x2100, 1)));
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick_with(|| {
+        cc.call(CacheCtrlCmd {
+            op: CBO_INVAL,
+            line_addr: 0x2100,
+            tag: 1,
+        })
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.evict.borrow().len, 1);
+    // §2.2: refill takes the invalid way, evicting nothing.
+    h.sim.tick_with(|| {
+        rf.call(PL2RefillPush {
+            line_addr: 0x2200,
+            line_data: mk_line(0x30),
+        })
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.evict.borrow().len, 1);
+    h.sim.tick_with(|| li.call(load_req(0x2000, 2)));
+    h.sim.tick();
+    h.sim.tick();
+    let n = h.load_resp.borrow().len;
+    assert_eq!(h.load_resp.borrow().items[n - 1].data, 0x1312_1110);
+    // Same-cycle INVAL suppresses the refill and holds the load; the load
+    // then misses to PL2 instead of seeing staged or resident bytes.
+    let pl2_before = h.pl2_load.borrow().len;
+    h.sim.tick_with(|| {
+        rf.call(PL2RefillPush {
+            line_addr: 0x2000,
+            line_data: mk_line(0x60),
+        });
+        cc.call(CacheCtrlCmd {
+            op: CBO_INVAL,
+            line_addr: 0x2000,
+            tag: 2,
+        });
+        li.call(load_req(0x2000, 3));
+    });
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.pl2_load.borrow().len, pl2_before + 1);
+    // Unaligned push installs its aligned line.
+    h.sim.tick_with(|| {
+        rf.call(PL2RefillPush {
+            line_addr: 0x3010,
+            line_data: mk_line(0x70),
+        })
+    });
+    h.sim.tick();
+    h.sim.tick_with(|| li.call(load_req(0x3000, 4)));
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    let n = h.load_resp.borrow().len;
+    assert_eq!(h.load_resp.borrow().items[n - 1].idx, 4);
+    assert_eq!(h.load_resp.borrow().items[n - 1].data, 0x7372_7170);
+    // Fault relay supplies no usable data.
+    h.sim.tick_with(|| {
+        pr.call(L1DPL2LoadResp {
+            idx: 9,
+            data: 0xDEAD_BEEF,
+            fault: 5,
+            phys_addr: 0x3000,
+            size: 4,
+            ..L1DPL2LoadResp::default()
+        })
+    });
+    h.sim.tick();
+    h.sim.tick();
+    let n = h.load_resp.borrow().len;
+    assert_eq!(h.load_resp.borrow().items[n - 1].fault, 5);
+    assert_eq!(h.load_resp.borrow().items[n - 1].data, 0);
+}
+
+#[test]
+fn test_s4_dual_inval_drops_both_sbuffer_entries() {
+    let mut h = Harness::new(None);
+    h.pl2_store.borrow_mut().stall = true;
+    let si = h.store_in.clone();
+    let cc = h.ctrl_cmd.clone();
+    let se = h.sbuf_empty.clone();
+    h.sim.tick_with(|| si.call(store_req(0x2000, 0x11, 1)));
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick_with(|| si.call(store_req(0x2100, 0x22, 2)));
+    h.sim.tick();
+    h.sim.tick();
+    // Store-port INVAL of 0x2000 and CacheCtrl INVAL of 0x2100 same cycle:
+    // both drops land (previously one slot overwrote the other).
+    let mut inval = store_req(0x2000, 0, 3);
+    inval.cbo_type = CBO_INVAL;
+    h.sim.tick_with(|| {
+        si.call(inval);
+        cc.call(CacheCtrlCmd {
+            op: CBO_INVAL,
+            line_addr: 0x2100,
+            tag: 7,
+        });
+    });
+    // The store-port INVAL beat needs the PL2 store channel; unstall it.
+    h.pl2_store.borrow_mut().stall = false;
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    let mut empty = false;
+    h.sim.tick_with(|| empty = se.call(()));
+    assert!(empty);
+    for _ in 0..4 {
+        h.sim.tick();
+    }
+    // Only the store-port maintenance beat reached PL2; no drain writes.
+    assert_eq!(h.pl2_store.borrow().len, 1);
+    assert_eq!(h.pl2_store.borrow().items[0].cbo_type, CBO_INVAL);
+    assert_eq!(h.ack.borrow().len, 1);
 }

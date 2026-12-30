@@ -1,20 +1,27 @@
 //! LSQv2_LSQParentCL — top-level LSQ parent, router, NSQ, pending table,
-//! violation class-pending arbiter, 6-frontier status publisher, and 13-component
-//! `LsqV2Subsystem` composer (`docs/spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md`).
+//! violation class-pending arbiter, 6-frontier status publisher, direct
+//! data TLB lane owner, and `LsqV2Subsystem` composer
+//! (`docs/spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md`). The queue
+//! connects directly to the data TLB (MMU spec sections 1 and 6):
+//! load lanes and the store reissue lane present through the parent
+//! queue, and results fan out to LoadUnit and PSQ by `tlb_hint`.
 
 use crate::cl::lsq_v2::config::{
     DTLB_PORTS, LOAD_INSERT_PORTS, LOAD_PORTS, MAX_FLOW_NUM, P0_SLOTS, STORE_INSERT_PORTS, VLENB,
 };
-use crate::cl::lsq_v2::dtlb_probe::{DtlbProbeV2CL, DtlbTranslateReq, DtlbTranslateResult};
 use crate::cl::lsq_v2::load_unit::{
-    LoadLaneS3Out, LoadPaReq, LoadPaResp, LoadRedirectFilter, LoadUnitCL, ScalarExecLoadReq,
-    VecExecLoadReq, LOAD_PA_REQ_EMPTY,
+    LoadLaneS3Out, LoadPaReq, LoadPaResp, LoadRedirectFilter, LoadUnitCL, PairedAccepted,
+    PairedCandidate, PairedDirectOutcome, ScalarExecLoadReq, VecExecLoadReq, LOAD_PA_REQ_EMPTY,
+    PAIRED_CANDIDATE_EMPTY,
 };
 use crate::cl::lsq_v2::lrq::{
-    LoadQueueReplayCL, LrqBreakerOut, LrqCommitRetireReq, LrqEnqueueReq,
-    LrqFreeEdgeOut, LrqGenAllocReq, LrqGenAllocResp, LrqGenItem, LrqKillCflowReq, LrqReissueItem,
-    LrqReissueOut, LrqSquashReq, LrqStatusTick, LrqTlbWakeItem, LrqTlbWakeReq,
-    LRQ_ENQUEUE_ITEM_EMPTY, LRQ_GEN_ITEM_EMPTY, LRQ_TLB_WAKE_ITEM_EMPTY,
+    LoadQueueReplayCL, LrqBreakerOut, LrqCommitRetireReq, LrqEchoBatch, LrqEchoItem,
+    LrqEnqueueItem, LrqEnqueueReq, LrqFreeEdgeOut, LrqGenAllocReq, LrqGenAllocResp, LrqGenItem,
+    LrqKillCflowReq, LrqReissueItem, LrqReissueOut, LrqResolvedAddr, LrqSquashReq, LrqStatusTick,
+    LrqTlbWakeItem, LrqTlbWakeReq, LrqUopInfo, LrqWriteAddrItem, LrqWriteAddrReq,
+    LRQ_ECHO_ITEM_EMPTY, LRQ_ENQUEUE_ITEM_EMPTY, LRQ_GEN_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY,
+    LRQ_TLB_WAKE_ITEM_EMPTY,
+    LRQ_WRITE_ADDR_ITEM_EMPTY,
 };
 use crate::cl::lsq_v2::merge_buffer::{
     MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem, MbCreateVecLoadOut,
@@ -54,8 +61,9 @@ use crate::cl::lsq_v2::store_unit::{
     STA_LANES,
 };
 use crate::cl::lsq_v2::types::{
-    self, PmaTable, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP, CMD_ATOM_W, CMD_ST,
-    VEC_LSQ_UOP_EMPTY, VIOL_BREAKER, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
+    self, DtlbTranslateReq, DtlbTranslateResult, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP,
+    CMD_ATOM_W, CMD_ST, DTLB_TRANSLATE_REQ_EMPTY, VEC_LSQ_UOP_EMPTY, VIOL_BREAKER,
+    VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
 };
 use crate::cl::lsq_v2::vector_lsq::{
     VecAcceptUopReq, VecAcceptUopResp, VecFreeLoadReq, VecSquashReq, VecStoreDeliveryDoneReq,
@@ -72,9 +80,58 @@ use crate::cl::lsq_v2::vsq::{
     VsqRetireWalkReq, VsqRobLookupResp, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY,
     VSQ_EXEC_ITEM_EMPTY, VSQ_EXEC_MAX, VSQ_FAULT_NONE, VSQ_RETIRE_HEADS_MAX,
 };
-use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
+use crate::cl::types::{
+    DirectDtlbReq, DirectDtlbResp, FaultInfo, PairedLoadContinuation, PairedLoadPrologue,
+    PairedLoadResp, PairedLoadStatus, DIRECT_DTLB_FAST_MISS, DIRECT_DTLB_FAULT, DIRECT_DTLB_HIT,
+    FAULT_NONE, MEM_TYPE_CACHEABLE,
+};
 use ratchet::{
-    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch, ProbeState, Sim, ProbeVal};
+    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch,
+    ProbeState, ProbeVal, Sim,
+};
+
+/// Direct data TLB request queue depth in the parent. Load lanes
+/// hold in s0 and the store reissue holds in PSQ until the parent
+/// queues the request, so this depth bounds burst absorption, not
+/// correctness: backpressure is a ready level, never a drop.
+pub const DTLB_QUEUE_DEPTH: usize = 16;
+/// Outstanding direct data TLB requests the parent tracks for
+/// `tlb_walk_done`. Admission holds when the tracker is full.
+pub const DTLB_TRACKER_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct DtlbTrackerEntry {
+    valid: bool,
+    is_sq: bool,
+    tlb_hint: u32,
+    tid: usize,
+}
+
+const DTLB_TRACKER_EMPTY: DtlbTrackerEntry = DtlbTrackerEntry {
+    valid: false,
+    is_sq: false,
+    tlb_hint: 0,
+    tid: 0,
+};
+
+/// One cycle of direct data TLB queue and tracker movement,
+/// staged in `up_route` and applied at the cycle edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct ParentDtlbDelta {
+    enq: [DtlbTranslateReq; DTLB_PORTS],
+    enq_len: usize,
+    sent: usize,
+    res: [(bool, u32); DTLB_PORTS],
+    res_len: usize,
+}
+
+const PARENT_DTLB_DELTA_EMPTY: ParentDtlbDelta = ParentDtlbDelta {
+    enq: [DTLB_TRANSLATE_REQ_EMPTY; DTLB_PORTS],
+    enq_len: 0,
+    sent: 0,
+    res: [(false, 0); DTLB_PORTS],
+    res_len: 0,
+};
 
 // ---- External parent-boundary request/response structs (Block §3.1) ----
 
@@ -402,6 +459,278 @@ pub const PUBLISHED_FRONTIERS_EMPTY: PublishedFrontiers = PublishedFrontiers {
     has_stores_to_wb: false,
 };
 
+/// One paired transaction key held by Parent from joint
+/// acceptance until the last owed obligation lands (ADR-0005):
+/// C3 status, translation echo (fast result or late walk) and
+/// data echo (paired demand or independent PA read) are distinct
+/// obligations; the s3 fate alone does not close the key, so a
+/// PSQ-forward win still consumes its echo exactly once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedTxn {
+    pub valid: bool,
+    pub lane: usize,
+    pub tid: usize,
+    pub cflow_hint: usize,
+    pub lq_idx: u32,
+    /// Dispatch position of the load: the same-edge squash
+    /// test at C1 compares it against `lq_snap_pos`
+    /// (ADR-0010, L1DCache section 3.3).
+    pub lq_pos: u64,
+    pub age: usize,
+    pub direct_awaiting_fast: bool,
+    pub walk_awaiting: bool,
+    pub demand: bool,
+    pub status_seen: bool,
+    pub echo_owed: bool,
+    pub echo_landed: bool,
+    pub tlb_owed: bool,
+    pub tlb_landed: bool,
+    pub fate_done: bool,
+    pub fate_replay: bool,
+    /// Wakeup correction (LoadUnit section 3.8, ADR-0005):
+    /// blind early pop, cancelled by a not-on-time status
+    /// before the pop, NACKed by one after it.
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub rob_idx: u32,
+    pub wake_age: usize,
+    pub early_fired: bool,
+    pub nack_fired: bool,
+    pub wake_cancelled: bool,
+    pub status_hit: bool,
+    pub status_data_on_time: bool,
+}
+
+pub const PAIRED_TXN_EMPTY: PairedTxn = PairedTxn {
+    valid: false,
+    lane: 0,
+    tid: 0,
+    cflow_hint: 0,
+    lq_idx: 0,
+    lq_pos: 0,
+    age: 0,
+    direct_awaiting_fast: false,
+    walk_awaiting: false,
+    demand: false,
+    status_seen: false,
+    echo_owed: false,
+    echo_landed: false,
+    tlb_owed: false,
+    tlb_landed: false,
+    fate_done: false,
+    fate_replay: false,
+    cluster_id: 0,
+    iq_local_id: 0,
+    rob_idx: 0,
+    wake_age: 0,
+    early_fired: false,
+    nack_fired: false,
+    wake_cancelled: false,
+    status_hit: false,
+    status_data_on_time: false,
+};
+
+/// Wakeup signal kinds on `ext_wakeup` (LoadUnit section 3.8).
+pub const WAKE_EARLY: u8 = 0;
+pub const WAKE_NACK: u8 = 1;
+pub const WAKE_REAL: u8 = 2;
+
+/// One wakeup-correction signal for a paired scalar load.
+/// `WAKE_EARLY` is the blind pop; `WAKE_NACK` retracts it when
+/// the C3 status says the data is not on time (or the pass
+/// replays); `WAKE_REAL` settles an early whose pass was
+/// dropped/killed with no scalar response. A completing pass
+/// settles through `ext_scalar_resp` instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentWakeupOut {
+    pub valid: bool,
+    pub kind: u8,
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+pub const PARENT_WAKEUP_EMPTY: ParentWakeupOut = ParentWakeupOut {
+    valid: false,
+    kind: WAKE_EARLY,
+    tid: 0,
+    rob_idx: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
+
+/// Staged LRQ s3 fate: enqueued the cycle after it is recorded
+/// (and after a same-cycle `generation_alloc` has committed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct StagedEnqueue {
+    pub valid: bool,
+    pub tid: usize,
+    pub lrq_idx: usize,
+    pub is_replay: bool,
+    pub cause: u8,
+    pub block_ref: u32,
+    pub block_ref_is_strict: bool,
+}
+
+pub const STAGED_ENQUEUE_EMPTY: StagedEnqueue = StagedEnqueue {
+    valid: false,
+    tid: 0,
+    lrq_idx: 0,
+    is_replay: false,
+    cause: 0,
+    block_ref: 0,
+    block_ref_is_strict: false,
+};
+
+/// Replay generation request refused by a full LRQ, retried on
+/// later cycles; its fate enqueue follows allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct StagedGen {
+    pub valid: bool,
+    pub item: LrqGenItem,
+    pub cause: u8,
+    pub block_ref: u32,
+    pub block_ref_is_strict: bool,
+}
+
+pub const STAGED_GEN_EMPTY: StagedGen = StagedGen {
+    valid: false,
+    item: LRQ_GEN_ITEM_EMPTY,
+    cause: 0,
+    block_ref: 0,
+    block_ref_is_strict: false,
+};
+
+/// Parent paired accounting: transaction keys, staged LRQ
+/// echo/write-addr/enqueue/generation queues (LRQ inputs are
+/// single-set batches, so excess events carry to later cycles
+/// in order) and exactly-once counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PairedAccounting {
+    pub txns: [PairedTxn; 16],
+    pub enqueue_q: [StagedEnqueue; 16],
+    pub enqueue_len: usize,
+    pub gen_q: [StagedGen; 8],
+    pub gen_len: usize,
+    pub dc_iss_q: [LrqEchoItem; 16],
+    pub dc_iss_len: usize,
+    pub dc_land_q: [LrqEchoItem; 16],
+    pub dc_land_len: usize,
+    pub tlb_iss_q: [LrqEchoItem; 16],
+    pub tlb_iss_len: usize,
+    pub tlb_land_q: [LrqEchoItem; 16],
+    pub tlb_land_len: usize,
+    pub waddr_q: [LrqWriteAddrItem; 8],
+    pub waddr_len: usize,
+    pub wake_q: [LrqTlbWakeItem; 8],
+    pub wake_len: usize,
+    pub dc_outstanding: [LrqEchoItem; 16],
+    pub dc_outstanding_len: usize,
+    pub issued: usize,
+    pub refused: usize,
+    pub status_seen: usize,
+    pub echo_landed: usize,
+    pub late_walk: usize,
+    pub deadline_miss: usize,
+    pub duplicate_dropped: usize,
+    pub wake_early: usize,
+    pub wake_nack: usize,
+    pub wake_cancelled: usize,
+    /// Fast direct results cancelled by a squash through the
+    /// C1 edge (same-edge squash wins over a translation hit).
+    pub squash_cancelled: usize,
+    pub fwd_queries: usize,
+    pub fwd_resps: usize,
+}
+
+pub const PAIRED_ACCOUNTING_EMPTY: PairedAccounting = PairedAccounting {
+    txns: [PAIRED_TXN_EMPTY; 16],
+    enqueue_q: [STAGED_ENQUEUE_EMPTY; 16],
+    enqueue_len: 0,
+    gen_q: [STAGED_GEN_EMPTY; 8],
+    gen_len: 0,
+    dc_iss_q: [LRQ_ECHO_ITEM_EMPTY; 16],
+    dc_iss_len: 0,
+    dc_land_q: [LRQ_ECHO_ITEM_EMPTY; 16],
+    dc_land_len: 0,
+    tlb_iss_q: [LRQ_ECHO_ITEM_EMPTY; 16],
+    tlb_iss_len: 0,
+    tlb_land_q: [LRQ_ECHO_ITEM_EMPTY; 16],
+    tlb_land_len: 0,
+    waddr_q: [LRQ_WRITE_ADDR_ITEM_EMPTY; 8],
+    waddr_len: 0,
+    wake_q: [LRQ_TLB_WAKE_ITEM_EMPTY; 8],
+    wake_len: 0,
+    dc_outstanding: [LRQ_ECHO_ITEM_EMPTY; 16],
+    dc_outstanding_len: 0,
+    issued: 0,
+    refused: 0,
+    status_seen: 0,
+    echo_landed: 0,
+    late_walk: 0,
+    deadline_miss: 0,
+    duplicate_dropped: 0,
+    wake_early: 0,
+    wake_nack: 0,
+    wake_cancelled: 0,
+    squash_cancelled: 0,
+    fwd_queries: 0,
+    fwd_resps: 0,
+};
+
+/// Default paired-neighbour sink bound by `LsqV2Subsystem::build`:
+/// never ready, so joint acceptance refuses and scalar loads keep
+/// the legacy translate path until the composed neighbours
+/// (L1D paired ports + direct DTLB) are bound in its place.
+pub const PAIRED_STATUS_EMPTY: PairedLoadStatus = PairedLoadStatus {
+    valid: false,
+    lane: 0,
+    tid: 0,
+    idx: 0,
+    is_frag1: false,
+    cflow_hint: 0,
+    hit: false,
+    data_on_time: false,
+};
+pub const PAIRED_RESP_EMPTY: PairedLoadResp = PairedLoadResp {
+    lane: 0,
+    tid: 0,
+    idx: 0,
+    is_frag1: false,
+    cflow_hint: 0,
+    data: 0,
+    beat_data: [0; 16],
+    fault: 0,
+    exok: false,
+    retry: false,
+};
+
+#[cl_component]
+pub struct PairedNeighbourSinkCL {}
+
+impl PairedNeighbourSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl PairedNeighbourSinkCL {
+    #[callee(rdy = false)]
+    pub fn recv_prologue(&mut self, _msg: PairedLoadPrologue) {}
+    #[callee(rdy = false)]
+    pub fn recv_continuation(&mut self, _msg: PairedLoadContinuation) {}
+    #[callee(rdy = false)]
+    pub fn recv_direct_req(&mut self, _msg: DirectDtlbReq) {}
+    #[callee]
+    pub fn recv_wakeup(&mut self, _msg: ParentWakeupOut) {}
+    #[callee]
+    pub fn recv_kill_rc(&mut self, _msg: (usize, usize)) {}
+    #[callee]
+    pub fn recv_store_replay(&mut self, _msg: (usize, u64)) {}
+}
+
 /// `LSQv2ParentCL`: owns all external Block §3 ports, NSQ, pending table,
 /// violation class-pending arbiter, and 6-frontier status publication.
 #[cl_component]
@@ -464,10 +793,24 @@ pub struct LsqV2ParentCL<
     #[state(default = [PUBLISHED_FRONTIERS_EMPTY; NT])]
     pub published: [PublishedFrontiers; NT],
 
+    #[state(default = PAIRED_ACCOUNTING_EMPTY)]
+    pub paired_acct: PairedAccounting,
+    #[next]
+    paired_acct_next: Next<PairedAccounting>,
+
+    /// Lanes with a PSQ forward query issued last cycle whose
+    /// registered response is read and delivered this cycle.
+    #[state(default = [false; LOAD_PORTS])]
+    pub fwd_resp_pending: [bool; LOAD_PORTS],
+    #[next]
+    fwd_resp_pending_next: Next<[bool; LOAD_PORTS]>,
+
     #[state(default = [false; NT])]
     pub tlbi_pending: [bool; NT],
     #[state(default = [false; NT])]
     pub tlbi_sync_comp_out: [bool; NT],
+    #[state(default = [false; NT])]
+    pub tlbi_squash_seen: [bool; NT],
 
     #[probe(state, layer = "perf", default = 0)]
     pub snoop_seen_count: ProbeState<u64>,
@@ -559,6 +902,26 @@ pub struct LsqV2ParentCL<
     pending_dc_load_resp: PendingBatch<LoadPaResp, LOAD_PORTS>,
     #[pending(vis = bypass)]
     pending_dc_store_resp: PendingBatch<PsqDcacheRespIn, 4>,
+    // Status/echo are registered (commit -> state queue ->
+    // next-cycle router): L1D emits them from its process once
+    // while the router reads the prologue ready, so a bypass
+    // path would close a combinational cycle. The s3 park
+    // absorbs the extra cycle; the direct result stays bypass
+    // because the C1 continuation deadline needs it.
+    #[pending]
+    pending_paired_status: PendingBatch<PairedLoadStatus, 8>,
+    #[pending]
+    pending_paired_resp: PendingBatch<PairedLoadResp, 8>,
+    #[state(default = [PAIRED_STATUS_EMPTY; 8])]
+    paired_status_q: [PairedLoadStatus; 8],
+    #[state(default = 0)]
+    paired_status_q_len: usize,
+    #[state(default = [PAIRED_RESP_EMPTY; 8])]
+    paired_resp_q: [PairedLoadResp; 8],
+    #[state(default = 0)]
+    paired_resp_q_len: usize,
+    #[pending(vis = bypass)]
+    pending_direct_resp: PendingBatch<DirectDtlbResp, 8>,
 
     // ---- Child feedback buffers (breaks all §5 cycles) ----
     #[pending(vis = bypass)]
@@ -600,7 +963,23 @@ pub struct LsqV2ParentCL<
     #[pending(vis = bypass)]
     fb_ss_wakeup: PendingBatch<MdpWakeupReq, 4>,
     #[pending(vis = bypass)]
-    fb_dtlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
+    fb_dtlb_res: PendingBatch<DtlbTranslateResult, 8>,
+
+    // Direct data TLB lane queue and outstanding tracker. The
+    // queue presents at most DTLB_PORTS requests in one cycle;
+    // the tracker keys on (is_sq, tlb_hint), never on tag.
+    #[state(default = [DTLB_TRANSLATE_REQ_EMPTY; DTLB_QUEUE_DEPTH])]
+    dtlb_q: [DtlbTranslateReq; DTLB_QUEUE_DEPTH],
+    #[state(default = 0)]
+    dtlb_q_head: usize,
+    #[state(default = 0)]
+    dtlb_q_count: usize,
+    #[state(default = [DTLB_TRACKER_EMPTY; DTLB_TRACKER_DEPTH])]
+    dtlb_tracker: [DtlbTrackerEntry; DTLB_TRACKER_DEPTH],
+    #[state(default = 0)]
+    dtlb_tracker_count: usize,
+    #[pending]
+    next_dtlb_delta: Pending<ParentDtlbDelta>,
 
     // ---- Internal child callers ----
     #[caller]
@@ -699,6 +1078,16 @@ pub struct LsqV2ParentCL<
     pub c_lrq_tlb_wake: Caller<LrqTlbWakeReq, ()>,
     #[caller]
     pub c_lrq_cmt: Caller<LrqCommitRetireReq, ()>,
+    #[caller]
+    pub c_lrq_write_addr: Caller<LrqWriteAddrReq, ()>,
+    #[caller]
+    pub c_lrq_dc_echo_issued: Caller<LrqEchoBatch<LOAD_PORTS>, ()>,
+    #[caller]
+    pub c_lrq_dc_echo_landed: Caller<LrqEchoBatch<LOAD_PORTS>, ()>,
+    #[caller]
+    pub c_lrq_tlb_echo_issued: Caller<LrqEchoBatch<LOAD_PORTS>, ()>,
+    #[caller]
+    pub c_lrq_tlb_echo_landed: Caller<LrqEchoBatch<DTLB_PORTS>, ()>,
 
     #[caller]
     pub c_psq_resv: Caller<PsqReserveCreditsReq, ()>,
@@ -731,8 +1120,6 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_psq_alloc_txn: Caller<PsqAllocTlbTxnReq, u32>,
     #[caller]
-    pub c_psq_fwd: Caller<PsqForwardQueryReq, ()>,
-    #[caller]
     pub c_psq_fwd_resp: Caller<usize, PsqForwardResp>,
     #[caller]
     pub c_psq_uop_info: Caller<(usize, u64), PsqUopEntryInfo>,
@@ -764,9 +1151,7 @@ pub struct LsqV2ParentCL<
     pub c_vlsq_squash: Caller<VecSquashReq, ()>,
 
     #[caller]
-    pub c_dtlb_req: Caller<DtlbTranslateReq, ()>,
-    #[caller]
-    pub c_dtlb_walk_done: Caller<usize, bool>,
+    pub c_lu_tlb_ack: Caller<usize, ()>,
 
     #[caller]
     pub c_lu_exec: Caller<ScalarExecLoadReq, ()>,
@@ -789,9 +1174,23 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_lu_s0_tlb: Caller<(usize, usize), (bool, DtlbTranslateReq)>,
     #[caller]
-    pub c_lu_s2_fwd: Caller<usize, PsqFwdQueryItem>,
+    pub c_lu_paired_candidate: Caller<usize, PairedCandidate>,
+    #[caller]
+    pub c_lu_paired_accepted: Caller<PairedAccepted, ()>,
+    #[caller]
+    pub c_lu_paired_status: Caller<PairedLoadStatus, ()>,
+    #[caller]
+    pub c_lu_paired_resp: Caller<PairedLoadResp, ()>,
+    #[caller]
+    pub c_lu_direct_outcome: Caller<PairedDirectOutcome, ()>,
+    #[caller]
+    pub c_lu_fwd_query: Caller<usize, PsqFwdQueryItem>,
+    #[caller]
+    pub c_lu_fwd_issued: Caller<usize, ()>,
     #[caller]
     pub c_lu_fwd_resp: Caller<(usize, PsqForwardResp), ()>,
+    #[caller]
+    pub c_psq_fwd_query: Caller<PsqForwardQueryReq, ()>,
     #[caller]
     pub c_lu_non_spec: Caller<(usize, u32), ()>,
     #[caller]
@@ -851,6 +1250,25 @@ pub struct LsqV2ParentCL<
     pub ext_dcache_store_pa: Caller<PsqDrainPaReq, ()>,
     #[caller]
     pub ext_async_fault: Caller<PsqAsyncFaultOut, ()>,
+    /// Paired prologue to L1D (spec 1.1), jointly issued with
+    /// `ext_direct_dtlb_req`; bound to a never-ready sink until
+    /// the composed neighbours are wired.
+    #[caller]
+    pub ext_paired_prologue: Caller<PairedLoadPrologue, ()>,
+    /// Paired PA continuation to L1D (spec 1.4) at C1.
+    #[caller]
+    pub ext_paired_continuation: Caller<PairedLoadContinuation, ()>,
+    /// Direct DTLB fast-lane request (ADR-0005 Q2).
+    #[caller]
+    pub ext_direct_dtlb_req: Caller<DirectDtlbReq, ()>,
+    /// Wakeup correction signals (LoadUnit section 3.8);
+    /// bound to the neighbour sink until the composed bridge
+    /// routes them to IQ `fu_early_complete`/`fu_nack`.
+    #[caller]
+    pub ext_wakeup: Caller<ParentWakeupOut, ()>,
+    /// Direct data TLB lane requests to the MMU (MMU spec 3.1).
+    #[caller]
+    pub ext_dtlb_req: Caller<DtlbTranslateReq, ()>,
     #[caller]
     pub ext_kill_rc: Caller<(usize, usize), ()>,
     #[caller]
@@ -896,6 +1314,59 @@ impl<
         const NT: usize,
     > LsqV2ParentCL<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>
 {
+    /// Admission for one direct data TLB request this cycle.
+    /// `reserve` keeps room for already-accepted store reissues.
+    /// A duplicate (is_sq, tlb_hint) key reuses its tracker slot:
+    /// the older request was epoch-killed or squashed, and its
+    /// result, if it ever arrives, names the same key.
+    fn dtlb_admit_ok(&self, delta: &ParentDtlbDelta, req: DtlbTranslateReq, reserve: usize) -> bool {
+        if delta.enq_len >= DTLB_PORTS {
+            return false;
+        }
+        let q_used = self.dtlb_q_count - delta.sent + delta.enq_len + reserve;
+        if q_used >= DTLB_QUEUE_DEPTH {
+            return false;
+        }
+        let mut dup = false;
+        let mut i = 0;
+        while i < DTLB_TRACKER_DEPTH {
+            let e = self.dtlb_tracker[i];
+            if e.valid && e.is_sq == req.is_sq && e.tlb_hint == req.tlb_hint {
+                dup = true;
+            }
+            i += 1;
+        }
+        let mut new_keys = 0usize;
+        let mut j = 0;
+        while j < delta.enq_len {
+            let e = delta.enq[j];
+            if e.is_sq == req.is_sq && e.tlb_hint == req.tlb_hint {
+                dup = true;
+            }
+            let mut seen = false;
+            let mut k = 0;
+            while k < DTLB_TRACKER_DEPTH {
+                let te = self.dtlb_tracker[k];
+                if te.valid && te.is_sq == e.is_sq && te.tlb_hint == e.tlb_hint {
+                    seen = true;
+                }
+                k += 1;
+            }
+            let mut m = 0;
+            while m < j {
+                if delta.enq[m].is_sq == e.is_sq && delta.enq[m].tlb_hint == e.tlb_hint {
+                    seen = true;
+                }
+                m += 1;
+            }
+            if !seen {
+                new_keys += 1;
+            }
+            j += 1;
+        }
+        dup || self.dtlb_tracker_count + new_keys + reserve < DTLB_TRACKER_DEPTH
+    }
+
     fn has_parked_nsq_head(&self, tid: usize) -> bool {
         let mut i = 0;
         while i < VSQ_SZ {
@@ -1079,7 +1550,10 @@ impl<
 
     #[callee]
     pub fn fault_state_free(&mut self, req: MbFaultStateFreeReq) {
-        assert!(req.tid < NT, "LSQv2Parent::fault_state_free tid out of range");
+        assert!(
+            req.tid < NT,
+            "LSQv2Parent::fault_state_free tid out of range"
+        );
         self.pending_fs_free.push(req);
     }
 
@@ -1110,6 +1584,26 @@ impl<
     #[callee]
     pub fn dcache_store_resp(&mut self, resp: PsqDcacheRespIn) {
         self.pending_dc_store_resp.push(resp);
+    }
+
+    /// Paired status slot (spec 1.3): fixed C3 slot, consumed
+    /// unconditionally — always ready, never back-pressured.
+    #[callee(rdy = true)]
+    pub fn paired_status(&mut self, st: PairedLoadStatus) {
+        self.pending_paired_status.push(st);
+    }
+
+    /// Paired data echo (spec 1.6): one per cacheable demand.
+    #[callee]
+    pub fn paired_resp(&mut self, resp: PairedLoadResp) {
+        self.pending_paired_resp.push(resp);
+    }
+
+    /// Direct DTLB result: fast outcome at C1, or the late walk
+    /// result after a fast miss.
+    #[callee]
+    pub fn direct_dtlb_resp(&mut self, resp: DirectDtlbResp) {
+        self.pending_direct_resp.push(resp);
     }
 
     // ---- Combinational status reads (Block §3.1, Parent §3.4) ----
@@ -1178,7 +1672,10 @@ impl<
     pub fn fb_recv_psq_uop_drained(&mut self, r: PsqUopDrainedOut<NT>) {
         self.fb_psq_uop_drained.push(r);
     }
-    #[callee]
+    /// Store reissue admission: ready only with queue and tracker
+    /// room, so PSQ holds its staged request under backpressure.
+    #[callee(rdy = self.dtlb_q_count + self.fb_psq_reissue_tlb.len() < DTLB_QUEUE_DEPTH
+        && self.dtlb_tracker_count + self.fb_psq_reissue_tlb.len() < DTLB_TRACKER_DEPTH)]
     pub fn fb_recv_psq_reissue_tlb(&mut self, r: PsqReissueTlbOut) {
         self.fb_psq_reissue_tlb.push(r);
     }
@@ -1214,15 +1711,377 @@ impl<
     pub fn fb_recv_ss_wakeup(&mut self, r: MdpWakeupReq) {
         self.fb_ss_wakeup.push(r);
     }
-    #[callee]
-    pub fn fb_recv_dtlb_res(&mut self, r: DtlbTranslateResult) {
+    /// Direct data TLB result from the MMU (MMU spec section 3.2).
+    /// Ready while the result batch has room; the MMU holds the
+    /// response under backpressure and no result drops.
+    #[callee(rdy = self.fb_dtlb_res.len() < 8)]
+    pub fn dtlb_result(&mut self, r: DtlbTranslateResult) {
         self.fb_dtlb_res.push(r);
+    }
+
+    // ---- Paired accounting helpers (ADR-0005 neighbour slice) ----
+
+    fn acct_find_txn(&self, acct: &PairedAccounting, tid: usize, cflow_hint: usize) -> usize {
+        let mut i = 0usize;
+        while i < 16 {
+            if acct.txns[i].valid
+                && acct.txns[i].tid == tid
+                && acct.txns[i].cflow_hint == cflow_hint
+            {
+                return i;
+            }
+            i += 1;
+        }
+        16
+    }
+
+    fn acct_push_echo(&self, q: &mut [LrqEchoItem; 16], len: &mut usize, it: LrqEchoItem) {
+        if *len < 16 {
+            q[*len] = it;
+            *len += 1;
+        }
+    }
+
+    fn acct_push_enqueue(&self, acct: &mut PairedAccounting, it: StagedEnqueue) {
+        if acct.enqueue_len < 16 {
+            acct.enqueue_q[acct.enqueue_len] = it;
+            acct.enqueue_len += 1;
+        }
+    }
+
+    fn acct_dc_issued(&self, acct: &mut PairedAccounting, tid: usize, lrq_idx: usize) {
+        let it = LrqEchoItem { tid, lrq_idx };
+        self.acct_push_echo(&mut acct.dc_iss_q, &mut acct.dc_iss_len, it);
+        self.acct_push_echo(&mut acct.dc_outstanding, &mut acct.dc_outstanding_len, it);
+    }
+
+    fn acct_dc_landed(&self, acct: &mut PairedAccounting, tid: usize, lrq_idx: usize) {
+        self.acct_push_echo(
+            &mut acct.dc_land_q,
+            &mut acct.dc_land_len,
+            LrqEchoItem { tid, lrq_idx },
+        );
+        let mut i = 0usize;
+        while i < acct.dc_outstanding_len {
+            if acct.dc_outstanding[i].lrq_idx == lrq_idx {
+                let mut j = i;
+                while j + 1 < acct.dc_outstanding_len {
+                    acct.dc_outstanding[j] = acct.dc_outstanding[j + 1];
+                    j += 1;
+                }
+                acct.dc_outstanding_len -= 1;
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    fn acct_push_waddr(
+        &self,
+        acct: &mut PairedAccounting,
+        tid: usize,
+        lrq_idx: usize,
+        paddr: u64,
+        memory_type: u8,
+    ) {
+        if acct.waddr_len < 8 {
+            acct.waddr_q[acct.waddr_len] = LrqWriteAddrItem {
+                valid: true,
+                tid,
+                lrq_idx,
+                line_paddr: paddr & !0x3F,
+                memory_type,
+            };
+            acct.waddr_len += 1;
+        }
+    }
+
+    fn acct_push_wake(
+        &self,
+        acct: &mut PairedAccounting,
+        cflow_hint: usize,
+        walk_fault: FaultInfo,
+    ) {
+        if acct.wake_len < 8 {
+            acct.wake_q[acct.wake_len] = LrqTlbWakeItem {
+                valid: true,
+                tlb_hint: cflow_hint as u32,
+                walk_fault,
+            };
+            acct.wake_len += 1;
+        }
+    }
+
+    /// True iff no direct data TLB request for `tid` is
+    /// outstanding in the parent tracker.
+    #[callee]
+    pub fn tlb_walk_done(&self, tid: usize) -> bool {
+        assert!(tid < NT, "LsqV2Parent::tlb_walk_done tid out of range");
+        let mut i = 0;
+        while i < DTLB_TRACKER_DEPTH {
+            if self.dtlb_tracker[i].valid && self.dtlb_tracker[i].tid == tid {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     // ---- ONCE: fire staged external outputs & forward child-to-child routes ----
 
     #[once]
     pub fn up_route(&mut self) {
+        // Paired accounting working copy; committed via Next at
+        // the end of this route pass.
+        let mut acct = self.paired_acct;
+        // Staged LRQ fates / tlb-echo-issued recorded in earlier
+        // cycles drain now; events recorded this cycle wait, so
+        // a generation_alloc and its fate enqueue never land in
+        // the same LRQ commit, and tlb_echo_issued lands after
+        // the LRQ entry exists.
+        let mut enqueue_send = [STAGED_ENQUEUE_EMPTY; LOAD_PORTS];
+        let mut enqueue_send_len = 0usize;
+        while enqueue_send_len < LOAD_PORTS && acct.enqueue_len > 0 {
+            enqueue_send[enqueue_send_len] = acct.enqueue_q[0];
+            enqueue_send_len += 1;
+            let mut j = 0usize;
+            while j + 1 < acct.enqueue_len {
+                acct.enqueue_q[j] = acct.enqueue_q[j + 1];
+                j += 1;
+            }
+            acct.enqueue_len -= 1;
+        }
+        let mut tlb_iss_send = [LRQ_ECHO_ITEM_EMPTY; LOAD_PORTS];
+        let mut tlb_iss_send_len = 0usize;
+        while tlb_iss_send_len < LOAD_PORTS && acct.tlb_iss_len > 0 {
+            tlb_iss_send[tlb_iss_send_len] = acct.tlb_iss_q[0];
+            tlb_iss_send_len += 1;
+            let mut j = 0usize;
+            while j + 1 < acct.tlb_iss_len {
+                acct.tlb_iss_q[j] = acct.tlb_iss_q[j + 1];
+                j += 1;
+            }
+            acct.tlb_iss_len -= 1;
+        }
+
+        // Direct-DTLB deadline: a fast result is due in the cycle
+        // after joint issue (C1 continuation). Later than that
+        // the cache slot is cancelled, LoadUnit replays C_TM and
+        // the result, when it lands, is the late walk result.
+        let mut ti = 0usize;
+        while ti < 16 {
+            if acct.txns[ti].valid && acct.txns[ti].direct_awaiting_fast {
+                acct.txns[ti].age += 1;
+                if acct.txns[ti].age > 1 {
+                    acct.txns[ti].direct_awaiting_fast = false;
+                    acct.txns[ti].walk_awaiting = true;
+                    acct.deadline_miss += 1;
+                    let txn = acct.txns[ti];
+                    let _ = self.c_lu_direct_outcome.try_call(PairedDirectOutcome {
+                        lane: txn.lane,
+                        tid: txn.tid,
+                        cflow_hint: txn.cflow_hint,
+                        outcome: DIRECT_DTLB_FAST_MISS,
+                        paddr: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        fault: FAULT_NONE,
+                        demand: false,
+                        squashed: false,
+                    });
+                }
+            }
+            ti += 1;
+        }
+
+        // Direct DTLB results: fast broadcast (continuation +
+        // LoadUnit outcome from the same result) or late walk
+        // (wake + write_addr only, never a continuation).
+        for resp in self.pending_direct_resp.iter() {
+            let idx = self.acct_find_txn(&acct, resp.tid, resp.cflow_hint);
+            if idx >= 16 {
+                acct.duplicate_dropped += 1;
+                continue;
+            }
+            if acct.txns[idx].direct_awaiting_fast {
+                acct.txns[idx].direct_awaiting_fast = false;
+                let txn = acct.txns[idx];
+                let hit = resp.outcome == DIRECT_DTLB_HIT;
+                // Same-edge squash wins over a translation hit
+                // (ADR-0010, L1DCache section 3.3): a squash
+                // through the C1 edge clears `pa_valid`, so no
+                // demand and no data echo are owed. The C3
+                // status and the translation-landed accounting
+                // below stay owed exactly once.
+                let squashed = self.pending_squash.valid()
+                    && self.pending_squash.peek().tid == resp.tid
+                    && txn.lq_pos >= self.pending_squash.peek().lq_snap_pos;
+                if squashed {
+                    acct.squash_cancelled += 1;
+                }
+                let mut cont_sent = false;
+                if self.ext_paired_continuation.rdy() {
+                    cont_sent = self
+                        .ext_paired_continuation
+                        .try_call(PairedLoadContinuation {
+                            lane: txn.lane,
+                            tid: resp.tid,
+                            cflow_hint: resp.cflow_hint,
+                            pa_valid: hit && !squashed,
+                            paddr: resp.paddr,
+                            memory_type: resp.memory_type,
+                        })
+                        .is_some();
+                }
+                let demand = hit
+                    && !squashed
+                    && cont_sent
+                    && crate::cl::lsq_v2::types::pure::is_cacheable(resp.memory_type);
+                acct.txns[idx].demand = demand;
+                if demand {
+                    acct.txns[idx].echo_owed = true;
+                    self.acct_dc_issued(&mut acct, resp.tid, resp.cflow_hint);
+                }
+                if resp.outcome == DIRECT_DTLB_FAST_MISS {
+                    acct.txns[idx].walk_awaiting = true;
+                } else {
+                    acct.txns[idx].tlb_landed = true;
+                    self.acct_push_echo(
+                        &mut acct.tlb_land_q,
+                        &mut acct.tlb_land_len,
+                        LrqEchoItem {
+                            tid: resp.tid,
+                            lrq_idx: resp.cflow_hint,
+                        },
+                    );
+                    if hit {
+                        self.acct_push_waddr(
+                            &mut acct,
+                            resp.tid,
+                            resp.cflow_hint,
+                            resp.paddr,
+                            resp.memory_type,
+                        );
+                    }
+                }
+                let _ = self.c_lu_direct_outcome.try_call(PairedDirectOutcome {
+                    lane: txn.lane,
+                    tid: resp.tid,
+                    cflow_hint: resp.cflow_hint,
+                    outcome: resp.outcome,
+                    paddr: resp.paddr,
+                    memory_type: resp.memory_type,
+                    fault: resp.fault,
+                    demand,
+                    squashed,
+                });
+            } else if acct.txns[idx].walk_awaiting && resp.outcome != DIRECT_DTLB_FAST_MISS {
+                acct.txns[idx].walk_awaiting = false;
+                acct.txns[idx].tlb_landed = true;
+                acct.late_walk += 1;
+                self.acct_push_echo(
+                    &mut acct.tlb_land_q,
+                    &mut acct.tlb_land_len,
+                    LrqEchoItem {
+                        tid: resp.tid,
+                        lrq_idx: resp.cflow_hint,
+                    },
+                );
+                if resp.outcome == DIRECT_DTLB_HIT {
+                    self.acct_push_waddr(
+                        &mut acct,
+                        resp.tid,
+                        resp.cflow_hint,
+                        resp.paddr,
+                        resp.memory_type,
+                    );
+                }
+                let walk_fault = if resp.outcome == DIRECT_DTLB_FAULT {
+                    resp.fault
+                } else {
+                    FAULT_NONE
+                };
+                self.acct_push_wake(&mut acct, resp.cflow_hint, walk_fault);
+            } else {
+                acct.duplicate_dropped += 1;
+            }
+        }
+
+        // Paired status slots: exactly once per key; a status
+        // landing after the s3 fate is accounted, not delivered
+        // to a later pass reusing the key.
+        let mut st_i = 0usize;
+        while st_i < self.paired_status_q_len {
+            let st = &self.paired_status_q[st_i];
+            st_i += 1;
+            let idx = self.acct_find_txn(&acct, st.tid, st.cflow_hint);
+            if idx >= 16 || acct.txns[idx].status_seen {
+                acct.duplicate_dropped += 1;
+                continue;
+            }
+            acct.txns[idx].status_seen = true;
+            acct.txns[idx].status_hit = st.hit;
+            acct.txns[idx].status_data_on_time = st.data_on_time;
+            acct.status_seen += 1;
+            // Wakeup correction: a status that does not promise
+            // on-time data cancels the blind early pop if it has
+            // not fired, and NACKs it if it has (LoadUnit 3.8).
+            if !st.data_on_time && !acct.txns[idx].wake_cancelled {
+                if acct.txns[idx].early_fired && !acct.txns[idx].nack_fired {
+                    acct.txns[idx].nack_fired = true;
+                    acct.wake_nack += 1;
+                    let txn = acct.txns[idx];
+                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                        valid: true,
+                        kind: WAKE_NACK,
+                        tid: txn.tid,
+                        rob_idx: txn.rob_idx,
+                        cluster_id: txn.cluster_id,
+                        iq_local_id: txn.iq_local_id,
+                    });
+                } else if !acct.txns[idx].early_fired {
+                    acct.txns[idx].wake_cancelled = true;
+                    acct.wake_cancelled += 1;
+                }
+            }
+            if !acct.txns[idx].fate_done {
+                let _ = self.c_lu_paired_status.try_call(*st);
+            }
+        }
+
+        // Paired data echoes: exactly once per demand; an echo
+        // landing after a PSQ-forward win (or replay/dropped
+        // fate) is accounted and consumed here, with no second
+        // LoadUnit completion.
+        let mut resp_i = 0usize;
+        while resp_i < self.paired_resp_q_len {
+            let resp = &self.paired_resp_q[resp_i];
+            resp_i += 1;
+            let idx = self.acct_find_txn(&acct, resp.tid, resp.cflow_hint);
+            if idx >= 16 || !acct.txns[idx].echo_owed || acct.txns[idx].echo_landed {
+                acct.duplicate_dropped += 1;
+                continue;
+            }
+            acct.txns[idx].echo_landed = true;
+            acct.echo_landed += 1;
+            self.acct_dc_landed(&mut acct, resp.tid, resp.cflow_hint);
+            if !acct.txns[idx].fate_done {
+                let _ = self.c_lu_paired_resp.try_call(*resp);
+            }
+        }
+
+        // Direct data TLB lanes: present queued requests oldest
+        // first, at most DTLB_PORTS in one cycle, while the MMU
+        // side is ready. Unpresented requests hold in the queue.
+        let mut dtlb_delta = PARENT_DTLB_DELTA_EMPTY;
+        while dtlb_delta.sent < self.dtlb_q_count
+            && dtlb_delta.sent < DTLB_PORTS
+            && self.ext_dtlb_req.rdy()
+        {
+            let idx = (self.dtlb_q_head + dtlb_delta.sent) % DTLB_QUEUE_DEPTH;
+            self.ext_dtlb_req.call(self.dtlb_q[idx]);
+            dtlb_delta.sent += 1;
+        }
+
         // 1. Emit staged external scalar/vector/PA/violation/async-fault outputs.
         let mut l = 0;
         let mut any_sc = false;
@@ -1234,7 +2093,8 @@ impl<
             l += 1;
         }
         if any_sc {
-            self.staged_scalar_resp_next.set([PARENT_SCALAR_RESP_EMPTY; LOAD_PORTS]);
+            self.staged_scalar_resp_next
+                .set([PARENT_SCALAR_RESP_EMPTY; LOAD_PORTS]);
         }
 
         let mut lp = 0;
@@ -1247,11 +2107,16 @@ impl<
             lp += 1;
         }
         if any_lp {
-            self.staged_load_pa_next.set([LOAD_PA_REQ_EMPTY; LOAD_PORTS]);
+            self.staged_load_pa_next
+                .set([LOAD_PA_REQ_EMPTY; LOAD_PORTS]);
         }
 
         if self.staged_store_pa.valid {
-            if self.ext_dcache_store_pa.try_call(self.staged_store_pa).is_some() {
+            if self
+                .ext_dcache_store_pa
+                .try_call(self.staged_store_pa)
+                .is_some()
+            {
                 self.staged_store_pa_next.set(PSQ_DRAIN_PA_REQ_EMPTY);
             }
         }
@@ -1301,7 +2166,11 @@ impl<
             }
         }
         if self.staged_async_fault.valid {
-            if self.ext_async_fault.try_call(self.staged_async_fault).is_some() {
+            if self
+                .ext_async_fault
+                .try_call(self.staged_async_fault)
+                .is_some()
+            {
                 self.staged_async_fault_next.set(PSQ_ASYNC_FAULT_EMPTY);
             }
         }
@@ -1310,22 +2179,104 @@ impl<
         let mut t = 0;
         while t < NT {
             if self.state_violation_hold[t].active {
-                let _ = self.ext_violation.try_call(self.state_violation_hold[t].payload);
+                let _ = self
+                    .ext_violation
+                    .try_call(self.state_violation_hold[t].payload);
             }
             t += 1;
         }
 
-        // 2. Poll LoadUnit s0 translate_req, s2 W3 (RAR/RAW/PSQ forward_query), s3 responses, and s2 PA requests.
-        let mut fwd_items = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
+        // Wakeup blind early pop (LoadUnit 3.8): L1 shift
+        // register pops at issue + L1_HIT_LAT - ISS_LAT. The
+        // paired fast data lands at C4 and ISS_LAT = 2, so the
+        // pop is 2 cycles after joint issue, blind to hit; the
+        // C3 status correction above cancels or NACKs it.
+        let mut wi = 0usize;
+        while wi < 16 {
+            if acct.txns[wi].valid && !acct.txns[wi].fate_done {
+                acct.txns[wi].wake_age += 1;
+                if acct.txns[wi].wake_age == 2
+                    && !acct.txns[wi].early_fired
+                    && !acct.txns[wi].wake_cancelled
+                    && !(acct.txns[wi].status_seen && !acct.txns[wi].status_data_on_time)
+                {
+                    acct.txns[wi].early_fired = true;
+                    acct.wake_early += 1;
+                    let txn = acct.txns[wi];
+                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                        valid: true,
+                        kind: WAKE_EARLY,
+                        tid: txn.tid,
+                        rob_idx: txn.rob_idx,
+                        cluster_id: txn.cluster_id,
+                        iq_local_id: txn.iq_local_id,
+                    });
+                }
+            }
+            wi += 1;
+        }
+
+        // PSQ forward query through Parent (LoadUnit stage map,
+        // Parent W3): deliver last cycle's registered responses
+        // to LoadUnit s3, then issue this cycle's s2 query
+        // bundle. The LoadUnit fate gate holds completion until
+        // the response lands, so an echo cannot bypass an older
+        // store the query has not ruled on.
+        let mut fwd_pending_next = [false; LOAD_PORTS];
+        let mut fl = 0usize;
+        while fl < LOAD_PORTS {
+            if self.fwd_resp_pending[fl] {
+                let resp = self.c_psq_fwd_resp.call(fl);
+                if resp.valid {
+                    acct.fwd_resps += 1;
+                    let _ = self.c_lu_fwd_resp.try_call((fl, resp));
+                }
+            }
+            fl += 1;
+        }
+        let mut fwd_reqs = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
         let mut fwd_len = 0usize;
+        let mut ql = 0usize;
+        while ql < LOAD_PORTS {
+            let item = self.c_lu_fwd_query.call(ql);
+            if item.valid {
+                fwd_reqs[fwd_len] = item;
+                fwd_len += 1;
+                fwd_pending_next[ql] = true;
+                acct.fwd_queries += 1;
+                let _ = self.c_lu_fwd_issued.try_call(ql);
+            }
+            ql += 1;
+        }
+        if fwd_len > 0 {
+            let _ = self.c_psq_fwd_query.try_call(PsqForwardQueryReq {
+                len: fwd_len,
+                reqs: fwd_reqs,
+            });
+        }
+        self.fwd_resp_pending_next.set(fwd_pending_next);
+
+        // 2. Poll LoadUnit lanes: paired candidates (s0), PA
+        // requests (s2) and s3 fates. Joint acceptance is
+        // ready-check-all-then-issue per candidate: prologue,
+        // direct-DTLB and LRQ key are all checked before either
+        // neighbour call, so a refusal creates no prologue,
+        // translation, status or echo obligation and the pass
+        // keeps the legacy translate path. Store/vector passes
+        // are never candidates and keep the direct DTLB lane.
+        let mut candidates = [PAIRED_CANDIDATE_EMPTY; LOAD_PORTS];
+        let mut translate_reqs = [DTLB_TRANSLATE_REQ_EMPTY; LOAD_PORTS];
+        let mut has_translate = [false; LOAD_PORTS];
+        let mut paired_issued_lane = [false; LOAD_PORTS];
+        // Replay generation requests collected from s3 fates.
+        let mut replay_gen = [STAGED_GEN_EMPTY; LOAD_PORTS];
+        let mut replay_gen_len = 0usize;
+        // 2. Poll LoadUnit lanes: s2 W3 (RAR/RAW; PSQ forward
+        // query issued above), s3 responses, and s2 PA requests.
         let mut rar_items = [RAR_QUERY_ITEM_EMPTY; LOAD_PORTS];
         let mut rar_len = 0usize;
         let mut raw_items = [RAW_REG_ITEM_EMPTY; LOAD_PORTS];
         let mut raw_len = 0usize;
-        let mut lrq_gen_items = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
-        let mut lrq_gen_len = 0usize;
-        let mut lrq_enq_items = [LRQ_ENQUEUE_ITEM_EMPTY; LOAD_PORTS];
-        let mut lrq_enq_len = 0usize;
         let mut rar_rev_items = [RAR_REVOKE_ITEM_EMPTY; LOAD_PORTS];
         let mut rar_rev_len = 0usize;
         let mut raw_rev_items = [RAW_REVOKE_ITEM_EMPTY; LOAD_PORTS];
@@ -1333,10 +2284,10 @@ impl<
         let mut rar_viol_out = PARENT_VIOLATION_EMPTY;
         let mut lane = 0;
         while lane < LOAD_PORTS {
+            candidates[lane] = self.c_lu_paired_candidate.call(lane);
             let (has_tr, tr) = self.c_lu_s0_tlb.call((lane, self.req_tag_idx_w));
-            if has_tr {
-                let _ = self.c_dtlb_req.try_call(tr);
-            }
+            has_translate[lane] = has_tr;
+            translate_reqs[lane] = tr;
             let rq = self.c_lu_s2_rar.call(lane);
             if rq.valid && rar_len < LOAD_PORTS {
                 rar_items[rar_len] = rq;
@@ -1347,11 +2298,6 @@ impl<
                 raw_items[raw_len] = wq;
                 raw_len = raw_len.wrapping_add(1);
             }
-            let fq = self.c_lu_s2_fwd.call(lane);
-            if fq.valid && fwd_len < LOAD_PORTS {
-                fwd_items[fwd_len] = fq;
-                fwd_len = fwd_len.wrapping_add(1);
-            }
             let rr = self.c_rar_resp.call(lane);
             if rr.valid {
                 let _ = self.c_lu_rar_resp.try_call((lane, rr));
@@ -1360,13 +2306,26 @@ impl<
             if wr.valid {
                 let _ = self.c_lu_raw_resp.try_call((lane, wr));
             }
-            let fr = self.c_psq_fwd_resp.call(lane);
-            if fr.valid {
-                let _ = self.c_lu_fwd_resp.try_call((lane, fr));
-            }
             let pa_req = self.c_lu_pa_out.call(lane);
             if pa_req.valid {
-                let _ = self.ext_dcache_load_pa.try_call(pa_req);
+                // Independent PA read (legacy, NC paired, or
+                // reissue): echo issued on acceptance when the
+                // key is a live LRQ slot. A reissue pass carries
+                // the generation-tagged hint (LRQ_HINT_BIT |
+                // gen << 16 | entry); echo accounting keys on
+                // the bare LRQ entry.
+                let pa_lrq_idx = if pa_req.cflow_hint & (1usize << 12) != 0 {
+                    pa_req.cflow_hint & 0xFFF
+                } else {
+                    pa_req.cflow_hint
+                };
+                if self.ext_dcache_load_pa.try_call(pa_req).is_some() && pa_req.lrq_allocated {
+                    self.acct_dc_issued(&mut acct, pa_req.tid, pa_lrq_idx);
+                    let idx = self.acct_find_txn(&acct, pa_req.tid, pa_lrq_idx);
+                    if idx < 16 {
+                        acct.txns[idx].echo_owed = true;
+                    }
+                }
             }
             let s3 = self.c_lu_s3_out.call(lane);
             let mut s3_live = false;
@@ -1386,6 +2345,88 @@ impl<
                     }
                 }
             }
+            if s3.valid && !s3.parked && (s3.completed || s3.is_replay || s3.dropped) {
+                // s3 fate: paired key stays open until its last
+                // obligation lands; LRQ fate enqueues next cycle
+                // (complete frees / C_DONE holds on echo, replay
+                // rewrites cause). A fresh replay first needs a
+                // generation_alloc key, batched with paired
+                // candidates in the joint router below and
+                // retried if the LRQ refuses it.
+                if s3.paired_sent {
+                    let idx = self.acct_find_txn(&acct, s3.tid, s3.lrq_idx);
+                    if idx < 16 {
+                        acct.txns[idx].fate_done = true;
+                        acct.txns[idx].fate_replay = s3.is_replay;
+                        // Wakeup settlement: replay retracts a
+                        // fired early with NACK; a dropped pass
+                        // settles it with a compensating REAL
+                        // (no scalar response follows). Completion
+                        // settles through ext_scalar_resp.
+                        if acct.txns[idx].early_fired && !acct.txns[idx].nack_fired {
+                            if s3.is_replay {
+                                acct.txns[idx].nack_fired = true;
+                                acct.wake_nack += 1;
+                                let txn = acct.txns[idx];
+                                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                                    valid: true,
+                                    kind: WAKE_NACK,
+                                    tid: txn.tid,
+                                    rob_idx: txn.rob_idx,
+                                    cluster_id: txn.cluster_id,
+                                    iq_local_id: txn.iq_local_id,
+                                });
+                            } else if s3.dropped {
+                                let txn = acct.txns[idx];
+                                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                                    valid: true,
+                                    kind: WAKE_REAL,
+                                    tid: txn.tid,
+                                    rob_idx: txn.rob_idx,
+                                    cluster_id: txn.cluster_id,
+                                    iq_local_id: txn.iq_local_id,
+                                });
+                            }
+                        }
+                    }
+                }
+                if s3.lrq_allocated || s3.from_lrq {
+                    self.acct_push_enqueue(
+                        &mut acct,
+                        StagedEnqueue {
+                            valid: true,
+                            tid: s3.tid,
+                            lrq_idx: s3.lrq_idx,
+                            is_replay: s3.is_replay,
+                            cause: s3.replay_cause,
+                            block_ref: s3.replay_block_ref,
+                            block_ref_is_strict: s3.block_ref_is_strict,
+                        },
+                    );
+                } else if s3.is_replay && s3_live && replay_gen_len < LOAD_PORTS {
+                    replay_gen[replay_gen_len] = StagedGen {
+                        valid: true,
+                        item: LrqGenItem {
+                            valid: true,
+                            tid: s3.tid,
+                            uop: s3.uop,
+                            cause: s3.replay_cause,
+                            block_ref: s3.replay_block_ref,
+                            resolved_addr: s3.resolved_addr,
+                            memory_type: s3.memory_type,
+                            already_replay: true,
+                            mb_index: s3.mb_index,
+                            mb_valid: s3.mb_valid,
+                            cluster_id: s3.cluster_id,
+                            iq_local_id: s3.iq_local_id,
+                        },
+                        cause: s3.replay_cause,
+                        block_ref: s3.replay_block_ref,
+                        block_ref_is_strict: s3.block_ref_is_strict,
+                    };
+                    replay_gen_len += 1;
+                }
+            }
             if s3.valid {
                 if s3.rar_revoke_id != RAR_ALLOC_NONE && rar_rev_len < LOAD_PORTS {
                     rar_rev_items[rar_rev_len] = RarRevokeItem {
@@ -1402,38 +2443,6 @@ impl<
                     raw_rev_len = raw_rev_len.wrapping_add(1);
                 }
             }
-            if s3.valid && !s3.dropped && s3_live && s3.is_replay {
-                if s3.from_lrq {
-                    if lrq_enq_len < LOAD_PORTS {
-                        lrq_enq_items[lrq_enq_len] = crate::cl::lsq_v2::lrq::LrqEnqueueItem {
-                            valid: true,
-                            tid: s3.tid,
-                            lrq_idx: s3.lrq_idx,
-                            is_replay: true,
-                            cause: s3.replay_cause,
-                            block_ref: s3.replay_block_ref,
-                            block_ref_is_strict: false,
-                        };
-                        lrq_enq_len = lrq_enq_len.wrapping_add(1);
-                    }
-                } else if lrq_gen_len < MAX_FLOW_NUM {
-                    lrq_gen_items[lrq_gen_len] = LrqGenItem {
-                        valid: true,
-                        tid: s3.tid,
-                        uop: s3.uop,
-                        cause: s3.replay_cause,
-                        block_ref: s3.replay_block_ref,
-                        resolved_addr: s3.resolved_addr,
-                        memory_type: s3.memory_type,
-                        already_replay: true,
-                        mb_index: s3.mb_index,
-                        mb_valid: s3.mb_valid,
-                        cluster_id: s3.cluster_id,
-                        iq_local_id: s3.iq_local_id,
-                    };
-                    lrq_gen_len = lrq_gen_len.wrapping_add(1);
-                }
-            }
             if s3.valid && !s3.dropped && s3_live && s3.rar_violation && !rar_viol_out.valid {
                 rar_viol_out = ParentViolationSignal {
                     valid: true,
@@ -1446,18 +2455,6 @@ impl<
                 };
             }
             if s3.valid && s3.completed && !s3.dropped {
-                if s3.from_lrq && lrq_enq_len < LOAD_PORTS {
-                    lrq_enq_items[lrq_enq_len] = crate::cl::lsq_v2::lrq::LrqEnqueueItem {
-                        valid: true,
-                        tid: s3.tid,
-                        lrq_idx: s3.lrq_idx,
-                        is_replay: false,
-                        cause: 0,
-                        block_ref: 0,
-                        block_ref_is_strict: false,
-                    };
-                    lrq_enq_len = lrq_enq_len.wrapping_add(1);
-                }
                 if s3_live {
                     if !s3.isvec {
                         let _ = self.ext_scalar_resp.try_call(ParentScalarRespOut {
@@ -1607,24 +2604,6 @@ impl<
                 visibility_frontier: raw_vis_f,
             });
         }
-        if fwd_len > 0 {
-            let _ = self.c_psq_fwd.try_call(PsqForwardQueryReq {
-                len: fwd_len,
-                reqs: fwd_items,
-            });
-        }
-        if lrq_gen_len > 0 {
-            let _ = self.c_lrq_gen_alloc.try_call(LrqGenAllocReq {
-                len: lrq_gen_len,
-                items: lrq_gen_items,
-            });
-        }
-        if lrq_enq_len > 0 {
-            let _ = self.c_lrq_enq.try_call(LrqEnqueueReq {
-                len: lrq_enq_len,
-                items: lrq_enq_items,
-            });
-        }
         let _ = self.c_lrq_status.try_call(LrqStatusTick {
             st_addr_ready: st_ar,
             drain: dr_f,
@@ -1643,11 +2622,20 @@ impl<
             self.next_rar_viol.set(rar_viol_out);
         }
 
-        // 2b. Poll StoreUnit STA s0 translate_req -> PSQ alloc_tlb_txn (W27) -> DTLBProbeV2CL (G0-STA-TLB).
+        // 2b. Poll StoreUnit STA s0 translate_req -> PSQ
+        // alloc_tlb_txn (W27) -> direct data TLB lane (B63:
+        // no probe block; scalar store translation queues
+        // in the parent exactly like load lanes, reserving
+        // room for accepted PSQ reissues). Admission is
+        // checked before alloc_tlb_txn, whose call reserves
+        // the PSQ txn slot; without lane room the STA latch
+        // holds in s0 and presents again next cycle.
         let mut sl = 0usize;
         while sl < STA_LANES {
             let (has_st_tr, mut str_req) = self.c_su_s0_tlb.call((sl, self.req_tag_idx_w));
-            if has_st_tr {
+            if has_st_tr
+                && self.dtlb_admit_ok(&dtlb_delta, str_req, self.fb_psq_reissue_tlb.len())
+            {
                 let hint = self.c_psq_alloc_txn.call(PsqAllocTlbTxnReq {
                     tid: str_req.tid,
                     vsq_id: str_req.tag as u32,
@@ -1655,11 +2643,275 @@ impl<
                 });
                 if hint != PSQ_TLB_TXN_NONE {
                     str_req.tlb_hint = hint;
-                    let _ = self.c_dtlb_req.try_call(str_req);
+                    dtlb_delta.enq[dtlb_delta.enq_len] = str_req;
+                    dtlb_delta.enq_len += 1;
                     let _ = self.c_su_tlb_sent.try_call((sl, hint));
                 }
             }
             sl = sl.wrapping_add(1);
+        }
+
+        // Joint router: one generation_alloc batch for ready
+        // candidates (deadline-bound, first) plus staged/current
+        // replay generation (retried if refused).
+        let mut gen_items = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
+        let mut gen_is_candidate = [false; MAX_FLOW_NUM];
+        let mut gen_lane = [0usize; MAX_FLOW_NUM];
+        let mut gen_fate = [STAGED_GEN_EMPTY; MAX_FLOW_NUM];
+        let mut gen_len = 0usize;
+        let mut free_txns = 0usize;
+        let mut fi = 0usize;
+        while fi < 16 {
+            if !acct.txns[fi].valid {
+                free_txns += 1;
+            }
+            fi += 1;
+        }
+        let mut cl = 0usize;
+        while cl < LOAD_PORTS {
+            let cand = candidates[cl];
+            if cand.valid {
+                if self.ext_paired_prologue.rdy()
+                    && self.ext_direct_dtlb_req.rdy()
+                    && free_txns > 0
+                    && gen_len < MAX_FLOW_NUM
+                {
+                    gen_items[gen_len] = LrqGenItem {
+                        valid: true,
+                        tid: cand.tid,
+                        uop: cand.uop,
+                        cause: crate::cl::lsq_v2::lrq::C_DM,
+                        block_ref: 0,
+                        resolved_addr: LrqResolvedAddr {
+                            vaddr: cand.vaddr,
+                            line_paddr: 0,
+                            paddr_valid: false,
+                            bank_map: cand.resolved_bank_map,
+                            ..LRQ_RESOLVED_ADDR_EMPTY
+                        },
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        already_replay: false,
+                        mb_index: cand.mb_index,
+                        mb_valid: cand.mb_valid,
+                        cluster_id: cand.cluster_id,
+                        iq_local_id: cand.iq_local_id,
+                    };
+                    gen_is_candidate[gen_len] = true;
+                    gen_lane[gen_len] = cl;
+                    gen_len += 1;
+                    free_txns -= 1;
+                } else {
+                    acct.refused += 1;
+                }
+            }
+            cl += 1;
+        }
+        // Staged replay generation first, then current fates.
+        let staged_gen = acct.gen_q;
+        let staged_gen_len = acct.gen_len;
+        acct.gen_q = [STAGED_GEN_EMPTY; 8];
+        acct.gen_len = 0;
+        let mut sg = 0usize;
+        while sg < staged_gen_len && gen_len < MAX_FLOW_NUM {
+            gen_items[gen_len] = staged_gen[sg].item;
+            gen_fate[gen_len] = staged_gen[sg];
+            gen_len += 1;
+            sg += 1;
+        }
+        while sg < staged_gen_len {
+            if acct.gen_len < 8 {
+                acct.gen_q[acct.gen_len] = staged_gen[sg];
+                acct.gen_len += 1;
+            }
+            sg += 1;
+        }
+        let mut rg = 0usize;
+        while rg < replay_gen_len && gen_len < MAX_FLOW_NUM {
+            gen_items[gen_len] = replay_gen[rg].item;
+            gen_fate[gen_len] = replay_gen[rg];
+            gen_len += 1;
+            rg += 1;
+        }
+        while rg < replay_gen_len {
+            if acct.gen_len < 8 {
+                acct.gen_q[acct.gen_len] = replay_gen[rg];
+                acct.gen_len += 1;
+            }
+            rg += 1;
+        }
+        if gen_len > 0 {
+            let gen_resp = self.c_lrq_gen_alloc.call(LrqGenAllocReq {
+                len: gen_len,
+                items: gen_items,
+            });
+            let mut gi = 0usize;
+            while gi < gen_len {
+                if gi < gen_resp.accepted_len {
+                    let lrq_idx = gen_resp.lrq_ids[gi] as usize;
+                    if gen_is_candidate[gi] {
+                        let cand = candidates[gen_lane[gi]];
+                        // Recheck both neighbours immediately
+                        // before issuing either call.
+                        if self.ext_paired_prologue.rdy() && self.ext_direct_dtlb_req.rdy() {
+                            let pro_ok = self
+                                .ext_paired_prologue
+                                .try_call(PairedLoadPrologue {
+                                    lane: cand.lane,
+                                    tid: cand.tid,
+                                    idx: cand.idx,
+                                    is_frag1: cand.is_frag1,
+                                    cflow_hint: lrq_idx,
+                                    vaddr: cand.vaddr,
+                                    size: cand.size,
+                                    use_bank_map: false,
+                                    bank_map: cand.bank_map,
+                                })
+                                .is_some();
+                            let dir_ok = pro_ok
+                                && self
+                                    .ext_direct_dtlb_req
+                                    .try_call(DirectDtlbReq {
+                                        lane: cand.lane,
+                                        tid: cand.tid,
+                                        idx: cand.idx,
+                                        is_frag1: cand.is_frag1,
+                                        cflow_hint: lrq_idx,
+                                        vaddr: cand.vaddr,
+                                        size: cand.size,
+                                        force_virt: cand.force_virt,
+                                    })
+                                    .is_some();
+                            if dir_ok {
+                                paired_issued_lane[cand.lane] = true;
+                                acct.issued += 1;
+                                let mut slot = 0usize;
+                                while slot < 16 && acct.txns[slot].valid {
+                                    slot += 1;
+                                }
+                                if slot < 16 {
+                                    acct.txns[slot] = PairedTxn {
+                                        valid: true,
+                                        lane: cand.lane,
+                                        tid: cand.tid,
+                                        cflow_hint: lrq_idx,
+                                        lq_idx: cand.uop.lq_idx,
+                                        lq_pos: cand.uop.lq_pos,
+                                        age: 0,
+                                        direct_awaiting_fast: true,
+                                        walk_awaiting: false,
+                                        demand: false,
+                                        status_seen: false,
+                                        echo_owed: false,
+                                        echo_landed: false,
+                                        tlb_owed: true,
+                                        tlb_landed: false,
+                                        fate_done: false,
+                                        fate_replay: false,
+                                        cluster_id: cand.cluster_id,
+                                        iq_local_id: cand.iq_local_id,
+                                        rob_idx: cand.uop.rob_idx,
+                                        wake_age: 0,
+                                        early_fired: false,
+                                        nack_fired: false,
+                                        wake_cancelled: false,
+                                        status_hit: false,
+                                        status_data_on_time: false,
+                                    };
+                                }
+                                self.acct_push_echo(
+                                    &mut acct.tlb_iss_q,
+                                    &mut acct.tlb_iss_len,
+                                    LrqEchoItem {
+                                        tid: cand.tid,
+                                        lrq_idx,
+                                    },
+                                );
+                                let _ = self.c_lu_paired_accepted.try_call(PairedAccepted {
+                                    lane: cand.lane,
+                                    tid: cand.tid,
+                                    lq_idx: cand.uop.lq_idx,
+                                    lrq_idx,
+                                });
+                            } else {
+                                // Neighbour ready dropped after key
+                                // reservation: free the key, no
+                                // paired obligation was created
+                                // beyond a prologue the direct
+                                // side refused is impossible by
+                                // the recheck; fall back legacy.
+                                acct.refused += 1;
+                                self.acct_push_enqueue(
+                                    &mut acct,
+                                    StagedEnqueue {
+                                        valid: true,
+                                        tid: cand.tid,
+                                        lrq_idx,
+                                        is_replay: false,
+                                        cause: 0,
+                                        block_ref: 0,
+                                        block_ref_is_strict: false,
+                                    },
+                                );
+                            }
+                        } else {
+                            acct.refused += 1;
+                            self.acct_push_enqueue(
+                                &mut acct,
+                                StagedEnqueue {
+                                    valid: true,
+                                    tid: cand.tid,
+                                    lrq_idx,
+                                    is_replay: false,
+                                    cause: 0,
+                                    block_ref: 0,
+                                    block_ref_is_strict: false,
+                                },
+                            );
+                        }
+                    } else {
+                        // Replay key allocated; fate enqueues
+                        // next cycle, after allocation commits.
+                        self.acct_push_enqueue(
+                            &mut acct,
+                            StagedEnqueue {
+                                valid: true,
+                                tid: gen_fate[gi].item.tid,
+                                lrq_idx,
+                                is_replay: true,
+                                cause: gen_fate[gi].cause,
+                                block_ref: gen_fate[gi].block_ref,
+                                block_ref_is_strict: gen_fate[gi].block_ref_is_strict,
+                            },
+                        );
+                    }
+                } else if gen_is_candidate[gi] {
+                    // LRQ full: refusal, legacy translate below.
+                    acct.refused += 1;
+                } else if acct.gen_len < 8 {
+                    acct.gen_q[acct.gen_len] = gen_fate[gi];
+                    acct.gen_len += 1;
+                }
+                gi += 1;
+            }
+        }
+        // Legacy translate for every lane not jointly issued:
+        // admit to the direct data TLB queue only with queue and
+        // tracker room, reserving room for accepted store
+        // reissues; the ack releases the lane from s0. Without
+        // room the lane holds and presents again next cycle. No
+        // request drops, and a jointly issued lane never also
+        // queues a legacy request.
+        let mut tl = 0usize;
+        while tl < LOAD_PORTS {
+            if has_translate[tl] && !paired_issued_lane[tl] {
+                let tr = translate_reqs[tl];
+                if self.dtlb_admit_ok(&dtlb_delta, tr, self.fb_psq_reissue_tlb.len()) {
+                    dtlb_delta.enq[dtlb_delta.enq_len] = tr;
+                    dtlb_delta.enq_len += 1;
+                    let _ = self.c_lu_tlb_ack.try_call(tl);
+                }
+            }
+            tl += 1;
         }
 
         // 3. Forward buffered external execute / snoop / response / commit / squash edges to children.
@@ -1832,10 +3084,13 @@ impl<
                 let tag = types::pure::encode_req_tag(
                     true,
                     false,
-                    (rt.vsq_id as usize) & 1usize.wrapping_shl(self.req_tag_idx_w as u32).wrapping_sub(1),
+                    (rt.vsq_id as usize)
+                        & 1usize
+                            .wrapping_shl(self.req_tag_idx_w as u32)
+                            .wrapping_sub(1),
                     self.req_tag_idx_w,
                 );
-                let _ = self.c_dtlb_req.try_call(DtlbTranslateReq {
+                let req = DtlbTranslateReq {
                     tag,
                     vaddr: rt.vaddr,
                     tid: rt.tid,
@@ -1843,7 +3098,16 @@ impl<
                     tlb_hint: rt.tlb_hint,
                     force_virt: rt.force_virt,
                     is_sq: true,
-                });
+                };
+                // Admission at the feedback callee reserved room,
+                // and load lanes reserved for this reissue, so
+                // this enqueue always has room.
+                assert!(
+                    self.dtlb_admit_ok(&dtlb_delta, req, 0),
+                    "accepted store reissue lost its reserved lane room"
+                );
+                dtlb_delta.enq[dtlb_delta.enq_len] = req;
+                dtlb_delta.enq_len += 1;
             }
         }
         for ri in self.fb_lrq_reissue.iter() {
@@ -1884,17 +3148,26 @@ impl<
             let _ = self.c_lrq_mdp.try_call(*wk);
         }
         for tr in self.fb_dtlb_res.iter() {
+            if dtlb_delta.res_len < DTLB_PORTS {
+                dtlb_delta.res[dtlb_delta.res_len] = (tr.is_sq, tr.tlb_hint);
+                dtlb_delta.res_len += 1;
+            }
             if !tr.is_sq {
                 let _ = self.c_lu_tlb_res.try_call(*tr);
-                if !tr.miss {
-                    let mut items = [LRQ_TLB_WAKE_ITEM_EMPTY; DTLB_PORTS];
-                    items[0] = LrqTlbWakeItem {
-                        valid: true,
-                        tlb_hint: tr.tlb_hint,
-                        walk_fault: tr.fault,
-                    };
-                    let _ = self.c_lrq_tlb_wake.try_call(LrqTlbWakeReq { len: 1, items });
-                }
+                // A direct-lane result is always final (no miss
+                // arm: a walk answers in the same result, fault
+                // included), so every load result wakes its LRQ
+                // entry. The wake rides the batched accounting
+                // queue drained below, never a second direct
+                // call: the LRQ wake input is single-set.
+                // A reissue pass names its LRQ entry with the
+                // hint bit set; the wake keys on the bare entry.
+                let wake_hint = if tr.tlb_hint & (1u32 << 12) != 0 {
+                    (tr.tlb_hint & 0xFFF) as usize
+                } else {
+                    tr.tlb_hint as usize
+                };
+                self.acct_push_wake(&mut acct, wake_hint, tr.fault);
             } else {
                 let _ = self.c_su_tlb_res.try_call(*tr);
                 let _ = self.c_psq_tlb_resp.try_call(PsqTlbRespIn {
@@ -1902,7 +3175,7 @@ impl<
                     line_paddr: tr.paddr,
                     memory_type: tr.memory_type,
                     fault: tr.fault.fault_valid,
-                    nack: tr.miss,
+                    nack: false,
                 });
             }
         }
@@ -2404,6 +3677,35 @@ impl<
             });
         }
         for dlr in self.pending_dc_load_resp.iter() {
+            // Independent-PA echo landed, exactly once against
+            // the outstanding issued key. The response echoes
+            // the generation-tagged reissue hint verbatim;
+            // accounting keys on the bare LRQ entry, while
+            // LoadUnit still receives the verbatim hint.
+            let dlr_lrq_idx = if dlr.cflow_hint & (1usize << 12) != 0 {
+                dlr.cflow_hint & 0xFFF
+            } else {
+                dlr.cflow_hint
+            };
+            let mut oi = 0usize;
+            let mut outstanding_tid = 0usize;
+            let mut was_outstanding = false;
+            while oi < acct.dc_outstanding_len {
+                if acct.dc_outstanding[oi].lrq_idx == dlr_lrq_idx {
+                    outstanding_tid = acct.dc_outstanding[oi].tid;
+                    was_outstanding = true;
+                    break;
+                }
+                oi += 1;
+            }
+            if was_outstanding {
+                self.acct_dc_landed(&mut acct, outstanding_tid, dlr_lrq_idx);
+                let idx = self.acct_find_txn(&acct, outstanding_tid, dlr_lrq_idx);
+                if idx < 16 && acct.txns[idx].echo_owed && !acct.txns[idx].echo_landed {
+                    acct.txns[idx].echo_landed = true;
+                    acct.echo_landed += 1;
+                }
+            }
             let _ = self.c_lu_dc_resp.try_call(*dlr);
         }
         for dsr in self.pending_dc_store_resp.iter() {
@@ -2452,8 +3754,6 @@ impl<
                 resp_frontier_pos: self.state_vsq_enq_shadow[cs.tid],
             });
         }
-
-
 
         // Forward buffered dispatch inserts to VLQ / VSQ / PSQ / StoreSet / MergeBuffer / VectorLSQ.
         if !self.pending_ins_load.is_empty() {
@@ -2740,6 +4040,175 @@ impl<
             mb_free: self.c_mb_free.call(()),
         });
 
+        // Emit batched LRQ echo/write-addr/wake/enqueue calls.
+        // Each LRQ input is single-set per cycle; excess queued
+        // events carry in order to later cycles, and a landed
+        // event never overtakes its issued event.
+        if enqueue_send_len > 0 {
+            let mut items = [LRQ_ENQUEUE_ITEM_EMPTY; LOAD_PORTS];
+            let mut i = 0usize;
+            while i < enqueue_send_len {
+                items[i] = LrqEnqueueItem {
+                    valid: true,
+                    tid: enqueue_send[i].tid,
+                    lrq_idx: enqueue_send[i].lrq_idx,
+                    is_replay: enqueue_send[i].is_replay,
+                    cause: enqueue_send[i].cause,
+                    block_ref: enqueue_send[i].block_ref,
+                    block_ref_is_strict: enqueue_send[i].block_ref_is_strict,
+                };
+                i += 1;
+            }
+            let _ = self.c_lrq_enq.try_call(LrqEnqueueReq {
+                len: enqueue_send_len,
+                items,
+            });
+        }
+        if tlb_iss_send_len > 0 {
+            let _ = self.c_lrq_tlb_echo_issued.try_call(LrqEchoBatch {
+                len: tlb_iss_send_len,
+                items: tlb_iss_send,
+            });
+        }
+        // dcache echo issued, then landed (blocked keys carry).
+        {
+            let mut items = [LRQ_ECHO_ITEM_EMPTY; LOAD_PORTS];
+            let mut n = 0usize;
+            while n < LOAD_PORTS && acct.dc_iss_len > 0 {
+                items[n] = acct.dc_iss_q[0];
+                n += 1;
+                let mut j = 0usize;
+                while j + 1 < acct.dc_iss_len {
+                    acct.dc_iss_q[j] = acct.dc_iss_q[j + 1];
+                    j += 1;
+                }
+                acct.dc_iss_len -= 1;
+            }
+            if n > 0 {
+                let _ = self
+                    .c_lrq_dc_echo_issued
+                    .try_call(LrqEchoBatch { len: n, items });
+            }
+            let mut items = [LRQ_ECHO_ITEM_EMPTY; LOAD_PORTS];
+            let mut n = 0usize;
+            let mut kept = [LRQ_ECHO_ITEM_EMPTY; 16];
+            let mut kept_len = 0usize;
+            let mut i = 0usize;
+            while i < acct.dc_land_len {
+                let it = acct.dc_land_q[i];
+                let mut blocked = false;
+                let mut j = 0usize;
+                while j < acct.dc_iss_len {
+                    if acct.dc_iss_q[j].lrq_idx == it.lrq_idx {
+                        blocked = true;
+                    }
+                    j += 1;
+                }
+                if !blocked && n < LOAD_PORTS {
+                    items[n] = it;
+                    n += 1;
+                } else if kept_len < 16 {
+                    kept[kept_len] = it;
+                    kept_len += 1;
+                }
+                i += 1;
+            }
+            acct.dc_land_q = kept;
+            acct.dc_land_len = kept_len;
+            if n > 0 {
+                let _ = self
+                    .c_lrq_dc_echo_landed
+                    .try_call(LrqEchoBatch { len: n, items });
+            }
+        }
+        // tlb echo landed (batch width DTLB_PORTS).
+        {
+            let mut items = [LRQ_ECHO_ITEM_EMPTY; DTLB_PORTS];
+            let mut n = 0usize;
+            let mut kept = [LRQ_ECHO_ITEM_EMPTY; 16];
+            let mut kept_len = 0usize;
+            let mut i = 0usize;
+            while i < acct.tlb_land_len {
+                let it = acct.tlb_land_q[i];
+                let mut blocked = false;
+                let mut j = 0usize;
+                while j < acct.tlb_iss_len {
+                    if acct.tlb_iss_q[j].lrq_idx == it.lrq_idx {
+                        blocked = true;
+                    }
+                    j += 1;
+                }
+                if !blocked && n < DTLB_PORTS {
+                    items[n] = it;
+                    n += 1;
+                } else if kept_len < 16 {
+                    kept[kept_len] = it;
+                    kept_len += 1;
+                }
+                i += 1;
+            }
+            acct.tlb_land_q = kept;
+            acct.tlb_land_len = kept_len;
+            if n > 0 {
+                let _ = self
+                    .c_lrq_tlb_echo_landed
+                    .try_call(LrqEchoBatch { len: n, items });
+            }
+        }
+        if acct.waddr_len > 0 {
+            let mut items = [LRQ_WRITE_ADDR_ITEM_EMPTY; LOAD_PORTS];
+            let mut n = 0usize;
+            while n < LOAD_PORTS && acct.waddr_len > 0 {
+                items[n] = acct.waddr_q[0];
+                n += 1;
+                let mut j = 0usize;
+                while j + 1 < acct.waddr_len {
+                    acct.waddr_q[j] = acct.waddr_q[j + 1];
+                    j += 1;
+                }
+                acct.waddr_len -= 1;
+            }
+            let _ = self
+                .c_lrq_write_addr
+                .try_call(LrqWriteAddrReq { len: n, items });
+        }
+        if acct.wake_len > 0 {
+            let mut items = [LRQ_TLB_WAKE_ITEM_EMPTY; DTLB_PORTS];
+            let mut n = 0usize;
+            while n < DTLB_PORTS && acct.wake_len > 0 {
+                items[n] = acct.wake_q[0];
+                n += 1;
+                let mut j = 0usize;
+                while j + 1 < acct.wake_len {
+                    acct.wake_q[j] = acct.wake_q[j + 1];
+                    j += 1;
+                }
+                acct.wake_len -= 1;
+            }
+            let _ = self
+                .c_lrq_tlb_wake
+                .try_call(LrqTlbWakeReq { len: n, items });
+        }
+
+        // Close keys whose last obligation has landed.
+        let mut ci = 0usize;
+        while ci < 16 {
+            let txn = acct.txns[ci];
+            if txn.valid
+                && txn.status_seen
+                && txn.fate_done
+                && (!txn.echo_owed || txn.echo_landed)
+                && (!txn.tlb_owed || txn.tlb_landed)
+                && !txn.direct_awaiting_fast
+                && !txn.walk_awaiting
+            {
+                acct.txns[ci] = PAIRED_TXN_EMPTY;
+            }
+            ci += 1;
+        }
+        self.paired_acct_next.set(acct);
+        self.next_dtlb_delta.set(dtlb_delta);
+
         // Silence unused helper callers reserved for full core wiring.
         let _ = (
             self.c_vlq_rec.rdy(),
@@ -2752,7 +4221,6 @@ impl<
             self.c_psq_wdata.rdy(),
             self.c_mb_free.rdy(),
             self.c_vlsq_sdd.rdy(),
-            self.c_dtlb_walk_done.rdy(),
             self.c_lu_redir.rdy(),
             self.c_su_amo.rdy(),
             LRQ_ENQUEUE_ITEM_EMPTY,
@@ -2785,6 +4253,72 @@ impl<
             self.state_free_credits_shadow = PSQ_SZ + ORB_SZ;
             self.state_mb_free_shadow = 8;
             self.boot = false;
+        }
+
+        // Direct data TLB queue and tracker movement.
+        if let Some(d) = self.next_dtlb_delta.try_consume() {
+            let mut sent = d.sent;
+            if sent > self.dtlb_q_count {
+                sent = self.dtlb_q_count;
+            }
+            self.dtlb_q_head = (self.dtlb_q_head + sent) % DTLB_QUEUE_DEPTH;
+            self.dtlb_q_count -= sent;
+            // Free answered keys first: a same-cycle reuse of a
+            // key must not be freed by the older result.
+            let mut r = 0;
+            while r < d.res_len {
+                let (is_sq, hint) = d.res[r];
+                let mut i = 0;
+                while i < DTLB_TRACKER_DEPTH {
+                    let te = self.dtlb_tracker[i];
+                    if te.valid && te.is_sq == is_sq && te.tlb_hint == hint {
+                        self.dtlb_tracker[i] = DTLB_TRACKER_EMPTY;
+                        self.dtlb_tracker_count -= 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                r += 1;
+            }
+            let mut e = 0;
+            while e < d.enq_len {
+                let req = d.enq[e];
+                assert!(
+                    self.dtlb_q_count < DTLB_QUEUE_DEPTH,
+                    "direct lane queue overflow past admission"
+                );
+                let tail = (self.dtlb_q_head + self.dtlb_q_count) % DTLB_QUEUE_DEPTH;
+                self.dtlb_q[tail] = req;
+                self.dtlb_q_count += 1;
+                // Tracker: reuse a duplicate key slot, else allocate.
+                let mut slot = DTLB_TRACKER_DEPTH;
+                let mut i = 0;
+                while i < DTLB_TRACKER_DEPTH {
+                    let te = self.dtlb_tracker[i];
+                    if te.valid && te.is_sq == req.is_sq && te.tlb_hint == req.tlb_hint {
+                        slot = i;
+                        break;
+                    }
+                    if !te.valid && slot == DTLB_TRACKER_DEPTH {
+                        slot = i;
+                    }
+                    i += 1;
+                }
+                assert!(
+                    slot < DTLB_TRACKER_DEPTH,
+                    "direct lane tracker overflow past admission"
+                );
+                if !self.dtlb_tracker[slot].valid {
+                    self.dtlb_tracker_count += 1;
+                }
+                self.dtlb_tracker[slot] = DtlbTrackerEntry {
+                    valid: true,
+                    is_sq: req.is_sq,
+                    tlb_hint: req.tlb_hint,
+                    tid: req.tid,
+                };
+                e += 1;
+            }
         }
 
         // Clear 1-cycle recovery state (Parent §4.2: marks land in 1 pass, recovering clears next cycle).
@@ -2841,6 +4375,9 @@ impl<
 
         // Process squash: mark recovery, drop NSQ suffix (order 7b), clear pending table (order 7c).
         if let Some(sq) = self.pending_squash.try_consume() {
+            if self.tlbi_pending[sq.tid] {
+                self.tlbi_squash_seen[sq.tid] = true;
+            }
             self.state_recovery[sq.tid] = true;
             self.state_fs_idx_shadow[sq.tid] = MB_FS_IDX_NONE;
             self.state_fs_rob_shadow[sq.tid] = 0;
@@ -3021,7 +4558,10 @@ impl<
             let mut k = 0usize;
             while k < fr.len {
                 let it = fr.items[k];
-                let slot = it.tid.wrapping_mul(vsq_pt).wrapping_add((it.pos as usize).wrapping_rem(vsq_pt));
+                let slot = it
+                    .tid
+                    .wrapping_mul(vsq_pt)
+                    .wrapping_add((it.pos as usize).wrapping_rem(vsq_pt));
                 if slot < VSQ_SZ
                     && self.state_nsq[slot].valid
                     && self.state_nsq[slot].tid == it.tid
@@ -3055,7 +4595,10 @@ impl<
         for il in self.pending_ins_load.drain() {
             let pos = self.state_vlq_enq_shadow[il.tid];
             let lq_idx = types::pure::age_key(pos, self.lq_id_w);
-            let slot = il.tid.wrapping_mul(vlq_pt).wrapping_add((pos as usize).wrapping_rem(vlq_pt));
+            let slot = il
+                .tid
+                .wrapping_mul(vlq_pt)
+                .wrapping_add((pos as usize).wrapping_rem(vlq_pt));
             let mb_idx = if ins_i < ins_meta.len {
                 ins_meta.mb_index[ins_i]
             } else {
@@ -3230,15 +4773,65 @@ impl<
         for _ in self.pending_non_spec.drain() {}
         for _ in self.pending_fs_free.drain() {}
         for tid in self.pending_tlbi.drain() {
+            // Notice only: sync never asserts here. It asserts
+            // below when the squash has been seen and the queue
+            // holds no entry for the thread (MMU spec 4.14).
             self.tlbi_pending[tid] = true;
-            self.tlbi_sync_comp_out[tid] = true;
+            self.tlbi_sync_comp_out[tid] = false;
+            self.tlbi_squash_seen[tid] = false;
+        }
+        {
+            let mut t = 0;
+            while t < NT {
+                if self.tlbi_pending[t] && self.tlbi_squash_seen[t] {
+                    let mut any_entry = false;
+                    let mut i = 0;
+                    while i < VLQ_SZ {
+                        if self.state_pending_lq[i].valid
+                            && self.state_pending_lq[i].tid == t
+                        {
+                            any_entry = true;
+                        }
+                        i += 1;
+                    }
+                    let mut i = 0;
+                    while i < VSQ_SZ {
+                        if self.state_nsq[i].valid && self.state_nsq[i].tid == t {
+                            any_entry = true;
+                        }
+                        i += 1;
+                    }
+                    if !any_entry {
+                        self.tlbi_pending[t] = false;
+                        self.tlbi_sync_comp_out[t] = true;
+                    }
+                }
+                t += 1;
+            }
         }
         for _ in self.pending_dc_load_resp.drain() {}
         for _ in self.pending_dc_store_resp.drain() {}
+        self.paired_status_q_len = 0;
+        for st in self.pending_paired_status.drain() {
+            if self.paired_status_q_len < 8 {
+                self.paired_status_q[self.paired_status_q_len] = st;
+                self.paired_status_q_len += 1;
+            }
+        }
+        self.paired_resp_q_len = 0;
+        for resp in self.pending_paired_resp.drain() {
+            if self.paired_resp_q_len < 8 {
+                self.paired_resp_q[self.paired_resp_q_len] = resp;
+                self.paired_resp_q_len += 1;
+            }
+        }
+        for _ in self.pending_direct_resp.drain() {}
     }
 }
 
-/// Complete 13-component LSQv2 subsystem composition handle.
+/// Complete LSQv2 subsystem composition handle. The parent owns
+/// the direct data TLB lanes; no translation block stands
+/// between the queue and the MMU.
 pub struct LsqV2Subsystem<
     const VLQ_SZ: usize = 24,
     const VSQ_SZ: usize = 32,
@@ -3261,9 +4854,11 @@ pub struct LsqV2Subsystem<
     pub psq: CompHandle<PhysicalStoreQueueCL<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>>,
     pub merge_buffer: CompHandle<MergeBufferCL<MB_SZ, VLQ_SZ, NT>>,
     pub vector_lsq: CompHandle<VectorLsqCL<TRACK_CAP, NT>>,
-    pub dtlb_probe: CompHandle<DtlbProbeV2CL<NT>>,
     pub load_unit: CompHandle<LoadUnitCL<NT>>,
     pub store_unit: CompHandle<StoreUnitCL<NT>>,
+    /// Never-ready paired-neighbour sink bound at build; the
+    /// composed neighbours rebind Parent's paired ext callers.
+    pub paired_neighbour_sink: CompHandle<PairedNeighbourSinkCL>,
 }
 
 /// Minimal parity tier (`MinimalLsqV2Config`, Block §2.4).
@@ -3284,10 +4879,9 @@ impl<
         const MB_SZ: usize,
         const TRACK_CAP: usize,
         const NT: usize,
-    >
-    LsqV2Subsystem<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, LRQ_SZ, RAR_SZ, RAW_SZ, MB_SZ, TRACK_CAP, NT>
+    > LsqV2Subsystem<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, LRQ_SZ, RAR_SZ, RAW_SZ, MB_SZ, TRACK_CAP, NT>
 {
-    pub fn build(sim: &mut Sim, prefix: &str, rob_id_w: u32, pma_table: PmaTable) -> Self {
+    pub fn build(sim: &mut Sim, prefix: &str, rob_id_w: u32) -> Self {
         let vlq_pt = VLQ_SZ / NT;
         let vsq_pt = VSQ_SZ / NT;
         let lq_id_w = (crate::cl::lsq_v2::config::ceil_log2(vlq_pt) + 2) as u32;
@@ -3295,8 +4889,13 @@ impl<
         let max_pt = if vlq_pt > vsq_pt { vlq_pt } else { vsq_pt };
         let req_tag_idx_w = crate::cl::lsq_v2::config::ceil_log2(max_pt);
 
-        type ParT<const VLQ: usize, const VSQ: usize, const PSQ: usize, const ORB: usize, const N: usize> =
-            LsqV2ParentCL<VLQ, VSQ, PSQ, ORB, N>;
+        type ParT<
+            const VLQ: usize,
+            const VSQ: usize,
+            const PSQ: usize,
+            const ORB: usize,
+            const N: usize,
+        > = LsqV2ParentCL<VLQ, VSQ, PSQ, ORB, N>;
 
         let parent = sim.add_named(
             &format!("{prefix}.parent"),
@@ -3307,8 +4906,14 @@ impl<
                 req_tag_idx_w,
             ),
         );
-        let vlq = sim.add_named(&format!("{prefix}.vlq"), VirtualLoadQueueCL::<VLQ_SZ, NT>::construct());
-        let vsq = sim.add_named(&format!("{prefix}.vsq"), VirtualStoreQueueCL::<VSQ_SZ, NT>::construct());
+        let vlq = sim.add_named(
+            &format!("{prefix}.vlq"),
+            VirtualLoadQueueCL::<VLQ_SZ, NT>::construct(),
+        );
+        let vsq = sim.add_named(
+            &format!("{prefix}.vsq"),
+            VirtualStoreQueueCL::<VSQ_SZ, NT>::construct(),
+        );
         let store_set = sim.add_named(
             &format!("{prefix}.store_set"),
             StoreSetV2CL::<VSQ_SZ, NT>::construct_default(),
@@ -3337,10 +4942,6 @@ impl<
             &format!("{prefix}.vector_lsq"),
             VectorLsqCL::<TRACK_CAP, NT>::construct(rob_id_w),
         );
-        let dtlb_probe = sim.add_named(
-            &format!("{prefix}.dtlb_probe"),
-            DtlbProbeV2CL::<NT>::construct(pma_table),
-        );
         let load_unit = sim.add_named(
             &format!("{prefix}.load_unit"),
             LoadUnitCL::<NT>::construct(rob_id_w),
@@ -3349,171 +4950,637 @@ impl<
             &format!("{prefix}.store_unit"),
             StoreUnitCL::<NT>::construct_default(rob_id_w),
         );
+        let paired_neighbour_sink = sim.add_named(
+            &format!("{prefix}.paired_neighbour_sink"),
+            PairedNeighbourSinkCL::construct(),
+        );
 
         // Bind Parent -> Child callers.
         {
             let mut p = parent.borrow_mut();
-            bind(&mut p.c_vlq_enq, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::enq_alloc_ref());
-            bind(&mut p.c_vlq_mark, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::mark_committed_ref());
-            bind(&mut p.c_vlq_cancel, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::cancel_after_ref());
-            bind(&mut p.c_vlq_retire, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::pop_by_retire_pos_ref());
-            bind(&mut p.c_vlq_fe, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::deliver_lq_free_edge_ref());
-            bind(&mut p.c_vlq_dst_init, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::dst_initialised_set_ref());
-            bind(&mut p.c_vlq_amo, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::release_amo_hold_ref());
-            bind(&mut p.c_vlq_rec, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::set_recovering_ref());
-            bind(&mut p.c_vlq_free, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::free_count_ref());
-            bind(&mut p.c_vlq_ld_wb, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::ld_wb_ptr_ref());
+            bind(
+                &mut p.c_vlq_enq,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::enq_alloc_ref(),
+            );
+            bind(
+                &mut p.c_vlq_mark,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::mark_committed_ref(),
+            );
+            bind(
+                &mut p.c_vlq_cancel,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::cancel_after_ref(),
+            );
+            bind(
+                &mut p.c_vlq_retire,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::pop_by_retire_pos_ref(),
+            );
+            bind(
+                &mut p.c_vlq_fe,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::deliver_lq_free_edge_ref(),
+            );
+            bind(
+                &mut p.c_vlq_dst_init,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::dst_initialised_set_ref(),
+            );
+            bind(
+                &mut p.c_vlq_rec,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::set_recovering_ref(),
+            );
+            bind(
+                &mut p.c_vlq_free,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::free_count_ref(),
+            );
 
-            bind(&mut p.c_vsq_enq, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::enq_alloc_ref());
-            bind(&mut p.c_vsq_retire, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::retire_walk_ref());
-            bind(&mut p.c_vsq_cancel, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::cancel_after_ref());
-            bind(&mut p.c_vsq_exec, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_executed_ref());
-            bind(&mut p.c_vsq_drained, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::uop_drained_ref());
-            bind(&mut p.c_vsq_free, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::vsq_free_ref());
-            bind(&mut p.c_vsq_barrier_proc, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_barrier_processed_ref());
-            bind(&mut p.c_vsq_sc_pend_set, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_sc_verdict_pending_ref());
-            bind(&mut p.c_vsq_sc_pend_clr, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::clear_sc_verdict_pending_ref());
-            bind(&mut p.c_vsq_find_rob, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::find_by_rob_ref());
-            bind(&mut p.c_vsq_sc_pend, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::oldest_sc_pending_ref());
+            bind(
+                &mut p.c_vsq_enq,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::enq_alloc_ref(),
+            );
+            bind(
+                &mut p.c_vsq_retire,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::retire_walk_ref(),
+            );
+            bind(
+                &mut p.c_vsq_cancel,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::cancel_after_ref(),
+            );
+            bind(
+                &mut p.c_vsq_exec,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::set_executed_ref(),
+            );
+            bind(
+                &mut p.c_vsq_drained,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::uop_drained_ref(),
+            );
+            bind(
+                &mut p.c_vsq_free,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::vsq_free_ref(),
+            );
 
-            bind(&mut p.c_ss_check, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::check_inst_ref());
-            bind(&mut p.c_ss_alloc, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::alloc_store_ref());
-            bind(&mut p.c_ss_viol, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::violation_ref());
-            bind(&mut p.c_ss_squash, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::squash_ref());
-            bind(&mut p.c_ss_free, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::free_store_ref());
-            bind(&mut p.c_ss_addr_ready, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::mark_store_addr_ready_ref());
+            bind(
+                &mut p.c_ss_check,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::check_inst_ref(),
+            );
+            bind(
+                &mut p.c_ss_alloc,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::alloc_store_ref(),
+            );
+            bind(
+                &mut p.c_ss_viol,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::violation_ref(),
+            );
+            bind(
+                &mut p.c_ss_squash,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::squash_ref(),
+            );
+            bind(
+                &mut p.c_ss_free,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::free_store_ref(),
+            );
 
-            bind(&mut p.c_rar_alloc, &rar, LoadQueueRarCL::<RAR_SZ, NT>::alloc_and_query_ref());
-            bind(&mut p.c_rar_resp, &rar, LoadQueueRarCL::<RAR_SZ, NT>::read_resp_ref());
-            bind(&mut p.c_rar_release, &rar, LoadQueueRarCL::<RAR_SZ, NT>::release_ref());
-            bind(&mut p.c_rar_squash, &rar, LoadQueueRarCL::<RAR_SZ, NT>::squash_cancel_ref());
-            bind(&mut p.c_rar_frontier, &rar, LoadQueueRarCL::<RAR_SZ, NT>::update_frontier_ref());
-            bind(&mut p.c_rar_revoke, &rar, LoadQueueRarCL::<RAR_SZ, NT>::revoke_ref());
-            bind(&mut p.c_raw_reg, &raw, LoadQueueRawCL::<RAW_SZ, NT>::register_ref());
-            bind(&mut p.c_raw_resp, &raw, LoadQueueRawCL::<RAW_SZ, NT>::read_resp_ref());
-            bind(&mut p.c_raw_wb, &raw, LoadQueueRawCL::<RAW_SZ, NT>::store_addr_writeback_ref());
-            bind(&mut p.c_raw_squash, &raw, LoadQueueRawCL::<RAW_SZ, NT>::squash_cancel_ref());
-            bind(&mut p.c_raw_frontier, &raw, LoadQueueRawCL::<RAW_SZ, NT>::update_frontier_ref());
-            bind(&mut p.c_raw_revoke, &raw, LoadQueueRawCL::<RAW_SZ, NT>::revoke_ref());
+            bind(
+                &mut p.c_rar_release,
+                &rar,
+                LoadQueueRarCL::<RAR_SZ, NT>::release_ref(),
+            );
+            bind(
+                &mut p.c_rar_squash,
+                &rar,
+                LoadQueueRarCL::<RAR_SZ, NT>::squash_cancel_ref(),
+            );
+            bind(
+                &mut p.c_raw_wb,
+                &raw,
+                LoadQueueRawCL::<RAW_SZ, NT>::store_addr_writeback_ref(),
+            );
+            bind(
+                &mut p.c_raw_squash,
+                &raw,
+                LoadQueueRawCL::<RAW_SZ, NT>::squash_cancel_ref(),
+            );
 
-            bind(&mut p.c_lrq_gen_alloc, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::generation_alloc_ref());
-            bind(&mut p.c_lrq_enq, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::enqueue_ref());
+            bind(
+                &mut p.c_lrq_enq,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::enqueue_ref(),
+            );
+            bind(
+                &mut p.c_lrq_squash,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::squash_cancel_ref(),
+            );
+            bind(
+                &mut p.c_lrq_mdp,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::mdp_wakeup_ref(),
+            );
+            bind(
+                &mut p.c_lrq_tlb_wake,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_wake_pulse_ref(),
+            );
+            bind(
+                &mut p.c_lrq_cmt,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::mark_committed_retire_ref(),
+            );
+            bind(
+                &mut p.c_lrq_gen_alloc,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::generation_alloc_ref(),
+            );
+            bind(
+                &mut p.c_lrq_write_addr,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::write_resolved_addr_ref(),
+            );
+            bind(
+                &mut p.c_lrq_dc_echo_issued,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::dcache_echo_issued_ref(),
+            );
+            bind(
+                &mut p.c_lrq_dc_echo_landed,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::dcache_echo_landed_ref(),
+            );
+            bind(
+                &mut p.c_lrq_tlb_echo_issued,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_echo_issued_ref(),
+            );
+            bind(
+                &mut p.c_lrq_tlb_echo_landed,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_echo_landed_ref(),
+            );
+
+            bind(
+                &mut p.c_psq_resv,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::reserve_credits_ref(),
+            );
+            bind(
+                &mut p.c_psq_waddr,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_addr_ref(),
+            );
+            bind(
+                &mut p.c_psq_wdata,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_data_ref(),
+            );
+            bind(
+                &mut p.c_psq_can_wb,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::set_can_wb_ref(),
+            );
+            bind(
+                &mut p.c_psq_redirect,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::redirect_clean_ref(),
+            );
+            bind(
+                &mut p.c_psq_cancel_ret,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::cancel_return_ref(),
+            );
+            bind(
+                &mut p.c_psq_dc_resp,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::dcache_store_resp_ref(),
+            );
+            bind(
+                &mut p.c_psq_tlb_resp,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::tlb_resp_ref(),
+            );
+            bind(
+                &mut p.c_psq_settle,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::settle_pulses_ref(),
+            );
+            bind(
+                &mut p.c_psq_zero_part,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::zero_participation_release_ref(
+                ),
+            );
+            bind(
+                &mut p.c_psq_is_sta_done,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::is_sta_done_ref(),
+            );
+            bind(
+                &mut p.c_psq_free_credits,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::free_credits_read_ref(),
+            );
+
+            bind(
+                &mut p.c_mb_alloc,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::alloc_slot_ref(),
+            );
+            bind(
+                &mut p.c_mb_ctx,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::vec_exec_context_ref(),
+            );
+            bind(
+                &mut p.c_mb_beat,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_beat_ref(),
+            );
+            bind(
+                &mut p.c_mb_fault,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_fault_ref(),
+            );
+            bind(
+                &mut p.c_mb_squash,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::squash_ref(),
+            );
+            bind(
+                &mut p.c_mb_fs_free,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::fault_state_free_ref(),
+            );
+            bind(
+                &mut p.c_mb_free,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::mb_free_count_ref(),
+            );
+
+            bind(
+                &mut p.c_vlsq_acc,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::accept_vec_uop_ref(),
+            );
+            bind(
+                &mut p.c_vlsq_fl,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::free_load_on_exec_ref(),
+            );
+            bind(
+                &mut p.c_vlsq_sdd,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::set_store_delivery_done_ref(),
+            );
+            bind(
+                &mut p.c_vlsq_squash,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::squash_ref(),
+            );
+
+            bind(
+                &mut p.c_lu_exec,
+                &load_unit,
+                LoadUnitCL::<NT>::execute_load_ref(),
+            );
+            bind(
+                &mut p.c_lu_exec_vec,
+                &load_unit,
+                LoadUnitCL::<NT>::execute_vec_load_ref(),
+            );
+            bind(
+                &mut p.c_lu_reissue,
+                &load_unit,
+                LoadUnitCL::<NT>::lrq_reissue_ref(),
+            );
+            bind(
+                &mut p.c_lu_tlb_res,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_tlb_result_ref(),
+            );
+            bind(
+                &mut p.c_lu_tlb_ack,
+                &load_unit,
+                LoadUnitCL::<NT>::ack_s0_translate_ref(),
+            );
+            bind(
+                &mut p.c_lu_dc_resp,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_dcache_resp_ref(),
+            );
+            bind(
+                &mut p.c_lu_redir,
+                &load_unit,
+                LoadUnitCL::<NT>::set_redirect_filter_ref(),
+            );
+            bind(
+                &mut p.c_lu_kill,
+                &load_unit,
+                LoadUnitCL::<NT>::kill_cflow_ref(),
+            );
+            bind(
+                &mut p.c_lu_s3_out,
+                &load_unit,
+                LoadUnitCL::<NT>::read_s3_out_ref(),
+            );
+            bind(
+                &mut p.c_lu_pa_out,
+                &load_unit,
+                LoadUnitCL::<NT>::read_pa_req_out_ref(),
+            );
+            bind(
+                &mut p.c_lu_s0_tlb,
+                &load_unit,
+                LoadUnitCL::<NT>::peek_s0_translate_req_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_candidate,
+                &load_unit,
+                LoadUnitCL::<NT>::peek_s0_paired_candidate_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_accepted,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_paired_accepted_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_status,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_paired_status_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_resp,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_paired_resp_ref(),
+            );
+            bind(
+                &mut p.c_lu_direct_outcome,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_direct_dtlb_outcome_ref(),
+            );
+            bind(
+                &mut p.c_lu_fwd_query,
+                &load_unit,
+                LoadUnitCL::<NT>::peek_s2_fwd_query_ref(),
+            );
+            bind(
+                &mut p.c_lu_fwd_issued,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_fwd_query_issued_ref(),
+            );
+            bind(
+                &mut p.c_lu_fwd_resp,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_fwd_resp_ref(),
+            );
+            bind(
+                &mut p.c_psq_fwd_query,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::forward_query_ref(),
+            );
+            bind(
+                &mut p.c_psq_fwd_resp,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::read_forward_resp_ref(),
+            );
+            bind(
+                &mut p.ext_wakeup,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_wakeup_ref(),
+            );
+            bind(
+                &mut p.ext_kill_rc,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_kill_rc_ref(),
+            );
+            bind(
+                &mut p.ext_store_replay,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_store_replay_ref(),
+            );
+            bind(
+                &mut p.ext_paired_prologue,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_prologue_ref(),
+            );
+            bind(
+                &mut p.ext_paired_continuation,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_continuation_ref(),
+            );
+            bind(
+                &mut p.ext_direct_dtlb_req,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_direct_req_ref(),
+            );
+
+            bind(
+                &mut p.c_su_sta,
+                &store_unit,
+                StoreUnitCL::<NT>::execute_store_addr_ref(),
+            );
+            bind(
+                &mut p.c_su_sta_vec,
+                &store_unit,
+                StoreUnitCL::<NT>::execute_vec_store_ref(),
+            );
+            bind(
+                &mut p.c_su_std,
+                &store_unit,
+                StoreUnitCL::<NT>::execute_store_data_ref(),
+            );
+            bind(
+                &mut p.c_su_set_rsv,
+                &store_unit,
+                StoreUnitCL::<NT>::set_reservation_ref(),
+            );
+            bind(
+                &mut p.c_su_snoop,
+                &store_unit,
+                StoreUnitCL::<NT>::snoop_inv_ref(),
+            );
+            bind(
+                &mut p.c_su_sta_s1,
+                &store_unit,
+                StoreUnitCL::<NT>::read_sta_s1_ref(),
+            );
+            bind(
+                &mut p.c_su_zero_part,
+                &store_unit,
+                StoreUnitCL::<NT>::read_zero_part_ref(),
+            );
+            bind(
+                &mut p.c_su_vstd,
+                &store_unit,
+                StoreUnitCL::<NT>::read_vstd_for_uop_ref(),
+            );
+            bind(
+                &mut p.c_su_amo,
+                &store_unit,
+                StoreUnitCL::<NT>::amo_old_value_ref(),
+            );
+            bind(
+                &mut p.c_su_squash,
+                &store_unit,
+                StoreUnitCL::<NT>::squash_ref(),
+            );
             bind(&mut p.c_lrq_status, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::update_status_ref());
-            bind(&mut p.c_lrq_squash, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::squash_cancel_ref());
-            bind(&mut p.c_lrq_mdp, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::mdp_wakeup_ref());
-            bind(&mut p.c_lrq_tlb_wake, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_wake_pulse_ref());
-            bind(&mut p.c_lrq_cmt, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::mark_committed_retire_ref());
-
-            bind(&mut p.c_psq_resv, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::reserve_credits_ref());
-            bind(&mut p.c_psq_waddr, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_addr_ref());
-            bind(&mut p.c_psq_wdata, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_data_ref());
-            bind(&mut p.c_psq_can_wb, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::set_can_wb_ref());
-            bind(&mut p.c_psq_redirect, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::redirect_clean_ref());
-            bind(&mut p.c_psq_cancel_ret, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::cancel_return_ref());
-            bind(&mut p.c_psq_dc_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::dcache_store_resp_ref());
-            bind(&mut p.c_psq_tlb_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::tlb_resp_ref());
-            bind(&mut p.c_psq_settle, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::settle_pulses_ref());
-            bind(&mut p.c_psq_zero_part, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::zero_participation_release_ref());
-            bind(&mut p.c_psq_is_sta_done, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::is_sta_done_ref());
-            bind(&mut p.c_psq_free_credits, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::free_credits_read_ref());
-            bind(&mut p.c_psq_frontiers, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::frontiers_read_ref());
-            bind(&mut p.c_psq_drain_pa, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::peek_drain_pa_ref());
-            bind(&mut p.c_psq_alloc_txn, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::alloc_tlb_txn_ref());
-            bind(&mut p.c_psq_fwd, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::forward_query_ref());
-            bind(&mut p.c_psq_fwd_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::read_forward_resp_ref());
-            bind(&mut p.c_psq_uop_info, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::read_uop_entry_info_ref());
-            bind(&mut p.c_psq_replay_search, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::replay_search_ref());
-
-            bind(&mut p.c_mb_alloc, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::alloc_slot_ref());
-            bind(&mut p.c_mb_ctx, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::vec_exec_context_ref());
-            bind(&mut p.c_mb_beat, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_beat_ref());
-            bind(&mut p.c_mb_fault, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_fault_ref());
-            bind(&mut p.c_mb_squash, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::squash_ref());
-            bind(&mut p.c_mb_fs_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::fault_state_free_ref());
-            bind(&mut p.c_mb_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::mb_free_count_ref());
-
-            bind(&mut p.c_vlsq_acc, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::accept_vec_uop_ref());
-            bind(&mut p.c_vlsq_fl, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::free_load_on_exec_ref());
-            bind(&mut p.c_vlsq_sdd, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::set_store_delivery_done_ref());
-            bind(&mut p.c_vlsq_squash, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::squash_ref());
-
-            bind(&mut p.c_dtlb_req, &dtlb_probe, DtlbProbeV2CL::<NT>::translate_req_ref());
-            bind(&mut p.c_dtlb_walk_done, &dtlb_probe, DtlbProbeV2CL::<NT>::tlb_walk_done_ref());
-
-            bind(&mut p.c_lu_exec, &load_unit, LoadUnitCL::<NT>::execute_load_ref());
-            bind(&mut p.c_lu_exec_vec, &load_unit, LoadUnitCL::<NT>::execute_vec_load_ref());
-            bind(&mut p.c_lu_reissue, &load_unit, LoadUnitCL::<NT>::lrq_reissue_ref());
-            bind(&mut p.c_lu_tlb_res, &load_unit, LoadUnitCL::<NT>::deliver_tlb_result_ref());
-            bind(&mut p.c_lu_dc_resp, &load_unit, LoadUnitCL::<NT>::deliver_dcache_resp_ref());
-            bind(&mut p.c_lu_redir, &load_unit, LoadUnitCL::<NT>::set_redirect_filter_ref());
-            bind(&mut p.c_lu_kill, &load_unit, LoadUnitCL::<NT>::kill_cflow_ref());
-            bind(&mut p.c_lu_s3_out, &load_unit, LoadUnitCL::<NT>::read_s3_out_ref());
-            bind(&mut p.c_lu_pa_out, &load_unit, LoadUnitCL::<NT>::read_pa_req_out_ref());
-            bind(&mut p.c_lu_s0_tlb, &load_unit, LoadUnitCL::<NT>::peek_s0_translate_req_ref());
-            bind(&mut p.c_lu_s2_fwd, &load_unit, LoadUnitCL::<NT>::peek_s2_fwd_query_ref());
-            bind(&mut p.c_lu_fwd_resp, &load_unit, LoadUnitCL::<NT>::deliver_fwd_resp_ref());
             bind(&mut p.c_lu_non_spec, &load_unit, LoadUnitCL::<NT>::notify_non_spec_head_ref());
             bind(&mut p.c_lu_s2_rar, &load_unit, LoadUnitCL::<NT>::peek_s2_rar_query_ref());
             bind(&mut p.c_lu_s2_raw, &load_unit, LoadUnitCL::<NT>::peek_s2_raw_reg_ref());
             bind(&mut p.c_lu_rar_resp, &load_unit, LoadUnitCL::<NT>::deliver_rar_resp_ref());
             bind(&mut p.c_lu_raw_resp, &load_unit, LoadUnitCL::<NT>::deliver_raw_resp_ref());
-
-            bind(&mut p.c_su_sta, &store_unit, StoreUnitCL::<NT>::execute_store_addr_ref());
-            bind(&mut p.c_su_sta_vec, &store_unit, StoreUnitCL::<NT>::execute_vec_store_ref());
-            bind(&mut p.c_su_std, &store_unit, StoreUnitCL::<NT>::execute_store_data_ref());
-            bind(&mut p.c_su_set_rsv, &store_unit, StoreUnitCL::<NT>::set_reservation_ref());
-            bind(&mut p.c_su_snoop, &store_unit, StoreUnitCL::<NT>::snoop_inv_ref());
-            bind(&mut p.c_su_sta_s1, &store_unit, StoreUnitCL::<NT>::read_sta_s1_ref());
-            bind(&mut p.c_su_zero_part, &store_unit, StoreUnitCL::<NT>::read_zero_part_ref());
-            bind(&mut p.c_su_vstd, &store_unit, StoreUnitCL::<NT>::read_vstd_for_uop_ref());
+            bind(&mut p.c_psq_alloc_txn, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::alloc_tlb_txn_ref());
+            bind(&mut p.c_psq_drain_pa, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::peek_drain_pa_ref());
+            bind(&mut p.c_psq_frontiers, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::frontiers_read_ref());
+            bind(&mut p.c_psq_uop_info, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::read_uop_entry_info_ref());
+            bind(&mut p.c_psq_replay_search, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::replay_search_ref());
+            bind(&mut p.c_rar_alloc, &rar, LoadQueueRarCL::<RAR_SZ, NT>::alloc_and_query_ref());
+            bind(&mut p.c_rar_frontier, &rar, LoadQueueRarCL::<RAR_SZ, NT>::update_frontier_ref());
+            bind(&mut p.c_rar_resp, &rar, LoadQueueRarCL::<RAR_SZ, NT>::read_resp_ref());
+            bind(&mut p.c_rar_revoke, &rar, LoadQueueRarCL::<RAR_SZ, NT>::revoke_ref());
+            bind(&mut p.c_raw_frontier, &raw, LoadQueueRawCL::<RAW_SZ, NT>::update_frontier_ref());
+            bind(&mut p.c_raw_reg, &raw, LoadQueueRawCL::<RAW_SZ, NT>::register_ref());
+            bind(&mut p.c_raw_resp, &raw, LoadQueueRawCL::<RAW_SZ, NT>::read_resp_ref());
+            bind(&mut p.c_raw_revoke, &raw, LoadQueueRawCL::<RAW_SZ, NT>::revoke_ref());
+            bind(&mut p.c_ss_addr_ready, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::mark_store_addr_ready_ref());
+            bind(&mut p.c_vlq_amo, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::release_amo_hold_ref());
+            bind(&mut p.c_vlq_ld_wb, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::ld_wb_ptr_ref());
+            bind(&mut p.c_vsq_barrier_proc, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_barrier_processed_ref());
+            bind(&mut p.c_vsq_find_rob, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::find_by_rob_ref());
+            bind(&mut p.c_vsq_sc_pend, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::oldest_sc_pending_ref());
+            bind(&mut p.c_vsq_sc_pend_clr, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::clear_sc_verdict_pending_ref());
+            bind(&mut p.c_vsq_sc_pend_set, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_sc_verdict_pending_ref());
+            bind(&mut p.c_su_amo_res, &store_unit, StoreUnitCL::<NT>::read_amo_res_ref());
+            bind(&mut p.c_su_clear_rsv, &store_unit, StoreUnitCL::<NT>::clear_reservation_ref());
+            bind(&mut p.c_su_eval_sc, &store_unit, StoreUnitCL::<NT>::eval_sc_verdict_ref());
             bind(&mut p.c_su_s0_tlb, &store_unit, StoreUnitCL::<NT>::peek_s0_translate_req_ref());
             bind(&mut p.c_su_tlb_sent, &store_unit, StoreUnitCL::<NT>::mark_s0_tlb_sent_ref());
             bind(&mut p.c_su_tlb_res, &store_unit, StoreUnitCL::<NT>::deliver_tlb_result_ref());
-            bind(&mut p.c_su_eval_sc, &store_unit, StoreUnitCL::<NT>::eval_sc_verdict_ref());
-            bind(&mut p.c_su_clear_rsv, &store_unit, StoreUnitCL::<NT>::clear_reservation_ref());
-            bind(&mut p.c_su_amo_res, &store_unit, StoreUnitCL::<NT>::read_amo_res_ref());
-            bind(&mut p.c_su_amo, &store_unit, StoreUnitCL::<NT>::amo_old_value_ref());
-            bind(&mut p.c_su_squash, &store_unit, StoreUnitCL::<NT>::squash_ref());
         }
 
         // Bind Child -> Parent feedback callers (all buffered on Parent -> zero §5 cycles).
         {
             let mut v = vsq.borrow_mut();
-            bind(&mut v.out_set_can_wb, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_can_wb_ref());
-            bind(&mut v.out_redirect_clean, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_redirect_ref());
-            bind(&mut v.out_free_notify, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_free_ref());
+            bind(
+                &mut v.out_set_can_wb,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_can_wb_ref(),
+            );
+            bind(
+                &mut v.out_redirect_clean,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_redirect_ref(),
+            );
+            bind(
+                &mut v.out_free_notify,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_free_ref(),
+            );
         }
-        bind(&mut store_set.borrow_mut().out_mdp_wakeup, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_ss_wakeup_ref());
-        bind(&mut raw.borrow_mut().out_p3, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_raw_p3_ref());
+        bind(
+            &mut store_set.borrow_mut().out_mdp_wakeup,
+            &parent,
+            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_ss_wakeup_ref(),
+        );
+        bind(
+            &mut raw.borrow_mut().out_p3,
+            &parent,
+            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_raw_p3_ref(),
+        );
         {
             let mut l = lrq.borrow_mut();
-            bind(&mut l.out_reissue, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_reissue_ref());
-            bind(&mut l.out_kill_cflow, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_kill_ref());
-            bind(&mut l.out_breaker, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_breaker_ref());
-            bind(&mut l.out_free_edge, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_fe_ref());
+            bind(
+                &mut l.out_reissue,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_reissue_ref(),
+            );
+            bind(
+                &mut l.out_kill_cflow,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_kill_ref(),
+            );
+            bind(
+                &mut l.out_breaker,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_breaker_ref(),
+            );
+            bind(
+                &mut l.out_free_edge,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_fe_ref(),
+            );
         }
         {
             let mut p = psq.borrow_mut();
-            bind(&mut p.out_drain_pa, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_drain_ref());
-            bind(&mut p.out_uop_drained, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_uop_drained_ref());
-            bind(&mut p.out_reissue_tlb, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_reissue_tlb_ref());
-            bind(&mut p.out_deferred_raw, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_def_raw_ref());
-            bind(&mut p.out_async_fault, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_afault_ref());
-            bind(&mut p.out_nc_sc_verdict, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_ncsc_ref());
+            bind(
+                &mut p.out_drain_pa,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_drain_ref(),
+            );
+            bind(
+                &mut p.out_uop_drained,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_uop_drained_ref(),
+            );
+            bind(
+                &mut p.out_reissue_tlb,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_reissue_tlb_ref(),
+            );
+            bind(
+                &mut p.out_deferred_raw,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_def_raw_ref(),
+            );
+            bind(
+                &mut p.out_async_fault,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_afault_ref(),
+            );
+            bind(
+                &mut p.out_nc_sc_verdict,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_ncsc_ref(),
+            );
         }
         {
             let mut m = merge_buffer.borrow_mut();
-            bind(&mut m.out_vrf_write, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_vrf_ref());
-            bind(&mut m.out_create_vec_load, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_create_ref());
-            bind(&mut m.out_dst_init, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_dst_init_ref());
-            bind(&mut m.out_drop_name, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_drop_ref());
+            bind(
+                &mut m.out_vrf_write,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_vrf_ref(),
+            );
+            bind(
+                &mut m.out_create_vec_load,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_create_ref(),
+            );
+            bind(
+                &mut m.out_dst_init,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_dst_init_ref(),
+            );
+            bind(
+                &mut m.out_drop_name,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_drop_ref(),
+            );
         }
-        bind(
-            &mut dtlb_probe.borrow_mut().out_translate_result,
-            &parent,
-            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_dtlb_res_ref(),
-        );
-
         Self {
             parent,
             vlq,
@@ -3525,9 +5592,9 @@ impl<
             psq,
             merge_buffer,
             vector_lsq,
-            dtlb_probe,
             load_unit,
             store_unit,
+            paired_neighbour_sink,
         }
     }
 }

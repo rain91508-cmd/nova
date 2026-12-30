@@ -134,6 +134,7 @@ pub mod pure {
             wbinfo,
             fp_flags: 0,
             trap_updates: None,
+            mmu_fence: None,
         }
     }
 }
@@ -612,6 +613,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
             misc_reg_val: [[0; MAX_MISC_REGS]; MAX_W],
             fflags_val: [0; MAX_W],
             trap_updates: [None; MAX_W],
+            mmu_fence: [None; MAX_W],
             size: 0,
         };
         let mut wb_slot = 0usize;
@@ -812,6 +814,7 @@ impl<const MAX_W: usize, const NUM_THREADS: usize> WriteBack<MAX_W, NUM_THREADS>
                         rob_update.branch_mispredict[wb_slot] = b.branch_mispredict;
                         rob_update.effective_addr[wb_slot] = b.eff_addr;
                         rob_update.trap_updates[wb_slot] = b.trap_updates;
+                        rob_update.mmu_fence[wb_slot] = b.mmu_fence;
                         let mut d = 0;
                         while d < MAX_DEST_REGS {
                             if d < b.dest_count {

@@ -650,7 +650,7 @@ pub struct PhysicalStoreQueueCL<
     #[pending]
     pending_dcache_resp: PendingBatch<PsqDcacheRespIn, 4>,
     #[pending]
-    pending_tlb_resp: PendingBatch<PsqTlbRespIn, 4>,
+    pending_tlb_resp: PendingBatch<PsqTlbRespIn, 8>,
     #[pending]
     pending_settle: Pending<PsqSettlePulsesIn>,
     #[pending]

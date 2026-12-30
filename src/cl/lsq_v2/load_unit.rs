@@ -6,9 +6,8 @@
 //! dedupe records, split-load partial RF write state, and LR/AMO completion hooks.
 
 use crate::cl::lsq_v2::config::{
-    DTLB_PORTS, LOAD_PORTS, MAX_FLOW_NUM, REISSUE_PREEMPT_BOUND, VLEN, VLENB,
+    LOAD_PORTS, MAX_FLOW_NUM, REISSUE_PREEMPT_BOUND, VLEN, VLENB,
 };
-use crate::cl::lsq_v2::dtlb_probe::{DtlbTranslateReq, DtlbTranslateResult};
 use crate::cl::lsq_v2::lrq::{
     LrqKillCflowReq, LrqReissueItem, LrqResolvedAddr, LrqUopInfo, C_DM, C_FF, C_MA, C_RAR, C_RAW,
     C_SMF, C_TM, LRQ_REISSUE_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
@@ -22,10 +21,14 @@ use crate::cl::lsq_v2::psq::{
 use crate::cl::lsq_v2::rar::{RarQueryItem, RarResp, RAR_ALLOC_NONE, RAR_QUERY_ITEM_EMPTY, RAR_RESP_EMPTY};
 use crate::cl::lsq_v2::raw::{RawRegItem, RawResp, RAW_ALLOC_NONE, RAW_REG_ITEM_EMPTY, RAW_RESP_EMPTY};
 use crate::cl::lsq_v2::types::{
-    self, BankByteEntry, CflowBeat, ASYNC_FAULT_DEVICE_LOAD, ASYNC_FAULT_NC_LR_UNSUPPORTED,
-    BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_LD, VIOL_RAR_FLUSH_AFTER,
+    self, BankByteEntry, CflowBeat, DtlbTranslateReq, DtlbTranslateResult,
+    ASYNC_FAULT_DEVICE_LOAD, ASYNC_FAULT_NC_LR_UNSUPPORTED, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
+    CMD_ATOM_W, CMD_LD, DTLB_TRANSLATE_RESULT_EMPTY, VIOL_RAR_FLUSH_AFTER,
 };
-use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
+use crate::cl::types::{
+    DcacheBankByte, FaultInfo, PairedLoadResp, PairedLoadStatus, DCACHE_BANK_MAP_EMPTY, FAULT_NONE,
+    MEM_TYPE_CACHEABLE,
+};
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
 /// One coalesced cflow produced by s0a (Vector-LDU / Vector-STA shared shape).
@@ -200,6 +203,10 @@ pub struct LoadPaReq {
     pub memory_type: u8,
     pub cflow_hint: usize, // lrq_entry_id
     pub excl: bool,
+    pub tid: usize,
+    /// `cflow_hint` is a live LRQ slot (paired or reissue pass),
+    /// so Parent may record dcache echo issued/landed on it.
+    pub lrq_allocated: bool,
 }
 
 pub const LOAD_PA_REQ_EMPTY: LoadPaReq = LoadPaReq {
@@ -212,6 +219,8 @@ pub const LOAD_PA_REQ_EMPTY: LoadPaReq = LoadPaReq {
     memory_type: MEM_TYPE_CACHEABLE,
     cflow_hint: 0,
     excl: false,
+    tid: 0,
+    lrq_allocated: false,
 };
 
 /// E3 D-Cache load PA response (`LoadDCacheResp`, Block §3.1).
@@ -289,6 +298,27 @@ pub struct LoadLaneS3Out {
     // Revoke ids for RAR/RAW on replay/fault
     pub rar_revoke_id: u32,
     pub raw_revoke_id: u32,
+
+    // Pass identity/address for Parent LRQ gen_alloc on replay
+    // and for paired echo accounting (ADR-0005 neighbour slice).
+    pub sq_snap: u32,
+    pub size: u8,
+    pub is_signed: bool,
+    pub is_lr: bool,
+    pub is_amo_half: bool,
+    pub strictly_ordered: bool,
+    pub force_virt: bool,
+    pub is_frag1: bool,
+    pub vaddr: u64,
+    pub line_paddr: u64,
+    pub bank_map: [BankByteEntry; VLENB],
+    pub lrq_allocated: bool,
+    pub paired_sent: bool,
+    pub paired_demand: bool,
+    pub paired_status_seen: bool,
+    pub paired_hit: bool,
+    pub paired_data_on_time: bool,
+    pub block_ref_is_strict: bool,
 }
 
 pub const LOAD_LANE_S3_OUT_EMPTY: LoadLaneS3Out = LoadLaneS3Out {
@@ -334,18 +364,129 @@ pub const LOAD_LANE_S3_OUT_EMPTY: LoadLaneS3Out = LoadLaneS3Out {
     async_fault_priv: 0,
     rar_revoke_id: RAR_ALLOC_NONE,
     raw_revoke_id: RAW_ALLOC_NONE,
+    sq_snap: 0,
+    size: 0,
+    is_signed: false,
+    is_lr: false,
+    is_amo_half: false,
+    strictly_ordered: false,
+    force_virt: false,
+    is_frag1: false,
+    vaddr: 0,
+    line_paddr: 0,
+    bank_map: [BANK_BYTE_EMPTY; VLENB],
+    lrq_allocated: false,
+    paired_sent: false,
+    paired_demand: false,
+    paired_status_seen: false,
+    paired_hit: false,
+    paired_data_on_time: false,
+    block_ref_is_strict: false,
+};
+
+/// Paired candidate offered by s0 for Parent joint acceptance
+/// (ADR-0005): one eligible speculative scalar load. Parent
+/// checks prologue + direct-DTLB + LRQ key ready before issuing
+/// either neighbour call; a refusal leaves this latch on the
+/// legacy translate path with no paired obligation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PairedCandidate {
+    pub valid: bool,
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub vaddr: u64,
+    pub size: u8,
+    pub force_virt: bool,
+    pub bank_map: [DcacheBankByte; 16],
+    pub uop: LrqUopInfo,
+    pub resolved_bank_map: [BankByteEntry; VLENB],
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub mb_index: u16,
+    pub mb_valid: bool,
+}
+
+pub const PAIRED_CANDIDATE_EMPTY: PairedCandidate = PairedCandidate {
+    valid: false,
+    lane: 0,
+    tid: 0,
+    idx: 0,
+    is_frag1: false,
+    vaddr: 0,
+    size: 0,
+    force_virt: false,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    uop: LRQ_UOP_INFO_EMPTY,
+    resolved_bank_map: [BANK_BYTE_EMPTY; VLENB],
+    cluster_id: 0,
+    iq_local_id: 0,
+    mb_index: 0,
+    mb_valid: false,
+};
+
+/// Joint acceptance landed: binds the s0 latch to its LRQ key
+/// (`cflow_hint = lrq_idx`) for status/echo matching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedAccepted {
+    pub lane: usize,
+    pub tid: usize,
+    pub lq_idx: u32,
+    pub lrq_idx: usize,
+}
+
+/// Fast direct-DTLB outcome as broadcast to LoadUnit, with the
+/// demand bit Parent actually created: `demand` is set only
+/// when a cacheable continuation was accepted by L1D at C1, so
+/// s2 PA suppression and s3 echo parking key on it, never on
+/// the raw outcome alone. `squashed` marks a same-edge squash
+/// through C1 (ADR-0010): the pass is dead, so it must not
+/// issue an independent PA read, replay or complete; it drops
+/// at s3 while Parent still accounts the owed C3 status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedDirectOutcome {
+    pub lane: usize,
+    pub tid: usize,
+    pub cflow_hint: usize,
+    pub outcome: u8,
+    pub paddr: u64,
+    pub memory_type: u8,
+    pub fault: FaultInfo,
+    pub demand: bool,
+    pub squashed: bool,
+}
+
+/// One buffered paired data echo per lane, held until the s3
+/// latch with the same key consumes it (or a later pass on the
+/// lane supersedes a PSQ-won echo).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedRespBuf {
+    pub valid: bool,
+    pub cflow_hint: usize,
+    pub data: u64,
+    pub beat_data: [u8; VLENB],
+    pub fault: u16,
+    pub retry: bool,
+}
+
+pub const PAIRED_RESP_BUF_EMPTY: PairedRespBuf = PairedRespBuf {
+    valid: false,
+    cflow_hint: 0,
+    data: 0,
+    beat_data: [0; VLENB],
+    fault: 0,
+    retry: false,
 };
 
 /// Shared pure coalescing, scalar alignment, and cause-priority helpers.
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{
-        CoalescePlan, BANK_BYTE_EMPTY, COALESCED_CFLOW_EMPTY, COALESCE_PLAN_EMPTY,
-    };
+    use super::{CoalescePlan, BANK_BYTE_EMPTY, COALESCED_CFLOW_EMPTY, COALESCE_PLAN_EMPTY};
     use crate::cl::lsq_v2::config::{MAX_FLOW_NUM, VLEN, VLENB};
     use crate::cl::lsq_v2::lrq::{C_DM, C_FF, C_MA, C_RAR, C_RAW, C_SMF, C_SO, C_ST, C_TM};
     use crate::cl::lsq_v2::types::BankByteEntry;
-    
+
     /// Build a `bank_map` for a scalar access within one 64 B cache line.
     /// Returns `(bank_map, byte_count_in_first_line)`.
     pub fn build_scalar_line_bank_map(vaddr: u64, size: u8) -> ([BankByteEntry; VLENB], usize) {
@@ -433,14 +574,19 @@ pub mod pure {
         ordered: bool,
     ) -> CoalescePlan {
         let mut plan = COALESCE_PLAN_EMPTY;
-        let fcnt = crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count_with_idx(vec_mode, eew, idx_eew);
+        let fcnt =
+            crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count_with_idx(vec_mode, eew, idx_eew);
         let eew_bytes = (eew as usize) / 8;
         let elems_per_reg = VLEN / (eew as usize);
         let chunk_base = (chunk_idx as usize).wrapping_mul(fcnt);
         let is_idx_sub = (vec_mode == crate::cl::lsq_v2::types::VEC_MODE_INDEXED
             || vec_mode == crate::cl::lsq_v2::types::VEC_MODE_SEGMENT_INDEXED)
             && idx_eew > eew;
-        let local_e_base = if is_idx_sub { chunk_base % elems_per_reg } else { 0 };
+        let local_e_base = if is_idx_sub {
+            chunk_base % elems_per_reg
+        } else {
+            0
+        };
 
         let mut step = 0usize;
         while step < fcnt {
@@ -604,6 +750,32 @@ pub struct LoadPassLatch {
     pub dcache_hint: usize,
     pub tlb_sent: bool,
     pub tlb_done: bool,
+    /// `lrq_entry_id` is a live LRQ slot (reissue pass, or the
+    /// key reserved at paired joint acceptance).
+    pub lrq_allocated: bool,
+    /// Paired prologue + direct DTLB request were jointly issued
+    /// for this pass; status is owed exactly once.
+    pub paired_sent: bool,
+    /// A cacheable continuation created the L1D demand: s2 must
+    /// not issue an independent PA read and s3 parks for the
+    /// data echo (even if a PSQ forward wins first).
+    pub paired_demand: bool,
+    pub paired_status_seen: bool,
+    pub paired_hit: bool,
+    pub paired_data_on_time: bool,
+    /// Same-edge squash through C1 cancelled this paired pass:
+    /// no s2 PA read or PSQ query, dropped at s3.
+    pub paired_squashed: bool,
+    /// The direct-DTLB outcome for this paired pass has latched.
+    /// Distinct from `tlb_done`: an LRQ reissue pass arrives with
+    /// a resolved PA (`tlb_done`) yet still owes the paired
+    /// outcome latch when it re-pairs at s0.
+    pub paired_outcome_seen: bool,
+    /// Parent issued the s2 PSQ `forward_query` for this pass;
+    /// s3 must not complete/replay until the response is seen
+    /// (LoadUnit stage map: query at s2, response at s3).
+    pub fwd_query_owed: bool,
+    pub fwd_resp_seen: bool,
     pub split_pair: bool,
     pub split_orig_size: u8,
     pub split_lo_bytes: u8,
@@ -641,6 +813,16 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     dcache_hint: 0,
     tlb_sent: false,
     tlb_done: false,
+    lrq_allocated: false,
+    paired_sent: false,
+    paired_demand: false,
+    paired_status_seen: false,
+    paired_hit: false,
+    paired_data_on_time: false,
+    paired_squashed: false,
+    paired_outcome_seen: false,
+    fwd_query_owed: false,
+    fwd_resp_seen: false,
     split_pair: false,
     split_orig_size: 0,
     split_lo_bytes: 0,
@@ -745,6 +927,8 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pub s3_out: [LoadLaneS3Out; LOAD_PORTS],
     #[state(default = [LOAD_PA_REQ_EMPTY; LOAD_PORTS])]
     pub pa_req_out: [LoadPaReq; LOAD_PORTS],
+    #[state(default = [PAIRED_RESP_BUF_EMPTY; LOAD_PORTS])]
+    pub paired_resp_buf: [PairedRespBuf; LOAD_PORTS],
 
     // Layer-1 buffered inputs from Parent / siblings.
     #[pending]
@@ -754,7 +938,12 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     #[pending]
     pending_reissue: PendingBatch<LrqReissueItem, LOAD_PORTS>,
     #[pending]
-    pending_tlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
+    pending_tlb_res: PendingBatch<DtlbTranslateResult, 8>,
+    /// Parent acceptance of the s0 lane request, by lane. The lane
+    /// holds in s0 until the parent queues the direct data TLB
+    /// request, so backpressure drops no request.
+    #[pending(vis = bypass)]
+    pending_tlb_ack: PendingBatch<usize, LOAD_PORTS>,
     #[pending]
     pending_rar_resp: PendingBatch<(usize, RarResp), LOAD_PORTS>,
     #[pending]
@@ -762,11 +951,21 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     #[pending]
     pending_fwd_resp: PendingBatch<(usize, PsqForwardResp), LOAD_PORTS>,
     #[pending]
+    pending_fwd_issued: PendingBatch<usize, LOAD_PORTS>,
+    #[pending]
     pending_dcache_resp: PendingBatch<LoadPaResp, LOAD_PORTS>,
     #[pending]
     pending_redirect: Pending<LoadRedirectFilter<NT>>,
     #[pending]
     pending_kill: Pending<LrqKillCflowReq<32>>,
+    #[pending]
+    pending_paired_accepted: PendingBatch<PairedAccepted, LOAD_PORTS>,
+    #[pending]
+    pending_paired_status: PendingBatch<PairedLoadStatus, 8>,
+    #[pending]
+    pending_paired_resp: PendingBatch<PairedLoadResp, 8>,
+    #[pending]
+    pending_direct_outcome: PendingBatch<PairedDirectOutcome, 8>,
     #[pending]
     pending_non_spec: PendingBatch<(usize, u32), 4>,
 
@@ -804,6 +1003,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
         self.pending_tlb_res.push(res);
     }
 
+    /// The parent queued lane `lane`'s direct data TLB request.
+    #[callee(vis = bypass)]
+    pub fn ack_s0_translate(&mut self, lane: usize) {
+        self.pending_tlb_ack.push(lane);
+    }
+
     #[callee]
     pub fn deliver_rar_resp(&mut self, pair: (usize, RarResp)) {
         self.pending_rar_resp.push(pair);
@@ -819,9 +1024,134 @@ impl<const NT: usize> LoadUnitCL<NT> {
         self.pending_fwd_resp.push(pair);
     }
 
+    /// Parent issued this lane's s2 PSQ forward query; the s3
+    /// fate is gated on the response (see `fwd_query_owed`).
+    #[callee]
+    pub fn deliver_fwd_query_issued(&mut self, lane: usize) {
+        self.pending_fwd_issued.push(lane);
+    }
+
+    /// Offer lane `lane`'s s2 latch as a PSQ forward-query item
+    /// (Parent W3: query bundle fires at s2, response at s3), or
+    /// an invalid item. LR/AMO passes do not query: they never
+    /// complete on forwarded data (LoadUnit section 3.9) and
+    /// their ordering gate is the drain frontier, not PSQ.
+    #[callee]
+    pub fn peek_s2_fwd_query(&self, lane: usize) -> PsqFwdQueryItem {
+        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_fwd_query lane OOB");
+        let p = self.s2_l[lane];
+        let eligible = p.valid
+            && p.tlb_done
+            && !self.s3_parked[lane]
+            && !p.paired_squashed
+            && !p.fault.fault_valid
+            && !p.replay_valid
+            && !p.queried_s2
+            && !p.fwd_query_owed
+            && !p.uop.is_lr
+            && !p.uop.is_amo_half
+            && p.byte_present != 0;
+        if !eligible {
+            return PSQ_FWD_QUERY_ITEM_EMPTY;
+        }
+        PsqFwdQueryItem {
+            valid: true,
+            tid: p.uop.tid,
+            slot: lane,
+            line_paddr: p.line_paddr & !0x3F,
+            byte_set: p.byte_present,
+            sq_snap: p.uop.sq_snap,
+            memory_type: p.memory_type,
+            pair_vsq_ref_valid: false,
+            pair_vsq_ref: 0,
+        }
+    }
+
     #[callee]
     pub fn deliver_dcache_resp(&mut self, resp: LoadPaResp) {
         self.pending_dcache_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn deliver_paired_accepted(&mut self, a: PairedAccepted) {
+        self.pending_paired_accepted.push(a);
+    }
+
+    #[callee]
+    pub fn deliver_paired_status(&mut self, st: PairedLoadStatus) {
+        self.pending_paired_status.push(st);
+    }
+
+    #[callee]
+    pub fn deliver_paired_resp(&mut self, resp: PairedLoadResp) {
+        self.pending_paired_resp.push(resp);
+    }
+
+    #[callee]
+    pub fn deliver_direct_dtlb_outcome(&mut self, o: PairedDirectOutcome) {
+        self.pending_direct_outcome.push(o);
+    }
+
+    /// Offer lane `lane`'s s0 latch as a paired candidate, or an
+    /// invalid candidate. Eligible: speculative scalar, not
+    /// LR/AMO (the paired form is never exclusive), not strictly
+    /// ordered, single-line size in 1..=8, no latched fault and
+    /// no translate/paired issue yet. Vector and store passes
+    /// keep the direct DTLB lane path.
+    #[callee]
+    pub fn peek_s0_paired_candidate(&self, lane: usize) -> PairedCandidate {
+        assert!(
+            lane < LOAD_PORTS,
+            "LoadUnit::peek_s0_paired_candidate lane OOB"
+        );
+        let p = self.s0_l[lane];
+        let eligible = p.valid
+            && !p.fault.fault_valid
+            // An LRQ reissue arrives with its PA already resolved
+            // (`tlb_sent`/`tlb_done` set at the reissue latch) but
+            // still re-pairs: the continuation/status/echo
+            // obligations are owed per pass, not per translation.
+            // A refused reissue keeps the resolved-PA path (no
+            // legacy retranslate, since `peek_s0_translate_req`
+            // still gates on `tlb_sent`).
+            && (!p.tlb_sent || p.from_lrq)
+            && !p.paired_sent
+            && !p.uop.isvec
+            && !p.uop.is_lr
+            && !p.uop.is_amo_half
+            && !p.uop.strictly_ordered
+            && p.uop.size >= 1
+            && p.uop.size <= 8
+            && (p.vaddr & 0x3F) + (p.uop.size as u64) <= 64;
+        if !eligible {
+            return PAIRED_CANDIDATE_EMPTY;
+        }
+        let mut bank_map = DCACHE_BANK_MAP_EMPTY;
+        let mut i = 0usize;
+        while i < VLENB {
+            bank_map[i] = DcacheBankByte {
+                present: p.bank_map[i].present,
+                bankaddr: p.bank_map[i].bankaddr,
+            };
+            i += 1;
+        }
+        PairedCandidate {
+            valid: true,
+            lane,
+            tid: p.uop.tid,
+            idx: p.uop.lq_idx as usize,
+            is_frag1: p.uop.is_frag1,
+            vaddr: p.vaddr,
+            size: p.uop.size,
+            force_virt: p.uop.force_virt,
+            bank_map,
+            uop: p.uop,
+            resolved_bank_map: p.bank_map,
+            cluster_id: p.cluster_id,
+            iq_local_id: p.iq_local_id,
+            mb_index: p.mb_index,
+            mb_valid: p.mb_valid,
+        }
     }
 
     #[callee]
@@ -905,32 +1235,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
     }
 
-    /// Build a W3 `PsqFwdQueryItem` for lane `lane`'s s2 latch (called by Parent router).
-    #[callee]
-    pub fn peek_s2_fwd_query(&self, lane: usize) -> PsqFwdQueryItem {
-        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_fwd_query lane OOB");
-        let p = self.s2_l[lane];
-        if !p.valid || self.s3_parked[lane] || p.fault.fault_valid || p.replay_valid || p.uop.is_lr || p.uop.is_amo_half {
-            return PSQ_FWD_QUERY_ITEM_EMPTY;
-        }
-        PsqFwdQueryItem {
-            valid: true,
-            tid: p.uop.tid,
-            slot: lane,
-            line_paddr: p.line_paddr,
-            byte_set: p.byte_present,
-            sq_snap: p.uop.sq_snap,
-            memory_type: p.memory_type,
-            pair_vsq_ref_valid: false,
-            pair_vsq_ref: 0,
-        }
-    }
-
     /// Build a `DtlbTranslateReq` for lane `lane`'s s0 latch (called by Parent router).
     #[callee]
     pub fn peek_s0_translate_req(&self, lane: usize, tag_idx_w: usize) -> (bool, DtlbTranslateReq) {
         let p = self.s0_l[lane];
-        if !p.valid || p.fault.fault_valid || p.tlb_sent {
+        if !p.valid || p.fault.fault_valid || p.tlb_sent || p.paired_sent {
             return (
                 false,
                 DtlbTranslateReq {
@@ -978,11 +1287,14 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[commit]
     pub fn commit_state(&mut self) {
         let _ = VIOL_RAR_FLUSH_AFTER;
-        let redir = self.pending_redirect.try_consume().unwrap_or(LoadRedirectFilter {
-            active: [false; NT],
-            rob_idx: [0; NT],
-            include_inst: [false; NT],
-        });
+        let redir = self
+            .pending_redirect
+            .try_consume()
+            .unwrap_or(LoadRedirectFilter {
+                active: [false; NT],
+                rob_idx: [0; NT],
+                include_inst: [false; NT],
+            });
         let _kill_opt = self.pending_kill.try_consume();
         // Clear any split-load records or pending high-side injections killed by redirect (B-1/B-3).
         let mut sh = 0usize;
@@ -1044,9 +1356,44 @@ impl<const NT: usize> LoadUnitCL<NT> {
             }
         }
         let mut fwd_r = [PSQ_FWD_RESP_EMPTY; LOAD_PORTS];
+        // Response newly landed for the pass currently in s3
+        // (it was owed and unseen before this drain). A parked
+        // s3 may only consume its own response; a response for
+        // the held s2 pass must not complete/replay s3.
+        let mut fwd_resp_new_for_s3 = [false; LOAD_PORTS];
         for (slot, r) in self.pending_fwd_resp.drain() {
             if slot < LOAD_PORTS {
                 fwd_r[slot] = r;
+                if r.valid {
+                    if self.s3_l[slot].valid
+                        && self.s3_l[slot].fwd_query_owed
+                        && !self.s3_l[slot].fwd_resp_seen
+                    {
+                        fwd_resp_new_for_s3[slot] = true;
+                    }
+                    if self.s3_l[slot].valid {
+                        self.s3_l[slot].fwd_resp_seen = true;
+                    }
+                    if self.hold_park[slot].valid {
+                        self.hold_park[slot].fwd_resp_seen = true;
+                    }
+                    if self.s2_l[slot].valid {
+                        self.s2_l[slot].fwd_resp_seen = true;
+                    }
+                }
+            }
+        }
+        for lane in self.pending_fwd_issued.drain() {
+            if lane < LOAD_PORTS {
+                if self.s2_l[lane].valid {
+                    self.s2_l[lane].fwd_query_owed = true;
+                }
+                if self.s3_l[lane].valid {
+                    self.s3_l[lane].fwd_query_owed = true;
+                }
+                if self.hold_park[lane].valid {
+                    self.hold_park[lane].fwd_query_owed = true;
+                }
             }
         }
         let mut dc_resps = [LOAD_PA_RESP_EMPTY; LOAD_PORTS];
@@ -1057,12 +1404,136 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 dc_cnt += 1;
             }
         }
-        let mut tlb_resps = [crate::cl::lsq_v2::dtlb_probe::DTLB_TRANSLATE_RESULT_EMPTY; DTLB_PORTS];
+        let mut tlb_resps = [DTLB_TRANSLATE_RESULT_EMPTY; 8];
         let mut tlb_cnt = 0usize;
         for tr in self.pending_tlb_res.drain() {
-            if tlb_cnt < DTLB_PORTS {
+            if tlb_cnt < 8 {
                 tlb_resps[tlb_cnt] = tr;
                 tlb_cnt += 1;
+            }
+        }
+
+        // ---- Paired deliveries: bind key, latch status/direct
+        // outcome on whichever stage holds the pass, buffer echo.
+        for a in self.pending_paired_accepted.drain() {
+            if a.lane < LOAD_PORTS {
+                // A stale PSQ-won echo from the previous pass on
+                // this lane is superseded by the new key.
+                if self.paired_resp_buf[a.lane].valid
+                    && self.paired_resp_buf[a.lane].cflow_hint != a.lrq_idx
+                {
+                    self.paired_resp_buf[a.lane] = PAIRED_RESP_BUF_EMPTY;
+                }
+                let p = self.s0_l[a.lane];
+                if p.valid && p.uop.tid == a.tid && p.uop.lq_idx == a.lq_idx && !p.paired_sent {
+                    self.s0_l[a.lane].paired_sent = true;
+                    self.s0_l[a.lane].lrq_allocated = true;
+                    self.s0_l[a.lane].lrq_entry_id = a.lrq_idx;
+                    self.s0_l[a.lane].tlb_sent = true;
+                }
+            }
+        }
+        for st in self.pending_paired_status.drain() {
+            if st.valid && st.lane < LOAD_PORTS {
+                // Exactly-once is Parent-accounted; here the first
+                // status for the key latches hit/data_on_time on
+                // whichever stage holds the pass.
+                let mut stages = [
+                    self.s3_l[st.lane],
+                    self.s2_l[st.lane],
+                    self.s1_l[st.lane],
+                    self.s0_l[st.lane],
+                    self.hold_park[st.lane],
+                ];
+                let mut i = 0usize;
+                while i < 5 {
+                    if stages[i].valid
+                        && stages[i].paired_sent
+                        && stages[i].lrq_entry_id == st.cflow_hint
+                        && stages[i].uop.tid == st.tid
+                        && !stages[i].paired_status_seen
+                    {
+                        stages[i].paired_status_seen = true;
+                        stages[i].paired_hit = st.hit;
+                        stages[i].paired_data_on_time = st.data_on_time;
+                    }
+                    i += 1;
+                }
+                self.s3_l[st.lane] = stages[0];
+                self.s2_l[st.lane] = stages[1];
+                self.s1_l[st.lane] = stages[2];
+                self.s0_l[st.lane] = stages[3];
+                self.hold_park[st.lane] = stages[4];
+            }
+        }
+        for o in self.pending_direct_outcome.drain() {
+            if o.lane < LOAD_PORTS {
+                let mut stages = [
+                    self.s1_l[o.lane],
+                    self.s0_l[o.lane],
+                    self.s2_l[o.lane],
+                    self.s3_l[o.lane],
+                    self.hold_park[o.lane],
+                ];
+                let mut i = 0usize;
+                while i < 5 {
+                    if stages[i].valid
+                        && stages[i].paired_sent
+                        && stages[i].lrq_entry_id == o.cflow_hint
+                        && stages[i].uop.tid == o.tid
+                        && !stages[i].paired_outcome_seen
+                    {
+                        stages[i].paired_outcome_seen = true;
+                        stages[i].tlb_sent = true;
+                        stages[i].tlb_done = true;
+                        if o.squashed {
+                            // Dead pass: latch no fault/replay and
+                            // no demand; s3 drops it.
+                            stages[i].paired_squashed = true;
+                            stages[i].paired_demand = false;
+                            stages[i].replay_valid = false;
+                        } else if o.outcome == crate::cl::types::DIRECT_DTLB_HIT {
+                            stages[i].line_paddr = o.paddr;
+                            stages[i].memory_type = o.memory_type;
+                            stages[i].paired_demand = o.demand;
+                        } else if o.outcome == crate::cl::types::DIRECT_DTLB_FAULT {
+                            stages[i].fault = if o.fault.fault_valid {
+                                o.fault
+                            } else {
+                                FaultInfo {
+                                    fault_valid: true,
+                                    fault_code: 13,
+                                    fault_addr: stages[i].vaddr,
+                                    fault_addr2: 0,
+                                    fault_inst: 0,
+                                }
+                            };
+                        } else {
+                            // Fast miss: replay C_TM; the walk
+                            // echo stays live in Parent/LRQ.
+                            stages[i].replay_valid = true;
+                            stages[i].replay_cause = C_TM;
+                        }
+                    }
+                    i += 1;
+                }
+                self.s1_l[o.lane] = stages[0];
+                self.s0_l[o.lane] = stages[1];
+                self.s2_l[o.lane] = stages[2];
+                self.s3_l[o.lane] = stages[3];
+                self.hold_park[o.lane] = stages[4];
+            }
+        }
+        for resp in self.pending_paired_resp.drain() {
+            if resp.lane < LOAD_PORTS {
+                self.paired_resp_buf[resp.lane] = PairedRespBuf {
+                    valid: true,
+                    cflow_hint: resp.cflow_hint,
+                    data: resp.data,
+                    beat_data: resp.beat_data,
+                    fault: resp.fault,
+                    retry: resp.retry,
+                };
             }
         }
 
@@ -1132,17 +1603,42 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     vec_dst_byte_mask: p.vec_reg_byte_mask,
                     rar_revoke_id: spec_s2_rar_id,
                     raw_revoke_id: spec_s2_raw_id,
+                    sq_snap: p.uop.sq_snap,
+                    size: p.uop.size,
+                    is_signed: p.uop.is_signed,
+                    is_lr: p.uop.is_lr,
+                    is_amo_half: p.uop.is_amo_half,
+                    strictly_ordered: p.uop.strictly_ordered,
+                    force_virt: p.uop.force_virt,
+                    is_frag1: p.uop.is_frag1,
+                    vaddr: p.vaddr,
+                    line_paddr: p.line_paddr,
+                    bank_map: p.bank_map,
+                    lrq_allocated: p.lrq_allocated,
+                    paired_sent: p.paired_sent,
+                    paired_demand: p.paired_demand,
+                    paired_status_seen: p.paired_status_seen,
+                    paired_hit: p.paired_hit,
+                    paired_data_on_time: p.paired_data_on_time,
+                    block_ref_is_strict: p.uop.block_ref_is_strict,
                     ..LOAD_LANE_S3_OUT_EMPTY
                 };
 
-                // Row 1: Redirect kill filter.
-                if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
+                let paired_buf = self.paired_resp_buf[lane];
+                let matched_paired =
+                    paired_buf.valid && p.paired_sent && paired_buf.cflow_hint == p.lrq_entry_id;
+                // Row 1: Redirect kill filter (including a
+                // same-edge squash latched at C1).
+                if p.paired_squashed || self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
                     out.dropped = true;
                     if out.rar_revoke_id == RAR_ALLOC_NONE {
                         out.rar_revoke_id = own_rar_id;
                     }
                     if out.raw_revoke_id == RAW_ALLOC_NONE {
                         out.raw_revoke_id = own_raw_id;
+                    }
+                    if matched_paired {
+                        self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
                     }
                     self.s3_parked[lane] = false;
                     self.s3_out[lane] = out;
@@ -1153,6 +1649,9 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     }
                     if out.raw_revoke_id == RAW_ALLOC_NONE {
                         out.raw_revoke_id = own_raw_id;
+                    }
+                    if matched_paired {
+                        self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
                     }
                     if p.split_pair {
                         let mut si = 0usize;
@@ -1178,6 +1677,26 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     }
                     self.s3_parked[lane] = false;
                     self.s3_out[lane] = out;
+                } else if p.fwd_query_owed && !p.fwd_resp_seen && !fwd_r[lane].valid {
+                    // PSQ forward response still owed: park s3.
+                    // Completing on the data echo first would
+                    // bypass an older store the query has not
+                    // yet ruled on (PSQ section 3.3 order).
+                    // Park exactly like the row-5 dcache park so
+                    // s2 RAR/RAW/FWD queries stay suppressed and
+                    // their responses cannot be misattributed to
+                    // this pass; own revoke ids latch into the
+                    // held copy.
+                    let mut p_hold = p;
+                    p_hold.rar_alloc_id = own_rar_id;
+                    p_hold.raw_alloc_id = own_raw_id;
+                    self.s3_l[lane] = p_hold;
+                    self.s3_parked[lane] = true;
+                    out.parked = true;
+                    hold_s3[lane] = true;
+                    self.hold_park[lane] = p_hold;
+                    self.s3_out[lane] = out;
+                    self.s3_out[lane] = out;
                 } else {
                     // Merge any replay causes from s1/s2 + RAR/RAW Nack + PSQ forward_resp (only on first s3 cycle!).
                     let mut rep_v = p.replay_valid;
@@ -1201,7 +1720,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 rep_ref = p.uop.sq_snap;
                             }
                         }
-                        if fwd_r[lane].valid && !p.uop.is_lr && !p.uop.is_amo_half {
+                    }
+                    if fwd_r[lane].valid
+                        && (!was_parked || fwd_resp_new_for_s3[lane])
+                        && !p.uop.is_lr
+                        && !p.uop.is_amo_half
+                    {
                             if fwd_r[lane].outcome == FWD_OUT_DATA_INVALID {
                                 let new_c = pure::pick_higher_cause(rep_v, rep_c, C_FF);
                                 if !rep_v || new_c != rep_c {
@@ -1220,13 +1744,19 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 }
                             }
                         }
-                    }
 
                     if rep_v {
-                        // Row 3: Replay.
+                        // Row 3: Replay. A buffered echo for this
+                        // key is consumed here so the reissue pass
+                        // (same key) cannot reuse stale data; an
+                        // echo still in flight is Parent-accounted
+                        // and not delivered after this fate.
                         out.is_replay = true;
                         out.replay_cause = rep_c;
                         out.replay_block_ref = rep_ref;
+                        if matched_paired {
+                            self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                        }
                         if out.rar_revoke_id == RAR_ALLOC_NONE {
                             out.rar_revoke_id = own_rar_id;
                         }
@@ -1254,17 +1784,59 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             d_i += 1;
                         }
 
-                        let fwd_hit = !was_parked
+                        let fwd_hit = (!was_parked || fwd_resp_new_for_s3[lane])
                             && fwd_r[lane].valid
                             && fwd_r[lane].outcome == FWD_OUT_HIT
                             && !p.uop.is_lr
                             && !p.uop.is_amo_half;
 
-                        if fwd_hit || matched_dc.valid {
-                            // Row 6: Complete!
+                        if matched_paired && paired_buf.retry && !fwd_hit {
+                            // Retry echo consumes the original
+                            // demand; a new pass starts (ADR-0005).
+                            out.is_replay = true;
+                            out.replay_cause = C_DM;
+                            if out.rar_revoke_id == RAR_ALLOC_NONE {
+                                out.rar_revoke_id = own_rar_id;
+                            }
+                            if out.raw_revoke_id == RAW_ALLOC_NONE {
+                                out.raw_revoke_id = own_raw_id;
+                            }
+                            self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                            self.s3_parked[lane] = false;
+                            self.s3_out[lane] = out;
+                        } else if matched_paired && paired_buf.fault != 0 && !fwd_hit {
                             out.completed = true;
+                            out.fault = FaultInfo {
+                                fault_valid: true,
+                                fault_code: paired_buf.fault as u64,
+                                fault_addr: p.vaddr,
+                                fault_addr2: 0,
+                                fault_inst: 0,
+                            };
+                            if out.rar_revoke_id == RAR_ALLOC_NONE {
+                                out.rar_revoke_id = own_rar_id;
+                            }
+                            if out.raw_revoke_id == RAW_ALLOC_NONE {
+                                out.raw_revoke_id = own_raw_id;
+                            }
+                            self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                            self.s3_parked[lane] = false;
+                            self.s3_out[lane] = out;
+                        } else if fwd_hit || matched_dc.valid || matched_paired {
+                            // Row 6: Complete! A PSQ forward hit
+                            // wins over the paired echo; the echo
+                            // is consumed here if buffered, else
+                            // Parent accounts it on landing without
+                            // a second completion.
+                            out.completed = true;
+                            // No RAW/RAR revoke on completion: entries live until visibility-frontier release (post-completion STA detection).
+                            if matched_paired {
+                                self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                            }
                             let beat_data = if fwd_hit {
                                 fwd_r[lane].data
+                            } else if matched_paired {
+                                paired_buf.beat_data
                             } else {
                                 matched_dc.beat.data
                             };
@@ -1273,13 +1845,33 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             let is_nc_lr = p.uop.is_lr && !is_cacheable;
                             let is_side_effect = (p.memory_type & 0b110) != 0;
 
-                            if matched_dc.valid && matched_dc.fault != 0 && (is_side_effect || is_nc_lr) {
+                            if matched_dc.valid
+                                && matched_dc.fault != 0
+                                && (is_side_effect || is_nc_lr)
+                            {
                                 // Commit-gated faulted response: complete with 0 + async fault `device_load`.
                                 out.scalar_data = 0;
                                 out.fire_async_fault = true;
                                 out.async_fault_type = ASYNC_FAULT_DEVICE_LOAD;
                                 out.async_fault_addr = p.line_paddr;
                                 out.async_fault_priv = p.commit_priv;
+                            } else if matched_paired && !fwd_hit {
+                                // Scalar paired form carries the
+                                // extracted bytes in `data`.
+                                let n = if p.uop.size > 8 {
+                                    8usize
+                                } else {
+                                    p.uop.size as usize
+                                };
+                                let mut val = paired_buf.data;
+                                if p.uop.is_signed && n > 0 && n < 8 {
+                                    let sign_bit = 1u64.wrapping_shl((n * 8 - 1) as u32);
+                                    if (val & sign_bit) != 0 {
+                                        val |= !(1u64.wrapping_shl((n * 8) as u32).wrapping_sub(1));
+                                    }
+                                }
+                                out.scalar_data = val;
+                                out.vec_beat_data = beat_data;
                             } else {
                                 if p.split_pair {
                                     let half_val = pure::extract_scalar_from_beat(
@@ -1373,8 +1965,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             }
                             self.s3_parked[lane] = false;
                             self.s3_out[lane] = out;
-                        } else if p.dcache_sent || types::pure::is_cacheable(p.memory_type) {
-                            // Row 5 / accepted-request hold: hold s3_l in place until LoadDCacheResp lands.
+                        } else if p.paired_demand
+                            || p.dcache_sent
+                            || (types::pure::is_cacheable(p.memory_type) && !p.paired_sent)
+                        {
+                            // Row 5 / accepted-request hold: park
+                            // s3 until the paired echo (paired
+                            // demand) or LoadDCacheResp lands.
                             let mut p_hold = p;
                             p_hold.rar_alloc_id = own_rar_id;
                             p_hold.raw_alloc_id = own_raw_id;
@@ -1385,7 +1982,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             self.hold_park[lane] = p_hold;
                             self.s3_out[lane] = out;
                         } else {
-                            // Plain NC non-accept -> C_DM replay (never parks).
+                            // Plain NC non-accept, or paired pass
+                            // with no demand and no PA sent (NC /
+                            // missed continuation at s3) -> C_DM
+                            // replay for an independent read.
                             out.is_replay = true;
                             out.replay_cause = C_DM;
                             if out.rar_revoke_id == RAR_ALLOC_NONE {
@@ -1422,7 +2022,9 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     let needs_head = p.uop.strictly_ordered || is_side_effect || is_nc_lr;
                     let at_head = self.non_spec_head_valid[p.uop.tid]
                         && self.non_spec_head_rob[p.uop.tid] == p.uop.rob_idx;
-                    let gate_blocked = !p.fault.fault_valid
+                    let gate_blocked = !p.paired_demand
+                        && !p.paired_squashed
+                        && !p.fault.fault_valid
                         && !p.replay_valid
                         && ((needs_head && !at_head)
                             || (is_nc_lr && self.excl_in_flight[p.uop.tid]));
@@ -1430,7 +2032,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         hold_s2[l2] = true;
                         self.s3_l[l2] = LOAD_PASS_LATCH_EMPTY;
                     } else {
-                        if !p.fault.fault_valid && !p.replay_valid {
+                        if p.paired_demand || p.paired_squashed {
+                            // Cacheable continuation already created
+                            // the L1D demand, or a same-edge squash
+                            // killed the pass; either way no
+                            // independent PA read.
+                            p.queried_s2 = true;
+                        } else if !p.fault.fault_valid && !p.replay_valid {
                             let hint = if p.from_lrq {
                                 self.lrq_pass_gen = self.lrq_pass_gen.wrapping_add(1);
                                 LRQ_HINT_BIT
@@ -1450,6 +2058,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 memory_type: p.memory_type,
                                 cflow_hint: hint,
                                 excl: is_nc_lr,
+                                tid: p.uop.tid,
+                                lrq_allocated: p.lrq_allocated,
                             };
                             p.dcache_sent = true;
                             p.queried_s2 = true;
@@ -1467,19 +2077,29 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
 
         // ---- Advance s1 -> s2 (consume translate_result by tlb_hint == lrq_entry_id) ----
-        let mut tlb_used = [false; DTLB_PORTS];
+        let mut tlb_used = [false; 8];
         let mut hold_s1 = [false; LOAD_PORTS];
         let mut l1 = 0usize;
         while l1 < LOAD_PORTS {
             let mut p = self.s1_l[l1];
             if p.valid {
                 if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
-                    self.s1_l[l1] = LOAD_PASS_LATCH_EMPTY;
-                    if !hold_s2[l1] {
-                        self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
+                    if p.paired_sent {
+                        // A paired pass owes Parent an s3 fate
+                        // (status/echo/TLB accounting closes on
+                        // it); silently clearing it here strands
+                        // the paired txn. Latch the squash and
+                        // let it flow to the s3 dropped fate.
+                        p.paired_squashed = true;
+                        p.paired_demand = false;
+                    } else {
+                        self.s1_l[l1] = LOAD_PASS_LATCH_EMPTY;
+                        if !hold_s2[l1] {
+                            self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
+                        }
+                        l1 += 1;
+                        continue;
                     }
-                    l1 += 1;
-                    continue;
                 }
                 if !p.tlb_done && !p.fault.fault_valid && !p.replay_valid {
                     let mut t_i = 0;
@@ -1493,10 +2113,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == exp_hint {
                             tlb_used[t_i] = true;
                             p.tlb_done = true;
-                            if tr.miss {
-                                p.replay_valid = true;
-                                p.replay_cause = C_TM;
-                            } else if tr.fault.fault_valid {
+                            if tr.fault.fault_valid {
                                 p.fault = tr.fault;
                             } else {
                                 p.line_paddr = tr.paddr;
@@ -1531,7 +2148,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 } else if p.tlb_done || p.fault.fault_valid || p.replay_valid {
                     self.s2_l[l1] = p;
                 } else {
-                    // Hold in s1 waiting for DtlbProbeV2CL / MMU response.
+                    // Hold in s1 waiting for the direct data TLB result.
+                    // A miss answers after the walk; there is no miss arm.
                     self.s1_l[l1] = p;
                     hold_s1[l1] = true;
                     self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
@@ -1543,19 +2161,32 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
 
         // ---- Advance s0 -> s1 (latch any TLB response arriving for a held s0 entry) ----
+        let mut tlb_acked = [false; LOAD_PORTS];
+        for lane in self.pending_tlb_ack.drain() {
+            if lane < LOAD_PORTS {
+                tlb_acked[lane] = true;
+            }
+        }
         let mut l0 = 0usize;
         while l0 < LOAD_PORTS {
             let mut p = self.s0_l[l0];
             if p.valid {
                 if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
-                    self.s0_l[l0] = LOAD_PASS_LATCH_EMPTY;
-                    if !hold_s1[l0] {
-                        self.s1_l[l0] = LOAD_PASS_LATCH_EMPTY;
+                    if p.paired_sent {
+                        // As at s1: latch and flow to the s3
+                        // dropped fate Parent accounting awaits.
+                        p.paired_squashed = true;
+                        p.paired_demand = false;
+                    } else {
+                        self.s0_l[l0] = LOAD_PASS_LATCH_EMPTY;
+                        if !hold_s1[l0] {
+                            self.s1_l[l0] = LOAD_PASS_LATCH_EMPTY;
+                        }
+                        l0 += 1;
+                        continue;
                     }
-                    l0 += 1;
-                    continue;
                 }
-                if p.tlb_sent && !p.tlb_done && !p.fault.fault_valid && !p.replay_valid {
+                if (p.tlb_sent || tlb_acked[l0]) && !p.tlb_done && !p.fault.fault_valid && !p.replay_valid {
                     let mut t_i = 0;
                     while t_i < tlb_cnt {
                         let tr = tlb_resps[t_i];
@@ -1567,18 +2198,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == exp_hint {
                             tlb_used[t_i] = true;
                             p.tlb_done = true;
-                            if tr.miss {
-                                p.replay_valid = true;
-                                p.replay_cause = C_TM;
-                            } else if tr.fault.fault_valid {
+                            if tr.fault.fault_valid {
                                 p.fault = tr.fault;
                             } else {
                                 p.line_paddr = tr.paddr;
                                 p.memory_type = tr.memory_type;
                                 p.l1_hit = tr.l1_hit;
-                                if p.uop.is_amo_half
-                                    && !types::pure::is_cacheable(tr.memory_type)
-                                {
+                                if p.uop.is_amo_half && !types::pure::is_cacheable(tr.memory_type) {
                                     p.fault = FaultInfo {
                                         fault_valid: true,
                                         fault_code: 5,
@@ -1592,6 +2218,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         }
                         t_i += 1;
                     }
+                }
+                if !p.fault.fault_valid && !p.tlb_sent && !tlb_acked[l0] {
+                    // The parent has not queued this lane request yet:
+                    // hold in s0 and present it again next cycle.
+                    self.s0_l[l0] = p;
+                    l0 += 1;
+                    continue;
                 }
                 if !p.fault.fault_valid {
                     p.tlb_sent = true;
@@ -1692,6 +2325,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     committed: ri.committed,
                     commit_priv: ri.commit_priv,
                     fault: ri.walk_fault,
+                    lrq_allocated: true,
                     tlb_sent: pa_ok,
                     tlb_done: pa_ok,
                     from_lrq: true,

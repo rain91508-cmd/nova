@@ -188,7 +188,11 @@ arrive out of order.
 | `tlb_hint` | derived | Echo of the request field |
 
 `l1_hit` is true on a data TLB hit only. An L2 TLB hit answers
-with `l1_hit` false. A walk answer carries `l1_hit` false. The
+with `l1_hit` false. A walk answer carries `l1_hit` false.
+`l1_hit` names the answer source on a fault answer too.
+A fault from the data TLB or the last-page entry carries
+`l1_hit` true. A fault from the L2 TLB or a walk carries
+`l1_hit` false. The
 reserved field has no consumer. MMU drives the reserved field
 with zero.
 
@@ -198,16 +202,32 @@ encoding stands at its home spec. MMU returns the value only.
 
 ### 3.3 Instruction ports
 
-ICache presents at most one instruction request in one cycle.
+ICache presents at most `maxFetchReqPerCycle` instruction
+requests in one cycle (Frontend §2).
+
+The single-request form presents one request on one port. The
+dual-request form presents two requests on two ports. Each
+port takes one request in one cycle.
+
 The request fields and response fields match ICache §3.4. The
-context fields ride the request. Their names replace the
+context fields ride each request. Their names replace the
 `icache_req_` prefix with `itlb_req_`. Modified-privilege
 controls do not apply to fetch.
+
+Both lanes look up in the same cycle. A miss on each lane
+queues in lane order. One instruction walk runs at a time in
+the dual-request form. The older queued miss walks first. A
+fence or invalidation voids each held lane answer alike.
 
 The permission bit order is read, write, execute. The bits are
 0, 1, and 2 in that order. A response names its request by
 `txn_id`. Responses can arrive late. Responses can arrive out
 of order.
+
+A same-page pair with one context shares one translation
+(ICache §3.4, §4.8a). The share is an optimization. A
+different-page pair takes two translations in one cycle, one
+on each instruction port. No page relation gates acceptance.
 
 ### 3.4 Page table ports
 

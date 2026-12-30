@@ -12,8 +12,9 @@ TAGEv2 is the tagged L2 direction stage. Eight tagged tables read in
 parallel. One base table reads in parallel. The longest matching
 table provides the counter. Path history indexes each table.
 
-BPredUnitv2 §3 gives the decomposition. BPredUnitv2 §6.6 gives the
-transport. CPredv2 §4.1 `SLOT_FOLD_MASK` gives the shared slot fold.
+BPredUnitv2 §3 gives the decomposition. BPredUnitv2 §6.6 and
+BPredUnitv2 §6.6a define transport. CPredv2 §4.1 `SLOT_FOLD_MASK`
+gives the shared slot fold.
 
 ## 0. Concepts and Invariants (normative)
 
@@ -29,12 +30,14 @@ history span are absent from a fold.
 
 The provider is the longest matching tagged table. The alternate is
 the next matching tagged table. The base is the alternate without a
-next match. The base is the provider without any match. The final
-counter is the provider counter.
+next match.
+
+The base is the provider without any match. The raw counter is the
+provider counter. SC can change direction (§4.6).
 
 Resolve mutates no history. Finalize advances front history. A
 corrective restores and re-applies path keys. Training reads the
-checkpoint image only.
+checkpoint image and saved row facts.
 
 ## 1. Scope and Role
 
@@ -43,12 +46,12 @@ the tagged tables. TAGEv2 owns the base table. TAGEv2 owns path
 registers. TAGEv2 owns per-bank write buffers.
 
 CPredv2 owns the checkpoint list. CPredv2 §4.4 states that ownership.
-BPredUnitv2 owns the L2 transport. BPredUnitv2 §6.6 states finalize
-and retry. The L1 engine stays gshare or bimodal. TAGEv2 final
-counters feed L1 refill. TAGEv2 final counters feed the L2 triple.
+BPredUnitv2 owns the L2 transport.
 
-Per-member vetting covers each BTB-resident member. Vetting is never
-terminal-only. BPredUnitv2 §6.6 states that comparison.
+The L1 engine stays gshare or bimodal. Valid raw provider counters
+feed L1 refill. SC changes only the final direction.
+
+Each reachable BTB member requires validation. §4.4 defines the required evidence.
 
 ## 2. Parameters and Configuration
 
@@ -68,10 +71,9 @@ is the parity default. Each range below is the configuration space.
 | `TAGETagBits` | 12 | Tag width |
 | `TAGEUsefulBits` | 2 | Useful field width |
 
-Selection needs the multi-cycle transport. Construction rejects TAGE
-without that transport. Construction rejects another TAGE latency.
-No one-cycle TAGE configuration exists. No silent gshare substitution
-exists.
+TAGE requires multi-cycle transport. Construction checks the
+latency in BPredUnitv2 §2. SC requires early mode. Construction
+rejects any other combination.
 
 One thread path state exists in this configuration. Construction
 refuses a thread count above 1. Per-thread path split is absent.
@@ -84,7 +86,8 @@ That refusal is a configuration bound.
 | `window_at` | keys, count, image, path mode | Stage-1 window read |
 | `window_result` | identifier, slots, image | Stage-3 window answer |
 | `finalize_path` | final keys | Advance front path state |
-| `retry_path` | none | Restore lookahead from front |
+| `retry_path` | Surviving prefix | Restore lookahead (§4.5) |
+| `sc_result` | FT token, mask, directions, margins | Stage-4 SC answer |
 | `squash_path` | checkpoint, leading keys, branch key | Corrective path restore |
 | `flush_pipeline` | none | Void unfinalized windows |
 | `train_req` | `key`, `taken`, `ckpt_idx` | One training event |
@@ -92,27 +95,19 @@ That refusal is a configuration bound.
 | Snapshot query | checkpoint, slot | Terminal snapshot read |
 | Checkpoint readers | index to image | GHR and path image reads |
 
-`window_at` issues at stage 1. Final counters exist at stage 3. The
-terminal snapshot exists at stage 3. Finalize consumes the result at
-stage 4. Consumption happens exactly once. The carried image is the
-pre-advance image. That image enters the checkpoint.
+`window_at` accepts one group at S1. Each window carries its
+pre-advance image. In early mode each result includes the FT token
+and absolute slot mask.
 
-Path mode advances lookahead state. Resident keys advance that state
-in order. Each response value is a final counter. `counter_at` is a
-debug read only. That read is never a refill source. That read is
-never a triple source.
+S3 supplies raw counters and snapshots. `counter_at` serves debug
+only. Finalize consumes each live result once.
 
-A squash flushes the pipeline at the kill. A retry flushes the
-pipeline too. A retry drops the younger in-flight window accept. Generation can
-precede retry knowledge. Flush clears stages 1 to 3. Flush clears a
-pending accept.
+Admission needs free stage capacity. A concurrent departure can
+supply that capacity. Backpressure preserves live stages.
 
-Accept capture runs at the predict call. The window read issues after
-finalize in that pass. The stage-1 register enters in the accepted
-cycle. Admission needs a free stage now. Admission also accepts a
-consuming finalize. That finalize must be due and unstalled. A due
-but stalled finalize refuses accept. A refused in-flight window readiness is a
-construction error. That refusal is never backpressure.
+A global flush clears all stages and pending accepts. In early mode a
+cut invalidates only the affected tokens (BPredUnitv2 §6.6a). Outside
+early mode retry clears the transport.
 
 ## 4. Mechanisms
 
@@ -152,9 +147,8 @@ Table index `i` runs 0 to 7. Short lengths sit below one branch key.
 Tables 0 and 1 are near-address tables. Overlap with the base is
 construction, not error.
 
-A window read issues 144 reads. Sixteen banks activate in each
-table. Sixteen banks stay idle in each table. Idle banks accept
-writes. A member bank is an active bank.
+A full window activates 16 banks in each table. A sparse B read
+can activate one other bank. Idle banks can accept writes.
 
 ### 4.2 Index and tag
 
@@ -178,15 +172,16 @@ no tag. The base carries no useful field. The base is 1024 counters.
 
 ### 4.3 Snapshot and checkpoint payload
 
-Stage-3 select produces one snapshot for each slot. Each snapshot
+S3 produces one snapshot per valid slot. Each snapshot
 holds provider and alternate identity. Identity holds tagged flag,
 table, index, tag, and useful. Each snapshot holds the saturation
 bit. Each snapshot holds base prediction and index.
 
 A zero tagged flag means the base. Tagged fields are then
-do-not-care. Base fields are authoritative. The terminal snapshot
-reaches the checkpoint. Other slot counters feed L1 refill. Those
-counters ride pipeline registers to stage 4. Other snapshots never
+do-not-care. Base fields are authoritative.
+
+Only the final terminal snapshot reaches the checkpoint. Valid slot
+counters travel to finalize for L1 refill. Other snapshots never
 enter the checkpoint. Only the terminal snapshot is stored.
 
 | Payload field | Width | Meaning |
@@ -206,9 +201,10 @@ bits. One entry serves one row. Depth equals `BBRowDepth`. Default
 depth is 64 for each thread. CPredv2 §2 states the store contract.
 
 Allocation writes path, folds, and GHR. Raw path is committed front
-state. That state precedes the finalize advance. Folds are the
-carried in-flight image. Stage 4 writes terminal fields only. Stage
-4 never rewrites path state.
+state. That state precedes the finalize advance.
+
+Folds are the carried in-flight image. Finalize writes the final
+terminal fields. A reused row retains its original path and GHR.
 
 Interior members store no snapshot. Resolve recomputes provider
 identity. Recomputation uses checkpoint folds and member key. An
@@ -230,31 +226,46 @@ and tag. A terminal resolve reads terminal fields. Raw path reads
 serve corrective restore only.
 
 The list owner truncates and releases entries. TAGE fields travel
-with each entry. TAGE never removes a list entry. The in-flight image
-holds GHR and folds. Stage-1 read issues with that image. The slot
-snapshot stays stage-3 internal. Only the terminal slot reaches the
-checkpoint.
+with each entry. TAGE never removes a list entry.
+
+The in-flight image holds GHR and folds. Stage-1 read issues with
+that image. Retain candidate snapshots until the last direction
+check. Only the terminal slot reaches the checkpoint.
 
 ### 4.4 Prediction stages and training
 
 | Stage | Work |
 |---|---|
-| 1 | Accept, index, L1 read, window read |
-| 2 | Array read, buffer compare, bypass |
-| 3 | Tag compare, provider select, snapshot |
-| 4 | Finalize, refill, checkpoint write, emit |
+| S1 | Form indices and folds, capture lane images and issue BTB reads |
+| S2 | Read nine TAGE arrays and enabled SC arrays with bypass |
+| S3 | Select providers and alternates, capture snapshots and SC partial sums |
+| S4 without SC | Finalize, refill and emit |
+| S4 with SC | Select corrected directions and check the live prefix |
+| S5 with SC | Finalize, refill and confirm |
 
-Stage 1 forms bank and within-index values. Stage 1 derives folds
-for the window. Stage 1 carries GHR and fold image. Stage 2 reads 9
-arrays. Stage 2 registers 144 tag and data outputs. Stage 3 compares
-144 tags. Stage 3 runs 16 longest-match selections. Stage 3 forms 16
-final counters. Stage 3 registers counters and terminal snapshot.
-Stage 4 vets each member. Stage 4 forms the L2 triple. Stage 4 runs
-retry and refill. Stage 4 writes terminal checkpoint fields. Stage
-4 emits the finalized record.
+Early mode checks the raw path at S3. SC checks the latest live
+result one stage later. Both stages select over all eligible slots
+through the first terminal or window end.
 
-Latency is 4 cycles. In-flight bound is 4 windows. In-flight skid depth is 4.
-Readiness falls at the bound. BPredUnitv2 §6.6 states stall law.
+SC can reverse an S3 override. No reversal restores a cancelled
+token. BPredUnitv2 §6.6a defines the comparison and suffix action.
+
+Read all 16 keys for A. For B read at most its predicted conditional
+key with the history after A. A B without a conditional needs no
+direction read. Each mask bit names the absolute window slot.
+
+BTBv2 §4.2a supplies both complete L2 windows. At each check require
+evidence for every reachable conditional, including a newly exposed
+one. An absent key has no counter value. In paired mode bit 5 selects
+disjoint bank sets under CPredv2 §4.2.
+
+A missing B window, uncovered conditional or incomplete suffix
+requires full scalar replay from B's original start. Retain valid A.
+A change to A takes priority.
+
+No incomplete B can confirm, allocate a checkpoint, train or enter
+assembly. Select the snapshot for the final terminal only. Discard
+all facts beyond the final prefix.
 
 The provider is the longest match. The alternate is the next match.
 The base fills each absent side. Useful update needs a tagged
@@ -277,13 +288,18 @@ Useful update needs provider disagreement. A correct provider sets
 useful upward. A wrong provider clears useful downward. Agreement
 changes no useful value. Useful width is 2 bits. Steps saturate.
 
-Allocation runs on a mispredict only. Candidates are two longest
-tables. The provider table is excluded. Candidate entries are not
-useful. Candidate count is `uroom`, 0 to 2. Each candidate takes an
-allocation. Tag takes the computed tag. Counter takes weak actual
-direction. Taken weak value is 2. Not-taken weak value is 1. Useful
-takes 0. A correct resolve allocates nothing. Direct-mapped entries
-replace under this rule only.
+Allocation requires a wrong raw TAGE direction. Candidates are two
+longest tables. The provider table is excluded.
+
+Candidate entries are not useful. Candidate count is `uroom`, 0 to 2.
+Each candidate takes an allocation.
+
+Tag takes the computed tag. Counter takes weak actual direction.
+Taken weak value is 2.
+
+Not-taken weak value is 1. Useful takes 0. A correct resolve
+allocates nothing. Direct-mapped entries replace under this rule
+only.
 
 The base updates at each resolve. The base index is address-derived.
 The base is provider without a tagged match. The base is alternate
@@ -300,11 +316,13 @@ An interior recompute can select another provider. The saturation bit
 samples the predict-time provider. Withholding follows that sample.
 Risk bounds to one training event.
 
-One event writes four arrays. Provider counter and useful share one
-entry. Two allocation entries write two arrays. The base writes its
-array. Each write targets the member bank. Readiness needs room in
-four buffers. Acceptance enqueues four writes atomically. The event
-counts once in `cpred_l2_train_writes`.
+One TAGE event writes at most four arrays. Provider counter and
+useful share one entry. Two allocation entries write two arrays. The
+base writes its array.
+
+Each write targets the member bank. Readiness needs room in four
+buffers. Acceptance enqueues the required writes atomically. The
+event counts once in `cpred_l2_train_writes`.
 
 A refused event waits in the caller slot. The caller re-offers that
 event. Refusal never drops training. `cpred_l2_train_skid_full` is
@@ -315,9 +333,11 @@ read-first.
 
 Resolve reads each inspected entry. Worst case reads eight tagged
 entries. Worst case also reads the base. Provider counter is one of
-those entries. No extra read-modify-write access exists. Four writes
-form the atomic event. Each access is per-bank `1RW`. Arbitration
-shares the window read ports.
+those entries.
+
+No extra read-modify-write access exists. SC joins this event under
+§4.6. Each access is per-bank `1RW`. Arbitration shares the window
+read ports.
 
 Idle banks accept writes. A member bank is active in its window. A
 repeated window can read each cycle. Arbitration bounds write delay.
@@ -343,8 +363,9 @@ hashes the prediction path. Raw path never rides the record. The
 checkpoint path is committed front state. In-order finalize makes
 that value the pre-image. Retry kills younger in-flight windows instead.
 
-Stage 4 writes pre-window raw path. Stage 4 writes carried folds and
-GHR. Stage 4 writes the terminal snapshot. Front path then advances.
+Finalize writes the pre-window raw path, folds and GHR for a new row.
+It writes the final terminal snapshot. Front path then advances.
+
 Final branch keys advance front path. Final direction bits advance
 front GHR. Checkpoint path never takes the post-advance value.
 
@@ -355,7 +376,8 @@ last. Repetition count is `k_cnt + 1`. GHR repair carries direction.
 Path repair carries addresses only. BPredUnitv2 §6.4 states GHR
 repair.
 
-Retry restores lookahead from front. Squash repair uses the
+Retry restores lookahead from front and surviving provisional keys.
+Recompute folds from the restored raw path. Squash repair uses the
 corrective rule. Retry never uses discarded path state. Raw path
 makes each restore exact.
 
@@ -363,17 +385,51 @@ L1 engines ignore path fields. Shared history surfaces carry path and
 GHR. One surface change moves both images for TAGE. GHR-only engines
 keep prior behavior. History image is GHR, path, and folds together.
 
+### 4.6 Statistical corrector
+
+The reference SC uses three tables of 1024 signed six-bit counters.
+Reset clears each counter. Each table uses the bank in §4.2.
+
+For history lengths 0, 8 and 20, take the low bits of the saved GHR.
+Zero-extend short images. XOR successive five-bit chunks to form
+`fold`. The reference index and signed score use these rules.
+
+```
+within = (group ^ slot_fold ^ fold) & 31
+index = (within << 5) | bank
+score = c0 + c1 + c2 + 4 * (2 * provider_counter - 3)
+```
+
+Use a signed eight-bit sum. A positive score favors taken. Only a
+weak provider (1 or 2) can flip.
+
+Require opposite direction and absolute score at least 12. A tie
+retains the raw prediction. A low margin means absolute score below
+12.
+
+Save four slot maps per BB row outside the checkpoint. They hold raw
+direction, final direction, SC participation and low margin. Only
+live conditional members participate. At resolve use the member key
+and saved row image to recover indices.
+
+TAGE trains against its raw answer. A wrong final answer or low
+margin trains each participating SC counter one step toward the
+actual outcome. Saturate at −32 and 31. A saturation filter cannot
+suppress SC training.
+
+Reserve all required TAGE and SC buffer slots before acceptance.
+A refusal retains the event and row facts until acceptance.
+No partial training or duplicate step is legal.
+
 ## 5. Timing
 
-Four stages give latency 4. Window read issues at stage 1. Values
-exist at stage 3. Finalize and checkpoint write run at stage 4. One
-cycle of slack sits before stage 4. Transport latency owns that
-slack.
+§4.4 defines the stage sequence. The peak read count per paired group
+is 153 TAGE cells and 51 SC cells. Each bank uses `1RW`. The write
+priority of §4.4 applies to SC too.
 
-Array ports are `1RW` for each bank. Sixteen banks activate for one
-window read. Sixteen banks stay idle. Reads number 144 for one window read.
-Write buffers hold 4 entries for each bank. Bypass merges the newest
-matching write.
+A conflict that affects only B suppresses B before admission. A
+required A conflict holds the group. Write buffers hold 4 entries for
+each bank. Bypass merges the newest matching write.
 
 Composition counters name each refusal. `cpred_l2_train_writes`
 counts atomic events once. `cpred_l2_train_law_skipped` keeps its

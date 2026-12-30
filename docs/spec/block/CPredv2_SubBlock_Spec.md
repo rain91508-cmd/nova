@@ -124,6 +124,9 @@ direction. Taken saturation is value 3. Not-taken saturation is
 value 0. Weak values never mark saturation. The decode reuses the
 direction read word. Saturation costs no extra access.
 
+In paired mode the normal batch serves A. BPredUnitv2 §6.6b
+defines the independent direction and confidence reads for B.
+
 ### 3.2 History and training ports
 
 | Port | Payload | Meaning |
@@ -150,10 +153,10 @@ other writer. `squash_to_req` truncates younger checkpoints only.
 That request writes no GHR value. The corrective image survives
 truncation (BPredUnitv2 §6.4).
 
-`chkpt_alloc` serves allocation entry only. BPredUnitv2 §6.1 states
-that entry. Queries are `curr_ghr` and `chkpt_ghr_at`. Queries are
-`counter_at` and checkpoint head state. Queries serve debug and
-drain checks.
+`chkpt_alloc` serves allocation entry only. BPredUnitv2 §6.1 and
+BPredUnitv2 §6.6a define allocation. Queries are `curr_ghr` and
+`chkpt_ghr_at`. Queries are `counter_at` and checkpoint head state.
+Queries serve debug and drain checks.
 
 ### 3.3 Window read port
 
@@ -306,6 +309,11 @@ The payload widens under TAGE selection. TAGEv2 §4.3 states the
 payload fields. This block stores that payload. TAGE reads the
 payload through the checkpoint reader. Gshare and bimodal read the
 GHR field. No TAGE checkpoint list exists apart from this list.
+
+Paired mode permits two ordered checkpoint allocations and two
+ordered member batches per cycle. Each new checkpoint takes the
+pre-BB image for its lane. A later FT of an open BB preserves that
+image. BPredUnitv2 §6.6a defines partial transfer.
 
 ### 4.5 Reset
 

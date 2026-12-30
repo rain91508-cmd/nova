@@ -6,7 +6,7 @@ use crate::cl::lsq_v2::config::{
     DTLB_PORTS, LRSC_RSV_SET_EXP_DEFAULT, MAX_FLOW_NUM, PARITY_VSTD_ENTRIES, STORE_ADDR_PORTS,
     VLENB, VSTORE_ADDR_PORTS,
 };
-use crate::cl::lsq_v2::dtlb_probe::{DtlbTranslateReq, DtlbTranslateResult, DTLB_TRANSLATE_REQ_EMPTY, DTLB_TRANSLATE_RESULT_EMPTY};
+use crate::cl::lsq_v2::types::{DtlbTranslateReq, DtlbTranslateResult, DTLB_TRANSLATE_REQ_EMPTY, DTLB_TRANSLATE_RESULT_EMPTY};
 use crate::cl::lsq_v2::load_unit::{
     self, CoalescePlan, COALESCE_PLAN_EMPTY,
 };
@@ -904,7 +904,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                             cur.line_paddr = tr.paddr;
                             cur.memory_type = tr.memory_type;
                             cur.fault = tr.fault;
-                            cur.nack = tr.miss;
+                            cur.nack = false; // direct DTLB result is final (B63), no probe miss
                             matched = true;
                             break;
                         }

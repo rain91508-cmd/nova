@@ -558,6 +558,22 @@ pub mod pure {
                 }
                 crate::isa::pure::Category::CatSystemPriv => {
                     opc = OPCLASS_IPR_ACCESS;
+                    // Fence forms read rs1 (address) and rs2
+                    // (ASID/VMID) so execute can present the true
+                    // scope to the MMU (spec section 3.5).
+                    let f7 = (mach.wrapping_shr(25)) & 0x7F;
+                    if funct3 == 0 && (f7 == 0x09 || f7 == 0x11 || f7 == 0x31) {
+                        src_regs[num_srcs] = RegId {
+                            reg_class: REG_CLASS_INT,
+                            index: ((mach.wrapping_shr(15)) & 0x1F) as usize,
+                        };
+                        num_srcs += 1;
+                        src_regs[num_srcs] = RegId {
+                            reg_class: REG_CLASS_INT,
+                            index: ((mach.wrapping_shr(20)) & 0x1F) as usize,
+                        };
+                        num_srcs += 1;
+                    }
                     if dec.tag == crate::isa::pure::Tag::TagMret
                         || dec.tag == crate::isa::pure::Tag::TagSret
                     {
@@ -847,6 +863,10 @@ pub mod pure {
         // serialize_after: CSR ops, fence.i, sfence.vma, vsetvl.
         let is_fence_i = !is_rvc && opcode == 0x0F && funct3 == 0x1;
         let is_sfence_vma = !is_rvc && opcode == 0x73 && funct3 == 0 && funct7 == 0x09;
+        let is_hfence = !is_rvc
+            && opcode == 0x73
+            && funct3 == 0
+            && (funct7 == 0x11 || funct7 == 0x31);
         let is_vsetvl = !is_rvc && opcode == 0x57 && funct3 == 0x7;
         let vec_f6 = (mach.wrapping_shr(26)) & 0x3F;
         let is_vec_sat = !is_rvc
@@ -860,7 +880,7 @@ pub mod pure {
                 || vec_f6 == 0x2E
                 || vec_f6 == 0x2F);
         inst.serialize_after =
-            is_csr_op || is_fence_i || is_sfence_vma || is_vsetvl || is_vec_sat;
+            is_csr_op || is_fence_i || is_sfence_vma || is_hfence || is_vsetvl || is_vec_sat;
 
         inst.op_class = opc;
         inst.num_srcs = num_srcs;
@@ -979,7 +999,10 @@ pub mod pure {
         let c_f3 = (c_mach.wrapping_shr(12)) & 0x7;
         let c_f7 = (c_mach.wrapping_shr(25)) & 0x7F;
         let c_csr = !c_rvc && c_op == 0x73 && c_f3 != 0 && c_f3 != 4;
-        let c_sfence = !c_rvc && c_op == 0x73 && c_f3 == 0 && c_f7 == 0x09;
+        let c_sfence = !c_rvc
+            && c_op == 0x73
+            && c_f3 == 0
+            && (c_f7 == 0x09 || c_f7 == 0x11 || c_f7 == 0x31);
         let c_vsetvl = !c_rvc && c_op == 0x57 && c_f3 == 0x7;
         d.serialize_before = c_csr || c_sfence || c_vsetvl;
         d.serialize_after = inst.serialize_after;

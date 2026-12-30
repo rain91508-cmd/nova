@@ -9,7 +9,7 @@ tuples, formulas, tables, and identifiers — is exact and is not prose.
 5. State. 6. Mechanisms. 7. Timing and Scheduling. 8. Flows and
 Control States. 9. Prohibitions.
 
-BPredUnitv2 predicts one FT at a time. BPredUnitv2 owns the BB rows.
+BPredUnitv2 predicts one group at a time. BPredUnitv2 owns the BB rows.
 BPredUnitv2 owns the checkpoints of each BB. Resolve training trains
 the predictor. Commit releases rows and trains nothing.
 
@@ -29,7 +29,7 @@ All branches of one BB share one history image. The image is the GHR
 value at the first predict of the BB.
 
 The checkpoint of a row stores that image. The stored image equals
-the live GHR at each predict of the BB. One image serves all lookups
+the pre-BB GHR for each FT of the BB. One image serves all lookups
 of the BB. One image serves all trainings of the BB.
 
 A retained row outlives the predict cycles of its BB. §6.3 defines commit release. A consumer of a retained row reads the
@@ -46,7 +46,7 @@ the update pass of that cycle. The advanced GHR is visible next
 cycle. A corrective overwrites the next GHR value. The corrective
 value is the exact re-advanced image (§6.4).
 
-At most one row allocation occurs in one cycle. Each row frees
+A cycle allocates at most `maxFTPerCycle` rows. Each row frees
 exactly once. The commit walk frees older rows (§6.3). A squash truncation
 frees each wrong-path row (§6.4). No other event frees a row.
 
@@ -63,7 +63,7 @@ k_cnt = popcount(row.ft_bitmap[0 : ft_off])
 The derivation uses the key. The member bitmap bit position is the key
 granule (BACv2 §0.1). The count is 5 bits at the default cap.
 
-In the multi-cycle configuration, no row exists at stage 1. The
+In the multi-cycle configuration, stage 1 allocates no row. The
 checkpoint image then equals the stage-1 window image. The equality
 check runs at finalize (§6.6). A branch-less FT pushes zero bits.
 The first window image therefore equals the member window image.
@@ -122,18 +122,19 @@ that configuration. `L2Enable` true selects the multi-cycle
 configuration (§6.6). The L1 stage is one cycle in both
 configurations. The L1 stage is not a knob.
 
-The TAGE engine needs `L2Enable` true. The TAGE engine needs
-`predict_latency` 4. TAGEv2 §2 states the geometry and latency
-rejection rules.
+| Configuration | Stages | Finalize |
+|---|---|---|
+| One-cycle | 1 | At predict |
+| Multi-cycle gshare or bimodal | `predict_latency` (default 2) | Last stage |
+| TAGE | 4 | S4 |
+| TAGE with `scEnable` | 5 | S5 |
 
-The one-cycle configuration has a pipeline depth of 1.
-The multi-cycle depth is `predict_latency`. The default
-depth is 2. The TAGE depth is 4.
+`scEnable` defaults to false. It requires early mode and TAGE. TAGEv2 §2 defines latency checks.
 
-Frontend §2 `maxFTPerCycle` states the whole-frontend bound.
-The in-flight bound
-is `predict_latency` windows.
-The in-flight skid depth equals that bound.
+Frontend §2 defines lane counts. Multi-cycle transport holds at most
+`predict_latency` groups. The skid has space for
+`predict_latency * maxFTPerCycle` windows. A partial group retains one group slot until
+its last lane leaves.
 
 ## 3. Decomposition
 
@@ -336,8 +337,8 @@ two write sites.
 ### 4.5 Status and counters
 
 `drain_complete_req(tid)` reports quiescence for one thread. The
-value is true when all rows are empty. The value is true when all
-checkpoints are empty.
+thread requires empty row and checkpoint lists. It also requires
+empty prediction transport and no outstanding training events.
 
 Performance pulses count prediction events. The pulses are
 `predicted_ft` and `mispred_squash`. The pulse `btb_window_hit`
@@ -352,6 +353,8 @@ is not that check. The multi-cycle check runs at finalize (§6.6).
 `release_accounting_mismatch` checks row release accounting.
 
 ### 4.6 Multi-cycle messages
+
+This section and §6.6 apply outside early mode.
 
 The multi-cycle configuration keeps the request payload. The single
 return becomes an accepted bit and two messages. No response carries
@@ -400,6 +403,27 @@ record holds `tag_image` and `saved_tos`. The identifier is a local
 in-flight skid slot index. Order comes from the pipeline FIFO structure. Row
 identity stays the BB row index.
 
+### 4.6a Early mode messages
+
+Each group has a thread, a count and ordered lanes A then B.
+A count of zero transfers nothing. Each accepted lane has these fields.
+
+| Transfer | Payload |
+|---|---|
+| S1 admission | FT token, start, window base, `suppress_start`, end, target, target valid, terminal and member mask |
+| Transport | Admission facts, pre-FT GHR and path, member outcomes and keys, RAS effect, source and evidence mask |
+| Override | FT token, stage, replacement FT facts and new successor |
+| Retry | FT token, stage, original start and suppression bit |
+| Confirmation | FT token, final FTQ payload and valid BB row |
+
+The FTQ grant and required predictor reads accept the same prefix.
+BACv2 §6.2a defines acceptance. A held lane retains its facts and
+age.
+
+A stage response requires an exact live FT token and stage match. A
+skid index alone cannot validate a response. FTQ §3.3a defines the
+confirmation transfer. A cancelled lane emits no confirmation.
+
 ## 5. State
 
 ### 5.1 BB row
@@ -419,27 +443,32 @@ row owns exactly the checkpoints it names.
 | `ft_wbase` | `AddrWidth` | Window base of the ending FT |
 | `ft_bitmap` | 16 | Member bitmap of the ending FT |
 | `sat_bitmap` | 16 | Saturation bitmap of the ending FT |
+| SC maps | 4 × 16 when enabled | Resolve facts from TAGEv2 §4.6 |
 
 The ending FT writes `ft_wbase` and `ft_bitmap`. The write is a full
 overwrite. The write is never a merge. Bit `i` is 1 for a member at
 granule `i`. The encoding equals the FTQ member bitmap encoding
 (FTQ §4.1). No conversion stands between the encodings.
 
-One member-bearing FT exists in one BB. The ending FT is that FT.
-The member bitmap is a predict-time snapshot. No consumer re-derives the
-member bitmap from the BTB. A retrained BTB cannot change the snapshot.
-The snapshot lifetime equals the row lifetime.
+One member-bearing FT exists in one BB. The ending FT is that FT. The
+member bitmap records the final prediction.
+
+No consumer re-derives the member bitmap from the BTB. A retrained
+BTB cannot change the snapshot. The snapshot lifetime equals the row
+lifetime.
 
 Leading members below an offset pushed zero. Formation enforces that
 fact. Consumption does not check that fact. A branch outside the row
 window derives a zero count. Allocation writes a fresh entry. No
 stale bit survives row reuse.
 
-The finalize stage writes `sat_bitmap` (§6.6). Bit `i` is 1 under one
-condition. Each counter table for that member is saturated. The
-saturation direction is the row direction. The bit key equals the
-member bitmap key. One bit serves the provider pair. The consumer
-withholds both writes or neither write.
+Finalize writes `sat_bitmap`. Missing counter evidence clears its
+bit. Bit `i` is 1 under one condition. Each counter table for that
+member is saturated.
+
+The saturation direction is the row direction. The bit key equals the
+member bitmap key. One bit serves the provider pair. TAGEv2 §4.4
+defines the provider exception.
 
 Commit uses the retained row index (§6.3).
 No instruction mark triggers release.
@@ -535,6 +564,8 @@ pass. The scheduling edges fix that order (§7.2). Lookup steps form
 one batch. RAS and IndirectPred serialize after terminal selection.
 
 ### 6.2 Allocation lifecycle
+
+In multi-cycle mode finalize takes the place of predict in this section.
 
 Reset sets `ANB` for each thread. The first predict allocates row
 zero. The checkpoint image is zero. A running BB stamps one row
@@ -652,6 +683,11 @@ resident or resolved taken. Training reads the checkpoint image. The
 counter key is the last-2-byte key. CPredv2 §4.3 states the write.
 TAGEv2 §4.4 states the TAGE write.
 
+The filter below applies to simple counter writes. TAGEv2 §4.4
+and TAGEv2 §4.6 govern raw TAGE and SC training. A resolved participant
+uses the saved prediction facts even if SC changed its direction.
+Pair feedback uses §6.6b independently.
+
 The saturation filter can withhold the write. The branch is resident.
 The prediction was correct. The saturation bit is set. All three
 facts hold together. The event still counts as filtered. No counter
@@ -660,10 +696,11 @@ independently. The filter never withholds an install.
 
 A training event and a training write differ. The event always
 counts. The event releases and installs what it owes. The filter
-withholds the write before table addressing. A mispredict is exempt
-from the filter. An out-of-window branch borrows no member bitmap bit. The
-correct direction equals the row direction. No direction field rides
-the row.
+withholds the write before table addressing.
+
+A mispredict is exempt from the filter. An out-of-window branch
+borrows no member bitmap bit. The correct direction equals the row
+direction. SC metadata follows TAGEv2 §4.6.
 
 Opposite saturations clear the shared bit. One table at 3 and one
 table at 0 disagree in direction. That disagreement moves the
@@ -738,6 +775,8 @@ resolves at the producer. Commit owns wrong-path authority at
 assembly. BACv2 owns the two counted drop classes (BACv2 §5.3).
 
 ### 6.6 Finalize and retry, multi-cycle configuration
+
+This section describes final insertion. Early mode uses §6.6a.
 
 BPredUnitv2 owns the multi-cycle transport. BPredUnitv2 owns the
 in-flight window records. BPredUnitv2 owns finalize and retry.
@@ -832,6 +871,107 @@ therefore exact. Each elder finalized by match or abstention. Each
 elder emitted its carried triple. Front views equal the captured
 image.
 
+### 6.6a Early mode validation and finalize
+
+S1 advances only lookahead views. It retains GHR, folds and
+ordered keys for exact path recovery. B sees the predicted effects of A. No S1
+operation allocates a row or checkpoint. A return uses RAS §4.1a.
+
+For gshare or bimodal, validate at the last stage before allocation.
+For TAGE, use the stages in TAGEv2 §4.4.
+
+Each level selects the first terminal again from the eligible slots.
+The filter includes `suppress_start`. TAGEv2 §4.4 defines coverage.
+Compare the start, ordered members, classes, directions, end, target
+validity, target and history effects against the current live result.
+Equal successors alone do not establish agreement.
+
+A complete direct change updates the same token. This includes a
+direction change with a complete alternative prefix. A change in
+reachable BTB records or classes requires structural repair.
+A newly reachable member due only to direction selection does
+not imply a change in the BTB records.
+
+An incomplete B requires full scalar replay from its original
+start. Do not refill absent counters from sparse evidence.
+An empty L2 window permits §6.6 abstention for a scalar FT or
+a leader with scalar L1 evidence. In the latter case retry B alone.
+
+For structural repair with full evidence, install the complete
+window and required member counters under §6.6 before reissue.
+A direction disagreement alone needs no repair. A scalar attempt
+applies a complete L2 or SC correction directly.
+
+A newly exposed indirect or return without target evidence requires
+scalar service. On that attempt hold the selected terminal while
+the scalar target lookup completes. Use RAS §4.1a or IndirectPred
+§4.1. Apply the normal demotion rule on a miss. The same direction
+change cannot trigger another retry for that lookup.
+
+BACv2 §6.2a orders changes. Restore the pre-FT GHR and path for the
+oldest change. Apply its corrected effects only on override. The
+result equals the front views plus all surviving provisional effects
+in order.
+
+Rebuild pending RAS effects from that same prefix. Hold issue until
+these views agree. External recovery discards the affected transport
+before restore. Dead replies have no side effects.
+
+Finalize takes the oldest validated prefix in order. Check each saved
+image against the front views after all older lanes. Allocate a row
+and conditional checkpoint together only for a new BB.
+
+Otherwise reuse the open row. Write final member metadata and apply
+the final GHR, path, RAS and indirect effects exactly once. A
+conditional in a sequential FT still ends its BB.
+
+Each lane needs all its row and checkpoint resources before transfer.
+Two new BBs can allocate two distinct rows in one cycle. If only A
+can finalize, retain B alone.
+
+If A stalls, B cannot pass. If a correction would add a second
+call, retry B alone. A cancelled lane allocates
+nothing.
+
+Each transfer confirms the original FTQ entry. Neither free FTQ space
+nor Fetch readiness gates finalize. A stall preserves all live
+results and stops issue at capacity.
+
+### 6.6b Pair admission and feedback
+
+BTBv2 §4.2a supplies a registered candidate. The current A lookup
+and direction prediction must match its complete taken prefix and target.
+Use the hinted A prefix to form B's history in parallel. Append
+one for a taken conditional or zero for a leading conditional.
+A direct unconditional transfer alone adds no bit.
+Use all hinted A member keys in order for the B path folds.
+
+Read a separate B direction counter with its conditional key and
+post-A history. Read pair confidence with A's PC and pre-A history.
+Both tables require strong confidence for issue.
+
+The reference configuration uses two-bit saturating counters. It
+requires maximum pair confidence. A conditional B needs a counter of
+zero or three.
+
+A taken B needs a valid target. A non-taken B needs a complete known
+suffix through a direct terminal or the window boundary. No direction
+prediction may truncate a non-taken suffix.
+
+Both lanes must meet BTBv2 §4.2a and TAGEv2 §4.4. A failed or
+late check permits A alone. The next start then follows A.
+An invalid B cannot force a retry of an unchanged valid A.
+
+Retain the table indices, owner and candidate even on confidence
+refusal. Train B direction toward the actual conditional outcome.
+Reward pair confidence only for a complete correct candidate.
+Penalize a mismatch or weak answer.
+
+Without a descriptor, use resolved pair eligibility for initial
+confidence training. A suppressed attempt uses the next scalar
+successor only if A survives. Ignore stale and squashed feedback. No
+predicted result trains these tables.
+
 ### 6.7 Reset
 
 Reset clears the GHR in both registers. Reset sets `ANB` for each
@@ -840,9 +980,10 @@ history list. Reset clears each checkpoint list. Reset clears walk
 and update latches.
 
 CPredv2 §4.5 states counter reset values. RAS §4.4 states stack
-reset. BTBv2 §4.5 states array reset. IndirectPred §4.4 states table
-reset. The first predict allocates row zero. That checkpoint image
-is zero.
+reset. BTBv2 §4.5 states array reset.
+
+IndirectPred §4.4 states table reset. The first allocation uses row
+zero. That checkpoint image is zero.
 
 ## 7. Timing and Scheduling
 
@@ -882,13 +1023,17 @@ update contend for array ports. A lost update recovers at refill. A
 refill never drops. BTBv2 §4.6 gives a targeted clear
 lower priority than either write.
 
-Speculative updates run at predict time. The GHR takes member pushes.
-RAS takes terminal push or pop. IndirectPred takes a speculative
-update. Checkpoints name the restore state for each structure.
+Speculative updates run at predict in one-cycle mode and at finalize
+otherwise. The GHR takes member pushes. RAS takes terminal push or
+pop. IndirectPred takes a speculative update. Checkpoints name the
+restore state for each structure.
 
 ### 7.2 Scheduling edges
 
-The edges below are complete. An unlisted edge does not exist.
+The edges below describe base operation. Early mode also orders
+external recovery before cuts, cuts before confirmation and
+confirmation before FTQ pop. Fetch readiness has no return edge
+to finalize.
 Notation names update passes and call sites.
 
 ```
@@ -944,28 +1089,23 @@ BACv2 §6.1 defines the one-cycle guard and reject cases.
 | Ready | Flag clear or pools cover | Accepts predict calls |
 | Stalled | Flag set and pools short | Rejects, BACv2 holds |
 | Draining | Rows or checkpoints outstanding | Release and truncation proceed |
-| Drained | All lists empty | Quiescence reports true |
+| Drained | Drain conditions met | Quiescence reports true |
 
-The multi-cycle configuration adds three states. Busy means one
-in-flight window exists. Stage 1 accepts one in-flight window each
-cycle. The bound caps accepted in-flight windows. FinalizeStall
-means finalize holds.
-Short pools or a full FTQ cause that state. `ready` falls in that
-state. Stage 1 fills to the bound, then stalls. Retrying lasts one
-cycle. Retry never squashes committed state.
+Multi-cycle transport is busy while any lane remains live. The bound
+in §2 stops further admission. A shortage of rows or checkpoints can
+stall finalize. A full FTQ also stalls final insertion outside early
+mode.
 
-The in-flight bound is exact. The bound is `predict_latency`
-in-flight windows.
-Response validation tests in-flight skid occupancy. A killed
-in-flight window response drops. A global squash clears the in-flight skid. A global squash clears each
-in-flight record. Busy exists in multi-cycle mode only.
+Retry changes no finalized state. A global squash clears all
+in-flight records. Each dead response drops. Early mode also checks
+the FT token (§4.6a).
 
 Three failure conditions raise. A resolve names an absent row. A
 resolve names an unreachable row. A resolve arrives behind its
 corrective. BACv2 validation raises the first two cases. Producer
 ordering prevents the third case. No failure condition is a state.
 
-Quiescence needs empty lists. The history list is empty. Each
+Quiescence requires the drain conditions in §4.5. The history list is empty. Each
 checkpoint list is empty. No allocated row waits unreleased.
 Allocation count equals release count. Commit releases plus squash
 releases give that count.
@@ -976,7 +1116,8 @@ retries. No silent fallback exists. No compatibility shim exists.
 
 ## 9. Prohibitions
 
-Frontend §5 states the frontend prohibitions. The BB row index names each entry.
+Frontend §5 states the frontend prohibitions. The BB row index names
+confirmed history.
 
 No `k_cnt` field exists on any port. No `ft_off` field exists on any
 port. No per-branch predict port exists. No fused lookup and

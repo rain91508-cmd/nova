@@ -11,6 +11,7 @@
 //!    lsq_violation_ack, CommitOutputBus) + reset + FST trace.
 
 use nova::cl::commit::CommitCL;
+use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::csr_file::CSRFile;
 use nova::cl::free_list::FreeList;
 use nova::cl::params::{ALLOC_WIDTH, ISSUE_WIDTH_BRANCH, MAX_DEST_REGS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES};
@@ -214,6 +215,7 @@ impl Harness {
         let csr = sim.add_named("csr", CsrDUT::construct_default());
         let out = sim.add_named("out", CommitOutSink::construct());
         let side = sim.add_named("side", SideSink::construct());
+        let tlbi_sink = sim.add_named("tlbi_sink", TidSinkCL::construct());
 
         {
             let mut c = cmt.borrow_mut();
@@ -232,6 +234,7 @@ impl Harness {
             bind(&mut c.lsq_non_spec_release, &side, SideSink::non_spec_ref());
             bind(&mut c.lsq_violation_ack, &side, SideSink::viol_ack_ref());
             bind(&mut c.commit_out, &out, CommitOutSink::recv_ref());
+            bind(&mut c.tlbi_squash_done, &tlbi_sink, TidSinkCL::recv_ref());
         }
         {
             let mut cs = csr.borrow_mut();
@@ -312,6 +315,16 @@ fn test_commit_batch_retire_fip_drain_and_serialize_after() {
         wb.set_completed[1] = true;
         wb.set_can_commit[1] = true;
         wb.valid[2] = true;
+        // Scoped sfence.vma producer value carried through
+        // writeback to commit (B60): true form and scope.
+        wb.mmu_fence[2] = Some(MMUFence {
+            form: MMU_FENCE_SFENCE_VMA,
+            scope: MMUFenceScope {
+                addr: Some(0x4000),
+                asid: Some(7),
+                vmid: None,
+            },
+        });
         wb.rob_idx[2] = 2;
         wb.set_completed[2] = true;
         wb.set_can_commit[2] = true;
@@ -348,7 +361,7 @@ fn test_commit_batch_retire_fip_drain_and_serialize_after() {
     assert!(last_out.fetch_icache_flush[0]);
     assert_eq!(last_out.fetch_icache_fence[0], Some(MMUFence {
         form: MMU_FENCE_SFENCE_VMA,
-        scope: MMUFenceScope { addr: None, asid: None, vmid: None },
+        scope: MMUFenceScope { addr: Some(0x4000), asid: Some(7), vmid: None },
     }));
     assert!(last_out.bac_commit[0].serialize_after_squash);
     assert_eq!(h.cmt.borrow().state_commit_status[0], COMMIT_STATUS_ROB_SQUASHING);
@@ -452,7 +465,7 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
     assert_eq!(h.csr.borrow().csr[0].mcause, FAULT_ILLEGAL_INSTRUCTION as u64);
 
     // Reset + FST trace smoke.
-    let path = std::env::temp_dir().join("nova_commit_trace.fst");
+    let path = std::env::temp_dir().join(format!("nova_commit_trace_{}.fst", std::process::id()));
     h.sim.trace_fst(&path).expect("trace starts");
     h.sim.tick_reset();
     h.sim.trace_finish().expect("trace finish");
@@ -460,4 +473,46 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
     let _ = PHYS_REG_ZERO;
+}
+
+
+#[test]
+fn test_commit_interrupt_taken_when_rob_empty() {
+    let mut h = Harness::new(1, None);
+    let cwr = h.csr_wr.clone();
+
+    // Configure vectored mtvec = 0x8000_0401, mip = SSIP (0x2), mie = SSIE (0x2), mstatus.MIE = 1 (0x8).
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x305, 0x8000_0401));
+    });
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x344, 0x2));
+    });
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x304, 0x2));
+    });
+    h.sim.tick_with(|| {
+        cwr.call((0, 0x300, 0x8));
+    });
+
+    // ROB is completely empty: CommitCL must still latch the eligible interrupt and take it
+    // instead of deadlocking with FetchCL's fetch_interrupt_pending pause.
+    // Tick until TRAP_PENDING (1-2 cycles depending on CSR write/read scheduling), then wait
+    // trap_latency + enactment.
+    let mut saw_trap_pending = false;
+    for _ in 0..4 {
+        if h.cmt.borrow().state_commit_status[0] == COMMIT_STATUS_TRAP_PENDING {
+            saw_trap_pending = true;
+            break;
+        }
+        h.sim.tick();
+    }
+    assert!(saw_trap_pending, "CommitCL must enter TRAP_PENDING on empty-ROB interrupt");
+
+    // Wait trap_latency (1 cycle) + trap enactment cycle.
+    h.sim.tick();
+    h.sim.tick();
+    // Vectored SSIP (cause=1) redirects to base + 4*1 = 0x8000_0404.
+    assert_eq!(h.cmt.borrow().state_pc[0], 0x8000_0404);
+    assert_eq!(h.csr.borrow().csr[0].mcause, (1u64 << 63) | 1);
 }

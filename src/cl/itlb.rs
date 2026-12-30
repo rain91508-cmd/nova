@@ -1,19 +1,39 @@
-//! ITLBCL: external instruction TLB with serialized Sv39 page-table walker,
-//! converted from `itlb_cl.py`.
+//! ITLBCL: standalone instruction TLB form (MMU spec sections
+//! 3.7 and 4.15), with a serialized Sv39 page-table walker.
 //!
-//! Spec: `ICache_Block_Spec.md` §§1.5–1.6, 2.2, 3.2–3.3:
-//! - 16-entry fully-associative TLB with true-LRU recency counter.
-//! - Every request is looked up by `(vpage, global || asid == satp.ASID)`.
-//! - Bare fast path: M-mode fetch, `satp.MODE != 8`, or two-stage `v`/`force_virt`
-//!   (non-goal) identity-translate with full R/W/X without filling the TLB.
-//! - Canonical Sv39 misses enqueue into a bounded fixed-ring walk queue and are
-//!   served serially by the walk engine via `mem_read(paddr) -> u64`.
-//! - Responses are `txn_id`-keyed and may complete out of order (hits while a
-//!   walk is in flight). `itlb_invalidate` pulse is retired (MMU §1.8/Q9).
+//! - Set-associative array: `ITLBEntries` entries in sets of
+//!   `ITLBWays` ways. One lookup probes one set. A large-page
+//!   fill writes one copy in each set and evicts each overlapping
+//!   same-scope entry first, so one lookup matches at most one
+//!   entry and no stale duplicate wins.
+//! - Regime and privilege checks precede each hit: a bare root
+//!   and a machine-mode fetch identity-translate with full
+//!   permission and fill nothing; a cached entry never answers a
+//!   wrong-privilege request. The entry stores the user bit, the
+//!   page size, and allow bits pre-decoded at fill.
+//! - The memory port has a request handshake and a response
+//!   handshake. A read stalls until the memory accepts it. A
+//!   response is accepted only while the walker waits for it,
+//!   and a read fault answers with the fetch access-fault code.
+//! - A hit answers behind a pending walk. A duplicate miss
+//!   queues and then hits the filled entry, so one walk fills
+//!   once for each page or block. Responses hold under
+//!   backpressure and no response drops.
+//! - Victim choice is tree pseudo-LRU in the set. No timestamp
+//!   array exists.
+//!
+//! Residue: a virtualized request (`v` or `force_virt`)
+//! identity-translates in this form. Two-stage translation is
+//! owned by the integrated MMU form; the two forms never serve
+//! one requester at one time.
 
+// Const generic names are the spec section 2 parameter
+// names, not upper-case globals. The allowance is scoped
+// to this module; the macro-generated impls carry no
+// per-item allowance of their own.
+#![allow(non_upper_case_globals)]
 use crate::cl::types::{
-    ITLBReq, ITLBResp, ITLB_FAULT_NONE,
-    ITLB_REQ_EMPTY, ITLB_RESP_EMPTY,
+    ITLBReq, ITLBResp, ITLB_FAULT_NONE, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
 
@@ -33,34 +53,77 @@ pub const WALK_TABLE: u8 = 0;
 pub const WALK_LEAF: u8 = 1;
 pub const WALK_FAULT: u8 = 2;
 
+/// Fetch access-fault code for a page-table read fault
+/// (MMU spec section 4.11).
+pub const ITLB_FAULT_INSTR_ACCESS_FAULT: u16 = 1;
+/// Fetch page-fault code (MMU spec section 4.11).
+pub const ITLB_FAULT_INSTR_PAGE_FAULT: u16 = 12;
+
+/// Memory read request on the standalone form port
+/// (MMU spec section 3.7). The caller ready level is
+/// `itlb_mem_req_ready`; presentation is `itlb_mem_req_valid`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ItlbMemReq {
+    pub paddr: u64,
+}
+
+/// Memory read response on the standalone form port
+/// (MMU spec section 3.7). The callee ready level is
+/// `itlb_mem_resp_ready`; presentation is
+/// `itlb_mem_resp_valid`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ItlbMemResp {
+    pub data: u64,
+    pub fault: u16,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct ITLBEntry {
     pub valid: bool,
-    pub vpage: u64,
-    pub ppage: u64,
+    /// Virtual base address, masked to the page size.
+    pub vbase: u64,
+    /// Physical base address, masked to the page size.
+    pub pbase: u64,
     pub asid: u16,
     pub perm: u8,
     pub global: bool,
+    pub user: bool,
+    /// Page size as a shift: 12, 21, or 30.
+    pub page_shift: u8,
+    /// Allow bits pre-decoded at fill, one for each privilege.
+    pub allow_user: bool,
+    pub allow_supervisor: bool,
 }
 
 pub const ITLB_ENTRY_EMPTY: ITLBEntry = ITLBEntry {
     valid: false,
-    vpage: 0,
-    ppage: 0,
+    vbase: 0,
+    pbase: 0,
     asid: 0,
     perm: 0,
     global: false,
+    user: false,
+    page_shift: 12,
+    allow_user: false,
+    allow_supervisor: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct WalkState {
     pub active: bool,
+    /// A terminal result parks here until the response queue
+    /// has room. No completion drops.
     pub done: bool,
     pub result: ITLBResp,
     pub req: ITLBReq,
     pub level: u8,
     pub ptbase: u64,
-    pub timer: usize,
+    /// The walker presents a memory read and waits for the
+    /// memory to accept it.
+    pub req_pending: bool,
+    /// The memory accepted the read; the walker waits for the
+    /// response handshake.
+    pub resp_pending: bool,
 }
 
 pub const WALK_STATE_EMPTY: WalkState = WalkState {
@@ -70,7 +133,8 @@ pub const WALK_STATE_EMPTY: WalkState = WalkState {
     req: ITLB_REQ_EMPTY,
     level: 2,
     ptbase: 0,
-    timer: 0,
+    req_pending: false,
+    resp_pending: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -79,34 +143,33 @@ pub struct ParsedPte {
     pub addr: u64,
     pub perm: u8,
     pub global: bool,
+    pub user: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ITLBStepDelta {
     resp_req_valid: bool,
     resp_req: ITLBResp,
-    touch_from_req: Option<usize>,
+    touch_set: usize,
+    touch_way: usize,
+    touch_valid: bool,
     walkq_push_valid: bool,
     walkq_push: ITLBReq,
     next_walk: WalkState,
     fill_valid: bool,
-    fill_victim: usize,
     fill_entry: ITLBEntry,
     resp_walk_valid: bool,
     resp_walk: ITLBResp,
-    touch_from_walk: Option<usize>,
     walkq_pop: bool,
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{
-        ParsedPte, PTE_A, PTE_D, PTE_G, PTE_N, PTE_PBMT, PTE_R, PTE_RSVD, PTE_U, PTE_V, PTE_W,
-        PTE_X, WALK_FAULT, WALK_LEAF, WALK_TABLE,
+        ParsedPte, ITLBEntry, PTE_A, PTE_D, PTE_G, PTE_N, PTE_PBMT, PTE_R, PTE_RSVD, PTE_U,
+        PTE_V, PTE_W, PTE_X, WALK_FAULT, WALK_LEAF, WALK_TABLE,
     };
-    use crate::cl::types::{
-        ITLBReq, ITLBResp, ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_PERM_FULL,
-    };
+    use crate::cl::types::{ITLBReq, ITLBResp, ITLB_FAULT_NONE, ITLB_PERM_FULL};
 
     pub fn ring_next(idx: usize, size: usize) -> usize {
         if idx + 1 == size {
@@ -140,85 +203,132 @@ pub mod pure {
         }
     }
 
-    pub fn fault_resp(req: ITLBReq) -> ITLBResp {
+    pub fn fault_resp(req: ITLBReq, code: u16) -> ITLBResp {
         ITLBResp {
             valid: true,
             txn_id: req.txn_id,
             paddr: 0,
             perm: 0,
-            fault: ITLB_FAULT_INSTR_PAGE_FAULT,
+            fault: code,
             fault_addr: req.vaddr,
             fault_addr2: 0,
             fault_inst: 0,
         }
     }
 
-    /// Parse one Sv39 PTE for an instruction fetch walk (no X-bit check here;
-    /// I-cache checks X per Spec §3.1/§3.3).
+    /// Size mask for a page shift: bits below the shift are the
+    /// page offset.
+    pub fn page_mask(shift: u8) -> u64 {
+        !((1u64 << (shift as u32)) - 1)
+    }
+
+    /// Entry match on virtual range and identity. Privilege is
+    /// checked by the allow bits, before the hit answers.
+    pub fn entry_matches(e: ITLBEntry, vaddr: u64, asid: u16) -> bool {
+        e.valid
+            && (vaddr & page_mask(e.page_shift)) == e.vbase
+            && (e.global || e.asid == asid)
+    }
+
+    /// Allow-bit select for the request privilege. Fetch in user
+    /// privilege needs a user page; fetch in supervisor
+    /// privilege needs a supervisor page.
+    pub fn entry_allows(e: ITLBEntry, cur_priv: u8) -> bool {
+        if cur_priv == 0 {
+            e.allow_user
+        } else {
+            e.allow_supervisor
+        }
+    }
+
+    /// Hit physical address: base spliced with the offset bits.
+    /// The splice width follows the entry size.
+    pub fn hit_paddr(e: ITLBEntry, vaddr: u64) -> u64 {
+        e.pbase | (vaddr & !page_mask(e.page_shift))
+    }
+
+    /// Tree pseudo-LRU victim way in one set. `bits` holds the
+    /// tree bits for ways 2, 4, or 8 in the low bits.
+    pub fn plru_victim(bits: u8, ways: usize) -> usize {
+        let mut node = 0usize;
+        let mut depth = 0usize;
+        let mut span = ways;
+        while span > 1 {
+            let bit = (bits >> node) & 1;
+            node = node * 2 + 1 + (bit as usize);
+            depth += 1;
+            span /= 2;
+        }
+        let _ = depth;
+        node + 1 - ways
+    }
+
+    /// Tree pseudo-LRU update on an access to `way`: each tree
+    /// bit on the path points away from the accessed way.
+    pub fn plru_touch(bits: u8, ways: usize, way: usize) -> u8 {
+        let mut out = bits;
+        let mut node = 0usize;
+        let mut span = ways;
+        let mut base = 0usize;
+        while span > 1 {
+            let half = span / 2;
+            if way < base + half {
+                out |= 1u8 << node;
+                node = node * 2 + 1;
+            } else {
+                out &= !(1u8 << node);
+                node = node * 2 + 2;
+                base += half;
+            }
+            span = half;
+        }
+        out
+    }
+
+    /// Parse one Sv39 PTE for an instruction fetch walk (no X-bit
+    /// check here; I-cache checks X in the response perm bits).
     pub fn sv39_parse_pte(pte: u64, level: u8, vaddr: u64, s_mode: bool) -> ParsedPte {
         let ptshift: u32 = (level as u32) * 9;
         let ppn: u64 = (pte >> 10) & 0x0FFF_FFFF_FFFF;
+        let fault = ParsedPte {
+            kind: WALK_FAULT,
+            addr: 0,
+            perm: 0,
+            global: false,
+            user: false,
+        };
 
         if (pte & PTE_RSVD) != 0 || (pte & PTE_N) != 0 || (pte & PTE_PBMT) != 0 {
-            return ParsedPte {
-                kind: WALK_FAULT,
-                addr: 0,
-                perm: 0,
-                global: false,
-            };
+            return fault;
         }
 
         if (pte & (PTE_V | PTE_R | PTE_W | PTE_X)) == PTE_V {
             if (pte & (PTE_D | PTE_A | PTE_U | PTE_N | PTE_PBMT)) != 0 || level == 0 {
-                return ParsedPte {
-                    kind: WALK_FAULT,
-                    addr: 0,
-                    perm: 0,
-                    global: false,
-                };
+                return fault;
             }
             return ParsedPte {
                 kind: WALK_TABLE,
                 addr: ppn.wrapping_shl(12),
                 perm: 0,
                 global: false,
+                user: false,
             };
         }
 
-        // Leaf (or invalid).
-        if (pte & PTE_U) != 0 {
-            if s_mode {
-                return ParsedPte {
-                    kind: WALK_FAULT,
-                    addr: 0,
-                    perm: 0,
-                    global: false,
-                };
-            }
-        } else if !s_mode {
-            return ParsedPte {
-                kind: WALK_FAULT,
-                addr: 0,
-                perm: 0,
-                global: false,
-            };
+        // Leaf (or invalid). The user bit checks against
+        // privilege at the leaf, before any fill.
+        let user = (pte & PTE_U) != 0;
+        if user && s_mode {
+            return fault;
         }
-
+        if !user && !s_mode {
+            return fault;
+        }
         if (pte & PTE_V) == 0 {
-            return ParsedPte {
-                kind: WALK_FAULT,
-                addr: 0,
-                perm: 0,
-                global: false,
-            };
+            return fault;
         }
         if (pte & PTE_W) != 0 && (pte & PTE_R) == 0 {
-            return ParsedPte {
-                kind: WALK_FAULT,
-                addr: 0,
-                perm: 0,
-                global: false,
-            };
+            return fault;
         }
         let low_mask = if ptshift > 0 {
             (1u64.wrapping_shl(ptshift)).wrapping_sub(1)
@@ -226,58 +336,50 @@ pub mod pure {
             0
         };
         if ptshift > 0 && (ppn & low_mask) != 0 {
-            return ParsedPte {
-                kind: WALK_FAULT,
-                addr: 0,
-                perm: 0,
-                global: false,
-            };
+            return fault;
         }
         if (pte & PTE_A) == 0 {
-            return ParsedPte {
-                kind: WALK_FAULT,
-                addr: 0,
-                perm: 0,
-                global: false,
-            };
+            return fault;
         }
 
         let vpn = vaddr >> 12;
         let page_base_ppn = (ppn & !low_mask) | (vpn & low_mask);
         let paddr = page_base_ppn.wrapping_shl(12) | (vaddr & 0xFFF);
-        let perm = ((pte >> 1) & 0x7) as u8;
-        let global = (pte & PTE_G) != 0;
         ParsedPte {
             kind: WALK_LEAF,
             addr: paddr,
-            perm,
-            global,
+            perm: ((pte >> 1) & 0x7) as u8,
+            global: (pte & PTE_G) != 0,
+            user,
         }
     }
 }
 
 #[cl_component]
 pub struct ITLBCL<
-    const ITLB_SIZE: usize = 16,
-    const WALK_Q_SIZE: usize = 4,
-    const RESP_Q_SIZE: usize = 8,
-    const WALK_LATENCY: usize = 2,
+    const ITLBEntries: usize = 16,
+    const MissQueueDepth: usize = 8,
+    const RespQueueDepth: usize = 16,
+    const ITLBWays: usize = 4,
 > {
-    // Fully-associative TLB entries + true-LRU recency counter.
-    #[state(default = [ITLB_ENTRY_EMPTY; ITLB_SIZE])]
-    pub state_entries: [ITLBEntry; ITLB_SIZE],
-    #[state(default = [0; ITLB_SIZE])]
-    pub state_recency_counter: [u64; ITLB_SIZE],
-    #[state(default = 0)]
-    pub state_recency_clock: u64,
+    // Set-associative entries: index is set * ITLBWays + way.
+    // MissQueueDepth is the walk queue; one serialized walker
+    // serves this form, so the spec queue bound is at least 1.
+    // RespQueueDepth default 16 matches spec section 2.
+    #[state(default = [ITLB_ENTRY_EMPTY; ITLBEntries])]
+    pub state_entries: [ITLBEntry; ITLBEntries],
+    // Tree pseudo-LRU bits, one byte for each set.
+    #[state(default = [0; ITLBEntries])]
+    pub state_plru: [u8; ITLBEntries],
 
     // Serialized Sv39 walk engine state.
     #[state(default = WALK_STATE_EMPTY)]
     pub state_walk: WalkState,
 
-    // Fixed-ring walk queue.
-    #[state(default = [ITLB_REQ_EMPTY; WALK_Q_SIZE])]
-    pub state_walkq: [ITLBReq; WALK_Q_SIZE],
+    // Fixed-ring miss queue. A duplicate miss queues here and
+    // hits the filled entry at grant, so one walk fills once.
+    #[state(default = [ITLB_REQ_EMPTY; MissQueueDepth])]
+    pub state_walkq: [ITLBReq; MissQueueDepth],
     #[state(default = 0)]
     pub state_walkq_head: usize,
     #[state(default = 0)]
@@ -286,8 +388,8 @@ pub struct ITLBCL<
     pub state_walkq_count: usize,
 
     // Fixed-ring response queue.
-    #[state(default = [ITLB_RESP_EMPTY; RESP_Q_SIZE])]
-    pub state_respq: [ITLBResp; RESP_Q_SIZE],
+    #[state(default = [ITLB_RESP_EMPTY; RespQueueDepth])]
+    pub state_respq: [ITLBResp; RespQueueDepth],
     #[state(default = 0)]
     pub state_respq_head: usize,
     #[state(default = 0)]
@@ -298,6 +400,10 @@ pub struct ITLBCL<
     // Layer 1 request buffer (persists across cycles if backpressured).
     #[pending(vis = bypass)]
     pending_req: Pending<ITLBReq>,
+    // Memory response buffer: accepted only while the walker
+    // waits for it, then consumed at the cycle edge.
+    #[pending(vis = bypass)]
+    pending_mem_resp: Pending<ItlbMemResp>,
 
     // Next-state staging slots.
     #[pending]
@@ -309,249 +415,369 @@ pub struct ITLBCL<
     #[caller]
     pub itlb_resp: Caller<ITLBResp, ()>,
     #[caller]
-    pub mem_read: Caller<u64, u64>,
+    pub itlb_mem_req: Caller<ItlbMemReq, ()>,
 }
 
 impl<
-        const ITLB_SIZE: usize,
-        const WALK_Q_SIZE: usize,
-        const RESP_Q_SIZE: usize,
-        const WALK_LATENCY: usize,
-    > ITLBCL<ITLB_SIZE, WALK_Q_SIZE, RESP_Q_SIZE, WALK_LATENCY>
+        const ITLBEntries: usize,
+        const MissQueueDepth: usize,
+        const RespQueueDepth: usize,
+        const ITLBWays: usize,
+    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays>
 {
     pub fn construct() -> Self {
+        // Spec section 2 refusals for the standalone form. One
+        // instruction lane presents in one cycle, so the response
+        // queue bound is one lane plus one, as in the integrated
+        // form with DTLBPorts replaced by 1.
         assert!(
-            RESP_Q_SIZE >= 2,
-            "ITLBCL: RESP_Q_SIZE must be >= 2 (got {RESP_Q_SIZE})"
+            ITLBWays == 2 || ITLBWays == 4 || ITLBWays == 8,
+            "ITLBWays is 2, 4, or 8"
         );
-        assert!(ITLB_SIZE >= 1, "ITLBCL: ITLB_SIZE must be >= 1");
-        assert!(WALK_Q_SIZE >= 1, "ITLBCL: WALK_Q_SIZE must be >= 1");
-        assert!(WALK_LATENCY >= 1, "ITLBCL: WALK_LATENCY must be >= 1");
-        Self::cl_new()
+        assert!(
+            ITLBEntries >= ITLBWays && ITLBEntries % ITLBWays == 0,
+            "ITLBEntries is a multiple of ITLBWays and at least ITLBWays"
+        );
+        assert!(
+            (ITLBEntries / ITLBWays).is_power_of_two(),
+            "ITLBEntries / ITLBWays set count is a power of two"
+        );
+        assert!(MissQueueDepth >= 1, "MissQueueDepth >= 1");
+        assert!(
+            RespQueueDepth >= 2,
+            "RespQueueDepth >= 2 (one instruction lane + 1)"
+        );
+                Self::cl_new()
     }
 }
 
 #[cl_impl]
 impl<
-        const ITLB_SIZE: usize,
-        const WALK_Q_SIZE: usize,
-        const RESP_Q_SIZE: usize,
-        const WALK_LATENCY: usize,
-    > ITLBCL<ITLB_SIZE, WALK_Q_SIZE, RESP_Q_SIZE, WALK_LATENCY>
+        const ITLBEntries: usize,
+        const MissQueueDepth: usize,
+        const RespQueueDepth: usize,
+        const ITLBWays: usize,
+    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays>
 {
-    fn resp_room(&self) -> bool {
-        self.state_respq_count + 2 <= RESP_Q_SIZE
+    fn sets(&self) -> usize {
+        ITLBEntries / ITLBWays
     }
 
-    fn lru_victim(&self, avoid: Option<usize>) -> usize {
-        let mut i = 0;
-        while i < ITLB_SIZE {
-            if !self.state_entries[i].valid {
-                return i;
+    fn set_of(&self, vaddr: u64) -> usize {
+        ((vaddr >> 12) as usize) & (self.sets() - 1)
+    }
+
+    /// Lookup one set. Returns (way, entry) on a range and
+    /// identity match. The caller checks regime first and the
+    /// allow bits before the hit answers.
+    fn lookup(&self, vaddr: u64, asid: u16) -> Option<(usize, ITLBEntry)> {
+        let set = self.set_of(vaddr);
+        let mut way = 0;
+        while way < ITLBWays {
+            let e = self.state_entries[set * ITLBWays + way];
+            if pure::entry_matches(e, vaddr, asid) {
+                return Some((way, e));
             }
-            i += 1;
+            way += 1;
         }
-        let mut best: Option<usize> = None;
-        let mut j = 0;
-        while j < ITLB_SIZE {
-            if avoid != Some(j) {
-                match best {
-                    None => best = Some(j),
-                    Some(b) => {
-                        if self.state_recency_counter[j] < self.state_recency_counter[b] {
-                            best = Some(j);
-                        }
-                    }
-                }
-            }
-            j += 1;
-        }
-        match best {
-            Some(b) => b,
-            None => match avoid {
-                Some(a) => a,
-                None => 0,
-            },
-        }
+        None
     }
 
     #[callee(rdy = !self.pending_req.valid(), vis = bypass)]
     pub fn itlb_req(&mut self, req: ITLBReq) {
+        // Protocol asserts (MMU spec section 4.1): fetch
+        // privilege is user, supervisor, or machine, and the
+        // operative root mode is bare or Sv39. A machine-mode
+        // fetch identity-translates with satp inoperative, and
+        // the guest roots bind a virtualized request only.
+        assert!(req.cur_priv != 2, "ITLBCL itlb_req privilege is not fetch privilege");
+        let vsatp_mode = (req.vsatp >> 60) & 0xF;
+        let hgatp_mode = (req.hgatp >> 60) & 0xF;
+        let satp_mode = (req.satp >> 60) & 0xF;
+        if req.v || req.force_virt {
+            assert!(
+                (vsatp_mode == 0 || vsatp_mode == 8)
+                    && (hgatp_mode == 0 || hgatp_mode == 8),
+                "ITLBCL itlb_req guest root mode is not bare or Sv39"
+            );
+        } else if req.cur_priv != 3 {
+            assert!(
+                satp_mode == 0 || satp_mode == 8,
+                "ITLBCL itlb_req satp mode is not bare or Sv39"
+            );
+        }
         self.pending_req.set(req);
     }
 
-    /// Combined request lookup + Sv39 walk-engine step (`up_process_requests < up_walk`).
+    /// Memory response handshake: ready only while the walker
+    /// waits for this response. The memory holds the response
+    /// until ready, and no response is dropped unclaimable.
+    #[callee(rdy = self.state_walk.resp_pending && !self.pending_mem_resp.valid(), vis = bypass)]
+    pub fn itlb_mem_resp(&mut self, resp: ItlbMemResp) {
+        self.pending_mem_resp.set(resp);
+    }
+
+    /// Request classification, walk grant, and walk step.
+    /// Phase order: response room is shared, the walk result
+    /// parks first, and a hit answers behind a pending walk.
     #[once]
     pub fn up_step(&mut self) {
-        let room = self.resp_room();
+        let mut resp_used = self.state_respq_count;
         let mut resp_req_valid = false;
         let mut resp_req = ITLB_RESP_EMPTY;
-        let mut touch_from_req: Option<usize> = None;
+        let mut touch_valid = false;
+        let mut touch_set = 0usize;
+        let mut touch_way = 0usize;
         let mut walkq_push_valid = false;
         let mut walkq_push = ITLB_REQ_EMPTY;
 
-        // ---- Phase A: Request processing (Spec §3.2 / §3.3) ----
+        // ---- Phase A: request processing ----
+        // Regime checks precede each hit. A bare request and a
+        // machine-mode fetch identity-translate and probe no
+        // array. A privilege check precedes the hit answer.
         if self.pending_req.valid() {
             let req = self.pending_req.peek();
-            let vaddr = req.vaddr;
-            let satp = req.satp;
-            let satp_mode = (satp >> 60) & 0xF;
-            let asid = pure::target_asid(satp);
-            let vpage = vaddr >> 12;
-
-            // Lookup on every request.
-            let mut hit_idx: Option<usize> = None;
-            let mut i = 0;
-            while i < ITLB_SIZE {
-                let e = self.state_entries[i];
-                if e.valid && e.vpage == vpage && (e.global || e.asid == asid) {
-                    hit_idx = Some(i);
-                    break;
-                }
-                i += 1;
-            }
-
-            if let Some(idx) = hit_idx {
-                if room {
-                    let e = self.state_entries[idx];
-                    resp_req = ITLBResp {
-                        valid: true,
-                        txn_id: req.txn_id,
-                        paddr: e.ppage.wrapping_shl(12) | (vaddr & 0xFFF),
-                        perm: e.perm,
-                        fault: ITLB_FAULT_NONE,
-                        fault_addr: 0,
-                        fault_addr2: 0,
-                        fault_inst: 0,
-                    };
-                    resp_req_valid = true;
-                    touch_from_req = Some(idx);
-                    let _ = self.pending_req.try_consume();
-                }
-            } else if req.v || req.force_virt || req.cur_priv == 3 || satp_mode != 8 {
-                // Bare fast path: identity translation, full R/W/X, never cached.
-                if room {
+            let satp_mode = (req.satp >> 60) & 0xF;
+            let identity = req.v || req.force_virt || req.cur_priv == 3 || satp_mode == 0;
+            if identity {
+                if resp_used < RespQueueDepth {
                     resp_req = pure::identity_resp(req);
                     resp_req_valid = true;
+                    resp_used += 1;
                     let _ = self.pending_req.try_consume();
                 }
-            } else if !pure::is_canonical_sv39(vaddr) {
-                if room {
-                    resp_req = pure::fault_resp(req);
+            } else if !pure::is_canonical_sv39(req.vaddr) {
+                if resp_used < RespQueueDepth {
+                    resp_req = pure::fault_resp(req, ITLB_FAULT_INSTR_PAGE_FAULT);
                     resp_req_valid = true;
+                    resp_used += 1;
                     let _ = self.pending_req.try_consume();
                 }
-            } else if self.state_walkq_count < WALK_Q_SIZE {
-                walkq_push = req;
-                walkq_push_valid = true;
-                let _ = self.pending_req.try_consume();
-            }
-        }
-
-        // ---- Phase B: Walk engine (Spec §3.3) ----
-        let mut nxt = self.state_walk;
-        let mut fill_valid = false;
-        let mut fill_victim = 0usize;
-        let mut fill_entry = ITLB_ENTRY_EMPTY;
-        let mut resp_walk_valid = false;
-        let mut resp_walk = ITLB_RESP_EMPTY;
-        let mut touch_from_walk: Option<usize> = None;
-        let mut walkq_pop = false;
-
-        // 1. Emit parked terminal result once respq has room.
-        if nxt.done && room {
-            resp_walk = nxt.result;
-            resp_walk_valid = true;
-            nxt.done = false;
-            nxt.result = ITLB_RESP_EMPTY;
-        }
-
-        // 2. Advance active walk.
-        if nxt.active {
-            if nxt.timer > 1 {
-                nxt.timer -= 1;
             } else {
-                let req = nxt.req;
-                let vaddr = req.vaddr;
-                let shift = 12u32.wrapping_add((nxt.level as u32).wrapping_mul(9));
-                let idx = (vaddr.wrapping_shr(shift)) & 0x1FF;
-                let pte_paddr = nxt.ptbase.wrapping_add(idx.wrapping_mul(8));
-                let pte = self.mem_read.call(pte_paddr);
-                let parsed = pure::sv39_parse_pte(pte, nxt.level, vaddr, req.cur_priv == 1);
-                if parsed.kind == WALK_TABLE {
-                    nxt.ptbase = parsed.addr;
-                    nxt.level -= 1;
-                    nxt.timer = WALK_LATENCY;
-                } else {
-                    nxt.active = false;
-                    let resp = if parsed.kind == WALK_LEAF {
-                        let victim = self.lru_victim(touch_from_req);
-                        fill_valid = true;
-                        fill_victim = victim;
-                        fill_entry = ITLBEntry {
-                            valid: true,
-                            vpage: vaddr >> 12,
-                            ppage: parsed.addr >> 12,
-                            asid: pure::target_asid(req.satp),
-                            perm: parsed.perm,
-                            global: parsed.global,
-                        };
-                        touch_from_walk = Some(victim);
-                        ITLBResp {
-                            valid: true,
-                            txn_id: req.txn_id,
-                            paddr: parsed.addr,
-                            perm: parsed.perm,
-                            fault: ITLB_FAULT_NONE,
-                            fault_addr: 0,
-                            fault_addr2: 0,
-                            fault_inst: 0,
+                match self.lookup(req.vaddr, pure::target_asid(req.satp)) {
+                    Some((way, e)) => {
+                        if resp_used < RespQueueDepth {
+                            if pure::entry_allows(e, req.cur_priv) {
+                                resp_req = ITLBResp {
+                                    valid: true,
+                                    txn_id: req.txn_id,
+                                    paddr: pure::hit_paddr(e, req.vaddr),
+                                    perm: e.perm,
+                                    fault: ITLB_FAULT_NONE,
+                                    fault_addr: 0,
+                                    fault_addr2: 0,
+                                    fault_inst: 0,
+                                };
+                            } else {
+                                resp_req =
+                                    pure::fault_resp(req, ITLB_FAULT_INSTR_PAGE_FAULT);
+                            }
+                            resp_req_valid = true;
+                            resp_used += 1;
+                            touch_valid = true;
+                            touch_set = self.set_of(req.vaddr);
+                            touch_way = way;
+                            let _ = self.pending_req.try_consume();
                         }
-                    } else {
-                        pure::fault_resp(req)
-                    };
-                    if room {
-                        resp_walk = resp;
-                        resp_walk_valid = true;
-                    } else {
-                        nxt.done = true;
-                        nxt.result = resp;
+                    }
+                    None => {
+                        if self.state_walkq_count < MissQueueDepth {
+                            walkq_push = req;
+                            walkq_push_valid = true;
+                            let _ = self.pending_req.try_consume();
+                        }
+                        // A full miss queue backpressures the
+                        // requester: the request holds in the
+                        // pending slot and no miss drops.
                     }
                 }
             }
         }
 
-        // 3. Start next queued walk if engine is free.
-        if !nxt.active && !nxt.done && self.state_walkq_count > 0 {
-            let q0 = self.state_walkq[self.state_walkq_head];
-            nxt.req = q0;
-            nxt.active = true;
+        // ---- Phase B: walk engine ----
+        let mut nxt = self.state_walk;
+        let mut fill_valid = false;
+        let mut fill_entry = ITLB_ENTRY_EMPTY;
+        let mut resp_walk_valid = false;
+        let mut resp_walk = ITLB_RESP_EMPTY;
+        let mut walkq_pop = false;
+
+        // 1. Emit a parked terminal result once the response
+        // queue has room.
+        if nxt.done && resp_used < RespQueueDepth {
+            resp_walk = nxt.result;
+            resp_walk_valid = true;
+            resp_used += 1;
             nxt.done = false;
             nxt.result = ITLB_RESP_EMPTY;
-            nxt.level = 2;
-            nxt.ptbase = (q0.satp & 0x0FFF_FFFF_FFFF).wrapping_shl(12);
-            nxt.timer = WALK_LATENCY;
-            walkq_pop = true;
+        }
+
+        // 2. Advance the active walk on the memory handshake.
+        if nxt.active {
+            if nxt.req_pending {
+                // Present the read until the memory accepts it.
+                // The read stalls on a full memory queue and is
+                // never dropped.
+                let req = nxt.req;
+                let shift = 12u32 + (nxt.level as u32) * 9;
+                let idx = (req.vaddr >> shift) & 0x1FF;
+                let paddr = nxt.ptbase + idx * 8;
+                if self.itlb_mem_req.try_call(ItlbMemReq { paddr }).is_some() {
+                    nxt.req_pending = false;
+                    nxt.resp_pending = true;
+                }
+            } else if nxt.resp_pending {
+                if let Some(mresp) = self.pending_mem_resp.try_consume() {
+                    nxt.resp_pending = false;
+                    let req = nxt.req;
+                    if mresp.fault != 0 {
+                        nxt.active = false;
+                        let resp = pure::fault_resp(req, ITLB_FAULT_INSTR_ACCESS_FAULT);
+                        if resp_used < RespQueueDepth {
+                            resp_walk = resp;
+                            resp_walk_valid = true;
+                            resp_used += 1;
+                        } else {
+                            nxt.done = true;
+                            nxt.result = resp;
+                        }
+                    } else {
+                        let parsed = pure::sv39_parse_pte(
+                            mresp.data,
+                            nxt.level,
+                            req.vaddr,
+                            req.cur_priv == 1,
+                        );
+                        if parsed.kind == WALK_TABLE {
+                            nxt.ptbase = parsed.addr;
+                            nxt.level -= 1;
+                            nxt.req_pending = true;
+                        } else {
+                            nxt.active = false;
+                            let resp = if parsed.kind == WALK_LEAF {
+                                // The fill keeps the native size.
+                                let shift = 12u8 + nxt.level * 9;
+                                let mask = pure::page_mask(shift);
+                                fill_valid = true;
+                                fill_entry = ITLBEntry {
+                                    valid: true,
+                                    vbase: req.vaddr & mask,
+                                    pbase: parsed.addr & mask,
+                                    asid: pure::target_asid(req.satp),
+                                    perm: parsed.perm,
+                                    global: parsed.global,
+                                    user: parsed.user,
+                                    page_shift: shift,
+                                    allow_user: parsed.user,
+                                    allow_supervisor: !parsed.user,
+                                };
+                                ITLBResp {
+                                    valid: true,
+                                    txn_id: req.txn_id,
+                                    paddr: parsed.addr,
+                                    perm: parsed.perm,
+                                    fault: ITLB_FAULT_NONE,
+                                    fault_addr: 0,
+                                    fault_addr2: 0,
+                                    fault_inst: 0,
+                                }
+                            } else {
+                                pure::fault_resp(req, ITLB_FAULT_INSTR_PAGE_FAULT)
+                            };
+                            if resp_used < RespQueueDepth {
+                                resp_walk = resp;
+                                resp_walk_valid = true;
+                                resp_used += 1;
+                            } else {
+                                nxt.done = true;
+                                nxt.result = resp;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Grant the oldest queued miss if the engine is free.
+        // The grant re-checks the array first: a duplicate miss
+        // for a page or block that a walk just filled hits the
+        // filled entry and starts no second walk. The fill
+        // occurs once and each answer recomposes its offset.
+        if !nxt.active && !nxt.done && !resp_walk_valid && self.state_walkq_count > 0 {
+            let q0 = self.state_walkq[self.state_walkq_head];
+            // A fill from this cycle is not in the array yet; a
+            // duplicate queued behind that walk answers from the
+            // fill entry directly and starts no second walk.
+            let fill_hit = if fill_valid
+                && (fill_entry.global || fill_entry.asid == pure::target_asid(q0.satp))
+                && (q0.vaddr & pure::page_mask(fill_entry.page_shift)) == fill_entry.vbase
+            {
+                Some(fill_entry)
+            } else {
+                None
+            };
+            let grant_lookup = match fill_hit {
+                Some(e) => Some((0, e)),
+                None => self.lookup(q0.vaddr, pure::target_asid(q0.satp)),
+            };
+            match grant_lookup {
+                Some((way, e)) => {
+                    if resp_used < RespQueueDepth {
+                        if pure::entry_allows(e, q0.cur_priv) {
+                            resp_walk = ITLBResp {
+                                valid: true,
+                                txn_id: q0.txn_id,
+                                paddr: pure::hit_paddr(e, q0.vaddr),
+                                perm: e.perm,
+                                fault: ITLB_FAULT_NONE,
+                                fault_addr: 0,
+                                fault_addr2: 0,
+                                fault_inst: 0,
+                            };
+                        } else {
+                            resp_walk = pure::fault_resp(q0, ITLB_FAULT_INSTR_PAGE_FAULT);
+                        }
+                        resp_walk_valid = true;
+                        if !touch_valid && fill_hit.is_none() {
+                            touch_valid = true;
+                            touch_set = self.set_of(q0.vaddr);
+                            touch_way = way;
+                        }
+                        walkq_pop = true;
+                    }
+                }
+                None => {
+                    nxt.req = q0;
+                    nxt.active = true;
+                    nxt.done = false;
+                    nxt.result = ITLB_RESP_EMPTY;
+                    nxt.level = 2;
+                    nxt.ptbase = (q0.satp & 0x0FFF_FFFF_FFFF) << 12;
+                    nxt.req_pending = true;
+                    nxt.resp_pending = false;
+                    walkq_pop = true;
+                }
+            }
         }
 
         self.next_step.set(ITLBStepDelta {
             resp_req_valid,
             resp_req,
-            touch_from_req,
+            touch_set,
+            touch_way,
+            touch_valid,
             walkq_push_valid,
             walkq_push,
             next_walk: nxt,
             fill_valid,
-            fill_victim,
             fill_entry,
             resp_walk_valid,
             resp_walk,
-            touch_from_walk,
             walkq_pop,
         });
     }
 
-    /// Response delivery (Spec §1.6).
+    /// Response delivery. Responses hold under backpressure.
     #[once]
     pub fn up_send(&mut self) {
         if self.state_respq_count > 0 && self.itlb_resp.rdy() {
@@ -568,44 +794,89 @@ impl<
 
             if d.walkq_pop && self.state_walkq_count > 0 {
                 self.state_walkq[self.state_walkq_head] = ITLB_REQ_EMPTY;
-                self.state_walkq_head = pure::ring_next(self.state_walkq_head, WALK_Q_SIZE);
+                self.state_walkq_head = pure::ring_next(self.state_walkq_head, MissQueueDepth);
                 self.state_walkq_count -= 1;
             }
             if d.walkq_push_valid {
                 self.state_walkq[self.state_walkq_tail] = d.walkq_push;
-                self.state_walkq_tail = pure::ring_next(self.state_walkq_tail, WALK_Q_SIZE);
+                self.state_walkq_tail = pure::ring_next(self.state_walkq_tail, MissQueueDepth);
                 self.state_walkq_count += 1;
             }
 
             if d.fill_valid {
-                self.state_entries[d.fill_victim] = d.fill_entry;
+                // Overlap eviction precedes the fill: each
+                // same-scope entry whose range overlaps the new
+                // range dies, in each set. The fill then writes
+                // one copy in each set at the native size, so a
+                // large page hits from each set and no stale
+                // duplicate shadows the new entry.
+                let f = d.fill_entry;
+                let fmask = pure::page_mask(f.page_shift);
+                let mut i = 0;
+                while i < ITLBEntries {
+                    let e = self.state_entries[i];
+                    if e.valid && (e.global || f.global || e.asid == f.asid) {
+                        let emask = pure::page_mask(e.page_shift);
+                        let overlap = (e.vbase & fmask) == f.vbase
+                            || (f.vbase & emask) == e.vbase;
+                        if overlap {
+                            self.state_entries[i] = ITLB_ENTRY_EMPTY;
+                        }
+                    }
+                    i += 1;
+                }
+                // A base-page fill writes its one set. A
+                // large-page fill writes one copy in each set.
+                let sets = self.sets();
+                let mut set = 0;
+                while set < sets {
+                    if f.page_shift == 12 && set != self.set_of(f.vbase) {
+                        set += 1;
+                        continue;
+                    }
+                    // Victim: a free way first, else the
+                    // pseudo-LRU way of the set.
+                    let mut victim = ITLBWays;
+                    let mut way = 0;
+                    while way < ITLBWays {
+                        if !self.state_entries[set * ITLBWays + way].valid {
+                            victim = way;
+                            break;
+                        }
+                        way += 1;
+                    }
+                    if victim == ITLBWays {
+                        victim = pure::plru_victim(self.state_plru[set], ITLBWays);
+                    }
+                    self.state_entries[set * ITLBWays + victim] = f;
+                    self.state_plru[set] =
+                        pure::plru_touch(self.state_plru[set], ITLBWays, victim);
+                    set += 1;
+                }
             }
 
-            if let Some(idx) = d.touch_from_req {
-                self.state_recency_clock += 1;
-                self.state_recency_counter[idx] = self.state_recency_clock;
-            }
-            if let Some(idx) = d.touch_from_walk {
-                self.state_recency_clock += 1;
-                self.state_recency_counter[idx] = self.state_recency_clock;
+            if d.touch_valid {
+                self.state_plru[d.touch_set] =
+                    pure::plru_touch(self.state_plru[d.touch_set], ITLBWays, d.touch_way);
             }
 
-            // Walk result enqueued first (older request), then request-path response.
+            // Walk result enqueued first (older request), then
+            // the request-path response.
             if d.resp_walk_valid {
                 self.state_respq[self.state_respq_tail] = d.resp_walk;
-                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RESP_Q_SIZE);
+                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RespQueueDepth);
                 self.state_respq_count += 1;
             }
             if d.resp_req_valid {
                 self.state_respq[self.state_respq_tail] = d.resp_req;
-                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RESP_Q_SIZE);
+                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RespQueueDepth);
                 self.state_respq_count += 1;
             }
         }
 
         if self.next_respq_pop.try_consume().is_some() && self.state_respq_count > 0 {
             self.state_respq[self.state_respq_head] = ITLB_RESP_EMPTY;
-            self.state_respq_head = pure::ring_next(self.state_respq_head, RESP_Q_SIZE);
+            self.state_respq_head = pure::ring_next(self.state_respq_head, RespQueueDepth);
             self.state_respq_count -= 1;
         }
     }

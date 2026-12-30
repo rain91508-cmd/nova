@@ -1,4 +1,5 @@
-//! FetchCL + PerThreadFetchCL: Decoupled front-end Fetch stage (ADR-0052 D13/D14/D16/D17,
+//! FetchCL + PerThreadFetchCL: Decoupled front-end Fetch stage (FE-1 slice 1 dual lanes;
+//! ADR-0052 D13/D14/D16/D17,
 //! #129 persistent I-cache request hold, Q12 fence.i flush), converted from
 //! `fetch_cl.py` and `per_thread_fetch_cl.py`.
 //!
@@ -18,18 +19,21 @@
 //! - Spec Change 7 pull-model drain (`decode_drain_sel` + `get_fd_tid_not_empty`)
 //!   assigning monotonically increasing global `seqnum` (starting at 1).
 
+use crate::cl::ftq::{FTQPresentation, PopHeadCountReq};
+use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::params::{
-    CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_THREADS, MAX_WIDTH,
+    CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_FETCH_REQ_PER_CYCLE,
+    MAX_THREADS, MAX_WIDTH,
 };
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
     FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, ICacheFlushReq,
-    ICacheToFetchResp, PopHeadReq, TermKind, VMContext, DYN_INST_FD_EMPTY,
+    ICacheToFetchResp, TermKind, VMContext, DYN_INST_FD_EMPTY,
     FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
     ICACHE_FLUSH_REQ_EMPTY, VM_CONTEXT_M_BARE,
 };
 use ratchet::{
-    cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, Probe, ProbeState, ProbeVal,
+    cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal,
 };
 
 pub const FETCH_STATUS_RUNNING: u8 = 0;
@@ -124,8 +128,8 @@ struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize
     fq_head: [usize; NT],
     fq_count: [usize; NT],
     resteer: Option<ResteerOperands>,
-    held_icache_req_valid: bool,
-    held_icache_req: FetchToICacheReq,
+    held_icache_req_count: usize,
+    held_icache_reqs: [FetchToICacheReq; 2],
     held_flush_valid: bool,
     held_flush: ICacheFlushReq,
     perf_pdb_allocs: u64,
@@ -463,6 +467,7 @@ pub struct FetchCL<
     const W: usize = MAX_WIDTH,
     const FQ_CAP: usize = FETCH_QUEUE_DEPTH,
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
 > {
     // Global state.
     #[state(default = ProbeVal::new(1))]
@@ -508,11 +513,12 @@ pub struct FetchCL<
     #[state(default = None)]
     state_resteer: Option<ResteerOperands>,
 
-    // Persistent #129 I-cache request hold & Q12 fence.i flush hold.
-    #[state(default = false)]
-    pub state_held_icache_req_valid: bool,
-    #[state(default = FETCH_TO_ICACHE_REQ_EMPTY)]
-    pub state_held_icache_req: FetchToICacheReq,
+    // Persistent #129 I-cache request hold: one pending slot per request
+    // lane (FE-1), oldest first, plus Q12 fence.i flush hold.
+    #[state(default = 0)]
+    pub state_held_icache_req_count: usize,
+    #[state(default = [FETCH_TO_ICACHE_REQ_EMPTY; 2])]
+    pub state_held_icache_reqs: [FetchToICacheReq; 2],
     #[state(default = false)]
     pub state_held_flush_valid: bool,
     #[state(default = ICACHE_FLUSH_REQ_EMPTY)]
@@ -552,17 +558,19 @@ pub struct FetchCL<
     #[caller]
     pub bac_resteer: Caller<FetchResteerReq, ()>,
     #[caller]
-    pub icache_req: Caller<FetchToICacheReq, ()>,
+    pub icache_req: Caller<FetchReqLanes, usize>,
     #[caller]
     pub icache_flush: Caller<ICacheFlushReq, ()>,
     #[caller]
-    pub ftq_pop_head: Caller<PopHeadReq, ()>,
+    pub ftq_pop_head: Caller<PopHeadCountReq, ()>,
     #[caller]
     pub ftq_peek_peek: Caller<usize, Option<FTQHeadEntry>>,
     #[caller]
+    pub ftq_peek_pair: Caller<usize, FTQPresentation>,
+    #[caller]
     pub ftq_peek_valid: Caller<usize, bool>,
     #[caller]
-    pub ftq_peek_advance: Caller<usize, ()>,
+    pub ftq_peek_advance: Caller<(usize, usize), ()>,
     #[caller]
     pub ftq_peek_reset: Caller<usize, ()>,
     #[caller]
@@ -571,8 +579,13 @@ pub struct FetchCL<
     pub csr_vm_read: Caller<usize, VMContext>,
 }
 
-impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
-    FetchCL<NT, W, FQ_CAP, PDB_CAP>
+impl<
+        const NT: usize,
+        const W: usize,
+        const FQ_CAP: usize,
+        const PDB_CAP: usize,
+        const LANES: usize,
+    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>
 {
     // Free and live entries use the same next link. PDB_CAP ends the free list.
     const RESET_PDB: [PdbEntry; PDB_CAP] = {
@@ -589,16 +602,35 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         assert!(NT >= 1 && W >= 1 && FQ_CAP >= W && FQ_CAP.is_power_of_two());
         assert!(FT_SIZE <= CACHE_BLK_SIZE);
         assert!(PDB_CAP > 0 && NT <= u16::MAX as usize / PDB_CAP);
+        assert!(
+            LANES == 1 || LANES == 2,
+            "Fetch maxFetchReqPerCycle ({LANES}) must be 1 or 2"
+        );
         Self::cl_new()
     }
 }
 
 #[cl_impl]
-impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
-    FetchCL<NT, W, FQ_CAP, PDB_CAP>
+impl<
+        const NT: usize,
+        const W: usize,
+        const FQ_CAP: usize,
+        const PDB_CAP: usize,
+        const LANES: usize,
+    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>
 {
     #[callee(vis = bypass)]
     pub fn icache_resp(&mut self, resp: ICacheToFetchResp) {
+        if resp.valid {
+            self.pending_icache_resps.push(resp);
+        }
+    }
+
+    /// F6 second response lane; ready only in the dual-request
+    /// form. Pushes the same batch after lane 0, so batch order
+    /// is ring order and derived ready gives per-lane backpressure.
+    #[callee(rdy = LANES == 2, vis = bypass)]
+    pub fn icache_resp2(&mut self, resp: ICacheToFetchResp) {
         if resp.valid {
             self.pending_icache_resps.push(resp);
         }
@@ -655,8 +687,8 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         let mut fq_data = self.state_fq_data;
         let mut fq_head = self.state_fq_head;
         let mut fq_count = self.state_fq_count;
-        let mut held_ic_valid = self.state_held_icache_req_valid;
-        let mut held_ic = self.state_held_icache_req;
+        let mut held_ic_count = self.state_held_icache_req_count;
+        let mut held_ics = self.state_held_icache_reqs;
         let mut held_fl_valid = self.state_held_flush_valid;
         let mut held_fl = self.state_held_flush;
         let mut perf_allocs = 0u64; // probe delta (commit folds via probe!)
@@ -757,13 +789,24 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                     slot = next;
                     left -= 1;
                 }
-                if held_ic_valid && held_ic.tid == tid {
-                    let slot = (held_ic.txn_id as usize) % PDB_CAP;
-                    pdb[tid][slot] = pure::free_pdb_entry(pdb_free_head[tid]);
-                    pdb_free_head[tid] = slot;
-                    held_ic_valid = false;
-                    held_ic = FETCH_TO_ICACHE_REQ_EMPTY;
+                // Unsent pending-slot requests of this thread free at squash.
+                let mut kept = [FETCH_TO_ICACHE_REQ_EMPTY; 2];
+                let mut kept_count = 0usize;
+                let mut hi = 0;
+                while hi < held_ic_count {
+                    let held = held_ics[hi];
+                    if held.tid == tid {
+                        let slot = (held.txn_id as usize) % PDB_CAP;
+                        pdb[tid][slot] = pure::free_pdb_entry(pdb_free_head[tid]);
+                        pdb_free_head[tid] = slot;
+                    } else {
+                        kept[kept_count] = held;
+                        kept_count += 1;
+                    }
+                    hi += 1;
                 }
+                held_ics = kept;
+                held_ic_count = kept_count;
                 pdb_head[tid] = 0;
                 pdb_tail[tid] = 0;
                 pdb_count[tid] = 0;
@@ -775,7 +818,15 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         for resp in self.pending_icache_resps.drain() {
             let index = resp.txn_id as usize;
             let rtid = index / PDB_CAP;
-            if rtid >= NT || (held_ic_valid && held_ic.txn_id == resp.txn_id) {
+            let mut held_match = false;
+            let mut hi = 0;
+            while hi < held_ic_count {
+                if held_ics[hi].txn_id == resp.txn_id {
+                    held_match = true;
+                }
+                hi += 1;
+            }
+            if rtid >= NT || held_match {
                 continue;
             }
             let slot = index % PDB_CAP;
@@ -796,10 +847,17 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         }
 
         // ---- Step 4: Per-thread status and assembly ----
+        // FE-1: the walk extends across AB0 -> AB1 past a taken terminal
+        // while lane budget (fetch width) and queue space remain. AB1 fault
+        // surfaces only after the AB0 prefix queues (it is handled when AB1
+        // shifts into AB0); an AB1 resteer candidate is taken only after the
+        // AB0 prefix is in the queue. The oldest suspect wins: a resteer or
+        // fault in AB0 stops the walk before AB1.
         let mut walk_granted = false;
         let mut used_head = [false; NT];
         let mut used_successor = [false; NT];
         let mut consumed_tail = [false; NT];
+        let mut ptr_after_shift: [Option<i32>; NT] = [None; NT];
         let mut ti = 0;
         while ti < NT {
             let tid = ti;
@@ -835,40 +893,75 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             if ptr[tid] < 0 {
                 ptr[tid] = pure::start_granule(&ab0.stamp, ab0.pc);
             }
-            let term = pure::terminal_granule(&ab0.stamp);
-            if ab0.fault != 0 {
-                let pc = ab0.pc.wrapping_add((ptr[tid] as u64).wrapping_mul(2));
-                let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
-                fq_data[tid][tail] = pure::build_fault_inst(
-                    tid,
-                    pc,
-                    ab0.fault as u64,
-                    pc,
-                    ab0.fault_addr2,
-                    ab0.fault_inst,
-                    &ab0.stamp,
-                );
-                fq_count[tid] = fq_count[tid].wrapping_add(1);
-                sealed[tid] = true;
-                status[tid] = FETCH_STATUS_TRAP_PENDING;
-                used_head[tid] = true;
+            let misa_c = if self.csr_read.rdy() {
+                (self.csr_read.call((tid, 0x301)).wrapping_shr(2) & 1) as u8
             } else {
-                let misa_c = if self.csr_read.rdy() {
-                    (self.csr_read.call((tid, 0x301)).wrapping_shr(2) & 1) as u8
+                1
+            };
+            let mut accepted_total = 0usize;
+            let mut stage_idx = 0usize;
+            while stage_idx < LANES {
+                let cur = stages[tid][stage_idx];
+                let nxt = if stage_idx == 0 {
+                    stages[tid][1]
                 } else {
-                    1
+                    ASSEMBLE_STAGE_EMPTY
                 };
-                let first = ptr[tid] as usize;
-                if first > term || first >= WINDOW_GRANULES {
+                if stage_idx > 0 {
+                    // Cross-boundary continuation needs AB0 fully used, no
+                    // older suspect, budget and queue space remaining.
+                    if !used_head[tid] || sealed[tid] || resteer.is_some()
+                        || accepted_total >= W || fq_count[tid] >= FQ_CAP
+                        || !cur.valid || !cur.stamp.valid
+                    {
+                        break;
+                    }
+                    if cur.fault != 0 {
+                        // AB1 fault defers until AB1 shifts into AB0, after
+                        // the AB0 prefix has queued.
+                        break;
+                    }
+                }
+                let term = pure::terminal_granule(&cur.stamp);
+                let stage_ptr = if stage_idx == 0 {
+                    ptr[tid]
+                } else {
+                    pure::start_granule(&cur.stamp, cur.pc)
+                };
+                if cur.fault != 0 {
+                    // Stage fault (AB0 only; AB1 deferred above).
+                    let pc = cur.pc.wrapping_add((stage_ptr as u64).wrapping_mul(2));
+                    let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
+                    fq_data[tid][tail] = pure::build_fault_inst(
+                        tid,
+                        pc,
+                        cur.fault as u64,
+                        pc,
+                        cur.fault_addr2,
+                        cur.fault_inst,
+                        &cur.stamp,
+                    );
+                    fq_count[tid] = fq_count[tid].wrapping_add(1);
+                    sealed[tid] = true;
+                    status[tid] = FETCH_STATUS_TRAP_PENDING;
                     used_head[tid] = true;
+                    break;
+                }
+                let first = stage_ptr as usize;
+                if first > term || first >= WINDOW_GRANULES {
+                    if stage_idx == 0 {
+                        used_head[tid] = true;
+                    } else {
+                        used_successor[tid] = true;
+                    }
+                    stage_idx += 1;
                     continue;
                 }
 
-                let ab1 = stages[tid][1];
                 let mut wide = 0u16;
                 let mut granule = 0;
                 while granule < WINDOW_GRANULES {
-                    wide |= ((pure::read_hw(ab0.data, granule) & 3 == 3) as u16)
+                    wide |= ((pure::read_hw(cur.data, granule) & 3 == 3) as u16)
                         .wrapping_shl(granule as u32);
                     granule += 1;
                 }
@@ -884,7 +977,7 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 while granule < WINDOW_GRANULES {
                     let bit = 1u16.wrapping_shl(granule as u32);
                     if granule.wrapping_add(1) < WINDOW_GRANULES || starts & bit != 0 {
-                        let c = pure::walk_candidate(ab0, ab1, term, granule, misa_c != 0);
+                        let c = pure::walk_candidate(cur, nxt, term, granule, misa_c != 0);
                         candidates[granule] = c;
                         stops |= (c.stop as u16).wrapping_shl(granule as u32);
                     }
@@ -900,7 +993,8 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 let offered = starts & through_stop;
                 let queue_capacity = FQ_CAP;
                 let room = queue_capacity.wrapping_sub(fq_count[tid]);
-                let budget = if room < W { room } else { W };
+                let width_left = W.wrapping_sub(accepted_total);
+                let budget = if room < width_left { room } else { width_left };
                 let tail = fq_head[tid].wrapping_add(fq_count[tid]) % FQ_CAP;
                 let mut accepted = 0u16;
                 granule = 0;
@@ -909,16 +1003,16 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                     let rank = (starts & bit.wrapping_sub(1)).count_ones() as usize;
                     if offered & bit != 0 && rank < budget {
                         let c = candidates[granule];
-                        let pc = ab0.pc.wrapping_add((granule as u64).wrapping_mul(2));
-                        let stamp = if c.straddled { ab1.stamp } else { ab0.stamp };
+                        let pc = cur.pc.wrapping_add((granule as u64).wrapping_mul(2));
+                        let stamp = if c.straddled { nxt.stamp } else { cur.stamp };
                         let slot = tail.wrapping_add(rank) % FQ_CAP;
                         if !c.wait && !c.replay {
                             let mut inst = if c.fault != 0 {
-                                let fault_addr = if c.straddled { ab1.pc } else { pc };
+                                let fault_addr = if c.straddled { nxt.pc } else { pc };
                                 pure::build_fault_inst(
                                     tid, pc, c.fault, fault_addr,
-                                    if c.straddled { ab1.fault_addr2 } else { 0 },
-                                    if c.straddled { ab1.fault_inst } else { 0 },
+                                    if c.straddled { nxt.fault_addr2 } else { 0 },
+                                    if c.straddled { nxt.fault_inst } else { 0 },
                                     &stamp,
                                 )
                             } else {
@@ -941,15 +1035,18 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                     }
                     granule += 1;
                 }
-                fq_count[tid] = fq_count[tid].wrapping_add(accepted.count_ones() as usize);
+                let accepted_n = accepted.count_ones() as usize;
+                fq_count[tid] = fq_count[tid].wrapping_add(accepted_n);
+                accepted_total = accepted_total.wrapping_add(accepted_n);
 
+                let mut resteer_taken = false;
                 if stop < WINDOW_GRANULES as u32 {
                     let c = candidates[stop as usize];
                     let older = starts & 1u16.wrapping_shl(stop).wrapping_sub(1);
                     let rank = older.count_ones() as usize;
                     if rank < budget && (c.replay || c.addend.is_some()) {
-                        let pc = ab0.pc.wrapping_add((stop as u64).wrapping_mul(2));
-                        let stamp = if c.straddled { ab1.stamp } else { ab0.stamp };
+                        let pc = cur.pc.wrapping_add((stop as u64).wrapping_mul(2));
+                        let stamp = if c.straddled { nxt.stamp } else { cur.stamp };
                         let clear_key = if c.replay {
                             Some(pc)
                         } else if c.clear {
@@ -972,7 +1069,20 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                                 Some(tail.wrapping_add(rank) % FQ_CAP)
                             },
                         });
+                        resteer_taken = true;
                     }
+                }
+                if resteer_taken {
+                    // Oldest suspect wins; do not walk the successor stage.
+                    if accepted != 0 {
+                        let last = 15usize.wrapping_sub(accepted.leading_zeros() as usize);
+                        if stage_idx == 0 {
+                            ptr[tid] = last as i32;
+                        } else {
+                            ptr_after_shift[tid] = Some(last as i32);
+                        }
+                    }
+                    break;
                 }
 
                 if accepted != 0 {
@@ -982,33 +1092,70 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                     if c.fault != 0 {
                         sealed[tid] = true;
                         status[tid] = FETCH_STATUS_TRAP_PENDING;
-                        used_head[tid] = true;
-                        used_successor[tid] = c.straddled;
+                        if stage_idx == 0 {
+                            used_head[tid] = true;
+                            used_successor[tid] = c.straddled;
+                        } else {
+                            used_successor[tid] = true;
+                        }
+                        break;
                     } else if c.straddled {
                         perf_straddles = perf_straddles.wrapping_add(1);
                         used_head[tid] = true;
-                        used_successor[tid] = pure::terminal_granule(&ab1.stamp) == 0;
+                        used_successor[tid] = pure::terminal_granule(&nxt.stamp) == 0;
                         consumed_tail[tid] = true;
-                    } else if c.addend.is_some() {
-                        ptr[tid] = last as i32;
+                        break;
                     } else if next > term || next >= WINDOW_GRANULES {
-                        used_head[tid] = true;
+                        if stage_idx == 0 {
+                            used_head[tid] = true;
+                        } else {
+                            used_successor[tid] = true;
+                        }
+                        stage_idx += 1;
+                        continue;
                     } else {
-                        ptr[tid] = next as i32;
+                        if stage_idx == 0 {
+                            ptr[tid] = next as i32;
+                        } else {
+                            // Partial AB1 walk: AB1 shifts into AB0 and the
+                            // pointer resumes inside it.
+                            ptr_after_shift[tid] = Some(next as i32);
+                        }
+                        break;
                     }
+                } else {
+                    // Nothing accepted: a wait candidate is a straddle past
+                    // this stage edge. At the AB1 edge this stalls one cycle
+                    // for shift and fill; at AB0 it waits for the AB1 fill.
+                    if stop < WINDOW_GRANULES as u32 && candidates[stop as usize].wait {
+                        if stage_idx > 0 {
+                            ptr_after_shift[tid] = Some(stop as i32);
+                        }
+                    }
+                    break;
                 }
             }
         }
 
         // ---- Step 5: Requests and fills have independent grants ----
+        // FE-1 dual scheduler: one grant serves all threads; both lanes
+        // belong to the granted thread. The presentation pair is offered as
+        // one lane bundle; acceptance is a prefix. A refused younger FT
+        // stays at the cursor and pairs with its successor next cycle
+        // (phase recovery inside the FTQ). When the cache port is not
+        // ready, accepted FTs stand in the per-lane pending slots instead
+        // and re-present unchanged until accepted.
+        let mut request_granted = false;
         let mut ti = 0;
         while ti < NT {
             let tid = rr_ptr.wrapping_add(ti) % NT;
             ti += 1;
-            if squashed_tid[tid] || resteered_tid[tid] || cleared_tid[tid] {
+            if request_granted
+                || squashed_tid[tid] || resteered_tid[tid] || cleared_tid[tid]
+            {
                 continue;
             }
-            if held_ic_valid || int_pend[tid] || status[tid] == FETCH_STATUS_TRAP_PENDING {
+            if held_ic_count > 0 || int_pend[tid] || status[tid] == FETCH_STATUS_TRAP_PENDING {
                 continue;
             }
             if peek_rearm[tid] {
@@ -1024,26 +1171,84 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             if status[tid] == FETCH_STATUS_IDLE {
                 status[tid] = FETCH_STATUS_RUNNING;
             }
-            let slot = pdb_free_head[tid];
-            if slot == PDB_CAP || !self.ftq_peek_advance.rdy() {
+            if !self.ftq_peek_advance.rdy() || !self.ftq_peek_pair.rdy() {
                 continue;
             }
-            if let Some(entry) = self.ftq_peek_peek.call(tid) {
-                self.ftq_peek_advance.call(tid);
-                pdb_free_head[tid] = pdb[tid][slot].next;
+            let presentation = self.ftq_peek_pair.call(tid);
+            if presentation.count == 0 {
+                continue;
+            }
+            // Candidate lanes bounded by presentation, lane parameter, and
+            // free ledger entries (ledger stays 8 per thread).
+            let mut free_slots = [PDB_CAP; 2];
+            let mut free_n = 0usize;
+            let mut slot = pdb_free_head[tid];
+            while free_n < LANES && slot != PDB_CAP {
+                free_slots[free_n] = slot;
+                free_n += 1;
+                slot = pdb[tid][slot].next;
+            }
+            let mut candidate = presentation.count;
+            if candidate > LANES {
+                candidate = LANES;
+            }
+            if candidate > free_n {
+                candidate = free_n;
+            }
+            if candidate == 0 {
+                continue;
+            }
+            let vctx = if self.csr_vm_read.rdy() {
+                self.csr_vm_read.call(tid)
+            } else {
+                VM_CONTEXT_M_BARE
+            };
+            let mut lanes = FetchReqLanes {
+                reqs: [FETCH_TO_ICACHE_REQ_EMPTY; 2],
+                count: candidate,
+            };
+            let mut stamps = [FETCH_TARGET_STAMP_EMPTY; 2];
+            let mut vaddrs = [0u64; 2];
+            let mut li = 0;
+            while li < candidate {
+                let entry = presentation.fts[li].expect("presented FT");
                 let stamp = pure::stamp_from_ftq(&entry);
                 let vaddr = pure::window_base_of(stamp.start_pc);
-                let txn_id = tid.wrapping_mul(PDB_CAP).wrapping_add(slot) as u16;
+                let txn_id = tid.wrapping_mul(PDB_CAP).wrapping_add(free_slots[li]) as u16;
+                stamps[li] = stamp;
+                vaddrs[li] = vaddr;
+                lanes.reqs[li] = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
+                li += 1;
+            }
+            // Acceptance prefix: cache-ready path returns the accepted
+            // count; the not-ready path takes all candidates into the
+            // pending slots.
+            let port_ready = self.icache_req.rdy();
+            let accepted = if port_ready {
+                let n = self.icache_req.call(lanes);
+                if n > candidate { candidate } else { n }
+            } else {
+                candidate
+            };
+            if accepted == 0 {
+                continue;
+            }
+            request_granted = true;
+            self.ftq_peek_advance.call((tid, accepted));
+            let mut li = 0;
+            while li < accepted {
+                let slot = free_slots[li];
+                pdb_free_head[tid] = pdb[tid][slot].next;
                 pdb[tid][slot] = PdbEntry {
                     state: PDB_ALLOCATED,
                     next: 0,
-                    vaddr,
+                    vaddr: vaddrs[li],
                     data: Bits::<512>::ZERO,
                     fault: 0,
                     fault_addr: 0,
                     fault_addr2: 0,
                     fault_inst: 0,
-                    stamp,
+                    stamp: stamps[li],
                 };
                 if pdb_count[tid] == 0 {
                     pdb_head[tid] = slot;
@@ -1053,17 +1258,18 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 pdb_tail[tid] = slot;
                 pdb_count[tid] = pdb_count[tid].wrapping_add(1);
                 perf_allocs = perf_allocs.wrapping_add(1);
-
-                let vctx = if self.csr_vm_read.rdy() {
-                    self.csr_vm_read.call(tid)
-                } else {
-                    VM_CONTEXT_M_BARE
-                };
-                held_ic = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
-                held_ic_valid = true;
+                li += 1;
+            }
+            if !port_ready {
+                // Port was not ready at grant: stand in pending slots.
+                held_ics = lanes.reqs;
+                held_ic_count = accepted;
             }
         }
 
+        // Dual fill: up to LANES oldest DataValid ledger entries fill
+        // empty-or-used stages in order, including both stages in the cycle
+        // the walk consumes both. One pop-by-count per fill beat.
         let mut fill_granted = false;
         let mut ti = 0;
         while ti < NT {
@@ -1075,12 +1281,31 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             let ab0 = stages[tid][0];
             let ab1 = stages[tid][1];
             let shift = (!ab0.valid || used_head[tid]) && ab1.valid && !used_successor[tid];
-            let fill_ab0 = !ab0.valid || (used_head[tid] && (!ab1.valid || used_successor[tid]));
-            let fill_ab1 = ab0.valid && (shift || (!used_head[tid] && !ab1.valid));
+            // Destination stages in fill order after shift/used clearing.
+            let mut dests = [2usize; 2];
+            let mut dest_n = 0usize;
+            if shift {
+                dests[0] = 1;
+                dest_n = 1;
+            } else {
+                if !ab0.valid || used_head[tid] {
+                    dests[dest_n] = 0;
+                    dest_n += 1;
+                }
+                if !ab1.valid || used_successor[tid] {
+                    dests[dest_n] = 1;
+                    dest_n += 1;
+                }
+            }
+            if dest_n > LANES {
+                dest_n = LANES;
+            }
 
-            if shift && !fill_ab0 {
+            if shift {
                 stages[tid][0] = ab1;
-                ptr[tid] = if consumed_tail[tid] {
+                ptr[tid] = if let Some(p) = ptr_after_shift[tid] {
+                    p
+                } else if consumed_tail[tid] {
                     1
                 } else {
                     pure::start_granule(&ab1.stamp, ab1.pc)
@@ -1096,17 +1321,42 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                 }
             }
 
-            let head = pdb_head[tid];
-            if !fill_granted && (fill_ab0 || fill_ab1) && pdb_count[tid] > 0
-                && self.state_pdb[tid][head].state == PDB_DATA_VALID
-                && pdb[tid][head].state == PDB_DATA_VALID
-            {
-                let ent = pdb[tid][head];
-                if self.ftq_pop_head.try_call(PopHeadReq {
-                    tid,
-                    ft_end_pc: ent.stamp.end_pc,
-                }).is_some() {
-                    let dest = if fill_ab0 { 0 } else { 1 };
+            if fill_granted || dest_n == 0 || pdb_count[tid] == 0 {
+                continue;
+            }
+            // Collect fillable head entries: DataValid at cycle entry.
+            let mut fill_slots = [PDB_CAP; 2];
+            let mut fill_n = 0usize;
+            let mut head = pdb_head[tid];
+            while fill_n < dest_n && fill_n < pdb_count[tid] {
+                if self.state_pdb[tid][head].state != PDB_DATA_VALID
+                    || pdb[tid][head].state != PDB_DATA_VALID
+                {
+                    break;
+                }
+                fill_slots[fill_n] = head;
+                fill_n += 1;
+                head = pdb[tid][head].next;
+            }
+            if fill_n == 0 {
+                continue;
+            }
+            let mut end_pcs = [0u64; 2];
+            let mut fi = 0;
+            while fi < fill_n {
+                end_pcs[fi] = pdb[tid][fill_slots[fi]].stamp.end_pc;
+                fi += 1;
+            }
+            if self.ftq_pop_head.try_call(PopHeadCountReq {
+                tid,
+                count: fill_n,
+                ft_end_pcs: end_pcs,
+            }).is_some() {
+                let mut fi = 0;
+                while fi < fill_n {
+                    let slot = fill_slots[fi];
+                    let ent = pdb[tid][slot];
+                    let dest = dests[fi];
                     stages[tid][dest] = AssembleStage {
                         valid: true,
                         pc: ent.vaddr,
@@ -1117,16 +1367,17 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
                         fault_inst: ent.fault_inst,
                         stamp: ent.stamp,
                     };
-                    pdb[tid][head] = pure::free_pdb_entry(pdb_free_head[tid]);
-                    pdb_free_head[tid] = head;
+                    pdb[tid][slot] = pure::free_pdb_entry(pdb_free_head[tid]);
+                    pdb_free_head[tid] = slot;
                     pdb_head[tid] = ent.next;
                     pdb_count[tid] = pdb_count[tid].wrapping_sub(1);
                     perf_fills = perf_fills.wrapping_add(1);
-                    fill_granted = true;
-                    if fill_ab0 {
+                    if dest == 0 {
                         ptr[tid] = pure::start_granule(&ent.stamp, ent.vaddr);
                     }
+                    fi += 1;
                 }
+                fill_granted = true;
             }
         }
 
@@ -1186,10 +1437,19 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
         }
 
         // ---- Step 7: Dispatch persistent #129 I-cache req & Q12 fence.i flush ----
-        if held_ic_valid && self.icache_req.rdy() {
-            self.icache_req.call(held_ic);
-            held_ic_valid = false;
-            held_ic = FETCH_TO_ICACHE_REQ_EMPTY;
+        if held_ic_count > 0 && self.icache_req.rdy() {
+            let lanes = FetchReqLanes { reqs: held_ics, count: held_ic_count };
+            let accepted = self.icache_req.call(lanes);
+            let accepted = if accepted > held_ic_count { held_ic_count } else { accepted };
+            // Refused younger lanes stay in their pending slots, in order.
+            let mut kept = [FETCH_TO_ICACHE_REQ_EMPTY; 2];
+            let mut ki = 0;
+            while accepted + ki < held_ic_count {
+                kept[ki] = held_ics[accepted + ki];
+                ki += 1;
+            }
+            held_ics = kept;
+            held_ic_count -= accepted;
         }
         if held_fl_valid && self.icache_flush.rdy() {
             self.icache_flush.call(held_fl);
@@ -1217,8 +1477,8 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             fq_head,
             fq_count,
             resteer,
-            held_icache_req_valid: held_ic_valid,
-            held_icache_req: held_ic,
+            held_icache_req_count: held_ic_count,
+            held_icache_reqs: held_ics,
             held_flush_valid: held_fl_valid,
             held_flush: held_fl,
             perf_pdb_allocs: perf_allocs,
@@ -1251,8 +1511,8 @@ impl<const NT: usize, const W: usize, const FQ_CAP: usize, const PDB_CAP: usize>
             self.state_fq_head = d.fq_head;
             self.state_fq_count = d.fq_count;
             self.state_resteer = d.resteer;
-            self.state_held_icache_req_valid = d.held_icache_req_valid;
-            self.state_held_icache_req = d.held_icache_req;
+            self.state_held_icache_req_count = d.held_icache_req_count;
+            self.state_held_icache_reqs = d.held_icache_reqs;
             self.state_held_flush_valid = d.held_flush_valid;
             self.state_held_flush = d.held_flush;
             probe!(self.state_perf_pdb_allocs += d.perf_pdb_allocs);

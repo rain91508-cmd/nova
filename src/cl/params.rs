@@ -19,6 +19,17 @@ pub const FETCH_PDB_ENTRIES: usize = FETCH_LOOKAHEAD_BYTES / FT_SIZE;
 pub const FETCH_QUEUE_DEPTH: usize = 16;
 pub const FTQ_ENTRIES: usize = 8;
 pub const MAX_FT_PER_CYCLE: usize = 1;
+/// Frontend spec section 2 `maxFetchReqPerCycle`: 1 (parity) or 2 (dual).
+pub const MAX_FETCH_REQ_PER_CYCLE: usize = 1;
+const _: () = assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE == 2);
+/// ICache conditional defaults (ICache spec section 2): dual-request
+/// form banks 4 / TWB 8 / response ring 40; single form 1 / 4 / 36.
+pub const ICACHE_NUM_BANKS: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 4 } else { 1 };
+pub const ICACHE_TWB_SIZE: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 8 } else { 4 };
+pub const ICACHE_RESP_DEPTH: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 40 } else { 36 };
+/// Instruction translation lanes (MMU spec section 3.3): one ITLB
+/// port in the single-request form, two in the dual-request form.
+pub const ITLB_LANES: usize = MAX_FETCH_REQ_PER_CYCLE;
 pub const MAX_TAKEN_PRED_PER_CYCLE: usize = 1;
 
 // ---- Core sizing ----
@@ -138,7 +149,7 @@ pub const VLOAD_PORTS: usize = 1;
 pub const DCACHE_READ_PORTS: usize = 3;
 pub const DCACHE_WRITE_PORTS: usize = 1;
 pub const DTLB_PORTS: usize = 5;
-pub const RESPONSE_BUFFER_DEPTH: usize = 4;
+pub const RESPONSE_BUFFER_DEPTH: usize = 16; // spec 7 default; >= R x 4 (7.1)
 
 pub const NUM_FUS_INT: usize = 6; // 4 IntALU + 1 IntMult + 1 IntDiv
 pub const NUM_FUS_FLOAT: usize = 4; // 2 FPAdd + 1 FPMult + 1 FPDiv

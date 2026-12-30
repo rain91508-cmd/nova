@@ -2,7 +2,7 @@
 //! converted from `o3-block-tests/ICacheV2/test_icache_v2_cl.py`.
 
 use nova::cl::types::{MMUFence, MMUFenceScope, MMU_FENCE_SFENCE_VMA};
-use nova::cl::icache_v2::{pure as ic_pure, ICacheV2CL, FLUSH_TXN_ID};
+use nova::cl::icache_v2::{pure as ic_pure, FetchReqLanes, ICacheV2CL, FLUSH_TXN_ID};
 use nova::cl::types::{
     FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
     ICacheToFetchResp, ITLBReq, ITLBResp, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
@@ -193,7 +193,7 @@ struct Harness {
     flush_sink: CompHandle<FlushAckSink>,
     itlb_sink: CompHandle<ITLBReqSink>,
     fence_receiver: CompHandle<FenceReceiver>,
-    fetch_in: Caller<FetchToICacheReq, ()>,
+    fetch_in: Caller<FetchReqLanes, usize>,
     mem_in: Caller<ICacheMemResp, ()>,
     itlb_in: Caller<ITLBResp, ()>,
     flush_in: Caller<ICacheFlushReq, ()>,
@@ -221,10 +221,12 @@ impl Harness {
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.icache_to_fetch, &fetch_sink, FetchRespSink::recv_ref());
+            bind(&mut d.icache_to_fetch2, &fetch_sink, FetchRespSink::recv_ref());
             bind(&mut d.mem_req, &mem_sink, MemReqSink::recv_ref());
             bind(&mut d.flush_ack, &flush_sink, FlushAckSink::recv_ref());
             bind(&mut d.mmu_fence, &fence_receiver, FenceReceiver::fence_ref());
             bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
+            bind(&mut d.itlb_req2, &itlb_sink, ITLBReqSink::recv_ref());
         }
 
         type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
@@ -298,12 +300,19 @@ impl Harness {
     }
 
     fn preload_line(&mut self, vaddr: u64, paddr: u64, data: Bits<512>, way: usize) {
-        let idx = ic_pure::extract_index(vaddr, 6, 4);
+        // Banked arrays: both FT_SIZE halves, tag duplicated. This
+        // harness is the single form (1 bank, 8 half-line sets).
         let ptag = ic_pure::extract_ptag(paddr, 6, 2);
+        let line_va = vaddr & !63;
         let mut d = self.dut.borrow_mut();
-        d.state_tag_valid[idx][way] = true;
-        d.state_tag_ptag[idx][way] = ptag;
-        d.state_data[idx][way] = data;
+        for c in 0..2usize {
+            let hva = line_va + (c as u64) * 32;
+            let bank = ic_pure::bank_index(hva, 1);
+            let bset = ic_pure::bank_set(hva, 6, 4, 64, 1);
+            d.state_tag_valid[bank][bset][way] = true;
+            d.state_tag_ptag[bank][bset][way] = ptag;
+            d.state_data[bank][bset][way] = ic_pure::line_half(data, c);
+        }
     }
 
     fn collect_new_itlb_reqs(&mut self) -> Vec<ITLBReq> {
@@ -349,7 +358,7 @@ impl Harness {
 
     fn inject_fetch(&mut self, req: FetchToICacheReq) {
         let f = self.fetch_in.clone();
-        self.sim.tick_with(|| f.call(req));
+        self.sim.tick_with(|| { f.call(FetchReqLanes::single(req)); });
     }
 
     fn inject_mem_resp(&mut self, mshr_id: usize, data: Bits<512>, error: bool) {
@@ -663,8 +672,8 @@ fn test_10_11_13_backpressure_plru_reserved_id_seed_and_trace() {
         let _ = h.await_resp((i + 1) as u16);
         h.run(1);
     }
-    assert_eq!(h.dut.borrow().state_tag_ptag[0][0], 0x52);
-    assert_eq!(h.dut.borrow().state_tag_ptag[0][1], 0x51);
+    assert_eq!(h.dut.borrow().state_tag_ptag[0][0][0], 0x52);
+    assert_eq!(h.dut.borrow().state_tag_ptag[0][0][1], 0x51);
 
     // TWB-full backpressure:
     h.hold_all = true;
@@ -819,8 +828,8 @@ fn f11_one_response_per_cycle_and_f17_stored_victim() {
     assert!(after_fill <= 1, "at most one response in fill cycle, got {after_fill}");
     let _ = h.await_resp(1);
     let _ = h.await_resp(2);
-    assert!(h.dut.borrow().state_tag_valid[0][0], "stored victim way 0 installed");
-    assert!(!h.dut.borrow().state_tag_valid[0][1], "fill-time victim way 1 untouched");
+    assert!(h.dut.borrow().state_tag_valid[0][0][0], "stored victim way 0 installed");
+    assert!(!h.dut.borrow().state_tag_valid[0][0][1], "fill-time victim way 1 untouched");
 }
 
 #[test]
@@ -840,8 +849,8 @@ fn f19_issued_only_on_send() {
 #[test]
 fn f1_f2_configurable_geometry_and_refusals() {
     // No-alias constraint holds (3+5<=12); other params configurable.
-    let _ = ICacheV2CL::<8, 4, 32, 2, 4, 2, 10>::construct();
-    let _ = ICacheV2CL::<1, 1, 64, 1, 1, 1, 2>::construct();
+    let _ = ICacheV2CL::<8, 4, 32, 2, 4, 2, 10, 1, 1, 8>::construct();
+    let _ = ICacheV2CL::<1, 1, 64, 1, 1, 1, 2, 1, 1, 2>::construct();
 }
 #[test]
 #[should_panic(expected = "NUM_MSHRS")]

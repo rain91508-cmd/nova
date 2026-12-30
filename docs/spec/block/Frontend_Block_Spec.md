@@ -25,10 +25,10 @@ Fetch takes FTs by FTQ peek presentation (FTQ §3.2
 `ftq_peek_peek`). Decode gives instructions to
 Rename in program order.
 
-A squash cancels an FT range and all younger work. A redirect
-steers fetch to a corrected PC. A correction comes from Decode or
-from Commit. Fetch sends a resteer for a false terminal or a control
-miss (Fetch §3.5).
+A squash cancels an FT range and all younger work. A redirect steers
+fetch to a corrected PC. Decode or Commit can request a squash. An
+override acts only on provisional FTs (§4.2). Fetch sends a resteer
+for a false terminal or a control miss (Fetch §3.5).
 
 ## 1. Scope and Role
 
@@ -53,7 +53,10 @@ space. A child spec owns its local parameters.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `FTQEntries` | 8 | Total FTQ entries, shared across threads, a power of two |
+| `earlyFTQ` | false | Early mode enable |
+| `pairEnable` | false | Paired mode enable |
+| `dualFetch` | false | Dual Fetch and banked ICache enable |
+| `FTQEntries` | 8 | Total FTQ entries, shared across threads, a power of two. One entry holds up to `maxFetchReqPerCycle` FTs |
 | `AddrWidth` | 64 | PC, target, and return address width, fixed |
 | `MaxBPUHistoryDepth` | 64 | History depth of the BB rows and checkpoints |
 | `MaxThreads` | 1 | Maximum hardware threads, a power of 2 |
@@ -62,6 +65,7 @@ space. A child spec owns its local parameters.
 | `minInstSize` | 2 | Smallest instruction size in bytes, 2 or 4 by `misa.C` |
 | `instShiftAmt` | 2 | Address and key shift for predictor index rules |
 | `maxFTPerCycle` | 1 | Maximum FTs made in one cycle, whole frontend |
+| `maxFetchReqPerCycle` | 1 | Maximum fetch requests in one cycle, whole frontend. The value is 1 or 2 |
 | `maxTakenPredPerCycle` | 1 | Maximum taken predictions in one cycle |
 | `commitWidth` | 8 | Maximum branches committed in one cycle |
 | `renameWidth` | 8 | Maximum instructions sent to Rename in one cycle |
@@ -69,13 +73,42 @@ space. A child spec owns its local parameters.
 | `RASDepth` | 32 | RAS entries for each thread |
 | `GHRWidth` | 20 | Shared GHR width in bits, parameterizable |
 
-One `maxFTPerCycle` value serves all frontend configurations.
-The value is 1. The scope is the whole frontend.
-The scope is not one thread. No configuration makes more
-than one FT in a cycle in total. Frontend structures are
-single instances. Thread partition governs list capacity
-accounting and status. Partition does not multiply FT
-throughput. FTQ storage has one write port (FTQ §4.2).
+The parity configuration uses one prediction lane. Early mode
+requires `L2Enable`. Paired mode requires early mode and the TAGE
+engine.
+
+`earlyFTQ`, `pairEnable`, and `dualFetch` are independent
+enables. `earlyFTQ` selects provisional FTQ entries.
+`pairEnable` selects paired prediction. `dualFetch` selects
+dual fetch service.
+
+A provisional entry is an entry state.
+A pair entry is the entry storage form (FTQ §0). The two
+forms are orthogonal. Either form stands without the other.
+
+`dualFetch` selects Fetch width independently of prediction width. A
+single thread supplies each prediction group. Scalar operation uses
+lane A. Lane B is the optional younger FT. `dualFetch` true selects
+the dual-request form. `maxFetchReqPerCycle` is 2 in that form and
+1 otherwise. `fetchFTWidth` equals `maxFetchReqPerCycle`.
+
+| Quantity | Value |
+|---|---|
+| `maxFTPerCycle` | 2 if `pairEnable`, else 1 |
+| `maxTakenPredPerCycle` | `maxFTPerCycle` |
+| `fetchFTWidth` | 2 if `dualFetch`, else 1 |
+| Minimum `FTQEntries` | Next power of two at or above `predict_latency * maxFTPerCycle` for multi-cycle operation |
+
+The bounds apply to the whole frontend. Thread count does not
+multiply a bound. The five-stage paired configuration uses 16 FTQ
+entries at minimum. The instruction width stays at `MaxWidth`.
+Construction rejects a smaller queue or an incompatible mode.
+Construction refuses a `maxFetchReqPerCycle` value outside 1 and 2.
+Child specs state the conditional defaults for the dual-request
+form. Both request lanes belong to the granted thread. No lane
+split across threads exists. The grant arbitration selects the
+thread. FTQ storage has one write port (FTQ §4.2). The write
+bundle carries up to `maxFetchReqPerCycle` FTs.
 
 The `minInstSize` parity default is 2. The configuration value
 is 2 or 4 by `misa.C`. Fetch §4.7 `misa.C` states the dynamic
@@ -117,10 +150,14 @@ spec. ICache is a neighbour spec (ICache §1).
 
 ### 4.1 Prediction and fetch
 
-BACv2 asks BPredUnitv2 for a prediction. BACv2 makes one FT from the
-prediction. BACv2 writes the FT to the FTQ. Fetch reads the FTQ cursor presentation.
-Fetch fetches the bytes of the FT. Fetch gives instructions to
-Decode.
+BACv2 requests one prediction group. BACv2 §6.2a defines early
+insertion. Fetch can request a provisional FT.
+
+FTQ §3.3a defines confirmation. Fetch §4.4 defines the transfer to
+assembly. Fetch reads the FTQ cursor presentation. The presentation
+holds up to `maxFetchReqPerCycle` FTs. Fetch fetches the bytes of
+each accepted FT. Fetch gives instructions to Decode in program
+order.
 
 Fetch does not ask the predictor. Fetch reads the prediction from
 the FT. The FT carries the terminal and its predicted target. A
@@ -129,6 +166,11 @@ taken terminal always carries a valid target. The FT carries
 the demote rule.
 
 ### 4.2 Squash and redirect
+
+In early mode BPredUnitv2 §6.6a defines prediction changes.
+BACv2 §6.2a applies the oldest surviving change. A predictor
+override does not require a BB row. The external squash rules
+below take priority.
 
 Fetch §3.5 defines the registered resteer to BACv2. Decode detects an early
 mispredict. Decode squashes Fetch directly. Commit detects a late
@@ -161,6 +203,8 @@ and Decode mechanism.
 No `bacResteer` interface exists. The Fetch resteer bundle of
 Fetch §3.5 is the only Fetch resteer form.
 No `branchPlaceholder` operation exists. No placeholder row exists.
-No `seqnum` comparison finds a frontend entry. The BB row index
-names each entry. No `ftq_branch_taken` field exists. The FT end
-kind names how an FT ends.
+No `seqnum` comparison finds a frontend entry.
+
+An FT token names a live provisional FT. A BB row names predictor
+history. No `ftq_branch_taken` field exists. The FT end kind
+names how an FT ends.

@@ -9,20 +9,21 @@ tuples, formulas, tables, and identifiers — is exact and is not prose.
 5. Timing and Flows. 6. Prohibitions.
 
 Fetch requests one window for each FT at the request cursor.
+One cycle requests up to `maxFetchReqPerCycle` FTs.
 Fetch assembles instructions from two stages. Fetch supplies
 Decode with instructions and BACv2 with resteers (§3.5).
 
 ## 0. Concepts and Invariants (normative)
 
 Each requested FT owns one transaction and one ledger entry.
-Each fill frees the entry and pops the corresponding FTQ head.
+Each fill frees the entry. Each fill pops the corresponding
+FTQ head FT.
 A discarded request never fills (§4.2).
 
-Fetch holds no copy of the FTQ head entry. The request cursor
-presentation is the only Fetch read of the queue (FTQ §3.2). A
-stamp carries the FT facts with the FT bytes. The stamp states the
-terminal kind and the terminal slot. The stamp is the only FT view
-the walk reads.
+Fetch reads the request cursor and the confirmed head prefix
+(FTQ §3.2 and FTQ §3.3a). It holds no cached head. Each fill
+takes the final stamp with the bytes or fault. The walk reads
+only the stage stamp for each FT.
 
 The assembly pointer names a stage and a granule. The pointer is
 the only assembly position. An instruction address describes the
@@ -32,8 +33,8 @@ is the resteer PC of §3.5.
 
 A terminal states that an FT is finished. The next FT in the queue
 is the predicted path. Fetch jumps nowhere at a terminal.
-`pred_target` is instruction data for Decode. Fetch never reads
-`pred_target` as a decision.
+The target travels to Decode. §4.5a also uses the target to
+check a successor before a merge.
 
 A walk without a usable stage writes no status. Other
 phases can update status independently. Commit and Decode
@@ -69,9 +70,12 @@ All frontend work uses architectural names only (Frontend §0).
 ## 2. Parameters and Configuration
 
 Each default is the parity default. Shared frontend parameters
-stand in Frontend §2. The `maxFTPerCycle` bound
+stand in Frontend §2. The independent `fetchFTWidth` bounds
+request, response and fill counts across all threads.
+stand in Frontend §2. The `maxFetchReqPerCycle` bound
 covers the whole frontend. No configuration requests more
-than one FT in a cycle in total.
+FTs in a cycle than that bound. Both request lanes belong
+to the granted thread.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -85,6 +89,7 @@ than one FT in a cycle in total.
 | `CacheLineWidth` | — | Shared parameter (ICache §2 `CacheLineWidth`) |
 | `maxOutstandingIcacheReqs` | 8 | Ledger entries for each thread, derived below |
 | `FaultWidth` | — | Shared parameter (ICache §2 `FaultWidth`) |
+| `maxFetchReqPerCycle` | — | Shared parameter (Frontend §2 `maxFetchReqPerCycle`) |
 
 The window width is `FT_SIZE`. BACv2 §2 `FT_SIZE` states
 the derivation. The bound is `FT_SIZE <= CacheLineWidth`.
@@ -98,7 +103,9 @@ width.
 `fetchQueueSize` is a power of two. Construction raises
 on another value. The ledger depth for each thread is
 `maxOutstandingIcacheReqs`. The default depth is
-`4 * CacheLineWidth / FT_SIZE`.
+`4 * CacheLineWidth / FT_SIZE`. The depth is 8 in the
+single-request form. The depth stays 8 in the
+dual-request form.
 
 The depth counts fetch
 targets, not cache lines. The total ledger depth is
@@ -122,20 +129,26 @@ A fault retirement raises no pop. The pop contract stands in
 FTQ §3.3. The end PC field is a report only. The report chooses
 no entry and refuses no entry.
 
-Fetch raises `ftq_peek_advance` in one cycle only. That cycle
-allocates the ledger entry for the presented FT. That cycle raises
-the instruction-cache request for the FT. The advance is the
-accept of the presentation. The advance is never a step over an
-entry.
+Fetch raises `ftq_peek_advance` in one cycle only. The
+advance value is the accepted FT count. That cycle
+allocates one ledger entry for each accepted FT. That
+cycle raises one instruction-cache request for each
+accepted FT. The advance is the accept of the accepted
+prefix. The advance is never a step over an FT.
 
 `ftq_peek_reset` re-seats the cursor on the current head. The
 reset is idempotent for each thread. The re-seat is a standing
 request. The request takes effect when a head exists. A squash
 raises the re-seat. A ledger destroy raises the re-seat.
 
+FTQ §3.3a supplies confirmed facts at fill. An empty queue
+or parked cursor presents no new request.
 No head delivery to Fetch exists. No head-ready gate stands in
 Fetch. `ftq_peek_valid` is 0 for an empty queue. `ftq_peek_valid`
 is 0 for a parked cursor. Fetch distinguishes neither case.
+The presentation count is `ftq_peek_count` (FTQ §3.2
+`ftq_peek_count`). Fetch accepts one FT or two FTs from
+the presentation.
 
 ### 3.2 Fetch to Decode
 
@@ -268,36 +281,42 @@ the derivation.
 
 ### 3.4 Instruction-cache port
 
+The signals below apply per lane. Fetch and the CPU bridge
+support `fetchFTWidth` simultaneous requests and responses.
+ICache §4.8a defines dual acceptance.
+
 Fetch requests one window for each FT. The request granularity is
+Fetch requests one window for each FT. Each request lane
+carries one FT. Lane 0 carries the older FT. The request granularity is
 the window, not the cache line. The cache line is no Fetch
 concept. No Fetch decision names a line.
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `icache_req_valid` | 1 | Request is valid |
-| `icache_req_ready` | 1 | Cache accepts the request |
-| `icache_req_vaddr` | `AddrWidth` | Window-aligned virtual address |
-| `icache_req_size` | `log2(FT_SIZE) + 1` | Requested byte count, `FT_SIZE` |
-| `icache_req_tid` | `ThreadIdWidth` | Thread of the request |
-| `icache_req_txn_id` | `TxnIdWidth` | Global transaction index (§4.2) |
-| `icache_req_cur_priv` | 2 | Current privilege |
-| `icache_req_satp` | 64 | First-stage translation root |
-| `icache_req_mxr` | 1 | Make-executable-readable control |
-| `icache_req_sum` | 1 | Supervisor user-access control |
-| `icache_req_v` | 1 | Virtualization mode |
-| `icache_req_force_virt` | 1 | Force-virtualized fetch |
-| `icache_req_vsatp` | 64 | Virtual-supervisor translation root |
-| `icache_req_hgatp` | 64 | Guest translation root |
-| `icache_req_hade_m` | 1 | Machine access delegation |
-| `icache_req_hade_h` | 1 | Hypervisor access delegation |
-| `icache_resp_valid` | 1 | Response is valid |
-| `icache_resp_ready` | 1 | Fetch accepts the response |
-| `icache_resp_data` | `CacheLineWidth * 8` | Window bytes of the line |
-| `icache_resp_txn_id` | `TxnIdWidth` | Global transaction index (§4.2) |
-| `icache_resp_fault` | `FaultWidth` | Translation fault, or 0 |
-| `icache_resp_fault_addr` | `AddrWidth` | Faulted window base address |
-| `icache_resp_fault_addr2` | `AddrWidth` | Second fault address, or 0 |
-| `icache_resp_fault_inst` | `AddrWidth` | Fault instruction value, or 0 |
+| `icache_req_valid[maxFetchReqPerCycle]` | 1 | Request is valid |
+| `icache_req_ready[maxFetchReqPerCycle]` | 1 | Cache accepts the request |
+| `icache_req_vaddr[maxFetchReqPerCycle]` | `AddrWidth` | Window-aligned virtual address |
+| `icache_req_size[maxFetchReqPerCycle]` | `log2(FT_SIZE) + 1` | Requested byte count, `FT_SIZE` |
+| `icache_req_tid[maxFetchReqPerCycle]` | `ThreadIdWidth` | Thread of the request |
+| `icache_req_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Global transaction index (§4.2) |
+| `icache_req_cur_priv[maxFetchReqPerCycle]` | 2 | Current privilege |
+| `icache_req_satp[maxFetchReqPerCycle]` | 64 | First-stage translation root |
+| `icache_req_mxr[maxFetchReqPerCycle]` | 1 | Make-executable-readable control |
+| `icache_req_sum[maxFetchReqPerCycle]` | 1 | Supervisor user-access control |
+| `icache_req_v[maxFetchReqPerCycle]` | 1 | Virtualization mode |
+| `icache_req_force_virt[maxFetchReqPerCycle]` | 1 | Force-virtualized fetch |
+| `icache_req_vsatp[maxFetchReqPerCycle]` | 64 | Virtual-supervisor translation root |
+| `icache_req_hgatp[maxFetchReqPerCycle]` | 64 | Guest translation root |
+| `icache_req_hade_m[maxFetchReqPerCycle]` | 1 | Machine access delegation |
+| `icache_req_hade_h[maxFetchReqPerCycle]` | 1 | Hypervisor access delegation |
+| `icache_resp_valid[maxFetchReqPerCycle]` | 1 | Response is valid |
+| `icache_resp_ready[maxFetchReqPerCycle]` | 1 | Fetch accepts the response |
+| `icache_resp_data[maxFetchReqPerCycle]` | `CacheLineWidth * 8` | Window bytes of the line |
+| `icache_resp_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Global transaction index (§4.2) |
+| `icache_resp_fault[maxFetchReqPerCycle]` | `FaultWidth` | Translation fault, or 0 |
+| `icache_resp_fault_addr[maxFetchReqPerCycle]` | `AddrWidth` | Faulted window base address |
+| `icache_resp_fault_addr2[maxFetchReqPerCycle]` | `AddrWidth` | Second fault address, or 0 |
+| `icache_resp_fault_inst[maxFetchReqPerCycle]` | `AddrWidth` | Fault instruction value, or 0 |
 
 The request address is `align_down(start_pc, FT_SIZE)`. The
 request size is a memory fact. The cache learns no FT fact. The
@@ -326,17 +345,31 @@ FT gets its own ledger entry. Duplicate window requests are legal
 traffic. Fetch suppresses no duplicate request. Coalescing stands
 inside the cache only.
 
+Each refused lane retains its request, context and `txn_id`. Retry
+held lanes first in order. A partial grant clears only accepted
+lanes.
+
+A held younger lane becomes the oldest offer. Never reissue the
+accepted predecessor. While a hold blocks new offers,
+`pt_icache_req_blocked` stops new allocations and cursor advance.
 A refused request stays in one pending slot. The slot keeps the
 request and its `txn_id` unchanged. Fetch re-presents the request
-until the cache accepts it. One slot has one writer.
+until the cache accepts it. One slot has one writer. The
+dual-request form holds two pending slots. One slot stands
+for each request lane. Partial acceptance accepts the
+older lane only. No cycle accepts the younger lane and
+refuses the older lane. The refused younger request stays
+in its slot. No duplicate request exists. No prediction
+replay exists.
 
-While the
+While a
 slot is full, each requester reads `pt_icache_req_blocked`. A
-blocked requester allocates nothing. A blocked requester advances
-no cursor. The presented FT waits for a later cycle.
+blocked requester allocates nothing for that lane. A
+blocked requester advances no cursor for that lane. The
+presented FT waits for a later cycle.
 
-A squash of the holding thread clears the hold. The squash frees
-the entry of the unsent request. No response drains that entry.
+A squash of the holding thread clears each hold. The squash frees
+the entry of each unsent request. No response drains that entry.
 The entry therefore frees at the squash.
 
 Fetch never sees a physical address. Fetch tracks no translation
@@ -391,17 +424,19 @@ A fault or a refused instruction sends no request.
 
 ### 3.6 Internal per-thread boundary
 
-The per-thread tick response carries the fields below only.
+The tick response repeats request, pop and advance fields per
+lane. Activity, reset and instruction count remain common.
 
 | Field | Width | Meaning |
 |---|---|---|
 | `pt_activity` | 1 | The thread did work in the cycle |
-| `pt_icache_req_valid` | 1 | A cache request stands |
-| `pt_icache_req_vaddr` | `AddrWidth` | Window address of the request |
-| `pt_icache_req_txn_id` | `TxnIdWidth` | Global transaction index (§4.2) |
+| `pt_icache_req_valid[maxFetchReqPerCycle]` | 1 | A cache request stands on the lane |
+| `pt_icache_req_vaddr[maxFetchReqPerCycle]` | `AddrWidth` | Window address of the request |
+| `pt_icache_req_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Global transaction index (§4.2) |
 | `pt_ftq_pop_req` | 1 | A fill raises the pop request |
-| `pt_ftq_pop_end_pc` | `AddrWidth` | End PC report of the fill |
-| `pt_ftq_peek_advance` | 1 | The request cursor advances |
+| `pt_ftq_pop_count` | `log2(maxFetchReqPerCycle + 1)` | Popped FT count from fills |
+| `pt_ftq_pop_end_pc[maxFetchReqPerCycle]` | `AddrWidth` | End PC report of each fill |
+| `pt_ftq_peek_advance` | `log2(maxFetchReqPerCycle + 1)` | Accepted FT count at the cursor |
 | `pt_ftq_peek_reset` | 1 | The request cursor re-seats |
 | `pt_new_num_inst` | `log2(fetchWidth+1)` | Instructions assembled in the cycle |
 
@@ -432,8 +467,8 @@ The stamp holds `start_pc` and `end_pc`. The stamp holds
 member bitmap. The stamp holds `pred_target`, `pred_target_valid`,
 and `is_branch`.
 
-The stamp holds `term_kind` and `term_slot`. The stamp forms at
-request time. The stamp travels with the bytes.
+The stamp holds `term_kind` and `term_slot`. It forms at fill
+from the confirmed entry, including a same-cycle confirmation.
 
 `term_kind` is `TAKEN` or `NO_TERMINAL`. `term_slot` is a 4-bit
 field. Every valid FT uses the boundary from FTQ §4.1 `term_slot`.
@@ -463,11 +498,10 @@ The pointer names a stage and a granule. The pointer
 advances by the assembled width. A fill of `AB0` seats
 the pointer at `(start_pc - window_base) / 2`.
 
-A shift seats the pointer at the successor start unless
-the walk consumed a successor granule. Only a completed
-straddle consumes that granule (§4.6). A pointer at the
-window edge alone never indicates consumption. A squash
-or reset un-seats the pointer.
+A shift preserves the next unconsumed granule of the successor.
+A straddle or dual walk can consume successor granules.
+Without consumption the shift seats at the successor start.
+A squash or reset un-seats the pointer.
 
 No stored assembly PC exists. No stored fetch offset exists. The
 offset reads off the pointer granule. Only `AB0` and `AB1` supply bytes to the walk.
@@ -502,7 +536,7 @@ entry holds its pool slot until its response.
 
 | Component | Meaning |
 |---|---|
-| `data[N]` | Address, window bytes, fault, fault address and tail fields, stamp |
+| `data[N]` | FT token, address, window bytes, fault, fault address and tail fields |
 | `next[N]` | Next-entry link |
 | `state[N]` | Entry state of the table below |
 | `head[tid]` | Oldest entry, the fill source |
@@ -512,14 +546,13 @@ entry holds its pool slot until its response.
 | State | Code | Meaning |
 |---|---|---|
 | `Free` | 00 | Entry is available |
-| `Allocated` | 01 | Request sent, response outstanding |
-| `DataValid` | 10 | Response bytes are in hand |
+| `Allocated` | 01 | Request held or sent, no response yet |
+| `DataValid` | 10 | Window bytes or fault available |
 | `Discarded` | 11 | Squashed, waits for its response |
 
-`Allocated` is coverage. The FT has been asked for. A stage with
-bytes is not coverage. The stamp forms before the bytes exist.
-
-Allocation writes the stamp into the entry. Each local slot has a zero-based index `i`.
+The pending request slot distinguishes an unsent allocation.
+Allocation saves the FT token. No provisional stamp enters a stage.
+Each local slot has a zero-based index `i`.
 The global transaction index has the following value.
 
 ```
@@ -563,6 +596,27 @@ flushes no instruction cache from Fetch. Without `fence.i`, store
 visibility to fetch is eventual. `fence.i` reaches Fetch as a
 squash. The squash rules above then apply.
 
+### 4.2a Provisional traffic
+
+Apply FTQ §4.5a before response processing. A surviving override
+keeps the same window request or buffered response if the address,
+context and epoch still match. A context or epoch invalidation
+requires fresh service under the applicable flush rules.
+
+Detach only the cancelled suffix. Free unsent and `DataValid` entries
+immediately. Mark sent entries `Discarded` until their single
+response drains.
+
+Do not reuse their transaction indices. A simultaneous cancelled
+reply releases its slot once. A discarded fault cannot wake the walk
+or set a seal. No provisional response can cause a resteer or fault
+delivery.
+
+Each response lane selects its own transaction. Two valid replies
+can write distinct entries together in dual mode. A younger reply
+waits for its predecessor at fill. Neither arrival nor cancellation
+of a younger reply changes the older entry.
+
 ### 4.3 Requester
 
 One requester raises every instruction-cache request. The
@@ -574,22 +628,33 @@ recovery uses the presentation rule. Steady prefetch uses the
 presentation rule. An unseated cursor names the head (FTQ §3.2).
 
 A seated cursor is an unconsumed presentation. A grant allocates
-the ledger entry in one cycle. The grant raises the request in
-that cycle. The grant consumes the presentation in that cycle.
-Without a grant the cursor retains the presentation.
+one ledger entry for each accepted FT in one cycle. The
+grant raises one request for each accepted FT in that
+cycle. The grant consumes the accepted prefix in that
+cycle. Without a grant the cursor retains the presentation.
 
 Cache refusal after the grant uses the hold of §3.4. A presentation is held
-and never double-claimed. The grant moves the cursor. No FT is asked
-for twice through one presentation.
+and never double-claimed. The grant moves the cursor by
+the accepted count. No FT is asked
+for twice through one presentation. A refused younger FT
+stays at the cursor. The next presentation starts at that
+FT. The next presentation can pair that FT with its
+successor.
 
+The requester runs after the walk and before stage motion.
+One thread can acquire up to `fetchFTWidth` consecutive ledger
+entries per cycle. Each lane needs its own free slot. Request
+grants and cache acceptance are separate. Apply vetoes in order.
 The requester runs after the walk in the cycle. The requester runs
 before the stage motion of §4.4. The requester is the only writer
-of the request slot. One grant serves all threads each cycle at most.
+of the request slots. One grant serves all threads each cycle at most.
+Both lanes of the grant name the granted thread. No lane
+names another thread.
 
 A continuously eligible requester eventually receives
 a grant if the cache accepts requests. Only the granted
 thread allocates and advances. A held request
-owns the port before any new grant.
+owns its lane before any new grant on that lane.
 
 Vetoes stop the request and hold the cursor. The veto order is
 the order below. A vetoed FT waits for a later cycle. No veto
@@ -605,11 +670,13 @@ until a head exists.
 empty or the cursor is a parked cursor.
 5. `TrapPending` stops the request.
 6. An empty free list stops the request. A free slot is the only
-capacity bound.
+capacity bound. The accepted count is at most the free
+slot count. One free slot accepts one FT only.
 
-No address test gates the request. Two FTs on one window each get
-a request. No outstanding-transaction test gates the request. The
-requested window is the start window of the FT. The window is
+No address test gates the oldest request. Two FTs on one window each
+get a request. No outstanding-transaction test gates the request.
+
+The requested window is the start window of the FT. The window is
 `align_down(start_pc, FT_SIZE)`. The end PC names no window.
 
 Coverage is a cursor protocol fact. No ledger lookup tests
@@ -624,9 +691,9 @@ Re-seat requests from
 two sources merge. Both sources name the head. The duplicate
 request drops. No request stacks.
 
-The pairing counts hold in every run. Consumed presentations equal
+The pairing counts hold in every run. Consumed FTs equal
 ledger allocations. Ledger allocations equal cache requests. Fills
-equal pop releases. The counts state acts, not placement. The
+equal popped FTs. The counts state acts, not placement. The
 case table of §4.4 states placement.
 
 ### 4.4 Fill and stage motion
@@ -639,30 +706,52 @@ Motion reads the used marks of
 the cycle. A fault seal blocks no motion. The seal blocks
 assembly only.
 
+Both stages require the final head view of FTQ §3.3a.
+A fill requires a matching FT token, valid row and cycle-entry
+`DataValid`. A buffered fault uses the same rule. Successful
+confirmation can bypass on the fill edge. The equations below
+apply to scalar Fetch.
+
 ```
-shift   = (AB0 is E or C) and (AB1 is V and not C)
-fillAB0 = (AB0 is E) or (AB0 is C and (AB1 is E or C))
-fillAB1 = (AB0 is not E) and ((AB0 is C and AB1 is V and not C)
-                              or (AB0 is not C and AB1 is E))
-if fillAB0: shift = false
+destinations = []
+if (AB0 is E or C) and (AB1 is V and not C):
+    shift = true
+    destinations = [AB1]
+elif (AB0 is E or C) and (AB1 is E or C):
+    shift = false
+    destinations = [AB0, AB1]
+elif (AB0 is V and not C) and (AB1 is E or C):
+    shift = false
+    destinations = [AB1]
+else:
+    shift = false
+    destinations = []
+fill_count = min(len(destinations), DataValid prefix count,
+                 maxFetchReqPerCycle)
 ```
 
-`fillAB0` and `fillAB1` never hold together. One fill lands in
-one cycle at most. The `E` and `V` row fills only. That row
-writes no stage twice in one cycle.
+The fills take the oldest `DataValid` ledger entries in
+order. The fills take the destinations in order. One fill
+lands in the single-request form. Up to two fills land in
+the dual-request form. Both stages can fill in the cycle
+the walk consumes both stages. No stage writes twice in
+one cycle.
 
 A shift copies `AB1` into `AB0`. The shift empties `AB1`. The
 shift is a move, not a copy. One FT never stands in two stages.
 §4.1 defines the pointer after a shift.
 
-One fill grant serves all threads per cycle. Only a thread
-with an eligible destination and a `DataValid` head can win.
-Each other thread retains its head. A shift needs no grant.
-A continuous eligible fill request eventually receives a grant.
+In dual mode compact unused stages in order after the walk. Fill free
+destinations from `AB0` toward `AB1`. One thread can fill up to two
+consecutive confirmed entries per cycle.
 
-The fill moves bytes, window base, fault, tail fields and stamp.
-The stage write, ledger release and FTQ pop are atomic.
-A fill of `AB0` seats the pointer. A fill of `AB1` stages
+A blocked first entry blocks the second. A ready first entry can fill
+alone. A shift needs no grant. A continuously eligible fill request
+eventually receives a grant.
+
+Each fill moves bytes, window base, fault, tail fields and stamp.
+The stage writes, ledger releases and FTQ pop are atomic.
+The pop count equals the fill count. A fill of `AB0` seats the pointer. A fill of `AB1` stages
 the successor. The walk can use the new bytes next cycle.
 
 A used stage without a shift or fill into it becomes `E`.
@@ -676,11 +765,17 @@ pointer and the width of each preceding instruction.
 Only instruction starts consume lanes. The first stop
 condition masks all younger lanes.
 
-The walk assembles instructions from `AB0`. The walk continues
-into `AB1` for a straddle only. The walk starts at the assembly
+The walk assembles instructions from `AB0`. In the
+dual-request form, the walk continues into `AB1` past the
+`AB0` terminal. The continuation needs lane budget and
+queue space. The continuation needs a valid `AB1` stage.
+In the single-request form, the walk continues into `AB1`
+for a straddle only. The walk starts at the assembly
 pointer. The pointer advances by each assembled width. The walk
-emits no instruction past the stated terminal. The fetch queue
-therefore holds in-range instructions only.
+emits no instruction past a stated terminal. The fetch queue
+therefore holds in-range instructions only. Each lane
+takes the stamp facts of its stage. The row, fault and
+terminal facts follow the stage of the instruction.
 
 A usable stage meets three conditions. `AB0` is `V`. `AB0`
 carries a stamp. The thread stands under no fault seal. No range
@@ -688,7 +783,7 @@ test gates the stage.
 
 No head name gates the stage. An unseated
 pointer seats on the FT first granule. The walk latches the stamp
-as the cycle FT view. The latch is a pure predicate. The latch
+as the current FT view. The latch is a pure predicate. The latch
 fills nothing.
 
 An empty `AB0` stops the walk. The cycle
@@ -699,18 +794,24 @@ A sealed thread stops the walk. The
 seal count increments with a valid stamped `AB0` only. The cycle
 writes no status.
 
-The walk ends when the pointer leaves `AB0` or passes
-`term_slot`. Either case marks `AB0` used. The walk tests
-granule positions only.
+The walk marks `AB0` used when the pointer leaves `AB0`.
+The walk marks `AB0` used when the pointer passes the
+`AB0` `term_slot`. A complete use of `AB1` marks `AB1`
+used. The walk tests granule positions only.
 
 The walk stops at `fetchWidth` instructions.
-§4.9 limits the walk to available queue space. A taken terminal ends the cycle walk.
-The pointer then stands past the terminal. Slot motion decides
-the next `AB0` content. The walk jumps nowhere.
+§4.9 limits the walk to available queue space. A taken
+terminal ends the stage part of the walk. In the
+dual-request form, the walk then continues in `AB1` under
+the conditions above. In the single-request form, a taken
+terminal ends the cycle walk. The pointer then stands past
+the terminal. Slot motion decides the next `AB0` content.
+The walk jumps nowhere.
 
-After the walk, one mark can remain. A pointer past the terminal
-marks `AB0` used. A pointer in the other stage marks `AB0` used.
-The mark raises no pop. The pop left at the fill.
+After the walk, used marks can remain on either stage. A
+pointer past a terminal marks that stage used. A pointer
+in the other stage marks `AB0` used. The marks raise no
+pop. The pop left at the fill.
 
 No enough-data gate stands before the walk. Status selects the
 ticked thread. The usable-stage test gates assembly. The straddle
@@ -718,6 +819,28 @@ wait gates the straddle. Data sufficiency has no other test.
 
 Decode checks stream continuity. Fetch checks the boundary
 before it uses any successor bytes (§4.6).
+
+### 4.5a Dual walk
+
+Pre-decode the two confirmed stages independently. Merge adjacent FTs
+of one thread in order. Their prediction groups can differ.
+
+The older FT must finish normally. Check the successor start against
+the valid taken target or the sequential exclusive end. On mismatch
+stop the merge and preserve scalar continuity checks.
+
+Use each FT's own stamp, start mask, terminal, member slots and row.
+Each FT uses §4.7 and §4.8 separately. Select the oldest prefix that
+fits `fetchWidth` and the free queue space.
+
+A fault, replay, resteer or other stop masks all younger effects. A
+younger fault cannot pass older instructions. Only the oldest
+eligible resteer can leave Fetch.
+
+Mark each exhausted stage used. Preserve any unconsumed successor
+at its next granule on shift. A split uses §4.6 alone.
+A split at the second window waits until that window reaches
+`AB0`. No third stage supplies data.
 
 ### 4.6 Straddle and boundary replay
 
@@ -765,11 +888,20 @@ Fetch consumes both stages and emits one fault at the head PC.
 The fault uses the successor row and tail fault address.
 
 A fault-free emission consumes `AB0` and successor granule
-zero. The walk ends. If the successor ends at slot zero,
+zero. In the single-request form, the walk ends. In the
+dual-request form, the walk can continue in `AB1` from
+granule one. The continuation needs lane budget and queue
+space. If the successor ends at slot zero,
 Fetch also marks `AB1` used. The next fill seats `AB0`.
 Otherwise the shift moves the successor into `AB0` and
 the walk resumes at granule one. §4.7 can resteer the
 complete instruction.
+
+A 4-byte start at the last granule of `AB1` has no third
+stage. The walk stops before that instruction. The cycle
+is a stall cycle. Slot motion then shifts `AB1` to `AB0`.
+A fill stages the successor in `AB1`. The straddle rules
+above then apply in the next cycle.
 
 ### 4.7 Pre-decode
 
@@ -798,8 +930,9 @@ The other form is a taken exit that is not a control
 instruction. The stamp states `TAKEN` at the exit slot.
 Pre-decode states no control instruction at that slot.
 
-Only the first redirect in program order can resteer.
-An earlier control miss masks a later false terminal.
+Only the first redirect in program order can resteer. The
+oldest suspect wins. A suspect in `AB1` surfaces only
+after the `AB0` prefix queues. An earlier control miss masks a later false terminal.
 For a control miss the queue accepts the cause and all older lanes. No younger
 lane enters the queue. A refusal retains the instruction at
 the pointer and produces no resteer. §4.10 defines cleanup.
@@ -1031,7 +1164,9 @@ The value
 reaches `mtval` or `stval`. A straddle fault keeps the window
 base. The base is the tail parcel address.
 
-The first reached fault takes effect. The same seal rule
+The first reached fault takes effect. A fault in `AB1`
+surfaces only after the `AB0` prefix queues. A fault in
+`AB0` masks every `AB1` fault in that cycle. The same seal rule
 applies to a misaligned fetch (§4.7).
 
 ### 4.12 Thread selection
@@ -1084,7 +1219,7 @@ next edge. The walk falls through in the same cycle. Reset gives
 |---|---|---|---|
 | `Running` | `AB0` empty or unstamped | `Running` | No status write |
 | `Running` | Fault seal stands, `AB0` valid and stamped | `Running` | Count the sealed cycle |
-| `Running` | Requester grants | `Running` | One cache request |
+| `Running` | Requester grants | `Running` | Up to `maxFetchReqPerCycle` cache requests |
 | `Running` | Fault-free live head response arrives | `IcacheAccessComplete` | Mark the head entry |
 | `Running` | Fault surfaces | `TrapPending` | Build fault, seal assembly |
 | `Running` | Commit or Decode squash | `Squashing` | Run cleanup |
@@ -1142,15 +1277,15 @@ names no live transaction.
 
 | Phase | Action |
 |---|---|
-| 1 | Process backward signals and registered resteers, then apply cleanup (§4.10) |
+| 1 | Process backward signals and registered resteers, then apply cleanup and suffix cancellation (§4.10 and §4.2a) |
 | 2 | Process responses against the surviving ledger state (§4.2) |
 | 3 | Walk the selected thread with cycle-entry stage data (§4.5) |
-| 4 | Grant a request (§4.3) |
+| 4 | Grant requests (§4.3) |
 | 5 | Move stages and fill from cycle-entry data (§4.4) |
 | 6 | Drain the selected queue under the flush and acceptance rules (§4.9) |
 
 The following cycles give the earliest path for a nominal
-hit. The ledger and both stages start empty.
+hit with an FT already confirmed. The ledger and both stages start empty.
 No port refuses an operation. Decode selects this thread.
 
 | Cycle | Event |
@@ -1161,6 +1296,12 @@ No port refuses an operation. Decode selects this thread.
 | R+3 | The walk assembles and queues the first instruction |
 | R+4 | The queue drains the first instruction |
 | R+5 | Decode receives the registered beat |
+
+In five-stage mode S1 inserts at N. Fetch can request at N+1. A
+nominal hit returns at N+2.
+
+The data can qualify at N+3. S5 can confirm and fill at N+4. The walk
+can start at N+5. A stall can delay any dependent transfer.
 
 For a later response the fill waits until at least the next
 cycle after that response. A non-head entry also waits for
@@ -1173,23 +1314,23 @@ A return to `Running` permits a walk only with a usable stage.
 BACv2 §7.3 defines prediction restart. Cursor re-arm, request,
 response and fill precede assembly on the redirected path.
 
-Normal flow runs in FT order. BACv2 writes the FT to the FTQ. The
-cursor presents the FT. The requester allocates and stamps. The
-requester requests the window and consumes.
+Normal flow runs in FT order. BACv2 writes FTs to the FTQ. The
+cursor presents FTs. The requester allocates and stamps
+each accepted FT. The requester requests each window and
+consumes the accepted prefix.
 
-The response marks
-its entry. The fill moves bytes and stamp. The fill pops the
-pair. The walk seats and assembles. The drain gives the
+Each response marks
+its entry. Each fill moves bytes and stamp. The fills pop
+the head FTs. The walk seats and assembles. The drain gives the
 instructions to Decode in a later cycle.
 
 A miss flow stalls assembly only. The walk writes no status. The
 requester asks for later FTs. A free slot bounds each request. An
 outstanding transaction bounds no request.
 
-Another thread can
-assemble meanwhile. The response marks its entry. A fault-free
-head response wakes the walk. The fill stages the FT in the
-next cycle. The walk assembles after the fill.
+Another thread can assemble meanwhile. The response marks its entry.
+A fault-free head response wakes the walk. The fill waits for
+confirmation and a free stage. The walk assembles after the fill.
 
 §4.7 defines detection and prediction for a control miss.
 BACv2 §5.2 defines the redirect.
@@ -1203,9 +1344,10 @@ request and fill grants.
 
 ## 6. Prohibitions
 
-Frontend §5 states the frontend prohibitions. The BB row index names each entry.
+Frontend §5 states the frontend prohibitions. The stamp names the
+confirmed BB row.
 
-No cached FTQ head exists in Fetch. No head delivery port exists.
+No cached FTQ head exists in Fetch. Only fill reads the final head view.
 No assembly PC exists. No fetch offset register exists.
 
 No active

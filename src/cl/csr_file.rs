@@ -6,7 +6,7 @@
 //! Native Ratchet design:
 //! - Read ports (`read`, `read_vm_context`, `read_triggers`, `fflags_read`)
 //!   are `#[callee(family)]` so multiple core blocks (Commit, Fetch, 5
-//!   ReadOperands, DTLBProbe) bind cleanly without PyMTL3 fan-out aliases.
+//!   ReadOperands) bind cleanly without PyMTL3 fan-out aliases.
 //! - Because Ratchet `#[callee]` methods cannot call `#[caller]` ports,
 //!   `up_sample_mapped` (`#[once]`) samples `fflags_arch_read` and
 //!   `instret_count_read` into `vis = bypass` pending slots at the start of
@@ -281,12 +281,9 @@ pub mod pure {
 
     pub fn legalize_mstatus_storage(cur: u64, value: u64, misa_val: u64) -> u64 {
         let en = enables_for_misa(misa_val);
-        let mut out = crate::isa::pure::legalize_mstatus(
-            crate::isa::pure::Mstatus { bits: cur },
-            value,
-            en,
-        )
-        .bits;
+        let mut out =
+            crate::isa::pure::legalize_mstatus(crate::isa::pure::Mstatus { bits: cur }, value, en)
+                .bits;
         if !en.cur.v {
             out &= !0x600;
             if (out & 0x6000) != 0x6000 {
@@ -298,42 +295,23 @@ pub mod pure {
 
     pub fn legalize_medeleg_storage(value: u64, misa_val: u64) -> u64 {
         let en = enables_for_misa(misa_val);
-        crate::isa::pure::legalize_medeleg(
-            crate::isa::pure::Medeleg { bits: 0 },
-            value,
-            en,
-        )
-        .bits
+        crate::isa::pure::legalize_medeleg(crate::isa::pure::Medeleg { bits: 0 }, value, en).bits
             & crate::isa::gen::isa_config::MEDELEG_MASK
     }
 
     pub fn legalize_mideleg_storage(value: u64, misa_val: u64) -> u64 {
         let en = enables_for_misa(misa_val);
-        crate::isa::pure::legalize_mideleg(
-            crate::isa::pure::Minterrupts { bits: 0 },
-            value,
-            en,
-        )
-        .bits
+        crate::isa::pure::legalize_mideleg(crate::isa::pure::Minterrupts { bits: 0 }, value, en)
+            .bits
             & crate::isa::gen::isa_config::MIDELEG_MASK
     }
 
     pub fn legalize_senvcfg_storage(value: u64, misa_val: u64) -> u64 {
         let en = enables_for_misa(misa_val);
-        crate::isa::pure::legalize_senvcfg(
-            crate::isa::pure::SEnvcfg { bits: 0 },
-            value,
-            en,
-        )
-        .bits
+        crate::isa::pure::legalize_senvcfg(crate::isa::pure::SEnvcfg { bits: 0 }, value, en).bits
     }
 
-    pub fn legalize_misa_storage(
-        cur: u64,
-        value: u64,
-        insn_npc: Option<u64>,
-        max_isa: u64,
-    ) -> u64 {
+    pub fn legalize_misa_storage(cur: u64, value: u64, insn_npc: Option<u64>, max_isa: u64) -> u64 {
         let en = enables_for_misa(max_isa);
         let mut sys = crate::isa::pure::sys_state_zero(en, crate::isa::pure::Priv::PrivM);
         sys.next_pc = match insn_npc {
@@ -341,12 +319,8 @@ pub mod pure {
             None => 0,
         };
         let eff_val = (cur & !MISA_MUTABLE_MASK) | (value & MISA_MUTABLE_MASK);
-        let (res, _) = crate::isa::pure::legalize_misa(
-            crate::isa::pure::Misa { bits: cur },
-            eff_val,
-            en,
-            sys,
-        );
+        let (res, _) =
+            crate::isa::pure::legalize_misa(crate::isa::pure::Misa { bits: cur }, eff_val, en, sys);
         res.bits
     }
 
@@ -359,10 +333,8 @@ pub mod pure {
         rlb: bool,
     ) -> u64 {
         let locked = (!rlb) && ((entry_cfg & PMP_L) != 0);
-        let next_locked_and_tor = has_next
-            && (!rlb)
-            && ((next_cfg & PMP_L) != 0)
-            && ((next_cfg & PMP_A) == PMP_TOR);
+        let next_locked_and_tor =
+            has_next && (!rlb) && ((next_cfg & PMP_L) != 0) && ((next_cfg & PMP_A) == PMP_TOR);
         if locked || next_locked_and_tor {
             cur
         } else {
@@ -399,16 +371,12 @@ pub mod pure {
         };
         let chain = (value >> 11) & 1;
         let match_in = (value >> 7) & 0xF;
-        let m_field = if match_in == 0
-            || match_in == 2
-            || match_in == 3
-            || match_in == 4
-            || match_in == 5
-        {
-            match_in
-        } else {
-            0
-        };
+        let m_field =
+            if match_in == 0 || match_in == 2 || match_in == 3 || match_in == 4 || match_in == 5 {
+                match_in
+            } else {
+                0
+            };
         let m = (value >> 6) & 1;
         let s_bit = (value >> 4) & 1;
         let u = (value >> 3) & 1;
@@ -836,6 +804,9 @@ pub struct CSRFile<
     pending_trap_write: Pending<TrapWriteSlot>,
     #[pending]
     pending_fp_dirty: PendingBatch<usize, 16>,
+    // Platform external-interrupt level per thread (MEIP source).
+    #[pending]
+    pending_ext_irq: PendingBatch<(usize, bool), 16>,
     #[pending]
     pending_fflags_write: [Pending<FflagsWrite>; FFLAGS_WP],
 
@@ -1105,14 +1076,8 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
             let pnext_word = pure::csr_state_read(st, 0x3A0 + 2 * ((pidx + 1) >> 3));
             let pnext_cfg = pnext_word.wrapping_shr(8 * ((pidx + 1) & 0x7)) & 0xFF;
             let prlb = (pure::csr_state_read(st, 0x747) & MSECCFG_RLB) != 0;
-            value = pure::legalize_pmpaddr_storage(
-                pcur,
-                value,
-                pentry_cfg,
-                pnext_cfg,
-                pidx < 15,
-                prlb,
-            );
+            value =
+                pure::legalize_pmpaddr_storage(pcur, value, pentry_cfg, pnext_cfg, pidx < 15, prlb);
         } else if csr_num == TRIGGER_TSELECT {
             if value >= TRIGGER_COUNT as u64 {
                 value = self.tselect[tid] as u64;
@@ -1132,10 +1097,26 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
     pub fn trap_write(&mut self, tid: usize, mut updates: TrapUpdateSet) {
         if updates.present[TRAP_IDX_MSTATUS] {
             let cur = pure::csr_state_read(self.csr[tid], 0x300);
-            updates.values[TRAP_IDX_MSTATUS] =
-                pure::legalize_mstatus_storage(cur, updates.values[TRAP_IDX_MSTATUS], self.misa_default);
+            updates.values[TRAP_IDX_MSTATUS] = pure::legalize_mstatus_storage(
+                cur,
+                updates.values[TRAP_IDX_MSTATUS],
+                self.misa_default,
+            );
         }
         self.pending_trap_write.set(TrapWriteSlot { tid, updates });
+    }
+
+    /// Platform external interrupt input (level): drives `mip.MEIP`
+    /// (bit 11), which no CSR write can set or clear
+    /// (`legalize_mip_storage` masks it out). Commit captures the
+    /// pending interrupt through its ordinary mip/mie path. The
+    /// async-fault recorder raises this line (LSQ spec 3.8 return
+    /// path); the platform deasserts it after handling.
+    #[callee]
+    pub fn ext_irq_in(&mut self, tid: usize, level: bool) {
+        if tid < NUM_THREADS {
+            self.pending_ext_irq.push((tid, level));
+        }
     }
 
     /// Request `mstatus.FS -> Dirty` side-effect on FP retirement (F3).
@@ -1256,6 +1237,19 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
                 self.csr[tid] = pure::csr_state_write(self.csr[tid], csr_num, value);
                 if pure::is_trans_csr(csr_num) {
                     self.tcsr_gen[tid] = self.tcsr_gen[tid].wrapping_add(1);
+                }
+            }
+        }
+
+        // 3b. Platform external interrupt level -> mip.MEIP. Applied
+        // after CSR writes so a same-cycle mip write (which cannot
+        // name MEIP) never clobbers the platform level.
+        for (tid, level) in self.pending_ext_irq.drain() {
+            if tid < NUM_THREADS {
+                if level {
+                    self.csr[tid].mip |= 1u64 << 11;
+                } else {
+                    self.csr[tid].mip &= !(1u64 << 11);
                 }
             }
         }

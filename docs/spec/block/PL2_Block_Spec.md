@@ -10,7 +10,7 @@ PL2 owns external coherence, physical line order, replacement and miss transacti
 The LSQ owns instruction order and authorization. The MMU and address bridge supply physical addresses and effective attributes.
 
 ```text
- DTLB + L1DCache         ICache   MMU   I/D prefetchers   CacheCtrl
+ LSQ -> L1DCache        ICache   MMU   I/D prefetchers   CacheCtrl
     |       |               |      |          |               |
     |       +---------------+------+----------+---------------+
     | fast lanes                   | service queues           |
@@ -74,7 +74,9 @@ The identity of a speculative PL2 lookup also includes its lane and acceptance e
 | `l1d_pl2_load_resp` | out | R | L1DCache §1.9, one result per accepted demand |
 | `pl2_refill_push` | out | 1 | L1DCache §1.12, physical line and data |
 
-The PA comes from the same translation as the L1DCache continuation.
+L1DCache offers the PA and type from the LSQ read in L1DCache §1.4.
+The offer requires no separate DTLB port or second LSQ transfer.
+
 The C1 capture bit depends on local capacity. The first bank grant can fail independently.
 A capture reserves the corresponding resolution slot and capacity for a possible confirmed request.
 The PL2 resolution converts the capture to a demand on keep. Cancel releases the capture without a PL2 result.
@@ -241,7 +243,7 @@ A demand for a line without PL2 coverage cannot allocate an L1 copy.
 
 ### 3.1 Speculative demand
 
-The C1 offer applies to every eligible translated cacheable load.
+The C1 offer applies to every eligible cacheable PA continuation. An independent PA read uses ordinary service on a miss.
 A missing translation, fault, annulment or uncached memory type creates no offer.
 C1 arbitration selects the reads for C2.
 Each captured lane can retry a lost first grant once at C2 for a C3 read.
@@ -255,7 +257,9 @@ The slot retains the identity through C3 even when both grants fail.
 | Keep without live results | PL2 places the same request in confirmed service. |
 
 L1DCache cancels a local hit, complete local coverage or a revoked need for PL2.
-It keeps a live miss with uncovered bytes. The capture cannot delay the L1 status.
+A blocked line cancels the offer and follows L1DCache §3.10.
+Otherwise L1DCache keeps a live miss with uncovered bytes. The capture cannot delay the L1 status.
+
 Before keep, only lookup, comparison and temporary control can occur.
 No data read, replacement change, predictor training, reservation, victim clean or CHI request can follow an unresolved offer.
 A late result checks its identity and resolution before any effect.

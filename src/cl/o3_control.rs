@@ -20,6 +20,7 @@ use crate::cl::params::{
     ALLOC_WIDTH, COMMIT_WIDTH, ISSUE_WIDTH_BRANCH, MAX_THREADS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
 use crate::cl::rename::RenameCL;
+use crate::cl::tlbi_controller::TidSinkCL;
 use crate::cl::rename_map::RenameMapCL;
 use crate::cl::rob::{ROBCL, ROB_POLICY_DYNAMIC};
 use crate::cl::types::{
@@ -365,6 +366,7 @@ pub struct O3Control<
     pub rob: CompHandle<ROBCL<ROB_SZ, NT, MAX_WIDTH, CMT_W, SQUASH_WIDTH, NUM_CKPT>>,
     pub rename_map: CompHandle<RenameMapCL<NT, NUM_CKPT, 32, ROB_SZ>>,
     pub free_list: CompHandle<FreeList<MAX_PHYS, ALLOC_WIDTH>>,
+    pub tlbi_sink: CompHandle<TidSinkCL>,
 }
 
 impl<
@@ -408,6 +410,10 @@ impl<
             &format!("{prefix}_fl"),
             FlT::<MAX_PHYS>::construct(num_phys_regs, num_arch_regs),
         );
+        let tlbi_sink = sim.add_named(
+            &format!("{prefix}_tlbi_sink"),
+            TidSinkCL::construct(),
+        );
 
         // 1. Rename <-> ROB, RenameMap, FreeList, Commit.
         {
@@ -437,6 +443,9 @@ impl<
             bind(&mut c.cmt_rmap_req, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::commit_set_req_ref());
             bind(&mut c.cmt_fl_req, &free_list, FlT::<MAX_PHYS>::free_req_ref());
             bind(&mut c.commit_out, &bridge, BridgeT::<NT>::commit_out_in_ref());
+            // Default sink; the composed core rebinds to the
+            // TLBI controller (last bind wins).
+            bind(&mut c.tlbi_squash_done, &tlbi_sink, TidSinkCL::recv_ref());
         }
 
         // 3. Bridge <-> Rename & ROB squash walk.
@@ -462,6 +471,7 @@ impl<
             rob,
             rename_map,
             free_list,
+            tlbi_sink,
         }
     }
 }

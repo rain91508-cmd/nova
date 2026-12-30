@@ -2513,6 +2513,49 @@ impl<'a, T: CosimTestbench, G: SailGolden> CosimDriver<'a, T, G> {
                     }
                     self.on_commit(&rec);
                     retired_any = true;
+                } else {
+                    // Asynchronous interrupt taken while ROB is empty (e.g. immediately after a
+                    // serialize_after CSR write that enabled interrupts).
+                    let (epc, tu) = {
+                        let cmt = self.tb.control().commit.borrow();
+                        (cmt.state_pc[self.tid], cmt.state_trap_updates[self.tid])
+                    };
+                    let priv_level = (self.tb.iew().csr_file.borrow().read(0, self.tid, MISCREG_PRV_KEY) & 0x3) as u8;
+                    let mut cause = 0u64;
+                    let mut csr_writes = Vec::new();
+                    for k in 0..TRAP_WRITE_KEYS.len() {
+                        if tu.present[k] {
+                            let cnum = TRAP_WRITE_KEYS[k];
+                            if cnum == 0x342 || cnum == 0x142 {
+                                cause = tu.values[k];
+                            }
+                            csr_writes.push(CLCsrWrite {
+                                csr_num: cnum,
+                                value: tu.values[k],
+                                source: "commit_trap_update",
+                            });
+                        }
+                    }
+                    let rec = CLCommitRecord {
+                        seqnum: prev_seq.into(),
+                        pc: epc,
+                        inst_word: 0,
+                        encoding: 0,
+                        insn_len: 4,
+                        priv_level,
+                        trapped: true,
+                        cause,
+                        tval: 0,
+                        tval2: 0,
+                        tinst: 0,
+                        is_sc: false,
+                        is_last_uop: true,
+                        reg_writes: Vec::new(),
+                        csr_writes,
+                        fflags: None,
+                    };
+                    self.on_commit(&rec);
+                    retired_any = true;
                 }
             }
             prev_cmt_status = now_cmt_status;

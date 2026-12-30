@@ -6,6 +6,7 @@
 use nova::cl::bac_v2::BACV2;
 use nova::cl::bpred_unit_v2::{BPredConfig, CPRED_GSHARE};
 use nova::cl::frontend::{BtbL2T, FrontendBridgeCL, FrontendV2, GshL2T};
+use nova::cl::icache_v2::FetchReqLanes;
 use nova::cl::params::{
     BPU_GHR_WIDTH, CPRED_L1_COUNTERS, CPRED_L2_COUNTERS, FT_SIZE_SLOTS, MAX_BPU_HISTORY_DEPTH,
 };
@@ -34,8 +35,13 @@ impl ICacheReqSink {
 #[cl_impl]
 impl ICacheReqSink {
     #[callee]
-    pub fn recv(&mut self, msg: FetchToICacheReq) {
-        self.q.push(msg);
+    pub fn recv(&mut self, msg: FetchReqLanes) -> usize {
+        let mut i = 0;
+        while i < msg.count {
+            self.q.push(msg.reqs[i]);
+            i += 1;
+        }
+        msg.count
     }
     #[callee]
     pub fn flush(&mut self, _msg: ICacheFlushReq) {}

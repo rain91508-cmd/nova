@@ -53,9 +53,10 @@ admission conditions. BACv2 owns member filtering. BACv2 owns
 terminal selection.
 
 The multi-cycle configuration has two arrays. L1 is the stage-1
-array. L2 is the authoritative array. Both arrays share window
-organization. BPredUnitv2 §6.6 states transport, in-flight window
-records, finalize, and retry. BTBv2 owns the arrays only.
+array. L2 is the authoritative array.
+
+Both arrays share window organization. BPredUnitv2 §6.6 and
+BPredUnitv2 §6.6a define transport. BTBv2 owns the arrays only.
 
 ## 2. Parameters and Configuration
 
@@ -149,8 +150,8 @@ Branch class values are fixed notation.
 | 7 | `IndirectUncond` | no |
 
 One read buffers one replacement update. Readiness means a buffer
-entry is free. That readiness is structurally true. Exactly one
-window read runs in one cycle. The update depth is 1 for each bank.
+entry is free. Each bank accepts at most one window read per cycle.
+The update depth is 1 for each bank.
 
 ### 3.2 Install port
 
@@ -241,9 +242,48 @@ update. The update promotes the read way. The promotion applies in
 the update pass. A held predict cycle reads nothing. A held cycle
 takes no promotion (BPredUnitv2 §4.6).
 
-The L1 read and L2 probe share one cycle. Both use the same window
-key. An L1 hit does not cancel the L2 probe. Discarding the L2
-response breaks subset law.
+The L1 read and L2 probe for A share a cycle and window key. An L1
+hit does not cancel the L2 probe. The L2 response remains necessary for subset law.
+
+### 4.2a Paired window read
+
+Each L1 leader read can supply a pair descriptor for the next
+group. Register the candidate from the earlier group leader.
+Hold it through a stall. Invalidate it on redirect, correction,
+context change, code invalidation or owner change. The descriptor
+does not replace a branch record or a live L2 probe.
+
+| Descriptor facts | Contents |
+|---|---|
+| Leader | Expected A start, A target and B start |
+| Prefix for each lane | Member slots, classes, conditional key and outcome, terminal and target |
+| Alternative B paths | Separate taken target validity and complete sequential tail validity |
+| Limits | Instruction count, split status and direct call lane |
+| Owner | Set, way and generation of the earlier leader |
+
+Compare the full A start and prefix. Combine B alternatives only for
+the same A path, B start and B conditional key. Use last-halfword
+keys.
+
+A direct jump, direct conditional or direct call can end either lane.
+B may also end sequentially. Each FT has at most one conditional.
+
+The group has at most `MaxWidth` instructions and one direct call
+with link register x1 or x5. Exclude returns, indirect transfers,
+split instructions and replay. Two calls require separate scalar
+service.
+
+Paired mode requires at least two L2 banks. The window bases must
+differ in bit 5. Read complete L2 windows for A and B in parallel.
+
+Only A needs an L1 window read. BPredUnitv2 §6.6b defines direction
+checks. A conflict gives scalar service. Buffer both required refills
+or hold the affected result until its port accepts.
+
+Learn descriptors from complete instruction boundaries and resolved
+paths. Validate the owner on delayed feedback. Replacement or refill
+that changes the owner invalidates prior feedback even on a tag hit.
+Drain old references before generation reuse.
 
 ### 4.3 Admission and eviction
 
@@ -331,10 +371,11 @@ same-cycle read takes committed state. Install visibility is next
 cycle. Pending state becomes next state. Next state becomes
 committed state.
 
-One window read runs in one cycle. One merged write runs for each
-bank. Refill priority precedes update priority. A lost update
-recovers through refill. A refill never drops. BPredUnitv2 §7.1
-states shared port priority.
+Each bank supports one window read per cycle. One merged write runs
+for each bank. Refill priority precedes update priority.
+
+A lost update recovers through refill. A refill never drops.
+BPredUnitv2 §7.1 states shared port priority.
 
 Bank count changes cycle count only. The committed stream is
 independent of bank count. More banks retire work in fewer cycles.
@@ -354,6 +395,8 @@ through install retry.
 
 Frontend §5 states the frontend prohibitions. The window key names each entry.
 
-No record stores a branch start address. No record stores a separate
-key field. No reference count tracks pool slots. No random demotion
-exists. No L1-only flush exists. No silent install loss exists.
+No branch record stores a branch start address. No record stores a
+separate key field. No reference count tracks pool slots.
+
+No random demotion exists. No L1-only flush exists. No silent install
+loss exists.

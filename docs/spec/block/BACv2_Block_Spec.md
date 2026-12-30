@@ -23,9 +23,10 @@ defines checkpoint, history image, steer, and demote. This section
 states the BACv2 invariants for those concepts. This section does not
 restate the dictionary definitions.
 
-One FT lies in at most one window. A BB can end at a redirect before its predicted ending FT.
-Every FT of one BB stamps the same BB row index. Branch-less FTs stamp
-the row index too. Duplicate row indices across one BB are correct.
+One FT lies in at most one window. A BB can end at a redirect before
+its predicted ending FT. Every confirmed FT of one BB stamps the same
+BB row index. Branch-less FTs stamp the row index too. Duplicate row
+indices across one BB are correct.
 
 An FT with one member or more ends its BB. An FT with only not-taken
 members still ends its BB. That FT ends at the window edge.
@@ -172,9 +173,9 @@ squash signals from Commit and Decode.
 BACv2 sends each squash request to BPredUnitv2. BACv2 sends commit
 events to BPredUnitv2. BACv2 meters resolve training into BPredUnitv2.
 
-BACv2 holds no predictor state. BACv2 holds no BTB records. BACv2 holds
-no BB row state. BACv2 carries a row index on each FTQ insert. BACv2
-never maintains that row index.
+BACv2 holds no predictor state. BACv2 holds no BTB records. BACv2
+holds no BB row state. BACv2 supplies a row index at confirmation or
+at a final insert. BACv2 never maintains that row index.
 
 BACv2 holds no physical register mapping. All BACv2 work uses
 architectural names only.
@@ -233,17 +234,12 @@ No configuration sets the cap. The cap is derived only.
 A lower cap value is not a supported configuration. §6.1 states
 the generation consequence.
 
-Frontend §2 `maxFTPerCycle` states the whole-frontend bound.
-One FT has at most one
-terminal. The taken prediction count is therefore at most 1.
+Frontend §2 `maxFTPerCycle` states the whole-frontend bound. One FT
+has at most one terminal. Frontend §2 defines the group width.
 
-The multi-cycle configuration sets `L2Enable`. The TAGE configuration
-sets `L2Enable` too. The TAGE configuration uses `predict_latency` 4.
-The TAGE in-flight bound is 4. No other latency value is valid for TAGE.
-
-BPredUnitv2 rejects another TAGE latency value. BACv2 couples to the
-transport through `ready` only. §6.2 states the multi-cycle
-generation rules.
+BPredUnitv2 §2 defines the latency and transport bounds. §6.2 defines
+scalar multi-cycle generation without early mode. §6.2a defines early
+mode.
 
 Per-thread state exists for each thread index. The resolve train buffer depth
 has one formula. The depth is `train_buf_depth`.
@@ -259,11 +255,13 @@ resolve train buffer rules.
 ### 3.1 FTQ insert
 
 BACv2 sends `ftq_insert(FTQInsertReq)` to the FTQ. The FTQ callee
-name for that bundle is `bac_to_ftq` (FTQ §3.1 `bac_to_ftq`).
-The insert is registered. The insert latency is 1 cycle. BACv2 inserts at most one FT
-in one cycle.
+name for that bundle is `bac_to_ftq` (FTQ §3.1 `bac_to_ftq`). The
+registered insert has one cycle of latency.
 
-§6.1 states the insert order and refusal rule.
+FTQ §3.1 defines the lane count. The fields below apply to each lane.
+§6.1 defines one-cycle admission. §6.2a defines provisional
+admission.
+
 No separate insert valid field stands on the bundle. The insert call
 is the valid strobe. A cycle with no insert call makes no FT entry.
 
@@ -281,9 +279,10 @@ is the valid strobe. A cycle with no insert call makes no FT entry.
 | `ftq_bb_idx` | `BBRowIdxWidth` | BB row index of the FT |
 | `ftq_slots_valid` | 16 | Member bitmap in absolute granules |
 
-The FT start equals the held `bacPC` value. The window base is
-`align_down(start_pc, FT_SIZE)`. Downstream blocks need no `FT_SIZE`
-value. The carried window base serves downstream address math.
+A final insert starts at `bacPC`. §6.2a defines provisional starts.
+The window base is `align_down(start_pc, FT_SIZE)`. Downstream blocks
+need no `FT_SIZE` value. The carried window base serves downstream
+address math.
 
 A record end gives `ftq_end_pc` by one formula. The formula is
 `window_base + 2*offset + 2`. The offset is the absolute window granule.
@@ -302,16 +301,17 @@ is taken. `TAKEN` requires `ftq_pred_target_valid` 1. BACv2 demotes a
 taken terminal with no valid target.
 
 §6.1 states the demote step. The target field is payload for
-Fetch. Fetch does not use the target as a decision input.
+Fetch. Fetch §4.5a checks the target before a merge.
 
 The term granule formula is exact. The formula is `(ftq_end_pc -
 ftq_window_base) / 2 - 1`. A taken FT ends at its terminal address plus
 2. An all-not-taken FT ends at the window edge. Both end laws place the
 last granule by that formula.
 
-The row index comes from `predict_ft`. Every FT of one BB carries the
-same index. The index is never a per-FT value. A branch-less FT carries
-the open row index. No inheritance mechanism stands in BACv2.
+The row comes from the predictor. Each confirmed FT of one BB carries
+the same index. The index is never a per-FT value. A confirmed
+branch-less FT carries the open row index. No inheritance mechanism
+stands in BACv2.
 
 §3.6 defines the anchor sources.
 
@@ -561,8 +561,9 @@ resolve skid never blocks another thread. §5.3 states the drain gate.
 FTQ §4.6 `bb_idx_covering_pc` states the covering query. The query
 returns a row index or none.
 
-The covering row and flush set therefore agree. The hardware form is an
-8-entry range compare. §5.2 states the anchor cascade use.
+The covering row and flush set therefore agree. The compare covers up
+to `FTQEntries` confirmed entries. §5.2 states the anchor cascade
+use.
 
 The void call drops the whole in-flight transport. The drop covers
 each in-flight window. The drop covers an emitted record in the skid.
@@ -574,8 +575,13 @@ direct child call. §6.2 states the void and retry path.
 
 The FTQ full notice carries a thread and a level. BACv2 drives the
 notice at the tick top. BACv2 drives the notice in multi-cycle mode
-only. No notice call occurs with `L2Enable` false. BPredUnitv2 gates
-finalize progress with the level.
+only.
+
+No notice call occurs with `L2Enable` false. Outside early mode this
+level gates finalize. In early mode it gates admission only.
+
+Early mode uses the messages in BPredUnitv2 §4.6a. The retry
+pull below serves multi-cycle mode outside early mode.
 
 The retry pull returns an entry or none. An entry carries `in_flight_id`
 and `window_base`. BACv2 pulls the notice at the tick top. The pull
@@ -699,29 +705,31 @@ each thread. The hold keys to the pending squash lifecycle. §5.3
 states both lifecycles.
 
 Multi-cycle state is dark in one-cycle mode. Dark values are zero or
-none. `lookaheadPC` is the speculative FT address. Provisional responses
-advance `lookaheadPC`. A retry restores `lookaheadPC` to `bacPC`.
+none. `lookaheadPC` is the speculative FT address. Provisional
+responses advance `lookaheadPC`. A scalar retry outside early mode
+restores `lookaheadPC` to `bacPC`.
 
 One-cycle mode asserts equality at generation. Multi-cycle divergence
-needs an in-flight window. A split with no in-flight window
-fails the run. A split means a lost consume or PC skew. Committed `bacPC` advances on finalized
-records only.
+needs an in-flight window. A split with no in-flight window fails the
+run. A split means a lost consume or PC skew. Committed `bacPC`
+advances on finalized records or confirmations.
 
 No provisional value enters `bacPC`.
 
-`windows_in_flight` counts accepted in-flight windows. A provisional accept
-increments the count. A finalized consume requires a positive count.
-A zero count at consume fails the run.
+`windows_in_flight` counts accepted in-flight windows. A finalized
+consume requires a positive count. A zero count at consume fails the
+run.
 
-A consume decrements the count. A retry
-zeroes the count. A void zeroes the count.
+Each accepted lane adds one. Each finalized or cancelled lane
+subtracts one. A whole transport void clears the count.
 
 A residue strands the equality assert. The count has an in-flight bound.
 Excess over the bound fails the run. Excess is not a stall.
 
-`consumed_record` holds the last finalized record. The record marks a
-in-flight skid entry as consumed. The consume leg does not insert that record
-again. A new finalized record overwrites the entry.
+Outside early mode `consumed_record` holds the last finalized record.
+The record marks an in-flight skid entry as consumed. The consume leg
+does not insert that record again. A new finalized record overwrites
+the entry.
 
 The retry counts form one count set. Each retry notice is consumed or
 superseded. §6.2 states the count equation. `_void_tick` marks a
@@ -746,7 +754,7 @@ whole frontend. The grant permits at most `maxFTPerCycle`
 new predictions in total.
 
 The same bound applies separately
-to finalized inserts. Each grant uses the selected thread's
+to final inserts or confirmations. Each grant uses the selected thread's
 readiness. A blocked thread consumes no grant.
 
 Leg numbers are labels. Leg numbers are not an execution sequence. The
@@ -847,10 +855,9 @@ The anchor row survives even when open. The winner sets
 A winning Commit or Decode redirect clears that bit instead.
 
 The bulk squash truncates younger rows and checkpoints
-(BPredUnitv2 §6.4). It requests no training or corrective
-history push. The first redirected predict allocates a new BB
-row (§7.3). §5.5 governs the optional targeted clear.
-§8.2 governs any later branch resolve.
+(BPredUnitv2 §6.4). It requests no training or corrective history push. The first
+redirected FT takes a new BB row at allocation (§7.3). §5.5 governs
+the optional targeted clear. §8.2 governs any later branch resolve.
 
 Every winning redirect ends the chain for that thread.
 §5.4 states the immediate effects. A retained squash blocks
@@ -861,14 +868,15 @@ P6 moves the thread to `Idle`. The condition is a false `ftq_ready`
 value. P7 moves `FTQFull` to `Running`. The condition is a false
 `ftq_full` value. P9 moves the thread to `FTQFull`.
 
-The condition is a true `ftq_full` value. P10 moves `Idle` to `Running`.
-The condition is a true `ftq_ready` value. Multi-cycle consume legs
-run after the status legs.
-The finalize consume leg runs only in `Running` state.
-The retry consume leg has no `Running` gate.
+The condition is a true `ftq_full` value. P10 moves `Idle` to
+`Running`. The condition is a true `ftq_ready` value.
 
-Generation runs after every chain leg. §6.2 states the consume
-legs.
+Multi-cycle consume legs run after the status legs. Outside early
+mode the finalize consume leg requires `Running`. In early mode §6.2a
+permits confirmation in `FTQFull`. The retry consume leg has no
+`Running` gate.
+
+Generation follows status and consume. §6.2 and §6.2a define consume.
 
 The status write is a priority encoder. No retry state exists. The state
 encoding stays at four values. A back-pressured squash holds its status.
@@ -1270,6 +1278,9 @@ prediction always emits its FT. That pair is the formation no-drop rule.
 
 ### 6.2 Multi-cycle generation
 
+This section applies with `L2Enable` and without `earlyFTQ`.
+Early mode uses §6.2a instead.
+
 The one-cycle rules stay normative. This section states the multi-cycle
 deltas. `L2Enable` selects the multi-cycle configuration. BPredUnitv2
 owns transport messages and finalize law. BACv2 owns the lookahead
@@ -1409,9 +1420,57 @@ Indirect history belongs to the predictor. Row allocation state is
 finalize-domain state. Current row state is finalize-domain state.
 BPredUnitv2 owns those finalize-domain values.
 
+### 6.2a Early mode
+
+The address and member rules of §6.1 apply. BPredUnitv2 §4.6a defines
+the transport. BACv2 issues at most one group per cycle.
+
+The start of A is `lookaheadPC`. A taken A with a valid target can
+supply the start of B. The two entries have independent window bases,
+end facts and FT tokens. The last admitted lane supplies the next
+`lookaheadPC`.
+
+BACv2 accepts the longest legal prefix with transport and FTQ
+capacity. FTQ §3.1a defines the token grant. One remaining credit
+permits A alone.
+
+The selected prefix enters the FTQ and predictor together. A refusal
+changes neither PC nor history. No ICache grant gates this transfer.
+
+An external redirect or reset takes priority under §5.2. For live
+predictor events, the oldest FT wins. For one token the later stage
+wins.
+
+An override updates that FT and removes its younger suffix. A retry
+removes that FT too. FTQ §4.5a defines the cut. No new group enters
+on a cut for that thread.
+
+The next `lookaheadPC` is the corrected successor on an override. For
+a retry it is the original start of the removed FT. BPredUnitv2 §6.6a
+restores the corresponding history.
+
+An older change cancels a dependent restart. A scalar retry excludes
+pair prediction for that attempt. An unchanged late prediction does
+not trigger a second retry.
+
+A boundary replay carries `suppress_start` on both BTB views.
+The replay runs alone. Suppression survives a retry and blocks
+younger issue until confirmation or external cancellation.
+
+The oldest surviving lanes can confirm in `Running` or `FTQFull`.
+Each confirmation advances `bacPC` to the final successor in lane
+order. It uses the existing FTQ entry.
+
+No held final insert follows. A full queue stops new issue only. A
+blocked confirmation retains its token and result. No cancelled FT
+advances `bacPC`.
+
 ## 7. Timing
 
 ### 7.1 Phases in one cycle
+
+The table describes one-cycle generation. §6.2 and §6.2a define
+the corresponding multi-cycle transfers.
 
 | Phase | Work in cycle N | Visibility |
 |---|---|---|
@@ -1432,12 +1491,17 @@ multi-cycle rules.
 
 ### 7.2 Enqueue to consumption
 
-An insert in cycle N becomes visible to the cursor in N+1
-at the earliest. In multi-cycle mode N is the finalized
-insert cycle. Fetch §5 defines the subsequent request, fill,
-assembly and drain cycles. Fetch §4.8 defines attachment.
+An insert in cycle N becomes visible to the cursor in N+1 at the
+earliest. Early mode uses the provisional insert cycle N. Other modes
+use the final insert cycle N. Fetch §5 defines the subsequent
+request, fill, assembly and drain cycles. Fetch §4.8 defines
+attachment.
 
 ### 7.3 BB boundary and squash latency
+
+The table and BB example describe one-cycle generation.
+BPredUnitv2 §6.6a defines early mode. The external redirect
+latencies apply in all modes.
 
 | Cycle | BACv2 | BPredUnitv2 |
 |---|---|---|
@@ -1525,13 +1589,13 @@ A Fetch redirect uses the existing `Squashing` state. No retry state exists.
 
 ## 9. Prohibitions
 
-Frontend §5 states the frontend prohibitions. The BB row index names each entry.
+Frontend §5 states the frontend prohibitions. A BB row names confirmed history.
 
 No end-of-BB bit exists beyond `ftq_is_branch`. No `k_cnt` field exists on a BACv2 port. No
 `bc_k_cnt` field exists. No `bc_is_call` field exists. No
 `ftq_slot_size` field exists.
 
-No history valid field stands on the insert. No `updatepc` port exists.
+Early inserts imply an absent row until confirmation. No `updatepc` port exists.
 No queue position or current row supplies a fallback anchor.
 
 No drain leg exists in the priority chain. No placeholder squash path

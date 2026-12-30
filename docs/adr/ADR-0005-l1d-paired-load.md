@@ -1,6 +1,12 @@
 # ADR-0005 — Use the DTLB result as the L1D load address
 
+**Amendment** — [ADR-0010](ADR-0010-lsq-pa-continuation.md) supersedes the PA source and paired response wording below.
+
 **Status** — Requested interface update for LSQv2, the MMU and the CPU bridge.
+Update 2026-12-29 (S5/B63): the probe block retired and the queue
+connects directly to the data TLB. The paired fixed-slot answer
+contract below is still not in the MMU spec and stays with queue
+L1D-1; S5 did not invent that port.
 The [L1DCache block spec](../spec/block/L1DCache_Block_Spec.md) defines the target.
 The adjacent specifications and implementation still need to conform.
 
@@ -17,7 +23,7 @@ The physical fallback remains available for resolved retries and ordered operati
 
 ## Why the interface must change
 
-The current [DTLBProbe §3.3](../spec/block/DTLBProbeCL_SubBlock_Spec.md) joins probe completion and translation.
+The retired probe block joined probe completion and translation; its spec file was deleted in S5/B63.
 The [LoadUnit §3.3](../spec/block/LSQv2_LoadUnit_SubBlock_Spec.md) issues a separate PA read after that join.
 If that read supplies the physical tag for the probe, the two operations wait for each other.
 The current composed scalar path also waits for older-store checks and uses queued request and return paths.
@@ -35,7 +41,7 @@ A predictor error costs a local read. It cannot change the verified hit or trigg
 |---|---|
 | LSQv2 Block §§2–3, 5 | Update the interface census, translation groups and status semantics. Supply the byte map with the VA and keep load and store translations distinct. Remove the store dependency on a speculative load probe. |
 | Parent §§1.1–1.3, 3.4 | Replace independent probe sends with per-lane joint acceptance. Reserve the PA and status slots. Preserve `sbuf_empty` in the store visibility aggregate. |
-| DTLBProbe §§1.1–1.6, 2, 3.1–3.4, 4 | Separate translation from cache status. Remove `dcache_va_probe_pa`, `dcache_va_probe_cancel`, return-data plumbing and the join condition. Send faults and miss notifications to the LSQ. Never insert a walk result in a reserved fast slot. |
+| MMU direct lane and LSQ parent (probe retired in S5/B63) | Separate translation from cache status. Remove `dcache_va_probe_pa`, `dcache_va_probe_cancel`, return-data plumbing and the join condition. Send faults and miss notifications to the LSQ. Never insert a walk result in a reserved fast slot. |
 | MMU and CPU bridge | Provide fixed load-side translation lanes or reject the prologue. Keep variable-latency queues off the fast path. Distribute the same PA and classified attributes to the cache and LSQ. Prevent new reservations during conflicting translation updates. |
 | LoadUnit §§3.1–3.5, 3.8 | Offer only eligible speculative loads. Start address checks and forwarding from the PA broadcast. Preserve order, PSQ forwarding and RAW/RAR checks before use. A late failure discards the result and uses the existing recovery mechanism. Use `data_on_time` for wakeup correction. |
 | LoadQueueReplay and Parent §1.2b | Start `dcache_echo_issued` on a cacheable continuation or independent PA acceptance. Consume `dcache_echo_landed` on each result, including retry and discarded results. Keep status, translation and data obligations distinct. Hold the key until the last owed response. |

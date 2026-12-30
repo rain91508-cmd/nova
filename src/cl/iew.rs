@@ -25,6 +25,7 @@
 use crate::cl::csr_file::CSRFile;
 use crate::cl::dispatch::DispatchCL;
 use crate::cl::fu_pool::FUPoolCL;
+use crate::cl::tlbi_controller::TidSinkCL;
 use crate::cl::iq::{self, BranchCluster, FloatCluster, IntCluster, MemCluster, VectorCluster, IQCL};
 use crate::cl::lsq_v2::core_adapter::{LsqV2Core, LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::params::{
@@ -633,6 +634,7 @@ pub struct IEW<const NT: usize = 1, const LQ_SZ: usize = 16, const SQ_SZ: usize 
     pub prf: CompHandle<PhysRegFile<NUM_PHYS_INT_REGS>>,
     pub scoreboard: CompHandle<Scoreboard>,
     pub csr_file: CompHandle<CSRFile<NT, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>>,
+    pub tlbi_sink: CompHandle<TidSinkCL>,
 }
 
 impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_SZ> {
@@ -661,6 +663,10 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             sim.add_named(&format!("{prefix}_write_back"), WbT::<NT>::construct_default());
         let lsq_v2 = LsqV2Core::<NT>::build(sim, &format!("{prefix}_lsq_v2"));
         let lsq = lsq_v2.bridge.clone();
+        let tlbi_sink = sim.add_named(
+            &format!("{prefix}_tlbi_sink"),
+            TidSinkCL::construct(),
+        );
         let prf = sim.add_named(&format!("{prefix}_prf"), PrfT::construct());
         let scoreboard = sim.add_named(&format!("{prefix}_sb"), Scoreboard::construct_default());
         let csr_file =
@@ -827,6 +833,9 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut p.fu_nack, &iq, IqT::<NT>::fu_nack_ref());
             bind(&mut p.sb_set_reg, &adapter, IEWAdapterCL::sb_set_lsq_in_ref(0));
             bind(&mut p.lsq_violation_squash, &bridge, BridgeT::<NT>::lsq_violation_handler_ref());
+            // Default sink; the composed core rebinds to the
+            // TLBI controller (last bind wins).
+            bind(&mut p.lsq_tlbi_sync_comp, &tlbi_sink, TidSinkCL::recv_ref());
         }
 
         // 7. Bridge squash fanout & Adapter routes.
@@ -879,6 +888,7 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             prf,
             scoreboard,
             csr_file,
+            tlbi_sink,
         }
     }
 }

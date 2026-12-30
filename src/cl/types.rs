@@ -1,12 +1,11 @@
 //! Shared CL message and identifier types, converted from
 //! `gem5/src/cpu/pyo3/pymtl3/o3/interfaces/`.
 
-use crate::cl::params::{
-    CACHE_BLK_SIZE, FT_SIZE,
-    ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, FT_SIZE_SLOTS, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS,
-    MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
-};
 use crate::cl::lsq_v2::types::{VecLsqUop, VEC_LSQ_UOP_EMPTY};
+use crate::cl::params::{
+    ALLOC_WIDTH, ALL_ONES_BYTE_ENABLE, CACHE_BLK_SIZE, FT_SIZE, FT_SIZE_SLOTS, MAX_DEST_REGS,
+    MAX_MISC_REGS, MAX_SRC_REGS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
+};
 use ratchet::{Bits, ClTrace, ProbeVal};
 
 /// Sentinel packed 16-bit ROB tag meaning "no producer / unset" (ADR-0005).
@@ -52,7 +51,13 @@ pub mod pure {
     }
 
     /// True iff `(a_gen, a_idx)` is older than or equal to `(b_gen, b_idx)` in a circular ROB of size `max_e`.
-    pub fn rob_tag_older_or_eq(a_gen: u8, a_idx: usize, b_gen: u8, b_idx: usize, max_e: usize) -> bool {
+    pub fn rob_tag_older_or_eq(
+        a_gen: u8,
+        a_idx: usize,
+        b_gen: u8,
+        b_idx: usize,
+        max_e: usize,
+    ) -> bool {
         if max_e == 0 {
             return true;
         }
@@ -479,6 +484,10 @@ pub struct FUCompleteBundle<const D: usize = MAX_DEST_REGS> {
     pub wbinfo: WBInfo<D>,
     pub fp_flags: u8,
     pub trap_updates: Option<TrapUpdateSet>,
+    /// True fence form and scope for sfence.vma / hfence.vvma /
+    /// hfence.gvma, computed at execute from the operands
+    /// (MMU spec section 3.5 producer contract).
+    pub mmu_fence: Option<MMUFence>,
 }
 
 pub const FU_COMPLETE_EMPTY: FUCompleteBundle<MAX_DEST_REGS> = FUCompleteBundle {
@@ -509,6 +518,7 @@ pub const FU_COMPLETE_EMPTY: FUCompleteBundle<MAX_DEST_REGS> = FUCompleteBundle 
     wbinfo: WB_INFO_EMPTY,
     fp_flags: 0,
     trap_updates: None,
+    mmu_fence: None,
 };
 
 impl<const D: usize> Default for FUCompleteBundle<D> {
@@ -541,6 +551,7 @@ impl<const D: usize> Default for FUCompleteBundle<D> {
             wbinfo: WBInfo::default(),
             fp_flags: 0,
             trap_updates: None,
+            mmu_fence: None,
         }
     }
 }
@@ -631,6 +642,7 @@ pub struct WBToROBUpdate<const W: usize = MAX_WIDTH, const D: usize = MAX_DEST_R
     pub misc_reg_val: [[u64; MAX_MISC_REGS]; W],
     pub fflags_val: [u8; W],
     pub trap_updates: [Option<TrapUpdateSet>; W],
+    pub mmu_fence: [Option<MMUFence>; W],
     pub size: usize,
 }
 
@@ -653,6 +665,7 @@ impl<const W: usize, const D: usize> Default for WBToROBUpdate<W, D> {
             misc_reg_val: [[0; MAX_MISC_REGS]; W],
             fflags_val: [0; W],
             trap_updates: [None; W],
+            mmu_fence: [None; W],
             size: 0,
         }
     }
@@ -720,6 +733,131 @@ pub struct VAProbeResp {
     pub tag: usize,
     pub hit: bool,
     pub data: u64,
+}
+
+// ---- Paired VA/PA load structs (L1DCache spec 1.1/1.3/1.4/1.6,
+// ADR-0005-l1d-paired-load; slice I2) ----
+//
+// The spec ports are `R` lanes wide; `lane` is the CL encoding of
+// the port index. The load key is `(tid, cflow_hint)` (spec 0.3);
+// `idx`/`is_frag1` route the result. These types are additive: the
+// legacy probe trio and independent PA read above stay in place for
+// the composed path until the LSQ/DTLB cutover (Q1/Q2 rulings).
+
+/// Spec 1.1 VA prologue: starts one speculative load on `lane` at
+/// C0. Joint acceptance (DTLB grant, tag RAM, continuation and
+/// status slots, demand reservation; spec 3.3) is the callee ready
+/// condition; a refusal creates no state or response (spec 0.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadPrologue {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub vaddr: u64,
+    pub size: u8,
+    pub use_bank_map: bool,
+    pub bank_map: [DcacheBankByte; 16],
+}
+
+/// Spec 1.4 PA continuation on the reserved lane at C1: the LSQ
+/// forwards the DTLB result it received (ADR-0010; L1DCache has
+/// no direct DTLB result port). The spec payload
+/// is `(pa_valid, paddr, memory_type)`; `tid`/`cflow_hint` repeat
+/// the slot key as an encoding guard so a late walk result cannot
+/// consume the continuation slot of a later prologue (ADR-0005).
+/// `pa_valid = 0` covers fast miss, fault and annulled slot alike;
+/// an absent call in the C1 cycle is the same bubble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadContinuation {
+    pub lane: usize,
+    pub tid: usize,
+    pub cflow_hint: usize,
+    pub pa_valid: bool,
+    pub paddr: u64,
+    pub memory_type: u8,
+}
+
+/// Spec 1.3 fixed status slot at C3, consumed unconditionally (no
+/// ready in the spec). The CL encoding emits only `valid = 1`
+/// slots; a bubble is the absence of a call on that lane in that
+/// cycle. `hit` is the verified line lookup, `data_on_time` the
+/// reserved fast return at C4 (spec 3.1/4.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadStatus {
+    pub valid: bool,
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub hit: bool,
+    pub data_on_time: bool,
+}
+
+/// Spec 1.6 load response echo for a paired demand: one per
+/// accepted cacheable continuation, independent of the status
+/// slot. A fault or `retry` supplies no usable data; `exok` has
+/// meaning only for an exclusive request (the paired form is never
+/// exclusive, so it stays clear on this path).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedLoadResp {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub data: u64,
+    pub beat_data: [u8; 16],
+    pub fault: u16,
+    pub exok: bool,
+    pub retry: bool,
+}
+
+/// Direct DTLB fast-lane outcome (ADR-0005, Q2: the LSQ connects
+/// directly to the DTLB; no DTLBProbe join on the paired path).
+/// `Hit` and `Fault` are final for the fast slot; `FastMiss`
+/// cancels the cache attempt at the C1 deadline while the walk
+/// and its translation echo stay live, and the later walk result
+/// arrives as a second `DirectDtlbResp` with a final outcome.
+pub const DIRECT_DTLB_HIT: u8 = 0;
+pub const DIRECT_DTLB_FAULT: u8 = 1;
+pub const DIRECT_DTLB_FAST_MISS: u8 = 2;
+
+/// Direct DTLB request issued jointly with the paired prologue at
+/// C0: joint acceptance is prologue-ready and direct-ready (and
+/// the LSQ key reservation) checked before either call is made,
+/// so a refusal creates no translation or cache obligation.
+/// The key is `(tid, cflow_hint)` as on the paired ports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DirectDtlbReq {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub vaddr: u64,
+    pub size: u8,
+    pub force_virt: bool,
+}
+
+/// Direct DTLB result to the LSQ only (ADR-0010). On the fast
+/// slot (C1) the LSQ drives the paired continuation (`pa_valid`
+/// only for a live `Hit`) and its own address checks. A result that
+/// arrives after a `FastMiss` is the late walk result: it wakes
+/// the replay entry and must never consume a continuation slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DirectDtlbResp {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub outcome: u8,
+    pub paddr: u64,
+    pub memory_type: u8,
+    pub fault: FaultInfo,
 }
 
 // ---- BPU RAS interface structs (bpu_ras_ifc.py) ----
@@ -2491,6 +2629,12 @@ pub struct L1DPL2LoadResp {
     pub exok: bool,
 }
 
+/// L1D -> PL2 store port (L1DCache spec 1.10). Two forms share the
+/// port: a drain write (`line_mask != 0`, masked line bytes) and an
+/// ordered store or maintenance transfer (`line_mask = 0`) carrying
+/// the store fields of spec 1.5, including `beat_data`, `bank_map`,
+/// `use_bank_map` and `excl`. The ordered fields are empty/clear on
+/// a drain write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2StoreReq {
     pub phys_addr: u64,
@@ -2502,6 +2646,10 @@ pub struct L1DPL2StoreReq {
     pub memory_type: u8,
     pub line_data: CacheLineBytes,
     pub line_mask: u64,
+    pub beat_data: [u8; 16],
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub excl: bool,
 }
 
 pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {
@@ -2514,6 +2662,10 @@ pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {
     memory_type: MEM_TYPE_CACHEABLE,
     line_data: CACHE_LINE_ZERO,
     line_mask: 0,
+    beat_data: DCACHE_BEAT_ZERO,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    excl: false,
 };
 
 impl Default for L1DPL2StoreReq {
@@ -2522,11 +2674,16 @@ impl Default for L1DPL2StoreReq {
     }
 }
 
+/// PL2 -> L1D ordered store result (L1DCache spec 1.11): one per
+/// ordered store or maintenance transfer; `exok` is the system
+/// monitor verdict for an exclusive request, relayed to the LSQ
+/// store response (spec 1.7, 3.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2StoreResp {
     pub idx: usize,
     pub is_frag1: bool,
     pub fault: u16,
+    pub exok: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -2548,23 +2705,53 @@ impl Default for PL2RefillPush {
 
 // ---- PL2 <-> Memory interface structs (pl2_cache_cl.py) ----
 
+/// PL2 -> system memory (legacy flat stand-in for the CHI link,
+/// PL2 spec 5/6.3). `excl` marks the exclusive form of an authorized
+/// NC LR/SC: the system reservation monitor at the memory endpoint
+/// registers (LR) or checks (SC) the reservation; PL2 itself holds
+/// no reservation state and must not derive the verdict locally.
+/// Access class on the PL2 backing-memory port (PMA selection):
+/// the platform responder checks fetch (execute), store (write),
+/// walker (PTE read / A/D write) and ordinary data permissions
+/// distinctly. `is_write` separates read from write within a class.
+pub const MEM_ACCESS_DATA: u8 = 0;
+pub const MEM_ACCESS_FETCH: u8 = 1;
+pub const MEM_ACCESS_STORE: u8 = 2;
+pub const MEM_ACCESS_WALKER: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2MemReq {
     pub paddr: u64,
     pub size: u8,
     pub is_write: bool,
+    /// One of `MEM_ACCESS_*`: PMA class of the originating access.
+    pub access_class: u8,
     pub data: CacheLineBytes,
     pub id: u16,
     pub memory_type: u8,
+    pub excl: bool,
+    /// CHI-E.b bridge-seam defaults (PL2 spec 6.1-6.2): Order field
+    /// (0b11 Endpoint Order for ordered NC/device streams, 0b00 for
+    /// independent normal NC and cacheable), Device attribute, and
+    /// the endpoint-record key the order domain was selected by.
+    /// SnpAttr/Cacheable/Allocate/EWA are 0 for every NC transfer.
+    pub chi_order: u8,
+    pub chi_device: bool,
+    pub endpoint: u64,
 }
 
 pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
     paddr: 0,
     size: 64,
     is_write: false,
+    access_class: MEM_ACCESS_DATA,
     data: CACHE_LINE_ZERO,
     id: 0,
     memory_type: MEM_TYPE_CACHEABLE,
+    excl: false,
+    chi_order: 0,
+    chi_device: false,
+    endpoint: 0,
 };
 
 impl Default for PL2MemReq {
@@ -2573,22 +2760,55 @@ impl Default for PL2MemReq {
     }
 }
 
+/// System memory -> PL2. `exok` is the system monitor verdict for
+/// an exclusive request (PL2 spec 6.3): LR registration granted, or
+/// SC reservation intact (the write is performed only then). It is
+/// clear for non-exclusive transfers, unsupported registration, a
+/// lost reservation, and on `error`. PL2 relays it unchanged into
+/// the load/store response `exok`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2MemResp {
     pub id: u16,
     pub data: CacheLineBytes,
     pub error: bool,
+    pub exok: bool,
 }
 
 pub const PL2_MEM_RESP_EMPTY: PL2MemResp = PL2MemResp {
     id: 0,
     data: CACHE_LINE_ZERO,
     error: false,
+    exok: false,
 };
 
 impl Default for PL2MemResp {
     fn default() -> Self {
         PL2_MEM_RESP_EMPTY
+    }
+}
+
+/// Undrained-store probe response (freshness): byte lanes of one
+/// line that a younger store structure (L1D Sbuffer/held intake or
+/// the bridge store queue) still owns, with their cover mask. PL2
+/// overlays these over its freshest local line before an ICache /
+/// MMU / PTE service response, so an undrained store is visible to
+/// instruction fetch and page walks (PL2 spec 0, 3.6). Only store
+/// bytes ride the probe; a resident L1D copy never does (it can be
+/// older than the PL2 line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct UndrainedProbeResp {
+    pub data: CacheLineBytes,
+    pub cover: u64,
+}
+
+pub const UNDRAINED_PROBE_EMPTY: UndrainedProbeResp = UndrainedProbeResp {
+    data: CACHE_LINE_ZERO,
+    cover: 0,
+};
+
+impl Default for UndrainedProbeResp {
+    fn default() -> Self {
+        UNDRAINED_PROBE_EMPTY
     }
 }
 
@@ -2739,6 +2959,7 @@ pub struct ROBHeadInst {
     pub is_sc: bool,
     pub strictly_ordered: bool,
     pub serialize_after: bool,
+    pub mmu_fence: Option<MMUFence>,
     pub num_misc_dests: usize,
     pub dest_misc_reg_idx: [u16; MAX_MISC_REGS],
     pub dest_misc_reg_val: [u64; MAX_MISC_REGS],
@@ -2780,6 +3001,7 @@ pub const ROB_HEAD_INST_EMPTY: ROBHeadInst = ROBHeadInst {
     is_sc: false,
     strictly_ordered: false,
     serialize_after: false,
+    mmu_fence: None,
     num_misc_dests: 0,
     dest_misc_reg_idx: [0; MAX_MISC_REGS],
     dest_misc_reg_val: [0; MAX_MISC_REGS],

@@ -1,6 +1,7 @@
-//! Slice 5 unit tests for LSQv2 pipelines & DTLBProbeV2CL:
-//! - `DtlbProbeV2CL`: `(is_sq, tlb_hint)` tracking, VIPT VA probe + PA leg `memory_type`,
-//!   PMA+PBMT classification, miss arm keeping entry live (`tlb_walk_done`), 7-field output.
+//! Slice 5 unit tests for LSQv2 pipelines:
+//! - Direct data TLB lane types and PMA+PBMT classification. The
+//!   queue connects directly to the data TLB; parent lane
+//!   queueing and tracking tests live in `tests/mmu_b63.rs`.
 //! - `LoadUnitCL`: shared coalescing kernel (line-membership + bank-conflict split + ordered
 //!   reverse enumeration + misaligned fault), scalar s0->s3 pipeline (translate, PA req,
 //!   forward hit vs D-Cache hit, RAR `flushAfter` + `include_anchor`, LR `set_reservation`,
@@ -10,10 +11,6 @@
 //!   verdict, AMO RMW compute (`ADD`, `MIN`, `MAXU`, 32-bit & 64-bit).
 
 use nova::cl::lsq_v2::config::VLENB;
-use nova::cl::lsq_v2::dtlb_probe::{
-    DtlbMmuResp, DtlbProbeV2CL, DtlbTranslateReq, DtlbTranslateResult, DtlbVaProbePa,
-    DtlbVaProbeReq, DtlbVaProbeResp, DTLB_TRANSLATE_REQ_EMPTY, DTLB_TRANSLATE_RESULT_EMPTY,
-};
 use nova::cl::lsq_v2::load_unit::{
     pure as lu_pure, LoadLaneS3Out, LoadPaResp, LoadUnitCL, ScalarExecLoadReq,
     SCALAR_EXEC_LOAD_EMPTY,
@@ -28,103 +25,24 @@ use nova::cl::lsq_v2::store_unit::{
     AMO_OP_MIN, SCALAR_EXEC_STORE_ADDR_EMPTY, VEC_EXEC_STORE_EMPTY,
 };
 use nova::cl::lsq_v2::types::{
-    PmaRegion, PmaTable, ASYNC_FAULT_DEVICE_LOAD, CFLOW_BEAT_EMPTY, CMD_LD,
-    MEM_TYPE_DEVICE_IO, MEM_TYPE_DEVICE_PBMT_NC, PBMT_NC, PBMT_PMA, VEC_MODE_STRIDED,
-    VEC_MODE_UNIT_STRIDE,
+    pure as lsq_types, DtlbTranslateResult, PmaRegion, PmaTable, ASYNC_FAULT_DEVICE_LOAD,
+    CFLOW_BEAT_EMPTY, MEM_TYPE_DEVICE_IO, MEM_TYPE_DEVICE_PBMT_NC, PBMT_NC, PBMT_PMA,
+    VEC_MODE_STRIDED, VEC_MODE_UNIT_STRIDE,
 };
 use nova::cl::types::{FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
-// ---- Sink for DtlbProbeV2CL outputs ----
-
-#[cl_component]
-pub struct DtlbSinkCL {
-    #[state(default = [DTLB_TRANSLATE_REQ_EMPTY; 8])]
-    pub mmu_log: [DtlbTranslateReq; 8],
-    #[state(default = 0)]
-    pub mmu_cnt: usize,
-    #[state(default = [DtlbVaProbeReq { tag: 0, vaddr: 0, is_sq: false, tlb_hint: 0 }; 8])]
-    pub va_log: [DtlbVaProbeReq; 8],
-    #[state(default = 0)]
-    pub va_cnt: usize,
-    #[state(default = [DtlbVaProbePa { tag: 0, paddr: 0, memory_type: MEM_TYPE_CACHEABLE, is_sq: false, tlb_hint: 0 }; 8])]
-    pub pa_log: [DtlbVaProbePa; 8],
-    #[state(default = 0)]
-    pub pa_cnt: usize,
-    #[state(default = [DTLB_TRANSLATE_RESULT_EMPTY; 8])]
-    pub res_log: [DtlbTranslateResult; 8],
-    #[state(default = 0)]
-    pub res_cnt: usize,
-
-    #[pending]
-    p_mmu: PendingBatch<DtlbTranslateReq, 8>,
-    #[pending]
-    p_va: PendingBatch<DtlbVaProbeReq, 8>,
-    #[pending]
-    p_pa: PendingBatch<DtlbVaProbePa, 8>,
-    #[pending]
-    p_res: PendingBatch<DtlbTranslateResult, 8>,
-}
-
-impl DtlbSinkCL {
-    pub fn construct() -> Self {
-        Self::cl_new()
-    }
-}
-
-#[cl_impl]
-impl DtlbSinkCL {
-    #[callee]
-    pub fn recv_mmu(&mut self, r: DtlbTranslateReq) {
-        self.p_mmu.push(r);
-    }
-    #[callee]
-    pub fn recv_va(&mut self, r: DtlbVaProbeReq) {
-        self.p_va.push(r);
-    }
-    #[callee]
-    pub fn recv_pa(&mut self, r: DtlbVaProbePa) {
-        self.p_pa.push(r);
-    }
-    #[callee]
-    pub fn recv_res(&mut self, r: DtlbTranslateResult) {
-        self.p_res.push(r);
-    }
-    #[commit]
-    pub fn commit_logs(&mut self) {
-        for r in self.p_mmu.drain() {
-            if self.mmu_cnt < 8 {
-                self.mmu_log[self.mmu_cnt] = r;
-                self.mmu_cnt += 1;
-            }
-        }
-        for r in self.p_va.drain() {
-            if self.va_cnt < 8 {
-                self.va_log[self.va_cnt] = r;
-                self.va_cnt += 1;
-            }
-        }
-        for r in self.p_pa.drain() {
-            if self.pa_cnt < 8 {
-                self.pa_log[self.pa_cnt] = r;
-                self.pa_cnt += 1;
-            }
-        }
-        for r in self.p_res.drain() {
-            if self.res_cnt < 8 {
-                self.res_log[self.res_cnt] = r;
-                self.res_cnt += 1;
-            }
-        }
-    }
-}
-
 // ============================================================================
-// 1. DtlbProbeV2CL tests
+// 1. Direct data TLB classification
 // ============================================================================
 
 #[test]
-fn dtlb_probe_v2_pma_pbmt_vipt_probe_and_walk_done() {
+fn direct_dtlb_classify_mem_type_pma_pbmt() {
+    // Classification semantics stay with the LSQ type helpers;
+    // the MMU returns the classified memory_type on the direct
+    // result (MMU spec section 3.2). A device region with PBMT
+    // PMA classifies as device IO, and with PBMT NC as device
+    // PBMT NC.
     let pma = PmaTable::from_slice(&[
         PmaRegion {
             valid: true,
@@ -141,119 +59,18 @@ fn dtlb_probe_v2_pma_pbmt_vipt_probe_and_walk_done() {
             cacheable: false,
         },
     ]);
-
-    let mut sim = Sim::new();
-    let dtlb = sim.add_named("dtlb", DtlbProbeV2CL::<1>::construct(pma));
-    let sink = sim.add_named("dtlb_sink", DtlbSinkCL::construct());
-    {
-        let mut d = dtlb.borrow_mut();
-        bind(&mut d.out_mmu_req, &sink, DtlbSinkCL::recv_mmu_ref());
-        bind(&mut d.out_va_probe_req, &sink, DtlbSinkCL::recv_va_ref());
-        bind(&mut d.out_va_probe_pa, &sink, DtlbSinkCL::recv_pa_ref());
-        bind(
-            &mut d.out_translate_result,
-            &sink,
-            DtlbSinkCL::recv_res_ref(),
-        );
-    }
-
-    let mut req: Caller<DtlbTranslateReq, ()> = Caller::unbound();
-    let mut mresp: Caller<DtlbMmuResp, ()> = Caller::unbound();
-    let mut presp: Caller<DtlbVaProbeResp, ()> = Caller::unbound();
-    let mut done: Caller<usize, bool> = Caller::unbound();
-    bind(&mut req, &dtlb, DtlbProbeV2CL::<1>::translate_req_ref());
-    bind(&mut mresp, &dtlb, DtlbProbeV2CL::<1>::dtlb_resp_ref());
-    bind(
-        &mut presp,
-        &dtlb,
-        DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref(),
+    assert_eq!(
+        lsq_types::classify_mem_type(&pma, 0x4000_0040, PBMT_PMA),
+        MEM_TYPE_DEVICE_IO
     );
-    bind(&mut done, &dtlb, DtlbProbeV2CL::<1>::tlb_walk_done_ref());
-
-    let id_req = sim.declare_external(&req);
-    let id_mr = sim.declare_external(&mresp);
-    let id_pr = sim.declare_external(&presp);
-    let id_dn = sim.declare_external(&done);
-    sim.elaborate().expect("elaborate DtlbProbeV2CL");
-
-    // Cycle 0: Issue two load translates with SAME tag=1 but distinct tlb_hint=3 and 4.
-    sim.tick_parts(&mut [(id_req, &mut || {
-        req.call(DtlbTranslateReq {
-            tag: 1,
-            vaddr: 0x4000_0040,
-            tid: 0,
-            cmd: CMD_LD,
-            tlb_hint: 3,
-            force_virt: false,
-            is_sq: false,
-        });
-        req.call(DtlbTranslateReq {
-            tag: 1,
-            vaddr: 0x4000_0080,
-            tid: 0,
-            cmd: CMD_LD,
-            tlb_hint: 4,
-            force_virt: false,
-            is_sq: false,
-        });
-    })]);
-    sim.tick();
-    assert!(!dtlb.borrow().tlb_walk_done(0));
-
-    // Cycle 2: Deliver MMU hit (PBMT_PMA -> deviceIo) for hint 3 and PBMT_NC (-> devicePbmtNc) for hint 4,
-    // plus VA probe responses for both.
-    sim.tick_parts(&mut [
-        (id_mr, &mut || {
-            mresp.call(DtlbMmuResp {
-                tag: 1,
-                is_sq: false,
-                tlb_hint: 3,
-                paddr: 0x4000_0040,
-                fault: FAULT_NONE,
-                miss: false,
-                pbmt: PBMT_PMA,
-            });
-            mresp.call(DtlbMmuResp {
-                tag: 1,
-                is_sq: false,
-                tlb_hint: 4,
-                paddr: 0x4000_0080,
-                fault: FAULT_NONE,
-                miss: false,
-                pbmt: PBMT_NC,
-            });
-        }),
-        (id_pr, &mut || {
-            presp.call(DtlbVaProbeResp {
-                tag: 1,
-                is_sq: false,
-                tlb_hint: 3,
-                hit: false,
-                data: 0,
-            });
-            presp.call(DtlbVaProbeResp {
-                tag: 1,
-                is_sq: false,
-                tlb_hint: 4,
-                hit: true,
-                data: 0x1234,
-            });
-        }),
-    ]);
-    sim.tick();
-    sim.tick();
-
-    let mut is_done = false;
-    sim.tick_parts(&mut [(id_dn, &mut || is_done = done.call(0))]);
-    assert!(is_done);
-
-    let sb = sink.borrow();
-    assert_eq!(sb.va_cnt, 2); // L1 probe fired regardless of device memory_type!
-    assert_eq!(sb.pa_cnt, 2);
-    assert_eq!(sb.res_cnt, 2);
-    assert_eq!(sb.res_log[0].memory_type, MEM_TYPE_DEVICE_IO);
-    assert_eq!(sb.res_log[1].memory_type, MEM_TYPE_DEVICE_PBMT_NC);
-    assert!(sb.res_log[1].l1_hit);
+    assert_eq!(
+        lsq_types::classify_mem_type(&pma, 0x4000_0080, PBMT_NC),
+        MEM_TYPE_DEVICE_PBMT_NC
+    );
+    assert_eq!(
+        lsq_types::classify_mem_type(&pma, 0x8000_0000, PBMT_PMA),
+        MEM_TYPE_CACHEABLE
+    );
 }
 
 // ============================================================================
@@ -309,6 +126,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
     let lu = sim.add_named("lu", LoadUnitCL::<1>::construct(7));
     let mut ex: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
     let mut tlb: Caller<DtlbTranslateResult, ()> = Caller::unbound();
+    let mut ack: Caller<usize, ()> = Caller::unbound();
     let mut rar_r: Caller<(usize, RarResp), ()> = Caller::unbound();
     let mut fwd_r: Caller<(usize, PsqForwardResp), ()> = Caller::unbound();
     let mut dc_r: Caller<LoadPaResp, ()> = Caller::unbound();
@@ -317,6 +135,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
 
     bind(&mut ex, &lu, LoadUnitCL::<1>::execute_load_ref());
     bind(&mut tlb, &lu, LoadUnitCL::<1>::deliver_tlb_result_ref());
+    bind(&mut ack, &lu, LoadUnitCL::<1>::ack_s0_translate_ref());
     bind(&mut rar_r, &lu, LoadUnitCL::<1>::deliver_rar_resp_ref());
     bind(&mut fwd_r, &lu, LoadUnitCL::<1>::deliver_fwd_resp_ref());
     bind(&mut dc_r, &lu, LoadUnitCL::<1>::deliver_dcache_resp_ref());
@@ -325,6 +144,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
 
     let id_ex = sim.declare_external(&ex);
     let id_tlb = sim.declare_external(&tlb);
+    let id_ack = sim.declare_external(&ack);
     let id_rar = sim.declare_external(&rar_r);
     let id_fwd = sim.declare_external(&fwd_r);
     let id_dc = sim.declare_external(&dc_r);
@@ -365,8 +185,15 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
     })]);
     // Tick 1 COMMIT: Cycle 0 inputs enter s0_l.
     sim.tick();
-    // Tick 2 COMMIT: s0_l -> s1_l; Tick 2 ONCE: deliver TLB results + ROB-head release for device load (rob=3)!
+    // Tick 2: parent ack queues the lane requests (direct DTLB) and the
+    // ROB-head release for the device load (rob=3) is delivered;
+    // TLB results are delivered for the s1_l -> s2_l advance.
     sim.tick_parts(&mut [
+        (id_ack, &mut || {
+            ack.call(0);
+            ack.call(1);
+            ack.call(2);
+        }),
         (id_ns, &mut || ns_head.call((0, 3))),
         (id_tlb, &mut || {
         tlb.call(DtlbTranslateResult {
@@ -378,7 +205,6 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             memory_type: MEM_TYPE_CACHEABLE,
             tlb_hint: 1,
             is_sq: false,
-            miss: false,
         });
         tlb.call(DtlbTranslateResult {
             tag: 2,
@@ -389,7 +215,6 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             memory_type: MEM_TYPE_CACHEABLE,
             tlb_hint: 2,
             is_sq: false,
-            miss: false,
         });
         tlb.call(DtlbTranslateResult {
             tag: 3,
@@ -400,13 +225,13 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             memory_type: MEM_TYPE_DEVICE_IO,
             tlb_hint: 3,
             is_sq: false,
-            miss: false,
         });
         }),
     ]);
-    sim.tick(); // Tick 3 COMMIT: s1_l + TLB -> s2_l
+    sim.tick(); // Tick 3 COMMIT: ack + TLB latch, s0_l -> s1_l
+    sim.tick(); // Tick 4 COMMIT: s1_l -> s2_l
 
-    // Tick 4 COMMIT: s2_l -> s3_l; Tick 4 ONCE: deliver s3 responses for Tick 5 s3 evaluation!
+    // Tick 5 COMMIT: s2_l -> s3_l; Tick 5 ONCE: deliver s3 responses for Tick 6 s3 evaluation!
     let mut b0 = CFLOW_BEAT_EMPTY;
     b0.data[0] = 0x78;
     b0.data[1] = 0x56;
@@ -464,7 +289,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             ))
         }),
     ]);
-    // Tick 5 COMMIT: s3_l evaluates into s3_out; Tick 5 ONCE: read s3_out!
+    // Tick 6 COMMIT: s3_l evaluates into s3_out; Tick 6 ONCE: read s3_out!
     let mut o0 = LoadLaneS3Out::default();
     let mut o1 = LoadLaneS3Out::default();
     let mut o2 = LoadLaneS3Out::default();
@@ -611,7 +436,6 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
                 l1_hit: false,
                 l1_data: 0,
                 fault: FAULT_NONE,
-                miss: false,
             })
         }),
     ]);
@@ -646,7 +470,6 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
                 l1_hit: false,
                 l1_data: 0,
                 fault: FAULT_NONE,
-                miss: false,
             })
         }),
     ]);

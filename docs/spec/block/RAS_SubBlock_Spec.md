@@ -21,9 +21,9 @@ The dictionary defines checkpoint, terminal, and BB row. This section
 states the RAS invariants for those concepts. This section does not
 restate the dictionary definitions.
 
-RAS state is speculative at all times. No gate delays a push. No gate
-delays a pop. Later return predictions read speculative state.
-Checkpoint restore repairs wrong-path state.
+RAS state is speculative at all times. No commit gate delays a push
+or pop. Later return predictions read speculative state. Checkpoint
+restore repairs wrong-path state.
 
 One row holds at most one RAS checkpoint index. The value -1 means no
 allocation. BPredUnitv2 §5.1 states that row field. The row owns the
@@ -69,6 +69,7 @@ lockstep with rows. BPredUnitv2 §5.2 states list mechanism rules.
 
 | Port | Payload | Meaning |
 |---|---|---|
+| `peek` | `tid` to target and empty | Read the top without mutation |
 | `push` | `tid`, `return_addr` to checkpoint index | Push one return address |
 | `pop` | `tid` to target, empty, checkpoint index | Pop one return address |
 | `commit` | `tid`, checkpoint index | Release one checkpoint |
@@ -101,6 +102,22 @@ Activation needs a BTB record. No configuration removes that need.
 (BPredUnitv2 §2). A branch-less FT activates no RAS operation. An
 all-not-taken BB end allocates no checkpoint. BPredUnitv2 §3 states
 class activation.
+
+### 4.1a Pending calls in early mode
+
+Track pending RAS effects in FT token order for each thread. For a
+scalar return, examine the youngest older live RAS effect. A known
+direct call forwards `key + 2` from either lane. This includes a call
+at finalize in the return lookup cycle.
+
+Without a pending effect, use `peek`. An unresolved effect, pop or
+indirect call holds the return until the top is available. The hold
+consumes no FT credit. Older effects can still finalize.
+
+A correction or cancellation removes the affected pending effects
+before a dependent return can use them. Recompute the top source
+from the surviving prefix. The bypass changes no stack or checkpoint.
+Finalize applies each surviving operation once.
 
 ### 4.2 Checkpoint state
 
@@ -137,8 +154,9 @@ that cycle. State applies in the update pass. Restore tail update is
 one cycle. Restored state is visible next cycle. Background entry
 free is multi-cycle. Background free never blocks prediction.
 
-Speculative update runs at predict time. No commit gate delays that
-update. Checkpoint restore repairs each squash.
+The stack changes at predict in one-cycle mode and at finalize
+otherwise. No commit gate delays that update. Checkpoint restore
+repairs each squash.
 
 ## 6. Prohibitions
 
