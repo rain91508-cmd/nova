@@ -628,6 +628,10 @@ impl<
                 bind(&mut b.bpu_void_inflight[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::void_inflight_ref());
                 bind(&mut b.bpu_notify_ftq_full[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::notify_ftq_full_ref());
                 bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::<FTQ_N, NT, LANES>::window_capacity_ref());
+                bind(&mut b.ftq_early_insert_pair[0], &ftq, FtqT::<FTQ_N, NT, LANES>::early_insert_pair_ref());
+                bind(&mut b.ftq_confirm_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::confirm_ft_ref());
+                bind(&mut b.ftq_override_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::override_ft_ref());
+                bind(&mut b.ftq_retry_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::retry_ft_ref());
             }
             bind(&mut b.bpu_update, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::update_ref());
             bind(&mut b.bpu_squash, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::squash_ref());
@@ -767,6 +771,9 @@ impl<
             bind(&mut f.ftq_pop_head, &ftq, FtqT::<FTQ_N, NT, LANES>::pop_head_count_ref());
             bind(&mut f.ftq_peek_peek, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_peek_ref());
             bind(&mut f.ftq_peek_pair, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_pair_ref());
+            bind(&mut f.ftq_peek_pair_tokens, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_pair_tokens_ref());
+            bind(&mut f.ftq_peek_confirmed_head, &ftq, FtqT::<FTQ_N, NT, LANES>::peek_confirmed_head_committed_ref());
+            bind(&mut f.ftq_removed_tokens, &ftq, FtqT::<FTQ_N, NT, LANES>::get_removed_tokens_ref());
             bind(&mut f.ftq_peek_valid, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_valid_ref());
             bind(&mut f.ftq_peek_advance, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_advance_count_ref());
             bind(&mut f.ftq_peek_reset, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_reset_ref());

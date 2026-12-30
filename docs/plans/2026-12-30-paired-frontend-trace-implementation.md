@@ -177,6 +177,18 @@ Start 5A–5C on the same merged 4G–4I revision after the phase 4 exit checks.
 
 **Exit.** Publish the comparison against W8 even if T4 loses. Include workload-level results and uncertainties. The earlier correct-path Python studies establish a sizing baseline only. Keep the parity default until a separate decision on deployment.
 
+## Live datapath folding & cutover sequence (single source of truth)
+
+Phase 1 and Phase 2 produced standalone CL prototypes and subsystem harnesses (`phase2_*`, `phase3a_*`–`phase3f_*`, `phase4_*`, `phase5e_*`) alongside untouched legacy production blocks. To eliminate duplicate models and bring up real ELF execution under Sail cosim, fold the prototypes into the production blocks in the following end-to-end cutover slices (migrating unit tests and deleting each duplicate sidecar as it folds):
+
+- **Early FTQ always enabled in multi-cycle `BACV2` / `FetchCL`:** Multi-cycle `BACV2` (`l2_enabled == true`) always inserts provisional FTs at S1 via `FTQ::early_insert_pair`, confirms at finalize via `FTQ::confirm_ft`, and cuts younger provisional FTs on L2 disagreement via `FTQ::override_ft` / `FTQ::retry_ft`. `BACV2` exposes defaulted const generics `const PAIR_ENABLE: bool = false, const TRACE_ENABLE: bool = false` (no separate legacy final-insertion L2 toggle; 1-cycle `l2_enabled == false` remains unchanged).
+- **Cutover 1 (`E4` — Live Early FTQ 1-taken):** Fold Early FTQ into `FTQ` (`get_removed_tokens`), `BACV2`, `FetchCL` (provisional PDB token tracking, `peek_confirmed_head` fill gating + final stamp refresh, `removed_tokens` PDB discard), and `FrontendV2`; verify `bac_l2`, `bpred_unit_v2_l2`, `frontend_l2`, `fetch`, `fe1_slice1..3`, and Sail cosim (`multiply`, `vvadd`, `median`).
+- **Cutover 2 (`D` — Live Dual-Fetch):** Wire 2-lane `FetchCL`/`ICacheV2`/`ITLB` in `O3Core`/`O3Cpu` and add `--preset` selection to `nova_run`; verify Sail cosim.
+- **Cutover 3 (`E5` — Live 5-stage TAGE-SC for both 1-taken and 2-taken):** Fold `TageScUnitCL` into `TageV2CL`/`BPredUnitV2CL` so both single-taken TAGE (`E5`, `PAIR_ENABLE=false`) and two-taken TAGE (`S`/`W`/`T`, `PAIR_ENABLE=true`) run SC correction; delete standalone sidecar; verify Sail cosim.
+- **Cutover 4 (`S` / `W8` / `W4` — Live Two-Taken Paired Frontend):** Fold `LookaheadPairedBtbCL`, `BpuEarlyPairedCtrlCL`, `PairedTransportCL`, `HistoryScalarTargetCL`, and `RAS` early-mode into `BACV2<..., PAIR_ENABLE=true>` / `BPredUnitV2CL` / `FrontendV2`; delete duplicate sidecars; verify Sail cosim.
+- **Cutover 5 (`FE-9` / `FE-10` — Live Wide Backend):** Fold `RecoveryMapCL`, `RenameWideCtrlCL`, `RobPerUopCommitCL`, `DispatchWideFifoCL`, and `IssueAdmissionCL` into `O3Control` / `IEW`; delete duplicate sidecars; verify Sail cosim.
+- **Cutover 6 (`T8` / `T4` — Live Decoded Trace Delivery & TCT Gating):** Fold `ICacheTraceMetaCL`, `FetchTraceArbCL`, `DecodeTemplateSplitCL`, `DecodeArbCL` and wire `TraceConfidenceCL`, `TraceDirectoryCL`, `TraceBufferCL`, `TraceCacheCL`, `TraceBuilderCL`, `DeliveryQueueCL` (`TRACE_ENABLE=true`); verify Sail cosim and Phase 5B/5C benchmark sweeps.
+
 ## Merge gates and queue reconciliation
 
 For every slice, capture its isolated failing case, green regression, configuration, test count and the corresponding merged run. Run a standards review and a separate comparison against the named spec sections. Classify divergences before changing a model or spec. Assign an owner and regression for any remaining finding.

@@ -19,7 +19,7 @@
 //! - Spec Change 7 pull-model drain (`decode_drain_sel` + `get_fd_tid_not_empty`)
 //!   assigning monotonically increasing global `seqnum` (starting at 1).
 
-use crate::cl::ftq::{FTQPresentation, PopHeadCountReq};
+use crate::cl::ftq::{FTQConfirmedHeadView, FTQPresentation, FTQTokenPresentation, PopHeadCountReq};
 use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::params::{
     CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_FETCH_REQ_PER_CYCLE,
@@ -27,10 +27,10 @@ use crate::cl::params::{
 };
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
-    FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, ICacheFlushReq,
-    ICacheToFetchResp, TermKind, VMContext, DYN_INST_FD_EMPTY,
-    FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
-    ICACHE_FLUSH_REQ_EMPTY, VM_CONTEXT_M_BARE,
+    FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, FtToken, ICacheFlushReq,
+    ICacheToFetchResp, TermKind, VMContext, DYN_INST_FD_EMPTY, FETCH_TARGET_STAMP_EMPTY,
+    FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL, FT_TOKEN_EMPTY, ICACHE_FLUSH_REQ_EMPTY,
+    VM_CONTEXT_M_BARE,
 };
 use ratchet::{
     cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal,
@@ -60,6 +60,7 @@ pub struct PdbEntry {
     pub fault_addr2: u64,
     pub fault_inst: u64,
     pub stamp: FetchTargetStamp,
+    pub token: FtToken,
 }
 
 pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
@@ -72,6 +73,7 @@ pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     fault_addr2: 0,
     fault_inst: 0,
     stamp: FETCH_TARGET_STAMP_EMPTY,
+    token: FT_TOKEN_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -567,6 +569,12 @@ pub struct FetchCL<
     pub ftq_peek_peek: Caller<usize, Option<FTQHeadEntry>>,
     #[caller]
     pub ftq_peek_pair: Caller<usize, FTQPresentation>,
+    #[caller]
+    pub ftq_peek_pair_tokens: Caller<usize, FTQTokenPresentation>,
+    #[caller]
+    pub ftq_peek_confirmed_head: Caller<usize, FTQConfirmedHeadView>,
+    #[caller]
+    pub ftq_removed_tokens: Caller<(), ([FtToken; 8], usize)>,
     #[caller]
     pub ftq_peek_valid: Caller<usize, bool>,
     #[caller]
@@ -1137,6 +1145,59 @@ impl<
             }
         }
 
+        // ---- Step 4b: Reconcile Early-FTQ removed provisional tokens ----
+        if self.ftq_removed_tokens.rdy() {
+            let (rem_toks, rem_cnt) = self.ftq_removed_tokens.call(());
+            if rem_cnt > 0 {
+                let mut tid = 0usize;
+                while tid < NT {
+                    if !squashed_tid[tid] && !resteered_tid[tid] && !cleared_tid[tid] && pdb_count[tid] > 0 {
+                        let mut prev = PDB_CAP;
+                        let mut curr = pdb_head[tid];
+                        let mut remaining = pdb_count[tid];
+                        while remaining > 0 {
+                            remaining = remaining.wrapping_sub(1);
+                            let ent = pdb[tid][curr];
+                            let next = ent.next;
+                            let mut removed = false;
+                            if ent.token.valid {
+                                let mut ri = 0usize;
+                                while ri < rem_cnt {
+                                    if rem_toks[ri] == ent.token {
+                                        removed = true;
+                                        break;
+                                    }
+                                    ri = ri.wrapping_add(1);
+                                }
+                            }
+                            if removed {
+                                if prev == PDB_CAP {
+                                    pdb_head[tid] = next;
+                                } else {
+                                    pdb[tid][prev].next = next;
+                                }
+                                if curr == pdb_tail[tid] {
+                                    pdb_tail[tid] = if prev == PDB_CAP { 0 } else { prev };
+                                }
+                                pdb_count[tid] = pdb_count[tid].wrapping_sub(1);
+                                if ent.state == PDB_ALLOCATED {
+                                    pdb[tid][curr].state = PDB_DISCARDED;
+                                    pdb[tid][curr].token = FT_TOKEN_EMPTY;
+                                } else {
+                                    pdb[tid][curr] = pure::free_pdb_entry(pdb_free_head[tid]);
+                                    pdb_free_head[tid] = curr;
+                                }
+                            } else {
+                                prev = curr;
+                            }
+                            curr = next;
+                        }
+                    }
+                    tid = tid.wrapping_add(1);
+                }
+            }
+        }
+
         // ---- Step 5: Requests and fills have independent grants ----
         // FE-1 dual scheduler: one grant serves all threads; both lanes
         // belong to the granted thread. The presentation pair is offered as
@@ -1171,10 +1232,10 @@ impl<
             if status[tid] == FETCH_STATUS_IDLE {
                 status[tid] = FETCH_STATUS_RUNNING;
             }
-            if !self.ftq_peek_advance.rdy() || !self.ftq_peek_pair.rdy() {
+            if !self.ftq_peek_advance.rdy() || !self.ftq_peek_pair_tokens.rdy() {
                 continue;
             }
-            let presentation = self.ftq_peek_pair.call(tid);
+            let presentation = self.ftq_peek_pair_tokens.call(tid);
             if presentation.count == 0 {
                 continue;
             }
@@ -1249,6 +1310,7 @@ impl<
                     fault_addr2: 0,
                     fault_inst: 0,
                     stamp: stamps[li],
+                    token: presentation.tokens[li],
                 };
                 if pdb_count[tid] == 0 {
                     pdb_head[tid] = slot;
@@ -1324,15 +1386,22 @@ impl<
             if fill_granted || dest_n == 0 || pdb_count[tid] == 0 {
                 continue;
             }
-            // Collect fillable head entries: DataValid at cycle entry.
+            // Collect fillable head entries: DataValid at cycle entry AND confirmed in FTQ.
+            let conf = self.ftq_peek_confirmed_head.call(tid);
             let mut fill_slots = [PDB_CAP; 2];
             let mut fill_n = 0usize;
             let mut head = pdb_head[tid];
-            while fill_n < dest_n && fill_n < pdb_count[tid] {
+            while fill_n < dest_n && fill_n < pdb_count[tid] && fill_n < conf.count {
                 if self.state_pdb[tid][head].state != PDB_DATA_VALID
                     || pdb[tid][head].state != PDB_DATA_VALID
                 {
                     break;
+                }
+                if pdb[tid][head].token.valid && pdb[tid][head].token != conf.tokens[fill_n] {
+                    break;
+                }
+                if let Some(ce) = conf.fts[fill_n] {
+                    pdb[tid][head].stamp = pure::stamp_from_ftq(&ce);
                 }
                 fill_slots[fill_n] = head;
                 fill_n += 1;

@@ -242,6 +242,9 @@ impl<const LANES: usize> Harness<LANES> {
             bind(&mut d.ftq_pop_head, &ftq, FtqT::<LANES>::pop_head_count_ref());
             bind(&mut d.ftq_peek_peek, &ftq, FtqT::<LANES>::ftq_peek_peek_ref());
             bind(&mut d.ftq_peek_pair, &ftq, FtqT::<LANES>::ftq_peek_pair_ref());
+            bind(&mut d.ftq_peek_pair_tokens, &ftq, FtqT::<LANES>::ftq_peek_pair_tokens_ref());
+            bind(&mut d.ftq_peek_confirmed_head, &ftq, FtqT::<LANES>::peek_confirmed_head_committed_ref());
+            bind(&mut d.ftq_removed_tokens, &ftq, FtqT::<LANES>::get_removed_tokens_ref());
             bind(&mut d.ftq_peek_valid, &ftq, FtqT::<LANES>::ftq_peek_valid_ref());
             bind(
                 &mut d.ftq_peek_advance,

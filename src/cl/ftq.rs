@@ -573,6 +573,27 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
     }
 
     /// Cursor presentation with tokens, provisional flags, and TCT hints.
+    /// Committed-only confirmed head view (no same-cycle `confirm_ft` bypass; avoids
+    /// `BACV2 <-> FetchCL` §5 combinational cycles when Fetch calls `bac_resteer`).
+    #[callee]
+    pub fn peek_confirmed_head_committed(&self, tid: usize) -> FTQConfirmedHeadView {
+        let confirms = [crate::cl::types::FT_CONFIRM_BUNDLE_EMPTY; 2];
+        pure::confirmed_head_view(
+            &self.entries,
+            &self.nxt_ptr,
+            self.head[tid],
+            LANES,
+            &confirms,
+            0,
+        )
+    }
+
+    /// Tokens removed by `override_ft` or `retry_ft` on the previous commit edge.
+    #[callee]
+    pub fn get_removed_tokens(&self) -> ([FtToken; 8], usize) {
+        (self.last_removed_tokens, self.last_removed_count)
+    }
+
     #[callee]
     pub fn ftq_peek_pair_tokens(&self, tid: usize) -> FTQTokenPresentation {
         let seat = if self.cursor_parked[tid] {
@@ -1173,8 +1194,28 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
         if let Some((ereq, granted_toks)) = early_req {
             let t = ereq.tid;
             if self.status_valid[t] && !squash_seen[t] && !reset_seen[t] && !cut_seen[t] {
-                if let Some(idx) = self.free_head {
-                    self.free_head = self.nxt_ptr[idx];
+                // Unlink the exact slot promised by `early_insert_pair` (Step 1b/2 may have
+                // pushed freed slots onto `free_head` ahead of it).
+                let promised = granted_toks[0].slot as usize;
+                let mut found_idx: Option<usize> = None;
+                let mut fprev: Option<usize> = None;
+                let mut fcurr = self.free_head;
+                let mut fstep = 0usize;
+                while fstep < ENTRIES {
+                    let Some(fi) = fcurr else { break };
+                    if fi == promised {
+                        match fprev {
+                            Some(p) => self.nxt_ptr[p] = self.nxt_ptr[fi],
+                            None => self.free_head = self.nxt_ptr[fi],
+                        }
+                        found_idx = Some(fi);
+                        break;
+                    }
+                    fprev = Some(fi);
+                    fcurr = self.nxt_ptr[fi];
+                    fstep = fstep.wrapping_add(1);
+                }
+                if let Some(idx) = found_idx {
                     self.free_count -= 1;
                     self.nxt_ptr[idx] = None;
                     let gen = granted_toks[0].gen;

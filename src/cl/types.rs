@@ -1267,6 +1267,8 @@ pub struct SlotPrediction {
     pub sat: bool,
     pub base_pred: u8,
     pub base_index: u16,
+    pub sc_participated: bool,
+    pub sc_low_margin: bool,
 }
 
 pub const SLOT_PRED_EMPTY: SlotPrediction = SlotPrediction {
@@ -1276,6 +1278,8 @@ pub const SLOT_PRED_EMPTY: SlotPrediction = SlotPrediction {
     sat: false,
     base_pred: 0,
     base_index: 0,
+    sc_participated: false,
+    sc_low_margin: false,
 };
 
 /// Compact TAGE terminal map including 400-bit raw path history (§1.6.2a §§3,7).
@@ -1289,6 +1293,8 @@ pub struct TageCheckpoint {
     pub sat: bool,
     pub base_pred: u8,
     pub base_index: u16,
+    pub sc_participated: bool,
+    pub sc_low_margin: bool,
     pub valid: bool,
 }
 
@@ -1301,6 +1307,8 @@ pub const TAGE_CKPT_EMPTY: TageCheckpoint = TageCheckpoint {
     sat: false,
     base_pred: 0,
     base_index: 0,
+    sc_participated: false,
+    sc_low_margin: false,
     valid: false,
 };
 

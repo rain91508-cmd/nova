@@ -318,6 +318,8 @@ pub mod pure {
             sat: false,
             base_pred: 0,
             base_index: 0,
+            sc_participated: false,
+            sc_low_margin: false,
             valid: true,
         }
     }
@@ -332,6 +334,8 @@ pub mod pure {
             sat: slot.sat,
             base_pred: slot.base_pred,
             base_index: slot.base_index,
+            sc_participated: slot.sc_participated,
+            sc_low_margin: slot.sc_low_margin,
             valid: ckpt.valid,
         }
     }
@@ -390,6 +394,8 @@ pub mod pure {
             sat,
             base_pred,
             base_index: reads.base_index as u16,
+            sc_participated: false,
+            sc_low_margin: false,
         }
     }
 
