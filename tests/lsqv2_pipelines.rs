@@ -4,9 +4,10 @@
 //!   queueing and tracking tests live in `tests/mmu_b63.rs`.
 //! - `LoadUnitCL`: shared coalescing kernel (line-membership + bank-conflict split + ordered
 //!   reverse enumeration + misaligned fault), scalar s0->s3 pipeline (translate, PA req,
-//!   forward hit vs D-Cache hit, RAR `flushAfter` + `include_anchor`, LR `set_reservation`,
+//!   forward hit vs D-Cache hit, RAR `flushAfter` (exclusive boundary, no anchor
+//!   qualifier carriage), LR `set_reservation`,
 //!   AMO `amo_old_value`, NC/MMIO AMO access fault, device-load async fault).
-//! - `StoreUnitCL`: cross-line scalar 2-cycle high-first/low-second STA, vector zero-participation
+//! - `StoreUnitCL`: cross-line scalar 2-cycle low-first/high-second STA (StoreUnit §3.6 #2), vector zero-participation
 //!   `set_executed`, LL/SC reservation age guard + E1 `snoop_inv` clear + 3-term cacheable SC
 //!   verdict, AMO RMW compute (`ADD`, `MIN`, `MAXU`, 32-bit & 64-bit).
 
@@ -271,7 +272,6 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
                 RarResp {
                     valid: true,
                     violation: true,
-                    include_anchor: false,
                     ..RAR_RESP_EMPTY
                 },
             ))
@@ -301,7 +301,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
 
     assert!(o0.completed && o0.scalar_data == 0x1234_5678);
     assert!(o0.fire_set_reservation && o0.rsv_paddr == 0x8000_1000);
-    assert!(o0.rar_violation && !o0.rar_include_anchor);
+    assert!(o0.rar_violation);
 
     assert!(o1.completed && o1.scalar_data == 0xDEAD_BEEF);
 
@@ -422,8 +422,9 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
         }),
     ]);
 
-    // Cycle 1: Cycle 0 commits -> high line @ 0x1040 enters sta_s0[0]; zero_part_fired=true; amo_res=123;
-    // younger LR at 0x8000_2000 (rob=8) wins over late older LR at 0x8000_3000 (rob=5). Deliver DTLB translate for high line (hint=1 -> PA 0x8000_1040).
+    // Cycle 1: Cycle 0 commits -> low line @ 0x103E enters sta_s0[0] (low first, §3.6 #2);
+    // zero_part_fired=true; amo_res=123; younger LR at 0x8000_2000 (rob=8) wins over late older
+    // LR at 0x8000_3000 (rob=5). Deliver DTLB translate for low line (hint=1 -> PA 0x8000_103E).
     sim.tick_parts(&mut [
         (id_ts, &mut || tlb_sent.call((0, 1))),
         (id_tr, &mut || {
@@ -431,7 +432,7 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
                 tag: 1,
                 is_sq: true,
                 tlb_hint: 1,
-                paddr: 0x8000_1040,
+                paddr: 0x8000_103E,
                 memory_type: MEM_TYPE_CACHEABLE,
                 l1_hit: false,
                 l1_data: 0,
@@ -443,11 +444,11 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
     assert!(su.borrow().amo_res_valid && su.borrow().amo_res_value == 123);
 
     let mut sc_ok = ScPollResp::default();
-    let mut hi_s1 = StaPassLatch {
+    let mut lo_s1 = StaPassLatch {
         valid: false,
         ..su.borrow().read_sta_s1(0)
     };
-    // Cycle 2: high line is in sta_s1[0], low line @ 0x103E is in sta_s0[0]; deliver DTLB translate for low line (hint=2 -> PA 0x8000_103E).
+    // Cycle 2: low line is in sta_s1[0], high line @ 0x1040 is in sta_s0[0]; deliver DTLB translate for high line (hint=2 -> PA 0x8000_1040).
     sim.tick_parts(&mut [
         (id_ev, &mut || {
             sc_ok = sc_eval.call(ScPollReq {
@@ -457,7 +458,7 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
                 rob_idx: 9,
             });
         }),
-        (id_s1, &mut || hi_s1 = s1_r.call(0)),
+        (id_s1, &mut || lo_s1 = s1_r.call(0)),
         (id_sn, &mut || snoop.call(0x8000_2000)),
         (id_ts, &mut || tlb_sent.call((0, 2))),
         (id_tr, &mut || {
@@ -465,7 +466,7 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
                 tag: 1,
                 is_sq: true,
                 tlb_hint: 2,
-                paddr: 0x8000_103E,
+                paddr: 0x8000_1040,
                 memory_type: MEM_TYPE_CACHEABLE,
                 l1_hit: false,
                 l1_data: 0,
@@ -475,18 +476,18 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
     ]);
     assert!(sc_ok.is_cacheable && sc_ok.sc_outcome == SC_STATE_SUCCEEDED && sc_ok.rd_val == 0);
     assert!(
-        hi_s1.valid
-            && hi_s1.vaddr == 0x1040
-            && hi_s1.line_paddr == 0x8000_1040
-            && hi_s1.is_release_call
-            && !hi_s1.is_last_cflow
+        lo_s1.valid
+            && lo_s1.vaddr == 0x103E
+            && lo_s1.line_paddr == 0x8000_103E
+            && lo_s1.is_release_call
+            && !lo_s1.is_last_cflow
     );
 
-    // Cycle 3: sta_s1[0] has LOW line @ 0x103E (translated PA 0x8000_103E, is_last_cflow=true), and reservation is cleared -> SC fails!
-    let mut lo_s1 = hi_s1;
+    // Cycle 3: sta_s1[0] has HIGH line @ 0x1040 (translated PA 0x8000_1040, is_last_cflow=true), and reservation is cleared -> SC fails!
+    let mut hi_s1 = lo_s1;
     let mut sc_fail = ScPollResp::default();
     sim.tick_parts(&mut [
-        (id_s1, &mut || lo_s1 = s1_r.call(0)),
+        (id_s1, &mut || hi_s1 = s1_r.call(0)),
         (id_ev, &mut || {
             sc_fail = sc_eval.call(ScPollReq {
                 tid: 0,
@@ -497,11 +498,11 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
         }),
     ]);
     assert!(
-        lo_s1.valid
-            && lo_s1.vaddr == 0x103E
-            && lo_s1.line_paddr == 0x8000_103E
-            && !lo_s1.is_release_call
-            && lo_s1.is_last_cflow
+        hi_s1.valid
+            && hi_s1.vaddr == 0x1040
+            && hi_s1.line_paddr == 0x8000_1040
+            && !hi_s1.is_release_call
+            && hi_s1.is_last_cflow
     );
     assert!(sc_fail.sc_outcome == SC_STATE_FAILED && sc_fail.rd_val == 1);
 }

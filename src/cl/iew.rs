@@ -27,7 +27,12 @@ use crate::cl::dispatch::DispatchCL;
 use crate::cl::fu_pool::FUPoolCL;
 use crate::cl::tlbi_controller::TidSinkCL;
 use crate::cl::iq::{self, BranchCluster, FloatCluster, IntCluster, MemCluster, VectorCluster, IQCL};
+use crate::cl::lsq_v2::config::{
+    PARITY_MERGE_BUFFER_SIZE, PARITY_ORB_SIZE, PARITY_PSQ_SIZE, PARITY_VLQ_SIZE, PARITY_VSQ_SIZE,
+};
 use crate::cl::lsq_v2::core_adapter::{LsqV2Core, LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
+use crate::cl::lsq_v2::merge_buffer::MergeBufferCL;
+use crate::cl::lsq_v2::psq::PhysicalStoreQueueCL;
 use crate::cl::params::{
     CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM, CLUSTER_VECTOR, MAX_DEST_REGS,
     ISSUE_WIDTH_BRANCH, MAX_THREADS, MAX_WIDTH, NUM_CLUSTERS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS,
@@ -449,7 +454,9 @@ impl IEWAdapterCL {
     #[callee]
     pub fn store_complete_notify_sink(&mut self, _seq: u64) {}
 
-    #[callee]
+    /// DEV-S5c STD lane ready: queue room for the held STD
+    /// valid (pending batch + registered queue below capacity).
+    #[callee(rdy = self.pending_std_data.len() + self.state_std_data_len < 4)]
     pub fn ro_execute_store_data(&mut self, msg: (usize, u64, usize)) {
         self.pending_std_data.push(msg);
     }
@@ -698,8 +705,19 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut d.iq_free_count[CLUSTER_MEM], &mem_iq, MemCluster::<NT>::free_count_dispatch_ref());
             bind(&mut d.lsq_insert_load, &lsq, LsqT::<NT>::insert_load_ref());
             bind(&mut d.lsq_insert_store, &lsq, LsqT::<NT>::insert_store_ref());
-            bind(&mut d.lsq_mb_free, &lsq, LsqT::<NT>::mb_free_entries_ref());
-            bind(&mut d.lsq_psq_free, &lsq, LsqT::<NT>::psq_free_credits_ref());
+            // DEV-S6: dispatch free counts are combinational
+            // leaf reads in the dispatch cycle; no adapter
+            // sampled shadow or resync bubble.
+            bind(
+                &mut d.lsq_mb_free,
+                &lsq_v2.sub.merge_buffer,
+                MergeBufferCL::<PARITY_MERGE_BUFFER_SIZE, PARITY_VLQ_SIZE, NT>::mb_free_count_ref(),
+            );
+            bind(
+                &mut d.lsq_psq_free,
+                &lsq_v2.sub.psq,
+                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::free_credits_read_ext_ref(),
+            );
             bind(&mut d.sb_set_producer, &scoreboard, Scoreboard::set_producer_ref());
             bind(&mut d.sb_get_producer, &scoreboard, Scoreboard::get_producer_ref());
             bind(&mut d.iq_set_dependency, &adapter, IEWAdapterCL::iq_set_dependency_ref());
@@ -711,7 +729,14 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
         bind(&mut float_iq.borrow_mut().iq_issue, &ro_float, ReadOperandFloatCL::from_iq_ref());
         bind(&mut branch_iq.borrow_mut().iq_issue, &ro_branch, ReadOperandBranchCL::from_iq_ref());
         bind(&mut vector_iq.borrow_mut().iq_issue, &ro_vector, ReadOperandVectorCL::from_iq_ref());
-        bind(&mut mem_iq.borrow_mut().iq_issue, &ro_mem, ReadOperandMemCL::from_iq_ref());
+        // DEV-S5b: MemIQ issue lane L binds ReadOperandMem lane L.
+        for lane in 0..crate::cl::mem_iq::MEM_LANES {
+            bind(
+                &mut mem_iq.borrow_mut().iq_issue[lane],
+                &ro_mem,
+                ReadOperandMemCL::from_iq_ref(lane),
+            );
+        }
         bind(&mut iq.borrow_mut().bc_contribution, &bridge, BridgeT::<NT>::iq_bc_in_ref());
 
         // 3. ReadOperand[0..4] -> PRF, WriteBack, CSR, FUPool, Adapter.
@@ -765,16 +790,41 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
         }
         {
             let mut r = ro_mem.borrow_mut();
-            bind(&mut r.rf_read, &prf, PrfT::read_reg_ref(4));
-            bind(&mut r.bypass_query, &write_back, WbT::<NT>::bypass_query_ref(4));
+            // DEV-S5b: per-lane RF read port + bypass query caller
+            // (family ports 4..4+MEM_LANES; other clusters use 0..4).
+            for lane in 0..crate::cl::mem_iq::MEM_LANES {
+                bind(&mut r.rf_read[lane], &prf, PrfT::read_reg_ref(4 + lane));
+                bind(
+                    &mut r.bypass_query[lane],
+                    &write_back,
+                    WbT::<NT>::bypass_query_ref(4 + lane),
+                );
+            }
             bind(&mut r.fflags_read, &csr_file, CsrT::<NT>::fflags_read_ref(4));
             bind(&mut r.csr_read, &csr_file, CsrT::<NT>::read_ref(4));
             bind(&mut r.read_triggers, &csr_file, CsrT::<NT>::read_triggers_ref(4));
-            bind(&mut r.fu_operand, &fu_pool, FUPoolCL::fu_operand_ref(CLUSTER_MEM));
+            // DEV-S5c per-lane FU operand valid/ready; STD lane
+            // binds the same family port but never fires (STD
+            // routes to the adapter queue below).
+            for lane in 0..crate::cl::mem_iq::MEM_LANES {
+                bind(
+                    &mut r.fu_operand[lane],
+                    &fu_pool,
+                    FUPoolCL::fu_operand_lane_ref(lane),
+                );
+            }
             bind(&mut r.ro_inst_issued, &write_back, WbT::<NT>::ro_inst_issued_ref(4));
             bind(&mut r.direct_complete, &write_back, WbT::<NT>::direct_complete_ref(4));
             bind(&mut r.completion_done, &adapter, IEWAdapterCL::real_complete_in_ref(4));
             bind(&mut r.execute_store_data, &adapter, IEWAdapterCL::ro_execute_store_data_ref());
+            // DEV-S5c registered lane-ready driver + LSQ skid
+            // occupancy query.
+            bind(
+                &mut r.set_lane_ready,
+                &mem_iq,
+                MemCluster::<NT>::set_lane_ready_ref(),
+            );
+            bind(&mut r.lsq_lane_ready, &lsq, LsqT::<NT>::lane_skid_ready_ref());
         }
 
         // 4. FUPool -> WriteBack, LSQ, IQCL(0), Adapter, Scoreboard.

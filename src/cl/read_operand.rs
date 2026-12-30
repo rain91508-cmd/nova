@@ -14,9 +14,24 @@
 //!   `REG_CLASS_FFLAGS`) or `rf_read` (ADR 0033 §10, D9).
 //! - `ReadOperandCL<CLUSTER>` serves Int, Float, Branch, and Vector clusters;
 //!   `ReadOperandMemCL` adds the `execute_store_data` caller port for STD
-//!   routing to the LSQ and the V-3b/V-5e vec-LSU 8-lane operand pack.
+//!   routing to the LSQ and the V-3b/V-5e vec-LSU 10-lane operand pack.
+//! - DEV-S5b: `ReadOperandMemCL` is multi-lane, one pending slot per
+//!   MemIQ operand-read port lane (`MEM_LANES`: 3 scalar load, 2 scalar
+//!   STA, vector load, vector store, scalar STD data), each lane with
+//!   its own RF read port and bypass query caller; CSR/trigger reads
+//!   are broadcast state reads shared by the lanes. Squash applies per
+//!   lane slot; `ro_inst_issued` / `direct_complete` /
+//!   `completion_done` accounting fires per lane.
+//! - DEV-S5c: per-lane valid/ready. A lane slot whose downstream
+//!   (FUPool mem lane / STD queue) is not ready holds its valid
+//!   with no side-effect accounting; squash kills the held valid
+//!   and releases the lane. Lane skid occupancy (this slot plus
+//!   the LSQ adapter unsent-pending query) drives MemIQ's
+//!   registered `set_lane_ready` flop (H4: no combinational ready
+//!   chain into age select).
 
 use crate::cl::csr_file::MISCREG_PRV_KEY;
+use crate::cl::mem_iq::MEM_LANES;
 use crate::cl::params::{
     CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_VECTOR, MAX_DEST_REGS, MAX_SRC_REGS,
 };
@@ -362,7 +377,10 @@ pub mod pure {
         (false, roles)
     }
 
-    /// Pack vec-LSU sources into 8 dialect lanes (V-3b / V-5b / V-5e).
+    /// Pack vec-LSU sources into 10 dialect lanes (V-3b / V-5b / V-5e):
+    /// [base, stride, idx lo/hi or data lo/hi, old_vd lo/hi or idx
+    /// lo/hi, v0 mask lo/hi]; `num_operands` is 10, matching the
+    /// FUPool vec load/store mask read at lanes 8..9.
     pub fn pack_vec_lsu(
         is_store: bool,
         roles: [u8; MAX_SRC_REGS],
@@ -693,35 +711,47 @@ impl<const CLUSTER: usize> ReadOperandCL<CLUSTER> {
     }
 }
 
-/// Memory cluster ReadOperand: adds `execute_store_data` for STD routing (ADR 0027)
-/// and V-3b/V-5e 8-lane vec-LSU operand packing.
+/// Memory cluster ReadOperand (DEV-S5b multi-lane): one pending
+/// slot per MemIQ operand-read port lane (`MEM_LANES`), each lane
+/// with its own RF read port and bypass query caller (RF read
+/// ports and bypass comparators scale with lanes, H2). Scalar
+/// lanes read GPR rs1/rs2 (load/STA/STD data); vector lanes read
+/// base/stride scalar plus index/data/mask/old_vd VRF through the
+/// existing 10-lane pack. Adds `execute_store_data` for STD
+/// routing (ADR 0027). CSR/trigger reads are broadcast state
+/// reads shared across lanes; squash, issued, direct-complete,
+/// and completion accounting are per lane.
 #[cl_component]
 pub struct ReadOperandMemCL {
-    #[state(default = false)]
-    pub state_fromiq_valid: bool,
-    #[state(default = IQ_ISSUE_REQ_EMPTY)]
-    pub state_fromiq: IQIssueReq,
+    #[state(default = [false; MEM_LANES])]
+    pub state_fromiq_valid: [bool; MEM_LANES],
+    #[state(default = [IQ_ISSUE_REQ_EMPTY; MEM_LANES])]
+    pub state_fromiq: [IQIssueReq; MEM_LANES],
 
     #[pending]
-    pending_fromiq: Pending<IQIssueReq>,
+    pending_fromiq: [Pending<IQIssueReq>; MEM_LANES],
     #[pending(vis = bypass)]
-    pending_fromiq_clear: Pending<()>,
+    pending_fromiq_clear: [Pending<()>; MEM_LANES],
     #[pending(vis = bypass)]
     pending_squash: PendingBatch<ROSquashReq, RO_SQUASH_CAP>,
 
-    // Caller ports wired by IEWCL (or testbench).
+    // Caller ports wired by IEWCL (or testbench). RF read and
+    // bypass query are per lane; the rest are shared broadcast /
+    // batch-accounting ports fired once per lane per cycle.
     #[caller]
-    pub rf_read: Caller<PhysRegId, u128>,
+    pub rf_read: [Caller<PhysRegId, u128>; MEM_LANES],
     #[caller]
-    pub bypass_query: Caller<usize, (bool, u128)>,
+    pub bypass_query: [Caller<usize, (bool, u128)>; MEM_LANES],
     #[caller]
     pub fflags_read: Caller<usize, u8>,
     #[caller]
     pub csr_read: Caller<(usize, u32), u64>,
     #[caller]
     pub read_triggers: Caller<usize, [TriggerData; INST_TRIGGER_SLOTS]>,
+    /// DEV-S5c per-lane FU operand valid/ready (lane = AGU slot;
+    /// STD lane never fires here, it routes to the LSQ below).
     #[caller]
-    pub fu_operand: Caller<FUOperandReq, ()>,
+    pub fu_operand: [Caller<FUOperandReq, ()>; MEM_LANES],
     #[caller]
     pub ro_inst_issued: Caller<usize, ()>,
     #[caller]
@@ -731,6 +761,14 @@ pub struct ReadOperandMemCL {
     /// LSQ `execute_store_data(sq_idx, data, tid)` for STD micro-ops.
     #[caller]
     pub execute_store_data: Caller<(usize, u64, usize), ()>,
+    /// DEV-S5c: MemIQ registered lane-ready presentation
+    /// (level semantics; gates select from the next cycle).
+    #[caller]
+    pub set_lane_ready: Caller<[bool; MEM_LANES], ()>,
+    /// DEV-S5c: LSQ adapter per-lane skid occupancy query
+    /// (unsent exec pending per lane class).
+    #[caller]
+    pub lsq_lane_ready: Caller<(), [bool; MEM_LANES]>,
 }
 
 impl ReadOperandMemCL {
@@ -741,9 +779,11 @@ impl ReadOperandMemCL {
 
 #[cl_impl]
 impl ReadOperandMemCL {
-    #[callee(rdy = !self.pending_fromiq.valid() && (!self.state_fromiq_valid || self.pending_fromiq_clear.valid()))]
-    pub fn from_iq(&mut self, req: IQIssueReq) {
-        self.pending_fromiq.set(req);
+    #[callee(family, rdy = lane < MEM_LANES && !self.pending_fromiq[lane].valid() && (!self.state_fromiq_valid[lane] || self.pending_fromiq_clear[lane].valid()))]
+    pub fn from_iq(&mut self, lane: usize, req: IQIssueReq) {
+        if lane < MEM_LANES {
+            self.pending_fromiq[lane].set(req);
+        }
     }
 
     #[callee(vis = bypass)]
@@ -753,149 +793,213 @@ impl ReadOperandMemCL {
 
     #[once]
     pub fn up_process(&mut self) {
-        if !self.state_fromiq_valid {
-            return;
-        }
-        let req = self.state_fromiq;
-        let mut inst = req.inst;
-        let squashed = req.squashed
-            || pure::matches_squash(inst.tid, inst.alloc_no, self.pending_squash.as_slice());
+        let mut lane = 0;
+        while lane < MEM_LANES {
+            if self.state_fromiq_valid[lane] {
+                let req = self.state_fromiq[lane];
+                let mut inst = req.inst;
+                let squashed = req.squashed
+                    || pure::matches_squash(inst.tid, inst.alloc_no, self.pending_squash.as_slice());
 
-        // 1. Source reads (bypass_query -> fflags_read / rf_read).
-        let num_src = if inst.num_src_regs > MAX_SRC_REGS {
-            MAX_SRC_REGS
-        } else {
-            inst.num_src_regs
-        };
-        let mut operands = [0u128; MAX_SRC_REGS];
-        let mut s_idx = 0;
-        while s_idx < num_src {
-            let src_reg = inst.phys_src_reg[s_idx];
-            let (hit, bdata) = self.bypass_query.call(src_reg.flat_index);
-            if hit {
-                operands[s_idx] = bdata;
-            } else if src_reg.reg_class == REG_CLASS_FFLAGS {
-                operands[s_idx] = self.fflags_read.call(src_reg.flat_index) as u128;
-            } else {
-                operands[s_idx] = self.rf_read.call(src_reg);
-            }
-            s_idx += 1;
-        }
-
-        // 2. CSR / trigger stamps.
-        let tid = inst.tid;
-        inst.priv_mode = self.csr_read.call((tid, MISCREG_PRV_KEY)) as u8;
-        let mstatus_all = self.csr_read.call((tid, 0x300));
-        inst.mstatus_pre = mstatus_all;
-        inst.medeleg_pre = self.csr_read.call((tid, 0x302));
-        inst.mtvec_pre = self.csr_read.call((tid, 0x305));
-        inst.stvec_pre = self.csr_read.call((tid, 0x105));
-        inst.trigger_snapshot = self.read_triggers.call(tid);
-
-        if inst.category == InstCategory::VecLsuUnitStrideLoad
-            || inst.category == InstCategory::VecLsuUnitStrideStore
-        {
-            inst.old_vl = self.csr_read.call((tid, 0xC20));
-            inst.old_vtype = self.csr_read.call((tid, 0xC21));
-        }
-        if inst.is_floating {
-            inst.mstatus_fs = ((mstatus_all >> 13) & 0x3) as u8;
-        }
-
-        // 3. Build WBInfo and notify WriteBack.
-        let wbinfo = pure::build_wbinfo(&inst);
-        self.ro_inst_issued.call(tid);
-
-        // 4. Direct-complete short-circuit.
-        if req.fu_idx == NO_NEED_FU || inst.fault != 0 || !inst.predicate {
-            let bundle = pure::build_direct_complete_bundle(&inst, req.rob_idx, wbinfo, req.sre_id);
-            self.direct_complete.call(bundle);
-            self.completion_done
-                .call((wbinfo.cluster_id, wbinfo.iq_local_id));
-            self.pending_fromiq_clear.set(());
-            return;
-        }
-
-        // 5. V-3b / V-5e vec-LSU 8-lane operand pack.
-        let is_vec_lsu = inst.category == InstCategory::VecLsuUnitStrideLoad
-            || inst.category == InstCategory::VecLsuUnitStrideStore;
-        let (packed_lanes, num_lanes) = if is_vec_lsu {
-            let (ok, roles) = pure::vec_lsu_layout(&inst);
-            assert!(
-                ok,
-                "ReadOperandMemCL pack: vec-LSU source shape outside served census"
-            );
-            let is_store = inst.category == InstCategory::VecLsuUnitStrideStore;
-            let old_vd = if !is_store {
-                assert!(
-                    inst.phys_old_dest_reg.reg_class == REG_CLASS_VEC,
-                    "ReadOperandMemCL pack: vec-LSU load without stamped phys_old_dest_reg"
-                );
-                let (ohit, odata) = self.bypass_query.call(inst.phys_old_dest_reg.flat_index);
-                if ohit {
-                    odata
+                // DEV-S5c valid/ready hold, decided before any
+                // side-effect accounting: direct-complete lanes
+                // always fire; STD waits the STD queue; other
+                // lanes wait their FUPool mem lane. A held valid
+                // keeps the slot and retries next cycle; squash
+                // kills the held valid and releases the lane
+                // (issued + completion accounting, except
+                // dealloc-at-issue STA/STD).
+                let direct = req.fu_idx == NO_NEED_FU || inst.fault != 0 || !inst.predicate;
+                let downstream_ready = if direct || squashed {
+                    true
+                } else if req.uop_type == MemUopType::Std {
+                    self.execute_store_data.rdy()
                 } else {
-                    self.rf_read.call(inst.phys_old_dest_reg)
-                }
-            } else {
-                0
-            };
-            let v0 = if inst.phys_mask_reg.reg_class == REG_CLASS_VEC {
-                let (mhit, mdata) = self.bypass_query.call(inst.phys_mask_reg.flat_index);
-                if mhit {
-                    mdata
-                } else {
-                    self.rf_read.call(inst.phys_mask_reg)
-                }
-            } else {
-                0
-            };
-            pure::pack_vec_lsu(is_store, roles, operands, num_src, old_vd, v0)
-        } else {
-            pure::copy_unpacked(operands, num_src)
-        };
-
-        // 6. Routing override: STD -> LSQ execute_store_data; STA/LDA/NONE -> fu_operand.
-        if req.uop_type == MemUopType::Std {
-            if !squashed {
-                let sq_idx = match req.sq_idx {
-                    Some(idx) => idx,
-                    None => 0,
+                    self.fu_operand[lane].rdy()
                 };
-                let data: u64 = if is_vec_lsu {
-                    // V-3b shape (ii): operative low lane of VS3 at packed_lanes[4].
-                    packed_lanes[4] as u64
-                } else if num_lanes > 0 {
-                    packed_lanes[num_lanes - 1] as u64
+                if !downstream_ready {
+                    lane += 1;
+                    continue;
+                }
+                if squashed && !direct && req.uop_type != MemUopType::Std
+                    && !self.fu_operand[lane].rdy()
+                {
+                    // Squash kill of a held valid whose lane is
+                    // still blocked downstream: no FU handoff.
+                    let wbinfo = pure::build_wbinfo(&inst);
+                    self.ro_inst_issued.call(inst.tid);
+                    if req.uop_type != MemUopType::Sta {
+                        self.completion_done
+                            .call((wbinfo.cluster_id, wbinfo.iq_local_id));
+                    }
+                    self.pending_fromiq_clear[lane].set(());
+                    lane += 1;
+                    continue;
+                }
+
+                // 1. Source reads on this lane RF read port / bypass
+                //    comparators (bypass_query -> fflags_read / rf_read).
+                let num_src = if inst.num_src_regs > MAX_SRC_REGS {
+                    MAX_SRC_REGS
                 } else {
-                    0
-                };
-                self.execute_store_data.call((sq_idx, data, tid));
+                        inst.num_src_regs
+                    };
+                    let mut operands = [0u128; MAX_SRC_REGS];
+                    let mut s_idx = 0;
+                    while s_idx < num_src {
+                        let src_reg = inst.phys_src_reg[s_idx];
+                        let (hit, bdata) = self.bypass_query[lane].call(src_reg.flat_index);
+                        if hit {
+                            operands[s_idx] = bdata;
+                        } else if src_reg.reg_class == REG_CLASS_FFLAGS {
+                            operands[s_idx] = self.fflags_read.call(src_reg.flat_index) as u128;
+                        } else {
+                            operands[s_idx] = self.rf_read[lane].call(src_reg);
+                        }
+                        s_idx += 1;
+                    }
+
+                    // 2. CSR / trigger stamps (broadcast state reads).
+                    let tid = inst.tid;
+                    inst.priv_mode = self.csr_read.call((tid, MISCREG_PRV_KEY)) as u8;
+                    let mstatus_all = self.csr_read.call((tid, 0x300));
+                    inst.mstatus_pre = mstatus_all;
+                    inst.medeleg_pre = self.csr_read.call((tid, 0x302));
+                    inst.mtvec_pre = self.csr_read.call((tid, 0x305));
+                    inst.stvec_pre = self.csr_read.call((tid, 0x105));
+                    inst.trigger_snapshot = self.read_triggers.call(tid);
+
+                    if inst.category == InstCategory::VecLsuUnitStrideLoad
+                        || inst.category == InstCategory::VecLsuUnitStrideStore
+                    {
+                        inst.old_vl = self.csr_read.call((tid, 0xC20));
+                        inst.old_vtype = self.csr_read.call((tid, 0xC21));
+                    }
+                    if inst.is_floating {
+                        inst.mstatus_fs = ((mstatus_all >> 13) & 0x3) as u8;
+                    }
+
+                    // 3. Build WBInfo and notify WriteBack (per lane).
+                    let wbinfo = pure::build_wbinfo(&inst);
+                    self.ro_inst_issued.call(tid);
+
+                    // 4. Direct-complete short-circuit (per lane accounting).
+                    if req.fu_idx == NO_NEED_FU || inst.fault != 0 || !inst.predicate {
+                        let bundle = pure::build_direct_complete_bundle(&inst, req.rob_idx, wbinfo, req.sre_id);
+                        self.direct_complete.call(bundle);
+                        self.completion_done
+                            .call((wbinfo.cluster_id, wbinfo.iq_local_id));
+                        self.pending_fromiq_clear[lane].set(());
+                    } else {
+
+                    // 5. V-3b / V-5e vec-LSU 10-lane operand pack (vector
+                    //    lanes; scalar lanes copy unpacked rs1/rs2).
+                    let is_vec_lsu = inst.category == InstCategory::VecLsuUnitStrideLoad
+                        || inst.category == InstCategory::VecLsuUnitStrideStore;
+                    let (packed_lanes, num_lanes) = if is_vec_lsu {
+                        let (ok, roles) = pure::vec_lsu_layout(&inst);
+                        assert!(
+                            ok,
+                            "ReadOperandMemCL pack: vec-LSU source shape outside served census"
+                        );
+                        let is_store = inst.category == InstCategory::VecLsuUnitStrideStore;
+                        let old_vd = if !is_store {
+                            assert!(
+                                inst.phys_old_dest_reg.reg_class == REG_CLASS_VEC,
+                                "ReadOperandMemCL pack: vec-LSU load without stamped phys_old_dest_reg"
+                            );
+                            let (ohit, odata) = self.bypass_query[lane].call(inst.phys_old_dest_reg.flat_index);
+                            if ohit {
+                                odata
+                            } else {
+                                self.rf_read[lane].call(inst.phys_old_dest_reg)
+                            }
+                        } else {
+                            0
+                        };
+                        let v0 = if inst.phys_mask_reg.reg_class == REG_CLASS_VEC {
+                            let (mhit, mdata) = self.bypass_query[lane].call(inst.phys_mask_reg.flat_index);
+                            if mhit {
+                                mdata
+                            } else {
+                                self.rf_read[lane].call(inst.phys_mask_reg)
+                            }
+                        } else {
+                            0
+                        };
+                        pure::pack_vec_lsu(is_store, roles, operands, num_src, old_vd, v0)
+                    } else {
+                        pure::copy_unpacked(operands, num_src)
+                    };
+
+                    // 6. Routing override: STD -> LSQ execute_store_data; STA/LDA/NONE -> fu_operand.
+                    if req.uop_type == MemUopType::Std {
+                        if !squashed {
+                            let sq_idx = match req.sq_idx {
+                                Some(idx) => idx,
+                                None => 0,
+                            };
+                            let data: u64 = if is_vec_lsu {
+                                // V-3b shape (ii): operative low lane of VS3 at packed_lanes[4].
+                                packed_lanes[4] as u64
+                            } else if num_lanes > 0 {
+                                packed_lanes[num_lanes - 1] as u64
+                            } else {
+                                0
+                            };
+                            self.execute_store_data.call((sq_idx, data, tid));
+                        }
+                    } else {
+                        self.fu_operand[lane].call(FUOperandReq {
+                            valid: true,
+                            inst,
+                            operands_data: packed_lanes,
+                            num_operands: num_lanes,
+                            seqnum: inst.seqnum,
+                            dest_count: inst.num_dest_regs,
+                            fu_idx: req.fu_idx,
+                            squashed,
+                            uop_type: req.uop_type,
+                            lq_idx: req.lq_idx,
+                            sq_idx: req.sq_idx,
+                            mb_index: req.mb_index,
+                            fs_idx: req.fs_idx,
+                            rob_idx: req.rob_idx,
+                            rob_gen: inst.rob_gen,
+                            alloc_no: req.alloc_no,
+                            sre_id: req.sre_id,
+                            wbinfo,
+                        });
+                    }
+
+                    self.pending_fromiq_clear[lane].set(());
+                }
             }
-        } else {
-            self.fu_operand.call(FUOperandReq {
-                valid: true,
-                inst,
-                operands_data: packed_lanes,
-                num_operands: num_lanes,
-                seqnum: inst.seqnum,
-                dest_count: inst.num_dest_regs,
-                fu_idx: req.fu_idx,
-                squashed,
-                uop_type: req.uop_type,
-                lq_idx: req.lq_idx,
-                sq_idx: req.sq_idx,
-                mb_index: req.mb_index,
-                fs_idx: req.fs_idx,
-                rob_idx: req.rob_idx,
-                rob_gen: inst.rob_gen,
-                alloc_no: req.alloc_no,
-                sre_id: req.sre_id,
-                wbinfo,
-            });
+            lane += 1;
         }
 
-        self.pending_fromiq_clear.set(());
+        // DEV-S5c lane-ready presentation to MemIQ's registered
+        // flop: a lane is ready when this skid slot is empty or
+        // clearing this cycle, and the LSQ adapter holds no
+        // unsent exec pending for the lane class. Downstream
+        // skids propagate holds back to this slot, so slot +
+        // adapter occupancy is the per-lane skid occupancy.
+        if self.set_lane_ready.rdy() {
+            let lsq_ready = if self.lsq_lane_ready.rdy() {
+                self.lsq_lane_ready.call(())
+            } else {
+                [true; MEM_LANES]
+            };
+            let mut ready = [true; MEM_LANES];
+            let mut l = 0;
+            while l < MEM_LANES {
+                ready[l] = lsq_ready[l]
+                    && (!self.state_fromiq_valid[l]
+                        || self.pending_fromiq_clear[l].valid());
+                l += 1;
+            }
+            self.set_lane_ready.call(ready);
+        }
     }
 
     #[commit]
@@ -910,24 +1014,30 @@ impl ReadOperandMemCL {
             sq_len += 1;
         }
 
-        if self.pending_fromiq_clear.try_consume().is_some() {
-            self.state_fromiq_valid = false;
-            self.state_fromiq = IQ_ISSUE_REQ_EMPTY;
-        }
-        if let Some(mut req) = self.pending_fromiq.try_consume() {
-            if pure::matches_squash(req.inst.tid, req.inst.alloc_no, &sq_buf[..sq_len]) {
-                req.squashed = true;
+        // Per-lane slot commit: squash marks only the lane slots
+        // whose (tid, alloc_no) the boundary covers.
+        let mut lane = 0;
+        while lane < MEM_LANES {
+            if self.pending_fromiq_clear[lane].try_consume().is_some() {
+                self.state_fromiq_valid[lane] = false;
+                self.state_fromiq[lane] = IQ_ISSUE_REQ_EMPTY;
             }
-            self.state_fromiq = req;
-            self.state_fromiq_valid = true;
-        } else if self.state_fromiq_valid
-            && pure::matches_squash(
-                self.state_fromiq.inst.tid,
-                self.state_fromiq.inst.alloc_no,
-                &sq_buf[..sq_len],
-            )
-        {
-            self.state_fromiq.squashed = true;
+            if let Some(mut req) = self.pending_fromiq[lane].try_consume() {
+                if pure::matches_squash(req.inst.tid, req.inst.alloc_no, &sq_buf[..sq_len]) {
+                    req.squashed = true;
+                }
+                self.state_fromiq[lane] = req;
+                self.state_fromiq_valid[lane] = true;
+            } else if self.state_fromiq_valid[lane]
+                && pure::matches_squash(
+                    self.state_fromiq[lane].inst.tid,
+                    self.state_fromiq[lane].inst.alloc_no,
+                    &sq_buf[..sq_len],
+                )
+            {
+                self.state_fromiq[lane].squashed = true;
+            }
+            lane += 1;
         }
     }
 }

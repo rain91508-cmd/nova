@@ -21,6 +21,40 @@ pub const MEM_MAX_PENDING_INC_SRC: usize = MAX_WIDTH * (MAX_SRC_REGS + 2);
 pub const MEM_MAX_PENDING_COMPLETIONS: usize = IQ_SIZE_MEM;
 pub const MEM_MAX_PENDING_WAKEUPS: usize = MAX_WIDTH * 2;
 
+/// DEV-S5b operand-read port lanes (adjudication H2/H4, plan
+/// DEV-S5). Scalar classes expand to their LSU port lanes: scalar
+/// load lanes match `LOAD_PORTS` (3), scalar STA lanes match
+/// `STORE_ADDR_PORTS` (2), one vector load lane and one vector
+/// store lane match the vector entry, and one scalar STD data
+/// lane (ADR 0027 split; STD routing is independent of STA and
+/// bypasses FUPool, so it has no AGU slot). `fu_idx` on
+/// `IQIssueReq` carries the lane index; FU-bound lanes 0..7 map
+/// 1:1 onto the `NUM_FUS_MEM` (7) FUPool mem AGU slots, and the
+/// STD lane index 7 never reaches FUPool (ReadOperandMem routes
+/// STD to `execute_store_data`). DEV-S5c drives the registered
+/// lane ready from per-lane skid occupancy; until then no
+/// production driver exists and reset all-ready plus the
+/// per-lane caller ready bound issue.
+pub const MEM_LANE_SCALAR_LOAD: usize = 0;
+pub const MEM_LANE_SCALAR_LOAD_1: usize = 1;
+pub const MEM_LANE_SCALAR_LOAD_2: usize = 2;
+pub const MEM_LANE_SCALAR_STA: usize = 3;
+pub const MEM_LANE_SCALAR_STA_1: usize = 4;
+pub const MEM_LANE_VECTOR_LOAD: usize = 5;
+pub const MEM_LANE_VECTOR_STORE: usize = 6;
+pub const MEM_LANE_SCALAR_STD: usize = 7;
+pub const MEM_LANES: usize = 8;
+
+/// Pipeline classes (DEV-S5a H2 census). Each class owns a
+/// contiguous lane range above: load 0..3, STA 3..5, vector
+/// load 5, vector store 6, STD 7.
+pub const MEM_CLASS_SCALAR_LOAD: usize = 0;
+pub const MEM_CLASS_SCALAR_STA: usize = 1;
+pub const MEM_CLASS_VECTOR_LOAD: usize = 2;
+pub const MEM_CLASS_VECTOR_STORE: usize = 3;
+pub const MEM_CLASS_SCALAR_STD: usize = 4;
+pub const MEM_CLASSES: usize = 5;
+
 #[derive(Clone, Copy, Debug, ClTrace)]
 pub struct MemIQEntry {
     pub valid: bool,
@@ -113,11 +147,50 @@ struct MemIssueOp {
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{MemIQEntry, MEM_GLOBAL_IQ_SLOTS};
+    use super::{
+        MemIQEntry, MEM_CLASS_SCALAR_LOAD, MEM_CLASS_SCALAR_STA, MEM_CLASS_SCALAR_STD,
+        MEM_CLASS_VECTOR_LOAD, MEM_CLASS_VECTOR_STORE, MEM_GLOBAL_IQ_SLOTS,
+        MEM_LANE_SCALAR_LOAD_2, MEM_LANE_SCALAR_STA_1, MEM_LANE_VECTOR_LOAD,
+        MEM_LANE_VECTOR_STORE,
+    };
     use crate::cl::params::MAX_SRC_REGS;
     use crate::cl::types::{
-        IQDispatchReq, MemUopType, SreShadowEntry, SreThreadShadow, NUM_SRES, SRE_SQUASHING,
+        IQDispatchReq, InstCategory, MemUopType, SreShadowEntry, SreThreadShadow, NUM_SRES,
+        SRE_SQUASHING,
     };
+
+    /// Pipeline class of an entry (DEV-S5a H2 census, DEV-S5b
+    /// port lanes). Vector category wins over uop type (a vector
+    /// store is a single STA-form entry on the vector store
+    /// lane); scalar AMO/SC/LDA/None ride the scalar load class.
+    pub fn mem_class(category: InstCategory, uop_type: MemUopType) -> usize {
+        if category == InstCategory::VecLsuUnitStrideLoad {
+            MEM_CLASS_VECTOR_LOAD
+        } else if category == InstCategory::VecLsuUnitStrideStore {
+            MEM_CLASS_VECTOR_STORE
+        } else if uop_type == MemUopType::Sta {
+            MEM_CLASS_SCALAR_STA
+        } else if uop_type == MemUopType::Std {
+            MEM_CLASS_SCALAR_STD
+        } else {
+            MEM_CLASS_SCALAR_LOAD
+        }
+    }
+
+    /// Pipeline class owning operand-read lane `lane` (DEV-S5b).
+    pub fn lane_class(lane: usize) -> usize {
+        if lane <= MEM_LANE_SCALAR_LOAD_2 {
+            MEM_CLASS_SCALAR_LOAD
+        } else if lane <= MEM_LANE_SCALAR_STA_1 {
+            MEM_CLASS_SCALAR_STA
+        } else if lane == MEM_LANE_VECTOR_LOAD {
+            MEM_CLASS_VECTOR_LOAD
+        } else if lane == MEM_LANE_VECTOR_STORE {
+            MEM_CLASS_VECTOR_STORE
+        } else {
+            MEM_CLASS_SCALAR_STD
+        }
+    }
 
     pub fn bit64(idx: usize) -> u64 {
         1u64.wrapping_shl(idx as u32)
@@ -252,6 +325,12 @@ pub struct MemIQCL<
     pub state_age_matrix: [[bool; IQ_SIZE]; IQ_SIZE],
     #[state(default = [SRE_THREAD_SHADOW_EMPTY; NT])]
     pub state_sre_shadow: [SreThreadShadow; NT],
+    // Registered per-lane ready (DEV-S5a, H4): select reads only
+    // this flop, never a combinational downstream ready chain.
+    // Reset all-ready preserves pre-S5a behavior until DEV-S5c
+    // drives it from the lane skids.
+    #[state(default = [true; MEM_LANES])]
+    pub state_lane_ready: [bool; MEM_LANES],
     #[probe(state, layer = "debug", default = false)]
     pub state_tag_mismatch_error: ProbeState<bool>,
     #[probe(state, layer = "debug", default = 0)]
@@ -276,6 +355,12 @@ pub struct MemIQCL<
     pending_nacks: PendingBatch<IQWakeupMsg, MEM_MAX_PENDING_WAKEUPS>,
     #[pending(vis = bypass)]
     pending_sre_shadow: PendingBatch<(usize, SreThreadShadow), NT>,
+    // Lane-ready presentation, registered at commit (not bypass:
+    // a presentation in cycle T gates select from cycle T+1).
+    #[pending]
+    pending_lane_ready: Pending<[bool; MEM_LANES]>,
+    #[pending]
+    pending_non_spec_release: Pending<usize>,
 
     // Layer 2-4 -> Layer 5 deferred mutations.
     #[pending]
@@ -289,9 +374,10 @@ pub struct MemIQCL<
     #[pending]
     next_nack_clear: PendingBatch<usize, MEM_MAX_PENDING_COMPLETIONS>,
 
-    // Caller outputs.
+    // Caller outputs. One issue caller per operand-read lane
+    // (DEV-S5b); IEW binds lane L to ReadOperandMem lane L.
     #[caller]
-    pub iq_issue: Caller<IQIssueReq, ()>,
+    pub iq_issue: [Caller<IQIssueReq, ()>; MEM_LANES],
     #[caller]
     pub broadcast_wakeup: Caller<IQWakeupMsg, ()>,
     #[caller]
@@ -478,9 +564,28 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
         }
     }
 
-    /// MemIQ non-spec stub (non-spec ops do not route to MemIQ; kept for broadcast symmetry).
+    /// Non-speculative release (DEV-S5d): an `is_non_spec`
+    /// entry is ineligible in select until this release names
+    /// its `rob_idx`. The release clears every entry with
+    /// that `rob_idx`, so a split STA/STD pair releases
+    /// together. Same form as the integer IQ release.
+    #[callee(rdy = !self.pending_non_spec_release.valid())]
+    pub fn schedule_non_spec(&mut self, rob_idx: usize) {
+        self.pending_non_spec_release.set(rob_idx);
+    }
+
+    /// Present per-lane ready levels (DEV-S5a form, DEV-S5b port
+    /// lanes). Level semantics: the presented vector is
+    /// registered at commit and holds until the next presentation;
+    /// select in the presentation cycle still reads the previous
+    /// registered value (H4, no combinational ready chain into
+    /// age select). DEV-S5c drives this every cycle from the lane
+    /// skid occupancy; until then no production driver exists and
+    /// the reset all-ready value preserves existing behavior.
     #[callee]
-    pub fn schedule_non_spec(&mut self, _rob_idx: usize) {}
+    pub fn set_lane_ready(&mut self, ready: [bool; MEM_LANES]) {
+        self.pending_lane_ready.set(ready);
+    }
 
     /// ADR 0033 §10 / §12: same-cycle wakeup & NACK broadcasts.
     #[once]
@@ -554,7 +659,8 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
         }
     }
 
-    /// Select + issue oldest-ready memory micro-ops (ADR 0027 / ADR 0033 / ADR 0034).
+    /// Select + issue oldest-ready memory micro-ops per operand-
+    /// read port lane (ADR 0027 / ADR 0033 / ADR 0034; DEV-S5b H2/H4).
     #[once]
     pub fn up_process(&mut self) {
         let p_sre = self.pending_sre_shadow.as_slice();
@@ -579,101 +685,114 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
             ppi += 1;
         }
 
+        // DEV-S5b per-port-lane select (H2/H4). Eligibility and
+        // class decode are computed once from committed state.
+        // Lanes fill in lane order (scalar load ports, scalar STA
+        // ports, vector load, vector store, STD data); each lane
+        // takes the oldest ready unclaimed entry of its class, so
+        // within a class the oldest entries take the lowest ready
+        // port lanes and up to `LOAD_PORTS` scalar loads (resp.
+        // `STORE_ADDR_PORTS` STA) issue in one cycle. A lane whose
+        // registered ready is false, or whose operand-read lane
+        // caller is not ready, offers nothing: its class candidate
+        // stays unissued (a younger same-class entry may still
+        // take a later ready port lane) and retries next cycle,
+        // while other lanes proceed the same cycle. The registered
+        // `state_lane_ready` flop is the H4 ready boundary (about
+        // 1 FO4 into the lane mask, no combinational ready chain
+        // from downstream into age select); the caller ready is a
+        // same-cycle occupancy guard only, and DEV-S5c replaces
+        // reliance on it with registered skid ready. No common-case
+        // merge-point deferral: select latency and issue cycle are
+        // unchanged for the all-ready case.
+        let mut eligible = [false; IQ_SIZE];
+        let mut class_of = [0usize; IQ_SIZE];
+        let mut ei = 0;
+        while ei < IQ_SIZE {
+            let e = self.state_entries[ei];
+            class_of[ei] = pure::mem_class(e.inst.category, e.uop_type);
+            if e.valid && !e.issued && e.all_srcs_ready {
+                let entry_sq = pure::entry_is_wrong_path(
+                    e.was_squashed,
+                    e.tid,
+                    e.rob_idx,
+                    e.sre_id,
+                    p_sre,
+                    s_sre,
+                );
+                eligible[ei] = entry_sq || !e.is_non_spec;
+            }
+            ei += 1;
+        }
+
         let mut claimed = [false; IQ_SIZE];
         let mut issued_n = 0;
-        while issued_n < ISSUE_W {
-            let mut best_idx: Option<usize> = None;
-            let mut i = 0;
-            while i < IQ_SIZE {
-                if !claimed[i] {
-                    let e = self.state_entries[i];
-                    if e.valid && !e.issued {
-                        let entry_sq = pure::entry_is_wrong_path(
-                            e.was_squashed,
-                            e.tid,
-                            e.rob_idx,
-                            e.sre_id,
-                            p_sre,
-                            s_sre,
-                        );
-                        let non_spec_ok = entry_sq || !e.is_non_spec;
-                        if non_spec_ok && e.all_srcs_ready {
-                            let mut is_oldest = true;
-                            let mut j = 0;
-                            while j < IQ_SIZE {
-                                if j != i
-                                    && !claimed[j]
-                                    && self.state_entries[j].valid
-                                    && !self.state_entries[j].issued
-                                    && self.state_entries[j].all_srcs_ready
-                                    && self.state_age_matrix[j][i]
-                                {
-                                    let je = self.state_entries[j];
-                                    if !je.is_non_spec
-                                        || pure::entry_is_wrong_path(
-                                            je.was_squashed,
-                                            je.tid,
-                                            je.rob_idx,
-                                            je.sre_id,
-                                            p_sre,
-                                            s_sre,
-                                        )
-                                    {
-                                        is_oldest = false;
-                                        break;
-                                    }
-                                }
-                                j += 1;
-                            }
-                            if is_oldest {
-                                best_idx = Some(i);
+        let mut lane = 0;
+        while lane < MEM_LANES && issued_n < ISSUE_W {
+            if self.state_lane_ready[lane] && self.iq_issue[lane].rdy() {
+                let class = pure::lane_class(lane);
+                // Oldest eligible unclaimed entry of this class.
+                let mut sel: Option<usize> = None;
+                let mut i = 0;
+                while i < IQ_SIZE {
+                    if eligible[i] && !claimed[i] && class_of[i] == class {
+                        let mut is_oldest = true;
+                        let mut j = 0;
+                        while j < IQ_SIZE {
+                            if j != i
+                                && eligible[j]
+                                && !claimed[j]
+                                && class_of[j] == class
+                                && self.state_age_matrix[j][i]
+                            {
+                                is_oldest = false;
                                 break;
                             }
+                            j += 1;
+                        }
+                        if is_oldest {
+                            sel = Some(i);
+                            break;
                         }
                     }
+                    i += 1;
                 }
-                i += 1;
+                if let Some(sel) = sel {
+                    claimed[sel] = true;
+                    let e = self.state_entries[sel];
+                    let mut inst = e.inst;
+                    inst.cluster_id = CLUSTER_MEM;
+                    inst.iq_local_id = sel;
+                    let squashed = pure::entry_is_wrong_path(
+                        e.was_squashed,
+                        e.tid,
+                        e.rob_idx,
+                        e.sre_id,
+                        p_sre,
+                        s_sre,
+                    );
+                    self.iq_issue[lane].call(IQIssueReq {
+                        inst,
+                        fu_idx: lane as i32,
+                        squashed,
+                        uop_type: e.uop_type,
+                        lq_idx: e.lq_idx,
+                        sq_idx: e.sq_idx,
+                        mb_index: e.mb_index,
+                        fs_idx: e.fs_idx,
+                        rob_idx: e.rob_idx,
+                        rob_gen: e.rob_gen,
+                        alloc_no: e.alloc_no,
+                        sre_id: e.sre_id,
+                    });
+                    self.pending_issues.push(MemIssueOp {
+                        idx: sel,
+                        uop_type: e.uop_type,
+                    });
+                    issued_n += 1;
+                }
             }
-
-            let sel = match best_idx {
-                Some(idx) => idx,
-                None => break,
-            };
-            if !self.iq_issue.rdy() {
-                break;
-            }
-            claimed[sel] = true;
-            let e = self.state_entries[sel];
-            let mut inst = e.inst;
-            inst.cluster_id = CLUSTER_MEM;
-            inst.iq_local_id = sel;
-            let squashed = pure::entry_is_wrong_path(
-                e.was_squashed,
-                e.tid,
-                e.rob_idx,
-                e.sre_id,
-                p_sre,
-                s_sre,
-            );
-            self.iq_issue.call(IQIssueReq {
-                inst,
-                fu_idx: 0,
-                squashed,
-                uop_type: e.uop_type,
-                lq_idx: e.lq_idx,
-                sq_idx: e.sq_idx,
-                mb_index: e.mb_index,
-                fs_idx: e.fs_idx,
-                rob_idx: e.rob_idx,
-                rob_gen: e.rob_gen,
-                alloc_no: e.alloc_no,
-                sre_id: e.sre_id,
-            });
-            self.pending_issues.push(MemIssueOp {
-                idx: sel,
-                uop_type: e.uop_type,
-            });
-            issued_n += 1;
+            lane += 1;
         }
     }
 
@@ -694,6 +813,20 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                 }
             } else {
                 self.state_entries[op.idx].issued = true;
+            }
+        }
+
+        // 1a. Apply non-speculative release (DEV-S5d).
+        if let Some(target_rob_idx) = self.pending_non_spec_release.try_consume() {
+            let mut i = 0;
+            while i < IQ_SIZE {
+                if self.state_entries[i].valid
+                    && self.state_entries[i].is_non_spec
+                    && self.state_entries[i].rob_idx == target_rob_idx
+                {
+                    self.state_entries[i].is_non_spec = false;
+                }
+                i += 1;
             }
         }
 
@@ -865,6 +998,11 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                 }
                 i += 1;
             }
+        }
+
+        // 6b. Register presented lane ready (DEV-S5a, H4).
+        if let Some(ready) = self.pending_lane_ready.try_consume() {
+            self.state_lane_ready = ready;
         }
 
         // 7. Commit SRE shadow (ADR 0034).

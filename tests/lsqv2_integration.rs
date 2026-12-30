@@ -12,8 +12,8 @@ use nova::cl::lsq_v2::load_unit::{
     SCALAR_EXEC_LOAD_EMPTY, VEC_EXEC_LOAD_EMPTY,
 };
 use nova::cl::lsq_v2::merge_buffer::{
-    MbCreateVecLoadOut, MbFaultStateFreeReq, MbVrfWriteBatch, MB_CREATE_VEC_LOAD_EMPTY,
-    MB_IDX_NONE, MB_VRF_WRITE_BATCH_EMPTY,
+    MbCreateVecLoadOut, MbVrfWriteBatch, MB_CREATE_VEC_LOAD_EMPTY, MB_IDX_NONE,
+    MB_VRF_WRITE_BATCH_EMPTY,
 };
 use nova::cl::lsq_v2::parent::{
     LsqV2Minimal, LsqV2ParentCL, LsqV2Parity, LsqV2Parity2T, ParentCommitLoadsReq,
@@ -336,7 +336,7 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
                 mem_size: 4,
                 ..ParentInsertStoreReq::default()
             });
-            assert!(r.accepted && !r.parked_in_nsq);
+            assert!(r.accepted);
         }),
         (id_sn, &mut || {
             assert!(snoop.call(0x8000_1000));
@@ -493,18 +493,19 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
 
     let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
     let mut ex_vld: Caller<VecExecLoadReq, ()> = Caller::unbound();
-    let mut fs_free: Caller<MbFaultStateFreeReq, ()> = Caller::unbound();
+    let mut cmt_ld: Caller<ParentCommitLoadsReq, ()> = Caller::unbound();
 
     bind(&mut ins_ld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::insert_load_ref());
     bind(&mut ex_vld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::execute_vec_load_ref());
-    bind(&mut fs_free, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::fault_state_free_ref());
+    bind(&mut cmt_ld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::commit_loads_ref());
 
     let id_il = sim.declare_external(&ins_ld);
     let id_ev = sim.declare_external(&ex_vld);
-    let id_ff = sim.declare_external(&fs_free);
+    let id_cl = sim.declare_external(&cmt_ld);
     sim.elaborate().expect("elaborate LsqV2Minimal S2");
 
     // 1. Same-cycle LMUL=2 vacuous (vl=0) vector load dispatch: uop_idx=0 and uop_idx=1.
+    // Per-uop ROB (ADR-0011): sibling rob_idx = base 3 + uop_idx.
     let mut vu0 = VEC_LSQ_UOP_EMPTY;
     vu0.isvec = true;
     vu0.ns_ls_elem = 4; // VLEN=128 / SEW=32
@@ -552,7 +553,7 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
             tid: 0,
             seqnum: ProbeVal::new(11),
             pc: 0x8000_1000,
-            rob_idx: 3,
+            rob_idx: 4,
             sre_id: 0,
             mem_size: 4,
             is_signed: false,
@@ -637,14 +638,39 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
         "free_load_on_exec must release uop 0 from VectorLSQ iq_track"
     );
 
-    // 3. W46 fault_state_free releases instr_fault_state[fs_idx].
-    sim.tick_parts(&mut [(id_ff, &mut || {
-        fs_free.call(MbFaultStateFreeReq { tid: 0, fs_idx });
+    // 3. Execute uop 1 vacuously, then retire both siblings:
+    // the Parent auto-fires W46 on commit release of the last
+    // sibling (no external fault_state_free callee exists).
+    let mut ev1 = ev0;
+    ev1.rob_idx = 4;
+    ev1.uop_idx = 1;
+    ev1.lq_idx = r1.lq_idx;
+    ev1.lq_pos = r1.lq_pos;
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ex_vld.call(ev1);
     })]);
-    sim.tick();
+    for _ in 0..5 {
+        sim.tick();
+    }
+    assert!(
+        sub.merge_buffer.borrow().instr_fault_state[fs_idx as usize].valid,
+        "fault record must stay live until the last sibling retires"
+    );
+    sim.tick_parts(&mut [(id_cl, &mut || {
+        cmt_ld.call(ParentCommitLoadsReq {
+            tid: 0,
+            youngest_seqnum: ProbeVal::new(11),
+            retire_pos: r1.lq_pos as i64,
+            rob_idx: 4,
+            commit_priv: 3,
+        })
+    })]);
+    for _ in 0..4 {
+        sim.tick();
+    }
     assert!(
         !sub.merge_buffer.borrow().instr_fault_state[fs_idx as usize].valid,
-        "W46 fault_state_free must release instr_fault_state entry"
+        "W46 auto-fire on last-sibling commit must release instr_fault_state entry"
     );
 }
 
@@ -813,7 +839,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
             ..ParentInsertStoreReq::default()
         });
     })]);
-    assert!(r_st.accepted && !r_st.parked_in_nsq);
+    assert!(r_st.accepted);
     sim.tick();
     assert_eq!(sub.psq.borrow().free_credits, credits_before - 2);
     assert_eq!(sub.vector_lsq.borrow().live_track_count(), 1);

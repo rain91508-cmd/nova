@@ -218,20 +218,3 @@ their existing queue rows: VIPT VA-probe / speculative early-complete (`B-6`) �
 | LSQ-7 | B | landed | landing_2026-12-30-lsqv2-scalar-cutover-s5-s8.md | S7 Verification, impl-review & landing | Full local gate + CI (`bare_metal` & `cachehier`, `--cosim`: 2,986/2,986 ACT4, `riscv-tests`, benchmarks, random), two-axis `impl-review` (Standards vs. Spec+ADR), final landing record + `docs/records/INDEX.md` update. Blocked by LSQ-5, LSQ-6 |
 | LSQ-8 | B | landed | landing_2026-12-30-lsqv2-scalar-cutover-s5-s8.md | Spec conformance for CA-1 & CA-3 rulings | Update `LSQv2_LoadUnit_SubBlock_Spec.md` (§1.1/§3.8 unconditional kill compensation, §3.1/§3.9 Access Fault `5`/`7`), `LSQv2_StoreUnit_SubBlock_Spec.md` (§3.4/§3.9 SC kill compensation, §3.1 Access Fault `7`, `CMD_CBO_M`), `DTLBProbeCL_SubBlock_Spec.md` (4-valued `cmd`), and `LSQv2_PhysicalStoreQueue_SubBlock_Spec.md` (`CBO_INVAL`→`CBO_FLUSH`) |
 | LSQ-9 | B | open | none | Deferred `fu_real_complete` `mask[IQSize]` (CA-2a follow-up) | Widen `IQCL`/`MemIQCL::fu_real_complete` from `PendingBatch<(usize, usize), ISSUE_WIDTH>` to `mask[IQSize]` (`LSQv2_Block_Spec.md` §2.3/§3.1) and retire bridge `state_kill_rc`. Blocked by LSQ-5 |
-
-## LSQv2 deviation slices (DEV-S1 to DEV-S6)
-
-Seeded 2026-12-30 from
-`docs/records/adjudication_2026-12-30-lsqv2-deviation-grill.md`
-and `docs/plans/2026-12-30-lsqv2-deviation-implementation-plan.md`.
-Rulings recorded, nothing implemented. Same-file slices
-serialize in order.
-
-| id | class | state | closing record | batch | issues |
-|---|---|---|---|---|---|
-| DEV-S1 | B | open | none | Cross-line low-first + STD completeness | Semi-auto (spec stands, V8; J3 vector arm). StoreUnit presentation swap, PSQ completeness query, STD park on partial chain scalar+vector. Hang regression test owed |
-| DEV-S2 | B | open | none | `fs_idx` range identity, delete pc shadow | Semi-auto (ADR-0011). `rob_idx == base + uop_idx` inherit, delete pc latch/equality both sites |
-| DEV-S3 | B | open | none | Delete `include_anchor` RAR arm | Semi-auto (remove unused; J1 rename surviving bit `boundary_prev`). No Commit interface change |
-| DEV-S4 | B | open | none | DEV-07 coupled free mechanisms + spec guarantee fold | Human-ruled H1 collapse; semi-auto F1/F3/F4; J2 payload `(tid, fs_idx)`. Owner bit, last-surviving commit-release, squash-no-survivor free, bulk free deleted same slice, lossless delivery, alloc NACK, external callee deletion. Blocked by DEV-S2 |
-| DEV-S5 | B | open | none | Pipeline matching (DEV-08) + spec lane/`alloc_slot` folds | Human-ruled H2/H3/H4. Sub-slices: MemIQ per-lane select, operand-read scalar/vector separation, lane backpressure/skid, `vec_busy`/cooldown deletion. Blocked by DEV-S4 (parent.rs serialize) |
-| DEV-S6 | B | open | none | Sampled shadows C-M1 | Semi-auto (spec stands). Combinational `free_credits`, response equals admission. Blocked by DEV-S5 |

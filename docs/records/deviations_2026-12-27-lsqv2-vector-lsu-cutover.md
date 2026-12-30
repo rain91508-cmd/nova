@@ -31,7 +31,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
 - **Spec reference:** `LSQv2_VectorLSQ_SubBlock_Spec.md` §3.1 #3, `LSQv2_LSQParentCL_SubBlock_Spec.md` (all split uops of one vector instruction share one `rob_idx`).
 - **Implementation (`src/cl/lsq_v2/vector_lsq.rs`, `src/cl/lsq_v2/parent.rs`):** `FsIdxLatch` in `VectorLsqCL` and `state_fs_pc_shadow` in `LsqV2ParentCL` additionally latch `pc` and match `uop_idx > 0` siblings on `rob_idx == req.rob_idx || pc == req.pc`.
 - **Rationale:** Nova's `DecodeCL` / `ROB` allocates a distinct sequential `rob_idx` per split uop for `LMUL > 1` vector instructions while keeping `pc` identical across siblings.
-- **Disposition:** **SUPERSEDED 2026-12-30 by ADR-0011** (grill ruling a): spec adopts per-uop ROB; `rob_idx || pc` sibling matching replaced by range identity `rob_idx == base + uop_idx`, code slice owed. See `landing_2026-12-30-lsqv2-deviation-resolution.md`.
+- **Disposition:** **CLOSED 2026-12-30.** SUPERSEDED by ADR-0011 (grill ruling a): spec adopts per-uop ROB; range identity `rob_idx == base + uop_idx` landed in DEV-S2/S3. See `landing_2026-12-30-dev-s2-fs-idx.md` and `landing_2026-12-30-dev-s3-include-anchor.md`.
 
 ## DEV-03 — Dual-Path Scalar/Vector Coexistence & Conservative Store-to-Load Drain Gate
 
@@ -76,7 +76,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
 - **Spec reference:** `LSQv2_LSQParentCL_SubBlock_Spec.md` §1.2b W46 (`CommitCL` explicitly invokes `fault_state_free(tid, fs_idx)` on sibling-0 retirement).
 - **Implementation (`src/cl/lsq_v2/parent.rs`):** `PendingLqRecord` latches `fs_idx`, and `LsqV2ParentCL` automatically fires `c_mb_fs_free` for retiring sibling-0 vector loads (`uop_idx == 0`) inside `pending_cmt_loads` (while keeping the explicit `fault_state_free` callee intact).
 - **Rationale:** Preserves `CommitCL`'s frozen `LQCommitLoadsReq` interface while ensuring `instr_fault_state` slots are reclaimed on long vector load streams.
-- **Disposition:** **Spec adopted, code fix owed (DEV-07 ruling, 2026-12-30).** Spec now states Parent auto-fire on four arms (last-sibling commit release, squash cancel of sibling 0, fault-retire, interrupt take) and deletes the explicit Commit W46 caller. Current code fires only on the commit arm at sibling-0 retire position: early-free hole (record can free under live younger siblings) and leak hole (squash/fault/interrupt arms missing) remain until the code slice lands.
+- **Disposition:** **CLOSED 2026-12-30 (DEV-S4).** Spec states Parent auto-fire on four arms (last-sibling commit release, squash cancel of sibling 0, fault-retire, interrupt take) and deletes the explicit Commit W46 caller; code landed in DEV-S4. See `landing_2026-12-30-dev-s4-fault-state-free.md`.
 
 ## DEV-08 — `LoadUnitCL` / `StoreUnitCL` `vec_busy` Pacing & `LsqV2CoreBridgeCL` Launch Cooldown
 
@@ -85,4 +85,10 @@ This record documents every intentional deviation between the operative LSQv2 bl
   - Added combinational `#[callee] pub fn vec_busy(&self) -> bool` on `LoadUnitCL` and `StoreUnitCL`.
   - `LsqV2CoreBridgeCL` latches incoming `execute_vec_load` / `execute_vec_store` requests onto `CoreLqEntry` / `CoreSqEntry` and paces launches into `LsqV2ParentCL` using `!vec_busy()` plus a 2-cycle launch cooldown (`v2_vec_ld_cooldown`, `v2_vec_st_cooldown`) spanning the 2-cycle `core_adapter -> parent -> load/store_unit` transit latency.
 - **Rationale:** Because `MemIQ` / `FUPoolCL` currently issue vector memory ops without querying `LoadUnitCL`/`StoreUnitCL` s0a occupancy, back-to-back vector loads/stores would otherwise overwrite an active multi-cflow `vec_plan` (e.g., 2-cflow `vlse32.v`) before its second cflow emits.
-- **Disposition:** **Spec stands, code fix owed (DEV-08 ruling (b), 2026-12-30).** Native backpressure at MemIQ/VectorLSQ issue ready gated on s0a free; adapter latch, busy pacing, and launch cooldown retire in the code slice.
+- **Disposition:** **CLOSED 2026-12-30 (DEV-S5).** Spec stands (DEV-08 ruling (b)): native backpressure at MemIQ/VectorLSQ issue ready gated on s0a free; `vec_busy` pacing and launch cooldown deleted in DEV-S5a to DEV-S5d, adapter latch retained as skid/replay/FENCE carrier (judgment named in the S5d record). See `landing_2026-12-30-dev-s5d-deletions-spec-folds.md`.
+
+## C-M1 — Sampled Shadows (unledgered audit item)
+
+- **Spec reference:** Parent §0, §1.2a row 12, §2, §3.1 #2/#3 (admission is a combinational read of PSQ-owned `free_credits`; the parent holds no credit flip-flop; no latched parent value, no second counter).
+- **Implementation (pre-fix):** Parent `state_mb_free_shadow` accept gate with adapter silent drop, `state_free_credits_shadow` parked response, `state_fs_free_shadow`, never-written `state_outstanding_shadow`, authoritative use of the §2 backward-bus snapshot, and adapter dispatch free-count shadows with 2-cycle resync bubbles.
+- **Disposition:** **CLOSED 2026-12-30 (DEV-S6, semi-auto-ruled, spec stands).** Shadows deleted; admission combinational in the Parent routing pass, Dispatch reads leaf counts combinationally. See `landing_2026-12-30-dev-s6-sampled-shadows.md`.

@@ -317,7 +317,6 @@ fn vector_lsq_flow_num_addressing_and_tracking() {
         let r = acc.call(VecAcceptUopReq {
             tid: 0,
             rob_idx: 7,
-            pc: 0x100,
             is_load: true,
             cluster_id: 4,
             iq_local_id: 0,
@@ -326,7 +325,8 @@ fn vector_lsq_flow_num_addressing_and_tracking() {
         });
         assert!(r.accepted && r.fs_idx == 3);
     })]);
-    // Cycle 1: sibling 1 load automatically inherits fs_idx = 3 from dispatch latch.
+    // Cycle 1: sibling 1 load (per-uop rob_idx = base 7 + uop_idx 1)
+    // automatically inherits fs_idx = 3 from dispatch latch.
     let mut u1 = base_uop;
     u1.uop_idx = 1;
     u1.chunk_idx = 1;
@@ -334,8 +334,7 @@ fn vector_lsq_flow_num_addressing_and_tracking() {
     sim.tick_parts(&mut [(id_acc, &mut || {
         let r = acc.call(VecAcceptUopReq {
             tid: 0,
-            rob_idx: 7,
-            pc: 0x100,
+            rob_idx: 8,
             is_load: true,
             cluster_id: 4,
             iq_local_id: 1,
@@ -352,8 +351,7 @@ fn vector_lsq_flow_num_addressing_and_tracking() {
         (id_acc, &mut || {
             let r = acc.call(VecAcceptUopReq {
                 tid: 0,
-                rob_idx: 8,
-                pc: 0x104,
+                rob_idx: 9,
                 is_load: false,
                 cluster_id: 4,
                 iq_local_id: 2,

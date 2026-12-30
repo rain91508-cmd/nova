@@ -22,13 +22,13 @@
 //!   resolve_global_id}` (exact per-cluster `rdy()`, matching `BTBv2`).
 
 use crate::cl::int_iq::{BranchIQCL, FloatIQCL, IntIQCL, VectorIQCL};
-use crate::cl::mem_iq::MemIQCL;
+use crate::cl::mem_iq::{MemIQCL, MEM_LANES};
 use crate::cl::params::{
     CLUSTER_BASE_BRANCH, CLUSTER_BASE_FLOAT, CLUSTER_BASE_INT, CLUSTER_BASE_MEM,
     CLUSTER_BASE_VECTOR, CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM, CLUSTER_VECTOR,
     IQ_SIZE_BRANCH, IQ_SIZE_FLOAT, IQ_SIZE_INT, IQ_SIZE_MEM, IQ_SIZE_VECTOR, ISSUE_WIDTH,
     ISSUE_WIDTH_BRANCH, ISSUE_WIDTH_FLOAT, ISSUE_WIDTH_INT, ISSUE_WIDTH_VECTOR, MAX_THREADS,
-    NUM_CLUSTERS, NUM_FUS_MEM,
+    NUM_CLUSTERS,
 };
 use crate::cl::types::{IQBackwardContrib, IQWakeupMsg, SreThreadShadow};
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
@@ -45,8 +45,10 @@ pub type BranchCluster<const NT: usize = MAX_THREADS> =
     IntIQCL<IQ_SIZE_BRANCH, CLUSTER_BASE_BRANCH, ISSUE_WIDTH_BRANCH, true, NT>;
 pub type VectorCluster<const NT: usize = MAX_THREADS> =
     IntIQCL<IQ_SIZE_VECTOR, CLUSTER_BASE_VECTOR, ISSUE_WIDTH_VECTOR, false, NT>;
+// DEV-S5b: one issue slot per operand-read lane (3 load + 2 STA +
+// vector load/store + STD data lane).
 pub type MemCluster<const NT: usize = MAX_THREADS> =
-    MemIQCL<IQ_SIZE_MEM, CLUSTER_BASE_MEM, NUM_FUS_MEM, NT>;
+    MemIQCL<IQ_SIZE_MEM, CLUSTER_BASE_MEM, MEM_LANES, NT>;
 
 #[ratchet::cl_pure]
 pub mod pure {

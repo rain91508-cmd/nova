@@ -6,7 +6,7 @@
 use nova::cl::csr_file::{TRAP_IDX_MSTATUS, TRAP_IDX_PRV, TRIGGER_TYPE_MCONTROL};
 use nova::cl::fu_pool::FUPoolCL;
 use nova::cl::params::{
-    CLUSTER_BRANCH, CLUSTER_INT, CLUSTER_MEM, MAX_DEST_REGS, NUM_CLUSTERS, NUM_FUS_INT,
+    CLUSTER_BRANCH, CLUSTER_INT, CLUSTER_MEM, MAX_DEST_REGS, NUM_CLUSTERS, NUM_FUS_MEM,
 };
 use nova::cl::types::{
     FUAllocResp, FUCompleteBundle, FUEarlyCompleteMsg, FUOpClass, FUOperandReq, FUPoolSquashReq,
@@ -16,7 +16,8 @@ use nova::cl::types::{
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
-type DUT = FUPoolCL<NUM_FUS_INT, 4>;
+// DEV-S5b: MAX_FUS covers the 7 mem AGU lane slots.
+type DUT = FUPoolCL<NUM_FUS_MEM, 4>;
 
 #[cl_component]
 struct CompleteSink {
@@ -115,6 +116,9 @@ impl LsqStoreSink {
 struct VecLoadSink {
     #[state(default = 0)]
     pub len: usize,
+    /// DEV-S5c downstream ready control.
+    #[state(default = true)]
+    pub ready: bool,
     #[pending]
     pub q: PendingBatch<LSQExecVecLoadReq, 8>,
 }
@@ -125,7 +129,7 @@ impl VecLoadSink {
 }
 #[cl_impl]
 impl VecLoadSink {
-    #[callee]
+    #[callee(rdy = self.ready)]
     pub fn recv(&mut self, msg: LSQExecVecLoadReq) {
         self.q.push(msg);
     }
@@ -262,11 +266,14 @@ struct Harness {
     comp: CompHandle<CompleteSink>,
     lsq_ld: CompHandle<LsqLoadSink>,
     lsq_st: CompHandle<LsqStoreSink>,
+    v_ld: CompHandle<VecLoadSink>,
+    v_st: CompHandle<VecStoreSink>,
     real_c: CompHandle<PairSink>,
     early_c: CompHandle<EarlySink>,
     sb_reg: CompHandle<RegSink>,
     get_unit: [Caller<FUOpClass, FUAllocResp>; NUM_CLUSTERS],
     fu_op: [Caller<FUOperandReq, ()>; NUM_CLUSTERS],
+    fu_lane: [Caller<FUOperandReq, ()>; 7],
     squash: Caller<FUPoolSquashReq, ()>,
 }
 
@@ -306,6 +313,11 @@ impl Harness {
             sim.declare_external(&get_unit[c]);
             sim.declare_external(&fu_op[c]);
         }
+        let mut fu_lane = std::array::from_fn(|_| Caller::unbound());
+        for lane in 0..7 {
+            bind(&mut fu_lane[lane], &dut, DUT::fu_operand_lane_ref(lane));
+            sim.declare_external(&fu_lane[lane]);
+        }
         let mut squash = Caller::unbound();
         bind(&mut squash, &dut, DUT::ic_squash_ref());
         sim.declare_external(&squash);
@@ -317,11 +329,14 @@ impl Harness {
             comp,
             lsq_ld,
             lsq_st,
+            v_ld,
+            v_st,
             real_c,
             early_c,
             sb_reg,
             get_unit,
             fu_op,
+            fu_lane,
             squash,
         }
     }
@@ -526,4 +541,161 @@ fn test_p7_ic_squash_early_complete_q12_fast_path_and_fst_trace() {
     let bytes = std::fs::read(&path).expect("fst readable");
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
+}
+
+// DEV-S5b: all seven FU-bound mem lane slots (3 scalar load,
+// 2 scalar STA, vector load, vector store) accept fu_operand in
+// one cycle and fire their LSQ handoffs the next cycle; no lane
+// is dropped by the fu_idx range check or overwritten by a
+// same-slot collision.
+#[test]
+fn test_dev_s5b_mem_lane_slots_same_cycle() {
+    let mut h = Harness::new(None);
+    let op_mem = h.fu_op[CLUSTER_MEM].clone();
+    let mut reqs = [FU_OPERAND_REQ_EMPTY; 7];
+    for lane in 0..7 {
+        let r = &mut reqs[lane];
+        r.valid = true;
+        r.fu_idx = lane as i32;
+        r.seqnum = ProbeVal::new(100 + lane as u64);
+        r.operands_data[0] = 0x4000 + (lane as u128) * 0x100;
+        r.wbinfo.cluster_id = CLUSTER_MEM;
+        r.wbinfo.iq_local_id = lane;
+        if lane < 3 {
+            r.uop_type = MemUopType::Lda;
+            r.lq_idx = Some(lane);
+            r.inst.category = InstCategory::LsuIntLoad;
+        } else if lane < 5 {
+            r.uop_type = MemUopType::Sta;
+            r.sq_idx = Some(lane);
+            r.inst.category = InstCategory::LsuIntStore;
+        } else if lane == 5 {
+            r.uop_type = MemUopType::Lda;
+            r.lq_idx = Some(lane);
+            r.inst.category = InstCategory::VecLsuUnitStrideLoad;
+        } else {
+            r.uop_type = MemUopType::Sta;
+            r.sq_idx = Some(lane);
+            r.inst.category = InstCategory::VecLsuUnitStrideStore;
+        }
+    }
+    h.sim.tick_with(|| {
+        for r in reqs {
+            op_mem.call(r);
+        }
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.lsq_ld.borrow().len, 3, "3 scalar load lanes");
+    assert_eq!(h.lsq_st.borrow().len, 2, "2 scalar STA lanes");
+    assert_eq!(h.v_ld.borrow().len, 1, "vector load lane");
+    assert_eq!(h.v_st.borrow().len, 1, "vector store lane");
+    let ld_addrs: Vec<u64> = h.lsq_ld.borrow().items[..3]
+        .iter()
+        .map(|i| i.eff_addr)
+        .collect();
+    assert_eq!(ld_addrs, vec![0x4000, 0x4100, 0x4200]);
+    let st_addrs: Vec<u64> = h.lsq_st.borrow().items[..2]
+        .iter()
+        .map(|i| i.eff_addr)
+        .collect();
+    assert_eq!(st_addrs, vec![0x4300, 0x4400]);
+}
+
+// DEV-S5c lane backpressure/skid at the FUPool seam (H2
+// per-lane valid/ready with skid; squash kills held valids;
+// scalar lanes proceed past a blocked vector lane). Red leg:
+// pre-S5c there was no per-lane ready input and the complete
+// slot fired unconditionally, so a not-ready downstream could
+// not be expressed; behavioral red is in tests/lsqv2_uvm.rs.
+fn s5c_lane_req(lane: usize, alloc_no: i64) -> FUOperandReq {
+    let mut r = FU_OPERAND_REQ_EMPTY;
+    r.valid = true;
+    r.fu_idx = lane as i32;
+    r.seqnum = ProbeVal::new(200 + alloc_no as u64);
+    r.alloc_no = alloc_no;
+    r.inst.tid = 0;
+    r.inst.alloc_no = alloc_no;
+    r.operands_data[0] = 0x5000 + (alloc_no as u128) * 0x100;
+    r.wbinfo.cluster_id = CLUSTER_MEM;
+    r.wbinfo.iq_local_id = alloc_no as usize;
+    if lane == 5 {
+        r.uop_type = MemUopType::Lda;
+        r.lq_idx = Some(alloc_no as usize);
+        r.inst.category = InstCategory::VecLsuUnitStrideLoad;
+    } else {
+        r.uop_type = MemUopType::Lda;
+        r.lq_idx = Some(alloc_no as usize);
+        r.inst.category = InstCategory::LsuIntLoad;
+    }
+    r
+}
+
+#[test]
+fn test_dev_s5c_mem_lane_skid_hold_and_squash() {
+    let mut h = Harness::new(None);
+    h.v_ld.borrow_mut().ready = false;
+    let lane5 = h.fu_lane[5].clone();
+    let lane0 = h.fu_lane[0].clone();
+    let lane1 = h.fu_lane[1].clone();
+    // Vector lane A + scalar lane 0 same cycle: scalar fires,
+    // vector complete slot holds against not-ready downstream.
+    let a = s5c_lane_req(5, 1);
+    let sc = s5c_lane_req(0, 2);
+    h.sim.tick_with(|| {
+        lane5.call(a);
+        lane0.call(sc);
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.lsq_ld.borrow().len, 1, "scalar past blocked vector lane");
+    assert_eq!(h.v_ld.borrow().len, 0, "vector held, not dropped");
+    // Skid accepts B behind the held complete slot; C sees
+    // lane not ready while the skid is occupied.
+    assert!(lane5.rdy(), "skid empty: lane ready");
+    let b = s5c_lane_req(5, 3);
+    h.sim.tick_with(|| lane5.call(b));
+    h.sim.tick();
+    assert!(!lane5.rdy(), "skid occupied: lane not ready");
+    // Scalar lane 1 still proceeds.
+    let sc1 = s5c_lane_req(1, 4);
+    h.sim.tick_with(|| lane1.call(sc1));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.lsq_ld.borrow().len, 2, "scalar lane 1 past blocked vector");
+    assert_eq!(h.v_ld.borrow().len, 0);
+    // Release: A then B fire back-to-back, no overwrite.
+    h.v_ld.borrow_mut().ready = true;
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.v_ld.borrow().len, 2, "held A and skid B both fire");
+    assert!(lane5.rdy(), "lane ready after drain");
+    // Squash kills a held valid and releases the lane.
+    h.v_ld.borrow_mut().ready = false;
+    let d = s5c_lane_req(5, 12);
+    h.sim.tick_with(|| lane5.call(d));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.v_ld.borrow().len, 2, "D held before squash");
+    let sq = h.squash.clone();
+    h.sim.tick_with(|| {
+        sq.call(FUPoolSquashReq {
+            tid: 0,
+            seqnum: ProbeVal::new(0),
+            boundary_pos: 7,
+            max_sn_pos: None,
+        })
+    });
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.v_ld.borrow().len, 2, "squash kills held valid, no handoff");
+    assert!(lane5.rdy(), "lane released by squash");
+    let e = s5c_lane_req(5, 13);
+    h.sim.tick_with(|| lane5.call(e));
+    h.v_ld.borrow_mut().ready = true;
+    h.sim.tick();
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.v_ld.borrow().len, 3, "successor fires after squash release");
 }

@@ -78,7 +78,6 @@ pub struct RarResp {
     pub alloc_id: u32,
     pub nacked: bool,
     pub violation: bool,
-    pub include_anchor: bool,
 }
 
 pub const RAR_RESP_EMPTY: RarResp = RarResp {
@@ -86,7 +85,6 @@ pub const RAR_RESP_EMPTY: RarResp = RarResp {
     alloc_id: RAR_ALLOC_NONE,
     nacked: false,
     violation: false,
-    include_anchor: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -309,7 +307,6 @@ impl<const RAR_SZ: usize, const NT: usize> LoadQueueRarCL<RAR_SZ, NT> {
 
                     // 3a. Query evaluation (dedicated per-lane CAM port, §3.4).
                     let mut violation = false;
-                    let mut include_anchor = false;
                     if !req.is_nc_or_device && self.ldld_vio_check_enable {
                         let key_match =
                             lq_support::pure::cam_exact_match_16(&self.cam.cam_keys, req_hash);
@@ -323,10 +320,11 @@ impl<const RAR_SZ: usize, const NT: usize> LoadQueueRarCL<RAR_SZ, NT> {
                                 && types::pure::is_after(e.lq_idx, req.lq_idx, self.lq_id_w)
                                 && (e.released || lq_support::pure::mask_get(release_mmask, i))
                             {
+                                // Single exclusive arm (RAR §3.4): a younger
+                                // sibling uop holds a larger rob_idx per-uop
+                                // and lies inside the squashed range; no
+                                // anchor qualifier is produced.
                                 violation = true;
-                                if e.rob_idx == req.rob_idx {
-                                    include_anchor = true;
-                                }
                             }
                             i += 1;
                         }
@@ -424,7 +422,6 @@ impl<const RAR_SZ: usize, const NT: usize> LoadQueueRarCL<RAR_SZ, NT> {
                         alloc_id: out_alloc_id,
                         nacked,
                         violation,
-                        include_anchor,
                     };
                 }
                 r_idx += 1;

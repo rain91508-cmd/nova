@@ -35,15 +35,16 @@ pub const VEC_IQ_TRACK_EMPTY: VecIqTrackEntry = VecIqTrackEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct FsIdxLatch {
     pub valid: bool,
+    /// Sibling-0 `rob_idx`, the range-identity base (VectorLSQ §2):
+    /// a sibling matches when `rob_idx == base + uop_idx` in
+    /// `rob_id_w` ring arithmetic. No `pc` matching exists.
     pub rob_idx: u32,
-    pub pc: u64,
     pub fs_idx: u32,
 }
 
 pub const FS_IDX_LATCH_EMPTY: FsIdxLatch = FsIdxLatch {
     valid: false,
     rob_idx: 0,
-    pc: 0,
     fs_idx: VLSQ_FS_IDX_NONE,
 };
 
@@ -51,7 +52,6 @@ pub const FS_IDX_LATCH_EMPTY: FsIdxLatch = FsIdxLatch {
 pub struct VecAcceptUopReq {
     pub tid: usize,
     pub rob_idx: u32,
-    pub pc: u64,
     pub is_load: bool,
     pub cluster_id: usize,
     pub iq_local_id: usize,
@@ -320,8 +320,12 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 for pa in self.pending_accept.iter() {
                     if pa.is_load
                         && pa.tid == req.tid
-                        && (pa.rob_idx == req.rob_idx || pa.pc == req.pc)
                         && pa.uop.uop_idx == 0
+                        && req.rob_idx
+                            == types::pure::age_key(
+                                pa.rob_idx as u64 + req.uop.uop_idx as u64,
+                                self.rob_id_w,
+                            )
                     {
                         same_cycle_fs = pa.fs_idx;
                     }
@@ -331,7 +335,12 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 } else {
                     let l = self.fs_latch[req.tid];
                     assert!(
-                        l.valid && (l.rob_idx == req.rob_idx || l.pc == req.pc),
+                        l.valid
+                            && req.rob_idx
+                                == types::pure::age_key(
+                                    l.rob_idx as u64 + req.uop.uop_idx as u64,
+                                    self.rob_id_w,
+                                ),
                         "VectorLSQ: uop_idx > 0 load accept with no matching fs_idx dispatch latch"
                     );
                     l.fs_idx
@@ -495,7 +504,6 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 self.fs_latch[acc.tid] = FsIdxLatch {
                     valid: true,
                     rob_idx: acc.rob_idx,
-                    pc: acc.pc,
                     fs_idx: acc.fs_idx,
                 };
             }

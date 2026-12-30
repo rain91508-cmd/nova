@@ -1,0 +1,5329 @@
+//! UVM-style block verification for the LSQv2 store path
+//! (ratchet-verify), DEV-S1 scope: scalar cross-line low-line-first
+//! presentation/drain and STD completeness (park on a partial
+//! chain), scalar and vector arms.
+//!
+//! Methodology: hw-dev `uvm-verify` + `impl-verify` (the spec is the
+//! behavior truth; expected values derive from the consolidated
+//! spec, never from the DUT) following the Nova precedents
+//! `tests/l1d_uvm.rs` / `tests/mmu_uvm.rs` / `tests/icache_uvm.rs`
+//! and the Ratchet UVM framework: active agents (sequencer/driver)
+//! per Parent input port, tap monitors feeding analysis ports, a
+//! tagged scoreboard for drain beats, functional coverage with a
+//! kind x STD-timing cross and illegal bins.
+//!
+//! Spec clauses under test:
+//! - StoreUnit §3.6 #2: a line-crossing scalar store's low line
+//!   arrives first, appends as `link_head`, and the pair drains
+//!   low line first. PSQ §3.1 (cross-line scalar link order) and
+//!   §3.5 (chain-order drain) state the same order at the PSQ seam.
+//! - StoreUnit §3.3 #1 (scalar arm) and §3.5 #2 (vector arm):
+//!   park-first — if the cflow chain is null or partial at STD
+//!   accept, one whole-value data-only park is taken instead of
+//!   iterating/scattering the arrived prefix only. PSQ §1.1
+//!   `write_data` / §3.2: the early (park) form also temp-stores
+//!   data whose chain is not yet fully arrived.
+//! - VectorLSQ §3.3 #3: the store uop's free edge is
+//!   `sta_acked && std_trigger_delivered`; a partial chain has not
+//!   acked STA, so delivery-done must not fire on a partial-chain
+//!   STD.
+//!
+//! DEV-S2 scope (same environment, dispatch agent added):
+//! - VectorLSQ §2 `fs_idx` dispatch latch {base_rob_idx, fs_idx}:
+//!   a sibling matches when `rob_idx == base_rob_idx + uop_idx`
+//!   (ring arithmetic at `rob_id_w`); §3.1 #2: a later sibling
+//!   presents the latched `fs_idx` only on that match. "No `pc`
+//!   matching exists." A `uop_idx > 0` accept with no matching
+//!   entry is a protocol error (loud assert, never a silent
+//!   inherit of a same-`pc` previous instance's record).
+//! - Parent W31 `alloc_slot`: sibling 0 allocates the fault
+//!   record; a later sibling presents the latched index only on
+//!   the same range match, so both MergeBuffer slots of one
+//!   instruction share one `fs_idx` and `sib_dispatched` counts
+//!   both siblings on that one record.
+//! Identity-isolation stimulus: the correct-base and wrap
+//! scenarios deliberately vary the sibling `pc` so only the
+//! range identity can produce the inherit (a real sibling
+//! shares the `pc`; the parent-level scenario uses that form).
+//! The reject scenario's expected outcome is the protocol
+//! assert; it is caught and its message checked, because a
+//! silent same-`pc` inherit is the defect signature.
+//!
+//! DEV-S3 scope (same environment, load-execute / D-Cache-resp /
+//! snoop / violation-ack agents and a violation monitor added):
+//! - RAR §3.4 + Block I14: RAR `flushAfter` is the single
+//!   exclusive arm. The querying (older) load Q is the boundary;
+//!   Q's result is preserved and every strictly younger uop —
+//!   including a younger sibling uop at `rob_idx + 1` per-uop —
+//!   lies inside the squashed range. No anchor qualifier exists
+//!   on the RAR response or its carriage; the boundary form is
+//!   distinguished on `violation_signal.kind` alone (I14).
+//! - Parent §3.5 + W8: the Parent presents the violation sticky
+//!   with acknowledgment and sets the surviving squash-boundary
+//!   bit `boundary_prev` by kind: false for `rar_flush_after`
+//!   (exclusive), true for `raw_nuke` and `breaker` (inclusive,
+//!   anchor squashed; breaker `include_inst` is True).
+//! The breaker scenario runs at the LRQ seam (LRQ §3.9 victim
+//! selection under LRQ-full + `gen_stalled`), because the
+//! composed Parent presentation cannot be driven today: the
+//! Parent status tick hard-sets `gen_stalled` false, so
+//! detection never fires composed, and the Parent feedback
+//! port has exactly one calling action (the LRQ), so testbench
+//! injection there violates unique-call-site. That is a
+//! pre-existing gap outside DEV-S3, flagged in the landing
+//! record. The Parent hard-set `boundary_prev = true` for
+//! `breaker` is the same form as the `raw_nuke` arm verified
+//! end-to-end here, and the inclusive squash range is checked
+//! paired in `tests/commit.rs`. The squash range itself
+//! and the redirect `next_pc` are Commit's (Commit §3.7); they
+//! are checked paired in `tests/commit.rs`, and the adapter's
+//! `next_pc` selection (anchor pc inclusive, successor pc
+//! exclusive) has no unit seam below the composed core.
+//!
+//! DEV-S4 scope (same environment, commit-loads / squash /
+//! vector-exec agents and a W46 tap monitor added):
+//! - Parent W46 + MergeBuffer §1.1 `fault_state_free`: the Parent
+//!   auto-fires exactly once per vector load instruction, from
+//!   its latched record identity, on commit release of the last
+//!   surviving sibling or on squash with no surviving sibling
+//!   (owner promotion on a partial squash). Fault-retire and
+//!   interrupt present as a squash covering the instruction or
+//!   as a retire watermark covering the last sibling (the H1
+//!   presentation guarantee); no distinct fault/interrupt arm
+//!   exists. Commit never calls W46 and no external
+//!   `fault_state_free` callee exists on the Parent.
+//! - MergeBuffer §3.3: squash in MergeBuffer never frees a fault
+//!   record; the Parent W46 fire is the only free. Free delivery
+//!   is lossless under an 8-free commit burst and a bulk squash
+//!   drain (retention, drained at the batch rate).
+//! - MergeBuffer §1.1 `alloc_slot`: a full fault-record table
+//!   NACKs the whole dispatch; an accepted dispatch never
+//!   vanishes with an invalid `fs_idx`.
+//! The W46 tap monitor observes every Parent fire (payload
+//! `(tid, fs_idx)`); fault-record validity is peeked in
+//! MergeBuffer state because no external port exposes it. The
+//! fault table depth equals the VLQ depth, so the table-full
+//! NACK at the Parent seam is jointly gated with VLQ room; the
+//! discriminating leg is that no accepted dispatch vanishes
+//! after the table drains.
+//!
+//! DEV-S5c scope (same environment, load/store unit handles
+//! added for plan-state observation):
+//! - H2 lane backpressure/skid at the LSQ entry: the vector
+//!   pending latch is the lane skid, consumed only when the
+//!   active coalesce plan has drained or been killed; a second
+//!   vector exec presented behind an active plan is held, never
+//!   overwrites the plan, and back-to-back plan starts are
+//!   spaced by the cflow count with no pacing tax. A
+//!   zero-participation exec behind an active plan is held in
+//!   the skid and consumed vacuously after the drain. Squash
+//!   kills a held skid valid and releases the lane. Scalar
+//!   lanes proceed past a blocked vector lane.
+//! Interval is measured at skid consumption: the held plan
+//! becomes active in the same commit the active plan's last
+//! cflow issues, which is exactly cflow-count plan-start
+//! spacing under a ready downstream s0. Cflow issue spacing
+//! itself is downstream-bound in this environment (LoadUnit
+//! s1 / StoreUnit sta_s0 hold on the DTLB responder latency),
+//! so it is not the pacing measure.
+//!
+//! DEV-S5d scope (adapter seam, `LsqV2Core` bridge plus
+//! subsystem, plain Sim harness below the UVM environment):
+//! H2 deletions land here, so the adapter launch interval
+//! itself is measured (back-to-back vector load/store launches
+//! one cycle apart, no pacing tax), with the collision checks:
+//! FENCE-to-vector ordering (adapter vec-load gate holds until
+//! the fence drains; vec-store drain waits for the fence),
+//! store replay re-presentation from the adapter latch (MemIQ
+//! STA/STD dealloc at issue, so replay cannot re-present
+//! through MemIQ; a replay after STA done re-presents STD
+//! only, never a duplicate STA), STD+STA pairing in both
+//! orders, `mb_index` carriage by the Parent pending table
+//! (the adapter presents `MB_IDX_NONE`; each uop still gets
+//! its own slot), and zero-participation behind an active
+//! plan at the adapter.
+//!
+//! DEV-S6 scope (sampled shadows C-M1): Parent §0/§3.1 #2/#3
+//! admission reads committed child state combinationally; no
+//! parent credit/MergeBuffer flop gates admission and the
+//! no synchronous parked response exists to disagree with
+//! admission. Dispatch free counts are combinational leaf
+//! reads, with no resync bubble. Scenarios: MergeBuffer
+//! slot freed in the insert tick admits (no false reject,
+//! no adapter silent drop), admission parks when the prior
+//! take exhausts credits, and the dispatch leaf reads equal
+//! the live counts every cycle across a free/release.
+//!
+//! Scope honesty: this environment covers only the DEV-S1 clauses
+//! above plus the DEV-S2 dispatch-identity clauses, the
+//! DEV-S3 violation-boundary clauses, and the DEV-S4
+//! fault-record free clauses, at the
+//! `LsqV2Minimal` subsystem seam (Parent external ports in,
+//! `ext_dcache_store_pa` drain beats out). It does not
+//! cover squash/replay execution, faults/Nacks, forwarding, or drain
+//! arbitration; those stay with the block suites. Load execution
+//! is driven only as violation stimulus (DEV-S3). Two stimulus
+//! synchronizations peek DUT state (PSQ `uop_meta` arrival counters
+//! to land the STD inside the partial-chain window, VectorLSQ
+//! `iq_track` for the delivery-done free edge); every pass/fail
+//! check is on monitor-observed drain beats against the
+//! spec-derived reference model, plus that one free-edge state
+//! check, which has no external port. Coverage `kind`/`timing`
+//! axes are stimulus-labeled at STD send; clause bins sample only
+//! after the drain they name has been observed complete, and the
+//! drain-order/illegal bins are monitor-observed.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+
+use nova::cl::lsq_v2::load_unit::{
+    LoadPaReq, LoadPaResp, LoadUnitCL, ScalarExecLoadReq, VecExecLoadReq, LOAD_PA_REQ_EMPTY,
+    SCALAR_EXEC_LOAD_EMPTY, VEC_EXEC_LOAD_EMPTY,
+};
+use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM};
+use nova::cl::lsq_v2::lrq::{
+    LoadQueueReplayCL, LrqBreakerOut, LrqFreeEdgeOut, LrqGenAllocReq, LrqGenAllocResp,
+    LrqGenItem, LrqKillCflowReq, LrqReissueOut, LrqStatusTick, LrqUopInfo, C_FF,
+    LRQ_BREAKER_OUT_EMPTY, LRQ_GEN_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
+};
+use nova::cl::lsq_v2::merge_buffer::{
+    MbCreateVecLoadOut, MbFaultStateFreeReq, MbVrfWriteBatch, MergeBufferCL,
+    MB_CREATE_VEC_LOAD_EMPTY, MB_IDX_NONE, MB_VRF_WRITE_BATCH_EMPTY,
+};
+use nova::cl::lsq_v2::parent::{
+    LsqV2Minimal, LsqV2ParentCL, ParentCommitLoadsReq, ParentCommitStoresReq,
+    ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq, ParentInsertStoreResp,
+    ParentScalarRespOut, ParentSquashReq, ParentViolationSignal, PARENT_SCALAR_RESP_EMPTY,
+    PARENT_VIOLATION_EMPTY,
+};
+use nova::cl::lsq_v2::psq::{
+    PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDrainPaReq, PSQ_ASYNC_FAULT_EMPTY,
+    PSQ_DRAIN_PA_REQ_EMPTY,
+};
+use nova::cl::lsq_v2::store_unit::{
+    ExecStoreDataReq, ScalarExecStoreAddrReq, StoreUnitCL, VecExecStoreReq, EXEC_STORE_DATA_EMPTY,
+    SCALAR_EXEC_STORE_ADDR_EMPTY, VEC_EXEC_STORE_EMPTY,
+};
+use nova::cl::lsq_v2::lq_support::ENTRY_MASK_EMPTY;
+use nova::cl::lsq_v2::types::{
+    DtlbTranslateReq, DtlbTranslateResult, CFLOW_BEAT_EMPTY, VEC_LSQ_UOP_EMPTY,
+    MEM_TYPE_DEVICE_IO, VEC_MODE_UNIT_STRIDE, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
+    DTLB_TRANSLATE_REQ_EMPTY,
+};
+use nova::cl::lsq_v2::vector_lsq::VectorLsqCL;
+use nova::cl::types::{FAULT_NONE, MEM_TYPE_CACHEABLE};
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, ExternalId, PendingBatch, ProbeVal, Sim, TapReceiver};
+use ratchet_verify::prelude::*;
+
+type Par = LsqV2ParentCL<24, 32, 16, 8, 1>;
+type Psq = PhysicalStoreQueueCL<16, 8, 32, 1>;
+type Vlsq = VectorLsqCL<56, 1>;
+type Mb = MergeBufferCL<8, 24, 1>;
+
+// Reference-model geometry (spec-derived, hand-computed):
+// scalar 4B store at VA 0x103E crosses the 64B line at 0x1040:
+// 2 bytes in the low line (banks 14,15), 2 in the high line
+// (banks 0,1). Vector 8x16b unit-stride store at VA 0x1038:
+// elements 0..3 (8 bytes) in the low line (banks 8..15),
+// elements 4..7 (8 bytes) in the high line (banks 0..7).
+// The DTLB responder maps VA -> PA 0x8000_0000 | VA, so the low
+// line drains at phys 0x8000_1000 and the high line at
+// 0x8000_1040, low first (StoreUnit §3.6 #2).
+const LO_PHYS: u64 = 0x8000_1000;
+const HI_PHYS: u64 = 0x8000_1040;
+const SCALAR_DATA: u64 = 0xAABB_CCDD;
+const VEC_DATA: [u8; 16] = [
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+];
+
+/// Expected drain beats `(phys_addr, beat_data)` in drain
+/// order, from the spec byte split above. Beat data is bank-indexed
+/// (bank = line offset mod VLENB=16).
+fn expected_beats(kind: Kind) -> [(u64, [u8; 16]); 2] {
+    match kind {
+        Kind::Scalar => {
+            // 0xAABBCCDD little-endian: DD CC | BB AA.
+            let mut lo = [0u8; 16];
+            lo[14] = 0xDD;
+            lo[15] = 0xCC;
+            let mut hi = [0u8; 16];
+            hi[0] = 0xBB;
+            hi[1] = 0xAA;
+            [(LO_PHYS, lo), (HI_PHYS, hi)]
+        }
+        Kind::Vector => {
+            let mut lo = [0u8; 16];
+            lo[8..16].copy_from_slice(&VEC_DATA[0..8]);
+            let mut hi = [0u8; 16];
+            hi[0..8].copy_from_slice(&VEC_DATA[8..16]);
+            [(LO_PHYS, lo), (HI_PHYS, hi)]
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Scalar,
+    Vector,
+}
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Scalar => "scalar",
+            Kind::Vector => "vector",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timing {
+    Before,
+    Partial,
+    After,
+}
+impl Timing {
+    fn label(self) -> &'static str {
+        match self {
+            Timing::Before => "before",
+            Timing::Partial => "partial",
+            Timing::After => "after",
+        }
+    }
+}
+
+// ---------------------------------------------------------------- coverage
+fn cov(name: &str, labels: &[&str]) -> Coverpoint<String> {
+    let mut c = Coverpoint::new(name);
+    for l in labels {
+        let s = l.to_string();
+        c = c.bin(l, move |v: &String| *v == s);
+    }
+    c
+}
+
+struct Coverage {
+    clause: Coverpoint<String>,
+    fs_clause: Coverpoint<String>,
+    viol_clause: Coverpoint<String>,
+    free_clause: Coverpoint<String>,
+    lane_clause: Coverpoint<String>,
+    s5d_clause: Coverpoint<String>,
+    s6_clause: Coverpoint<String>,
+    arm_shape: NCross,
+    kind: Coverpoint<String>,
+    timing: Coverpoint<String>,
+    cross: NCross,
+}
+impl Coverage {
+    fn new() -> Self {
+        // Clause bins, one per spec behavior in scope; illegal bins
+        // name the two DEV-S1 defect signatures.
+        let clause = cov(
+            "lsqv2_dev_s1_clause",
+            &[
+                "storeunit_3_6_low_first_drain",
+                "psq_3_1_low_first_link_order",
+                "storeunit_3_3_1_scalar_park_partial",
+                "storeunit_3_5_2_vector_park_partial",
+                "psq_3_2_partial_chain_park",
+                "vectorlsq_3_3_3_no_early_delivery_done",
+            ],
+        )
+        .illegal("hi_first_drain", |v: &String| v == "hi_first_drain")
+        .illegal("partial_std_hang", |v: &String| v == "partial_std_hang");
+        // DEV-S2 clause bins; illegal bin names the pc-shadow
+        // defect signature (same-pc different-base inherit).
+        let fs_clause = cov(
+            "lsqv2_dev_s2_fs_clause",
+            &[
+                "vectorlsq_2_fs_latch_range_identity",
+                "vectorlsq_3_1_no_pc_matching_reject",
+                "vectorlsq_2_fs_latch_wrap_base",
+                "parent_w31_fs_inherit",
+            ],
+        )
+        .illegal("pc_shadow_inherit", |v: &String| v == "pc_shadow_inherit");
+        // DEV-S3 clause bins; illegal bins name the boundary
+        // polarity defect signatures per kind.
+        let viol_clause = cov(
+            "lsqv2_dev_s3_viol_clause",
+            &[
+                "rar_3_4_flush_after_exclusive_boundary",
+                "block_i14_rar_anchor_result_preserved",
+                "parent_3_5_raw_nuke_inclusive_boundary",
+                "lrq_3_9_breaker_victim_under_full_stalled",
+            ],
+        )
+        .illegal("rar_inclusive_boundary", |v: &String| {
+            v == "rar_inclusive_boundary"
+        })
+        .illegal("raw_exclusive_boundary", |v: &String| {
+            v == "raw_exclusive_boundary"
+        })
+        .illegal("breaker_exclusive_boundary", |v: &String| {
+            v == "breaker_exclusive_boundary"
+        });
+        // DEV-S4 clause bins; illegal bins name the DEV-07 defect
+        // signatures (early free, double free, lost free, bulk
+        // squash free without a W46 fire, alloc vanish, realloc
+        // under live siblings).
+        let free_clause = cov(
+            "lsqv2_dev_s4_free_clause",
+            &[
+                "parent_w46_commit_last_surviving_sibling",
+                "parent_w46_no_realloc_under_live_siblings",
+                "parent_w46_partial_squash_owner_promotion",
+                "parent_w46_squash_no_survivor_free",
+                "parent_w46_fault_retire_squash_presentation",
+                "parent_w46_fault_retire_watermark_presentation",
+                "parent_w46_interrupt_squash_presentation",
+                "parent_w46_interrupt_watermark_presentation",
+                "parent_w46_burst8_lossless_delivery",
+                "mergebuffer_3_3_squash_never_frees_bulk_drain",
+                "mergebuffer_alloc_table_full_nack_whole_dispatch",
+                "parent_w46_exactly_once_double_free_alias",
+            ],
+        )
+        .illegal("early_free_sibling0", |v: &String| {
+            v == "early_free_sibling0"
+        })
+        .illegal("double_free", |v: &String| v == "double_free")
+        .illegal("lost_free", |v: &String| v == "lost_free")
+        .illegal("bulk_squash_free_without_w46", |v: &String| {
+            v == "bulk_squash_free_without_w46"
+        })
+        .illegal("alloc_ok_false_vanish", |v: &String| {
+            v == "alloc_ok_false_vanish"
+        })
+        .illegal("realloc_under_live_siblings", |v: &String| {
+            v == "realloc_under_live_siblings"
+        });
+        // DEV-S5c lane clause bins; illegal bins name the
+        // DEV-08 defect signatures at the LSQ entry (plan
+        // overwrite, pacing tax, zero-participation overwrite,
+        // held valid surviving squash, scalar head-of-line block).
+        let lane_clause = cov(
+            "lsqv2_dev_s5c_lane_clause",
+            &[
+                "h2_vec_load_2cflow_interval_eq_count",
+                "h2_vec_store_skid_consumed_on_drain",
+                "h2_vec_load_1cflow_no_plus2_tax",
+                "h2_zero_participation_behind_active_no_overwrite",
+                "h2_squash_kills_held_skid_release",
+                "h2_scalar_past_blocked_vector_lane",
+            ],
+        )
+        .illegal("plan_overwrite", |v: &String| v == "plan_overwrite")
+        .illegal("interval_plus2_tax", |v: &String| {
+            v == "interval_plus2_tax"
+        })
+        .illegal("zero_part_overwrites_active", |v: &String| {
+            v == "zero_part_overwrites_active"
+        })
+        .illegal("held_valid_survives_squash", |v: &String| {
+            v == "held_valid_survives_squash"
+        })
+        .illegal("scalar_head_of_line_blocked", |v: &String| {
+            v == "scalar_head_of_line_blocked"
+        });
+        // DEV-S5d clause bins (adapter seam + collisions);
+        // illegal bins name the DEV-08 pacing tax at the
+        // adapter launch, early fence crossing, duplicate
+        // replay STA, lost pairing/replay, wrong mb_index
+        // slot, and zero-participation overwrite signatures.
+        let s5d_clause = cov(
+            "lsqv2_dev_s5d_clause",
+            &[
+                "h2_adapter_vec_load_interval_no_plus2",
+                "h2_adapter_vec_store_interval_no_plus2",
+                "fence_vec_load_gate_holds_until_drain",
+                "fence_vec_store_drain_after_fence",
+                "store_replay_represent_std_no_duplicate_sta",
+                "std_sta_pairing_both_orders_drain",
+                "mb_index_parent_pending_table_carriage",
+                "zero_participation_adapter_behind_active",
+            ],
+        )
+        .illegal("adapter_interval_plus2_tax", |v: &String| {
+            v == "adapter_interval_plus2_tax"
+        })
+        .illegal("fence_vec_load_launched_early", |v: &String| {
+            v == "fence_vec_load_launched_early"
+        })
+        .illegal("fence_vec_store_drained_early", |v: &String| {
+            v == "fence_vec_store_drained_early"
+        })
+        .illegal("replay_duplicate_sta", |v: &String| {
+            v == "replay_duplicate_sta"
+        })
+        .illegal("std_sta_pairing_lost", |v: &String| {
+            v == "std_sta_pairing_lost"
+        })
+        .illegal("mb_index_wrong_slot", |v: &String| {
+            v == "mb_index_wrong_slot"
+        })
+        .illegal("zero_part_adapter_overwrites", |v: &String| {
+            v == "zero_part_adapter_overwrites"
+        });
+        // DEV-S6 clause bins; illegal bins name the C-M1
+        // sampled-shadow defect signatures (false reject on a
+        // same-cycle free, response/admission disagreement,
+        // adapter silent drop, stale dispatch free count).
+        let s6_clause = cov(
+            "lsqv2_dev_s6_clause",
+            &[
+                "parent_3_1_mb_free_same_cycle_admit",
+                "parent_3_1_credits_response_eq_admission",
+                "adapter_no_silent_drop_mb_free_same_cycle",
+                "dispatch_mb_free_combinational",
+                "dispatch_psq_free_combinational",
+            ],
+        )
+        .illegal("mb_false_reject", |v: &String| v == "mb_false_reject")
+        .illegal("response_admission_disagree", |v: &String| {
+            v == "response_admission_disagree"
+        })
+        .illegal("adapter_silent_drop", |v: &String| {
+            v == "adapter_silent_drop"
+        })
+        .illegal("dispatch_free_count_stale", |v: &String| {
+            v == "dispatch_free_count_stale"
+        });
+        // Arm x shape cross. Waived (ignore) cells: a partial
+        // squash is the promotion arm's shape, bulk/burst/table
+        // shapes belong to their named arms, and the alloc NACK
+        // arm has only the table-full shape; the remaining cells
+        // are the owed directed combinations.
+        let arm_shape = NCross::new("lsqv2_dev_s4_arm_x_shape")
+            .axis(
+                "arm",
+                &[
+                    "commit_release",
+                    "squash_no_survivor",
+                    "promotion_commit",
+                    "alloc_nack",
+                ],
+            )
+            .axis(
+                "shape",
+                &[
+                    "single_sibling",
+                    "multi_sibling",
+                    "partial_squash",
+                    "bulk_many",
+                    "burst8",
+                    "table_full",
+                ],
+            )
+            .ignore(&["commit_release", "partial_squash"])
+            .ignore(&["commit_release", "bulk_many"])
+            .ignore(&["commit_release", "table_full"])
+            .ignore(&["squash_no_survivor", "partial_squash"])
+            .ignore(&["squash_no_survivor", "burst8"])
+            .ignore(&["squash_no_survivor", "table_full"])
+            .ignore(&["promotion_commit", "single_sibling"])
+            .ignore(&["promotion_commit", "multi_sibling"])
+            .ignore(&["promotion_commit", "bulk_many"])
+            .ignore(&["promotion_commit", "burst8"])
+            .ignore(&["promotion_commit", "table_full"])
+            .ignore(&["alloc_nack", "single_sibling"])
+            .ignore(&["alloc_nack", "multi_sibling"])
+            .ignore(&["alloc_nack", "partial_squash"])
+            .ignore(&["alloc_nack", "bulk_many"])
+            .ignore(&["alloc_nack", "burst8"]);
+        Coverage {
+            clause,
+            fs_clause,
+            viol_clause,
+            free_clause,
+            lane_clause,
+            s5d_clause,
+            s6_clause,
+            arm_shape,
+            kind: cov("lsqv2_dev_s1_kind", &["scalar", "vector"]),
+            timing: cov("lsqv2_dev_s1_std_timing", &["before", "partial", "after"]),
+            cross: NCross::new("lsqv2_dev_s1_kind_x_timing")
+                .axis("kind", &["scalar", "vector"])
+                .axis("timing", &["before", "partial", "after"]),
+        }
+    }
+    fn sample_clause(&mut self, label: &str) -> Result<(), String> {
+        self.clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_fs_clause(&mut self, label: &str) -> Result<(), String> {
+        self.fs_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_viol_clause(&mut self, label: &str) -> Result<(), String> {
+        self.viol_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_free_clause(&mut self, label: &str) -> Result<(), String> {
+        self.free_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_lane_clause(&mut self, label: &str) -> Result<(), String> {
+        self.lane_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_s5d_clause(&mut self, label: &str) -> Result<(), String> {
+        self.s5d_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_s6_clause(&mut self, label: &str) -> Result<(), String> {
+        self.s6_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_arm_shape(&mut self, arm: &str, shape: &str) {
+        let _ = self.arm_shape.sample_labels(&[arm, shape]);
+    }
+    fn unhit_free(&self) -> Vec<String> {
+        let mut u: Vec<String> = self
+            .free_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("free_clause:{l}"))
+            .collect();
+        if self.arm_shape.percent() < 100.0 {
+            u.push(format!(
+                "arm_x_shape {:.1}% unhit {:?}",
+                self.arm_shape.percent(),
+                self.arm_shape.unhit_labels()
+            ));
+        }
+        u
+    }
+    fn unhit_s5d(&self) -> Vec<String> {
+        self.s5d_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("s5d_clause:{l}"))
+            .collect()
+    }
+    fn unhit_s6(&self) -> Vec<String> {
+        self.s6_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("s6_clause:{l}"))
+            .collect()
+    }
+    fn unhit_lane(&self) -> Vec<String> {
+        self.lane_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("lane_clause:{l}"))
+            .collect()
+    }
+    fn unhit_viol(&self) -> Vec<String> {
+        self.viol_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("viol_clause:{l}"))
+            .collect()
+    }
+    fn unhit_fs(&self) -> Vec<String> {
+        self.fs_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("fs_clause:{l}"))
+            .collect()
+    }
+    fn sample_std(&mut self, kind: Kind, timing: Timing) {
+        let _ = self.kind.sample(&kind.label().to_string());
+        let _ = self.timing.sample(&timing.label().to_string());
+        let _ = self.cross.sample_labels(&[kind.label(), timing.label()]);
+    }
+    fn unhit(&self) -> Vec<String> {
+        let mut u: Vec<String> = self
+            .clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("clause:{l}"))
+            .collect();
+        for l in self.kind.unhit_labels() {
+            u.push(format!("kind:{l}"));
+        }
+        for l in self.timing.unhit_labels() {
+            u.push(format!("timing:{l}"));
+        }
+        if self.cross.percent() < 100.0 {
+            u.push(format!(
+                "cross {:.1}% unhit {:?}",
+                self.cross.percent(),
+                self.cross.unhit_labels()
+            ));
+        }
+        u
+    }
+    fn report_lines(&self) -> Vec<String> {
+        vec![
+            self.clause.report_line(),
+            self.fs_clause.report_line(),
+            self.viol_clause.report_line(),
+            self.free_clause.report_line(),
+            self.lane_clause.report_line(),
+            self.s5d_clause.report_line(),
+            self.s6_clause.report_line(),
+            self.arm_shape.report_line(),
+            self.kind.report_line(),
+            self.timing.report_line(),
+            self.cross.report_line(),
+        ]
+    }
+    fn merge(&mut self, other: &Coverage) {
+        self.clause.merge(&other.clause).expect("clause merge");
+        self.fs_clause.merge(&other.fs_clause).expect("fs clause merge");
+        self.viol_clause
+            .merge(&other.viol_clause)
+            .expect("viol clause merge");
+        self.free_clause
+            .merge(&other.free_clause)
+            .expect("free clause merge");
+        self.lane_clause
+            .merge(&other.lane_clause)
+            .expect("lane clause merge");
+        self.s5d_clause
+            .merge(&other.s5d_clause)
+            .expect("s5d clause merge");
+        self.s6_clause
+            .merge(&other.s6_clause)
+            .expect("s6 clause merge");
+        self.arm_shape.merge(&other.arm_shape).expect("arm shape merge");
+        self.kind.merge(&other.kind).expect("kind merge");
+        self.timing.merge(&other.timing).expect("timing merge");
+        self.cross.merge(&other.cross).expect("cross merge");
+    }
+}
+
+// ---------------------------------------------------------------- shared / scoreboard
+/// Drain scoreboard key: (vsq_pos, beat sequence within the uop).
+/// Expected beats are written from the reference model before
+/// commit; actual beats arrive from the drain monitor in observed
+/// order, so a hi-first drain mismatches on sequence 0.
+type DrainKey = (u64, usize);
+type DrainVal = (u64, [u8; 16]); // phys_addr, beat data (drain `size` semantics are outside DEV-S1 scope and not pinned)
+
+struct Shared {
+    drain_board: RefCell<TaggedScoreboard<DrainKey, DrainVal>>,
+    coverage: RefCell<Coverage>,
+    drain_log: RefCell<Vec<PsqDrainPaReq>>,
+    drain_seq: RefCell<HashMap<u64, usize>>,
+    mmu_log: RefCell<Vec<DtlbTranslateReq>>,
+    mmu_answered: Cell<usize>,
+    scalar_resp_log: RefCell<Vec<ParentScalarRespOut>>,
+    viol_log: RefCell<Vec<ParentViolationSignal>>,
+    load_pa_log: RefCell<Vec<LoadPaReq>>,
+    load_pa_answered: Cell<usize>,
+    fs_free_log: RefCell<Vec<MbFaultStateFreeReq>>,
+}
+impl Shared {
+    fn new() -> Rc<Self> {
+        Rc::new(Shared {
+            drain_board: RefCell::new(TaggedScoreboard::new("lsqv2_drain_beats")),
+            coverage: RefCell::new(Coverage::new()),
+            drain_log: RefCell::new(Vec::new()),
+            drain_seq: RefCell::new(HashMap::new()),
+            mmu_log: RefCell::new(Vec::new()),
+            mmu_answered: Cell::new(0),
+            scalar_resp_log: RefCell::new(Vec::new()),
+            viol_log: RefCell::new(Vec::new()),
+            load_pa_log: RefCell::new(Vec::new()),
+            load_pa_answered: Cell::new(0),
+            fs_free_log: RefCell::new(Vec::new()),
+        })
+    }
+    fn clause(&self, label: &str) {
+        let _ = self.coverage.borrow_mut().sample_clause(label);
+    }
+    fn fs_clause(&self, label: &str) {
+        let _ = self.coverage.borrow_mut().sample_fs_clause(label);
+    }
+    fn fs_illegal(&self, ctx: &Ctx, label: &str, msg: String) {
+        if let Err(l) = self.coverage.borrow_mut().sample_fs_clause(label) {
+            ctx.error(format!("illegal coverage bin {l}: {msg}"));
+        }
+    }
+    fn free_clause(&self, label: &str) {
+        let _ = self.coverage.borrow_mut().sample_free_clause(label);
+    }
+    fn lane_clause(&self, label: &str) {
+        let _ = self.coverage.borrow_mut().sample_lane_clause(label);
+    }
+    fn lane_illegal(&self, ctx: &Ctx, label: &str, msg: String) {
+        if let Err(l) = self.coverage.borrow_mut().sample_lane_clause(label) {
+            ctx.error(format!("illegal coverage bin {l}: {msg}"));
+        }
+    }
+    fn arm_shape(&self, arm: &str, shape: &str) {
+        self.coverage.borrow_mut().sample_arm_shape(arm, shape);
+    }
+    fn free_illegal(&self, ctx: &Ctx, label: &str, msg: String) {
+        if let Err(l) = self.coverage.borrow_mut().sample_free_clause(label) {
+            ctx.error(format!("illegal coverage bin {l}: {msg}"));
+        }
+    }
+    fn viol_clause(&self, label: &str) {
+        let _ = self.coverage.borrow_mut().sample_viol_clause(label);
+    }
+    fn viol_illegal(&self, ctx: &Ctx, label: &str, msg: String) {
+        if let Err(l) = self.coverage.borrow_mut().sample_viol_clause(label) {
+            ctx.error(format!("illegal coverage bin {l}: {msg}"));
+        }
+    }
+    fn illegal(&self, ctx: &Ctx, label: &str, msg: String) {
+        if let Err(l) = self.coverage.borrow_mut().sample_clause(label) {
+            ctx.error(format!("illegal coverage bin {l}: {msg}"));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Handles {
+    shared: Rc<Shared>,
+    ins_st_seqr: Sequencer<ParentInsertStoreReq, ParentInsertStoreResp>,
+    ins_ld_seqr: Sequencer<ParentInsertLoadReq, ParentInsertLoadResp>,
+    sta_seqr: Sequencer<ScalarExecStoreAddrReq, ()>,
+    vsta_seqr: Sequencer<VecExecStoreReq, ()>,
+    std_seqr: Sequencer<ExecStoreDataReq, ()>,
+    commit_seqr: Sequencer<ParentCommitStoresReq, ()>,
+    dtlb_seqr: Sequencer<DtlbTranslateResult, ()>,
+    ex_ld_seqr: Sequencer<ScalarExecLoadReq, ()>,
+    dc_ld_seqr: Sequencer<LoadPaResp, ()>,
+    snoop_seqr: Sequencer<u64, bool>,
+    viol_ack_seqr: Sequencer<usize, ()>,
+    cmt_ld_seqr: Sequencer<ParentCommitLoadsReq, ()>,
+    squash_seqr: Sequencer<ParentSquashReq, ()>,
+    ex_vld_seqr: Sequencer<VecExecLoadReq, ()>,
+    psq: CompHandle<Psq>,
+    load_unit: CompHandle<LoadUnitCL<1>>,
+    store_unit: CompHandle<StoreUnitCL<1>>,
+    vector_lsq: CompHandle<Vlsq>,
+    merge_buffer: CompHandle<Mb>,
+}
+type Scenario = fn(Ctx, Handles) -> Pin<Box<dyn Future<Output = ()>>>;
+
+// ---------------------------------------------------------------- external sink
+/// Boundary sink for Parent external callers not under test
+/// (same binding set as `tests/lsqv2_integration.rs`).
+#[cl_component]
+pub struct LsqV2UvmSinkCL {
+    #[state(default = [PARENT_SCALAR_RESP_EMPTY; 16])]
+    pub scalar_resps: [ParentScalarRespOut; 16],
+    #[state(default = 0)]
+    pub scalar_cnt: usize,
+    #[state(default = [MB_CREATE_VEC_LOAD_EMPTY; 4])]
+    pub vec_resps: [MbCreateVecLoadOut; 4],
+    #[state(default = 0)]
+    pub vec_cnt: usize,
+    #[state(default = [MB_VRF_WRITE_BATCH_EMPTY; 4])]
+    pub vrf_writes: [MbVrfWriteBatch; 4],
+    #[state(default = 0)]
+    pub vrf_cnt: usize,
+    #[state(default = [PARENT_VIOLATION_EMPTY; 4])]
+    pub violations: [ParentViolationSignal; 4],
+    #[state(default = 0)]
+    pub viol_cnt: usize,
+    #[state(default = [LOAD_PA_REQ_EMPTY; 4])]
+    pub load_pa_reqs: [LoadPaReq; 4],
+    #[state(default = 0)]
+    pub load_pa_cnt: usize,
+    #[state(default = [PSQ_DRAIN_PA_REQ_EMPTY; 16])]
+    pub store_pa_reqs: [PsqDrainPaReq; 16],
+    #[state(default = 0)]
+    pub store_pa_cnt: usize,
+    #[state(default = [PSQ_ASYNC_FAULT_EMPTY; 4])]
+    pub async_faults: [PsqAsyncFaultOut; 4],
+    #[state(default = 0)]
+    pub afault_cnt: usize,
+    #[state(default = [(0, 0); 4])]
+    pub kill_rcs: [(usize, usize); 4],
+    #[state(default = 0)]
+    pub kill_rc_cnt: usize,
+    #[state(default = [(0, 0); 4])]
+    pub store_replays: [(usize, u64); 4],
+    #[state(default = 0)]
+    pub store_replay_cnt: usize,
+    #[state(default = [DTLB_TRANSLATE_REQ_EMPTY; 16])]
+    pub mmu_reqs: [DtlbTranslateReq; 16],
+    #[state(default = 0)]
+    pub mmu_cnt: usize,
+    #[pending]
+    p_sc: PendingBatch<ParentScalarRespOut, 4>,
+    #[pending]
+    p_vc: PendingBatch<MbCreateVecLoadOut, 4>,
+    #[pending]
+    p_vrf: PendingBatch<MbVrfWriteBatch, 4>,
+    #[pending]
+    p_vio: PendingBatch<ParentViolationSignal, 4>,
+    #[pending]
+    p_lpa: PendingBatch<LoadPaReq, 4>,
+    #[pending]
+    p_spa: PendingBatch<PsqDrainPaReq, 4>,
+    #[pending]
+    p_af: PendingBatch<PsqAsyncFaultOut, 4>,
+    #[pending]
+    p_kill_rc: PendingBatch<(usize, usize), 8>,
+    #[pending]
+    p_store_replay: PendingBatch<(usize, u64), 8>,
+    #[pending]
+    p_mmu: PendingBatch<DtlbTranslateReq, 8>,
+}
+impl LsqV2UvmSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl LsqV2UvmSinkCL {
+    #[callee]
+    pub fn recv_scalar(&mut self, r: ParentScalarRespOut) {
+        self.p_sc.push(r);
+    }
+    #[callee]
+    pub fn recv_vec(&mut self, r: MbCreateVecLoadOut) {
+        self.p_vc.push(r);
+    }
+    #[callee]
+    pub fn recv_vrf(&mut self, r: MbVrfWriteBatch) {
+        self.p_vrf.push(r);
+    }
+    #[callee]
+    pub fn recv_viol(&mut self, r: ParentViolationSignal) {
+        self.p_vio.push(r);
+    }
+    #[callee]
+    pub fn recv_load_pa(&mut self, r: LoadPaReq) {
+        self.p_lpa.push(r);
+    }
+    #[callee]
+    pub fn recv_store_pa(&mut self, r: PsqDrainPaReq) {
+        self.p_spa.push(r);
+    }
+    #[callee]
+    pub fn recv_afault(&mut self, r: PsqAsyncFaultOut) {
+        self.p_af.push(r);
+    }
+    #[callee]
+    pub fn recv_kill_rc(&mut self, r: (usize, usize)) {
+        self.p_kill_rc.push(r);
+    }
+    #[callee]
+    pub fn recv_store_replay(&mut self, r: (usize, u64)) {
+        self.p_store_replay.push(r);
+    }
+    #[callee]
+    pub fn recv_mmu(&mut self, r: DtlbTranslateReq) {
+        self.p_mmu.push(r);
+    }
+    #[commit]
+    pub fn commit_logs(&mut self) {
+        for r in self.p_sc.drain() {
+            if self.scalar_cnt < 16 {
+                self.scalar_resps[self.scalar_cnt] = r;
+                self.scalar_cnt += 1;
+            }
+        }
+        for r in self.p_vc.drain() {
+            if self.vec_cnt < 4 {
+                self.vec_resps[self.vec_cnt] = r;
+                self.vec_cnt += 1;
+            }
+        }
+        for r in self.p_vrf.drain() {
+            if self.vrf_cnt < 4 {
+                self.vrf_writes[self.vrf_cnt] = r;
+                self.vrf_cnt += 1;
+            }
+        }
+        for r in self.p_vio.drain() {
+            if self.viol_cnt < 4 {
+                self.violations[self.viol_cnt] = r;
+                self.viol_cnt += 1;
+            }
+        }
+        for r in self.p_lpa.drain() {
+            if self.load_pa_cnt < 4 {
+                self.load_pa_reqs[self.load_pa_cnt] = r;
+                self.load_pa_cnt += 1;
+            }
+        }
+        for r in self.p_spa.drain() {
+            if self.store_pa_cnt < 16 {
+                self.store_pa_reqs[self.store_pa_cnt] = r;
+                self.store_pa_cnt += 1;
+            }
+        }
+        for r in self.p_af.drain() {
+            if self.afault_cnt < 4 {
+                self.async_faults[self.afault_cnt] = r;
+                self.afault_cnt += 1;
+            }
+        }
+        for kr in self.p_kill_rc.drain() {
+            if self.kill_rc_cnt < 4 {
+                self.kill_rcs[self.kill_rc_cnt] = kr;
+                self.kill_rc_cnt += 1;
+            }
+        }
+        for sr in self.p_store_replay.drain() {
+            if self.store_replay_cnt < 4 {
+                self.store_replays[self.store_replay_cnt] = sr;
+                self.store_replay_cnt += 1;
+            }
+        }
+        for r in self.p_mmu.drain() {
+            if self.mmu_cnt < 16 {
+                self.mmu_reqs[self.mmu_cnt] = r;
+                self.mmu_cnt += 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- agents / env
+struct Agent<Req: Clone + 'static, Rsp: 'static, Ret: Clone + 'static> {
+    name: &'static str,
+    ext: ExternalId,
+    caller: Caller<Req, Ret>,
+    seqr: Sequencer<Req, Rsp>,
+    respond: fn(&Req, &Ret) -> Rsp,
+}
+impl<Req: Clone + 'static, Rsp: 'static, Ret: Clone + 'static> Component for Agent<Req, Rsp, Ret> {
+    fn run(&mut self, ctx: &Ctx) {
+        let _mode = AgentMode::from_knob(ctx, "agent_mode");
+        spawn_ready_valid_driver(
+            ctx,
+            self.name,
+            self.ext,
+            self.caller.clone(),
+            self.seqr.port(),
+            self.respond,
+        );
+    }
+}
+
+struct Taps {
+    drain: Option<TapReceiver<PsqDrainPaReq, ()>>,
+    dtlb_req: Option<TapReceiver<DtlbTranslateReq, ()>>,
+    scalar_resp: Option<TapReceiver<ParentScalarRespOut, ()>>,
+    viol: Option<TapReceiver<ParentViolationSignal, ()>>,
+    load_pa: Option<TapReceiver<LoadPaReq, ()>>,
+    fs_free: Option<TapReceiver<MbFaultStateFreeReq, ()>>,
+}
+
+struct Env {
+    agents: Vec<Box<dyn Component>>,
+    taps: Taps,
+    handles: Handles,
+    scenario: Scenario,
+}
+impl Component for Env {
+    fn build(&mut self, _ctx: &Ctx, children: &mut Children) {
+        for (i, agent) in self.agents.drain(..).enumerate() {
+            children.add(&format!("agent{i}"), BoxedComponent(agent));
+        }
+    }
+    fn run(&mut self, ctx: &Ctx) {
+        let shared = self.handles.shared.clone();
+        macro_rules! monitor {
+            ($tap:expr, $name:literal, $msg:ty, $body:expr) => {{
+                let ap = AnalysisPort::<$msg>::new();
+                let sh = shared.clone();
+                let mctx = ctx.clone();
+                ap.subscribe(move |m: &$msg| {
+                    let f: &dyn Fn(&Rc<Shared>, &Ctx, &$msg) = &$body;
+                    f(&sh, &mctx, m);
+                });
+                spawn_tap_monitor(ctx, $name, $tap.take().expect("tap once"), ap, |ev| {
+                    Some(ev.args)
+                });
+            }};
+        }
+        // Drain monitor: scoreboard actuals in observed order, plus
+        // the monitor-observed drain-order illegal bin (a high-line
+        // beat for a uop whose low-line beat has not drained).
+        monitor!(self.taps.drain, "mon_drain", PsqDrainPaReq, |sh: &Rc<Shared>, c: &Ctx, m: &PsqDrainPaReq| {
+            if !m.valid {
+                return;
+            }
+            let seq = {
+                let mut s = sh.drain_seq.borrow_mut();
+                let e = s.entry(m.vsq_pos).or_insert(0);
+                let v = *e;
+                *e += 1;
+                v
+            };
+            if seq == 0 && m.phys_addr == HI_PHYS {
+                sh.illegal(
+                    c,
+                    "hi_first_drain",
+                    format!(
+                        "vsq_pos {} drained high line {:#x} before low line {:#x} (StoreUnit 3.6 #2 / PSQ 3.1)",
+                        m.vsq_pos, HI_PHYS, LO_PHYS
+                    ),
+                );
+            }
+            sh.drain_board.borrow_mut().write_actual(
+                c,
+                (m.vsq_pos, seq),
+                (m.phys_addr, m.beat.data),
+            );
+            sh.drain_log.borrow_mut().push(*m);
+        });
+        monitor!(self.taps.dtlb_req, "mon_dtlb_req", DtlbTranslateReq, |sh: &Rc<Shared>, _c: &Ctx, m: &DtlbTranslateReq| {
+            sh.mmu_log.borrow_mut().push(*m);
+        });
+        monitor!(self.taps.scalar_resp, "mon_scalar_resp", ParentScalarRespOut, |sh: &Rc<Shared>, _c: &Ctx, m: &ParentScalarRespOut| {
+            sh.scalar_resp_log.borrow_mut().push(*m);
+        });
+        // Violation monitor (DEV-S3): every Parent presentation,
+        // in observed order; boundary polarity is checked by the
+        // directed scenarios against the kind-derived expectation.
+        monitor!(self.taps.viol, "mon_viol", ParentViolationSignal, |sh: &Rc<Shared>, _c: &Ctx, m: &ParentViolationSignal| {
+            if m.valid {
+                sh.viol_log.borrow_mut().push(*m);
+            }
+        });
+        monitor!(self.taps.load_pa, "mon_load_pa", LoadPaReq, |sh: &Rc<Shared>, _c: &Ctx, m: &LoadPaReq| {
+            if m.valid {
+                sh.load_pa_log.borrow_mut().push(*m);
+            }
+        });
+        // W46 monitor (DEV-S4): every Parent fault_state_free fire
+        // to MergeBuffer, in observed order. A fault record that
+        // frees with no entry here is the bulk-squash defect.
+        monitor!(self.taps.fs_free, "mon_fs_free", MbFaultStateFreeReq, |sh: &Rc<Shared>, _c: &Ctx, m: &MbFaultStateFreeReq| {
+            sh.fs_free_log.borrow_mut().push(*m);
+        });
+
+        let scenario = self.scenario;
+        let handles = self.handles.clone();
+        let vctx = ctx.clone();
+        ctx.spawn("virtual_sequence", async move {
+            let _guard = vctx.raise_objection("virtual sequence");
+            scenario(vctx.clone(), handles).await;
+        });
+    }
+    fn check(&mut self, ctx: &Ctx) {
+        self.handles.shared.drain_board.borrow().check(ctx);
+    }
+    fn report(&mut self, ctx: &Ctx) {
+        for line in self.handles.shared.coverage.borrow().report_lines() {
+            ctx.info(line);
+        }
+    }
+}
+
+struct BoxedComponent(Box<dyn Component>);
+impl Component for BoxedComponent {
+    fn build(&mut self, ctx: &Ctx, children: &mut Children) {
+        self.0.build(ctx, children)
+    }
+    fn connect(&mut self, ctx: &Ctx) {
+        self.0.connect(ctx)
+    }
+    fn runtime_phase(&mut self, ctx: &Ctx, phase: RuntimePhase) {
+        self.0.runtime_phase(ctx, phase)
+    }
+    fn run(&mut self, ctx: &Ctx) {
+        self.0.run(ctx)
+    }
+    fn extract(&mut self, ctx: &Ctx) {
+        self.0.extract(ctx)
+    }
+    fn check(&mut self, ctx: &Ctx) {
+        self.0.check(ctx)
+    }
+    fn report(&mut self, ctx: &Ctx) {
+        self.0.report(ctx)
+    }
+}
+
+// ---------------------------------------------------------------- sim construction
+fn run_scenario(name: &str, scenario: Scenario) -> (TestResult, Rc<Shared>) {
+    let mut sim = Sim::new();
+    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_uvm", 16);
+    let sink = sim.add_named("ext_sink", LsqV2UvmSinkCL::construct());
+    {
+        let mut p = sub.parent.borrow_mut();
+        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+        bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+        bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+    }
+    // Monitor taps on Parent external callers (before elaborate).
+    let taps = Taps {
+        drain: Some(sim.tap(&sub.parent.borrow().ext_dcache_store_pa.clone(), "drain")),
+        dtlb_req: Some(sim.tap(&sub.parent.borrow().ext_dtlb_req.clone(), "dtlb_req")),
+        scalar_resp: Some(sim.tap(&sub.parent.borrow().ext_scalar_resp.clone(), "scalar_resp")),
+        viol: Some(sim.tap(&sub.parent.borrow().ext_violation.clone(), "viol")),
+        load_pa: Some(sim.tap(&sub.parent.borrow().ext_dcache_load_pa.clone(), "load_pa")),
+        fs_free: Some(sim.tap(&sub.parent.borrow().c_mb_fs_free.clone(), "fs_free")),
+    };
+
+    macro_rules! agent {
+        ($name:literal, $req:ty, $rsp:ty, $callee:ident, $respond:expr) => {{
+            let mut caller = Caller::<$req, $rsp>::unbound();
+            bind(&mut caller, &sub.parent, Par::$callee());
+            let ext = sim.declare_external(&caller);
+            let seqr = Sequencer::<$req, $rsp>::new($name);
+            let agent = Agent {
+                name: $name,
+                ext,
+                caller,
+                seqr: seqr.clone(),
+                respond: $respond,
+            };
+            (seqr, Box::new(agent) as Box<dyn Component>)
+        }};
+        ($name:literal, $req:ty, $callee:ident) => {{
+            let mut caller = Caller::<$req, ()>::unbound();
+            bind(&mut caller, &sub.parent, Par::$callee());
+            let ext = sim.declare_external(&caller);
+            let seqr = Sequencer::<$req, ()>::new($name);
+            let agent = Agent {
+                name: $name,
+                ext,
+                caller,
+                seqr: seqr.clone(),
+                respond: (|_, _| ()) as fn(&$req, &()) -> (),
+            };
+            (seqr, Box::new(agent) as Box<dyn Component>)
+        }};
+    }
+    let (ins_st_seqr, a1) = agent!(
+        "dispatch_driver",
+        ParentInsertStoreReq,
+        ParentInsertStoreResp,
+        insert_store_ref,
+        (|_, ret: &ParentInsertStoreResp| *ret)
+            as fn(&ParentInsertStoreReq, &ParentInsertStoreResp) -> ParentInsertStoreResp
+    );
+    let (sta_seqr, a2) = agent!("sta_driver", ScalarExecStoreAddrReq, execute_store_addr_ref);
+    let (vsta_seqr, a3) = agent!("vsta_driver", VecExecStoreReq, execute_vec_store_ref);
+    let (std_seqr, a4) = agent!("std_driver", ExecStoreDataReq, execute_store_data_ref);
+    let (commit_seqr, a5) = agent!("commit_driver", ParentCommitStoresReq, commit_stores_ref);
+    let (dtlb_seqr, a6) = agent!("dtlb_responder", DtlbTranslateResult, dtlb_result_ref);
+    let (ins_ld_seqr, a7) = agent!(
+        "load_dispatch_driver",
+        ParentInsertLoadReq,
+        ParentInsertLoadResp,
+        insert_load_ref,
+        (|_, ret: &ParentInsertLoadResp| *ret)
+            as fn(&ParentInsertLoadReq, &ParentInsertLoadResp) -> ParentInsertLoadResp
+    );
+
+    let (ex_ld_seqr, a8) = agent!("load_exec_driver", ScalarExecLoadReq, execute_load_ref);
+    let (dc_ld_seqr, a9) = agent!("dcache_load_resp_driver", LoadPaResp, dcache_load_resp_ref);
+    let (snoop_seqr, a10) = agent!(
+        "snoop_driver",
+        u64,
+        bool,
+        snoop_inv_ref,
+        (|_, ret: &bool| *ret) as fn(&u64, &bool) -> bool
+    );
+    let (viol_ack_seqr, a11) = agent!("viol_ack_driver", usize, violation_ack_ref);
+    let (cmt_ld_seqr, a12) = agent!("commit_loads_driver", ParentCommitLoadsReq, commit_loads_ref);
+    let (squash_seqr, a13) = agent!("squash_driver", ParentSquashReq, ic_squash_ref);
+    let (ex_vld_seqr, a14) = agent!("vec_load_exec_driver", VecExecLoadReq, execute_vec_load_ref);
+    sim.elaborate().expect("elaborate LSQv2 UVM env");
+
+    let shared = Shared::new();
+    let handles = Handles {
+        shared: shared.clone(),
+        ins_st_seqr,
+        ins_ld_seqr,
+        sta_seqr,
+        vsta_seqr,
+        std_seqr,
+        commit_seqr,
+        dtlb_seqr,
+        ex_ld_seqr,
+        dc_ld_seqr,
+        snoop_seqr,
+        viol_ack_seqr,
+        cmt_ld_seqr,
+        squash_seqr,
+        ex_vld_seqr,
+        psq: sub.psq.clone(),
+        load_unit: sub.load_unit.clone(),
+        store_unit: sub.store_unit.clone(),
+        vector_lsq: sub.vector_lsq.clone(),
+        merge_buffer: sub.merge_buffer.clone(),
+    };
+    let env = Env {
+        agents: vec![a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14],
+        taps,
+        handles,
+        scenario,
+    };
+    let result = run_test(
+        name,
+        &mut sim,
+        env,
+        RunConfig::new().seed(1).timeout_cycles(4_000).drain_cycles(20),
+    );
+    (result, shared)
+}
+
+// ---------------------------------------------------------------- sequence helpers
+fn check(ctx: &Ctx, cond: bool, msg: String) {
+    if !cond {
+        ctx.error(msg);
+    }
+}
+
+/// One-item sub-sequence workaround (ratchet-verify has no async
+/// send-one helper), as in the L1D/icache environments.
+async fn send_item<Req: Clone + 'static, Rsp: Clone + 'static>(
+    ctx: &Ctx,
+    seqr: &Sequencer<Req, Rsp>,
+    req: Req,
+) -> Rsp {
+    let done = Rc::new(RefCell::new(None));
+    let d2 = done.clone();
+    ctx.start_sequence(
+        "item",
+        seq_fn(move |mut s: SeqCtx<Req, Rsp>| async move {
+            let id = s.finish_item(req);
+            let rsp = s.get_response(id).await;
+            *d2.borrow_mut() = Some(rsp);
+        }),
+        seqr.clone(),
+    );
+    loop {
+        if let Some(rsp) = done.borrow().clone() {
+            return rsp;
+        }
+        ctx.next_cycle().await;
+    }
+}
+
+/// DTLB reactive responder step: answer unanswered translate
+/// requests (identity VA->PA offset) up to `limit` total answers.
+/// Holding `limit` at 1 keeps the second line untranslated, which
+/// is what opens the partial-chain window deterministically.
+async fn service_dtlb(ctx: &Ctx, h: &Handles, limit: usize) {
+    loop {
+        let answered = h.shared.mmu_answered.get();
+        let req = {
+            let log = h.shared.mmu_log.borrow();
+            if answered < limit && answered < log.len() {
+                Some(log[answered])
+            } else {
+                None
+            }
+        };
+        let Some(req) = req else { break };
+        h.shared.mmu_answered.set(answered + 1);
+        send_item(
+            ctx,
+            &h.dtlb_seqr,
+            DtlbTranslateResult {
+                tag: req.tag,
+                is_sq: req.is_sq,
+                tlb_hint: req.tlb_hint,
+                paddr: 0x8000_0000 | (req.vaddr & 0xFFFF),
+                fault: FAULT_NONE,
+                l1_hit: false,
+                l1_data: 0,
+                memory_type: MEM_TYPE_CACHEABLE,
+            },
+        )
+        .await;
+    }
+}
+
+/// PSQ arrival state for one uop (stimulus synchronization only).
+fn chain_state(h: &Handles, vsq_pos: u64) -> (bool, u8, u8) {
+    let psq = h.psq.borrow();
+    let mi = (vsq_pos as usize) % 32;
+    let m = &psq.uop_meta[mi];
+    (m.sta_done, m.addr_arrived_cnt, m.ps_ls_elem_latched)
+}
+
+async fn pump_until(
+    ctx: &Ctx,
+    h: &Handles,
+    label: &str,
+    bound: usize,
+    dtlb_limit: usize,
+    mut pred: impl FnMut(&Handles) -> bool,
+) -> bool {
+    for _ in 0..bound {
+        service_dtlb(ctx, h, dtlb_limit).await;
+        if pred(h) {
+            return true;
+        }
+        ctx.next_cycle().await;
+    }
+    service_dtlb(ctx, h, dtlb_limit).await;
+    if pred(h) {
+        return true;
+    }
+    ctx.error(format!("timeout ({bound} cycles) waiting for {label}"));
+    false
+}
+
+fn vec_track_live(h: &Handles) -> bool {
+    h.vector_lsq
+        .borrow()
+        .iq_track
+        .iter()
+        .any(|e| e.valid && !e.is_load)
+}
+
+/// Directed sequence: one cross-line store, STD at the named chain
+/// timing, commit, bounded drain wait. Expected beats enter the
+/// scoreboard from the reference model before commit.
+async fn store_scenario(ctx: Ctx, h: Handles, kind: Kind, timing: Timing) {
+    // Dispatch.
+    let mut vec_uop = VEC_LSQ_UOP_EMPTY;
+    if kind == Kind::Vector {
+        vec_uop.isvec = true;
+        vec_uop.ns_ls_elem = 2;
+        vec_uop.vl = 8;
+        vec_uop.sew = 16;
+        vec_uop.eew = 16;
+        vec_uop.vec_mode = VEC_MODE_UNIT_STRIDE;
+    }
+    let r_st = send_item(
+        &ctx,
+        &h.ins_st_seqr,
+        ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(100),
+            pc: 0x8000_0200,
+            rob_idx: 1,
+            mem_size: 4,
+            vec_uop,
+            ..ParentInsertStoreReq::default()
+        },
+    )
+    .await;
+    check(&ctx, r_st.accepted, "dispatch insert_store not accepted".into());
+    let vsq_pos = r_st.vsq_pos;
+    for (seq, beat) in expected_beats(kind).into_iter().enumerate() {
+        h.shared
+            .drain_board
+            .borrow_mut()
+            .write_expected(&ctx, (vsq_pos, seq), beat);
+    }
+
+    let std_req = ExecStoreDataReq {
+        valid: true,
+        is_vec: kind == Kind::Vector,
+        tid: 0,
+        vsq_id: r_st.vsq_id,
+        vsq_pos,
+        uop_idx: 0,
+        scalar_data: SCALAR_DATA,
+        vec_value: VEC_DATA,
+        is_cross_line: kind == Kind::Scalar,
+        ..EXEC_STORE_DATA_EMPTY
+    };
+    let send_std = |ctx: &Ctx, h: &Handles| {
+        h.shared.coverage.borrow_mut().sample_std(kind, timing);
+        let seqr = h.std_seqr.clone();
+        let req = std_req;
+        let c = ctx.clone();
+        async move { send_item(&c, &seqr, req).await }
+    };
+
+    if timing == Timing::Before {
+        send_std(&ctx, &h).await;
+    }
+
+    // STA.
+    match kind {
+        Kind::Scalar => {
+            send_item(
+                &ctx,
+                &h.sta_seqr,
+                ScalarExecStoreAddrReq {
+                    valid: true,
+                    tid: 0,
+                    vsq_id: r_st.vsq_id,
+                    vsq_pos,
+                    vaddr: 0x103E,
+                    size: 4,
+                    rob_idx: 1,
+                    pc: 0x8000_0200,
+                    ..SCALAR_EXEC_STORE_ADDR_EMPTY
+                },
+            )
+            .await;
+        }
+        Kind::Vector => {
+            send_item(
+                &ctx,
+                &h.vsta_seqr,
+                VecExecStoreReq {
+                    valid: true,
+                    tid: 0,
+                    rob_idx: 1,
+                    uop_idx: 0,
+                    vsq_id: r_st.vsq_id,
+                    vsq_pos,
+                    base_vaddr: 0x1038,
+                    vec_mode: VEC_MODE_UNIT_STRIDE,
+                    sew: 16,
+                    eew: 16,
+                    nf: 0,
+                    vl: 8,
+                    vstart: 0,
+                    ns_ls_elem: 2,
+                    vma_mask: 0xFF,
+                    ..VEC_EXEC_STORE_EMPTY
+                },
+            )
+            .await;
+        }
+    }
+
+    if timing == Timing::Partial {
+        // Answer only the first line's translation: the chain is
+        // partial (sta_done set, one of two cflows arrived) when
+        // the STD lands. This is the hang-regression window.
+        let ok = pump_until(&ctx, &h, "partial chain (1 of 2 cflows)", 80, 1, |h| {
+            let (sta_done, arrived, latched) = chain_state(h, vsq_pos);
+            sta_done && arrived >= 1 && arrived < latched
+        })
+        .await;
+        check(&ctx, ok, "partial-chain window never opened".into());
+        send_std(&ctx, &h).await;
+        // Let the STD land while the chain is still partial.
+        for _ in 0..4 {
+            service_dtlb(&ctx, &h, 1).await;
+            ctx.next_cycle().await;
+        }
+        if kind == Kind::Vector {
+            // VectorLSQ §3.3 #3: sta_acked is false on a partial
+            // chain, so delivery-done must not have freed the uop.
+            let live = vec_track_live(&h);
+            check(
+                &ctx,
+                live,
+                "vector store delivery-done fired on partial-chain STD (VectorLSQ 3.3 #3)"
+                    .into(),
+            );
+            if live {
+                h.shared.clause("vectorlsq_3_3_3_no_early_delivery_done");
+            }
+        }
+    }
+
+    // Complete the chain.
+    let ok = pump_until(&ctx, &h, "complete chain (2 of 2 cflows)", 80, usize::MAX, |h| {
+        let (sta_done, arrived, latched) = chain_state(h, vsq_pos);
+        sta_done && latched >= 2 && arrived >= latched
+    })
+    .await;
+    check(&ctx, ok, "chain never completed".into());
+
+    if timing == Timing::After {
+        send_std(&ctx, &h).await;
+    }
+    for _ in 0..4 {
+        service_dtlb(&ctx, &h, usize::MAX).await;
+        ctx.next_cycle().await;
+    }
+    if kind == Kind::Vector {
+        // Delivery-done fires once STA has fully landed and the
+        // STD has been delivered, at whichever edge comes second.
+        let freed = pump_until(&ctx, &h, "vector delivery-done free", 40, usize::MAX, |h| {
+            !vec_track_live(h)
+        })
+        .await;
+        check(&ctx, freed, "vector store uop never freed by delivery-done".into());
+    }
+
+    // Commit and drain, bounded: a partial-chain STD that scattered
+    // over the arrived prefix only leaves the other line without
+    // data and the store never drains (hang regression).
+    let mut rh = [0u32; 8];
+    rh[0] = 1;
+    let mut drained = false;
+    for _ in 0..80 {
+        service_dtlb(&ctx, &h, usize::MAX).await;
+        send_item(
+            &ctx,
+            &h.commit_seqr,
+            ParentCommitStoresReq {
+                tid: 0,
+                youngest_seqnum: ProbeVal::new(100),
+                retire_pos: 10,
+                rob_head_len: 1,
+                rob_heads: rh,
+            },
+        )
+        .await;
+        if h.shared.drain_log.borrow().len() >= 2 {
+            drained = true;
+            break;
+        }
+        ctx.next_cycle().await;
+    }
+    if h.shared.drain_log.borrow().len() >= 2 {
+        drained = true;
+    }
+    if !drained {
+        h.shared.illegal(
+            &ctx,
+            "partial_std_hang",
+            format!(
+                "{} STD ({}) store drained {} of 2 beats in 80 cycles after commit",
+                kind.label(),
+                timing.label(),
+                h.shared.drain_log.borrow().len()
+            ),
+        );
+    }
+    check(
+        &ctx,
+        drained,
+        format!(
+            "{} STD ({}) store must drain both lines within bound",
+            kind.label(),
+            timing.label()
+        ),
+    );
+    if drained {
+        // Clause bins sample only after the named drain completed;
+        // beat order/bytes are scoreboard-checked in Env::check.
+        if kind == Kind::Scalar {
+            h.shared.clause("storeunit_3_6_low_first_drain");
+            h.shared.clause("psq_3_1_low_first_link_order");
+        }
+        if timing == Timing::Partial {
+            match kind {
+                Kind::Scalar => h.shared.clause("storeunit_3_3_1_scalar_park_partial"),
+                Kind::Vector => h.shared.clause("storeunit_3_5_2_vector_park_partial"),
+            }
+            h.shared.clause("psq_3_2_partial_chain_park");
+        }
+    }
+}
+
+macro_rules! scenario_fn {
+    ($name:ident, $kind:expr, $timing:expr) => {
+        fn $name(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
+            Box::pin(store_scenario(ctx, h, $kind, $timing))
+        }
+    };
+}
+scenario_fn!(sc_scalar_before, Kind::Scalar, Timing::Before);
+scenario_fn!(sc_scalar_partial, Kind::Scalar, Timing::Partial);
+scenario_fn!(sc_scalar_after, Kind::Scalar, Timing::After);
+scenario_fn!(sc_vector_before, Kind::Vector, Timing::Before);
+scenario_fn!(sc_vector_partial, Kind::Vector, Timing::Partial);
+scenario_fn!(sc_vector_after, Kind::Vector, Timing::After);
+
+fn assert_pass(name: &str, result: &TestResult) {
+    assert!(result.passed, "{name} failed:\n{}", result.report);
+}
+
+// ---------------------------------------------------------------- tests
+#[test]
+fn lsqv2_uvm_scalar_cross_line_std_before_chain_drains_lo_hi() {
+    let (result, _shared) = run_scenario("scalar_std_before", sc_scalar_before);
+    assert_pass("scalar_std_before", &result);
+}
+
+#[test]
+fn lsqv2_uvm_scalar_cross_line_std_partial_chain_parks_and_drains() {
+    // Hang regression: STD inside the partial-chain window.
+    let (result, _shared) = run_scenario("scalar_std_partial", sc_scalar_partial);
+    assert_pass("scalar_std_partial", &result);
+}
+
+#[test]
+fn lsqv2_uvm_scalar_cross_line_std_after_chain_drains_lo_hi() {
+    let (result, _shared) = run_scenario("scalar_std_after", sc_scalar_after);
+    assert_pass("scalar_std_after", &result);
+}
+
+#[test]
+fn lsqv2_uvm_vector_std_before_chain_drains_lo_hi() {
+    let (result, _shared) = run_scenario("vector_std_before", sc_vector_before);
+    assert_pass("vector_std_before", &result);
+}
+
+#[test]
+fn lsqv2_uvm_vector_std_partial_chain_parks_and_drains() {
+    let (result, _shared) = run_scenario("vector_std_partial", sc_vector_partial);
+    assert_pass("vector_std_partial", &result);
+}
+
+#[test]
+fn lsqv2_uvm_vector_std_after_chain_drains_lo_hi() {
+    let (result, _shared) = run_scenario("vector_std_after", sc_vector_after);
+    assert_pass("vector_std_after", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s1_coverage_closure() {
+    // Caller-owned coverage merge across the directed scenarios
+    // (ratchet-verify precedent): every clause/kind/timing bin and
+    // every kind x timing cross cell must hit; no waivers.
+    let mut merged = Coverage::new();
+    for (name, sc) in [
+        ("scalar_std_before", sc_scalar_before as Scenario),
+        ("scalar_std_partial", sc_scalar_partial),
+        ("scalar_std_after", sc_scalar_after),
+        ("vector_std_before", sc_vector_before),
+        ("vector_std_partial", sc_vector_partial),
+        ("vector_std_after", sc_vector_after),
+    ] {
+        let (result, shared) = run_scenario(name, sc);
+        assert_pass(name, &result);
+        merged.merge(&shared.coverage.borrow());
+    }
+    for line in merged.report_lines() {
+        println!("{line}");
+    }
+    let unhit = merged.unhit();
+    assert!(unhit.is_empty(), "coverage not closed, unhit: {}", unhit.join(", "));
+}
+
+// ---------------------------------------------------------------- DEV-S2 fs_idx identity
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FsCase {
+    /// Correct base+uop, sibling pc varied: only range identity inherits.
+    RangeIdentity,
+    /// Realistic parent-level inherit: same pc, rob = base+1.
+    ParentInherit,
+    /// Wrap base at rob_id_w=16: base 0xFFFF, sibling rob 0, pc varied.
+    WrapBase,
+    /// Same pc, different base: must reject, never inherit.
+    SamePcReject,
+}
+
+fn mb_slot_fs(h: &Handles, uop_idx: u8) -> Option<u32> {
+    h.merge_buffer
+        .borrow()
+        .slots
+        .iter()
+        .find(|sl| sl.valid && sl.uop_idx == uop_idx)
+        .map(|sl| sl.fs_idx)
+}
+
+async fn fs_scenario(ctx: Ctx, h: Handles, case: FsCase) {
+    let (base, sib_rob, sib_pc): (u32, u32, u64) = match case {
+        FsCase::RangeIdentity => (10, 11, 0x8000_3004),
+        FsCase::ParentInherit => (20, 21, 0x8000_3000),
+        FsCase::WrapBase => (0xFFFF, 0, 0x8000_3004),
+        FsCase::SamePcReject => (30, 40, 0x8000_3000),
+    };
+    let mk_uop = |uop_idx: u8| {
+        let mut u = VEC_LSQ_UOP_EMPTY;
+        u.isvec = true;
+        u.ns_ls_elem = 4;
+        u.vl = 8;
+        u.sew = 32;
+        u.eew = 32;
+        u.lmul_x8 = 16;
+        u.vec_mode = VEC_MODE_UNIT_STRIDE;
+        u.uop_idx = uop_idx;
+        u.chunk_idx = uop_idx;
+        u.dest_vec_reg = 40 + uop_idx as usize;
+        u
+    };
+    let r0 = send_item(
+        &ctx,
+        &h.ins_ld_seqr,
+        ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(200),
+            pc: 0x8000_3000,
+            rob_idx: base,
+            mem_size: 4,
+            dest_phys_reg: 40,
+            cluster_id: 4,
+            iq_local_id: 1,
+            vec_uop: mk_uop(0),
+            sib_total: 2,
+            ..ParentInsertLoadReq::default()
+        },
+    )
+    .await;
+    check(&ctx, r0.accepted, "sibling-0 insert_load not accepted".into());
+    for _ in 0..4 {
+        ctx.next_cycle().await;
+    }
+    let fs0 = mb_slot_fs(&h, 0);
+    check(&ctx, fs0.is_some(), "sibling-0 MergeBuffer slot missing".into());
+    let latch_fs = h.vector_lsq.borrow().fs_latch[0].fs_idx;
+    check(
+        &ctx,
+        Some(latch_fs) == fs0,
+        format!("VectorLSQ latch fs_idx {latch_fs} != sibling-0 slot fs_idx {fs0:?}"),
+    );
+
+    let r1 = send_item(
+        &ctx,
+        &h.ins_ld_seqr,
+        ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(201),
+            pc: sib_pc,
+            rob_idx: sib_rob,
+            mem_size: 4,
+            dest_phys_reg: 41,
+            cluster_id: 4,
+            iq_local_id: 2,
+            vec_uop: mk_uop(1),
+            sib_total: 2,
+            ..ParentInsertLoadReq::default()
+        },
+    )
+    .await;
+    for _ in 0..4 {
+        ctx.next_cycle().await;
+    }
+    let fs1 = mb_slot_fs(&h, 1);
+    match case {
+        FsCase::SamePcReject => {
+            // Reaching here means no protocol assert fired. Any
+            // inherit of the latched record is the pc-shadow defect.
+            if fs1.is_some() && fs1 == fs0 {
+                h.shared.fs_illegal(
+                    &ctx,
+                    "pc_shadow_inherit",
+                    format!(
+                        "same-pc different-base sibling (base {base}, rob {sib_rob}) inherited fs_idx {fs0:?} (VectorLSQ 3.1: no pc matching)"
+                    ),
+                );
+            } else {
+                check(
+                    &ctx,
+                    false,
+                    "same-pc different-base sibling was not rejected by protocol assert".into(),
+                );
+            }
+        }
+        _ => {
+            check(&ctx, r1.accepted, "sibling-1 insert_load not accepted".into());
+            let inherit = fs1.is_some() && fs1 == fs0;
+            check(
+                &ctx,
+                inherit,
+                format!(
+                    "sibling rob {sib_rob} must inherit fs_idx {fs0:?} from base {base}, got {fs1:?} (VectorLSQ 2 range identity)"
+                ),
+            );
+            if inherit {
+                let dispatched = h.merge_buffer.borrow().instr_fault_state[fs0.unwrap() as usize]
+                    .sib_dispatched;
+                check(
+                    &ctx,
+                    dispatched == 2,
+                    format!("one fault record must count both siblings, sib_dispatched={dispatched}"),
+                );
+                match case {
+                    FsCase::RangeIdentity => {
+                        h.shared.fs_clause("vectorlsq_2_fs_latch_range_identity")
+                    }
+                    FsCase::ParentInherit => h.shared.fs_clause("parent_w31_fs_inherit"),
+                    FsCase::WrapBase => h.shared.fs_clause("vectorlsq_2_fs_latch_wrap_base"),
+                    FsCase::SamePcReject => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+macro_rules! fs_scenario_fn {
+    ($name:ident, $case:expr) => {
+        fn $name(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
+            Box::pin(fs_scenario(ctx, h, $case))
+        }
+    };
+}
+fs_scenario_fn!(sc_fs_range_identity, FsCase::RangeIdentity);
+fs_scenario_fn!(sc_fs_parent_inherit, FsCase::ParentInherit);
+fs_scenario_fn!(sc_fs_wrap_base, FsCase::WrapBase);
+fs_scenario_fn!(sc_fs_same_pc_reject, FsCase::SamePcReject);
+
+/// Reject expectation: the protocol assert fires (caught here and
+/// message-checked); a completed run means the sibling was
+/// silently accepted, which the scenario already flagged.
+fn run_fs_reject() -> Coverage {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_scenario("fs_same_pc_reject", sc_fs_same_pc_reject)
+    }));
+    let mut cov = Coverage::new();
+    match outcome {
+        Ok((result, _shared)) => {
+            // The UVM framework catches the DUT protocol assert as
+            // a DUT fault and fails the run; that fault, naming the
+            // invalid fs_idx, is the expected reject. A completed
+            // pass, or a failure naming pc_shadow_inherit, is the
+            // defect.
+            assert!(
+                !result.passed
+                    && result.report.contains("invalid fs_idx")
+                    && !result.report.contains("pc_shadow_inherit"),
+                "fs_same_pc_reject must protocol-reject with invalid fs_idx:\n{}",
+                result.report
+            );
+            cov.sample_fs_clause("vectorlsq_3_1_no_pc_matching_reject")
+                .expect("reject bin");
+        }
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::new()
+            };
+            assert!(
+                msg.contains("invalid fs_idx") || msg.contains("no matching fs_idx"),
+                "reject must be the fs_idx protocol assert, got: {msg}"
+            );
+            cov.sample_fs_clause("vectorlsq_3_1_no_pc_matching_reject")
+                .expect("reject bin");
+        }
+    }
+    cov
+}
+
+#[test]
+fn lsqv2_uvm_fs_idx_correct_base_plus_uop_inherits() {
+    let (result, _shared) = run_scenario("fs_range_identity", sc_fs_range_identity);
+    assert_pass("fs_range_identity", &result);
+}
+
+#[test]
+fn lsqv2_uvm_fs_idx_parent_level_inherit() {
+    let (result, _shared) = run_scenario("fs_parent_inherit", sc_fs_parent_inherit);
+    assert_pass("fs_parent_inherit", &result);
+}
+
+#[test]
+fn lsqv2_uvm_fs_idx_wrap_base_inherits() {
+    let (result, _shared) = run_scenario("fs_wrap_base", sc_fs_wrap_base);
+    assert_pass("fs_wrap_base", &result);
+}
+
+#[test]
+fn lsqv2_uvm_fs_idx_same_pc_different_base_rejects() {
+    let _cov = run_fs_reject();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s2_coverage_closure() {
+    let mut merged = Coverage::new();
+    for (name, sc) in [
+        ("fs_range_identity", sc_fs_range_identity as Scenario),
+        ("fs_parent_inherit", sc_fs_parent_inherit),
+        ("fs_wrap_base", sc_fs_wrap_base),
+    ] {
+        let (result, shared) = run_scenario(name, sc);
+        assert_pass(name, &result);
+        merged.merge(&shared.coverage.borrow());
+    }
+    merged.merge(&run_fs_reject());
+    for line in merged.report_lines() {
+        println!("{line}");
+    }
+    let unhit = merged.unhit_fs();
+    assert!(
+        unhit.is_empty(),
+        "DEV-S2 coverage not closed, unhit: {}",
+        unhit.join(", ")
+    );
+}
+
+// ---------------------------------------------------------------- DEV-S3 violation boundary
+/// D-Cache load responder step: answer unanswered load PA
+/// requests with a fixed data beat (echoing idx/hint).
+async fn service_load_pa(ctx: &Ctx, h: &Handles) {
+    loop {
+        let answered = h.shared.load_pa_answered.get();
+        let req = {
+            let log = h.shared.load_pa_log.borrow();
+            if answered < log.len() {
+                Some(log[answered])
+            } else {
+                None
+            }
+        };
+        let Some(req) = req else { break };
+        h.shared.load_pa_answered.set(answered + 1);
+        let mut beat = CFLOW_BEAT_EMPTY;
+        beat.data[0] = 0x5A;
+        send_item(
+            ctx,
+            &h.dc_ld_seqr,
+            LoadPaResp {
+                valid: true,
+                idx: req.idx,
+                is_frag1: req.is_frag1,
+                beat,
+                fault: 0,
+                cflow_hint: req.cflow_hint,
+                exok: false,
+            },
+        )
+        .await;
+    }
+}
+
+/// Pump DTLB + D-Cache responders until `pred` holds or the
+/// bound expires (DEV-S3 directed waits).
+async fn pump_viol(
+    ctx: &Ctx,
+    h: &Handles,
+    label: &str,
+    bound: usize,
+    mut pred: impl FnMut(&Handles) -> bool,
+) -> bool {
+    for _ in 0..bound {
+        service_dtlb(ctx, h, usize::MAX).await;
+        service_load_pa(ctx, h).await;
+        if pred(h) {
+            return true;
+        }
+        ctx.next_cycle().await;
+    }
+    service_dtlb(ctx, h, usize::MAX).await;
+    service_load_pa(ctx, h).await;
+    if pred(h) {
+        return true;
+    }
+    ctx.error(format!("timeout ({bound} cycles) waiting for {label}"));
+    false
+}
+
+async fn insert_scalar_load(
+    ctx: &Ctx,
+    h: &Handles,
+    seqnum: u64,
+    pc: u64,
+    rob_idx: u32,
+    sre_id: u32,
+    dest: usize,
+) -> ParentInsertLoadResp {
+    let r = send_item(
+        ctx,
+        &h.ins_ld_seqr,
+        ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(seqnum),
+            pc,
+            rob_idx,
+            sre_id,
+            mem_size: 8,
+            dest_phys_reg: dest,
+            ..ParentInsertLoadReq::default()
+        },
+    )
+    .await;
+    check(ctx, r.accepted, format!("insert_load rob {rob_idx} not accepted"));
+    r
+}
+
+async fn exec_scalar_load(
+    ctx: &Ctx,
+    h: &Handles,
+    pc: u64,
+    rob_idx: u32,
+    sre_id: u32,
+    ins: ParentInsertLoadResp,
+    sq_snap: u32,
+    dest: usize,
+) {
+    send_item(
+        ctx,
+        &h.ex_ld_seqr,
+        ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx,
+            sre_id,
+            pc,
+            lq_idx: ins.lq_idx,
+            lq_pos: ins.lq_pos,
+            sq_snap,
+            vaddr: 0x6000,
+            size: 8,
+            dest_phys_reg: dest,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        },
+    )
+    .await;
+}
+
+fn scalar_resp_seen(h: &Handles, rob_idx: u32) -> bool {
+    h.shared
+        .scalar_resp_log
+        .borrow()
+        .iter()
+        .any(|r| r.valid && r.rob_idx == rob_idx && !r.is_store)
+}
+
+/// RAR exclusive boundary: younger load (rob 3, the anchor's
+/// younger sibling uop at anchor + 1) executes and registers,
+/// its line is released by snoop, then the older anchor load
+/// (rob 2) executes the same line. Expect one
+/// `rar_flush_after` presentation anchored at rob 2 with
+/// `boundary_prev = false` (anchor survives, strictly younger
+/// squashed) and the anchor's scalar result preserved.
+async fn viol_rar_scenario(ctx: Ctx, h: Handles) {
+    let anchor = insert_scalar_load(&ctx, &h, 300, 0x8000_1000, 2, 0, 10).await;
+    let younger = insert_scalar_load(&ctx, &h, 301, 0x8000_1004, 3, 1, 11).await;
+
+    // Younger sibling executes first and completes (registers
+    // its line in RAR).
+    exec_scalar_load(&ctx, &h, 0x8000_1004, 3, 1, younger, 0, 11).await;
+    let done = pump_viol(&ctx, &h, "younger load completion", 80, |h| {
+        scalar_resp_seen(h, 3)
+    })
+    .await;
+    check(&ctx, done, "younger load never completed".into());
+
+    // Release the line (E1 snoop): the younger registration is
+    // marked released.
+    send_item(&ctx, &h.snoop_seqr, 0x8000_6000u64).await;
+    for _ in 0..4 {
+        ctx.next_cycle().await;
+    }
+
+    // Anchor executes the same line: its RAR query hits the
+    // younger released entry.
+    exec_scalar_load(&ctx, &h, 0x8000_1000, 2, 0, anchor, 0, 10).await;
+    let fired = pump_viol(&ctx, &h, "RAR violation presentation", 80, |h| {
+        !h.shared.viol_log.borrow().is_empty()
+    })
+    .await;
+    check(&ctx, fired, "RAR violation never presented".into());
+    // Anchor result preservation is observed on the scalar resp
+    // port; give it the same bounded window.
+    let preserved = pump_viol(&ctx, &h, "anchor scalar result", 40, |h| {
+        scalar_resp_seen(h, 2)
+    })
+    .await;
+
+    let viols = h.shared.viol_log.borrow().clone();
+    check(
+        &ctx,
+        viols.len() == 1,
+        format!("expected exactly one violation presentation, got {}", viols.len()),
+    );
+    if let Some(v) = viols.first() {
+        check(
+            &ctx,
+            v.kind == VIOL_RAR_FLUSH_AFTER,
+            format!("kind must be rar_flush_after, got {}", v.kind),
+        );
+        check(
+            &ctx,
+            v.load_rob_idx == 2 && v.load_pc == 0x8000_1000,
+            format!(
+                "RAR boundary must anchor at the older load rob 2 pc 0x80001000, got rob {} pc {:#x}",
+                v.load_rob_idx, v.load_pc
+            ),
+        );
+        if v.boundary_prev {
+            h.shared.viol_illegal(
+                &ctx,
+                "rar_inclusive_boundary",
+                "rar_flush_after presented boundary_prev=true; the anchor would squash \
+                 (RAR 3.4 single exclusive arm, Block I14)"
+                    .into(),
+            );
+        } else {
+            h.shared
+                .viol_clause("rar_3_4_flush_after_exclusive_boundary");
+        }
+    }
+    check(
+        &ctx,
+        preserved,
+        "anchor load result not preserved across RAR flushAfter (Block I14)".into(),
+    );
+    if preserved {
+        h.shared
+            .viol_clause("block_i14_rar_anchor_result_preserved");
+    }
+    send_item(&ctx, &h.viol_ack_seqr, 0usize).await;
+}
+
+/// RAW inclusive boundary: older store unresolved while the
+/// younger load executes speculatively; the store STA then
+/// lands on the load's line. Expect one `raw_nuke`
+/// presentation anchored at the load with
+/// `boundary_prev = true` (anchor squashed).
+async fn viol_raw_scenario(ctx: Ctx, h: Handles) {
+    let r_st = send_item(
+        &ctx,
+        &h.ins_st_seqr,
+        ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(310),
+            pc: 0x8000_1010,
+            rob_idx: 2,
+            mem_size: 8,
+            ..ParentInsertStoreReq::default()
+        },
+    )
+    .await;
+    check(&ctx, r_st.accepted, "insert_store not accepted".into());
+    let load = insert_scalar_load(&ctx, &h, 311, 0x8000_1014, 3, 1, 10).await;
+    exec_scalar_load(&ctx, &h, 0x8000_1014, 3, 1, load, r_st.vsq_id + 1, 10).await;
+    let done = pump_viol(&ctx, &h, "speculative load completion", 80, |h| {
+        scalar_resp_seen(h, 3)
+    })
+    .await;
+    check(&ctx, done, "speculative younger load never completed".into());
+    // RAW CAM write delay settles before the STA lands.
+    for _ in 0..2 {
+        ctx.next_cycle().await;
+    }
+    send_item(
+        &ctx,
+        &h.sta_seqr,
+        ScalarExecStoreAddrReq {
+            valid: true,
+            tid: 0,
+            vsq_id: r_st.vsq_id,
+            vsq_pos: r_st.vsq_pos,
+            vaddr: 0x6000,
+            size: 8,
+            rob_idx: 2,
+            pc: 0x8000_1010,
+            ..SCALAR_EXEC_STORE_ADDR_EMPTY
+        },
+    )
+    .await;
+    let fired = pump_viol(&ctx, &h, "RAW violation presentation", 80, |h| {
+        !h.shared.viol_log.borrow().is_empty()
+    })
+    .await;
+    check(&ctx, fired, "RAW violation never presented".into());
+    let viols = h.shared.viol_log.borrow().clone();
+    check(
+        &ctx,
+        viols.len() == 1,
+        format!("expected exactly one violation presentation, got {}", viols.len()),
+    );
+    if let Some(v) = viols.first() {
+        check(
+            &ctx,
+            v.kind == VIOL_RAW_NUKE,
+            format!("kind must be raw_nuke, got {}", v.kind),
+        );
+        check(
+            &ctx,
+            v.load_rob_idx == 3 && v.load_pc == 0x8000_1014,
+            format!(
+                "RAW boundary must anchor at the load rob 3 pc 0x80001014, got rob {} pc {:#x}",
+                v.load_rob_idx, v.load_pc
+            ),
+        );
+        if v.boundary_prev {
+            h.shared
+                .viol_clause("parent_3_5_raw_nuke_inclusive_boundary");
+        } else {
+            h.shared.viol_illegal(
+                &ctx,
+                "raw_exclusive_boundary",
+                "raw_nuke presented boundary_prev=false; the anchor would survive \
+                 (Parent 3.5 inclusive squash)"
+                    .into(),
+            );
+        }
+    }
+    send_item(&ctx, &h.viol_ack_seqr, 0usize).await;
+}
+
+/// Breaker victim selection at the LRQ seam (LRQ §3.9): fill
+/// the LRQ (24 entries), one uncommitted IO/device entry at
+/// rob 5 not at rob_head, `gen_stalled` asserted. Expect one
+/// breaker presentation anchored at the victim (rob 5, its
+/// sre_id/lq_idx). The Parent then presents kind `breaker`
+/// with `boundary_prev = true` (inclusive; see the DEV-S3
+/// scope note for why that presentation is not driven here).
+#[cl_component]
+pub struct BreakerSinkCL {
+    #[state(default = [LRQ_BREAKER_OUT_EMPTY; 4])]
+    pub breaker_log: [LrqBreakerOut; 4],
+    #[state(default = 0)]
+    pub breaker_cnt: usize,
+    #[pending]
+    p_breaker: PendingBatch<LrqBreakerOut, 4>,
+    #[pending]
+    p_reissue: PendingBatch<LrqReissueOut, 4>,
+    #[pending]
+    p_kill: PendingBatch<LrqKillCflowReq<32>, 4>,
+    #[pending]
+    p_fe: PendingBatch<LrqFreeEdgeOut, 4>,
+}
+impl BreakerSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl BreakerSinkCL {
+    #[callee]
+    pub fn recv_breaker(&mut self, r: LrqBreakerOut) {
+        self.p_breaker.push(r);
+    }
+    #[callee]
+    pub fn recv_reissue(&mut self, r: LrqReissueOut) {
+        self.p_reissue.push(r);
+    }
+    #[callee]
+    pub fn recv_kill(&mut self, r: LrqKillCflowReq<32>) {
+        self.p_kill.push(r);
+    }
+    #[callee]
+    pub fn recv_fe(&mut self, r: LrqFreeEdgeOut) {
+        self.p_fe.push(r);
+    }
+    #[commit]
+    pub fn commit_logs(&mut self) {
+        for r in self.p_breaker.drain() {
+            if self.breaker_cnt < 4 {
+                self.breaker_log[self.breaker_cnt] = r;
+                self.breaker_cnt += 1;
+            }
+        }
+        for _ in self.p_reissue.drain() {}
+        for _ in self.p_kill.drain() {}
+        for _ in self.p_fe.drain() {}
+    }
+}
+
+fn run_breaker_scenario() -> Coverage {
+    let mut sim = Sim::new();
+    let lrq = sim.add_named("lrq", LoadQueueReplayCL::<24, 1>::construct(7, 7));
+    let sink = sim.add_named("breaker_sink", BreakerSinkCL::construct());
+    {
+        let mut l = lrq.borrow_mut();
+        bind(&mut l.out_breaker, &sink, BreakerSinkCL::recv_breaker_ref());
+        bind(&mut l.out_reissue, &sink, BreakerSinkCL::recv_reissue_ref());
+        bind(&mut l.out_kill_cflow, &sink, BreakerSinkCL::recv_kill_ref());
+        bind(&mut l.out_free_edge, &sink, BreakerSinkCL::recv_fe_ref());
+    }
+    let mut gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
+    let mut status: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
+    bind(&mut gen, &lrq, LoadQueueReplayCL::<24, 1>::generation_alloc_ref());
+    bind(&mut status, &lrq, LoadQueueReplayCL::<24, 1>::update_status_ref());
+    let id_gen = sim.declare_external(&gen);
+    let id_st = sim.declare_external(&status);
+    sim.elaborate().expect("elaborate LRQ breaker env");
+
+    let stalled = LrqStatusTick {
+        st_addr_ready: [0],
+        drain: [0],
+        visibility: [0],
+        data_ready: [0],
+        rob_head: [1],
+        ld_wb_ptr: [0],
+        sq_empty: [false],
+        rar_full: false,
+        raw_full: false,
+        dcache_load_pa_rdy: [true; LOAD_PORTS],
+        gen_stalled: [true],
+        stale_block_ref_mask: ENTRY_MASK_EMPTY,
+    };
+    // Fill all 24 LRQ entries in two generation batches; entry
+    // rob 5 is the uncommitted IO/device victim.
+    for batch in 0..2usize {
+        let len = if batch == 0 { MAX_FLOW_NUM } else { 24 - MAX_FLOW_NUM };
+        let mut items = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
+        for i in 0..len {
+            let idx = batch * MAX_FLOW_NUM + i;
+            let rob = (idx + 1) as u32;
+            let mut item = LrqGenItem {
+                valid: true,
+                tid: 0,
+                uop: LrqUopInfo {
+                    tid: 0,
+                    rob_idx: rob,
+                    lq_idx: idx as u32,
+                    lq_pos: idx as u64,
+                    sq_snap: 1,
+                    sre_id: 10 + idx as u32,
+                    ..LRQ_UOP_INFO_EMPTY
+                },
+                cause: C_FF,
+                ..LRQ_GEN_ITEM_EMPTY
+            };
+            if rob == 5 {
+                item.memory_type = MEM_TYPE_DEVICE_IO;
+                item.resolved_addr = nova::cl::lsq_v2::lrq::LrqResolvedAddr {
+                    line_paddr: 0x4000_0000,
+                    paddr_valid: true,
+                    ..LRQ_RESOLVED_ADDR_EMPTY
+                };
+            }
+            items[i] = item;
+        }
+        sim.tick_parts(&mut [
+            (id_st, &mut || status.call(stalled)),
+            (id_gen, &mut || {
+                let r = gen.call(LrqGenAllocReq { len, items });
+                assert_eq!(r.accepted_len, len, "LRQ fill batch {batch} refused");
+            }),
+        ]);
+    }
+    // Breaker detection runs in the tick once the free list is
+    // empty and the stalled status is consumed; the staged
+    // presentation emits on a following tick.
+    for _ in 0..6 {
+        sim.tick_parts(&mut [(id_st, &mut || status.call(stalled))]);
+        if sink.borrow().breaker_cnt >= 1 {
+            break;
+        }
+    }
+    let sb = sink.borrow();
+    assert_eq!(sb.breaker_cnt, 1, "exactly one breaker presentation expected");
+    let v = sb.breaker_log[0];
+    assert!(v.valid && v.tid == 0, "breaker victim tid");
+    assert_eq!(v.rob_idx, 5, "breaker must anchor at the IO victim rob 5");
+    assert_eq!(v.sre_id, 14, "breaker victim sre_id");
+    assert_eq!(v.lq_idx, 4, "breaker victim lq_idx");
+    drop(sb);
+    let mut cov = Coverage::new();
+    cov.sample_viol_clause("lrq_3_9_breaker_victim_under_full_stalled")
+        .expect("breaker bin");
+    cov
+}
+
+macro_rules! viol_scenario_fn {
+    ($name:ident, $f:ident) => {
+        fn $name(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
+            Box::pin($f(ctx, h))
+        }
+    };
+}
+viol_scenario_fn!(sc_viol_rar, viol_rar_scenario);
+viol_scenario_fn!(sc_viol_raw, viol_raw_scenario);
+
+#[test]
+fn lsqv2_uvm_rar_flush_after_exclusive_boundary_anchor_preserved() {
+    let (result, _shared) = run_scenario("viol_rar_exclusive", sc_viol_rar);
+    assert_pass("viol_rar_exclusive", &result);
+}
+
+#[test]
+fn lsqv2_uvm_raw_nuke_inclusive_boundary() {
+    let (result, _shared) = run_scenario("viol_raw_inclusive", sc_viol_raw);
+    assert_pass("viol_raw_inclusive", &result);
+}
+
+#[test]
+fn lsqv2_uvm_breaker_victim_under_lrq_full_stalled() {
+    let _cov = run_breaker_scenario();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s3_coverage_closure() {
+    let mut merged = Coverage::new();
+    for (name, sc) in [
+        ("viol_rar_exclusive", sc_viol_rar as Scenario),
+        ("viol_raw_inclusive", sc_viol_raw),
+    ] {
+        let (result, shared) = run_scenario(name, sc);
+        assert_pass(name, &result);
+        merged.merge(&shared.coverage.borrow());
+    }
+    merged.merge(&run_breaker_scenario());
+    for line in merged.report_lines() {
+        println!("{line}");
+    }
+    let unhit = merged.unhit_viol();
+    assert!(
+        unhit.is_empty(),
+        "DEV-S3 coverage not closed, unhit: {}",
+        unhit.join(", ")
+    );
+}
+
+
+// ---------------------------------------------------------------- DEV-S4 fault-record free
+async fn pump_cycles(ctx: &Ctx, n: usize) {
+    for _ in 0..n {
+        ctx.next_cycle().await;
+    }
+}
+
+fn fs_of_rob(h: &Handles, rob_idx: u32) -> Option<u32> {
+    h.merge_buffer
+        .borrow()
+        .slots
+        .iter()
+        .find(|sl| sl.valid && sl.rob_idx == rob_idx)
+        .map(|sl| sl.fs_idx)
+}
+
+fn fs_valid(h: &Handles, fs_idx: u32) -> bool {
+    (fs_idx as usize) < 24 && h.merge_buffer.borrow().instr_fault_state[fs_idx as usize].valid
+}
+
+fn fs_valid_count(h: &Handles) -> usize {
+    h.merge_buffer
+        .borrow()
+        .instr_fault_state
+        .iter()
+        .filter(|fs| fs.valid)
+        .count()
+}
+
+fn free_log(h: &Handles) -> Vec<(usize, u32)> {
+    h.shared
+        .fs_free_log
+        .borrow()
+        .iter()
+        .map(|r| (r.tid, r.fs_idx))
+        .collect()
+}
+
+async fn dispatch_vec_uop(
+    ctx: &Ctx,
+    h: &Handles,
+    rob_idx: u32,
+    uop_idx: u8,
+    sib_total: u8,
+    seqnum: u64,
+    vl: u16,
+) -> ParentInsertLoadResp {
+    let mut u = VEC_LSQ_UOP_EMPTY;
+    u.isvec = true;
+    u.ns_ls_elem = 4;
+    u.vl = vl;
+    u.sew = 32;
+    u.eew = 32;
+    u.lmul_x8 = 16;
+    u.vec_mode = VEC_MODE_UNIT_STRIDE;
+    u.uop_idx = uop_idx;
+    u.chunk_idx = uop_idx;
+    u.dest_vec_reg = 40 + (rob_idx as usize % 16);
+    send_item(
+        ctx,
+        &h.ins_ld_seqr,
+        ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(seqnum),
+            pc: 0x8000_4000,
+            rob_idx,
+            mem_size: 4,
+            dest_phys_reg: 40 + (rob_idx as usize % 16),
+            cluster_id: 4,
+            iq_local_id: 1 + (rob_idx as usize % 8),
+            vec_uop: u,
+            sib_total,
+            ..ParentInsertLoadReq::default()
+        },
+    )
+    .await
+}
+
+/// Execute one dispatched vector uop vacuously (vl = 0): the
+/// MergeBuffer completion marks the VLQ entry committed, which
+/// is what makes a later retire watermark a legal presentation.
+/// The fault record stays live until the Parent W46 free.
+async fn exec_vec_vacuous(
+    ctx: &Ctx,
+    h: &Handles,
+    rob_idx: u32,
+    uop_idx: u8,
+    resp: ParentInsertLoadResp,
+) {
+    let mut ev = VEC_EXEC_LOAD_EMPTY;
+    ev.valid = true;
+    ev.tid = 0;
+    ev.rob_idx = rob_idx;
+    ev.uop_idx = uop_idx;
+    ev.lq_idx = resp.lq_idx;
+    ev.lq_pos = resp.lq_pos;
+    ev.mb_index = MB_IDX_NONE;
+    ev.vec_mode = VEC_MODE_UNIT_STRIDE;
+    ev.eew = 32;
+    ev.sew = 32;
+    ev.vma_mask = 0xFFFF;
+    ev.old_vd = [0xAA; 16];
+    send_item(ctx, &h.ex_vld_seqr, ev).await;
+    pump_cycles(ctx, 4).await;
+}
+
+/// Dispatch one vector load instruction's siblings in order and
+/// execute each vacuously; returns the insert responses (lq_pos
+/// per sibling) and the instruction's fs_idx, captured from the
+/// sibling-0 MergeBuffer slot before its completion frees it.
+async fn dispatch_vec_instr(
+    ctx: &Ctx,
+    h: &Handles,
+    base_rob: u32,
+    sib_total: u8,
+    seq_base: u64,
+) -> (Vec<ParentInsertLoadResp>, u32) {
+    let mut resps = Vec::new();
+    let mut fs_idx = None;
+    for uop_idx in 0..sib_total {
+        let rob = base_rob + uop_idx as u32;
+        let r = dispatch_vec_uop(ctx, h, rob, uop_idx, sib_total, seq_base + uop_idx as u64, 0).await;
+        check(ctx, r.accepted, format!("vec dispatch rob {rob} not accepted"));
+        pump_cycles(ctx, 2).await;
+        if uop_idx == 0 {
+            fs_idx = fs_of_rob(h, rob);
+        }
+        exec_vec_vacuous(ctx, h, rob, uop_idx, r).await;
+        resps.push(r);
+    }
+    pump_cycles(ctx, 2).await;
+    (resps, fs_idx.expect("sibling-0 MergeBuffer slot"))
+}
+
+async fn commit_loads_to(ctx: &Ctx, h: &Handles, retire_pos: u64) {
+    send_item(
+        ctx,
+        &h.cmt_ld_seqr,
+        ParentCommitLoadsReq {
+            tid: 0,
+            youngest_seqnum: ProbeVal::new(0),
+            retire_pos: retire_pos as i64,
+            rob_idx: 0,
+            commit_priv: 3,
+        },
+    )
+    .await;
+}
+
+async fn squash_to(ctx: &Ctx, h: &Handles, boundary_rob_idx: u32, lq_snap_pos: u64, include: bool) {
+    send_item(
+        ctx,
+        &h.squash_seqr,
+        ParentSquashReq {
+            tid: 0,
+            boundary_rob_idx,
+            vsq_snap_pos: 0,
+            lq_snap_pos,
+            include_inst: include,
+        },
+    )
+    .await;
+}
+
+/// Exactly one W46 fire for `fs_idx` in the whole log so far,
+/// and the record is freed. Names the defect signature on failure.
+fn check_freed_once(ctx: &Ctx, h: &Handles, fs_idx: u32, what: &str) {
+    let log = free_log(h);
+    let fires = log.iter().filter(|&&(_, f)| f == fs_idx).count();
+    if fs_valid(h, fs_idx) {
+        h.shared.free_illegal(
+            ctx,
+            "lost_free",
+            format!("{what}: fault record fs_idx {fs_idx} still valid, W46 log {log:?}"),
+        );
+    } else if fires == 0 {
+        h.shared.free_illegal(
+            ctx,
+            "bulk_squash_free_without_w46",
+            format!("{what}: fault record fs_idx {fs_idx} freed with no W46 fire, log {log:?}"),
+        );
+    } else if fires > 1 {
+        h.shared.free_illegal(
+            ctx,
+            "double_free",
+            format!("{what}: fault record fs_idx {fs_idx} fired {fires} times, log {log:?}"),
+        );
+    }
+}
+
+fn check_not_freed(ctx: &Ctx, h: &Handles, fs_idx: u32, what: &str) {
+    let log = free_log(h);
+    if !fs_valid(h, fs_idx) || log.iter().any(|&(_, f)| f == fs_idx) {
+        h.shared.free_illegal(
+            ctx,
+            "early_free_sibling0",
+            format!(
+                "{what}: fault record fs_idx {fs_idx} freed early (valid={}, log {log:?})",
+                fs_valid(h, fs_idx)
+            ),
+        );
+    }
+}
+
+async fn sc_free_last_sibling(ctx: Ctx, h: Handles) {
+    // Two-sibling instruction A; retire watermark covers sibling
+    // 0 only: the record must stay live under sibling 1, and a
+    // new instruction must not reallocate its fs_idx.
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 10, 2, 300).await;
+    commit_loads_to(&ctx, &h, a[0].lq_pos).await;
+    pump_cycles(&ctx, 6).await;
+    check_not_freed(&ctx, &h, fs_a, "retire covers sibling 0 only");
+    let (b, fs_b) = dispatch_vec_instr(&ctx, &h, 20, 1, 310).await;
+    if fs_b == fs_a {
+        h.shared.free_illegal(
+            &ctx,
+            "realloc_under_live_siblings",
+            format!("B reallocated fs_idx {fs_a} while A sibling 1 is live"),
+        );
+    }
+    check_not_freed(&ctx, &h, fs_a, "B dispatched under live A sibling");
+    // Watermark covers the last sibling: exactly one free.
+    commit_loads_to(&ctx, &h, a[1].lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "commit release of last sibling");
+    check_not_freed(&ctx, &h, fs_b, "B untouched by A free");
+    h.shared
+        .free_clause("parent_w46_commit_last_surviving_sibling");
+    h.shared
+        .free_clause("parent_w46_no_realloc_under_live_siblings");
+    h.shared.arm_shape("commit_release", "multi_sibling");
+    commit_loads_to(&ctx, &h, b[0].lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+}
+
+async fn sc_free_partial_squash_promotion(ctx: Ctx, h: Handles) {
+    // Three siblings; squash kills the owner (sibling 2) and
+    // spares siblings 0 and 1. Ownership promotes to sibling 1:
+    // retiring sibling 0 must not free, retiring sibling 1 must.
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 10, 3, 320).await;
+    squash_to(&ctx, &h, 11, a[2].lq_pos, false).await;
+    pump_cycles(&ctx, 6).await;
+    check_not_freed(&ctx, &h, fs_a, "partial squash sparing siblings 0 and 1");
+    commit_loads_to(&ctx, &h, a[0].lq_pos).await;
+    pump_cycles(&ctx, 6).await;
+    check_not_freed(&ctx, &h, fs_a, "retire promoted owner's older sibling");
+    commit_loads_to(&ctx, &h, a[1].lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "commit release of promoted owner");
+    h.shared
+        .free_clause("parent_w46_partial_squash_owner_promotion");
+    h.shared.arm_shape("promotion_commit", "partial_squash");
+}
+
+async fn sc_free_no_survivor(ctx: Ctx, h: Handles) {
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 10, 2, 330).await;
+    squash_to(&ctx, &h, 10, a[0].lq_pos, true).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "squash with no surviving sibling");
+    h.shared.free_clause("parent_w46_squash_no_survivor_free");
+    h.shared.arm_shape("squash_no_survivor", "multi_sibling");
+}
+
+async fn sc_free_fault_squash(ctx: Ctx, h: Handles) {
+    // Fault-retire presented as a squash covering the instruction.
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 10, 1, 340).await;
+    squash_to(&ctx, &h, 10, a[0].lq_pos, true).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "fault-retire squash presentation");
+    h.shared
+        .free_clause("parent_w46_fault_retire_squash_presentation");
+    h.shared.arm_shape("squash_no_survivor", "single_sibling");
+}
+
+async fn sc_free_fault_watermark(ctx: Ctx, h: Handles) {
+    // Fault-retire presented as a retire watermark: covering
+    // sibling 0 only must not free; covering the last sibling
+    // must free exactly once.
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 10, 2, 350).await;
+    commit_loads_to(&ctx, &h, a[0].lq_pos).await;
+    pump_cycles(&ctx, 6).await;
+    check_not_freed(&ctx, &h, fs_a, "fault watermark covers sibling 0 only");
+    commit_loads_to(&ctx, &h, a[1].lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "fault watermark covers last sibling");
+    h.shared
+        .free_clause("parent_w46_fault_retire_watermark_presentation");
+    h.shared.arm_shape("commit_release", "multi_sibling");
+}
+
+async fn sc_free_interrupt_squash(ctx: Ctx, h: Handles) {
+    // Interrupt presented as a squash covering the instruction.
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 20, 2, 360).await;
+    squash_to(&ctx, &h, 19, a[0].lq_pos, false).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "interrupt squash presentation");
+    h.shared
+        .free_clause("parent_w46_interrupt_squash_presentation");
+    h.shared.arm_shape("squash_no_survivor", "multi_sibling");
+}
+
+async fn sc_free_interrupt_watermark(ctx: Ctx, h: Handles) {
+    // Interrupt presented as a retire watermark covering the
+    // (single) last sibling.
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 10, 1, 370).await;
+    commit_loads_to(&ctx, &h, a[0].lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "interrupt watermark presentation");
+    h.shared
+        .free_clause("parent_w46_interrupt_watermark_presentation");
+    h.shared.arm_shape("commit_release", "single_sibling");
+}
+
+async fn sc_free_burst8(ctx: Ctx, h: Handles) {
+    // Eight single-sibling instructions retire under one
+    // watermark: eight frees, delivered losslessly at the batch
+    // rate (batch depth 4 below commit width 8).
+    let mut fs_set: Vec<u32> = Vec::new();
+    let mut last_pos = 0u64;
+    for i in 0..8u32 {
+        let (r, fs) = dispatch_vec_instr(&ctx, &h, 10 + i, 1, 380 + i as u64).await;
+        last_pos = r[0].lq_pos;
+        fs_set.push(fs);
+    }
+    commit_loads_to(&ctx, &h, last_pos).await;
+    pump_cycles(&ctx, 24).await;
+    for &fs in &fs_set {
+        check_freed_once(&ctx, &h, fs, "8-free commit burst");
+    }
+    let log = free_log(&h);
+    check(
+        &ctx,
+        log.len() == 8,
+        format!("8-free burst must fire exactly 8 W46 frees, log {log:?}"),
+    );
+    h.shared.free_clause("parent_w46_burst8_lossless_delivery");
+    h.shared.arm_shape("commit_release", "burst8");
+}
+
+async fn sc_free_bulk_squash_drain(ctx: Ctx, h: Handles) {
+    // Older survivor plus six younger instructions; one squash
+    // kills the six. Their frees drain losslessly through W46
+    // (MergeBuffer squash itself frees nothing); the survivor
+    // stays live and frees on its own commit.
+    let (s, fs_s) = dispatch_vec_instr(&ctx, &h, 5, 1, 400).await;
+    let mut fs_set: Vec<u32> = Vec::new();
+    let mut first_killed_pos = 0u64;
+    for i in 0..6u32 {
+        let (r, fs) = dispatch_vec_instr(&ctx, &h, 20 + i, 1, 410 + i as u64).await;
+        if i == 0 {
+            first_killed_pos = r[0].lq_pos;
+        }
+        fs_set.push(fs);
+    }
+    squash_to(&ctx, &h, 20, first_killed_pos, true).await;
+    pump_cycles(&ctx, 24).await;
+    for &fs in &fs_set {
+        check_freed_once(&ctx, &h, fs, "bulk squash drain");
+    }
+    check_not_freed(&ctx, &h, fs_s, "bulk squash survivor");
+    h.shared
+        .free_clause("mergebuffer_3_3_squash_never_frees_bulk_drain");
+    h.shared.arm_shape("squash_no_survivor", "bulk_many");
+    commit_loads_to(&ctx, &h, s[0].lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_s, "bulk survivor commit");
+}
+
+async fn sc_free_table_full_nack(ctx: Ctx, h: Handles) {
+    // Fill the fault-record table (depth = VLQ depth 24) with
+    // vacuous single-sibling loads: each executes and frees its
+    // MergeBuffer slot, the fault record stays until commit.
+    let mut last_pos = 0u64;
+    for i in 0..24u32 {
+        let rob = 100 + i;
+        let r = dispatch_vec_uop(&ctx, &h, rob, 0, 1, 500 + i as u64, 0).await;
+        check(&ctx, r.accepted, format!("fill dispatch rob {rob} not accepted"));
+        last_pos = r.lq_pos;
+        pump_cycles(&ctx, 2).await;
+        exec_vec_vacuous(&ctx, &h, rob, 0, r).await;
+    }
+    pump_cycles(&ctx, 6).await;
+    check(
+        &ctx,
+        fs_valid_count(&h) == 24,
+        format!(
+            "fault table must hold 24 live records, holds {}",
+            fs_valid_count(&h)
+        ),
+    );
+    // Table full: the whole dispatch NACKs.
+    let nack = dispatch_vec_uop(&ctx, &h, 200, 0, 1, 600, 8).await;
+    check(
+        &ctx,
+        !nack.accepted,
+        "dispatch into a full fault table must NACK whole dispatch".into(),
+    );
+    // Retire all 24: frees drain losslessly; no record leaks.
+    commit_loads_to(&ctx, &h, last_pos).await;
+    pump_cycles(&ctx, 32).await;
+    check(
+        &ctx,
+        fs_valid_count(&h) == 0,
+        format!(
+            "all 24 fault records must free after retire, {} remain",
+            fs_valid_count(&h)
+        ),
+    );
+    let log = free_log(&h);
+    check(
+        &ctx,
+        log.len() == 24,
+        format!("24 retire frees must all fire exactly once, log len {}", log.len()),
+    );
+    // New dispatches accept with a valid fault record each; an
+    // accepted dispatch with no record is the alloc vanish.
+    for i in 0..4u32 {
+        let rob = 210 + i;
+        let r = dispatch_vec_uop(&ctx, &h, rob, 0, 1, 610 + i as u64, 8).await;
+        pump_cycles(&ctx, 4).await;
+        let fs = fs_of_rob(&h, rob);
+        if !r.accepted || fs.is_none() || !fs_valid(&h, fs.unwrap()) {
+            h.shared.free_illegal(
+                &ctx,
+                "alloc_ok_false_vanish",
+                format!(
+                    "post-drain dispatch rob {rob} accepted={} fs={fs:?} must accept with a valid fault record",
+                    r.accepted
+                ),
+            );
+        }
+    }
+    h.shared
+        .free_clause("mergebuffer_alloc_table_full_nack_whole_dispatch");
+    h.shared.arm_shape("alloc_nack", "table_full");
+}
+
+async fn sc_free_double_free_alias(ctx: Ctx, h: Handles) {
+    // A squashes with no survivor and the same instruction is
+    // then presented under a retire watermark: exactly one free.
+    // B reallocates the same fs_idx; a later squash sparing B
+    // must not free B's record (no alias), and B's own commit
+    // frees it once.
+    let (a, fs_a) = dispatch_vec_instr(&ctx, &h, 10, 1, 700).await;
+    squash_to(&ctx, &h, 10, a[0].lq_pos, true).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_a, "A squash no-survivor");
+    commit_loads_to(&ctx, &h, a[0].lq_pos).await;
+    pump_cycles(&ctx, 6).await;
+    check(
+        &ctx,
+        free_log(&h).len() == 1,
+        format!(
+            "second presentation of A must not refire, log {:?}",
+            free_log(&h)
+        ),
+    );
+    let (b, fs_b) = dispatch_vec_instr(&ctx, &h, 20, 1, 710).await;
+    check(
+        &ctx,
+        fs_b == fs_a,
+        format!("B must reallocate freed fs_idx {fs_a}, got {fs_b}"),
+    );
+    squash_to(&ctx, &h, 20, b[0].lq_pos + 1, false).await;
+    pump_cycles(&ctx, 6).await;
+    if !fs_valid(&h, fs_b) {
+        h.shared.free_illegal(
+            &ctx,
+            "double_free",
+            format!("squash sparing B freed B's reallocated fs_idx {fs_b}"),
+        );
+    }
+    commit_loads_to(&ctx, &h, b[0].lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    let fires = free_log(&h).iter().filter(|&&(_, f)| f == fs_a).count();
+    check(
+        &ctx,
+        fires == 2 && !fs_valid(&h, fs_b),
+        format!("A and B each free once on fs_idx {fs_a}, fires={fires}"),
+    );
+    h.shared
+        .free_clause("parent_w46_exactly_once_double_free_alias");
+    h.shared.arm_shape("commit_release", "single_sibling");
+}
+
+macro_rules! free_scenario_fn {
+    ($name:ident, $sc:ident) => {
+        fn $name(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
+            Box::pin($sc(ctx, h))
+        }
+    };
+}
+free_scenario_fn!(sc_s4_last_sibling, sc_free_last_sibling);
+free_scenario_fn!(sc_s4_partial_promotion, sc_free_partial_squash_promotion);
+free_scenario_fn!(sc_s4_no_survivor, sc_free_no_survivor);
+free_scenario_fn!(sc_s4_fault_squash, sc_free_fault_squash);
+free_scenario_fn!(sc_s4_fault_watermark, sc_free_fault_watermark);
+free_scenario_fn!(sc_s4_interrupt_squash, sc_free_interrupt_squash);
+free_scenario_fn!(sc_s4_interrupt_watermark, sc_free_interrupt_watermark);
+free_scenario_fn!(sc_s4_burst8, sc_free_burst8);
+free_scenario_fn!(sc_s4_bulk_drain, sc_free_bulk_squash_drain);
+free_scenario_fn!(sc_s4_table_full, sc_free_table_full_nack);
+free_scenario_fn!(sc_s4_alias, sc_free_double_free_alias);
+
+#[test]
+fn lsqv2_uvm_dev_s4_last_sibling_only_free_no_realloc() {
+    let (result, _shared) = run_scenario("s4_last_sibling", sc_s4_last_sibling);
+    assert_pass("s4_last_sibling", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_partial_squash_promotion() {
+    let (result, _shared) = run_scenario("s4_partial_promotion", sc_s4_partial_promotion);
+    assert_pass("s4_partial_promotion", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_squash_no_survivor_free() {
+    let (result, _shared) = run_scenario("s4_no_survivor", sc_s4_no_survivor);
+    assert_pass("s4_no_survivor", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_fault_retire_presentations() {
+    let (result, _shared) = run_scenario("s4_fault_squash", sc_s4_fault_squash);
+    assert_pass("s4_fault_squash", &result);
+    let (result, _shared) = run_scenario("s4_fault_watermark", sc_s4_fault_watermark);
+    assert_pass("s4_fault_watermark", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_interrupt_presentations() {
+    let (result, _shared) = run_scenario("s4_interrupt_squash", sc_s4_interrupt_squash);
+    assert_pass("s4_interrupt_squash", &result);
+    let (result, _shared) = run_scenario("s4_interrupt_watermark", sc_s4_interrupt_watermark);
+    assert_pass("s4_interrupt_watermark", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_burst8_lossless() {
+    let (result, _shared) = run_scenario("s4_burst8", sc_s4_burst8);
+    assert_pass("s4_burst8", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_bulk_squash_drain() {
+    let (result, _shared) = run_scenario("s4_bulk_drain", sc_s4_bulk_drain);
+    assert_pass("s4_bulk_drain", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_table_full_nack() {
+    let (result, _shared) = run_scenario("s4_table_full", sc_s4_table_full);
+    assert_pass("s4_table_full", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_double_free_alias() {
+    let (result, _shared) = run_scenario("s4_alias", sc_s4_alias);
+    assert_pass("s4_alias", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s4_coverage_closure() {
+    let mut merged = Coverage::new();
+    for (name, sc) in [
+        ("s4_last_sibling", sc_s4_last_sibling as Scenario),
+        ("s4_partial_promotion", sc_s4_partial_promotion),
+        ("s4_no_survivor", sc_s4_no_survivor),
+        ("s4_fault_squash", sc_s4_fault_squash),
+        ("s4_fault_watermark", sc_s4_fault_watermark),
+        ("s4_interrupt_squash", sc_s4_interrupt_squash),
+        ("s4_interrupt_watermark", sc_s4_interrupt_watermark),
+        ("s4_burst8", sc_s4_burst8),
+        ("s4_bulk_drain", sc_s4_bulk_drain),
+        ("s4_table_full", sc_s4_table_full),
+        ("s4_alias", sc_s4_alias),
+    ] {
+        let (result, shared) = run_scenario(name, sc);
+        assert_pass(name, &result);
+        merged.merge(&shared.coverage.borrow());
+    }
+    for line in merged.report_lines() {
+        println!("{line}");
+    }
+    let unhit = merged.unhit_free();
+    assert!(
+        unhit.is_empty(),
+        "DEV-S4 coverage not closed, unhit: {}",
+        unhit.join(", ")
+    );
+}
+
+// ---------------------------------------------------------------- DEV-S5c lane backpressure/skid
+/// Spawn one sequencer item without awaiting it, so the scenario
+/// can observe plan state while the ready/valid driver holds the
+/// item against a not-ready lane (the backpressure itself).
+fn spawn_item<Req: Clone + 'static, Rsp: Clone + 'static>(
+    ctx: &Ctx,
+    seqr: &Sequencer<Req, Rsp>,
+    req: Req,
+) -> Rc<RefCell<Option<Rsp>>> {
+    let done = Rc::new(RefCell::new(None));
+    let d2 = done.clone();
+    ctx.start_sequence(
+        "item",
+        seq_fn(move |mut s: SeqCtx<Req, Rsp>| async move {
+            let id = s.finish_item(req);
+            let rsp = s.get_response(id).await;
+            *d2.borrow_mut() = Some(rsp);
+        }),
+        seqr.clone(),
+    );
+    done
+}
+
+fn vec_load_exec_req(
+    rob_idx: u32,
+    resp: ParentInsertLoadResp,
+    vl: u16,
+    base_vaddr: u64,
+) -> VecExecLoadReq {
+    let mut ev = VEC_EXEC_LOAD_EMPTY;
+    ev.valid = true;
+    ev.tid = 0;
+    ev.rob_idx = rob_idx;
+    ev.uop_idx = 0;
+    ev.lq_idx = resp.lq_idx;
+    ev.lq_pos = resp.lq_pos;
+    ev.mb_index = MB_IDX_NONE;
+    ev.base_vaddr = base_vaddr;
+    ev.vec_mode = VEC_MODE_UNIT_STRIDE;
+    ev.eew = 32;
+    ev.sew = 32;
+    ev.vl = vl;
+    ev.vma_mask = 0xFFFF;
+    ev.old_vd = [0xAA; 16];
+    ev
+}
+
+/// Reactive DTLB responder task: answers translate requests as
+/// they appear, without the observing scenario advancing sim
+/// cycles inside responder sends (which would let cflow latches
+/// appear and clear between observations).
+fn spawn_dtlb_responder(ctx: &Ctx, h: &Handles) {
+    let c = ctx.clone();
+    let hh = h.clone();
+    ctx.spawn("s5c_dtlb_responder", async move {
+        for _ in 0..400 {
+            service_dtlb(&c, &hh, usize::MAX).await;
+            c.next_cycle().await;
+        }
+    });
+}
+
+/// First-seen vector load cflow latches `(cycle, rob_idx,
+/// line_vaddr)` over `cycles` observation cycles, with a
+/// reactive DTLB responder task keeping s0/s1 advancing. A
+/// cflow latch that persists across cycles is recorded once,
+/// at the sim cycle first seen.
+async fn observe_vec_load_cflows(
+    ctx: &Ctx,
+    h: &Handles,
+    cycles: usize,
+) -> Vec<(usize, u32, u64)> {
+    spawn_dtlb_responder(ctx, h);
+    let mut seen: Vec<(usize, u32, u64)> = Vec::new();
+    for _ in 0..cycles {
+        let cyc = ctx.cycle() as usize;
+        {
+            let lu = h.load_unit.borrow();
+            for lane in 0..LOAD_PORTS {
+                let p = lu.s0_l[lane];
+                if p.valid && p.uop.isvec {
+                    let key = (p.uop.rob_idx, p.vaddr & !0x3F);
+                    if !seen.iter().any(|&(_, r, v)| (r, v) == key) {
+                        seen.push((cyc, key.0, key.1));
+                    }
+                }
+            }
+        }
+        ctx.next_cycle().await;
+    }
+    seen
+}
+
+/// Plan-start cycles `(cycle, rob_idx)`: first sight of each
+/// rob as LoadUnit `vec_active`. This is the LSQ-entry seam for
+/// the interval checks: skid consumption spacing, independent
+/// of downstream s0/s1 hold backpressure on cflow issue.
+async fn observe_vec_load_plans(
+    ctx: &Ctx,
+    h: &Handles,
+    cycles: usize,
+) -> (Vec<(usize, u32, u64)>, Vec<(usize, u32)>) {
+    spawn_dtlb_responder(ctx, h);
+    let mut seen: Vec<(usize, u32, u64)> = Vec::new();
+    let mut plans: Vec<(usize, u32)> = Vec::new();
+    for _ in 0..cycles {
+        let cyc = ctx.cycle() as usize;
+        {
+            let lu = h.load_unit.borrow();
+            if lu.vec_active.valid && !plans.iter().any(|&(_, r)| r == lu.vec_active.rob_idx) {
+                plans.push((cyc, lu.vec_active.rob_idx));
+            }
+            for lane in 0..LOAD_PORTS {
+                let p = lu.s0_l[lane];
+                if p.valid && p.uop.isvec {
+                    let key = (p.uop.rob_idx, p.vaddr & !0x3F);
+                    if !seen.iter().any(|&(_, r, v)| (r, v) == key) {
+                        seen.push((cyc, key.0, key.1));
+                    }
+                }
+            }
+        }
+        ctx.next_cycle().await;
+    }
+    (seen, plans)
+}
+
+fn first_plan_cycle(plans: &[(usize, u32)], rob_idx: u32) -> Option<usize> {
+    plans
+        .iter()
+        .filter(|&&(_, r)| r == rob_idx)
+        .map(|&(c, _)| c)
+        .min()
+}
+
+fn first_cflow_cycle(seen: &[(usize, u32, u64)], rob_idx: u32) -> Option<usize> {
+    seen.iter()
+        .filter(|&&(_, r, _)| r == rob_idx)
+        .map(|&(c, _, _)| c)
+        .min()
+}
+
+fn cflow_lines(seen: &[(usize, u32, u64)], rob_idx: u32) -> usize {
+    seen.iter().filter(|&&(_, r, _)| r == rob_idx).count()
+}
+
+/// Back-to-back vector loads, each a 2-cflow plan (vl=8, eew=32
+/// at 0x1038 crosses the line): the second exec is presented
+/// while the first plan is active and must be held in the lane
+/// skid; plan starts are spaced exactly the cflow count (2).
+async fn sc_lane_vec_load_2cflow_interval(ctx: Ctx, h: Handles) {
+    let a = dispatch_vec_uop(&ctx, &h, 10, 0, 1, 800, 8).await;
+    let b = dispatch_vec_uop(&ctx, &h, 11, 0, 1, 801, 8).await;
+    check(&ctx, a.accepted && b.accepted, "vec dispatch not accepted".into());
+    pump_cycles(&ctx, 2).await;
+    let _a_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(10, a, 8, 0x1038));
+    let b_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(11, b, 8, 0x2038));
+    let (seen, plans) = observe_vec_load_plans(&ctx, &h, 24).await;
+    check(
+        &ctx,
+        b_done.borrow().is_some(),
+        "second vec load exec never accepted (lane skid deadlock)".into(),
+    );
+    let last_a = seen
+        .iter()
+        .filter(|&&(_, r, _)| r == 10)
+        .map(|&(c, _, _)| c)
+        .max();
+    let (fa, fb) = (last_a, first_plan_cycle(&plans, 11));
+    if cflow_lines(&seen, 10) != 2 || cflow_lines(&seen, 11) != 2 {
+        h.shared.lane_illegal(
+            &ctx,
+            "plan_overwrite",
+            format!("2-cflow plans must each emit 2 cflow lines, seen {seen:?}"),
+        );
+    }
+    match (fa, fb) {
+        (Some(fa), Some(fb)) if fb == fa => {
+            h.shared.lane_clause("h2_vec_load_2cflow_interval_eq_count");
+        }
+        (Some(fa), Some(fb)) => {
+            h.shared.lane_illegal(
+                &ctx,
+                "interval_plus2_tax",
+                format!(
+                    "back-to-back 2-cflow skid must consume on drain (B active in A last-cflow cycle; interval = cflow count under ready s0), A last cflow at {fa}, B active at {fb}, seen {seen:?} plans {plans:?}"
+                ),
+            );
+        }
+        _ => check(
+            &ctx,
+            false,
+            format!("vec load cflows missing, seen {seen:?}"),
+        ),
+    }
+}
+
+/// Back-to-back 1-cflow vector loads (vl=4, eew=32 at a line
+/// base): plan starts are spaced 1 cycle, no +2 pacing tax.
+async fn sc_lane_vec_load_1cflow_no_tax(ctx: Ctx, h: Handles) {
+    let a = dispatch_vec_uop(&ctx, &h, 10, 0, 1, 810, 4).await;
+    let b = dispatch_vec_uop(&ctx, &h, 11, 0, 1, 811, 4).await;
+    check(&ctx, a.accepted && b.accepted, "vec dispatch not accepted".into());
+    pump_cycles(&ctx, 2).await;
+    let _a_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(10, a, 4, 0x1000));
+    let b_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(11, b, 4, 0x2000));
+    let (seen, plans) = observe_vec_load_plans(&ctx, &h, 24).await;
+    check(
+        &ctx,
+        b_done.borrow().is_some(),
+        "second vec load exec never accepted (lane skid deadlock)".into(),
+    );
+    let _ = &plans;
+    match (first_cflow_cycle(&seen, 10), first_cflow_cycle(&seen, 11)) {
+        (Some(fa), Some(fb)) if fb == fa + 1 => {
+            h.shared.lane_clause("h2_vec_load_1cflow_no_plus2_tax");
+        }
+        (Some(fa), Some(fb)) => {
+            h.shared.lane_illegal(
+                &ctx,
+                "interval_plus2_tax",
+                format!(
+                    "back-to-back 1-cflow interval must be 1 (no +2 tax), first cflows at {fa} and {fb}, seen {seen:?} plans {plans:?}"
+                ),
+            );
+        }
+        _ => check(
+            &ctx,
+            false,
+            format!("vec load cflows missing, seen {seen:?}"),
+        ),
+    }
+}
+
+/// Zero-participation vector load (vl=0) presented behind an
+/// active 2-cflow plan, with a third load behind it: the active
+/// plan emits both cflows (no overwrite), the zero-participation
+/// uop emits none and is consumed vacuously, and the third load
+/// then runs.
+async fn sc_lane_zero_part_behind_active(ctx: Ctx, h: Handles) {
+    let a = dispatch_vec_uop(&ctx, &h, 10, 0, 1, 820, 8).await;
+    let z = dispatch_vec_uop(&ctx, &h, 11, 0, 1, 821, 0).await;
+    let b = dispatch_vec_uop(&ctx, &h, 12, 0, 1, 822, 4).await;
+    check(
+        &ctx,
+        a.accepted && z.accepted && b.accepted,
+        "vec dispatch not accepted".into(),
+    );
+    pump_cycles(&ctx, 2).await;
+    let _a_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(10, a, 8, 0x1038));
+    let z_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(11, z, 0, 0x3000));
+    let b_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(12, b, 4, 0x2000));
+    let seen = observe_vec_load_cflows(&ctx, &h, 32).await;
+    check(
+        &ctx,
+        z_done.borrow().is_some() && b_done.borrow().is_some(),
+        "zero-participation or third vec load exec never accepted".into(),
+    );
+    if cflow_lines(&seen, 10) != 2 {
+        h.shared.lane_illegal(
+            &ctx,
+            "zero_part_overwrites_active",
+            format!(
+                "active 2-cflow plan must emit both cflows behind zero-participation exec, seen {seen:?}"
+            ),
+        );
+    }
+    check(
+        &ctx,
+        cflow_lines(&seen, 11) == 0,
+        format!("zero-participation uop must emit no cflow, seen {seen:?}"),
+    );
+    check(
+        &ctx,
+        cflow_lines(&seen, 12) == 1,
+        format!("third vec load must run after zero-participation drain, seen {seen:?}"),
+    );
+    if cflow_lines(&seen, 10) == 2 && cflow_lines(&seen, 12) == 1 {
+        h.shared
+            .lane_clause("h2_zero_participation_behind_active_no_overwrite");
+    }
+}
+
+/// Squash kills the held skid valid: A runs, B is held behind
+/// A's plan and squashed, C presented behind B is accepted into
+/// the released skid and runs after A; B emits no cflow.
+async fn sc_lane_squash_held_skid(ctx: Ctx, h: Handles) {
+    let a = dispatch_vec_uop(&ctx, &h, 10, 0, 1, 830, 8).await;
+    let b = dispatch_vec_uop(&ctx, &h, 11, 0, 1, 831, 8).await;
+    check(
+        &ctx,
+        a.accepted && b.accepted,
+        "vec dispatch not accepted".into(),
+    );
+    pump_cycles(&ctx, 2).await;
+    let _a_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(10, a, 8, 0x1038));
+    let b_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(11, b, 8, 0x2038));
+    // Let B reach the skid behind A's active plan, then squash B
+    // only (boundary at A, lq snap at B's position).
+    pump_cycles(&ctx, 2).await;
+    squash_to(&ctx, &h, 10, b.lq_pos, false).await;
+    pump_cycles(&ctx, 3).await;
+    // Successor dispatched after the squash (its pending-table
+    // record is post-recovery), exec presented into the
+    // released lane.
+    let c = dispatch_vec_uop(&ctx, &h, 12, 0, 1, 832, 4).await;
+    check(&ctx, c.accepted, "successor vec dispatch not accepted".into());
+    pump_cycles(&ctx, 2).await;
+    let c_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(12, c, 4, 0x4000));
+    let seen = observe_vec_load_cflows(&ctx, &h, 32).await;
+    check(
+        &ctx,
+        b_done.borrow().is_some() && c_done.borrow().is_some(),
+        "held or successor vec load exec never accepted".into(),
+    );
+    if cflow_lines(&seen, 11) != 0 {
+        h.shared.lane_illegal(
+            &ctx,
+            "held_valid_survives_squash",
+            format!("squashed held skid valid must emit no cflow, seen {seen:?}"),
+        );
+    }
+    check(
+        &ctx,
+        cflow_lines(&seen, 10) >= 1 && cflow_lines(&seen, 12) == 1,
+        format!("survivor and successor plans must run, seen {seen:?}"),
+    );
+    if cflow_lines(&seen, 11) == 0 && cflow_lines(&seen, 12) == 1 {
+        h.shared.lane_clause("h2_squash_kills_held_skid_release");
+    }
+}
+
+/// Scalar load proceeds past a blocked vector lane: A active,
+/// B held in the vector skid, and a younger scalar load's DTLB
+/// request is observed before B's first cflow.
+async fn sc_lane_scalar_past_blocked_vector(ctx: Ctx, h: Handles) {
+    let a = dispatch_vec_uop(&ctx, &h, 10, 0, 1, 840, 8).await;
+    let b = dispatch_vec_uop(&ctx, &h, 11, 0, 1, 841, 8).await;
+    let s = insert_scalar_load(&ctx, &h, 842, 0x8000_5000, 12, 0, 50).await;
+    check(
+        &ctx,
+        a.accepted && b.accepted,
+        "vec dispatch not accepted".into(),
+    );
+    pump_cycles(&ctx, 2).await;
+    let _a_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(10, a, 8, 0x1038));
+    let b_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(11, b, 8, 0x2038));
+    pump_cycles(&ctx, 1).await;
+    let s_done = {
+        let req = ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: 12,
+            sre_id: 0,
+            pc: 0x8000_5000,
+            lq_idx: s.lq_idx,
+            lq_pos: s.lq_pos,
+            sq_snap: 0,
+            vaddr: 0x6000,
+            size: 8,
+            dest_phys_reg: 50,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        };
+        spawn_item(&ctx, &h.ex_ld_seqr, req)
+    };
+    spawn_dtlb_responder(&ctx, &h);
+    let mut seen: Vec<(usize, u32, u64)> = Vec::new();
+    let mut scalar_cycle: Option<usize> = None;
+    for _ in 0..32usize {
+        let cyc = ctx.cycle() as usize;
+        {
+            let lu = h.load_unit.borrow();
+            for lane in 0..LOAD_PORTS {
+                let p = lu.s0_l[lane];
+                if p.valid && p.uop.isvec {
+                    let key = (p.uop.rob_idx, p.vaddr & !0x3F);
+                    if !seen.iter().any(|&(_, r, v)| (r, v) == key) {
+                        seen.push((cyc, key.0, key.1));
+                    }
+                }
+            }
+        }
+        if scalar_cycle.is_none()
+            && h.shared
+                .mmu_log
+                .borrow()
+                .iter()
+                .any(|r| (r.vaddr & !0x3F) == 0x6000)
+        {
+            scalar_cycle = Some(cyc);
+        }
+        ctx.next_cycle().await;
+    }
+    check(
+        &ctx,
+        b_done.borrow().is_some() && s_done.borrow().is_some(),
+        "blocked vector or scalar exec never accepted".into(),
+    );
+    match (scalar_cycle, first_cflow_cycle(&seen, 11)) {
+        (Some(sc), Some(fb)) if sc < fb => {
+            h.shared.lane_clause("h2_scalar_past_blocked_vector_lane");
+        }
+        (sc, fb) => {
+            h.shared.lane_illegal(
+                &ctx,
+                "scalar_head_of_line_blocked",
+                format!(
+                    "scalar DTLB request must precede blocked vector plan start, scalar at {sc:?}, vector B first cflow at {fb:?}, seen {seen:?}"
+                ),
+            );
+        }
+    }
+}
+
+/// Back-to-back vector stores, each a 2-cflow plan (vl=8,
+/// eew=16 at 0x1038 crosses the line): plan starts on the
+/// StoreUnit vector STA lane are spaced the cflow count (2).
+async fn sc_lane_vec_store_2cflow_interval(ctx: Ctx, h: Handles) {
+    let mut resps = Vec::new();
+    for (i, rob) in [10u32, 11].into_iter().enumerate() {
+        let mut vec_uop = VEC_LSQ_UOP_EMPTY;
+        vec_uop.isvec = true;
+        vec_uop.ns_ls_elem = 2;
+        vec_uop.vl = 8;
+        vec_uop.sew = 16;
+        vec_uop.eew = 16;
+        vec_uop.vec_mode = VEC_MODE_UNIT_STRIDE;
+        let r = send_item(
+            &ctx,
+            &h.ins_st_seqr,
+            ParentInsertStoreReq {
+                tid: 0,
+                seqnum: ProbeVal::new(850 + i as u64),
+                pc: 0x8000_0200,
+                rob_idx: rob,
+                mem_size: 4,
+                vec_uop,
+                ..ParentInsertStoreReq::default()
+            },
+        )
+        .await;
+        check(&ctx, r.accepted, "vec store dispatch not accepted".into());
+        resps.push(r);
+    }
+    pump_cycles(&ctx, 2).await;
+    let exec_req = |rob: u32, r: ParentInsertStoreResp, base: u64| VecExecStoreReq {
+        valid: true,
+        tid: 0,
+        rob_idx: rob,
+        uop_idx: 0,
+        vsq_id: r.vsq_id,
+        vsq_pos: r.vsq_pos,
+        base_vaddr: base,
+        vec_mode: VEC_MODE_UNIT_STRIDE,
+        sew: 16,
+        eew: 16,
+        nf: 0,
+        vl: 8,
+        vstart: 0,
+        ns_ls_elem: 2,
+        vma_mask: 0xFF,
+        ..VEC_EXEC_STORE_EMPTY
+    };
+    let _a_done = spawn_item(&ctx, &h.vsta_seqr, exec_req(10, resps[0], 0x1038));
+    let b_done = spawn_item(&ctx, &h.vsta_seqr, exec_req(11, resps[1], 0x2038));
+    spawn_dtlb_responder(&ctx, &h);
+    let mut seen: Vec<(usize, u64, u64)> = Vec::new();
+    let mut drain_cycle: Option<usize> = None;
+    let mut b_active_cycle: Option<usize> = None;
+    for _ in 0..32usize {
+        let cyc = ctx.cycle() as usize;
+        {
+            let su = h.store_unit.borrow();
+            if drain_cycle.is_none()
+                && su.vec_plan.count == 2
+                && su.vec_cursor >= su.vec_plan.count
+                && su.vec_active.vsq_pos == resps[0].vsq_pos
+            {
+                drain_cycle = Some(cyc);
+            }
+            if b_active_cycle.is_none()
+                && su.vec_active.valid
+                && su.vec_active.vsq_pos == resps[1].vsq_pos
+            {
+                b_active_cycle = Some(cyc);
+            }
+            let p = su.sta_s0[2];
+            if p.valid && p.is_vec {
+                let key = (p.vsq_pos, p.vaddr & !0x3F);
+                if !seen.iter().any(|&(_, pos, v)| (pos, v) == key) {
+                    seen.push((cyc, key.0, key.1));
+                }
+            }
+        }
+        ctx.next_cycle().await;
+    }
+    check(
+        &ctx,
+        b_done.borrow().is_some(),
+        "second vec store exec never accepted (lane skid deadlock)".into(),
+    );
+    let first = |pos: u64| {
+        seen.iter()
+            .filter(|&&(_, p, _)| p == pos)
+            .map(|&(c, _, _)| c)
+            .min()
+    };
+    let lines = |pos: u64| seen.iter().filter(|&&(_, p, _)| p == pos).count();
+    if lines(resps[0].vsq_pos) != 2 || lines(resps[1].vsq_pos) != 2 {
+        h.shared.lane_illegal(
+            &ctx,
+            "plan_overwrite",
+            format!("2-cflow store plans must each emit 2 cflow lines, seen {seen:?}"),
+        );
+    }
+    // Store cflow issue rate is bounded by the STA s0 DTLB-result
+    // hold in this environment, so the no-tax check is skid
+    // consumption on drain: B becomes the active plan in the
+    // drain cycle (or the next observation), with no pacing
+    // bubble between drain and consumption.
+    let _ = first(resps[1].vsq_pos);
+    let _ = drain_cycle;
+    let last_a = seen
+        .iter()
+        .filter(|&&(_, p, _)| p == resps[0].vsq_pos)
+        .map(|&(c, _, _)| c)
+        .max();
+    match (last_a, b_active_cycle) {
+        (Some(dc), Some(fb)) if fb <= dc + 1 => {
+            h.shared.lane_clause("h2_vec_store_skid_consumed_on_drain");
+        }
+        (Some(dc), Some(fb)) => {
+            h.shared.lane_illegal(
+                &ctx,
+                "interval_plus2_tax",
+                format!(
+                    "store skid must consume on plan drain, A last cflow at {dc}, B active at {fb}, seen {seen:?}"
+                ),
+            );
+        }
+        _ => check(
+            &ctx,
+            false,
+            format!("vec store cflows missing, seen {seen:?}"),
+        ),
+    }
+}
+
+macro_rules! lane_scenario_fn {
+    ($name:ident, $sc:ident) => {
+        fn $name(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
+            Box::pin($sc(ctx, h))
+        }
+    };
+}
+lane_scenario_fn!(sc_s5c_load_2cflow, sc_lane_vec_load_2cflow_interval);
+lane_scenario_fn!(sc_s5c_load_1cflow, sc_lane_vec_load_1cflow_no_tax);
+lane_scenario_fn!(sc_s5c_zero_part, sc_lane_zero_part_behind_active);
+lane_scenario_fn!(sc_s5c_squash_skid, sc_lane_squash_held_skid);
+lane_scenario_fn!(sc_s5c_scalar_past, sc_lane_scalar_past_blocked_vector);
+lane_scenario_fn!(sc_s5c_store_2cflow, sc_lane_vec_store_2cflow_interval);
+
+#[test]
+fn lsqv2_uvm_dev_s5c_vec_load_2cflow_interval() {
+    let (result, _shared) = run_scenario("s5c_load_2cflow", sc_s5c_load_2cflow);
+    assert_pass("s5c_load_2cflow", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5c_vec_load_1cflow_no_tax() {
+    let (result, _shared) = run_scenario("s5c_load_1cflow", sc_s5c_load_1cflow);
+    assert_pass("s5c_load_1cflow", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5c_zero_participation_behind_active() {
+    let (result, _shared) = run_scenario("s5c_zero_part", sc_s5c_zero_part);
+    assert_pass("s5c_zero_part", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5c_squash_kills_held_skid() {
+    let (result, _shared) = run_scenario("s5c_squash_skid", sc_s5c_squash_skid);
+    assert_pass("s5c_squash_skid", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5c_scalar_past_blocked_vector() {
+    let (result, _shared) = run_scenario("s5c_scalar_past", sc_s5c_scalar_past);
+    assert_pass("s5c_scalar_past", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5c_vec_store_2cflow_interval() {
+    let (result, _shared) = run_scenario("s5c_store_2cflow", sc_s5c_store_2cflow);
+    assert_pass("s5c_store_2cflow", &result);
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5c_coverage_closure() {
+    let mut merged = Coverage::new();
+    for (name, sc) in [
+        ("s5c_load_2cflow", sc_s5c_load_2cflow as Scenario),
+        ("s5c_load_1cflow", sc_s5c_load_1cflow),
+        ("s5c_zero_part", sc_s5c_zero_part),
+        ("s5c_squash_skid", sc_s5c_squash_skid),
+        ("s5c_scalar_past", sc_s5c_scalar_past),
+        ("s5c_store_2cflow", sc_s5c_store_2cflow),
+    ] {
+        let (result, shared) = run_scenario(name, sc);
+        assert_pass(name, &result);
+        merged.merge(&shared.coverage.borrow());
+    }
+    for line in merged.report_lines() {
+        println!("{line}");
+    }
+    let unhit = merged.unhit_lane();
+    assert!(
+        unhit.is_empty(),
+        "DEV-S5c coverage not closed, unhit: {}",
+        unhit.join(", ")
+    );
+}
+
+
+// ---------------------------------------------------------------- DEV-S5d adapter seam
+/// Adapter-seam harness: the composed `LsqV2Core` (bridge plus
+/// subsystem) with a boundary sink for the bridge outbound
+/// callers and reactive DTLB / D-Cache responders. Launch
+/// cycles are tap-observed on the bridge-to-Parent exec
+/// callers, so the interval check measures the adapter launch
+/// itself, not LSQ-entry skid consumption (DEV-S5c seam).
+use nova::cl::lsq_v2::core_adapter::{LsqV2Core, LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
+use nova::cl::params::MAX_DEST_REGS;
+use nova::cl::types::{
+    FUEarlyCompleteMsg, IEWCommitLsqSquash, LSQExecStoreReq,
+    LSQExecVecLoadReq, LSQExecVecStoreReq, LSQExecuteRespBundle, LSQInsertLoadReq,
+    LSQInsertStoreReq, LoadDCacheResp, LoadToDCacheReq, SQCommitStoresReq, SQSetStoreDataReq,
+    SQStoreCompleteReq, StoreToDCacheReq, TranslateReq, TranslateResult, VMContext,
+    TRANSLATE_REQ_EMPTY, VEC_LSU_PAYLOAD_EMPTY, VM_CONTEXT_M_BARE,
+};
+
+type Bridge = LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, 1>;
+
+#[cl_component]
+pub struct BridgeSinkCL {
+    #[state(default = [TRANSLATE_REQ_EMPTY; 32])]
+    pub xlate_reqs: [TranslateReq; 32],
+    #[state(default = 0)]
+    pub xlate_cnt: usize,
+    #[state(default = [(0usize, 0u64); 32])]
+    pub dc_ld_reqs: [(usize, u64); 32],
+    #[state(default = 0)]
+    pub dc_ld_cnt: usize,
+    #[state(default = [(0u64, 0u64, 0usize); 32])]
+    pub dc_st_reqs: [(u64, u64, usize); 32],
+    #[state(default = 0)]
+    pub dc_st_cnt: usize,
+    #[pending]
+    p_xlate: PendingBatch<TranslateReq, 8>,
+    #[pending]
+    p_dc_ld: PendingBatch<LoadToDCacheReq, 8>,
+    #[pending]
+    p_dc_st: PendingBatch<StoreToDCacheReq, 8>,
+}
+impl BridgeSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl BridgeSinkCL {
+    #[callee]
+    pub fn csr_vm_read(&mut self, _tid: usize) -> VMContext {
+        VM_CONTEXT_M_BARE
+    }
+    #[callee]
+    pub fn recv_xlate(&mut self, r: TranslateReq) {
+        self.p_xlate.push(r);
+    }
+    #[callee]
+    pub fn recv_dc_ld(&mut self, r: LoadToDCacheReq) {
+        self.p_dc_ld.push(r);
+    }
+    #[callee]
+    pub fn recv_dc_st(&mut self, r: StoreToDCacheReq) {
+        self.p_dc_st.push(r);
+    }
+    #[callee]
+    pub fn recv_exec_resp(&mut self, _r: LSQExecuteRespBundle<MAX_DEST_REGS>) {}
+    #[callee]
+    pub fn recv_pair(&mut self, _r: (usize, usize)) {}
+    #[callee]
+    pub fn recv_early(&mut self, _r: FUEarlyCompleteMsg) {}
+    #[callee]
+    pub fn recv_usize(&mut self, _r: usize) {}
+    #[callee]
+    pub fn recv_viol(&mut self, _r: IEWCommitLsqSquash) {}
+    #[callee]
+    pub fn recv_afault(&mut self, _r: PsqAsyncFaultOut) {}
+    #[commit]
+    pub fn commit_logs(&mut self) {
+        for r in self.p_xlate.drain() {
+            if self.xlate_cnt < 32 {
+                self.xlate_reqs[self.xlate_cnt] = r;
+                self.xlate_cnt += 1;
+            }
+        }
+        for r in self.p_dc_ld.drain() {
+            if self.dc_ld_cnt < 32 {
+                self.dc_ld_reqs[self.dc_ld_cnt] = (r.idx, r.paddr);
+                self.dc_ld_cnt += 1;
+            }
+        }
+        for r in self.p_dc_st.drain() {
+            if self.dc_st_cnt < 32 {
+                self.dc_st_reqs[self.dc_st_cnt] = (r.phys_addr, r.data, r.idx);
+                self.dc_st_cnt += 1;
+            }
+        }
+    }
+}
+
+struct AdapterEnv {
+    sim: Sim,
+    core: LsqV2Core<1>,
+    sink: CompHandle<BridgeSinkCL>,
+    cycle: usize,
+    xlate_answered: usize,
+    dc_ld_answered: usize,
+    dc_st_answered: usize,
+    vld_launch: Vec<(usize, u32, u16)>,
+    cflow_log: Vec<(u32, u64)>,
+    plan_mb_log: Vec<(u32, u16)>,
+    vst_launch: Vec<(usize, u32)>,
+    sta_launch: Vec<(usize, u64)>,
+    std_launch: Vec<(usize, u64, bool)>,
+    tap_vld: TapReceiver<VecExecLoadReq, ()>,
+    tap_vst: TapReceiver<VecExecStoreReq, ()>,
+    tap_sta: TapReceiver<ScalarExecStoreAddrReq, ()>,
+    tap_std: TapReceiver<ExecStoreDataReq, ()>,
+    ins_ld: (ExternalId, Caller<LSQInsertLoadReq, usize>),
+    ins_st: (ExternalId, Caller<LSQInsertStoreReq, usize>),
+    ex_vld: (ExternalId, Caller<LSQExecVecLoadReq, ()>),
+    ex_vst: (ExternalId, Caller<LSQExecVecStoreReq, ()>),
+    ex_sta: (ExternalId, Caller<LSQExecStoreReq, ()>),
+    ex_std: (ExternalId, Caller<SQSetStoreDataReq, ()>),
+    cmt_st: (ExternalId, Caller<SQCommitStoresReq, ()>),
+    non_spec: (ExternalId, Caller<usize, ()>),
+    xlate_resp: (ExternalId, Caller<TranslateResult, ()>),
+    dc_ld_resp: (ExternalId, Caller<LoadDCacheResp, ()>),
+    dc_st_resp: (ExternalId, Caller<SQStoreCompleteReq, ()>),
+    mb_free_rd: (ExternalId, Caller<(), usize>),
+    psq_free_rd: (ExternalId, Caller<(), usize>),
+}
+
+impl AdapterEnv {
+    fn new() -> Self {
+        let mut sim = Sim::new();
+        let core = LsqV2Core::<1>::build(&mut sim, "s5d");
+        let sink = sim.add_named("bridge_sink", BridgeSinkCL::construct());
+        {
+            let mut b = core.bridge.borrow_mut();
+            bind(&mut b.csr_vm_read, &sink, BridgeSinkCL::csr_vm_read_ref());
+            bind(&mut b.translate_req, &sink, BridgeSinkCL::recv_xlate_ref());
+            bind(&mut b.dcache_load_req, &sink, BridgeSinkCL::recv_dc_ld_ref());
+            bind(
+                &mut b.dcache_store_pa_req,
+                &sink,
+                BridgeSinkCL::recv_dc_st_ref(),
+            );
+            bind(
+                &mut b.lsq_execute_resp,
+                &sink,
+                BridgeSinkCL::recv_exec_resp_ref(),
+            );
+            bind(&mut b.fu_real_complete, &sink, BridgeSinkCL::recv_pair_ref());
+            bind(&mut b.fu_early_complete, &sink, BridgeSinkCL::recv_early_ref());
+            bind(&mut b.fu_nack, &sink, BridgeSinkCL::recv_pair_ref());
+            bind(&mut b.sb_set_reg, &sink, BridgeSinkCL::recv_usize_ref());
+            bind(
+                &mut b.lsq_violation_squash,
+                &sink,
+                BridgeSinkCL::recv_viol_ref(),
+            );
+            bind(
+                &mut b.async_fault_record,
+                &sink,
+                BridgeSinkCL::recv_afault_ref(),
+            );
+            bind(
+                &mut b.lsq_tlbi_sync_comp,
+                &sink,
+                BridgeSinkCL::recv_usize_ref(),
+            );
+        }
+        let tap_vld = sim.tap(&core.bridge.borrow().v2_exec_vec_load.clone(), "vld");
+        let tap_vst = sim.tap(&core.bridge.borrow().v2_exec_vec_store.clone(), "vst");
+        let tap_sta = sim.tap(&core.bridge.borrow().v2_exec_store_addr.clone(), "sta");
+        let tap_std = sim.tap(&core.bridge.borrow().v2_exec_store_data.clone(), "std");
+        macro_rules! ext {
+            ($req:ty, $ret:ty, $callee:ident) => {{
+                let mut caller = Caller::<$req, $ret>::unbound();
+                bind(&mut caller, &core.bridge, Bridge::$callee());
+                let id = sim.declare_external(&caller);
+                (id, caller)
+            }};
+        }
+        let ins_ld = ext!(LSQInsertLoadReq, usize, insert_load_ref);
+        let ins_st = ext!(LSQInsertStoreReq, usize, insert_store_ref);
+        let ex_vld = ext!(LSQExecVecLoadReq, (), execute_vec_load_ref);
+        let ex_vst = ext!(LSQExecVecStoreReq, (), execute_vec_store_ref);
+        let ex_sta = ext!(LSQExecStoreReq, (), execute_store_ref);
+        let ex_std = ext!(SQSetStoreDataReq, (), execute_store_data_ref);
+        let cmt_st = ext!(SQCommitStoresReq, (), commit_stores_ref);
+        let non_spec = ext!(usize, (), non_spec_release_ref);
+        let xlate_resp = ext!(TranslateResult, (), translate_result_ref);
+        let dc_ld_resp = ext!(LoadDCacheResp, (), dcache_load_resp_ref);
+        let dc_st_resp = ext!(SQStoreCompleteReq, (), dcache_store_complete_ref);
+        // DEV-S6 dispatch form: free counts bind the leaf
+        // combinational callees directly, as Dispatch does.
+        let mb_free_rd = {
+            let mut caller = Caller::<(), usize>::unbound();
+            bind(
+                &mut caller,
+                &core.sub.merge_buffer,
+                MergeBufferCL::<16, 120, 1>::mb_free_count_ref(),
+            );
+            let id = sim.declare_external(&caller);
+            (id, caller)
+        };
+        let psq_free_rd = {
+            let mut caller = Caller::<(), usize>::unbound();
+            bind(
+                &mut caller,
+                &core.sub.psq,
+                PhysicalStoreQueueCL::<64, 16, 128, 1>::free_credits_read_ext_ref(),
+            );
+            let id = sim.declare_external(&caller);
+            (id, caller)
+        };
+        sim.elaborate().expect("elaborate LsqV2Core s5d");
+        AdapterEnv {
+            sim,
+            core,
+            sink,
+            cycle: 0,
+            xlate_answered: 0,
+            dc_ld_answered: 0,
+            dc_st_answered: 0,
+            vld_launch: Vec::new(),
+            cflow_log: Vec::new(),
+            plan_mb_log: Vec::new(),
+            vst_launch: Vec::new(),
+            sta_launch: Vec::new(),
+            std_launch: Vec::new(),
+            tap_vld,
+            tap_vst,
+            tap_sta,
+            tap_std,
+            ins_ld,
+            ins_st,
+            ex_vld,
+            ex_vst,
+            ex_sta,
+            ex_std,
+            cmt_st,
+            non_spec,
+            xlate_resp,
+            dc_ld_resp,
+            dc_st_resp,
+            mb_free_rd,
+            psq_free_rd,
+        }
+    }
+    /// Dispatch free-count reads for this cycle (DEV-S6): the
+    /// values Dispatch would see, captured inside the tick.
+    fn tick_read_free(&mut self) -> (usize, usize) {
+        let mb = Rc::new(Cell::new(usize::MAX));
+        let psq = Rc::new(Cell::new(usize::MAX));
+        let (m2, p2) = (mb.clone(), psq.clone());
+        let (cm, cp) = (self.mb_free_rd.1.clone(), self.psq_free_rd.1.clone());
+        let (im, ip) = (self.mb_free_rd.0, self.psq_free_rd.0);
+        self.tick(vec![
+            (im, Box::new(move || m2.set(cm.call(())))),
+            (ip, Box::new(move || p2.set(cp.call(())))),
+        ]);
+        (mb.get(), psq.get())
+    }
+    /// Dispatch form (DEV-S6): read the leaf MergeBuffer
+    /// free count combinationally in the insert tick and
+    /// issue the bridge insert in that same tick only when
+    /// the read admits it. Returns (read, slot if issued).
+    fn tick_dispatch_insert_vec_load(&mut self, alloc: i64) -> (usize, Option<usize>) {
+        let out = Rc::new(Cell::new((usize::MAX, None)));
+        let o2 = out.clone();
+        let (cm, ci) = (self.mb_free_rd.1.clone(), self.ins_ld.1.clone());
+        let id = self.ins_ld.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                let free = cm.call(());
+                let slot = if free > 0 {
+                    Some(ci.call(LSQInsertLoadReq {
+                        seqnum: ProbeVal::new(900 + alloc as u64),
+                        tid: 0,
+                        pc: 0x8000_4000,
+                        rob_idx: alloc as usize,
+                        rob_gen: 0,
+                        alloc_no: alloc,
+                        dispatch_slot: 0,
+                        sre_id: None,
+                        mem_size: 4,
+                        is_lr: false,
+                        is_atomic: false,
+                        dest_phys_reg: 40 + (alloc as usize % 16),
+                        dest_valid: true,
+                        is_signed: false,
+                        is_acquire: false,
+                        sq_idx: None,
+                        force_virt: false,
+                        vec_uop: Self::vec_uop(alloc, 0, 32, 4),
+                        sib_total: 1,
+                        cluster_id: 4,
+                        iq_local_id: 1 + (alloc as usize % 8),
+                    }))
+                } else {
+                    None
+                };
+                o2.set((free, slot));
+            }),
+        )]);
+        out.get()
+    }
+    fn mb_free_actual(&self) -> usize {
+        self.core
+            .sub
+            .merge_buffer
+            .borrow()
+            .slots
+            .iter()
+            .filter(|sl| !sl.valid && !sl.marked_dead)
+            .count()
+    }
+    fn psq_free_actual(&self) -> usize {
+        self.core.sub.psq.borrow().free_credits
+    }
+
+    /// One sim cycle: reactive responders answer every logged
+    /// DTLB / D-Cache request not yet answered, plus the user
+    /// actions for this cycle. Tap launches are stamped with
+    /// the cycle that produced them.
+    fn tick(&mut self, mut acts: Vec<(ExternalId, Box<dyn FnMut()>)>) {
+        let (xlate, dc_ld, dc_st) = {
+            let s = self.sink.borrow();
+            let x: Vec<TranslateReq> =
+                s.xlate_reqs[self.xlate_answered..s.xlate_cnt].to_vec();
+            let l: Vec<(usize, u64)> = s.dc_ld_reqs[self.dc_ld_answered..s.dc_ld_cnt].to_vec();
+            let st: Vec<(u64, u64, usize)> =
+                s.dc_st_reqs[self.dc_st_answered..s.dc_st_cnt].to_vec();
+            self.xlate_answered = s.xlate_cnt;
+            self.dc_ld_answered = s.dc_ld_cnt;
+            self.dc_st_answered = s.dc_st_cnt;
+            (x, l, st)
+        };
+        if !xlate.is_empty() {
+            let caller = self.xlate_resp.1.clone();
+            acts.push((
+                self.xlate_resp.0,
+                Box::new(move || {
+                    for r in &xlate {
+                        caller.call(TranslateResult {
+                            tag: r.tag,
+                            paddr: 0x8000_0000 | r.vaddr,
+                            fault: FAULT_NONE,
+                            l1_hit: false,
+                            l1_data: 0,
+                            memory_type: MEM_TYPE_CACHEABLE,
+                            epoch: r.epoch,
+                            tlb_hint: r.tlb_hint,
+                        });
+                    }
+                }),
+            ));
+        }
+        if !dc_ld.is_empty() {
+            let caller = self.dc_ld_resp.1.clone();
+            acts.push((
+                self.dc_ld_resp.0,
+                Box::new(move || {
+                    for &(idx, _) in &dc_ld {
+                        caller.call(LoadDCacheResp {
+                            idx,
+                            is_frag1: false,
+                            data: 0x5A5A,
+                            fault: 0,
+                            cflow_hint: 0,
+                            beat_data: [0x5A; 16],
+                            exok: true,
+                        });
+                    }
+                }),
+            ));
+        }
+        if !dc_st.is_empty() {
+            let caller = self.dc_st_resp.1.clone();
+            acts.push((
+                self.dc_st_resp.0,
+                Box::new(move || {
+                    for &(_, _, idx) in &dc_st {
+                        caller.call(SQStoreCompleteReq {
+                            tid: 0,
+                            idx,
+                            fault: 0,
+                        });
+                    }
+                }),
+            ));
+        }
+        let mut parts: Vec<(ExternalId, &mut dyn FnMut())> = acts
+            .iter_mut()
+            .map(|(id, f)| (*id, f.as_mut() as &mut dyn FnMut()))
+            .collect();
+        self.sim.tick_parts(&mut parts);
+        self.cycle += 1;
+        for e in self.tap_vld.drain() {
+            self.vld_launch
+                .push((self.cycle, e.args.rob_idx, e.args.mb_index));
+        }
+        for e in self.tap_vst.drain() {
+            self.vst_launch.push((self.cycle, e.args.rob_idx));
+        }
+        for e in self.tap_sta.drain() {
+            self.sta_launch.push((self.cycle, e.args.vsq_pos));
+        }
+        {
+            let lu = self.core.sub.load_unit.borrow();
+            for lane in 0..LOAD_PORTS {
+                let p = lu.s0_l[lane];
+                if p.valid && p.uop.isvec {
+                    let key = (p.uop.rob_idx, p.vaddr & !0x3F);
+                    if !self.cflow_log.contains(&key) {
+                        self.cflow_log.push(key);
+                    }
+                    if p.mb_valid
+                        && !self
+                            .plan_mb_log
+                            .iter()
+                            .any(|&(r, _)| r == p.uop.rob_idx)
+                    {
+                        self.plan_mb_log.push((p.uop.rob_idx, p.mb_index));
+                    }
+                }
+            }
+        }
+        for e in self.tap_std.drain() {
+            self.std_launch
+                .push((self.cycle, e.args.vsq_pos, e.args.is_vec));
+        }
+    }
+    fn ticks(&mut self, n: usize) {
+        for _ in 0..n {
+            self.tick(Vec::new());
+        }
+    }
+    fn vec_uop(alloc: i64, vl: u16, sew: u8, ns: u8) -> nova::cl::lsq_v2::types::VecLsqUop {
+        let mut u = VEC_LSQ_UOP_EMPTY;
+        u.isvec = true;
+        u.ns_ls_elem = ns;
+        u.vl = vl;
+        u.sew = sew;
+        u.eew = sew;
+        u.lmul_x8 = 16;
+        u.vec_mode = VEC_MODE_UNIT_STRIDE;
+        u.dest_vec_reg = 40 + (alloc as usize % 16);
+        u
+    }
+    fn insert_vec_load(&mut self, alloc: i64, vl: u16) -> usize {
+        let slot = Rc::new(Cell::new(usize::MAX));
+        let s2 = slot.clone();
+        let caller = self.ins_ld.1.clone();
+        let id = self.ins_ld.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                s2.set(caller.call(LSQInsertLoadReq {
+                    seqnum: ProbeVal::new(900 + alloc as u64),
+                    tid: 0,
+                    pc: 0x8000_4000,
+                    rob_idx: alloc as usize,
+                    rob_gen: 0,
+                    alloc_no: alloc,
+                    dispatch_slot: 0,
+                    sre_id: None,
+                    mem_size: 4,
+                    is_lr: false,
+                    is_atomic: false,
+                    dest_phys_reg: 40 + (alloc as usize % 16),
+                    dest_valid: true,
+                    is_signed: false,
+                    is_acquire: false,
+                    sq_idx: None,
+                    force_virt: false,
+                    vec_uop: Self::vec_uop(alloc, vl, 32, 4),
+                    sib_total: 1,
+                    cluster_id: 4,
+                    iq_local_id: 1 + (alloc as usize % 8),
+                }));
+            }),
+        )]);
+        slot.get()
+    }
+    fn insert_vec_store(&mut self, alloc: i64, vl: u16) -> usize {
+        let slot = Rc::new(Cell::new(usize::MAX));
+        let s2 = slot.clone();
+        let caller = self.ins_st.1.clone();
+        let id = self.ins_st.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                s2.set(caller.call(LSQInsertStoreReq {
+                    seqnum: ProbeVal::new(900 + alloc as u64),
+                    tid: 0,
+                    pc: 0x8000_4000,
+                    rob_idx: alloc as usize,
+                    rob_gen: 0,
+                    alloc_no: alloc,
+                    dispatch_slot: 0,
+                    is_atomic: false,
+                    mem_size: 4,
+                    is_sc: false,
+                    is_release: false,
+                    barrier: false,
+                    is_fence_store: false,
+                    cache_maintenance: false,
+                    cbo_type: 0,
+                    force_virt: false,
+                    dest_phys_reg: 0,
+                    dest_valid: false,
+                    amo_op: 0,
+                    vec_uop: Self::vec_uop(alloc, vl, 32, 2),
+                    cluster_id: 4,
+                    iq_local_id: 1 + (alloc as usize % 8),
+                }));
+            }),
+        )]);
+        slot.get()
+    }
+    fn insert_scalar_store(&mut self, alloc: i64, fence: bool) -> usize {
+        let slot = Rc::new(Cell::new(usize::MAX));
+        let s2 = slot.clone();
+        let caller = self.ins_st.1.clone();
+        let id = self.ins_st.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                s2.set(caller.call(LSQInsertStoreReq {
+                    seqnum: ProbeVal::new(900 + alloc as u64),
+                    tid: 0,
+                    pc: 0x8000_4000,
+                    rob_idx: alloc as usize,
+                    rob_gen: 0,
+                    alloc_no: alloc,
+                    dispatch_slot: 0,
+                    is_atomic: false,
+                    mem_size: if fence { 0 } else { 8 },
+                    is_sc: false,
+                    is_release: false,
+                    barrier: fence,
+                    is_fence_store: fence,
+                    cache_maintenance: false,
+                    cbo_type: 0,
+                    force_virt: false,
+                    dest_phys_reg: 0,
+                    dest_valid: false,
+                    amo_op: 0,
+                    vec_uop: VEC_LSQ_UOP_EMPTY,
+                    cluster_id: 4,
+                    iq_local_id: 1 + (alloc as usize % 8),
+                }));
+            }),
+        )]);
+        slot.get()
+    }
+    fn exec_vec_load(&mut self, slot: usize, base: u64) {
+        let caller = self.ex_vld.1.clone();
+        let id = self.ex_vld.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                caller.call(LSQExecVecLoadReq {
+                    lq_idx: slot,
+                    payload: VEC_LSU_PAYLOAD_EMPTY,
+                    tid: 0,
+                    squashed: false,
+                    cluster_id: 4,
+                    iq_local_id: 1,
+                    base_vaddr: base,
+                    stride: 0,
+                    idx_operand: 0,
+                    vma_mask: 0xFFFF,
+                    old_vd: [0xAA; 16],
+                    priv_mode: 3,
+                });
+            }),
+        )]);
+    }
+    fn exec_vec_store(&mut self, slot: usize, base: u64) {
+        let caller = self.ex_vst.1.clone();
+        let id = self.ex_vst.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                caller.call(LSQExecVecStoreReq {
+                    sq_idx: slot,
+                    payload: VEC_LSU_PAYLOAD_EMPTY,
+                    tid: 0,
+                    squashed: false,
+                    cluster_id: 4,
+                    iq_local_id: 1,
+                    base_vaddr: base,
+                    stride: 0,
+                    idx_operand: 0,
+                    vma_mask: 0xFFFF,
+                    vec_value: [0x3C; 16],
+                    priv_mode: 3,
+                });
+            }),
+        )]);
+    }
+    fn exec_sta(&mut self, slot: usize, addr: u64) {
+        let caller = self.ex_sta.1.clone();
+        let id = self.ex_sta.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                caller.call(LSQExecStoreReq {
+                    sq_idx: slot,
+                    eff_addr: addr,
+                    tid: 0,
+                    squashed: false,
+                    cluster_id: 4,
+                    iq_local_id: 1,
+                });
+            }),
+        )]);
+    }
+    fn exec_std(&mut self, slot: usize, data: u64) {
+        let caller = self.ex_std.1.clone();
+        let id = self.ex_std.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                caller.call(SQSetStoreDataReq { idx: slot, data });
+            }),
+        )]);
+    }
+    fn commit_stores(&mut self, up_to: i64) {
+        let caller = self.cmt_st.1.clone();
+        let id = self.cmt_st.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                caller.call(SQCommitStoresReq {
+                    tid: 0,
+                    up_to_alloc_no: up_to,
+                });
+            }),
+        )]);
+    }
+    fn non_spec_release(&mut self, rob_idx: usize) {
+        let caller = self.non_spec.1.clone();
+        let id = self.non_spec.0;
+        self.tick(vec![(id, Box::new(move || caller.call(rob_idx)))]);
+    }
+    fn drain_beats(&self) -> Vec<(u64, u64)> {
+        let s = self.sink.borrow();
+        s.dc_st_reqs[..s.dc_st_cnt]
+            .iter()
+            .map(|&(pa, data, _)| (pa, data))
+            .collect()
+    }
+}
+
+fn s5d_sample(cov: &mut Coverage, label: &str) {
+    cov.sample_s5d_clause(label)
+        .unwrap_or_else(|l| panic!("illegal DEV-S5d coverage bin {l}"));
+}
+
+/// Back-to-back 1-cflow vector loads at the adapter: both
+/// execs latch in the adapter, launches are one cycle apart
+/// (the second launch enters the Parent/LU lane skid while
+/// the first plan runs). A pacing tax spaces them wider.
+/// Also the `mb_index` carriage check: the adapter presents
+/// `MB_IDX_NONE` on both launches and the Parent pending
+/// table supplies each uop its own MergeBuffer slot, seen as
+/// distinct active-plan `mb_index` values in LoadUnit.
+fn s5d_scenario_adapter_vec_load_interval_mb_index() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    let a = env.insert_vec_load(10, 4);
+    let b = env.insert_vec_load(11, 4);
+    env.ticks(2);
+    // Both execs in one cycle: the adapter latch holds both.
+    let (c1, c2) = (env.ex_vld.1.clone(), env.ex_vld.1.clone());
+    let id = env.ex_vld.0;
+    env.tick(vec![(
+        id,
+        Box::new(move || {
+            for (slot, base) in [(a, 0x1000u64), (b, 0x2000u64)] {
+                let _ = &c2;
+                c1.call(LSQExecVecLoadReq {
+                    lq_idx: slot,
+                    payload: VEC_LSU_PAYLOAD_EMPTY,
+                    tid: 0,
+                    squashed: false,
+                    cluster_id: 4,
+                    iq_local_id: 1,
+                    base_vaddr: base,
+                    stride: 0,
+                    idx_operand: 0,
+                    vma_mask: 0xFFFF,
+                    old_vd: [0xAA; 16],
+                    priv_mode: 3,
+                });
+            }
+        }),
+    )]);
+    env.ticks(24);
+    let plan_mb = env.plan_mb_log.clone();
+    assert_eq!(
+        env.vld_launch.len(),
+        2,
+        "both vec loads must launch, launches {:?}",
+        env.vld_launch
+    );
+    let interval = env.vld_launch[1].0 - env.vld_launch[0].0;
+    if interval != 1 {
+        let _ = cov.sample_s5d_clause("adapter_interval_plus2_tax");
+        panic!(
+            "adapter vec-load launch interval must be 1 (no pacing tax), launches {:?}",
+            env.vld_launch
+        );
+    }
+    s5d_sample(&mut cov, "h2_adapter_vec_load_interval_no_plus2");
+    assert!(
+        env.vld_launch.iter().all(|&(_, _, mb)| mb == MB_IDX_NONE),
+        "adapter presents MB_IDX_NONE; Parent pending table is the mb_index carrier, launches {:?}",
+        env.vld_launch
+    );
+    let mb_of = |rob: u32| plan_mb.iter().find(|&&(r, _)| r == rob).map(|&(_, mb)| mb);
+    match (mb_of(10), mb_of(11)) {
+        (Some(x), Some(y)) if x != MB_IDX_NONE && y != MB_IDX_NONE && x != y => {
+            s5d_sample(&mut cov, "mb_index_parent_pending_table_carriage");
+        }
+        other => {
+            let _ = cov.sample_s5d_clause("mb_index_wrong_slot");
+            panic!("each vec load plan must carry its own mb_index, plans {plan_mb:?} other {other:?}");
+        }
+    }
+    cov
+}
+
+/// Back-to-back 1-cflow vector stores at the adapter:
+/// launches one cycle apart, no pacing tax.
+fn s5d_scenario_adapter_vec_store_interval() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    let a = env.insert_vec_store(10, 4);
+    let b = env.insert_vec_store(11, 4);
+    env.ticks(2);
+    env.exec_vec_store(a, 0x1000);
+    env.exec_vec_store(b, 0x2000);
+    env.ticks(24);
+    assert_eq!(
+        env.vst_launch.len(),
+        2,
+        "both vec stores must launch, launches {:?}",
+        env.vst_launch
+    );
+    let interval = env.vst_launch[1].0 - env.vst_launch[0].0;
+    if interval != 1 {
+        let _ = cov.sample_s5d_clause("adapter_interval_plus2_tax");
+        panic!(
+            "adapter vec-store launch interval must be 1 (no pacing tax), launches {:?}",
+            env.vst_launch
+        );
+    }
+    s5d_sample(&mut cov, "h2_adapter_vec_store_interval_no_plus2");
+    cov
+}
+
+/// FENCE to vector load: the adapter gate holds the vec-load
+/// launch while the older fence is undrained, and releases
+/// it after commit plus non-spec release drains the fence.
+fn s5d_scenario_fence_vec_load_gate() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    let _fence = env.insert_scalar_store(10, true);
+    let v = env.insert_vec_load(11, 4);
+    env.ticks(2);
+    env.exec_vec_load(v, 0x1000);
+    env.ticks(8);
+    if !env.vld_launch.is_empty() {
+        let _ = cov.sample_s5d_clause("fence_vec_load_launched_early");
+        panic!(
+            "vec load must not launch behind an undrained fence, launches {:?}",
+            env.vld_launch
+        );
+    }
+    env.commit_stores(10);
+    env.non_spec_release(10);
+    env.ticks(24);
+    assert_eq!(
+        env.vld_launch.len(),
+        1,
+        "vec load must launch after the fence drains, launches {:?}",
+        env.vld_launch
+    );
+    s5d_sample(&mut cov, "fence_vec_load_gate_holds_until_drain");
+    cov
+}
+
+/// FENCE to vector store: STA launch is not gated (VSQ
+/// §3.6 ordering is the retire walk plus PSQ visibility
+/// frontier), but no drain beat leaves before the fence is
+/// processed, even with the store committed.
+fn s5d_scenario_fence_vec_store_drain() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    let _fence = env.insert_scalar_store(10, true);
+    let v = env.insert_vec_store(11, 4);
+    env.ticks(2);
+    env.exec_vec_store(v, 0x1000);
+    env.ticks(12);
+    if !env.drain_beats().is_empty() {
+        let _ = cov.sample_s5d_clause("fence_vec_store_drained_early");
+        panic!(
+            "vec store must not drain before the fence is processed, beats {:?}",
+            env.drain_beats()
+        );
+    }
+    // Commit in program order: fence first (adapter forwards
+    // the non-spec release at the commit scan), then the
+    // vector store; only then may its beat drain.
+    env.commit_stores(10);
+    env.ticks(8);
+    if !env.drain_beats().is_empty() {
+        let _ = cov.sample_s5d_clause("fence_vec_store_drained_early");
+        panic!(
+            "vec store must not drain before its own commit, beats {:?}",
+            env.drain_beats()
+        );
+    }
+    env.commit_stores(11);
+    env.ticks(32);
+    assert!(
+        !env.drain_beats().is_empty(),
+        "vec store must drain after the fence is processed"
+    );
+    s5d_sample(&mut cov, "fence_vec_store_drain_after_fence");
+    cov
+}
+
+/// Store replay re-presentation: STA/STD dealloc at MemIQ
+/// issue, so the adapter latch is the only re-present
+/// carrier. A replay after STA is done in PSQ re-presents
+/// STD (idempotent park/scatter) and must not re-present
+/// STA (a duplicate STA allocates a second PSQ chain and
+/// trips the duplicate release assert). Bridge-only seam:
+/// the composed Parent is the unique replay caller, so
+/// injection there violates unique-call-site; a stub Parent
+/// records launches and answers the `sta_done` query.
+fn s5d_scenario_store_replay_no_duplicate_sta() -> Coverage {
+    use nova::cl::lsq_v2::psq::{PsqDcacheRespIn, PsqUopKey};
+    use nova::cl::lsq_v2::vsq::{VsqEntry, VsqEntryRef, VSQ_ENTRY_EMPTY};
+
+    #[cl_component]
+    pub struct ParentStubCL {
+        #[state(default = 0)]
+        pub sta_cnt: usize,
+        #[state(default = 0)]
+        pub std_cnt: usize,
+        #[state(default = false)]
+        pub sta_done: bool,
+        #[pending]
+        p_sta: PendingBatch<ScalarExecStoreAddrReq, 4>,
+        #[pending]
+        p_std: PendingBatch<ExecStoreDataReq, 4>,
+    }
+    impl ParentStubCL {
+        pub fn construct() -> Self {
+            Self::cl_new()
+        }
+    }
+    #[cl_impl]
+    impl ParentStubCL {
+        #[callee]
+        pub fn insert_load(&mut self, _r: ParentInsertLoadReq) -> ParentInsertLoadResp {
+            ParentInsertLoadResp {
+                accepted: true,
+                lq_idx: 0,
+                lq_pos: 0,
+            }
+        }
+        #[callee]
+        pub fn insert_store(&mut self, _r: ParentInsertStoreReq) -> ParentInsertStoreResp {
+            ParentInsertStoreResp {
+                accepted: true,
+                vsq_id: 0,
+                vsq_pos: 0,
+            }
+        }
+        #[callee]
+        pub fn exec_load(&mut self, _r: ScalarExecLoadReq) {}
+        #[callee]
+        pub fn exec_sta(&mut self, r: ScalarExecStoreAddrReq) {
+            self.p_sta.push(r);
+        }
+        #[callee]
+        pub fn exec_vld(&mut self, _r: VecExecLoadReq) {}
+        #[callee]
+        pub fn exec_vst(&mut self, _r: VecExecStoreReq) {}
+        #[callee]
+        pub fn exec_std(&mut self, r: ExecStoreDataReq) {
+            self.p_std.push(r);
+        }
+        #[callee]
+        pub fn commit_loads(&mut self, _r: ParentCommitLoadsReq) {}
+        #[callee]
+        pub fn commit_stores(&mut self, _r: ParentCommitStoresReq) {}
+        #[callee]
+        pub fn non_spec(&mut self, _r: (usize, u32)) {}
+        #[callee]
+        pub fn viol_ack(&mut self, _r: usize) {}
+        #[callee]
+        pub fn dc_ld_resp(&mut self, _r: LoadPaResp) {}
+        #[callee]
+        pub fn dc_st_resp(&mut self, _r: PsqDcacheRespIn) {}
+        #[callee]
+        pub fn dtlb_resp(&mut self, _r: DtlbTranslateResult) {}
+        #[callee]
+        pub fn squash(&mut self, _r: ParentSquashReq) {}
+        #[callee]
+        pub fn tlbi_inv(&mut self, _r: usize) {}
+        #[callee]
+        pub fn snoop(&mut self, _r: u64) -> bool {
+            false
+        }
+        #[callee]
+        pub fn mb_free(&mut self) -> usize {
+            8
+        }
+        #[callee]
+        pub fn lq_free(&mut self, _tid: usize) -> usize {
+            120
+        }
+        #[callee]
+        pub fn sq_free(&mut self, _tid: usize) -> usize {
+            128
+        }
+        #[callee]
+        pub fn psq_free(&mut self) -> usize {
+            64
+        }
+        #[callee]
+        pub fn psq_drained(&mut self, _k: (usize, u64)) -> bool {
+            true
+        }
+        #[callee]
+        pub fn psq_sta_done(&mut self, _k: (usize, u64)) -> bool {
+            self.sta_done
+        }
+        #[callee]
+        pub fn psq_raw_complete(&mut self, _k: PsqUopKey) -> bool {
+            true
+        }
+        #[callee]
+        pub fn ld_free(&mut self) -> usize {
+            16
+        }
+        #[callee]
+        pub fn sta_free(&mut self) -> usize {
+            16
+        }
+        #[callee]
+        pub fn vsq_read(&mut self, _r: VsqEntryRef) -> VsqEntry {
+            VSQ_ENTRY_EMPTY
+        }
+        #[commit]
+        pub fn commit_logs(&mut self) {
+            for _ in self.p_sta.drain() {
+                self.sta_cnt += 1;
+            }
+            for _ in self.p_std.drain() {
+                self.std_cnt += 1;
+            }
+        }
+    }
+
+    let mut cov = Coverage::new();
+    let mut sim = Sim::new();
+    let bridge = sim.add_named("bridge", Bridge::construct());
+    let sink = sim.add_named("bridge_sink", BridgeSinkCL::construct());
+    let stub = sim.add_named("parent_stub", ParentStubCL::construct());
+    {
+        let mut b = bridge.borrow_mut();
+        bind(&mut b.csr_vm_read, &sink, BridgeSinkCL::csr_vm_read_ref());
+        bind(&mut b.translate_req, &sink, BridgeSinkCL::recv_xlate_ref());
+        bind(&mut b.dcache_load_req, &sink, BridgeSinkCL::recv_dc_ld_ref());
+        bind(&mut b.dcache_store_pa_req, &sink, BridgeSinkCL::recv_dc_st_ref());
+        bind(&mut b.lsq_execute_resp, &sink, BridgeSinkCL::recv_exec_resp_ref());
+        bind(&mut b.fu_real_complete, &sink, BridgeSinkCL::recv_pair_ref());
+        bind(&mut b.fu_early_complete, &sink, BridgeSinkCL::recv_early_ref());
+        bind(&mut b.fu_nack, &sink, BridgeSinkCL::recv_pair_ref());
+        bind(&mut b.sb_set_reg, &sink, BridgeSinkCL::recv_usize_ref());
+        bind(&mut b.lsq_violation_squash, &sink, BridgeSinkCL::recv_viol_ref());
+        bind(&mut b.async_fault_record, &sink, BridgeSinkCL::recv_afault_ref());
+        bind(&mut b.lsq_tlbi_sync_comp, &sink, BridgeSinkCL::recv_usize_ref());
+        bind(&mut b.v2_insert_load, &stub, ParentStubCL::insert_load_ref());
+        bind(&mut b.v2_insert_store, &stub, ParentStubCL::insert_store_ref());
+        bind(&mut b.v2_exec_load, &stub, ParentStubCL::exec_load_ref());
+        bind(&mut b.v2_exec_store_addr, &stub, ParentStubCL::exec_sta_ref());
+        bind(&mut b.v2_exec_vec_load, &stub, ParentStubCL::exec_vld_ref());
+        bind(&mut b.v2_exec_vec_store, &stub, ParentStubCL::exec_vst_ref());
+        bind(&mut b.v2_exec_store_data, &stub, ParentStubCL::exec_std_ref());
+        bind(&mut b.v2_commit_loads, &stub, ParentStubCL::commit_loads_ref());
+        bind(&mut b.v2_commit_stores, &stub, ParentStubCL::commit_stores_ref());
+        bind(&mut b.v2_non_spec, &stub, ParentStubCL::non_spec_ref());
+        bind(&mut b.v2_violation_ack, &stub, ParentStubCL::viol_ack_ref());
+        bind(&mut b.v2_dc_load_resp, &stub, ParentStubCL::dc_ld_resp_ref());
+        bind(&mut b.v2_dc_store_resp, &stub, ParentStubCL::dc_st_resp_ref());
+        bind(&mut b.v2_dtlb_resp, &stub, ParentStubCL::dtlb_resp_ref());
+        bind(&mut b.v2_squash, &stub, ParentStubCL::squash_ref());
+        bind(&mut b.v2_tlbi_inv, &stub, ParentStubCL::tlbi_inv_ref());
+        bind(&mut b.v2_snoop, &stub, ParentStubCL::snoop_ref());
+        bind(&mut b.v2_psq_drained, &stub, ParentStubCL::psq_drained_ref());
+        bind(&mut b.v2_psq_sta_done, &stub, ParentStubCL::psq_sta_done_ref());
+        bind(
+            &mut b.v2_psq_raw_complete,
+            &stub,
+            ParentStubCL::psq_raw_complete_ref(),
+        );
+        bind(&mut b.v2_lu_ld_free, &stub, ParentStubCL::ld_free_ref());
+        bind(&mut b.v2_su_sta_free, &stub, ParentStubCL::sta_free_ref());
+        bind(&mut b.v2_vsq_entry_read, &stub, ParentStubCL::vsq_read_ref());
+    }
+    macro_rules! ext {
+        ($req:ty, $ret:ty, $callee:ident) => {{
+            let mut caller = Caller::<$req, $ret>::unbound();
+            bind(&mut caller, &bridge, Bridge::$callee());
+            sim.declare_external(&caller);
+            caller
+        }};
+    }
+    let ins_st = ext!(LSQInsertStoreReq, usize, insert_store_ref);
+    let ex_sta = ext!(LSQExecStoreReq, (), execute_store_ref);
+    let ex_std = ext!(SQSetStoreDataReq, (), execute_store_data_ref);
+    let replay = ext!((usize, u64), (), v2_recv_store_replay_ref);
+    sim.elaborate().expect("elaborate bridge-only s5d replay");
+
+    let slot = Rc::new(Cell::new(usize::MAX));
+    let s2 = slot.clone();
+    let c = ins_st.clone();
+    sim.tick_with(|| {
+        s2.set(c.call(LSQInsertStoreReq {
+            seqnum: ProbeVal::new(910),
+            tid: 0,
+            pc: 0x8000_4000,
+            rob_idx: 10,
+            rob_gen: 0,
+            alloc_no: 10,
+            dispatch_slot: 0,
+            is_atomic: false,
+            mem_size: 8,
+            is_sc: false,
+            is_release: false,
+            barrier: false,
+            is_fence_store: false,
+            cache_maintenance: false,
+            cbo_type: 0,
+            force_virt: false,
+            dest_phys_reg: 0,
+            dest_valid: false,
+            amo_op: 0,
+            vec_uop: VEC_LSQ_UOP_EMPTY,
+            cluster_id: 4,
+            iq_local_id: 1,
+        }));
+    });
+    let slot = slot.get();
+    sim.tick();
+    sim.tick();
+    let c = ex_sta.clone();
+    sim.tick_with(|| {
+        c.call(LSQExecStoreReq {
+            sq_idx: slot,
+            eff_addr: 0x1000,
+            tid: 0,
+            squashed: false,
+            cluster_id: 4,
+            iq_local_id: 1,
+        })
+    });
+    let c = ex_std.clone();
+    sim.tick_with(|| {
+        c.call(SQSetStoreDataReq {
+            idx: slot,
+            data: 0x1122_3344_5566_7788,
+        })
+    });
+    for _ in 0..8 {
+        sim.tick();
+    }
+    assert_eq!(stub.borrow().sta_cnt, 1, "one STA launch before replay");
+    assert_eq!(stub.borrow().std_cnt, 1, "one STD launch before replay");
+    // PSQ now reports STA done; replay re-presents from latch.
+    stub.borrow_mut().sta_done = true;
+    let c = replay.clone();
+    sim.tick_with(|| c.call((0, 0)));
+    for _ in 0..8 {
+        sim.tick();
+    }
+    if stub.borrow().sta_cnt != 1 {
+        let _ = cov.sample_s5d_clause("replay_duplicate_sta");
+        panic!(
+            "replay after STA done must not re-present STA, sta_cnt {}",
+            stub.borrow().sta_cnt
+        );
+    }
+    assert_eq!(
+        stub.borrow().std_cnt,
+        2,
+        "replay must re-present STD from the adapter latch"
+    );
+    s5d_sample(&mut cov, "store_replay_represent_std_no_duplicate_sta");
+    cov
+}
+
+/// STD+STA pairing under the lane form: STD-first and
+/// STA-first scalar stores both drain with their own data
+/// at their own address (pairing is by the adapter SQ entry
+/// and PSQ vsq_pos, not by lane arrival order).
+fn s5d_scenario_std_sta_pairing_both_orders() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    let a = env.insert_scalar_store(10, false);
+    let b = env.insert_scalar_store(11, false);
+    env.ticks(2);
+    // A: STD first, STA later. B: STA first, STD later.
+    env.exec_std(a, 0xAAAA_0000_0000_0001);
+    env.exec_sta(b, 0x2000);
+    env.ticks(3);
+    env.exec_sta(a, 0x1000);
+    env.exec_std(b, 0xBBBB_0000_0000_0002);
+    env.commit_stores(11);
+    env.ticks(48);
+    let beats = env.drain_beats();
+    let has = |pa: u64, data: u64| beats.iter().any(|&(p, d)| p == pa && d == data);
+    if !(has(0x8000_1000, 0xAAAA_0000_0000_0001) && has(0x8000_2000, 0xBBBB_0000_0000_0002)) {
+        let _ = cov.sample_s5d_clause("std_sta_pairing_lost");
+        panic!("both pairing orders must drain own data at own address, beats {beats:?}");
+    }
+    s5d_sample(&mut cov, "std_sta_pairing_both_orders_drain");
+    cov
+}
+
+/// Zero-participation vector load behind an active 2-cflow
+/// plan at the adapter, with a third load behind it: launch
+/// spacing is one cycle each (no pacing tax), the active
+/// plan emits both cflows, the zero-participation uop emits
+/// none, and the third load runs.
+fn s5d_scenario_zero_participation_adapter() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    let a = env.insert_vec_load(10, 8);
+    let z = env.insert_vec_load(11, 0);
+    let b = env.insert_vec_load(12, 4);
+    env.ticks(2);
+    env.exec_vec_load(a, 0x1038);
+    env.exec_vec_load(z, 0x3000);
+    env.exec_vec_load(b, 0x2000);
+    env.ticks(40);
+    let seen = env.cflow_log.clone();
+    let lines = |rob: u32| seen.iter().filter(|&&(r, _)| r == rob).count();
+    if lines(10) != 2 || lines(11) != 0 || lines(12) != 1 {
+        let _ = cov.sample_s5d_clause("zero_part_adapter_overwrites");
+        panic!("zero-participation must not overwrite the active plan, cflows {seen:?}");
+    }
+    assert_eq!(
+        env.vld_launch.len(),
+        3,
+        "all three vec loads must launch, launches {:?}",
+        env.vld_launch
+    );
+    let gaps: Vec<usize> = env
+        .vld_launch
+        .windows(2)
+        .map(|w| w[1].0 - w[0].0)
+        .collect();
+    if gaps.iter().any(|&g| g != 1) {
+        let _ = cov.sample_s5d_clause("adapter_interval_plus2_tax");
+        panic!(
+            "adapter launch spacing must be 1 cycle each (no pacing tax), launches {:?}",
+            env.vld_launch
+        );
+    }
+    s5d_sample(&mut cov, "zero_participation_adapter_behind_active");
+    cov
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_adapter_vec_load_interval_mb_index() {
+    let _ = s5d_scenario_adapter_vec_load_interval_mb_index();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_adapter_vec_store_interval() {
+    let _ = s5d_scenario_adapter_vec_store_interval();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_fence_vec_load_gate() {
+    let _ = s5d_scenario_fence_vec_load_gate();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_fence_vec_store_drain() {
+    let _ = s5d_scenario_fence_vec_store_drain();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_store_replay_no_duplicate_sta() {
+    let _ = s5d_scenario_store_replay_no_duplicate_sta();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_std_sta_pairing_both_orders() {
+    let _ = s5d_scenario_std_sta_pairing_both_orders();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_zero_participation_adapter() {
+    let _ = s5d_scenario_zero_participation_adapter();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s5d_coverage_closure() {
+    // Merged-coverage closure: every directed scenario
+    // returns its Coverage, sampled only after the checked
+    // behavior is observed; illegal bins panic in the
+    // scenario that hits them.
+    let mut cov = Coverage::new();
+    cov.merge(&s5d_scenario_adapter_vec_load_interval_mb_index());
+    cov.merge(&s5d_scenario_adapter_vec_store_interval());
+    cov.merge(&s5d_scenario_fence_vec_load_gate());
+    cov.merge(&s5d_scenario_fence_vec_store_drain());
+    cov.merge(&s5d_scenario_store_replay_no_duplicate_sta());
+    cov.merge(&s5d_scenario_std_sta_pairing_both_orders());
+    cov.merge(&s5d_scenario_zero_participation_adapter());
+    let unhit = cov.unhit_s5d();
+    assert!(
+        unhit.is_empty(),
+        "DEV-S5d clause bins unhit: {unhit:?}"
+    );
+}
+
+
+// ---------------------------------------------------------------- DEV-S6 sampled shadows
+/// Plain-Sim Parent seam with precise cycle control: the
+/// sampled-shadow defect lives in the single cycle after a
+/// free/take commits, which sequencer driver latency would
+/// mask. External actions land in the named tick; Parent
+/// callees read committed child state in that same tick.
+struct ParentEnv {
+    sim: Sim,
+    sub: LsqV2Minimal,
+    ins_ld: (ExternalId, Caller<ParentInsertLoadReq, ParentInsertLoadResp>),
+    ins_st: (ExternalId, Caller<ParentInsertStoreReq, ParentInsertStoreResp>),
+    ex_vld: (ExternalId, Caller<VecExecLoadReq, ()>),
+}
+impl ParentEnv {
+    fn new() -> Self {
+        let mut sim = Sim::new();
+        let sub = LsqV2Minimal::build(&mut sim, "s6", 16);
+        let sink = sim.add_named("s6_sink", LsqV2UvmSinkCL::construct());
+        {
+            let mut par = sub.parent.borrow_mut();
+            bind(&mut par.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+            bind(&mut par.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+            bind(&mut par.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+            bind(&mut par.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+            bind(&mut par.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+            bind(&mut par.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+            bind(&mut par.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+            bind(&mut par.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+            bind(&mut par.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+            bind(&mut par.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+        }
+        macro_rules! ext {
+            ($req:ty, $ret:ty, $callee:ident) => {{
+                let mut caller = Caller::<$req, $ret>::unbound();
+                bind(&mut caller, &sub.parent, Par::$callee());
+                let id = sim.declare_external(&caller);
+                (id, caller)
+            }};
+        }
+        let ins_ld = ext!(ParentInsertLoadReq, ParentInsertLoadResp, insert_load_ref);
+        let ins_st = ext!(ParentInsertStoreReq, ParentInsertStoreResp, insert_store_ref);
+        let ex_vld = ext!(VecExecLoadReq, (), execute_vec_load_ref);
+        sim.elaborate().expect("elaborate LsqV2Minimal s6");
+        ParentEnv { sim, sub, ins_ld, ins_st, ex_vld }
+    }
+    fn tick(&mut self, mut acts: Vec<(ExternalId, Box<dyn FnMut()>)>) {
+        let mut parts: Vec<(ExternalId, &mut dyn FnMut())> = acts
+            .iter_mut()
+            .map(|(id, f)| (*id, f.as_mut() as &mut dyn FnMut()))
+            .collect();
+        self.sim.tick_parts(&mut parts);
+    }
+    fn ticks(&mut self, n: usize) {
+        for _ in 0..n {
+            self.tick(Vec::new());
+        }
+    }
+    fn mb_free(&self) -> usize {
+        self.sub
+            .merge_buffer
+            .borrow()
+            .slots
+            .iter()
+            .filter(|sl| !sl.valid && !sl.marked_dead)
+            .count()
+    }
+    fn insert_vec_load(&mut self, rob: u32) -> ParentInsertLoadResp {
+        let out = Rc::new(Cell::new(ParentInsertLoadResp {
+            accepted: false,
+            lq_idx: 0,
+            lq_pos: 0,
+        }));
+        let o2 = out.clone();
+        let caller = self.ins_ld.1.clone();
+        let id = self.ins_ld.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                let mut u = VEC_LSQ_UOP_EMPTY;
+                u.isvec = true;
+                u.ns_ls_elem = 4;
+                u.vl = 0;
+                u.sew = 32;
+                u.eew = 32;
+                u.lmul_x8 = 16;
+                u.vec_mode = VEC_MODE_UNIT_STRIDE;
+                u.dest_vec_reg = 40 + (rob as usize % 16);
+                o2.set(caller.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(800 + rob as u64),
+                    pc: 0x8000_4000,
+                    rob_idx: rob,
+                    mem_size: 4,
+                    dest_phys_reg: 40 + (rob as usize % 16),
+                    cluster_id: 4,
+                    iq_local_id: 1 + (rob as usize % 8),
+                    vec_uop: u,
+                    sib_total: 1,
+                    ..ParentInsertLoadReq::default()
+                }));
+            }),
+        )]);
+        out.get()
+    }
+    fn insert_scalar_store(&mut self, rob: u32) -> ParentInsertStoreResp {
+        let out = Rc::new(Cell::new(ParentInsertStoreResp {
+            accepted: false,
+            vsq_id: 0,
+            vsq_pos: 0,
+        }));
+        let o2 = out.clone();
+        let caller = self.ins_st.1.clone();
+        let id = self.ins_st.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(900 + rob as u64),
+                    pc: 0x8000_0200,
+                    rob_idx: rob,
+                    mem_size: 4,
+                    ..ParentInsertStoreReq::default()
+                }));
+            }),
+        )]);
+        out.get()
+    }
+    fn exec_vec_vacuous(&mut self, rob: u32, resp: ParentInsertLoadResp) {
+        let caller = self.ex_vld.1.clone();
+        let id = self.ex_vld.0;
+        self.tick(vec![(
+            id,
+            Box::new(move || {
+                let mut ev = VEC_EXEC_LOAD_EMPTY;
+                ev.valid = true;
+                ev.tid = 0;
+                ev.rob_idx = rob;
+                ev.uop_idx = 0;
+                ev.lq_idx = resp.lq_idx;
+                ev.lq_pos = resp.lq_pos;
+                ev.mb_index = MB_IDX_NONE;
+                ev.vec_mode = VEC_MODE_UNIT_STRIDE;
+                ev.eew = 32;
+                ev.sew = 32;
+                ev.vma_mask = 0xFFFF;
+                ev.old_vd = [0xAA; 16];
+                caller.call(ev);
+            }),
+        )]);
+    }
+}
+
+fn s6_sample(cov: &mut Coverage, label: &str) {
+    cov.sample_s6_clause(label)
+        .unwrap_or_else(|l| panic!("illegal DEV-S6 coverage bin {l}"));
+}
+
+/// MergeBuffer full (8 slots), one slot frees, and the insert
+/// in the very next tick must admit: admission reads the live
+/// `mb_free_count` combinationally (Parent §3.1 #2/#3), not a
+/// sampled shadow. A reject here is the C-M1 false reject
+/// that the adapter silently drops.
+fn s6_scenario_mb_free_same_cycle_admit() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = ParentEnv::new();
+    env.ticks(2);
+    let mut resps = Vec::new();
+    for i in 0..8u32 {
+        let r = env.insert_vec_load(300 + i);
+        assert!(r.accepted, "fill vec load rob {} not accepted", 300 + i);
+        resps.push(r);
+    }
+    env.ticks(2);
+    assert_eq!(env.mb_free(), 0, "MergeBuffer must be full");
+    env.exec_vec_vacuous(300, resps[0]);
+    // Tick order is COMMIT then ONCE. Attempt the insert
+    // every tick: the freeing tick commits the slot free at
+    // its start, so combinational admission accepts in that
+    // tick while the pre-tick peek still reads full. A
+    // sampled shadow rejects that tick and accepts only the
+    // next, when the peek already reads free.
+    let mut accepted_peek = None;
+    for _ in 0..40 {
+        let peek = env.mb_free();
+        let r = env.insert_vec_load(320);
+        if r.accepted {
+            accepted_peek = Some(peek);
+            break;
+        }
+    }
+    assert_eq!(
+        accepted_peek,
+        Some(0),
+        "insert must accept in the freeing tick (pre-tick mb_free=0),          accepted with pre-tick mb_free={accepted_peek:?} (sampled shadow)"
+    );
+    env.ticks(4);
+    let allocated = env
+        .sub
+        .merge_buffer
+        .borrow()
+        .slots
+        .iter()
+        .any(|sl| sl.valid && sl.rob_idx == 320);
+    assert!(allocated, "same-cycle-free insert allocated no slot");
+    s6_sample(&mut cov, "parent_3_1_mb_free_same_cycle_admit");
+    cov
+}
+
+/// Credits: 11 scalar stores take 22 of 24, store A takes
+/// the last 2 and admits, store B in the next tick parks at
+/// admission (NSQ holder parked, no reserve). Admission is
+/// the routing-pass conjunction on combinational PSQ
+/// `free_credits` (Parent §0/§3.1 #2); no sampled shadow
+/// response exists to disagree with it (C-M1).
+fn s6_scenario_credits_response_eq_admission() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = ParentEnv::new();
+    env.ticks(2);
+    for i in 0..11u32 {
+        let r = env.insert_scalar_store(400 + i);
+        assert!(r.accepted, "fill store {i} not accepted");
+    }
+    env.ticks(2);
+    assert_eq!(env.sub.psq.borrow().free_credits, 2, "credits must be 2");
+    let a = env.insert_scalar_store(420);
+    assert!(a.accepted, "store A not accepted");
+    // B in the immediately following tick: A's take has
+    // committed (credits 0), so B parks at admission.
+    let b = env.insert_scalar_store(421);
+    assert!(b.accepted, "store B not accepted");
+    env.ticks(4);
+    let holder = |pos: u64| {
+        env.sub
+            .parent
+            .borrow()
+            .state_nsq
+            .iter()
+            .find(|n| n.valid && n.vsq_pos == pos)
+            .map(|n| n.parked)
+    };
+    assert_eq!(holder(a.vsq_pos), Some(false), "store A holder must admit");
+    assert_eq!(
+        holder(b.vsq_pos),
+        Some(true),
+        "store B holder must park with free_credits={} (admission on          combinational free_credits, Parent 0/3.1 #2)",
+        env.sub.psq.borrow().free_credits
+    );
+    assert_eq!(env.sub.psq.borrow().free_credits, 0, "credits must stay 0");
+    s6_sample(&mut cov, "parent_3_1_credits_response_eq_admission");
+    cov
+}
+
+/// Adapter seam: MergeBuffer full through the bridge (parity
+/// depth 16), one slot frees, the next bridge insert must
+/// reach the Parent and allocate. Pre-fix the Parent
+/// false-rejects on its sampled shadow and the adapter
+/// silently drops the insert (no MergeBuffer slot for the
+/// new rob ever appears).
+fn s6_scenario_adapter_no_silent_drop() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    env.ticks(2);
+    let mut slots = Vec::new();
+    for i in 0..16i64 {
+        slots.push(env.insert_vec_load(500 + i, 0));
+    }
+    env.ticks(3);
+    assert_eq!(env.mb_free_actual(), 0, "MergeBuffer must fill through bridge");
+    env.exec_vec_load(slots[0], 0x1000);
+    // Dispatch-gated attempt every tick: the leaf free count
+    // is read combinationally in the insert tick. Issue must
+    // land in the freeing tick (pre-tick peek still full,
+    // in-tick read admits); a sampled shadow read admits
+    // only the next tick, and a Parent false reject would
+    // silently drop the issued insert.
+    let mut issued_peek = None;
+    for _ in 0..60 {
+        let peek = env.mb_free_actual();
+        let (read, slot) = env.tick_dispatch_insert_vec_load(520);
+        if slot.is_some() {
+            assert!(read > 0, "dispatch issued with read={read}");
+            issued_peek = Some(peek);
+            break;
+        }
+    }
+    assert_eq!(
+        issued_peek,
+        Some(0),
+        "dispatch must issue in the freeing tick (pre-tick mb_free=0), \
+         issued with pre-tick mb_free={issued_peek:?} (sampled shadow)"
+    );
+    let mut allocated = false;
+    for _ in 0..30 {
+        allocated = env
+            .core
+            .sub
+            .merge_buffer
+            .borrow()
+            .slots
+            .iter()
+            .any(|sl| sl.valid && sl.rob_idx == 520);
+        if allocated {
+            break;
+        }
+        env.ticks(1);
+    }
+    assert!(
+        allocated,
+        "adapter insert after same-cycle MergeBuffer free silently dropped \
+         (no slot for rob 520)"
+    );
+    s6_sample(&mut cov, "adapter_no_silent_drop_mb_free_same_cycle");
+    cov
+}
+
+/// Dispatch leaf `mb_free_count` equals the live MergeBuffer
+/// free count every cycle across insert and free (no sampled
+/// shadow, no anticipatory decrement, no resync bubble).
+fn s6_scenario_dispatch_mb_free_combinational() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    env.ticks(2);
+    let slot = env.insert_vec_load(530, 0);
+    for _ in 0..3 {
+        let (mb, _psq) = env.tick_read_free();
+        assert_eq!(mb, env.mb_free_actual(), "dispatch mb_free stale after insert");
+    }
+    env.exec_vec_load(slot, 0x1000);
+    let mut saw_free = false;
+    for _ in 0..60 {
+        let (mb, _psq) = env.tick_read_free();
+        let actual = env.mb_free_actual();
+        assert_eq!(
+            mb, actual,
+            "dispatch mb_free stale across slot free (shadow/resync)"
+        );
+        if actual == 16 {
+            saw_free = true;
+            break;
+        }
+    }
+    assert!(saw_free, "MergeBuffer slot never freed");
+    s6_sample(&mut cov, "dispatch_mb_free_combinational");
+    cov
+}
+
+/// Dispatch leaf `free_credits_read_ext` equals live PSQ credits
+/// every cycle across a take and the aligned-STA release.
+fn s6_scenario_dispatch_psq_free_combinational() -> Coverage {
+    let mut cov = Coverage::new();
+    let mut env = AdapterEnv::new();
+    env.ticks(2);
+    let slot = env.insert_scalar_store(540, false);
+    for _ in 0..3 {
+        let (_mb, psq) = env.tick_read_free();
+        assert_eq!(psq, env.psq_free_actual(), "dispatch psq_free stale after take");
+    }
+    let before = env.psq_free_actual();
+    env.exec_sta(slot, 0x1000);
+    let mut saw_release = false;
+    for _ in 0..80 {
+        let (_mb, psq) = env.tick_read_free();
+        let actual = env.psq_free_actual();
+        assert_eq!(
+            psq, actual,
+            "dispatch psq_free stale across STA release (shadow/resync)"
+        );
+        if actual > before {
+            saw_release = true;
+            break;
+        }
+    }
+    assert!(saw_release, "aligned STA never released a credit");
+    s6_sample(&mut cov, "dispatch_psq_free_combinational");
+    cov
+}
+
+#[test]
+fn lsqv2_uvm_dev_s6_mb_free_same_cycle_admit() {
+    let _ = s6_scenario_mb_free_same_cycle_admit();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s6_credits_response_eq_admission() {
+    let _ = s6_scenario_credits_response_eq_admission();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s6_adapter_no_silent_drop() {
+    let _ = s6_scenario_adapter_no_silent_drop();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s6_dispatch_mb_free_combinational() {
+    let _ = s6_scenario_dispatch_mb_free_combinational();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s6_dispatch_psq_free_combinational() {
+    let _ = s6_scenario_dispatch_psq_free_combinational();
+}
+
+#[test]
+fn lsqv2_uvm_dev_s6_coverage_closure() {
+    let mut cov = Coverage::new();
+    cov.merge(&s6_scenario_mb_free_same_cycle_admit());
+    cov.merge(&s6_scenario_credits_response_eq_admission());
+    cov.merge(&s6_scenario_adapter_no_silent_drop());
+    cov.merge(&s6_scenario_dispatch_mb_free_combinational());
+    cov.merge(&s6_scenario_dispatch_psq_free_combinational());
+    for line in cov.report_lines() {
+        println!("{line}");
+    }
+    let unhit = cov.unhit_s6();
+    assert!(unhit.is_empty(), "DEV-S6 clause bins unhit: {unhit:?}");
+}

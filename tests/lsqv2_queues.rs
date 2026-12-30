@@ -1,6 +1,7 @@
 //! Slice 3 unit tests for LSQv2 violation & replay queues:
-//! - `LoadQueueRarCL`: born-released fold (N-1 and N), NC/device exemption, inter- vs
-//!   intra-instruction (`include_anchor`) flushAfter, NT=2 thread isolation, deq_not_block
+//! - `LoadQueueRarCL`: born-released fold (N-1 and N), NC/device exemption, exclusive
+//!   `flushAfter` boundary (per-uop: a younger sibling uop is strictly younger by
+//!   `rob_idx`, RAR §3.4 / Block I14), NT=2 thread isolation, deq_not_block
 //!   & liveness-gate frees, squash mark, revoke.
 //! - `LoadQueueRawCL`: P0->P1->P2->P3 3-cycle pipeline, same-pass P0 bypass, intra-uop
 //!   `vsq_ref` guard, oldest-wins merge, squash in-pipe annulment vs non-annulling revoke,
@@ -168,7 +169,7 @@ impl LrqSinkCL {
 // ============================================================================
 
 #[test]
-fn rar_born_released_nc_exempt_inter_and_intra_instruction_flush_after() {
+fn rar_born_released_nc_exempt_exclusive_flush_after_per_uop() {
     let mut sim = Sim::new();
     let rar = sim.add_named("rar", LoadQueueRarCL::<24, 2>::construct(7, 7, true));
 
@@ -252,8 +253,11 @@ fn rar_born_released_nc_exempt_inter_and_intra_instruction_flush_after() {
 
     // Cycle 2: Verify allocations landed; also release pa_b (must NOT mark NC entry!).
     // Query with:
-    // - slot 0: tid 0, lq_idx=2, rob=8, pa_a -> inter-instruction RAR violation (include_anchor=false)!
-    // - slot 1: tid 0, lq_idx=4, rob=10, pa_a -> intra-instruction RAR violation (same rob=10, include_anchor=true)!
+    // - slot 0: tid 0, lq_idx=2, rob=8, pa_a -> RAR violation, exclusive flushAfter!
+    // - slot 1: tid 0, lq_idx=4, rob=9, pa_a -> RAR violation; the younger released
+    //   entry (rob=10) is this anchor's younger sibling uop (rob = anchor + 1,
+    //   per-uop ROB), so it lies strictly inside the squashed range and the
+    //   boundary stays exclusive (RAR §3.4: no anchor qualifier exists)!
     // - slot 2: tid 0, lq_idx=2, rob=8, pa_b -> NC entry excluded, NO violation!
     let mut nc_alloc_id = RAR_ALLOC_NONE;
     let mut q2 = [RAR_QUERY_ITEM_EMPTY; LOAD_PORTS];
@@ -273,7 +277,7 @@ fn rar_born_released_nc_exempt_inter_and_intra_instruction_flush_after() {
         tid: 0,
         slot: 1,
         lq_idx: 4,
-        rob_idx: 10,
+        rob_idx: 9,
         uop_idx: 0,
         paddr: pa_a,
         is_nc_or_device: false,
@@ -310,12 +314,12 @@ fn rar_born_released_nc_exempt_inter_and_intra_instruction_flush_after() {
 
     // Cycle 3: Check query responses from Cycle 2!
     let mut r_inter = RarResp::default();
-    let mut r_intra = RarResp::default();
+    let mut r_sibling = RarResp::default();
     let mut r_nc = RarResp::default();
     sim.tick_parts(&mut [
         (id_resp, &mut || {
             r_inter = resp.call(0);
-            r_intra = resp.call(1);
+            r_sibling = resp.call(1);
             r_nc = resp.call(2);
         }),
         // Revoke the NC entry, squash tid 0 from rob=10 inclusive, advance tid 1 ld_wb_ptr to 6.
@@ -342,8 +346,10 @@ fn rar_born_released_nc_exempt_inter_and_intra_instruction_flush_after() {
         }),
     ]);
 
-    assert!(r_inter.valid && r_inter.violation && !r_inter.include_anchor);
-    assert!(r_intra.valid && r_intra.violation && r_intra.include_anchor);
+    // The response carries the violation bit only; the exclusive
+    // boundary is the single arm, set by kind at the Parent.
+    assert!(r_inter.valid && r_inter.violation);
+    assert!(r_sibling.valid && r_sibling.violation);
     assert!(r_nc.valid && !r_nc.violation);
 
     // Tick once to commit frees and verify tid 1's entry freed via deq_not_block.

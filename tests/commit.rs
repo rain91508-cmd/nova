@@ -404,7 +404,7 @@ fn test_commit_precise_trap_and_iew_squash_arbitration_and_fst() {
         rob_idx: 0,
         rob_gen: 0,
         sre_id: 0,
-        include_anchor: true,
+        boundary_prev: true,
     };
     ireq.ic_squash_branch[0] = IEWCommitBranchSquash {
         valid: true,
@@ -515,4 +515,102 @@ fn test_commit_interrupt_taken_when_rob_empty() {
     // Vectored SSIP (cause=1) redirects to base + 4*1 = 0x8000_0404.
     assert_eq!(h.cmt.borrow().state_pc[0], 0x8000_0404);
     assert_eq!(h.csr.borrow().csr[0].mcause, (1u64 << 63) | 1);
+}
+
+/// DEV-S3 paired LSQ squash boundary (Block I14, RAR §3.4, Parent
+/// §3.5): the surviving squash-boundary bit is `boundary_prev`,
+/// set by kind at the Parent. Exclusive form (`boundary_prev =
+/// false`, RAR `flushAfter`): the anchor uop survives and can
+/// retire, only strictly younger uops squash, and `next_pc` is
+/// the anchor's successor PC. Inclusive form (`boundary_prev =
+/// true`, RAW nuke / breaker): the anchor itself squashes and
+/// `next_pc` re-executes the anchor. No Commit interface
+/// semantics change: the derivation is the standing one under
+/// the renamed bit.
+#[test]
+fn test_commit_lsq_squash_boundary_prev_exclusive_vs_inclusive() {
+    // (boundary_prev, next_pc, expected squash_seqnum, anchor retires)
+    for (boundary_prev, next_pc, expect_sq_seq, anchor_retires) in [
+        (false, 0x2008u64, 2u64, true),
+        (true, 0x2004u64, 1u64, false),
+    ] {
+        let mut h = Harness::new(1, Some(7));
+        let rins = h.rob_ins.clone();
+        let rwb = h.rob_wb.clone();
+        let iew = h.iew_in.clone();
+
+        // Three uops: seq 1 @0x2000, anchor seq 2 @0x2004, seq 3 @0x2008.
+        let mut req = RenameROBInsertReq::<4>::default();
+        req.tid = 0;
+        for i in 0..3 {
+            req.valid[i] = true;
+            req.inst[i] = mk_rob_inst(
+                (i + 1) as u64,
+                0x2000 + 4 * i as u64,
+                i + 1,
+                32 + i,
+            );
+            req.allocated_new[i][0] = true;
+        }
+        h.sim.tick_with(|| {
+            let _ = rins.call(req);
+        });
+
+        let mut ireq = IEWToCommitReq::<1>::default();
+        ireq.ic_squash_lsq[0] = IEWCommitLsqSquash {
+            valid: true,
+            seqnum: ProbeVal::new(2),
+            tid: 0,
+            next_pc,
+            rob_idx: 1,
+            rob_gen: 0,
+            sre_id: 0,
+            boundary_prev,
+        };
+        h.sim.tick_with(|| iew.call(ireq));
+        h.sim.tick();
+        assert_eq!(h.side.borrow().viol_acks, 1);
+        assert_eq!(
+            h.cmt.borrow().state_pc[0], next_pc,
+            "boundary_prev={boundary_prev}: redirect pc must be the carried next_pc"
+        );
+        // The enacted squash output carries the boundary form:
+        // exclusive keeps the anchor (squash_seqnum = anchor seq),
+        // inclusive moves the boundary to the predecessor.
+        let out = h.out.borrow();
+        let enacted = (0..out.len)
+            .map(|i| out.items[i % 8])
+            .find(|o| o.fetch_squash[0])
+            .expect("enacted LSQ squash output");
+        assert_eq!(enacted.squash_boundary_prev[0], boundary_prev);
+        assert_eq!(enacted.squash_seqnum[0].probe_value(), expect_sq_seq);
+        assert_eq!(enacted.squash_instr_rob_idx[0], 1);
+        drop(out);
+
+        // Drain ROBSquashing -> Running.
+        h.sim.tick();
+        h.sim.tick();
+        assert_eq!(h.cmt.borrow().state_commit_status[0], COMMIT_STATUS_RUNNING);
+
+        // Complete the survivors in order and retire them: seq 1
+        // always survives; the anchor (rob 1) retires only in the
+        // exclusive form. In the inclusive form it was squashed,
+        // so only seq 1 can commit.
+        h.sim.tick_with(|| {
+            rwb.call(mk_wb(0, FAULT_NONE));
+        });
+        if anchor_retires {
+            h.sim.tick_with(|| {
+                rwb.call(mk_wb(1, FAULT_NONE));
+            });
+        }
+        for _ in 0..4 {
+            h.sim.tick();
+        }
+        let expect_committed = if anchor_retires { 2 } else { 1 };
+        assert_eq!(
+            h.cmt.borrow().state_committed_inst_count[0], expect_committed,
+            "boundary_prev={boundary_prev}: anchor survives iff exclusive"
+        );
+    }
 }

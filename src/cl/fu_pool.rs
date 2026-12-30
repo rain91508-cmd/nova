@@ -1622,7 +1622,7 @@ pub mod pure {
 
 #[cl_component]
 pub struct FUPoolCL<
-    const MAX_FUS: usize = NUM_FUS_INT,
+    const MAX_FUS: usize = NUM_FUS_MEM,
     const MAX_LAT: usize = MAX_OP_LATENCY,
 > {
     // 5-cluster shift-register pipelines, completion registers, in-flight counts, RR cursors.
@@ -1634,6 +1634,12 @@ pub struct FUPoolCL<
     pub state_in_flight: [[usize; MAX_FUS]; NUM_CLUSTERS],
     #[state(default = [0; NUM_CLUSTERS])]
     pub state_rr_ptr: [usize; NUM_CLUSTERS],
+    // DEV-S5c mem lane skid (H2): one held slot per mem AGU lane
+    // behind `state_complete[CLUSTER_MEM]`, so a downstream
+    // not-ready holds the complete slot without the next lane
+    // operand overwriting it. Lane ready is skid-empty.
+    #[state(default = [FU_PIPELINE_SLOT_EMPTY; MAX_FUS])]
+    pub state_mem_skid: [FUPipelineSlot; MAX_FUS],
 
     // Registered Q12 fast-path fu_real_complete queue.
     #[state(default = [(0, 0); MAX_FAST_PATH_COMPLETES])]
@@ -1644,10 +1650,16 @@ pub struct FUPoolCL<
     // Layer-1 pending inputs (family 0..NUM_CLUSTERS).
     #[pending]
     pending_compute: [PendingBatch<(usize, FUPipelineSlot), MAX_FUS>; NUM_CLUSTERS],
+    // DEV-S5c mem lane intake batch (separate slot from the
+    // per-cluster intake so ordering is unambiguous).
+    #[pending]
+    pending_mem_lane: [PendingBatch<(usize, FUPipelineSlot), 1>; 8],
     #[pending(vis = bypass)]
     pending_squash: Pending<FUPoolSquashReq>,
     #[pending]
     pending_fast_path: [PendingBatch<(usize, usize), MAX_FUS>; NUM_CLUSTERS],
+    #[pending]
+    pending_mem_fast_path: [PendingBatch<(usize, usize), 1>; 8],
 
     // Fired flags from up_fire_completions -> #[commit].
     #[pending]
@@ -1742,7 +1754,9 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
         cfgs[CLUSTER_VECTOR].latencies[2] = 4.min(MAX_LAT);
         cfgs[CLUSTER_VECTOR].op_masks[2] = vec_mask;
 
-        // Mem cluster: 5 AddressCalcFU (lat 1).
+        // Mem cluster: NUM_FUS_MEM AddressCalcFU (lat 1): 3 scalar
+        // load + 2 scalar STA + 1 vector load + 1 vector store
+        // (DEV-S5b lane matching; STD bypasses FUPool).
         let mem_mask = pure::op_bit(FUOpClass::MemRead)
             | pure::op_bit(FUOpClass::MemWrite)
             | pure::op_bit(FUOpClass::FloatMemRead)
@@ -1848,6 +1862,43 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
         }
     }
 
+    /// DEV-S5c mem lane ready: skid empty and no lane operand
+    /// already presented this cycle.
+    fn mem_lane_ready(&self, lane: usize) -> bool {
+        if lane >= NUM_FUS_MEM || lane >= MAX_FUS {
+            return false;
+        }
+        if self.state_mem_skid[lane].bundle.valid {
+            return false;
+        }
+        let pend = self.pending_mem_lane[lane].as_slice();
+        let mut i = 0;
+        while i < pend.len() {
+            if pend[i].0 == lane {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// DEV-S5c per-lane mem operand intake (valid/ready): the
+    /// lane is the MemIQ operand-read port lane, 1:1 with the
+    /// mem AGU slot. Not ready while the lane skid is occupied;
+    /// the operand-read lane slot holds the valid meanwhile.
+    #[callee(family, rdy = self.mem_lane_ready(lane))]
+    pub fn fu_operand_lane(&mut self, lane: usize, req: FUOperandReq) {
+        if !req.valid || lane >= NUM_FUS_MEM {
+            return;
+        }
+        let slot = pure::compute_slot(&req, self.misa_default);
+        self.pending_mem_lane[lane].push((lane, slot));
+        if req.squashed && !pure::is_store_dealloc_at_issue(req.uop_type) {
+            self.pending_mem_fast_path[lane]
+                .push((req.wbinfo.cluster_id, req.wbinfo.iq_local_id));
+        }
+    }
+
     /// Per-cluster freeFU (no-op in fully-pipelined shift-register model).
     #[callee(family)]
     pub fn free_fu(&mut self, _cluster: usize, _fu_idx: usize) {}
@@ -1927,6 +1978,51 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                     if newly_squashed_complete[c][fu] {
                         slot.bundle.squashed = true;
                     }
+                    // DEV-S5c valid/ready: a mem lane slot routed
+                    // to the LSQ fires only when the adapter lane
+                    // callee is ready; otherwise the valid is held
+                    // in `state_complete` (skid behind it) and
+                    // retries next cycle. Squashed slots always
+                    // fire their kill/dealloc path, releasing the
+                    // lane. Other clusters are unchanged.
+                    let mut can_fire = true;
+                    if c == CLUSTER_MEM && !slot.bundle.squashed && !slot.bundle.fault_detect {
+                        can_fire = match slot.uop_type {
+                            MemUopType::Lda => {
+                                if slot.bundle.lq_idx.is_none() {
+                                    true
+                                } else if slot.vec_is_lsu {
+                                    self.fu_complete_lsq_vec_load.rdy()
+                                } else {
+                                    self.fu_complete_lsq_load.rdy()
+                                }
+                            }
+                            MemUopType::Sta => {
+                                if slot.bundle.sq_idx.is_none() {
+                                    true
+                                } else if slot.vec_is_lsu {
+                                    self.fu_complete_lsq_vec_store.rdy()
+                                } else {
+                                    self.fu_complete_lsq_store.rdy()
+                                }
+                            }
+                            MemUopType::Amo => {
+                                (slot.bundle.lq_idx.is_none()
+                                    || self.fu_complete_lsq_load.rdy())
+                                    && (slot.bundle.sq_idx.is_none()
+                                        || self.fu_complete_lsq_store.rdy())
+                            }
+                            MemUopType::Sc => {
+                                slot.bundle.sq_idx.is_none()
+                                    || self.fu_complete_lsq_store.rdy()
+                            }
+                            _ => true,
+                        };
+                    }
+                    if !can_fire {
+                        fu += 1;
+                        continue;
+                    }
                     fired[c][fu] = true;
                     let b = slot.bundle;
                     let newly_sq_dealloc = newly_squashed_complete[c][fu]
@@ -1996,7 +2092,11 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                                 }
                             }
                             MemUopType::Sta => {
-                                if b.fault_detect {
+                                if b.squashed {
+                                    // DEV-S5c: squash kills the held
+                                    // STA valid; no LSQ handoff
+                                    // (dealloc-at-issue already done).
+                                } else if b.fault_detect {
                                     self.fu_complete.call(b);
                                 } else if let Some(sq_idx) = b.sq_idx {
                                     if slot.vec_is_lsu && !b.squashed {
@@ -2144,6 +2244,16 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
             }
             fpc += 1;
         }
+        let mut fpl = 0;
+        while fpl < 8 {
+            for pair in self.pending_mem_fast_path[fpl].drain() {
+                if next_fp_cnt < MAX_FAST_PATH_COMPLETES {
+                    next_fp[next_fp_cnt] = pair;
+                    next_fp_cnt = next_fp_cnt.wrapping_add(1);
+                }
+            }
+            fpl += 1;
+        }
 
         // 2. Apply pending_squash to pipeline stages before shifting.
         let sq_opt = self.pending_squash.try_consume();
@@ -2179,6 +2289,31 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
                     fu += 1;
                 }
                 c += 1;
+            }
+            // DEV-S5c: squash marks held mem lane skid valids too;
+            // they fire their kill/dealloc path from the complete
+            // slot after the skid move below.
+            let mut fu = 0;
+            while fu < NUM_FUS_MEM && fu < MAX_FUS {
+                let b = self.state_mem_skid[fu].bundle;
+                if b.valid && !b.squashed && b.tid == sq.tid {
+                    let an = b.alloc_no as i64;
+                    let beyond_max = match sq.max_sn_pos {
+                        Some(m) if m >= 0 => an > m,
+                        _ => false,
+                    };
+                    if an > sq.boundary_pos && !beyond_max {
+                        self.state_mem_skid[fu].bundle.squashed = true;
+                        if !pure::is_store_dealloc_at_issue(self.state_mem_skid[fu].uop_type)
+                            && next_fp_cnt < MAX_FAST_PATH_COMPLETES
+                        {
+                            next_fp[next_fp_cnt] =
+                                (b.wbinfo.cluster_id, b.wbinfo.iq_local_id);
+                            next_fp_cnt = next_fp_cnt.wrapping_add(1);
+                        }
+                    }
+                }
+                fu += 1;
             }
         }
 
@@ -2228,6 +2363,35 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
             }
             c0 += 1;
         }
+        // DEV-S5c mem lane intake drain (same squash marking).
+        let mut ml = 0;
+        while ml < 8 {
+        for (fu_idx, mut slot) in self.pending_mem_lane[ml].drain() {
+            if let Some(sq) = sq_opt {
+                if slot.bundle.valid && !slot.bundle.squashed && slot.bundle.tid == sq.tid {
+                    let an = slot.bundle.alloc_no as i64;
+                    let beyond_max = match sq.max_sn_pos {
+                        Some(m) if m >= 0 => an > m,
+                        _ => false,
+                    };
+                    if an > sq.boundary_pos && !beyond_max {
+                        slot.bundle.squashed = true;
+                        if !pure::is_store_dealloc_at_issue(slot.uop_type)
+                            && next_fp_cnt < MAX_FAST_PATH_COMPLETES
+                        {
+                            next_fp[next_fp_cnt] =
+                                (slot.bundle.wbinfo.cluster_id, slot.bundle.wbinfo.iq_local_id);
+                            next_fp_cnt = next_fp_cnt.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            if fu_idx < MAX_FUS {
+                incoming[CLUSTER_MEM][fu_idx] = slot;
+            }
+        }
+        ml += 1;
+        }
 
         // 5. Shift pipelines & advance RR pointers per cluster.
         let mut c = 0;
@@ -2237,7 +2401,25 @@ impl<const MAX_FUS: usize, const MAX_LAT: usize> FUPoolCL<MAX_FUS, MAX_LAT> {
             while fu < cfg.num_fus {
                 let op_lat = cfg.latencies[fu];
                 if op_lat <= 1 {
-                    if incoming[c][fu].bundle.valid {
+                    if c == CLUSTER_MEM {
+                        // DEV-S5c lane skid move: complete slot
+                        // free (fired above or empty) takes the
+                        // skid valid first, incoming refills the
+                        // skid; complete held (downstream not
+                        // ready) parks incoming in the skid. Lane
+                        // ready guaranteed the skid was empty when
+                        // incoming was presented.
+                        if !self.state_complete[c][fu].bundle.valid {
+                            if self.state_mem_skid[fu].bundle.valid {
+                                self.state_complete[c][fu] = self.state_mem_skid[fu];
+                                self.state_mem_skid[fu] = incoming[c][fu];
+                            } else if incoming[c][fu].bundle.valid {
+                                self.state_complete[c][fu] = incoming[c][fu];
+                            }
+                        } else if incoming[c][fu].bundle.valid {
+                            self.state_mem_skid[fu] = incoming[c][fu];
+                        }
+                    } else if incoming[c][fu].bundle.valid {
                         self.state_complete[c][fu] = incoming[c][fu];
                     }
                 } else {

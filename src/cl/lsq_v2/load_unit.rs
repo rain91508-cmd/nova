@@ -282,7 +282,6 @@ pub struct LoadLaneS3Out {
 
     // Orthogonal RAR violation fire (row 4)
     pub rar_violation: bool,
-    pub rar_include_anchor: bool,
 
     // Side hooks (LR / AMO / async fault)
     pub fire_set_reservation: bool,
@@ -352,7 +351,6 @@ pub const LOAD_LANE_S3_OUT_EMPTY: LoadLaneS3Out = LoadLaneS3Out {
     resolved_addr: LRQ_RESOLVED_ADDR_EMPTY,
     memory_type: MEM_TYPE_CACHEABLE,
     rar_violation: false,
-    rar_include_anchor: false,
     fire_set_reservation: false,
     rsv_paddr: 0,
     rsv_size: 0,
@@ -899,6 +897,12 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pub vec_plan: CoalescePlan,
     #[state(default = 0)]
     pub vec_cursor: usize,
+    // DEV-S5c lane skid (H2): one held vector exec behind the
+    // active plan, consumed only when the plan has drained or
+    // been killed. `execute_vec_load` is not ready while the
+    // skid is occupied, so no exec overwrites the plan or skid.
+    #[state(default = VEC_EXEC_LOAD_EMPTY)]
+    pub vec_skid: VecExecLoadReq,
 
     // Cross-line scalar high-side injection latches (s0 priority 1, LoadUnit §3.6, B-3).
     #[state(default = [LOAD_PASS_LATCH_EMPTY; LOAD_PORTS])]
@@ -986,7 +990,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
         self.pending_scalar.push(req);
     }
 
-    #[callee]
+    #[callee(rdy = !self.pending_vec.valid() && !self.vec_skid.valid)]
     pub fn execute_vec_load(&mut self, req: VecExecLoadReq) {
         assert!(req.tid < NT, "LoadUnit::execute_vec_load tid out of range");
         self.pending_vec.set(req);
@@ -1167,11 +1171,6 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn notify_non_spec_head(&mut self, pair: (usize, u32)) {
         self.pending_non_spec.push(pair);
-    }
-
-    #[callee]
-    pub fn vec_busy(&self) -> bool {
-        self.vec_active.valid && self.vec_cursor < self.vec_plan.count
     }
 
     #[callee]
@@ -1774,7 +1773,6 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         // Row 4: Orthogonal RAR violation check (first s3 cycle only).
                         if !was_parked && rar_r[lane].valid && rar_r[lane].violation {
                             out.rar_violation = true;
-                            out.rar_include_anchor = rar_r[lane].include_anchor;
                         }
 
                         // Look for matching D-Cache response by per-pass cflow_hint.
@@ -2251,28 +2249,41 @@ impl<const NT: usize> LoadUnitCL<NT> {
             self.vec_active = VEC_EXEC_LOAD_EMPTY;
             self.vec_cursor = 0;
         }
+        // DEV-S5c: squash kills the held skid valid too.
+        if self.vec_skid.valid && self.is_killed(redir, self.vec_skid.tid, self.vec_skid.rob_idx) {
+            self.vec_skid = VEC_EXEC_LOAD_EMPTY;
+        }
 
-        // ---- s0a: Vector coalesce intake ----
+        // ---- s0a: Vector coalesce intake (DEV-S5c skid) ----
+        // An exec arriving behind a draining plan (including a
+        // zero-participation exec, plan count 0) is held in the
+        // lane skid, never overwriting the active plan; it is
+        // consumed at the end of the commit in which the plan
+        // drains or is killed. A killed arrival drops.
         if let Some(vreq) = self.pending_vec.try_consume() {
-            if vreq.valid {
-                self.vec_plan = pure::coalesce_vec_flows(
-                    vreq.vec_mode,
-                    vreq.base_vaddr,
-                    vreq.stride,
-                    vreq.idx_operand,
-                    vreq.vma_mask,
-                    vreq.sew,
-                    vreq.eew,
-                    vreq.idx_eew,
-                    vreq.nf,
-                    vreq.vl,
-                    vreq.vstart,
-                    vreq.field_idx,
-                    vreq.chunk_idx,
-                    vreq.ordered,
-                );
-                self.vec_active = vreq;
-                self.vec_cursor = 0;
+            if vreq.valid && !self.is_killed(redir, vreq.tid, vreq.rob_idx) {
+                if self.vec_active.valid && self.vec_cursor < self.vec_plan.count {
+                    self.vec_skid = vreq;
+                } else {
+                    self.vec_plan = pure::coalesce_vec_flows(
+                        vreq.vec_mode,
+                        vreq.base_vaddr,
+                        vreq.stride,
+                        vreq.idx_operand,
+                        vreq.vma_mask,
+                        vreq.sew,
+                        vreq.eew,
+                        vreq.idx_eew,
+                        vreq.nf,
+                        vreq.vl,
+                        vreq.vstart,
+                        vreq.field_idx,
+                        vreq.chunk_idx,
+                        vreq.ordered,
+                    );
+                    self.vec_active = vreq;
+                    self.vec_cursor = 0;
+                }
             }
         }
 
@@ -2527,6 +2538,38 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 qi = qi.wrapping_add(1);
             }
             self.scalar_ld_q_len = rem;
+        }
+
+        // DEV-S5c skid consumption: the held exec becomes the
+        // active plan in the same commit the previous plan
+        // drains (cursor reaches count in s0 arbitration above)
+        // or is killed, so back-to-back plan starts are spaced
+        // exactly the cflow count. A zero-participation skid
+        // consumes vacuously (plan count 0, no cflow).
+        if self.vec_skid.valid && !(self.vec_active.valid && self.vec_cursor < self.vec_plan.count)
+        {
+            let vreq = self.vec_skid;
+            self.vec_skid = VEC_EXEC_LOAD_EMPTY;
+            if !self.is_killed(redir, vreq.tid, vreq.rob_idx) {
+                self.vec_plan = pure::coalesce_vec_flows(
+                    vreq.vec_mode,
+                    vreq.base_vaddr,
+                    vreq.stride,
+                    vreq.idx_operand,
+                    vreq.vma_mask,
+                    vreq.sew,
+                    vreq.eew,
+                    vreq.idx_eew,
+                    vreq.nf,
+                    vreq.vl,
+                    vreq.vstart,
+                    vreq.field_idx,
+                    vreq.chunk_idx,
+                    vreq.ordered,
+                );
+                self.vec_active = vreq;
+                self.vec_cursor = 0;
+            }
         }
 
         let _ = (VLEN, LRQ_RESOLVED_ADDR_EMPTY);

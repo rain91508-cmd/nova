@@ -475,9 +475,9 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     #[state(default = [STA_PASS_LATCH_EMPTY; STA_LANES])]
     pub sta_s1: [StaPassLatch; STA_LANES],
 
-    // Cross-line scalar low-side second-cycle holding latch (high line issues first, low second).
+    // Cross-line scalar high-side second-cycle holding latch (low line issues first, high second, §3.6 #2).
     #[state(default = [STA_PASS_LATCH_EMPTY; STORE_ADDR_PORTS])]
-    pub scalar_low_hold: [StaPassLatch; STORE_ADDR_PORTS],
+    pub scalar_high_hold: [StaPassLatch; STORE_ADDR_PORTS],
     // Bounded scalar STA intake queue so held s0 lanes never drop incoming requests.
     #[state(default = [SCALAR_EXEC_STORE_ADDR_EMPTY; 16])]
     pub scalar_sta_q: [ScalarExecStoreAddrReq; 16],
@@ -495,6 +495,11 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     pub vec_plan: CoalescePlan,
     #[state(default = 0)]
     pub vec_cursor: usize,
+    // DEV-S5c lane skid (H2): one held vector store exec behind
+    // the active plan, consumed only when the plan has drained
+    // or been killed; not ready while occupied.
+    #[state(default = VEC_EXEC_STORE_EMPTY)]
+    pub vec_skid: VecExecStoreReq,
     #[state(default = false)]
     pub zero_part_fired: bool,
     #[state(default = UopId { entry_id: 0, uop_idx: 0 })]
@@ -576,7 +581,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
         self.pending_sta_scalar.push(req);
     }
 
-    #[callee]
+    #[callee(rdy = !self.pending_sta_vec.valid() && !self.vec_skid.valid)]
     pub fn execute_vec_store(&mut self, req: VecExecStoreReq) {
         assert!(req.tid < NT, "StoreUnit::execute_vec_store tid out of range");
         self.pending_sta_vec.set(req);
@@ -642,11 +647,6 @@ impl<const NT: usize> StoreUnitCL<NT> {
             },
             rd_val: if ok { 0 } else { 1 },
         }
-    }
-
-    #[callee]
-    pub fn vec_busy(&self) -> bool {
-        self.vec_active.valid && self.vec_cursor < self.vec_plan.count
     }
 
     #[callee]
@@ -781,6 +781,18 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     self.vec_cursor = 0;
                 }
             }
+            // DEV-S5c: squash kills the held skid valid too.
+            if self.vec_skid.valid && self.vec_skid.tid == sq.tid {
+                let killed = self.vec_skid.vsq_pos >= sq.vsq_snap_pos
+                    || if sq.include_inst {
+                        types::pure::is_not_before(self.vec_skid.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    } else {
+                        types::pure::is_after(self.vec_skid.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                    };
+                if killed {
+                    self.vec_skid = VEC_EXEC_STORE_EMPTY;
+                }
+            }
             let mut l = 0usize;
             while l < STA_LANES {
                 if self.sta_s0[l].valid
@@ -796,11 +808,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     self.sta_s1[l] = STA_PASS_LATCH_EMPTY;
                 }
                 if l < STORE_ADDR_PORTS
-                    && self.scalar_low_hold[l].valid
-                    && self.scalar_low_hold[l].tid == sq.tid
-                    && self.scalar_low_hold[l].vsq_pos >= sq.vsq_snap_pos
+                    && self.scalar_high_hold[l].valid
+                    && self.scalar_high_hold[l].tid == sq.tid
+                    && self.scalar_high_hold[l].vsq_pos >= sq.vsq_snap_pos
                 {
-                    self.scalar_low_hold[l] = STA_PASS_LATCH_EMPTY;
+                    self.scalar_high_hold[l] = STA_PASS_LATCH_EMPTY;
                 }
                 l = l.wrapping_add(1);
             }
@@ -935,6 +947,12 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 None => false,
             };
             if vreq.valid && !vreq_killed {
+                if self.vec_active.valid && self.vec_cursor < self.vec_plan.count {
+                    // DEV-S5c: held in the lane skid behind the
+                    // active plan (zero-participation included);
+                    // consumed when the plan drains or is killed.
+                    self.vec_skid = vreq;
+                } else {
                 let plan = load_unit::pure::coalesce_vec_flows(
                     vreq.vec_mode,
                     vreq.base_vaddr,
@@ -982,6 +1000,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     self.vec_plan = plan;
                     self.vec_active = vreq;
                     self.vec_cursor = 0;
+                }
                 }
             }
         }
@@ -1043,8 +1062,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
             }
         }
 
-        //    - Lanes 0..STORE_ADDR_PORTS: scalar STA (low-line continuation beats new scalar;
-        //      high line issues first, low line issues second so prepend puts low line at link_head, §3.6).
+        //    - Lanes 0..STORE_ADDR_PORTS: scalar STA (high-line continuation beats new scalar;
+        //      low line issues first and appends as link_head, high line second, §3.6 #2).
         for sr in self.pending_sta_scalar.drain() {
             let sr_killed = match sq_opt {
                 Some(sq) => sr.tid == sq.tid && sr.vsq_pos >= sq.vsq_snap_pos,
@@ -1063,9 +1082,9 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 lane += 1;
                 continue;
             }
-            if self.scalar_low_hold[lane].valid {
-                self.sta_s0[lane] = self.scalar_low_hold[lane];
-                self.scalar_low_hold[lane] = STA_PASS_LATCH_EMPTY;
+            if self.scalar_high_hold[lane].valid {
+                self.sta_s0[lane] = self.scalar_high_hold[lane];
+                self.scalar_high_hold[lane] = STA_PASS_LATCH_EMPTY;
             } else if sc_used < self.scalar_sta_q_len {
                 let sr = self.scalar_sta_q[sc_used];
                 sc_used += 1;
@@ -1125,7 +1144,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     let (bm_hi, _) =
                         load_unit::pure::build_scalar_line_bank_map(hi_vaddr, hi_bytes as u8);
 
-                    // High line issues first (with release call: 2 - 2 = 0); low line held for next cycle!
+                    // Low line issues first (release call: 2 - 2 = 0, appends as link_head,
+                    // §3.6 #2); high line held for next cycle (is_last_cflow).
                     self.sta_s0[lane] = StaPassLatch {
                         valid: true,
                         tid: sr.tid,
@@ -1139,16 +1159,16 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         ps_ls_elem: 2,
                         is_release_call: true,
                         is_last_cflow: false,
-                        vaddr: hi_vaddr,
+                        vaddr: sr.vaddr,
                         line_paddr: 0,
                         memory_type: MEM_TYPE_CACHEABLE,
                         nack: false,
                         tlb_sent: false,
                         tlb_hint: 0,
-                        bank_map: bm_hi,
-                        bank_to_reg: pure::build_scalar_bank_to_reg(hi_vaddr, hi_bytes, lo_bytes),
+                        bank_map: bm_lo,
+                        bank_to_reg: pure::build_scalar_bank_to_reg(sr.vaddr, lo_bytes, 0),
                         elem_set: [0; MAX_FLOW_NUM],
-                        size: hi_bytes as u8,
+                        size: lo_bytes as u8,
                         cbo_class: sr.cbo_class,
                         is_sc: false,
                         is_atomic: false,
@@ -1159,7 +1179,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         cluster_id: sr.cluster_id,
                         iq_local_id: sr.iq_local_id,
                     };
-                    self.scalar_low_hold[lane] = StaPassLatch {
+                    self.scalar_high_hold[lane] = StaPassLatch {
                         valid: true,
                         tid: sr.tid,
                         vsq_id: sr.vsq_id,
@@ -1172,16 +1192,16 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         ps_ls_elem: 2,
                         is_release_call: false,
                         is_last_cflow: true,
-                        vaddr: sr.vaddr,
+                        vaddr: hi_vaddr,
                         line_paddr: 0,
                         memory_type: MEM_TYPE_CACHEABLE,
                         nack: false,
                         tlb_sent: false,
                         tlb_hint: 0,
-                        bank_map: bm_lo,
-                        bank_to_reg: pure::build_scalar_bank_to_reg(sr.vaddr, lo_bytes, 0),
+                        bank_map: bm_hi,
+                        bank_to_reg: pure::build_scalar_bank_to_reg(hi_vaddr, hi_bytes, lo_bytes),
                         elem_set: [0; MAX_FLOW_NUM],
-                        size: lo_bytes as u8,
+                        size: hi_bytes as u8,
                         cbo_class: sr.cbo_class,
                         is_sc: false,
                         is_atomic: false,
@@ -1304,6 +1324,70 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     self.std_port1_defer = sd;
                 } else {
                     cross_line_accepted = true;
+                }
+            }
+        }
+
+        // DEV-S5c skid consumption: the held exec becomes the
+        // active plan in the same commit the previous plan
+        // drains or is killed (back-to-back spacing equals the
+        // cflow count); a zero-participation skid fires its
+        // vacuous completion here, not at intake behind a plan.
+        if self.vec_skid.valid && !(self.vec_active.valid && self.vec_cursor < self.vec_plan.count)
+        {
+            let vreq = self.vec_skid;
+            self.vec_skid = VEC_EXEC_STORE_EMPTY;
+            let vreq_killed = match sq_opt {
+                Some(sq) => vreq.tid == sq.tid && vreq.vsq_pos >= sq.vsq_snap_pos,
+                None => false,
+            };
+            if vreq.valid && !vreq_killed {
+                let plan = load_unit::pure::coalesce_vec_flows(
+                    vreq.vec_mode,
+                    vreq.base_vaddr,
+                    vreq.stride,
+                    vreq.idx_operand,
+                    vreq.vma_mask,
+                    vreq.sew,
+                    vreq.eew,
+                    vreq.idx_eew,
+                    vreq.nf,
+                    vreq.vl,
+                    vreq.vstart,
+                    vreq.field_idx,
+                    vreq.chunk_idx,
+                    vreq.ordered,
+                );
+                if plan.count == 0 {
+                    let uid = UopId {
+                        entry_id: vreq.vsq_id,
+                        uop_idx: vreq.uop_idx,
+                    };
+                    self.zero_part_fired = true;
+                    self.zero_part_uop_id = uid;
+                    self.zero_part_event = ZeroPartEvent {
+                        valid: true,
+                        tid: vreq.tid,
+                        uop_id: uid,
+                        vsq_pos: vreq.vsq_pos,
+                        ns_ls_elem: vreq.ns_ls_elem,
+                    };
+                    let mut vi = 0usize;
+                    while vi < VSTD_CAP {
+                        let r = self.vstd[vi];
+                        if r.valid
+                            && r.tid == vreq.tid
+                            && r.uop_id.entry_id == vreq.vsq_id
+                            && r.uop_id.uop_idx == vreq.uop_idx
+                        {
+                            self.vstd[vi] = VSTD_RECORD_EMPTY;
+                        }
+                        vi = vi.wrapping_add(1);
+                    }
+                } else {
+                    self.vec_plan = plan;
+                    self.vec_active = vreq;
+                    self.vec_cursor = 0;
                 }
             }
         }

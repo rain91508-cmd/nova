@@ -656,6 +656,23 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
 
     // ---- Combinational read (MergeBuffer §1.2) ----
 
+    /// Combinational fault-record free count, mirroring
+    /// `mb_free_count`: committed state only; the Parent
+    /// admission conjunction subtracts this cycle's pending
+    /// sibling-0 claims (Parent §3.1 #2/#3).
+    #[callee]
+    pub fn fs_free_count(&self) -> usize {
+        let mut cnt = 0;
+        let mut i = 0;
+        while i < VLQ_SZ {
+            if !self.instr_fault_state[i].valid {
+                cnt += 1;
+            }
+            i += 1;
+        }
+        cnt
+    }
+
     #[callee]
     pub fn mb_free_count(&self) -> usize {
         let mut cnt = 0;
@@ -783,21 +800,9 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                 q_i += 1;
             }
 
-            let mut f_i = 0;
-            while f_i < VLQ_SZ {
-                let fs = self.instr_fault_state[f_i];
-                if fs.valid && fs.tid == sq.tid {
-                    let killed = if sq.include_inst {
-                        types::pure::is_not_before(fs.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
-                    } else {
-                        types::pure::is_after(fs.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
-                    };
-                    if killed {
-                        self.instr_fault_state[f_i] = INSTR_FAULT_STATE_EMPTY;
-                    }
-                }
-                f_i += 1;
-            }
+            // Fault records are excluded: squash here never
+            // frees `instr_fault_state` (MergeBuffer §3.3); the
+            // Parent W46 auto-fire is the only free.
         }
         if drop_batch.len > 0 {
             self.staged_drop_name = drop_batch;

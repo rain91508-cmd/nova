@@ -4,6 +4,7 @@
 //! `o3-block-tests/IQ/test_iq_cl_adr0033.py`.
 
 use nova::cl::iq::{pure as iq_pure, BranchCluster, FloatCluster, IntCluster, MemCluster, VectorCluster, IQCL, IQ_TOTAL_CAP};
+use nova::cl::mem_iq::MEM_LANES;
 use nova::cl::params::{
     CLUSTER_BASE_BRANCH, CLUSTER_BASE_FLOAT, CLUSTER_BASE_INT, CLUSTER_BASE_MEM,
     CLUSTER_BASE_VECTOR, CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM, CLUSTER_VECTOR,
@@ -32,8 +33,8 @@ impl IssueSink {
 }
 #[cl_impl]
 impl IssueSink {
-    #[callee]
-    pub fn recv(&mut self, req: IQIssueReq) {
+    #[callee(family)]
+    pub fn recv(&mut self, _lane: usize, req: IQIssueReq) {
         self.in_q.push(req);
     }
     #[commit]
@@ -146,11 +147,13 @@ impl Harness {
             let mut p = iq.borrow_mut();
             bind(&mut p.rob_sre_query, &rob_sre, MockROBSre::query_ref());
             bind(&mut p.bc_contribution, &bc_sink, BCSink::recv_ref());
-            bind(&mut p.int_iq.borrow_mut().iq_issue, &int_sink, IssueSink::recv_ref());
-            bind(&mut p.float_iq.borrow_mut().iq_issue, &float_sink, IssueSink::recv_ref());
-            bind(&mut p.branch_iq.borrow_mut().iq_issue, &branch_sink, IssueSink::recv_ref());
-            bind(&mut p.vector_iq.borrow_mut().iq_issue, &vector_sink, IssueSink::recv_ref());
-            bind(&mut p.mem_iq.borrow_mut().iq_issue, &mem_sink, IssueSink::recv_ref());
+            bind(&mut p.int_iq.borrow_mut().iq_issue, &int_sink, IssueSink::recv_ref(0));
+            bind(&mut p.float_iq.borrow_mut().iq_issue, &float_sink, IssueSink::recv_ref(0));
+            bind(&mut p.branch_iq.borrow_mut().iq_issue, &branch_sink, IssueSink::recv_ref(0));
+            bind(&mut p.vector_iq.borrow_mut().iq_issue, &vector_sink, IssueSink::recv_ref(0));
+            for lane in 0..MEM_LANES {
+                bind(&mut p.mem_iq.borrow_mut().iq_issue[lane], &mem_sink, IssueSink::recv_ref(lane));
+            }
         }
 
         let int_h = iq.borrow().int_iq.clone();

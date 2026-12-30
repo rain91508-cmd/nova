@@ -146,6 +146,7 @@ pub const LOAD_INSERT_PORTS: usize = 4;
 pub const STORE_INSERT_PORTS: usize = 4;
 pub const DEPENDENT_BROADCAST_WIDTH: usize = 4;
 pub const VLOAD_PORTS: usize = 1;
+pub const VSTORE_PORTS: usize = 1;
 pub const DCACHE_READ_PORTS: usize = 3;
 pub const DCACHE_WRITE_PORTS: usize = 1;
 pub const DTLB_PORTS: usize = 5;
@@ -156,7 +157,10 @@ pub const NUM_FUS_FLOAT: usize = 4; // 2 FPAdd + 1 FPMult + 1 FPDiv
 pub const NUM_BRANCH_FUS: usize = 2;
 pub const NUM_FUS_BRANCH: usize = 3; // 2 BranchFU + 1 CsrSFU
 pub const NUM_FUS_VECTOR: usize = 3; // 2 VecALU + 1 VecMult
-pub const NUM_FUS_MEM: usize = LOAD_PORTS + STORE_ADDR_PORTS; // 5 AGUs
+// DEV-S5b pipeline matching: 3 scalar load + 2 scalar STA +
+// 1 vector load + 1 vector store AGU slots. The scalar STD data
+// lane bypasses FUPool (execute_store_data) and has no AGU slot.
+pub const NUM_FUS_MEM: usize = LOAD_PORTS + STORE_ADDR_PORTS + VLOAD_PORTS + VSTORE_PORTS; // 7 AGUs
 
 pub const WRITEBACK_WIDTH_INT: usize = NUM_FUS_INT + DCACHE_READ_PORTS + 1; // 10
 pub const WRITEBACK_WIDTH_FLOAT: usize = NUM_FUS_FLOAT + DCACHE_READ_PORTS; // 7

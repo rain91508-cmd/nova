@@ -960,6 +960,28 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == vsq_pos && self.uop_meta[mi].sta_done
     }
 
+    /// Chain-completeness query for STD park-first form selection
+    /// (StoreUnit §3.3 #1 scalar / §3.5 #2 vector): true only when
+    /// STA has released and every cflow has arrived
+    /// (`addr_arrived_cnt >= ps_ls_elem_latched`). `sta_done` alone
+    /// precedes full residency on a multi-cflow uop (PSQ §3.1), so
+    /// an STD keyed on it scatters over a partial chain and the
+    /// unarrived cflows never receive data.
+    #[callee]
+    pub fn is_chain_complete(&self, key: (usize, u64)) -> bool {
+        let (tid, vsq_pos) = key;
+        if tid >= NT {
+            return false;
+        }
+        let pt = self.vsq_pt();
+        let mi = tid.wrapping_mul(pt).wrapping_add((vsq_pos as usize).wrapping_rem(pt));
+        let m = &self.uop_meta[mi];
+        m.live
+            && m.vsq_pos == vsq_pos
+            && m.sta_done
+            && m.addr_arrived_cnt >= m.ps_ls_elem_latched
+    }
+
     #[callee]
     pub fn is_sta_done_ext(&self, key: (usize, u64)) -> bool {
         let (tid, vsq_pos) = key;
@@ -2144,8 +2166,16 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 if !self.uop_meta[mi].live || self.uop_meta[mi].vsq_pos != vsq_pos_u64 {
                     continue;
                 }
-                // Same-cycle STA+STD handoff: step 12 already populated link_head; scatter directly.
-                if self.uop_meta[mi].sta_done || self.uop_meta[mi].link_head != PSQ_IDX_NONE {
+                // Park-first (StoreUnit §3.3 #1 / §3.5 #2, PSQ §3.2):
+                // a null or partial chain parks the whole value. The
+                // arrived prefix also scatters now; the retained park
+                // entry supplies each later `write_addr` (step 12
+                // frees it once the chain completes). Scattering
+                // without retaining loses the unarrived cflows' data.
+                let chain_complete = self.uop_meta[mi].sta_done
+                    && self.uop_meta[mi].addr_arrived_cnt
+                        >= self.uop_meta[mi].ps_ls_elem_latched;
+                if self.uop_meta[mi].link_head != PSQ_IDX_NONE {
                     let mut cur = self.uop_meta[mi].link_head;
                     let mut hops = 0usize;
                     while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
@@ -2173,8 +2203,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         cur = if eid < PSQ_SZ { self.entries[eid].link_next } else { PSQ_IDX_NONE };
                         hops = hops.wrapping_add(1);
                     }
-                } else {
-                    // Genuine pre-STA park: update existing park slot or allocate if free.
+                }
+                if !chain_complete {
+                    // Null/partial chain: update existing park slot or allocate if free.
                     let mut existing = PSQ_SZ;
                     let mut pi = 0usize;
                     while pi < PSQ_SZ {

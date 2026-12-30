@@ -4602,9 +4602,11 @@ pub struct IEWCommitLsqSquash {
     pub rob_idx: usize,
     pub rob_gen: u8,
     pub sre_id: i8,
-    /// True for RAW nuke / intra-instruction RAR / breaker (squash anchor inclusive);
-    /// false for inter-instruction RAR `flushAfter` (preserve anchor load).
-    pub include_anchor: bool,
+    /// Squash-boundary form, set by kind at the Parent: true
+    /// for RAW nuke / breaker (boundary is the predecessor,
+    /// anchor squashed inclusive); false for RAR `flushAfter`
+    /// (exclusive, anchor load preserved).
+    pub boundary_prev: bool,
 }
 
 pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
@@ -4615,7 +4617,7 @@ pub const IEW_CMT_LSQ_SQ_EMPTY: IEWCommitLsqSquash = IEWCommitLsqSquash {
     rob_idx: 0,
     rob_gen: 0,
     sre_id: -1,
-    include_anchor: true,
+    boundary_prev: true,
 };
 
 #[derive(Clone, Copy, Debug, ClTrace)]

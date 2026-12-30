@@ -827,7 +827,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         } else {
                             pure::empty_rob_find_resp()
                         };
-                        let inc = lsq.include_anchor;
+                        let inc = lsq.boundary_prev;
                         let cand_bnd = if inc {
                             lsq.seqnum.wrapping_sub(1)
                         } else {

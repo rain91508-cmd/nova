@@ -44,6 +44,7 @@ use crate::cl::lsq_v2::types::{
     DTLB_TRANSLATE_REQ_EMPTY, VEC_LSQ_UOP_EMPTY,
 };
 use crate::cl::lsq_v2::vsq::{VirtualStoreQueueCL, VsqEntry, VsqEntryRef};
+use crate::cl::mem_iq::{MEM_LANES, MEM_LANE_VECTOR_LOAD, MEM_LANE_VECTOR_STORE};
 use crate::cl::params::{CACHE_BLK_SIZE, MAX_DEST_REGS, MAX_THREADS};
 use crate::cl::types::{
     EvictNotify, FUEarlyCompleteMsg, FaultInfo, IEWCommitLsqSquash, LQCommitLoadsReq,
@@ -269,10 +270,8 @@ struct CoreIssueDelta {
     kill_rc_drained: usize,
     v2_ld_ins_cnt: usize,
     v2_ld_ins: [(usize, u32, u64, u64); 4], // (slot, lq_idx, lq_pos, sq_snap_pos)
-    v2_ld_ins_vec_cnt: usize,
     v2_st_ins_cnt: usize,
     v2_st_ins: [(usize, u32, u64); 4],
-    v2_st_ins_credits: usize,
     v2_sc_ld_exec_cnt: usize,
     v2_sc_ld_exec: [usize; 4],
     v2_sc_sta_exec_cnt: usize,
@@ -297,10 +296,6 @@ struct CoreIssueDelta {
     v2_vec_st_exec_valid: bool,
     v2_vec_st_exec_slot: usize,
     v2_squash_sent: [bool; 4],
-    v2_mb_free: usize,
-    v2_psq_free: usize,
-    v2_lq_free: [usize; 4],
-    v2_sq_free: [usize; 4],
 }
 
 const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
@@ -319,10 +314,8 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     kill_rc_drained: 0,
     v2_ld_ins_cnt: 0,
     v2_ld_ins: [(0, 0, 0, 0); 4],
-    v2_ld_ins_vec_cnt: 0,
     v2_st_ins_cnt: 0,
     v2_st_ins: [(0, 0, 0); 4],
-    v2_st_ins_credits: 0,
     v2_sc_ld_exec_cnt: 0,
     v2_sc_ld_exec: [0; 4],
     v2_sc_sta_exec_cnt: 0,
@@ -347,10 +340,6 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     v2_vec_st_exec_valid: false,
     v2_vec_st_exec_slot: 0,
     v2_squash_sent: [false; 4],
-    v2_mb_free: PARITY_MERGE_BUFFER_SIZE,
-    v2_psq_free: 16,
-    v2_lq_free: [CORE_LQ_SZ; 4],
-    v2_sq_free: [CORE_SQ_SZ; 4],
 };
 
 #[ratchet::cl_pure]
@@ -639,25 +628,9 @@ pub struct LsqV2CoreBridgeCL<
     #[state(default = [false; NT])]
     v2_recovering: [bool; NT],
     #[state(default = [0; NT])]
-    v2_lq_enq_shadow: [u64; NT],
+    v2_lq_enq_ptr: [u64; NT],
     #[state(default = [0; NT])]
-    v2_sq_enq_shadow: [u64; NT],
-    #[state(default = 8)]
-    v2_mb_free: usize,
-    #[state(default = 0)]
-    v2_mb_resync_cd: u8,
-    #[state(default = 16)]
-    v2_psq_free: usize,
-    #[state(default = 0)]
-    v2_psq_resync_cd: u8,
-    #[state(default = [LQ_SZ; NT])]
-    v2_lq_free: [usize; NT],
-    #[state(default = [SQ_SZ; NT])]
-    v2_sq_free: [usize; NT],
-    #[state(default = 0)]
-    v2_vec_ld_cooldown: u8,
-    #[state(default = 0)]
-    v2_vec_st_cooldown: u8,
+    v2_sq_enq_ptr: [u64; NT],
 
     // Layer-1 buffered inputs from core & memory hierarchy.
     #[pending(vis = bypass)]
@@ -788,23 +761,11 @@ pub struct LsqV2CoreBridgeCL<
     #[caller]
     pub v2_snoop: Caller<u64, bool>,
     #[caller]
-    pub v2_mb_free_port: Caller<(), usize>,
-    #[caller]
-    pub v2_lq_free_port: Caller<usize, usize>,
-    #[caller]
-    pub v2_sq_free_port: Caller<usize, usize>,
-    #[caller]
-    pub v2_psq_free_port: Caller<(), usize>,
-    #[caller]
     pub v2_psq_drained: Caller<(usize, u64), bool>,
     #[caller]
     pub v2_psq_sta_done: Caller<(usize, u64), bool>,
     #[caller]
     pub v2_psq_raw_complete: Caller<PsqUopKey, bool>,
-    #[caller]
-    pub v2_lu_vec_busy: Caller<(), bool>,
-    #[caller]
-    pub v2_su_vec_busy: Caller<(), bool>,
     #[caller]
     pub v2_lu_ld_free: Caller<(), usize>,
     #[caller]
@@ -836,46 +797,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
 #[cl_impl]
 impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<LQ_SZ, SQ_SZ, NT> {
-    #[callee]
-    pub fn free_lq_entries(&self, tid: usize) -> usize {
-        if tid < NT {
-            let loc = self.lq_pt.saturating_sub(self.lq_count[tid]);
-            if self.v2_lq_free[tid] < loc {
-                self.v2_lq_free[tid]
-            } else {
-                loc
-            }
-        } else {
-            0
-        }
-    }
-
-    #[callee]
-    pub fn free_sq_entries(&self, tid: usize) -> usize {
-        if tid < NT {
-            let loc = self.sq_pt.saturating_sub(self.sq_count[tid]);
-            if self.v2_sq_free[tid] < loc {
-                self.v2_sq_free[tid]
-            } else {
-                loc
-            }
-        } else {
-            0
-        }
-    }
-
-    #[callee]
-    pub fn mb_free_entries(&self) -> usize {
-        self.v2_mb_free
-    }
-
-    #[callee]
-    pub fn psq_free_credits(&self) -> usize {
-        self.v2_psq_free
-    }
+    // Dispatch free counts are combinational leaf reads:
+    // Dispatch binds `mb_free_count` / `free_credits_read_ext`
+    // directly (DEV-S6 C-M1). No adapter shadow, no resync
+    // bubble, and no callee-side port read (a callee body
+    // makes no interface calls).
 
     // DEV-05 retired: scalar insert_load no longer gates on MergeBuffer free count!
-    #[callee(rdy = !self.v2_recovering[0] && self.pending_ins_load.len() < LOAD_INSERT_PORTS && self.v2_lq_free[0] > self.pending_ins_load.len() && self.lq_count[0].wrapping_add(self.pending_ins_load.len()) < self.lq_pt, vis = bypass)]
+    #[callee(rdy = !self.v2_recovering[0] && self.pending_ins_load.len() < LOAD_INSERT_PORTS && self.lq_count[0].wrapping_add(self.pending_ins_load.len()) < self.lq_pt, vis = bypass)]
     pub fn insert_load(&mut self, req: LSQInsertLoadReq) -> usize {
         let tid = req.tid;
         let base = tid.wrapping_mul(self.lq_pt);
@@ -886,7 +815,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         slot
     }
 
-    #[callee(rdy = !self.v2_recovering[0] && self.pending_ins_store.len() < STORE_INSERT_PORTS && self.v2_sq_free[0] > self.pending_ins_store.len() && self.sq_count[0].wrapping_add(self.pending_ins_store.len()) < self.sq_pt, vis = bypass)]
+    #[callee(rdy = !self.v2_recovering[0] && self.pending_ins_store.len() < STORE_INSERT_PORTS && self.sq_count[0].wrapping_add(self.pending_ins_store.len()) < self.sq_pt, vis = bypass)]
     pub fn insert_store(&mut self, req: LSQInsertStoreReq) -> usize {
         let tid = req.tid;
         let base = tid.wrapping_mul(self.sq_pt);
@@ -897,29 +826,60 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         slot
     }
 
-    #[callee(vis = bypass)]
+    // DEV-S5c valid/ready: exec callees are ready by pending
+    // batch room; the FUPool lane slot holds its valid while
+    // not ready instead of the batch silently dropping it.
+    #[callee(rdy = self.pending_exec_load.len() < 8, vis = bypass)]
     pub fn execute_load(&mut self, req: LSQExecLoadReq) {
         self.pending_exec_load.push(req);
     }
 
-    #[callee(vis = bypass)]
+    #[callee(rdy = self.pending_exec_store.len() < 8, vis = bypass)]
     pub fn execute_store(&mut self, req: LSQExecStoreReq) {
         self.pending_exec_store.push(req);
     }
 
-    #[callee(vis = bypass)]
+    #[callee(rdy = self.pending_exec_vec_load.len() < 4, vis = bypass)]
     pub fn execute_vec_load(&mut self, req: LSQExecVecLoadReq) {
         self.pending_exec_vec_load.push(req);
     }
 
-    #[callee(vis = bypass)]
+    #[callee(rdy = self.pending_exec_vec_store.len() < 4, vis = bypass)]
     pub fn execute_vec_store(&mut self, req: LSQExecVecStoreReq) {
         self.pending_exec_vec_store.push(req);
     }
 
-    #[callee(vis = bypass)]
+    #[callee(rdy = self.pending_store_data.len() < 8, vis = bypass)]
     pub fn execute_store_data(&mut self, req: SQSetStoreDataReq) {
         self.pending_store_data.push(req);
+    }
+
+    /// DEV-S5c per-lane skid occupancy query for the MemIQ
+    /// registered lane-ready presentation: vector lanes are not
+    /// ready while an unsent exec pending latch (the adapter
+    /// lane skid) is held; scalar lanes are gated by the
+    /// operand-read slot occupancy and downstream batch ready,
+    /// not by unsent count (common-case bubble otherwise).
+    #[callee]
+    pub fn lane_skid_ready(&mut self) -> [bool; MEM_LANES] {
+        let mut ready = [true; MEM_LANES];
+        let mut li = 0usize;
+        while li < LQ_SZ {
+            let e = self.lq[li];
+            if e.valid && e.is_vec && e.v2_exec_pending && !e.v2_exec_sent {
+                ready[MEM_LANE_VECTOR_LOAD] = false;
+            }
+            li = li.wrapping_add(1);
+        }
+        let mut si = 0usize;
+        while si < SQ_SZ {
+            let e = self.sq[si];
+            if e.valid && e.is_vec && e.v2_exec_pending && !e.v2_exec_sent {
+                ready[MEM_LANE_VECTOR_STORE] = false;
+            }
+            si = si.wrapping_add(1);
+        }
+        ready
     }
 
     #[callee(rdy = self.pending_xlate_res.len() < 8, vis = bypass)]
@@ -1140,14 +1100,6 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 st_ins_tid[delta.v2_st_ins_cnt] = req.tid;
                 delta.v2_st_ins[delta.v2_st_ins_cnt] = (*slot, resp.vsq_id, resp.vsq_pos);
                 delta.v2_st_ins_cnt = delta.v2_st_ins_cnt.wrapping_add(1);
-                let ns_cred = if req.barrier && !req.is_release && !req.is_atomic && !req.cache_maintenance {
-                    0usize
-                } else if req.vec_uop.isvec {
-                    req.vec_uop.ns_ls_elem as usize
-                } else {
-                    2usize
-                };
-                delta.v2_st_ins_credits = delta.v2_st_ins_credits.wrapping_add(ns_cred);
             }
         }
 
@@ -1160,7 +1112,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             let v2_rob = (req.alloc_no as u32) & 0xFFFF;
             // Include only stores strictly older than this load (alloc_no < req.alloc_no),
             // automatically excluding younger same-cycle stores, AMO's own paired store, and aq placeholder.
-            let mut sq_snap_pos = if req.tid < NT { self.v2_sq_enq_shadow[req.tid] } else { 0 };
+            let mut sq_snap_pos = if req.tid < NT { self.v2_sq_enq_ptr[req.tid] } else { 0 };
             let mut si_o = 0usize;
             while si_o < delta.v2_st_ins_cnt {
                 if st_ins_tid[si_o] == req.tid && st_ins_alloc[si_o] < req.alloc_no {
@@ -1210,9 +1162,6 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             if resp.accepted && delta.v2_ld_ins_cnt < 4 {
                 delta.v2_ld_ins[delta.v2_ld_ins_cnt] = (*slot, resp.lq_idx, resp.lq_pos, sq_snap_pos);
                 delta.v2_ld_ins_cnt = delta.v2_ld_ins_cnt.wrapping_add(1);
-                if req.vec_uop.isvec {
-                    delta.v2_ld_ins_vec_cnt = delta.v2_ld_ins_vec_cnt.wrapping_add(1);
-                }
             }
         }
 
@@ -1242,9 +1191,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && !s.v2_std_sent
                 && !(sq_active && s.tid == sq_req.tid && !s.can_wb && s.alloc_no > sq_req.boundary_alloc_no)
             {
-                let _ = self.v2_exec_store_data.try_call(s.v2_std_req);
-                delta.v2_sc_std_exec[delta.v2_sc_std_exec_cnt] = si;
-                delta.v2_sc_std_exec_cnt = delta.v2_sc_std_exec_cnt.wrapping_add(1);
+                // DEV-S5c: sent marking only on accepted launch;
+                // a not-ready Parent lane leaves the pending
+                // latch held for retry.
+                if self.v2_exec_store_data.try_call(s.v2_std_req).is_some() {
+                    delta.v2_sc_std_exec[delta.v2_sc_std_exec_cnt] = si;
+                    delta.v2_sc_std_exec_cnt = delta.v2_sc_std_exec_cnt.wrapping_add(1);
+                }
             }
             si = si.wrapping_add(1);
         }
@@ -1261,12 +1214,26 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && !s.v2_sta_sent
                 && !(sq_active && s.tid == sq_req.tid && !s.can_wb && s.alloc_no > sq_req.boundary_alloc_no)
             {
+                if self.v2_psq_sta_done.call((s.tid, s.v2_vsq_pos)) {
+                    // DEV-S5d store replay: STA already done in
+                    // PSQ, so this pending latch is a replay
+                    // re-presentation. Mark sent without firing;
+                    // a duplicate STA allocates a second PSQ
+                    // chain. STD re-presentation (4a) is the
+                    // idempotent half. A replay-freed victim
+                    // reports sta_done false and re-fires here.
+                    delta.v2_sc_sta_exec[delta.v2_sc_sta_exec_cnt] = si;
+                    delta.v2_sc_sta_exec_cnt = delta.v2_sc_sta_exec_cnt.wrapping_add(1);
+                    si = si.wrapping_add(1);
+                    continue;
+                }
                 let mut req = s.v2_sta_req;
                 let vctx = self.csr_vm_read.call(s.tid);
                 req.priv_mode = vctx.cur_priv;
-                let _ = self.v2_exec_store_addr.try_call(req);
-                delta.v2_sc_sta_exec[delta.v2_sc_sta_exec_cnt] = si;
-                delta.v2_sc_sta_exec_cnt = delta.v2_sc_sta_exec_cnt.wrapping_add(1);
+                if self.v2_exec_store_addr.try_call(req).is_some() {
+                    delta.v2_sc_sta_exec[delta.v2_sc_sta_exec_cnt] = si;
+                    delta.v2_sc_sta_exec_cnt = delta.v2_sc_sta_exec_cnt.wrapping_add(1);
+                }
             }
             si = si.wrapping_add(1);
         }
@@ -1320,16 +1287,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     }
                 }
                 if !blocked {
-                    let _ = self.v2_exec_load.try_call(e.v2_sc_exec_req);
-                    delta.v2_sc_ld_exec[delta.v2_sc_ld_exec_cnt] = li;
-                    delta.v2_sc_ld_exec_cnt = delta.v2_sc_ld_exec_cnt.wrapping_add(1);
+                    if self.v2_exec_load.try_call(e.v2_sc_exec_req).is_some() {
+                        delta.v2_sc_ld_exec[delta.v2_sc_ld_exec_cnt] = li;
+                        delta.v2_sc_ld_exec_cnt = delta.v2_sc_ld_exec_cnt.wrapping_add(1);
+                    }
                 }
             }
             li = li.wrapping_add(1);
         }
 
-        // 4d. Vector Load -> v2_exec_vec_load (DEV-08 pacing; DEV-03 drain gate retired in LSQ-6).
-        if self.v2_vec_ld_cooldown == 0 && !self.v2_lu_vec_busy.call(()) {
+        // 4d. Vector Load -> v2_exec_vec_load (DEV-S5d: pacing
+        // deleted; the lane skid chain holds a launch the
+        // Parent lane cannot accept, and the FENCE gate below
+        // holds a launch behind an undrained fence).
+        {
             let mut best_li = LQ_SZ;
             let mut best_alloc = i64::MAX;
             let mut vli = 0usize;
@@ -1365,15 +1336,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
                 vli = vli.wrapping_add(1);
             }
-            if best_li < LQ_SZ {
-                let _ = self.v2_exec_vec_load.try_call(self.lq[best_li].v2_exec_req);
+            if best_li < LQ_SZ
+                && self
+                    .v2_exec_vec_load
+                    .try_call(self.lq[best_li].v2_exec_req)
+                    .is_some()
+            {
                 delta.v2_vec_ld_exec_valid = true;
                 delta.v2_vec_ld_exec_slot = best_li;
             }
         }
 
-        // 4e. Vector Store -> v2_exec_store_data + v2_exec_vec_store (DEV-08 pacing).
-        if self.v2_vec_st_cooldown == 0 && !self.v2_su_vec_busy.call(()) {
+        // 4e. Vector Store -> v2_exec_store_data + v2_exec_vec_store
+        // (DEV-S5d: pacing deleted; lane skid chain holds).
+        {
             let mut best_si = SQ_SZ;
             let mut best_alloc = i64::MAX;
             let mut vsi = 0usize;
@@ -1392,7 +1368,26 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
                 vsi = vsi.wrapping_add(1);
             }
-            if best_si < SQ_SZ {
+            // DEV-S5c: both lane callees ready before either
+            // fires, so a held vector-store lane retries
+            // atomically without a duplicate store-data launch.
+            if best_si < SQ_SZ
+                && self.v2_psq_sta_done.call((
+                    self.sq[best_si].tid,
+                    self.sq[best_si].v2_vsq_pos,
+                ))
+            {
+                // DEV-S5d store replay, vector arm: STA plan
+                // already done in PSQ; re-present store data
+                // only, never a duplicate vector STA plan.
+                if self.v2_exec_store_data.try_call(self.sq[best_si].v2_std_req).is_some() {
+                    delta.v2_vec_st_exec_valid = true;
+                    delta.v2_vec_st_exec_slot = best_si;
+                }
+            } else if best_si < SQ_SZ
+                && self.v2_exec_store_data.rdy()
+                && self.v2_exec_vec_store.rdy()
+            {
                 let _ = self.v2_exec_store_data.try_call(self.sq[best_si].v2_std_req);
                 let _ = self.v2_exec_vec_store.try_call(self.sq[best_si].v2_exec_req);
                 delta.v2_vec_st_exec_valid = true;
@@ -1856,8 +1851,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let mut any_v2_sq = false;
                 let mut oldest_alloc = i64::MAX;
                 let mut boundary_rob = 0u32;
-                let mut lq_snap = self.v2_lq_enq_shadow[tid];
-                let mut vsq_snap = self.v2_sq_enq_shadow[tid];
+                let mut lq_snap = self.v2_lq_enq_ptr[tid];
+                let mut vsq_snap = self.v2_sq_enq_ptr[tid];
 
                 let lbase = tid.wrapping_mul(self.lq_pt);
                 let mut k = 0usize;
@@ -1916,15 +1911,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
         delta.kill_rc_drained = kd;
 
-        // 13. Refresh free-count shadows from LsqV2Subsystem.
-        delta.v2_mb_free = self.v2_mb_free_port.call(());
-        delta.v2_psq_free = self.v2_psq_free_port.call(());
-        let mut ft = 0usize;
-        while ft < NT && ft < 4 {
-            delta.v2_lq_free[ft] = self.v2_lq_free_port.call(ft);
-            delta.v2_sq_free[ft] = self.v2_sq_free_port.call(ft);
-            ft = ft.wrapping_add(1);
-        }
+        // Dispatch free counts are combinational port reads
+        // (DEV-S6); no free-count sampling step exists.
         self.next_issue.set(delta);
     }
 
@@ -2134,8 +2122,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     self.lq[slot].v2_lq_pos = lq_pos;
                     self.lq[slot].v2_sq_snap_pos = sq_snap_pos;
                     let tid = self.lq[slot].tid;
-                    if tid < NT && lq_pos.wrapping_add(1) > self.v2_lq_enq_shadow[tid] {
-                        self.v2_lq_enq_shadow[tid] = lq_pos.wrapping_add(1);
+                    if tid < NT && lq_pos.wrapping_add(1) > self.v2_lq_enq_ptr[tid] {
+                        self.v2_lq_enq_ptr[tid] = lq_pos.wrapping_add(1);
                     }
                 }
                 k = k.wrapping_add(1);
@@ -2147,8 +2135,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     self.sq[slot].v2_vsq_id = vsq_id;
                     self.sq[slot].v2_vsq_pos = vsq_pos;
                     let tid = self.sq[slot].tid;
-                    if tid < NT && vsq_pos.wrapping_add(1) > self.v2_sq_enq_shadow[tid] {
-                        self.v2_sq_enq_shadow[tid] = vsq_pos.wrapping_add(1);
+                    if tid < NT && vsq_pos.wrapping_add(1) > self.v2_sq_enq_ptr[tid] {
+                        self.v2_sq_enq_ptr[tid] = vsq_pos.wrapping_add(1);
                     }
                 }
                 k = k.wrapping_add(1);
@@ -2249,56 +2237,24 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
                 k = k.wrapping_add(1);
             }
-            let mut any_sq = false;
             let mut t_sq = 0usize;
             while t_sq < NT && t_sq < 4 {
                 if d.v2_squash_sent[t_sq] {
                     self.v2_recovering[t_sq] = true;
-                    any_sq = true;
                 }
                 t_sq = t_sq.wrapping_add(1);
             }
-            if d.v2_ld_ins_vec_cnt > 0 {
-                self.v2_mb_free = self.v2_mb_free.saturating_sub(d.v2_ld_ins_vec_cnt);
-                self.v2_mb_resync_cd = 2;
-            } else if any_sq {
-                self.v2_mb_resync_cd = 2;
-            } else if self.v2_mb_resync_cd > 0 {
-                self.v2_mb_resync_cd = self.v2_mb_resync_cd.wrapping_sub(1);
-            } else {
-                self.v2_mb_free = d.v2_mb_free;
-            }
-            if d.v2_st_ins_credits > 0 {
-                self.v2_psq_free = self.v2_psq_free.saturating_sub(d.v2_st_ins_credits);
-                self.v2_psq_resync_cd = 2;
-            } else if any_sq {
-                self.v2_psq_resync_cd = 2;
-            } else if self.v2_psq_resync_cd > 0 {
-                self.v2_psq_resync_cd = self.v2_psq_resync_cd.wrapping_sub(1);
-            } else {
-                self.v2_psq_free = d.v2_psq_free;
-            }
-            let mut ft = 0usize;
-            while ft < NT && ft < 4 {
-                self.v2_lq_free[ft] = d.v2_lq_free[ft].saturating_sub(d.v2_ld_ins_cnt);
-                self.v2_sq_free[ft] = d.v2_sq_free[ft].saturating_sub(d.v2_st_ins_cnt);
-                ft = ft.wrapping_add(1);
-            }
-            self.v2_vec_ld_cooldown = self.v2_vec_ld_cooldown.saturating_sub(1);
-            self.v2_vec_st_cooldown = self.v2_vec_st_cooldown.saturating_sub(1);
             if d.v2_vec_ld_exec_valid
                 && d.v2_vec_ld_exec_slot < LQ_SZ
                 && self.lq[d.v2_vec_ld_exec_slot].valid
             {
                 self.lq[d.v2_vec_ld_exec_slot].v2_exec_sent = true;
-                self.v2_vec_ld_cooldown = 2;
             }
             if d.v2_vec_st_exec_valid
                 && d.v2_vec_st_exec_slot < SQ_SZ
                 && self.sq[d.v2_vec_st_exec_slot].valid
             {
                 self.sq[d.v2_vec_st_exec_slot].v2_exec_sent = true;
-                self.v2_vec_st_cooldown = 2;
             }
             if d.v2_mmu_sent > 0 {
                 let rem = self.v2_mmu_len.saturating_sub(d.v2_mmu_sent);
@@ -2387,8 +2343,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 req.pc = e.pc;
                 req.lq_idx = e.v2_lq_idx;
                 req.lq_pos = e.v2_lq_pos;
-                let snap_pos = if e.v2_sq_snap_pos > self.v2_sq_enq_shadow[e.tid] {
-                    self.v2_sq_enq_shadow[e.tid]
+                let snap_pos = if e.v2_sq_snap_pos > self.v2_sq_enq_ptr[e.tid] {
+                    self.v2_sq_enq_ptr[e.tid]
                 } else {
                     e.v2_sq_snap_pos
                 };
@@ -2448,7 +2404,17 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
 
         for vl in self.pending_exec_vec_load.drain() {
-            if !vl.squashed && vl.lq_idx < LQ_SZ && self.lq[vl.lq_idx].valid {
+            if !vl.squashed && (vl.lq_idx >= LQ_SZ || !self.lq[vl.lq_idx].valid) {
+                // DEV-S5c: exec arriving after its entry was
+                // squashed queues kill-rc like the scalar load
+                // path, instead of a silent drop leaking the IQ
+                // entry.
+                if self.state_kill_rc_len < 32 {
+                    self.state_kill_rc[self.state_kill_rc_len] =
+                        (vl.cluster_id, vl.iq_local_id);
+                    self.state_kill_rc_len = self.state_kill_rc_len.wrapping_add(1);
+                }
+            } else if !vl.squashed && vl.lq_idx < LQ_SZ && self.lq[vl.lq_idx].valid {
                 let idx = vl.lq_idx;
                 let e = self.lq[idx];
                 self.lq[idx].is_vec = true;
@@ -2462,8 +2428,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 req.uop_idx = e.vec_uop.uop_idx;
                 req.lq_idx = e.v2_lq_idx;
                 req.lq_pos = e.v2_lq_pos;
-                let snap_pos = if e.v2_sq_snap_pos > self.v2_sq_enq_shadow[e.tid] {
-                    self.v2_sq_enq_shadow[e.tid]
+                let snap_pos = if e.v2_sq_snap_pos > self.v2_sq_enq_ptr[e.tid] {
+                    self.v2_sq_enq_ptr[e.tid]
                 } else {
                     e.v2_sq_snap_pos
                 };
@@ -2630,7 +2596,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             valid: true,
                             seqnum: l.seqnum,
                             tid: v.tid,
-                            next_pc: if v.include_anchor {
+                            // Inclusive boundary re-executes the
+                            // anchor; exclusive flushAfter resumes
+                            // at its successor.
+                            next_pc: if v.boundary_prev {
                                 l.pc
                             } else {
                                 l.pc.wrapping_add(4)
@@ -2638,7 +2607,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             rob_idx: l.rob_idx,
                             rob_gen: l.rob_gen,
                             sre_id: l.sre_id,
-                            include_anchor: v.include_anchor,
+                            boundary_prev: v.boundary_prev,
                         };
                         break;
                     }
@@ -2837,14 +2806,6 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut b.v2_squash, &sub.parent, ParT::<NT>::ic_squash_ref());
             bind(&mut b.v2_tlbi_inv, &sub.parent, ParT::<NT>::tlbi_inv_ref());
             bind(&mut b.v2_snoop, &sub.parent, ParT::<NT>::snoop_inv_ref());
-            bind(&mut b.v2_mb_free_port, &sub.parent, ParT::<NT>::mb_free_read_ref());
-            bind(&mut b.v2_lq_free_port, &sub.parent, ParT::<NT>::lq_free_read_ref());
-            bind(&mut b.v2_sq_free_port, &sub.parent, ParT::<NT>::sq_free_read_ref());
-            bind(
-                &mut b.v2_psq_free_port,
-                &sub.psq,
-                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::free_credits_read_ext_ref(),
-            );
             bind(
                 &mut b.v2_psq_drained,
                 &sub.psq,
@@ -2860,8 +2821,6 @@ impl<const NT: usize> LsqV2Core<NT> {
                 &sub.psq,
                 PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_raw_check_complete_ext_ref(),
             );
-            bind(&mut b.v2_lu_vec_busy, &sub.load_unit, LoadUnitCL::<NT>::vec_busy_ref());
-            bind(&mut b.v2_su_vec_busy, &sub.store_unit, StoreUnitCL::<NT>::vec_busy_ref());
             bind(&mut b.v2_lu_ld_free, &sub.load_unit, LoadUnitCL::<NT>::scalar_ld_free_ref());
             bind(&mut b.v2_su_sta_free, &sub.store_unit, StoreUnitCL::<NT>::scalar_sta_free_ref());
             bind(
