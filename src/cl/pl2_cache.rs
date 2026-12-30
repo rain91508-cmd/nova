@@ -154,6 +154,20 @@
 //!   the line revokes the provisional match; keep then enters
 //!   confirmed service and rechecks behind the snoop order
 //!   point, so no stale copy installs or resurrects.
+//! - FO4 stage split (spec 4.1/4.2, High tier 8-10, usable
+//!   5-8): a hit registers tag/way at accept, captures and
+//!   resolves transient/store overlay at accept+1, selects
+//!   bytes at accept+2 and routes from the age-ordered return
+//!   queue at `ready_cycle`; return arbitration is insertion
+//!   into per-channel queues ordered by `(ready_cycle, slot)`
+//!   at token creation, so emission reads the queue head
+//!   instead of rescanning every token and recomputing the
+//!   freshest line. Hit latency, return width/order and
+//!   AgeLimit are unchanged; a refresh push leaves at the
+//!   data stage (accept+1), still ahead of the result. A
+//!   same-cycle maintenance clear of the hit way captures
+//!   data at accept (rare bypass); install/ctrl-maintenance
+//!   against a pending tag stage defers one cycle (rare).
 //! - Memory-port arbitration (§3.10): WB priority when `wb_occ >= NUM_WB / 2`,
 //!   else 3-way RR over WB / FILL / NCIO; I5 (1 outstanding req per line) and
 //!   I6 (WB-before-FILL per line).
@@ -592,6 +606,17 @@ const TOK_LOAD: u8 = 0;
 const TOK_STORE: u8 = 1;
 const TOK_ACK: u8 = 2;
 
+// Hit-pipeline stage of a load token (spec 4.1 C5-C7 split):
+// TAG registers index/way at accept, data capture plus
+// transient/store resolve lands the next cycle, byte select
+// the cycle after, and the return queue routes at
+// ready_cycle. CAPTURED is the rare same-cycle maintenance
+// bypass: data is already latched, resolve is still pending.
+const TOK_STAGE_DONE: u8 = 0;
+const TOK_STAGE_TAG: u8 = 1;
+const TOK_STAGE_RESOLVED: u8 = 2;
+const TOK_STAGE_CAPTURED: u8 = 3;
+
 const PUSH_ENQ_NONE: u64 = 1u64 << 62;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -1001,6 +1026,11 @@ pub struct PushEntry {
     pub line_data: CacheLineBytes,
     pub enq_cycle: u64,
     pub upd_cycle: u64,
+    /// False only between a hit reserving the slot at accept
+    /// and its data stage filling the line (accept+1); the
+    /// push send grant waits for it so a stalled push never
+    /// publishes a zero base after the resident copy leaves.
+    pub data_ready: bool,
 }
 
 pub const PUSH_ENTRY_EMPTY: PushEntry = PushEntry {
@@ -1009,9 +1039,10 @@ pub const PUSH_ENTRY_EMPTY: PushEntry = PushEntry {
     line_data: CACHE_LINE_ZERO,
     enq_cycle: 0,
     upd_cycle: 0,
+    data_ready: false,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct RespToken {
     pub valid: bool,
     pub kind: u8,
@@ -1029,6 +1060,22 @@ pub struct RespToken {
     pub bank_map: [DcacheBankByte; 16],
     pub use_bank_map: bool,
     pub exok: bool,
+    /// Hit-pipeline stage (TOK_STAGE_*); DONE for store/ack.
+    pub stage: u8,
+    /// Cycle at which the next hit stage advances.
+    pub stage_due: u64,
+    pub hit_index: usize,
+    pub hit_way: usize,
+    /// Captured/resolved line the byte-select stage reads;
+    /// patch-maintained until emission.
+    pub stage_line: CacheLineBytes,
+    /// Transient/store overlay accumulated before resolve
+    /// (accept-cycle merge and patches landing in TAG).
+    pub merge_mask: u64,
+    pub merge_data: CacheLineBytes,
+    /// Refresh-push slot this hit reserved, filled at the
+    /// data stage.
+    pub push_slot: Option<usize>,
 }
 
 pub const RESP_TOKEN_EMPTY: RespToken = RespToken {
@@ -1048,6 +1095,14 @@ pub const RESP_TOKEN_EMPTY: RespToken = RespToken {
     bank_map: DCACHE_BANK_MAP_EMPTY,
     use_bank_map: false,
     exok: false,
+    stage: TOK_STAGE_DONE,
+    stage_due: 0,
+    hit_index: 0,
+    hit_way: 0,
+    stage_line: CACHE_LINE_ZERO,
+    merge_mask: 0,
+    merge_data: CACHE_LINE_ZERO,
+    push_slot: None,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -1177,6 +1232,9 @@ struct PL2StepDelta<
     pf_tag_clears: [SetWay; 4],
     next_spec_cap: [[SpecCapture; PL2_SPEC_CAP_DEPTH]; N_RD],
     next_keeps: [KeepEntry; PL2_KEEP_DEPTH],
+    next_ret_load: [Option<usize>; RESP_SLOTS],
+    next_ret_store: [Option<usize>; RESP_SLOTS],
+    next_ret_ack: [Option<usize>; RESP_SLOTS],
 }
 
 #[ratchet::cl_pure]
@@ -1648,6 +1706,16 @@ pub struct PL2CacheCL<
     pub state_spec_cap: [[SpecCapture; PL2_SPEC_CAP_DEPTH]; N_RD],
     #[state(default = [KEEP_ENTRY_EMPTY; PL2_KEEP_DEPTH])]
     pub state_keeps: [KeepEntry; PL2_KEEP_DEPTH],
+    /// Age-ordered return queues (spec 4.2): token slots per
+    /// channel sorted by `(ready_cycle, slot)` at insertion,
+    /// so route reads the head. Exactly the pre-split scan
+    /// order, registered instead of rescanned at emission.
+    #[state(default = [None; RESP_SLOTS])]
+    pub state_ret_load: [Option<usize>; RESP_SLOTS],
+    #[state(default = [None; RESP_SLOTS])]
+    pub state_ret_store: [Option<usize>; RESP_SLOTS],
+    #[state(default = [None; RESP_SLOTS])]
+    pub state_ret_ack: [Option<usize>; RESP_SLOTS],
 
     // Layer-1 pending buffers (`vis = bypass`).
     #[pending(vis = bypass)]
@@ -2012,6 +2080,18 @@ impl<
                 && t.fault == 0
                 && (t.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la
             {
+                let word_mask = 0xFFu64 << off;
+                let mut word_line = CACHE_LINE_ZERO;
+                word_line[off..off + 8].copy_from_slice(&bytes);
+                if t.stage == TOK_STAGE_TAG {
+                    t.merge_data = pure::merge_masked(&t.merge_data, word_mask, &word_line);
+                    t.merge_mask |= word_mask;
+                } else {
+                    t.stage_line = pure::merge_masked(&t.stage_line, word_mask, &word_line);
+                    if t.stage == TOK_STAGE_CAPTURED {
+                        t.merge_mask &= !word_mask;
+                    }
+                }
                 let poff = (t.phys_addr as usize) & (CACHE_BLK_SIZE - 1);
                 let mut i = 0usize;
                 while i < t.size as usize && i < 8 {
@@ -2375,6 +2455,21 @@ impl<
                 && t.fault == 0
                 && pure::line_addr_of(t.phys_addr) == la
             {
+                // Stage-aware freshness: before data capture the
+                // patch accumulates into the resolve overlay;
+                // after capture it patches the captured line
+                // (and retires overlay bits it supersedes);
+                // after byte select the data/beat patch below
+                // is the published form.
+                if t.stage == TOK_STAGE_TAG {
+                    t.merge_data = pure::merge_masked(&t.merge_data, mask, line);
+                    t.merge_mask |= mask;
+                } else {
+                    t.stage_line = pure::merge_masked(&t.stage_line, mask, line);
+                    if t.stage == TOK_STAGE_CAPTURED {
+                        t.merge_mask &= !mask;
+                    }
+                }
                 let poff = pure::byte_offset(t.phys_addr);
                 let mut i = 0usize;
                 while i < t.size as usize && i < 8 && poff.wrapping_add(i) < CACHE_BLK_SIZE {
@@ -2423,6 +2518,124 @@ impl<
                 svcs[si].data = pure::merge_masked(&svcs[si].data, mask, line);
             }
             si += 1;
+        }
+    }
+
+    /// Insert a token slot into its channel return queue,
+    /// ordered by `(ready_cycle, slot)` (spec 4.2 age order,
+    /// slot tie-break: exactly the pre-split emission scan).
+    /// In hardware this is the parallel age compare plus
+    /// shift mux at token creation, off the route path.
+    fn ret_insert(&self, list: &mut [Option<usize>], toks: &[RespToken], slot: usize) {
+        let ready = toks[slot].ready_cycle;
+        let mut pos = list.len();
+        let mut i = 0;
+        while i < list.len() {
+            match list[i] {
+                None => {
+                    pos = i;
+                    break;
+                }
+                Some(other) => {
+                    if toks[other].ready_cycle > ready
+                        || (toks[other].ready_cycle == ready && other > slot)
+                    {
+                        pos = i;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if pos < list.len() {
+            let mut j = list.len() - 1;
+            while j > pos {
+                list[j] = list[j - 1];
+                j -= 1;
+            }
+            list[pos] = Some(slot);
+        }
+    }
+
+    /// Remove the queue entry at `pos`, shifting younger
+    /// entries toward the head (route-stage mux).
+    fn ret_remove(&self, list: &mut [Option<usize>], pos: usize) {
+        let mut j = pos;
+        while j + 1 < list.len() {
+            list[j] = list[j + 1];
+            j += 1;
+        }
+        if !list.is_empty() {
+            let last = list.len() - 1;
+            list[last] = None;
+        }
+    }
+
+    /// Advance due hit-pipeline stages (spec 4.1 C5-C6):
+    /// TAG captures the resident line by registered way and
+    /// resolves the transient/store overlay; CAPTURED (rare
+    /// bypass) resolves only; RESOLVED selects scalar/beat
+    /// bytes into the return register. With `force_ready`, a
+    /// token whose ready edge arrived inside the stage window
+    /// (short-LAT keep) advances every remaining stage now,
+    /// so route timing never slips.
+    fn hit_stage_advance(
+        &self,
+        toks: &mut [RespToken],
+        push_q: &mut [PushEntry],
+        cyc: u64,
+        force_ready: bool,
+    ) {
+        let mut ti = 0;
+        while ti < toks.len() {
+            while toks[ti].valid
+                && toks[ti].kind == TOK_LOAD
+                && toks[ti].stage != TOK_STAGE_DONE
+                && (toks[ti].stage_due <= cyc
+                    || (force_ready && toks[ti].ready_cycle <= cyc))
+            {
+                let t = toks[ti];
+                if t.stage == TOK_STAGE_TAG || t.stage == TOK_STAGE_CAPTURED {
+                    let la = pure::line_addr_of(t.phys_addr);
+                    let mut line = t.stage_line;
+                    if t.stage == TOK_STAGE_TAG
+                        && t.hit_way < ASSOC
+                        && self.state_valid[t.hit_index][t.hit_way]
+                        && self.state_tag[t.hit_index][t.hit_way]
+                            == pure::extract_tag(la, self.index_bits)
+                    {
+                        line = self.state_data[t.hit_index][t.hit_way];
+                    }
+                    line = pure::merge_masked(&line, t.merge_mask, &t.merge_data);
+                    toks[ti].stage_line = line;
+                    if let Some(ps) = t.push_slot {
+                        if ps < push_q.len()
+                            && push_q[ps].valid
+                            && !push_q[ps].data_ready
+                            && push_q[ps].line_addr == la
+                        {
+                            push_q[ps].line_data = line;
+                            push_q[ps].upd_cycle = cyc;
+                            push_q[ps].data_ready = true;
+                        }
+                    }
+                    toks[ti].stage = TOK_STAGE_RESOLVED;
+                    toks[ti].stage_due = cyc.wrapping_add(1);
+                } else {
+                    toks[ti].data = pure::extract_bytes(
+                        &t.stage_line,
+                        pure::byte_offset(t.phys_addr),
+                        t.size as usize,
+                    );
+                    toks[ti].beat_data = if t.use_bank_map {
+                        pure::extract_beat_bytes(&t.stage_line, &t.bank_map)
+                    } else {
+                        DCACHE_BEAT_ZERO
+                    };
+                    toks[ti].stage = TOK_STAGE_DONE;
+                }
+            }
+            ti += 1;
         }
     }
 
@@ -2689,6 +2902,13 @@ impl<
         let mut orders = self.state_order;
         let mut spec_caps = self.state_spec_cap;
         let mut keeps = self.state_keeps;
+        let mut ret_load = self.state_ret_load;
+        let mut ret_store = self.state_ret_store;
+        let mut ret_ack = self.state_ret_ack;
+        // Hit stages due this cycle advance before intake, so
+        // a same-cycle merge/install/snoop decision patches
+        // the captured line instead of racing the data read.
+        self.hit_stage_advance(&mut toks, &mut push_q, cyc, false);
         let mut next_nc_seq = self.state_nc_seq;
         let mut next_write_seq = self.state_write_seq;
         let mut async_wb = self.state_async_wb;
@@ -3461,7 +3681,16 @@ impl<
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
                             exok: false,
+                            stage: TOK_STAGE_DONE,
+                            stage_due: 0,
+                            hit_index: 0,
+                            hit_way: 0,
+                            stage_line: CACHE_LINE_ZERO,
+                            merge_mask: 0,
+                            merge_data: CACHE_LINE_ZERO,
+                            push_slot: None,
                         };
+                        self.ret_insert(&mut ret_store, &toks, tk);
                         work_store = None;
                         break;
                     }
@@ -3662,7 +3891,16 @@ impl<
                                 bank_map: DCACHE_BANK_MAP_EMPTY,
                                 use_bank_map: false,
                                 exok: false,
+                                stage: TOK_STAGE_DONE,
+                                stage_due: 0,
+                                hit_index: 0,
+                                hit_way: 0,
+                                stage_line: CACHE_LINE_ZERO,
+                                merge_mask: 0,
+                                merge_data: CACHE_LINE_ZERO,
+                                push_slot: None,
                             };
+                            self.ret_insert(&mut ret_store, &toks, tk);
                         }
                         work_store = None;
                     }
@@ -3781,6 +4019,18 @@ impl<
                         }
                     }
                     if attached {
+                        // Accepted drain bytes are the newest
+                        // version for staged consumers even
+                        // before the merge installs (A5).
+                        self.patch_consumers(
+                            la,
+                            &st.line_data,
+                            st.line_mask,
+                            &mut toks,
+                            &mut push_q,
+                            &mut mshrs,
+                            &mut svcs,
+                        );
                         work_store = None;
                     }
                 }
@@ -3818,7 +4068,16 @@ impl<
                                 use_bank_map: false,
 
                                 exok: false,
+                                stage: TOK_STAGE_DONE,
+                                stage_due: 0,
+                                hit_index: 0,
+                                hit_way: 0,
+                                stage_line: CACHE_LINE_ZERO,
+                                merge_mask: 0,
+                                merge_data: CACHE_LINE_ZERO,
+                                push_slot: None,
                             };
+                            self.ret_insert(&mut ret_store, &toks, tk);
                             work_store = None;
                             break;
                         }
@@ -3955,7 +4214,16 @@ impl<
                                 bank_map: DCACHE_BANK_MAP_EMPTY,
                                 use_bank_map: false,
                                 exok: false,
+                                stage: TOK_STAGE_DONE,
+                                stage_due: 0,
+                                hit_index: 0,
+                                hit_way: 0,
+                                stage_line: CACHE_LINE_ZERO,
+                                merge_mask: 0,
+                                merge_data: CACHE_LINE_ZERO,
+                                push_slot: None,
                             };
+                            self.ret_insert(&mut ret_store, &toks, tk);
                             work_store = None;
                         }
                     }
@@ -3985,7 +4253,16 @@ impl<
                             bank_map: DCACHE_BANK_MAP_EMPTY,
                             use_bank_map: false,
                             exok: false,
+                            stage: TOK_STAGE_DONE,
+                            stage_due: 0,
+                            hit_index: 0,
+                            hit_way: 0,
+                            stage_line: CACHE_LINE_ZERO,
+                            merge_mask: 0,
+                            merge_data: CACHE_LINE_ZERO,
+                            push_slot: None,
                         };
+                        self.ret_insert(&mut ret_store, &toks, tk);
                         work_store = None;
                         break;
                     }
@@ -4321,21 +4598,39 @@ impl<
                             htk += 1;
                         }
                         if hit_tok.is_some() && (!req.want_refill || push_slot.is_some()) {
-                            let mut line_now = self.state_data[index][hw];
+                            // FO4 split (4.1): accept registers
+                            // tag/way and the accept-cycle merge
+                            // overlay only. Data capture plus
+                            // resolve lands at accept+1, byte
+                            // select at accept+2, route at
+                            // ready_cycle. A maintenance clear of
+                            // this way already staged this cycle
+                            // (store channel orders before load)
+                            // captures data now instead, so the
+                            // departing copy still answers exactly
+                            // as before (rare bypass).
+                            let mut bypass_capture = false;
+                            let mut vci = 0;
+                            while vci < valid_clear_count {
+                                if valid_clears[vci].index == index
+                                    && valid_clears[vci].way == hw
+                                {
+                                    bypass_capture = true;
+                                }
+                                vci += 1;
+                            }
+                            let mut merge_mask = 0u64;
+                            let mut merge_data = CACHE_LINE_ZERO;
                             if let Some(m) = arr_merge {
                                 if m.index == index && m.way == hw {
-                                    line_now = pure::merge_masked(&line_now, m.mask, &m.data);
+                                    merge_mask = m.mask;
+                                    merge_data = m.data;
                                 }
                             }
-                            let val = pure::extract_bytes(
-                                &line_now,
-                                pure::byte_offset(req.phys_addr),
-                                req.size as usize,
-                            );
-                            let beat = if req.use_bank_map {
-                                pure::extract_beat_bytes(&line_now, &req.bank_map)
+                            let captured_line = if bypass_capture {
+                                self.state_data[index][hw]
                             } else {
-                                DCACHE_BEAT_ZERO
+                                CACHE_LINE_ZERO
                             };
                             if let Some(tk) = hit_tok {
                                 toks[tk] = RespToken {
@@ -4344,7 +4639,7 @@ impl<
                                     idx: req.idx,
                                     is_frag1: req.is_frag1,
                                     cflow_hint: req.cflow_hint,
-                                    data: val,
+                                    data: 0,
                                     fault: 0,
                                     phys_addr: req.phys_addr,
                                     size: req.size,
@@ -4354,14 +4649,27 @@ impl<
                                     },
                                     gate_wb: None,
                                     gate_ok: false,
-                                    beat_data: beat,
+                                    beat_data: DCACHE_BEAT_ZERO,
                                     bank_map: req.bank_map,
                                     use_bank_map: req.use_bank_map,
                                     // §6.3: exclusive form is NC-only;
                                     // a cacheable hit performs no
                                     // monitor operation, verdict clear.
                                     exok: false,
+                                    stage: if bypass_capture {
+                                        TOK_STAGE_CAPTURED
+                                    } else {
+                                        TOK_STAGE_TAG
+                                    },
+                                    stage_due: cyc.wrapping_add(1),
+                                    hit_index: index,
+                                    hit_way: hw,
+                                    stage_line: captured_line,
+                                    merge_mask,
+                                    merge_data,
+                                    push_slot,
                                 };
+                                self.ret_insert(&mut ret_load, &toks, tk);
                             }
                             if touch_count < 4 {
                                 touches[touch_count] = SetWay { index, way: hw };
@@ -4413,15 +4721,35 @@ impl<
                             }
                             if let Some(ps) = push_slot {
                                 if push_q[ps].valid {
-                                    push_q[ps].line_data = line_now;
+                                    // Existing entry keeps its
+                                    // data stage; fresh-at-send
+                                    // recomputes content. The
+                                    // bypass capture fills it now.
+                                    if bypass_capture {
+                                        push_q[ps].line_data = pure::merge_masked(
+                                            &captured_line,
+                                            merge_mask,
+                                            &merge_data,
+                                        );
+                                        push_q[ps].data_ready = true;
+                                    }
                                     push_q[ps].upd_cycle = cyc;
                                 } else {
                                     push_q[ps] = PushEntry {
                                         valid: true,
                                         line_addr: la,
-                                        line_data: line_now,
+                                        line_data: if bypass_capture {
+                                            pure::merge_masked(
+                                                &captured_line,
+                                                merge_mask,
+                                                &merge_data,
+                                            )
+                                        } else {
+                                            CACHE_LINE_ZERO
+                                        },
                                         enq_cycle: cyc,
                                         upd_cycle: cyc,
+                                        data_ready: bypass_capture,
                                     };
                                 }
                             }
@@ -4582,6 +4910,30 @@ impl<
             Some(cmd0) => self.snoop_blocked(&snoops, pure::line_addr_of(cmd0.line_addr)),
             None => false,
         };
+        // A FLUSH/INVAL clearing a way whose hit data stage is
+        // still pending defers one cycle (rare): the data
+        // capture at the next tick start lands first, then
+        // maintenance serializes behind it as before.
+        let ctrl_tag_hold = match work_ctrl {
+            Some(cmd0) if cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL => {
+                let la0 = pure::line_addr_of(cmd0.line_addr);
+                let mut hold = false;
+                let mut ti = 0;
+                while ti < RESP_SLOTS {
+                    if toks[ti].valid
+                        && toks[ti].kind == TOK_LOAD
+                        && toks[ti].stage == TOK_STAGE_TAG
+                        && pure::line_addr_of(toks[ti].phys_addr) == la0
+                    {
+                        hold = true;
+                    }
+                    ti += 1;
+                }
+                hold
+            }
+            _ => false,
+        };
+        let ctrl_snoop_hold = ctrl_snoop_hold || ctrl_tag_hold;
         if let Some(cmd) = if ctrl_snoop_hold { None } else { work_ctrl } {
             let la = pure::line_addr_of(cmd.line_addr);
             let index = pure::extract_index(la, NUM_SETS);
@@ -4743,7 +5095,16 @@ impl<
                         bank_map: DCACHE_BANK_MAP_EMPTY,
                         use_bank_map: false,
                         exok: false,
+                        stage: TOK_STAGE_DONE,
+                        stage_due: 0,
+                        hit_index: 0,
+                        hit_way: 0,
+                        stage_line: CACHE_LINE_ZERO,
+                        merge_mask: 0,
+                        merge_data: CACHE_LINE_ZERO,
+                        push_slot: None,
                     };
+                    self.ret_insert(&mut ret_ack, &toks, tk);
                     work_ctrl = None;
                 }
             }
@@ -5309,6 +5670,24 @@ impl<
                     conflict = true;
                 }
             }
+            // A pending hit tag stage reads its way next
+            // cycle; reusing that way for a different key
+            // defers the install one cycle (rare). A same-key
+            // refresh install patches the token instead.
+            if existing.is_none() {
+                let mut ti = 0;
+                while ti < RESP_SLOTS {
+                    if toks[ti].valid
+                        && toks[ti].kind == TOK_LOAD
+                        && toks[ti].stage == TOK_STAGE_TAG
+                        && toks[ti].hit_index == index
+                        && toks[ti].hit_way == victim
+                    {
+                        conflict = true;
+                    }
+                    ti += 1;
+                }
+            }
             let mut ci = 0;
             while ci < valid_clear_count {
                 if valid_clears[ci].index == index && valid_clears[ci].way == victim {
@@ -5467,6 +5846,7 @@ impl<
                         if push_q[slot].valid {
                             push_q[slot].line_data = merged;
                             push_q[slot].upd_cycle = cyc;
+                            push_q[slot].data_ready = true;
                         } else {
                             push_q[slot] = PushEntry {
                                 valid: true,
@@ -5474,6 +5854,7 @@ impl<
                                 line_data: merged,
                                 enq_cycle: cyc,
                                 upd_cycle: cyc,
+                                data_ready: true,
                             };
                         }
                         mshrs[mk].push_enq_cycle = cyc;
@@ -5520,6 +5901,7 @@ impl<
                     if push_q[slot].valid {
                         push_q[slot].line_data = mshrs[mk2].fill_data;
                         push_q[slot].upd_cycle = cyc;
+                        push_q[slot].data_ready = true;
                     } else {
                         push_q[slot] = PushEntry {
                             valid: true,
@@ -5527,6 +5909,7 @@ impl<
                             line_data: mshrs[mk2].fill_data,
                             enq_cycle: cyc,
                             upd_cycle: cyc,
+                            data_ready: true,
                         };
                     }
                     mshrs[mk2].push_enq_cycle = cyc;
@@ -5878,6 +6261,7 @@ impl<
                                 if push_q[slot].valid {
                                     push_q[slot].line_data = new_line;
                                     push_q[slot].upd_cycle = cyc;
+                                    push_q[slot].data_ready = true;
                                 } else {
                                     push_q[slot] = PushEntry {
                                         valid: true,
@@ -5885,6 +6269,7 @@ impl<
                                         line_data: new_line,
                                         enq_cycle: cyc,
                                         upd_cycle: cyc,
+                                        data_ready: true,
                                     };
                                 }
                             }
@@ -6062,6 +6447,7 @@ impl<
                                         if push_q[slot].valid {
                                             push_q[slot].line_data = fresh;
                                             push_q[slot].upd_cycle = cyc;
+                                            push_q[slot].data_ready = true;
                                         } else {
                                             push_q[slot] = PushEntry {
                                                 valid: true,
@@ -6069,6 +6455,7 @@ impl<
                                                 line_data: fresh,
                                                 enq_cycle: cyc,
                                                 upd_cycle: cyc,
+                                                data_ready: true,
                                             };
                                         }
                                         if let Some(rw) = res_way {
@@ -6773,6 +7160,7 @@ impl<
         let mut pk = 0;
         while pk < PUSH_DEPTH {
             if push_q[pk].valid
+                && push_q[pk].data_ready
                 && !self.snoop_blocked(&snoops, push_q[pk].line_addr)
                 && (best_push.is_none() || push_q[pk].enq_cycle < best_enq)
             {
@@ -6826,102 +7214,142 @@ impl<
         let mut ack_budget = 1usize;
 
         // 5a. Response tokens (hits + maintenance). Return
-        // arbitration is by age (spec 4.2): among eligible tokens
-        // whose channel budget and sink permit emission, the
-        // oldest ready_cycle wins, slot order breaks ties. A
-        // younger token reusing a low slot therefore cannot
-        // overtake an older held token. Budgets stay per channel
-        // (load R, store 1, ack 1), so a stalled channel never
-        // blocks another.
-        loop {
-            let mut best: Option<usize> = None;
-            let mut tk = 0;
-            while tk < RESP_SLOTS {
-                let t = toks[tk];
-                if t.valid && cyc >= t.ready_cycle && (t.gate_wb.is_none() || t.gate_ok) {
-                    let emit_able = if t.kind == TOK_ACK {
-                        ack_budget > 0 && self.cache_ctrl_ack.rdy()
-                    } else if t.kind == TOK_LOAD {
-                        load_budget > 0 && self.l1d_pl2_load_resp.rdy()
-                    } else {
-                        store_budget > 0 && self.l1d_pl2_store_resp.rdy()
-                    };
-                    if emit_able {
-                        let better = match best {
-                            None => true,
-                            Some(b) => t.ready_cycle < toks[b].ready_cycle,
-                        };
-                        if better {
-                            best = Some(tk);
-                        }
-                    }
-                }
-                tk += 1;
-            }
-            let tk = match best {
+        // arbitration is by age (spec 4.2), registered at
+        // insertion into per-channel queues ordered by
+        // (ready_cycle, slot): route reads the load queue
+        // head (a younger token reusing a low slot cannot
+        // overtake an older held token), and store/ack scan
+        // only past gated heads. Budgets stay per channel
+        // (load R, store 1, ack 1), so a stalled channel
+        // never blocks another. Hit data arrives from the
+        // byte-select stage register, patch-maintained; the
+        // only emission-cycle overlay is a held store that
+        // has not merged yet (the narrow residue of the old
+        // fresh-at-response recompute).
+        self.hit_stage_advance(&mut toks, &mut push_q, cyc, true);
+        while load_budget > 0 && self.l1d_pl2_load_resp.rdy() {
+            let tk = match ret_load[0] {
                 Some(v) => v,
                 None => break,
             };
             let t = toks[tk];
-            if t.kind == TOK_ACK {
-                self.cache_ctrl_ack
-                    .call(CacheCtrlAck { tag: t.data as u16 });
-                ack_budget = ack_budget.wrapping_sub(1);
-                toks[tk] = RESP_TOKEN_EMPTY;
-            } else if t.kind == TOK_LOAD {
-                // A5/H23 fresh-at-response for hit tokens.
-                let mut resp_data = t.data;
-                let mut resp_beat = t.beat_data;
-                if t.fault == 0 {
-                    let la = pure::line_addr_of(t.phys_addr);
-                    let (fresh, cover) = self.fresh_line(
-                        la,
-                        CACHE_LINE_ZERO,
-                        0,
-                        &mshrs,
-                        &wbs,
-                        arr_install,
-                        arr_merge,
-                        work_store,
-                    );
-                    let span = pure::span_mask(pure::byte_offset(t.phys_addr), t.size as usize);
-                    if (cover & span) == span {
-                        resp_data = pure::extract_bytes(
-                            &fresh,
-                            pure::byte_offset(t.phys_addr),
-                            t.size as usize,
-                        );
-                    }
-                    if t.use_bank_map && cover == u64::MAX {
-                        resp_beat = pure::extract_beat_bytes(&fresh, &t.bank_map);
+            if !t.valid || cyc < t.ready_cycle || !(t.gate_wb.is_none() || t.gate_ok) {
+                break;
+            }
+            let mut resp_data = t.data;
+            let mut resp_beat = t.beat_data;
+            if t.fault == 0 {
+                if let Some(st) = work_store {
+                    if st.memory_type == MEM_TYPE_CACHEABLE
+                        && pure::line_addr_of(st.phys_addr)
+                            == pure::line_addr_of(t.phys_addr)
+                    {
+                        let mut mask = 0u64;
+                        let mut over = CACHE_LINE_ZERO;
+                        if st.line_mask != 0 {
+                            mask = st.line_mask;
+                            over = st.line_data;
+                        } else if st.cbo_type == CBO_ZERO {
+                            mask = pure::span_mask(
+                                pure::byte_offset(st.phys_addr),
+                                st.size as usize,
+                            );
+                        } else if st.cbo_type == CBO_NONE
+                            && st.size != 0
+                            && st.size <= 8
+                        {
+                            mask = pure::span_mask(
+                                pure::byte_offset(st.phys_addr),
+                                st.size as usize,
+                            );
+                            over = pure::scalar_to_line_at(
+                                st.data,
+                                pure::byte_offset(st.phys_addr),
+                                st.size as usize,
+                            );
+                        }
+                        if mask != 0 {
+                            let line = pure::merge_masked(&t.stage_line, mask, &over);
+                            resp_data = pure::extract_bytes(
+                                &line,
+                                pure::byte_offset(t.phys_addr),
+                                t.size as usize,
+                            );
+                            if t.use_bank_map {
+                                resp_beat =
+                                    pure::extract_beat_bytes(&line, &t.bank_map);
+                            }
+                        }
                     }
                 }
-                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
-                    idx: t.idx,
-                    is_frag1: t.is_frag1,
-                    data: resp_data,
-                    fault: t.fault,
-                    cflow_hint: t.cflow_hint,
-                    phys_addr: t.phys_addr,
-                    size: t.size,
-                    beat_data: resp_beat,
-                    bank_map: t.bank_map,
-                    use_bank_map: t.use_bank_map,
-                    exok: t.exok,
-                });
-                load_budget = load_budget.wrapping_sub(1);
-                toks[tk] = RESP_TOKEN_EMPTY;
-            } else {
-                self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
-                    idx: t.idx,
-                    is_frag1: t.is_frag1,
-                    fault: t.fault,
-                    // Token stores are cacheable/maintenance:
-                    // no monitor operation, verdict clear.
-                    exok: t.exok,
-                });
-                store_budget = store_budget.wrapping_sub(1);
-                toks[tk] = RESP_TOKEN_EMPTY;
+            }
+            self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
+                idx: t.idx,
+                is_frag1: t.is_frag1,
+                data: resp_data,
+                fault: t.fault,
+                cflow_hint: t.cflow_hint,
+                phys_addr: t.phys_addr,
+                size: t.size,
+                beat_data: resp_beat,
+                bank_map: t.bank_map,
+                use_bank_map: t.use_bank_map,
+                exok: t.exok,
+            });
+            load_budget = load_budget.wrapping_sub(1);
+            toks[tk] = RESP_TOKEN_EMPTY;
+            self.ret_remove(&mut ret_load, 0);
+        }
+        if store_budget > 0 && self.l1d_pl2_store_resp.rdy() {
+            let mut pos = 0;
+            while pos < RESP_SLOTS {
+                match ret_store[pos] {
+                    None => break,
+                    Some(tk) => {
+                        let t = toks[tk];
+                        if t.valid
+                            && cyc >= t.ready_cycle
+                            && (t.gate_wb.is_none() || t.gate_ok)
+                        {
+                            self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
+                                idx: t.idx,
+                                is_frag1: t.is_frag1,
+                                fault: t.fault,
+                                // Token stores are cacheable/
+                                // maintenance: no monitor
+                                // operation, verdict clear.
+                                exok: t.exok,
+                            });
+                            store_budget = store_budget.wrapping_sub(1);
+                            toks[tk] = RESP_TOKEN_EMPTY;
+                            self.ret_remove(&mut ret_store, pos);
+                            break;
+                        }
+                    }
+                }
+                pos += 1;
+            }
+        }
+        if ack_budget > 0 && self.cache_ctrl_ack.rdy() {
+            let mut pos = 0;
+            while pos < RESP_SLOTS {
+                match ret_ack[pos] {
+                    None => break,
+                    Some(tk) => {
+                        let t = toks[tk];
+                        if t.valid
+                            && cyc >= t.ready_cycle
+                            && (t.gate_wb.is_none() || t.gate_ok)
+                        {
+                            self.cache_ctrl_ack
+                                .call(CacheCtrlAck { tag: t.data as u16 });
+                            toks[tk] = RESP_TOKEN_EMPTY;
+                            self.ret_remove(&mut ret_ack, pos);
+                            break;
+                        }
+                    }
+                }
+                pos += 1;
             }
         }
 
@@ -7979,6 +8407,9 @@ impl<
             pf_tag_clears,
             next_spec_cap: spec_caps,
             next_keeps: keeps,
+            next_ret_load: ret_load,
+            next_ret_store: ret_store,
+            next_ret_ack: ret_ack,
         });
     }
 
@@ -8148,6 +8579,9 @@ impl<
             self.state_async_merge = d.next_async_merge;
             self.state_spec_cap = d.next_spec_cap;
             self.state_keeps = d.next_keeps;
+            self.state_ret_load = d.next_ret_load;
+            self.state_ret_store = d.next_ret_store;
+            self.state_ret_ack = d.next_ret_ack;
         }
         self.state_cycle = self.state_cycle.wrapping_add(1);
     }
