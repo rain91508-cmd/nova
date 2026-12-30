@@ -1866,6 +1866,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     split_pair: crosses,
                     split_orig_size: sc.size,
                     split_lo_bytes: lo_bytes as u8,
+                    ss_dep_valid: sc.ss_dep_valid,
+                    ss_dep_sq_idx: sc.ss_dep_sq_idx,
                     ..LOAD_PASS_LATCH_EMPTY
                 };
                 self.s0_loss_streak[inst] = 0;

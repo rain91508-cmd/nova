@@ -336,6 +336,9 @@ pub const VIOLATION_HOLD_EMPTY: ViolationHold = ViolationHold {
 struct InsVecMeta {
     pub mb_index: [u16; LOAD_INSERT_PORTS],
     pub fs_idx: [u32; LOAD_INSERT_PORTS],
+    pub ss_dep_valid: [bool; LOAD_INSERT_PORTS],
+    pub ss_dep_sq_idx: [u32; LOAD_INSERT_PORTS],
+    pub ss_dep_strict: [bool; LOAD_INSERT_PORTS],
     pub len: usize,
 }
 
@@ -350,6 +353,9 @@ struct FreeShadows<const NT: usize = 1> {
 const INS_VEC_META_EMPTY: InsVecMeta = InsVecMeta {
     mb_index: [MB_IDX_NONE; LOAD_INSERT_PORTS],
     fs_idx: [MB_FS_IDX_NONE; LOAD_INSERT_PORTS],
+    ss_dep_valid: [false; LOAD_INSERT_PORTS],
+    ss_dep_sq_idx: [0; LOAD_INSERT_PORTS],
+    ss_dep_strict: [false; LOAD_INSERT_PORTS],
     len: 0,
 };
 
@@ -1903,7 +1909,26 @@ impl<
 
         // Forward external execute & D-Cache responses to LoadUnit / StoreUnit / PSQ.
         for ex in self.pending_exec_load.iter() {
-            let _ = self.c_lu_exec.try_call(*ex);
+            let mut ex_fwd = *ex;
+            if ex_fwd.valid && !ex_fwd.ss_dep_valid && ex_fwd.tid < NT {
+                let mut pj = 0usize;
+                while pj < VLQ_SZ {
+                    let rec = self.state_pending_lq[pj];
+                    if rec.valid && rec.tid == ex_fwd.tid && rec.lq_pos == ex_fwd.lq_pos {
+                        if rec.ss_dep_valid
+                            && !sq_emp[ex_fwd.tid]
+                            && types::pure::is_before(st_ar[ex_fwd.tid], rec.ss_dep_sq_idx, self.vsq_id_w)
+                        {
+                            ex_fwd.ss_dep_valid = true;
+                            ex_fwd.ss_dep_sq_idx = rec.ss_dep_sq_idx;
+                            ex_fwd.ss_dep_strict = rec.ss_dep_strict;
+                        }
+                        break;
+                    }
+                    pj = pj.wrapping_add(1);
+                }
+            }
+            let _ = self.c_lu_exec.try_call(ex_fwd);
         }
         for ff in self.pending_fs_free.iter() {
             let _ = self.c_mb_fs_free.try_call(*ff);
@@ -2443,11 +2468,23 @@ impl<
                 tid0 = il.tid;
                 let lq_pos = self.state_vlq_enq_shadow[il.tid].wrapping_add(cnt as u64);
                 let lq_idx = types::pure::age_key(lq_pos, self.lq_id_w);
-                // B-5: Query StoreSetV2CL at load dispatch.
-                let _ss_chk = self.c_ss_check.call(SsCheckReq {
+                // B-5 / Gap 2: Query StoreSetV2CL at load dispatch and latch MDP dependency.
+                let ss_chk = self.c_ss_check.call(SsCheckReq {
                     tid: il.tid,
                     pc: il.pc,
                 });
+                let (ss_v, ss_sq, ss_strict) = if ss_chk.ssit_hit && ss_chk.strict {
+                    let vsq_tip = self.state_vsq_enq_shadow[il.tid];
+                    if vsq_tip > 0 {
+                        (true, types::pure::age_key(vsq_tip.wrapping_sub(1), self.vsq_id_w), true)
+                    } else {
+                        (false, 0, false)
+                    }
+                } else if ss_chk.ssit_hit && ss_chk.lfst_valid {
+                    (true, ss_chk.producer_sq_idx, false)
+                } else {
+                    (false, 0, false)
+                };
                 let mut fs_idx = VLQ_FS_IDX_INVALID;
                 let mut mb_idx = MB_IDX_NONE;
                 if il.vec_uop.isvec {
@@ -2506,6 +2543,9 @@ impl<
                 if cnt < LOAD_INSERT_PORTS {
                     vec_meta.mb_index[cnt] = mb_idx;
                     vec_meta.fs_idx[cnt] = fs_idx;
+                    vec_meta.ss_dep_valid[cnt] = ss_v;
+                    vec_meta.ss_dep_sq_idx[cnt] = ss_sq;
+                    vec_meta.ss_dep_strict[cnt] = ss_strict;
                 }
                 vlq_items[cnt] = VlqEnqItem {
                     tid: il.tid,
@@ -3039,9 +3079,9 @@ impl<
                 rob_idx: il.rob_idx,
                 uop_idx: il.vec_uop.uop_idx,
                 sq_snap: types::pure::age_key(self.state_vsq_enq_shadow[il.tid], self.vsq_id_w),
-                ss_dep_valid: false,
-                ss_dep_sq_idx: 0,
-                ss_dep_strict: false,
+                ss_dep_valid: if ins_i < ins_meta.len { ins_meta.ss_dep_valid[ins_i] } else { false },
+                ss_dep_sq_idx: if ins_i < ins_meta.len { ins_meta.ss_dep_sq_idx[ins_i] } else { 0 },
+                ss_dep_strict: if ins_i < ins_meta.len { ins_meta.ss_dep_strict[ins_i] } else { false },
                 aq_class: il.is_atomic || il.is_acquire,
                 strictly_ordered: il.strictly_ordered,
                 pc: il.pc,

@@ -2729,3 +2729,409 @@ fn lsqv2_gap1_nsq_credit_parking_and_repromotion() {
     assert!(sink.borrow().store_replay_cnt >= 1, "NSQ promotion must emit ext_store_replay");
     assert_eq!(sink.borrow().store_replays[0], (0, 12), "ext_store_replay must name promoted store (tid=0, vsq_pos=12)");
 }
+
+
+/// Gap 2: Verify `StoreSetV2CL` `check_inst` prediction latches into `PendingLqRecord`,
+/// stamps `ss_dep_*` onto `ScalarExecLoadReq`, holds the load in `LRQ` under `C_MA` while
+/// the predicted producer store is unresolved, and wakes via `MdpWakeup` (`mark_store_addr_ready`)
+/// to complete via STLF.
+#[test]
+fn lsqv2_gap2_storeset_prediction_cma_hold_and_mdp_wake() {
+    use nova::cl::lsq_v2::lrq::C_MA;
+    use nova::cl::lsq_v2::parent::TrainHold;
+    use nova::cl::lsq_v2::store_unit::{ScalarExecStoreAddrReq, SCALAR_EXEC_STORE_ADDR_EMPTY};
+    let mut sim = Sim::new();
+    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_gap2_ss", 16, PmaTable::default_all_cacheable());
+    let sink = sim.add_named("ext_sink", LsqV2ExtSinkCL::construct());
+    bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+
+    type Par = LsqV2ParentCL<24, 32, 16, 8, 1>;
+    let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
+    let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
+    let mut ex_ld: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
+    let mut ex_sta: Caller<ScalarExecStoreAddrReq, ()> = Caller::unbound();
+    let mut ex_std: Caller<ExecStoreDataReq, ()> = Caller::unbound();
+    let mut mmu_r: Caller<DtlbMmuResp, ()> = Caller::unbound();
+    let mut va_r: Caller<DtlbVaProbeResp, ()> = Caller::unbound();
+
+    bind(&mut ins_ld, &sub.parent, Par::insert_load_ref());
+    bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
+    bind(&mut ex_ld, &sub.parent, Par::execute_load_ref());
+    bind(&mut ex_sta, &sub.parent, Par::execute_store_addr_ref());
+    bind(&mut ex_std, &sub.parent, Par::execute_store_data_ref());
+    bind(&mut mmu_r, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dtlb_resp_ref());
+    bind(&mut va_r, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref());
+
+    let id_il = sim.declare_external(&ins_ld);
+    let id_is = sim.declare_external(&ins_st);
+    let id_el = sim.declare_external(&ex_ld);
+    let id_es = sim.declare_external(&ex_sta);
+    let id_ed = sim.declare_external(&ex_std);
+    let id_mr = sim.declare_external(&mmu_r);
+    let id_vr = sim.declare_external(&va_r);
+    sim.elaborate().expect("elaborate Gap 2 StoreSet test");
+
+    let store_pc = 0x8000_2000u64;
+    let load_pc = 0x8000_2004u64;
+
+    // 1. Dispatch Store A (vsq_id=0) and train StoreSet on (store_pc, load_pc) via a RAW violation.
+    let mut r_st0 = ParentInsertStoreResp::default();
+    sim.tick_parts(&mut [(id_is, &mut || {
+        r_st0 = ins_st.call(ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(1),
+            pc: store_pc,
+            rob_idx: 1,
+            mem_size: 4,
+            ..ParentInsertStoreReq::default()
+        });
+    })]);
+    assert!(r_st0.accepted);
+    // Let Store A's c_ss_alloc commit into StoreSetV2CL::store_list before W7 training fires.
+    sim.tick();
+    // Trigger Parent W7 StoreSet training via state_train_hold (mirrors RAW nuke training path).
+    sub.parent.borrow_mut().state_train_hold[0] = TrainHold {
+        owed: true,
+        store_vsq_id: r_st0.vsq_id,
+        load_pc,
+    };
+    sim.tick();
+    sim.tick();
+
+    // 2. Dispatch Store B (same store_pc -> populates LFST) then younger Load B (same load_pc -> hits SSIT+LFST).
+    let mut r_st1 = ParentInsertStoreResp::default();
+    let mut r_ld1 = ParentInsertLoadResp::default();
+    sim.tick_parts(&mut [(id_is, &mut || {
+        r_st1 = ins_st.call(ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(2),
+            pc: store_pc,
+            rob_idx: 2,
+            mem_size: 4,
+            ..ParentInsertStoreReq::default()
+        });
+    })]);
+    assert!(r_st1.accepted);
+    sim.tick(); // let StoreSet alloc_store commit LFST before Load B dispatches
+    sim.tick_parts(&mut [(id_il, &mut || {
+        r_ld1 = ins_ld.call(ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(3),
+            pc: load_pc,
+            rob_idx: 3,
+            sre_id: 0,
+            mem_size: 4,
+            is_signed: false,
+            dest_phys_reg: 18,
+            ..ParentInsertLoadReq::default()
+        });
+    })]);
+    assert!(r_ld1.accepted);
+    sim.tick();
+
+    // Verify Parent latched StoreSet prediction onto PendingLqRecord.
+    {
+        let p = sub.parent.borrow();
+        let rec = p.state_pending_lq[0];
+        let ss_b = sub.store_set.borrow();
+        let ssit_cnt = ss_b.ssit.iter().filter(|e| e.valid).count();
+        let sl_cnt = ss_b.store_list.iter().filter(|e| e.valid).count();
+        let lfst_cnt = ss_b.lfst.iter().flatten().filter(|e| e.valid).count();
+        assert!(
+            rec.valid && rec.ss_dep_valid,
+            "PendingLqRecord must latch StoreSet ss_dep_valid (valid={} ss_dep={} ssit={} sl={} lfst={} r_st0={} r_st1={})",
+            rec.valid, rec.ss_dep_valid, ssit_cnt, sl_cnt, lfst_cnt, r_st0.vsq_id, r_st1.vsq_id
+        );
+        assert_eq!(rec.ss_dep_sq_idx, r_st1.vsq_id, "ss_dep_sq_idx must point to Store B");
+    }
+
+    // 3. Execute Load B BEFORE Store B STA -> must replay into LRQ under C_MA and NOT fire D-Cache load.
+    sim.tick_parts(&mut [(id_el, &mut || {
+        ex_ld.call(ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: 3,
+            sre_id: 0,
+            pc: load_pc,
+            lq_idx: r_ld1.lq_idx,
+            lq_pos: r_ld1.lq_pos,
+            sq_snap: r_st1.vsq_id + 1,
+            vaddr: 0x8000_5000,
+            size: 4,
+            is_signed: false,
+            dest_phys_reg: 18,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        });
+    })]);
+
+    let mut mmu_idx = 0usize;
+    let mut saw_cma = false;
+    for _ in 0..16 {
+        let mc = sink.borrow().mmu_cnt;
+        if mmu_idx < mc {
+            let req = sink.borrow().mmu_reqs[mmu_idx];
+            mmu_idx += 1;
+            sim.tick_parts(&mut [
+                (id_mr, &mut || {
+                    mmu_r.call(DtlbMmuResp {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        paddr: req.vaddr,
+                        fault: FAULT_NONE,
+                        miss: false,
+                        pbmt: PBMT_PMA,
+                    })
+                }),
+                (id_vr, &mut || {
+                    va_r.call(DtlbVaProbeResp {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        hit: false,
+                        data: 0,
+                    })
+                }),
+            ]);
+        } else {
+            sim.tick();
+        }
+        let lrq_b = sub.lrq.borrow();
+        for e in lrq_b.entries.iter() {
+            if e.allocated && e.cause == C_MA && e.blocking && e.block_ref == r_st1.vsq_id {
+                saw_cma = true;
+            }
+        }
+        if saw_cma {
+            break;
+        }
+    }
+    assert!(saw_cma, "Load B must be held in LRQ with C_MA blocked on Store B");
+    assert_eq!(sink.borrow().load_pa_cnt, 0, "C_MA-blocked load must not issue speculative D-Cache load");
+
+    // 4. Deliver Store B STD + STA -> StoreSet mark_store_addr_ready wakes Load B via MdpWakeup -> STLF hit!
+    let before_sc = sink.borrow().scalar_cnt;
+    sim.tick_parts(&mut [
+        (id_ed, &mut || {
+            ex_std.call(ExecStoreDataReq {
+                valid: true,
+                is_vec: false,
+                tid: 0,
+                vsq_id: r_st1.vsq_id,
+                vsq_pos: r_st1.vsq_pos,
+                uop_idx: 0,
+                scalar_data: 0xCAFE_BABE,
+                vec_value: [0; 16],
+                is_cross_line: false,
+            });
+        }),
+        (id_es, &mut || {
+            ex_sta.call(ScalarExecStoreAddrReq {
+                valid: true,
+                tid: 0,
+                vsq_id: r_st1.vsq_id,
+                vsq_pos: r_st1.vsq_pos,
+                vaddr: 0x8000_5000,
+                size: 4,
+                rob_idx: 2,
+                pc: store_pc,
+                ..SCALAR_EXEC_STORE_ADDR_EMPTY
+            });
+        }),
+    ]);
+
+    let mut got_load = false;
+    let mut load_val = 0u64;
+    for _ in 0..24 {
+        let mc = sink.borrow().mmu_cnt;
+        if mmu_idx < mc {
+            let req = sink.borrow().mmu_reqs[mmu_idx];
+            mmu_idx += 1;
+            sim.tick_parts(&mut [
+                (id_mr, &mut || {
+                    mmu_r.call(DtlbMmuResp {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        paddr: req.vaddr,
+                        fault: FAULT_NONE,
+                        miss: false,
+                        pbmt: PBMT_PMA,
+                    })
+                }),
+                (id_vr, &mut || {
+                    va_r.call(DtlbVaProbeResp {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        hit: false,
+                        data: 0,
+                    })
+                }),
+            ]);
+        } else {
+            sim.tick();
+        }
+        let sb = sink.borrow();
+        for idx in before_sc..sb.scalar_cnt {
+            if !sb.scalar_resps[idx].is_store && sb.scalar_resps[idx].dest_phys_reg == 18 {
+                got_load = true;
+                load_val = sb.scalar_resps[idx].data;
+            }
+        }
+        if got_load {
+            break;
+        }
+    }
+    assert!(got_load, "Load B must wake from LRQ C_MA on Store B STA and complete via STLF");
+    assert_eq!(load_val, 0xCAFE_BABE, "Load B must receive Store B forwarded data");
+}
+
+
+/// Gap 3: Verify `ext_async_fault` (`nc_store_comp`, Block §3.8) propagates from `PSQ` through
+/// `LsqV2ParentCL` into `LsqV2ExtSinkCL` on a faulted NC/IO store drain completion.
+#[test]
+fn lsqv2_gap3_async_fault_nc_store_comp_propagation() {
+    use nova::cl::lsq_v2::parent::ParentCommitStoresReq;
+    use nova::cl::lsq_v2::psq::PsqDcacheRespIn;
+    use nova::cl::lsq_v2::store_unit::{ScalarExecStoreAddrReq, SCALAR_EXEC_STORE_ADDR_EMPTY};
+    use nova::cl::lsq_v2::types::{ASYNC_FAULT_NC_STORE_COMP, PBMT_IO};
+    let mut sim = Sim::new();
+    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_gap3_af", 16, PmaTable::default_all_cacheable());
+    let sink = sim.add_named("ext_sink", LsqV2ExtSinkCL::construct());
+    bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+
+    type Par = LsqV2ParentCL<24, 32, 16, 8, 1>;
+    let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
+    let mut ex_sta: Caller<ScalarExecStoreAddrReq, ()> = Caller::unbound();
+    let mut ex_std: Caller<ExecStoreDataReq, ()> = Caller::unbound();
+    let mut cmt_st: Caller<ParentCommitStoresReq, ()> = Caller::unbound();
+    let mut dc_sr: Caller<PsqDcacheRespIn, ()> = Caller::unbound();
+    let mut mmu_r: Caller<DtlbMmuResp, ()> = Caller::unbound();
+    let mut va_r: Caller<DtlbVaProbeResp, ()> = Caller::unbound();
+
+    bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
+    bind(&mut ex_sta, &sub.parent, Par::execute_store_addr_ref());
+    bind(&mut ex_std, &sub.parent, Par::execute_store_data_ref());
+    bind(&mut cmt_st, &sub.parent, Par::commit_stores_ref());
+    bind(&mut dc_sr, &sub.parent, Par::dcache_store_resp_ref());
+    bind(&mut mmu_r, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dtlb_resp_ref());
+    bind(&mut va_r, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref());
+
+    let id_is = sim.declare_external(&ins_st);
+    let id_es = sim.declare_external(&ex_sta);
+    let id_ed = sim.declare_external(&ex_std);
+    let id_cs = sim.declare_external(&cmt_st);
+    let id_ds = sim.declare_external(&dc_sr);
+    let id_mr = sim.declare_external(&mmu_r);
+    let id_vr = sim.declare_external(&va_r);
+    sim.elaborate().expect("elaborate Gap 3 async fault test");
+
+    // 1. Dispatch, STA (PBMT_IO -> device/NC store), STD, and commit.
+    let mut r_st = ParentInsertStoreResp::default();
+    sim.tick_parts(&mut [(id_is, &mut || {
+        r_st = ins_st.call(ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(1),
+            pc: 0x8000_3000,
+            rob_idx: 1,
+            mem_size: 4,
+            ..ParentInsertStoreReq::default()
+        });
+    })]);
+    assert!(r_st.accepted);
+    sim.tick_parts(&mut [
+        (id_ed, &mut || {
+            ex_std.call(ExecStoreDataReq {
+                valid: true,
+                is_vec: false,
+                tid: 0,
+                vsq_id: r_st.vsq_id,
+                vsq_pos: r_st.vsq_pos,
+                uop_idx: 0,
+                scalar_data: 0xCAFE_0001,
+                vec_value: [0; 16],
+                is_cross_line: false,
+            });
+        }),
+        (id_es, &mut || {
+            ex_sta.call(ScalarExecStoreAddrReq {
+                valid: true,
+                tid: 0,
+                vsq_id: r_st.vsq_id,
+                vsq_pos: r_st.vsq_pos,
+                vaddr: 0x1000_0000,
+                size: 4,
+                rob_idx: 1,
+                pc: 0x8000_3000,
+                priv_mode: 3,
+                ..SCALAR_EXEC_STORE_ADDR_EMPTY
+            });
+        }),
+    ]);
+
+    let mut mmu_idx = 0usize;
+    let mut committed = false;
+    let mut st_idx = 0usize;
+    for _ in 0..32 {
+        let mc = sink.borrow().mmu_cnt;
+        let sc = sink.borrow().store_pa_cnt;
+        if mmu_idx < mc {
+            let req = sink.borrow().mmu_reqs[mmu_idx];
+            mmu_idx += 1;
+            sim.tick_parts(&mut [
+                (id_mr, &mut || {
+                    mmu_r.call(DtlbMmuResp {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        paddr: 0x1000_0000,
+                        fault: FAULT_NONE,
+                        miss: false,
+                        pbmt: PBMT_IO,
+                    })
+                }),
+                (id_vr, &mut || {
+                    va_r.call(DtlbVaProbeResp {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        hit: false,
+                        data: 0,
+                    })
+                }),
+            ]);
+        } else if !committed && sink.borrow().scalar_cnt >= 1 {
+            committed = true;
+            sim.tick_parts(&mut [(id_cs, &mut || {
+                cmt_st.call(ParentCommitStoresReq {
+                    tid: 0,
+                    youngest_seqnum: ProbeVal::new(1),
+                    retire_pos: r_st.vsq_pos as i64,
+                    rob_head_len: 1,
+                    rob_heads: [1, 0, 0, 0, 0, 0, 0, 0],
+                });
+            })]);
+        } else if st_idx < sc {
+            let sreq = sink.borrow().store_pa_reqs[st_idx];
+            st_idx += 1;
+            sim.tick_parts(&mut [(id_ds, &mut || {
+                dc_sr.call(PsqDcacheRespIn {
+                    tag_idx: sreq.idx,
+                    fault: 7, // Store/AMO access fault on NC/IO drain
+                    exok: false,
+                });
+            })]);
+        } else {
+            sim.tick();
+        }
+        if sink.borrow().afault_cnt >= 1 {
+            break;
+        }
+    }
+    assert!(sink.borrow().afault_cnt >= 1, "faulted NC/IO store drain must emit ext_async_fault");
+    let af = sink.borrow().async_faults[0];
+    assert_eq!(af.tid, 0);
+    assert_eq!(af.fault_type, ASYNC_FAULT_NC_STORE_COMP);
+    assert_eq!(af.addr, 0x1000_0000);
+}

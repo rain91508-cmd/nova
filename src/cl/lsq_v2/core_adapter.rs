@@ -36,6 +36,7 @@ use crate::cl::lsq_v2::parent::{
 };
 use crate::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDrainPaReq, PsqUopKey,
+    PSQ_ASYNC_FAULT_EMPTY,
     PSQ_DRAIN_PA_REQ_EMPTY,
 };
 use crate::cl::lsq_v2::store_unit::{
@@ -604,6 +605,13 @@ pub struct LsqV2CoreBridgeCL<
     state_kill_rc: [(usize, usize); 32],
     #[state(default = 0)]
     state_kill_rc_len: usize,
+    // Bounded core->platform async fault recorder (LSQv2 Block §3.8, Gap 3).
+    #[state(default = [PSQ_ASYNC_FAULT_EMPTY; 16])]
+    pub state_async_fault_log: [PsqAsyncFaultOut; 16],
+    #[state(default = 0)]
+    pub state_async_fault_len: usize,
+    #[state(default = false)]
+    pub state_async_fault_overflow: bool,
 
     // Staged outbound queues from LsqV2Subsystem (latched in commit_state, drained in up_process).
     #[state(default = [DTLB_TRANSLATE_REQ_EMPTY; 8])]
@@ -966,6 +974,18 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
     #[callee]
     pub fn v2_recv_async_fault(&mut self, r: PsqAsyncFaultOut) {
         self.pending_v2_afault.push(r);
+    }
+    #[callee]
+    pub fn async_fault_count(&self) -> usize {
+        self.state_async_fault_len
+    }
+    #[callee]
+    pub fn async_fault_peek(&self, idx: usize) -> PsqAsyncFaultOut {
+        if idx < self.state_async_fault_len {
+            self.state_async_fault_log[idx]
+        } else {
+            PSQ_ASYNC_FAULT_EMPTY
+        }
     }
     #[callee]
     pub fn v2_recv_kill_rc(&mut self, r: (usize, usize)) {
@@ -2500,7 +2520,16 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
             }
         }
-        for _ in self.pending_v2_afault.drain() {}
+        for af in self.pending_v2_afault.drain() {
+            if af.valid {
+                if self.state_async_fault_len < 16 {
+                    self.state_async_fault_log[self.state_async_fault_len] = af;
+                    self.state_async_fault_len = self.state_async_fault_len.wrapping_add(1);
+                } else {
+                    self.state_async_fault_overflow = true;
+                }
+            }
+        }
         for rc in self.pending_v2_kill_rc.drain() {
             if self.state_kill_rc_len < 32 {
                 self.state_kill_rc[self.state_kill_rc_len] = rc;
