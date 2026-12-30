@@ -1,8 +1,8 @@
 //! LSQv2 Core Integration Adapter (`LsqV2CoreBridgeCL` + `LsqV2Core`).
 //!
-//! Instantiates the 13-component `LsqV2Minimal` subsystem (`vlq`, `vsq`,
+//! Instantiates the `LsqV2Minimal` subsystem (`vlq`, `vsq`,
 //! `store_set`, `rar`, `raw`, `lrq`, `psq`, `merge_buffer`, `vector_lsq`,
-//! `dtlb_probe`, `load_unit`, `store_unit`, `parent`) alongside
+//! `load_unit`, `store_unit`, `parent`) alongside
 //! `LsqV2CoreBridgeCL`, exposing the frozen `IEW` / `O3Core` / `O3Cpu` /
 //! `O3CoreBareMetalTb` ports (`LSQInsertLoadReq`, `LSQInsertStoreReq`,
 //! `LSQExecLoadReq`, `LSQExecStoreReq`, `SQSetStoreDataReq`, `TranslateReq` /
@@ -13,10 +13,6 @@ use crate::cl::lsq_v2::config::{
     LOAD_INSERT_PORTS, LRSC_RSV_SET_EXP_DEFAULT, MINIMAL_LRQ_SIZE, MINIMAL_MERGE_BUFFER_SIZE,
     MINIMAL_ORB_SIZE, MINIMAL_PSQ_SIZE, MINIMAL_RAR_SIZE, MINIMAL_RAW_SIZE, MINIMAL_VLQ_SIZE,
     MINIMAL_VSQ_SIZE, STORE_INSERT_PORTS,
-};
-use crate::cl::lsq_v2::dtlb_probe::{
-    DtlbMmuResp, DtlbProbeV2CL, DtlbTranslateReq, DtlbVaProbePa, DtlbVaProbeReq, DtlbVaProbeResp,
-    DTLB_TRANSLATE_REQ_EMPTY,
 };
 use crate::cl::lsq_v2::load_unit::{
     LoadPaReq, LoadPaResp, LoadUnitCL, ScalarExecLoadReq, VecExecLoadReq, LOAD_PA_REQ_EMPTY,
@@ -41,8 +37,8 @@ use crate::cl::lsq_v2::store_unit::{
     VEC_EXEC_STORE_EMPTY,
 };
 use crate::cl::lsq_v2::types::{
-    BankByteEntry, PmaTable, VecLsqUop, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_CBO_M, CMD_LD, CMD_ST,
-    PBMT_PMA, VEC_LSQ_UOP_EMPTY,
+    BankByteEntry, DtlbTranslateReq, DtlbTranslateResult, VecLsqUop, CFLOW_BEAT_EMPTY,
+    CMD_ATOM_W, CMD_CBO_M, CMD_LD, CMD_ST, DTLB_TRANSLATE_REQ_EMPTY, VEC_LSQ_UOP_EMPTY,
 };
 use crate::cl::params::{CACHE_BLK_SIZE, MAX_DEST_REGS, MAX_THREADS};
 use crate::cl::types::{
@@ -96,6 +92,8 @@ pub struct CoreLqEntry {
     split_hi_vaddr: u64,
     pa_lo_valid: bool,
     pa_hi_valid: bool,
+    xlate_lo_sent: bool,
+    xlate_hi_sent: bool,
     phys_addr: u64,
     phys_addr_hi: u64,
     memory_type: u8,
@@ -154,6 +152,8 @@ const CORE_LQ_EMPTY: CoreLqEntry = CoreLqEntry {
     split_hi_vaddr: 0,
     pa_lo_valid: false,
     pa_hi_valid: false,
+    xlate_lo_sent: false,
+    xlate_hi_sent: false,
     phys_addr: 0,
     phys_addr_hi: 0,
     memory_type: MEM_TYPE_CACHEABLE,
@@ -213,6 +213,8 @@ pub struct CoreSqEntry {
     split_hi_vaddr: u64,
     pa_lo_valid: bool,
     pa_hi_valid: bool,
+    xlate_lo_sent: bool,
+    xlate_hi_sent: bool,
     phys_addr: u64,
     phys_addr_hi: u64,
     memory_type: u8,
@@ -273,6 +275,8 @@ const CORE_SQ_EMPTY: CoreSqEntry = CoreSqEntry {
     split_hi_vaddr: 0,
     pa_lo_valid: false,
     pa_hi_valid: false,
+    xlate_lo_sent: false,
+    xlate_hi_sent: false,
     phys_addr: 0,
     phys_addr_hi: 0,
     memory_type: MEM_TYPE_CACHEABLE,
@@ -355,6 +359,10 @@ struct CoreIssueDelta {
     v2_vec_st_exec_valid: bool,
     v2_vec_st_exec_slot: usize,
     v2_squash_sent: [bool; 4],
+    ld_xlate_sent: [usize; 32],
+    ld_xlate_sent_cnt: usize,
+    st_xlate_sent: [usize; 32],
+    st_xlate_sent_cnt: usize,
     v2_mb_free: usize,
     v2_psq_free: usize,
     v2_st_ins_credits: usize,
@@ -400,6 +408,10 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     v2_vec_st_exec_valid: false,
     v2_vec_st_exec_slot: 0,
     v2_squash_sent: [false; 4],
+    ld_xlate_sent: [0; 32],
+    ld_xlate_sent_cnt: 0,
+    st_xlate_sent: [0; 32],
+    st_xlate_sent_cnt: 0,
     v2_mb_free: 8,
     v2_psq_free: 16,
     v2_st_ins_credits: 0,
@@ -857,7 +869,7 @@ pub struct LsqV2CoreBridgeCL<
     #[caller]
     pub lsq_tlbi_sync_comp: Caller<usize, ()>,
 
-    // Outbound callers into LsqV2ParentCL & DtlbProbeV2CL (live vector LSU path).
+    // Outbound callers into LsqV2ParentCL (live vector LSU path).
     #[caller]
     pub v2_insert_load: Caller<ParentInsertLoadReq, crate::cl::lsq_v2::parent::ParentInsertLoadResp>,
     #[caller]
@@ -879,9 +891,7 @@ pub struct LsqV2CoreBridgeCL<
     #[caller]
     pub v2_dc_store_resp: Caller<PsqDcacheRespIn, ()>,
     #[caller]
-    pub v2_dtlb_resp: Caller<DtlbMmuResp, ()>,
-    #[caller]
-    pub v2_va_probe_resp: Caller<DtlbVaProbeResp, ()>,
+    pub v2_dtlb_resp: Caller<DtlbTranslateResult, ()>,
     #[caller]
     pub v2_squash: Caller<ParentSquashReq, ()>,
     #[caller]
@@ -985,7 +995,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         self.pending_store_data.push(req);
     }
 
-    #[callee(vis = bypass)]
+    #[callee(rdy = self.pending_xlate_res.len() < 8, vis = bypass)]
     pub fn translate_result(&mut self, resp: TranslateResult) {
         self.pending_xlate_res.push(resp);
     }
@@ -1037,7 +1047,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         self.pending_snoop.push(ev);
     }
 
-    #[callee]
+    /// Direct data TLB lane request from the parent. Ready only
+    /// with queue room, so the parent queue holds under
+    /// backpressure and no lane request drops.
+    #[callee(rdy = self.v2_mmu_len + self.pending_v2_mmu.len() < 8)]
     pub fn v2_recv_mmu_req(&mut self, r: DtlbTranslateReq) {
         self.pending_v2_mmu.push(r);
     }
@@ -1473,6 +1486,123 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
 
+        // 2b. Retry scalar translations that backpressure held at
+        // execute time. The entry holds the request; no direct
+        // data TLB call drops when the MMU side is not ready.
+        {
+            let mut li = 0usize;
+            while li < LQ_SZ && self.translate_req.rdy() && delta.ld_xlate_sent_cnt < 16 {
+                let e = self.lq[li];
+                if e.valid
+                    && e.exec_received
+                    && !e.is_vec
+                    && !e.v2_routed
+                    && !e.completed
+                    && !e.fault_info.fault_valid
+                    && e.tid < NT
+                    && e.xlate_epoch == self.state_epoch[e.tid]
+                    && (!e.xlate_lo_sent || (e.is_split && !e.xlate_hi_sent))
+                {
+                    let vctx = self.csr_vm_read.call(e.tid);
+                    let cmd = if e.is_atomic { CMD_ATOM_W } else { CMD_LD };
+                    if !e.xlate_lo_sent {
+                        let sz0 = if e.is_split { e.split_lo_bytes } else { e.mem_size };
+                        self.translate_req.call(pure::build_translate_req(
+                            pure::encode_tag(false, false, li, self.tag_n),
+                            e.vaddr,
+                            e.tid,
+                            cmd,
+                            e.xlate_epoch,
+                            e.force_virt,
+                            sz0,
+                            vctx,
+                        ));
+                        if delta.ld_xlate_sent_cnt < 32 {
+                            delta.ld_xlate_sent[delta.ld_xlate_sent_cnt] = li;
+                            delta.ld_xlate_sent_cnt += 1;
+                        }
+                    } else if self.translate_req.rdy() {
+                        self.translate_req.call(pure::build_translate_req(
+                            pure::encode_tag(false, true, li, self.tag_n),
+                            e.split_hi_vaddr,
+                            e.tid,
+                            cmd,
+                            e.xlate_epoch,
+                            e.force_virt,
+                            e.mem_size.wrapping_sub(e.split_lo_bytes),
+                            vctx,
+                        ));
+                        if delta.ld_xlate_sent_cnt < 32 {
+                            delta.ld_xlate_sent[delta.ld_xlate_sent_cnt] = li + 128;
+                            delta.ld_xlate_sent_cnt += 1;
+                        }
+                    }
+                }
+                li += 1;
+            }
+            let mut si = 0usize;
+            while si < SQ_SZ && self.translate_req.rdy() && delta.st_xlate_sent_cnt < 16 {
+                let e = self.sq[si];
+                if e.valid
+                    && e.exec_received
+                    && !e.is_vec
+                    && !e.v2_routed
+                    && !e.is_fence_store
+                    && !e.fault_info.fault_valid
+                    && e.tid < NT
+                    && e.xlate_epoch == self.state_epoch[e.tid]
+                    && (!e.xlate_lo_sent || (e.is_split && !e.xlate_hi_sent))
+                {
+                    let vctx = self.csr_vm_read.call(e.tid);
+                    let cmd = if e.is_atomic || e.is_sc {
+                        CMD_ATOM_W
+                    } else if e.cache_maintenance && e.cbo_type != CBO_ZERO {
+                        CMD_CBO_M
+                    } else {
+                        CMD_ST
+                    };
+                    if !e.xlate_lo_sent {
+                        let eff_sz = if e.cache_maintenance {
+                            CACHE_BLK_SIZE as u8
+                        } else {
+                            e.mem_size
+                        };
+                        let sz0 = if e.is_split { e.split_lo_bytes } else { eff_sz };
+                        self.translate_req.call(pure::build_translate_req(
+                            pure::encode_tag(true, false, si, self.tag_n),
+                            e.vaddr,
+                            e.tid,
+                            cmd,
+                            e.xlate_epoch,
+                            e.force_virt,
+                            sz0,
+                            vctx,
+                        ));
+                        if delta.st_xlate_sent_cnt < 32 {
+                            delta.st_xlate_sent[delta.st_xlate_sent_cnt] = si;
+                            delta.st_xlate_sent_cnt += 1;
+                        }
+                    } else if self.translate_req.rdy() {
+                        self.translate_req.call(pure::build_translate_req(
+                            pure::encode_tag(true, true, si, self.tag_n),
+                            e.split_hi_vaddr,
+                            e.tid,
+                            cmd,
+                            e.xlate_epoch,
+                            e.force_virt,
+                            e.mem_size.wrapping_sub(e.split_lo_bytes),
+                            vctx,
+                        ));
+                        if delta.st_xlate_sent_cnt < 32 {
+                            delta.st_xlate_sent[delta.st_xlate_sent_cnt] = si + 128;
+                            delta.st_xlate_sent_cnt += 1;
+                        }
+                    }
+                }
+                si += 1;
+            }
+        }
+
         // 3. Issue TranslateReq for incoming execute_load & execute_store (unless squashed or misaligned).
         for el in self.pending_exec_load.iter() {
             if el.squashed {
@@ -1624,6 +1754,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         sz0,
                         vctx,
                     ));
+                    if delta.ld_xlate_sent_cnt < 32 {
+                        delta.ld_xlate_sent[delta.ld_xlate_sent_cnt] = el.lq_idx;
+                        delta.ld_xlate_sent_cnt += 1;
+                    }
                     if crosses && self.translate_req.rdy() {
                         let hi_va = (el.eff_addr & !63u64).wrapping_add(64);
                         let sz1 = e.mem_size.wrapping_sub(sz0);
@@ -1638,6 +1772,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             sz1,
                             vctx,
                         ));
+                        if delta.ld_xlate_sent_cnt < 32 {
+                            delta.ld_xlate_sent[delta.ld_xlate_sent_cnt] = el.lq_idx + 128;
+                            delta.ld_xlate_sent_cnt += 1;
+                        }
                     }
                 }
             }
@@ -1710,6 +1848,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         sz0,
                         vctx,
                     ));
+                    if delta.st_xlate_sent_cnt < 32 {
+                        delta.st_xlate_sent[delta.st_xlate_sent_cnt] = es.sq_idx;
+                        delta.st_xlate_sent_cnt += 1;
+                    }
                     if crosses && self.translate_req.rdy() {
                         let hi_va = (es.eff_addr & !63u64).wrapping_add(64);
                         let sz1 = eff_sz.wrapping_sub(sz0);
@@ -1724,6 +1866,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                             sz1,
                             vctx,
                         ));
+                        if delta.st_xlate_sent_cnt < 32 {
+                            delta.st_xlate_sent[delta.st_xlate_sent_cnt] = es.sq_idx + 128;
+                            delta.st_xlate_sent_cnt += 1;
+                        }
                     }
                 }
             }
@@ -2217,23 +2363,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
         for tr in self.pending_xlate_res.iter() {
             if (tr.tag & V2_TAG_BIT) != 0 {
+                // Direct data TLB result: the MMU answer goes to
+                // the parent unchanged, with its memory type and
+                // answer-source bit. No join stands in between.
                 let raw_tag = tr.tag & 0x7FFF;
-                let is_sq = (raw_tag.wrapping_shr(6) & 1) != 0;
-                let _ = self.v2_dtlb_resp.try_call(DtlbMmuResp {
+                let is_sq = (raw_tag.wrapping_shr(self.tag_n.wrapping_add(1)) & 1) != 0;
+                let _ = self.v2_dtlb_resp.try_call(DtlbTranslateResult {
                     tag: raw_tag,
-                    is_sq,
-                    tlb_hint: tr.tlb_hint as u32,
                     paddr: tr.paddr,
                     fault: tr.fault,
-                    miss: false,
-                    pbmt: PBMT_PMA,
-                });
-                let _ = self.v2_va_probe_resp.try_call(DtlbVaProbeResp {
-                    tag: raw_tag,
-                    is_sq,
+                    l1_hit: tr.l1_hit,
+                    l1_data: tr.l1_data,
+                    memory_type: tr.memory_type,
                     tlb_hint: tr.tlb_hint as u32,
-                    hit: false,
-                    data: 0,
+                    is_sq,
                 });
                 continue;
             }
@@ -2599,6 +2742,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let idx = el.lq_idx;
                 let e = self.lq[idx];
                 self.lq[idx].exec_received = true;
+                self.lq[idx].xlate_lo_sent = false;
+                self.lq[idx].xlate_hi_sent = false;
                 self.lq[idx].xlate_epoch = pre_squash_epoch[e.tid];
                 self.lq[idx].vaddr = el.eff_addr;
                 self.lq[idx].cluster_id = el.cluster_id;
@@ -2632,6 +2777,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let idx = es.sq_idx;
                 let s = self.sq[idx];
                 self.sq[idx].exec_received = true;
+                self.sq[idx].xlate_lo_sent = false;
+                self.sq[idx].xlate_hi_sent = false;
                 self.sq[idx].xlate_epoch = pre_squash_epoch[s.tid];
                 self.sq[idx].vaddr = es.eff_addr;
                 self.sq[idx].cluster_id = es.cluster_id;
@@ -2663,6 +2810,38 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         self.sq[idx].split_hi_vaddr = (es.eff_addr & !63u64).wrapping_add(64);
                     }
                 }
+            }
+        }
+
+        // Scalar translation issue marks (fast path and retry).
+        // Applied after the execute latches reset the marks, so a
+        // same-cycle fast-path issue is not lost.
+        if let Some(d) = &issue_delta {
+            let mut k = 0;
+            while k < d.ld_xlate_sent_cnt {
+                let code = d.ld_xlate_sent[k];
+                let idx = code % 128;
+                if idx < LQ_SZ && self.lq[idx].valid {
+                    if code >= 128 {
+                        self.lq[idx].xlate_hi_sent = true;
+                    } else {
+                        self.lq[idx].xlate_lo_sent = true;
+                    }
+                }
+                k += 1;
+            }
+            let mut k = 0;
+            while k < d.st_xlate_sent_cnt {
+                let code = d.st_xlate_sent[k];
+                let idx = code % 128;
+                if idx < SQ_SZ && self.sq[idx].valid {
+                    if code >= 128 {
+                        self.sq[idx].xlate_hi_sent = true;
+                    } else {
+                        self.sq[idx].xlate_lo_sent = true;
+                    }
+                }
+                k += 1;
             }
         }
 
@@ -3431,15 +3610,9 @@ impl LsqV2InternalSinkCL {
     pub fn recv_store_pa(&mut self, _r: PsqDrainPaReq) {}
     #[callee]
     pub fn recv_afault(&mut self, _r: PsqAsyncFaultOut) {}
-    #[callee]
-    pub fn recv_mmu(&mut self, _r: DtlbTranslateReq) {}
-    #[callee]
-    pub fn recv_va(&mut self, _r: DtlbVaProbeReq) {}
-    #[callee]
-    pub fn recv_pa(&mut self, _r: DtlbVaProbePa) {}
 }
 
-/// Composed LSQv2 core handle: 13-component `LsqV2Minimal` subsystem + `LsqV2CoreBridgeCL`.
+/// Composed LSQv2 core handle: `LsqV2Minimal` subsystem + `LsqV2CoreBridgeCL`.
 pub struct LsqV2Core<const NT: usize = 1> {
     pub bridge: CompHandle<LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, NT>>,
     pub sink: CompHandle<LsqV2InternalSinkCL>,
@@ -3470,7 +3643,7 @@ impl<const NT: usize> LsqV2Core<NT> {
             MINIMAL_MERGE_BUFFER_SIZE,
             CORE_TRACK_CAP,
             NT,
-        >::build(sim, prefix, 16, PmaTable::default_all_cacheable());
+        >::build(sim, prefix, 16);
         let bridge = sim.add_named(
             &format!("{prefix}.core_bridge"),
             LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::construct(),
@@ -3503,8 +3676,7 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut b.v2_commit_stores, &sub.parent, ParT::<NT>::commit_stores_ref());
             bind(&mut b.v2_dc_load_resp, &sub.parent, ParT::<NT>::dcache_load_resp_ref());
             bind(&mut b.v2_dc_store_resp, &sub.parent, ParT::<NT>::dcache_store_resp_ref());
-            bind(&mut b.v2_dtlb_resp, &sub.dtlb_probe, DtlbProbeV2CL::<NT>::dtlb_resp_ref());
-            bind(&mut b.v2_va_probe_resp, &sub.dtlb_probe, DtlbProbeV2CL::<NT>::dcache_va_probe_resp_ref());
+            bind(&mut b.v2_dtlb_resp, &sub.parent, ParT::<NT>::dtlb_result_ref());
             bind(&mut b.v2_squash, &sub.parent, ParT::<NT>::ic_squash_ref());
             bind(&mut b.v2_tlbi_inv, &sub.parent, ParT::<NT>::tlbi_inv_ref());
             bind(&mut b.v2_snoop, &sub.parent, ParT::<NT>::snoop_inv_ref());
@@ -3533,10 +3705,8 @@ impl<const NT: usize> LsqV2Core<NT> {
         }
         {
             type BrT<const N: usize> = LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, N>;
-            let mut d = sub.dtlb_probe.borrow_mut();
-            bind(&mut d.out_mmu_req, &bridge, BrT::<NT>::v2_recv_mmu_req_ref());
-            bind(&mut d.out_va_probe_req, &sink, LsqV2InternalSinkCL::recv_va_ref());
-            bind(&mut d.out_va_probe_pa, &sink, LsqV2InternalSinkCL::recv_pa_ref());
+            let mut p = sub.parent.borrow_mut();
+            bind(&mut p.ext_dtlb_req, &bridge, BrT::<NT>::v2_recv_mmu_req_ref());
         }
 
         Self { bridge, sink, sub }

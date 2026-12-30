@@ -11,7 +11,6 @@ pub mod csr_file;
 pub mod decode;
 pub mod direct_dtlb_lane;
 pub mod dispatch;
-pub mod dtlb_probe;
 pub mod fetch;
 pub mod free_list;
 pub mod frontend;

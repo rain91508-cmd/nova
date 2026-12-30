@@ -13,8 +13,10 @@
 //! tests reset, and writes a valid .fst waveform dump.
 
 use nova::cl::bac_v2::BACV2;
+use nova::cl::icache_v2::ICacheV2CL;
+use nova::cl::mmu::MMUCL;
 use nova::cl::o3_cpu::O3Cpu;
-use nova::cl::params::{DCACHE_READ_PORTS, L2_HIT_LAT};
+use nova::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT};
 use nova::cl::pl2_cache::PL2CacheCL;
 use nova::cl::types::{
     CacheLineBytes, PL2MemReq, PL2MemResp, CACHE_LINE_ZERO, PL2_MEM_REQ_EMPTY, PL2_MEM_RESP_EMPTY,
@@ -215,20 +217,10 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
                 ram_init.write_word(0x1000 + (idx as u64) * 4, 0x0000_0013);
             }
             let ram = sim.add_named("ram", ram_init);
-            bind(&mut cpu.icache.borrow_mut().mem_req, &ram, SimpleRamCL::ic_mem_req_ref());
+            // Wire CPU <-> RAM: PL2 memory port only. ICache fills
+            // and MMU walker reads are PL2-served inside O3Cpu.
             bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, SimpleRamCL::pl2_mem_req_ref());
-            {
-                let mut m = cpu.mmu.borrow_mut();
-                bind(&mut m.mmu_pl2_req, &ram, SimpleRamCL::mmu_pl2_req_ref());
-                bind(&mut m.mmu_pl2_ad_write, &ram, SimpleRamCL::mmu_pl2_ad_write_ref());
-            }
-            {
-                let mut r = ram.borrow_mut();
-                bind(&mut r.ic_mem_resp, &cpu.icache, IcT::mem_resp_ref());
-                bind(&mut r.pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
-                bind(&mut r.mmu_pl2_resp, &cpu.mmu, MmuT::mmu_pl2_resp_ref());
-                bind(&mut r.mmu_pl2_ad_resp, &cpu.mmu, MmuT::mmu_pl2_ad_resp_ref());
-            }
+            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
             let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
             bind(&mut set_pc_in, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
             sim.declare_external(&set_pc_in);

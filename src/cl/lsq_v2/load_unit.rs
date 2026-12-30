@@ -6,9 +6,8 @@
 //! dedupe records, split-load partial RF write state, and LR/AMO completion hooks.
 
 use crate::cl::lsq_v2::config::{
-    DTLB_PORTS, LOAD_PORTS, MAX_FLOW_NUM, REISSUE_PREEMPT_BOUND, VLEN, VLENB,
+    LOAD_PORTS, MAX_FLOW_NUM, REISSUE_PREEMPT_BOUND, VLEN, VLENB,
 };
-use crate::cl::lsq_v2::dtlb_probe::{DtlbTranslateReq, DtlbTranslateResult};
 use crate::cl::lsq_v2::lrq::{
     LrqKillCflowReq, LrqReissueItem, LrqUopInfo, C_DM, C_FF, C_RAR, C_RAW, C_SMF, C_TM,
     LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
@@ -20,8 +19,9 @@ use crate::cl::lsq_v2::psq::{
 use crate::cl::lsq_v2::rar::{RarResp, RAR_ALLOC_NONE, RAR_RESP_EMPTY};
 use crate::cl::lsq_v2::raw::{RawResp, RAW_ALLOC_NONE, RAW_RESP_EMPTY};
 use crate::cl::lsq_v2::types::{
-    self, BankByteEntry, CflowBeat, ASYNC_FAULT_DEVICE_LOAD, ASYNC_FAULT_NC_LR_UNSUPPORTED,
-    BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_LD, VIOL_RAR_FLUSH_AFTER,
+    self, BankByteEntry, CflowBeat, DtlbTranslateReq, DtlbTranslateResult,
+    ASYNC_FAULT_DEVICE_LOAD, ASYNC_FAULT_NC_LR_UNSUPPORTED, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
+    CMD_ATOM_W, CMD_LD, DTLB_TRANSLATE_RESULT_EMPTY, VIOL_RAR_FLUSH_AFTER,
 };
 use crate::cl::types::{
     DcacheBankByte, FaultInfo, PairedLoadResp, PairedLoadStatus, DCACHE_BANK_MAP_EMPTY, FAULT_NONE,
@@ -849,7 +849,12 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     #[pending]
     pending_reissue: PendingBatch<LrqReissueItem, LOAD_PORTS>,
     #[pending]
-    pending_tlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
+    pending_tlb_res: PendingBatch<DtlbTranslateResult, 8>,
+    /// Parent acceptance of the s0 lane request, by lane. The lane
+    /// holds in s0 until the parent queues the direct data TLB
+    /// request, so backpressure drops no request.
+    #[pending(vis = bypass)]
+    pending_tlb_ack: PendingBatch<usize, LOAD_PORTS>,
     #[pending]
     pending_rar_resp: PendingBatch<(usize, RarResp), LOAD_PORTS>,
     #[pending]
@@ -905,6 +910,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn deliver_tlb_result(&mut self, res: DtlbTranslateResult) {
         self.pending_tlb_res.push(res);
+    }
+
+    /// The parent queued lane `lane`'s direct data TLB request.
+    #[callee(vis = bypass)]
+    pub fn ack_s0_translate(&mut self, lane: usize) {
+        self.pending_tlb_ack.push(lane);
     }
 
     #[callee]
@@ -994,7 +1005,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
     /// LR/AMO (the paired form is never exclusive), not strictly
     /// ordered, single-line size in 1..=8, no latched fault and
     /// no translate/paired issue yet. Vector and store passes
-    /// keep the DTLBProbe path.
+    /// keep the direct DTLB lane path.
     #[callee]
     pub fn peek_s0_paired_candidate(&self, lane: usize) -> PairedCandidate {
         assert!(
@@ -1188,11 +1199,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 dc_cnt += 1;
             }
         }
-        let mut tlb_resps =
-            [crate::cl::lsq_v2::dtlb_probe::DTLB_TRANSLATE_RESULT_EMPTY; DTLB_PORTS];
+        let mut tlb_resps = [DTLB_TRANSLATE_RESULT_EMPTY; 8];
         let mut tlb_cnt = 0usize;
         for tr in self.pending_tlb_res.drain() {
-            if tlb_cnt < DTLB_PORTS {
+            if tlb_cnt < 8 {
                 tlb_resps[tlb_cnt] = tr;
                 tlb_cnt += 1;
             }
@@ -1647,7 +1657,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
 
         // ---- Advance s1 -> s2 (consume translate_result by tlb_hint == lrq_entry_id) ----
-        let mut tlb_used = [false; DTLB_PORTS];
+        let mut tlb_used = [false; 8];
         let mut hold_s1 = [false; LOAD_PORTS];
         let mut l1 = 0usize;
         while l1 < LOAD_PORTS {
@@ -1668,10 +1678,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == p.lrq_entry_id {
                             tlb_used[t_i] = true;
                             p.tlb_done = true;
-                            if tr.miss {
-                                p.replay_valid = true;
-                                p.replay_cause = C_TM;
-                            } else if tr.fault.fault_valid {
+                            if tr.fault.fault_valid {
                                 p.fault = tr.fault;
                             } else {
                                 p.line_paddr = tr.paddr;
@@ -1699,7 +1706,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 } else if p.tlb_done || p.fault.fault_valid || p.replay_valid {
                     self.s2_l[l1] = p;
                 } else {
-                    // Hold in s1 waiting for DtlbProbeV2CL / MMU response.
+                    // Hold in s1 waiting for the direct data TLB result.
+                    // A miss answers after the walk; there is no miss arm.
                     self.s1_l[l1] = p;
                     hold_s1[l1] = true;
                     self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
@@ -1711,6 +1719,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
 
         // ---- Advance s0 -> s1 (latch any TLB response arriving for a held s0 entry) ----
+        let mut tlb_acked = [false; LOAD_PORTS];
+        for lane in self.pending_tlb_ack.drain() {
+            if lane < LOAD_PORTS {
+                tlb_acked[lane] = true;
+            }
+        }
         let mut l0 = 0usize;
         while l0 < LOAD_PORTS {
             let mut p = self.s0_l[l0];
@@ -1723,17 +1737,14 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     l0 += 1;
                     continue;
                 }
-                if p.tlb_sent && !p.tlb_done && !p.fault.fault_valid && !p.replay_valid {
+                if (p.tlb_sent || tlb_acked[l0]) && !p.tlb_done && !p.fault.fault_valid && !p.replay_valid {
                     let mut t_i = 0;
                     while t_i < tlb_cnt {
                         let tr = tlb_resps[t_i];
                         if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == p.lrq_entry_id {
                             tlb_used[t_i] = true;
                             p.tlb_done = true;
-                            if tr.miss {
-                                p.replay_valid = true;
-                                p.replay_cause = C_TM;
-                            } else if tr.fault.fault_valid {
+                            if tr.fault.fault_valid {
                                 p.fault = tr.fault;
                             } else {
                                 p.line_paddr = tr.paddr;
@@ -1753,6 +1764,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         }
                         t_i += 1;
                     }
+                }
+                if !p.fault.fault_valid && !p.tlb_sent && !tlb_acked[l0] {
+                    // The parent has not queued this lane request yet:
+                    // hold in s0 and present it again next cycle.
+                    self.s0_l[l0] = p;
+                    l0 += 1;
+                    continue;
                 }
                 if !p.fault.fault_valid {
                     p.tlb_sent = true;

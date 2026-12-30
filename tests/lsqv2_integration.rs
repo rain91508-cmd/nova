@@ -1,16 +1,12 @@
 //! Slice 6 integration tests (`LSQv2_TestbenchInjection_Spec.md`):
-//! Composes the full 13-component `LsqV2Subsystem` (`LsqV2Minimal`, `LsqV2Parity`,
+//! Composes the full 12-component `LsqV2Subsystem` (`LsqV2Minimal`, `LsqV2Parity`,
 //! and `LsqV2Parity2T`) with external testbench responders:
 //! - RAR Release Injector (`snoop_inv` + `snoop_resp` counter)
-//! - PMA/PBMT MMU responder (`DtlbProbeV2CL` internal)
+//! - Direct data TLB responder on the parent lane port
 //! - E3 `VLENB` + `bank_map` cflow-beat D-Cache responder
 //! - Vector uop stub (`insert_load` / `execute_vec_load` -> `MergeBuffer` -> `create_vec_load`)
 //! - Squash fan-out + 1-cycle recovery + schedule-seed invariance.
 
-use nova::cl::lsq_v2::dtlb_probe::{
-    DtlbMmuResp, DtlbProbeV2CL, DtlbTranslateReq, DtlbVaProbePa, DtlbVaProbeReq, DtlbVaProbeResp,
-    DTLB_TRANSLATE_REQ_EMPTY,
-};
 use nova::cl::lsq_v2::load_unit::{
     LoadPaReq, LoadPaResp, ScalarExecLoadReq, VecExecLoadReq, LOAD_PA_REQ_EMPTY,
     SCALAR_EXEC_LOAD_EMPTY, VEC_EXEC_LOAD_EMPTY,
@@ -32,8 +28,8 @@ use nova::cl::lsq_v2::store_unit::{
     ExecStoreDataReq, VecExecStoreReq, EXEC_STORE_DATA_EMPTY, VEC_EXEC_STORE_EMPTY,
 };
 use nova::cl::lsq_v2::types::{
-    CflowBeat, PmaRegion, PmaTable, VecLsqUop, CFLOW_BEAT_EMPTY, PBMT_PMA, VEC_LSQ_UOP_EMPTY,
-    VEC_MODE_UNIT_STRIDE,
+    CflowBeat, DtlbTranslateReq, DtlbTranslateResult, VecLsqUop, CFLOW_BEAT_EMPTY,
+    DTLB_TRANSLATE_REQ_EMPTY, VEC_LSQ_UOP_EMPTY, VEC_MODE_UNIT_STRIDE,
 };
 use nova::cl::types::{FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::ProbeVal;
@@ -82,10 +78,6 @@ pub struct LsqV2ExtSinkCL {
     #[state(default = 0)]
     pub mmu_cnt: usize,
 
-    #[state(default = [DtlbVaProbeReq { tag: 0, vaddr: 0, is_sq: false, tlb_hint: 0 }; 16])]
-    pub va_probes: [DtlbVaProbeReq; 16],
-    #[state(default = 0)]
-    pub va_cnt: usize,
 
     #[pending]
     p_sc: PendingBatch<ParentScalarRespOut, 4>,
@@ -103,10 +95,6 @@ pub struct LsqV2ExtSinkCL {
     p_af: PendingBatch<PsqAsyncFaultOut, 4>,
     #[pending]
     p_mmu: PendingBatch<DtlbTranslateReq, 8>,
-    #[pending]
-    p_va: PendingBatch<DtlbVaProbeReq, 8>,
-    #[pending]
-    p_pa: PendingBatch<DtlbVaProbePa, 8>,
 }
 
 impl LsqV2ExtSinkCL {
@@ -148,14 +136,6 @@ impl LsqV2ExtSinkCL {
     #[callee]
     pub fn recv_mmu(&mut self, r: DtlbTranslateReq) {
         self.p_mmu.push(r);
-    }
-    #[callee]
-    pub fn recv_va(&mut self, r: DtlbVaProbeReq) {
-        self.p_va.push(r);
-    }
-    #[callee]
-    pub fn recv_pa(&mut self, r: DtlbVaProbePa) {
-        self.p_pa.push(r);
     }
 
     #[commit]
@@ -208,13 +188,6 @@ impl LsqV2ExtSinkCL {
                 self.mmu_cnt += 1;
             }
         }
-        for r in self.p_va.drain() {
-            if self.va_cnt < 16 {
-                self.va_probes[self.va_cnt] = r;
-                self.va_cnt += 1;
-            }
-        }
-        for _ in self.p_pa.drain() {}
     }
 }
 
@@ -226,7 +199,6 @@ fn bind_ext_sink<
     const NT: usize,
 >(
     parent: &ratchet::CompHandle<LsqV2ParentCL<VLQ, VSQ, PSQ, ORB, NT>>,
-    dtlb: &ratchet::CompHandle<DtlbProbeV2CL<NT>>,
     sink: &ratchet::CompHandle<LsqV2ExtSinkCL>,
 ) {
     {
@@ -252,35 +224,24 @@ fn bind_ext_sink<
         );
     }
     {
-        let mut d = dtlb.borrow_mut();
-        bind(&mut d.out_mmu_req, sink, LsqV2ExtSinkCL::recv_mmu_ref());
-        bind(&mut d.out_va_probe_req, sink, LsqV2ExtSinkCL::recv_va_ref());
-        bind(&mut d.out_va_probe_pa, sink, LsqV2ExtSinkCL::recv_pa_ref());
+        let mut p = parent.borrow_mut();
+        bind(&mut p.ext_dtlb_req, sink, LsqV2ExtSinkCL::recv_mmu_ref());
     }
 }
 
 #[test]
 fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
-    let pma = PmaTable::from_slice(&[PmaRegion {
-        valid: true,
-        base: 0,
-        size: 0,
-        is_device_region: false,
-        cacheable: true,
-    }]);
-
     let mut sim = Sim::new();
-    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_min", 7, pma);
+    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_min", 7);
     let sink = sim.add_named("ext_sink", LsqV2ExtSinkCL::construct());
-    bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+    bind_ext_sink(&sub.parent, &sink);
 
     type ParT = LsqV2ParentCL<24, 32, 16, 8, 1>;
     let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
     let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
     let mut ex_ld: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
     let mut snoop: Caller<u64, bool> = Caller::unbound();
-    let mut mmu_r: Caller<DtlbMmuResp, ()> = Caller::unbound();
-    let mut va_r: Caller<DtlbVaProbeResp, ()> = Caller::unbound();
+    let mut mmu_r: Caller<DtlbTranslateResult, ()> = Caller::unbound();
     let mut dc_lr: Caller<LoadPaResp, ()> = Caller::unbound();
     let mut cmt_ld: Caller<ParentCommitLoadsReq, ()> = Caller::unbound();
     let mut sq: Caller<ParentSquashReq, ()> = Caller::unbound();
@@ -289,12 +250,7 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
     bind(&mut ins_st, &sub.parent, ParT::insert_store_ref());
     bind(&mut ex_ld, &sub.parent, ParT::execute_load_ref());
     bind(&mut snoop, &sub.parent, ParT::snoop_inv_ref());
-    bind(&mut mmu_r, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dtlb_resp_ref());
-    bind(
-        &mut va_r,
-        &sub.dtlb_probe,
-        DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref(),
-    );
+    bind(&mut mmu_r, &sub.parent, ParT::dtlb_result_ref());
     bind(&mut dc_lr, &sub.parent, ParT::dcache_load_resp_ref());
     bind(&mut cmt_ld, &sub.parent, ParT::commit_loads_ref());
     bind(&mut sq, &sub.parent, ParT::ic_squash_ref());
@@ -304,12 +260,11 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
     let id_el = sim.declare_external(&ex_ld);
     let id_sn = sim.declare_external(&snoop);
     let id_mr = sim.declare_external(&mmu_r);
-    let id_vr = sim.declare_external(&va_r);
     let id_dl = sim.declare_external(&dc_lr);
     let id_cl = sim.declare_external(&cmt_ld);
     let id_sq = sim.declare_external(&sq);
 
-    sim.elaborate().expect("elaborate 13-component LsqV2Minimal");
+    sim.elaborate().expect("elaborate 12-component LsqV2Minimal");
 
     // Cycle 0: Dispatch scalar load (rob 1) + scalar store (rob 2) + RAR release injector snoop_inv.
     let mut ld_idx = 0u32;
@@ -364,7 +319,7 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
         })
     })]);
 
-    // Run until MMU request arrives, answer it + VA probe, then answer D-Cache PA req!
+    // Run until the direct data TLB request arrives, answer it, then answer D-Cache PA req.
     let mut mmu_answered = false;
     let mut pa_answered = false;
     for _ in 0..20 {
@@ -374,23 +329,15 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
             let req = sink.borrow().mmu_reqs[0];
             sim.tick_parts(&mut [
                 (id_mr, &mut || {
-                    mmu_r.call(DtlbMmuResp {
+                    mmu_r.call(DtlbTranslateResult {
                         tag: req.tag,
                         is_sq: req.is_sq,
                         tlb_hint: req.tlb_hint,
                         paddr: 0x8000_1000,
                         fault: FAULT_NONE,
-                        miss: false,
-                        pbmt: PBMT_PMA,
-                    })
-                }),
-                (id_vr, &mut || {
-                    va_r.call(DtlbVaProbeResp {
-                        tag: req.tag,
-                        is_sq: req.is_sq,
-                        tlb_hint: req.tlb_hint,
-                        hit: false,
-                        data: 0,
+                        l1_hit: true,
+                        l1_data: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
                     })
                 }),
             ]);
@@ -460,9 +407,9 @@ fn lsqv2_parity_and_parity_2t_elaborate_and_tick_cleanly() {
     // Parity tier (VLEN=128, NT=1)
     {
         let mut sim = Sim::new();
-        let sub = LsqV2Parity::build(&mut sim, "lsqv2_p1", 9, PmaTable::default_all_cacheable());
+        let sub = LsqV2Parity::build(&mut sim, "lsqv2_p1", 9);
         let sink = sim.add_named("sink_p1", LsqV2ExtSinkCL::construct());
-        bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+        bind_ext_sink(&sub.parent, &sink);
         sim.elaborate().expect("elaborate LsqV2Parity");
         sim.tick();
         assert_eq!(sub.psq.borrow().free_credits, 80); // 64 + 16
@@ -471,9 +418,9 @@ fn lsqv2_parity_and_parity_2t_elaborate_and_tick_cleanly() {
     // Multi-thread Parity tier (VLEN=128, NT=2)
     {
         let mut sim = Sim::new();
-        let sub = LsqV2Parity2T::build(&mut sim, "lsqv2_p2", 9, PmaTable::default_all_cacheable());
+        let sub = LsqV2Parity2T::build(&mut sim, "lsqv2_p2", 9);
         let sink = sim.add_named("sink_p2", LsqV2ExtSinkCL::construct());
-        bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+        bind_ext_sink(&sub.parent, &sink);
         sim.elaborate().expect("elaborate LsqV2Parity2T");
         sim.tick();
         assert_eq!(sub.psq.borrow().free_credits, 80);
@@ -498,9 +445,9 @@ fn lsqv2_parity_and_parity_2t_elaborate_and_tick_cleanly() {
 #[test]
 fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
     let mut sim = Sim::new();
-    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_s2", 7, PmaTable::default_all_cacheable());
+    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_s2", 7);
     let sink = sim.add_named("sink_s2", LsqV2ExtSinkCL::construct());
-    bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+    bind_ext_sink(&sub.parent, &sink);
 
     let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
     let mut ex_vld: Caller<VecExecLoadReq, ()> = Caller::unbound();
@@ -663,9 +610,9 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
 #[test]
 fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
     let mut sim = Sim::new();
-    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_s3", 11, PmaTable::default_all_cacheable());
+    let sub = LsqV2Minimal::build(&mut sim, "lsqv2_s3", 11);
     let sink = sim.add_named("sink_s3", LsqV2ExtSinkCL::construct());
-    bind_ext_sink(&sub.parent, &sub.dtlb_probe, &sink);
+    bind_ext_sink(&sub.parent, &sink);
 
     type ParT = LsqV2ParentCL<24, 32, 16, 8, 1>;
     let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
@@ -673,8 +620,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
     let mut ex_vld: Caller<VecExecLoadReq, ()> = Caller::unbound();
     let mut ex_vst: Caller<VecExecStoreReq, ()> = Caller::unbound();
     let mut ex_std: Caller<ExecStoreDataReq, ()> = Caller::unbound();
-    let mut mmu_r: Caller<DtlbMmuResp, ()> = Caller::unbound();
-    let mut va_r: Caller<DtlbVaProbeResp, ()> = Caller::unbound();
+    let mut mmu_r: Caller<DtlbTranslateResult, ()> = Caller::unbound();
     let mut dc_lr: Caller<LoadPaResp, ()> = Caller::unbound();
 
     bind(&mut ins_ld, &sub.parent, ParT::insert_load_ref());
@@ -682,8 +628,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
     bind(&mut ex_vld, &sub.parent, ParT::execute_vec_load_ref());
     bind(&mut ex_vst, &sub.parent, ParT::execute_vec_store_ref());
     bind(&mut ex_std, &sub.parent, ParT::execute_store_data_ref());
-    bind(&mut mmu_r, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dtlb_resp_ref());
-    bind(&mut va_r, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref());
+    bind(&mut mmu_r, &sub.parent, ParT::dtlb_result_ref());
     bind(&mut dc_lr, &sub.parent, ParT::dcache_load_resp_ref());
 
     let id_il = sim.declare_external(&ins_ld);
@@ -692,7 +637,6 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
     let id_es = sim.declare_external(&ex_vst);
     let id_ed = sim.declare_external(&ex_std);
     let id_mr = sim.declare_external(&mmu_r);
-    let id_vr = sim.declare_external(&va_r);
     let id_dl = sim.declare_external(&dc_lr);
     sim.elaborate().expect("elaborate LsqV2Minimal S3");
 
@@ -751,23 +695,15 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
             let req = sink.borrow().mmu_reqs[0];
             sim.tick_parts(&mut [
                 (id_mr, &mut || {
-                    mmu_r.call(DtlbMmuResp {
+                    mmu_r.call(DtlbTranslateResult {
                         tag: req.tag,
                         is_sq: req.is_sq,
                         tlb_hint: req.tlb_hint,
                         paddr: 0x8000_1000,
                         fault: FAULT_NONE,
-                        miss: false,
-                        pbmt: PBMT_PMA,
-                    })
-                }),
-                (id_vr, &mut || {
-                    va_r.call(DtlbVaProbeResp {
-                        tag: req.tag,
-                        is_sq: req.is_sq,
-                        tlb_hint: req.tlb_hint,
-                        hit: false,
-                        data: 0,
+                        l1_hit: true,
+                        l1_data: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
                     })
                 }),
             ]);

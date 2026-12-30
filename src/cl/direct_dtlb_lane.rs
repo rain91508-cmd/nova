@@ -29,7 +29,7 @@
 //!   (privilege, satp/vsatp/hgatp, SUM/MXR, hade) for the
 //!   request's tid; `DirectDtlbReq` alone cannot drive MMUCL.
 //! - C1 guarantee: current MMUCL has one pending data-request
-//!   slot shared with the DTLBProbe path and a queued response
+//!   slot shared with the MMU direct lane (B63) and a queued response
 //!   path, so a fixed C1 hit is not guaranteed under contention.
 //!   ADR-0005 requires fixed load-side lanes or prologue
 //!   rejection; that reservation is MMU-slice work. Until then

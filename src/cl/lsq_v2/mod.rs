@@ -1,11 +1,11 @@
 //! LSQv2 — Out-of-order Load/Store Queue v2 subsystem (Ratchet CL model).
 //!
-//! Clean-room native Ratchet implementation of the 16-file LSQv2 spec set under
-//! `docs/spec/block/LSQv2_*_Spec.md` and `DTLBProbeCL_SubBlock_Spec.md`.
+//! Clean-room native Ratchet implementation of the LSQv2 spec set under
+//! `docs/spec/block/LSQv2_*_Spec.md`, with the direct data TLB
+//! interface in the MMU block spec.
 
 pub mod config;
 pub mod core_adapter;
-pub mod dtlb_probe;
 pub mod load_unit;
 pub mod lq_support;
 pub mod lrq;

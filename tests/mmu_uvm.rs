@@ -12,11 +12,13 @@
 //!
 //! Scope honesty: this verifies the implemented single-stage form
 //! (S1 correctness + S2 hit path). Two-stage walk / walk cache
-//! (S3), external TLBI and the fence producer (S4), and DTLBProbe
-//! retirement / standalone ITLB (S5) are NOT implemented; their
-//! spec clauses are ledgered as unmatched in
-//! `docs/records/verification_2026-12-29-mmu-uvm.md`, never claimed
-//! as covered. Tests named `spec_*` assert spec text where the DUT
+//! (S3) and external TLBI and the fence producer (S4) have
+//! directed coverage in their slice tests; the direct data TLB
+//! lane form and standalone ITLB form (S5) have directed
+//! coverage in `tests/mmu_b63.rs` and `tests/itlb.rs`. Clauses
+//! this environment does not check stay ledgered in
+//! `docs/records/verification_2026-12-29-mmu-uvm.md`, never
+//! claimed as covered here. Tests named `spec_*` assert spec text where the DUT
 //! is expected to diverge; they are kept red as defect evidence and
 //! reconciled in that record. No DUT code is changed here.
 //!

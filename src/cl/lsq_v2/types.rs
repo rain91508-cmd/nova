@@ -1,8 +1,10 @@
 //! LSQv2 shared types, `memoryType` encoding & PMA+PBMT classifier (Block §5),
-//! extended ring age-key predicates (Block §0), `ReqTag` bit-field encoding
-//! (DTLBProbeCL §0), and `bank_map` cflow beat primitives (Block §0, §2.1).
+//! extended ring age-key predicates (Block §0), `ReqTag` bit-field encoding,
+//! direct data TLB lane types (MMU spec sections 3.1 and 3.2), and
+//! `bank_map` cflow beat primitives (Block §0, §2.1).
 
 use crate::cl::lsq_v2::config::VLENB;
+use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::ClTrace;
 
 // ---- Block §5.1 memoryType encoding (3 bits, 5 valid values) ----
@@ -91,7 +93,7 @@ impl PmaTable {
     }
 }
 
-/// 3-valued DTLB translation command class (Block §3.1, DTLBProbeCL §0).
+/// Data TLB translation command class (Block §3.1, MMU spec section 3.1).
 pub const CMD_LD: u8 = 0;
 pub const CMD_ST: u8 = 1;
 pub const CMD_ATOM_W: u8 = 2;
@@ -156,7 +158,7 @@ impl Default for CflowBeat {
     }
 }
 
-/// Decoded `ReqTag` fields: `[is_sq:1][is_frag1:1][idx:N]` (DTLBProbeCL §0).
+/// Decoded `ReqTag` fields: `[is_sq:1][is_frag1:1][idx:N]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct DecodedReqTag {
     pub is_sq: bool,
@@ -210,6 +212,61 @@ pub const VEC_LSQ_UOP_EMPTY: VecLsqUop = VecLsqUop {
     sext: false,
     entry_id: 0,
     dest_vec_reg: 0,
+};
+
+/// One direct data TLB lane request from the queue to the MMU
+/// (MMU spec section 3.1). No era field rides this form; the
+/// core bridge adds epoch and context when it presents the
+/// request to the MMU. `is_sq` names the requester side for
+/// result attribution inside the queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DtlbTranslateReq {
+    pub tag: usize,
+    pub vaddr: u64,
+    pub tid: usize,
+    pub cmd: u8,
+    pub tlb_hint: u32,
+    pub force_virt: bool,
+    pub is_sq: bool,
+}
+
+pub const DTLB_TRANSLATE_REQ_EMPTY: DtlbTranslateReq = DtlbTranslateReq {
+    tag: 0,
+    vaddr: 0,
+    tid: 0,
+    cmd: CMD_LD,
+    tlb_hint: 0,
+    force_virt: false,
+    is_sq: false,
+};
+
+/// One direct data TLB lane result from the MMU to the queue
+/// (MMU spec section 3.2). Every accepted request gets exactly
+/// one result, or no result after an epoch kill. There is no
+/// miss arm: a miss answers after the walk, and the lane holds
+/// in the queue meanwhile. `l1_hit` names the data TLB as the
+/// answer source. `memory_type` is the MMU classification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DtlbTranslateResult {
+    pub tag: usize,
+    pub paddr: u64,
+    pub fault: FaultInfo,
+    pub l1_hit: bool,
+    pub l1_data: u64,
+    pub memory_type: u8,
+    pub tlb_hint: u32,
+    pub is_sq: bool,
+}
+
+pub const DTLB_TRANSLATE_RESULT_EMPTY: DtlbTranslateResult = DtlbTranslateResult {
+    tag: 0,
+    paddr: 0,
+    fault: FAULT_NONE,
+    l1_hit: false,
+    l1_data: 0,
+    memory_type: MEM_TYPE_CACHEABLE,
+    tlb_hint: 0,
+    is_sq: false,
 };
 
 /// Pure helper functions callable from Ratchet `#[once]` / `#[commit]` / `#[callee]` bodies.
@@ -359,7 +416,7 @@ pub mod pure {
         !is_before(a, b, width)
     }
 
-    // ---- ReqTag bit-field encode/decode (DTLBProbeCL §0) ----
+    // ---- ReqTag bit-field encode/decode ----
 
     pub fn encode_req_tag(is_sq: bool, is_frag1: bool, idx: usize, idx_w: usize) -> usize {
         let mask = 1usize.wrapping_shl(idx_w as u32).wrapping_sub(1);

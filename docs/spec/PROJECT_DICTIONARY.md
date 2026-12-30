@@ -499,22 +499,7 @@ owns the mechanism.
 | epoch kill | noun | The removal of queued work from before a fence or invalidation. | MMU |
 | miss queue | noun | The per-side queue of misses that wait for a walker. | MMU |
 | duplicate miss | noun | A miss with the key of an in-flight walk. The miss joins that walk. | MMU |
-| `UnalignQueue` | Block §0, §1; DTLBProbeCL §0; Parent §1.2b, §5; PSQ §0, §5; RAR §0; StoreUnit §0, §3.6, §5; TestbenchInjection §0; VectorLSQ §0 |
-| `amo_rec` | StoreUnit §3.3 |
-| `preCommitPtr` | Parent §5; PSQ §5; VSQ §5 |
-| `EnsbufferWidth` | VSQ §5 |
-| `uq`, `uq_pending`, `xhold` | StoreUnit §3.6; PSQ §2; Parent §3.4; TestbenchInjection §0 |
-| `LoadQueueUncache` | Block §0 I11, §1 |
-| `C_UNCACHE` | LRQ §0, §5 |
-| `C_DR`, `C_BC`, `C_NK`, `C_WF`, `C_MF` | Block §1; LRQ §5 |
-| `MSHR` | Block §1; LoadUnit §5 |
-| `WPU` | Block §1; LoadUnit §5 |
-| `bacResteer` | Frontend §5 |
-| `branchPlaceholder` | Frontend §5 |
-| `seqnum` | Frontend §5 |
-| `ftq_branch_taken` | Frontend §5 |
-| `DTLBProbe` | MMU §1, §6 |
-| `UnalignQueue` | Block §0, §1; DTLBProbeCL §0; Parent §1.2b, §5; PSQ §0, §5; RAR §0; StoreUnit §0, §3.6, §5; TestbenchInjection §0; VectorLSQ §0 |
+| `UnalignQueue` | Block §0, §1; Parent §1.2b, §5; PSQ §0, §5; RAR §0; StoreUnit §0, §3.6, §5; TestbenchInjection §0; VectorLSQ §0 |
 | `amo_rec` | StoreUnit §3.3 |
 | `preCommitPtr` | Parent §5; PSQ §5; VSQ §5 |
 | `EnsbufferWidth` | VSQ §5 |

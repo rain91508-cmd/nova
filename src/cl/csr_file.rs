@@ -6,7 +6,7 @@
 //! Native Ratchet design:
 //! - Read ports (`read`, `read_vm_context`, `read_triggers`, `fflags_read`)
 //!   are `#[callee(family)]` so multiple core blocks (Commit, Fetch, 5
-//!   ReadOperands, DTLBProbe) bind cleanly without PyMTL3 fan-out aliases.
+//!   ReadOperands) bind cleanly without PyMTL3 fan-out aliases.
 //! - Because Ratchet `#[callee]` methods cannot call `#[caller]` ports,
 //!   `up_sample_mapped` (`#[once]`) samples `fflags_arch_read` and
 //!   `instret_count_read` into `vis = bypass` pending slots at the start of

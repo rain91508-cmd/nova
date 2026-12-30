@@ -1,12 +1,13 @@
 //! LSQv2_LSQParentCL — top-level LSQ parent, router, NSQ, pending table,
-//! violation class-pending arbiter, 6-frontier status publisher, and 13-component
-//! `LsqV2Subsystem` composer (`docs/spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md`).
+//! violation class-pending arbiter, 6-frontier status publisher, direct
+//! data TLB lane owner, and `LsqV2Subsystem` composer
+//! (`docs/spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md`). The queue
+//! connects directly to the data TLB (MMU spec sections 1 and 6):
+//! load lanes and the store reissue lane present through the parent
+//! queue, and results fan out to LoadUnit and PSQ by `tlb_hint`.
 
 use crate::cl::lsq_v2::config::{
     DTLB_PORTS, LOAD_INSERT_PORTS, LOAD_PORTS, MAX_FLOW_NUM, P0_SLOTS, STORE_INSERT_PORTS, VLENB,
-};
-use crate::cl::lsq_v2::dtlb_probe::{
-    DtlbProbeV2CL, DtlbTranslateReq, DtlbTranslateResult, DTLB_TRANSLATE_REQ_EMPTY,
 };
 use crate::cl::lsq_v2::load_unit::{
     LoadLaneS3Out, LoadPaReq, LoadPaResp, LoadRedirectFilter, LoadUnitCL, PairedAccepted,
@@ -48,8 +49,9 @@ use crate::cl::lsq_v2::store_unit::{
     StoreSquashReq, StoreUnitCL, VecExecStoreReq, ZeroPartEvent, STA_LANES,
 };
 use crate::cl::lsq_v2::types::{
-    self, PmaTable, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP, CMD_ATOM_W, CMD_ST,
-    VEC_LSQ_UOP_EMPTY, VIOL_BREAKER, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
+    self, DtlbTranslateReq, DtlbTranslateResult, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP,
+    CMD_ATOM_W, CMD_ST, DTLB_TRANSLATE_REQ_EMPTY, VEC_LSQ_UOP_EMPTY, VIOL_BREAKER,
+    VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
 };
 use crate::cl::lsq_v2::vector_lsq::{
     VecAcceptUopReq, VecAcceptUopResp, VecFreeLoadReq, VecSquashReq, VecStoreDeliveryDoneReq,
@@ -74,6 +76,49 @@ use crate::cl::types::{
 use ratchet::{
     bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch,
     ProbeState, ProbeVal, Sim,
+};
+
+/// Direct data TLB request queue depth in the parent. Load lanes
+/// hold in s0 and the store reissue holds in PSQ until the parent
+/// queues the request, so this depth bounds burst absorption, not
+/// correctness: backpressure is a ready level, never a drop.
+pub const DTLB_QUEUE_DEPTH: usize = 16;
+/// Outstanding direct data TLB requests the parent tracks for
+/// `tlb_walk_done`. Admission holds when the tracker is full.
+pub const DTLB_TRACKER_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+struct DtlbTrackerEntry {
+    valid: bool,
+    is_sq: bool,
+    tlb_hint: u32,
+    tid: usize,
+}
+
+const DTLB_TRACKER_EMPTY: DtlbTrackerEntry = DtlbTrackerEntry {
+    valid: false,
+    is_sq: false,
+    tlb_hint: 0,
+    tid: 0,
+};
+
+/// One cycle of direct data TLB queue and tracker movement,
+/// staged in `up_route` and applied at the cycle edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct ParentDtlbDelta {
+    enq: [DtlbTranslateReq; DTLB_PORTS],
+    enq_len: usize,
+    sent: usize,
+    res: [(bool, u32); DTLB_PORTS],
+    res_len: usize,
+}
+
+const PARENT_DTLB_DELTA_EMPTY: ParentDtlbDelta = ParentDtlbDelta {
+    enq: [DTLB_TRANSLATE_REQ_EMPTY; DTLB_PORTS],
+    enq_len: 0,
+    sent: 0,
+    res: [(false, 0); DTLB_PORTS],
+    res_len: 0,
 };
 
 // ---- External parent-boundary request/response structs (Block §3.1) ----
@@ -905,7 +950,23 @@ pub struct LsqV2ParentCL<
     #[pending(vis = bypass)]
     fb_ss_wakeup: PendingBatch<MdpWakeupReq, 4>,
     #[pending(vis = bypass)]
-    fb_dtlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
+    fb_dtlb_res: PendingBatch<DtlbTranslateResult, 8>,
+
+    // Direct data TLB lane queue and outstanding tracker. The
+    // queue presents at most DTLB_PORTS requests in one cycle;
+    // the tracker keys on (is_sq, tlb_hint), never on tag.
+    #[state(default = [DTLB_TRANSLATE_REQ_EMPTY; DTLB_QUEUE_DEPTH])]
+    dtlb_q: [DtlbTranslateReq; DTLB_QUEUE_DEPTH],
+    #[state(default = 0)]
+    dtlb_q_head: usize,
+    #[state(default = 0)]
+    dtlb_q_count: usize,
+    #[state(default = [DTLB_TRACKER_EMPTY; DTLB_TRACKER_DEPTH])]
+    dtlb_tracker: [DtlbTrackerEntry; DTLB_TRACKER_DEPTH],
+    #[state(default = 0)]
+    dtlb_tracker_count: usize,
+    #[pending]
+    next_dtlb_delta: Pending<ParentDtlbDelta>,
 
     // ---- Internal child callers ----
     #[caller]
@@ -1031,9 +1092,7 @@ pub struct LsqV2ParentCL<
     pub c_vlsq_squash: Caller<VecSquashReq, ()>,
 
     #[caller]
-    pub c_dtlb_req: Caller<DtlbTranslateReq, ()>,
-    #[caller]
-    pub c_dtlb_walk_done: Caller<usize, bool>,
+    pub c_lu_tlb_ack: Caller<usize, ()>,
 
     #[caller]
     pub c_lu_exec: Caller<ScalarExecLoadReq, ()>,
@@ -1128,6 +1187,9 @@ pub struct LsqV2ParentCL<
     /// routes them to IQ `fu_early_complete`/`fu_nack`.
     #[caller]
     pub ext_wakeup: Caller<ParentWakeupOut, ()>,
+    /// Direct data TLB lane requests to the MMU (MMU spec 3.1).
+    #[caller]
+    pub ext_dtlb_req: Caller<DtlbTranslateReq, ()>,
 
     pub lq_id_w: u32,
     pub vsq_id_w: u32,
@@ -1212,6 +1274,59 @@ impl<
         const NT: usize,
     > LsqV2ParentCL<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>
 {
+    /// Admission for one direct data TLB request this cycle.
+    /// `reserve` keeps room for already-accepted store reissues.
+    /// A duplicate (is_sq, tlb_hint) key reuses its tracker slot:
+    /// the older request was epoch-killed or squashed, and its
+    /// result, if it ever arrives, names the same key.
+    fn dtlb_admit_ok(&self, delta: &ParentDtlbDelta, req: DtlbTranslateReq, reserve: usize) -> bool {
+        if delta.enq_len >= DTLB_PORTS {
+            return false;
+        }
+        let q_used = self.dtlb_q_count - delta.sent + delta.enq_len + reserve;
+        if q_used >= DTLB_QUEUE_DEPTH {
+            return false;
+        }
+        let mut dup = false;
+        let mut i = 0;
+        while i < DTLB_TRACKER_DEPTH {
+            let e = self.dtlb_tracker[i];
+            if e.valid && e.is_sq == req.is_sq && e.tlb_hint == req.tlb_hint {
+                dup = true;
+            }
+            i += 1;
+        }
+        let mut new_keys = 0usize;
+        let mut j = 0;
+        while j < delta.enq_len {
+            let e = delta.enq[j];
+            if e.is_sq == req.is_sq && e.tlb_hint == req.tlb_hint {
+                dup = true;
+            }
+            let mut seen = false;
+            let mut k = 0;
+            while k < DTLB_TRACKER_DEPTH {
+                let te = self.dtlb_tracker[k];
+                if te.valid && te.is_sq == e.is_sq && te.tlb_hint == e.tlb_hint {
+                    seen = true;
+                }
+                k += 1;
+            }
+            let mut m = 0;
+            while m < j {
+                if delta.enq[m].is_sq == e.is_sq && delta.enq[m].tlb_hint == e.tlb_hint {
+                    seen = true;
+                }
+                m += 1;
+            }
+            if !seen {
+                new_keys += 1;
+            }
+            j += 1;
+        }
+        dup || self.dtlb_tracker_count + new_keys + reserve < DTLB_TRACKER_DEPTH
+    }
+
     fn has_parked_nsq_head(&self, tid: usize) -> bool {
         let mut i = 0;
         while i < VSQ_SZ {
@@ -1507,7 +1622,10 @@ impl<
     pub fn fb_recv_psq_uop_drained(&mut self, r: PsqUopDrainedOut<NT>) {
         self.fb_psq_uop_drained.push(r);
     }
-    #[callee]
+    /// Store reissue admission: ready only with queue and tracker
+    /// room, so PSQ holds its staged request under backpressure.
+    #[callee(rdy = self.dtlb_q_count + self.fb_psq_reissue_tlb.len() < DTLB_QUEUE_DEPTH
+        && self.dtlb_tracker_count + self.fb_psq_reissue_tlb.len() < DTLB_TRACKER_DEPTH)]
     pub fn fb_recv_psq_reissue_tlb(&mut self, r: PsqReissueTlbOut) {
         self.fb_psq_reissue_tlb.push(r);
     }
@@ -1543,8 +1661,11 @@ impl<
     pub fn fb_recv_ss_wakeup(&mut self, r: MdpWakeupReq) {
         self.fb_ss_wakeup.push(r);
     }
-    #[callee]
-    pub fn fb_recv_dtlb_res(&mut self, r: DtlbTranslateResult) {
+    /// Direct data TLB result from the MMU (MMU spec section 3.2).
+    /// Ready while the result batch has room; the MMU holds the
+    /// response under backpressure and no result drops.
+    #[callee(rdy = self.fb_dtlb_res.len() < 8)]
+    pub fn dtlb_result(&mut self, r: DtlbTranslateResult) {
         self.fb_dtlb_res.push(r);
     }
 
@@ -1639,6 +1760,21 @@ impl<
             };
             acct.wake_len += 1;
         }
+    }
+
+    /// True iff no direct data TLB request for `tid` is
+    /// outstanding in the parent tracker.
+    #[callee]
+    pub fn tlb_walk_done(&self, tid: usize) -> bool {
+        assert!(tid < NT, "LsqV2Parent::tlb_walk_done tid out of range");
+        let mut i = 0;
+        while i < DTLB_TRACKER_DEPTH {
+            if self.dtlb_tracker[i].valid && self.dtlb_tracker[i].tid == tid {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     // ---- ONCE: fire staged external outputs & forward child-to-child routes ----
@@ -1883,6 +2019,19 @@ impl<
             }
         }
 
+        // Direct data TLB lanes: present queued requests oldest
+        // first, at most DTLB_PORTS in one cycle, while the MMU
+        // side is ready. Unpresented requests hold in the queue.
+        let mut dtlb_delta = PARENT_DTLB_DELTA_EMPTY;
+        while dtlb_delta.sent < self.dtlb_q_count
+            && dtlb_delta.sent < DTLB_PORTS
+            && self.ext_dtlb_req.rdy()
+        {
+            let idx = (self.dtlb_q_head + dtlb_delta.sent) % DTLB_QUEUE_DEPTH;
+            self.ext_dtlb_req.call(self.dtlb_q[idx]);
+            dtlb_delta.sent += 1;
+        }
+
         // 1. Emit staged external scalar/vector/PA/violation/async-fault outputs.
         let mut l = 0;
         let mut any_sc = false;
@@ -2058,7 +2207,7 @@ impl<
         // neighbour call, so a refusal creates no prologue,
         // translation, status or echo obligation and the pass
         // keeps the legacy translate path. Store/vector passes
-        // are never candidates and keep DTLBProbe.
+        // are never candidates and keep the direct DTLB lane.
         let mut candidates = [PAIRED_CANDIDATE_EMPTY; LOAD_PORTS];
         let mut translate_reqs = [DTLB_TRANSLATE_REQ_EMPTY; LOAD_PORTS];
         let mut has_translate = [false; LOAD_PORTS];
@@ -2495,11 +2644,22 @@ impl<
                 gi += 1;
             }
         }
-        // Legacy translate for every lane not jointly issued.
+        // Legacy translate for every lane not jointly issued:
+        // admit to the direct data TLB queue only with queue and
+        // tracker room, reserving room for accepted store
+        // reissues; the ack releases the lane from s0. Without
+        // room the lane holds and presents again next cycle. No
+        // request drops, and a jointly issued lane never also
+        // queues a legacy request.
         let mut tl = 0usize;
         while tl < LOAD_PORTS {
             if has_translate[tl] && !paired_issued_lane[tl] {
-                let _ = self.c_dtlb_req.try_call(translate_reqs[tl]);
+                let tr = translate_reqs[tl];
+                if self.dtlb_admit_ok(&dtlb_delta, tr, self.fb_psq_reissue_tlb.len()) {
+                    dtlb_delta.enq[dtlb_delta.enq_len] = tr;
+                    dtlb_delta.enq_len += 1;
+                    let _ = self.c_lu_tlb_ack.try_call(tl);
+                }
             }
             tl += 1;
         }
@@ -2652,7 +2812,7 @@ impl<
                             .wrapping_sub(1),
                     self.req_tag_idx_w,
                 );
-                let _ = self.c_dtlb_req.try_call(DtlbTranslateReq {
+                let req = DtlbTranslateReq {
                     tag,
                     vaddr: rt.vaddr,
                     tid: rt.tid,
@@ -2660,7 +2820,16 @@ impl<
                     tlb_hint: rt.tlb_hint,
                     force_virt: rt.force_virt,
                     is_sq: true,
-                });
+                };
+                // Admission at the feedback callee reserved room,
+                // and load lanes reserved for this reissue, so
+                // this enqueue always has room.
+                assert!(
+                    self.dtlb_admit_ok(&dtlb_delta, req, 0),
+                    "accepted store reissue lost its reserved lane room"
+                );
+                dtlb_delta.enq[dtlb_delta.enq_len] = req;
+                dtlb_delta.enq_len += 1;
             }
         }
         for ri in self.fb_lrq_reissue.iter() {
@@ -2701,18 +2870,26 @@ impl<
             let _ = self.c_lrq_mdp.try_call(*wk);
         }
         for tr in self.fb_dtlb_res.iter() {
+            if dtlb_delta.res_len < DTLB_PORTS {
+                dtlb_delta.res[dtlb_delta.res_len] = (tr.is_sq, tr.tlb_hint);
+                dtlb_delta.res_len += 1;
+            }
             if !tr.is_sq {
                 let _ = self.c_lu_tlb_res.try_call(*tr);
-                if !tr.miss {
-                    self.acct_push_wake(&mut acct, tr.tlb_hint as usize, tr.fault);
-                }
+                // A direct-lane result is always final (no miss
+                // arm: a walk answers in the same result, fault
+                // included), so every load result wakes its LRQ
+                // entry. The wake rides the batched accounting
+                // queue drained below, never a second direct
+                // call: the LRQ wake input is single-set.
+                self.acct_push_wake(&mut acct, tr.tlb_hint as usize, tr.fault);
             } else {
                 let _ = self.c_psq_tlb_resp.try_call(PsqTlbRespIn {
                     tlb_hint: tr.tlb_hint,
                     line_paddr: tr.paddr,
                     memory_type: tr.memory_type,
                     fault: tr.fault.fault_valid,
-                    nack: tr.miss,
+                    nack: false,
                 });
             }
         }
@@ -3437,6 +3614,7 @@ impl<
             ci += 1;
         }
         self.paired_acct_next.set(acct);
+        self.next_dtlb_delta.set(dtlb_delta);
 
         // Silence unused helper callers reserved for full core wiring.
         let _ = (
@@ -3450,7 +3628,6 @@ impl<
             self.c_psq_wdata.rdy(),
             self.c_mb_free.rdy(),
             self.c_vlsq_sdd.rdy(),
-            self.c_dtlb_walk_done.rdy(),
             self.c_lu_redir.rdy(),
             self.c_su_amo.rdy(),
             LRQ_ENQUEUE_ITEM_EMPTY,
@@ -3483,6 +3660,72 @@ impl<
             self.state_free_credits_shadow = PSQ_SZ + ORB_SZ;
             self.state_mb_free_shadow = 8;
             self.boot = false;
+        }
+
+        // Direct data TLB queue and tracker movement.
+        if let Some(d) = self.next_dtlb_delta.try_consume() {
+            let mut sent = d.sent;
+            if sent > self.dtlb_q_count {
+                sent = self.dtlb_q_count;
+            }
+            self.dtlb_q_head = (self.dtlb_q_head + sent) % DTLB_QUEUE_DEPTH;
+            self.dtlb_q_count -= sent;
+            // Free answered keys first: a same-cycle reuse of a
+            // key must not be freed by the older result.
+            let mut r = 0;
+            while r < d.res_len {
+                let (is_sq, hint) = d.res[r];
+                let mut i = 0;
+                while i < DTLB_TRACKER_DEPTH {
+                    let te = self.dtlb_tracker[i];
+                    if te.valid && te.is_sq == is_sq && te.tlb_hint == hint {
+                        self.dtlb_tracker[i] = DTLB_TRACKER_EMPTY;
+                        self.dtlb_tracker_count -= 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                r += 1;
+            }
+            let mut e = 0;
+            while e < d.enq_len {
+                let req = d.enq[e];
+                assert!(
+                    self.dtlb_q_count < DTLB_QUEUE_DEPTH,
+                    "direct lane queue overflow past admission"
+                );
+                let tail = (self.dtlb_q_head + self.dtlb_q_count) % DTLB_QUEUE_DEPTH;
+                self.dtlb_q[tail] = req;
+                self.dtlb_q_count += 1;
+                // Tracker: reuse a duplicate key slot, else allocate.
+                let mut slot = DTLB_TRACKER_DEPTH;
+                let mut i = 0;
+                while i < DTLB_TRACKER_DEPTH {
+                    let te = self.dtlb_tracker[i];
+                    if te.valid && te.is_sq == req.is_sq && te.tlb_hint == req.tlb_hint {
+                        slot = i;
+                        break;
+                    }
+                    if !te.valid && slot == DTLB_TRACKER_DEPTH {
+                        slot = i;
+                    }
+                    i += 1;
+                }
+                assert!(
+                    slot < DTLB_TRACKER_DEPTH,
+                    "direct lane tracker overflow past admission"
+                );
+                if !self.dtlb_tracker[slot].valid {
+                    self.dtlb_tracker_count += 1;
+                }
+                self.dtlb_tracker[slot] = DtlbTrackerEntry {
+                    valid: true,
+                    is_sq: req.is_sq,
+                    tlb_hint: req.tlb_hint,
+                    tid: req.tid,
+                };
+                e += 1;
+            }
         }
 
         // Clear 1-cycle recovery state (Parent §4.2: marks land in 1 pass, recovering clears next cycle).
@@ -3900,7 +4143,9 @@ impl<
     }
 }
 
-/// Complete 13-component LSQv2 subsystem composition handle.
+/// Complete LSQv2 subsystem composition handle. The parent owns
+/// the direct data TLB lanes; no translation block stands
+/// between the queue and the MMU.
 pub struct LsqV2Subsystem<
     const VLQ_SZ: usize = 24,
     const VSQ_SZ: usize = 32,
@@ -3923,7 +4168,6 @@ pub struct LsqV2Subsystem<
     pub psq: CompHandle<PhysicalStoreQueueCL<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>>,
     pub merge_buffer: CompHandle<MergeBufferCL<MB_SZ, VLQ_SZ, NT>>,
     pub vector_lsq: CompHandle<VectorLsqCL<TRACK_CAP, NT>>,
-    pub dtlb_probe: CompHandle<DtlbProbeV2CL<NT>>,
     pub load_unit: CompHandle<LoadUnitCL<NT>>,
     pub store_unit: CompHandle<StoreUnitCL<NT>>,
     /// Never-ready paired-neighbour sink bound at build; the
@@ -3951,7 +4195,7 @@ impl<
         const NT: usize,
     > LsqV2Subsystem<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, LRQ_SZ, RAR_SZ, RAW_SZ, MB_SZ, TRACK_CAP, NT>
 {
-    pub fn build(sim: &mut Sim, prefix: &str, rob_id_w: u32, pma_table: PmaTable) -> Self {
+    pub fn build(sim: &mut Sim, prefix: &str, rob_id_w: u32) -> Self {
         let vlq_pt = VLQ_SZ / NT;
         let vsq_pt = VSQ_SZ / NT;
         let lq_id_w = (crate::cl::lsq_v2::config::ceil_log2(vlq_pt) + 2) as u32;
@@ -4011,10 +4255,6 @@ impl<
         let vector_lsq = sim.add_named(
             &format!("{prefix}.vector_lsq"),
             VectorLsqCL::<TRACK_CAP, NT>::construct(rob_id_w),
-        );
-        let dtlb_probe = sim.add_named(
-            &format!("{prefix}.dtlb_probe"),
-            DtlbProbeV2CL::<NT>::construct(pma_table),
         );
         let load_unit = sim.add_named(
             &format!("{prefix}.load_unit"),
@@ -4327,17 +4567,6 @@ impl<
             );
 
             bind(
-                &mut p.c_dtlb_req,
-                &dtlb_probe,
-                DtlbProbeV2CL::<NT>::translate_req_ref(),
-            );
-            bind(
-                &mut p.c_dtlb_walk_done,
-                &dtlb_probe,
-                DtlbProbeV2CL::<NT>::tlb_walk_done_ref(),
-            );
-
-            bind(
                 &mut p.c_lu_exec,
                 &load_unit,
                 LoadUnitCL::<NT>::execute_load_ref(),
@@ -4356,6 +4585,11 @@ impl<
                 &mut p.c_lu_tlb_res,
                 &load_unit,
                 LoadUnitCL::<NT>::deliver_tlb_result_ref(),
+            );
+            bind(
+                &mut p.c_lu_tlb_ack,
+                &load_unit,
+                LoadUnitCL::<NT>::ack_s0_translate_ref(),
             );
             bind(
                 &mut p.c_lu_dc_resp,
@@ -4618,12 +4852,6 @@ impl<
                 ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_drop_ref(),
             );
         }
-        bind(
-            &mut dtlb_probe.borrow_mut().out_translate_result,
-            &parent,
-            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_dtlb_res_ref(),
-        );
-
         Self {
             parent,
             vlq,
@@ -4635,7 +4863,6 @@ impl<
             psq,
             merge_buffer,
             vector_lsq,
-            dtlb_probe,
             load_unit,
             store_unit,
             paired_neighbour_sink,

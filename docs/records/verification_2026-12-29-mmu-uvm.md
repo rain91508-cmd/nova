@@ -70,12 +70,16 @@ After S3 the census stands at 19 covered, 6 partial, and
 After S4 the census stands at 20 covered, 7 partial, and
 2 unmatched. The S4 rows cite `tests/mmu_b60.rs` and the
 composed barrier test in `tests/o3_cpu.rs`.
+After S5 the census stands at 23 covered, 6 partial, and
+0 unmatched. The S5 rows cite `tests/mmu_b63.rs` and
+`tests/itlb.rs`; this environment still does not drive the
+standalone form itself.
 Closure over the defined coverage bins is not spec closure.
 
 | Clause | Check | Status |
 |---|---|---|
 | 0 invariants | exactly-once monitor, epoch kill, latched context, fault fills nothing | partial: multi-hit assert not triggered |
-| 1 scope | direct data TLB form absent, standalone form absent | partial: S5 owns both |
+| 1 scope | direct lane tests, parent queue test, standalone tests | covered: S5, `tests/mmu_b63.rs`, `tests/itlb.rs` |
 | 2 parameters | config refusal probes, default smoke, walk-cache refusal probes | partial: geometry census is S6 |
 | 3.1 data request | echo fields, canonical assert in S1 tests, cmd classes | covered |
 | 3.2 data response | scoreboard, reserved zero illegal bin | covered: memory type is cacheable only, PBMT faults |
@@ -83,7 +87,7 @@ Closure over the defined coverage bins is not spec closure.
 | 3.4 page table ports | reactive responder, size assert, CAS, fault injection | covered |
 | 3.5 fence port | form and scope as presented, ready gate, producer form and scope | covered: S4 producer presents true form and scope |
 | 3.6 external ports | barrier ports, squash trigger, queue notice, sync aggregation | partial: completion consumer is a sink; fetch restart PC unsourced |
-| 3.7 standalone ports | none | unmatched: S5, B63 |
+| 3.7 standalone ports | memory handshake stall, response hold, read fault | covered: S5, `tests/itlb.rs` |
 | 4.1 regime and identity | bare, machine, MPRV, identity during fence, two-stage roots and bare stages | covered |
 | 4.2 entry match | global, ASID isolation, superpage splice | covered |
 | 4.3 hit path | hit, hit fault, A/D miss, 7 lanes, bank conflict | covered |
@@ -98,11 +102,11 @@ Closure over the defined coverage bins is not spec closure.
 | 4.12 fill and replacement | overlap evict, PLRU victim, one completion | partial: walk-cache victim eviction unobserved |
 | 4.13 fence | scopes, epoch kill, held re-walk, sweep, combined entry | covered |
 | 4.14 external invalidation | sync conditions, stale sync, queued request, sweep, epoch kill | partial: fetch resume after squash unproven, restart PC unsourced |
-| 4.15 standalone form | none | unmatched: S5, B63 |
+| 4.15 standalone form | regime and privilege before hit, superpage dedup, duplicate coalesce, hit behind walk | partial: virtualized identity residue; execute permission returns in perm |
 | 4.16 backpressure | response stall, miss queue full, A/D not ready | covered |
 | 4.17 reset | initial state, mid-traffic reset, no response | covered |
 | 5 timing and flows | hit latency 1 cycle, 7 answers, retry, rate | covered: FO4 is structural, not measured |
-| 6 prohibitions | no drop, no stale answer, no identity cache | partial: probe block exists until S5 |
+| 6 prohibitions | no drop, no stale answer, no identity cache, probe absence grep | covered: S5 retired both probe blocks |
 
 ## Coverage closure
 

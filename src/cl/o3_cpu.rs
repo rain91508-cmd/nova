@@ -1387,7 +1387,7 @@ impl<
             // prologue/continuation bind to L1D below; joint
             // acceptance still refuses until the direct DTLB lane
             // (MMU slice, B63) replaces the never-ready sink, so
-            // scalar loads keep the Parent DTLBProbe fallback.
+            // scalar loads keep the Parent direct-lane fallback.
             bind(
                 &mut d.lsq_dcache_paired_status,
                 &core.iew.lsq_v2.sub.parent,

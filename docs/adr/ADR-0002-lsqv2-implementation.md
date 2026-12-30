@@ -1,5 +1,7 @@
 # LSQv2 implementation boundary and cutover plan
 
+Update 2026-12-29 (S5/B63): the probe sub-block retired; the subsystem has twelve child sub-blocks and the parent owns the direct data TLB lane queue. The text below is the historical decision.
+
 Implement the 13-sub-block LSQv2 subsystem plus upgraded `DTLBProbeCL` under `src/cl/lsq_v2/` on branch `lsq-v2` in two phases: verify full E1–E4 LSQv2 standalone against the `TestbenchInjection` harness first, then cut `IEW` / `O3Core` / `O3CoreBareMetalTb` / `O3Cpu` over to LSQv2 for scalar memory + E1–E3 (upgrading `L1DCacheCL` to the E3 cflow-beat wire) and retire LSQv1.
 
 ## Considered Options

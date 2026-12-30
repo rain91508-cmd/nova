@@ -1,8 +1,8 @@
 //! UVM-style verification for the LSQ paired-neighbour slice
 //! (ADR-0005): the full `LsqV2Subsystem` composed with a real
 //! `L1DCacheCL` on the paired ports and a testbench direct-DTLB
-//! responder on the fast lane. DTLBProbe stays live for
-//! store/vector and for scalar refusal fallback.
+//! responder on the fast lane. The MMU direct lane (B63) stays
+//! live for store/vector and for scalar refusal fallback.
 //!
 //! Methodology: tap monitors on prologue/continuation/status/
 //! echo/direct interfaces feed a tagged scoreboard keyed by
@@ -15,9 +15,6 @@
 use std::collections::HashMap;
 
 use nova::cl::l1dcache::L1DCacheCL;
-use nova::cl::lsq_v2::dtlb_probe::{
-    DtlbMmuResp, DtlbProbeV2CL, DtlbTranslateReq, DtlbVaProbePa, DtlbVaProbeReq, DtlbVaProbeResp,
-};
 use nova::cl::lsq_v2::load_unit::{
     LoadPaReq, LoadPaResp, ScalarExecLoadReq, SCALAR_EXEC_LOAD_EMPTY,
 };
@@ -33,7 +30,8 @@ use nova::cl::lsq_v2::store_unit::{
 };
 use nova::cl::lsq_v2::psq::{PsqAsyncFaultOut, PsqDrainPaReq};
 use nova::cl::lsq_v2::types::{
-    CflowBeat, PmaRegion, PmaTable, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY, PBMT_PMA,
+    CflowBeat, DtlbTranslateReq, DtlbTranslateResult, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
+    DTLB_TRANSLATE_RESULT_EMPTY,
 };
 use nova::cl::types::{
     CacheCtrlAck, CacheLineBytes, DcacheBankByte, DirectDtlbReq, DirectDtlbResp, EvictNotify,
@@ -107,8 +105,6 @@ sink!(ProbeRespSink, VAProbeResp);
 sink!(Pl2StoreSink, L1DPL2StoreReq);
 sink!(AckSink, CacheCtrlAck);
 sink!(EvictSink, EvictNotify);
-sink!(VaProbeReqSink, DtlbVaProbeReq);
-sink!(VaProbePaSink, DtlbVaProbePa);
 
 #[cl_component]
 struct ScalarSink {
@@ -618,16 +614,25 @@ impl LegacyConverter {
     }
 }
 
+/// TB responder on the MMU direct lane (B63): identity
+/// translation, cacheable, no L1 data leg (the paired fast lane
+/// owns the data probe for paired passes). Registered pending +
+/// staged emit, mirroring DirectResponder: Parent up_route
+/// presents the request and consumes the result in the same
+/// once block, so a bypass responder would close a schedule
+/// cycle.
 #[cl_component]
 struct MmuResponder {
     #[state(default = 0)]
     pub req_len: usize,
-    #[pending(vis = bypass)]
+    #[pending]
     pending_req: PendingBatch<DtlbTranslateReq, 8>,
+    #[state(default = [DTLB_TRANSLATE_RESULT_EMPTY; 8])]
+    staged: [DtlbTranslateResult; 8],
+    #[state(default = 0)]
+    staged_len: usize,
     #[caller]
-    pub out_mmu_resp: Caller<DtlbMmuResp, ()>,
-    #[caller]
-    pub out_probe_resp: Caller<DtlbVaProbeResp, ()>,
+    pub out_resp: Caller<DtlbTranslateResult, ()>,
 }
 impl MmuResponder {
     fn construct() -> Self {
@@ -642,29 +647,31 @@ impl MmuResponder {
     }
     #[once]
     pub fn up_emit(&mut self) {
-        for req in self.pending_req.iter() {
-            let _ = self.out_mmu_resp.try_call(DtlbMmuResp {
-                tag: req.tag,
-                is_sq: req.is_sq,
-                tlb_hint: req.tlb_hint,
-                paddr: req.vaddr,
-                fault: FAULT_NONE,
-                miss: false,
-                pbmt: PBMT_PMA,
-            });
-            let _ = self.out_probe_resp.try_call(DtlbVaProbeResp {
-                tag: req.tag,
-                is_sq: req.is_sq,
-                tlb_hint: req.tlb_hint,
-                hit: false,
-                data: 0,
-            });
+        let mut i = 0usize;
+        while i < self.staged_len {
+            let _ = self.out_resp.try_call(self.staged[i]);
+            i += 1;
         }
     }
     #[commit]
     pub fn commit(&mut self) {
-        for _r in self.pending_req.drain() {
+        // Once already emitted the staged batch this cycle.
+        self.staged_len = 0;
+        for req in self.pending_req.drain() {
             self.req_len += 1;
+            if self.staged_len < 8 {
+                self.staged[self.staged_len] = DtlbTranslateResult {
+                    tag: req.tag,
+                    paddr: req.vaddr,
+                    fault: FAULT_NONE,
+                    l1_hit: false,
+                    l1_data: 0,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                    tlb_hint: req.tlb_hint,
+                    is_sq: req.is_sq,
+                };
+                self.staged_len += 1;
+            }
         }
     }
 }
@@ -848,17 +855,8 @@ impl Harness {
         let pl2_store_sink = sim.add_named("pl2_store_sink", Pl2StoreSink::construct());
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
         let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
-        let va_req_sink = sim.add_named("va_req_sink", VaProbeReqSink::construct());
-        let va_pa_sink = sim.add_named("va_pa_sink", VaProbePaSink::construct());
 
-        let pma = PmaTable::from_slice(&[PmaRegion {
-            valid: true,
-            base: 0,
-            size: 0,
-            is_device_region: false,
-            cacheable: true,
-        }]);
-        let sub = LsqV2Minimal::build(&mut sim, "lsq", 7, pma);
+        let sub = LsqV2Minimal::build(&mut sim, "lsq", 7);
         let dut = sim.add_named("l1d", Dut::construct());
 
         {
@@ -899,6 +897,7 @@ impl Harness {
                 &direct,
                 DirectResponder::recv_req_ref(),
             );
+            bind(&mut p.ext_dtlb_req, &mmu, MmuResponder::recv_req_ref());
         }
         {
             let mut d = dut.borrow_mut();
@@ -956,29 +955,10 @@ impl Harness {
             &sub.parent,
             ParT::dcache_load_resp_ref(),
         );
-        {
-            let mut dp = sub.dtlb_probe.borrow_mut();
-            bind(&mut dp.out_mmu_req, &mmu, MmuResponder::recv_req_ref());
-            bind(
-                &mut dp.out_va_probe_req,
-                &va_req_sink,
-                VaProbeReqSink::recv_ref(),
-            );
-            bind(
-                &mut dp.out_va_probe_pa,
-                &va_pa_sink,
-                VaProbePaSink::recv_ref(),
-            );
-        }
         bind(
-            &mut mmu.borrow_mut().out_mmu_resp,
-            &sub.dtlb_probe,
-            DtlbProbeV2CL::<1>::dtlb_resp_ref(),
-        );
-        bind(
-            &mut mmu.borrow_mut().out_probe_resp,
-            &sub.dtlb_probe,
-            DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref(),
+            &mut mmu.borrow_mut().out_resp,
+            &sub.parent,
+            ParT::dtlb_result_ref(),
         );
 
         let tap_pro = sim.tap(&sub.parent.borrow().ext_paired_prologue.clone(), "prologue");
@@ -1448,7 +1428,7 @@ fn paired_neighbour_directed_closure() {
     assert_eq!(h.cont_log.len(), cont_b);
     assert_eq!(h.status_log.len(), st_b, "refusal owes no status");
     assert_eq!(h.resp_log.len(), resp_b, "refusal owes no echo");
-    assert!(h.mmu.borrow().req_len > mmu_b, "legacy DTLBProbe fallback");
+    assert!(h.mmu.borrow().req_len > mmu_b, "legacy direct-lane fallback");
     assert!(h.acct().refused >= 1);
     h.cov.sample("refusal_legacy");
 

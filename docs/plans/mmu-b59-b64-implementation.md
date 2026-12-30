@@ -86,3 +86,23 @@ scope for each fence instruction. The UVM census stands at
 Residue: the fetch restart PC is not sourced in the composed
 core, and the completion consumer is a sink. Both stay with
 the frontend and integration work, not with S5.
+
+## S5 detail
+
+S5 landed uncommitted after S4 commit `0839888`, record
+`docs/records/landing_2026-12-29-mmu-s5-b63-dtlbprobe-retire.md`.
+Both probe blocks and the probe spec are deleted. The parent
+owns the direct data TLB lane queue and tracker; load lanes
+hold in s0 until queue acceptance, store re-issues hold under
+ready discipline, and scalar translations retry from the
+entry. The standalone instruction TLB checks regime and
+privilege before each hit, fills superpages at native size
+with overlap eviction, coalesces duplicate misses, and reads
+memory on a request and response handshake.
+The paired per-lane fixed-slot answer contract is not in the
+MMU spec; that item stopped and stays with queue L1D-1.
+The UVM census stands at 23 of 29 rows covered, 6 partial,
+and 0 unmatched.
+Residue: PMA device-region classification, store first
+translation in the subsystem, and virtualized standalone
+identity stay named in the landing record.
