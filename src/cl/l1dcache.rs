@@ -51,6 +51,10 @@ struct BypassEntry {
 /// one cycle (at most `2 * N_RD`); construct rejects wider configs.
 pub const L1D_TOUCH_CAP: usize = 8;
 
+/// Spec 7 `MaxDeferrals`: eligible losses after which a pending
+/// drain (3.8) or an independent PA read (3.8) gains priority.
+pub const L1D_MAX_DEFERRALS: u8 = 8;
+
 /// Paired pipeline stages held in state: C1 continuation due,
 /// C2 arbitration due, C3 status due. A C0 prologue enters the
 /// first stage at the acceptance edge; the C4 fast return is
@@ -292,10 +296,12 @@ struct RefillCommitOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
-struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize> {
-    fifo_pop_count: usize,
-    fifo_push_count: usize,
-    fifo_push: [RespEntry; RESP_DEPTH],
+struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: usize> {
+    /// Response storage after this cycle's per-channel emission
+    /// (spec 1.6/1.7 widths, 2.5 independent store storage) and
+    /// pushes, compacted to index 0.
+    next_fifo_data: [RespEntry; RESP_DEPTH],
+    next_fifo_count: usize,
     evict_pop_count: usize,
     evict_push_count: usize,
     evict_push: [u64; L1D_EVICT_STAGE_CAP],
@@ -311,6 +317,8 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize> {
     touches: [TouchOp; L1D_TOUCH_CAP],
     refill_commit: Option<RefillCommitOp>,
     next_held_load: [Option<LoadToDCacheReq>; N_RD],
+    next_held_load_defer: [u8; N_RD],
+    next_sbuf_defer: [u8; NUM_SBUF],
     next_held_store: Option<StoreToDCacheReq>,
     next_held_pl2_load_resp: Option<L1DPL2LoadResp>,
     next_held_pl2_store_resp: Option<L1DPL2StoreResp>,
@@ -756,6 +764,16 @@ pub struct L1DCacheCL<
     pub state_paired_stamp: u64,
     #[state(default = [None; N_RD])]
     state_held_load: [Option<LoadToDCacheReq>; N_RD],
+    /// Eligible losses (bank or PL2-demand budget) per held
+    /// independent PA read; at `L1D_MAX_DEFERRALS` the read gains
+    /// priority (spec 3.8).
+    #[state(default = [0; N_RD])]
+    state_held_load_defer: [u8; N_RD],
+    /// Eligible losses per Sbuffer entry while a drain waits for
+    /// the PL2 store port; at `L1D_MAX_DEFERRALS` the drain gains
+    /// priority over maintenance (spec 3.8).
+    #[state(default = [0; NUM_SBUF])]
+    state_sbuf_defer: [u8; NUM_SBUF],
     #[state(default = None)]
     state_held_store: Option<StoreToDCacheReq>,
     #[state(default = None)]
@@ -791,7 +809,7 @@ pub struct L1DCacheCL<
 
     // Staged commit delta.
     #[pending]
-    next_step: Pending<L1DStepDelta<N_RD, RESP_DEPTH>>,
+    next_step: Pending<L1DStepDelta<N_RD, RESP_DEPTH, NUM_SBUF>>,
 
     // Caller outputs.
     #[caller]
@@ -1258,6 +1276,213 @@ impl<
         let bypass_snapshot = self.state_bypass;
         let mut work_bypass = self.state_bypass;
 
+        // ---- Shared PL2 load-demand budget (spec 1.8: one R-wide
+        // port across independent, paired C2 and pool forms) ----
+        // Allocation order: promoted independent reads (3.8
+        // MaxDeferrals) in Phase B.1, then pool/C2 demands in
+        // Phase P (oldest first), then remaining independent reads
+        // after Phase P. A demand that loses the budget stays
+        // pending and retries next cycle; it never duplicates.
+        let mut pl2_load_budget = N_RD;
+        let mut work_held_load_defer = self.state_held_load_defer;
+        let mut next_sbuf_defer = self.state_sbuf_defer;
+        // Independent PL2 demands classified in B.1, issued after
+        // Phase P with the remaining budget.
+        let mut indep_issue: [Option<LoadToDCacheReq>; N_RD] = [None; N_RD];
+        let mut indep_issue_refill = [false; N_RD];
+        // Data RAM banks read by independent hits this cycle
+        // (bank, line, sector); identical sectors share one read
+        // (spec 2.7), any other same-bank read defers (0.2 1RW).
+        let mut indep_claimed = [(0usize, 0u64, 0usize); 16];
+        let mut indep_claimed_count = 0usize;
+        // Banks of independent reads deferred this cycle; a new
+        // fast grant must not take one for the next cycle (3.8
+        // prior reservations / oldest demand first).
+        let mut indep_deferred_banks = [0usize; 16];
+        let mut indep_deferred_count = 0usize;
+
+        // ---- Bank reservations for reads due this cycle ----
+        // Fast returns hold their grant from C2 arbitration (3.8):
+        // the C3 status slot reads this cycle, and a due pool
+        // entry presents this cycle. Pool winners are selected in
+        // Phase P.1 order (fast first, then age, one per lane) so
+        // only entries that will actually read reserve a bank.
+        let mut reserved_fast_banks = [0usize; 16];
+        let mut reserved_fast_count = 0usize;
+        let mut pipe_fast_banks = [0usize; 16];
+        let mut pipe_fast_count = 0usize;
+        let mut reserved_pool_banks = [0usize; 16];
+        let mut reserved_pool_count = 0usize;
+        {
+            let mut lane = 0usize;
+            while lane < N_RD {
+                let slot = self.state_paired_pipe[lane][2];
+                if slot.valid && slot.data_on_time && slot.hit_way_valid {
+                    let set = pure::extract_index(slot.paddr, NUM_SETS);
+                    let smask = pure::sector_mask(
+                        pure::byte_offset(slot.paddr),
+                        slot.size as usize,
+                        slot.use_bank_map,
+                        &slot.bank_map,
+                    );
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        if smask.wrapping_shr(sec as u32) & 1 != 0 && reserved_fast_count < 16 {
+                            let bank = pure::bank_id(set, slot.hit_way, sec, NUM_SETS, ASSOC);
+                            reserved_fast_banks[reserved_fast_count] = bank;
+                            reserved_fast_count += 1;
+                            if pipe_fast_count < 16 {
+                                pipe_fast_banks[pipe_fast_count] = bank;
+                                pipe_fast_count += 1;
+                            }
+                        }
+                        sec += 1;
+                    }
+                }
+                lane += 1;
+            }
+            let mut processed = [false; RESP_DEPTH];
+            let mut lane_presented = [false; N_RD];
+            let mut iter = 0usize;
+            while iter < RESP_DEPTH {
+                iter += 1;
+                let mut best: Option<usize> = None;
+                let mut i = 0usize;
+                while i < RESP_DEPTH {
+                    if self.state_paired_pool[i].valid && !processed[i] {
+                        let better = match best {
+                            None => true,
+                            Some(b) => {
+                                (self.state_paired_pool[i].fast && !self.state_paired_pool[b].fast)
+                                    || (self.state_paired_pool[i].fast
+                                        == self.state_paired_pool[b].fast
+                                        && self.state_paired_pool[i].age
+                                            < self.state_paired_pool[b].age)
+                            }
+                        };
+                        if better {
+                            best = Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+                let pi = match best {
+                    Some(v) => v,
+                    None => break,
+                };
+                processed[pi] = true;
+                let dem = self.state_paired_pool[pi];
+                if dem.state == DEMAND_WAIT_PL2 || dem.state == DEMAND_NEED_PL2 || dem.due_in > 1 {
+                    continue;
+                }
+                if lane_presented[dem.lane] {
+                    continue;
+                }
+                if dem.state == DEMAND_RESULT {
+                    if self.lsq_dcache_paired_load_resp.rdy() {
+                        lane_presented[dem.lane] = true;
+                    }
+                    continue;
+                }
+                // DEMAND_LOCAL due: reserve its banks if free.
+                if dem.hit_way_valid {
+                    let set = pure::extract_index(dem.paddr, NUM_SETS);
+                    let smask = pure::sector_mask(
+                        pure::byte_offset(dem.paddr),
+                        dem.size as usize,
+                        dem.use_bank_map,
+                        &dem.bank_map,
+                    );
+                    let mut conflict = false;
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                            let bank = pure::bank_id(set, dem.hit_way, sec, NUM_SETS, ASSOC);
+                            let mut ci = 0usize;
+                            while ci < reserved_fast_count {
+                                if reserved_fast_banks[ci] == bank {
+                                    conflict = true;
+                                }
+                                ci += 1;
+                            }
+                            let mut ci = 0usize;
+                            while ci < reserved_pool_count {
+                                if reserved_pool_banks[ci] == bank {
+                                    conflict = true;
+                                }
+                                ci += 1;
+                            }
+                        }
+                        sec += 1;
+                    }
+                    if conflict {
+                        continue;
+                    }
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                            let bank = pure::bank_id(set, dem.hit_way, sec, NUM_SETS, ASSOC);
+                            if dem.fast {
+                                if reserved_fast_count < 16 {
+                                    reserved_fast_banks[reserved_fast_count] = bank;
+                                    reserved_fast_count += 1;
+                                }
+                            } else if reserved_pool_count < 16 {
+                                reserved_pool_banks[reserved_pool_count] = bank;
+                                reserved_pool_count += 1;
+                            }
+                        }
+                        sec += 1;
+                    }
+                }
+                lane_presented[dem.lane] = true;
+            }
+        }
+
+        // ---- Drain promotion (spec 3.8 MaxDeferrals) ----
+        // A drainable Sbuffer entry that has lost the PL2 store
+        // port MaxDeferrals times wins it this cycle; maintenance
+        // and ordered forms hold. A same-line INVAL still drops
+        // the entry first (3.6 discard), so it does not promote
+        // against that operation.
+        let mut drain_promoted = false;
+        {
+            let mut oldest_idx: Option<usize> = None;
+            let mut oldest_stamp = 0u64;
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                if e.valid && (oldest_idx.is_none() || e.stamp < oldest_stamp) {
+                    oldest_idx = Some(si);
+                    oldest_stamp = e.stamp;
+                }
+                si += 1;
+            }
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                let drainable = e.valid && (!e.ordered || oldest_idx == Some(si));
+                if drainable && self.state_sbuf_defer[si] >= L1D_MAX_DEFERRALS {
+                    let inval_same = match work_store {
+                        Some(st) => {
+                            st.cbo_type == CBO_INVAL
+                                && pure::line_addr_of(st.phys_addr) == e.line_addr
+                        }
+                        None => false,
+                    } || match work_ctrl {
+                        Some(cmd) => {
+                            cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == e.line_addr
+                        }
+                        None => false,
+                    };
+                    if !inval_same {
+                        drain_promoted = true;
+                    }
+                }
+                si += 1;
+            }
+        }
+
         // §3.9 absorb eligibility of this tick's intake store, decided before
         // any reader overlay: rank-1 forwarding applies only to a store that
         // absorbs this cycle. A blocked absorb (full buffer / barrier against
@@ -1403,148 +1628,298 @@ impl<
         }
 
         // ---- Phase B.1: Load classification (§3.1) ----
-        let mut li = 0;
-        while li < N_RD {
-            if let Some(req) = work_loads[li] {
-                if req.memory_type == MEM_TYPE_CACHEABLE
-                    && (blocked_absorb_line == Some(pure::line_addr_of(req.paddr))
-                        || match work_store {
-                            Some(st) => {
-                                st.cbo_type == CBO_INVAL
-                                    && pure::line_addr_of(st.phys_addr)
-                                        == pure::line_addr_of(req.paddr)
+        // Promoted reads (MaxDeferrals losses) classify first so
+        // they claim bank/budget ahead of younger independent
+        // reads; the rest follow in slot order.
+        let mut pass = 0usize;
+        while pass < 2 {
+            let mut li = 0;
+            while li < N_RD {
+                let promoted_load = work_held_load_defer[li] >= L1D_MAX_DEFERRALS;
+                if (pass == 0) == promoted_load {
+                    if let Some(req) = work_loads[li] {
+                        if req.memory_type == MEM_TYPE_CACHEABLE
+                            && (blocked_absorb_line == Some(pure::line_addr_of(req.paddr))
+                                || match work_store {
+                                    Some(st) => {
+                                        st.cbo_type == CBO_INVAL
+                                            && pure::line_addr_of(st.phys_addr)
+                                                == pure::line_addr_of(req.paddr)
+                                    }
+                                    None => false,
+                                }
+                                || match work_ctrl {
+                                    Some(cmd) => {
+                                        cmd.op == CBO_INVAL
+                                            && pure::line_addr_of(cmd.line_addr)
+                                                == pure::line_addr_of(req.paddr)
+                                    }
+                                    None => false,
+                                })
+                        {
+                            // Older same-line store is held before absorption (§3.9);
+                            // completing now could return pre-store bytes.
+                        } else if req.memory_type != MEM_TYPE_CACHEABLE || req.excl {
+                            // §1.4/§3.1: NC/IO and exclusive reads bypass arrays and
+                            // Sbuffer; the system monitor (via PL2) owns the verdict,
+                            // so no local hit may fabricate `exok`. Issue records
+                            // the bypass key for the §3.5 relay; a full key table
+                            // holds the load instead of losing the classification.
+                            let mut bypass_slot: Option<usize> = None;
+                            let mut bi = 0;
+                            while bi < L1D_BYPASS_DEPTH {
+                                if !work_bypass[bi].valid {
+                                    bypass_slot = Some(bi);
+                                    break;
+                                }
+                                bi += 1;
                             }
-                            None => false,
-                        }
-                        || match work_ctrl {
-                            Some(cmd) => {
-                                cmd.op == CBO_INVAL
-                                    && pure::line_addr_of(cmd.line_addr)
-                                        == pure::line_addr_of(req.paddr)
-                            }
-                            None => false,
-                        })
-                {
-                    // Older same-line store is held before absorption (§3.9);
-                    // completing now could return pre-store bytes.
-                } else if req.memory_type != MEM_TYPE_CACHEABLE || req.excl {
-                    // §1.4/§3.1: NC/IO and exclusive reads bypass arrays and
-                    // Sbuffer; the system monitor (via PL2) owns the verdict,
-                    // so no local hit may fabricate `exok`. Issue records
-                    // the bypass key for the §3.5 relay; a full key table
-                    // holds the load instead of losing the classification.
-                    let mut bypass_slot: Option<usize> = None;
-                    let mut bi = 0;
-                    while bi < L1D_BYPASS_DEPTH {
-                        if !work_bypass[bi].valid {
-                            bypass_slot = Some(bi);
-                            break;
-                        }
-                        bi += 1;
-                    }
-                    if self.l1d_pl2_load_req.rdy() && bypass_slot.is_some() {
-                        self.l1d_pl2_load_req.call(L1DPL2LoadReq {
-                            phys_addr: req.paddr,
-                            size: req.size,
-                            idx: req.idx,
-                            is_frag1: req.is_frag1,
-                            memory_type: req.memory_type,
-                            want_refill: false,
-                            cflow_hint: req.cflow_hint,
-                            bank_map: req.bank_map,
-                            use_bank_map: req.use_bank_map,
-                            excl: req.excl,
-                        });
-                        if let Some(bs) = bypass_slot {
-                            work_bypass[bs] = BypassEntry {
-                                valid: true,
-                                idx: req.idx,
-                                is_frag1: req.is_frag1,
-                            };
-                        }
-                        work_loads[li] = None;
-                    }
-                } else {
-                    let la = pure::line_addr_of(req.paddr);
-                    // Lookup: staged refill first (P4), then committed arrays.
-                    let mut hit = false;
-                    let mut hit_array_way: Option<usize> = None;
-                    let mut base_line = CACHE_LINE_ZERO;
-                    if let Some(rf) = refill_opt {
-                        if !refill_suppress && pure::line_addr_of(rf.line_addr) == la {
-                            hit = true;
-                            base_line = rf.line_data;
-                        }
-                    }
-                    let index = pure::extract_index(req.paddr, NUM_SETS);
-                    if !hit {
-                        let tg = pure::extract_tag(req.paddr, idx_bits);
-                        let mut w = 0;
-                        while w < ASSOC {
-                            if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg
-                            {
-                                hit = true;
-                                hit_array_way = Some(w);
-                                base_line = self.state_data[index][w];
-                                break;
-                            }
-                            w += 1;
-                        }
-                    }
-                    let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
-                    let off = pure::byte_offset(req.paddr);
-                    let span = if req.use_bank_map {
-                        pure::bank_map_mask(&req.bank_map)
-                    } else {
-                        pure::span_mask(off, req.size as usize)
-                    };
-                    if hit || (fm & span) == span {
-                        if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
-                            let fresh = pure::overlay_lines(&base_line, &fd, fm);
-                            let val = pure::extract_bytes(&fresh, off, req.size as usize);
-                            let beat = if req.use_bank_map {
-                                pure::extract_beat_bytes(&fresh, &req.bank_map)
-                            } else {
-                                DCACHE_BEAT_ZERO
-                            };
-                            fifo_push[fifo_push_count] = RespEntry {
-                                chan: CHAN_LOAD,
-                                key: req.idx,
-                                is_frag1: req.is_frag1,
-                                data: val,
-                                beat_data: beat,
-                                exok: false,
-                                hit: false,
-                                fault: 0,
-                                cflow_hint: req.cflow_hint,
-                            };
-                            fifo_push_count = fifo_push_count.wrapping_add(1);
-                            if let Some(aw) = hit_array_way {
-                                if touch_count < L1D_TOUCH_CAP {
-                                    touches[touch_count] = TouchOp { index, way: aw };
-                                    touch_count = touch_count.wrapping_add(1);
+                            if self.l1d_pl2_load_req.rdy() && bypass_slot.is_some() {
+                                if promoted_load && pl2_load_budget > 0 {
+                                    self.l1d_pl2_load_req.call(L1DPL2LoadReq {
+                                        phys_addr: req.paddr,
+                                        size: req.size,
+                                        idx: req.idx,
+                                        is_frag1: req.is_frag1,
+                                        memory_type: req.memory_type,
+                                        want_refill: false,
+                                        cflow_hint: req.cflow_hint,
+                                        bank_map: req.bank_map,
+                                        use_bank_map: req.use_bank_map,
+                                        excl: req.excl,
+                                    });
+                                    pl2_load_budget -= 1;
+                                    if let Some(bs) = bypass_slot {
+                                        work_bypass[bs] = BypassEntry {
+                                            valid: true,
+                                            idx: req.idx,
+                                            is_frag1: req.is_frag1,
+                                        };
+                                    }
+                                    work_loads[li] = None;
+                                    work_held_load_defer[li] = 0;
+                                } else {
+                                    // Ordinary independent demand: issue
+                                    // after Phase P with the budget the
+                                    // older paired demands leave (1.8).
+                                    indep_issue[li] = Some(req);
+                                    indep_issue_refill[li] = false;
                                 }
                             }
-                            work_loads[li] = None;
+                        } else {
+                            let la = pure::line_addr_of(req.paddr);
+                            // Lookup: staged refill first (P4), then committed arrays.
+                            let mut hit = false;
+                            let mut hit_array_way: Option<usize> = None;
+                            let mut base_line = CACHE_LINE_ZERO;
+                            if let Some(rf) = refill_opt {
+                                if !refill_suppress && pure::line_addr_of(rf.line_addr) == la {
+                                    hit = true;
+                                    base_line = rf.line_data;
+                                }
+                            }
+                            let index = pure::extract_index(req.paddr, NUM_SETS);
+                            if !hit {
+                                let tg = pure::extract_tag(req.paddr, idx_bits);
+                                let mut w = 0;
+                                while w < ASSOC {
+                                    if self.state_tag_valid[index][w]
+                                        && self.state_tag_tag[index][w] == tg
+                                    {
+                                        hit = true;
+                                        hit_array_way = Some(w);
+                                        base_line = self.state_data[index][w];
+                                        break;
+                                    }
+                                    w += 1;
+                                }
+                            }
+                            let (fd, fm) =
+                                pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
+                            let off = pure::byte_offset(req.paddr);
+                            let span = if req.use_bank_map {
+                                pure::bank_map_mask(&req.bank_map)
+                            } else {
+                                pure::span_mask(off, req.size as usize)
+                            };
+                            // Bank arbitration (0.2 1RW, 3.8 prior
+                            // reservations): a resident read defers if a
+                            // granted fast read, a due pool read or an
+                            // earlier independent read takes any of its
+                            // banks this cycle. Identical sectors share
+                            // one independent read (2.7). A promoted read
+                            // may pass a pool recovery reservation (the
+                            // pool entry then defers in P.1), never a
+                            // promised fast return.
+                            let mut fast_conflict = false;
+                            let mut pool_conflict = false;
+                            let mut indep_conflict = false;
+                            if let Some(aw) = hit_array_way {
+                                let smask = pure::sector_mask(
+                                    off,
+                                    req.size as usize,
+                                    req.use_bank_map,
+                                    &req.bank_map,
+                                );
+                                let mut sec = 0usize;
+                                while sec < 4 {
+                                    if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                                        let bank = pure::bank_id(index, aw, sec, NUM_SETS, ASSOC);
+                                        let mut ci = 0usize;
+                                        while ci < reserved_fast_count {
+                                            if reserved_fast_banks[ci] == bank {
+                                                fast_conflict = true;
+                                            }
+                                            ci += 1;
+                                        }
+                                        let mut ci = 0usize;
+                                        while ci < reserved_pool_count {
+                                            if reserved_pool_banks[ci] == bank {
+                                                pool_conflict = true;
+                                            }
+                                            ci += 1;
+                                        }
+                                        let mut ci = 0usize;
+                                        while ci < indep_claimed_count {
+                                            let (cb, cl, cs) = indep_claimed[ci];
+                                            if cb == bank && !(cl == la && cs == sec) {
+                                                indep_conflict = true;
+                                            }
+                                            ci += 1;
+                                        }
+                                    }
+                                    sec += 1;
+                                }
+                            }
+                            let bank_defer = hit_array_way.is_some()
+                                && (fast_conflict
+                                    || indep_conflict
+                                    || (pool_conflict && !promoted_load));
+                            if (hit || (fm & span) == span) && bank_defer {
+                                if work_held_load_defer[li] < L1D_MAX_DEFERRALS {
+                                    work_held_load_defer[li] += 1;
+                                }
+                                if let Some(aw) = hit_array_way {
+                                    let smask = pure::sector_mask(
+                                        off,
+                                        req.size as usize,
+                                        req.use_bank_map,
+                                        &req.bank_map,
+                                    );
+                                    let mut sec = 0usize;
+                                    while sec < 4 {
+                                        if smask.wrapping_shr(sec as u32) & 1 != 0
+                                            && indep_deferred_count < 16
+                                        {
+                                            indep_deferred_banks[indep_deferred_count] =
+                                                pure::bank_id(index, aw, sec, NUM_SETS, ASSOC);
+                                            indep_deferred_count += 1;
+                                        }
+                                        sec += 1;
+                                    }
+                                }
+                            } else if hit || (fm & span) == span {
+                                if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH
+                                {
+                                    let fresh = pure::overlay_lines(&base_line, &fd, fm);
+                                    let val = pure::extract_bytes(&fresh, off, req.size as usize);
+                                    let beat = if req.use_bank_map {
+                                        pure::extract_beat_bytes(&fresh, &req.bank_map)
+                                    } else {
+                                        DCACHE_BEAT_ZERO
+                                    };
+                                    fifo_push[fifo_push_count] = RespEntry {
+                                        chan: CHAN_LOAD,
+                                        key: req.idx,
+                                        is_frag1: req.is_frag1,
+                                        data: val,
+                                        beat_data: beat,
+                                        exok: false,
+                                        hit: false,
+                                        fault: 0,
+                                        cflow_hint: req.cflow_hint,
+                                    };
+                                    fifo_push_count = fifo_push_count.wrapping_add(1);
+                                    if let Some(aw) = hit_array_way {
+                                        if touch_count < L1D_TOUCH_CAP {
+                                            touches[touch_count] = TouchOp { index, way: aw };
+                                            touch_count = touch_count.wrapping_add(1);
+                                        }
+                                        // Claim the read banks for this
+                                        // cycle (P.1 pool reads defer).
+                                        let smask = pure::sector_mask(
+                                            off,
+                                            req.size as usize,
+                                            req.use_bank_map,
+                                            &req.bank_map,
+                                        );
+                                        let mut sec = 0usize;
+                                        while sec < 4 {
+                                            if smask.wrapping_shr(sec as u32) & 1 != 0
+                                                && indep_claimed_count < 16
+                                            {
+                                                indep_claimed[indep_claimed_count] = (
+                                                    pure::bank_id(index, aw, sec, NUM_SETS, ASSOC),
+                                                    la,
+                                                    sec,
+                                                );
+                                                indep_claimed_count += 1;
+                                            }
+                                            sec += 1;
+                                        }
+                                    }
+                                    work_loads[li] = None;
+                                    work_held_load_defer[li] = 0;
+                                } else if let Some(aw) = hit_array_way {
+                                    // Response storage full: the read
+                                    // retries next cycle; keep a new fast
+                                    // grant off its banks meanwhile.
+                                    let smask = pure::sector_mask(
+                                        off,
+                                        req.size as usize,
+                                        req.use_bank_map,
+                                        &req.bank_map,
+                                    );
+                                    let mut sec = 0usize;
+                                    while sec < 4 {
+                                        if smask.wrapping_shr(sec as u32) & 1 != 0
+                                            && indep_deferred_count < 16
+                                        {
+                                            indep_deferred_banks[indep_deferred_count] =
+                                                pure::bank_id(index, aw, sec, NUM_SETS, ASSOC);
+                                            indep_deferred_count += 1;
+                                        }
+                                        sec += 1;
+                                    }
+                                }
+                            } else if self.l1d_pl2_load_req.rdy() {
+                                if promoted_load && pl2_load_budget > 0 {
+                                    self.l1d_pl2_load_req.call(L1DPL2LoadReq {
+                                        phys_addr: req.paddr,
+                                        size: req.size,
+                                        idx: req.idx,
+                                        is_frag1: req.is_frag1,
+                                        memory_type: req.memory_type,
+                                        want_refill: true,
+                                        cflow_hint: req.cflow_hint,
+                                        bank_map: req.bank_map,
+                                        use_bank_map: req.use_bank_map,
+                                        excl: req.excl,
+                                    });
+                                    pl2_load_budget -= 1;
+                                    work_loads[li] = None;
+                                    work_held_load_defer[li] = 0;
+                                } else {
+                                    indep_issue[li] = Some(req);
+                                    indep_issue_refill[li] = true;
+                                }
+                            }
                         }
-                    } else if self.l1d_pl2_load_req.rdy() {
-                        self.l1d_pl2_load_req.call(L1DPL2LoadReq {
-                            phys_addr: req.paddr,
-                            size: req.size,
-                            idx: req.idx,
-                            is_frag1: req.is_frag1,
-                            memory_type: req.memory_type,
-                            want_refill: true,
-                            cflow_hint: req.cflow_hint,
-                            bank_map: req.bank_map,
-                            use_bank_map: req.use_bank_map,
-                            excl: req.excl,
-                        });
-                        work_loads[li] = None;
                     }
                 }
+                li += 1;
             }
-            li += 1;
+            pass += 1;
         }
 
         // ---- Phase B.2: Store classification (§3.2 — Sbuffer absorb, P1) ----
@@ -1562,7 +1937,7 @@ impl<
                     }
                     si += 1;
                 }
-                if sbuf_clear && self.l1d_pl2_store_req.rdy() {
+                if sbuf_clear && !drain_promoted && self.l1d_pl2_store_req.rdy() {
                     self.l1d_pl2_store_req.call(L1DPL2StoreReq {
                         phys_addr: st.phys_addr,
                         size: st.size,
@@ -1604,7 +1979,7 @@ impl<
                     si += 1;
                 }
                 if st.cbo_type == CBO_INVAL {
-                    if self.l1d_pl2_store_req.rdy() {
+                    if !drain_promoted && self.l1d_pl2_store_req.rdy() {
                         sbuf_drop_idx[0] = cam_hit;
                         // Local invalidation reaction (§3.6).
                         let idx = pure::extract_index(la, NUM_SETS);
@@ -1658,7 +2033,7 @@ impl<
                     // CLEAN / FLUSH: drain Sbuffer entry first if present.
                     if let Some(eidx) = cam_hit {
                         sbuf_prio_idx = Some(eidx);
-                    } else if self.l1d_pl2_store_req.rdy() {
+                    } else if !drain_promoted && self.l1d_pl2_store_req.rdy() {
                         if st.cbo_type == CBO_FLUSH {
                             let idx = pure::extract_index(la, NUM_SETS);
                             let tg = pure::extract_tag(la, idx_bits);
@@ -2152,9 +2527,25 @@ impl<
                 }
                 vi += 1;
             }
-            let victim = match sbuf_prio_idx {
-                Some(p) if drainable[p] => p,
-                _ => oldest_eligible,
+            let mut promoted_victim: Option<usize> = None;
+            let mut promoted_stamp = u64::MAX;
+            let mut vi = 0;
+            while vi < NUM_SBUF {
+                if drainable[vi]
+                    && self.state_sbuf_defer[vi] >= L1D_MAX_DEFERRALS
+                    && self.state_sbuf[vi].stamp < promoted_stamp
+                {
+                    promoted_victim = Some(vi);
+                    promoted_stamp = self.state_sbuf[vi].stamp;
+                }
+                vi += 1;
+            }
+            let victim = match promoted_victim {
+                Some(v) => v,
+                None => match sbuf_prio_idx {
+                    Some(p) if drainable[p] => p,
+                    _ => oldest_eligible,
+                },
             };
             let e = self.state_sbuf[victim];
             let mut eff_data = e.line_data;
@@ -2208,6 +2599,30 @@ impl<
             });
         }
 
+        // MaxDeferrals accounting (3.8): a drainable entry that
+        // loses the PL2 store port to maintenance, an ordered
+        // form or another drain counts one eligible loss. A
+        // stalled sink is not a loss; the issued and dropped
+        // entries clear.
+        {
+            let mut di = 0usize;
+            while di < NUM_SBUF {
+                let dropped = sbuf_drop_idx[0] == Some(di) || sbuf_drop_idx[1] == Some(di);
+                let issued = match sbuf_drain {
+                    Some(dr) => dr.entry_idx == di,
+                    None => false,
+                };
+                if dropped || !self.state_sbuf[di].valid || issued {
+                    next_sbuf_defer[di] = 0;
+                } else if drainable[di] && (store_beat_used || sbuf_drain.is_some()) {
+                    if self.state_sbuf_defer[di] < L1D_MAX_DEFERRALS {
+                        next_sbuf_defer[di] = self.state_sbuf_defer[di] + 1;
+                    }
+                }
+                di += 1;
+            }
+        }
+
         // ---- Phase P: Paired VA/PA load pipeline (spec 3.3/4.2) ----
         // Pool service first (entries in state at cycle start),
         // then C3 status, C2 arbitration, C1 continuation and C0
@@ -2221,8 +2636,25 @@ impl<
             // lane per cycle.
             let mut processed = [false; RESP_DEPTH];
             let mut lane_presented = [false; N_RD];
-            let mut claimed_banks = [0usize; RESP_DEPTH];
+            let mut claimed_banks = [0usize; 128];
             let mut claimed_count = 0usize;
+            // Banks already read this cycle by independent hits
+            // and by granted C3 fast returns (0.2 1RW): pool
+            // reads on those banks defer to a later cycle.
+            {
+                let mut ci = 0usize;
+                while ci < indep_claimed_count && claimed_count < 128 {
+                    claimed_banks[claimed_count] = indep_claimed[ci].0;
+                    claimed_count += 1;
+                    ci += 1;
+                }
+                let mut ci = 0usize;
+                while ci < pipe_fast_count && claimed_count < 128 {
+                    claimed_banks[claimed_count] = pipe_fast_banks[ci];
+                    claimed_count += 1;
+                    ci += 1;
+                }
+            }
             let mut iter = 0usize;
             while iter < RESP_DEPTH {
                 iter += 1;
@@ -2255,7 +2687,7 @@ impl<
                     continue;
                 }
                 if dem.state == DEMAND_NEED_PL2 {
-                    if self.l1d_pl2_load_req.rdy() {
+                    if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
                         self.l1d_pl2_load_req.call(L1DPL2LoadReq {
                             phys_addr: dem.paddr,
                             size: dem.size,
@@ -2268,6 +2700,7 @@ impl<
                             use_bank_map: dem.use_bank_map,
                             excl: false,
                         });
+                        pl2_load_budget -= 1;
                         dem.state = DEMAND_WAIT_PL2;
                         work_paired_pool[pi] = dem;
                     }
@@ -2362,7 +2795,7 @@ impl<
                         );
                         let mut sec = 0usize;
                         while sec < 4 {
-                            if (smask >> sec) & 1 != 0 {
+                            if smask.wrapping_shr(sec as u32) & 1 != 0 {
                                 let bank = pure::bank_id(set, lk.hit_way, sec, NUM_SETS, ASSOC);
                                 let mut ci = 0usize;
                                 while ci < claimed_count {
@@ -2374,10 +2807,10 @@ impl<
                             }
                             sec += 1;
                         }
-                        if bank_ok && claimed_count < RESP_DEPTH {
+                        if bank_ok && claimed_count < 128 {
                             let mut sec2 = 0usize;
                             while sec2 < 4 {
-                                if (smask >> sec2) & 1 != 0 && claimed_count < RESP_DEPTH {
+                                if smask.wrapping_shr(sec2 as u32) & 1 != 0 && claimed_count < 128 {
                                     claimed_banks[claimed_count] =
                                         pure::bank_id(set, lk.hit_way, sec2, NUM_SETS, ASSOC);
                                     claimed_count += 1;
@@ -2428,7 +2861,7 @@ impl<
                         dem.fast = false;
                         work_paired_pool[pi] = dem;
                     }
-                } else if self.l1d_pl2_load_req.rdy() {
+                } else if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
                     // Local retry found a miss: one PL2 demand with
                     // refill wanted (3.1). A fast promise revoked
                     // by a late invalidation lands here (1.3).
@@ -2444,6 +2877,7 @@ impl<
                         use_bank_map: dem.use_bank_map,
                         excl: false,
                     });
+                    pl2_load_budget -= 1;
                     dem.state = DEMAND_WAIT_PL2;
                     dem.fast = false;
                     work_paired_pool[pi] = dem;
@@ -2635,7 +3069,7 @@ impl<
                         slot.miss = false;
                     }
                     if slot.miss && !slot.hazard_retry && !slot.pooled {
-                        if self.l1d_pl2_load_req.rdy() {
+                        if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
                             self.l1d_pl2_load_req.call(L1DPL2LoadReq {
                                 phys_addr: slot.paddr,
                                 size: slot.size,
@@ -2648,6 +3082,7 @@ impl<
                                 use_bank_map: slot.use_bank_map,
                                 excl: false,
                             });
+                            pl2_load_budget -= 1;
                             let mut free_at: Option<usize> = None;
                             let mut i = 0usize;
                             while i < RESP_DEPTH {
@@ -2746,6 +3181,41 @@ impl<
                                     conflict = true;
                                 }
                                 ci += 1;
+                            }
+                            let mut ci = 0usize;
+                            while ci < indep_deferred_count {
+                                if indep_deferred_banks[ci] == bank {
+                                    conflict = true;
+                                }
+                                ci += 1;
+                            }
+                            let mut pi2 = 0usize;
+                            while pi2 < RESP_DEPTH {
+                                let e = self.state_paired_pool[pi2];
+                                if e.valid
+                                    && e.state == DEMAND_LOCAL
+                                    && e.due_in == 2
+                                    && e.hit_way_valid
+                                {
+                                    let eset = pure::extract_index(e.paddr, NUM_SETS);
+                                    let esmask = pure::sector_mask(
+                                        pure::byte_offset(e.paddr),
+                                        e.size as usize,
+                                        e.use_bank_map,
+                                        &e.bank_map,
+                                    );
+                                    let mut sec = 0usize;
+                                    while sec < 4 {
+                                        if esmask.wrapping_shr(sec as u32) & 1 != 0
+                                            && pure::bank_id(eset, e.hit_way, sec, NUM_SETS, ASSOC)
+                                                == bank
+                                        {
+                                            conflict = true;
+                                        }
+                                        sec += 1;
+                                    }
+                                }
+                                pi2 += 1;
                             }
                             if !conflict {
                                 fast_claimed[fast_claimed_count] = bank;
@@ -2959,6 +3429,61 @@ impl<
             work_paired_pipe = next_pipe;
         }
 
+        // ---- Independent PL2 demands with the remaining budget
+        // (spec 1.8). Older paired demands in Phase P claimed
+        // first; a loser stays held and counts one eligible loss
+        // toward MaxDeferrals promotion (3.8).
+        {
+            let mut li = 0usize;
+            while li < N_RD {
+                if let Some(req) = indep_issue[li] {
+                    let mut bypass_slot: Option<usize> = None;
+                    if !indep_issue_refill[li] {
+                        let mut bi = 0usize;
+                        while bi < L1D_BYPASS_DEPTH {
+                            if !work_bypass[bi].valid {
+                                bypass_slot = Some(bi);
+                                break;
+                            }
+                            bi += 1;
+                        }
+                    }
+                    if pl2_load_budget > 0
+                        && self.l1d_pl2_load_req.rdy()
+                        && (indep_issue_refill[li] || bypass_slot.is_some())
+                    {
+                        self.l1d_pl2_load_req.call(L1DPL2LoadReq {
+                            phys_addr: req.paddr,
+                            size: req.size,
+                            idx: req.idx,
+                            is_frag1: req.is_frag1,
+                            memory_type: req.memory_type,
+                            want_refill: indep_issue_refill[li],
+                            cflow_hint: req.cflow_hint,
+                            bank_map: req.bank_map,
+                            use_bank_map: req.use_bank_map,
+                            excl: req.excl,
+                        });
+                        pl2_load_budget -= 1;
+                        if let Some(bs) = bypass_slot {
+                            work_bypass[bs] = BypassEntry {
+                                valid: true,
+                                idx: req.idx,
+                                is_frag1: req.is_frag1,
+                            };
+                        }
+                        work_loads[li] = None;
+                        work_held_load_defer[li] = 0;
+                    } else if pl2_load_budget == 0 && self.l1d_pl2_load_req.rdy() {
+                        if work_held_load_defer[li] < L1D_MAX_DEFERRALS {
+                            work_held_load_defer[li] += 1;
+                        }
+                    }
+                }
+                li += 1;
+            }
+        }
+
         // ---- Phase C (§2.5/§2.6): Drain committed notifications & response FIFO ----
         let mut ack_pop_count = 0usize;
         if self.state_ack_count > 0 && self.cache_ctrl_ack.rdy() {
@@ -2976,39 +3501,56 @@ impl<
             evict_pop_count = 1;
         }
 
-        let mut fifo_pop_count = 0usize;
+        // Per-channel emission widths (spec 1.6 load R, 1.7
+        // store 1, legacy probe 1) with independent store
+        // storage (2.5): a stalled or budget-exhausted channel
+        // retains its entries in order and never blocks another
+        // channel (4.3 same-cycle load/store transfer). Order
+        // within each channel is FIFO order.
+        let mut next_fifo_data = [RespEntry {
+            chan: 0,
+            key: 0,
+            is_frag1: false,
+            data: 0,
+            beat_data: DCACHE_BEAT_ZERO,
+            exok: false,
+            hit: false,
+            fault: 0,
+            cflow_hint: 0,
+        }; RESP_DEPTH];
+        let mut next_fifo_count = 0usize;
+        let mut n_load = 0usize;
         let mut n_store = 0usize;
         let mut n_probe = 0usize;
         let mut k = 0;
         while k < self.state_fifo_count {
             let e = self.state_fifo_data[self.state_fifo_head.wrapping_add(k) % RESP_DEPTH];
+            let mut emitted = false;
             if e.chan == CHAN_PROBE {
-                if n_probe >= 1 || !self.lsq_dcache_va_probe_resp.rdy() {
-                    break;
+                if n_probe < 1 && self.lsq_dcache_va_probe_resp.rdy() {
+                    self.lsq_dcache_va_probe_resp.call(VAProbeResp {
+                        tag: e.key,
+                        hit: e.hit,
+                        data: e.data,
+                    });
+                    n_probe = n_probe.wrapping_add(1);
+                    emitted = true;
                 }
-                self.lsq_dcache_va_probe_resp.call(VAProbeResp {
-                    tag: e.key,
-                    hit: e.hit,
-                    data: e.data,
-                });
-                n_probe = n_probe.wrapping_add(1);
             } else if e.chan == CHAN_LOAD {
-                if !self.lsq_dcache_load_resp.rdy() {
-                    break;
+                if n_load < N_RD && self.lsq_dcache_load_resp.rdy() {
+                    self.lsq_dcache_load_resp.call(LoadDCacheResp {
+                        idx: e.key,
+                        is_frag1: e.is_frag1,
+                        data: e.data,
+                        fault: e.fault,
+                        cflow_hint: e.cflow_hint,
+                        beat_data: e.beat_data,
+                        exok: e.exok,
+                    });
+                    n_load = n_load.wrapping_add(1);
+                    emitted = true;
                 }
-                self.lsq_dcache_load_resp.call(LoadDCacheResp {
-                    idx: e.key,
-                    is_frag1: e.is_frag1,
-                    data: e.data,
-                    fault: e.fault,
-                    cflow_hint: e.cflow_hint,
-                    beat_data: e.beat_data,
-                    exok: e.exok,
-                });
-            } else {
-                if n_store >= 1 || !self.lsq_dcache_store_resp.rdy() {
-                    break;
-                }
+            } else if n_store < 1 && self.lsq_dcache_store_resp.rdy() {
                 self.lsq_dcache_store_resp.call(StoreDCacheResp {
                     idx: e.key,
                     is_frag1: e.is_frag1,
@@ -3016,15 +3558,24 @@ impl<
                     exok: e.exok,
                 });
                 n_store = n_store.wrapping_add(1);
+                emitted = true;
             }
-            fifo_pop_count = fifo_pop_count.wrapping_add(1);
+            if !emitted {
+                next_fifo_data[next_fifo_count] = e;
+                next_fifo_count = next_fifo_count.wrapping_add(1);
+            }
             k += 1;
+        }
+        let mut fi = 0usize;
+        while fi < fifo_push_count {
+            next_fifo_data[next_fifo_count] = fifo_push[fi];
+            next_fifo_count = next_fifo_count.wrapping_add(1);
+            fi += 1;
         }
 
         self.next_step.set(L1DStepDelta {
-            fifo_pop_count,
-            fifo_push_count,
-            fifo_push,
+            next_fifo_data,
+            next_fifo_count,
             evict_pop_count,
             evict_push_count,
             evict_push,
@@ -3040,6 +3591,8 @@ impl<
             touches,
             refill_commit,
             next_held_load: work_loads,
+            next_held_load_defer: work_held_load_defer,
+            next_sbuf_defer,
             next_held_store: work_store,
             next_held_pl2_load_resp: work_pl2_load,
             next_held_pl2_store_resp: work_pl2_store,
@@ -3061,19 +3614,12 @@ impl<
         let s_lvls = self.sbuf_levels;
 
         if let Some(d) = self.next_step.try_consume() {
-            // 1. Response FIFO pops then pushes.
-            if d.fifo_pop_count > 0 {
-                self.state_fifo_head =
-                    self.state_fifo_head.wrapping_add(d.fifo_pop_count) % RESP_DEPTH;
-                self.state_fifo_count = self.state_fifo_count.wrapping_sub(d.fifo_pop_count);
-            }
-            let mut fi = 0;
-            while fi < d.fifo_push_count {
-                let dst = self.state_fifo_head.wrapping_add(self.state_fifo_count) % RESP_DEPTH;
-                self.state_fifo_data[dst] = d.fifo_push[fi];
-                self.state_fifo_count = self.state_fifo_count.wrapping_add(1);
-                fi += 1;
-            }
+            // 1. Response storage after per-channel emission.
+            self.state_fifo_data = d.next_fifo_data;
+            self.state_fifo_head = 0;
+            self.state_fifo_count = d.next_fifo_count;
+            self.state_held_load_defer = d.next_held_load_defer;
+            self.state_sbuf_defer = d.next_sbuf_defer;
 
             // 2. Evict & Ack notification queues.
             if d.evict_pop_count > 0 {

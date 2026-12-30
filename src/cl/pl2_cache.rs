@@ -4352,78 +4352,104 @@ impl<
         let mut store_budget = 1usize;
         let mut ack_budget = 1usize;
 
-        // 5a. Response tokens (hits + maintenance).
-        let mut tk = 0;
-        while tk < RESP_SLOTS {
-            let t = toks[tk];
-            if t.valid && cyc >= t.ready_cycle && (t.gate_wb.is_none() || t.gate_ok) {
-                if t.kind == TOK_ACK {
-                    if ack_budget > 0 && self.cache_ctrl_ack.rdy() {
-                        self.cache_ctrl_ack
-                            .call(CacheCtrlAck { tag: t.data as u16 });
-                        ack_budget = ack_budget.wrapping_sub(1);
-                        toks[tk] = RESP_TOKEN_EMPTY;
-                    }
-                } else if t.kind == TOK_LOAD {
-                    if load_budget > 0 && self.l1d_pl2_load_resp.rdy() {
-                        // A5/H23 fresh-at-response for hit tokens.
-                        let mut resp_data = t.data;
-                        let mut resp_beat = t.beat_data;
-                        if t.fault == 0 {
-                            let la = pure::line_addr_of(t.phys_addr);
-                            let (fresh, cover) = self.fresh_line(
-                                la,
-                                CACHE_LINE_ZERO,
-                                0,
-                                &mshrs,
-                                &wbs,
-                                arr_install,
-                                arr_merge,
-                                work_store,
-                            );
-                            let span =
-                                pure::span_mask(pure::byte_offset(t.phys_addr), t.size as usize);
-                            if (cover & span) == span {
-                                resp_data = pure::extract_bytes(
-                                    &fresh,
-                                    pure::byte_offset(t.phys_addr),
-                                    t.size as usize,
-                                );
-                            }
-                            if t.use_bank_map && cover == u64::MAX {
-                                resp_beat = pure::extract_beat_bytes(&fresh, &t.bank_map);
-                            }
+        // 5a. Response tokens (hits + maintenance). Return
+        // arbitration is by age (spec 4.2): among eligible tokens
+        // whose channel budget and sink permit emission, the
+        // oldest ready_cycle wins, slot order breaks ties. A
+        // younger token reusing a low slot therefore cannot
+        // overtake an older held token. Budgets stay per channel
+        // (load R, store 1, ack 1), so a stalled channel never
+        // blocks another.
+        loop {
+            let mut best: Option<usize> = None;
+            let mut tk = 0;
+            while tk < RESP_SLOTS {
+                let t = toks[tk];
+                if t.valid && cyc >= t.ready_cycle && (t.gate_wb.is_none() || t.gate_ok) {
+                    let emit_able = if t.kind == TOK_ACK {
+                        ack_budget > 0 && self.cache_ctrl_ack.rdy()
+                    } else if t.kind == TOK_LOAD {
+                        load_budget > 0 && self.l1d_pl2_load_resp.rdy()
+                    } else {
+                        store_budget > 0 && self.l1d_pl2_store_resp.rdy()
+                    };
+                    if emit_able {
+                        let better = match best {
+                            None => true,
+                            Some(b) => t.ready_cycle < toks[b].ready_cycle,
+                        };
+                        if better {
+                            best = Some(tk);
                         }
-                        self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
-                            idx: t.idx,
-                            is_frag1: t.is_frag1,
-                            data: resp_data,
-                            fault: t.fault,
-                            cflow_hint: t.cflow_hint,
-                            phys_addr: t.phys_addr,
-                            size: t.size,
-                            beat_data: resp_beat,
-                            bank_map: t.bank_map,
-                            use_bank_map: t.use_bank_map,
-                            exok: t.exok,
-                        });
-                        load_budget = load_budget.wrapping_sub(1);
-                        toks[tk] = RESP_TOKEN_EMPTY;
                     }
-                } else if store_budget > 0 && self.l1d_pl2_store_resp.rdy() {
-                    self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
-                        idx: t.idx,
-                        is_frag1: t.is_frag1,
-                        fault: t.fault,
-                        // Token stores are cacheable/maintenance:
-                        // no monitor operation, verdict clear.
-                        exok: t.exok,
-                    });
-                    store_budget = store_budget.wrapping_sub(1);
-                    toks[tk] = RESP_TOKEN_EMPTY;
                 }
+                tk += 1;
             }
-            tk += 1;
+            let tk = match best {
+                Some(v) => v,
+                None => break,
+            };
+            let t = toks[tk];
+            if t.kind == TOK_ACK {
+                self.cache_ctrl_ack
+                    .call(CacheCtrlAck { tag: t.data as u16 });
+                ack_budget = ack_budget.wrapping_sub(1);
+                toks[tk] = RESP_TOKEN_EMPTY;
+            } else if t.kind == TOK_LOAD {
+                // A5/H23 fresh-at-response for hit tokens.
+                let mut resp_data = t.data;
+                let mut resp_beat = t.beat_data;
+                if t.fault == 0 {
+                    let la = pure::line_addr_of(t.phys_addr);
+                    let (fresh, cover) = self.fresh_line(
+                        la,
+                        CACHE_LINE_ZERO,
+                        0,
+                        &mshrs,
+                        &wbs,
+                        arr_install,
+                        arr_merge,
+                        work_store,
+                    );
+                    let span = pure::span_mask(pure::byte_offset(t.phys_addr), t.size as usize);
+                    if (cover & span) == span {
+                        resp_data = pure::extract_bytes(
+                            &fresh,
+                            pure::byte_offset(t.phys_addr),
+                            t.size as usize,
+                        );
+                    }
+                    if t.use_bank_map && cover == u64::MAX {
+                        resp_beat = pure::extract_beat_bytes(&fresh, &t.bank_map);
+                    }
+                }
+                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
+                    idx: t.idx,
+                    is_frag1: t.is_frag1,
+                    data: resp_data,
+                    fault: t.fault,
+                    cflow_hint: t.cflow_hint,
+                    phys_addr: t.phys_addr,
+                    size: t.size,
+                    beat_data: resp_beat,
+                    bank_map: t.bank_map,
+                    use_bank_map: t.use_bank_map,
+                    exok: t.exok,
+                });
+                load_budget = load_budget.wrapping_sub(1);
+                toks[tk] = RESP_TOKEN_EMPTY;
+            } else {
+                self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
+                    idx: t.idx,
+                    is_frag1: t.is_frag1,
+                    fault: t.fault,
+                    // Token stores are cacheable/maintenance:
+                    // no monitor operation, verdict clear.
+                    exok: t.exok,
+                });
+                store_budget = store_budget.wrapping_sub(1);
+                toks[tk] = RESP_TOKEN_EMPTY;
+            }
         }
 
         // 5b. NC/IO single responses (I4).
