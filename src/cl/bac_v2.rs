@@ -1392,3 +1392,166 @@ impl<const NT: usize> BacPairedSchedCL<NT> {
         }
     }
 }
+
+// ---- Phase 2B: BAC Preference Port & Token-Bound Hint Sidecar (BACv2 §6.2b) ----
+// Registers leader TCT hint on original FT token, optionally reads B, accepts
+// ordered delivery observations, and guarantees late/refused/conflicting/overridden
+// hints NEVER alter prediction progress or redirect feedback to another start.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct BacPrefRegisterReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub token: crate::cl::types::FtToken,
+    pub orig_start_pc: u64,
+    pub tct_index: u16,
+    pub prefer_trace: bool,
+    /// True if hint missed the registered FTQ append edge (must be discarded).
+    pub arrived_late: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct BacPrefEntry {
+    pub valid: bool,
+    pub token: crate::cl::types::FtToken,
+    pub orig_start_pc: u64,
+    pub tct_index: u16,
+    pub prefer_trace: bool,
+    pub hint_cleared_by_override: bool,
+}
+
+const BAC_TCT_FB_EMPTY: crate::cl::types::TctFeedbackBundle = crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY;
+pub const BAC_PREF_ENTRY_EMPTY: BacPrefEntry = BacPrefEntry {
+    valid: false,
+    token: crate::cl::types::FT_TOKEN_EMPTY,
+    orig_start_pc: 0,
+    tct_index: 0,
+    prefer_trace: false,
+    hint_cleared_by_override: false,
+};
+
+#[cl_component]
+pub struct BacPreferencePortCL<const SLOTS: usize = 16> {
+    #[state(default = [BAC_PREF_ENTRY_EMPTY; SLOTS])]
+    pub sidecar: [BacPrefEntry; SLOTS],
+    #[state(default = [BAC_TCT_FB_EMPTY; 4])]
+    pub feedback_out_q: [crate::cl::types::TctFeedbackBundle; 4],
+    #[state(default = 0)]
+    pub feedback_out_count: usize,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_late_hints_discarded: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_override_clears: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_reg: ratchet::PendingBatch<BacPrefRegisterReq, 2>,
+    #[pending(vis = bypass)]
+    pending_override_tok: ratchet::Pending<crate::cl::types::FtToken>,
+    #[pending(vis = bypass)]
+    pending_obs: ratchet::Pending<(crate::cl::types::FtToken, bool, bool)>,
+}
+
+impl<const SLOTS: usize> BacPreferencePortCL<SLOTS> {
+    pub fn construct() -> Self {
+        assert!(SLOTS >= 2);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const SLOTS: usize> BacPreferencePortCL<SLOTS> {
+    #[callee(vis = bypass)]
+    pub fn register_hint(&mut self, req: BacPrefRegisterReq) {
+        if req.valid {
+            self.pending_reg.push(req);
+        }
+    }
+
+    /// Override clears the hint bit while preserving `orig_start_pc`/`tct_index` so
+    /// branch correction never silently redirects feedback to another start.
+    #[callee(vis = bypass)]
+    pub fn notify_override(&mut self, token: crate::cl::types::FtToken) {
+        if token.valid {
+            self.pending_override_tok.set(token);
+        }
+    }
+
+    /// Emit ordered delivery observation keyed by the original FT token's `tct_index`.
+    #[callee(vis = bypass)]
+    pub fn emit_observation(
+        &mut self,
+        token: crate::cl::types::FtToken,
+        reward: bool,
+        clear_retry: bool,
+    ) {
+        if token.valid {
+            self.pending_obs.set((token, reward, clear_retry));
+        }
+    }
+
+    #[callee]
+    pub fn lookup_hint(&self, token: crate::cl::types::FtToken) -> crate::cl::types::TctHintBundle {
+        let mut i = 0usize;
+        while i < SLOTS {
+            let e = self.sidecar[i];
+            if e.valid && e.token == token && !e.hint_cleared_by_override {
+                return crate::cl::types::TctHintBundle {
+                    valid: true,
+                    token: e.token,
+                    index: e.tct_index,
+                    prefer_trace: e.prefer_trace,
+                };
+            }
+            i = i.wrapping_add(1);
+        }
+        crate::cl::types::TCT_HINT_BUNDLE_EMPTY
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        // 1. Register hints (discard late arrivals).
+        for req in self.pending_reg.drain() {
+            if req.arrived_late {
+                probe!(self.perf_late_hints_discarded += 1);
+                continue;
+            }
+            let idx = (req.token.slot as usize) % SLOTS;
+            self.sidecar[idx] = BacPrefEntry {
+                valid: true,
+                token: req.token,
+                orig_start_pc: req.orig_start_pc,
+                tct_index: req.tct_index,
+                prefer_trace: req.prefer_trace,
+                hint_cleared_by_override: false,
+            };
+        }
+
+        // 2. Override clears hint without changing original feedback index.
+        if let Some(ov_tok) = self.pending_override_tok.try_consume() {
+            let idx = (ov_tok.slot as usize) % SLOTS;
+            if self.sidecar[idx].valid && self.sidecar[idx].token == ov_tok {
+                self.sidecar[idx].hint_cleared_by_override = true;
+                probe!(self.perf_override_clears += 1);
+            }
+        }
+
+        // 3. Emit ordered observation using original start's `tct_index`.
+        if let Some((tok, reward, clear_retry)) = self.pending_obs.try_consume() {
+            let idx = (tok.slot as usize) % SLOTS;
+            if self.sidecar[idx].valid && self.sidecar[idx].token == tok {
+                let fb = crate::cl::types::TctFeedbackBundle {
+                    valid: true,
+                    tid: tok.tid,
+                    index: self.sidecar[idx].tct_index,
+                    reward,
+                    clear_retry,
+                };
+                if self.feedback_out_count < 4 {
+                    self.feedback_out_q[self.feedback_out_count] = fb;
+                    self.feedback_out_count = self.feedback_out_count.wrapping_add(1);
+                }
+            }
+        }
+    }
+}

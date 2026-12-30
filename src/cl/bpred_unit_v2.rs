@@ -1980,3 +1980,260 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
         }
     }
 }
+
+// ---- Phase 2A: Early-Mode Paired BPU Control (BPredUnitv2 §§4.6a, 6.6a–b) ----
+// Sequences S1 candidate checks, S3 raw / S4 SC terminal re-selection,
+// suffix override/retry arbitration (A override beats B retry; SC reversal
+// never revives killed tokens; correction adding a 2nd call retries B alone),
+// and S5 BB-row/checkpoint allocation (reuse open row vs 2 distinct rows vs
+// A-only finalize when only 1 resource remains; independent of FTQ fullness).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct BpuEarlyLaneStage {
+    pub valid: bool,
+    pub killed: bool,
+    pub token: crate::cl::types::FtToken,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub target: u64,
+    pub target_valid: bool,
+    pub is_call: bool,
+    pub ends_bb: bool,
+    pub evidence_complete: bool,
+    pub pred_mismatch: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct BpuEarlyGroupInput {
+    pub valid: bool,
+    pub tid: usize,
+    pub stage: u8, // 3 (S3 raw), 4 (S4 SC), 5 (S5 finalize)
+    pub lane_a: BpuEarlyLaneStage,
+    pub lane_b: BpuEarlyLaneStage,
+    pub free_bb_rows: usize,
+    pub open_row_idx: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct BpuEarlyStepOutput {
+    pub valid: bool,
+    pub override_a: bool,
+    pub retry_a: bool,
+    pub retry_b_alone: bool,
+    pub confirmed_count: u8,
+    pub confirmed_tokens: [crate::cl::types::FtToken; 2],
+    pub confirmed_rows: [u16; 2],
+    pub held_b: bool,
+    pub rows_allocated: u8,
+}
+
+const BPU_EARLY_TOK_EMPTY: crate::cl::types::FtToken = crate::cl::types::FT_TOKEN_EMPTY;
+const BPU_EARLY_OUT_EMPTY: BpuEarlyStepOutput = BpuEarlyStepOutput {
+    valid: false,
+    override_a: false,
+    retry_a: false,
+    retry_b_alone: false,
+    confirmed_count: 0,
+    confirmed_tokens: [BPU_EARLY_TOK_EMPTY; 2],
+    confirmed_rows: [0; 2],
+    held_b: false,
+    rows_allocated: 0,
+};
+
+#[cl_component]
+pub struct BpuEarlyPairedCtrlCL<const NT: usize = MAX_THREADS> {
+    #[state(default = [0; NT])]
+    pub next_row_id: [u16; NT],
+    #[state(default = [None; NT])]
+    pub open_row: [Option<u16>; NT],
+    #[state(default = [false; NT])]
+    pub b_killed_at_s3: [bool; NT],
+    #[state(default = [false; NT])]
+    pub b_held_for_s5: [bool; NT],
+    #[state(default = [BPU_EARLY_TOK_EMPTY; NT])]
+    pub held_b_token: [crate::cl::types::FtToken; NT],
+    #[state(default = [BPU_EARLY_OUT_EMPTY; NT])]
+    pub last_out: [BpuEarlyStepOutput; NT],
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_s5_confirm_pairs: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_s5_confirm_a_only: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_b_retries: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_step: ratchet::Pending<BpuEarlyGroupInput>,
+    #[pending(vis = bypass)]
+    pending_reset: ratchet::Pending<usize>,
+}
+
+impl<const NT: usize> BpuEarlyPairedCtrlCL<NT> {
+    pub fn construct() -> Self {
+        assert!(NT >= 1 && NT.is_power_of_two());
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const NT: usize> BpuEarlyPairedCtrlCL<NT> {
+    #[callee(vis = bypass)]
+    pub fn step_group(&mut self, inp: BpuEarlyGroupInput) {
+        if inp.valid {
+            self.pending_step.set(inp);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn reset_thread(&mut self, tid: usize) {
+        self.pending_reset.set(tid);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        let mut ti = 0usize;
+        while ti < NT {
+            self.last_out[ti] = BpuEarlyStepOutput {
+                valid: false,
+                override_a: false,
+                retry_a: false,
+                retry_b_alone: false,
+                confirmed_count: 0,
+                confirmed_tokens: [crate::cl::types::FT_TOKEN_EMPTY; 2],
+                confirmed_rows: [0; 2],
+                held_b: false,
+                rows_allocated: 0,
+            };
+            ti = ti.wrapping_add(1);
+        }
+
+        if let Some(rt) = self.pending_reset.try_consume() {
+            let t = rt % NT;
+            self.open_row[t] = None;
+            self.b_killed_at_s3[t] = false;
+            self.b_held_for_s5[t] = false;
+            self.held_b_token[t] = crate::cl::types::FT_TOKEN_EMPTY;
+            let _ = self.pending_step.try_consume();
+            return;
+        }
+
+        if let Some(inp) = self.pending_step.try_consume() {
+            let t = inp.tid % NT;
+            let mut out = self.last_out[t];
+            out.valid = true;
+
+            // S3 / S4 validation stages.
+            if inp.stage == 3 || inp.stage == 4 {
+                let a = inp.lane_a;
+                let mut b = inp.lane_b;
+                // SC reversal at S4 NEVER revives a token killed at S3 (BPredUnitv2 §6.6a).
+                if inp.stage == 4 && self.b_killed_at_s3[t] {
+                    b.valid = false;
+                    b.killed = true;
+                }
+
+                // A change takes priority over B retry!
+                if a.valid && (!a.evidence_complete || a.pred_mismatch) {
+                    if !a.evidence_complete {
+                        out.retry_a = true;
+                    } else {
+                        out.override_a = true;
+                    }
+                    if inp.stage == 3 {
+                        self.b_killed_at_s3[t] = true;
+                    }
+                    self.last_out[t] = out;
+                    return;
+                }
+
+                // Correction adding a second call or incomplete B => retry B alone, retain A!
+                if b.valid && !b.killed {
+                    let two_calls = a.valid && a.is_call && b.is_call;
+                    if two_calls || !b.evidence_complete || b.pred_mismatch {
+                        out.retry_b_alone = true;
+                        if inp.stage == 3 {
+                            self.b_killed_at_s3[t] = true;
+                        }
+                        probe!(self.perf_b_retries += 1);
+                    }
+                }
+                if inp.stage == 4 {
+                    self.b_killed_at_s3[t] = false;
+                }
+                self.last_out[t] = out;
+                return;
+            }
+
+            // S5 finalize & BB row allocation (never gated by FTQ fullness).
+            if inp.stage == 5 {
+                let mut free_rows = inp.free_bb_rows;
+                let mut cur_open = if inp.open_row_idx.is_some() {
+                    inp.open_row_idx
+                } else {
+                    self.open_row[t]
+                };
+
+                // Lane A finalize first.
+                let mut a_done = false;
+                if inp.lane_a.valid && !inp.lane_a.killed {
+                    let row_a = if let Some(orow) = cur_open {
+                        Some(orow)
+                    } else if free_rows > 0 {
+                        free_rows = free_rows.wrapping_sub(1);
+                        let rid = self.next_row_id[t];
+                        self.next_row_id[t] = rid.wrapping_add(1);
+                        out.rows_allocated = out.rows_allocated.wrapping_add(1);
+                        Some(rid)
+                    } else {
+                        None
+                    };
+                    if let Some(ra) = row_a {
+                        a_done = true;
+                        out.confirmed_tokens[out.confirmed_count as usize] = inp.lane_a.token;
+                        out.confirmed_rows[out.confirmed_count as usize] = ra;
+                        out.confirmed_count = out.confirmed_count.wrapping_add(1);
+                        cur_open = if inp.lane_a.ends_bb { None } else { Some(ra) };
+                    }
+                }
+
+                // Lane B finalize only if A succeeded (or A was already drained & B was held).
+                let b_eligible = inp.lane_b.valid
+                    && !inp.lane_b.killed
+                    && (a_done || !inp.lane_a.valid);
+                if b_eligible {
+                    let row_b = if let Some(orow) = cur_open {
+                        Some(orow)
+                    } else if free_rows > 0 {
+                        let rid = self.next_row_id[t];
+                        self.next_row_id[t] = rid.wrapping_add(1);
+                        out.rows_allocated = out.rows_allocated.wrapping_add(1);
+                        Some(rid)
+                    } else {
+                        None
+                    };
+                    if let Some(rb) = row_b {
+                        out.confirmed_tokens[out.confirmed_count as usize] = inp.lane_b.token;
+                        out.confirmed_rows[out.confirmed_count as usize] = rb;
+                        out.confirmed_count = out.confirmed_count.wrapping_add(1);
+                        cur_open = if inp.lane_b.ends_bb { None } else { Some(rb) };
+                        self.b_held_for_s5[t] = false;
+                        self.held_b_token[t] = crate::cl::types::FT_TOKEN_EMPTY;
+                        if out.confirmed_count == 2 {
+                            probe!(self.perf_s5_confirm_pairs += 1);
+                        }
+                    } else {
+                        // Only 1 row available: A confirmed, hold B alone without repeating A!
+                        out.held_b = true;
+                        self.b_held_for_s5[t] = true;
+                        self.held_b_token[t] = inp.lane_b.token;
+                        if out.confirmed_count == 1 {
+                            probe!(self.perf_s5_confirm_a_only += 1);
+                        }
+                    }
+                }
+                self.open_row[t] = cur_open;
+                self.last_out[t] = out;
+            }
+        }
+    }
+}

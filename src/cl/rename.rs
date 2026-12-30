@@ -1382,3 +1382,209 @@ impl<
         }
     }
 }
+
+// ---- Phase 2H: Wide Rename Control & ADR-0012 Checkpoint Selection (Rename §§1–4) ----
+// Accepts common credit-limited prefix up to `RENAME_WIDTH` (8), skips verified
+// direct unconditional jumps/calls, suppresses ordinary saves on full checkpoint
+// pool while stopping before mandatory boundaries (interval == 16, force after
+// recovery, serialization), enforces busy-save-path structural hazard, and resets
+// interval only on an accepted save.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct RenameLaneInput {
+    pub valid: bool,
+    pub is_cond_or_indirect: bool,
+    pub is_direct_uncond: bool,
+    pub direct_target_verified: bool,
+    pub is_serialize_before: bool,
+    pub is_serialize_after: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct RenameWideOffer {
+    pub valid: bool,
+    pub count: usize,
+    pub lanes: [RenameLaneInput; MAX_WIDTH],
+    pub rob_free: usize,
+    pub phys_free: usize,
+    pub dispatch_credits: usize,
+    pub ckpt_free_slots: usize,
+    pub save_path_busy: bool,
+    pub rob_empty: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct RenameWideDecision {
+    pub accepted_count: usize,
+    pub save_triggered: bool,
+    pub save_lane: u8,
+    pub skipped_ordinary_saves: u8,
+    pub stopped_for_mandatory_ckpt: bool,
+    pub stopped_for_busy_save: bool,
+}
+
+const RENAME_WIDE_DECISION_EMPTY: RenameWideDecision = RenameWideDecision {
+    accepted_count: 0,
+    save_triggered: false,
+    save_lane: 0,
+    skipped_ordinary_saves: 0,
+    stopped_for_mandatory_ckpt: false,
+    stopped_for_busy_save: false,
+};
+
+#[cl_component]
+pub struct RenameWideCtrlCL<const INTERVAL: usize = 16> {
+    #[state(default = 0)]
+    pub elapsed_since_save: usize,
+    #[state(default = false)]
+    pub force_next_save: bool,
+    #[state(default = RENAME_WIDE_DECISION_EMPTY)]
+    pub last_decision: RenameWideDecision,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_accepted_uops: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_saves_taken: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_ordinary_saves_skipped: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_offer: ratchet::Pending<RenameWideOffer>,
+    #[pending(vis = bypass)]
+    pending_after_recovery: ratchet::Pending<bool>,
+}
+
+impl<const INTERVAL: usize> RenameWideCtrlCL<INTERVAL> {
+    pub fn construct() -> Self {
+        assert!(INTERVAL >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const INTERVAL: usize> RenameWideCtrlCL<INTERVAL> {
+    #[callee(vis = bypass)]
+    pub fn offer_group(&mut self, offer: RenameWideOffer) {
+        if offer.valid {
+            self.pending_offer.set(offer);
+        }
+    }
+
+    /// Signal completion of a recovery so the first accepted lane requires a mandatory save.
+    #[callee(vis = bypass)]
+    pub fn mark_recovery_complete(&mut self) {
+        self.pending_after_recovery.set(true);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        self.last_decision = RenameWideDecision {
+            accepted_count: 0,
+            save_triggered: false,
+            save_lane: 0,
+            skipped_ordinary_saves: 0,
+            stopped_for_mandatory_ckpt: false,
+            stopped_for_busy_save: false,
+        };
+
+        if self.pending_after_recovery.try_consume().unwrap_or(false) {
+            self.force_next_save = true;
+            self.elapsed_since_save = 0;
+        }
+
+        if let Some(off) = self.pending_offer.try_consume() {
+            let mut max_n = off.count;
+            if off.rob_free < max_n { max_n = off.rob_free; }
+            if off.phys_free < max_n { max_n = off.phys_free; }
+            if off.dispatch_credits < max_n { max_n = off.dispatch_credits; }
+            if MAX_WIDTH < max_n { max_n = MAX_WIDTH; }
+
+            let mut acc = 0usize;
+            let mut save_taken = false;
+            let mut save_lane = 0u8;
+            let mut skipped_ord = 0u8;
+            let mut stopped_mand = false;
+            let mut stopped_busy = false;
+            let mut elapsed = self.elapsed_since_save;
+            let mut forced = self.force_next_save;
+
+            let mut i = 0usize;
+            while i < max_n {
+                let ln = off.lanes[i];
+                if !ln.valid {
+                    break;
+                }
+                // Serialize-before waits at head for older work to retire.
+                if ln.is_serialize_before && (i > 0 || !off.rob_empty) {
+                    break;
+                }
+
+                let mandatory = forced || elapsed >= INTERVAL || ln.is_serialize_before || ln.is_serialize_after;
+                // Skip verified direct unconditional jumps/calls (ADR-0012 / Rename §2).
+                let ordinary_req = ln.is_cond_or_indirect
+                    || (ln.is_direct_uncond && !ln.direct_target_verified);
+
+                if mandatory {
+                    if save_taken {
+                        // A later independent mandatory boundary starts another group!
+                        break;
+                    }
+                    if off.ckpt_free_slots == 0 {
+                        stopped_mand = true;
+                        break;
+                    }
+                    if off.save_path_busy {
+                        stopped_busy = true;
+                        break;
+                    }
+                    save_taken = true;
+                    save_lane = i as u8;
+                    forced = false;
+                    elapsed = 0;
+                } else if ordinary_req && !save_taken {
+                    if off.ckpt_free_slots == 0 {
+                        // Full pool suppresses ordinary save without consuming a slot or resetting counter!
+                        skipped_ord = skipped_ord.wrapping_add(1);
+                        elapsed = if elapsed < INTERVAL { elapsed.wrapping_add(1) } else { INTERVAL };
+                    } else if off.save_path_busy {
+                        // With free capacity, a busy save path stops admission before selected lane.
+                        stopped_busy = true;
+                        break;
+                    } else {
+                        save_taken = true;
+                        save_lane = i as u8;
+                        elapsed = 0;
+                    }
+                } else {
+                    // Normal lane or later ordinary branch sharing the group's snapshot.
+                    elapsed = if elapsed < INTERVAL { elapsed.wrapping_add(1) } else { INTERVAL };
+                }
+
+                acc = acc.wrapping_add(1);
+                // Serialize-after stops younger admission after accepting this lane.
+                if ln.is_serialize_after {
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+
+            self.elapsed_since_save = elapsed;
+            self.force_next_save = forced;
+            self.last_decision = RenameWideDecision {
+                accepted_count: acc,
+                save_triggered: save_taken,
+                save_lane,
+                skipped_ordinary_saves: skipped_ord,
+                stopped_for_mandatory_ckpt: stopped_mand,
+                stopped_for_busy_save: stopped_busy,
+            };
+            ratchet::probe!(self.perf_accepted_uops += acc as u64);
+            if save_taken {
+                ratchet::probe!(self.perf_saves_taken += 1);
+            }
+            if skipped_ord > 0 {
+                ratchet::probe!(self.perf_ordinary_saves_skipped += skipped_ord as u64);
+            }
+        }
+    }
+}

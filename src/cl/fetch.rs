@@ -1824,3 +1824,277 @@ impl<const DEPTH: usize, const DECODE_W: usize> FetchProvisionalLedgerCL<DEPTH, 
         }
     }
 }
+
+// ---- Phase 2C: Fetch Trace Arbitration & Check-Only Reissue (Fetch §§4.2a, 4.4a, 4.6) ----
+// Joins final FT stamps and ICache/TraceCache access results, picks one owner per
+// instruction (ordinary vs trace), gates new `check_only` reads ONLY after entering
+// trace mode, allows a definitive tag miss to request ordinary data before S5, and
+// reissues missing bytes on the existing ledger owner even with a parked cursor or
+// full ledger.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub enum FetchOwnerKind {
+    #[default]
+    None,
+    Ordinary,
+    Trace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct FetchTraceSlot {
+    pub valid: bool,
+    pub token: crate::cl::types::FtToken,
+    pub check_only_sent: bool,
+    pub check_drained: bool,
+    pub data_ready: bool,
+    pub pending_data_reissue: bool,
+    pub fault: bool,
+    pub confirmed: bool,
+    pub trace_hit_ready: bool,
+    pub trace_definite_miss: bool,
+    pub owner: FetchOwnerKind,
+}
+
+pub const FETCH_TRACE_SLOT_EMPTY: FetchTraceSlot = FetchTraceSlot {
+    valid: false,
+    token: crate::cl::types::FT_TOKEN_EMPTY,
+    check_only_sent: false,
+    check_drained: false,
+    data_ready: false,
+    pending_data_reissue: false,
+    fault: false,
+    confirmed: false,
+    trace_hit_ready: false,
+    trace_definite_miss: false,
+    owner: FetchOwnerKind::None,
+};
+
+#[cl_component]
+pub struct FetchTraceArbCL<const DEPTH: usize = 8> {
+    #[state(default = [FETCH_TRACE_SLOT_EMPTY; DEPTH])]
+    pub slots: [FetchTraceSlot; DEPTH],
+    #[state(default = 0)]
+    pub head: usize,
+    #[state(default = 0)]
+    pub count: usize,
+    /// Only new requests AFTER entering trace mode can set `icache_req_check_only`.
+    #[state(default = false)]
+    pub in_trace_mode: bool,
+    #[state(default = false)]
+    pub cursor_parked: bool,
+    #[state(default = false)]
+    pub last_reissue_fired: bool,
+    #[state(default = FetchOwnerKind::None)]
+    pub last_transfer_owner: FetchOwnerKind,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_check_only_issued: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_data_reissues: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_trace_transfers: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_ord_transfers: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_alloc: ratchet::Pending<crate::cl::types::FtToken>,
+    #[pending(vis = bypass)]
+    pending_set_trace_mode: ratchet::Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_set_parked: ratchet::Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_access_event: ratchet::Pending<(crate::cl::types::FtToken, bool, bool, bool, bool, bool)>,
+    #[pending(vis = bypass)]
+    pending_confirm: ratchet::Pending<crate::cl::types::FtToken>,
+    #[pending(vis = bypass)]
+    pending_step_arb: ratchet::Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_squash: ratchet::Pending<bool>,
+}
+
+impl<const DEPTH: usize> FetchTraceArbCL<DEPTH> {
+    pub fn construct() -> Self {
+        assert!(DEPTH >= 2);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const DEPTH: usize> FetchTraceArbCL<DEPTH> {
+    #[callee(vis = bypass)]
+    pub fn alloc_entry(&mut self, token: crate::cl::types::FtToken) -> bool {
+        if self.count >= DEPTH {
+            return false;
+        }
+        self.pending_alloc.set(token);
+        true
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_trace_mode(&mut self, enabled: bool) {
+        self.pending_set_trace_mode.set(enabled);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_cursor_parked(&mut self, parked: bool) {
+        self.pending_set_parked.set(parked);
+    }
+
+    /// Report access/lookup progress for `token`:
+    /// `(check_drained, data_ready, fault, trace_hit_ready, trace_definite_miss)`.
+    #[callee(vis = bypass)]
+    pub fn report_access(
+        &mut self,
+        token: crate::cl::types::FtToken,
+        check_drained: bool,
+        data_ready: bool,
+        fault: bool,
+        trace_hit_ready: bool,
+        trace_definite_miss: bool,
+    ) {
+        self.pending_access_event
+            .set((token, check_drained, data_ready, fault, trace_hit_ready, trace_definite_miss));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn confirm_token(&mut self, token: crate::cl::types::FtToken) {
+        self.pending_confirm.set(token);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn step_arbiter(&mut self) {
+        self.pending_step_arb.set(true);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn squash(&mut self) {
+        self.pending_squash.set(true);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        self.last_reissue_fired = false;
+        self.last_transfer_owner = FetchOwnerKind::None;
+
+        if self.pending_squash.try_consume().unwrap_or(false) {
+            self.slots = [FETCH_TRACE_SLOT_EMPTY; DEPTH];
+            self.head = 0;
+            self.count = 0;
+            self.in_trace_mode = false;
+            return;
+        }
+
+        if let Some(tm) = self.pending_set_trace_mode.try_consume() {
+            self.in_trace_mode = tm;
+        }
+        if let Some(pk) = self.pending_set_parked.try_consume() {
+            self.cursor_parked = pk;
+        }
+
+        // 1. Allocate new entry (gates check_only strictly on `in_trace_mode`).
+        if let Some(tok) = self.pending_alloc.try_consume() {
+            if self.count < DEPTH {
+                let pos = (self.head.wrapping_add(self.count)) % DEPTH;
+                self.slots[pos] = FetchTraceSlot {
+                    valid: true,
+                    token: tok,
+                    check_only_sent: self.in_trace_mode,
+                    check_drained: false,
+                    data_ready: false,
+                    pending_data_reissue: false,
+                    fault: false,
+                    confirmed: false,
+                    trace_hit_ready: false,
+                    trace_definite_miss: false,
+                    owner: FetchOwnerKind::None,
+                };
+                self.count = self.count.wrapping_add(1);
+                if self.in_trace_mode {
+                    probe!(self.perf_check_only_issued += 1);
+                }
+            }
+        }
+
+        // 2. Apply access/lookup progress.
+        if let Some((tok, chk_dr, data_rdy, fault, tr_hit, tr_miss)) =
+            self.pending_access_event.try_consume()
+        {
+            let mut i = 0usize;
+            while i < self.count {
+                let pos = (self.head.wrapping_add(i)) % DEPTH;
+                if self.slots[pos].valid && self.slots[pos].token == tok {
+                    if chk_dr {
+                        self.slots[pos].check_drained = true;
+                    }
+                    if data_rdy {
+                        self.slots[pos].data_ready = true;
+                        self.slots[pos].pending_data_reissue = false;
+                    }
+                    if fault {
+                        self.slots[pos].fault = true;
+                        // Fault cancels pending data reissue bit and takes ordinary path.
+                        self.slots[pos].pending_data_reissue = false;
+                    }
+                    if tr_hit {
+                        self.slots[pos].trace_hit_ready = true;
+                    }
+                    if tr_miss {
+                        self.slots[pos].trace_definite_miss = true;
+                        // Definitive tag miss on a check-only slot sets pending_data_reissue even before S5!
+                        if self.slots[pos].check_only_sent && !self.slots[pos].data_ready && !self.slots[pos].fault {
+                            self.slots[pos].pending_data_reissue = true;
+                        }
+                    }
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 3. Apply confirmation.
+        if let Some(ctok) = self.pending_confirm.try_consume() {
+            let mut i = 0usize;
+            while i < self.count {
+                let pos = (self.head.wrapping_add(i)) % DEPTH;
+                if self.slots[pos].valid && self.slots[pos].token == ctok {
+                    self.slots[pos].confirmed = true;
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 4. Step arbiter: reissue missing bytes (works even with parked cursor & full ledger)
+        //    and transfer oldest confirmed ready owner (fault -> ordinary; else trace if hit; else ordinary).
+        if self.pending_step_arb.try_consume().unwrap_or(false) && self.count > 0 {
+            let h = self.head;
+            // Reissue check on existing owner (ignores `cursor_parked` and full ledger!).
+            if self.slots[h].pending_data_reissue && self.slots[h].check_drained && !self.slots[h].fault {
+                self.slots[h].pending_data_reissue = false;
+                self.slots[h].check_only_sent = false;
+                self.last_reissue_fired = true;
+                probe!(self.perf_data_reissues += 1);
+            } else if self.slots[h].confirmed {
+                if self.slots[h].fault {
+                    self.last_transfer_owner = FetchOwnerKind::Ordinary;
+                    self.slots[h] = FETCH_TRACE_SLOT_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    probe!(self.perf_ord_transfers += 1);
+                } else if self.slots[h].trace_hit_ready {
+                    self.last_transfer_owner = FetchOwnerKind::Trace;
+                    self.slots[h] = FETCH_TRACE_SLOT_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    probe!(self.perf_trace_transfers += 1);
+                } else if self.slots[h].data_ready {
+                    self.last_transfer_owner = FetchOwnerKind::Ordinary;
+                    self.slots[h] = FETCH_TRACE_SLOT_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    probe!(self.perf_ord_transfers += 1);
+                }
+            }
+        }
+    }
+}

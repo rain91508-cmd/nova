@@ -949,3 +949,190 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
         }
     }
 }
+
+// ---- Phase 2I: Dispatch 16-Position Registered FIFO with Partial Credits (Dispatch §§1–2) ----
+// Advertises `min(free, RENAME_WIDTH)` credits (blocking agrees with 0 credits),
+// accepts partial bundles (arriving records become eligible next cycle even when empty),
+// rejects same-cycle returned space, retains blocked suffix under cluster limits
+// (distinct FP/VEC pressure), and squashes younger queued/arriving records before writes.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DispatchFifoEntry {
+    pub valid: bool,
+    pub cluster: usize,
+    pub is_scalar_store: bool,
+    pub rob_tag: u16,
+}
+
+pub const DISPATCH_FIFO_ENTRY_EMPTY: DispatchFifoEntry = DispatchFifoEntry {
+    valid: false,
+    cluster: 0,
+    is_scalar_store: false,
+    rob_tag: crate::cl::types::ROB_TAG_NONE,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DispatchFifoEnqReq {
+    pub count: usize,
+    pub entries: [DispatchFifoEntry; MAX_WIDTH],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DispatchDeqLimits {
+    pub free_slots: [usize; crate::cl::params::NUM_CLUSTERS],
+}
+
+#[cl_component]
+pub struct DispatchWideFifoCL<
+    const DEPTH: usize = 16,
+    const WIDTH: usize = MAX_WIDTH,
+> {
+    #[state(default = [DISPATCH_FIFO_ENTRY_EMPTY; DEPTH])]
+    pub fifo: [DispatchFifoEntry; DEPTH],
+    #[state(default = 0)]
+    pub head: usize,
+    #[state(default = 0)]
+    pub count: usize,
+    /// Credits freed by dequeue this cycle become visible NEXT cycle (no same-cycle reuse).
+    #[state(default = DEPTH)]
+    pub advertised_free: usize,
+    #[state(default = 0)]
+    pub last_dispatched_count: usize,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_dispatched: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_squashed_entries: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_enq: ratchet::Pending<DispatchFifoEnqReq>,
+    #[pending(vis = bypass)]
+    pending_deq: ratchet::Pending<DispatchDeqLimits>,
+    #[pending(vis = bypass)]
+    pending_squash_keep: ratchet::Pending<usize>,
+}
+
+impl<const DEPTH: usize, const WIDTH: usize> DispatchWideFifoCL<DEPTH, WIDTH> {
+    pub fn construct() -> Self {
+        assert!(DEPTH >= WIDTH && WIDTH >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const DEPTH: usize, const WIDTH: usize> DispatchWideFifoCL<DEPTH, WIDTH> {
+    /// Advertised credits to Rename: `min(advertised_free, WIDTH)` (0..=8) + block bit.
+    #[callee]
+    pub fn credit_bundle(&self) -> crate::cl::types::DispatchCreditBundle {
+        let c = if self.advertised_free < WIDTH {
+            self.advertised_free
+        } else {
+            WIDTH
+        };
+        crate::cl::types::DispatchCreditBundle {
+            tid: 0,
+            credits: c as u8,
+            blocked: c == 0,
+        }
+    }
+
+    /// Enqueue a partial or full bundle from Rename (rejects if count > advertised_free).
+    #[callee(vis = bypass)]
+    pub fn enqueue(&mut self, req: DispatchFifoEnqReq) -> bool {
+        if req.count > self.advertised_free || req.count > WIDTH {
+            return false;
+        }
+        if req.count > 0 {
+            self.pending_enq.set(req);
+        }
+        true
+    }
+
+    /// Attempt ordered issue-queue insertion from the registered FIFO head.
+    #[callee(vis = bypass)]
+    pub fn step_dispatch(&mut self, lim: DispatchDeqLimits) {
+        self.pending_deq.set(lim);
+    }
+
+    /// Squash younger queued and arriving records before IQ writes (keeps `keep_count` oldest).
+    #[callee(vis = bypass)]
+    pub fn squash_keep(&mut self, keep_count: usize) {
+        self.pending_squash_keep.set(keep_count);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        self.last_dispatched_count = 0;
+
+        // 1. Squash removes younger queued AND arriving records before IQ allocation (Dispatch §1).
+        let sq = self.pending_squash_keep.try_consume();
+        if let Some(keep) = sq {
+            let k = if keep < self.count { keep } else { self.count };
+            let dropped = self.count.wrapping_sub(k);
+            let mut d = 0usize;
+            while d < dropped {
+                let pos = (self.head.wrapping_add(k).wrapping_add(d)) % DEPTH;
+                self.fifo[pos] = DISPATCH_FIFO_ENTRY_EMPTY;
+                d = d.wrapping_add(1);
+            }
+            self.count = k;
+            let _ = self.pending_enq.try_consume();
+            let _ = self.pending_deq.try_consume();
+            self.advertised_free = DEPTH - self.count;
+            ratchet::probe!(self.perf_squashed_entries += dropped as u64);
+            return;
+        }
+
+        // 2. Ordered IQ insertion from EXISTING registered entries only (arriving records wait 1 cycle!).
+        let mut deq_n = 0usize;
+        if let Some(lim) = self.pending_deq.try_consume() {
+            let limits = [
+                crate::cl::params::INT_INSERT_WIDTH,
+                crate::cl::params::FP_INSERT_WIDTH,
+                crate::cl::params::BRANCH_INSERT_WIDTH,
+                crate::cl::params::VECTOR_INSERT_WIDTH,
+                crate::cl::params::MEM_INSERT_WIDTH,
+            ];
+            let mut used = [0usize; crate::cl::params::NUM_CLUSTERS];
+            let max_d = if self.count < WIDTH { self.count } else { WIDTH };
+            while deq_n < max_d {
+                let pos = (self.head.wrapping_add(deq_n)) % DEPTH;
+                let e = self.fifo[pos];
+                if !e.valid || e.cluster >= crate::cl::params::NUM_CLUSTERS {
+                    break;
+                }
+                let need = if e.cluster == crate::cl::params::CLUSTER_MEM && e.is_scalar_store {
+                    2usize
+                } else {
+                    1usize
+                };
+                let rem_free = lim.free_slots[e.cluster].saturating_sub(used[e.cluster]);
+                let rem_cap = limits[e.cluster].saturating_sub(used[e.cluster]);
+                if rem_free < need || rem_cap < need {
+                    break;
+                }
+                used[e.cluster] = used[e.cluster].wrapping_add(need);
+                self.fifo[pos] = DISPATCH_FIFO_ENTRY_EMPTY;
+                deq_n = deq_n.wrapping_add(1);
+            }
+            self.head = (self.head.wrapping_add(deq_n)) % DEPTH;
+            self.count = self.count.wrapping_sub(deq_n);
+            self.last_dispatched_count = deq_n;
+            ratchet::probe!(self.perf_dispatched += deq_n as u64);
+        }
+
+        // 3. Enqueue arriving records (never using same-cycle dequeue credits).
+        if let Some(enq) = self.pending_enq.try_consume() {
+            let mut i = 0usize;
+            while i < enq.count && self.count < DEPTH {
+                let pos = (self.head.wrapping_add(self.count)) % DEPTH;
+                self.fifo[pos] = enq.entries[i];
+                self.count = self.count.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 4. Refresh registered credit advertisement for next cycle.
+        self.advertised_free = DEPTH - self.count;
+    }
+}

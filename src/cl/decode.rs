@@ -2567,3 +2567,175 @@ impl DecodeTemplateSplitCL {
         }
     }
 }
+
+// ---- Phase 2F: Decode Source Arbitration & Observation Emitter (Decode §§2–4) ----
+// Selects the oldest unserved source (ordinary vs trace), enforces single-source
+// append per cycle, allows switching without draining the delivery queue, preserves
+// active vector expansion across stalls, and emits TCT observations on accepted appends
+// (counting each original instruction once; later squash preserves earned updates).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeArbOffer {
+    pub valid: bool,
+    pub ord_ready: bool,
+    pub ord_age: u32,
+    pub ord_count: u8,
+    pub trace_ready: bool,
+    pub trace_age: u32,
+    pub trace_count: u8,
+    pub trace_orig_last_uops: u8,
+    pub trace_tct_index: u16,
+    pub dq_free_credits: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeArbResult {
+    pub valid: bool,
+    pub selected_trace: bool,
+    pub selected_ord: bool,
+    pub appended_count: u8,
+    pub emitted_feedback: crate::cl::types::TctFeedbackBundle,
+}
+
+const DECODE_ARB_RESULT_EMPTY: DecodeArbResult = DecodeArbResult {
+    valid: false,
+    selected_trace: false,
+    selected_ord: false,
+    appended_count: 0,
+    emitted_feedback: crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY,
+};
+
+#[cl_component]
+pub struct DecodeArbCL<const THRESHOLD: u8 = 8> {
+    #[state(default = false)]
+    pub in_trace_run: bool,
+    #[state(default = false)]
+    pub obs_active: bool,
+    #[state(default = 0)]
+    pub obs_tct_index: u16,
+    #[state(default = 0)]
+    pub obs_orig_count: u8,
+    #[state(default = DECODE_ARB_RESULT_EMPTY)]
+    pub last_result: DecodeArbResult,
+    #[state(default = 0)]
+    pub earned_rewards: u64,
+    #[state(default = 0)]
+    pub earned_penalties: u64,
+
+    #[pending(vis = bypass)]
+    pending_offer: ratchet::Pending<DecodeArbOffer>,
+    #[pending(vis = bypass)]
+    pending_squash: ratchet::Pending<bool>,
+}
+
+impl<const THRESHOLD: u8> DecodeArbCL<THRESHOLD> {
+    pub fn construct() -> Self {
+        assert!(THRESHOLD >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const THRESHOLD: u8> DecodeArbCL<THRESHOLD> {
+    #[callee(vis = bypass)]
+    pub fn offer_sources(&mut self, offer: DecodeArbOffer) {
+        if offer.valid {
+            self.pending_offer.set(offer);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn squash(&mut self) {
+        self.pending_squash.set(true);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        self.last_result = DecodeArbResult {
+            valid: false,
+            selected_trace: false,
+            selected_ord: false,
+            appended_count: 0,
+            emitted_feedback: crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY,
+        };
+
+        // Simultaneous cancellation wins without negative observation; preserves earlier earned updates.
+        if self.pending_squash.try_consume().unwrap_or(false) {
+            self.in_trace_run = false;
+            self.obs_active = false;
+            self.obs_orig_count = 0;
+            let _ = self.pending_offer.try_consume();
+            return;
+        }
+
+        if let Some(off) = self.pending_offer.try_consume() {
+            // Select strictly oldest ready source (older ordinary beats younger trace and vice versa).
+            let pick_trace = if off.trace_ready && off.ord_ready {
+                off.trace_age < off.ord_age
+            } else {
+                off.trace_ready
+            };
+            let pick_ord = if off.trace_ready && off.ord_ready {
+                off.ord_age <= off.trace_age
+            } else {
+                off.ord_ready
+            };
+
+            if pick_trace && off.trace_count > 0 && off.dq_free_credits >= off.trace_count {
+                if !self.in_trace_run {
+                    self.in_trace_run = true;
+                    self.obs_active = true;
+                    self.obs_tct_index = off.trace_tct_index;
+                    self.obs_orig_count = 0;
+                }
+                let mut fb = crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY;
+                if self.obs_active && off.trace_orig_last_uops > 0 {
+                    let sum = self.obs_orig_count.saturating_add(off.trace_orig_last_uops);
+                    self.obs_orig_count = if sum >= THRESHOLD { THRESHOLD } else { sum };
+                    if self.obs_orig_count >= THRESHOLD {
+                        fb = crate::cl::types::TctFeedbackBundle {
+                            valid: true,
+                            tid: 0,
+                            index: self.obs_tct_index,
+                            reward: true,
+                            clear_retry: true,
+                        };
+                        self.obs_active = false;
+                        self.earned_rewards = self.earned_rewards.wrapping_add(1);
+                    }
+                }
+                self.last_result = DecodeArbResult {
+                    valid: true,
+                    selected_trace: true,
+                    selected_ord: false,
+                    appended_count: off.trace_count,
+                    emitted_feedback: fb,
+                };
+            } else if pick_ord && off.ord_count > 0 && off.dq_free_credits >= off.ord_count {
+                let mut fb = crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY;
+                if self.in_trace_run {
+                    self.in_trace_run = false;
+                    if self.obs_active {
+                        fb = crate::cl::types::TctFeedbackBundle {
+                            valid: true,
+                            tid: 0,
+                            index: self.obs_tct_index,
+                            reward: false,
+                            clear_retry: false,
+                        };
+                        self.obs_active = false;
+                        self.obs_orig_count = 0;
+                        self.earned_penalties = self.earned_penalties.wrapping_add(1);
+                    }
+                }
+                self.last_result = DecodeArbResult {
+                    valid: true,
+                    selected_trace: false,
+                    selected_ord: true,
+                    appended_count: off.ord_count,
+                    emitted_feedback: fb,
+                };
+            }
+        }
+    }
+}
