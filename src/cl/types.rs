@@ -1380,6 +1380,85 @@ pub struct EvictNotify {
 
 pub const EVICT_NOTIFY_EMPTY: EvictNotify = EvictNotify { line_addr: 0 };
 
+/// PL2 -> L1DCache snoop invalidation request (L1DCache spec
+/// 1.18, PL2 spec 1.2): physical line and snoop identity. PL2
+/// supplies any external data response; the acknowledgment
+/// carries no line data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SnoopInvReq {
+    pub line_addr: u64,
+    pub snoop_id: u16,
+}
+
+pub const SNOOP_INV_REQ_EMPTY: SnoopInvReq = SnoopInvReq {
+    line_addr: 0,
+    snoop_id: 0,
+};
+
+/// L1DCache -> PL2 snoop acknowledgment (L1DCache spec 1.18):
+/// `departed` is set exactly when the snoop removed a valid
+/// resident line (spec 3.10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SnoopInvAck {
+    pub snoop_id: u16,
+    pub departed: bool,
+}
+
+pub const SNOOP_INV_ACK_EMPTY: SnoopInvAck = SnoopInvAck {
+    snoop_id: 0,
+    departed: false,
+};
+
+/// PL2 -> ICache back-invalidation request (PL2 spec 1.2):
+/// physical line and snoop identity. The acknowledgment covers
+/// all synonyms and pending publications (spec 2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IcInvReq {
+    pub line_addr: u64,
+    pub snoop_id: u16,
+}
+
+pub const IC_INV_REQ_EMPTY: IcInvReq = IcInvReq {
+    line_addr: 0,
+    snoop_id: 0,
+};
+
+/// ICache -> PL2 back-invalidation acknowledgment (PL2 spec 1.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IcInvAck {
+    pub snoop_id: u16,
+}
+
+pub const IC_INV_ACK_EMPTY: IcInvAck = IcInvAck { snoop_id: 0 };
+
+/// External-invalidation release event to the LSQ through
+/// CacheCtrl (PL2 spec 1.2, 5.4): exactly one event per external
+/// invalidation, including an absent line. Departure notices
+/// that are not part of a snoop carry `RELEASE_ID_NONE` and owe
+/// no acknowledgment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ReleaseEvent {
+    pub line_addr: u64,
+    pub snoop_id: u16,
+}
+
+pub const RELEASE_EVENT_EMPTY: ReleaseEvent = ReleaseEvent {
+    line_addr: 0,
+    snoop_id: 0,
+};
+
+pub const RELEASE_ID_NONE: u16 = 0xFFFF;
+
+/// LSQ acceptance of a release event, returned through CacheCtrl
+/// to PL2 (PL2 spec 1.2): PL2 completes the external operation
+/// only after this acknowledgment (spec 5.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ReleaseAck {
+    pub snoop_id: u16,
+}
+
+pub const RELEASE_ACK_EMPTY: ReleaseAck = ReleaseAck { snoop_id: 0 };
+
 // ---- ITLB interface structs (itlb_ifc.py) ----
 
 pub const ITLB_ACCESS_EXECUTE: u8 = 0;
@@ -2612,6 +2691,66 @@ pub struct L1DPL2LoadReq {
     pub bank_map: [DcacheBankByte; 16],
     pub use_bank_map: bool,
     pub excl: bool,
+}
+
+/// PL2 spec 1.1 `pl2_lookup`: C1 speculative offer for an eligible
+/// cacheable PA continuation. The identity is the lane plus the
+/// per-lane generation (the acceptance edge is recorded by PL2 at
+/// capture); `tid`/`idx`/`is_frag1`/`cflow_hint` carry the load key
+/// and result routing of L1DCache spec 0.3. The callee returns the
+/// fixed C1 capture bit (`pl2_lookup_taken`): refusal creates no
+/// obligation and the demand uses the ordinary port if it needs
+/// PL2 (PL2 spec 3.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct Pl2LookupOffer {
+    pub lane: usize,
+    pub generation: u32,
+    pub tid: usize,
+    pub phys_addr: u64,
+    pub size: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub memory_type: u8,
+    pub want_refill: bool,
+}
+
+/// PL2 spec 1.1 `pl2_resolve`: C3 fixed resolution slot per
+/// capture. `keep` converts the capture to a demand with the
+/// demand fields repeated here; cancel releases the capture with
+/// no PL2 result (PL2 spec 3.1). The ordinary port excludes a
+/// demand that a keep already accepted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct Pl2Resolve {
+    pub lane: usize,
+    pub generation: u32,
+    pub keep: bool,
+    pub tid: usize,
+    pub phys_addr: u64,
+    pub size: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub want_refill: bool,
+}
+
+/// PL2 spec 1.1 `pl2_return_hint`: optional pulse naming the load
+/// key and the expected LSQ result edge after local forwarding
+/// (PL2 spec 4.2). A hint requires a verified hit, a reserved
+/// return path and sufficient lead; it never completes a load or
+/// releases its identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct Pl2ReturnHint {
+    pub lane: usize,
+    pub tid: usize,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub expected_edge: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]

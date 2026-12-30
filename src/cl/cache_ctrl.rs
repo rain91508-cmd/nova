@@ -3,6 +3,12 @@
 //! Spec: `CacheCtrl_Block_Spec.md` §§0–6 (invariants I1–I6):
 //! - Release path: FIFO queue of departed 64B line addresses (`evict_notify` ->
 //!   registered -> 1/cycle `release` with `rdy()` backpressure).
+//!   PL2 external-invalidation events (`release_event`, PL2 spec
+//!   1.2/5.4) share the FIFO with their snoop identity; the LSQ
+//!   acceptance (`release_ack_in`) returns to PL2 on
+//!   `release_ack_out`. Plain departures carry `RELEASE_ID_NONE`
+//!   and owe no acknowledgment. Exactly one event per external
+//!   invalidation reaches the LSQ through this queue.
 //! - Command path: one in-flight `CacheCtrlCmd` (`INVAL`/`CLEAN`/`FLUSH`,
 //!   64B-aligned) fanned out verbatim to `cache_ctrl_cmd_l1d` and
 //!   `cache_ctrl_cmd_pl2`; registered ack intake (`cache_ctrl_ack_l1d`,
@@ -11,7 +17,8 @@
 
 use crate::cl::params::CACHE_BLK_SIZE;
 use crate::cl::types::{
-    CacheCtrlAck, CacheCtrlCmd, EvictNotify, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
+    CacheCtrlAck, CacheCtrlCmd, EvictNotify, ReleaseAck, ReleaseEvent, CBO_CLEAN, CBO_FLUSH,
+    CBO_INVAL, RELEASE_EVENT_EMPTY, RELEASE_ID_NONE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
 
@@ -50,9 +57,9 @@ pub struct CacheCtrlCL<
     const RELEASE_Q_DEPTH: usize = 8,
     const CACHE_LINE_WIDTH: usize = CACHE_BLK_SIZE,
 > {
-    // Release FIFO state.
-    #[state(default = [0; RELEASE_Q_DEPTH])]
-    pub state_release_data: [u64; RELEASE_Q_DEPTH],
+    // Release FIFO state: (line, snoop identity) entries.
+    #[state(default = [RELEASE_EVENT_EMPTY; RELEASE_Q_DEPTH])]
+    pub state_release_data: [ReleaseEvent; RELEASE_Q_DEPTH],
     #[state(default = 0)]
     pub state_release_head: usize,
     #[state(default = 0)]
@@ -65,6 +72,15 @@ pub struct CacheCtrlCL<
     // Layer 1 pending intake slots (each has a single callee writer).
     #[pending]
     pending_evict: Pending<EvictNotify>,
+    #[pending]
+    pending_release_event: Pending<ReleaseEvent>,
+    #[pending]
+    pending_release_ack: Pending<ReleaseAck>,
+    // LSQ release acknowledgment held until PL2 accepts it.
+    #[state(default = None)]
+    state_release_ack_hold: Option<ReleaseAck>,
+    #[pending]
+    next_release_ack_pop: Pending<bool>,
     #[pending]
     pending_ctrl_cmd: Pending<CacheCtrlCmd>,
     #[pending]
@@ -80,7 +96,10 @@ pub struct CacheCtrlCL<
 
     // Caller outputs.
     #[caller]
-    pub release: Caller<EvictNotify, ()>,
+    pub release: Caller<ReleaseEvent, ()>,
+    /// LSQ release acceptance returned to PL2 (PL2 spec 1.2).
+    #[caller]
+    pub release_ack_out: Caller<ReleaseAck, ()>,
     #[caller]
     pub cache_ctrl_cmd_l1d: Caller<CacheCtrlCmd, ()>,
     #[caller]
@@ -109,7 +128,7 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
 impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
     CacheCtrlCL<RELEASE_Q_DEPTH, CACHE_LINE_WIDTH>
 {
-    #[callee(rdy = !self.pending_evict.valid() && self.state_release_count < RELEASE_Q_DEPTH)]
+    #[callee(rdy = !self.pending_evict.valid() && self.state_release_count + (self.pending_release_event.valid() as usize) < RELEASE_Q_DEPTH)]
     pub fn evict_notify(&mut self, msg: EvictNotify) {
         assert!(
             (msg.line_addr & ((CACHE_LINE_WIDTH as u64) - 1)) == 0,
@@ -117,6 +136,29 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
             msg.line_addr
         );
         self.pending_evict.set(msg);
+    }
+
+    /// PL2 external-invalidation release event (PL2 spec 5.4).
+    /// Independent capacity from demand responses: the event
+    /// path never waits behind a demand response.
+    #[callee(rdy = !self.pending_release_event.valid() && self.state_release_count + (self.pending_evict.valid() as usize) < RELEASE_Q_DEPTH)]
+    pub fn release_event(&mut self, msg: ReleaseEvent) {
+        assert!(
+            (msg.line_addr & ((CACHE_LINE_WIDTH as u64) - 1)) == 0,
+            "CacheCtrlCL: release_event line_addr {:#x} not aligned to {CACHE_LINE_WIDTH}",
+            msg.line_addr
+        );
+        assert!(
+            msg.snoop_id != RELEASE_ID_NONE,
+            "CacheCtrlCL: release_event carries the no-ack sentinel identity"
+        );
+        self.pending_release_event.set(msg);
+    }
+
+    /// LSQ accepted a release event; forward the identity to PL2.
+    #[callee(rdy = !self.pending_release_ack.valid() && self.state_release_ack_hold.is_none())]
+    pub fn release_ack_in(&mut self, msg: ReleaseAck) {
+        self.pending_release_ack.set(msg);
     }
 
     #[callee(rdy = !self.pending_ctrl_cmd.valid())]
@@ -185,9 +227,15 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
     #[once]
     pub fn up_once_drain(&mut self) {
         if self.state_release_count > 0 && self.release.rdy() {
-            let line_addr = self.state_release_data[self.state_release_head];
-            self.release.call(EvictNotify { line_addr });
+            let ev = self.state_release_data[self.state_release_head];
+            self.release.call(ev);
             self.next_release_pop_count.set(1);
+        }
+        if let Some(ack) = self.state_release_ack_hold {
+            if self.release_ack_out.rdy() {
+                self.release_ack_out.call(ack);
+                self.next_release_ack_pop.set(true);
+            }
         }
     }
 
@@ -200,10 +248,28 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
         }
         if let Some(pe) = self.pending_evict.try_consume() {
             let slot = (self.state_release_head + self.state_release_count) % RELEASE_Q_DEPTH;
-            self.state_release_data[slot] = pe.line_addr;
+            self.state_release_data[slot] = ReleaseEvent {
+                line_addr: pe.line_addr,
+                snoop_id: RELEASE_ID_NONE,
+            };
+            self.state_release_count += 1;
+        }
+        if let Some(ev) = self.pending_release_event.try_consume() {
+            let slot = (self.state_release_head + self.state_release_count) % RELEASE_Q_DEPTH;
+            self.state_release_data[slot] = ev;
             self.state_release_count += 1;
         }
         assert!(self.state_release_count <= RELEASE_Q_DEPTH);
+        if let Some(pop) = self.next_release_ack_pop.try_consume() {
+            if pop {
+                self.state_release_ack_hold = None;
+            }
+        }
+        if self.state_release_ack_hold.is_none() {
+            if let Some(ack) = self.pending_release_ack.try_consume() {
+                self.state_release_ack_hold = Some(ack);
+            }
+        }
 
         // 2. Command record: completion, registered ack intake, intake load.
         let mut cmd = self.state_cmd;
@@ -255,4 +321,46 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
         }
         self.state_cmd = cmd;
     }
+}
+
+/// Boundary sink for the release acknowledgment in block tests
+/// that do not drive the snoop path.
+#[cl_component]
+pub struct ReleaseAckSinkCL {
+    #[state(default = 0)]
+    pub state_count: usize,
+    #[pending]
+    q: ratchet::PendingBatch<ReleaseAck, 8>,
+}
+
+impl ReleaseAckSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl ReleaseAckSinkCL {
+    #[callee]
+    pub fn release_ack_in(&mut self, _m: ReleaseAck) {
+        self.q.push(_m);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.state_count += 1;
+        }
+    }
+}
+
+/// Bind the CacheCtrl release acknowledgment to a sink.
+pub fn bind_release_ack_sink<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>(
+    dut: &ratchet::CompHandle<CacheCtrlCL<RELEASE_Q_DEPTH, CACHE_LINE_WIDTH>>,
+    sink: &ratchet::CompHandle<ReleaseAckSinkCL>,
+) {
+    ratchet::bind(
+        &mut dut.borrow_mut().release_ack_out,
+        sink,
+        ReleaseAckSinkCL::release_ack_in_ref(),
+    );
 }

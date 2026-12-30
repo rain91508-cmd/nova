@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use nova::cl::l1dcache::L1DCacheCL;
+use nova::cl::l1dcache::{bind_l1d_snoop_ack_sink, L1DCacheCL, SnoopAckSinkCL, SpecLookupSinkCL};
 use nova::cl::lsq_v2::load_unit::{
     LoadPaReq, LoadPaResp, ScalarExecLoadReq, SCALAR_EXEC_LOAD_EMPTY,
 };
@@ -858,6 +858,9 @@ impl Harness {
 
         let sub = LsqV2Minimal::build(&mut sim, "lsq", 7);
         let dut = sim.add_named("l1d", Dut::construct());
+        let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
+        bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
+        let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
 
         {
             let mut p = sub.parent.borrow_mut();
@@ -912,6 +915,8 @@ impl Harness {
                 ParT::paired_resp_ref(),
             );
             bind(&mut d.l1d_pl2_load_req, &pl2, Pl2Responder::recv_req_ref());
+            bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
+            bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
             bind(
                 &mut d.lsq_dcache_load_resp,
                 &converter,

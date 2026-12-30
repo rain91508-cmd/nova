@@ -344,6 +344,16 @@ impl BridgeSinkCL {
     pub fn irq_in(&mut self, _m: (usize, bool)) {}
     #[callee]
     pub fn ic_pf_in(&mut self, _m: nova::cl::pl2_cache::IcPrefetchPush) {}
+    #[callee]
+    pub fn snoop_req_in(&mut self, _m: nova::cl::types::SnoopInvReq) {}
+    #[callee]
+    pub fn ic_inv_in(&mut self, _m: nova::cl::types::IcInvReq) {}
+    #[callee]
+    pub fn snoop_ack_in(&mut self, _m: nova::cl::types::SnoopInvAck) {}
+    #[callee]
+    pub fn ic_ack_in(&mut self, _m: nova::cl::types::IcInvAck) {}
+    #[callee]
+    pub fn release_ack_in(&mut self, _m: nova::cl::types::ReleaseAck) {}
 }
 
 #[test]
@@ -401,6 +411,23 @@ fn simultaneous_lsq_and_pl2_async_faults_both_recorded() {
             &mut br.async_fault_record_out,
             &recorder,
             AsyncFaultRecorderCL::record_ref(),
+        );
+        bind(
+            &mut br.l1d_snoop_inv_req_out,
+            &sink,
+            BridgeSinkCL::snoop_req_in_ref(),
+        );
+        bind(&mut br.ic_inv_req_out, &sink, BridgeSinkCL::ic_inv_in_ref());
+        bind(
+            &mut br.pl2_snoop_ack_out,
+            &sink,
+            BridgeSinkCL::snoop_ack_in_ref(),
+        );
+        bind(&mut br.pl2_ic_ack_out, &sink, BridgeSinkCL::ic_ack_in_ref());
+        bind(
+            &mut br.release_ack_out,
+            &sink,
+            BridgeSinkCL::release_ack_in_ref(),
         );
     }
     {

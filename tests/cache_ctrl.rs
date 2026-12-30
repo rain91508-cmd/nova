@@ -1,10 +1,10 @@
 //! Block-level tests for CacheCtrlCL (CC-1x / CC-2x / CC-3x / CC-4x),
 //! converted from `o3-block-tests/CacheCtrl/test_cache_ctrl_{cmd,release}.py`.
 
-use nova::cl::cache_ctrl::CacheCtrlCL;
+use nova::cl::cache_ctrl::{bind_release_ack_sink, CacheCtrlCL, ReleaseAckSinkCL};
 use nova::cl::types::{
-    CacheCtrlAck, CacheCtrlCmd, EvictNotify, CACHE_CTRL_ACK_EMPTY, CACHE_CTRL_CMD_EMPTY, CBO_CLEAN,
-    CBO_FLUSH, CBO_INVAL, EVICT_NOTIFY_EMPTY,
+    CacheCtrlAck, CacheCtrlCmd, EvictNotify, ReleaseEvent, CACHE_CTRL_ACK_EMPTY,
+    CACHE_CTRL_CMD_EMPTY, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, RELEASE_EVENT_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
 
@@ -12,12 +12,12 @@ use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim
 struct EvictSink {
     #[state(default = false)]
     pub stall: bool,
-    #[state(default = [EVICT_NOTIFY_EMPTY; 32])]
-    pub items: [EvictNotify; 32],
+    #[state(default = [RELEASE_EVENT_EMPTY; 32])]
+    pub items: [ReleaseEvent; 32],
     #[state(default = 0)]
     pub len: usize,
     #[pending]
-    pub in_q: PendingBatch<EvictNotify, 32>,
+    pub in_q: PendingBatch<ReleaseEvent, 32>,
 }
 impl EvictSink {
     fn construct() -> Self {
@@ -27,7 +27,7 @@ impl EvictSink {
 #[cl_impl]
 impl EvictSink {
     #[callee(rdy = !self.stall)]
-    pub fn recv(&mut self, msg: EvictNotify) {
+    pub fn recv(&mut self, msg: ReleaseEvent) {
         self.in_q.push(msg);
     }
     #[commit]
@@ -131,6 +131,8 @@ impl<const Q: usize> Harness<Q> {
         let l1d_sink = sim.add_named("l1d_sink", CmdSink::construct());
         let pl2_sink = sim.add_named("pl2_sink", CmdSink::construct());
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
+        let rel_ack_sink = sim.add_named("rel_ack_sink", ReleaseAckSinkCL::construct());
+        bind_release_ack_sink(&dut, &rel_ack_sink);
 
         {
             let mut d = dut.borrow_mut();

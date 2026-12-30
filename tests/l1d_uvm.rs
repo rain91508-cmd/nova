@@ -35,7 +35,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use nova::cl::l1dcache::L1DCacheCL;
+use nova::cl::l1dcache::{bind_l1d_snoop_ack_sink, L1DCacheCL, SnoopAckSinkCL, SpecLookupSinkCL};
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq,
     L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq,
@@ -565,6 +565,8 @@ impl Component for BoxedComponent {
 fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Shared>) {
     let mut sim = Sim::new();
     let dut = sim.add_named("l1d", Dut::construct());
+    let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
+    bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
     let load_resp_sink = sim.add_named("load_resp_sink", LoadRespSink::construct());
     let store_resp_sink = sim.add_named("store_resp_sink", StoreRespSink::construct());
     let probe_resp_sink = sim.add_named("probe_resp_sink", ProbeRespSink::construct());
@@ -574,10 +576,13 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
     let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
     let paired_status_sink = sim.add_named("paired_status_sink", PairedStatusSink::construct());
     let paired_resp_sink = sim.add_named("paired_resp_sink", PairedRespSink::construct());
+    let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.lsq_dcache_paired_status, &paired_status_sink, PairedStatusSink::recv_ref());
         bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp_sink, PairedRespSink::recv_ref());
+        bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
+        bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
         bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
         bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
         bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());
@@ -2672,6 +2677,8 @@ macro_rules! mini_env {
     ($dut_ty:ty) => {{
         let mut sim = Sim::new();
         let dut = sim.add_named("l1d", <$dut_ty>::construct());
+        let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
+        bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
         let load_resp_sink = sim.add_named("load_resp_sink", LoadRespSink::construct());
         let store_resp_sink = sim.add_named("store_resp_sink", StoreRespSink::construct());
         let probe_resp_sink = sim.add_named("probe_resp_sink", ProbeRespSink::construct());
@@ -2681,10 +2688,13 @@ macro_rules! mini_env {
         let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
         let paired_status_sink = sim.add_named("paired_status_sink", PairedStatusSink::construct());
         let paired_resp_sink = sim.add_named("paired_resp_sink", PairedRespSink::construct());
+        let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.lsq_dcache_paired_status, &paired_status_sink, PairedStatusSink::recv_ref());
             bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp_sink, PairedRespSink::recv_ref());
+            bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
+            bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
             bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
             bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
             bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());

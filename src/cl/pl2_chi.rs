@@ -27,19 +27,19 @@
 //!   identity/credit/response obligations (5.2) and request
 //!   selection by intent+state (5.1).
 //!
-//! Residue (named, not silently dropped): wiring to the legacy
-//! `PL2CacheCL` ports and to L1D/ICache/LSQ/CacheCtrl peers (the
-//! paired-load cutover I2 and service slice I5 own those ports);
-//! CHI flit encoding and link activation/credits on the wire;
-//! sector-RAM datapath, waiter merging, reserved-way generations
-//! and copyback/refill data buffers (2.3, 3.3-3.4 data side);
-//! exact CHI-E.b snoopee response encodings (decisions here are
+//! The integrated `PL2CacheCL` snoop engine reuses
+//! `snoop_decision` from this module and drives the internal
+//! L1D/ICache back-invalidation and release-event path; the
+//! directory below remains the standalone reference model.
+//!
+//! Residue (named, not silently dropped): CHI flit encoding and
+//! link activation/credits on the wire; forward-target data
+//! path; DVM wiring into the integrated hierarchy; sector-RAM
+//! datapath, waiter merging, reserved-way generations and
+//! copyback/refill data buffers (2.3, 3.3-3.4 data side); exact
+//! CHI-E.b snoopee response encodings (decisions here are
 //! state/data/dirty outcomes, encodings belong to the RN-F
-//! adapter); uncached order (I6). `PL2CacheCL` carries the
-//! presence bits + predictor arrays and updates them on push /
-//! verified hit / install; it has no back-invalidation port yet,
-//! so legacy eviction still cannot withdraw an L1 copy -- the
-//! directory below is the mechanism that port will drive.
+//! adapter); uncached order (I6).
 //!
 //! All structures are fixed-size arrays; no allocation, so the
 //! control plane stays in the synthesizable subset the CL model
@@ -47,6 +47,7 @@
 //! so the UVM scoreboard can check refusal paths.
 
 use crate::cl::types::MEM_TYPE_CACHEABLE;
+use ratchet::ClTrace;
 
 // ---------------------------------------------------------------- profile
 
@@ -261,7 +262,7 @@ impl LineKey {
 }
 
 /// Stable coherence states (5.1): I, SC, UC, SD, UD.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum CohState {
     Invalid,
     SharedClean,
@@ -1200,7 +1201,7 @@ impl<const SETS: usize, const WAYS: usize> InclusiveDir<SETS, WAYS> {
 
 // ------------------------------------------------------------- snoops (5.3)
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum SnoopOp {
     Query,
     Once,
@@ -1258,7 +1259,7 @@ pub struct SnoopReq {
     pub prerequisite_drain_pending: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum SnoopRespKind {
     NoData,
     DataToSrc,
@@ -1344,20 +1345,40 @@ const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
 /// presence. Back-invalidation targets are conservative: any
 /// L1 copy that could hold a state the final state forbids is
 /// withdrawn (D copies on downgrade/invalidate, I copies on
-/// invalidate; clean shared I copies may stay).
-pub fn snoop_decision(
-    op: SnoopOp,
-    state: CohState,
-    pres_i: bool,
-    pres_d: bool,
-    ret_to_src: bool,
-    has_fwd: bool,
-    prefer_unique_grant: bool,
-) -> (CohState, SnoopRespKind, bool, bool, bool, bool) {
-    use CohState::*;
-    let valid = state.is_valid();
-    let dirty = state.is_dirty();
-    let data_resp = |want: bool| {
+/// invalidate; clean shared I copies may stay). Lives in a
+/// `#[cl_pure]` module so the integrated PL2 engine can reuse
+/// the table rather than duplicating it.
+#[ratchet::cl_pure]
+pub mod pure {
+    use super::{CohState, SnoopOp, SnoopRespKind};
+
+    fn is_dirty(state: CohState) -> bool {
+        match state {
+            CohState::SharedDirty | CohState::UniqueDirty => true,
+            _ => false,
+        }
+    }
+    fn is_unique(state: CohState) -> bool {
+        match state {
+            CohState::UniqueClean | CohState::UniqueDirty => true,
+            _ => false,
+        }
+    }
+    fn clean_counterpart(state: CohState) -> CohState {
+        match state {
+            CohState::UniqueDirty => CohState::UniqueClean,
+            CohState::SharedDirty => CohState::SharedClean,
+            s => s,
+        }
+    }
+    fn shared_counterpart(state: CohState) -> CohState {
+        match state {
+            CohState::UniqueDirty => CohState::SharedDirty,
+            CohState::UniqueClean => CohState::SharedClean,
+            s => s,
+        }
+    }
+    fn data_resp(want: bool, valid: bool, has_fwd: bool) -> SnoopRespKind {
         if !want || !valid {
             SnoopRespKind::NoData
         } else if has_fwd {
@@ -1365,67 +1386,85 @@ pub fn snoop_decision(
         } else {
             SnoopRespKind::DataToSrc
         }
-    };
-    // (final, resp, dirty_transfer, backinv_i, backinv_d, event)
-    match op {
-        SnoopOp::Query => (state, SnoopRespKind::NoData, false, false, false, false),
-        SnoopOp::StashUnique | SnoopOp::StashShared => {
-            (state, SnoopRespKind::Declined, false, false, false, false)
-        }
-        SnoopOp::Once => {
-            // Supply current data, retain a permitted clean state;
-            // dirty responsibility transfers with the data.
-            let fin = state.clean_counterpart();
-            (fin, data_resp(true), dirty, false, pres_d && dirty, false)
-        }
-        SnoopOp::Shared | SnoopOp::Clean | SnoopOp::NotSharedDirty => {
-            let fin = if valid {
-                state.shared_counterpart()
-            } else {
-                Invalid
-            };
-            // NotSharedDirty also discharges dirty responsibility.
-            let (fin, dt) = if op == SnoopOp::NotSharedDirty && dirty {
-                (fin.clean_counterpart(), true)
-            } else {
-                (fin, false)
-            };
-            let want_data = state.is_unique() || dirty;
-            (
-                fin,
-                data_resp(want_data && (ret_to_src || has_fwd || dirty)),
-                dt,
+    }
+
+    pub fn snoop_decision(
+        op: SnoopOp,
+        state: CohState,
+        pres_i: bool,
+        pres_d: bool,
+        ret_to_src: bool,
+        has_fwd: bool,
+        prefer_unique_grant: bool,
+    ) -> (CohState, SnoopRespKind, bool, bool, bool, bool) {
+        let valid = state != CohState::Invalid;
+        let dirty = is_dirty(state);
+        // (final, resp, dirty_transfer, backinv_i, backinv_d, event)
+        match op {
+            SnoopOp::Query => (state, SnoopRespKind::NoData, false, false, false, false),
+            SnoopOp::StashUnique | SnoopOp::StashShared => {
+                (state, SnoopRespKind::Declined, false, false, false, false)
+            }
+            SnoopOp::Once => {
+                // Supply current data, retain a permitted clean state;
+                // dirty responsibility transfers with the data.
+                let fin = clean_counterpart(state);
+                (fin, data_resp(true, valid, has_fwd), dirty, false, pres_d && dirty, false)
+            }
+            SnoopOp::Shared | SnoopOp::Clean | SnoopOp::NotSharedDirty => {
+                let fin = if valid {
+                    shared_counterpart(state)
+                } else {
+                    CohState::Invalid
+                };
+                // NotSharedDirty also discharges dirty responsibility.
+                let (fin, dt) = if op == SnoopOp::NotSharedDirty && dirty {
+                    (clean_counterpart(fin), true)
+                } else {
+                    (fin, false)
+                };
+                let want_data = is_unique(state) || dirty;
+                (
+                    fin,
+                    data_resp(want_data && (ret_to_src || has_fwd || dirty), valid, has_fwd),
+                    dt,
+                    false,
+                    pres_d && is_unique(state),
+                    pres_d && is_unique(state),
+                )
+            }
+            SnoopOp::CleanShared => {
+                let fin = if valid { CohState::SharedClean } else { CohState::Invalid };
+                (fin, data_resp(dirty, valid, has_fwd), dirty, false, pres_d && dirty, false)
+            }
+            SnoopOp::PreferUnique if !prefer_unique_grant => snoop_decision(
+                SnoopOp::Shared,
+                state,
+                pres_i,
+                pres_d,
+                ret_to_src,
+                has_fwd,
                 false,
-                pres_d && state.is_unique(),
-                pres_d && state.is_unique(),
-            )
+            ),
+            SnoopOp::Unique
+            | SnoopOp::CleanInvalid
+            | SnoopOp::UniqueStash
+            | SnoopOp::PreferUnique => {
+                (CohState::Invalid, data_resp(true, valid, has_fwd), dirty, pres_i, pres_d, true)
+            }
+            SnoopOp::MakeInvalid | SnoopOp::MakeInvalidStash => (
+                CohState::Invalid,
+                SnoopRespKind::NoData,
+                false, // dirty copy discarded without data
+                pres_i,
+                pres_d,
+                true,
+            ),
         }
-        SnoopOp::CleanShared => {
-            let fin = if valid { SharedClean } else { Invalid };
-            (fin, data_resp(dirty), dirty, false, pres_d && dirty, false)
-        }
-        SnoopOp::PreferUnique if !prefer_unique_grant => snoop_decision(
-            SnoopOp::Shared,
-            state,
-            pres_i,
-            pres_d,
-            ret_to_src,
-            has_fwd,
-            false,
-        ),
-        SnoopOp::Unique | SnoopOp::CleanInvalid | SnoopOp::UniqueStash | SnoopOp::PreferUnique => {
-            (Invalid, data_resp(true), dirty, pres_i, pres_d, true)
-        }
-        SnoopOp::MakeInvalid | SnoopOp::MakeInvalidStash => (
-            Invalid,
-            SnoopRespKind::NoData,
-            false, // dirty copy discarded without data
-            pres_i,
-            pres_d,
-            true,
-        ),
     }
 }
+
+pub use self::pure::snoop_decision;
 
 /// Race rule at snoop order (5.4 table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

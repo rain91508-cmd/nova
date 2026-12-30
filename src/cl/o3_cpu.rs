@@ -28,7 +28,12 @@
 //! async-fault recorder raises the platform external interrupt
 //! (mip.MEIP) while a record is
 //! unacknowledged. Only order-cut completion stays on the counted
-//! residual sink (LSQ order port not yet wired).
+//! residual sink (LSQ order port not yet wired). Snoop and
+//! back-invalidation traffic (PL2 spec 5.3/5.4) crosses the
+//! bridge in registered queues ordered behind older refill /
+//! ICache publications, so no stale copy can land after its
+//! invalidation acknowledgment; the external snoop seam is
+//! `SnoopPortCL`, the boundary the CHI adapter will drive.
 
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::frontend::FrontendBridgeCL;
@@ -46,8 +51,8 @@ use crate::cl::params::{
 use crate::cl::csr_file::CSRFile;
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
-    bind_pl2_service_sink_residual, AsyncFault, IcPrefetchPush, PL2CacheCL, PL2ServiceSinkCL,
-    PrefetchFeedback, IC_PREFETCH_PUSH_EMPTY,
+    bind_pl2_service_sink_residual, AsyncFault, PL2AckSinkCL, ExtSnoopReq, ExtSnoopResp, IcPrefetchPush,
+    PL2CacheCL, PL2ServiceSinkCL, PrefetchFeedback, EXT_SNOOP_RESP_EMPTY, IC_PREFETCH_PUSH_EMPTY,
     PrefetchReq, PF_DEST_ICACHE,
 };
 use crate::cl::types::{
@@ -55,6 +60,9 @@ use crate::cl::types::{
     L1DPL2LoadResp, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUPL2Resp,
     PL2RefillPush, SQStoreCompleteReq, PairedLoadResp, PairedLoadStatus, StoreDCacheResp,
     StoreToDCacheReq, TranslateReq, TranslateResult, UndrainedProbeResp, VAProbeResp,
+    IcInvAck, IcInvReq, ReleaseAck, ReleaseEvent, SnoopInvAck, SnoopInvReq, IC_INV_ACK_EMPTY,
+    IC_INV_REQ_EMPTY, RELEASE_EVENT_EMPTY, RELEASE_ID_NONE, SNOOP_INV_ACK_EMPTY,
+    SNOOP_INV_REQ_EMPTY,
     WBFaultEvent, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO, MEM_TYPE_CACHEABLE,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_MEM_RESP_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY,
     ITLB_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
@@ -111,6 +119,10 @@ struct BridgePopCounts {
     mmu_resp: usize,
     ad_resp: usize,
     afault: usize,
+    snoop_req: usize,
+    ic_inv: usize,
+    snoop_ack: usize,
+    ic_ack: usize,
 }
 
 /// Zero-drop registered circular-FIFO bridge and boundary acknowledgement sink
@@ -222,8 +234,8 @@ pub struct O3CpuBridgeCL {
     #[state(default = 0)]
     st_refill_count: usize,
 
-    #[state(default = [EvictNotify { line_addr: 0 }; BRIDGE_Q])]
-    st_release: [EvictNotify; BRIDGE_Q],
+    #[state(default = [RELEASE_EVENT_EMPTY; BRIDGE_Q])]
+    st_release: [ReleaseEvent; BRIDGE_Q],
     #[state(default = 0)]
     st_release_head: usize,
     #[state(default = 0)]
@@ -270,6 +282,33 @@ pub struct O3CpuBridgeCL {
     st_afault_head: usize,
     #[state(default = 0)]
     st_afault_count: usize,
+
+    // Snoop/back-invalidation registered queues (PL2 spec
+    // 5.3/5.4): requests PL2 -> L1, acknowledgments L1 -> PL2.
+    #[state(default = [SNOOP_INV_REQ_EMPTY; BRIDGE_Q])]
+    st_snoop_req: [SnoopInvReq; BRIDGE_Q],
+    #[state(default = 0)]
+    st_snoop_req_head: usize,
+    #[state(default = 0)]
+    st_snoop_req_count: usize,
+    #[state(default = [IC_INV_REQ_EMPTY; BRIDGE_Q])]
+    st_ic_inv: [IcInvReq; BRIDGE_Q],
+    #[state(default = 0)]
+    st_ic_inv_head: usize,
+    #[state(default = 0)]
+    st_ic_inv_count: usize,
+    #[state(default = [SNOOP_INV_ACK_EMPTY; BRIDGE_Q])]
+    st_snoop_ack: [SnoopInvAck; BRIDGE_Q],
+    #[state(default = 0)]
+    st_snoop_ack_head: usize,
+    #[state(default = 0)]
+    st_snoop_ack_count: usize,
+    #[state(default = [IC_INV_ACK_EMPTY; BRIDGE_Q])]
+    st_ic_ack: [IcInvAck; BRIDGE_Q],
+    #[state(default = 0)]
+    st_ic_ack_head: usize,
+    #[state(default = 0)]
+    st_ic_ack_count: usize,
 
     #[probe(state, layer = "perf", default = 0)]
     pub state_flush_acks: ProbeState<u64>,
@@ -321,7 +360,15 @@ pub struct O3CpuBridgeCL {
     #[pending]
     q_paired_resp: PendingBatch<PairedLoadResp, 8>,
     #[pending]
-    q_release: PendingBatch<EvictNotify, 8>,
+    q_release: PendingBatch<ReleaseEvent, 8>,
+    #[pending]
+    q_snoop_req: PendingBatch<SnoopInvReq, 8>,
+    #[pending]
+    q_ic_inv: PendingBatch<IcInvReq, 8>,
+    #[pending]
+    q_snoop_ack: PendingBatch<SnoopInvAck, 8>,
+    #[pending]
+    q_ic_ack: PendingBatch<IcInvAck, 8>,
     #[pending]
     q_ctrl_ack: PendingBatch<CacheCtrlAck, 4>,
     #[pending]
@@ -381,6 +428,17 @@ pub struct O3CpuBridgeCL {
     pub mmu_ad_resp_out: Caller<MMUADResp, ()>,
     #[caller]
     pub async_fault_record_out: Caller<PsqAsyncFaultOut, ()>,
+    #[caller]
+    pub l1d_snoop_inv_req_out: Caller<SnoopInvReq, ()>,
+    #[caller]
+    pub ic_inv_req_out: Caller<IcInvReq, ()>,
+    #[caller]
+    pub pl2_snoop_ack_out: Caller<SnoopInvAck, ()>,
+    #[caller]
+    pub pl2_ic_ack_out: Caller<IcInvAck, ()>,
+    /// LSQ release acceptance returned to CacheCtrl (PL2 5.4).
+    #[caller]
+    pub release_ack_out: Caller<ReleaseAck, ()>,
 }
 
 impl O3CpuBridgeCL {
@@ -473,7 +531,7 @@ impl O3CpuBridgeCL {
     }
 
     #[callee(rdy = self.st_release_count + self.q_release.len() < BRIDGE_Q)]
-    pub fn cache_ctrl_release(&mut self, ev: EvictNotify) {
+    pub fn cache_ctrl_release(&mut self, ev: ReleaseEvent) {
         self.q_release.push(ev);
     }
 
@@ -505,6 +563,26 @@ impl O3CpuBridgeCL {
     #[callee(rdy = self.st_ad_resp_count + self.q_ad_resp.len() < BRIDGE_Q)]
     pub fn pl2_ad_resp_in(&mut self, resp: MMUADResp) {
         self.q_ad_resp.push(resp);
+    }
+
+    #[callee(rdy = self.st_snoop_req_count + self.q_snoop_req.len() < BRIDGE_Q)]
+    pub fn pl2_snoop_inv_req_in(&mut self, req: SnoopInvReq) {
+        self.q_snoop_req.push(req);
+    }
+
+    #[callee(rdy = self.st_ic_inv_count + self.q_ic_inv.len() < BRIDGE_Q)]
+    pub fn pl2_ic_inv_req_in(&mut self, req: IcInvReq) {
+        self.q_ic_inv.push(req);
+    }
+
+    #[callee(rdy = self.st_snoop_ack_count + self.q_snoop_ack.len() < BRIDGE_Q)]
+    pub fn l1d_snoop_ack_in(&mut self, ack: SnoopInvAck) {
+        self.q_snoop_ack.push(ack);
+    }
+
+    #[callee(rdy = self.st_ic_ack_count + self.q_ic_ack.len() < BRIDGE_Q)]
+    pub fn ic_inv_ack_in(&mut self, ack: IcInvAck) {
+        self.q_ic_ack.push(ack);
     }
 
     /// LSQ async fault record intake (spec 3.8): always ready,
@@ -611,6 +689,10 @@ impl O3CpuBridgeCL {
             mmu_resp: 0,
             ad_resp: 0,
             afault: 0,
+            snoop_req: 0,
+            ic_inv: 0,
+            snoop_ack: 0,
+            ic_ack: 0,
         };
 
         if pops.ic < self.st_ic_count && self.fe_icache_resp.rdy() {
@@ -686,7 +768,21 @@ impl O3CpuBridgeCL {
         }
         while pops.release < self.st_release_count && self.lsq_snoop_inv.rdy() {
             let idx = self.st_release_head.wrapping_add(pops.release) % BRIDGE_Q;
-            self.lsq_snoop_inv.call(self.st_release[idx]);
+            let ev = self.st_release[idx];
+            // An external-invalidation event completes only when
+            // the LSQ accepts it: hold the entry until the
+            // acceptance can return to CacheCtrl in the same
+            // transfer (PL2 spec 5.4).
+            if ev.snoop_id != RELEASE_ID_NONE && !self.release_ack_out.rdy() {
+                break;
+            }
+            self.lsq_snoop_inv
+                .call(EvictNotify { line_addr: ev.line_addr });
+            if ev.snoop_id != RELEASE_ID_NONE {
+                self.release_ack_out.call(ReleaseAck {
+                    snoop_id: ev.snoop_id,
+                });
+            }
             pops.release = pops.release.wrapping_add(1);
         }
 
@@ -717,6 +813,40 @@ impl O3CpuBridgeCL {
             pops.afault = pops.afault.wrapping_add(1);
         }
 
+        // Back-invalidation requests order behind older L1
+        // publications still in the bridge: a refill / ICache
+        // fill or prefetch push accepted before the snoop must
+        // install first and then be invalidated, never land
+        // after the acknowledgment (PL2 spec 2.4).
+        if pops.refill == self.st_refill_count && self.q_refill.len() == 0 {
+            while pops.snoop_req < self.st_snoop_req_count && self.l1d_snoop_inv_req_out.rdy() {
+                let idx = self.st_snoop_req_head.wrapping_add(pops.snoop_req) % BRIDGE_Q;
+                self.l1d_snoop_inv_req_out.call(self.st_snoop_req[idx]);
+                pops.snoop_req = pops.snoop_req.wrapping_add(1);
+            }
+        }
+        if pops.ic_mem == self.st_ic_mem_count
+            && pops.ic_pf == self.st_ic_pf_count
+            && self.q_ic_mem_resp.len() == 0
+            && self.q_ic_pf.len() == 0
+        {
+            while pops.ic_inv < self.st_ic_inv_count && self.ic_inv_req_out.rdy() {
+                let idx = self.st_ic_inv_head.wrapping_add(pops.ic_inv) % BRIDGE_Q;
+                self.ic_inv_req_out.call(self.st_ic_inv[idx]);
+                pops.ic_inv = pops.ic_inv.wrapping_add(1);
+            }
+        }
+        while pops.snoop_ack < self.st_snoop_ack_count && self.pl2_snoop_ack_out.rdy() {
+            let idx = self.st_snoop_ack_head.wrapping_add(pops.snoop_ack) % BRIDGE_Q;
+            self.pl2_snoop_ack_out.call(self.st_snoop_ack[idx]);
+            pops.snoop_ack = pops.snoop_ack.wrapping_add(1);
+        }
+        while pops.ic_ack < self.st_ic_ack_count && self.pl2_ic_ack_out.rdy() {
+            let idx = self.st_ic_ack_head.wrapping_add(pops.ic_ack) % BRIDGE_Q;
+            self.pl2_ic_ack_out.call(self.st_ic_ack[idx]);
+            pops.ic_ack = pops.ic_ack.wrapping_add(1);
+        }
+
         self.next_pops.set(pops);
     }
 
@@ -740,6 +870,10 @@ impl O3CpuBridgeCL {
             mmu_resp: 0,
             ad_resp: 0,
             afault: 0,
+            snoop_req: 0,
+            ic_inv: 0,
+            snoop_ack: 0,
+            ic_ack: 0,
         });
 
         // 1. Pop forwarded items from ring FIFOs (O(1) head advance, no compaction).
@@ -896,6 +1030,54 @@ impl O3CpuBridgeCL {
                 let tail = self.st_release_head.wrapping_add(self.st_release_count) % BRIDGE_Q;
                 self.st_release[tail] = ev;
                 self.st_release_count = self.st_release_count.wrapping_add(1);
+            }
+        }
+        if pops.snoop_req > 0 {
+            self.st_snoop_req_head =
+                self.st_snoop_req_head.wrapping_add(pops.snoop_req) % BRIDGE_Q;
+            self.st_snoop_req_count = self.st_snoop_req_count.wrapping_sub(pops.snoop_req);
+        }
+        for m in self.q_snoop_req.drain() {
+            if self.st_snoop_req_count < BRIDGE_Q {
+                let tail =
+                    self.st_snoop_req_head.wrapping_add(self.st_snoop_req_count) % BRIDGE_Q;
+                self.st_snoop_req[tail] = m;
+                self.st_snoop_req_count = self.st_snoop_req_count.wrapping_add(1);
+            }
+        }
+        if pops.ic_inv > 0 {
+            self.st_ic_inv_head = self.st_ic_inv_head.wrapping_add(pops.ic_inv) % BRIDGE_Q;
+            self.st_ic_inv_count = self.st_ic_inv_count.wrapping_sub(pops.ic_inv);
+        }
+        for m in self.q_ic_inv.drain() {
+            if self.st_ic_inv_count < BRIDGE_Q {
+                let tail = self.st_ic_inv_head.wrapping_add(self.st_ic_inv_count) % BRIDGE_Q;
+                self.st_ic_inv[tail] = m;
+                self.st_ic_inv_count = self.st_ic_inv_count.wrapping_add(1);
+            }
+        }
+        if pops.snoop_ack > 0 {
+            self.st_snoop_ack_head =
+                self.st_snoop_ack_head.wrapping_add(pops.snoop_ack) % BRIDGE_Q;
+            self.st_snoop_ack_count = self.st_snoop_ack_count.wrapping_sub(pops.snoop_ack);
+        }
+        for m in self.q_snoop_ack.drain() {
+            if self.st_snoop_ack_count < BRIDGE_Q {
+                let tail =
+                    self.st_snoop_ack_head.wrapping_add(self.st_snoop_ack_count) % BRIDGE_Q;
+                self.st_snoop_ack[tail] = m;
+                self.st_snoop_ack_count = self.st_snoop_ack_count.wrapping_add(1);
+            }
+        }
+        if pops.ic_ack > 0 {
+            self.st_ic_ack_head = self.st_ic_ack_head.wrapping_add(pops.ic_ack) % BRIDGE_Q;
+            self.st_ic_ack_count = self.st_ic_ack_count.wrapping_sub(pops.ic_ack);
+        }
+        for m in self.q_ic_ack.drain() {
+            if self.st_ic_ack_count < BRIDGE_Q {
+                let tail = self.st_ic_ack_head.wrapping_add(self.st_ic_ack_count) % BRIDGE_Q;
+                self.st_ic_ack[tail] = m;
+                self.st_ic_ack_count = self.st_ic_ack_count.wrapping_add(1);
             }
         }
         for _ in self.q_ctrl_ack.drain() {
@@ -1229,6 +1411,66 @@ impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
 }
 
 
+/// External snoop boundary (PL2 spec 5.3): the internal seam
+/// the CHI RN-F adapter drives. Request intake forwards to PL2
+/// with backpressure; the completion is always accepted, counted
+/// and retained as the last response for the adapter/testbench.
+/// CHI flit decode/encode and forward-target data remain the
+/// adapter residue.
+#[cl_component]
+pub struct SnoopPortCL {
+    #[state(default = 0)]
+    pub state_resp_count: u64,
+    #[state(default = EXT_SNOOP_RESP_EMPTY)]
+    pub state_last_resp: ExtSnoopResp,
+    #[pending(vis = bypass)]
+    pending_req: Pending<ExtSnoopReq>,
+    #[pending]
+    q_resp: PendingBatch<ExtSnoopResp, 8>,
+    #[pending]
+    next_req_pop: Pending<bool>,
+    #[caller]
+    pub ext_snoop_req_out: Caller<ExtSnoopReq, ()>,
+}
+
+impl SnoopPortCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl SnoopPortCL {
+    #[callee(rdy = !self.pending_req.valid())]
+    pub fn ext_snoop_req_in(&mut self, req: ExtSnoopReq) {
+        self.pending_req.set(req);
+    }
+    #[callee]
+    pub fn ext_snoop_resp_in(&mut self, resp: ExtSnoopResp) {
+        self.q_resp.push(resp);
+    }
+    #[once]
+    pub fn up_forward(&mut self) {
+        if self.pending_req.valid() && self.ext_snoop_req_out.rdy() {
+            let req = self.pending_req.peek();
+            self.ext_snoop_req_out.call(req);
+            self.next_req_pop.set(true);
+        }
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        if let Some(pop) = self.next_req_pop.try_consume() {
+            if pop {
+                let _ = self.pending_req.try_consume();
+            }
+        }
+        for resp in self.q_resp.drain() {
+            self.state_resp_count = self.state_resp_count.wrapping_add(1);
+            self.state_last_resp = resp;
+        }
+    }
+}
+
 /// Composed full-system O3 CPU (`O3Core` [35] + `ICacheV2CL` +
 /// `MMUCL` + `L1DCacheCL` + `PL2CacheCL` + `CacheCtrlCL` +
 /// `O3CpuBridgeCL` + residual service sink + async-fault recorder).
@@ -1274,6 +1516,9 @@ pub struct O3Cpu<
     /// in `tlbi_complete_sink` until an external consumer binds.
     pub tlbi: CompHandle<TlbiControllerCL<NT>>,
     pub tlbi_complete_sink: CompHandle<TidSinkCL>,
+    /// External snoop seam (PL2 spec 5.3): drive
+    /// `ext_snoop_req_in`; completions land in the port log.
+    pub snoop_port: CompHandle<SnoopPortCL>,
 }
 
 impl<
@@ -1326,7 +1571,9 @@ impl<
         let bridge = sim.add_named(&format!("{prefix}_bridge"), O3CpuBridgeCL::construct());
         let pl2_service_sink =
             sim.add_named(&format!("{prefix}_pl2_service_sink"), PL2ServiceSinkCL::construct());
-        bind_pl2_service_sink_residual(&pl2, &pl2_service_sink);
+        let pl2_ack_sink =
+            sim.add_named(&format!("{prefix}_pl2_ack_sink"), PL2AckSinkCL::construct());
+        bind_pl2_service_sink_residual(&pl2, &pl2_service_sink, &pl2_ack_sink);
         let async_fault_recorder = sim.add_named(
             &format!("{prefix}_async_fault_recorder"),
             AsyncFaultRecorderCL::construct(),
@@ -1342,6 +1589,10 @@ impl<
         let tlbi_complete_sink = sim.add_named(
             &format!("{prefix}_tlbi_complete"),
             TidSinkCL::construct(),
+        );
+        let snoop_port = sim.add_named(
+            &format!("{prefix}_snoop_port"),
+            SnoopPortCL::construct(),
         );
 
         // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
@@ -1372,6 +1623,11 @@ impl<
             );
             // ICache fill requests route to the PL2 service port.
             bind(&mut ic.mem_req, &pl2, Pl2T::ic_mem_req_ref());
+            bind(
+                &mut ic.ic_inv_ack,
+                &bridge,
+                O3CpuBridgeCL::ic_inv_ack_in_ref(),
+            );
         }
 
         // 2. Commit & LSQ -> MMUCL (forward requests); responses via Bridge.
@@ -1447,6 +1703,10 @@ impl<
                 O3CpuBridgeCL::l1d_store_resp_ref(),
             );
             bind(&mut d.l1d_pl2_load_req, &pl2, Pl2T::l1d_pl2_load_req_ref());
+            // Speculative PL2 demand (PL2 spec 1.1): C1 offer and
+            // C3 resolution ride the paired pipeline directly.
+            bind(&mut d.pl2_lookup, &pl2, Pl2T::pl2_lookup_ref());
+            bind(&mut d.pl2_resolve, &pl2, Pl2T::pl2_resolve_ref());
             bind(
                 &mut d.l1d_pl2_store_req,
                 &pl2,
@@ -1458,6 +1718,11 @@ impl<
                 CcT::cache_ctrl_ack_l1d_ref(),
             );
             bind(&mut d.evict_notify, &cache_ctrl, CcT::evict_notify_ref());
+            bind(
+                &mut d.snoop_inv_ack,
+                &bridge,
+                O3CpuBridgeCL::l1d_snoop_ack_in_ref(),
+            );
         }
         {
             let mut p = core.iew.lsq_v2.sub.parent.borrow_mut();
@@ -1543,7 +1808,36 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::undrained_probe_ref(),
             );
+            // Snoop/back-invalidation (PL2 spec 5.3/5.4): requests
+            // and acknowledgments cross registered bridge queues;
+            // the release event routes through CacheCtrl to the
+            // LSQ, the external completion to the snoop port.
+            bind(
+                &mut l2.snoop_inv_req,
+                &bridge,
+                O3CpuBridgeCL::pl2_snoop_inv_req_in_ref(),
+            );
+            bind(
+                &mut l2.ic_inv_req,
+                &bridge,
+                O3CpuBridgeCL::pl2_ic_inv_req_in_ref(),
+            );
+            bind(
+                &mut l2.release_event,
+                &cache_ctrl,
+                CcT::release_event_ref(),
+            );
+            bind(
+                &mut l2.ext_snoop_resp,
+                &snoop_port,
+                SnoopPortCL::ext_snoop_resp_in_ref(),
+            );
         }
+        bind(
+            &mut snoop_port.borrow_mut().ext_snoop_req_out,
+            &pl2,
+            Pl2T::ext_snoop_req_ref(),
+        );
         // Platform prefetcher source into PL2; IPF epoch stamping
         // reads the ICache flush epoch at forward time.
         {
@@ -1582,6 +1876,7 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::cache_ctrl_ack_ref(),
             );
+            bind(&mut cc.release_ack_out, &pl2, Pl2T::release_ack_ref());
         }
 
         // 4. Bridge outbound registered response channels & WriteBack fault sink.
@@ -1650,6 +1945,23 @@ impl<
                 &async_fault_recorder,
                 AsyncFaultRecorderCL::record_ref(),
             );
+            bind(
+                &mut br.l1d_snoop_inv_req_out,
+                &l1d,
+                L1dT::snoop_inv_req_ref(),
+            );
+            bind(&mut br.ic_inv_req_out, &icache, IcT::ic_inv_req_ref());
+            bind(
+                &mut br.pl2_snoop_ack_out,
+                &pl2,
+                Pl2T::snoop_inv_ack_ref(),
+            );
+            bind(&mut br.pl2_ic_ack_out, &pl2, Pl2T::ic_inv_ack_ref());
+            bind(
+                &mut br.release_ack_out,
+                &cache_ctrl,
+                CcT::release_ack_in_ref(),
+            );
         }
         bind(
             &mut core.iew.write_back.borrow_mut().wb_fault,
@@ -1709,6 +2021,7 @@ impl<
             prefetch_port,
             tlbi,
             tlbi_complete_sink,
+            snoop_port,
         }
     }
 }

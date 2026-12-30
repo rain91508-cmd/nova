@@ -41,8 +41,8 @@
 //!   allocates only outside the demand/write reserve and never takes a
 //!   demand waiter's place. A/D compare+write is one tick-local atomic
 //!   step against every PL2-local copy (array, WB, fill, drain waiter,
-//!   push, staged response); CHI Unique acquisition and snoop exclusion
-//!   are the RN-F adapter seam (no snoop port in this structure).
+//!   push, staged response); CHI flit/link handling is the RN-F
+//!   adapter seam above the internal snoop intake below.
 //! - I6 uncached order (spec §6, ADR-0008): NC slots carry accept
 //!   sequence, byte span, endpoint record (8) and CHI order/device
 //!   defaults; independent normal-NC endpoints overlap, device/IO
@@ -64,24 +64,59 @@
 //!   and the ack still waits for writeback completion.
 //! - I3/I4 hooks (ADR-0006/0007, pl2_chi): inclusive I/D presence
 //!   bits (spec 2.4; D set before a refill push can be accepted,
-//!   cleared on install/valid-clear for the new/absent key --
-//!   conservative false positives otherwise) feed presence-aware
-//!   victim ranking (3.3), and the way-predictor array (3.2) trains
-//!   on verified demand hits. No back-invalidation port exists on
-//!   this legacy interface yet; pl2_chi::InclusiveDir is the
-//!   mechanism that port will drive.
+//!   I set before an ICache fill/prefetch response can be
+//!   accepted, cleared only on back-invalidation acknowledgment
+//!   or proof of absence) feed presence-aware victim ranking
+//!   (3.3), and the way-predictor array (3.2) trains on verified
+//!   demand hits.
+//! - Snoop/back-invalidation integration (spec 1.2, 2.4, 5.3,
+//!   5.4): eight snoop slots drive `snoop_inv_req` to L1DCache
+//!   and `ic_inv_req` to ICache, block new copies of the key,
+//!   revoke older fills/pushes/service captures and
+//!   provisional speculative matches, and emit
+//!   exactly one `release_event` per external invalidation,
+//!   waiting for its acknowledgment before the external
+//!   response. The same slots withdraw L1 copies ahead of a
+//!   replacement victim and ahead of FLUSH/INVAL maintenance.
+//!   The external snoop intake/response is the internal seam
+//!   the CHI RN-F adapter drives; decisions reuse
+//!   `pl2_chi::snoop_decision`. CHI flit/link integration and
+//!   permission-state tracking beyond valid/dirty remain the
+//!   adapter residue: a resident line is decided as Unique.
+//! - Speculative demand (spec 1.1/3.1/3.2/4.1/4.2): a C1 offer
+//!   captures into a per-lane slot (two deep, so a fresh group per
+//!   cycle never waits on the C3 resolution of an older offer on
+//!   the lane) and reserves confirmed-service capacity. Before
+//!   keep only tag comparison, predictor read and temporary
+//!   control occur: no data read, replacement change, predictor
+//!   training, reservation, victim clean or memory request. The
+//!   first tag grant is arbitrated at C2 at rank 4 (below
+//!   confirmed demand/drain/maintenance, above prefetch); a lost
+//!   grant retries once, retry before new speculative lookups,
+//!   for a C3 read. Keep converts the capture to the demand in
+//!   the ordinary intake datapath (hit token, MSHR waiter, push,
+//!   presence, training) anchored at the offer edge when the
+//!   lookup result is live; cancel discards it with no result,
+//!   no training and no presence change. A maintenance
+//!   invalidation or a live snoop/back-invalidation slot for
+//!   the line revokes the provisional match; keep then enters
+//!   confirmed service and rechecks behind the snoop order
+//!   point, so no stale copy installs or resurrects.
 //! - Memory-port arbitration (§3.10): WB priority when `wb_occ >= NUM_WB / 2`,
 //!   else 3-way RR over WB / FILL / NCIO; I5 (1 outstanding req per line) and
 //!   I6 (WB-before-FILL per line).
 
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LAT};
+use crate::cl::pl2_chi::{CohState, SnoopOp, SnoopRespKind};
 use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, ICacheMemReq, ICacheMemResp,
-    L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, MMUADResp, MMUADWrite,
-    MMUPL2Req, MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush, UndrainedProbeResp,
-    CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY,
-    DCACHE_BEAT_ZERO, MEM_ACCESS_DATA, MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER,
-    MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
+    IcInvAck, IcInvReq, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp,
+    MMUADResp, MMUADWrite, MMUPL2Req, MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush,
+    Pl2LookupOffer, Pl2Resolve, Pl2ReturnHint, ReleaseAck, ReleaseEvent, SnoopInvAck,
+    SnoopInvReq, UndrainedProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
+    CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_ACCESS_DATA,
+    MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER, MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
+    RELEASE_ID_NONE,
 };
 use ratchet::{
     cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState,
@@ -194,6 +229,121 @@ pub struct AsyncFault {
     pub hart: usize,
     pub priv_mode: u8,
 }
+
+/// External snoop intake (spec 5.3): the internal seam the CHI
+/// RN-F adapter drives after RXSNP decode. `snoop_id` is the
+/// adapter identity carried through back-invalidation, the
+/// release event and the response; it must differ from
+/// `RELEASE_ID_NONE` and from every live snoop identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ExtSnoopReq {
+    pub line_addr: u64,
+    pub snoop_id: u16,
+    pub op: SnoopOp,
+    pub ret_to_src: bool,
+    pub prefer_unique_grant: bool,
+}
+
+pub const EXT_SNOOP_REQ_EMPTY: ExtSnoopReq = ExtSnoopReq {
+    line_addr: 0,
+    snoop_id: 0,
+    op: SnoopOp::Query,
+    ret_to_src: false,
+    prefer_unique_grant: false,
+};
+
+/// External snoop completion (spec 5.3/5.4): emitted only after
+/// back-invalidation acknowledgments and, when owed, LSQ
+/// acceptance of the release event. `line_data` is the freshest
+/// line at the snoop order point when `data_valid`; the adapter
+/// encodes the CHI response and owns dirty responsibility when
+/// `dirty_transfer` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ExtSnoopResp {
+    pub snoop_id: u16,
+    pub data_valid: bool,
+    pub line_data: CacheLineBytes,
+    pub departed_d: bool,
+    pub final_invalid: bool,
+    pub dirty_transfer: bool,
+}
+
+pub const EXT_SNOOP_RESP_EMPTY: ExtSnoopResp = ExtSnoopResp {
+    snoop_id: 0,
+    data_valid: false,
+    line_data: CACHE_LINE_ZERO,
+    departed_d: false,
+    final_invalid: false,
+    dirty_transfer: false,
+};
+
+/// Snoop slots (spec 7.2: eight slots, one issue per cycle).
+pub const PL2_SNOOP_SLOTS: usize = 8;
+
+pub const SNOOP_KIND_EXT: u8 = 0;
+pub const SNOOP_KIND_VICTIM: u8 = 1;
+pub const SNOOP_KIND_MAINT: u8 = 2;
+
+const SNOOP_STAGE_WAIT_ORDER: u8 = 0;
+const SNOOP_STAGE_WAIT_ACK: u8 = 1;
+const SNOOP_STAGE_WAIT_RELEASE: u8 = 2;
+const SNOOP_STAGE_WAIT_RESP: u8 = 3;
+
+/// One live snoop/back-invalidation (spec 5.3): holds the key
+/// under local arbitration from acceptance until every response
+/// obligation has storage and completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SnoopSlot {
+    pub valid: bool,
+    pub seq: u64,
+    pub kind: u8,
+    pub stage: u8,
+    pub line_addr: u64,
+    pub snoop_id: u16,
+    pub op: SnoopOp,
+    pub ret_to_src: bool,
+    pub prefer_unique_grant: bool,
+    pub backinv_i: bool,
+    pub backinv_d: bool,
+    pub sent_i: bool,
+    pub sent_d: bool,
+    pub ack_i: bool,
+    pub ack_d: bool,
+    pub departed_d: bool,
+    pub release_needed: bool,
+    pub release_sent: bool,
+    pub final_invalid: bool,
+    pub resp_data: bool,
+    pub dirty_transfer: bool,
+    pub data_valid: bool,
+    pub line_data: CacheLineBytes,
+}
+
+pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
+    valid: false,
+    seq: 0,
+    kind: SNOOP_KIND_EXT,
+    stage: SNOOP_STAGE_WAIT_ORDER,
+    line_addr: 0,
+    snoop_id: 0,
+    op: SnoopOp::Query,
+    ret_to_src: false,
+    prefer_unique_grant: false,
+    backinv_i: false,
+    backinv_d: false,
+    sent_i: false,
+    sent_d: false,
+    ack_i: false,
+    ack_d: false,
+    departed_d: false,
+    release_needed: false,
+    release_sent: false,
+    final_invalid: false,
+    resp_data: false,
+    dirty_transfer: false,
+    data_valid: false,
+    line_data: CACHE_LINE_ZERO,
+};
 
 const TOK_LOAD: u8 = 0;
 const TOK_STORE: u8 = 1;
@@ -355,6 +505,108 @@ pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
     chi_order: CHI_ORDER_NONE,
     chi_device: false,
     beat_data: DCACHE_BEAT_ZERO,
+};
+
+/// Speculative capture depth per fast lane (spec 1.1/3.1): an
+/// offer at C1 resolves at C3 while the next group offers at C2,
+/// so two captures per lane are live in steady state. The retry
+/// slot is one per fast lane (spec 7.2): each capture retries a
+/// lost first grant at most once.
+pub const PL2_SPEC_CAP_DEPTH: usize = 2;
+/// Confirmed-service capacity reserved by captures (spec 1.1: a
+/// capture reserves capacity for a possible confirmed request).
+/// Sized to the L1D response pool that bounds outstanding paired
+/// demands; capture refuses when captures plus held keeps would
+/// exceed it.
+pub const PL2_KEEP_DEPTH: usize = 16;
+
+pub const SPEC_GRANT_UNTRIED: u8 = 0;
+pub const SPEC_GRANT_GRANTED: u8 = 1;
+pub const SPEC_GRANT_FAILED: u8 = 2;
+pub const SPEC_GRANT_RETRY_GRANTED: u8 = 3;
+pub const SPEC_GRANT_RETRY_FAILED: u8 = 4;
+
+/// One captured speculative lookup (spec 1.1/3.1): identity is
+/// lane + generation + acceptance edge; the demand fields are
+/// held verbatim for a possible keep. `live_result` is the
+/// tag/predictor outcome of a granted read, revoked by a
+/// same-line invalidation before resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SpecCapture {
+    pub valid: bool,
+    pub generation: u32,
+    pub accept_cycle: u64,
+    pub tid: usize,
+    pub phys_addr: u64,
+    pub size: u8,
+    pub idx: usize,
+    pub is_frag1: bool,
+    pub cflow_hint: usize,
+    pub bank_map: [DcacheBankByte; 16],
+    pub use_bank_map: bool,
+    pub want_refill: bool,
+    pub grant: u8,
+    pub live_result: bool,
+    pub hit_way_valid: bool,
+    pub hit_way: usize,
+    pub pred_way_valid: bool,
+    pub pred_way: usize,
+    pub revoked: bool,
+}
+pub const SPEC_CAPTURE_EMPTY: SpecCapture = SpecCapture {
+    valid: false,
+    generation: 0,
+    accept_cycle: 0,
+    tid: 0,
+    phys_addr: 0,
+    size: 0,
+    idx: 0,
+    is_frag1: false,
+    cflow_hint: 0,
+    bank_map: DCACHE_BANK_MAP_EMPTY,
+    use_bank_map: false,
+    want_refill: false,
+    grant: SPEC_GRANT_UNTRIED,
+    live_result: false,
+    hit_way_valid: false,
+    hit_way: 0,
+    pred_way_valid: false,
+    pred_way: 0,
+    revoked: false,
+};
+
+/// A keep converted to confirmed service (spec 3.1): the demand
+/// enters the ordinary load intake with its latency anchored at
+/// `base_cycle` (the offer edge for a live predicted result,
+/// one cycle later for a live verified result, the keep edge
+/// when no live result survives).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct KeepEntry {
+    pub valid: bool,
+    pub lane: usize,
+    pub tid: usize,
+    pub base_cycle: u64,
+    pub pred_correct: bool,
+    pub req: L1DPL2LoadReq,
+}
+pub const KEEP_ENTRY_EMPTY: KeepEntry = KeepEntry {
+    valid: false,
+    lane: 0,
+    tid: 0,
+    base_cycle: 0,
+    pred_correct: false,
+    req: L1DPL2LoadReq {
+        phys_addr: 0,
+        size: 0,
+        idx: 0,
+        is_frag1: false,
+        memory_type: MEM_TYPE_CACHEABLE,
+        want_refill: false,
+        cflow_hint: 0,
+        bank_map: DCACHE_BANK_MAP_EMPTY,
+        use_bank_map: false,
+        excl: false,
+    },
 };
 
 /// One ICache/MMU/prefetch service entry (§§1.3-1.4). Shared pool of
@@ -575,11 +827,20 @@ struct PL2StepDelta<
     touch_count: usize,
     touches: [SetWay; 4],
     dirty_clear_count: usize,
-    dirty_clears: [SetWay; 2],
+    dirty_clears: [SetWay; 4],
     valid_clear_count: usize,
-    valid_clears: [SetWay; 2],
+    valid_clears: [SetWay; 4],
     pres_d_set_count: usize,
     pres_d_sets: [SetWay; 4],
+    pres_i_set_count: usize,
+    pres_i_sets: [SetWay; 4],
+    pres_d_clear_count: usize,
+    pres_d_clears: [SetWay; 4],
+    pres_i_clear_count: usize,
+    pres_i_clears: [SetWay; 4],
+    next_snoop: [SnoopSlot; PL2_SNOOP_SLOTS],
+    next_snoop_id_alloc: u16,
+    next_snoop_seq: u64,
     pred_train_count: usize,
     pred_trains: [SetWay; 4],
     next_mshr: [MSHREntry<MAX_W>; NUM_MSHRS],
@@ -607,6 +868,8 @@ struct PL2StepDelta<
     pf_tag_sets: [PfTagOp; 4],
     pf_tag_clear_count: usize,
     pf_tag_clears: [SetWay; 4],
+    next_spec_cap: [[SpecCapture; PL2_SPEC_CAP_DEPTH]; N_RD],
+    next_keeps: [KeepEntry; PL2_KEEP_DEPTH],
 }
 
 #[ratchet::cl_pure]
@@ -850,6 +1113,33 @@ pub mod pure {
         }
     }
 
+    /// Predictor row (3.2): the physical line number folded by
+    /// XOR into the predictor row width (mirrors
+    /// pl2_chi::fold_index over the line number).
+    pub fn pred_row(line_addr: u64, num_sets: usize) -> usize {
+        let bits = num_sets.trailing_zeros();
+        let mask = (num_sets.wrapping_sub(1)) as u64;
+        let mut x = line_addr.wrapping_shr(6);
+        let mut acc = 0u64;
+        while x != 0 {
+            acc ^= x & mask;
+            x = x.wrapping_shr(bits);
+        }
+        (acc & mask) as usize
+    }
+
+    /// Predicted way from a packed entry (3.2): only a valid
+    /// entry at or above Threshold (2) selects sectors; below it
+    /// the verified path is selected. Way field is 3 bits, so a
+    /// prediction names a way only when ASSOC <= 8.
+    pub fn pred_predict_packed(entry: u8) -> Option<usize> {
+        if entry & 0x20 != 0 && (entry & 0x3) >= 2 {
+            Some(((entry >> 2) & 0x7) as usize)
+        } else {
+            None
+        }
+    }
+
     /// Victim rank (3.3, mirrors pl2_chi::victim_rank): invalid,
     /// clean without L1 copies, dirty without L1 copies, clean
     /// with copies, dirty with copies.
@@ -953,9 +1243,11 @@ pub struct PL2CacheCL<
     #[state(default = [[false; ASSOC]; NUM_SETS])]
     pub state_pf_tag_ipf: [[bool; ASSOC]; NUM_SETS],
     // Inclusive presence bits (2.4): 2 bits/line, 32 Kibit at the
-    // production geometry. I presence has no legacy fill port yet
-    // (I5 service slice); it stays clear here and is driven
-    // through pl2_chi::InclusiveDir in the CHI control plane.
+    // production geometry. D is set before a refill push can be
+    // accepted, I before an ICache fill/prefetch response can be
+    // accepted; each clears only on back-invalidation ack or
+    // proof of absence. A silent L1 replacement leaves the bit
+    // set (conservative false positive).
     #[state(default = [[false; ASSOC]; NUM_SETS])]
     pub state_pres_i: [[bool; ASSOC]; NUM_SETS],
     #[state(default = [[false; ASSOC]; NUM_SETS])]
@@ -1016,6 +1308,20 @@ pub struct PL2CacheCL<
     state_held_store: Option<L1DPL2StoreReq>,
     #[state(default = None)]
     state_held_ctrl: Option<CacheCtrlCmd>,
+    // Snoop/back-invalidation slots (spec 5.3) and the internal
+    // identity allocator for victim/maintenance withdrawals.
+    #[state(default = [SNOOP_SLOT_EMPTY; PL2_SNOOP_SLOTS])]
+    pub state_snoop: [SnoopSlot; PL2_SNOOP_SLOTS],
+    #[state(default = 1)]
+    state_snoop_id_alloc: u16,
+    #[state(default = 1)]
+    state_snoop_seq: u64,
+    /// Captured speculative lookups per fast lane (spec 1.1) and
+    /// keeps held in confirmed service until intake accepts them.
+    #[state(default = [[SPEC_CAPTURE_EMPTY; PL2_SPEC_CAP_DEPTH]; N_RD])]
+    pub state_spec_cap: [[SpecCapture; PL2_SPEC_CAP_DEPTH]; N_RD],
+    #[state(default = [KEEP_ENTRY_EMPTY; PL2_KEEP_DEPTH])]
+    pub state_keeps: [KeepEntry; PL2_KEEP_DEPTH],
 
     // Layer-1 pending buffers (`vis = bypass`).
     #[pending(vis = bypass)]
@@ -1038,6 +1344,18 @@ pub struct PL2CacheCL<
     pending_dpf_req: Pending<PrefetchReq>,
     #[pending(vis = bypass)]
     pending_order_req: Pending<OrderReq>,
+    #[pending(vis = bypass)]
+    pending_ext_snoop: Pending<ExtSnoopReq>,
+    #[pending(vis = bypass)]
+    pending_snoop_ack: Pending<SnoopInvAck>,
+    #[pending(vis = bypass)]
+    pending_ic_ack: Pending<IcInvAck>,
+    #[pending(vis = bypass)]
+    pending_release_ack: Pending<ReleaseAck>,
+    #[pending(vis = bypass)]
+    pending_spec_offer: PendingBatch<Pl2LookupOffer, N_RD>,
+    #[pending(vis = bypass)]
+    pending_spec_resolve: PendingBatch<Pl2Resolve, N_RD>,
 
     // Staged commit delta.
     #[pending]
@@ -1071,6 +1389,21 @@ pub struct PL2CacheCL<
     pub order_done: Caller<OrderDone, ()>,
     #[caller]
     pub async_fault: Caller<AsyncFault, ()>,
+    /// Spec 1.2 snoop invalidation to L1DCache.
+    #[caller]
+    pub snoop_inv_req: Caller<SnoopInvReq, ()>,
+    /// Spec 1.2 back-invalidation to ICache.
+    #[caller]
+    pub ic_inv_req: Caller<IcInvReq, ()>,
+    /// Spec 1.2 release event to CacheCtrl for the LSQ.
+    #[caller]
+    pub release_event: Caller<ReleaseEvent, ()>,
+    /// External snoop completion to the CHI adapter seam.
+    #[caller]
+    pub ext_snoop_resp: Caller<ExtSnoopResp, ()>,
+    /// Spec 1.1 `pl2_return_hint` optional pulse (4.2).
+    #[caller]
+    pub pl2_return_hint: Caller<Pl2ReturnHint, ()>,
     /// Undrained-store probes (freshness): synchronous reads of the
     /// L1D Sbuffer/held intake and the bridge store queue. Bound in
     /// the composed CPU; unbound in standalone PL2 block tests,
@@ -1323,6 +1656,105 @@ impl<
         RESP_SLOTS,
     >
 {
+    fn snoop_free_slots(&self) -> usize {
+        let mut free = 0usize;
+        let mut i = 0;
+        while i < PL2_SNOOP_SLOTS {
+            if !self.state_snoop[i].valid {
+                free = free.wrapping_add(1);
+            }
+            i += 1;
+        }
+        free
+    }
+
+    /// Allocate an internal withdrawal slot (victim/maintenance).
+    /// Identity skips the no-ack sentinel and every live identity.
+    fn alloc_internal_snoop(
+        &self,
+        snoops: &mut [SnoopSlot; PL2_SNOOP_SLOTS],
+        id_alloc: &mut u16,
+        seq_alloc: &mut u64,
+        kind: u8,
+        line_addr: u64,
+        backinv_i: bool,
+        backinv_d: bool,
+    ) -> bool {
+        let mut free: Option<usize> = None;
+        let mut i = 0;
+        while i < PL2_SNOOP_SLOTS {
+            if snoops[i].valid && snoops[i].line_addr == line_addr {
+                return false;
+            }
+            if !snoops[i].valid && free.is_none() {
+                free = Some(i);
+            }
+            i += 1;
+        }
+        let Some(fi) = free else { return false };
+        let mut id = *id_alloc;
+        loop {
+            if id == RELEASE_ID_NONE {
+                id = 1;
+            }
+            let mut used = false;
+            let mut j = 0;
+            while j < PL2_SNOOP_SLOTS {
+                if snoops[j].valid && snoops[j].snoop_id == id {
+                    used = true;
+                }
+                j += 1;
+            }
+            if !used {
+                break;
+            }
+            id = id.wrapping_add(1);
+        }
+        *id_alloc = id.wrapping_add(1);
+        let seq = *seq_alloc;
+        *seq_alloc = seq_alloc.wrapping_add(1);
+        snoops[fi] = SnoopSlot {
+            valid: true,
+            seq,
+            kind,
+            stage: SNOOP_STAGE_WAIT_ACK,
+            line_addr,
+            snoop_id: id,
+            ack_i: !backinv_i,
+            ack_d: !backinv_d,
+            backinv_i,
+            backinv_d,
+            ..SNOOP_SLOT_EMPTY
+        };
+        true
+    }
+
+    fn snoop_blocked(&self, snoops: &[SnoopSlot; PL2_SNOOP_SLOTS], line_addr: u64) -> bool {
+        let mut i = 0;
+        while i < PL2_SNOOP_SLOTS {
+            if snoops[i].valid && snoops[i].line_addr == line_addr {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn snoop_install_blocked(&self, snoops: &[SnoopSlot; PL2_SNOOP_SLOTS], line_addr: u64) -> bool {
+        let mut i = 0;
+        while i < PL2_SNOOP_SLOTS {
+            if snoops[i].valid
+                && snoops[i].line_addr == line_addr
+                && !(snoops[i].kind == SNOOP_KIND_EXT
+                    && snoops[i].stage == SNOOP_STAGE_WAIT_ORDER)
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn free_load_slots(&self) -> usize {
         let mut free = 0usize;
         let mut i = 0;
@@ -1659,6 +2091,102 @@ impl<
         self.pending_order_req.set(req);
     }
 
+    /// External snoop intake (spec 5.3): link capacity is
+    /// granted only for an available snoop slot; no ordinary
+    /// miss resource is the sole path for a snoop response.
+    #[callee(rdy = !self.pending_ext_snoop.valid() && self.snoop_free_slots() > 0, vis = bypass)]
+    pub fn ext_snoop_req(&mut self, req: ExtSnoopReq) {
+        self.pending_ext_snoop.set(req);
+    }
+
+    /// L1DCache snoop acknowledgment (L1DCache spec 1.18).
+    #[callee(rdy = !self.pending_snoop_ack.valid(), vis = bypass)]
+    pub fn snoop_inv_ack(&mut self, ack: SnoopInvAck) {
+        self.pending_snoop_ack.set(ack);
+    }
+
+    /// ICache back-invalidation acknowledgment (spec 1.2).
+    #[callee(rdy = !self.pending_ic_ack.valid(), vis = bypass)]
+    pub fn ic_inv_ack(&mut self, ack: IcInvAck) {
+        self.pending_ic_ack.set(ack);
+    }
+
+    /// LSQ release-event acceptance through CacheCtrl (5.4).
+    #[callee(rdy = !self.pending_release_ack.valid(), vis = bypass)]
+    pub fn release_ack(&mut self, ack: ReleaseAck) {
+        self.pending_release_ack.set(ack);
+    }
+
+    /// Spec 1.1 `pl2_lookup` C1 offer; returns the fixed capture
+    /// bit. Capture depends on local capacity only: a free
+    /// per-lane slot (a same-edge C3 resolution frees its slot
+    /// for this offer) plus reserved confirmed-service capacity.
+    /// An uncached or ineligible offer is never captured (3.1);
+    /// refusal creates no obligation.
+    #[callee(rdy = self.pending_spec_offer.len() < N_RD, vis = bypass)]
+    pub fn pl2_lookup(&mut self, offer: Pl2LookupOffer) -> bool {
+        if offer.lane >= N_RD || offer.memory_type != MEM_TYPE_CACHEABLE {
+            return false;
+        }
+        let mut lane_occ = 0usize;
+        let mut total_occ = 0usize;
+        let mut l = 0;
+        while l < N_RD {
+            let mut d = 0;
+            while d < PL2_SPEC_CAP_DEPTH {
+                if self.state_spec_cap[l][d].valid {
+                    total_occ += 1;
+                    if l == offer.lane {
+                        lane_occ += 1;
+                    }
+                }
+                d += 1;
+            }
+            l += 1;
+        }
+        let mut k = 0;
+        while k < PL2_KEEP_DEPTH {
+            if self.state_keeps[k].valid {
+                total_occ += 1;
+            }
+            k += 1;
+        }
+        let mut lane_pending = 0usize;
+        for o in self.pending_spec_offer.as_slice() {
+            if o.lane == offer.lane {
+                lane_pending += 1;
+            }
+        }
+        let mut lane_freeing = 0usize;
+        for r in self.pending_spec_resolve.as_slice() {
+            if r.lane == offer.lane {
+                lane_freeing += 1;
+            }
+        }
+        let lane_live = lane_occ + lane_pending;
+        let lane_live = if lane_live > lane_freeing {
+            lane_live - lane_freeing
+        } else {
+            0
+        };
+        if lane_live >= PL2_SPEC_CAP_DEPTH {
+            return false;
+        }
+        if total_occ + self.pending_spec_offer.len() >= PL2_KEEP_DEPTH {
+            return false;
+        }
+        self.pending_spec_offer.push(offer);
+        true
+    }
+
+    /// Spec 1.1 `pl2_resolve` C3 fixed slot per capture. Always
+    /// accepted into the cycle batch; a resolution naming no live
+    /// capture is dropped by identity check in `up_process`.
+    #[callee(rdy = self.pending_spec_resolve.len() < N_RD, vis = bypass)]
+    pub fn pl2_resolve(&mut self, resolve: Pl2Resolve) {
+        self.pending_spec_resolve.push(resolve);
+    }
+
     /// Unified 5-phase tick: Intake -> Fill -> Memport -> Push -> Resp.
     #[once]
     pub fn up_process(&mut self) {
@@ -1681,6 +2209,8 @@ impl<
         let mut pf_fb = self.state_pf_fb;
         let mut nc_eps = self.state_nc_ep;
         let mut orders = self.state_order;
+        let mut spec_caps = self.state_spec_cap;
+        let mut keeps = self.state_keeps;
         let mut next_nc_seq = self.state_nc_seq;
         let mut next_write_seq = self.state_write_seq;
         let mut async_wb = self.state_async_wb;
@@ -1699,12 +2229,21 @@ impl<
         let mut arr_merge: Option<ArrMergeOp> = None;
         let mut touches = [SetWay { index: 0, way: 0 }; 4];
         let mut touch_count = 0usize;
-        let mut dirty_clears = [SetWay { index: 0, way: 0 }; 2];
+        let mut dirty_clears = [SetWay { index: 0, way: 0 }; 4];
         let mut dirty_clear_count = 0usize;
-        let mut valid_clears = [SetWay { index: 0, way: 0 }; 2];
+        let mut valid_clears = [SetWay { index: 0, way: 0 }; 4];
         let mut valid_clear_count = 0usize;
         let mut pres_d_sets = [SetWay { index: 0, way: 0 }; 4];
         let mut pres_d_set_count = 0usize;
+        let mut pres_i_sets = [SetWay { index: 0, way: 0 }; 4];
+        let mut pres_i_set_count = 0usize;
+        let mut pres_d_clears = [SetWay { index: 0, way: 0 }; 4];
+        let mut pres_d_clear_count = 0usize;
+        let mut pres_i_clears = [SetWay { index: 0, way: 0 }; 4];
+        let mut pres_i_clear_count = 0usize;
+        let mut snoops = self.state_snoop;
+        let mut next_snoop_id_alloc = self.state_snoop_id_alloc;
+        let mut next_snoop_seq = self.state_snoop_seq;
         let mut pred_trains = [SetWay { index: 0, way: 0 }; 4];
         let mut pred_train_count = 0usize;
         let mut set_wb_err = false;
@@ -1736,12 +2275,408 @@ impl<
         };
         let mem_resp_opt = self.pending_mem_resp.try_consume();
 
+        // External snoop acceptance (spec 5.3): allocate before
+        // intake so same-cycle demands for the key block behind
+        // the snoop order point.
+        if let Some(req) = self.pending_ext_snoop.try_consume() {
+            assert!(
+                req.snoop_id != RELEASE_ID_NONE,
+                "PL2CacheCL: external snoop carries the no-ack sentinel identity"
+            );
+            let mut free: Option<usize> = None;
+            let mut i = 0;
+            while i < PL2_SNOOP_SLOTS {
+                if snoops[i].valid {
+                    assert!(
+                        snoops[i].snoop_id != req.snoop_id,
+                        "PL2CacheCL: duplicate live snoop identity"
+                    );
+                } else if free.is_none() {
+                    free = Some(i);
+                }
+                i += 1;
+            }
+            let fi = free.expect("PL2CacheCL: snoop intake granted without a slot");
+            let seq = next_snoop_seq;
+            next_snoop_seq = next_snoop_seq.wrapping_add(1);
+            snoops[fi] = SnoopSlot {
+                valid: true,
+                seq,
+                kind: SNOOP_KIND_EXT,
+                stage: SNOOP_STAGE_WAIT_ORDER,
+                line_addr: pure::line_addr_of(req.line_addr),
+                snoop_id: req.snoop_id,
+                op: req.op,
+                ret_to_src: req.ret_to_src,
+                prefer_unique_grant: req.prefer_unique_grant,
+                ..SNOOP_SLOT_EMPTY
+            };
+        }
+
+        // =================================================================
+        // PHASE 0: SPECULATIVE LOOKUP (spec 1.1/3.1/3.2)
+        // =================================================================
+        // Revoke, retry grant, C3 resolution, C1 capture, first
+        // grant. Before keep a capture causes no data read,
+        // replacement change, predictor training, reservation or
+        // memory request: this phase only compares tags, reads
+        // the predictor and moves control records. A same-line
+        // maintenance invalidation or any live snoop slot for
+        // the line (external, victim or maintenance withdrawal)
+        // revokes the provisional match (spec 5.4).
+        {
+            // Rank-3 same-set work this cycle (confirmed demand,
+            // drain, maintenance) blocks a rank-4 speculative
+            // grant at the contested tag subbank (spec 2.2,
+            // flattened to the set in this structure).
+            let mut rank3_sets = [0usize; 24];
+            let mut rank3_count = 0usize;
+            let mut li0 = 0;
+            while li0 < N_RD {
+                if let Some(r) = work_loads[li0] {
+                    if r.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 24 {
+                        rank3_sets[rank3_count] =
+                            pure::extract_index(r.phys_addr, NUM_SETS);
+                        rank3_count += 1;
+                    }
+                }
+                li0 += 1;
+            }
+            let mut ki0 = 0;
+            while ki0 < PL2_KEEP_DEPTH {
+                if keeps[ki0].valid && rank3_count < 24 {
+                    rank3_sets[rank3_count] =
+                        pure::extract_index(keeps[ki0].req.phys_addr, NUM_SETS);
+                    rank3_count += 1;
+                }
+                ki0 += 1;
+            }
+            if let Some(st) = work_store {
+                if st.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 24 {
+                    rank3_sets[rank3_count] =
+                        pure::extract_index(st.phys_addr, NUM_SETS);
+                    rank3_count += 1;
+                }
+            }
+            if let Some(cmd) = work_ctrl {
+                if rank3_count < 24 {
+                    rank3_sets[rank3_count] =
+                        pure::extract_index(cmd.line_addr, NUM_SETS);
+                    rank3_count += 1;
+                }
+            }
+            // Revoke provisional matches for invalidated lines.
+            let mut revoke_lines = [0u64; 2];
+            let mut revoke_count = 0usize;
+            if let Some(st) = work_store {
+                if st.cbo_type == CBO_INVAL || st.cbo_type == CBO_FLUSH {
+                    revoke_lines[revoke_count] = pure::line_addr_of(st.phys_addr);
+                    revoke_count += 1;
+                }
+            }
+            if let Some(cmd) = work_ctrl {
+                if cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH {
+                    revoke_lines[revoke_count] = pure::line_addr_of(cmd.line_addr);
+                    revoke_count += 1;
+                }
+            }
+            let mut l = 0;
+            while l < N_RD {
+                let mut d = 0;
+                while d < PL2_SPEC_CAP_DEPTH {
+                    if spec_caps[l][d].valid {
+                        let la = pure::line_addr_of(spec_caps[l][d].phys_addr);
+                        // Snoop order point (spec 5.4): any live
+                        // snoop slot for the line -- external
+                        // (including one accepted this cycle,
+                        // above), victim or maintenance
+                        // withdrawal -- revokes the provisional
+                        // match exactly as a maintenance
+                        // invalidation does. Keep then rechecks
+                        // in confirmed service, held behind the
+                        // snoop by the intake block, so the
+                        // departing copy cannot install, respond
+                        // or resurrect.
+                        let mut revoke = self.snoop_blocked(&snoops, la);
+                        let mut ri = 0;
+                        while ri < revoke_count {
+                            if revoke_lines[ri] == la {
+                                revoke = true;
+                            }
+                            ri += 1;
+                        }
+                        if revoke {
+                            spec_caps[l][d].revoked = true;
+                            spec_caps[l][d].live_result = false;
+                            spec_caps[l][d].hit_way_valid = false;
+                        }
+                    }
+                    d += 1;
+                }
+                l += 1;
+            }
+            // Grant passes: speculative retry (one per lane,
+            // arbitrated for the C3 read) before new speculative
+            // lookups within rank 4 (spec 2.2/3.1). Prefetch and
+            // predictor update (rank 5) never block a grant.
+            let mut claimed_sets = [0usize; 8];
+            let mut claimed_count = 0usize;
+            let mut pass = 0;
+            while pass < 2 {
+                let mut l = 0;
+                while l < N_RD {
+                    let mut d = 0;
+                    while d < PL2_SPEC_CAP_DEPTH {
+                        let cap = spec_caps[l][d];
+                        let due = cap.valid
+                            && !cap.revoked
+                            && ((pass == 0
+                                && cap.grant == SPEC_GRANT_FAILED
+                                && cap.accept_cycle.wrapping_add(2) == cyc)
+                                || (pass == 1
+                                    && cap.grant == SPEC_GRANT_UNTRIED
+                                    && cap.accept_cycle.wrapping_add(1) == cyc));
+                        if due {
+                            let index = pure::extract_index(cap.phys_addr, NUM_SETS);
+                            let mut blocked = false;
+                            let mut ci = 0;
+                            while ci < rank3_count {
+                                if rank3_sets[ci] == index {
+                                    blocked = true;
+                                }
+                                ci += 1;
+                            }
+                            let mut ci = 0;
+                            while ci < claimed_count {
+                                if claimed_sets[ci] == index {
+                                    blocked = true;
+                                }
+                                ci += 1;
+                            }
+                            if blocked {
+                                spec_caps[l][d].grant = if pass == 0 {
+                                    SPEC_GRANT_RETRY_FAILED
+                                } else {
+                                    SPEC_GRANT_FAILED
+                                };
+                            } else {
+                                if claimed_count < 8 {
+                                    claimed_sets[claimed_count] = index;
+                                    claimed_count += 1;
+                                }
+                                let la = pure::line_addr_of(cap.phys_addr);
+                                let tg = pure::extract_tag(la, idx_bits);
+                                let mut hit_way: Option<usize> = None;
+                                let mut w = 0;
+                                while w < ASSOC {
+                                    if self.state_valid[index][w]
+                                        && self.state_tag[index][w] == tg
+                                    {
+                                        hit_way = Some(w);
+                                        break;
+                                    }
+                                    w += 1;
+                                }
+                                let row = pure::pred_row(la, NUM_SETS);
+                                let pred = pure::pred_predict_packed(self.state_pred[row]);
+                                spec_caps[l][d].grant = if pass == 0 {
+                                    SPEC_GRANT_RETRY_GRANTED
+                                } else {
+                                    SPEC_GRANT_GRANTED
+                                };
+                                spec_caps[l][d].live_result = true;
+                                spec_caps[l][d].hit_way_valid = hit_way.is_some();
+                                spec_caps[l][d].hit_way = match hit_way {
+                                    Some(w) => w,
+                                    None => 0,
+                                };
+                                spec_caps[l][d].pred_way_valid = match pred {
+                                    Some(pw) => pw < ASSOC,
+                                    None => false,
+                                };
+                                spec_caps[l][d].pred_way = match pred {
+                                    Some(pw) => pw,
+                                    None => 0,
+                                };
+                            }
+                        }
+                        d += 1;
+                    }
+                    l += 1;
+                }
+                pass += 1;
+            }
+            // C3 resolutions: keep converts to confirmed service,
+            // cancel discards with no result or side effect.
+            for res in self.pending_spec_resolve.drain() {
+                if res.lane < N_RD {
+                    let mut d = 0;
+                    while d < PL2_SPEC_CAP_DEPTH {
+                        let cap = spec_caps[res.lane][d];
+                        if cap.valid && cap.generation == res.generation {
+                            if res.keep {
+                                // A late result checks identity and
+                                // current state before any effect:
+                                // a hit way replaced or invalidated
+                                // since the grant is not live.
+                                let mut live = cap.live_result && !cap.revoked;
+                                if live && cap.hit_way_valid {
+                                    let index =
+                                        pure::extract_index(cap.phys_addr, NUM_SETS);
+                                    let tg = pure::extract_tag(
+                                        pure::line_addr_of(cap.phys_addr),
+                                        idx_bits,
+                                    );
+                                    if cap.hit_way >= ASSOC
+                                        || !self.state_valid[index][cap.hit_way]
+                                        || self.state_tag[index][cap.hit_way] != tg
+                                    {
+                                        live = false;
+                                    }
+                                }
+                                let pred_correct = live
+                                    && cap.pred_way_valid
+                                    && cap.hit_way_valid
+                                    && cap.pred_way == cap.hit_way;
+                                let base_cycle = if pred_correct {
+                                    cap.accept_cycle
+                                } else if live {
+                                    cap.accept_cycle.wrapping_add(1)
+                                } else {
+                                    cyc
+                                };
+                                let mut free_k: Option<usize> = None;
+                                let mut k = 0;
+                                while k < PL2_KEEP_DEPTH {
+                                    if !keeps[k].valid {
+                                        free_k = Some(k);
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                let at = free_k.expect(
+                                    "PL2: keep without reserved confirmed capacity",
+                                );
+                                keeps[at] = KeepEntry {
+                                    valid: true,
+                                    lane: res.lane,
+                                    tid: res.tid,
+                                    base_cycle,
+                                    pred_correct,
+                                    req: L1DPL2LoadReq {
+                                        phys_addr: res.phys_addr,
+                                        size: res.size,
+                                        idx: res.idx,
+                                        is_frag1: res.is_frag1,
+                                        memory_type: MEM_TYPE_CACHEABLE,
+                                        want_refill: res.want_refill,
+                                        cflow_hint: res.cflow_hint,
+                                        bank_map: res.bank_map,
+                                        use_bank_map: res.use_bank_map,
+                                        excl: false,
+                                    },
+                                };
+                            }
+                            spec_caps[res.lane][d] = SPEC_CAPTURE_EMPTY;
+                            break;
+                        }
+                        d += 1;
+                    }
+                }
+            }
+            // C1 captures promised by the capture bit.
+            for offer in self.pending_spec_offer.drain() {
+                if offer.lane < N_RD {
+                    let mut d = 0;
+                    while d < PL2_SPEC_CAP_DEPTH {
+                        if !spec_caps[offer.lane][d].valid {
+                            spec_caps[offer.lane][d] = SpecCapture {
+                                valid: true,
+                                generation: offer.generation,
+                                accept_cycle: cyc,
+                                tid: offer.tid,
+                                phys_addr: offer.phys_addr,
+                                size: offer.size,
+                                idx: offer.idx,
+                                is_frag1: offer.is_frag1,
+                                cflow_hint: offer.cflow_hint,
+                                bank_map: offer.bank_map,
+                                use_bank_map: offer.use_bank_map,
+                                want_refill: offer.want_refill,
+                                grant: SPEC_GRANT_UNTRIED,
+                                live_result: false,
+                                hit_way_valid: false,
+                                hit_way: 0,
+                                pred_way_valid: false,
+                                pred_way: 0,
+                                // An offer naming a line behind
+                                // a live snoop slot captures
+                                // already revoked: no grant reads
+                                // the departing copy, and keep
+                                // rechecks behind the order point.
+                                revoked: self.snoop_blocked(
+                                    &snoops,
+                                    pure::line_addr_of(offer.phys_addr),
+                                ),
+                            };
+                            break;
+                        }
+                        d += 1;
+                    }
+                }
+            }
+        }
+
         // =================================================================
         // PHASE 1: INTAKE (store channel, load channel, cache_ctrl_cmd)
         // =================================================================
 
-        // 1a. Store channel.
-        if let Some(st_in) = work_store {
+        // 1a. Store channel. A drain (masked form) always
+        // progresses so a prerequisite drain reaches protected
+        // storage before the snoop acknowledgment (spec 5.4);
+        // ordered stores and maintenance for a snoop key hold.
+        // FLUSH/INVAL first withdraws L1 copies (spec 3.8).
+        if let Some(st0) = work_store {
+            if st0.memory_type == MEM_TYPE_CACHEABLE
+                && st0.line_mask == 0
+                && (st0.cbo_type == CBO_FLUSH || st0.cbo_type == CBO_INVAL)
+            {
+                let la0 = pure::line_addr_of(st0.phys_addr);
+                if !self.snoop_blocked(&snoops, la0) {
+                    let index0 = pure::extract_index(la0, NUM_SETS);
+                    let tg0 = pure::extract_tag(la0, idx_bits);
+                    let mut w0 = 0;
+                    while w0 < ASSOC {
+                        if self.state_valid[index0][w0] && self.state_tag[index0][w0] == tg0 {
+                            let pi = self.state_pres_i[index0][w0];
+                            let pd = self.state_pres_d[index0][w0];
+                            if pi || pd {
+                                self.alloc_internal_snoop(
+                                    &mut snoops,
+                                    &mut next_snoop_id_alloc,
+                                    &mut next_snoop_seq,
+                                    SNOOP_KIND_MAINT,
+                                    la0,
+                                    pi,
+                                    pd,
+                                );
+                            }
+                            break;
+                        }
+                        w0 += 1;
+                    }
+                }
+            }
+        }
+        let store_snoop_hold = match work_store {
+            Some(st0) => {
+                st0.memory_type == MEM_TYPE_CACHEABLE
+                    && st0.line_mask == 0
+                    && self.snoop_blocked(&snoops, pure::line_addr_of(st0.phys_addr))
+            }
+            None => false,
+        };
+        if let Some(st_in) = if store_snoop_hold { None } else { work_store } {
             // Zero-mask cacheable ordered store (scalar NONE / CBO.ZERO):
             // rewrite to the masked form the drain path already applies,
             // plus a store response. A zero-size store completes with no
@@ -2128,7 +3063,7 @@ impl<
                                 suppressed_count = suppressed_count.wrapping_add(1);
                             }
                             if let Some(wy) = way_opt {
-                                if valid_clear_count < 2 {
+                                if valid_clear_count < 4 {
                                     valid_clears[valid_clear_count] = SetWay { index, way: wy };
                                     valid_clear_count = valid_clear_count.wrapping_add(1);
                                 }
@@ -2157,7 +3092,7 @@ impl<
                                 issued: false,
                                 wseq: self.state_line_wseq[index][wy],
                             };
-                            if dirty_clear_count < 2 {
+                            if dirty_clear_count < 4 {
                                 dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
                                 dirty_clear_count = dirty_clear_count.wrapping_add(1);
                             }
@@ -2329,10 +3264,51 @@ impl<
             }
         }
 
-        // 1b. Load channel (N_RD slots).
+        // 1b. Load channel (N_RD ordinary slots, then confirmed
+        // keeps from speculative captures in the same datapath;
+        // a keep the intake cannot accept stays held, exactly
+        // once, under its reserved capacity).
         let mut li = 0;
-        while li < N_RD {
-            if let Some(req) = work_loads[li] {
+        while li < N_RD + PL2_KEEP_DEPTH {
+            let keep_info = if li >= N_RD && keeps[li - N_RD].valid {
+                Some(keeps[li - N_RD])
+            } else {
+                None
+            };
+            let req_opt = if li < N_RD {
+                work_loads[li]
+            } else {
+                match keep_info {
+                    Some(k) => Some(k.req),
+                    None => None,
+                }
+            };
+            if let Some(req) = req_opt {
+                // Maintenance serialization (spec 3.8): a demand
+                // (ordinary or confirmed keep) for a line with a
+                // FLUSH/INVAL still pending -- withdrawal done
+                // but the maintenance itself not yet applied --
+                // holds behind it and rechecks after. Without
+                // this, a keep released by the withdrawal could
+                // hit the departing copy and its refill push
+                // would resurrect the line past the maintenance
+                // acknowledgment.
+                let req_la = pure::line_addr_of(req.phys_addr);
+                let maint_pending_for_line = match work_ctrl {
+                    Some(cmd0) => {
+                        (cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL)
+                            && pure::line_addr_of(cmd0.line_addr) == req_la
+                    }
+                    None => false,
+                } || match work_store {
+                    Some(st0) => {
+                        st0.memory_type == MEM_TYPE_CACHEABLE
+                            && st0.line_mask == 0
+                            && (st0.cbo_type == CBO_FLUSH || st0.cbo_type == CBO_INVAL)
+                            && pure::line_addr_of(st0.phys_addr) == req_la
+                    }
+                    None => false,
+                };
                 if req.memory_type != MEM_TYPE_CACHEABLE {
                     // Exact NC/device shape, decided before any issue:
                     // a gap-free bank-map span issues as that span only;
@@ -2431,12 +3407,20 @@ impl<
                                 beat_data: DCACHE_BEAT_ZERO,
                             };
                             next_nc_seq = next_nc_seq.wrapping_add(1);
-                            work_loads[li] = None;
+                            if li < N_RD {
+                                    work_loads[li] = None;
+                                } else {
+                                    keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
+                                }
                             break;
                         }
                         ni += 1;
                     }
-                } else {
+                } else if !self.snoop_blocked(
+                    &snoops,
+                    pure::line_addr_of(req.phys_addr),
+                ) && !maint_pending_for_line
+                {
                     let la = pure::line_addr_of(req.phys_addr);
                     if let Some(st) = work_store {
                         if pure::line_addr_of(st.phys_addr) == la {
@@ -2518,7 +3502,10 @@ impl<
                                     fault: 0,
                                     phys_addr: req.phys_addr,
                                     size: req.size,
-                                    ready_cycle: cyc.wrapping_add(l2_lat_u64),
+                                    ready_cycle: match keep_info {
+                                        Some(k) => k.base_cycle.wrapping_add(l2_lat_u64),
+                                        None => cyc.wrapping_add(l2_lat_u64),
+                                    },
                                     gate_wb: None,
                                     gate_ok: false,
                                     beat_data: beat,
@@ -2534,6 +3521,26 @@ impl<
                                 touches[touch_count] = SetWay { index, way: hw };
                                 touch_count = touch_count.wrapping_add(1);
                             }
+                            // Return hint (4.2): verified hit,
+                            // correct prediction and the response
+                            // token just reserved; expected LSQ
+                            // edge is the token edge plus the L1D
+                            // overlay and delivery edges (4.1).
+                            if let Some(k) = keep_info {
+                                if k.pred_correct && self.pl2_return_hint.rdy() {
+                                    self.pl2_return_hint.call(Pl2ReturnHint {
+                                        lane: k.lane,
+                                        tid: k.tid,
+                                        idx: req.idx,
+                                        is_frag1: req.is_frag1,
+                                        cflow_hint: req.cflow_hint,
+                                        expected_edge: k
+                                            .base_cycle
+                                            .wrapping_add(l2_lat_u64)
+                                            .wrapping_add(2),
+                                    });
+                                }
+                            }
                             if self.state_pf_tag_valid[index][hw] && pf_tag_clear_count < 4 {
                                 self.pf_fb_enqueue(
                                     &mut pf_fb,
@@ -2548,7 +3555,10 @@ impl<
                             // predictor (3.2); a refill push sets D
                             // presence before L1 can accept (2.4).
                             if pred_train_count < 4 {
-                                pred_trains[pred_train_count] = SetWay { index, way: hw };
+                                pred_trains[pred_train_count] = SetWay {
+                                    index: pure::pred_row(la, NUM_SETS),
+                                    way: hw,
+                                };
                                 pred_train_count = pred_train_count.wrapping_add(1);
                             }
                             if push_slot.is_some() && pres_d_set_count < 4 {
@@ -2569,7 +3579,11 @@ impl<
                                     };
                                 }
                             }
-                            work_loads[li] = None;
+                            if li < N_RD {
+                                    work_loads[li] = None;
+                                } else {
+                                    keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
+                                }
                         }
                     } else {
                         // Miss: coalesce into ALLOCATED/MEM_ISSUED CLS_LOAD MSHR or allocate.
@@ -2585,7 +3599,10 @@ impl<
                             line_data: CACHE_LINE_ZERO,
                             drain_mask: 0,
                             resp_issued: false,
-                            accept_cycle: cyc,
+                            accept_cycle: match keep_info {
+                                Some(k) => k.base_cycle,
+                                None => cyc,
+                            },
                             bank_map: req.bank_map,
                             use_bank_map: req.use_bank_map,
                             excl: req.excl,
@@ -2651,7 +3668,11 @@ impl<
                             }
                         }
                         if attached {
-                            work_loads[li] = None;
+                            if li < N_RD {
+                                    work_loads[li] = None;
+                                } else {
+                                    keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
+                                }
                         }
                     }
                 }
@@ -2660,7 +3681,42 @@ impl<
         }
 
         // 1c. CacheCtrl maintenance command (dual trigger §3.7).
-        if let Some(cmd) = work_ctrl {
+        // FLUSH/INVAL withdraws L1 copies first (spec 3.8); any
+        // maintenance for a snoop key holds behind the snoop.
+        if let Some(cmd0) = work_ctrl {
+            if cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL {
+                let la0 = pure::line_addr_of(cmd0.line_addr);
+                if !self.snoop_blocked(&snoops, la0) {
+                    let index0 = pure::extract_index(la0, NUM_SETS);
+                    let tg0 = pure::extract_tag(la0, idx_bits);
+                    let mut w0 = 0;
+                    while w0 < ASSOC {
+                        if self.state_valid[index0][w0] && self.state_tag[index0][w0] == tg0 {
+                            let pi = self.state_pres_i[index0][w0];
+                            let pd = self.state_pres_d[index0][w0];
+                            if pi || pd {
+                                self.alloc_internal_snoop(
+                                    &mut snoops,
+                                    &mut next_snoop_id_alloc,
+                                    &mut next_snoop_seq,
+                                    SNOOP_KIND_MAINT,
+                                    la0,
+                                    pi,
+                                    pd,
+                                );
+                            }
+                            break;
+                        }
+                        w0 += 1;
+                    }
+                }
+            }
+        }
+        let ctrl_snoop_hold = match work_ctrl {
+            Some(cmd0) => self.snoop_blocked(&snoops, pure::line_addr_of(cmd0.line_addr)),
+            None => false,
+        };
+        if let Some(cmd) = if ctrl_snoop_hold { None } else { work_ctrl } {
             let la = pure::line_addr_of(cmd.line_addr);
             let index = pure::extract_index(la, NUM_SETS);
             let tg = pure::extract_tag(la, idx_bits);
@@ -2741,7 +3797,7 @@ impl<
                         suppressed_count = suppressed_count.wrapping_add(1);
                     }
                     if let Some(wy) = way_opt {
-                        if valid_clear_count < 2 {
+                        if valid_clear_count < 4 {
                             valid_clears[valid_clear_count] = SetWay { index, way: wy };
                             valid_clear_count = valid_clear_count.wrapping_add(1);
                         }
@@ -2770,7 +3826,7 @@ impl<
                         issued: false,
                         wseq: self.state_line_wseq[index][wy],
                     };
-                    if dirty_clear_count < 2 {
+                    if dirty_clear_count < 4 {
                         dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
                         dirty_clear_count = dirty_clear_count.wrapping_add(1);
                     }
@@ -3186,7 +4242,28 @@ impl<
                 ),
             };
             // Defer if same-tick merge/clear targets the victim way.
-            let mut conflict = false;
+            let mut conflict = self.snoop_install_blocked(&snoops, m.line_addr);
+            // Inclusive replacement (spec 2.4/5.4): a victim with
+            // L1 presence is withdrawn before its way is reused.
+            if existing.is_none()
+                && self.state_valid[index][victim]
+                && (self.state_pres_i[index][victim] || self.state_pres_d[index][victim])
+            {
+                let v_la =
+                    pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
+                if !self.snoop_blocked(&snoops, v_la) {
+                    self.alloc_internal_snoop(
+                        &mut snoops,
+                        &mut next_snoop_id_alloc,
+                        &mut next_snoop_seq,
+                        SNOOP_KIND_VICTIM,
+                        v_la,
+                        self.state_pres_i[index][victim],
+                        self.state_pres_d[index][victim],
+                    );
+                }
+                conflict = true;
+            }
             if let Some(mg) = arr_merge {
                 if mg.index == index && mg.way == victim {
                     conflict = true;
@@ -3285,7 +4362,7 @@ impl<
                 );
                 mshrs[mk].fill_data = merged;
                 mshrs[mk].state = ST_PUSH_PENDING;
-                if m.push_needed {
+                if m.push_needed && !self.snoop_blocked(&snoops, m.line_addr) {
                     let mut ps: Option<usize> = None;
                     let mut pk = 0;
                     while pk < PUSH_DEPTH {
@@ -3336,6 +4413,7 @@ impl<
                 && mshrs[mk2].push_needed
                 && !mshrs[mk2].push_done
                 && mshrs[mk2].push_enq_cycle == PUSH_ENQ_NONE
+                && !self.snoop_blocked(&snoops, mshrs[mk2].line_addr)
             {
                 let la = mshrs[mk2].line_addr;
                 let mut ps: Option<usize> = None;
@@ -3574,6 +4652,15 @@ impl<
                             // the stale-copy withdrawal is the
                             // inclusive-peer seam (ADR-0007).
                             let new_line = pure::merge_masked(&fresh, word_mask, &word_line);
+                            if !self.snoop_blocked(&snoops, la) {
+                            if let Some(rw) = res_way {
+                                if pres_d_set_count < 4 {
+                                    pres_d_sets[pres_d_set_count] =
+                                        SetWay { index, way: rw };
+                                    pres_d_set_count = pres_d_set_count.wrapping_add(1);
+                                }
+                            }
+                            }
                             let mut ps: Option<usize> = None;
                             let mut pk = 0;
                             while pk < PUSH_DEPTH {
@@ -3661,7 +4748,10 @@ impl<
         // demand/write reserve, §2.3: DemandReserve+WriteReserve=4).
         let mut si = 0;
         while si < 32 {
-            if svcs[si].valid && !svcs[si].done {
+            if svcs[si].valid
+                && !svcs[si].done
+                && !self.snoop_blocked(&snoops, pure::line_addr_of(svcs[si].paddr))
+            {
                 let sv = svcs[si];
                 let la = pure::line_addr_of(sv.paddr);
                 let is_pf = sv.kind == SVC_IPF || sv.kind == SVC_DPF;
@@ -3787,6 +4877,14 @@ impl<
                                                 upd_cycle: cyc,
                                             };
                                         }
+                                        if let Some(rw) = res_way {
+                                            if pres_d_set_count < 4 {
+                                                pres_d_sets[pres_d_set_count] =
+                                                    SetWay { index, way: rw };
+                                                pres_d_set_count =
+                                                    pres_d_set_count.wrapping_add(1);
+                                            }
+                                        }
                                         self.pf_fb_enqueue(
                                             &mut pf_fb,
                                             sv.kind == SVC_IPF,
@@ -3808,7 +4906,16 @@ impl<
                                 svcs[si] = SVC_ENTRY_EMPTY;
                             } else {
                                 // ICache destination: retain for the
-                                // epoch-qualified push emission.
+                                // epoch-qualified push emission. I
+                                // presence is set at capture, before
+                                // the copy can be accepted (2.4).
+                                if let Some(rw) = res_way {
+                                    if pres_i_set_count < 4 {
+                                        pres_i_sets[pres_i_set_count] =
+                                            SetWay { index, way: rw };
+                                        pres_i_set_count = pres_i_set_count.wrapping_add(1);
+                                    }
+                                }
                                 svcs[si].done = true;
                                 svcs[si].data = fresh;
                                 svcs[si].fault = 0;
@@ -3824,6 +4931,15 @@ impl<
                                     );
                                     pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: rw };
                                     pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
+                                }
+                            }
+                            if sv.kind == SVC_IC {
+                                if let Some(rw) = res_way {
+                                    if pres_i_set_count < 4 {
+                                        pres_i_sets[pres_i_set_count] =
+                                            SetWay { index, way: rw };
+                                        pres_i_set_count = pres_i_set_count.wrapping_add(1);
+                                    }
                                 }
                             }
                             svcs[si].done = true;
@@ -4308,7 +5424,10 @@ impl<
         let mut best_enq = 0u64;
         let mut pk = 0;
         while pk < PUSH_DEPTH {
-            if push_q[pk].valid && (best_push.is_none() || push_q[pk].enq_cycle < best_enq) {
+            if push_q[pk].valid
+                && !self.snoop_blocked(&snoops, push_q[pk].line_addr)
+                && (best_push.is_none() || push_q[pk].enq_cycle < best_enq)
+            {
                 best_push = Some(pk);
                 best_enq = push_q[pk].enq_cycle;
             }
@@ -4612,7 +5731,10 @@ impl<
         let mut si = 0;
         while si < 32 {
             let sv = svcs[si];
-            if sv.valid && sv.done {
+            if sv.valid
+                && sv.done
+                && !self.snoop_blocked(&snoops, pure::line_addr_of(sv.paddr))
+            {
                 if sv.kind == SVC_IC && !ic_sent && self.ic_mem_resp.rdy() {
                     // Fresh-at-response for instruction fills too.
                     let (fresh, cover) = self.fresh_line(
@@ -4639,6 +5761,28 @@ impl<
                         }
                         (data, cover)
                     };
+                    // I presence before ICache can accept (2.4).
+                    {
+                        let la_i = pure::line_addr_of(sv.paddr);
+                        let index_i = pure::extract_index(la_i, NUM_SETS);
+                        let tg_i = pure::extract_tag(la_i, idx_bits);
+                        let mut wi = 0;
+                        while wi < ASSOC {
+                            if self.state_valid[index_i][wi]
+                                && self.state_tag[index_i][wi] == tg_i
+                            {
+                                if pres_i_set_count < 4 {
+                                    pres_i_sets[pres_i_set_count] = SetWay {
+                                        index: index_i,
+                                        way: wi,
+                                    };
+                                    pres_i_set_count = pres_i_set_count.wrapping_add(1);
+                                }
+                                break;
+                            }
+                            wi += 1;
+                        }
+                    }
                     self.ic_mem_resp.call(ICacheMemResp {
                         valid: true,
                         data: if sv.fault != 0 {
@@ -4714,6 +5858,28 @@ impl<
                         }
                         (data, cover)
                     };
+                    // I presence before ICache can accept (2.4).
+                    {
+                        let la_i = pure::line_addr_of(sv.paddr);
+                        let index_i = pure::extract_index(la_i, NUM_SETS);
+                        let tg_i = pure::extract_tag(la_i, idx_bits);
+                        let mut wi = 0;
+                        while wi < ASSOC {
+                            if self.state_valid[index_i][wi]
+                                && self.state_tag[index_i][wi] == tg_i
+                            {
+                                if pres_i_set_count < 4 {
+                                    pres_i_sets[pres_i_set_count] = SetWay {
+                                        index: index_i,
+                                        way: wi,
+                                    };
+                                    pres_i_set_count = pres_i_set_count.wrapping_add(1);
+                                }
+                                break;
+                            }
+                            wi += 1;
+                        }
+                    }
                     self.ic_prefetch_push.call(IcPrefetchPush {
                         line_addr: pure::line_addr_of(sv.paddr),
                         line_data: fresh,
@@ -4860,6 +6026,399 @@ impl<
             ei += 1;
         }
 
+
+        // =================================================================
+        // PHASE 6: SNOOP / BACK-INVALIDATION ENGINE (spec 5.3/5.4)
+        // =================================================================
+        // Acknowledgment intake: exactly-once matching by identity.
+        if let Some(ack) = self.pending_snoop_ack.try_consume() {
+            let mut found = false;
+            let mut i = 0;
+            while i < PL2_SNOOP_SLOTS {
+                if snoops[i].valid
+                    && snoops[i].snoop_id == ack.snoop_id
+                    && snoops[i].sent_d
+                    && !snoops[i].ack_d
+                {
+                    snoops[i].ack_d = true;
+                    snoops[i].departed_d = ack.departed;
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            assert!(found, "PL2CacheCL: unmatched L1D snoop acknowledgment");
+        }
+        if let Some(ack) = self.pending_ic_ack.try_consume() {
+            let mut found = false;
+            let mut i = 0;
+            while i < PL2_SNOOP_SLOTS {
+                if snoops[i].valid
+                    && snoops[i].snoop_id == ack.snoop_id
+                    && snoops[i].sent_i
+                    && !snoops[i].ack_i
+                {
+                    snoops[i].ack_i = true;
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            assert!(found, "PL2CacheCL: unmatched ICache acknowledgment");
+        }
+        if let Some(ack) = self.pending_release_ack.try_consume() {
+            let mut found = false;
+            let mut i = 0;
+            while i < PL2_SNOOP_SLOTS {
+                if snoops[i].valid
+                    && snoops[i].snoop_id == ack.snoop_id
+                    && snoops[i].stage == SNOOP_STAGE_WAIT_RELEASE
+                    && snoops[i].release_sent
+                {
+                    if snoops[i].kind == SNOOP_KIND_EXT {
+                        snoops[i].stage = SNOOP_STAGE_WAIT_RESP;
+                    } else {
+                        snoops[i] = SNOOP_SLOT_EMPTY;
+                    }
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            assert!(found, "PL2CacheCL: unmatched release acknowledgment");
+        }
+
+        let mut snoop_inv_budget = 1usize;
+        let mut ic_inv_budget = 1usize;
+        let mut release_budget = 1usize;
+        let mut ext_resp_budget = 1usize;
+        let mut sidx = 0;
+        while sidx < PL2_SNOOP_SLOTS {
+            if snoops[sidx].valid {
+                let la = snoops[sidx].line_addr;
+                // External order point: older same-line fills,
+                // drains, writebacks and A/D writes serialize
+                // first; new copies are already blocked.
+                if snoops[sidx].kind == SNOOP_KIND_EXT
+                    && snoops[sidx].stage == SNOOP_STAGE_WAIT_ORDER
+                {
+                    let mut hazard = false;
+                    let mut oi = 0;
+                    while oi < PL2_SNOOP_SLOTS {
+                        if oi != sidx
+                            && snoops[oi].valid
+                            && snoops[oi].line_addr == la
+                            && snoops[oi].seq < snoops[sidx].seq
+                        {
+                            hazard = true;
+                        }
+                        oi += 1;
+                    }
+                    let mut mk = 0;
+                    while mk < NUM_MSHRS {
+                        // Installed MSHRs (push pending) do not
+                        // block the order point: their push is
+                        // revoked below and retirement follows.
+                        if mshrs[mk].valid
+                            && mshrs[mk].line_addr == la
+                            && mshrs[mk].state < ST_PUSH_PENDING
+                        {
+                            hazard = true;
+                        }
+                        mk += 1;
+                    }
+                    let mut wk = 0;
+                    while wk < NUM_WB {
+                        if wbs[wk].valid && wbs[wk].line_addr == la {
+                            hazard = true;
+                        }
+                        wk += 1;
+                    }
+                    let mut ak = 0;
+                    while ak < 2 {
+                        if ads[ak].valid
+                            && !ads[ak].done
+                            && pure::line_addr_of(ads[ak].paddr) == la
+                        {
+                            hazard = true;
+                        }
+                        ak += 1;
+                    }
+                    if let Some(st) = work_store {
+                        if st.memory_type == MEM_TYPE_CACHEABLE
+                            && pure::line_addr_of(st.phys_addr) == la
+                            && (st.line_mask != 0
+                                || st.cbo_type == CBO_NONE
+                                || st.cbo_type == CBO_ZERO)
+                        {
+                            hazard = true;
+                        }
+                    }
+                    if !hazard {
+                        let index = pure::extract_index(la, NUM_SETS);
+                        let tg = pure::extract_tag(la, idx_bits);
+                        let mut res_way: Option<usize> = None;
+                        let mut w = 0;
+                        while w < ASSOC {
+                            if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                                res_way = Some(w);
+                                break;
+                            }
+                            w += 1;
+                        }
+                        // A fill installing this cycle is already
+                        // ordered before the snoop.
+                        if res_way.is_none() {
+                            if let Some(inst) = arr_install {
+                                if inst.index == index && inst.tag == tg {
+                                    res_way = Some(inst.way);
+                                }
+                            }
+                        }
+                        let (state, pres_i, pres_d) = match res_way {
+                            Some(wy) => (
+                                if self.state_dirty[index][wy]
+                                    || match arr_install {
+                                        Some(inst) => {
+                                            inst.index == index
+                                                && inst.way == wy
+                                                && inst.dirty
+                                        }
+                                        None => false,
+                                    }
+                                    || match arr_merge {
+                                        Some(mg) => mg.index == index && mg.way == wy,
+                                        None => false,
+                                    }
+                                {
+                                    CohState::UniqueDirty
+                                } else {
+                                    CohState::UniqueClean
+                                },
+                                self.state_pres_i[index][wy],
+                                self.state_pres_d[index][wy],
+                            ),
+                            None => (CohState::Invalid, false, false),
+                        };
+                        let (fin, resp, dirty_transfer, backinv_i, backinv_d, event) =
+                            crate::cl::pl2_chi::pure::snoop_decision(
+                                snoops[sidx].op,
+                                state,
+                                pres_i,
+                                pres_d,
+                                snoops[sidx].ret_to_src,
+                                false,
+                                snoops[sidx].prefer_unique_grant,
+                            );
+                        snoops[sidx].backinv_i = backinv_i;
+                        snoops[sidx].backinv_d = backinv_d;
+                        snoops[sidx].ack_i = !backinv_i;
+                        snoops[sidx].ack_d = !backinv_d;
+                        snoops[sidx].final_invalid = fin == CohState::Invalid;
+                        snoops[sidx].resp_data = resp == SnoopRespKind::DataToSrc
+                            || resp == SnoopRespKind::DataForward;
+                        snoops[sidx].dirty_transfer = dirty_transfer;
+                        snoops[sidx].release_needed = event;
+                        // Revoke older fill publications and stale
+                        // service captures for the key (spec 2.4).
+                        let mut pk = 0;
+                        while pk < PUSH_DEPTH {
+                            if push_q[pk].valid && push_q[pk].line_addr == la {
+                                push_q[pk] = PUSH_ENTRY_EMPTY;
+                            }
+                            pk += 1;
+                        }
+                        let mut mk2 = 0;
+                        while mk2 < NUM_MSHRS {
+                            if mshrs[mk2].valid && mshrs[mk2].line_addr == la {
+                                mshrs[mk2].push_needed = false;
+                                mshrs[mk2].push_done = true;
+                            }
+                            mk2 += 1;
+                        }
+                        let mut sk = 0;
+                        while sk < 32 {
+                            if svcs[sk].valid
+                                && svcs[sk].done
+                                && pure::line_addr_of(svcs[sk].paddr) == la
+                            {
+                                svcs[sk].done = false;
+                            }
+                            sk += 1;
+                        }
+                        snoops[sidx].stage = SNOOP_STAGE_WAIT_ACK;
+                    }
+                }
+                if snoops[sidx].valid && snoops[sidx].stage == SNOOP_STAGE_WAIT_ACK {
+                    // Internal withdrawals purge staged publications
+                    // once, before either request is sent.
+                    if snoops[sidx].kind != SNOOP_KIND_EXT
+                        && !snoops[sidx].sent_i
+                        && !snoops[sidx].sent_d
+                    {
+                        let mut pk = 0;
+                        while pk < PUSH_DEPTH {
+                            if push_q[pk].valid && push_q[pk].line_addr == la {
+                                push_q[pk] = PUSH_ENTRY_EMPTY;
+                            }
+                            pk += 1;
+                        }
+                        let mut mk2 = 0;
+                        while mk2 < NUM_MSHRS {
+                            if mshrs[mk2].valid && mshrs[mk2].line_addr == la {
+                                mshrs[mk2].push_needed = false;
+                                mshrs[mk2].push_done = true;
+                            }
+                            mk2 += 1;
+                        }
+                        let mut sk = 0;
+                        while sk < 32 {
+                            if svcs[sk].valid
+                                && svcs[sk].done
+                                && pure::line_addr_of(svcs[sk].paddr) == la
+                            {
+                                svcs[sk].done = false;
+                            }
+                            sk += 1;
+                        }
+                    }
+                    if snoops[sidx].backinv_d
+                        && !snoops[sidx].sent_d
+                        && snoop_inv_budget > 0
+                        && self.snoop_inv_req.rdy()
+                    {
+                        self.snoop_inv_req.call(SnoopInvReq {
+                            line_addr: la,
+                            snoop_id: snoops[sidx].snoop_id,
+                        });
+                        snoops[sidx].sent_d = true;
+                        snoop_inv_budget = snoop_inv_budget.wrapping_sub(1);
+                    }
+                    if snoops[sidx].backinv_i
+                        && !snoops[sidx].sent_i
+                        && ic_inv_budget > 0
+                        && self.ic_inv_req.rdy()
+                    {
+                        self.ic_inv_req.call(IcInvReq {
+                            line_addr: la,
+                            snoop_id: snoops[sidx].snoop_id,
+                        });
+                        snoops[sidx].sent_i = true;
+                        ic_inv_budget = ic_inv_budget.wrapping_sub(1);
+                    }
+                    if snoops[sidx].ack_i && snoops[sidx].ack_d {
+                        // Presence clears only on acknowledgment.
+                        let index = pure::extract_index(la, NUM_SETS);
+                        let tg = pure::extract_tag(la, idx_bits);
+                        let mut res_way: Option<usize> = None;
+                        let mut w = 0;
+                        while w < ASSOC {
+                            if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                                res_way = Some(w);
+                                break;
+                            }
+                            w += 1;
+                        }
+                        if res_way.is_none() {
+                            if let Some(inst) = arr_install {
+                                if inst.index == index && inst.tag == tg {
+                                    res_way = Some(inst.way);
+                                }
+                            }
+                        }
+                        if let Some(wy) = res_way {
+                            if snoops[sidx].backinv_d && pres_d_clear_count < 4 {
+                                pres_d_clears[pres_d_clear_count] =
+                                    SetWay { index, way: wy };
+                                pres_d_clear_count = pres_d_clear_count.wrapping_add(1);
+                            }
+                            if snoops[sidx].backinv_i && pres_i_clear_count < 4 {
+                                pres_i_clears[pres_i_clear_count] =
+                                    SetWay { index, way: wy };
+                                pres_i_clear_count = pres_i_clear_count.wrapping_add(1);
+                            }
+                        }
+                        if snoops[sidx].kind == SNOOP_KIND_EXT {
+                            let (fresh, cover) = self.fresh_line(
+                                la,
+                                CACHE_LINE_ZERO,
+                                0,
+                                &mshrs,
+                                &wbs,
+                                arr_install,
+                                arr_merge,
+                                work_store,
+                            );
+                            snoops[sidx].line_data = fresh;
+                            snoops[sidx].data_valid =
+                                snoops[sidx].resp_data && cover == u64::MAX;
+                            if let Some(wy) = res_way {
+                                if snoops[sidx].final_invalid {
+                                    if valid_clear_count < 4 {
+                                        valid_clears[valid_clear_count] =
+                                            SetWay { index, way: wy };
+                                        valid_clear_count =
+                                            valid_clear_count.wrapping_add(1);
+                                    }
+                                    if dirty_clear_count < 4 {
+                                        dirty_clears[dirty_clear_count] =
+                                            SetWay { index, way: wy };
+                                        dirty_clear_count =
+                                            dirty_clear_count.wrapping_add(1);
+                                    }
+                                } else if snoops[sidx].dirty_transfer
+                                    && dirty_clear_count < 4
+                                {
+                                    dirty_clears[dirty_clear_count] =
+                                        SetWay { index, way: wy };
+                                    dirty_clear_count = dirty_clear_count.wrapping_add(1);
+                                }
+                            }
+                        } else {
+                            snoops[sidx].release_needed = snoops[sidx].departed_d;
+                        }
+                        if snoops[sidx].release_needed {
+                            snoops[sidx].stage = SNOOP_STAGE_WAIT_RELEASE;
+                        } else if snoops[sidx].kind == SNOOP_KIND_EXT {
+                            snoops[sidx].stage = SNOOP_STAGE_WAIT_RESP;
+                        } else {
+                            snoops[sidx] = SNOOP_SLOT_EMPTY;
+                        }
+                    }
+                }
+                if snoops[sidx].valid
+                    && snoops[sidx].stage == SNOOP_STAGE_WAIT_RELEASE
+                    && !snoops[sidx].release_sent
+                    && release_budget > 0
+                    && self.release_event.rdy()
+                {
+                    self.release_event.call(ReleaseEvent {
+                        line_addr: la,
+                        snoop_id: snoops[sidx].snoop_id,
+                    });
+                    snoops[sidx].release_sent = true;
+                    release_budget = release_budget.wrapping_sub(1);
+                }
+                if snoops[sidx].valid
+                    && snoops[sidx].stage == SNOOP_STAGE_WAIT_RESP
+                    && ext_resp_budget > 0
+                    && self.ext_snoop_resp.rdy()
+                {
+                    self.ext_snoop_resp.call(ExtSnoopResp {
+                        snoop_id: snoops[sidx].snoop_id,
+                        data_valid: snoops[sidx].data_valid,
+                        line_data: snoops[sidx].line_data,
+                        departed_d: snoops[sidx].departed_d,
+                        final_invalid: snoops[sidx].final_invalid,
+                        dirty_transfer: snoops[sidx].dirty_transfer,
+                    });
+                    snoops[sidx] = SNOOP_SLOT_EMPTY;
+                    ext_resp_budget = ext_resp_budget.wrapping_sub(1);
+                }
+            }
+            sidx += 1;
+        }
+
         self.next_step.set(PL2StepDelta {
             arr_install,
             arr_merge,
@@ -4871,6 +6430,15 @@ impl<
             valid_clears,
             pres_d_set_count,
             pres_d_sets,
+            pres_i_set_count,
+            pres_i_sets,
+            pres_d_clear_count,
+            pres_d_clears,
+            pres_i_clear_count,
+            pres_i_clears,
+            next_snoop: snoops,
+            next_snoop_id_alloc,
+            next_snoop_seq,
             pred_train_count,
             pred_trains,
             next_mshr: mshrs,
@@ -4898,6 +6466,8 @@ impl<
             pf_tag_sets,
             pf_tag_clear_count,
             pf_tag_clears,
+            next_spec_cap: spec_caps,
+            next_keeps: keeps,
         });
     }
 
@@ -4966,19 +6536,35 @@ impl<
                 }
                 psi += 1;
             }
+            let mut pdi = 0;
+            while pdi < d.pres_d_clear_count {
+                let sw = d.pres_d_clears[pdi];
+                self.state_pres_d[sw.index][sw.way] = false;
+                pdi += 1;
+            }
+            let mut pii = 0;
+            while pii < d.pres_i_clear_count {
+                let sw = d.pres_i_clears[pii];
+                self.state_pres_i[sw.index][sw.way] = false;
+                pii += 1;
+            }
             let mut pi = 0;
             while pi < d.pres_d_set_count {
                 let sw = d.pres_d_sets[pi];
                 self.state_pres_d[sw.index][sw.way] = true;
                 pi += 1;
             }
+            let mut pji = 0;
+            while pji < d.pres_i_set_count {
+                let sw = d.pres_i_sets[pji];
+                self.state_pres_i[sw.index][sw.way] = true;
+                pji += 1;
+            }
             let mut qi = 0;
             while qi < d.pred_train_count {
                 let sw = d.pred_trains[qi];
-                // Predictor row folds the line number; the set
-                // index is the low fold chunk, and training is
-                // keyed by set here because the legacy array has
-                // no cluster/bank split (see pl2_chi residue).
+                // Predictor row folds the line number by XOR
+                // (3.2); `sw.index` carries that row.
                 self.state_pred[sw.index] =
                     pure::pred_train_packed(self.state_pred[sw.index], sw.way);
                 qi += 1;
@@ -4998,6 +6584,9 @@ impl<
             if d.set_drain_err {
                 probe!(self.state_drain_err_sticky = true);
             }
+            self.state_snoop = d.next_snoop;
+            self.state_snoop_id_alloc = d.next_snoop_id_alloc;
+            self.state_snoop_seq = d.next_snoop_seq;
             self.state_held_loads = d.next_held_loads;
             self.state_held_store = d.next_held_store;
             self.state_held_ctrl = d.next_held_ctrl;
@@ -5010,6 +6599,8 @@ impl<
             self.state_write_seq = d.next_write_seq;
             self.state_async_wb = d.next_async_wb;
             self.state_async_merge = d.next_async_merge;
+            self.state_spec_cap = d.next_spec_cap;
+            self.state_keeps = d.next_keeps;
         }
         self.state_cycle = self.state_cycle.wrapping_add(1);
     }
@@ -5029,6 +6620,33 @@ pub struct PL2ServiceSinkCL {
     pub state_events: ProbeState<u64>,
     #[pending]
     q: PendingBatch<u8, 64>,
+    // Standalone snoop auto-acknowledgment: one held ack per
+    // channel, emitted the cycle after the request. Departed is
+    // reported false: a standalone PL2 has no L1 copy to depart.
+    #[pending]
+    pending_d_ack: Pending<SnoopInvAck>,
+    #[pending]
+    pending_i_ack: Pending<IcInvAck>,
+    #[pending]
+    pending_rel_ack: Pending<ReleaseAck>,
+    #[state(default = None)]
+    state_d_ack_hold: Option<SnoopInvAck>,
+    #[state(default = None)]
+    state_i_ack_hold: Option<IcInvAck>,
+    #[state(default = None)]
+    state_rel_ack_hold: Option<ReleaseAck>,
+    #[pending]
+    next_d_ack_pop: Pending<bool>,
+    #[pending]
+    next_i_ack_pop: Pending<bool>,
+    #[pending]
+    next_rel_ack_pop: Pending<bool>,
+    #[caller]
+    pub snoop_inv_ack_out: Caller<SnoopInvAck, ()>,
+    #[caller]
+    pub ic_inv_ack_out: Caller<IcInvAck, ()>,
+    #[caller]
+    pub release_ack_out: Caller<ReleaseAck, ()>,
 }
 
 impl PL2ServiceSinkCL {
@@ -5077,12 +6695,124 @@ impl PL2ServiceSinkCL {
     pub fn async_fault_in(&mut self, _m: AsyncFault) {
         self.q.push(8);
     }
+    #[callee(rdy = !self.pending_d_ack.valid() && self.state_d_ack_hold.is_none())]
+    pub fn snoop_inv_req_in(&mut self, m: SnoopInvReq) {
+        self.q.push(9);
+        self.pending_d_ack.set(SnoopInvAck {
+            snoop_id: m.snoop_id,
+            departed: false,
+        });
+    }
+    #[callee(rdy = !self.pending_i_ack.valid() && self.state_i_ack_hold.is_none())]
+    pub fn ic_inv_req_in(&mut self, m: IcInvReq) {
+        self.q.push(10);
+        self.pending_i_ack.set(IcInvAck {
+            snoop_id: m.snoop_id,
+        });
+    }
+    #[callee(rdy = !self.pending_rel_ack.valid() && self.state_rel_ack_hold.is_none())]
+    pub fn release_event_in(&mut self, m: ReleaseEvent) {
+        self.q.push(11);
+        self.pending_rel_ack.set(ReleaseAck {
+            snoop_id: m.snoop_id,
+        });
+    }
+    #[callee]
+    pub fn ext_snoop_resp_in(&mut self, _m: ExtSnoopResp) {
+        self.q.push(12);
+    }
+    /// Self-sink for the ack callers when the composition routes
+    /// the real acknowledgments (residual binding).
+    #[callee]
+    pub fn snoop_inv_ack_sink_in(&mut self, _m: SnoopInvAck) {}
+    #[callee]
+    pub fn ic_inv_ack_sink_in(&mut self, _m: IcInvAck) {}
+    #[callee]
+    pub fn release_ack_sink_in(&mut self, _m: ReleaseAck) {}
+    #[once]
+    pub fn up_once_acks(&mut self) {
+        if let Some(ack) = self.state_d_ack_hold {
+            if self.snoop_inv_ack_out.rdy() {
+                self.snoop_inv_ack_out.call(ack);
+                self.next_d_ack_pop.set(true);
+            }
+        }
+        if let Some(ack) = self.state_i_ack_hold {
+            if self.ic_inv_ack_out.rdy() {
+                self.ic_inv_ack_out.call(ack);
+                self.next_i_ack_pop.set(true);
+            }
+        }
+        if let Some(ack) = self.state_rel_ack_hold {
+            if self.release_ack_out.rdy() {
+                self.release_ack_out.call(ack);
+                self.next_rel_ack_pop.set(true);
+            }
+        }
+    }
+    #[callee]
+    pub fn return_hint_in(&mut self, _m: Pl2ReturnHint) {
+        self.q.push(13);
+    }
     #[commit]
     pub fn commit(&mut self) {
         for _ in self.q.drain() {
             probe!(self.state_events += 1);
         }
+        if let Some(pop) = self.next_d_ack_pop.try_consume() {
+            if pop {
+                self.state_d_ack_hold = None;
+            }
+        }
+        if let Some(pop) = self.next_i_ack_pop.try_consume() {
+            if pop {
+                self.state_i_ack_hold = None;
+            }
+        }
+        if let Some(pop) = self.next_rel_ack_pop.try_consume() {
+            if pop {
+                self.state_rel_ack_hold = None;
+            }
+        }
+        if self.state_d_ack_hold.is_none() {
+            if let Some(ack) = self.pending_d_ack.try_consume() {
+                self.state_d_ack_hold = Some(ack);
+            }
+        }
+        if self.state_i_ack_hold.is_none() {
+            if let Some(ack) = self.pending_i_ack.try_consume() {
+                self.state_i_ack_hold = Some(ack);
+            }
+        }
+        if self.state_rel_ack_hold.is_none() {
+            if let Some(ack) = self.pending_rel_ack.try_consume() {
+                self.state_rel_ack_hold = Some(ack);
+            }
+        }
     }
+}
+
+/// Boundary sink for the service sink ack callers when the
+/// composition routes the real acknowledgments (residual
+/// binding): a separate component, since a caller bound to its
+/// own component is a combinational self-loop.
+#[cl_component]
+pub struct PL2AckSinkCL {}
+
+impl PL2AckSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl PL2AckSinkCL {
+    #[callee]
+    pub fn snoop_inv_ack_in(&mut self, _m: SnoopInvAck) {}
+    #[callee]
+    pub fn ic_inv_ack_in(&mut self, _m: IcInvAck) {}
+    #[callee]
+    pub fn release_ack_in(&mut self, _m: ReleaseAck) {}
 }
 
 /// Bind every PL2 service output to a boundary sink (see
@@ -5170,6 +6900,81 @@ pub fn bind_pl2_service_sink<
         sink,
         PL2ServiceSinkCL::undrained_probe_in_ref(),
     );
+    ratchet::bind(
+        &mut d.snoop_inv_req,
+        sink,
+        PL2ServiceSinkCL::snoop_inv_req_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.ic_inv_req,
+        sink,
+        PL2ServiceSinkCL::ic_inv_req_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.release_event,
+        sink,
+        PL2ServiceSinkCL::release_event_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.ext_snoop_resp,
+        sink,
+        PL2ServiceSinkCL::ext_snoop_resp_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.pl2_return_hint,
+        sink,
+        PL2ServiceSinkCL::return_hint_in_ref(),
+    );
+    drop(d);
+    let mut sk = sink.borrow_mut();
+    ratchet::bind(
+        &mut sk.snoop_inv_ack_out,
+        dut,
+        PL2CacheCL::<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >::snoop_inv_ack_ref(),
+    );
+    ratchet::bind(
+        &mut sk.ic_inv_ack_out,
+        dut,
+        PL2CacheCL::<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >::ic_inv_ack_ref(),
+    );
+    ratchet::bind(
+        &mut sk.release_ack_out,
+        dut,
+        PL2CacheCL::<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >::release_ack_ref(),
+    );
 }
 
 /// Bind only the residual PL2 service output whose consumer is
@@ -5205,11 +7010,39 @@ pub fn bind_pl2_service_sink_residual<
         >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
+    ack_sink: &ratchet::CompHandle<PL2AckSinkCL>,
 ) {
     let mut d = dut.borrow_mut();
     ratchet::bind(
         &mut d.order_done,
         sink,
         PL2ServiceSinkCL::order_done_in_ref(),
+    );
+    // Return hints stay sunk until the LSQ early-wakeup port is
+    // wired; a hint never completes a load (spec 4.2), so
+    // sinking it is functionally exact.
+    ratchet::bind(
+        &mut d.pl2_return_hint,
+        sink,
+        PL2ServiceSinkCL::return_hint_in_ref(),
+    );
+    drop(d);
+    // The composition routes real snoop acknowledgments; the
+    // sink ack callers self-sink so every caller is bound.
+    let mut sk = sink.borrow_mut();
+    ratchet::bind(
+        &mut sk.snoop_inv_ack_out,
+        ack_sink,
+        PL2AckSinkCL::snoop_inv_ack_in_ref(),
+    );
+    ratchet::bind(
+        &mut sk.ic_inv_ack_out,
+        ack_sink,
+        PL2AckSinkCL::ic_inv_ack_in_ref(),
+    );
+    ratchet::bind(
+        &mut sk.release_ack_out,
+        ack_sink,
+        PL2AckSinkCL::release_ack_in_ref(),
     );
 }
