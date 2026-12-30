@@ -887,3 +887,543 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         self.state_ckpt_free_mask = fm;
     }
 }
+
+// ---- Phase 1P: ADR-0012 Prefix-Snapshot Recovery Map & Independent Walks ----
+// Rename §§2–3.1, ADR-0012:
+// - Captures exact prefix snapshot through the selected lane (including link dest,
+//   excluding younger writes even to the same arch register).
+// - Supports 1-cycle pending save (invisible to recovery until published and owner live).
+// - Restores nearest valid same-thread snapshot at or before recovery boundary,
+//   excluding owners that retire on the same edge or lie before committed boundary;
+//   falls back to committed map after retirement when no snapshot qualifies.
+// - Independent forward mapping replay walk and backward physical reclamation walk,
+//   with second-redirect cancellation without double-free.
+
+pub const RECMAP_ARCH_REGS: usize = 32;
+pub const RECMAP_SLOTS_DEFAULT: usize = 8; // 1 boot + 7 usable in integrated config
+pub const RECMAP_ROB_DEFAULT: usize = 32;
+
+/// One destination update inside an accepted Rename group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PrefixDestWrite {
+    pub valid: bool,
+    pub lane: u8,
+    pub arch_reg: u8,
+    pub new_phys: u16,
+    pub old_phys: u16,
+    pub rob_tag: u16,
+}
+
+pub const PREFIX_DEST_WRITE_EMPTY: PrefixDestWrite = PrefixDestWrite {
+    valid: false,
+    lane: 0,
+    arch_reg: 0,
+    new_phys: 0,
+    old_phys: 0,
+    rob_tag: crate::cl::types::ROB_TAG_NONE,
+};
+
+/// Accepted Rename group applied to `spec_map`, with optional prefix snapshot at `save_lane`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PrefixRenameCommitReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub count: usize,
+    pub writes: [PrefixDestWrite; MAX_WIDTH],
+    pub save_valid: bool,
+    pub save_slot: usize,
+    pub save_lane: u8,
+    pub save_owner_tag: u16,
+}
+
+impl Default for PrefixRenameCommitReq {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            tid: 0,
+            count: 0,
+            writes: [PREFIX_DEST_WRITE_EMPTY; MAX_WIDTH],
+            save_valid: false,
+            save_slot: 0,
+            save_lane: 0,
+            save_owner_tag: crate::cl::types::ROB_TAG_NONE,
+        }
+    }
+}
+
+/// Commit retirement update (updates `arch_map` BEFORE restore selection; retires owner snapshots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PrefixRetireReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub count: usize,
+    pub writes: [PrefixDestWrite; MAX_WIDTH],
+    /// New committed ROB head tag after this retirement (inclusive oldest uncommitted).
+    pub new_commit_head_tag: u16,
+}
+
+impl Default for PrefixRetireReq {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            tid: 0,
+            count: 0,
+            writes: [PREFIX_DEST_WRITE_EMPTY; MAX_WIDTH],
+            new_commit_head_tag: 0,
+        }
+    }
+}
+
+/// Redirect request selecting a recovery base and launching independent forward/backward walks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RecoveryRedirectReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub is_fault: bool,
+    /// Last surviving micro-op ROB tag (inclusive for branch redirect).
+    pub boundary_tag: u16,
+    /// Current ROB tail tag (exclusive) for backward reclamation start.
+    pub tail_tag: u16,
+    /// Number of surviving uncommitted entries after the selected base (0 => empty replay).
+    pub fwd_total_steps: u16,
+    /// Number of discarded entries to reclaim backward.
+    pub bwd_total_steps: u16,
+}
+
+/// Independent walk progress step inputs (allow independent stalls on resource conflict).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RecoveryWalkStepReq {
+    pub tid: usize,
+    pub fwd_advance: u16,
+    pub bwd_advance: u16,
+    /// Optional mapping updates applied during this forward replay step.
+    pub replay_count: usize,
+    pub replay_writes: [PrefixDestWrite; MAX_WIDTH],
+}
+
+/// Snapshot slot metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct RecoverySnapshotMeta {
+    pub valid: bool,
+    pub boot: bool,
+    pub tid: usize,
+    pub owner_tag: u16,
+}
+
+pub const RECOVERY_SNAPSHOT_META_EMPTY: RecoverySnapshotMeta = RecoverySnapshotMeta {
+    valid: false,
+    boot: false,
+    tid: 0,
+    owner_tag: crate::cl::types::ROB_TAG_NONE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct PendingPrefixSave {
+    valid: bool,
+    tid: usize,
+    slot: usize,
+    owner_tag: u16,
+    map: [u16; RECMAP_ARCH_REGS],
+}
+
+const PENDING_PREFIX_SAVE_EMPTY: PendingPrefixSave = PendingPrefixSave {
+    valid: false,
+    tid: 0,
+    slot: 0,
+    owner_tag: crate::cl::types::ROB_TAG_NONE,
+    map: [0; RECMAP_ARCH_REGS],
+};
+
+#[cl_component]
+pub struct RecoveryMapCL<
+    const NUM_SLOTS: usize = RECMAP_SLOTS_DEFAULT,
+    const ROB_M: usize = RECMAP_ROB_DEFAULT,
+    const NT: usize = MAX_THREADS,
+> {
+    #[state(default = [[0; RECMAP_ARCH_REGS]; NT])]
+    pub spec_map: [[u16; RECMAP_ARCH_REGS]; NT],
+    #[state(default = [[0; RECMAP_ARCH_REGS]; NT])]
+    pub arch_map: [[u16; RECMAP_ARCH_REGS]; NT],
+    #[state(default = [[0; RECMAP_ARCH_REGS]; NUM_SLOTS])]
+    pub ckpt_maps: [[u16; RECMAP_ARCH_REGS]; NUM_SLOTS],
+    #[state(default = [RECOVERY_SNAPSHOT_META_EMPTY; NUM_SLOTS])]
+    pub ckpt_meta: [RecoverySnapshotMeta; NUM_SLOTS],
+    #[state(default = [0; NT])]
+    pub commit_head_tag: [u16; NT],
+    /// 1-cycle pending save (invisible to recovery until published and owner verified live).
+    #[state(default = PENDING_PREFIX_SAVE_EMPTY)]
+    pending_save_stage: PendingPrefixSave,
+
+    /// Independent forward replay & backward reclamation walk state per thread.
+    #[state(default = [false; NT])]
+    pub recovering: [bool; NT],
+    #[state(default = [0; NT])]
+    pub fwd_remaining: [u16; NT],
+    #[state(default = [0; NT])]
+    pub bwd_remaining: [u16; NT],
+    #[state(default = [false; NT])]
+    pub last_restore_used_committed: [bool; NT],
+    #[state(default = [None; NT])]
+    pub last_restore_slot: [Option<usize>; NT],
+    #[state(default = [0; NT])]
+    pub total_bwd_reclaimed: [u64; NT],
+    #[state(default = true)]
+    boot: bool,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_saves_published: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_stale_saves_dropped: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_redirects: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_committed_fallbacks: ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_rename: Pending<PrefixRenameCommitReq>,
+    #[pending(vis = bypass)]
+    pending_retire: Pending<PrefixRetireReq>,
+    #[pending(vis = bypass)]
+    pending_redirect: Pending<RecoveryRedirectReq>,
+    #[pending(vis = bypass)]
+    pending_walk: Pending<RecoveryWalkStepReq>,
+}
+
+impl<const NUM_SLOTS: usize, const ROB_M: usize, const NT: usize>
+    RecoveryMapCL<NUM_SLOTS, ROB_M, NT>
+{
+    pub fn construct() -> Self {
+        assert!(NUM_SLOTS >= 2, "RecoveryMapCL needs boot + >= 1 snapshot slot");
+        assert!(ROB_M >= 1 && NT >= 1 && NT.is_power_of_two());
+        let mut s = Self::cl_new();
+        let mut t = 0usize;
+        while t < NT {
+            let mut a = 0usize;
+            while a < RECMAP_ARCH_REGS {
+                s.spec_map[t][a] = a as u16;
+                s.arch_map[t][a] = a as u16;
+                a = a.wrapping_add(1);
+            }
+            t = t.wrapping_add(1);
+        }
+        s.ckpt_meta[0] = RecoverySnapshotMeta {
+            valid: true,
+            boot: true,
+            tid: 0,
+            owner_tag: crate::cl::types::ROB_TAG_NONE,
+        };
+        let mut a = 0usize;
+        while a < RECMAP_ARCH_REGS {
+            s.ckpt_maps[0][a] = a as u16;
+            a = a.wrapping_add(1);
+        }
+        s.boot = false;
+        s
+    }
+}
+
+#[cl_impl]
+impl<const NUM_SLOTS: usize, const ROB_M: usize, const NT: usize>
+    RecoveryMapCL<NUM_SLOTS, ROB_M, NT>
+{
+    /// Count of free usable snapshot slots (excluding boot slot 0 and any staged pending save).
+    #[callee]
+    pub fn usable_free_slots(&self) -> usize {
+        let mut free = 0usize;
+        let mut s = 1usize;
+        while s < NUM_SLOTS {
+            let staged_here = self.pending_save_stage.valid && self.pending_save_stage.slot == s;
+            if !self.ckpt_meta[s].valid && !staged_here {
+                free = free.wrapping_add(1);
+            }
+            s = s.wrapping_add(1);
+        }
+        free
+    }
+
+    #[callee]
+    pub fn can_resume_rename(&self, tid: usize) -> bool {
+        let t = tid % NT;
+        !self.recovering[t] && self.fwd_remaining[t] == 0 && self.bwd_remaining[t] == 0
+    }
+
+    #[callee(vis = bypass)]
+    pub fn apply_rename_group(&mut self, req: PrefixRenameCommitReq) {
+        if req.valid {
+            self.pending_rename.set(req);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn apply_retire(&mut self, req: PrefixRetireReq) {
+        if req.valid {
+            self.pending_retire.set(req);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn trigger_redirect(&mut self, req: RecoveryRedirectReq) {
+        if req.valid {
+            self.pending_redirect.set(req);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn step_walks(&mut self, req: RecoveryWalkStepReq) {
+        self.pending_walk.set(req);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        // 1. Retirement updates committed map BEFORE restore selection & frees retired snapshot owners.
+        let mut retired_tags = [crate::cl::types::ROB_TAG_NONE; MAX_WIDTH];
+        let mut retired_cnt = 0usize;
+        let mut retired_tid: Option<usize> = None;
+        if let Some(ret) = self.pending_retire.try_consume() {
+            let t = ret.tid % NT;
+            retired_tid = Some(t);
+            let n = if ret.count < MAX_WIDTH { ret.count } else { MAX_WIDTH };
+            let mut i = 0usize;
+            while i < n {
+                let w = ret.writes[i];
+                if w.valid {
+                    let ar = (w.arch_reg as usize) % RECMAP_ARCH_REGS;
+                    if ar != 0 {
+                        self.arch_map[t][ar] = w.new_phys;
+                    }
+                    retired_tags[retired_cnt] = w.rob_tag;
+                    retired_cnt = retired_cnt.wrapping_add(1);
+                }
+                i = i.wrapping_add(1);
+            }
+            self.commit_head_tag[t] = ret.new_commit_head_tag;
+
+            // Release any snapshot whose owner retired on this edge or lies before new commit head.
+            let mut s = 1usize;
+            while s < NUM_SLOTS {
+                if self.ckpt_meta[s].valid && self.ckpt_meta[s].tid == t {
+                    let otag = self.ckpt_meta[s].owner_tag;
+                    let mut owner_retired = false;
+                    let mut ri = 0usize;
+                    while ri < retired_cnt {
+                        if retired_tags[ri] == otag {
+                            owner_retired = true;
+                            break;
+                        }
+                        ri = ri.wrapping_add(1);
+                    }
+                    let o_gen = crate::cl::types::pure::rob_tag_unpack_gen(otag);
+                    let o_idx = crate::cl::types::pure::rob_tag_unpack_idx(otag);
+                    let h_gen = crate::cl::types::pure::rob_tag_unpack_gen(ret.new_commit_head_tag);
+                    let h_idx = crate::cl::types::pure::rob_tag_unpack_idx(ret.new_commit_head_tag);
+                    if owner_retired
+                        || crate::cl::types::pure::rob_tag_older(o_gen, o_idx, h_gen, h_idx, ROB_M)
+                    {
+                        self.ckpt_meta[s] = RECOVERY_SNAPSHOT_META_EMPTY;
+                    }
+                }
+                s = s.wrapping_add(1);
+            }
+        }
+
+        // 2. Publish staged pending save ONLY if no redirect kills it and owner didn't retire.
+        let redir_opt = self.pending_redirect.try_consume();
+        if self.pending_save_stage.valid {
+            let ps = self.pending_save_stage;
+            self.pending_save_stage = PENDING_PREFIX_SAVE_EMPTY;
+            let mut stale = false;
+            if retired_tid == Some(ps.tid) {
+                let mut ri = 0usize;
+                while ri < retired_cnt {
+                    if retired_tags[ri] == ps.owner_tag {
+                        stale = true;
+                        break;
+                    }
+                    ri = ri.wrapping_add(1);
+                }
+                let o_gen = crate::cl::types::pure::rob_tag_unpack_gen(ps.owner_tag);
+                let o_idx = crate::cl::types::pure::rob_tag_unpack_idx(ps.owner_tag);
+                let h_gen = crate::cl::types::pure::rob_tag_unpack_gen(self.commit_head_tag[ps.tid]);
+                let h_idx = crate::cl::types::pure::rob_tag_unpack_idx(self.commit_head_tag[ps.tid]);
+                if crate::cl::types::pure::rob_tag_older(o_gen, o_idx, h_gen, h_idx, ROB_M) {
+                    stale = true;
+                }
+            }
+            if let Some(rd) = redir_opt {
+                if (rd.tid % NT) == ps.tid {
+                    if rd.is_fault {
+                        stale = true;
+                    } else {
+                        let o_gen = crate::cl::types::pure::rob_tag_unpack_gen(ps.owner_tag);
+                        let o_idx = crate::cl::types::pure::rob_tag_unpack_idx(ps.owner_tag);
+                        let b_gen = crate::cl::types::pure::rob_tag_unpack_gen(rd.boundary_tag);
+                        let b_idx = crate::cl::types::pure::rob_tag_unpack_idx(rd.boundary_tag);
+                        if !crate::cl::types::pure::rob_tag_older_or_eq(
+                            o_gen, o_idx, b_gen, b_idx, ROB_M,
+                        ) {
+                            stale = true;
+                        }
+                    }
+                }
+            }
+            if stale {
+                probe!(self.perf_stale_saves_dropped += 1);
+            } else if ps.slot >= 1 && ps.slot < NUM_SLOTS {
+                self.ckpt_maps[ps.slot] = ps.map;
+                self.ckpt_meta[ps.slot] = RecoverySnapshotMeta {
+                    valid: true,
+                    boot: false,
+                    tid: ps.tid,
+                    owner_tag: ps.owner_tag,
+                };
+                probe!(self.perf_saves_published += 1);
+            }
+        }
+
+        // 3. Redirect wins before younger acceptance & walk steps (Rename §3).
+        let mut redir_tid: Option<usize> = None;
+        if let Some(rd) = redir_opt {
+            let t = rd.tid % NT;
+            redir_tid = Some(t);
+            probe!(self.perf_redirects += 1);
+
+            let b_gen = crate::cl::types::pure::rob_tag_unpack_gen(rd.boundary_tag);
+            let b_idx = crate::cl::types::pure::rob_tag_unpack_idx(rd.boundary_tag);
+            let h_gen = crate::cl::types::pure::rob_tag_unpack_gen(self.commit_head_tag[t]);
+            let h_idx = crate::cl::types::pure::rob_tag_unpack_idx(self.commit_head_tag[t]);
+
+            let mut best_slot: Option<usize> = None;
+            let mut best_gen = 0u8;
+            let mut best_idx = 0usize;
+
+            if !rd.is_fault {
+                let mut s = 1usize;
+                while s < NUM_SLOTS {
+                    let meta = self.ckpt_meta[s];
+                    if meta.valid && meta.tid == t {
+                        let o_gen = crate::cl::types::pure::rob_tag_unpack_gen(meta.owner_tag);
+                        let o_idx = crate::cl::types::pure::rob_tag_unpack_idx(meta.owner_tag);
+                        let ge_head = crate::cl::types::pure::rob_tag_older_or_eq(
+                            h_gen, h_idx, o_gen, o_idx, ROB_M,
+                        );
+                        let le_bound = crate::cl::types::pure::rob_tag_older_or_eq(
+                            o_gen, o_idx, b_gen, b_idx, ROB_M,
+                        );
+                        if ge_head && le_bound {
+                            let is_younger = match best_slot {
+                                None => true,
+                                Some(_) => crate::cl::types::pure::rob_tag_older(
+                                    best_gen, best_idx, o_gen, o_idx, ROB_M,
+                                ),
+                            };
+                            if is_younger {
+                                best_slot = Some(s);
+                                best_gen = o_gen;
+                                best_idx = o_idx;
+                            }
+                        } else if !le_bound {
+                            // Discard snapshots strictly younger than the recovery boundary.
+                            self.ckpt_meta[s] = RECOVERY_SNAPSHOT_META_EMPTY;
+                        }
+                    }
+                    s = s.wrapping_add(1);
+                }
+            } else {
+                // Fault recovery discards all speculative snapshots for this thread.
+                let mut s = 1usize;
+                while s < NUM_SLOTS {
+                    if self.ckpt_meta[s].valid && self.ckpt_meta[s].tid == t {
+                        self.ckpt_meta[s] = RECOVERY_SNAPSHOT_META_EMPTY;
+                    }
+                    s = s.wrapping_add(1);
+                }
+            }
+
+            if let Some(sel) = best_slot {
+                self.spec_map[t] = self.ckpt_maps[sel];
+                self.last_restore_used_committed[t] = false;
+                self.last_restore_slot[t] = Some(sel);
+            } else {
+                self.spec_map[t] = self.arch_map[t];
+                self.last_restore_used_committed[t] = true;
+                self.last_restore_slot[t] = None;
+                probe!(self.perf_committed_fallbacks += 1);
+            }
+
+            // Launch/supersede independent forward & backward walks without double-freeing.
+            self.fwd_remaining[t] = rd.fwd_total_steps;
+            self.bwd_remaining[t] = rd.bwd_total_steps;
+            self.recovering[t] = rd.fwd_total_steps > 0 || rd.bwd_total_steps > 0;
+        }
+
+        // 4. Advance independent forward replay & backward reclamation walks.
+        if let Some(ws) = self.pending_walk.try_consume() {
+            let t = ws.tid % NT;
+            if redir_tid != Some(t) && self.recovering[t] {
+                let f_step = if ws.fwd_advance < self.fwd_remaining[t] {
+                    ws.fwd_advance
+                } else {
+                    self.fwd_remaining[t]
+                };
+                self.fwd_remaining[t] = self.fwd_remaining[t].wrapping_sub(f_step);
+                let rn = if ws.replay_count < MAX_WIDTH { ws.replay_count } else { MAX_WIDTH };
+                let mut ri = 0usize;
+                while ri < rn {
+                    let w = ws.replay_writes[ri];
+                    if w.valid {
+                        let ar = (w.arch_reg as usize) % RECMAP_ARCH_REGS;
+                        if ar != 0 {
+                            self.spec_map[t][ar] = w.new_phys;
+                        }
+                    }
+                    ri = ri.wrapping_add(1);
+                }
+
+                let b_step = if ws.bwd_advance < self.bwd_remaining[t] {
+                    ws.bwd_advance
+                } else {
+                    self.bwd_remaining[t]
+                };
+                self.bwd_remaining[t] = self.bwd_remaining[t].wrapping_sub(b_step);
+                self.total_bwd_reclaimed[t] =
+                    self.total_bwd_reclaimed[t].wrapping_add(b_step as u64);
+
+                if self.fwd_remaining[t] == 0 && self.bwd_remaining[t] == 0 {
+                    self.recovering[t] = false;
+                }
+            }
+        }
+
+        // 5. Apply Rename group updates + capture EXACT prefix snapshot through `save_lane`.
+        if let Some(rn) = self.pending_rename.try_consume() {
+            let t = rn.tid % NT;
+            if redir_tid != Some(t) && !self.recovering[t] {
+                let n = if rn.count < MAX_WIDTH { rn.count } else { MAX_WIDTH };
+                let mut prefix_map = self.spec_map[t];
+                let mut i = 0usize;
+                while i < n {
+                    let w = rn.writes[i];
+                    if w.valid {
+                        let ar = (w.arch_reg as usize) % RECMAP_ARCH_REGS;
+                        if ar != 0 {
+                            self.spec_map[t][ar] = w.new_phys;
+                            if rn.save_valid && w.lane <= rn.save_lane {
+                                prefix_map[ar] = w.new_phys;
+                            }
+                        }
+                    }
+                    i = i.wrapping_add(1);
+                }
+                if rn.save_valid && rn.save_slot >= 1 && rn.save_slot < NUM_SLOTS {
+                    self.pending_save_stage = PendingPrefixSave {
+                        valid: true,
+                        tid: t,
+                        slot: rn.save_slot,
+                        owner_tag: rn.save_owner_tag,
+                        map: prefix_map,
+                    };
+                }
+            }
+        }
+    }
+}
