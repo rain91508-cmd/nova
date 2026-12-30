@@ -3,7 +3,7 @@ kind: plan
 date: 2026-12-30
 topic: lsqv2-scalar-cutover
 branch: feat/lsqv2-scalar-cutover
-status: proposed
+status: completed
 parent-record: docs/records/landing_2026-12-30-lsqv2-scalar-cutover-s5-s8.md
 blocks:
   - LSQv2_LSQParentCL
@@ -81,3 +81,14 @@ All changes must preserve Ratchet hardware-friendliness rules: fixed-size arrays
   1. Note: `PsqDrainPaReq::barrier` is already plumbed into `StoreToDCacheReq::barrier` at `core_adapter.rs:1395`; add an explicit regression check confirming `barrier` propagation on `FENCE`/ordered drains.
   2. Switch `LsqV2Core` from `MINIMAL_*` (`24/32/16/24/24/12/8`) to `PARITY_*` (`120/128/64/120/96/56/16`) after validating compile/memory budget and `lsqv2_parity_and_parity_2t_elaborate_and_tick_cleanly`.
 - **Verification:** All unit/integration suites + full `bare_metal` and `cachehier` `--cosim` sweeps + `docs/queue.md` / `docs/records/INDEX.md` closure update.
+
+## Closure Summary (2026-12-30)
+
+All 7 conformance gaps are closed and verified on `feat/lsqv2-scalar-cutover` (merged with `origin/main` `930febe`):
+
+- **Gaps 1, 3, 4, 6:** Landed via `origin/main` (`930febe` — NSQ/PSQ replay promotion, `v2_afault_q` → `async_fault_record`, B63 direct DTLB lanes + paired L1D load, and `WAKE_EARLY`/`WAKE_NACK` → `fu_early_complete`/`fu_nack`).
+- **Gap 2:** Wired `StoreSetV2CL::check_inst` into `InsVecMeta` → `PendingLqRecord` → `ScalarExecLoadReq` → `LoadUnitCL`/`LRQ` `C_MA` (`lsqv2_gap2_storeset_prediction_cma_hold_and_mdp_wake`).
+- **Gap 5:** Retired dead `LsqV2InternalSinkCL` and `LsqV2Core::sink` (`src/cl/lsq_v2/core_adapter.rs`).
+- **Gap 7:** Upgraded `LsqV2Core` (`CORE_LQ_SZ`/`CORE_SQ_SZ`/`CORE_TRACK_CAP`) and `O3Cpu` paired-load bindings from `MINIMAL_*` to `PARITY_*` (`120/128/64/16/120/96/56/16`).
+- **Lossless STA/Load intake backpressure:** Expanded `StoreUnitCL::scalar_sta_q` to 16 and added `scalar_sta_free` / `scalar_ld_free` backpressure to `LsqV2CoreBridgeCL` (`v2_su_sta_free`, `v2_lu_ld_free`), resolving the `cachehier` Sv39 PTW store-burst deadlock at commit #1079.
+- **Verification:** 10 unit/integration/TB suites (`59/59` PASS), `bare_metal --cosim` (`9/9` Green, 0 mismatches), and `cachehier --cosim` (`10/10` Green, 0 mismatches, including `rv64ui-v-sd` and `rv64ui-v-ld`).

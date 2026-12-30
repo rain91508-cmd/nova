@@ -14,8 +14,8 @@
 //! adapter between Nova's frozen core ports and `LsqV2ParentCL`.
 
 use crate::cl::lsq_v2::config::{
-    LOAD_INSERT_PORTS, LOAD_PORTS, MINIMAL_LRQ_SIZE, MINIMAL_MERGE_BUFFER_SIZE, MINIMAL_ORB_SIZE,
-    MINIMAL_PSQ_SIZE, MINIMAL_RAR_SIZE, MINIMAL_RAW_SIZE, MINIMAL_VLQ_SIZE, MINIMAL_VSQ_SIZE,
+    LOAD_INSERT_PORTS, LOAD_PORTS, PARITY_LRQ_SIZE, PARITY_MERGE_BUFFER_SIZE, PARITY_ORB_SIZE,
+    PARITY_PSQ_SIZE, PARITY_RAR_SIZE, PARITY_RAW_SIZE, PARITY_VLQ_SIZE, PARITY_VSQ_SIZE,
     STORE_INSERT_PORTS,
 };
 use crate::cl::lsq_v2::load_unit::{
@@ -56,9 +56,9 @@ use ratchet::{
     bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Pending, PendingBatch, ProbeVal, Sim,
 };
 
-pub const CORE_LQ_SZ: usize = MINIMAL_VLQ_SIZE; // 24
-pub const CORE_SQ_SZ: usize = MINIMAL_VSQ_SIZE; // 32
-pub const CORE_TRACK_CAP: usize = CORE_LQ_SZ + CORE_SQ_SZ; // 56
+pub const CORE_LQ_SZ: usize = PARITY_VLQ_SIZE; // 120
+pub const CORE_SQ_SZ: usize = PARITY_VSQ_SIZE; // 128
+pub const CORE_TRACK_CAP: usize = CORE_LQ_SZ + CORE_SQ_SZ; // 248
 const V2_TAG_BIT: usize = 1usize << 15;
 const V2_DC_IDX_BIT: usize = 1usize << 15;
 
@@ -347,7 +347,7 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     v2_vec_st_exec_valid: false,
     v2_vec_st_exec_slot: 0,
     v2_squash_sent: [false; 4],
-    v2_mb_free: 8,
+    v2_mb_free: PARITY_MERGE_BUFFER_SIZE,
     v2_psq_free: 16,
     v2_lq_free: [CORE_LQ_SZ; 4],
     v2_sq_free: [CORE_SQ_SZ; 4],
@@ -806,6 +806,10 @@ pub struct LsqV2CoreBridgeCL<
     #[caller]
     pub v2_su_vec_busy: Caller<(), bool>,
     #[caller]
+    pub v2_lu_ld_free: Caller<(), usize>,
+    #[caller]
+    pub v2_su_sta_free: Caller<(), usize>,
+    #[caller]
     pub v2_vsq_entry_read: Caller<VsqEntryRef, VsqEntry>,
 
     pub lq_pt: usize,
@@ -823,7 +827,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         assert!(LQ_SZ >= 2 && SQ_SZ >= 2 && NT >= 1);
         let lq_pt = LQ_SZ / NT;
         let sq_pt = SQ_SZ / NT;
-        let vsq_id_w = (crate::cl::lsq_v2::config::ceil_log2(MINIMAL_VSQ_SIZE) + 2) as u32;
+        let vsq_id_w = (crate::cl::lsq_v2::config::ceil_log2(PARITY_VSQ_SIZE) + 2) as u32;
         let max_pt = if lq_pt > sq_pt { lq_pt } else { sq_pt };
         let req_tag_idx_w = crate::cl::lsq_v2::config::ceil_log2(max_pt);
         Self::cl_new(lq_pt, sq_pt, vsq_id_w, req_tag_idx_w)
@@ -1245,9 +1249,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             si = si.wrapping_add(1);
         }
 
-        // 4b. Scalar STA -> v2_exec_store_addr (up to 2/cycle).
+        // 4b. Scalar STA -> v2_exec_store_addr (up to 2/cycle, backpressured by StoreUnitCL::scalar_sta_q).
+        let sta_budget = self.v2_su_sta_free.call(()).saturating_sub(4).min(2);
         let mut si = 0usize;
-        while si < SQ_SZ && delta.v2_sc_sta_exec_cnt < 2 {
+        while si < SQ_SZ && delta.v2_sc_sta_exec_cnt < sta_budget {
             let s = self.sq[si];
             if s.valid
                 && !s.is_vec
@@ -1266,9 +1271,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             si = si.wrapping_add(1);
         }
 
-        // 4c. Scalar Load -> v2_exec_load (up to LOAD_PORTS = 2/cycle).
+        // 4c. Scalar Load -> v2_exec_load (up to LOAD_PORTS = 2/cycle, backpressured by LoadUnitCL::scalar_ld_q).
+        let ld_budget = self.v2_lu_ld_free.call(()).saturating_sub(LOAD_PORTS * 2).min(LOAD_PORTS);
         let mut li = 0usize;
-        while li < LQ_SZ && delta.v2_sc_ld_exec_cnt < LOAD_PORTS {
+        while li < LQ_SZ && delta.v2_sc_ld_exec_cnt < ld_budget {
             let e = self.lq[li];
             if e.valid
                 && !e.is_vec
@@ -2769,47 +2775,18 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
     }
 }
 
-/// Internal boundary sink for deferred external callers.
-#[cl_component]
-pub struct LsqV2InternalSinkCL {}
-
-impl LsqV2InternalSinkCL {
-    pub fn construct() -> Self {
-        Self::cl_new()
-    }
-}
-
-#[cl_impl]
-impl LsqV2InternalSinkCL {
-    #[callee]
-    pub fn recv_scalar(&mut self, _r: ParentScalarRespOut) {}
-    #[callee]
-    pub fn recv_vec(&mut self, _r: MbCreateVecLoadOut) {}
-    #[callee]
-    pub fn recv_vrf(&mut self, _r: MbVrfWriteBatch) {}
-    #[callee]
-    pub fn recv_viol(&mut self, _r: ParentViolationSignal) {}
-    #[callee]
-    pub fn recv_load_pa(&mut self, _r: LoadPaReq) {}
-    #[callee]
-    pub fn recv_store_pa(&mut self, _r: PsqDrainPaReq) {}
-    #[callee]
-    pub fn recv_afault(&mut self, _r: PsqAsyncFaultOut) {}
-}
-
-/// Composed LSQv2 core handle: `LsqV2Minimal` subsystem + `LsqV2CoreBridgeCL`.
+/// Composed LSQv2 core handle: `LsqV2Parity` subsystem + `LsqV2CoreBridgeCL`.
 pub struct LsqV2Core<const NT: usize = 1> {
     pub bridge: CompHandle<LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, NT>>,
-    pub sink: CompHandle<LsqV2InternalSinkCL>,
     pub sub: LsqV2Subsystem<
-        MINIMAL_VLQ_SIZE,
-        MINIMAL_VSQ_SIZE,
-        MINIMAL_PSQ_SIZE,
-        MINIMAL_ORB_SIZE,
-        MINIMAL_LRQ_SIZE,
-        MINIMAL_RAR_SIZE,
-        MINIMAL_RAW_SIZE,
-        MINIMAL_MERGE_BUFFER_SIZE,
+        PARITY_VLQ_SIZE,
+        PARITY_VSQ_SIZE,
+        PARITY_PSQ_SIZE,
+        PARITY_ORB_SIZE,
+        PARITY_LRQ_SIZE,
+        PARITY_RAR_SIZE,
+        PARITY_RAW_SIZE,
+        PARITY_MERGE_BUFFER_SIZE,
         CORE_TRACK_CAP,
         NT,
     >,
@@ -2818,14 +2795,14 @@ pub struct LsqV2Core<const NT: usize = 1> {
 impl<const NT: usize> LsqV2Core<NT> {
     pub fn build(sim: &mut Sim, prefix: &str) -> Self {
         let sub = LsqV2Subsystem::<
-            MINIMAL_VLQ_SIZE,
-            MINIMAL_VSQ_SIZE,
-            MINIMAL_PSQ_SIZE,
-            MINIMAL_ORB_SIZE,
-            MINIMAL_LRQ_SIZE,
-            MINIMAL_RAR_SIZE,
-            MINIMAL_RAW_SIZE,
-            MINIMAL_MERGE_BUFFER_SIZE,
+            PARITY_VLQ_SIZE,
+            PARITY_VSQ_SIZE,
+            PARITY_PSQ_SIZE,
+            PARITY_ORB_SIZE,
+            PARITY_LRQ_SIZE,
+            PARITY_RAR_SIZE,
+            PARITY_RAW_SIZE,
+            PARITY_MERGE_BUFFER_SIZE,
             CORE_TRACK_CAP,
             NT,
         >::build(sim, prefix, 16);
@@ -2833,17 +2810,13 @@ impl<const NT: usize> LsqV2Core<NT> {
             &format!("{prefix}.core_bridge"),
             LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::construct(),
         );
-        let sink = sim.add_named(
-            &format!("{prefix}.ext_sink"),
-            LsqV2InternalSinkCL::construct(),
-        );
 
         {
             type ParT<const N: usize> = LsqV2ParentCL<
-                MINIMAL_VLQ_SIZE,
-                MINIMAL_VSQ_SIZE,
-                MINIMAL_PSQ_SIZE,
-                MINIMAL_ORB_SIZE,
+                PARITY_VLQ_SIZE,
+                PARITY_VSQ_SIZE,
+                PARITY_PSQ_SIZE,
+                PARITY_ORB_SIZE,
                 N,
             >;
             let mut b = bridge.borrow_mut();
@@ -2870,29 +2843,31 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(
                 &mut b.v2_psq_free_port,
                 &sub.psq,
-                PhysicalStoreQueueCL::<MINIMAL_PSQ_SIZE, MINIMAL_ORB_SIZE, MINIMAL_VSQ_SIZE, NT>::free_credits_read_ext_ref(),
+                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::free_credits_read_ext_ref(),
             );
             bind(
                 &mut b.v2_psq_drained,
                 &sub.psq,
-                PhysicalStoreQueueCL::<MINIMAL_PSQ_SIZE, MINIMAL_ORB_SIZE, MINIMAL_VSQ_SIZE, NT>::is_uop_globally_drained_ref(),
+                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_uop_globally_drained_ref(),
             );
             bind(
                 &mut b.v2_psq_sta_done,
                 &sub.psq,
-                PhysicalStoreQueueCL::<MINIMAL_PSQ_SIZE, MINIMAL_ORB_SIZE, MINIMAL_VSQ_SIZE, NT>::is_sta_done_ext_ref(),
+                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_sta_done_ext_ref(),
             );
             bind(
                 &mut b.v2_psq_raw_complete,
                 &sub.psq,
-                PhysicalStoreQueueCL::<MINIMAL_PSQ_SIZE, MINIMAL_ORB_SIZE, MINIMAL_VSQ_SIZE, NT>::is_raw_check_complete_ext_ref(),
+                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_raw_check_complete_ext_ref(),
             );
             bind(&mut b.v2_lu_vec_busy, &sub.load_unit, LoadUnitCL::<NT>::vec_busy_ref());
             bind(&mut b.v2_su_vec_busy, &sub.store_unit, StoreUnitCL::<NT>::vec_busy_ref());
+            bind(&mut b.v2_lu_ld_free, &sub.load_unit, LoadUnitCL::<NT>::scalar_ld_free_ref());
+            bind(&mut b.v2_su_sta_free, &sub.store_unit, StoreUnitCL::<NT>::scalar_sta_free_ref());
             bind(
                 &mut b.v2_vsq_entry_read,
                 &sub.vsq,
-                VirtualStoreQueueCL::<MINIMAL_VSQ_SIZE, NT>::entry_read_ref(),
+                VirtualStoreQueueCL::<PARITY_VSQ_SIZE, NT>::entry_read_ref(),
             );
         }
         {
@@ -2915,6 +2890,6 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut p.ext_dtlb_req, &bridge, BrT::<NT>::v2_recv_mmu_req_ref());
         }
 
-        Self { bridge, sink, sub }
+        Self { bridge, sub }
     }
 }

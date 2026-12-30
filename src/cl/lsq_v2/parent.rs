@@ -18,7 +18,7 @@ use crate::cl::lsq_v2::lrq::{
     LoadQueueReplayCL, LrqBreakerOut, LrqCommitRetireReq, LrqEchoBatch, LrqEchoItem,
     LrqEnqueueItem, LrqEnqueueReq, LrqFreeEdgeOut, LrqGenAllocReq, LrqGenAllocResp, LrqGenItem,
     LrqKillCflowReq, LrqReissueItem, LrqReissueOut, LrqResolvedAddr, LrqSquashReq, LrqStatusTick,
-    LrqTlbWakeItem, LrqTlbWakeReq, LrqUopInfo, LrqWriteAddrItem, LrqWriteAddrReq,
+    LrqTlbWakeItem, LrqTlbWakeReq, LrqWriteAddrItem, LrqWriteAddrReq,
     LRQ_ECHO_ITEM_EMPTY, LRQ_ENQUEUE_ITEM_EMPTY, LRQ_GEN_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY,
     LRQ_TLB_WAKE_ITEM_EMPTY,
     LRQ_WRITE_ADDR_ITEM_EMPTY,

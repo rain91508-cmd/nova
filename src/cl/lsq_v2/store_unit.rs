@@ -478,9 +478,9 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     // Cross-line scalar low-side second-cycle holding latch (high line issues first, low second).
     #[state(default = [STA_PASS_LATCH_EMPTY; STORE_ADDR_PORTS])]
     pub scalar_low_hold: [StaPassLatch; STORE_ADDR_PORTS],
-    // Small scalar STA intake queue so held s0 lanes never drop incoming requests.
-    #[state(default = [SCALAR_EXEC_STORE_ADDR_EMPTY; 8])]
-    pub scalar_sta_q: [ScalarExecStoreAddrReq; 8],
+    // Bounded scalar STA intake queue so held s0 lanes never drop incoming requests.
+    #[state(default = [SCALAR_EXEC_STORE_ADDR_EMPTY; 16])]
+    pub scalar_sta_q: [ScalarExecStoreAddrReq; 16],
     #[state(default = 0)]
     pub scalar_sta_q_len: usize,
 
@@ -647,6 +647,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
     #[callee]
     pub fn vec_busy(&self) -> bool {
         self.vec_active.valid && self.vec_cursor < self.vec_plan.count
+    }
+
+    #[callee]
+    pub fn scalar_sta_free(&self) -> usize {
+        16usize.saturating_sub(self.scalar_sta_q_len)
     }
 
     #[callee]
@@ -1046,7 +1051,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 None => false,
             };
             let is_placeholder = sr.barrier && !sr.is_release && !sr.is_atomic && !sr.is_sc && !sr.is_cbo;
-            if sr.valid && !is_placeholder && !sr_killed && self.scalar_sta_q_len < 8 {
+            if sr.valid && !is_placeholder && !sr_killed && self.scalar_sta_q_len < 16 {
                 self.scalar_sta_q[self.scalar_sta_q_len] = sr;
                 self.scalar_sta_q_len = self.scalar_sta_q_len.wrapping_add(1);
             }

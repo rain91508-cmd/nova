@@ -1175,6 +1175,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
     }
 
     #[callee]
+    pub fn scalar_ld_free(&self) -> usize {
+        16usize.saturating_sub(self.scalar_ld_q_len)
+    }
+
+    #[callee]
     pub fn read_s3_out(&self, lane: usize) -> LoadLaneS3Out {
         assert!(lane < LOAD_PORTS, "LoadUnit::read_s3_out lane OOB");
         self.s3_out[lane]

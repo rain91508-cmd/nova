@@ -1434,12 +1434,24 @@ impl<
             bind(
                 &mut d.lsq_dcache_paired_status,
                 &core.iew.lsq_v2.sub.parent,
-                crate::cl::lsq_v2::parent::LsqV2ParentCL::<24, 32, 16, 8, NT>::paired_status_ref(),
+                crate::cl::lsq_v2::parent::LsqV2ParentCL::<
+                    { crate::cl::lsq_v2::config::PARITY_VLQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_VSQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_PSQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_ORB_SIZE },
+                    NT,
+                >::paired_status_ref(),
             );
             bind(
                 &mut d.lsq_dcache_paired_load_resp,
                 &core.iew.lsq_v2.sub.parent,
-                crate::cl::lsq_v2::parent::LsqV2ParentCL::<24, 32, 16, 8, NT>::paired_resp_ref(),
+                crate::cl::lsq_v2::parent::LsqV2ParentCL::<
+                    { crate::cl::lsq_v2::config::PARITY_VLQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_VSQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_PSQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_ORB_SIZE },
+                    NT,
+                >::paired_resp_ref(),
             );
             bind(
                 &mut d.lsq_dcache_store_resp,
