@@ -31,7 +31,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
 - **Spec reference:** `LSQv2_VectorLSQ_SubBlock_Spec.md` §3.1 #3, `LSQv2_LSQParentCL_SubBlock_Spec.md` (all split uops of one vector instruction share one `rob_idx`).
 - **Implementation (`src/cl/lsq_v2/vector_lsq.rs`, `src/cl/lsq_v2/parent.rs`):** `FsIdxLatch` in `VectorLsqCL` and `state_fs_pc_shadow` in `LsqV2ParentCL` additionally latch `pc` and match `uop_idx > 0` siblings on `rob_idx == req.rob_idx || pc == req.pc`.
 - **Rationale:** Nova's `DecodeCL` / `ROB` allocates a distinct sequential `rob_idx` per split uop for `LMUL > 1` vector instructions while keeping `pc` identical across siblings.
-- **Disposition:** **Accepted permanent deviation (owner-approved 2026-12-27).** Keeping 1 ROB entry per split uop avoids widening `ROBEntry` to 8 non-contiguous `phys_dest_reg`s (or adding a separate vector-dest side pool) for commit and ADR-0005 Phase-2/Phase-3 squash recovery. `VectorLsqCL` and `LsqV2ParentCL` retain `rob_idx || pc` sibling matching for `fs_idx`.
+- **Disposition:** **SUPERSEDED 2026-12-30 by ADR-0011** (grill ruling a): spec adopts per-uop ROB; `rob_idx || pc` sibling matching replaced by range identity `rob_idx == base + uop_idx`, code slice owed. See `landing_2026-12-30-lsqv2-deviation-resolution.md`.
 
 ## DEV-03 — Dual-Path Scalar/Vector Coexistence & Conservative Store-to-Load Drain Gate
 
