@@ -2,7 +2,7 @@
 //! push-only PL2 refills, two-phase VA probe + ADR 0059 cancel leg, dual-
 //! trigger CBO maintenance, and freshest-view overlays).
 
-use nova::cl::l1dcache::L1DCacheCL;
+use nova::cl::l1dcache::{bind_l1d_snoop_ack_sink, L1DCacheCL, SnoopAckSinkCL, SpecLookupSinkCL};
 use nova::cl::params::CACHE_BLK_SIZE;
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
@@ -304,6 +304,8 @@ impl Harness {
             sim.set_sched_seed(s);
         }
         let dut = sim.add_named("l1d", DUT::construct());
+        let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
+        bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
         let load_resp = sim.add_named("load_resp", LoadRespSink::construct());
         let store_resp = sim.add_named("store_resp", StoreRespSink::construct());
         let probe_resp = sim.add_named("probe_resp", ProbeRespSink::construct());
@@ -313,6 +315,7 @@ impl Harness {
         let evict = sim.add_named("evict", EvictSink::construct());
         let paired_status = sim.add_named("paired_status", PairedStatusSink::construct());
         let paired_resp = sim.add_named("paired_resp", PairedRespSink::construct());
+        let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
 
         {
             let mut d = dut.borrow_mut();
@@ -325,6 +328,8 @@ impl Harness {
             bind(&mut d.evict_notify, &evict, EvictSink::recv_ref());
             bind(&mut d.lsq_dcache_paired_status, &paired_status, PairedStatusSink::recv_ref());
             bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp, PairedRespSink::recv_ref());
+            bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
+            bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
         }
 
         let mut load_in = Caller::unbound();

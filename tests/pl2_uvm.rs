@@ -2589,8 +2589,6 @@ macro_rules! direct_sim {
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
         let svc_sink = sim.add_named("svc_sink", PL2ServiceSinkCL::construct());
         bind_pl2_service_sink(&dut, &svc_sink);
-    let svc_sink = sim.add_named("svc_sink", PL2ServiceSinkCL::construct());
-    bind_pl2_service_sink(&dut, &svc_sink);
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.l1d_pl2_load_resp, &load_resp_sink, LoadRespSink::recv_ref());

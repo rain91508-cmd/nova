@@ -2,7 +2,10 @@
 //! converted from `o3-block-tests/ICacheV2/test_icache_v2_cl.py`.
 
 use nova::cl::types::{MMUFence, MMUFenceScope, MMU_FENCE_SFENCE_VMA};
-use nova::cl::icache_v2::{pure as ic_pure, FetchReqLanes, ICacheV2CL, FLUSH_TXN_ID};
+use nova::cl::icache_v2::{
+    bind_ic_inv_ack_sink, pure as ic_pure, FetchReqLanes, ICacheV2CL, IcInvAckSinkCL,
+    FLUSH_TXN_ID,
+};
 use nova::cl::types::{
     FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
     ICacheToFetchResp, ITLBReq, ITLBResp, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
@@ -212,6 +215,8 @@ impl Harness {
             sim.set_sched_seed(s);
         }
         let dut = sim.add_named("icache_v2", ICacheV2CL::<4, 2, 64, 4, 8, 4, 36>::construct());
+        let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
+        bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
         let fetch_sink = sim.add_named("fetch_sink", FetchRespSink::construct());
         let mem_sink = sim.add_named("mem_sink", MemReqSink::construct());
         let flush_sink = sim.add_named("flush_sink", FlushAckSink::construct());

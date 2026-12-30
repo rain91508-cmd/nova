@@ -26,7 +26,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use nova::cl::l1dcache::L1DCacheCL;
+use nova::cl::l1dcache::{bind_l1d_snoop_ack_sink, L1DCacheCL, SnoopAckSinkCL, SpecLookupSinkCL};
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq,
     L1DPL2LoadResp, L1DPL2StoreReq, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
@@ -435,6 +435,8 @@ impl Component for BoxedComponent {
 fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Shared>) {
     let mut sim = Sim::new();
     let dut = sim.add_named("l1d", Dut::construct());
+    let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
+    bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
     let load_resp_sink = sim.add_named("load_resp_sink", LoadRespSink::construct());
     let store_resp_sink = sim.add_named("store_resp_sink", StoreRespSink::construct());
     let probe_resp_sink = sim.add_named("probe_resp_sink", ProbeRespSink::construct());
@@ -444,6 +446,7 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
     let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
     let status_sink = sim.add_named("status_sink", StatusSink::construct());
     let paired_resp_sink = sim.add_named("paired_resp_sink", PairedRespSink::construct());
+    let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
@@ -455,6 +458,8 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
         bind(&mut d.evict_notify, &evict_sink, EvictSink::recv_ref());
         bind(&mut d.lsq_dcache_paired_status, &status_sink, StatusSink::recv_ref());
         bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp_sink, PairedRespSink::recv_ref());
+        bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
+        bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
     }
     let mut taps = Taps {
         prologue: None,
@@ -1377,6 +1382,8 @@ fn paired_default_geometry_fast_hit() {
     type DefaultDut = L1DCacheCL<64, 8, 3, 16, 16>;
     let mut sim = Sim::new();
     let dut = sim.add_named("l1d", DefaultDut::construct());
+    let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
+    bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
     let s1 = sim.add_named("s1", LoadRespSink::construct());
     let s2 = sim.add_named("s2", StoreRespSink::construct());
     let s3 = sim.add_named("s3", ProbeRespSink::construct());
@@ -1386,6 +1393,7 @@ fn paired_default_geometry_fast_hit() {
     let s7 = sim.add_named("s7", EvictSink::construct());
     let s8 = sim.add_named("s8", StatusSink::construct());
     let s9 = sim.add_named("s9", PairedRespSink::construct());
+    let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.lsq_dcache_load_resp, &s1, LoadRespSink::recv_ref());
@@ -1397,6 +1405,8 @@ fn paired_default_geometry_fast_hit() {
         bind(&mut d.evict_notify, &s7, EvictSink::recv_ref());
         bind(&mut d.lsq_dcache_paired_status, &s8, StatusSink::recv_ref());
         bind(&mut d.lsq_dcache_paired_load_resp, &s9, PairedRespSink::recv_ref());
+        bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
+        bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
     }
     let status_tap = sim.tap(&dut.borrow().lsq_dcache_paired_status.clone(), "status");
     let resp_tap = sim.tap(&dut.borrow().lsq_dcache_paired_load_resp.clone(), "resp");

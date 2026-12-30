@@ -19,7 +19,7 @@
 //! the baseline DUT and are green regressions after the fix
 //! slice (landing record 2026-12-30-dcache-v5-timing-fixes).
 
-use nova::cl::l1dcache::L1DCacheCL;
+use nova::cl::l1dcache::{bind_l1d_snoop_ack_sink, L1DCacheCL, SnoopAckSinkCL, SpecLookupSinkCL};
 use nova::cl::params::L2_HIT_LAT;
 use nova::cl::pl2_cache::{bind_pl2_service_sink, PL2CacheCL, PL2ServiceSinkCL};
 use nova::cl::pl2_chi::{return_hint, work_rank, WorkClass, PRODUCTION_PROFILE};
@@ -154,6 +154,8 @@ impl L1 {
     fn new() -> Self {
         let mut sim = Sim::new();
         let dut = sim.add_named("l1d", L1Dut::construct());
+        let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
+        bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
         let s_load = sim.add_named("s_load", LoadRespSink::construct());
         let s_store = sim.add_named("s_store", StoreRespSink::construct());
         let s_probe = sim.add_named("s_probe", ProbeRespSink::construct());
@@ -163,6 +165,7 @@ impl L1 {
         let s_evict = sim.add_named("s_evict", EvictSink::construct());
         let s_status = sim.add_named("s_status", StatusSink::construct());
         let s_presp = sim.add_named("s_presp", PairedRespSink::construct());
+        let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.lsq_dcache_load_resp, &s_load, LoadRespSink::recv_ref());
@@ -174,6 +177,8 @@ impl L1 {
             bind(&mut d.evict_notify, &s_evict, EvictSink::recv_ref());
             bind(&mut d.lsq_dcache_paired_status, &s_status, StatusSink::recv_ref());
             bind(&mut d.lsq_dcache_paired_load_resp, &s_presp, PairedRespSink::recv_ref());
+            bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
+            bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
         }
         let status_tap = sim.tap(&dut.borrow().lsq_dcache_paired_status.clone(), "status");
         let resp_tap = sim.tap(&dut.borrow().lsq_dcache_paired_load_resp.clone(), "presp");

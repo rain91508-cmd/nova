@@ -30,7 +30,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use nova::cl::icache_v2::{FLUSH_TXN_ID, FetchReqLanes, ICacheV2CL};
+use nova::cl::icache_v2::{
+    bind_ic_inv_ack_sink, FLUSH_TXN_ID, FetchReqLanes, ICacheV2CL, IcInvAckSinkCL,
+};
 use nova::cl::types::{
     FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE,
     FLUSH_INVALIDATE_BY_VA, FetchToICacheReq, ICACHE_FAULT_INSTR_ACCESS,
@@ -1311,6 +1313,8 @@ fn run_scenario<
     let itlb_sink1 = sim.add_named("itlb_sink1", ItlbSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
     let fence_sink = sim.add_named("fence_sink", FenceSink::construct());
+    let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
+    bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());
@@ -4454,6 +4458,8 @@ fn mini<
     let itlb_sink = sim.add_named("itlb_sink", ItlbSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
     let fence_sink = sim.add_named("fence_sink", FenceSink::construct());
+    let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
+    bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());

@@ -8,7 +8,9 @@
 //! (identity map), sequences are the directed lane presentations, and
 //! scoreboard checks are the response/mem-request assertions.
 
-use nova::cl::icache_v2::{pure as ic_pure, FetchReqLanes, ICacheV2CL};
+use nova::cl::icache_v2::{
+    bind_ic_inv_ack_sink, pure as ic_pure, FetchReqLanes, ICacheV2CL, IcInvAckSinkCL,
+};
 use nova::cl::types::{
     FetchToICacheReq, ICacheFlushAck, MMUFence, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
     ICacheToFetchResp, ITLBReq, ITLBResp, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_BY_VA,
@@ -127,6 +129,8 @@ impl Harness {
         let itlb_sink = sim.add_named("itlb_sink", ItlbSink::construct());
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
         let fence_sink = sim.add_named("fence_sink", FenceSink::construct());
+        let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
+        bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());

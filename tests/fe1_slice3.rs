@@ -7,7 +7,9 @@
 //! the response / request-count assertions per spec clause
 //! (MMU section 3.3, ICache section 3.4).
 
-use nova::cl::icache_v2::{FetchReqLanes, ICacheV2CL};
+use nova::cl::icache_v2::{
+    bind_ic_inv_ack_sink, FetchReqLanes, ICacheV2CL, IcInvAckSinkCL,
+};
 use nova::cl::mmu::MMUCL;
 use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
@@ -119,6 +121,8 @@ impl IcHarness {
         let itlb1 = sim.add_named("itlb1", ItlbSink::construct());
         let ack = sim.add_named("ack", AckSink::construct());
         let fence_sink = sim.add_named("fence_sink", FenceSink::construct());
+        let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
+        bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());
@@ -587,6 +591,8 @@ fn single_request_form_keeps_one_itlb_port() {
     let msink = sim.add_named("msink", MemSink::construct());
     let ack = sim.add_named("ack", AckSink::construct());
     let fsink = sim.add_named("fsink", FenceSink::construct());
+    let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
+    bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.itlb_req, &itlb0, ItlbSink::recv_ref());

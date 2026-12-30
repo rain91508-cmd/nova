@@ -9,19 +9,39 @@
 //! the composed path until the LSQ/DTLB cutover. The paired lane
 //! pipeline is a fixed C0-C4 shift register: prologue acceptance
 //! (joint-acceptance refusal is the callee ready condition),
-//! C1 direct-DTLB continuation, C2 hazard/bank arbitration, C3
-//! unconditional status slot, C4 reserved fast return. Demands
-//! that cannot return fast (wrong/no prediction, multi-sector,
-//! bank conflict, Sbuffer cover, hazard retry, miss) hold a
-//! response-pool reservation until their single data echo.
+//! C1 LSQ-driven PA continuation (ADR-0010; no direct DTLB port),
+//! C2 hazard/bank arbitration, C3 unconditional status slot, C4
+//! reserved fast return. The PL2 snoop port (spec 1.18/3.10) is
+//! integrated: one snoop slot blocks new accesses to its line, a
+//! prerequisite Sbuffer drain precedes the invalidation, buffered
+//! stores are never discarded, the matching way and prediction
+//! validity clear, older fills for the line are suppressed, and
+//! the acknowledgment reports `departed` exactly when a valid
+//! line was removed. Demands that lose their copy retry locally.
+//! Demands that cannot return fast (wrong/no prediction,
+//! multi-sector, bank conflict, Sbuffer cover, hazard retry,
+//! miss) hold a response-pool reservation until their single
+//! data echo.
+//!
+//! Speculative PL2 demand (PL2 spec 1.1/3.1) rides the paired
+//! pipeline: every eligible cacheable C1 continuation offers a
+//! speculative lookup to PL2 on the same edge (the VA prologue
+//! itself has no PL2 effect, L1DCache spec 0.2); the fixed
+//! capture bit is recorded in the lane slot. A captured miss
+//! issues no ordinary C2 demand: at C3 the slot resolves keep
+//! (live uncovered miss) or cancel (local hit, complete Sbuffer
+//! coverage, hazard retry) and a keep is the demand. A refused
+//! capture keeps the ordinary C2 demand timing and budget.
 
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH};
 use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq,
-    L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq,
+    L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, Pl2LookupOffer,
+    Pl2Resolve,
     PL2RefillPush, PairedLoadContinuation, PairedLoadPrologue, PairedLoadResp, PairedLoadStatus,
-    StoreDCacheResp, StoreToDCacheReq, UndrainedProbeResp, VAProbeCancel, VAProbePA, VAProbeReq,
-    VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
+    SnoopInvAck, SnoopInvReq, StoreDCacheResp, StoreToDCacheReq, UndrainedProbeResp,
+    VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH,
+    CBO_INVAL, CBO_NONE, CBO_ZERO, SNOOP_INV_ACK_EMPTY,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
@@ -30,6 +50,10 @@ pub const L1D_NUM_SBUF_LINES: usize = 16;
 pub const L1D_EVICT_STAGE_CAP: usize = 3;
 pub const L1D_EVICT_Q_DEPTH: usize = 4;
 pub const L1D_ACK_Q_DEPTH: usize = 2;
+/// Snoop acknowledgment queue (spec 2.6): the snoop slot frees
+/// when its acknowledgment is queued, so a stalled PL2 sink
+/// backpressures further snoop intake instead of losing an ack.
+pub const L1D_SNOOP_ACK_Q_DEPTH: usize = 2;
 
 /// Outstanding NC/IO/exclusive load keys (§3.1 bypass class). The PL2
 /// response (§1.9) carries no memory-type echo, so the relay (§3.5)
@@ -104,6 +128,12 @@ pub struct PairedSlot {
     /// from the pool (spec 3.10 local retry form).
     pub hazard_retry: bool,
     pub data_on_time: bool,
+    /// PL2 captured the C1 speculative offer for this slot
+    /// (PL2 spec 1.1); the C3 resolution owes keep or cancel.
+    pub spec_captured: bool,
+    /// Per-lane offer generation identifying the capture with
+    /// its lane and acceptance edge (PL2 spec 1.1).
+    pub spec_generation: u32,
 }
 
 pub const PAIRED_SLOT_EMPTY: PairedSlot = PairedSlot {
@@ -130,6 +160,8 @@ pub const PAIRED_SLOT_EMPTY: PairedSlot = PairedSlot {
     miss: false,
     hazard_retry: false,
     data_on_time: false,
+    spec_captured: false,
+    spec_generation: 0,
 };
 
 /// One response-pool demand (spec 2.5): covers the demand through
@@ -288,6 +320,23 @@ struct InvalOp {
     way: usize,
 }
 
+/// The one snoop slot (spec 2.6): retains the physical line and
+/// snoop identity from acceptance until the invalidation applies
+/// and its acknowledgment is queued. While live, new accesses to
+/// the line block and a prerequisite drain goes first (3.10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SnoopSlot {
+    pub valid: bool,
+    pub line_addr: u64,
+    pub snoop_id: u16,
+}
+
+pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
+    valid: false,
+    line_addr: 0,
+    snoop_id: 0,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct RefillCommitOp {
     line_addr: u64,
@@ -309,7 +358,11 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     ack_push_count: usize,
     ack_push: [u16; L1D_ACK_Q_DEPTH],
     inval_count: usize,
-    invals: [InvalOp; 2],
+    invals: [InvalOp; 4],
+    next_snoop: SnoopSlot,
+    next_sbuf_attempted: [bool; NUM_SBUF],
+    snoop_ack_pop: bool,
+    snoop_ack_push: Option<SnoopInvAck>,
     sbuf_absorb: Option<SbufAbsorb>,
     sbuf_drop_idx: [Option<usize>; 2],
     sbuf_drain: Option<DrainOp>,
@@ -328,6 +381,7 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     next_paired_pipe: [[PairedSlot; L1D_PAIRED_STAGES]; N_RD],
     next_paired_pool: [PairedDemand; RESP_DEPTH],
     next_paired_stamp: u64,
+    next_spec_gen: [u32; N_RD],
     train_count: usize,
     trains: [TrainOp; N_RD],
 }
@@ -772,6 +826,11 @@ pub struct L1DCacheCL<
     pub state_paired_pool: [PairedDemand; RESP_DEPTH],
     #[state(default = 0)]
     pub state_paired_stamp: u64,
+    /// Next speculative-offer generation per lane (PL2 spec 1.1
+    /// identity); increments per offer so a resolution can never
+    /// alias a later capture on the lane.
+    #[state(default = [0; N_RD])]
+    pub state_spec_gen: [u32; N_RD],
     #[state(default = [None; N_RD])]
     state_held_load: [Option<LoadToDCacheReq>; N_RD],
     /// Eligible losses (bank or PL2-demand budget) per held
@@ -784,6 +843,13 @@ pub struct L1DCacheCL<
     /// priority over maintenance (spec 3.8).
     #[state(default = [0; NUM_SBUF])]
     state_sbuf_defer: [u8; NUM_SBUF],
+    /// Drain-selected but PL2-unaccepted entries (spec 3.10
+    /// stalled drain): set when the selected drain loses the
+    /// store port, cleared on drain, drop or reallocation. A
+    /// snoop waits only for such a prerequisite drain; an
+    /// unsent buffered store follows the snoop.
+    #[state(default = [false; NUM_SBUF])]
+    pub state_sbuf_attempted: [bool; NUM_SBUF],
     #[state(default = None)]
     state_held_store: Option<StoreToDCacheReq>,
     #[state(default = None)]
@@ -792,6 +858,16 @@ pub struct L1DCacheCL<
     state_held_pl2_store_resp: Option<L1DPL2StoreResp>,
     #[state(default = None)]
     state_held_ctrl_cmd: Option<CacheCtrlCmd>,
+
+    // PL2 snoop slot + acknowledgment queue (spec 1.18/2.6).
+    #[state(default = SNOOP_SLOT_EMPTY)]
+    pub state_snoop: SnoopSlot,
+    #[state(default = [SNOOP_INV_ACK_EMPTY; L1D_SNOOP_ACK_Q_DEPTH])]
+    state_snoop_ack_data: [SnoopInvAck; L1D_SNOOP_ACK_Q_DEPTH],
+    #[state(default = 0)]
+    state_snoop_ack_head: usize,
+    #[state(default = 0)]
+    pub state_snoop_ack_count: usize,
 
     // Layer-1 intake pending buffers (`vis = bypass` -> visible in `up_process`).
     #[pending(vis = bypass)]
@@ -816,6 +892,8 @@ pub struct L1DCacheCL<
     pending_paired_prologue: PendingBatch<PairedLoadPrologue, N_RD>,
     #[pending(vis = bypass)]
     pending_paired_cont: PendingBatch<PairedLoadContinuation, N_RD>,
+    #[pending(vis = bypass)]
+    pending_snoop_req: Pending<SnoopInvReq>,
 
     // Staged commit delta.
     #[pending]
@@ -830,6 +908,13 @@ pub struct L1DCacheCL<
     pub lsq_dcache_store_resp: Caller<StoreDCacheResp, ()>,
     #[caller]
     pub l1d_pl2_load_req: Caller<L1DPL2LoadReq, ()>,
+    /// PL2 spec 1.1 `pl2_lookup` offer; the return is the fixed
+    /// C1 capture bit `pl2_lookup_taken`.
+    #[caller]
+    pub pl2_lookup: Caller<Pl2LookupOffer, bool>,
+    /// PL2 spec 1.1 `pl2_resolve` C3 fixed slot per capture.
+    #[caller]
+    pub pl2_resolve: Caller<Pl2Resolve, ()>,
     #[caller]
     pub l1d_pl2_store_req: Caller<L1DPL2StoreReq, ()>,
     #[caller]
@@ -843,6 +928,9 @@ pub struct L1DCacheCL<
     /// Spec 1.6 load response echo (paired form, tid/cflow key).
     #[caller]
     pub lsq_dcache_paired_load_resp: Caller<PairedLoadResp, ()>,
+    /// Spec 1.18 snoop acknowledgment to PL2.
+    #[caller]
+    pub snoop_inv_ack: Caller<SnoopInvAck, ()>,
 
     // Construct-time derived constants.
     pub index_bits: u32,
@@ -1189,6 +1277,16 @@ impl<
         self.pending_ctrl_cmd.set(msg);
     }
 
+    /// Spec 1.18 PL2 snoop invalidation request. Acceptance
+    /// reserves the snoop slot and acknowledgment capacity
+    /// (spec 2.6); completion waits for a prerequisite drain
+    /// (spec 3.10), so a stalled drain delays the acknowledgment
+    /// and, through the one slot, further snoop acceptance.
+    #[callee(rdy = !self.pending_snoop_req.valid() && !self.state_snoop.valid && self.state_snoop_ack_count < L1D_SNOOP_ACK_Q_DEPTH, vis = bypass)]
+    pub fn snoop_inv_req(&mut self, msg: SnoopInvReq) {
+        self.pending_snoop_req.set(msg);
+    }
+
     /// Unified Phase A (refill stage) -> Phase B (classify/absorb/forward/cbo)
     /// -> Phase B2 (Sbuffer drain) -> Phase C (response & notification drain).
     #[once]
@@ -1215,7 +1313,7 @@ impl<
         let mut ack_push = [0u16; L1D_ACK_Q_DEPTH];
         let mut ack_push_count = 0usize;
 
-        let mut invals = [InvalOp { index: 0, way: 0 }; 2];
+        let mut invals = [InvalOp { index: 0, way: 0 }; 4];
         let mut inval_count = 0usize;
 
         let mut touches = [TouchOp { index: 0, way: 0 }; L1D_TOUCH_CAP];
@@ -1254,6 +1352,45 @@ impl<
             Some(c) => Some(c),
             None => self.pending_ctrl_cmd.try_consume(),
         };
+        // Snoop slot (spec 1.18/3.10): a request accepted this
+        // cycle blocks its line from this cycle; the slot frees
+        // in the cycle the invalidation applies and the ack
+        // queues (Phase B.7).
+        let mut work_snoop = self.state_snoop;
+        if !work_snoop.valid {
+            if let Some(sr) = self.pending_snoop_req.try_consume() {
+                work_snoop = SnoopSlot {
+                    valid: true,
+                    line_addr: pure::line_addr_of(sr.line_addr),
+                    snoop_id: sr.snoop_id,
+                };
+            }
+        }
+        let snoop_line: Option<u64> = if work_snoop.valid {
+            Some(work_snoop.line_addr)
+        } else {
+            None
+        };
+        // A live Sbuffer entry for the snoop line is the
+        // prerequisite drain: it must reach PL2 before the
+        // invalidation applies (3.10). It claims the PL2 store
+        // port ahead of maintenance and ordered forms.
+        let mut snoop_sbuf_idx: Option<usize> = None;
+        if let Some(sla) = snoop_line {
+            let mut si = 0;
+            while si < NUM_SBUF {
+                if self.state_sbuf[si].valid && self.state_sbuf[si].line_addr == sla {
+                    snoop_sbuf_idx = Some(si);
+                    break;
+                }
+                si += 1;
+            }
+        }
+        let snoop_drain_pending = match snoop_sbuf_idx {
+            Some(ei) => self.state_sbuf_attempted[ei],
+            None => false,
+        };
+        let mut work_sbuf_attempted = self.state_sbuf_attempted;
         let mut work_probes = self.state_probe_track;
         for pr in self.pending_probe_req.drain() {
             let mut i = 0;
@@ -1279,6 +1416,7 @@ impl<
         let mut work_paired_pipe = self.state_paired_pipe;
         let mut work_paired_pool = self.state_paired_pool;
         let mut work_paired_stamp = self.state_paired_stamp;
+        let mut work_spec_gen = self.state_spec_gen;
         let mut trains = [TrainOp {
             index: 0,
             way: 0,
@@ -1524,7 +1662,14 @@ impl<
                     Some(cmd) => cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == la,
                     None => false,
                 };
-                if ctrl_inval_same {
+                if snoop_line == Some(la) {
+                    // Spec 3.10: new accesses to the snoop line
+                    // block during the invalidation. The store
+                    // holds and absorbs after the ack, so its
+                    // bytes follow the snoop and are never
+                    // discarded by it.
+                    blocked_absorb_line = Some(la);
+                } else if ctrl_inval_same {
                     // §3.6: serialize same-line operations. The INVAL (and
                     // its Sbuffer drop) completes first; absorbing in the
                     // same cycle would either be discarded by the drop or
@@ -1573,7 +1718,7 @@ impl<
                 if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
                     if hit_way.is_none() {
                         hit_way = Some(w);
-                    } else if inval_count < 2 {
+                    } else if inval_count < 4 {
                         // §0.2: at most one valid way per line. A duplicate
                         // (never produced by this block) is invalidated by
                         // the refresh instead of surviving beside it.
@@ -1621,6 +1766,9 @@ impl<
                 }
                 None => false,
             };
+            // Spec 3.10: the snoop suppresses every older fill
+            // that could restore its line.
+            let snoop_suppress = snoop_line == Some(rf_la);
             // §3.4: accept only with capacity for a possible departure.
             // Reserve room for same-cycle held maintenance departures too;
             // a suppressed push installs nothing and evicts nothing rather
@@ -1633,7 +1781,7 @@ impl<
                     .wrapping_add(1)
                     .wrapping_add(maint_reserve)
                     > L1D_EVICT_Q_DEPTH;
-            if st_suppress || cmd_suppress || room_suppress {
+            if st_suppress || cmd_suppress || room_suppress || snoop_suppress {
                 refill_suppress = true;
                 if refill_evict_line.is_some() {
                     evict_push_count = 0;
@@ -1652,7 +1800,11 @@ impl<
                 let promoted_load = work_held_load_defer[li] >= L1D_MAX_DEFERRALS;
                 if (pass == 0) == promoted_load {
                     if let Some(req) = work_loads[li] {
-                        if req.memory_type == MEM_TYPE_CACHEABLE
+                        if snoop_line == Some(pure::line_addr_of(req.paddr)) {
+                            // Spec 3.10: blocked line; the demand
+                            // waits for release and repeats the
+                            // physical lookup.
+                        } else if req.memory_type == MEM_TYPE_CACHEABLE
                             && (blocked_absorb_line == Some(pure::line_addr_of(req.paddr))
                                 || match work_store {
                                     Some(st) => {
@@ -1937,7 +2089,15 @@ impl<
         }
 
         // ---- Phase B.2: Store classification (§3.2 — Sbuffer absorb, P1) ----
-        if let Some(st) = work_store {
+        // Spec 3.10: a store naming the snoop line holds until
+        // the invalidation completes; its bytes then follow the
+        // snoop. Beat forms also yield the PL2 store port to the
+        // prerequisite drain.
+        let store_snoop_blocked = match work_store {
+            Some(st) => snoop_line == Some(pure::line_addr_of(st.phys_addr)),
+            None => false,
+        };
+        if let Some(st) = if store_snoop_blocked { None } else { work_store } {
             if st.memory_type != MEM_TYPE_CACHEABLE || st.excl {
                 // §3.2: NC/IO and exclusive stores wait for older Sbuffer
                 // entries to drain, then take the ordered PL2 path.
@@ -1951,7 +2111,7 @@ impl<
                     }
                     si += 1;
                 }
-                if sbuf_clear && !drain_promoted && self.l1d_pl2_store_req.rdy() {
+                if sbuf_clear && !drain_promoted && !snoop_drain_pending && self.l1d_pl2_store_req.rdy() {
                     self.l1d_pl2_store_req.call(L1DPL2StoreReq {
                         phys_addr: st.phys_addr,
                         size: st.size,
@@ -1993,7 +2153,7 @@ impl<
                     si += 1;
                 }
                 if st.cbo_type == CBO_INVAL {
-                    if !drain_promoted && self.l1d_pl2_store_req.rdy() {
+                    if !drain_promoted && !snoop_drain_pending && self.l1d_pl2_store_req.rdy() {
                         sbuf_drop_idx[0] = cam_hit;
                         // Local invalidation reaction (§3.6).
                         let idx = pure::extract_index(la, NUM_SETS);
@@ -2001,7 +2161,7 @@ impl<
                         let mut w = 0;
                         while w < ASSOC {
                             if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
-                                if inval_count < 2 {
+                                if inval_count < 4 {
                                     invals[inval_count] = InvalOp { index: idx, way: w };
                                     inval_count = inval_count.wrapping_add(1);
                                 }
@@ -2047,7 +2207,7 @@ impl<
                     // CLEAN / FLUSH: drain Sbuffer entry first if present.
                     if let Some(eidx) = cam_hit {
                         sbuf_prio_idx = Some(eidx);
-                    } else if !drain_promoted && self.l1d_pl2_store_req.rdy() {
+                    } else if !drain_promoted && !snoop_drain_pending && self.l1d_pl2_store_req.rdy() {
                         if st.cbo_type == CBO_FLUSH {
                             let idx = pure::extract_index(la, NUM_SETS);
                             let tg = pure::extract_tag(la, idx_bits);
@@ -2055,7 +2215,7 @@ impl<
                             while w < ASSOC {
                                 if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg
                                 {
-                                    if inval_count < 2 {
+                                    if inval_count < 4 {
                                         invals[inval_count] = InvalOp { index: idx, way: w };
                                         inval_count = inval_count.wrapping_add(1);
                                     }
@@ -2182,7 +2342,9 @@ impl<
             if let Some(pi) = matched {
                 let mut hit = false;
                 let mut word = 0u64;
-                if pa.memory_type == MEM_TYPE_CACHEABLE {
+                if pa.memory_type == MEM_TYPE_CACHEABLE
+                    && snoop_line != Some(pure::line_addr_of(pa.paddr))
+                {
                     let la = pure::line_addr_of(pa.paddr);
                     let mut a_hit = false;
                     let mut base_line = CACHE_LINE_ZERO;
@@ -2283,6 +2445,17 @@ impl<
                 pi += 1;
             }
             if let Some(at) = paired_at {
+                if snoop_line == Some(pure::line_addr_of(lr.phys_addr)) && lr.fault == 0 {
+                    // Spec 3.10: a demand that loses its copy
+                    // before result selection discards the stale
+                    // data and retries locally after release.
+                    let mut dem = work_paired_pool[at];
+                    dem.state = DEMAND_LOCAL;
+                    dem.due_in = 2;
+                    dem.fast = false;
+                    work_paired_pool[at] = dem;
+                    work_pl2_load = None;
+                } else {
                 let (fd, fm) = pure::sbuf_fresh(
                     pure::line_addr_of(lr.phys_addr),
                     &self.state_recent_drain,
@@ -2309,6 +2482,7 @@ impl<
                 dem.exok = lr.exok;
                 work_paired_pool[at] = dem;
                 work_pl2_load = None;
+                }
             } else if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
                 // §3.5: the Sbuffer overlay applies to a successful
                 // cacheable load. An NC/IO/exclusive response (§3.1
@@ -2386,7 +2560,14 @@ impl<
         }
 
         // ---- Phase B.6: CacheCtrl CBO reaction (§3.6 dual trigger) ----
-        if let Some(cmd) = work_ctrl {
+        // Spec 3.10 serialization: maintenance naming the snoop
+        // line waits for the invalidation, so it cannot drop the
+        // buffered store the snoop must retain.
+        let ctrl_snoop_blocked = match work_ctrl {
+            Some(cmd) => snoop_line == Some(pure::line_addr_of(cmd.line_addr)),
+            None => false,
+        };
+        if let Some(cmd) = if ctrl_snoop_blocked { None } else { work_ctrl } {
             let la = pure::line_addr_of(cmd.line_addr);
             let mut cam_hit: Option<usize> = None;
             let mut si = 0;
@@ -2406,7 +2587,7 @@ impl<
                 let mut w = 0;
                 while w < ASSOC {
                     if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
-                        if inval_count < 2 {
+                        if inval_count < 4 {
                             invals[inval_count] = InvalOp { index: idx, way: w };
                             inval_count = inval_count.wrapping_add(1);
                         }
@@ -2441,7 +2622,7 @@ impl<
                     let mut w = 0;
                     while w < ASSOC {
                         if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
-                            if inval_count < 2 {
+                            if inval_count < 4 {
                                 invals[inval_count] = InvalOp { index: idx, way: w };
                                 inval_count = inval_count.wrapping_add(1);
                             }
@@ -2534,7 +2715,8 @@ impl<
             }
             di += 1;
         }
-        if any_drainable && !store_beat_used && self.l1d_pl2_store_req.rdy() {
+        let mut drain_candidate: Option<usize> = None;
+        if any_drainable {
             // §3.9: maintenance prerequisite first, else oldest eligible.
             let mut oldest_eligible = 0usize;
             let mut oldest_eligible_stamp = u64::MAX;
@@ -2559,13 +2741,25 @@ impl<
                 }
                 vi += 1;
             }
-            let victim = match promoted_victim {
+            // Spec 3.10: the prerequisite drain for a live snoop
+            // precedes maintenance, promotion and age order; a
+            // simultaneous grant gives the drain precedence.
+            let snoop_victim = match snoop_sbuf_idx {
+                Some(v) if drainable[v] && self.state_sbuf_attempted[v] => Some(v),
+                _ => None,
+            };
+            let victim = match snoop_victim {
                 Some(v) => v,
-                None => match sbuf_prio_idx {
-                    Some(p) if drainable[p] => p,
-                    _ => oldest_eligible,
+                None => match promoted_victim {
+                    Some(v) => v,
+                    None => match sbuf_prio_idx {
+                        Some(p) if drainable[p] => p,
+                        _ => oldest_eligible,
+                    },
                 },
             };
+            drain_candidate = Some(victim);
+            if !store_beat_used && self.l1d_pl2_store_req.rdy() {
             let e = self.state_sbuf[victim];
             let mut eff_data = e.line_data;
             let mut eff_mask = e.line_mask;
@@ -2616,6 +2810,31 @@ impl<
                 line_data: eff_data,
                 line_mask: eff_mask,
             });
+            }
+        }
+        // Stalled-drain marking (3.10): the selected drain that
+        // could not present is the prerequisite a later snoop
+        // waits for. Issued, dropped and reallocated entries
+        // clear.
+        {
+            let mut di = 0usize;
+            while di < NUM_SBUF {
+                let dropped = sbuf_drop_idx[0] == Some(di) || sbuf_drop_idx[1] == Some(di);
+                if dropped || !self.state_sbuf[di].valid {
+                    work_sbuf_attempted[di] = false;
+                }
+                di += 1;
+            }
+            if let Some(ab) = sbuf_absorb {
+                if ab.alloc {
+                    work_sbuf_attempted[ab.entry_idx] = false;
+                }
+            }
+            match (drain_candidate, sbuf_drain) {
+                (Some(c), None) => work_sbuf_attempted[c] = true,
+                (Some(c), Some(_)) => work_sbuf_attempted[c] = false,
+                _ => {}
+            }
         }
 
         // MaxDeferrals accounting (3.8): a drainable entry that
@@ -2639,6 +2858,58 @@ impl<
                     }
                 }
                 di += 1;
+            }
+        }
+
+        // ---- Phase B.7: Snoop invalidation (spec 3.10) ----
+        // Applies once any prerequisite drain has reached PL2:
+        // a drain-selected entry that PL2 has not accepted
+        // (stalled drain) goes first, with drain precedence on
+        // a simultaneous grant. An unsent buffered store is
+        // retained untouched and follows the snoop; it is never
+        // discarded. Older ordered drains complete through the
+        // ordinary drain order before a stalled entry can be
+        // selected.
+        let mut snoop_ack_push: Option<SnoopInvAck> = None;
+        if work_snoop.valid {
+            let sla = work_snoop.line_addr;
+            let drain_issued_here = match (snoop_sbuf_idx, sbuf_drain) {
+                (Some(ei), Some(dr)) => dr.entry_idx == ei,
+                _ => false,
+            };
+            let entry_dropped_here = match snoop_sbuf_idx {
+                Some(ei) => sbuf_drop_idx[0] == Some(ei) || sbuf_drop_idx[1] == Some(ei),
+                None => false,
+            };
+            let prerequisite_stalled = match snoop_sbuf_idx {
+                Some(ei) => work_sbuf_attempted[ei] && !drain_issued_here,
+                None => false,
+            };
+            if !prerequisite_stalled || entry_dropped_here {
+                let idx = pure::extract_index(sla, NUM_SETS);
+                let tg = pure::extract_tag(sla, idx_bits);
+                let mut departed = false;
+                let mut w = 0;
+                while w < ASSOC {
+                    if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
+                        departed = true;
+                        if inval_count < 4 {
+                            invals[inval_count] = InvalOp { index: idx, way: w };
+                            inval_count = inval_count.wrapping_add(1);
+                        }
+                        break;
+                    }
+                    w += 1;
+                }
+                // A staged fill for the line was suppressed in
+                // Phase A; prediction validity clears with the
+                // way in commit. `departed` is exact: set only
+                // when a valid resident line was removed.
+                snoop_ack_push = Some(SnoopInvAck {
+                    snoop_id: work_snoop.snoop_id,
+                    departed,
+                });
+                work_snoop = SNOOP_SLOT_EMPTY;
             }
         }
 
@@ -2706,6 +2977,11 @@ impl<
                     continue;
                 }
                 if dem.state == DEMAND_NEED_PL2 {
+                    if snoop_line == Some(pure::line_addr_of(dem.paddr)) {
+                        // Blocked line (3.10): demand waits for
+                        // release before it issues to PL2.
+                        continue;
+                    }
                     if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
                         self.l1d_pl2_load_req.call(L1DPL2LoadReq {
                             phys_addr: dem.paddr,
@@ -2756,7 +3032,7 @@ impl<
                 // hazards, refresh and Sbuffer state at result
                 // selection decide the bytes (3.1/3.9/3.10).
                 let la = pure::line_addr_of(dem.paddr);
-                let mut hazard = blocked_absorb_line == Some(la);
+                let mut hazard = blocked_absorb_line == Some(la) || snoop_line == Some(la);
                 let mut ii = 0usize;
                 while ii < inval_count {
                     let iv = invals[ii];
@@ -2916,7 +3192,7 @@ impl<
                 if slot.valid {
                     if slot.outcome == PAIRED_DEMAND && slot.hit {
                         let la = pure::line_addr_of(slot.paddr);
-                        let mut hazard = false;
+                        let mut hazard = snoop_line == Some(la);
                         let mut ii = 0usize;
                         while ii < inval_count {
                             let iv = invals[ii];
@@ -2978,6 +3254,30 @@ impl<
                             i += 1;
                         }
                     }
+                    // PL2 spec 3.1: resolve every captured offer
+                    // at the C3 fixed slot. Keep only a live
+                    // uncovered miss; a local hit, complete
+                    // Sbuffer coverage or a hazard retry cancels.
+                    // The capture cannot delay this status.
+                    if slot.spec_captured {
+                        let keep = slot.outcome == PAIRED_DEMAND
+                            && slot.miss
+                            && !slot.hazard_retry;
+                        self.pl2_resolve.call(Pl2Resolve {
+                            lane,
+                            generation: slot.spec_generation,
+                            keep,
+                            tid: slot.tid,
+                            phys_addr: slot.paddr,
+                            size: slot.size,
+                            idx: slot.idx,
+                            is_frag1: slot.is_frag1,
+                            cflow_hint: slot.cflow_hint,
+                            bank_map: slot.bank_map,
+                            use_bank_map: slot.use_bank_map,
+                            want_refill: true,
+                        });
+                    }
                     self.lsq_dcache_paired_status.call(PairedLoadStatus {
                         valid: true,
                         lane,
@@ -3003,7 +3303,13 @@ impl<
                         work_paired_pool[at] = PairedDemand {
                             valid: true,
                             state: if slot.miss && !slot.hazard_retry {
-                                DEMAND_NEED_PL2
+                                if slot.spec_captured {
+                                    // The C3 keep is the demand;
+                                    // no ordinary request follows.
+                                    DEMAND_WAIT_PL2
+                                } else {
+                                    DEMAND_NEED_PL2
+                                }
                             } else {
                                 DEMAND_LOCAL
                             },
@@ -3043,7 +3349,7 @@ impl<
                 let mut slot = work_paired_pipe[lane][1];
                 if slot.valid && slot.outcome == PAIRED_DEMAND {
                     let la = pure::line_addr_of(slot.paddr);
-                    let mut hazard = false;
+                    let mut hazard = snoop_line == Some(la);
                     let mut ii = 0usize;
                     while ii < inval_count {
                         let iv = invals[ii];
@@ -3082,12 +3388,12 @@ impl<
                             hazard = true;
                         }
                     }
-                    if hazard && slot.hit {
+                    if hazard && (slot.hit || snoop_line == Some(la)) {
                         slot.hit = false;
                         slot.hazard_retry = true;
                         slot.miss = false;
                     }
-                    if slot.miss && !slot.hazard_retry && !slot.pooled {
+                    if slot.miss && !slot.hazard_retry && !slot.pooled && !slot.spec_captured {
                         if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
                             self.l1d_pl2_load_req.call(L1DPL2LoadReq {
                                 phys_addr: slot.paddr,
@@ -3301,7 +3607,7 @@ impl<
                             slot.sbuf_cover = lk.sbuf_cover;
                             slot.miss = !lk.hit && !lk.sbuf_cover;
                             let la = pure::line_addr_of(c.paddr);
-                            let mut hazard = false;
+                            let mut hazard = snoop_line == Some(la);
                             let mut ii = 0usize;
                             while ii < inval_count {
                                 let iv = invals[ii];
@@ -3329,10 +3635,39 @@ impl<
                                     hazard = true;
                                 }
                             }
-                            if hazard && slot.hit {
+                            if hazard && (slot.hit || snoop_line == Some(la)) {
                                 slot.hit = false;
                                 slot.hazard_retry = true;
                                 slot.miss = false;
+                            }
+                            // PL2 spec 1.1/3.1: offer the eligible
+                            // cacheable continuation to PL2 on the
+                            // C1 edge, before the lookup outcome
+                            // resolves at C3. A blocked line
+                            // (hazard retry) creates no offer.
+                            // Refusal cannot stall the PA read;
+                            // the ordinary C2 demand then applies.
+                            if !slot.hazard_retry {
+                                let generation = work_spec_gen[lane];
+                                work_spec_gen[lane] = generation.wrapping_add(1);
+                                slot.spec_generation = generation;
+                                slot.spec_captured = match self.pl2_lookup.try_call(Pl2LookupOffer {
+                                        lane,
+                                        generation,
+                                        tid: slot.tid,
+                                        phys_addr: c.paddr,
+                                        size: slot.size,
+                                        idx: slot.idx,
+                                        is_frag1: slot.is_frag1,
+                                        cflow_hint: slot.cflow_hint,
+                                        bank_map: slot.bank_map,
+                                        use_bank_map: slot.use_bank_map,
+                                        memory_type: c.memory_type,
+                                        want_refill: true,
+                                }) {
+                                    Some(true) => true,
+                                    _ => false,
+                                };
                             }
                         }
                     }
@@ -3443,6 +3778,8 @@ impl<
                     miss: false,
                     hazard_retry: false,
                     data_on_time: false,
+                    spec_captured: false,
+                    spec_generation: 0,
                 };
             }
             work_paired_pipe = next_pipe;
@@ -3504,6 +3841,14 @@ impl<
         }
 
         // ---- Phase C (§2.5/§2.6): Drain committed notifications & response FIFO ----
+        // Snoop acknowledgment (1.18): one transfer, payload
+        // stable under backpressure, exactly once.
+        let mut snoop_ack_pop = false;
+        if self.state_snoop_ack_count > 0 && self.snoop_inv_ack.rdy() {
+            self.snoop_inv_ack
+                .call(self.state_snoop_ack_data[self.state_snoop_ack_head]);
+            snoop_ack_pop = true;
+        }
         let mut ack_pop_count = 0usize;
         if self.state_ack_count > 0 && self.cache_ctrl_ack.rdy() {
             self.cache_ctrl_ack.call(CacheCtrlAck {
@@ -3603,6 +3948,10 @@ impl<
             ack_push,
             inval_count,
             invals,
+            next_snoop: work_snoop,
+            next_sbuf_attempted: work_sbuf_attempted,
+            snoop_ack_pop,
+            snoop_ack_push,
             sbuf_absorb,
             sbuf_drop_idx,
             sbuf_drain,
@@ -3621,6 +3970,7 @@ impl<
             next_paired_pipe: work_paired_pipe,
             next_paired_pool: work_paired_pool,
             next_paired_stamp: work_paired_stamp,
+            next_spec_gen: work_spec_gen,
             train_count,
             trains,
         });
@@ -3666,6 +4016,23 @@ impl<
                 self.state_ack_data[dst] = d.ack_push[ai];
                 self.state_ack_count = self.state_ack_count.wrapping_add(1);
                 ai += 1;
+            }
+
+            // Snoop slot, ack queue and stalled-drain marks.
+            self.state_snoop = d.next_snoop;
+            self.state_sbuf_attempted = d.next_sbuf_attempted;
+            if d.snoop_ack_pop && self.state_snoop_ack_count > 0 {
+                self.state_snoop_ack_head =
+                    self.state_snoop_ack_head.wrapping_add(1) % L1D_SNOOP_ACK_Q_DEPTH;
+                self.state_snoop_ack_count = self.state_snoop_ack_count.wrapping_sub(1);
+            }
+            if let Some(ack) = d.snoop_ack_push {
+                let dst = self
+                    .state_snoop_ack_head
+                    .wrapping_add(self.state_snoop_ack_count)
+                    % L1D_SNOOP_ACK_Q_DEPTH;
+                self.state_snoop_ack_data[dst] = ack;
+                self.state_snoop_ack_count = self.state_snoop_ack_count.wrapping_add(1);
             }
 
             // 3. CBO invalidations (before refill commit).
@@ -3793,6 +4160,7 @@ impl<
             self.state_paired_pipe = d.next_paired_pipe;
             self.state_paired_pool = d.next_paired_pool;
             self.state_paired_stamp = d.next_paired_stamp;
+            self.state_spec_gen = d.next_spec_gen;
 
             // 8. Predictor training (spec 2.9): update every lane
             // replica together, only if the physical line still
@@ -3815,4 +4183,118 @@ impl<
             }
         }
     }
+}
+
+/// Boundary sink for the snoop acknowledgment in block tests
+/// that do not drive the snoop port: counts acknowledgments.
+/// Every caller must bind before elaboration, so standalone
+/// L1DCache harnesses bind `snoop_inv_ack` here; compositions
+/// bind it to PL2 (directly or through the bridge).
+#[cl_component]
+pub struct SnoopAckSinkCL {
+    #[state(default = 0)]
+    pub state_count: usize,
+    #[pending]
+    q: ratchet::PendingBatch<SnoopInvAck, 8>,
+}
+
+impl SnoopAckSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl SnoopAckSinkCL {
+    #[callee]
+    pub fn snoop_inv_ack_in(&mut self, _m: SnoopInvAck) {
+        self.q.push(_m);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.state_count += 1;
+        }
+    }
+}
+
+/// Bind the L1DCache snoop acknowledgment to a boundary sink.
+pub fn bind_l1d_snoop_ack_sink<
+    const NUM_SETS: usize,
+    const ASSOC: usize,
+    const N_RD: usize,
+    const RESP_DEPTH: usize,
+    const NUM_SBUF: usize,
+>(
+    dut: &ratchet::CompHandle<L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>>,
+    sink: &ratchet::CompHandle<SnoopAckSinkCL>,
+) {
+    ratchet::bind(
+        &mut dut.borrow_mut().snoop_inv_ack,
+        sink,
+        SnoopAckSinkCL::snoop_inv_ack_in_ref(),
+    );
+}
+
+/// Boundary sink for the speculative PL2 ports (PL2 spec 1.1)
+/// when no PL2 is composed: every offer is refused capture, so
+/// paired demands keep the ordinary C2 request path exactly, and
+/// no resolution can arise. Block rigs bind this; compositions
+/// with a PL2 bind the real capture/resolve callees instead.
+#[cl_component]
+pub struct SpecLookupSinkCL {
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_offers: ratchet::ProbeState<u64>,
+    #[pending]
+    q: PendingBatch<u8, 64>,
+}
+
+impl SpecLookupSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl SpecLookupSinkCL {
+    #[callee(vis = bypass)]
+    pub fn pl2_lookup_in(&mut self, _offer: Pl2LookupOffer) -> bool {
+        self.q.push(1);
+        false
+    }
+    #[callee(vis = bypass)]
+    pub fn pl2_resolve_in(&mut self, _resolve: Pl2Resolve) {
+        self.q.push(2);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _m in self.q.drain() {
+            ratchet::probe!(self.state_offers += 1);
+        }
+    }
+}
+
+/// Bind the L1D speculative offer/resolve ports to a refusing
+/// boundary sink (see `SpecLookupSinkCL`).
+pub fn bind_spec_lookup_sink<
+    const NUM_SETS: usize,
+    const ASSOC: usize,
+    const N_RD: usize,
+    const RESP_DEPTH: usize,
+    const NUM_SBUF: usize,
+>(
+    dut: &ratchet::CompHandle<L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>>,
+    sink: &ratchet::CompHandle<SpecLookupSinkCL>,
+) {
+    let mut d = dut.borrow_mut();
+    ratchet::bind(
+        &mut d.pl2_lookup,
+        sink,
+        SpecLookupSinkCL::pl2_lookup_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.pl2_resolve,
+        sink,
+        SpecLookupSinkCL::pl2_resolve_in_ref(),
+    );
 }

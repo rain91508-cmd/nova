@@ -16,12 +16,19 @@
 //!   and `FLUSH_DONE` gates `flush_ack` on full MSHR drain (P4 Q5).
 //! - Reserved `FLUSH_TXN_ID = 0xFFFF` is never accepted on `icache_from_fetch`;
 //!   `valid == false` presentations on fetch/flush are no-ops.
+//! - PL2 back-invalidation (`ic_inv_req`/`ic_inv_ack`, PL2 spec
+//!   1.2/2.4): one slot blocks new lookups of its physical line,
+//!   suppresses pending fill/prefetch publication for the line,
+//!   clears every matching way, and acknowledges exactly once.
+//!   The VIPT index lies inside the page offset, so the physical
+//!   line names the same set as every synonym.
 
 use crate::cl::params::{CACHE_BLK_SIZE, FT_SIZE};
 use crate::cl::pl2_cache::IcPrefetchPush;
 use crate::cl::types::{
     FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
-    ICacheToFetchResp, ITLBReq, ITLBResp, MMUFence, FETCH_TO_ICACHE_REQ_EMPTY,
+    ICacheToFetchResp, IcInvAck, IcInvReq, ITLBReq, ITLBResp, MMUFence,
+    FETCH_TO_ICACHE_REQ_EMPTY, IC_INV_ACK_EMPTY,
     FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE, FLUSH_INVALIDATE_BY_VA,
     ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
@@ -184,6 +191,22 @@ struct FlushInvOp {
     pa_page: u64,
 }
 
+/// PL2 back-invalidation slot (PL2 spec 2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IcInvSlot {
+    pub valid: bool,
+    pub line_addr: u64,
+    pub snoop_id: u16,
+}
+
+pub const IC_INV_SLOT_EMPTY: IcInvSlot = IcInvSlot {
+    valid: false,
+    line_addr: 0,
+    snoop_id: 0,
+};
+
+pub const IC_INV_ACK_Q_DEPTH: usize = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ICacheStepDelta {
     twb_push: [Option<TWBEntry>; 2],
@@ -222,6 +245,12 @@ struct ICacheStepDelta {
     stall_coalesce_full: bool,
     pf_install: Option<(u64, u64, Bits<512>)>,
     pf_dropped: bool,
+    next_ic_inv: IcInvSlot,
+    /// Back-invalidation line address; commit clears both bank
+    /// halves of the line (FE-1 banked arrays).
+    ic_inv_apply: Option<u64>,
+    ic_ack_pop: bool,
+    ic_ack_push: Option<IcInvAck>,
 }
 
 #[ratchet::cl_pure]
@@ -519,6 +548,15 @@ pub struct ICacheV2CL<
     pub state_pf_installed: u64,
     #[state(default = 0)]
     pub state_pf_dropped: u64,
+    // PL2 back-invalidation slot + ack queue.
+    #[state(default = IC_INV_SLOT_EMPTY)]
+    pub state_ic_inv: IcInvSlot,
+    #[state(default = [IC_INV_ACK_EMPTY; IC_INV_ACK_Q_DEPTH])]
+    state_ic_ack_data: [IcInvAck; IC_INV_ACK_Q_DEPTH],
+    #[state(default = 0)]
+    state_ic_ack_head: usize,
+    #[state(default = 0)]
+    pub state_ic_ack_count: usize,
 
     // Layer 1 intake slots (`vis = bypass` so up_step consumes same cycle).
     #[pending(vis = bypass)]
@@ -533,6 +571,8 @@ pub struct ICacheV2CL<
     pending_flush_req: Pending<ICacheFlushReq>,
     #[pending(vis = bypass)]
     pending_pf_push: Pending<IcPrefetchPush>,
+    #[pending(vis = bypass)]
+    pending_ic_inv: Pending<IcInvReq>,
 
     // Next-state staging.
     #[pending]
@@ -559,6 +599,9 @@ pub struct ICacheV2CL<
     pub flush_ack: Caller<ICacheFlushAck, ()>,
     #[caller]
     pub mmu_fence: Caller<MMUFence, ()>,
+    /// PL2 back-invalidation acknowledgment.
+    #[caller]
+    pub ic_inv_ack: Caller<IcInvAck, ()>,
 }
 
 impl<
@@ -919,6 +962,14 @@ impl<
         self.pending_pf_push.set(push);
     }
 
+    /// PL2 back-invalidation request (PL2 spec 1.2/2.4).
+    /// Acceptance reserves the slot and ack capacity; the ack
+    /// waits until no pending publication can restore the line.
+    #[callee(rdy = !self.pending_ic_inv.valid() && !self.state_ic_inv.valid && self.state_ic_ack_count < IC_INV_ACK_Q_DEPTH, vis = bypass)]
+    pub fn ic_inv_req(&mut self, req: IcInvReq) {
+        self.pending_ic_inv.set(req);
+    }
+
     /// Unified single-cycle step: `up_process -> up_issue -> up_forward`.
     #[once]
     pub fn up_step(&mut self) {
@@ -960,6 +1011,23 @@ impl<
         let mut stall_coalesce_full = false;
         let mut pf_install: Option<(u64, u64, Bits<512>)> = None;
         let mut pf_dropped = false;
+        // Back-invalidation slot: a request accepted this cycle
+        // blocks its line from this cycle.
+        let mut work_ic_inv = self.state_ic_inv;
+        if !work_ic_inv.valid {
+            if let Some(req) = self.pending_ic_inv.try_consume() {
+                work_ic_inv = IcInvSlot {
+                    valid: true,
+                    line_addr: pure::line_base_paddr(req.line_addr, LINE_BYTES),
+                    snoop_id: req.snoop_id,
+                };
+            }
+        }
+        let ic_inv_line: Option<u64> = if work_ic_inv.valid {
+            Some(work_ic_inv.line_addr)
+        } else {
+            None
+        };
 
         // ------------------------------------------------------------
         // (a) Memory response: cache fill / error (Spec §3.6)
@@ -1010,7 +1078,12 @@ impl<
                         resp_push_count = resp_push_count.wrapping_add(1);
                         w += 1;
                     }
-                    if !resp.error && !stale {
+                    // A pending publication for the back-invalidated
+                    // line must not restore it (PL2 spec 2.4);
+                    // waiters still receive their older response.
+                    let inv_suppress = ic_inv_line
+                        == Some(pure::line_base_paddr(m.paddr, LINE_BYTES));
+                    if !resp.error && !stale && !inv_suppress {
                         mshr_fill = Some(MSHRFillOp {
                             mshr_id: resp.mshr_id,
                             data: resp.data,
@@ -1028,7 +1101,10 @@ impl<
         // the page offset, so PA and VA indexes agree).
         // ------------------------------------------------------------
         if let Some(push) = self.pending_pf_push.try_consume() {
-            if push.epoch == self.state_flush_epoch && self.state_flush_stage == FLUSH_IDLE {
+            if push.epoch == self.state_flush_epoch
+                && self.state_flush_stage == FLUSH_IDLE
+                && ic_inv_line != Some(pure::line_base_paddr(push.line_addr, LINE_BYTES))
+            {
                 let ptag = pure::extract_ptag(push.line_addr, block_offset_bits, index_bits);
                 let mut data = Bits::<512>::ZERO;
                 let mut wi = 0usize;
@@ -1171,7 +1247,11 @@ impl<
             let mut i = 0;
             while i < TWB_SIZE {
                 let e = self.state_twb[i];
-                if e.valid && e.translated && e.epoch == self.state_flush_epoch {
+                if e.valid
+                    && e.translated
+                    && e.epoch == self.state_flush_epoch
+                    && ic_inv_line != Some(pure::line_base_paddr(e.paddr, LINE_BYTES))
+                {
                     if parked_count < 8 {
                         parked[parked_count] = Some(e);
                         parked_count += 1;
@@ -1639,6 +1719,9 @@ impl<
         }
 
         // Fresh bank read + physical tag compare per lookup (Q4).
+        // A lookup naming the back-invalidated line parks in the
+        // TWB until the acknowledgment releases the line; the
+        // parked-retry path above likewise skips that line.
         let mut repl_count = 0usize;
         let mut coalesce_count = 0usize;
         let mut li = 0;
@@ -1646,6 +1729,10 @@ impl<
             let (entry, t_paddr) = lookups[li].unwrap();
             twb_translated[translated_count] = Some((entry.txn_id, t_paddr));
             translated_count += 1;
+            if ic_inv_line == Some(pure::line_base_paddr(t_paddr, LINE_BYTES)) {
+                li += 1;
+                continue;
+            }
             let index = pure::extract_index(entry.vaddr, block_offset_bits, NUM_SETS);
             let bank = pure::bank_index(entry.vaddr, NUM_BANKS);
             let bset = pure::bank_set(
@@ -1970,6 +2057,42 @@ impl<
             }
         }
 
+        // ------------------------------------------------------------
+        // (h) Back-invalidation apply + ack (PL2 spec 2.4)
+        // ------------------------------------------------------------
+        let mut ic_inv_apply: Option<u64> = None;
+        let mut ic_ack_push: Option<IcInvAck> = None;
+        if work_ic_inv.valid {
+            // Wait until no MSHR publication for the line is
+            // pending; a fill landing this cycle is suppressed
+            // above and its MSHR frees this cycle.
+            let mut mshr_live = false;
+            let mut mi = 0usize;
+            while mi < NUM_MSHRS {
+                let m = self.state_mshr[mi];
+                if m.valid
+                    && mshr_free_id != Some(mi)
+                    && pure::line_base_paddr(m.paddr, LINE_BYTES) == work_ic_inv.line_addr
+                {
+                    mshr_live = true;
+                }
+                mi += 1;
+            }
+            if !mshr_live {
+                ic_inv_apply = Some(work_ic_inv.line_addr);
+                ic_ack_push = Some(IcInvAck {
+                    snoop_id: work_ic_inv.snoop_id,
+                });
+                work_ic_inv = IC_INV_SLOT_EMPTY;
+            }
+        }
+        let mut ic_ack_pop = false;
+        if self.state_ic_ack_count > 0 && self.ic_inv_ack.rdy() {
+            self.ic_inv_ack
+                .call(self.state_ic_ack_data[self.state_ic_ack_head]);
+            ic_ack_pop = true;
+        }
+
         self.next_step.set(ICacheStepDelta {
             twb_push,
             twb_translated,
@@ -2007,6 +2130,10 @@ impl<
             stall_coalesce_full,
             pf_install,
             pf_dropped,
+            next_ic_inv: work_ic_inv,
+            ic_inv_apply,
+            ic_ack_pop,
+            ic_ack_push,
         });
     }
 
@@ -2395,6 +2522,55 @@ impl<
                 }
             }
 
+            // 9b. Back-invalidation: clear every matching way
+            // (after fill/pf install above, so a same-cycle
+            // publication cannot survive it), slot and ack queue.
+            if let Some(line_addr) = d.ic_inv_apply {
+                // Bank/set index bits lie inside the page offset,
+                // so the physical line address names the same
+                // bank pair a virtual address would.
+                let ptag = pure::extract_ptag(
+                    line_addr,
+                    pure::log2_pow2(LINE_BYTES),
+                    pure::log2_pow2(NUM_SETS),
+                );
+                let chunks = LINE_BYTES / FT_SIZE;
+                let mut c = 0;
+                while c < chunks {
+                    let hva = line_addr.wrapping_add((c * FT_SIZE) as u64);
+                    let bank = pure::bank_index(hva, NUM_BANKS);
+                    let bset = pure::bank_set(
+                        hva,
+                        pure::log2_pow2(LINE_BYTES),
+                        NUM_SETS,
+                        LINE_BYTES,
+                        NUM_BANKS,
+                    );
+                    let mut w = 0;
+                    while w < ASSOC {
+                        if self.state_tag_valid[bank][bset][w]
+                            && self.state_tag_ptag[bank][bset][w] == ptag
+                        {
+                            self.state_tag_valid[bank][bset][w] = false;
+                        }
+                        w += 1;
+                    }
+                    c += 1;
+                }
+            }
+            self.state_ic_inv = d.next_ic_inv;
+            if d.ic_ack_pop && self.state_ic_ack_count > 0 {
+                self.state_ic_ack_head =
+                    self.state_ic_ack_head.wrapping_add(1) % IC_INV_ACK_Q_DEPTH;
+                self.state_ic_ack_count = self.state_ic_ack_count.wrapping_sub(1);
+            }
+            if let Some(ack) = d.ic_ack_push {
+                let dst = self.state_ic_ack_head.wrapping_add(self.state_ic_ack_count)
+                    % IC_INV_ACK_Q_DEPTH;
+                self.state_ic_ack_data[dst] = ack;
+                self.state_ic_ack_count = self.state_ic_ack_count.wrapping_add(1);
+            }
+
             // 10. Flush FSM + backpressure.
             self.state_flush_stage = d.flush_stage;
             self.state_flush_type = d.flush_type;
@@ -2410,4 +2586,70 @@ impl<
             self.state_stall_coalesce_full = d.stall_coalesce_full;
         }
     }
+}
+
+/// Boundary sink for the back-invalidation acknowledgment in
+/// block tests that do not drive `ic_inv_req`.
+#[cl_component]
+pub struct IcInvAckSinkCL {
+    #[state(default = 0)]
+    pub state_count: usize,
+    #[pending]
+    q: ratchet::PendingBatch<IcInvAck, 8>,
+}
+
+impl IcInvAckSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl IcInvAckSinkCL {
+    #[callee]
+    pub fn ic_inv_ack_in(&mut self, _m: IcInvAck) {
+        self.q.push(_m);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.state_count += 1;
+        }
+    }
+}
+
+/// Bind the ICache back-invalidation acknowledgment to a sink.
+pub fn bind_ic_inv_ack_sink<
+    const NUM_SETS: usize,
+    const ASSOC: usize,
+    const LINE_BYTES: usize,
+    const NUM_MSHRS: usize,
+    const MAX_WAITERS: usize,
+    const TWB_SIZE: usize,
+    const RESP_DEPTH: usize,
+    const LANES: usize,
+    const NUM_BANKS: usize,
+    const BANK_SETS: usize,
+>(
+    dut: &ratchet::CompHandle<
+        ICacheV2CL<
+            NUM_SETS,
+            ASSOC,
+            LINE_BYTES,
+            NUM_MSHRS,
+            MAX_WAITERS,
+            TWB_SIZE,
+            RESP_DEPTH,
+            LANES,
+            NUM_BANKS,
+            BANK_SETS,
+        >,
+    >,
+    sink: &ratchet::CompHandle<IcInvAckSinkCL>,
+) {
+    ratchet::bind(
+        &mut dut.borrow_mut().ic_inv_ack,
+        sink,
+        IcInvAckSinkCL::ic_inv_ack_in_ref(),
+    );
 }

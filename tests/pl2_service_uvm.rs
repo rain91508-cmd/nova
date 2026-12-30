@@ -406,6 +406,23 @@ impl H {
         }
         panic!("timeout waiting for mem req");
     }
+    fn wait_mem_req_addr(&mut self, paddr: u64) -> PL2MemReq {
+        for _ in 0..300 {
+            if let Some(ev) = self.mem_req.try_recv() {
+                if ev.args.paddr == paddr {
+                    return ev.args;
+                }
+                // Earlier acquisition delayed by victim
+                // withdrawal: complete it so its install and
+                // feedback proceed.
+                let stale = ev.args;
+                self.mem_respond(stale, line_seed(stale.paddr), false);
+                continue;
+            }
+            self.sim.tick();
+        }
+        panic!("timeout waiting for mem req {paddr:#x}");
+    }
     fn mem_reqs(&mut self) -> Vec<PL2MemReq> {
         self.mem_req.drain().into_iter().map(|e| e.args).collect()
     }
@@ -682,11 +699,16 @@ fn scenario_prefetch_destinations_feedback_and_promotion() -> Coverage {
     cov.op("pf_duplicate"); cov.txn("dpf", "dropped");
     let req = h.wait_mem_req();
     h.mem_respond(req, line_seed(0x2500), false);
-    h.ticks(8);
+    // Install may withdraw presence victims first (back-
+    // invalidation acknowledgment latency).
+    h.ticks(40);
     // Promotion: demand coalesces into the hint acquisition.
+    // The 0x2500 tagged line is evicted by this fill: unused
+    // feedback precedes the promotion feedback.
+    fb.expect((16, PF_EV_UNUSED));
     fb.expect((18, PF_EV_LATE));
     h.dpf(pf_req(0x2600, PF_DEST_PL2, 18, 0));
-    let req = h.wait_mem_req();
+    let req = h.wait_mem_req_addr(0x2600);
     h.load(load_req(0x2600, 4, 2, MEM_TYPE_CACHEABLE));
     h.ticks(3);
     assert!(h.mem_req.is_empty(), "promotion must not refetch");
@@ -694,12 +716,11 @@ fn scenario_prefetch_destinations_feedback_and_promotion() -> Coverage {
     h.ticks(12);
     assert_eq!(h.load_resps().len(), 1);
     let r: Vec<_> = h.dpf_fb.drain().into_iter().map(|e| e.args).collect();
-    assert_eq!(r.len(), 1);
+    assert_eq!(r.len(), 2, "promoted fb: {:?}", r.iter().map(|x| (x.source_id, x.event)).collect::<Vec<_>>());
     fb.actual((r[0].source_id, r[0].event));
+    fb.actual((r[1].source_id, r[1].event));
     cov.op("pf_promoted_late"); cov.txn("dpf", "late");
-    // Merged: hint arrives behind a demand acquisition. (The
-    // 0x2500 tagged line is evicted by these fills: unused first.)
-    fb.expect((16, PF_EV_UNUSED));
+    // Merged: hint arrives behind a demand acquisition.
     fb.expect((19, PF_EV_LATE));
     h.load(load_req(0x2700, 4, 3, MEM_TYPE_CACHEABLE));
     let req = h.wait_mem_req();
@@ -709,9 +730,8 @@ fn scenario_prefetch_destinations_feedback_and_promotion() -> Coverage {
     h.ticks(12);
     assert_eq!(h.load_resps().len(), 1);
     let r: Vec<_> = h.dpf_fb.drain().into_iter().map(|e| e.args).collect();
-    assert_eq!(r.len(), 2, "merged fb: {:?}", r.iter().map(|x| (x.source_id, x.event)).collect::<Vec<_>>());
+    assert_eq!(r.len(), 1, "merged fb: {:?}", r.iter().map(|x| (x.source_id, x.event)).collect::<Vec<_>>());
     fb.actual((r[0].source_id, r[0].event));
-    fb.actual((r[1].source_id, r[1].event));
     cov.op("pf_merged_late");
     // Error fill suppresses the speculative copy.
     fb.expect((20, PF_EV_DROPPED));
