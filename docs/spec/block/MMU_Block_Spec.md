@@ -202,11 +202,22 @@ encoding stands at its home spec. MMU returns the value only.
 
 ### 3.3 Instruction ports
 
-ICache presents at most one instruction request in one cycle.
+ICache presents at most `maxFetchReqPerCycle` instruction
+requests in one cycle (Frontend §2).
+
+The single-request form presents one request on one port. The
+dual-request form presents two requests on two ports. Each
+port takes one request in one cycle.
+
 The request fields and response fields match ICache §3.4. The
-context fields ride the request. Their names replace the
+context fields ride each request. Their names replace the
 `icache_req_` prefix with `itlb_req_`. Modified-privilege
 controls do not apply to fetch.
+
+Both lanes look up in the same cycle. A miss on each lane
+queues in lane order. One instruction walk runs at a time in
+the dual-request form. The older queued miss walks first. A
+fence or invalidation voids each held lane answer alike.
 
 The permission bit order is read, write, execute. The bits are
 0, 1, and 2 in that order. A response names its request by

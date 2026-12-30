@@ -187,10 +187,10 @@ struct FlushInvOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ICacheStepDelta {
     twb_push: [Option<TWBEntry>; 2],
-    twb_translated: [Option<(u16, u64)>; 2],
-    twb_remove: [Option<u16>; 2],
-    twb_void: [Option<u16>; 2],
-    twb_retranslate: Option<u16>,
+    twb_translated: [Option<(u16, u64)>; 4],
+    twb_remove: [Option<u16>; 4],
+    twb_void: [Option<u16>; 4],
+    twb_retranslate: [Option<u16>; 2],
     skid_set: [Option<ITLBResp>; 2],
     bank_conflict_inc: bool,
     skid_clear: bool,
@@ -522,6 +522,8 @@ pub struct ICacheV2CL<
     #[pending(vis = bypass)]
     pending_itlb_resp: Pending<ITLBResp>,
     #[pending(vis = bypass)]
+    pending_itlb_resp2: Pending<ITLBResp>,
+    #[pending(vis = bypass)]
     pending_flush_req: Pending<ICacheFlushReq>,
     #[pending(vis = bypass)]
     pending_pf_push: Pending<IcPrefetchPush>,
@@ -535,6 +537,10 @@ pub struct ICacheV2CL<
     pub icache_to_fetch: Caller<ICacheToFetchResp, ()>,
     #[caller]
     pub itlb_req: Caller<ITLBReq, ()>,
+    /// Slice 3 second translation lane. Driven only at LANES=2;
+    /// the single-request form leaves it unbound and never calls it.
+    #[caller]
+    pub itlb_req2: Caller<ITLBReq, ()>,
     #[caller]
     pub mem_req: Caller<ICacheMemReq, ()>,
     #[caller]
@@ -743,6 +749,12 @@ impl<
         self.pending_itlb_resp.set(pure::normalize_itlb_resp(resp));
     }
 
+    /// Slice 3 second translation response lane (LANES=2 only).
+    #[callee(rdy = LANES == 2 && !self.pending_itlb_resp2.valid(), vis = bypass)]
+    pub fn itlb_resp2(&mut self, resp: ITLBResp) {
+        self.pending_itlb_resp2.set(pure::normalize_itlb_resp(resp));
+    }
+
     #[callee(rdy = !self.pending_flush_req.valid(), vis = bypass)]
     pub fn flush_req(&mut self, req: ICacheFlushReq) {
         if !req.valid {
@@ -780,10 +792,10 @@ impl<
         let index_bits = pure::log2_pow2(NUM_SETS);
 
         let mut twb_push: [Option<TWBEntry>; 2] = [None; 2];
-        let mut twb_translated: [Option<(u16, u64)>; 2] = [None; 2];
-        let mut twb_remove: [Option<u16>; 2] = [None; 2];
-        let mut twb_void: [Option<u16>; 2] = [None; 2];
-        let mut twb_retranslate: Option<u16> = None;
+        let mut twb_translated: [Option<(u16, u64)>; 4] = [None; 4];
+        let mut twb_remove: [Option<u16>; 4] = [None; 4];
+        let mut twb_void: [Option<u16>; 4] = [None; 4];
+        let mut twb_retranslate: [Option<u16>; 2] = [None; 2];
         let mut skid_set: [Option<ITLBResp>; 2] = [None; 2];
         let mut skid_clear = false;
         let mut bank_conflict_inc = false;
@@ -891,13 +903,15 @@ impl<
         // ------------------------------------------------------------
         // (b) Fetch accept: issue translation & park in TWB (Spec §3.1/§3.4)
         // (b) Fetch accept: park lanes in TWB, issue translation
-        // (Spec §3.1/§3.4). One ITLB port until slice 3: a same-page,
-        // same-context pair shares the older lane's translation; a
-        // different-page younger lane parks untranslated and issues in
-        // a later cycle.
+        // (Spec §3.1/§3.4). Slice 3: a same-page, same-context pair
+        // shares the older lane's translation; a different-page pair
+        // issues both lanes the same cycle on the two ITLB ports
+        // (LANES=2). If the second port is not ready the younger lane
+        // parks untranslated and issues through (b2).
         // ------------------------------------------------------------
         let mut just_accepted: [Option<TWBEntry>; 2] = [None; 2];
         let mut issued_translation = false;
+        let mut issued_translation2 = false;
         if self.pending_fetch_req.valid()
             && self.state_flush_stage == FLUSH_IDLE
             && self.itlb_req.rdy()
@@ -913,6 +927,10 @@ impl<
                         && (pf.lanes.reqs[0].vaddr >> PAGE_OFFSET_WIDTH)
                             == (pf.lanes.reqs[1].vaddr >> PAGE_OFFSET_WIDTH)
                         && pure::same_translation_context(pf.lanes.reqs[0], pf.lanes.reqs[1]);
+                    issued_translation2 = pf.lanes.count == 2
+                        && !shared
+                        && LANES == 2
+                        && self.itlb_req2.rdy();
                     let mut i = 0;
                     while i < pf.lanes.count {
                         let req = pf.lanes.reqs[i];
@@ -926,7 +944,7 @@ impl<
                             paddr: 0,
                             epoch: self.state_flush_epoch,
                             seq: next_seq,
-                            awaiting: i == 0 || shared,
+                            awaiting: i == 0 || shared || issued_translation2,
                             ctx: req,
                             share_valid: i == 1 && shared,
                             share_txn: if i == 1 && shared {
@@ -943,35 +961,53 @@ impl<
                     self.itlb_req
                         .call(pure::make_itlb_req_fetch(pf.lanes.reqs[0]));
                     issued_translation = true;
+                    if issued_translation2 {
+                        self.itlb_req2
+                            .call(pure::make_itlb_req_fetch(pf.lanes.reqs[1]));
+                    }
                 }
             }
         }
 
-        // (b2) Issue one parked translation: a different-page younger
-        // lane serialized behind its pair, or an epoch-voided entry
-        // retranslating (F15). Oldest first; flush idle; port free.
-        if !issued_translation
-            && self.state_flush_stage == FLUSH_IDLE
-            && self.itlb_req.rdy()
-        {
-            let mut cand: Option<TWBEntry> = None;
+        // (b2) Issue parked translations, oldest first, up to one per
+        // free ITLB port: a younger lane whose second port was busy,
+        // or epoch-voided entries retranslating (F15). Flush idle.
+        if self.state_flush_stage == FLUSH_IDLE {
+            let mut cands: [Option<TWBEntry>; 2] = [None; 2];
+            let mut cand_count = 0usize;
             let mut i = 0;
             while i < TWB_SIZE {
                 let e = self.state_twb[i];
                 if e.valid && !e.translated && !e.awaiting {
-                    let take = match cand {
-                        None => true,
-                        Some(q) => e.seq < q.seq,
-                    };
-                    if take {
-                        cand = Some(e);
+                    if cand_count < 2 {
+                        cands[cand_count] = Some(e);
+                        cand_count += 1;
+                    } else if e.seq < cands[1].unwrap().seq {
+                        cands[1] = Some(e);
+                    }
+                    if cand_count == 2 && cands[1].unwrap().seq < cands[0].unwrap().seq {
+                        let t = cands[0];
+                        cands[0] = cands[1];
+                        cands[1] = t;
                     }
                 }
                 i += 1;
             }
-            if let Some(e) = cand {
+            let mut ci = 0;
+            if !issued_translation && self.itlb_req.rdy() && ci < cand_count {
+                let e = cands[ci].unwrap();
                 self.itlb_req.call(pure::make_itlb_req_fetch(e.ctx));
-                twb_retranslate = Some(e.txn_id);
+                twb_retranslate[0] = Some(e.txn_id);
+                ci += 1;
+            }
+            if LANES == 2
+                && !issued_translation2
+                && self.itlb_req2.rdy()
+                && ci < cand_count
+            {
+                let e = cands[ci].unwrap();
+                self.itlb_req2.call(pure::make_itlb_req_fetch(e.ctx));
+                twb_retranslate[1] = Some(e.txn_id);
             }
         }
 
@@ -1004,15 +1040,26 @@ impl<
                 i += 1;
             }
         }
-        let mut new_resp: Option<ITLBResp> = None;
+        let mut new_resps: [Option<ITLBResp>; 2] = [None; 2];
         if let Some(t) = self.pending_itlb_resp.try_consume() {
             if t.valid {
-                new_resp = Some(t);
+                new_resps[0] = Some(t);
+            }
+        }
+        if let Some(t) = self.pending_itlb_resp2.try_consume() {
+            if t.valid {
+                new_resps[1] = Some(t);
             }
         }
         // Flush-identity response is flush work, not a fetch resolution.
-        let mut fetch_resp: Option<ITLBResp> = None;
-        if let Some(t) = new_resp {
+        // It rides lane 0 only; lane 1 always carries fetch work.
+        let mut fetch_resps: [Option<ITLBResp>; 2] = [None; 2];
+        let mut fetch_resp_count = 0usize;
+        if let Some(t) = new_resps[1] {
+            fetch_resps[fetch_resp_count] = Some(t);
+            fetch_resp_count += 1;
+        }
+        if let Some(t) = new_resps[0] {
             if t.txn_id == FLUSH_TXN_ID {
                 assert!(
                     self.state_flush_stage == FLUSH_TRANSLATE && self.state_flush_req_sent,
@@ -1037,7 +1084,10 @@ impl<
                     flush_paddr = t.paddr;
                 }
             } else {
-                fetch_resp = Some(t);
+                // Lane 0 first: keep older-lane response ahead.
+                fetch_resps[1] = fetch_resps[0];
+                fetch_resps[0] = Some(t);
+                fetch_resp_count += 1;
             }
         }
         // Resolution priority: skid responses first (never wait behind
@@ -1057,16 +1107,20 @@ impl<
             chosen_resp = self.state_skid;
             chosen_count = skid_count;
             skid_clear = true;
-            if let Some(t) = fetch_resp {
-                skid_set[0] = Some(t);
+            let mut fi = 0;
+            while fi < fetch_resp_count {
+                skid_set[fi] = fetch_resps[fi];
+                fi += 1;
             }
         } else if parked_count >= LANES {
-            if let Some(t) = fetch_resp {
-                skid_set[0] = Some(t);
+            let mut fi = 0;
+            while fi < fetch_resp_count {
+                skid_set[fi] = fetch_resps[fi];
+                fi += 1;
             }
-        } else if let Some(t) = fetch_resp {
-            chosen_resp[0] = Some(t);
-            chosen_count = 1;
+        } else {
+            chosen_resp = fetch_resps;
+            chosen_count = fetch_resp_count;
         }
 
         // Expand chosen responses to lookup candidates. A shared
@@ -1075,6 +1129,7 @@ impl<
         let mut lookups: [Option<(TWBEntry, u64)>; 2] = [None; 2];
         let mut lookup_count = 0usize;
         let mut remove_count = 0usize;
+        let mut overflow_count = 0usize;
         let mut void_count = 0usize;
         let mut ci = 0;
         while ci < chosen_count {
@@ -1163,10 +1218,11 @@ impl<
                     lookup_count += 1;
                 } else {
                     // No resolution slot: park translated for retry.
-                    twb_translated[lookup_count - LANES] = Some((
+                    twb_translated[2 + overflow_count] = Some((
                         entry.txn_id,
                         (t.paddr & !(PAGE_SIZE - 1)) | (entry.vaddr & (PAGE_SIZE - 1)),
                     ));
+                    overflow_count += 1;
                 }
                 ei += 1;
             }
@@ -1566,7 +1622,7 @@ impl<
                 pk += 1;
             }
             let mut tk = 0;
-            while tk < 2 {
+            while tk < 4 {
                 if let Some((t_txn, t_paddr)) = d.twb_translated[tk] {
                     let mut i = 0;
                     while i < TWB_SIZE {
@@ -1593,17 +1649,21 @@ impl<
                 }
                 tk += 1;
             }
-            if let Some(rt_txn) = d.twb_retranslate {
-                let mut i = 0;
-                while i < TWB_SIZE {
-                    if self.state_twb[i].valid && self.state_twb[i].txn_id == rt_txn {
-                        self.state_twb[i].translated = false;
-                        self.state_twb[i].awaiting = true;
-                        self.state_twb[i].share_valid = false;
-                        self.state_twb[i].epoch = self.state_flush_epoch;
+            let mut rtk = 0;
+            while rtk < 2 {
+                if let Some(rt_txn) = d.twb_retranslate[rtk] {
+                    let mut i = 0;
+                    while i < TWB_SIZE {
+                        if self.state_twb[i].valid && self.state_twb[i].txn_id == rt_txn {
+                            self.state_twb[i].translated = false;
+                            self.state_twb[i].awaiting = true;
+                            self.state_twb[i].share_valid = false;
+                            self.state_twb[i].epoch = self.state_flush_epoch;
+                        }
+                        i += 1;
                     }
-                    i += 1;
                 }
+                rtk += 1;
             }
             if d.skid_clear {
                 self.state_skid = [None; 2];
@@ -1631,7 +1691,7 @@ impl<
             }
             self.state_next_seq = d.next_seq;
             let mut rk = 0;
-            while rk < 2 {
+            while rk < 4 {
                 if let Some(rm_txn) = d.twb_remove[rk] {
                     let mut i = 0;
                     while i < TWB_SIZE {

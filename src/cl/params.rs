@@ -27,6 +27,9 @@ const _: () = assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE ==
 pub const ICACHE_NUM_BANKS: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 4 } else { 1 };
 pub const ICACHE_TWB_SIZE: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 8 } else { 4 };
 pub const ICACHE_RESP_DEPTH: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 40 } else { 36 };
+/// Instruction translation lanes (MMU spec section 3.3): one ITLB
+/// port in the single-request form, two in the dual-request form.
+pub const ITLB_LANES: usize = MAX_FETCH_REQ_PER_CYCLE;
 pub const MAX_TAKEN_PRED_PER_CYCLE: usize = 1;
 
 // ---- Core sizing ----

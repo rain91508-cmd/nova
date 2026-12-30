@@ -1349,6 +1349,7 @@ pub struct MMUCL<
     const DTLBPorts: usize = 7,
     const WalkCacheLookupsPerCycle: usize = 1,
     const NT: usize = MAX_THREADS,
+    const LANES: usize = 1,
 > {
     #[state(default = [TLB_ENTRY_EMPTY; DTLBEntries])]
     pub state_dtlb: [TLBEntry; DTLBEntries],
@@ -1511,6 +1512,8 @@ pub struct MMUCL<
     #[pending(vis = bypass)]
     pending_ireq: Pending<(ITLBReq, u64, u64)>,
     #[pending(vis = bypass)]
+    pending_ireq2: Pending<(ITLBReq, u64, u64)>,
+    #[pending(vis = bypass)]
     pending_fence: Pending<MMUFence>,
     #[pending(vis = bypass)]
     pending_tlbi_notice: PendingBatch<usize, 4>,
@@ -1522,7 +1525,7 @@ pub struct MMUCL<
     #[pending]
     next_d_pop: Pending<usize>,
     #[pending]
-    next_i_pop: Pending<bool>,
+    next_i_pop: Pending<usize>,
     #[pending]
     next_step: Pending<
         MMUStepDelta<
@@ -1543,6 +1546,9 @@ pub struct MMUCL<
     pub translate_result: Caller<TranslateResult, ()>,
     #[caller]
     pub itlb_resp: Caller<ITLBResp, ()>,
+    /// Slice 3 second instruction response lane (LANES=2 only).
+    #[caller]
+    pub itlb_resp2: Caller<ITLBResp, ()>,
     #[caller]
     pub mmu_pl2_req: Caller<MMUPL2Req, ()>,
     #[caller]
@@ -1569,6 +1575,7 @@ impl<
         const DTLBPorts: usize,
         const WalkCacheLookupsPerCycle: usize,
         const NT: usize,
+        const LANES: usize,
     >
     MMUCL<
         DTLBEntries,
@@ -1587,6 +1594,7 @@ impl<
         DTLBPorts,
         WalkCacheLookupsPerCycle,
         NT,
+        LANES,
     >
 {
     pub fn construct() -> Self {
@@ -1660,6 +1668,7 @@ impl<
             "WalkCacheLookupsPerCycle >= 1"
         );
         assert!(NT >= 1, "MMU NT >= 1");
+        assert!(LANES == 1 || LANES == 2, "MMUCL: LANES ({LANES}) must be 1 or 2 (maxFetchReqPerCycle)");
         Self::cl_new()
     }
 }
@@ -1682,6 +1691,7 @@ impl<
         const DTLBPorts: usize,
         const WalkCacheLookupsPerCycle: usize,
         const NT: usize,
+        const LANES: usize,
     >
     MMUCL<
         DTLBEntries,
@@ -1700,6 +1710,7 @@ impl<
         DTLBPorts,
         WalkCacheLookupsPerCycle,
         NT,
+        LANES,
     >
 {
     /// Data lanes: up to `DTLBPorts` requests present in one cycle
@@ -1785,6 +1796,40 @@ impl<
             .set((req, self.state_fence_gen, tlbi_gen));
     }
 
+    /// Slice 3 second instruction request lane. Ready only in the
+    /// dual-request form; LANES=1 keeps exactly one instruction port.
+    /// Same protocol asserts and generation stamps as lane 0.
+    #[callee(rdy = LANES == 2 && !self.pending_ireq2.valid(), vis = bypass)]
+    pub fn itlb_req2(&mut self, req: ITLBReq) {
+        let forced = req.v || req.force_virt;
+        if forced {
+            assert!(
+                pure::root_mode_ok(req.vsatp) && pure::root_mode_ok(req.hgatp),
+                "MMU itlb_req2 guest root mode is not bare or Sv39"
+            );
+        } else if req.cur_priv != 3 {
+            assert!(
+                pure::root_mode_ok(req.satp),
+                "MMU itlb_req2 satp mode is not bare or Sv39"
+            );
+        }
+        let vs_active =
+            ((req.vsatp.wrapping_shr(60) & 0xF) == 8) || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
+        let translated = (forced && vs_active)
+            || (!forced && req.cur_priv != 3 && (req.satp.wrapping_shr(60) & 0xF) == 8);
+        assert!(
+            !translated || pure::is_sv39_canonical(req.vaddr),
+            "MMU itlb_req2 non-canonical vaddr"
+        );
+        let tlbi_gen = if req.tid < NT {
+            self.state_tlbi_gen[req.tid]
+        } else {
+            0
+        };
+        self.pending_ireq2
+            .set((req, self.state_fence_gen, tlbi_gen));
+    }
+
     #[callee(rdy = !self.pending_fence.valid() && !self.state_fence_active && !self.state_tlbi_sweep_active, vis = bypass)]
     pub fn mmu_fence(&mut self, fence: MMUFence) {
         self.pending_fence.set(fence);
@@ -1846,7 +1891,13 @@ impl<
         {
             self.itlb_resp
                 .call(self.state_i_resp[self.state_i_resp_head]);
-            self.next_i_pop.set(true);
+            let mut pops = 1usize;
+            if LANES == 2 && self.state_i_resp_count > 1 && self.itlb_resp2.rdy() {
+                let idx2 = self.state_i_resp_head.wrapping_add(1) % RespQueueDepth;
+                self.itlb_resp2.call(self.state_i_resp[idx2]);
+                pops = 2;
+            }
+            self.next_i_pop.set(pops);
         }
     }
 
@@ -2240,27 +2291,44 @@ impl<
         d_hold_lane = next_hold_lane;
         d_hold_cnt = next_hold_cnt;
 
-        // 2. I-side intake: one lane, last-page entry plus banked
-        // set-associative array, same hold and epoch rules.
-        let mut i_src_valid = false;
-        let mut i_from_hold = false;
-        let mut i_req = ITLB_REQ_EMPTY;
-        let mut i_gen = 0u64;
-        let mut i_tlbi_gen = 0u64;
-        if i_hold_valid {
-            i_src_valid = true;
-            i_from_hold = true;
-            i_req = i_hold_req;
-            i_gen = i_hold_gen;
-            i_tlbi_gen = i_hold_tlbi_gen;
-        } else if self.pending_ireq.valid() {
-            let (r, g, tg) = self.pending_ireq.peek();
-            i_src_valid = true;
-            i_req = r;
-            i_gen = g;
-            i_tlbi_gen = tg;
-        }
-        if i_src_valid {
+        // 2. I-side intake: up to LANES sources per cycle in age
+        // order (hold, lane 0, lane 1), older first so miss-queue
+        // order is lane order; LANES=1 processes one source exactly
+        // as the single-lane form. A source that cannot complete
+        // (outcome 0) takes the single hold slot; further sources
+        // wait in their pending slots that cycle.
+        let mut i_processed = 0usize;
+        let mut i_src_kind = 0usize;
+        while i_src_kind < 3 && i_processed < LANES {
+            let mut i_src_valid = false;
+            let mut i_from_hold = false;
+            let mut i_req = ITLB_REQ_EMPTY;
+            let mut i_gen = 0u64;
+            let mut i_tlbi_gen = 0u64;
+            if i_src_kind == 0 && i_hold_valid {
+                i_src_valid = true;
+                i_from_hold = true;
+                i_req = i_hold_req;
+                i_gen = i_hold_gen;
+                i_tlbi_gen = i_hold_tlbi_gen;
+            } else if i_src_kind == 1 && self.pending_ireq.valid() {
+                let (r, g, tg) = self.pending_ireq.peek();
+                i_src_valid = true;
+                i_req = r;
+                i_gen = g;
+                i_tlbi_gen = tg;
+            } else if i_src_kind == 2 && LANES == 2 && self.pending_ireq2.valid() {
+                let (r, g, tg) = self.pending_ireq2.peek();
+                i_src_valid = true;
+                i_req = r;
+                i_gen = g;
+                i_tlbi_gen = tg;
+            }
+            i_src_kind += 1;
+            if !i_src_valid {
+                continue;
+            }
+            i_processed += 1;
             let req = i_req;
             let satp_mode = req.satp.wrapping_shr(60) & 0xF;
             let forced = req.v || req.force_virt;
@@ -2408,17 +2476,24 @@ impl<
 
             if outcome == 0 {
                 if !i_from_hold {
-                    let _ = self.pending_ireq.try_consume();
+                    if i_src_kind == 2 {
+                        let _ = self.pending_ireq.try_consume();
+                    } else {
+                        let _ = self.pending_ireq2.try_consume();
+                    }
                     i_hold_valid = true;
                     i_hold_req = req;
                     i_hold_gen = i_gen;
                     i_hold_tlbi_gen = i_tlbi_gen;
                 }
+                break;
             } else {
                 if i_from_hold {
                     i_hold_valid = false;
-                } else {
+                } else if i_src_kind == 2 {
                     let _ = self.pending_ireq.try_consume();
+                } else {
+                    let _ = self.pending_ireq2.try_consume();
                 }
                 if outcome == 2 {
                     i_resp_q[i_resp_tail] = resp;
@@ -3883,6 +3958,16 @@ impl<
         // translation first consults the L2 guest-stage rows under
         // the same probe rate and bank rule as section 4.6.
         let mut wc_lookups = 0usize;
+        let mut i_walk_active = false;
+        {
+            let mut k = 0;
+            while k < NumWalkers {
+                if walkers[k].active && walkers[k].is_i {
+                    i_walk_active = true;
+                }
+                k += 1;
+            }
+        }
         let mut wi = 0;
         while wi < NumWalkers {
             let w = walkers[wi];
@@ -4111,7 +4196,7 @@ impl<
                             }
                             qi += 1;
                         }
-                    } else {
+                    } else if LANES == 1 || !i_walk_active {
                         let mut qi = 0;
                         while qi < mq_i_cnt && !granted {
                             let qm = mq_i[mq_i_head.wrapping_add(qi) % MissQueueDepth];
@@ -4141,6 +4226,7 @@ impl<
                                 pure::grant_root(&mut nw);
                                 walkers[wi] = nw;
                                 rr_side = 0;
+                                i_walk_active = true;
                                 granted = true;
                             }
                             qi += 1;
@@ -4771,9 +4857,11 @@ impl<
             self.state_d_resp_head = self.state_d_resp_head.wrapping_add(sent) % RespQueueDepth;
             self.state_d_resp_count = self.state_d_resp_count.wrapping_sub(sent);
         }
-        if self.next_i_pop.try_consume().is_some() && self.state_i_resp_count > 0 {
-            self.state_i_resp_head = self.state_i_resp_head.wrapping_add(1) % RespQueueDepth;
-            self.state_i_resp_count = self.state_i_resp_count.wrapping_sub(1);
+        if let Some(pops) = self.next_i_pop.try_consume() {
+            let pops = pops.min(self.state_i_resp_count);
+            self.state_i_resp_head =
+                self.state_i_resp_head.wrapping_add(pops) % RespQueueDepth;
+            self.state_i_resp_count = self.state_i_resp_count.wrapping_sub(pops);
         }
     }
 }

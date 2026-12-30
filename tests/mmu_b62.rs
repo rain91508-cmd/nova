@@ -132,6 +132,7 @@ impl Harness {
             let mut d = dut.borrow_mut();
             bind(&mut d.translate_result, &d_resp, DRespSink::recv_ref());
             bind(&mut d.itlb_resp, &i_resp, IRespSink::recv_ref());
+            bind(&mut d.itlb_resp2, &i_resp, IRespSink::recv_ref());
             bind(&mut d.mmu_pl2_req, &pl2_req, Pl2ReqSink::recv_ref());
             bind(&mut d.mmu_pl2_ad_write, &ad_wr, AdWriteSink::recv_ref());
             bind(&mut d.mmu_tlbi_sweep_done, &tlbi_sink1, TidSinkCL::recv_ref());

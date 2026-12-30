@@ -360,7 +360,9 @@ fn simultaneous_lsq_and_pl2_async_faults_both_recorded() {
     {
         let mut br = bridge.borrow_mut();
         bind(&mut br.fe_icache_resp, &sink, BridgeSinkCL::ic_resp_ref());
+        bind(&mut br.fe_icache_resp2, &sink, BridgeSinkCL::ic_resp_ref());
         bind(&mut br.ic_itlb_resp, &sink, BridgeSinkCL::itlb_resp_ref());
+        bind(&mut br.ic_itlb_resp2, &sink, BridgeSinkCL::itlb_resp_ref());
         bind(
             &mut br.mmu_translate_req,
             &sink,

@@ -1,6 +1,6 @@
 //! FE-1 slice 2 directed tests: ICache lane 2, banked arrays, dual
 //! resolution/response, single miss allocation, TWB 8 / ring 40, shared
-//! same-page translation, different-page serialization, bank-conflict
+//! same-page translation, different-page dual issue (slice 3), bank-conflict
 //! refusal, and single-version behavior unchanged.
 //!
 //! UVM-style shape: harness is the environment, sinks are passive
@@ -132,6 +132,7 @@ impl Harness {
             bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());
             bind(&mut d.mem_req, &mem_sink, MemSink::recv_ref());
             bind(&mut d.itlb_req, &itlb_sink, ItlbSink::recv_ref());
+            bind(&mut d.itlb_req2, &itlb_sink, ItlbSink::recv_ref());
             bind(&mut d.flush_ack, &ack_sink, AckSink::recv_ref());
             bind(&mut d.mmu_fence, &fence_sink, FenceSink::recv_ref());
         }
@@ -416,7 +417,7 @@ fn flush_by_va_clears_both_halves() {
 }
 
 #[test]
-fn same_page_shared_and_different_page_serialized_translation() {
+fn same_page_shared_and_different_page_dual_translation() {
     let mut h = Harness::new();
     h.fill_line(0x1000, 1);
     h.fill_line(0x2000, 5);
@@ -427,14 +428,13 @@ fn same_page_shared_and_different_page_serialized_translation() {
     assert_eq!(h.itlb_reqs().len(), itlb_before + 1);
     h.step();
     assert!(h.resp_for(ta).is_some() && h.resp_for(tb).is_some());
-    // Different pages: younger translation issues a cycle later.
+    // Different pages: slice 3 issues both translations same cycle.
     let itlb_before = h.itlb_reqs().len();
     let (acc, tc, td) = h.pair(0x1000, 0x2020); // banks 0 / 1
     assert_eq!(acc, 2);
-    assert_eq!(h.itlb_reqs().len(), itlb_before + 1, "one port: older first");
-    h.step(); // older resolves; younger translation issues
+    assert_eq!(h.itlb_reqs().len(), itlb_before + 2, "dual ITLB issue");
+    h.step(); // older resolves (harness answers one per tick)
     assert!(h.resp_for(tc).is_some());
-    assert_eq!(h.itlb_reqs().len(), itlb_before + 2);
     h.step(); // younger resolves
     assert_eq!(h.resp_for(td).unwrap().data, hi_half(5));
 }

@@ -344,6 +344,10 @@ pub struct O3CpuBridgeCL {
     pub fe_icache_resp: Caller<ICacheToFetchResp, ()>,
     #[caller]
     pub ic_itlb_resp: Caller<ITLBResp, ()>,
+    /// FE-1 slice 3 second translation response lane; the ICache
+    /// callee is ready only in the dual-request form.
+    #[caller]
+    pub ic_itlb_resp2: Caller<ITLBResp, ()>,
     #[caller]
     pub mmu_translate_req: Caller<TranslateReq, ()>,
     #[caller]
@@ -609,6 +613,11 @@ impl O3CpuBridgeCL {
             let idx = self.st_itlb_head.wrapping_add(pops.itlb) % BRIDGE_Q;
             self.ic_itlb_resp.call(self.st_itlb_resp[idx]);
             pops.itlb = pops.itlb.wrapping_add(1);
+            if pops.itlb < self.st_itlb_count && self.ic_itlb_resp2.rdy() {
+                let idx = self.st_itlb_head.wrapping_add(pops.itlb) % BRIDGE_Q;
+                self.ic_itlb_resp2.call(self.st_itlb_resp[idx]);
+                pops.itlb = pops.itlb.wrapping_add(1);
+            }
         }
         while pops.dtrans_req < self.st_dtrans_req_count && self.mmu_translate_req.rdy() {
             let idx = self.st_dtrans_req_head.wrapping_add(pops.dtrans_req) % BRIDGE_Q;
@@ -1332,6 +1341,7 @@ impl<
                 O3CpuBridgeCL::icache_to_fetch_in_ref(),
             );
             bind(&mut ic.itlb_req, &mmu, MmuT::itlb_req_ref());
+            bind(&mut ic.itlb_req2, &mmu, MmuT::itlb_req2_ref());
             bind(&mut ic.mmu_fence, &mmu, MmuT::mmu_fence_ref());
             bind(
                 &mut ic.flush_ack,
@@ -1363,6 +1373,11 @@ impl<
             // Walker PTE reads and Svadu A/D CAS route to PL2.
             bind(&mut m.mmu_pl2_req, &pl2, Pl2T::mmu_pl2_req_ref());
             bind(&mut m.mmu_pl2_ad_write, &pl2, Pl2T::mmu_pl2_ad_write_ref());
+            bind(
+                &mut m.itlb_resp2,
+                &bridge,
+                O3CpuBridgeCL::mmu_itlb_resp_in_ref(),
+            );
         }
 
         // 3. LSQ -> L1DCacheCL -> PL2CacheCL & CacheCtrlCL; responses via Bridge.
@@ -1556,6 +1571,7 @@ impl<
                 FrontendBridgeCL::<NT>::icache_resp_ref(),
             );
             bind(&mut br.ic_itlb_resp, &icache, IcT::itlb_resp_ref());
+            bind(&mut br.ic_itlb_resp2, &icache, IcT::itlb_resp2_ref());
             bind(&mut br.mmu_translate_req, &mmu, MmuT::translate_req_ref());
             bind(
                 &mut br.l1d_store_pa_req,

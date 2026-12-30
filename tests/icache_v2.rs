@@ -225,6 +225,7 @@ impl Harness {
             bind(&mut d.flush_ack, &flush_sink, FlushAckSink::recv_ref());
             bind(&mut d.mmu_fence, &fence_receiver, FenceReceiver::fence_ref());
             bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
+            bind(&mut d.itlb_req2, &itlb_sink, ITLBReqSink::recv_ref());
         }
 
         type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
