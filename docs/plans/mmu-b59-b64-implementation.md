@@ -106,3 +106,17 @@ and 0 unmatched.
 Residue: PMA device-region classification, store first
 translation in the subsystem, and virtualized standalone
 identity stay named in the landing record.
+
+## S6 detail
+
+S6 landed uncommitted after S5 commit `1013aff`, record
+`docs/records/landing_2026-12-30-mmu-s6-b64-parameters.md`.
+Parameter names in code match spec section 2. The composed
+geometry is the spec default set. Each construction refusal
+class has a directed test. Dead walk-cache state and false
+headers are deleted. Root modes other than bare and Sv39
+assert at presentation on the data, instruction, and
+standalone ports. The UVM census stands at 25 of 29 rows
+covered, 4 partial, and 0 unmatched. Residue stands in the
+landing record closure summary. Slices S1 to S6 close queue
+items B59 to B64 with that residue.

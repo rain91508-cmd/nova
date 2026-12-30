@@ -13,7 +13,8 @@ use nova::cl::types::{
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
-// DTLB 8, ITLB 4, MMUTC 8, L2 8x4, 1 walker, missq 4, respq 8
+// DTLBEntries 8, ITLBEntries 4, WalkCacheEntriesPerLevel 8,
+// L2Sets 8, L2Ways 4, NumWalkers 1, MissQueueDepth 4, RespQueueDepth 8
 // (spec section 2 minimum: DTLBPorts + 1).
 type DUT = MMUCL<8, 4, 8, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7, 1, 2>;
 
@@ -21,7 +22,6 @@ const SATP_ASID1: u64 = (8u64 << 60) | (1u64 << 44) | 0x10;
 const PTE_V: u64 = 0x01;
 const PTE_R: u64 = 0x02;
 const PTE_W: u64 = 0x04;
-const PTE_X: u64 = 0x08;
 const PTE_A: u64 = 0x40;
 const PTE_D: u64 = 0x80;
 

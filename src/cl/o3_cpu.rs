@@ -2,7 +2,7 @@
 //! with the complete memory & translation hierarchy:
 //! - `O3Core` (35 components: `FrontendV2` [10] + `O3Control` [6] + `IEW` [19])
 //! - `ICacheV2CL` (VIPT L1 instruction cache)
-//! - `MMUCL` (DTLB + ITLB + MMUTC + L2 TLB + Sv39/Sv48/Sv57 page-table walkers)
+//! - `MMUCL` (DTLB + ITLB + walk cache + L2 TLB + Sv39 page-table walkers)
 //! - `L1DCacheCL` (VIPT write-through/store-buffer L1 data cache)
 //! - `PL2CacheCL` (private unified L2 cache with MSHRs & writebacks)
 //! - `CacheCtrlCL` (coherency / cache-control / release FIFO coordinator)
@@ -1222,7 +1222,7 @@ pub struct O3Cpu<
 > {
     pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>>,
-    pub mmu: CompHandle<MMUCL<16, 16, 16, 16, 4, 2, 8, 16, 4, 4, 4, 2, 2, 7>>,
+    pub mmu: CompHandle<MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>>,
     pub l1d: CompHandle<
         L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>,
     >,
@@ -1274,7 +1274,13 @@ impl<
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
-        type MmuT = MMUCL<16, 16, 16, 16, 4, 2, 8, 16, 4, 4, 4, 2, 2, 7>;
+        // Spec section 2 default geometry, in parameter order:
+    // DTLBEntries 64, ITLBEntries 16, WalkCacheEntriesPerLevel 32,
+    // L2Sets 256, L2Ways 8, NumWalkers 4, MissQueueDepth 8,
+    // RespQueueDepth 16, DTLBWays 4, DTLBBanks 8, ITLBWays 4,
+    // L2Banks 2, L2ReqPerCycle 2, DTLBPorts 7. The last two
+    // parameters keep defaults: WalkCacheLookupsPerCycle 1, NT.
+        type MmuT = MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
         type L1dT =
             L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
         type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;

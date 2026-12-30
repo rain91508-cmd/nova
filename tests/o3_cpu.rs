@@ -202,7 +202,9 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
             type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
-            type MmuT = MMUCL<16, 16, 16, 16, 4, 2, 8, 16, 4, 4, 4, 2, 2, 7>;
+            // Spec section 2 default geometry; see the composed
+            // type in src/cl/o3_cpu.rs for the parameter order.
+            type MmuT = MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
             type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
 
             let mut sim = Sim::new();

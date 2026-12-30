@@ -13,6 +13,7 @@ use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
 // DTLB 8, ITLB 4, MMUTC 8, L2 8x4, 1 walker, missq 4, respq 8
 // (spec section 2 minimum: DTLBPorts + 1).
+// Parameter order: DTLBEntries, ITLBEntries, WalkCacheEntriesPerLevel, L2Sets, L2Ways, NumWalkers, MissQueueDepth, RespQueueDepth, DTLBWays, DTLBBanks, ITLBWays, L2Banks, L2ReqPerCycle, DTLBPorts.
 type DUT = MMUCL<8, 4, 8, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7>;
 
 const SATP_ASID1: u64 = (8u64 << 60) | (1u64 << 44) | 0x10;

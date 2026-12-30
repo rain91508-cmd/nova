@@ -7,10 +7,10 @@
 //!   (64/4-way/8-bank default, 7 lanes) and ITLB (16/4-way), each lane
 //!   with a last-page micro-TLB entry, permission allow bits pre-decoded
 //!   at fill, tree-PLRU victims, native 4K/2M/1G pages (large fills
-//!   write one copy per set, fill-time overlap eviction), walk cache
-//!   (`MMUTC`), and a live multi-bank PLRU shared L2 TLB (2M cap;
+//!   write one copy per set, fill-time overlap eviction), walk cache,
+//!   and a live multi-bank PLRU shared L2 TLB (2M cap;
 //!   single-stage / combined / G-stage rows) probed on each L1 miss at
-//!   `L2_REQ_PER_CYCLE` (1..=7, default 2) before the walker pool.
+//!   `L2ReqPerCycle` (1..=7, default 2) before the walker pool.
 //! - Identity fast path (Bare / M-mode with D-side MPRV regime, F5 fetch
 //!   exclusion), hit-time permission & Q3-A A/D checks.
 //! - Multi-walker Sv39 walker pool with work-conserving RR I/D miss
@@ -35,6 +35,11 @@
 //!   that thread, drains its in-flight walks (late fills die at
 //!   the sweep), and sweeps every structure and entry kind.
 
+// Const generic names are the spec section 2 parameter
+// names, not upper-case globals. The allowance is scoped
+// to this module; the macro-generated impls carry no
+// per-item allowance of their own.
+#![allow(non_upper_case_globals)]
 use crate::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
     TranslateReq, TranslateResult, ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_REQ_EMPTY,
@@ -141,7 +146,7 @@ pub const LAST_PAGE_EMPTY: LastPageEntry = LastPageEntry {
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
-pub struct MMUTCEntry {
+pub struct WalkCacheEntry {
     pub valid: bool,
     pub stage: u8,
     pub level: u8,
@@ -149,10 +154,9 @@ pub struct MMUTCEntry {
     pub next_ppn: u64,
     pub asid: u16,
     pub vmid: u16,
-    pub global: bool,
 }
 
-pub const MMUTC_ENTRY_EMPTY: MMUTCEntry = MMUTCEntry {
+pub const WALK_CACHE_ENTRY_EMPTY: WalkCacheEntry = WalkCacheEntry {
     valid: false,
     stage: 0,
     level: 0,
@@ -160,7 +164,6 @@ pub const MMUTC_ENTRY_EMPTY: MMUTCEntry = MMUTCEntry {
     next_ppn: 0,
     asid: 0,
     vmid: 0,
-    global: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -348,58 +351,58 @@ pub const QUEUED_MISS_EMPTY: QueuedMiss = QueuedMiss {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct MMUStepDelta<
-    const DTLB_SZ: usize,
-    const ITLB_SZ: usize,
-    const MMUTC_SZ: usize,
-    const L2_SETS: usize,
-    const L2_WAYS: usize,
-    const NUM_WALKERS: usize,
-    const MISSQ_SZ: usize,
-    const RESP_Q_SZ: usize,
-    const DTLB_PORTS: usize,
+    const DTLBEntries: usize,
+    const ITLBEntries: usize,
+    const WalkCacheEntriesPerLevel: usize,
+    const L2Sets: usize,
+    const L2Ways: usize,
+    const NumWalkers: usize,
+    const MissQueueDepth: usize,
+    const RespQueueDepth: usize,
+    const DTLBPorts: usize,
     const NT: usize,
 > {
-    dtlb: [TLBEntry; DTLB_SZ],
-    dtlb_plru: [u8; DTLB_SZ],
-    itlb: [TLBEntry; ITLB_SZ],
-    itlb_plru: [u8; ITLB_SZ],
-    last_d: [LastPageEntry; DTLB_PORTS],
+    dtlb: [TLBEntry; DTLBEntries],
+    dtlb_plru: [u8; DTLBEntries],
+    itlb: [TLBEntry; ITLBEntries],
+    itlb_plru: [u8; ITLBEntries],
+    last_d: [LastPageEntry; DTLBPorts],
     last_i: LastPageEntry,
-    wc: [[MMUTCEntry; MMUTC_SZ]; 6],
+    wc: [[WalkCacheEntry; WalkCacheEntriesPerLevel]; 6],
     wc_victim: [u8; 6],
-    l2_valid: [[bool; L2_WAYS]; L2_SETS],
-    l2_base: [[u64; L2_WAYS]; L2_SETS],
-    l2_size: [[u8; L2_WAYS]; L2_SETS],
-    l2_ppn: [[u64; L2_WAYS]; L2_SETS],
-    l2_perm: [[u8; L2_WAYS]; L2_SETS],
-    l2_user: [[bool; L2_WAYS]; L2_SETS],
-    l2_pbmt: [[u8; L2_WAYS]; L2_SETS],
-    l2_asid: [[u16; L2_WAYS]; L2_SETS],
-    l2_vmid: [[u16; L2_WAYS]; L2_SETS],
-    l2_global: [[bool; L2_WAYS]; L2_SETS],
-    l2_a: [[bool; L2_WAYS]; L2_SETS],
-    l2_d: [[bool; L2_WAYS]; L2_SETS],
-    l2_kind: [[u8; L2_WAYS]; L2_SETS],
-    l2_allow: [[u16; L2_WAYS]; L2_SETS],
-    l2_plru: [u8; L2_SETS],
-    walkers: [WalkState; NUM_WALKERS],
-    mq_d: [QueuedMiss; MISSQ_SZ],
+    l2_valid: [[bool; L2Ways]; L2Sets],
+    l2_base: [[u64; L2Ways]; L2Sets],
+    l2_size: [[u8; L2Ways]; L2Sets],
+    l2_ppn: [[u64; L2Ways]; L2Sets],
+    l2_perm: [[u8; L2Ways]; L2Sets],
+    l2_user: [[bool; L2Ways]; L2Sets],
+    l2_pbmt: [[u8; L2Ways]; L2Sets],
+    l2_asid: [[u16; L2Ways]; L2Sets],
+    l2_vmid: [[u16; L2Ways]; L2Sets],
+    l2_global: [[bool; L2Ways]; L2Sets],
+    l2_a: [[bool; L2Ways]; L2Sets],
+    l2_d: [[bool; L2Ways]; L2Sets],
+    l2_kind: [[u8; L2Ways]; L2Sets],
+    l2_allow: [[u16; L2Ways]; L2Sets],
+    l2_plru: [u8; L2Sets],
+    walkers: [WalkState; NumWalkers],
+    mq_d: [QueuedMiss; MissQueueDepth],
     mq_d_head: usize,
     mq_d_cnt: usize,
-    mq_i: [QueuedMiss; MISSQ_SZ],
+    mq_i: [QueuedMiss; MissQueueDepth],
     mq_i_head: usize,
     mq_i_cnt: usize,
     rr_side: usize,
-    d_resp_q: [TranslateResult; RESP_Q_SZ],
-    d_resp_gen: [u64; RESP_Q_SZ],
-    d_resp_ident: [bool; RESP_Q_SZ],
-    d_resp_tid: [usize; RESP_Q_SZ],
+    d_resp_q: [TranslateResult; RespQueueDepth],
+    d_resp_gen: [u64; RespQueueDepth],
+    d_resp_ident: [bool; RespQueueDepth],
+    d_resp_tid: [usize; RespQueueDepth],
     d_head: usize,
     d_cnt: usize,
-    i_resp_q: [ITLBResp; RESP_Q_SZ],
-    i_resp_gen: [u64; RESP_Q_SZ],
-    i_resp_ident: [bool; RESP_Q_SZ],
-    i_resp_tid: [usize; RESP_Q_SZ],
+    i_resp_q: [ITLBResp; RespQueueDepth],
+    i_resp_gen: [u64; RespQueueDepth],
+    i_resp_ident: [bool; RespQueueDepth],
+    i_resp_tid: [usize; RespQueueDepth],
     i_head: usize,
     i_cnt: usize,
     fence_gen: u64,
@@ -408,18 +411,18 @@ struct MMUStepDelta<
     fence_scope: MMUFenceScope,
     fence_phase: u8,
     fence_idx: usize,
-    d_hold_req: [TranslateReq; DTLB_PORTS],
-    d_hold_gen: [u64; DTLB_PORTS],
-    d_hold_tlbi_gen: [u64; DTLB_PORTS],
-    d_hold_lane: [u8; DTLB_PORTS],
+    d_hold_req: [TranslateReq; DTLBPorts],
+    d_hold_gen: [u64; DTLBPorts],
+    d_hold_tlbi_gen: [u64; DTLBPorts],
+    d_hold_lane: [u8; DTLBPorts],
     d_hold_cnt: usize,
     i_hold_valid: bool,
     i_hold_req: ITLBReq,
     i_hold_gen: u64,
     i_hold_tlbi_gen: u64,
-    pl2_hold: [MMUPL2Resp; RESP_Q_SZ],
+    pl2_hold: [MMUPL2Resp; RespQueueDepth],
     pl2_hold_cnt: usize,
-    ad_hold: [MMUADResp; RESP_Q_SZ],
+    ad_hold: [MMUADResp; RespQueueDepth],
     ad_hold_cnt: usize,
     tlbi_gen: [u64; NT],
     tlbi_active: [bool; NT],
@@ -432,7 +435,7 @@ struct MMUStepDelta<
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{
-        MMUTCEntry, TLBEntry, WalkState, PAGE_1G, PAGE_2M, PAGE_4K, PTE_A, PTE_D, PTE_G, PTE_N,
+        WalkCacheEntry, TLBEntry, WalkState, PAGE_1G, PAGE_2M, PAGE_4K, PTE_A, PTE_D, PTE_G, PTE_N,
         PTE_PBMT, PTE_R, PTE_RSVD, PTE_U, PTE_V, PTE_W, PTE_X, WALK_FAULT, WALK_LEAF, WALK_TABLE,
     };
     use crate::cl::types::{
@@ -973,7 +976,7 @@ pub mod pure {
     /// both identities; a guest pointer matches the virtual-machine
     /// identity. Stages never alias.
     pub fn wc_matches(
-        e: &MMUTCEntry,
+        e: &WalkCacheEntry,
         stage: u8,
         level: u8,
         prefix: u64,
@@ -984,8 +987,8 @@ pub mod pure {
             return false;
         }
         match stage {
-            0 => e.global || e.asid == asid,
-            1 => (e.global || e.asid == asid) && e.vmid == vmid,
+            0 => e.asid == asid,
+            1 => e.asid == asid && e.vmid == vmid,
             _ => e.vmid == vmid,
         }
     }
@@ -1330,91 +1333,89 @@ pub mod pure {
 
 #[cl_component]
 pub struct MMUCL<
-    const DTLB_SZ: usize = 64,
-    const ITLB_SZ: usize = 16,
-    // WalkCacheEntriesPerLevel: entries in each stage/level array.
-    const MMUTC_SZ: usize = 32,
-    const L2_SETS: usize = 256,
-    const L2_WAYS: usize = 8,
-    const NUM_WALKERS: usize = 4,
-    const MISSQ_SZ: usize = 8,
-    const RESP_Q_SZ: usize = 16,
-    const DTLB_WAYS: usize = 4,
-    const DTLB_BANKS: usize = 8,
-    const ITLB_WAYS: usize = 4,
-    const L2_BANKS: usize = 2,
-    const L2_REQ_PER_CYCLE: usize = 2,
-    const DTLB_PORTS: usize = 7,
-    // WalkCacheLookupsPerCycle: shared lookup bandwidth.
-    const WALK_CACHE_LOOKUPS: usize = 1,
+    const DTLBEntries: usize = 64,
+    const ITLBEntries: usize = 16,
+    const WalkCacheEntriesPerLevel: usize = 32,
+    const L2Sets: usize = 256,
+    const L2Ways: usize = 8,
+    const NumWalkers: usize = 4,
+    const MissQueueDepth: usize = 8,
+    const RespQueueDepth: usize = 16,
+    const DTLBWays: usize = 4,
+    const DTLBBanks: usize = 8,
+    const ITLBWays: usize = 4,
+    const L2Banks: usize = 2,
+    const L2ReqPerCycle: usize = 2,
+    const DTLBPorts: usize = 7,
+    const WalkCacheLookupsPerCycle: usize = 1,
     const NT: usize = MAX_THREADS,
 > {
-    #[state(default = [TLB_ENTRY_EMPTY; DTLB_SZ])]
-    pub state_dtlb: [TLBEntry; DTLB_SZ],
+    #[state(default = [TLB_ENTRY_EMPTY; DTLBEntries])]
+    pub state_dtlb: [TLBEntry; DTLBEntries],
     /// Tree-PLRU bits per DTLB set (indexed by set).
-    #[state(default = [0; DTLB_SZ])]
-    pub state_dtlb_plru: [u8; DTLB_SZ],
+    #[state(default = [0; DTLBEntries])]
+    pub state_dtlb_plru: [u8; DTLBEntries],
 
-    #[state(default = [TLB_ENTRY_EMPTY; ITLB_SZ])]
-    pub state_itlb: [TLBEntry; ITLB_SZ],
-    #[state(default = [0; ITLB_SZ])]
-    pub state_itlb_plru: [u8; ITLB_SZ],
+    #[state(default = [TLB_ENTRY_EMPTY; ITLBEntries])]
+    pub state_itlb: [TLBEntry; ITLBEntries],
+    #[state(default = [0; ITLBEntries])]
+    pub state_itlb_plru: [u8; ITLBEntries],
 
     /// Last-page micro-TLB, one entry per data lane (section 4.4).
-    #[state(default = [LAST_PAGE_EMPTY; DTLB_PORTS])]
-    pub state_last_d: [LastPageEntry; DTLB_PORTS],
+    #[state(default = [LAST_PAGE_EMPTY; DTLBPorts])]
+    pub state_last_d: [LastPageEntry; DTLBPorts],
     #[state(default = LAST_PAGE_EMPTY)]
     pub state_last_i: LastPageEntry,
 
     /// Walk cache: one array per stage and pointer level
     /// (section 4.7), precomputed round-robin victim per array.
-    #[state(default = [[MMUTC_ENTRY_EMPTY; MMUTC_SZ]; 6])]
-    pub state_wc: [[MMUTCEntry; MMUTC_SZ]; 6],
+    #[state(default = [[WALK_CACHE_ENTRY_EMPTY; WalkCacheEntriesPerLevel]; 6])]
+    pub state_wc: [[WalkCacheEntry; WalkCacheEntriesPerLevel]; 6],
     #[state(default = [0; 6])]
     pub state_wc_victim: [u8; 6],
 
-    #[state(default = [[false; L2_WAYS]; L2_SETS])]
-    pub state_l2_valid: [[bool; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_base: [[u64; L2_WAYS]; L2_SETS],
-    #[state(default = [[PAGE_4K; L2_WAYS]; L2_SETS])]
-    pub state_l2_size: [[u8; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_ppn: [[u64; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_perm: [[u8; L2_WAYS]; L2_SETS],
-    #[state(default = [[false; L2_WAYS]; L2_SETS])]
-    pub state_l2_user: [[bool; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_pbmt: [[u8; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_asid: [[u16; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_vmid: [[u16; L2_WAYS]; L2_SETS],
-    #[state(default = [[false; L2_WAYS]; L2_SETS])]
-    pub state_l2_global: [[bool; L2_WAYS]; L2_SETS],
-    #[state(default = [[false; L2_WAYS]; L2_SETS])]
-    pub state_l2_a: [[bool; L2_WAYS]; L2_SETS],
-    #[state(default = [[false; L2_WAYS]; L2_SETS])]
-    pub state_l2_d: [[bool; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_kind: [[u8; L2_WAYS]; L2_SETS],
-    #[state(default = [[0; L2_WAYS]; L2_SETS])]
-    pub state_l2_allow: [[u16; L2_WAYS]; L2_SETS],
+    #[state(default = [[false; L2Ways]; L2Sets])]
+    pub state_l2_valid: [[bool; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_base: [[u64; L2Ways]; L2Sets],
+    #[state(default = [[PAGE_4K; L2Ways]; L2Sets])]
+    pub state_l2_size: [[u8; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_ppn: [[u64; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_perm: [[u8; L2Ways]; L2Sets],
+    #[state(default = [[false; L2Ways]; L2Sets])]
+    pub state_l2_user: [[bool; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_pbmt: [[u8; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_asid: [[u16; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_vmid: [[u16; L2Ways]; L2Sets],
+    #[state(default = [[false; L2Ways]; L2Sets])]
+    pub state_l2_global: [[bool; L2Ways]; L2Sets],
+    #[state(default = [[false; L2Ways]; L2Sets])]
+    pub state_l2_a: [[bool; L2Ways]; L2Sets],
+    #[state(default = [[false; L2Ways]; L2Sets])]
+    pub state_l2_d: [[bool; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_kind: [[u8; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_allow: [[u16; L2Ways]; L2Sets],
     /// Tree-PLRU bits per L2 set.
-    #[state(default = [0; L2_SETS])]
-    pub state_l2_plru: [u8; L2_SETS],
+    #[state(default = [0; L2Sets])]
+    pub state_l2_plru: [u8; L2Sets],
 
-    #[state(default = [WALK_STATE_EMPTY; NUM_WALKERS])]
-    pub state_walkers: [WalkState; NUM_WALKERS],
-    #[state(default = [QUEUED_MISS_EMPTY; MISSQ_SZ])]
-    pub state_missq_d: [QueuedMiss; MISSQ_SZ],
+    #[state(default = [WALK_STATE_EMPTY; NumWalkers])]
+    pub state_walkers: [WalkState; NumWalkers],
+    #[state(default = [QUEUED_MISS_EMPTY; MissQueueDepth])]
+    pub state_missq_d: [QueuedMiss; MissQueueDepth],
     #[state(default = 0)]
     pub state_missq_d_head: usize,
     #[state(default = 0)]
     pub state_missq_d_count: usize,
-    #[state(default = [QUEUED_MISS_EMPTY; MISSQ_SZ])]
-    pub state_missq_i: [QueuedMiss; MISSQ_SZ],
+    #[state(default = [QUEUED_MISS_EMPTY; MissQueueDepth])]
+    pub state_missq_i: [QueuedMiss; MissQueueDepth],
     #[state(default = 0)]
     pub state_missq_i_head: usize,
     #[state(default = 0)]
@@ -1422,27 +1423,27 @@ pub struct MMUCL<
     #[state(default = 0)]
     pub state_rr_side: usize,
 
-    #[state(default = [TRANSLATE_RESULT_EMPTY; RESP_Q_SZ])]
-    pub state_d_resp: [TranslateResult; RESP_Q_SZ],
+    #[state(default = [TRANSLATE_RESULT_EMPTY; RespQueueDepth])]
+    pub state_d_resp: [TranslateResult; RespQueueDepth],
     #[state(default = 0)]
     pub state_d_resp_head: usize,
     #[state(default = 0)]
     pub state_d_resp_count: usize,
 
-    #[state(default = [0; RESP_Q_SZ])]
-    pub state_d_resp_gen: [u64; RESP_Q_SZ],
-    #[state(default = [false; RESP_Q_SZ])]
-    pub state_d_resp_ident: [bool; RESP_Q_SZ],
-    #[state(default = [0; RESP_Q_SZ])]
-    pub state_d_resp_tid: [usize; RESP_Q_SZ],
-    #[state(default = [ITLB_RESP_EMPTY; RESP_Q_SZ])]
-    pub state_i_resp: [ITLBResp; RESP_Q_SZ],
-    #[state(default = [0; RESP_Q_SZ])]
-    pub state_i_resp_gen: [u64; RESP_Q_SZ],
-    #[state(default = [false; RESP_Q_SZ])]
-    pub state_i_resp_ident: [bool; RESP_Q_SZ],
-    #[state(default = [0; RESP_Q_SZ])]
-    pub state_i_resp_tid: [usize; RESP_Q_SZ],
+    #[state(default = [0; RespQueueDepth])]
+    pub state_d_resp_gen: [u64; RespQueueDepth],
+    #[state(default = [false; RespQueueDepth])]
+    pub state_d_resp_ident: [bool; RespQueueDepth],
+    #[state(default = [0; RespQueueDepth])]
+    pub state_d_resp_tid: [usize; RespQueueDepth],
+    #[state(default = [ITLB_RESP_EMPTY; RespQueueDepth])]
+    pub state_i_resp: [ITLBResp; RespQueueDepth],
+    #[state(default = [0; RespQueueDepth])]
+    pub state_i_resp_gen: [u64; RespQueueDepth],
+    #[state(default = [false; RespQueueDepth])]
+    pub state_i_resp_ident: [bool; RespQueueDepth],
+    #[state(default = [0; RespQueueDepth])]
+    pub state_i_resp_tid: [usize; RespQueueDepth],
     #[state(default = 0)]
     pub state_i_resp_head: usize,
     #[state(default = 0)]
@@ -1464,14 +1465,14 @@ pub struct MMUCL<
     pub state_fence_idx: usize,
     /// Held data requests: bank-conflict losers and backpressured
     /// lanes, oldest first, retry each cycle. Never dropped.
-    #[state(default = [TRANSLATE_REQ_EMPTY; DTLB_PORTS])]
-    pub state_d_hold_req: [TranslateReq; DTLB_PORTS],
-    #[state(default = [0; DTLB_PORTS])]
-    pub state_d_hold_gen: [u64; DTLB_PORTS],
-    #[state(default = [0; DTLB_PORTS])]
-    pub state_d_hold_tlbi_gen: [u64; DTLB_PORTS],
-    #[state(default = [0; DTLB_PORTS])]
-    pub state_d_hold_lane: [u8; DTLB_PORTS],
+    #[state(default = [TRANSLATE_REQ_EMPTY; DTLBPorts])]
+    pub state_d_hold_req: [TranslateReq; DTLBPorts],
+    #[state(default = [0; DTLBPorts])]
+    pub state_d_hold_gen: [u64; DTLBPorts],
+    #[state(default = [0; DTLBPorts])]
+    pub state_d_hold_tlbi_gen: [u64; DTLBPorts],
+    #[state(default = [0; DTLBPorts])]
+    pub state_d_hold_lane: [u8; DTLBPorts],
     #[state(default = 0)]
     pub state_d_hold_count: usize,
     #[state(default = false)]
@@ -1482,12 +1483,12 @@ pub struct MMUCL<
     pub state_i_hold_gen: u64,
     #[state(default = 0)]
     pub state_i_hold_tlbi_gen: u64,
-    #[state(default = [MMU_PL2_RESP_EMPTY; RESP_Q_SZ])]
-    pub state_pl2_hold: [MMUPL2Resp; RESP_Q_SZ],
+    #[state(default = [MMU_PL2_RESP_EMPTY; RespQueueDepth])]
+    pub state_pl2_hold: [MMUPL2Resp; RespQueueDepth],
     #[state(default = 0)]
     pub state_pl2_hold_count: usize,
-    #[state(default = [MMU_AD_RESP_EMPTY; RESP_Q_SZ])]
-    pub state_ad_hold: [MMUADResp; RESP_Q_SZ],
+    #[state(default = [MMU_AD_RESP_EMPTY; RespQueueDepth])]
+    pub state_ad_hold: [MMUADResp; RespQueueDepth],
     #[state(default = 0)]
     pub state_ad_hold_count: usize,
     /// External invalidation per thread (section 4.14): generation
@@ -1506,7 +1507,7 @@ pub struct MMUCL<
     pub state_tlbi_done_pending: [bool; NT],
 
     #[pending(vis = bypass)]
-    pending_dreq: PendingBatch<(TranslateReq, u64, u64), DTLB_PORTS>,
+    pending_dreq: PendingBatch<(TranslateReq, u64, u64), DTLBPorts>,
     #[pending(vis = bypass)]
     pending_ireq: Pending<(ITLBReq, u64, u64)>,
     #[pending(vis = bypass)]
@@ -1514,9 +1515,9 @@ pub struct MMUCL<
     #[pending(vis = bypass)]
     pending_tlbi_notice: PendingBatch<usize, 4>,
     #[pending(vis = bypass)]
-    pending_pl2_resps: PendingBatch<MMUPL2Resp, NUM_WALKERS>,
+    pending_pl2_resps: PendingBatch<MMUPL2Resp, NumWalkers>,
     #[pending(vis = bypass)]
-    pending_ad_resps: PendingBatch<MMUADResp, NUM_WALKERS>,
+    pending_ad_resps: PendingBatch<MMUADResp, NumWalkers>,
 
     #[pending]
     next_d_pop: Pending<usize>,
@@ -1525,15 +1526,15 @@ pub struct MMUCL<
     #[pending]
     next_step: Pending<
         MMUStepDelta<
-            DTLB_SZ,
-            ITLB_SZ,
-            MMUTC_SZ,
-            L2_SETS,
-            L2_WAYS,
-            NUM_WALKERS,
-            MISSQ_SZ,
-            RESP_Q_SZ,
-            DTLB_PORTS,
+            DTLBEntries,
+            ITLBEntries,
+            WalkCacheEntriesPerLevel,
+            L2Sets,
+            L2Ways,
+            NumWalkers,
+            MissQueueDepth,
+            RespQueueDepth,
+            DTLBPorts,
             NT,
         >,
     >,
@@ -1552,65 +1553,112 @@ pub struct MMUCL<
 }
 
 impl<
-        const DTLB_SZ: usize,
-        const ITLB_SZ: usize,
-        const MMUTC_SZ: usize,
-        const L2_SETS: usize,
-        const L2_WAYS: usize,
-        const NUM_WALKERS: usize,
-        const MISSQ_SZ: usize,
-        const RESP_Q_SZ: usize,
-        const DTLB_WAYS: usize,
-        const DTLB_BANKS: usize,
-        const ITLB_WAYS: usize,
-        const L2_BANKS: usize,
-        const L2_REQ_PER_CYCLE: usize,
-        const DTLB_PORTS: usize,
-        const WALK_CACHE_LOOKUPS: usize,
+        const DTLBEntries: usize,
+        const ITLBEntries: usize,
+        const WalkCacheEntriesPerLevel: usize,
+        const L2Sets: usize,
+        const L2Ways: usize,
+        const NumWalkers: usize,
+        const MissQueueDepth: usize,
+        const RespQueueDepth: usize,
+        const DTLBWays: usize,
+        const DTLBBanks: usize,
+        const ITLBWays: usize,
+        const L2Banks: usize,
+        const L2ReqPerCycle: usize,
+        const DTLBPorts: usize,
+        const WalkCacheLookupsPerCycle: usize,
         const NT: usize,
     >
     MMUCL<
-        DTLB_SZ,
-        ITLB_SZ,
-        MMUTC_SZ,
-        L2_SETS,
-        L2_WAYS,
-        NUM_WALKERS,
-        MISSQ_SZ,
-        RESP_Q_SZ,
-        DTLB_WAYS,
-        DTLB_BANKS,
-        ITLB_WAYS,
-        L2_BANKS,
-        L2_REQ_PER_CYCLE,
-        DTLB_PORTS,
-        WALK_CACHE_LOOKUPS,
+        DTLBEntries,
+        ITLBEntries,
+        WalkCacheEntriesPerLevel,
+        L2Sets,
+        L2Ways,
+        NumWalkers,
+        MissQueueDepth,
+        RespQueueDepth,
+        DTLBWays,
+        DTLBBanks,
+        ITLBWays,
+        L2Banks,
+        L2ReqPerCycle,
+        DTLBPorts,
+        WalkCacheLookupsPerCycle,
         NT,
     >
 {
     pub fn construct() -> Self {
-        // Spec section 2 construction refusals for the S2 geometry.
-        assert!(DTLB_WAYS == 2 || DTLB_WAYS == 4 || DTLB_WAYS == 8);
-        assert!(ITLB_WAYS == 2 || ITLB_WAYS == 4 || ITLB_WAYS == 8);
-        assert!(L2_WAYS == 2 || L2_WAYS == 4 || L2_WAYS == 8);
-        assert!(DTLB_SZ % DTLB_WAYS == 0 && ITLB_SZ % ITLB_WAYS == 0);
-        let d_sets = DTLB_SZ / DTLB_WAYS;
-        let i_sets = ITLB_SZ / ITLB_WAYS;
-        assert!(d_sets.is_power_of_two() && i_sets.is_power_of_two());
-        assert!(L2_SETS.is_power_of_two());
-        assert!(DTLB_BANKS.is_power_of_two() && DTLB_BANKS >= 1 && DTLB_BANKS <= d_sets);
-        assert!(L2_BANKS.is_power_of_two() && L2_BANKS >= 1 && L2_BANKS <= L2_SETS);
-        assert!((1..=7).contains(&L2_REQ_PER_CYCLE), "L2ReqPerCycle 1..=7");
-        assert!((1..=8).contains(&NUM_WALKERS), "NumWalkers 1..=8");
-        assert!(DTLB_PORTS >= 1 && DTLB_PORTS <= 16);
-        // Spec section 2: queue depths refuse below the walker
-        // count and below the data lane count plus one.
-        assert!(MISSQ_SZ >= NUM_WALKERS, "MissQueueDepth >= NumWalkers");
-        assert!(RESP_Q_SZ >= DTLB_PORTS + 1, "RespQueueDepth >= DTLBPorts + 1");
-        assert!(DTLB_BANKS <= 64 && L2_BANKS <= 64);
-        // Spec section 2: walk cache capacity and lookup rate.
-        assert!(MMUTC_SZ >= 1, "WalkCacheEntriesPerLevel >= 1");
-        assert!(WALK_CACHE_LOOKUPS >= 1, "WalkCacheLookupsPerCycle >= 1");
+        // Spec section 2 construction refusals. Each message
+        // names the spec parameter. Derived widths bound two
+        // values: the walk cache victim index is one byte, and
+        // each bank mask is one 64-bit word.
+        assert!(
+            DTLBWays == 2 || DTLBWays == 4 || DTLBWays == 8,
+            "DTLBWays is 2, 4, or 8"
+        );
+        assert!(
+            ITLBWays == 2 || ITLBWays == 4 || ITLBWays == 8,
+            "ITLBWays is 2, 4, or 8"
+        );
+        assert!(
+            L2Ways == 2 || L2Ways == 4 || L2Ways == 8,
+            "L2Ways is 2, 4, or 8"
+        );
+        assert!(
+            DTLBEntries >= DTLBWays && DTLBEntries % DTLBWays == 0,
+            "DTLBEntries is a multiple of DTLBWays and at least DTLBWays"
+        );
+        assert!(
+            ITLBEntries >= ITLBWays && ITLBEntries % ITLBWays == 0,
+            "ITLBEntries is a multiple of ITLBWays and at least ITLBWays"
+        );
+        let d_sets = DTLBEntries / DTLBWays;
+        let i_sets = ITLBEntries / ITLBWays;
+        assert!(
+            d_sets.is_power_of_two(),
+            "DTLBEntries / DTLBWays set count is a power of two"
+        );
+        assert!(
+            i_sets.is_power_of_two(),
+            "ITLBEntries / ITLBWays set count is a power of two"
+        );
+        assert!(L2Sets.is_power_of_two(), "L2Sets is a power of two");
+        assert!(
+            DTLBBanks.is_power_of_two() && DTLBBanks >= 1 && DTLBBanks <= d_sets,
+            "DTLBBanks is a power of two from 1 to the data set count"
+        );
+        assert!(
+            L2Banks.is_power_of_two() && L2Banks >= 1 && L2Banks <= L2Sets,
+            "L2Banks is a power of two from 1 to L2Sets"
+        );
+        assert!(
+            DTLBBanks <= 64 && L2Banks <= 64,
+            "DTLBBanks and L2Banks fit the 64-bit bank mask"
+        );
+        assert!((1..=7).contains(&L2ReqPerCycle), "L2ReqPerCycle 1..=7");
+        assert!((1..=8).contains(&NumWalkers), "NumWalkers 1..=8");
+        assert!(
+            (1..=16).contains(&DTLBPorts),
+            "DTLBPorts 1..=16"
+        );
+        assert!(
+            MissQueueDepth >= NumWalkers,
+            "MissQueueDepth >= NumWalkers"
+        );
+        assert!(
+            RespQueueDepth >= DTLBPorts + 1,
+            "RespQueueDepth >= DTLBPorts + 1"
+        );
+        assert!(
+            WalkCacheEntriesPerLevel >= 1 && WalkCacheEntriesPerLevel <= 256,
+            "WalkCacheEntriesPerLevel 1..=256 (one-byte victim index)"
+        );
+        assert!(
+            WalkCacheLookupsPerCycle >= 1,
+            "WalkCacheLookupsPerCycle >= 1"
+        );
         assert!(NT >= 1, "MMU NT >= 1");
         Self::cl_new()
     }
@@ -1618,47 +1666,47 @@ impl<
 
 #[cl_impl]
 impl<
-        const DTLB_SZ: usize,
-        const ITLB_SZ: usize,
-        const MMUTC_SZ: usize,
-        const L2_SETS: usize,
-        const L2_WAYS: usize,
-        const NUM_WALKERS: usize,
-        const MISSQ_SZ: usize,
-        const RESP_Q_SZ: usize,
-        const DTLB_WAYS: usize,
-        const DTLB_BANKS: usize,
-        const ITLB_WAYS: usize,
-        const L2_BANKS: usize,
-        const L2_REQ_PER_CYCLE: usize,
-        const DTLB_PORTS: usize,
-        const WALK_CACHE_LOOKUPS: usize,
+        const DTLBEntries: usize,
+        const ITLBEntries: usize,
+        const WalkCacheEntriesPerLevel: usize,
+        const L2Sets: usize,
+        const L2Ways: usize,
+        const NumWalkers: usize,
+        const MissQueueDepth: usize,
+        const RespQueueDepth: usize,
+        const DTLBWays: usize,
+        const DTLBBanks: usize,
+        const ITLBWays: usize,
+        const L2Banks: usize,
+        const L2ReqPerCycle: usize,
+        const DTLBPorts: usize,
+        const WalkCacheLookupsPerCycle: usize,
         const NT: usize,
     >
     MMUCL<
-        DTLB_SZ,
-        ITLB_SZ,
-        MMUTC_SZ,
-        L2_SETS,
-        L2_WAYS,
-        NUM_WALKERS,
-        MISSQ_SZ,
-        RESP_Q_SZ,
-        DTLB_WAYS,
-        DTLB_BANKS,
-        ITLB_WAYS,
-        L2_BANKS,
-        L2_REQ_PER_CYCLE,
-        DTLB_PORTS,
-        WALK_CACHE_LOOKUPS,
+        DTLBEntries,
+        ITLBEntries,
+        WalkCacheEntriesPerLevel,
+        L2Sets,
+        L2Ways,
+        NumWalkers,
+        MissQueueDepth,
+        RespQueueDepth,
+        DTLBWays,
+        DTLBBanks,
+        ITLBWays,
+        L2Banks,
+        L2ReqPerCycle,
+        DTLBPorts,
+        WalkCacheLookupsPerCycle,
         NT,
     >
 {
-    /// Data lanes: up to `DTLB_PORTS` requests present in one cycle
+    /// Data lanes: up to `DTLBPorts` requests present in one cycle
     /// (spec sections 3.1/4.3). Held lanes keep their slots, so a
     /// full hold queue backpressures new presentation.
     #[callee(
-        rdy = self.pending_dreq.len() + self.state_d_hold_count < DTLB_PORTS,
+        rdy = self.pending_dreq.len() + self.state_d_hold_count < DTLBPorts,
         vis = bypass
     )]
     pub fn translate_req(&mut self, req: TranslateReq) {
@@ -1769,12 +1817,12 @@ impl<
     /// form no combinational loop.
     #[once]
     pub fn up_send(&mut self) {
-        // Hit bandwidth matches the lane count: up to DTLB_PORTS
+        // Hit bandwidth matches the lane count: up to DTLBPorts
         // responses send in one cycle, oldest first. The fence gate
         // stops the drain at the first gated answer.
         let mut sent = 0usize;
-        while sent < DTLB_PORTS && sent < self.state_d_resp_count {
-            let idx = self.state_d_resp_head.wrapping_add(sent) % RESP_Q_SZ;
+        while sent < DTLBPorts && sent < self.state_d_resp_count {
+            let idx = self.state_d_resp_head.wrapping_add(sent) % RespQueueDepth;
             if self.state_fence_active
                 && self.state_d_resp_gen[idx] < self.state_fence_gen
                 && !self.state_d_resp_ident[idx]
@@ -1845,12 +1893,12 @@ impl<
         let mut d_resp_gen = self.state_d_resp_gen;
         let mut d_resp_ident = self.state_d_resp_ident;
         let mut d_resp_tid = self.state_d_resp_tid;
-        let mut d_resp_tail = d_head.wrapping_add(d_cnt) % RESP_Q_SZ;
+        let mut d_resp_tail = d_head.wrapping_add(d_cnt) % RespQueueDepth;
         let mut i_resp_q = self.state_i_resp;
         let mut i_resp_gen = self.state_i_resp_gen;
         let mut i_resp_ident = self.state_i_resp_ident;
         let mut i_resp_tid = self.state_i_resp_tid;
-        let mut i_resp_tail = i_head.wrapping_add(i_cnt) % RESP_Q_SZ;
+        let mut i_resp_tail = i_head.wrapping_add(i_cnt) % RespQueueDepth;
 
         let mut d_hold_req = self.state_d_hold_req;
         let mut d_hold_gen = self.state_d_hold_gen;
@@ -1906,13 +1954,13 @@ impl<
             }
         }
 
-        // 1. D-side intake: up to DTLB_PORTS lanes in one cycle.
+        // 1. D-side intake: up to DTLBPorts lanes in one cycle.
         // Held lanes (bank-conflict losers, backpressured requests)
         // retry first, oldest first; new lanes take free lane slots.
         // A last-page hit uses no bank. Two lanes naming one bank:
         // the oldest wins, the other queues and retries next cycle.
         // No lane request drops.
-        let d_sets = DTLB_SZ / DTLB_WAYS;
+        let d_sets = DTLBEntries / DTLBWays;
         let mut src_req = [TRANSLATE_REQ_EMPTY; 16];
         let mut src_gen = [0u64; 16];
         let mut src_tlbi_gen = [0u64; 16];
@@ -1941,10 +1989,10 @@ impl<
             src_lane[src_cnt] = lane;
             src_cnt += 1;
         }
-        let mut next_hold_req = [TRANSLATE_REQ_EMPTY; DTLB_PORTS];
-        let mut next_hold_gen = [0u64; DTLB_PORTS];
-        let mut next_hold_tlbi_gen = [0u64; DTLB_PORTS];
-        let mut next_hold_lane = [0u8; DTLB_PORTS];
+        let mut next_hold_req = [TRANSLATE_REQ_EMPTY; DTLBPorts];
+        let mut next_hold_gen = [0u64; DTLBPorts];
+        let mut next_hold_tlbi_gen = [0u64; DTLBPorts];
+        let mut next_hold_lane = [0u8; DTLBPorts];
         let mut next_hold_cnt = 0usize;
         let mut bank_used = 0u64;
         let mut si = 0;
@@ -2001,7 +2049,7 @@ impl<
                     resp = pure::d_identity(&req);
                 }
                 resp_ident = true;
-                outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
+                outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
             } else {
                 // Last-page fast path: one compare, no bank.
                 let lp = last_d[lane];
@@ -2020,7 +2068,7 @@ impl<
                         // l1_hit is source-accurate (spec 3.2).
                         resp = pure::d_fault(&req, pcode, 0, 0);
                         resp.l1_hit = true;
-                        outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
+                        outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
                     } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
                         need_walk = true;
                     } else {
@@ -2042,22 +2090,22 @@ impl<
                             micro_update = lp;
                             do_micro = true;
                         }
-                        outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
+                        outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
                     }
                 } else {
                     // Banked set-associative probe: ways of one set,
                     // tag/identity/allow inputs in parallel.
                     let set = pure::set_index(req.vaddr, d_sets);
-                    let bank = set % DTLB_BANKS;
+                    let bank = set % DTLBBanks;
                     if bank_used & (1u64 << bank) != 0 {
                         outcome = 0; // bank conflict: queue and retry
                     } else {
                         bank_used |= 1u64 << bank;
-                        let base = set * DTLB_WAYS;
+                        let base = set * DTLBWays;
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
                         let mut w = 0;
-                        while w < DTLB_WAYS {
+                        while w < DTLBWays {
                             if dtlb[base + w].kind == two_stage as u8
                                 && pure::entry_matches(&dtlb[base + w], req.vaddr, asid, vmid)
                             {
@@ -2076,7 +2124,7 @@ impl<
                                 // entry: l1_hit true (spec 3.2).
                                 resp = pure::d_fault(&req, pcode, 0, 0);
                                 resp.l1_hit = true;
-                                outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
+                                outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
                             } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
                                 need_walk = true;
                             } else {
@@ -2112,7 +2160,7 @@ impl<
                                     };
                                     do_micro = true;
                                 }
-                                outcome = if d_cnt < RESP_Q_SZ { 2 } else { 0 };
+                                outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
                             }
                         }
                     }
@@ -2121,7 +2169,7 @@ impl<
                     // Coalesce with an in-flight walk or queued miss
                     // of the same page, context, and generation.
                     let mut wi = 0;
-                    while wi < NUM_WALKERS {
+                    while wi < NumWalkers {
                         let w = walkers[wi];
                         if w.active
                             && !w.is_i
@@ -2137,7 +2185,7 @@ impl<
                     if !joined {
                         let mut qi = 0;
                         while qi < mq_d_cnt {
-                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MissQueueDepth];
                             if qm.gen == d_gen && qm.tlbi_gen == d_tlbi_gen && pure::same_miss_key_d(&qm.dreq, &req) {
                                 joined = true;
                                 break;
@@ -2145,12 +2193,12 @@ impl<
                             qi += 1;
                         }
                     }
-                    outcome = if mq_d_cnt < MISSQ_SZ { 3 } else { 0 };
+                    outcome = if mq_d_cnt < MissQueueDepth { 3 } else { 0 };
                 }
             }
 
             if outcome == 0 {
-                assert!(next_hold_cnt < DTLB_PORTS, "MMU D hold queue overflow");
+                assert!(next_hold_cnt < DTLBPorts, "MMU D hold queue overflow");
                 next_hold_req[next_hold_cnt] = req;
                 next_hold_gen[next_hold_cnt] = d_gen;
                 next_hold_tlbi_gen[next_hold_cnt] = d_tlbi_gen;
@@ -2161,17 +2209,17 @@ impl<
                 d_resp_gen[d_resp_tail] = d_gen;
                 d_resp_ident[d_resp_tail] = resp_ident;
                 d_resp_tid[d_resp_tail] = req.tid;
-                d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                d_resp_tail = d_resp_tail.wrapping_add(1) % RespQueueDepth;
                 d_cnt = d_cnt.wrapping_add(1);
                 if do_touch {
                     dtlb_plru[touch_set] =
-                        pure::plru_touch(DTLB_WAYS, dtlb_plru[touch_set], touch_way);
+                        pure::plru_touch(DTLBWays, dtlb_plru[touch_set], touch_way);
                 }
                 if do_micro {
                     last_d[lane] = micro_update;
                 }
             } else if outcome == 3 {
-                let tail = mq_d_head.wrapping_add(mq_d_cnt) % MISSQ_SZ;
+                let tail = mq_d_head.wrapping_add(mq_d_cnt) % MissQueueDepth;
                 mq_d[tail] = QueuedMiss {
                     is_i: false,
                     dreq: req,
@@ -2255,7 +2303,7 @@ impl<
                     resp = pure::i_identity(&req);
                 }
                 resp_ident = true;
-                outcome = if i_cnt < RESP_Q_SZ { 2 } else { 0 };
+                outcome = if i_cnt < RespQueueDepth { 2 } else { 0 };
             } else {
                 let lp = last_i;
                 let micro_hit = lp.valid
@@ -2272,11 +2320,11 @@ impl<
                     matched = lp.entry;
                     have_match = true;
                 } else {
-                    let i_sets = ITLB_SZ / ITLB_WAYS;
+                    let i_sets = ITLBEntries / ITLBWays;
                     let set = pure::set_index(req.vaddr, i_sets);
-                    let base = set * ITLB_WAYS;
+                    let base = set * ITLBWays;
                     let mut w = 0;
-                    while w < ITLB_WAYS {
+                    while w < ITLBWays {
                         if itlb[base + w].kind == two_stage as u8
                             && pure::entry_matches(&itlb[base + w], req.vaddr, asid, vmid)
                         {
@@ -2294,7 +2342,7 @@ impl<
                     let e = matched;
                     if !pure::i_allow_ok(e.allow, req.cur_priv) {
                         resp = pure::i_fault(&req, pcode, 0, 0);
-                        outcome = if i_cnt < RESP_Q_SZ { 2 } else { 0 };
+                        outcome = if i_cnt < RespQueueDepth { 2 } else { 0 };
                         need_walk = false;
                     } else if !pure::ad_hit_ok(e.a, e.d, false) {
                         need_walk = true;
@@ -2324,13 +2372,13 @@ impl<
                             };
                             do_micro = true;
                         }
-                        outcome = if i_cnt < RESP_Q_SZ { 2 } else { 0 };
+                        outcome = if i_cnt < RespQueueDepth { 2 } else { 0 };
                         need_walk = false;
                     }
                 }
                 if need_walk {
                     let mut wi = 0;
-                    while wi < NUM_WALKERS {
+                    while wi < NumWalkers {
                         let w = walkers[wi];
                         if w.active
                             && w.is_i
@@ -2346,7 +2394,7 @@ impl<
                     if !joined {
                         let mut qi = 0;
                         while qi < mq_i_cnt {
-                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MissQueueDepth];
                             if qm.gen == i_gen && qm.tlbi_gen == i_tlbi_gen && pure::same_miss_key_i(&qm.ireq, &req) {
                                 joined = true;
                                 break;
@@ -2354,7 +2402,7 @@ impl<
                             qi += 1;
                         }
                     }
-                    outcome = if mq_i_cnt < MISSQ_SZ { 3 } else { 0 };
+                    outcome = if mq_i_cnt < MissQueueDepth { 3 } else { 0 };
                 }
             }
 
@@ -2377,17 +2425,17 @@ impl<
                     i_resp_gen[i_resp_tail] = i_gen;
                     i_resp_ident[i_resp_tail] = resp_ident;
                     i_resp_tid[i_resp_tail] = req.tid;
-                    i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                    i_resp_tail = i_resp_tail.wrapping_add(1) % RespQueueDepth;
                     i_cnt = i_cnt.wrapping_add(1);
                     if do_touch {
                         itlb_plru[touch_set] =
-                            pure::plru_touch(ITLB_WAYS, itlb_plru[touch_set], touch_way);
+                            pure::plru_touch(ITLBWays, itlb_plru[touch_set], touch_way);
                     }
                     if do_micro {
                         last_i = micro_update;
                     }
                 } else if outcome == 3 {
-                    let tail = mq_i_head.wrapping_add(mq_i_cnt) % MISSQ_SZ;
+                    let tail = mq_i_head.wrapping_add(mq_i_cnt) % MissQueueDepth;
                     mq_i[tail] = QueuedMiss {
                         is_i: true,
                         dreq: TRANSLATE_REQ_EMPTY,
@@ -2406,12 +2454,12 @@ impl<
         // 3. Page table responses: claimable responses apply, the
         // rest hold. Excess batch entries hold in the same queue.
         for r in self.pending_ad_resps.drain() {
-            assert!(ad_hold_cnt < RESP_Q_SZ, "MMU AD response hold overflow");
+            assert!(ad_hold_cnt < RespQueueDepth, "MMU AD response hold overflow");
             ad_hold[ad_hold_cnt] = r;
             ad_hold_cnt += 1;
         }
         for r in self.pending_pl2_resps.drain() {
-            assert!(pl2_hold_cnt < RESP_Q_SZ, "MMU PL2 response hold overflow");
+            assert!(pl2_hold_cnt < RespQueueDepth, "MMU PL2 response hold overflow");
             pl2_hold[pl2_hold_cnt] = r;
             pl2_hold_cnt += 1;
         }
@@ -2419,7 +2467,7 @@ impl<
         let mut ai = 0;
         while ai < ad_hold_cnt {
             let adr = ad_hold[ai];
-            assert!(adr.id < NUM_WALKERS, "MMU AD response id out of range");
+            assert!(adr.id < NumWalkers, "MMU AD response id out of range");
             let wi = adr.id;
             if !(walkers[wi].active && walkers[wi].wait_ad) {
                 ai += 1;
@@ -2481,7 +2529,7 @@ impl<
         let mut pi = 0;
         while pi < pl2_hold_cnt {
             let pr = pl2_hold[pi];
-            assert!(pr.id < NUM_WALKERS, "MMU PL2 response id out of range");
+            assert!(pr.id < NumWalkers, "MMU PL2 response id out of range");
             let wi = pr.id;
             if !(walkers[wi].active && walkers[wi].wait_resp) {
                 pi += 1;
@@ -2600,7 +2648,7 @@ impl<
                 let arr = pure::wc_array(stage, level);
                 let mut slot = usize::MAX;
                 let mut si = 0;
-                while si < MMUTC_SZ {
+                while si < WalkCacheEntriesPerLevel {
                     if pure::wc_matches(&wc[arr][si], stage, level, prefix, asid, vmid) {
                         slot = si;
                         break;
@@ -2608,10 +2656,10 @@ impl<
                     si += 1;
                 }
                 if slot == usize::MAX {
-                    slot = (wc_victim[arr] as usize) % MMUTC_SZ;
-                    wc_victim[arr] = ((slot + 1) % MMUTC_SZ) as u8;
+                    slot = (wc_victim[arr] as usize) % WalkCacheEntriesPerLevel;
+                    wc_victim[arr] = ((slot + 1) % WalkCacheEntriesPerLevel) as u8;
                 }
-                wc[arr][slot] = MMUTCEntry {
+                wc[arr][slot] = WalkCacheEntry {
                     valid: true,
                     stage,
                     level,
@@ -2619,7 +2667,6 @@ impl<
                     next_ppn: addr.wrapping_shr(12),
                     asid,
                     vmid,
-                    global: stage == 2,
                 };
                 if stage == 1 {
                     walkers[wi].vs_table_gpa = addr;
@@ -2687,10 +2734,10 @@ impl<
                         kind: 2,
                         allow: pure::allow_bits(perm, user),
                     };
-                    let l2_s = (w.gpa.wrapping_shr(21) as usize) & (L2_SETS - 1);
+                    let l2_s = (w.gpa.wrapping_shr(21) as usize) & (L2Sets - 1);
                     let mut set_entries = [TLB_ENTRY_EMPTY; 8];
                     let mut wy = 0;
-                    while wy < L2_WAYS {
+                    while wy < L2Ways {
                         if l2_valid[l2_s][wy] {
                             let old = TLBEntry {
                                 valid: true,
@@ -2717,7 +2764,7 @@ impl<
                         }
                         wy += 1;
                     }
-                    let vic = pure::plru_victim(&set_entries, 0, L2_WAYS, l2_plru[l2_s]);
+                    let vic = pure::plru_victim(&set_entries, 0, L2Ways, l2_plru[l2_s]);
                     l2_valid[l2_s][vic] = true;
                     l2_base[l2_s][vic] = grow.vtag;
                     l2_size[l2_s][vic] = l2_sz;
@@ -2732,7 +2779,7 @@ impl<
                     l2_d[l2_s][vic] = grow.d;
                     l2_kind[l2_s][vic] = 2;
                     l2_allow[l2_s][vic] = grow.allow;
-                    l2_plru[l2_s] = pure::plru_touch(L2_WAYS, l2_plru[l2_s], vic);
+                    l2_plru[l2_s] = pure::plru_touch(L2Ways, l2_plru[l2_s], vic);
                 }
                 pure::guest_leaf_done(&mut walkers[wi], false);
             } else {
@@ -2791,7 +2838,7 @@ impl<
         // completions wait in their walkers.
         let mut completion_done = false;
         let mut wi = 0;
-        while wi < NUM_WALKERS {
+        while wi < NumWalkers {
             if walkers[wi].active && walkers[wi].park_kind != 0 {
                 let w = walkers[wi];
                 let w_tid = if w.is_i { w.ireq.tid } else { w.dreq.tid };
@@ -2804,7 +2851,7 @@ impl<
                     if w.is_i {
                         let mut qi = 0;
                         while qi < mq_i_cnt {
-                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MissQueueDepth];
                             if qm.joined
                                 && qm.gen == w.gen
                                 && pure::same_miss_key_i(&qm.ireq, &w.ireq)
@@ -2816,7 +2863,7 @@ impl<
                     } else {
                         let mut qi = 0;
                         while qi < mq_d_cnt {
-                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MissQueueDepth];
                             if qm.joined
                                 && qm.gen == w.gen
                                 && pure::same_miss_key_d(&qm.dreq, &w.dreq)
@@ -2858,9 +2905,9 @@ impl<
                 let _ = need;
                 let space_ok = killed
                     || if w.is_i {
-                        i_cnt < RESP_Q_SZ
+                        i_cnt < RespQueueDepth
                     } else {
-                        d_cnt < RESP_Q_SZ
+                        d_cnt < RespQueueDepth
                     };
                 if space_ok && !completion_done {
                     completion_done = true;
@@ -2894,7 +2941,7 @@ impl<
                         // Overlap eviction invalidates covered
                         // last-page entries (section 4.4).
                         let mut li = 0;
-                        while li < DTLB_PORTS {
+                        while li < DTLBPorts {
                             if last_d[li].valid && pure::scope_overlap(&last_d[li].entry, &entry) {
                                 last_d[li] = LAST_PAGE_EMPTY;
                             }
@@ -2904,9 +2951,9 @@ impl<
                             last_i = LAST_PAGE_EMPTY;
                         }
                         if w.is_i {
-                            itlb_plru = pure::l1_fill(&mut itlb, &itlb_plru, ITLB_WAYS, &entry);
+                            itlb_plru = pure::l1_fill(&mut itlb, &itlb_plru, ITLBWays, &entry);
                         } else {
-                            dtlb_plru = pure::l1_fill(&mut dtlb, &dtlb_plru, DTLB_WAYS, &entry);
+                            dtlb_plru = pure::l1_fill(&mut dtlb, &dtlb_plru, DTLBWays, &entry);
                         }
                         // L2 fill, capped at the 2M unit. Overlap
                         // eviction is set-local: every overlapping
@@ -2927,10 +2974,10 @@ impl<
                             size: l2_sz,
                             ..entry
                         };
-                        let l2_s = (vaddr.wrapping_shr(21) as usize) & (L2_SETS - 1);
+                        let l2_s = (vaddr.wrapping_shr(21) as usize) & (L2Sets - 1);
                         let mut set_entries = [TLB_ENTRY_EMPTY; 8];
                         let mut wy = 0;
-                        while wy < L2_WAYS {
+                        while wy < L2Ways {
                             if l2_valid[l2_s][wy] {
                                 let old = TLBEntry {
                                     valid: true,
@@ -2957,7 +3004,7 @@ impl<
                             }
                             wy += 1;
                         }
-                        let vic = pure::plru_victim(&set_entries, 0, L2_WAYS, l2_plru[l2_s]);
+                        let vic = pure::plru_victim(&set_entries, 0, L2Ways, l2_plru[l2_s]);
                         l2_valid[l2_s][vic] = true;
                         l2_base[l2_s][vic] = l2_entry.vtag;
                         l2_size[l2_s][vic] = l2_sz;
@@ -2972,7 +3019,7 @@ impl<
                         l2_d[l2_s][vic] = w.leaf_d;
                         l2_kind[l2_s][vic] = entry.kind;
                         l2_allow[l2_s][vic] = entry.allow;
-                        l2_plru[l2_s] = pure::plru_touch(L2_WAYS, l2_plru[l2_s], vic);
+                        l2_plru[l2_s] = pure::plru_touch(L2Ways, l2_plru[l2_s], vic);
                     }
 
                     if !killed {
@@ -3000,7 +3047,7 @@ impl<
                             i_resp_gen[i_resp_tail] = w.gen;
                             i_resp_ident[i_resp_tail] = false;
                             i_resp_tid[i_resp_tail] = w.ireq.tid;
-                            i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                            i_resp_tail = i_resp_tail.wrapping_add(1) % RespQueueDepth;
                             i_cnt = i_cnt.wrapping_add(1);
                         } else {
                             let resp = if w.park_kind == 2 {
@@ -3033,7 +3080,7 @@ impl<
                             d_resp_gen[d_resp_tail] = w.gen;
                             d_resp_ident[d_resp_tail] = false;
                             d_resp_tid[d_resp_tail] = w.dreq.tid;
-                            d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                            d_resp_tail = d_resp_tail.wrapping_add(1) % RespQueueDepth;
                             d_cnt = d_cnt.wrapping_add(1);
                         }
                     }
@@ -3057,7 +3104,7 @@ impl<
                             };
                             if w.is_i {
                                 last_i = lp;
-                            } else if (w.lane as usize) < DTLB_PORTS {
+                            } else if (w.lane as usize) < DTLBPorts {
                                 last_d[w.lane as usize] = lp;
                             }
                         }
@@ -3070,7 +3117,7 @@ impl<
                     if w.is_i {
                         let mut qi = 0;
                         while qi < mq_i_cnt {
-                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MissQueueDepth];
                             if qm.joined
                                 && qm.gen == w.gen
                                 && pure::same_miss_key_i(&qm.ireq, &w.ireq)
@@ -3082,8 +3129,8 @@ impl<
                                     // Epoch-killed waiter: remove.
                                     let mut j = qi;
                                     while j + 1 < mq_i_cnt {
-                                        let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
-                                        let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                        let a = mq_i_head.wrapping_add(j) % MissQueueDepth;
+                                        let b = mq_i_head.wrapping_add(j + 1) % MissQueueDepth;
                                         mq_i[a] = mq_i[b];
                                         j += 1;
                                     }
@@ -3091,7 +3138,7 @@ impl<
                                 } else if killed {
                                     // Primary epoch-killed, waiter
                                     // not: re-queue as a normal miss.
-                                    let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                                    let a = mq_i_head.wrapping_add(qi) % MissQueueDepth;
                                     mq_i[a].joined = false;
                                     mq_i[a].l2_done = false;
                                     mq_i[a].gen = eff_gen;
@@ -3099,7 +3146,7 @@ impl<
                                 } else if w.park_kind == 1
                                     && pure::i_perm_ok(w.leaf_perm, w.leaf_user, qm.ireq.cur_priv)
                                     && w.leaf_a
-                                    && i_cnt < RESP_Q_SZ
+                                    && i_cnt < RespQueueDepth
                                 {
                                     let pa = pure::l1_hit_paddr(&entry, qm.ireq.vaddr);
                                     let resp = if self.pma_check_en
@@ -3122,38 +3169,38 @@ impl<
                                     i_resp_gen[i_resp_tail] = qm.gen;
                                     i_resp_ident[i_resp_tail] = false;
                                     i_resp_tid[i_resp_tail] = qm.ireq.tid;
-                                    i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                    i_resp_tail = i_resp_tail.wrapping_add(1) % RespQueueDepth;
                                     i_cnt = i_cnt.wrapping_add(1);
                                     let mut j = qi;
                                     while j + 1 < mq_i_cnt {
-                                        let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
-                                        let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                        let a = mq_i_head.wrapping_add(j) % MissQueueDepth;
+                                        let b = mq_i_head.wrapping_add(j + 1) % MissQueueDepth;
                                         mq_i[a] = mq_i[b];
                                         j += 1;
                                     }
                                     mq_i_cnt -= 1;
                                 } else if w.park_kind == 2
                                     && w.park_fault_access
-                                    && i_cnt < RESP_Q_SZ
+                                    && i_cnt < RespQueueDepth
                                 {
                                     let code = pure::access_fault_code(true, 0);
                                     i_resp_q[i_resp_tail] = pure::i_fault(&qm.ireq, code, 0, 0);
                                     i_resp_gen[i_resp_tail] = qm.gen;
                                     i_resp_ident[i_resp_tail] = false;
                                     i_resp_tid[i_resp_tail] = qm.ireq.tid;
-                                    i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                    i_resp_tail = i_resp_tail.wrapping_add(1) % RespQueueDepth;
                                     i_cnt = i_cnt.wrapping_add(1);
                                     let mut j = qi;
                                     while j + 1 < mq_i_cnt {
-                                        let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
-                                        let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                        let a = mq_i_head.wrapping_add(j) % MissQueueDepth;
+                                        let b = mq_i_head.wrapping_add(j + 1) % MissQueueDepth;
                                         mq_i[a] = mq_i[b];
                                         j += 1;
                                     }
                                     mq_i_cnt -= 1;
                                 } else {
                                     // Re-queue as a normal miss.
-                                    let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                                    let a = mq_i_head.wrapping_add(qi) % MissQueueDepth;
                                     mq_i[a].joined = false;
                                     mq_i[a].l2_done = false;
                                     mq_i[a].gen = eff_gen;
@@ -3166,7 +3213,7 @@ impl<
                     } else {
                         let mut qi = 0;
                         while qi < mq_d_cnt {
-                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MissQueueDepth];
                             if qm.joined
                                 && qm.gen == w.gen
                                 && pure::same_miss_key_d(&qm.dreq, &w.dreq)
@@ -3224,11 +3271,11 @@ impl<
                                     answer = 2;
                                     code = pure::fault_class_code(w.park_class, false, qm.dreq.cmd);
                                 }
-                                if answer != 0 && answer != 3 && d_cnt >= RESP_Q_SZ {
+                                if answer != 0 && answer != 3 && d_cnt >= RespQueueDepth {
                                     answer = 0;
                                 }
                                 if answer == 0 {
-                                    let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                                    let a = mq_d_head.wrapping_add(qi) % MissQueueDepth;
                                     mq_d[a].joined = false;
                                     mq_d[a].l2_done = false;
                                     mq_d[a].gen = eff_gen;
@@ -3263,7 +3310,7 @@ impl<
                                         d_resp_gen[d_resp_tail] = qm.gen;
                                         d_resp_ident[d_resp_tail] = false;
                                         d_resp_tid[d_resp_tail] = qm.dreq.tid;
-                                        d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                        d_resp_tail = d_resp_tail.wrapping_add(1) % RespQueueDepth;
                                         d_cnt = d_cnt.wrapping_add(1);
                                     } else if answer == 2 {
                                         d_resp_q[d_resp_tail] = pure::d_fault(
@@ -3275,13 +3322,13 @@ impl<
                                         d_resp_gen[d_resp_tail] = qm.gen;
                                         d_resp_ident[d_resp_tail] = false;
                                         d_resp_tid[d_resp_tail] = qm.dreq.tid;
-                                        d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                        d_resp_tail = d_resp_tail.wrapping_add(1) % RespQueueDepth;
                                         d_cnt = d_cnt.wrapping_add(1);
                                     }
                                     let mut j = qi;
                                     while j + 1 < mq_d_cnt {
-                                        let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
-                                        let b = mq_d_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                        let a = mq_d_head.wrapping_add(j) % MissQueueDepth;
+                                        let b = mq_d_head.wrapping_add(j + 1) % MissQueueDepth;
                                         mq_d[a] = mq_d[b];
                                         j += 1;
                                     }
@@ -3302,7 +3349,7 @@ impl<
         // A not-ready port retries in a later cycle.
         let mut wi = 0;
         let mut ad_issued = false;
-        while wi < NUM_WALKERS && !ad_issued {
+        while wi < NumWalkers && !ad_issued {
             if walkers[wi].active && walkers[wi].ad_pending {
                 if self.mmu_pl2_ad_write.rdy() {
                     self.mmu_pl2_ad_write.call(MMUADWrite {
@@ -3320,7 +3367,7 @@ impl<
         }
 
         // 5b. L2 TLB probe (section 4.6): each L1 miss probes the
-        // shared L2 before any walker grant. At most L2_REQ_PER_CYCLE
+        // shared L2 before any walker grant. At most L2ReqPerCycle
         // probes run; one bank serves one request; contention queues
         // and retries, never drops to the walker. A hit refills the
         // requesting L1 and answers with l1_hit clear; a permission
@@ -3330,13 +3377,13 @@ impl<
         let mut l2_bank_used = 0u64;
         if !fence_block {
             let mut att = 0;
-            while att < 2 && probes < L2_REQ_PER_CYCLE {
+            while att < 2 && probes < L2ReqPerCycle {
                 let side = rr_side.wrapping_add(att) % 2;
                 att += 1;
                 if side == 0 {
                     let mut qi = 0;
-                    while qi < mq_d_cnt && probes < L2_REQ_PER_CYCLE {
-                        let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
+                    while qi < mq_d_cnt && probes < L2ReqPerCycle {
+                        let qm = mq_d[mq_d_head.wrapping_add(qi) % MissQueueDepth];
                         if qm.joined || qm.l2_done || qm.gen < eff_gen || (qm.dreq.tid < NT && eff_tlbi_active[qm.dreq.tid]) {
                             qi += 1;
                             continue;
@@ -3348,8 +3395,8 @@ impl<
                         let asid = (if two_stage { req.vsatp } else { req.satp }.wrapping_shr(44)
                             & 0xFFFF) as u16;
                         let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
-                        let set = (req.vaddr.wrapping_shr(21) as usize) & (L2_SETS - 1);
-                        let bank = set % L2_BANKS;
+                        let set = (req.vaddr.wrapping_shr(21) as usize) & (L2Sets - 1);
+                        let bank = set % L2Banks;
                         if l2_bank_used & (1u64 << bank) != 0 {
                             qi += 1;
                             continue;
@@ -3358,7 +3405,7 @@ impl<
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
                         let mut wy = 0;
-                        while wy < L2_WAYS {
+                        while wy < L2Ways {
                             if l2_valid[set][wy] {
                                 let e = TLBEntry {
                                     valid: true,
@@ -3391,7 +3438,7 @@ impl<
                         if !hit_found {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
-                            let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                            let a = mq_d_head.wrapping_add(qi) % MissQueueDepth;
                             mq_d[a].l2_done = true;
                             qi += 1;
                             continue;
@@ -3404,22 +3451,22 @@ impl<
                             // Deficient A/D: go to the walk.
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
-                            let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                            let a = mq_d_head.wrapping_add(qi) % MissQueueDepth;
                             mq_d[a].l2_done = true;
                             qi += 1;
                             continue;
                         }
-                        if d_cnt >= RESP_Q_SZ {
+                        if d_cnt >= RespQueueDepth {
                             qi += 1; // answer holds; probe retries
                             continue;
                         }
                         l2_bank_used |= 1u64 << bank;
                         probes += 1;
-                        l2_plru[set] = pure::plru_touch(L2_WAYS, l2_plru[set], hit_way);
+                        l2_plru[set] = pure::plru_touch(L2Ways, l2_plru[set], hit_way);
                         let success = perm_ok;
                         if success {
                             let mut li = 0;
-                            while li < DTLB_PORTS {
+                            while li < DTLBPorts {
                                 if last_d[li].valid && pure::scope_overlap(&last_d[li].entry, &hit)
                                 {
                                     last_d[li] = LAST_PAGE_EMPTY;
@@ -3429,7 +3476,7 @@ impl<
                             if last_i.valid && pure::scope_overlap(&last_i.entry, &hit) {
                                 last_i = LAST_PAGE_EMPTY;
                             }
-                            dtlb_plru = pure::l1_fill(&mut dtlb, &dtlb_plru, DTLB_WAYS, &hit);
+                            dtlb_plru = pure::l1_fill(&mut dtlb, &dtlb_plru, DTLBWays, &hit);
                         }
                         // Primary answer from the refilled entry.
                         let pa = pure::l1_hit_paddr(&hit, req.vaddr);
@@ -3463,9 +3510,9 @@ impl<
                         d_resp_gen[d_resp_tail] = qm.gen;
                         d_resp_ident[d_resp_tail] = false;
                         d_resp_tid[d_resp_tail] = qm.dreq.tid;
-                        d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                        d_resp_tail = d_resp_tail.wrapping_add(1) % RespQueueDepth;
                         d_cnt = d_cnt.wrapping_add(1);
-                        if success && pma_ok && (qm.lane as usize) < DTLB_PORTS {
+                        if success && pma_ok && (qm.lane as usize) < DTLBPorts {
                             last_d[qm.lane as usize] = LastPageEntry {
                                 valid: true,
                                 entry: hit,
@@ -3479,7 +3526,7 @@ impl<
                         let mut p_idx = qi;
                         let mut wqi = 0;
                         while wqi < mq_d_cnt {
-                            let wqm = mq_d[mq_d_head.wrapping_add(wqi) % MISSQ_SZ];
+                            let wqm = mq_d[mq_d_head.wrapping_add(wqi) % MissQueueDepth];
                             if !(wqm.joined
                                 && wqm.gen == qm.gen
                                 && pure::same_miss_key_d(&wqm.dreq, &req))
@@ -3506,11 +3553,11 @@ impl<
                             } else {
                                 answer = 1;
                             }
-                            if (answer == 1 || answer == 2) && d_cnt >= RESP_Q_SZ {
+                            if (answer == 1 || answer == 2) && d_cnt >= RespQueueDepth {
                                 answer = 0;
                             }
                             if answer == 0 || answer == 3 {
-                                let a = mq_d_head.wrapping_add(wqi) % MISSQ_SZ;
+                                let a = mq_d_head.wrapping_add(wqi) % MissQueueDepth;
                                 mq_d[a].joined = false;
                                 mq_d[a].l2_done = answer == 3;
                                 mq_d[a].gen = eff_gen;
@@ -3552,9 +3599,9 @@ impl<
                                 d_resp_gen[d_resp_tail] = wqm.gen;
                                 d_resp_ident[d_resp_tail] = false;
                                 d_resp_tid[d_resp_tail] = wqm.dreq.tid;
-                                d_resp_tail = d_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                d_resp_tail = d_resp_tail.wrapping_add(1) % RespQueueDepth;
                                 d_cnt = d_cnt.wrapping_add(1);
-                                if answer == 1 && (wqm.lane as usize) < DTLB_PORTS {
+                                if answer == 1 && (wqm.lane as usize) < DTLBPorts {
                                     last_d[wqm.lane as usize] = LastPageEntry {
                                         valid: true,
                                         entry: hit,
@@ -3566,8 +3613,8 @@ impl<
                                 }
                                 let mut j = wqi;
                                 while j + 1 < mq_d_cnt {
-                                    let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
-                                    let b = mq_d_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                    let a = mq_d_head.wrapping_add(j) % MissQueueDepth;
+                                    let b = mq_d_head.wrapping_add(j + 1) % MissQueueDepth;
                                     mq_d[a] = mq_d[b];
                                     j += 1;
                                 }
@@ -3580,8 +3627,8 @@ impl<
                         // Remove the primary.
                         let mut j = p_idx;
                         while j + 1 < mq_d_cnt {
-                            let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
-                            let b = mq_d_head.wrapping_add(j + 1) % MISSQ_SZ;
+                            let a = mq_d_head.wrapping_add(j) % MissQueueDepth;
+                            let b = mq_d_head.wrapping_add(j + 1) % MissQueueDepth;
                             mq_d[a] = mq_d[b];
                             j += 1;
                         }
@@ -3590,8 +3637,8 @@ impl<
                     }
                 } else {
                     let mut qi = 0;
-                    while qi < mq_i_cnt && probes < L2_REQ_PER_CYCLE {
-                        let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
+                    while qi < mq_i_cnt && probes < L2ReqPerCycle {
+                        let qm = mq_i[mq_i_head.wrapping_add(qi) % MissQueueDepth];
                         if qm.joined || qm.l2_done || qm.gen < eff_gen || (qm.ireq.tid < NT && eff_tlbi_active[qm.ireq.tid]) {
                             qi += 1;
                             continue;
@@ -3603,8 +3650,8 @@ impl<
                         let asid = (if two_stage { req.vsatp } else { req.satp }.wrapping_shr(44)
                             & 0xFFFF) as u16;
                         let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
-                        let set = (req.vaddr.wrapping_shr(21) as usize) & (L2_SETS - 1);
-                        let bank = set % L2_BANKS;
+                        let set = (req.vaddr.wrapping_shr(21) as usize) & (L2Sets - 1);
+                        let bank = set % L2Banks;
                         if l2_bank_used & (1u64 << bank) != 0 {
                             qi += 1;
                             continue;
@@ -3613,7 +3660,7 @@ impl<
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
                         let mut wy = 0;
-                        while wy < L2_WAYS {
+                        while wy < L2Ways {
                             if l2_valid[set][wy] {
                                 let e = TLBEntry {
                                     valid: true,
@@ -3646,7 +3693,7 @@ impl<
                         if !hit_found {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
-                            let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                            let a = mq_i_head.wrapping_add(qi) % MissQueueDepth;
                             mq_i[a].l2_done = true;
                             qi += 1;
                             continue;
@@ -3655,22 +3702,22 @@ impl<
                         if perm_ok && !hit.a {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
-                            let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                            let a = mq_i_head.wrapping_add(qi) % MissQueueDepth;
                             mq_i[a].l2_done = true;
                             qi += 1;
                             continue;
                         }
-                        if i_cnt >= RESP_Q_SZ {
+                        if i_cnt >= RespQueueDepth {
                             qi += 1;
                             continue;
                         }
                         l2_bank_used |= 1u64 << bank;
                         probes += 1;
-                        l2_plru[set] = pure::plru_touch(L2_WAYS, l2_plru[set], hit_way);
+                        l2_plru[set] = pure::plru_touch(L2Ways, l2_plru[set], hit_way);
                         let success = perm_ok;
                         if success {
                             let mut li = 0;
-                            while li < DTLB_PORTS {
+                            while li < DTLBPorts {
                                 if last_d[li].valid && pure::scope_overlap(&last_d[li].entry, &hit)
                                 {
                                     last_d[li] = LAST_PAGE_EMPTY;
@@ -3680,7 +3727,7 @@ impl<
                             if last_i.valid && pure::scope_overlap(&last_i.entry, &hit) {
                                 last_i = LAST_PAGE_EMPTY;
                             }
-                            itlb_plru = pure::l1_fill(&mut itlb, &itlb_plru, ITLB_WAYS, &hit);
+                            itlb_plru = pure::l1_fill(&mut itlb, &itlb_plru, ITLBWays, &hit);
                         }
                         let pa = pure::l1_hit_paddr(&hit, req.vaddr);
                         let pma_ok = !self.pma_check_en || pure::pma_allows(pa, 4, true, false);
@@ -3713,7 +3760,7 @@ impl<
                         i_resp_gen[i_resp_tail] = qm.gen;
                         i_resp_ident[i_resp_tail] = false;
                         i_resp_tid[i_resp_tail] = qm.ireq.tid;
-                        i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                        i_resp_tail = i_resp_tail.wrapping_add(1) % RespQueueDepth;
                         i_cnt = i_cnt.wrapping_add(1);
                         if success && pma_ok {
                             last_i = LastPageEntry {
@@ -3728,7 +3775,7 @@ impl<
                         let mut p_idx = qi;
                         let mut wqi = 0;
                         while wqi < mq_i_cnt {
-                            let wqm = mq_i[mq_i_head.wrapping_add(wqi) % MISSQ_SZ];
+                            let wqm = mq_i[mq_i_head.wrapping_add(wqi) % MissQueueDepth];
                             if !(wqm.joined
                                 && wqm.gen == qm.gen
                                 && pure::same_miss_key_i(&wqm.ireq, &req))
@@ -3745,11 +3792,11 @@ impl<
                             } else {
                                 1u8
                             };
-                            if (answer == 1 || answer == 2) && i_cnt >= RESP_Q_SZ {
+                            if (answer == 1 || answer == 2) && i_cnt >= RespQueueDepth {
                                 answer = 0;
                             }
                             if answer == 0 || answer == 3 {
-                                let a = mq_i_head.wrapping_add(wqi) % MISSQ_SZ;
+                                let a = mq_i_head.wrapping_add(wqi) % MissQueueDepth;
                                 mq_i[a].joined = false;
                                 mq_i[a].l2_done = answer == 3;
                                 mq_i[a].gen = eff_gen;
@@ -3787,7 +3834,7 @@ impl<
                                 i_resp_gen[i_resp_tail] = wqm.gen;
                                 i_resp_ident[i_resp_tail] = false;
                                 i_resp_tid[i_resp_tail] = wqm.ireq.tid;
-                                i_resp_tail = i_resp_tail.wrapping_add(1) % RESP_Q_SZ;
+                                i_resp_tail = i_resp_tail.wrapping_add(1) % RespQueueDepth;
                                 i_cnt = i_cnt.wrapping_add(1);
                                 if answer == 1 {
                                     last_i = LastPageEntry {
@@ -3801,8 +3848,8 @@ impl<
                                 }
                                 let mut j = wqi;
                                 while j + 1 < mq_i_cnt {
-                                    let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
-                                    let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                    let a = mq_i_head.wrapping_add(j) % MissQueueDepth;
+                                    let b = mq_i_head.wrapping_add(j + 1) % MissQueueDepth;
                                     mq_i[a] = mq_i[b];
                                     j += 1;
                                 }
@@ -3814,8 +3861,8 @@ impl<
                         }
                         let mut j = p_idx;
                         while j + 1 < mq_i_cnt {
-                            let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
-                            let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                            let a = mq_i_head.wrapping_add(j) % MissQueueDepth;
+                            let b = mq_i_head.wrapping_add(j + 1) % MissQueueDepth;
                             mq_i[a] = mq_i[b];
                             j += 1;
                         }
@@ -3829,7 +3876,7 @@ impl<
         // 6. Issue PTE reads for active walkers and grant misses.
         // Grant gates on the fence; joined waiters never grant.
         // Before each table read the walker consults the walk
-        // cache (section 4.7): at most WALK_CACHE_LOOKUPS lookups
+        // cache (section 4.7): at most WalkCacheLookupsPerCycle lookups
         // run in one cycle, excess walkers wait and retry, no
         // lookup drops and no walk restarts. A hit supplies the
         // next table base and skips that table read. A guest-stage
@@ -3837,7 +3884,7 @@ impl<
         // the same probe rate and bank rule as section 4.6.
         let mut wc_lookups = 0usize;
         let mut wi = 0;
-        while wi < NUM_WALKERS {
+        while wi < NumWalkers {
             let w = walkers[wi];
             if w.active && !w.wait_resp && !w.wait_ad && !w.ad_pending && w.park_kind == 0 {
                 if w.ad_reread {
@@ -3871,7 +3918,7 @@ impl<
                                 let gpa = w.vs_table_gpa;
                                 pure::start_guest(&mut walkers[wi], 1, gpa);
                             }
-                        } else if wc_lookups < WALK_CACHE_LOOKUPS {
+                        } else if wc_lookups < WalkCacheLookupsPerCycle {
                             wc_lookups += 1;
                             let arr = pure::wc_array(1, w.vs_level);
                             let prefix = pure::wc_prefix(vaddr, w.vs_level);
@@ -3880,7 +3927,7 @@ impl<
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
                             let mut si = 0;
-                            while si < MMUTC_SZ {
+                            while si < WalkCacheEntriesPerLevel {
                                 if pure::wc_matches(&wc[arr][si], 1, w.vs_level, prefix, asid, vmid)
                                 {
                                     hit = true;
@@ -3903,9 +3950,9 @@ impl<
                             }
                         }
                     } else if w.stage == 2 && !w.l2g_done {
-                        let set = (w.gpa.wrapping_shr(21) as usize) & (L2_SETS - 1);
-                        let bank = set % L2_BANKS;
-                        if probes < L2_REQ_PER_CYCLE && l2_bank_used & (1u64 << bank) == 0 {
+                        let set = (w.gpa.wrapping_shr(21) as usize) & (L2Sets - 1);
+                        let bank = set % L2Banks;
+                        if probes < L2ReqPerCycle && l2_bank_used & (1u64 << bank) == 0 {
                             probes += 1;
                             l2_bank_used |= 1u64 << bank;
                             let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
@@ -3913,7 +3960,7 @@ impl<
                             let mut hit_way = 0usize;
                             let mut hit_found = false;
                             let mut wy = 0;
-                            while wy < L2_WAYS {
+                            while wy < L2Ways {
                                 if l2_valid[set][wy] && l2_kind[set][wy] == 2 {
                                     let e = TLBEntry {
                                         valid: true,
@@ -3942,7 +3989,7 @@ impl<
                                 wy += 1;
                             }
                             if hit_found {
-                                l2_plru[set] = pure::plru_touch(L2_WAYS, l2_plru[set], hit_way);
+                                l2_plru[set] = pure::plru_touch(L2Ways, l2_plru[set], hit_way);
                                 walkers[wi].g_perm = hit.perm;
                                 walkers[wi].g_user = hit.user;
                                 walkers[wi].g_global = hit.global;
@@ -3965,7 +4012,7 @@ impl<
                         walkers[wi].wc_done = true;
                         issue_read = true;
                     } else if !w.wc_done {
-                        if wc_lookups < WALK_CACHE_LOOKUPS {
+                        if wc_lookups < WalkCacheLookupsPerCycle {
                             wc_lookups += 1;
                             let addr = if w.stage == 2 { w.gpa } else { vaddr };
                             let arr = pure::wc_array(w.stage, w.level);
@@ -3980,7 +4027,7 @@ impl<
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
                             let mut si = 0;
-                            while si < MMUTC_SZ {
+                            while si < WalkCacheEntriesPerLevel {
                                 if pure::wc_matches(
                                     &wc[arr][si],
                                     w.stage,
@@ -4033,12 +4080,12 @@ impl<
                     if side == 0 {
                         let mut qi = 0;
                         while qi < mq_d_cnt && !granted {
-                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_d[mq_d_head.wrapping_add(qi) % MissQueueDepth];
                             if !qm.joined && qm.l2_done && !(qm.dreq.tid < NT && eff_tlbi_active[qm.dreq.tid]) {
                                 let mut j = qi;
                                 while j + 1 < mq_d_cnt {
-                                    let a = mq_d_head.wrapping_add(j) % MISSQ_SZ;
-                                    let b = mq_d_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                    let a = mq_d_head.wrapping_add(j) % MissQueueDepth;
+                                    let b = mq_d_head.wrapping_add(j + 1) % MissQueueDepth;
                                     mq_d[a] = mq_d[b];
                                     j += 1;
                                 }
@@ -4067,12 +4114,12 @@ impl<
                     } else {
                         let mut qi = 0;
                         while qi < mq_i_cnt && !granted {
-                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MISSQ_SZ];
+                            let qm = mq_i[mq_i_head.wrapping_add(qi) % MissQueueDepth];
                             if !qm.joined && qm.l2_done && !(qm.ireq.tid < NT && eff_tlbi_active[qm.ireq.tid]) {
                                 let mut j = qi;
                                 while j + 1 < mq_i_cnt {
-                                    let a = mq_i_head.wrapping_add(j) % MISSQ_SZ;
-                                    let b = mq_i_head.wrapping_add(j + 1) % MISSQ_SZ;
+                                    let a = mq_i_head.wrapping_add(j) % MissQueueDepth;
+                                    let b = mq_i_head.wrapping_add(j + 1) % MissQueueDepth;
                                     mq_i[a] = mq_i[b];
                                     j += 1;
                                 }
@@ -4132,9 +4179,9 @@ impl<
                         let mut kept = 0usize;
                         let mut qi = 0;
                         while qi < d_cnt {
-                            let a = d_head.wrapping_add(qi) % RESP_Q_SZ;
+                            let a = d_head.wrapping_add(qi) % RespQueueDepth;
                             if d_resp_ident[a] || d_resp_tid[a] != t {
-                                let b = d_head.wrapping_add(kept) % RESP_Q_SZ;
+                                let b = d_head.wrapping_add(kept) % RespQueueDepth;
                                 d_resp_q[b] = d_resp_q[a];
                                 d_resp_gen[b] = d_resp_gen[a];
                                 d_resp_ident[b] = d_resp_ident[a];
@@ -4147,9 +4194,9 @@ impl<
                         let mut kept = 0usize;
                         let mut qi = 0;
                         while qi < i_cnt {
-                            let a = i_head.wrapping_add(qi) % RESP_Q_SZ;
+                            let a = i_head.wrapping_add(qi) % RespQueueDepth;
                             if i_resp_ident[a] || i_resp_tid[a] != t {
-                                let b = i_head.wrapping_add(kept) % RESP_Q_SZ;
+                                let b = i_head.wrapping_add(kept) % RespQueueDepth;
                                 i_resp_q[b] = i_resp_q[a];
                                 i_resp_gen[b] = i_resp_gen[a];
                                 i_resp_ident[b] = i_resp_ident[a];
@@ -4162,9 +4209,9 @@ impl<
                         let mut kept = 0usize;
                         let mut qi = 0;
                         while qi < mq_d_cnt {
-                            let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                            let a = mq_d_head.wrapping_add(qi) % MissQueueDepth;
                             if mq_d[a].dreq.tid != t {
-                                let b = mq_d_head.wrapping_add(kept) % MISSQ_SZ;
+                                let b = mq_d_head.wrapping_add(kept) % MissQueueDepth;
                                 mq_d[b] = mq_d[a];
                                 kept += 1;
                             }
@@ -4174,9 +4221,9 @@ impl<
                         let mut kept = 0usize;
                         let mut qi = 0;
                         while qi < mq_i_cnt {
-                            let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                            let a = mq_i_head.wrapping_add(qi) % MissQueueDepth;
                             if mq_i[a].ireq.tid != t {
-                                let b = mq_i_head.wrapping_add(kept) % MISSQ_SZ;
+                                let b = mq_i_head.wrapping_add(kept) % MissQueueDepth;
                                 mq_i[b] = mq_i[a];
                                 kept += 1;
                             }
@@ -4206,7 +4253,7 @@ impl<
                         }
                         // An external invalidation invalidates
                         // each last-page entry (section 4.4).
-                        last_d = [LAST_PAGE_EMPTY; DTLB_PORTS];
+                        last_d = [LAST_PAGE_EMPTY; DTLBPorts];
                         last_i = LAST_PAGE_EMPTY;
                     }
                 }
@@ -4251,9 +4298,9 @@ impl<
             let mut kept = 0usize;
             let mut qi = 0;
             while qi < d_cnt {
-                let a = d_head.wrapping_add(qi) % RESP_Q_SZ;
+                let a = d_head.wrapping_add(qi) % RespQueueDepth;
                 if d_resp_ident[a] || d_resp_gen[a] >= next_fence_gen {
-                    let b = d_head.wrapping_add(kept) % RESP_Q_SZ;
+                    let b = d_head.wrapping_add(kept) % RespQueueDepth;
                     d_resp_q[b] = d_resp_q[a];
                     d_resp_gen[b] = d_resp_gen[a];
                     d_resp_ident[b] = d_resp_ident[a];
@@ -4266,9 +4313,9 @@ impl<
             let mut kept = 0usize;
             let mut qi = 0;
             while qi < i_cnt {
-                let a = i_head.wrapping_add(qi) % RESP_Q_SZ;
+                let a = i_head.wrapping_add(qi) % RespQueueDepth;
                 if i_resp_ident[a] || i_resp_gen[a] >= next_fence_gen {
-                    let b = i_head.wrapping_add(kept) % RESP_Q_SZ;
+                    let b = i_head.wrapping_add(kept) % RespQueueDepth;
                     i_resp_q[b] = i_resp_q[a];
                     i_resp_gen[b] = i_resp_gen[a];
                     i_resp_ident[b] = i_resp_ident[a];
@@ -4281,9 +4328,9 @@ impl<
             let mut kept = 0usize;
             let mut qi = 0;
             while qi < mq_d_cnt {
-                let a = mq_d_head.wrapping_add(qi) % MISSQ_SZ;
+                let a = mq_d_head.wrapping_add(qi) % MissQueueDepth;
                 if mq_d[a].gen >= next_fence_gen {
-                    let b = mq_d_head.wrapping_add(kept) % MISSQ_SZ;
+                    let b = mq_d_head.wrapping_add(kept) % MissQueueDepth;
                     mq_d[b] = mq_d[a];
                     kept += 1;
                 }
@@ -4293,9 +4340,9 @@ impl<
             let mut kept = 0usize;
             let mut qi = 0;
             while qi < mq_i_cnt {
-                let a = mq_i_head.wrapping_add(qi) % MISSQ_SZ;
+                let a = mq_i_head.wrapping_add(qi) % MissQueueDepth;
                 if mq_i[a].gen >= next_fence_gen {
-                    let b = mq_i_head.wrapping_add(kept) % MISSQ_SZ;
+                    let b = mq_i_head.wrapping_add(kept) % MissQueueDepth;
                     mq_i[b] = mq_i[a];
                     kept += 1;
                 }
@@ -4303,7 +4350,7 @@ impl<
             }
             mq_i_cnt = kept;
             // A fence invalidates each last-page entry (section 4.4).
-            last_d = [LAST_PAGE_EMPTY; DTLB_PORTS];
+            last_d = [LAST_PAGE_EMPTY; DTLBPorts];
             last_i = LAST_PAGE_EMPTY;
             {
                 // Held translated work is pre-fence: epoch-kill.
@@ -4361,7 +4408,7 @@ impl<
             };
             let mut any_active = false;
             let mut k = 0;
-            while k < NUM_WALKERS {
+            while k < NumWalkers {
                 if walkers[k].active {
                     if tlbi_sweep_run && !next_fence_active {
                         // Drain only the invalidation thread
@@ -4387,7 +4434,7 @@ impl<
             if !any_active {
                 if next_fence_phase == 0 {
                     let mut n = 0;
-                    while n < 8 && next_fence_idx < DTLB_SZ {
+                    while n < 8 && next_fence_idx < DTLBEntries {
                         let e = dtlb[next_fence_idx];
                         if e.valid {
                             let (lo, hi) = pure::entry_range(&e);
@@ -4407,13 +4454,13 @@ impl<
                         next_fence_idx += 1;
                         n += 1;
                     }
-                    if next_fence_idx >= DTLB_SZ {
+                    if next_fence_idx >= DTLBEntries {
                         next_fence_phase = 1;
                         next_fence_idx = 0;
                     }
                 } else if next_fence_phase == 1 {
                     let mut n = 0;
-                    while n < 8 && next_fence_idx < ITLB_SZ {
+                    while n < 8 && next_fence_idx < ITLBEntries {
                         let e = itlb[next_fence_idx];
                         if e.valid {
                             let (lo, hi) = pure::entry_range(&e);
@@ -4433,15 +4480,15 @@ impl<
                         next_fence_idx += 1;
                         n += 1;
                     }
-                    if next_fence_idx >= ITLB_SZ {
+                    if next_fence_idx >= ITLBEntries {
                         next_fence_phase = 2;
                         next_fence_idx = 0;
                     }
                 } else if next_fence_phase == 2 {
-                    if next_fence_idx < L2_SETS {
+                    if next_fence_idx < L2Sets {
                         let s = next_fence_idx;
                         let mut wy = 0;
-                        while wy < L2_WAYS {
+                        while wy < L2Ways {
                             if l2_valid[s][wy] {
                                 let e = TLBEntry {
                                     valid: true,
@@ -4478,7 +4525,7 @@ impl<
                         }
                         next_fence_idx += 1;
                     }
-                    if next_fence_idx >= L2_SETS {
+                    if next_fence_idx >= L2Sets {
                         next_fence_phase = 3;
                         next_fence_idx = 0;
                     }
@@ -4490,9 +4537,9 @@ impl<
                     // kills guest pointers. The covered range names
                     // the address scope test (section 4.7).
                     let mut n = 0;
-                    while n < 8 && next_fence_idx < 6 * MMUTC_SZ {
-                        let arr = next_fence_idx / MMUTC_SZ;
-                        let slot = next_fence_idx % MMUTC_SZ;
+                    while n < 8 && next_fence_idx < 6 * WalkCacheEntriesPerLevel {
+                        let arr = next_fence_idx / WalkCacheEntriesPerLevel;
+                        let slot = next_fence_idx % WalkCacheEntriesPerLevel;
                         let e = wc[arr][slot];
                         if e.valid {
                             let form_stage = match sweep_form {
@@ -4516,7 +4563,7 @@ impl<
                             }
                             if in_scope {
                                 if let Some(fa) = sweep_scope.asid {
-                                    if e.stage == 2 || e.global || e.asid != fa {
+                                    if e.stage == 2 || e.asid != fa {
                                         in_scope = false;
                                     }
                                 }
@@ -4529,13 +4576,13 @@ impl<
                                 }
                             }
                             if in_scope {
-                                wc[arr][slot] = MMUTC_ENTRY_EMPTY;
+                                wc[arr][slot] = WALK_CACHE_ENTRY_EMPTY;
                             }
                         }
                         next_fence_idx += 1;
                         n += 1;
                     }
-                    if next_fence_idx >= 6 * MMUTC_SZ {
+                    if next_fence_idx >= 6 * WalkCacheEntriesPerLevel {
                         next_fence_phase = 0;
                         next_fence_idx = 0;
                         if tlbi_sweep_run && !next_fence_active {
@@ -4551,7 +4598,7 @@ impl<
                                 tlbi_notice_pending[t] = false;
                                 tlbi_active[t] = true;
                                 tlbi_gen[t] = tlbi_gen[t].wrapping_add(1);
-                                last_d = [LAST_PAGE_EMPTY; DTLB_PORTS];
+                                last_d = [LAST_PAGE_EMPTY; DTLBPorts];
                                 last_i = LAST_PAGE_EMPTY;
                             }
                         } else {
@@ -4721,11 +4768,11 @@ impl<
         }
         if let Some(sent) = self.next_d_pop.try_consume() {
             let sent = sent.min(self.state_d_resp_count);
-            self.state_d_resp_head = self.state_d_resp_head.wrapping_add(sent) % RESP_Q_SZ;
+            self.state_d_resp_head = self.state_d_resp_head.wrapping_add(sent) % RespQueueDepth;
             self.state_d_resp_count = self.state_d_resp_count.wrapping_sub(sent);
         }
         if self.next_i_pop.try_consume().is_some() && self.state_i_resp_count > 0 {
-            self.state_i_resp_head = self.state_i_resp_head.wrapping_add(1) % RESP_Q_SZ;
+            self.state_i_resp_head = self.state_i_resp_head.wrapping_add(1) % RespQueueDepth;
             self.state_i_resp_count = self.state_i_resp_count.wrapping_sub(1);
         }
     }

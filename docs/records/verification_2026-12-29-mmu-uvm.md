@@ -74,13 +74,19 @@ After S5 the census stands at 23 covered, 6 partial, and
 0 unmatched. The S5 rows cite `tests/mmu_b63.rs` and
 `tests/itlb.rs`; this environment still does not drive the
 standalone form itself.
+After S6 the census stands at 25 covered, 4 partial, and
+0 unmatched. The S6 rows cite `tests/mmu_b64.rs`: the
+section 2 parameter census with one refusal test per class,
+and walk-cache victim eviction observed by table-read
+count. The partial rows that remain are section 0, 3.6,
+4.14, and 4.15.
 Closure over the defined coverage bins is not spec closure.
 
 | Clause | Check | Status |
 |---|---|---|
 | 0 invariants | exactly-once monitor, epoch kill, latched context, fault fills nothing | partial: multi-hit assert not triggered |
 | 1 scope | direct lane tests, parent queue test, standalone tests | covered: S5, `tests/mmu_b63.rs`, `tests/itlb.rs` |
-| 2 parameters | config refusal probes, default smoke, walk-cache refusal probes | partial: geometry census is S6 |
+| 2 parameters | config refusal probes, default smoke, walk-cache refusal probes | covered: S6 census and refusal tests, `tests/mmu_b64.rs` |
 | 3.1 data request | echo fields, canonical assert in S1 tests, cmd classes | covered |
 | 3.2 data response | scoreboard, reserved zero illegal bin | covered: memory type is cacheable only, PBMT faults |
 | 3.3 instruction ports | fetch walk, hit, fault, perm bits | covered |
@@ -99,7 +105,7 @@ Closure over the defined coverage bins is not spec closure.
 | 4.9 two-stage walk | nested walk, fold, superpages, bare stages, isolation | covered |
 | 4.10 leaf check and A/D | perm matrix, delegation, CAS retry and bound, both stages | covered |
 | 4.11 faults | page, access, and guest codes, tail fields, no fill | covered |
-| 4.12 fill and replacement | overlap evict, PLRU victim, one completion | partial: walk-cache victim eviction unobserved |
+| 4.12 fill and replacement | overlap evict, PLRU victim, one completion | covered: S6 walk-cache victim eviction by read count, `tests/mmu_b64.rs` |
 | 4.13 fence | scopes, epoch kill, held re-walk, sweep, combined entry | covered |
 | 4.14 external invalidation | sync conditions, stale sync, queued request, sweep, epoch kill | partial: fetch resume after squash unproven, restart PC unsourced |
 | 4.15 standalone form | regime and privilege before hit, superpage dedup, duplicate coalesce, hit behind walk | partial: virtualized identity residue; execute permission returns in perm |

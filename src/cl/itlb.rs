@@ -1,8 +1,8 @@
 //! ITLBCL: standalone instruction TLB form (MMU spec sections
 //! 3.7 and 4.15), with a serialized Sv39 page-table walker.
 //!
-//! - Set-associative array: `ITLB_SIZE` entries in sets of
-//!   `ITLB_WAYS` ways. One lookup probes one set. A large-page
+//! - Set-associative array: `ITLBEntries` entries in sets of
+//!   `ITLBWays` ways. One lookup probes one set. A large-page
 //!   fill writes one copy in each set and evicts each overlapping
 //!   same-scope entry first, so one lookup matches at most one
 //!   entry and no stale duplicate wins.
@@ -27,6 +27,11 @@
 //! owned by the integrated MMU form; the two forms never serve
 //! one requester at one time.
 
+// Const generic names are the spec section 2 parameter
+// names, not upper-case globals. The allowance is scoped
+// to this module; the macro-generated impls carry no
+// per-item allowance of their own.
+#![allow(non_upper_case_globals)]
 use crate::cl::types::{
     ITLBReq, ITLBResp, ITLB_FAULT_NONE, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY,
 };
@@ -352,17 +357,20 @@ pub mod pure {
 
 #[cl_component]
 pub struct ITLBCL<
-    const ITLB_SIZE: usize = 16,
-    const WALK_Q_SIZE: usize = 8,
-    const RESP_Q_SIZE: usize = 8,
-    const ITLB_WAYS: usize = 4,
+    const ITLBEntries: usize = 16,
+    const MissQueueDepth: usize = 8,
+    const RespQueueDepth: usize = 16,
+    const ITLBWays: usize = 4,
 > {
-    // Set-associative entries: index is set * ITLB_WAYS + way.
-    #[state(default = [ITLB_ENTRY_EMPTY; ITLB_SIZE])]
-    pub state_entries: [ITLBEntry; ITLB_SIZE],
+    // Set-associative entries: index is set * ITLBWays + way.
+    // MissQueueDepth is the walk queue; one serialized walker
+    // serves this form, so the spec queue bound is at least 1.
+    // RespQueueDepth default 16 matches spec section 2.
+    #[state(default = [ITLB_ENTRY_EMPTY; ITLBEntries])]
+    pub state_entries: [ITLBEntry; ITLBEntries],
     // Tree pseudo-LRU bits, one byte for each set.
-    #[state(default = [0; ITLB_SIZE])]
-    pub state_plru: [u8; ITLB_SIZE],
+    #[state(default = [0; ITLBEntries])]
+    pub state_plru: [u8; ITLBEntries],
 
     // Serialized Sv39 walk engine state.
     #[state(default = WALK_STATE_EMPTY)]
@@ -370,8 +378,8 @@ pub struct ITLBCL<
 
     // Fixed-ring miss queue. A duplicate miss queues here and
     // hits the filled entry at grant, so one walk fills once.
-    #[state(default = [ITLB_REQ_EMPTY; WALK_Q_SIZE])]
-    pub state_walkq: [ITLBReq; WALK_Q_SIZE],
+    #[state(default = [ITLB_REQ_EMPTY; MissQueueDepth])]
+    pub state_walkq: [ITLBReq; MissQueueDepth],
     #[state(default = 0)]
     pub state_walkq_head: usize,
     #[state(default = 0)]
@@ -380,8 +388,8 @@ pub struct ITLBCL<
     pub state_walkq_count: usize,
 
     // Fixed-ring response queue.
-    #[state(default = [ITLB_RESP_EMPTY; RESP_Q_SIZE])]
-    pub state_respq: [ITLBResp; RESP_Q_SIZE],
+    #[state(default = [ITLB_RESP_EMPTY; RespQueueDepth])]
+    pub state_respq: [ITLBResp; RespQueueDepth],
     #[state(default = 0)]
     pub state_respq_head: usize,
     #[state(default = 0)]
@@ -411,45 +419,48 @@ pub struct ITLBCL<
 }
 
 impl<
-        const ITLB_SIZE: usize,
-        const WALK_Q_SIZE: usize,
-        const RESP_Q_SIZE: usize,
-        const ITLB_WAYS: usize,
-    > ITLBCL<ITLB_SIZE, WALK_Q_SIZE, RESP_Q_SIZE, ITLB_WAYS>
+        const ITLBEntries: usize,
+        const MissQueueDepth: usize,
+        const RespQueueDepth: usize,
+        const ITLBWays: usize,
+    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays>
 {
     pub fn construct() -> Self {
+        // Spec section 2 refusals for the standalone form. One
+        // instruction lane presents in one cycle, so the response
+        // queue bound is one lane plus one, as in the integrated
+        // form with DTLBPorts replaced by 1.
         assert!(
-            RESP_Q_SIZE >= 2,
-            "ITLBCL: RESP_Q_SIZE must be >= 2 (got {RESP_Q_SIZE})"
-        );
-        assert!(ITLB_SIZE >= 1, "ITLBCL: ITLB_SIZE must be >= 1");
-        assert!(WALK_Q_SIZE >= 1, "ITLBCL: WALK_Q_SIZE must be >= 1");
-        assert!(
-            ITLB_WAYS == 2 || ITLB_WAYS == 4 || ITLB_WAYS == 8,
-            "ITLBCL: ITLB_WAYS is 2, 4, or 8"
+            ITLBWays == 2 || ITLBWays == 4 || ITLBWays == 8,
+            "ITLBWays is 2, 4, or 8"
         );
         assert!(
-            ITLB_SIZE % ITLB_WAYS == 0,
-            "ITLBCL: entry count is a multiple of the way count"
+            ITLBEntries >= ITLBWays && ITLBEntries % ITLBWays == 0,
+            "ITLBEntries is a multiple of ITLBWays and at least ITLBWays"
         );
         assert!(
-            (ITLB_SIZE / ITLB_WAYS).is_power_of_two(),
-            "ITLBCL: set count is a power of two"
+            (ITLBEntries / ITLBWays).is_power_of_two(),
+            "ITLBEntries / ITLBWays set count is a power of two"
         );
-        Self::cl_new()
+        assert!(MissQueueDepth >= 1, "MissQueueDepth >= 1");
+        assert!(
+            RespQueueDepth >= 2,
+            "RespQueueDepth >= 2 (one instruction lane + 1)"
+        );
+                Self::cl_new()
     }
 }
 
 #[cl_impl]
 impl<
-        const ITLB_SIZE: usize,
-        const WALK_Q_SIZE: usize,
-        const RESP_Q_SIZE: usize,
-        const ITLB_WAYS: usize,
-    > ITLBCL<ITLB_SIZE, WALK_Q_SIZE, RESP_Q_SIZE, ITLB_WAYS>
+        const ITLBEntries: usize,
+        const MissQueueDepth: usize,
+        const RespQueueDepth: usize,
+        const ITLBWays: usize,
+    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays>
 {
     fn sets(&self) -> usize {
-        ITLB_SIZE / ITLB_WAYS
+        ITLBEntries / ITLBWays
     }
 
     fn set_of(&self, vaddr: u64) -> usize {
@@ -462,8 +473,8 @@ impl<
     fn lookup(&self, vaddr: u64, asid: u16) -> Option<(usize, ITLBEntry)> {
         let set = self.set_of(vaddr);
         let mut way = 0;
-        while way < ITLB_WAYS {
-            let e = self.state_entries[set * ITLB_WAYS + way];
+        while way < ITLBWays {
+            let e = self.state_entries[set * ITLBWays + way];
             if pure::entry_matches(e, vaddr, asid) {
                 return Some((way, e));
             }
@@ -529,14 +540,14 @@ impl<
             let satp_mode = (req.satp >> 60) & 0xF;
             let identity = req.v || req.force_virt || req.cur_priv == 3 || satp_mode == 0;
             if identity {
-                if resp_used < RESP_Q_SIZE {
+                if resp_used < RespQueueDepth {
                     resp_req = pure::identity_resp(req);
                     resp_req_valid = true;
                     resp_used += 1;
                     let _ = self.pending_req.try_consume();
                 }
             } else if !pure::is_canonical_sv39(req.vaddr) {
-                if resp_used < RESP_Q_SIZE {
+                if resp_used < RespQueueDepth {
                     resp_req = pure::fault_resp(req, ITLB_FAULT_INSTR_PAGE_FAULT);
                     resp_req_valid = true;
                     resp_used += 1;
@@ -545,7 +556,7 @@ impl<
             } else {
                 match self.lookup(req.vaddr, pure::target_asid(req.satp)) {
                     Some((way, e)) => {
-                        if resp_used < RESP_Q_SIZE {
+                        if resp_used < RespQueueDepth {
                             if pure::entry_allows(e, req.cur_priv) {
                                 resp_req = ITLBResp {
                                     valid: true,
@@ -570,7 +581,7 @@ impl<
                         }
                     }
                     None => {
-                        if self.state_walkq_count < WALK_Q_SIZE {
+                        if self.state_walkq_count < MissQueueDepth {
                             walkq_push = req;
                             walkq_push_valid = true;
                             let _ = self.pending_req.try_consume();
@@ -593,7 +604,7 @@ impl<
 
         // 1. Emit a parked terminal result once the response
         // queue has room.
-        if nxt.done && resp_used < RESP_Q_SIZE {
+        if nxt.done && resp_used < RespQueueDepth {
             resp_walk = nxt.result;
             resp_walk_valid = true;
             resp_used += 1;
@@ -622,7 +633,7 @@ impl<
                     if mresp.fault != 0 {
                         nxt.active = false;
                         let resp = pure::fault_resp(req, ITLB_FAULT_INSTR_ACCESS_FAULT);
-                        if resp_used < RESP_Q_SIZE {
+                        if resp_used < RespQueueDepth {
                             resp_walk = resp;
                             resp_walk_valid = true;
                             resp_used += 1;
@@ -673,7 +684,7 @@ impl<
                             } else {
                                 pure::fault_resp(req, ITLB_FAULT_INSTR_PAGE_FAULT)
                             };
-                            if resp_used < RESP_Q_SIZE {
+                            if resp_used < RespQueueDepth {
                                 resp_walk = resp;
                                 resp_walk_valid = true;
                                 resp_used += 1;
@@ -711,7 +722,7 @@ impl<
             };
             match grant_lookup {
                 Some((way, e)) => {
-                    if resp_used < RESP_Q_SIZE {
+                    if resp_used < RespQueueDepth {
                         if pure::entry_allows(e, q0.cur_priv) {
                             resp_walk = ITLBResp {
                                 valid: true,
@@ -727,7 +738,6 @@ impl<
                             resp_walk = pure::fault_resp(q0, ITLB_FAULT_INSTR_PAGE_FAULT);
                         }
                         resp_walk_valid = true;
-                        resp_used += 1;
                         if !touch_valid && fill_hit.is_none() {
                             touch_valid = true;
                             touch_set = self.set_of(q0.vaddr);
@@ -784,12 +794,12 @@ impl<
 
             if d.walkq_pop && self.state_walkq_count > 0 {
                 self.state_walkq[self.state_walkq_head] = ITLB_REQ_EMPTY;
-                self.state_walkq_head = pure::ring_next(self.state_walkq_head, WALK_Q_SIZE);
+                self.state_walkq_head = pure::ring_next(self.state_walkq_head, MissQueueDepth);
                 self.state_walkq_count -= 1;
             }
             if d.walkq_push_valid {
                 self.state_walkq[self.state_walkq_tail] = d.walkq_push;
-                self.state_walkq_tail = pure::ring_next(self.state_walkq_tail, WALK_Q_SIZE);
+                self.state_walkq_tail = pure::ring_next(self.state_walkq_tail, MissQueueDepth);
                 self.state_walkq_count += 1;
             }
 
@@ -803,7 +813,7 @@ impl<
                 let f = d.fill_entry;
                 let fmask = pure::page_mask(f.page_shift);
                 let mut i = 0;
-                while i < ITLB_SIZE {
+                while i < ITLBEntries {
                     let e = self.state_entries[i];
                     if e.valid && (e.global || f.global || e.asid == f.asid) {
                         let emask = pure::page_mask(e.page_shift);
@@ -826,47 +836,47 @@ impl<
                     }
                     // Victim: a free way first, else the
                     // pseudo-LRU way of the set.
-                    let mut victim = ITLB_WAYS;
+                    let mut victim = ITLBWays;
                     let mut way = 0;
-                    while way < ITLB_WAYS {
-                        if !self.state_entries[set * ITLB_WAYS + way].valid {
+                    while way < ITLBWays {
+                        if !self.state_entries[set * ITLBWays + way].valid {
                             victim = way;
                             break;
                         }
                         way += 1;
                     }
-                    if victim == ITLB_WAYS {
-                        victim = pure::plru_victim(self.state_plru[set], ITLB_WAYS);
+                    if victim == ITLBWays {
+                        victim = pure::plru_victim(self.state_plru[set], ITLBWays);
                     }
-                    self.state_entries[set * ITLB_WAYS + victim] = f;
+                    self.state_entries[set * ITLBWays + victim] = f;
                     self.state_plru[set] =
-                        pure::plru_touch(self.state_plru[set], ITLB_WAYS, victim);
+                        pure::plru_touch(self.state_plru[set], ITLBWays, victim);
                     set += 1;
                 }
             }
 
             if d.touch_valid {
                 self.state_plru[d.touch_set] =
-                    pure::plru_touch(self.state_plru[d.touch_set], ITLB_WAYS, d.touch_way);
+                    pure::plru_touch(self.state_plru[d.touch_set], ITLBWays, d.touch_way);
             }
 
             // Walk result enqueued first (older request), then
             // the request-path response.
             if d.resp_walk_valid {
                 self.state_respq[self.state_respq_tail] = d.resp_walk;
-                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RESP_Q_SIZE);
+                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RespQueueDepth);
                 self.state_respq_count += 1;
             }
             if d.resp_req_valid {
                 self.state_respq[self.state_respq_tail] = d.resp_req;
-                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RESP_Q_SIZE);
+                self.state_respq_tail = pure::ring_next(self.state_respq_tail, RespQueueDepth);
                 self.state_respq_count += 1;
             }
         }
 
         if self.next_respq_pop.try_consume().is_some() && self.state_respq_count > 0 {
             self.state_respq[self.state_respq_head] = ITLB_RESP_EMPTY;
-            self.state_respq_head = pure::ring_next(self.state_respq_head, RESP_Q_SIZE);
+            self.state_respq_head = pure::ring_next(self.state_respq_head, RespQueueDepth);
             self.state_respq_count -= 1;
         }
     }

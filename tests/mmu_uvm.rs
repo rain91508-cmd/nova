@@ -52,7 +52,7 @@ use ratchet_verify::prelude::*;
 // Small sets make eviction, bank conflict and L2 refill reachable.
 type Dut = MMUCL<16, 8, 64, 8, 8, 2, 8, 16, 4, 4, 2, 2, 2, 7>;
 // Spec section 2 default geometry, for the smoke test.
-type DefaultDut = MMUCL<64, 16, 64, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
+type DefaultDut = MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
 
 const PTE_V: u64 = 0x01;
 const PTE_R: u64 = 0x02;
