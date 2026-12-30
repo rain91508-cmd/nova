@@ -647,9 +647,9 @@ impl Component for Env {
     }
     fn check(&mut self, ctx: &Ctx) {
         let sh = &self.handles.shared;
-        sh.load_board.borrow().check(ctx);
-        sh.store_board.borrow().check(ctx);
-        sh.push_board.borrow().check(ctx);
+        sh.load_board.borrow_mut().check(ctx);
+        sh.store_board.borrow_mut().check(ctx);
+        sh.push_board.borrow_mut().check(ctx);
         sh.ack_board.borrow().check(ctx);
         if sh.mem_board_on.get() {
             let mut board = sh.mem_board.borrow_mut();
@@ -757,28 +757,20 @@ async fn wait_until(ctx: &Ctx, label: &str, timeout: u64, mut pred: impl FnMut()
     ctx.error(format!("timeout waiting for {label}"));
     false
 }
-/// See l1d_uvm.rs: one-item sub-sequence per item (framework gap).
-fn send_async<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Req)
-    -> Rc<Cell<bool>>
-{
+/// Send one item across sequencers (`Ctx::send_one`); see
+/// l1d_uvm.rs.
+fn send_async<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Req) -> Rc<Cell<bool>> {
     let done = Rc::new(Cell::new(false));
     let done2 = done.clone();
-    ctx.start_sequence(
-        "item",
-        seq_fn(move |mut s: SeqCtx<Req, ()>| async move {
-            let id = s.finish_item(req);
-            s.get_response(id).await;
-            done2.set(true);
-        }),
-        seqr,
-    );
+    let sctx = ctx.clone();
+    ctx.spawn("send_one", async move {
+        sctx.send_one(&seqr, req).await;
+        done2.set(true);
+    });
     done
 }
 async fn send<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Req) {
-    let done = send_async(ctx, seqr, req);
-    while !done.get() {
-        ctx.next_cycle().await;
-    }
+    ctx.send_one(&seqr, req).await;
 }
 
 fn load_req(addr: u64, size: u8, idx: usize, mem: u8) -> L1DPL2LoadReq {

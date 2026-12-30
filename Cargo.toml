@@ -6,12 +6,12 @@ license = "BSD-2-Clause"
 description = "Cycle-level hardware models in Ratchet, converted block by block from a PyMTL3 CL model"
 
 [dependencies]
-ratchet = { git = "https://github.com/rain91508-cmd/ratchet.git", rev = "35d2541283dc218f9b3eb67d1b6185aee77e536e" }
+ratchet = { git = "https://github.com/rain91508-cmd/ratchet.git", rev = "a98b930d9c95d641cb4bee8c7d455d98e1f958da" }
 
 [dev-dependencies]
 # UVM-style verification environments (tests/l1d_uvm.rs, tests/pl2_uvm.rs, tests/mmu_uvm.rs);
 # same pinned rev as the ratchet dependency above.
-ratchet-verify = { git = "https://github.com/rain91508-cmd/ratchet.git", rev = "35d2541283dc218f9b3eb67d1b6185aee77e536e" }
+ratchet-verify = { git = "https://github.com/rain91508-cmd/ratchet.git", rev = "a98b930d9c95d641cb4bee8c7d455d98e1f958da" }
 
 # The Ratchet proc macros emit inert driver markers under this cfg;
 # declare it so stable builds stay warning-free.

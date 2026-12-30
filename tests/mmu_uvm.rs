@@ -5,7 +5,7 @@
 //! `docs/spec/block/MMU_Block_Spec.md`, never from the DUT) and the
 //! Ratchet `ratchet-uvm-verify` skill (active agents with
 //! sequencer/driver per input port, tap monitors feeding analysis
-//! ports, tagged + comparator scoreboards, reactive responders for
+//! ports, tagged scoreboards, reactive responders for
 //! the page-table memory peer, functional coverage with crosses,
 //! transitions and illegal bins, constrained-random concurrent
 //! sequences, seed regression with caller-owned coverage merge).
@@ -510,9 +510,6 @@ struct Shared {
     mem: RefCell<Mem>,
     d_board: RefCell<TaggedScoreboard<usize, DVal>>,
     i_board: RefCell<TaggedScoreboard<u16, IVal>>,
-    /// Comparator board for the fence epoch stream (in-order tags).
-    cmp_board: RefCell<CmpScoreboard<u64>>,
-    cmp_enabled: Cell<bool>,
     coverage: RefCell<Coverage>,
     d_resp: RefCell<Vec<(u64, TranslateResult)>>,
     i_resp: RefCell<Vec<(u64, ITLBResp)>>,
@@ -535,17 +532,6 @@ impl Shared {
             mem: RefCell::new(Mem::new()),
             d_board: RefCell::new(TaggedScoreboard::new("mmu_d_resp")),
             i_board: RefCell::new(TaggedScoreboard::new("mmu_i_resp")),
-            cmp_board: RefCell::new(
-                CmpScoreboard::new("mmu_fence_epoch_stream", |e: &u64, a: &u64| {
-                    if e == a {
-                        Ok(())
-                    } else {
-                        Err(format!("tag {e} != {a}"))
-                    }
-                })
-                .with_timeout_cycles(500),
-            ),
-            cmp_enabled: Cell::new(false),
             coverage: RefCell::new(Coverage::new()),
             d_resp: RefCell::new(Vec::new()),
             i_resp: RefCell::new(Vec::new()),
@@ -722,9 +708,6 @@ impl Component for Env {
             if sh.killed_tags.borrow().contains(&m.tag) {
                 c.error(format!("epoch-killed tag {} answered (spec 4.13)", m.tag));
             }
-            if sh.cmp_enabled.get() {
-                sh.cmp_board.borrow_mut().write_actual(c, m.tag as u64);
-            }
             if !sh.killed_tags.borrow().contains(&m.tag) {
                 sh.d_board.borrow_mut().write_actual(
                 c,
@@ -772,12 +755,8 @@ impl Component for Env {
     }
     fn check(&mut self, ctx: &Ctx) {
         let sh = &self.handles.shared;
-        sh.d_board.borrow().check(ctx);
-        sh.i_board.borrow().check(ctx);
-        if sh.cmp_enabled.get() {
-            sh.cmp_board.borrow_mut().advance_to(ctx, ctx.cycle() + 1000);
-            sh.cmp_board.borrow_mut().check(ctx);
-        }
+        sh.d_board.borrow_mut().check(ctx);
+        sh.i_board.borrow_mut().check(ctx);
         if sh.require_closure.get() {
             let unhit = sh.coverage.borrow().unhit();
             if !unhit.is_empty() {
@@ -926,22 +905,15 @@ async fn wait_until(ctx: &Ctx, label: &str, timeout: u64, mut pred: impl FnMut()
 fn send_async<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Req) -> Rc<Cell<bool>> {
     let done = Rc::new(Cell::new(false));
     let done2 = done.clone();
-    ctx.start_sequence(
-        "item",
-        seq_fn(move |mut s: SeqCtx<Req, ()>| async move {
-            let id = s.finish_item(req);
-            s.get_response(id).await;
-            done2.set(true);
-        }),
-        seqr,
-    );
+    let sctx = ctx.clone();
+    ctx.spawn("send_one", async move {
+        sctx.send_one(&seqr, req).await;
+        done2.set(true);
+    });
     done
 }
 async fn send<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Req) {
-    let done = send_async(ctx, seqr, req);
-    while !done.get() {
-        ctx.next_cycle().await;
-    }
+    ctx.send_one(&seqr, req).await;
 }
 
 fn cmd_label(cmd: u8) -> &'static str {
@@ -1339,19 +1311,10 @@ fn directed_fence(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.op("fence_asid_scope");
 
         // Epoch kill (4.13): pre-fence miss never answers; the
-        // comparator board flushes its expected entry at the fence
+        // tagged board flushes its expected entry at the fence
         // epoch boundary; re-issue answers in the new epoch.
-        sh.cmp_enabled.set(true);
-        sh.cmp_board.borrow_mut().write_expected(&ctx, 109);
         sh.killed_tags.borrow_mut().insert(109);
-        // Raw issue: no tagged expectation for a killed request
-        // (TaggedScoreboard has no epoch flush; see record gaps).
-        sh.demands.borrow_mut().insert(
-            109,
-            Demand { cmd: "ld", priv_: "s", issue_cycle: ctx.cycle(), identity: false },
-        );
-        sh.outstanding.inc();
-        let killed = send_async(&ctx, h.d_seqr.clone(), d_req(109, 0x9000, MMU_CMD_LD));
+        let killed = issue_d(&ctx, &h, d_req(109, 0x9000, MMU_CMD_LD));
         while !killed.get() {
             ctx.next_cycle().await;
         }
@@ -1363,10 +1326,8 @@ fn directed_fence(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         );
         ctx.wait_cycles(3).await;
         // Epoch boundary at fence acceptance: flush stale expected.
-        let report = sh.cmp_board.borrow_mut().flush_epoch(&ctx);
-        check(&ctx, report.dropped_expected >= 1, "epoch flush drops stale expected".into());
-        sh.cmp_board.borrow_mut().write_expected(&ctx, 110);
-        sh.cmp_board.borrow_mut().write_expected(&ctx, 111);
+        let report = sh.d_board.borrow_mut().flush_epoch(&ctx);
+        check(&ctx, report.dropped_expected == 1, "epoch flush drops stale expected".into());
         let mut ident = d_req(110, 0x8000_9000, MMU_CMD_LD);
         ident.satp = 0;
         let resp = do_d(&ctx, &h, ident).await;
@@ -1402,10 +1363,8 @@ fn directed_fence(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, r111.map(|r| !r.l1_hit).unwrap_or(false), "held request re-walks".into());
         sh.op("fence_held_rewalk");
         // Re-issue of the killed miss succeeds.
-        sh.cmp_board.borrow_mut().write_expected(&ctx, 112);
         let resp = do_d(&ctx, &h, d_req(112, 0x9000, MMU_CMD_LD)).await;
         check(&ctx, !resp.fault.fault_valid, "re-issued miss succeeds".into());
-        sh.cmp_enabled.set(false);
 
         // Coalescing (4.5): duplicate miss joins one walk. Delay
         // the memory peer so both are in flight together.
