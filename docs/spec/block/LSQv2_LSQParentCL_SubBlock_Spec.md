@@ -16,8 +16,8 @@ Shared vocabulary is Block §0 by inclusion. A `cflow` is the vector-STA/LDU out
 
 - This spec is the v2 parent variant. The code is a clean-room package `lsq_v2/`.
 - Each uop takes one VSQ entry or one VLQ entry. Each store uop takes `nsLsElem` PSQCredits at the admission edge (Block §0 I1).
-- A squash is instruction-granular. The squash boundary is a ROB slot. Each queue cancels the allocation range from the boundary slot's emitted frontier (§3.2).
-- One ROB entry holds one vector instruction. A `rob_idx` alone never names a uop.
+- A squash is uop-granular. The squash boundary is a ROB slot naming one uop. Each queue cancels the allocation range from the boundary slot's emitted frontier (§3.2).
+- One ROB entry holds one uop. Sibling uops occupy consecutive ROB slots. A `rob_idx` alone names one uop.
 - Each interface carries at most one call in each cycle (Block §0 I5). The limit holds on parent-to-child edges too. A call payload can carry multiple entries.
 - A store retires only under four conditions. The store is executed. Its cflows are PSQ-resident. Its RAW check is complete. Its instruction is committed. The parent publishes the last two facts inside `retire_ready` (§3.4).
 - The sets `squash` and `canWB` are disjoint.
@@ -90,7 +90,7 @@ The table holds 60 rows. Each row is one call. Each row carries at most one call
 | W6a | LoadUnit and VectorLSQ → LRQ | `generation_alloc`, one combined call per cycle over the union of all sources' generation sets | The call is ordered by ascending `lq_idx`. Partial accept is the longest prefix that fits. A refused cflow is re-presented in the next cycle. The return is combinational and per cflow. The return is an `lrq_idx` or a refusal in place. The row also carries the `write_resolved_addr` s1 edge statement. |
 | W6b | LoadUnit s3 → LRQ | `enqueue` | The call is the s3 fate edge. The call never allocates. |
 | W7 | RAW → Parent and StoreSetCL | `violation(tid, store_vsq_id, load_pc)` | The call is a training call. On a nuke the parent fires `violation_signal[tid]` with kind raw_nuke on the firing thread's own port. The parent presents this payload to StoreSetCL. StoreSet trains per presented payload. The parent issues at most one training call in each cycle. Two calls owed in one cycle alternate between the threads. No owed call drops. |
-| W8 | Parent → Commit | `violation_signal[tid]` | The signal is the firing thread's own port. The signal is sticky with acknowledgment. The signal carries kind rar_flush_after. Commit §3.7 reads `include_anchor` for that kind. |
+| W8 | Parent → Commit | `violation_signal[tid]` | The signal is the firing thread's own port. The signal is sticky with acknowledgment. The signal carries kind rar_flush_after. Commit §3.7 reads the boundary `rob_idx` for that kind. |
 | W9 | Parent-internal | The class-pending arbiter (§3.5) | One arbiter serves each thread. The arbiter is not a port. Its outputs ride W7 and W8. |
 | W10 | PSQ → D-Cache | `dcache_store_pa_req` (external) | Calls follow VSQ program order. Each call carries one cflow beat. At most K = `DcacheWritePorts` beats per cycle drain within one VSQ entry. |
 | W11 | PL2 → Parent routing | Response routing by `idx` and `is_frag1` | Attribution is the `cflow_hint` match against `pass.lrq_entry_id`. Attribution is never the routing `idx`. The flag `is_frag1` is the frozen load-only splice selector. No UnalignQueue mechanism exists. A cross-line scalar store is two ordinary cflows under one VSQ entry. The cflows drain in VSQ link-list order. |

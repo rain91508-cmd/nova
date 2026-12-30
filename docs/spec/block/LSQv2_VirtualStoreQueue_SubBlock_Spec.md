@@ -17,8 +17,8 @@ The VSQ is the store per-uop program-order ledger, safety registrar, and store-s
 
 The LSQv2 variant is declared at Block §0. This file follows that declaration.
 
-- **Post-commit per-uop drain.** At the ROB head, each safe store uop retires and its cflows drain after instruction commit, in uop order. `squash ∩ canWB = ∅`: a `canWB` mark never cancels. All uops of one instruction share one ROB entry, and the head retire walk runs per uop. `sq_snap` is sampled pre-own-reserve before an instruction's own SQ and LQ halves reserve, so an AMO's SQ half lands at `vsq_id ≥ sq_snap` (§3.1 #2, §3.3a).
-- **Retire precondition (no separate load gate).** Store retirement requires the four-conjunct gate of §3.2 #1b, reading parent-published `retire_ready` alongside `executed` and instruction commit. Placeholder, `has_exception`, and zero-participation carve-outs stand at §3.2 #1b. Below-fault uops receive `canWB` from the trap grant (§3.2 #3). The grant waits for settled cflows and the data condition (PSQ §3.4).
+- **Post-commit per-uop drain.** At the ROB head, each safe store uop retires and its cflows drain after the uop's own commit release, in uop order. `squash ∩ canWB = ∅`: a `canWB` mark never cancels. Each uop holds its own ROB entry, and the head retire walk runs per uop. `sq_snap` is sampled pre-own-reserve before an instruction's own SQ and LQ halves reserve, so an AMO's SQ half lands at `vsq_id ≥ sq_snap` (§3.1 #2, §3.3a).
+- **Retire precondition (no separate load gate).** Store retirement requires the four-conjunct gate of §3.2 #1b, reading parent-published `retire_ready` alongside `executed` and the uop's commit release. Placeholder, `has_exception`, and zero-participation carve-outs stand at §3.2 #1b. Below-fault uops receive `canWB` from the trap grant (§3.2 #3). The grant waits for settled cflows and the data condition (PSQ §3.4).
 - **Retire and FREE/DEALLOC are distinct.** Retirement sets `canWB` and `retired` and advances `state_retire_ptr` without clearing `allocated`. The separate FREE/DEALLOC step (§3.2 #1a) clears `allocated` and advances `state_dealloc_ptr`, following retirement for every class (`state_dealloc_ptr ≤ state_retire_ptr`). The retire pointer skips marked head entries in every pass. No-alias requires both the ring-distance bound and the liveness gate (§3.3b).
 - **Dispatch allocation and credits (Block §0 I1).** Dispatch allocates one VSQ entry per store uop in order. The PSQ listens on the W1a `enq_alloc` edge (Parent §1.2b). It clears its per-key records for the allocated id in the same pass. A parked occupant therefore reads born-clean before promotion. Store uops reserve `nsLsElem` PSQ credits at admission (or at NSQ promotion if parked, Parent §3.1 #2, §3.6 rule 2). Scalar stores reserve `nsLsElem = 2` (1 released aligned, 0 cross-line). Vector stores use static `nsLsElem = flowNum(vecMode, VLEN, EEW, SEW, nf)` (Block §0 I15). A unit-stride store reserves the cflow bound instead (Block §0 I15). Pure placeholders take one VSQ entry and 0 credits. Loads take no PSQ credits.
 - **Six VSQ-id ordering frontiers (Block §0 I17).** Parent publishes `st_addr_ready`, `drain`, `visibility`, `retire_ready`, `data_ready`, and `resp_frontier` per thread (Block §3.6, PSQ §3.8). VSQ consumes `retire_ready` alone and contributes `{executed, barrier, barrier_processed}` (§1.3). VSQ neither produces nor consumes `data_ready`.
@@ -121,7 +121,7 @@ The VSQ is one `VSQSize`-entry array statically partitioned across enabled threa
 
 ### 3.2 Retire walk (`retire_walk` — the rob-keyed head walk) and the separate FREE/DEALLOC step
 
-All uops of one instruction share one ROB entry, so the head walk runs per uop in uop order. RETIRE and FREE/DEALLOC are two distinct events on two pointers.
+Each uop holds its own ROB entry, so the head walk runs per uop in uop order. RETIRE and FREE/DEALLOC are two distinct events on two pointers.
 
 **1a. FREE/DEALLOC step (`state_dealloc_ptr`).** Each cycle, advance `state_dealloc_ptr` past entries whose free trigger or landing fires this cycle. No whole-ring scan runs. The step stops when this cycle's triggers and landings are consumed and resumes at monotone `state_dealloc_ptr`. Per-cycle bound: at most `MaxThreads` (trigger (a)) + `uopNum_max` (trigger (b)) + marked frees landed this cycle (landing (c), within closed window ≤ `VSQSize`).
 - **(a) `uop_drained` edge (drainable class):** PSQ drain pop fires Parent §1.2b W20 `uop_drained(tid, vec[vsq_id] ≤ MaxThreads)` on the entry's last accept-pop (PSQ §3.5), arming the free. Free lands when the full link list is drained, freed, and `resp_pending` clears (last response arrives). The free also waits for `sc_verdict_pending` to clear. A verdict-pending entry frees on the advance that consumes the clear.
@@ -140,7 +140,7 @@ Each firing clears `allocated`, advances `state_dealloc_ptr`, and feeds `vsq_fre
 **Four retire-gate conjuncts:**
 1. **`executed`:** entry's `executed` bit (`barrier_processed` for placeholders).
 2. **`cflow-resident` and (3) `raw_check_complete`:** consumed as one read of parent-published `retire_ready` covering the entry (PSQ §3.8).
-4. **`commits`:** the instruction commits (Parent §1.2b W12 `commit_stores`). Faulting stores trap and never commit, so this walk never sets `canWB` for a faulting uop.
+4. **`commits`:** the uop commits (Parent §1.2b W12 `commit_stores`). Faulting stores trap and never commit, so this walk never sets `canWB` for a faulting uop.
 
 **Settled escape:** `retire_ready` folds only live entries (`entries[i].retired == False`, not freed or deallocated). Meeting an entry with `retired == True` at the walk head is a hard raise. FREE/DEALLOC settles drained entries out of the candidate set so post-pop `¬cflow-resident` never re-admits them.
 
@@ -258,7 +258,7 @@ Cancel-before-retire composes cleanly because retired entries are older than kil
 
 ## 5. Simplifications and Explicitly Out of Scope
 
-- **No `preCommitPtr` or pre-commit drain:** store retirement requires `executed`, `retire_ready`, and instruction commit (Parent §1.2b W12 `commit_stores`). Faulting stores never retire. No pre-commit release feedback and no PSQ-side Sbuffer exist (Sbuffer is L1D-owned).
+- **No `preCommitPtr` or pre-commit drain:** store retirement requires `executed`, `retire_ready`, and the uop's commit release (Parent §1.2b W12 `commit_stores`). Faulting stores never retire. No pre-commit release feedback and no PSQ-side Sbuffer exist (Sbuffer is L1D-owned).
 - **No `EnsbufferWidth`:** Sbuffer belongs to L1DCache (Block §0 I10).
 - **No physical-slot arithmetic:** PSQ's free list allocates entries, frontiers walk VSQ ids (Block §0 I17), and §3.3 cancel restores no physical pointer.
 - **No single `deq_ptr`:** retire and free are distinct events tracked by `state_retire_ptr` and `state_dealloc_ptr` (§2).

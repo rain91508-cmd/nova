@@ -1,0 +1,56 @@
+# ADR-0011: One ROB entry per uop
+
+## Status
+Accepted 2026-12-30. Supersedes the per-instruction ROB ruling
+(D-1=B) and the instruction-granular squash boundary ruling
+(G-38) of the LSQv2 design record, and the DEV-02 permanent
+deviation in
+`docs/records/deviations_2026-12-27-lsqv2-vector-lsu-cutover.md`.
+
+## Context
+The spec stated one ROB entry per instruction, sibling uops
+sharing one `rob_idx`. The implementation allocates one ROB
+entry per split uop, siblings in consecutive slots, recorded
+as permanent deviation DEV-02. Audit 2026-12-30 found the
+deviation inverts the spec identity assumption: the RAR anchor
+bit never fires, squash can land mid-instruction, and sibling
+identity for the fault-record index rode on `pc` matching.
+
+## Decision
+The spec adopts one ROB entry per uop.
+
+- Sibling uops occupy consecutive ROB slots. `rob_idx` alone
+  names one uop. `ROBSize` counts uop entries; `commitWidth`
+  counts uops per cycle.
+- Squash boundary is uop-granular: a ROB slot naming one uop.
+  Partial-instruction squash is a modeled state; cancel ranges
+  are uop ranges.
+- The RAR anchor bit is deleted. A younger sibling uop holds a
+  larger `rob_idx` and lies inside the flush range by position.
+  Older-result preservation is single-arm.
+- Fault-record sibling identity is range identity: the latch
+  holds sibling-0 `rob_idx` as base; a sibling matches when
+  `rob_idx == base + uop_idx`. No `pc` matching.
+- Store retire commit conjunct is the uop's own commit
+  release. Trap grant, trap `vstart`, ordered link-order
+  drain, and unordered NC/device fault rules are unchanged:
+  below-fault siblings drain, the faulting uop writes nothing.
+
+## Consequences
+- ROB capacity and commit bandwidth divide by uop count for
+  vector instructions. No dest-register widening in the ROB
+  entry; each entry holds one uop's dest.
+- Code slice owed in the implementation: fault-record range
+  identity replacing `pc` matching, anchor-bit deletion.
+  Until that slice lands, DEV-02's `pc` matching remains the
+  implementation form of a now-specified identity.
+
+## Homes
+- LSQv2 Block §0, §2, §3.1, §3.2, §3.5, §6.6; Parent §0,
+  §3.2; VLQ §0, §3.4; VSQ §0, §3.2; PSQ §3.4; RAR §0, §1.2,
+  §1.4, §3.4; RAW §0; LoadUnit §0, §1.2; VectorLSQ §2, §3.1,
+  §3.3; project dictionary.
+
+## Dependents
+- DEV-02 deviation record; RAR response and violation signal
+  payloads; Commit boundary reading; MergeBuffer sibling join.

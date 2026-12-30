@@ -22,7 +22,7 @@ The LSQv2 variant is declared at Block §0. This file follows that declaration.
 
 - **One entry for each load uop.** The VLQ allocates one entry for each load uop at dispatch, in program order. The VLQ frees the entry at uop completion. The shape mirrors the per-uop shape of the VSQ.
 - **The AMO load-half exception.** A store replay-free does not deallocate a live AMO load half. The entry is held past completion and keeps its original `lq_idx`, so no completed corner exists (§3.4). No second `enq_alloc` call is made for the load half.
-- **One ROB entry for each vector instruction.** All uops of one vector instruction share one ROB entry. The `rob_idx` is not unique for each uop. The functional key of an entry is its own allocation position, the `lq_idx` that `enq_alloc` returns. The entry carries `rob_idx` for flush filtering and debug only.
+- **One ROB entry for each uop.** Sibling uops of one vector instruction occupy consecutive ROB slots. The `rob_idx` is unique for each uop. The functional key of an entry is its own allocation position, the `lq_idx` that `enq_alloc` returns. The entry carries `rob_idx` for flush filtering and debug only.
 - **Widths.** `VLQSize` comes from Block §2.2. `LQIdxW` is the slot index. `LQIdW = IdxW(VLQSize / NumEnabledThreads) + 2` is the load age key. Block §2 defines both widths in its one width home table. No local width constant exists in this file. The VLQ does not consume `nsLsElem`. No range arithmetic exists here.
 - **Interface rate.** At most one call for each interface in each cycle. A payload can carry multiple entries. Behavior is deterministic (`det = 1`). All walks iterate by entry index.
 - **First in the squash fan-out.** The VLQ is first in the squash fan-out (Parent §3.2 order 1). The VLQ mark completes LQ recovery.
@@ -139,7 +139,7 @@ The `ld_wb_ptr` stall behind a completed-but-held entry is accepted. The stall i
 - **Same-cycle redirect masking.** The pass applies `cancel_after` before the scan (§4.1). An entry that this cycle cancels is invisible to the scan. The scan cannot carry the pointer away over the entry. The entry's physical free never lands in the marking pass.
 - **Freed entries return at the next edge.** `free_count` is registered, so a freed entry returns to the free pool at the next edge. The rule is the freed-slot-next-cycle rule. The rule matches the LQSupport free list rule for each drained slot (LQSupport §1.1, §3). That free list drains at most `free_width` slots in each cycle.
 
-### 3.4 Redirect cancel and recovery (`cancel_after` — instruction-granular boundary, per-uop marking)
+### 3.4 Redirect cancel and recovery (`cancel_after` — uop-granular boundary, per-uop marking)
 
 **The squash delivers the mark.** The fan-out writes the mark to every child in one parallel pass. No multi-step parent-driven squash phase exists. The VLQ's own participation is three logical effects. The parent's `recovering` state drives the timing of the effects (Parent §4.2). The FSM, not this structure, times the exit.
 

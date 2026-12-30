@@ -43,7 +43,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | commit | verb | To make one instruction's effects architectural at the ROB head, in program order. |
 | commit gate | noun | The rule that holds a thread's whole commit stream behind a published pointer value |
 | commit pointer | noun | The published pointer that names the youngest entry with all older entries' cflows allocated to the PSQ |
-| commit-gated | adjective | Held until the instruction commits: an entry or a read that the LRQ releases only after the commit walk retires the instruction. |
+| commit-gated | adjective | Held until the uop commits: an entry or a read that the LRQ releases only after the commit walk retires the instruction. |
 | committed-executed | adjective | Of a VLQ entry: executed, with the result valid (VLQ §0). The sense has no relation to ROB commit. |
 | committed-retired | adjective | Of an LRQ entry: marked by the parent commit walk at ROB retire (LRQ §2). The mark releases the commit gate. |
 | completion mark | noun | The VLQ uop completion edge that frees the uop's VLQ entry. |
@@ -141,7 +141,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | residence | noun | The lifetime of one entry in its queue, from the entry's allocation to the entry's free. |
 | responder | noun | A testbench surface that answers a DUT request channel, records what it received, and holds the counters and samplers that tests assert against. |
 | restore | noun | The completion-time write that puts the policy value back over elements at or after a truncation point. |
-| retire | verb | To advance one entry out of the queue at the ROB head after its instruction commits: an event distinct from the entry's free. |
+| retire | verb | To advance one entry out of the queue at the ROB head after the uop commits: an event distinct from the entry's free. |
 | retire walk | noun | The commit-side scan that retires entries at the ROB head in program order |
 | retire watermark | noun | The highest load position that the ROB retire stream has reached, recorded by `pop_by_retire_pos` and used as an assert oracle. |
 | reverse bank map | noun | The mapping from a byte's line and bank address to its destination element byte. |
