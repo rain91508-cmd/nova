@@ -33,7 +33,13 @@
 //! bridge in registered queues ordered behind older refill /
 //! ICache publications, so no stale copy can land after its
 //! invalidation acknowledgment; the external snoop seam is
-//! `SnoopPortCL`, the boundary the CHI adapter will drive.
+//! `SnoopPortCL`, the CHI wire boundary (RXSNP in, TXRSP/TXDAT
+//! out, link credits; PL2 spec 5.1-5.3 slice A). DVM
+//! participants are the real TLBI barrier, ICache flush and
+//! BTB flush, merged with their local sources in
+//! `DvmParticipantCL` with origin-tracked completions (PL2
+//! spec 5.3); only the permission-upgrade grant stays on the
+//! auto-grant sink, pending the TXREQ CleanUnique slice.
 
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::frontend::FrontendBridgeCL;
@@ -43,20 +49,25 @@ use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ}
 use crate::cl::lsq_v2::psq::{PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY};
 use crate::cl::mmu::MMUCL;
 use crate::cl::tlbi_controller::{TidSinkCL, TlbiControllerCL};
-use crate::cl::bpred_unit_v2::CPRED_GSHARE;
+use crate::cl::bpred_unit_v2::{BPredUnitV2CL, CPRED_GSHARE};
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{
-    CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
+    BPU_GHR_WIDTH, CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT,
+    MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
 };
 use crate::cl::csr_file::CSRFile;
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
-    bind_pl2_service_sink_residual, AsyncFault, PL2AckSinkCL, ExtSnoopReq, ExtSnoopResp, IcPrefetchPush,
+    bind_pl2_service_sink_residual, AsyncFault, ExtDvmResp, PL2AckSinkCL, ExtSnoopReq, ExtSnoopResp,
+    IcPrefetchPush,
+    EXT_SNOOP_REQ_EMPTY,
     PL2CacheCL, PL2ServiceSinkCL, PrefetchFeedback, EXT_SNOOP_RESP_EMPTY, IC_PREFETCH_PUSH_EMPTY,
     PrefetchReq, PF_DEST_ICACHE,
 };
+use crate::cl::pl2_flit::{pure, ChiSnoopWire, WireError, WireSnoopResp};
 use crate::cl::types::{
-    CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheMemResp, ICacheToFetchResp, ITLBResp,
+    BTBFlushReq, CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheFlushReq, ICacheMemResp,
+    ICacheToFetchResp, ITLBResp,
     L1DPL2LoadResp, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUPL2Resp,
     PL2RefillPush, SQStoreCompleteReq, PairedLoadResp, PairedLoadStatus, StoreDCacheResp,
     StoreToDCacheReq, TranslateReq, TranslateResult, UndrainedProbeResp, VAProbeResp,
@@ -65,7 +76,8 @@ use crate::cl::types::{
     SNOOP_INV_REQ_EMPTY,
     WBFaultEvent, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO, MEM_TYPE_CACHEABLE,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_MEM_RESP_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY,
-    ITLB_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
+    ICACHE_FLUSH_REQ_EMPTY, ITLB_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY,
+    TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{
     bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Pending, PendingBatch, ProbeState, Sim,
@@ -1411,26 +1423,89 @@ impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
 }
 
 
-/// External snoop boundary (PL2 spec 5.3): the internal seam
-/// the CHI RN-F adapter drives. Request intake forwards to PL2
-/// with backpressure; the completion is always accepted, counted
-/// and retained as the last response for the adapter/testbench.
-/// CHI flit decode/encode and forward-target data remain the
-/// adapter residue.
+/// External snoop boundary (PL2 spec 5.1-5.3, slice A): the
+/// CHI wire port. RXSNP flits decode in `ChiSnoopWire` and
+/// forward to PL2 with backpressure; the DUT completion
+/// encodes onto TXRSP/TXDAT under link-credit gating, and
+/// RXSNP credit-return pulses leave on `rx_snp_credit_out`
+/// (the platform drives LCRDV; there is no TXSNP channel).
+/// RXRSP/RXDAT intake in this slice is their LCrdReturn form
+/// only, replenishing TX credits. The legacy internal seam
+/// (`ext_snoop_req_in`) stays for block-level tests; its
+/// completions are counted/logged but not wire-encoded.
+/// One flit per channel per cycle crosses the port; channel
+/// independence is preserved by the adapter's separate TX
+/// queues and credit pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct SnoopPortDelta {
+    wire: ChiSnoopWire,
+    pop_legacy_req: bool,
+    pop_rx_snp: bool,
+    pop_rx_rsp: bool,
+    pop_rx_dat: bool,
+    pop_link_cmd: bool,
+    pop_config: bool,
+    resp_pop: bool,
+    wire_req_valid: bool,
+    wire_req: ExtSnoopReq,
+    credit_pulses: u8,
+    wire_error_count: u64,
+    last_wire_error: u8,
+}
+
 #[cl_component]
 pub struct SnoopPortCL {
     #[state(default = 0)]
     pub state_resp_count: u64,
     #[state(default = EXT_SNOOP_RESP_EMPTY)]
     pub state_last_resp: ExtSnoopResp,
+    #[state(default = ChiSnoopWire::DEFAULT)]
+    pub state_wire: ChiSnoopWire,
+    #[state(default = false)]
+    st_wire_req_valid: bool,
+    #[state(default = EXT_SNOOP_REQ_EMPTY)]
+    st_wire_req: ExtSnoopReq,
+    #[state(default = [EXT_SNOOP_RESP_EMPTY; 8])]
+    st_resp_q: [ExtSnoopResp; 8],
+    #[state(default = 0)]
+    st_resp_head: usize,
+    #[state(default = 0)]
+    st_resp_count: usize,
+    #[state(default = 0)]
+    pub state_resp_overflow: u64,
+    #[state(default = 0)]
+    pub state_credit_pulses: u8,
+    #[state(default = 0)]
+    pub state_wire_error_count: u64,
+    #[state(default = 0)]
+    pub state_last_wire_error: u8,
     #[pending(vis = bypass)]
     pending_req: Pending<ExtSnoopReq>,
+    #[pending(vis = bypass)]
+    pending_rx_snp: Pending<[u64; 2]>,
+    #[pending(vis = bypass)]
+    pending_rx_rsp: Pending<u64>,
+    #[pending(vis = bypass)]
+    pending_rx_dat: Pending<[u64; 6]>,
+    #[pending(vis = bypass)]
+    pending_link_cmd: Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_config: Pending<(u16, u8)>,
     #[pending]
     q_resp: PendingBatch<ExtSnoopResp, 8>,
     #[pending]
-    next_req_pop: Pending<bool>,
+    next_delta: Pending<SnoopPortDelta>,
     #[caller]
     pub ext_snoop_req_out: Caller<ExtSnoopReq, ()>,
+    /// TXRSP flit words (SnpResp / SnpRespFwded).
+    #[caller]
+    pub tx_rsp_out: Caller<u64, ()>,
+    /// TXDAT flit words (SnpRespData / SnpRespDataFwded beats).
+    #[caller]
+    pub tx_dat_out: Caller<[u64; 6], ()>,
+    /// RXSNP credit-return pulse count for LCRDV.
+    #[caller]
+    pub rx_snp_credit_out: Caller<u8, ()>,
 }
 
 impl SnoopPortCL {
@@ -1449,24 +1524,675 @@ impl SnoopPortCL {
     pub fn ext_snoop_resp_in(&mut self, resp: ExtSnoopResp) {
         self.q_resp.push(resp);
     }
+    /// Platform binding (node, link cap); accepted only while
+    /// the link is down and idle, else a wire error is logged.
+    #[callee(rdy = !self.pending_config.valid())]
+    pub fn chi_config_in(&mut self, cfg: (u16, u8)) {
+        self.pending_config.set(cfg);
+    }
+    /// Link activation (`true`) / deactivation (`false`).
+    #[callee(rdy = !self.pending_link_cmd.valid())]
+    pub fn chi_link_cmd_in(&mut self, up: bool) {
+        self.pending_link_cmd.set(up);
+    }
+    #[callee(rdy = !self.pending_rx_snp.valid())]
+    pub fn rx_snp_in(&mut self, words: [u64; 2]) {
+        self.pending_rx_snp.set(words);
+    }
+    #[callee(rdy = !self.pending_rx_rsp.valid())]
+    pub fn rx_rsp_in(&mut self, word: u64) {
+        self.pending_rx_rsp.set(word);
+    }
+    #[callee(rdy = !self.pending_rx_dat.valid())]
+    pub fn rx_dat_in(&mut self, words: [u64; 6]) {
+        self.pending_rx_dat.set(words);
+    }
     #[once]
     pub fn up_forward(&mut self) {
-        if self.pending_req.valid() && self.ext_snoop_req_out.rdy() {
-            let req = self.pending_req.peek();
-            self.ext_snoop_req_out.call(req);
-            self.next_req_pop.set(true);
+        let mut wire = self.state_wire;
+        let mut delta = SnoopPortDelta {
+            wire,
+            pop_legacy_req: false,
+            pop_rx_snp: false,
+            pop_rx_rsp: false,
+            pop_rx_dat: false,
+            pop_link_cmd: false,
+            pop_config: false,
+            resp_pop: false,
+            wire_req_valid: self.st_wire_req_valid,
+            wire_req: self.st_wire_req,
+            credit_pulses: self.state_credit_pulses,
+            wire_error_count: self.state_wire_error_count,
+            last_wire_error: self.state_last_wire_error,
+        };
+        if self.pending_config.valid() {
+            let (node, cap) = self.pending_config.peek();
+            let (w, r) = pure::ChiSnoopWire::configure_step(wire, node, cap);
+            wire = w;
+            if let Err(e) = r {
+                delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                delta.last_wire_error = pure::wire_error_code(e);
+            }
+            delta.pop_config = true;
         }
+        if self.pending_link_cmd.valid() {
+            if self.pending_link_cmd.peek() {
+                wire = pure::ChiSnoopWire::activate_step(wire);
+            } else {
+                let (w, r) = pure::ChiSnoopWire::deactivate_step(wire);
+                wire = w;
+                if let Err(e) = r {
+                    delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                delta.last_wire_error = pure::wire_error_code(e);
+                }
+            }
+            delta.pop_link_cmd = true;
+        }
+        if self.pending_rx_rsp.valid() {
+            let (w, r) =
+                pure::ChiSnoopWire::rx_rsp_lcrd_step(wire, self.pending_rx_rsp.peek());
+            wire = w;
+            if let Err(e) = r {
+                delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                delta.last_wire_error = pure::wire_error_code(e);
+            }
+            delta.pop_rx_rsp = true;
+        }
+        if self.pending_rx_dat.valid() {
+            let (w, r) =
+                pure::ChiSnoopWire::rx_dat_lcrd_step(wire, self.pending_rx_dat.peek());
+            wire = w;
+            if let Err(e) = r {
+                delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                delta.last_wire_error = pure::wire_error_code(e);
+            }
+            delta.pop_rx_dat = true;
+        }
+        // Completion encode first: it frees the snoop slot and
+        // returns the RXSNP credit before new intake decodes.
+        if self.st_resp_count > 0 {
+            let resp = self.st_resp_q[self.st_resp_head];
+            if pure::ChiSnoopWire::owns_snoop(wire, resp.snoop_id) {
+                let (w, r) = pure::ChiSnoopWire::on_snoop_resp_step(
+                    wire,
+                    WireSnoopResp {
+                        snoop_id: resp.snoop_id,
+                        data_valid: resp.data_valid,
+                        line_data: resp.line_data,
+                        final_state: resp.final_state,
+                        dirty_transfer: resp.dirty_transfer,
+                    },
+                );
+                wire = w;
+                match r {
+                    Ok(()) => delta.resp_pop = true,
+                    // TX storage backpressure: hold the
+                    // completion, retry next cycle.
+                    Err(WireError::TxQueueFull) => {}
+                    Err(e) => {
+                        delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                delta.last_wire_error = pure::wire_error_code(e);
+                        delta.resp_pop = true;
+                    }
+                }
+            } else {
+                // Legacy-seam completion: logged at arrival,
+                // not wire-encoded.
+                delta.resp_pop = true;
+            }
+        }
+        // RXSNP decode into the one-deep seam stash; the
+        // pending flit buffer holds intake while it is full.
+        if self.pending_rx_snp.valid() && !delta.wire_req_valid {
+            let (w, r) = pure::ChiSnoopWire::rx_snp_step(wire, self.pending_rx_snp.peek());
+            wire = w;
+            match r {
+                Ok(req) => {
+                    delta.wire_req = ExtSnoopReq {
+                        line_addr: req.line_addr,
+                        snoop_id: req.snoop_id,
+                        op: req.op,
+                        ret_to_src: req.ret_to_src,
+                        prefer_unique_grant: req.prefer_unique_grant,
+                    };
+                    delta.wire_req_valid = true;
+                }
+                Err(e) => {
+                    delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                    delta.last_wire_error = pure::wire_error_code(e);
+                }
+            }
+            delta.pop_rx_snp = true;
+        }
+        // One seam request per cycle into PL2, wire first.
+        if delta.wire_req_valid && self.ext_snoop_req_out.rdy() {
+            self.ext_snoop_req_out.call(delta.wire_req);
+            delta.wire_req_valid = false;
+        } else if self.pending_req.valid() && self.ext_snoop_req_out.rdy() {
+            self.ext_snoop_req_out.call(self.pending_req.peek());
+            delta.pop_legacy_req = true;
+        }
+        // TX send, one flit per channel; a credit is consumed
+        // only when the platform sink accepts the flit.
+        if self.tx_rsp_out.rdy() {
+            let (w, word) = pure::ChiSnoopWire::pop_tx_rsp_step(wire);
+            wire = w;
+            if let Some(word) = word {
+                self.tx_rsp_out.call(word);
+            }
+        }
+        if self.tx_dat_out.rdy() {
+            let (w, words) = pure::ChiSnoopWire::pop_tx_dat_step(wire);
+            wire = w;
+            if let Some(words) = words {
+                self.tx_dat_out.call(words);
+            }
+        }
+        let (w, pulses) = pure::ChiSnoopWire::take_rx_snp_credit_returns_step(wire);
+        wire = w;
+        delta.credit_pulses = delta.credit_pulses.saturating_add(pulses);
+        if delta.credit_pulses > 0 && self.rx_snp_credit_out.rdy() {
+            self.rx_snp_credit_out.call(delta.credit_pulses);
+            delta.credit_pulses = 0;
+        }
+        delta.wire = wire;
+        self.next_delta.set(delta);
     }
     #[commit]
     pub fn commit(&mut self) {
-        if let Some(pop) = self.next_req_pop.try_consume() {
-            if pop {
+        if let Some(delta) = self.next_delta.try_consume() {
+            self.state_wire = delta.wire;
+            if delta.pop_legacy_req {
                 let _ = self.pending_req.try_consume();
             }
+            if delta.pop_rx_snp {
+                let _ = self.pending_rx_snp.try_consume();
+            }
+            if delta.pop_rx_rsp {
+                let _ = self.pending_rx_rsp.try_consume();
+            }
+            if delta.pop_rx_dat {
+                let _ = self.pending_rx_dat.try_consume();
+            }
+            if delta.pop_link_cmd {
+                let _ = self.pending_link_cmd.try_consume();
+            }
+            if delta.pop_config {
+                let _ = self.pending_config.try_consume();
+            }
+            if delta.resp_pop && self.st_resp_count > 0 {
+                self.st_resp_head = (self.st_resp_head + 1) % 8;
+                self.st_resp_count -= 1;
+            }
+            self.st_wire_req_valid = delta.wire_req_valid;
+            self.st_wire_req = delta.wire_req;
+            self.state_credit_pulses = delta.credit_pulses;
+            self.state_wire_error_count = delta.wire_error_count;
+            self.state_last_wire_error = delta.last_wire_error;
         }
         for resp in self.q_resp.drain() {
             self.state_resp_count = self.state_resp_count.wrapping_add(1);
             self.state_last_resp = resp;
+            if self.st_resp_count < 8 {
+                let tail = (self.st_resp_head + self.st_resp_count) % 8;
+                self.st_resp_q[tail] = resp;
+                self.st_resp_count += 1;
+            } else {
+                self.state_resp_overflow = self.state_resp_overflow.wrapping_add(1);
+            }
+        }
+    }
+}
+
+/// Default platform sink for the CHI wire port in the composed
+/// CPU: counts TX flits and credit pulses and retains the
+/// last of each, until a platform/testbench binding replaces
+/// it (last bind wins, as with the PL2 return hint).
+#[cl_component]
+pub struct ChiWireSinkCL {
+    #[state(default = 0)]
+    pub state_tx_rsp_count: u64,
+    #[state(default = 0)]
+    pub state_last_tx_rsp: u64,
+    #[state(default = 0)]
+    pub state_tx_dat_count: u64,
+    #[state(default = [0; 6])]
+    pub state_last_tx_dat: [u64; 6],
+    #[state(default = 0)]
+    pub state_credit_pulses: u64,
+    #[pending]
+    q_rsp: PendingBatch<u64, 4>,
+    #[pending]
+    q_dat: PendingBatch<[u64; 6], 4>,
+    #[pending]
+    q_credit: PendingBatch<u8, 4>,
+}
+impl ChiWireSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl ChiWireSinkCL {
+    #[callee]
+    pub fn tx_rsp_in(&mut self, word: u64) {
+        self.q_rsp.push(word);
+    }
+    #[callee]
+    pub fn tx_dat_in(&mut self, words: [u64; 6]) {
+        self.q_dat.push(words);
+    }
+    #[callee]
+    pub fn credit_in(&mut self, pulses: u8) {
+        self.q_credit.push(pulses);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for word in self.q_rsp.drain() {
+            self.state_tx_rsp_count = self.state_tx_rsp_count.wrapping_add(1);
+            self.state_last_tx_rsp = word;
+        }
+        for words in self.q_dat.drain() {
+            self.state_tx_dat_count = self.state_tx_dat_count.wrapping_add(1);
+            self.state_last_tx_dat = words;
+        }
+        for pulses in self.q_credit.drain() {
+            self.state_credit_pulses =
+                self.state_credit_pulses.wrapping_add(pulses as u64);
+        }
+    }
+}
+
+/// DVM participant merge (PL2 spec 5.3): the composed CPU's
+/// real TLBI barrier, ICache flush and BTB flush each have a
+/// local source (platform TLBI request, Fetch `fence.i`, BAC
+/// serialize flush) and a PL2 DVM source, but one callee and
+/// an identity-free completion. This adapter is the single
+/// calling action for each participant and tracks request
+/// origin, so a completion is routed only to its originator:
+/// a local completion never completes a DVM operation and a
+/// DVM completion never reports as a local one.
+///
+/// - TLBI: per thread, one active barrier plus one queued
+///   barrier, each an origin mask (bit 0 local, bit 1 DVM).
+///   A request during a barrier coalesces into the queued
+///   barrier exactly as the controller itself coalesces, and
+///   the queued sweep starts after every coalesced request,
+///   so one completion may report to both origins. A DVM
+///   thread id outside `NT` is a protocol error: counted,
+///   never forwarded (the controller would assert), and the
+///   DVM slot stays live rather than completing falsely.
+/// - ICache flush: a four-entry origin-tagged queue, one
+///   flush outstanding; the ack routes to the originator.
+///   Serializing flushes is free: flush is a rare maintenance
+///   operation and Fetch does not wait on the ack.
+/// - BTB flush: invalidate-all with no ack port; local and
+///   DVM requests pending in the same cycle coalesce into
+///   one flush, which satisfies both.
+/// - `ext_dvm_resp` lands in the count/last log until DVM
+///   flit routing gives it a TXRSP encode (residue: the
+///   SnpFlit profile carries no DVM payload packing and
+///   `ChiRspOp` has no SnpDVMOpResp form yet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct DvmParticipantDelta<const NT: usize> {
+    tlbi_active: [u8; NT],
+    tlbi_queued: [u8; NT],
+    tlbi_fwd: [bool; NT],
+    tlbi_complete_hold: [usize; 16],
+    tlbi_complete_len: usize,
+    ic_q: [(ICacheFlushReq, bool); 4],
+    ic_q_len: usize,
+    ic_out_valid: bool,
+    ic_out_dvm: bool,
+    ic_ack_hold: bool,
+    bp_local_hold: bool,
+    bp_dvm_hold: bool,
+    tlbi_local_done: u64,
+    tlbi_dvm_done: u64,
+    ic_local_done: u64,
+    ic_dvm_done: u64,
+    bp_fwd: u64,
+    bp_dvm_fwd: u64,
+}
+
+#[cl_component]
+pub struct DvmParticipantCL<const NT: usize = 1> {
+    #[state(default = [0; NT])]
+    st_tlbi_active: [u8; NT],
+    #[state(default = [0; NT])]
+    st_tlbi_queued: [u8; NT],
+    #[state(default = [false; NT])]
+    st_tlbi_fwd: [bool; NT],
+    #[state(default = [0; 16])]
+    st_tlbi_complete_hold: [usize; 16],
+    #[state(default = 0)]
+    st_tlbi_complete_len: usize,
+    #[state(default = [(ICACHE_FLUSH_REQ_EMPTY, false); 4])]
+    st_ic_q: [(ICacheFlushReq, bool); 4],
+    #[state(default = 0)]
+    st_ic_q_len: usize,
+    #[state(default = false)]
+    st_ic_out_valid: bool,
+    #[state(default = false)]
+    st_ic_out_dvm: bool,
+    #[state(default = false)]
+    st_ic_ack_hold: bool,
+    #[state(default = false)]
+    st_bp_local_hold: bool,
+    #[state(default = false)]
+    st_bp_dvm_hold: bool,
+    #[state(default = 0)]
+    pub state_bad_tid: u64,
+    #[state(default = 0)]
+    pub state_tlbi_local_done: u64,
+    #[state(default = 0)]
+    pub state_tlbi_dvm_done: u64,
+    #[state(default = 0)]
+    pub state_ic_local_done: u64,
+    #[state(default = 0)]
+    pub state_ic_dvm_done: u64,
+    #[state(default = 0)]
+    pub state_bp_fwd: u64,
+    #[state(default = 0)]
+    pub state_bp_dvm_fwd: u64,
+    #[state(default = 0)]
+    pub state_dvm_resp_count: u64,
+    #[state(default = 0)]
+    pub state_last_dvm_id: u16,
+    #[state(default = 0)]
+    pub state_last_dvm_op: u8,
+    #[state(default = 0)]
+    pub state_overflow: u64,
+    // Every intake is registered: the adapter sits on paths
+    // that loop back through ICache/MMU/PL2 and Fetch/BAC in
+    // one cycle, so no bypass edge may enter its once.
+    #[pending]
+    pending_local_tlbi: Pending<usize>,
+    #[pending]
+    pending_dvm_tlbi: Pending<usize>,
+    #[pending]
+    pending_local_ic: Pending<ICacheFlushReq>,
+    #[pending]
+    pending_dvm_ic: Pending<ICacheFlushReq>,
+    #[pending]
+    pending_local_bp: Pending<BTBFlushReq>,
+    #[pending]
+    pending_dvm_bp: Pending<BTBFlushReq>,
+    #[pending]
+    q_tlbi_complete: PendingBatch<usize, 8>,
+    #[pending]
+    q_ic_ack: PendingBatch<ICacheFlushAck, 2>,
+    #[pending]
+    q_dvm_resp: PendingBatch<ExtDvmResp, 4>,
+    #[pending]
+    next_delta: Pending<DvmParticipantDelta<NT>>,
+    #[caller]
+    pub tlbi_req_out: Caller<usize, ()>,
+    #[caller]
+    pub local_tlbi_complete_out: Caller<usize, ()>,
+    #[caller]
+    pub dvm_tlbi_complete_out: Caller<usize, ()>,
+    #[caller]
+    pub ic_flush_out: Caller<ICacheFlushReq, ()>,
+    #[caller]
+    pub local_ic_ack_out: Caller<ICacheFlushAck, ()>,
+    #[caller]
+    pub dvm_ic_ack_out: Caller<ICacheFlushAck, ()>,
+    #[caller]
+    pub bp_flush_out: Caller<BTBFlushReq, ()>,
+}
+
+impl<const NT: usize> DvmParticipantCL<NT> {
+    pub fn construct() -> Self {
+        assert!(NT >= 1, "DvmParticipantCL: NT must be >= 1");
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const NT: usize> DvmParticipantCL<NT> {
+    /// Local (platform) TLBI barrier request; the composed
+    /// entry point that replaces driving the controller
+    /// directly, so origin tracking sees every barrier.
+    #[callee(rdy = !self.pending_local_tlbi.valid())]
+    pub fn local_tlbi_req_in(&mut self, tid: usize) {
+        self.pending_local_tlbi.set(tid);
+    }
+    #[callee(rdy = !self.pending_dvm_tlbi.valid())]
+    pub fn dvm_tlbi_req_in(&mut self, tid: usize) {
+        self.pending_dvm_tlbi.set(tid);
+    }
+    #[callee]
+    pub fn tlbi_complete_in(&mut self, tid: usize) {
+        self.q_tlbi_complete.push(tid);
+    }
+    #[callee(rdy = !self.pending_local_ic.valid() && self.st_ic_q_len < 3)]
+    pub fn local_ic_flush_in(&mut self, req: ICacheFlushReq) {
+        self.pending_local_ic.set(req);
+    }
+    #[callee(rdy = !self.pending_dvm_ic.valid() && self.st_ic_q_len < 3)]
+    pub fn dvm_ic_flush_in(&mut self, req: ICacheFlushReq) {
+        self.pending_dvm_ic.set(req);
+    }
+    #[callee]
+    pub fn ic_flush_ack_in(&mut self, ack: ICacheFlushAck) {
+        self.q_ic_ack.push(ack);
+    }
+    #[callee(rdy = !self.pending_local_bp.valid())]
+    pub fn local_bp_flush_in(&mut self, req: BTBFlushReq) {
+        self.pending_local_bp.set(req);
+    }
+    #[callee(rdy = !self.pending_dvm_bp.valid())]
+    pub fn dvm_bp_flush_in(&mut self, req: BTBFlushReq) {
+        self.pending_dvm_bp.set(req);
+    }
+    #[callee(rdy = self.q_dvm_resp.len() < 4)]
+    pub fn ext_dvm_resp_in(&mut self, resp: ExtDvmResp) {
+        self.q_dvm_resp.push(resp);
+    }
+    #[once]
+    pub fn up_forward(&mut self) {
+        let mut d = DvmParticipantDelta {
+            tlbi_active: self.st_tlbi_active,
+            tlbi_queued: self.st_tlbi_queued,
+            tlbi_fwd: self.st_tlbi_fwd,
+            tlbi_complete_hold: self.st_tlbi_complete_hold,
+            tlbi_complete_len: self.st_tlbi_complete_len,
+            ic_q: self.st_ic_q,
+            ic_q_len: self.st_ic_q_len,
+            ic_out_valid: self.st_ic_out_valid,
+            ic_out_dvm: self.st_ic_out_dvm,
+            ic_ack_hold: self.st_ic_ack_hold,
+            bp_local_hold: self.st_bp_local_hold,
+            bp_dvm_hold: self.st_bp_dvm_hold,
+            tlbi_local_done: self.state_tlbi_local_done,
+            tlbi_dvm_done: self.state_tlbi_dvm_done,
+            ic_local_done: self.state_ic_local_done,
+            ic_dvm_done: self.state_ic_dvm_done,
+            bp_fwd: self.state_bp_fwd,
+            bp_dvm_fwd: self.state_bp_dvm_fwd,
+        };
+        // TLBI completions first: promote the queued barrier
+        // before new intake coalesces behind it.
+        let mut ci = 0usize;
+        while ci < d.tlbi_complete_len {
+            let tid = d.tlbi_complete_hold[ci];
+            let mask = if tid < NT { d.tlbi_active[tid] } else { 0 };
+            let local_ok = mask & 1 == 0 || self.local_tlbi_complete_out.rdy();
+            let dvm_ok = mask & 2 == 0 || self.dvm_tlbi_complete_out.rdy();
+            if !local_ok || !dvm_ok {
+                break;
+            }
+            if mask & 1 != 0 {
+                self.local_tlbi_complete_out.call(tid);
+                d.tlbi_local_done = d.tlbi_local_done.wrapping_add(1);
+            }
+            if mask & 2 != 0 {
+                self.dvm_tlbi_complete_out.call(tid);
+                d.tlbi_dvm_done = d.tlbi_dvm_done.wrapping_add(1);
+            }
+            if tid < NT {
+                d.tlbi_active[tid] = d.tlbi_queued[tid];
+                d.tlbi_queued[tid] = 0;
+                if d.tlbi_active[tid] != 0 {
+                    d.tlbi_fwd[tid] = true;
+                }
+            }
+            ci += 1;
+        }
+        if ci > 0 {
+            let mut i = 0usize;
+            while i + ci < d.tlbi_complete_len {
+                d.tlbi_complete_hold[i] = d.tlbi_complete_hold[i + ci];
+                i += 1;
+            }
+            d.tlbi_complete_len -= ci;
+        }
+        let mut tid = 0usize;
+        while tid < NT {
+            if d.tlbi_fwd[tid] && self.tlbi_req_out.rdy() {
+                self.tlbi_req_out.call(tid);
+                d.tlbi_fwd[tid] = false;
+            }
+            tid += 1;
+        }
+        // ICache flush ack: route to the originator only.
+        if d.ic_ack_hold {
+            let routed = if d.ic_out_valid && d.ic_out_dvm {
+                if self.dvm_ic_ack_out.rdy() {
+                    self.dvm_ic_ack_out.call(ICacheFlushAck { flush_ack: true });
+                    d.ic_dvm_done = d.ic_dvm_done.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            } else if self.local_ic_ack_out.rdy() {
+                self.local_ic_ack_out.call(ICacheFlushAck { flush_ack: true });
+                d.ic_local_done = d.ic_local_done.wrapping_add(1);
+                true
+            } else {
+                false
+            };
+            if routed {
+                d.ic_ack_hold = false;
+                d.ic_out_valid = false;
+                d.ic_out_dvm = false;
+            }
+        }
+        if !d.ic_out_valid && d.ic_q_len > 0 && self.ic_flush_out.rdy() {
+            let (req, dvm) = d.ic_q[0];
+            self.ic_flush_out.call(req);
+            let mut i = 0usize;
+            while i + 1 < d.ic_q_len {
+                d.ic_q[i] = d.ic_q[i + 1];
+                i += 1;
+            }
+            d.ic_q_len -= 1;
+            d.ic_out_valid = true;
+            d.ic_out_dvm = dvm;
+        }
+        // BTB flush merge: invalidate-all coalesces.
+        if (d.bp_local_hold || d.bp_dvm_hold) && self.bp_flush_out.rdy() {
+            self.bp_flush_out.call(BTBFlushReq { valid: true });
+            d.bp_fwd = d.bp_fwd.wrapping_add(1);
+            if d.bp_dvm_hold {
+                d.bp_dvm_fwd = d.bp_dvm_fwd.wrapping_add(1);
+            }
+            d.bp_local_hold = false;
+            d.bp_dvm_hold = false;
+        }
+        self.next_delta.set(d);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        if let Some(d) = self.next_delta.try_consume() {
+            self.st_tlbi_active = d.tlbi_active;
+            self.st_tlbi_queued = d.tlbi_queued;
+            self.st_tlbi_fwd = d.tlbi_fwd;
+            self.st_tlbi_complete_hold = d.tlbi_complete_hold;
+            self.st_tlbi_complete_len = d.tlbi_complete_len;
+            self.st_ic_q = d.ic_q;
+            self.st_ic_q_len = d.ic_q_len;
+            self.st_ic_out_valid = d.ic_out_valid;
+            self.st_ic_out_dvm = d.ic_out_dvm;
+            self.st_ic_ack_hold = d.ic_ack_hold;
+            self.st_bp_local_hold = d.bp_local_hold;
+            self.st_bp_dvm_hold = d.bp_dvm_hold;
+            self.state_tlbi_local_done = d.tlbi_local_done;
+            self.state_tlbi_dvm_done = d.tlbi_dvm_done;
+            self.state_ic_local_done = d.ic_local_done;
+            self.state_ic_dvm_done = d.ic_dvm_done;
+            self.state_bp_fwd = d.bp_fwd;
+            self.state_bp_dvm_fwd = d.bp_dvm_fwd;
+        }
+        // Registered intake merges after the once delta, so a
+        // request arriving in a completion cycle coalesces
+        // behind the promoted barrier (an extra sweep, never
+        // a missed one). TLBI origin: local bit 0, DVM bit 1.
+        if let Some(tid) = self.pending_local_tlbi.try_consume() {
+            if tid < NT {
+                if self.st_tlbi_active[tid] == 0 {
+                    self.st_tlbi_active[tid] = 1;
+                    self.st_tlbi_fwd[tid] = true;
+                } else {
+                    self.st_tlbi_queued[tid] |= 1;
+                }
+            } else {
+                self.state_bad_tid = self.state_bad_tid.wrapping_add(1);
+            }
+        }
+        if let Some(tid) = self.pending_dvm_tlbi.try_consume() {
+            if tid < NT {
+                if self.st_tlbi_active[tid] == 0 {
+                    self.st_tlbi_active[tid] = 2;
+                    self.st_tlbi_fwd[tid] = true;
+                } else {
+                    self.st_tlbi_queued[tid] |= 2;
+                }
+            } else {
+                self.state_bad_tid = self.state_bad_tid.wrapping_add(1);
+            }
+        }
+        if let Some(req) = self.pending_local_ic.try_consume() {
+            if self.st_ic_q_len < 4 {
+                self.st_ic_q[self.st_ic_q_len] = (req, false);
+                self.st_ic_q_len += 1;
+            } else {
+                self.state_overflow = self.state_overflow.wrapping_add(1);
+            }
+        }
+        if let Some(req) = self.pending_dvm_ic.try_consume() {
+            if self.st_ic_q_len < 4 {
+                self.st_ic_q[self.st_ic_q_len] = (req, true);
+                self.st_ic_q_len += 1;
+            } else {
+                self.state_overflow = self.state_overflow.wrapping_add(1);
+            }
+        }
+        if self.pending_local_bp.try_consume().is_some() {
+            self.st_bp_local_hold = true;
+        }
+        if self.pending_dvm_bp.try_consume().is_some() {
+            self.st_bp_dvm_hold = true;
+        }
+        for tid in self.q_tlbi_complete.drain() {
+            if self.st_tlbi_complete_len < 16 {
+                self.st_tlbi_complete_hold[self.st_tlbi_complete_len] = tid;
+                self.st_tlbi_complete_len += 1;
+            } else {
+                self.state_overflow = self.state_overflow.wrapping_add(1);
+            }
+        }
+        for _ack in self.q_ic_ack.drain() {
+            if self.st_ic_ack_hold {
+                self.state_overflow = self.state_overflow.wrapping_add(1);
+            }
+            self.st_ic_ack_hold = true;
+        }
+        for resp in self.q_dvm_resp.drain() {
+            self.state_dvm_resp_count = self.state_dvm_resp_count.wrapping_add(1);
+            self.state_last_dvm_id = resp.dvm_id;
+            self.state_last_dvm_op = resp.op;
         }
     }
 }
@@ -1512,13 +2238,22 @@ pub struct O3Cpu<
     /// never ready and nothing forwards to PL2.
     pub prefetch_port: CompHandle<PrefetchPortCL<PREFETCH_PORT>>,
     /// External TLBI barrier controller (MMU spec 3.6/4.14).
-    /// Drive `tlbi_req` on this handle; completion reports land
-    /// in `tlbi_complete_sink` until an external consumer binds.
+    /// Drive local barriers through `dvm_participant`
+    /// (`local_tlbi_req_in`) so DVM and local completions stay
+    /// origin-separated; local completion reports land in
+    /// `tlbi_complete_sink`.
     pub tlbi: CompHandle<TlbiControllerCL<NT>>,
     pub tlbi_complete_sink: CompHandle<TidSinkCL>,
-    /// External snoop seam (PL2 spec 5.3): drive
-    /// `ext_snoop_req_in`; completions land in the port log.
+    /// DVM participant merge (PL2 spec 5.3): real TLBI/ICache/
+    /// BTB participants with origin-tracked completions;
+    /// `ext_dvm_resp` is logged here until DVM flit routing.
+    pub dvm_participant: CompHandle<DvmParticipantCL<NT>>,
+    /// CHI wire snoop port (PL2 spec 5.1-5.3): drive
+    /// `rx_snp_in` after `chi_config_in`/`chi_link_cmd_in`;
+    /// TXRSP/TXDAT and credit pulses leave on its callers,
+    /// bound to `chi_wire_sink` until rebound.
     pub snoop_port: CompHandle<SnoopPortCL>,
+    pub chi_wire_sink: CompHandle<ChiWireSinkCL>,
 }
 
 impl<
@@ -1594,12 +2329,45 @@ impl<
             &format!("{prefix}_snoop_port"),
             SnoopPortCL::construct(),
         );
+        let chi_wire_sink = sim.add_named(
+            &format!("{prefix}_chi_wire_sink"),
+            ChiWireSinkCL::construct(),
+        );
+        let dvm_participant = sim.add_named(
+            &format!("{prefix}_dvm_participant"),
+            DvmParticipantCL::<NT>::construct(),
+        );
+        // DVM participants are real (PL2 spec 5.3): the sink
+        // auto-completion callers move to the ack sink so each
+        // PL2 completion callee keeps exactly one calling
+        // action (the participant adapter). The permission-
+        // upgrade grant stays auto-granted by the sink until
+        // the TXREQ CleanUnique slice (residue).
+        {
+            let mut sk = pl2_service_sink.borrow_mut();
+            bind(
+                &mut sk.dvm_tlbi_complete_out,
+                &pl2_ack_sink,
+                PL2AckSinkCL::dvm_tlbi_complete_in_ref(),
+            );
+            bind(
+                &mut sk.dvm_ic_flush_ack_out,
+                &pl2_ack_sink,
+                PL2AckSinkCL::dvm_ic_flush_ack_in_ref(),
+            );
+        }
 
         // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
         {
             let mut f = core.frontend.fetch.borrow_mut();
             bind(&mut f.icache_req, &icache, IcT::icache_from_fetch_ref());
-            bind(&mut f.icache_flush, &icache, IcT::flush_req_ref());
+            // Fetch fence.i flush merges with DVM ICache flush
+            // in the participant adapter (origin-tracked ack).
+            bind(
+                &mut f.icache_flush,
+                &dvm_participant,
+                DvmParticipantCL::<NT>::local_ic_flush_in_ref(),
+            );
         }
         {
             let mut ic = icache.borrow_mut();
@@ -1618,8 +2386,8 @@ impl<
             bind(&mut ic.mmu_fence, &mmu, MmuT::mmu_fence_ref());
             bind(
                 &mut ic.flush_ack,
-                &bridge,
-                O3CpuBridgeCL::icache_flush_ack_ref(),
+                &dvm_participant,
+                DvmParticipantCL::<NT>::ic_flush_ack_in_ref(),
             );
             // ICache fill requests route to the PL2 service port.
             bind(&mut ic.mem_req, &pl2, Pl2T::ic_mem_req_ref());
@@ -1844,12 +2612,80 @@ impl<
                 &snoop_port,
                 SnoopPortCL::ext_snoop_resp_in_ref(),
             );
+            // PL2 return hint (PL2 spec 4.2) to the LSQ Parent
+            // early-wakeup consumer; rebinds the residual sink
+            // bound above (last bind wins).
+            bind(
+                &mut l2.pl2_return_hint,
+                &core.iew.lsq_v2.sub.parent,
+                crate::cl::lsq_v2::parent::LsqV2ParentCL::<120, 128, 64, 16, NT>::pl2_return_hint_ref(),
+            );
+            // DVM dispatch to the real participants through
+            // the origin-tracking adapter (PL2 spec 5.3);
+            // rebinding the residual auto-complete sink.
+            bind(
+                &mut l2.dvm_tlbi_req,
+                &dvm_participant,
+                DvmParticipantCL::<NT>::dvm_tlbi_req_in_ref(),
+            );
+            bind(
+                &mut l2.dvm_ic_flush_req,
+                &dvm_participant,
+                DvmParticipantCL::<NT>::dvm_ic_flush_in_ref(),
+            );
+            bind(
+                &mut l2.dvm_bp_flush_req,
+                &dvm_participant,
+                DvmParticipantCL::<NT>::dvm_bp_flush_in_ref(),
+            );
+            bind(
+                &mut l2.ext_dvm_resp,
+                &dvm_participant,
+                DvmParticipantCL::<NT>::ext_dvm_resp_in_ref(),
+            );
         }
+        // Participant adapter outputs: ICache flush/ack split
+        // by origin, BTB flush merged with the BAC serialize
+        // flush into the BPU.
+        {
+            let mut dp = dvm_participant.borrow_mut();
+            bind(&mut dp.ic_flush_out, &icache, IcT::flush_req_ref());
+            bind(
+                &mut dp.local_ic_ack_out,
+                &bridge,
+                O3CpuBridgeCL::icache_flush_ack_ref(),
+            );
+            bind(
+                &mut dp.dvm_ic_ack_out,
+                &pl2,
+                Pl2T::dvm_ic_flush_ack_ref(),
+            );
+            bind(
+                &mut dp.bp_flush_out,
+                &core.frontend.bpu,
+                BPredUnitV2CL::<MAX_BPU_HISTORY_DEPTH, NT, BPU_GHR_WIDTH>::btb_flush_req_ref(),
+            );
+        }
+        bind(
+            &mut core.frontend.bac.borrow_mut().bpu_btb_flush,
+            &dvm_participant,
+            DvmParticipantCL::<NT>::local_bp_flush_in_ref(),
+        );
         bind(
             &mut snoop_port.borrow_mut().ext_snoop_req_out,
             &pl2,
             Pl2T::ext_snoop_req_ref(),
         );
+        {
+            let mut sp = snoop_port.borrow_mut();
+            bind(&mut sp.tx_rsp_out, &chi_wire_sink, ChiWireSinkCL::tx_rsp_in_ref());
+            bind(&mut sp.tx_dat_out, &chi_wire_sink, ChiWireSinkCL::tx_dat_in_ref());
+            bind(
+                &mut sp.rx_snp_credit_out,
+                &chi_wire_sink,
+                ChiWireSinkCL::credit_in_ref(),
+            );
+        }
         // Platform prefetcher source into PL2; IPF epoch stamping
         // reads the ICache flush epoch at forward time.
         {
@@ -2000,8 +2836,26 @@ impl<
             bind(&mut tc.mmu_tlbi_inv, &mmu, MmuT::mmu_tlbi_inv_ref());
             bind(
                 &mut tc.tlbi_complete,
+                &dvm_participant,
+                DvmParticipantCL::<NT>::tlbi_complete_in_ref(),
+            );
+        }
+        {
+            let mut dp = dvm_participant.borrow_mut();
+            bind(
+                &mut dp.tlbi_req_out,
+                &tlbi,
+                TlbiControllerCL::<NT>::tlbi_req_ref(),
+            );
+            bind(
+                &mut dp.local_tlbi_complete_out,
                 &tlbi_complete_sink,
                 TidSinkCL::recv_ref(),
+            );
+            bind(
+                &mut dp.dvm_tlbi_complete_out,
+                &pl2,
+                Pl2T::dvm_tlbi_complete_ref(),
             );
         }
         bind(
@@ -2033,7 +2887,9 @@ impl<
             prefetch_port,
             tlbi,
             tlbi_complete_sink,
+            dvm_participant,
             snoop_port,
+            chi_wire_sink,
         }
     }
 }

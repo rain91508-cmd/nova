@@ -80,9 +80,40 @@
 //!   replacement victim and ahead of FLUSH/INVAL maintenance.
 //!   The external snoop intake/response is the internal seam
 //!   the CHI RN-F adapter drives; decisions reuse
-//!   `pl2_chi::snoop_decision`. CHI flit/link integration and
-//!   permission-state tracking beyond valid/dirty remain the
-//!   adapter residue: a resident line is decided as Unique.
+//!   `pl2_chi::snoop_decision`. CHI flit/link integration remains
+//!   the adapter residue.
+//! - Shared-state permission (spec 5.1/5.3, 3.4): one shared bit
+//!   per line beside valid/dirty gives the stable I/SC/UC/SD/UD
+//!   state. A snoop final state is retained (a downgrade to
+//!   Shared is not forgotten), the adapter reports a returned
+//!   fill/grant state on `perm_update_req`, and a local write
+//!   (drain/scalar/CBO.ZERO merge, PTE A/D CAS) to a Shared
+//!   resident holds behind a `perm_upgrade_req` (CleanUnique
+//!   seam) until `perm_upgrade_grant` returns Unique. A load
+//!   fill installs UniqueClean (a legal ReadClean retained
+//!   state) until the adapter reports Shared; a store fill
+//!   installs UniqueDirty. The legacy memory port carries no
+//!   returned Resp state, so that report is the adapter seam.
+//!   Composed, the grant still comes from the auto-grant
+//!   sink: the real CleanUnique needs the TXREQ issue slice
+//!   (home-node binding, transaction identity, RetryAck/PCrd
+//!   handling, RXRSP Comp intake), named residue.
+//! - DVM wiring (spec 5.3): `ext_dvm_req` parts join in four
+//!   slots with no data tag lookup; dispatch to the selected
+//!   participant (TLBI barrier by tid, ICache flush, BTB flush)
+//!   starts only after both parts arrive, and `ext_dvm_resp`
+//   waits for the participant completion (BTB flush has no
+//!   ack port, so acceptance completes it; Sync needs only
+//!   both parts). Unmatched participant completions are
+//!   ignored: the TLBI/ICache completion ports are shared
+//!   with locally initiated operations. In the composed CPU
+//!   the participants are real: `DvmParticipantCL` merges
+//!   each DVM source with its local source and routes
+//!   completions by origin, so the shared-port ambiguity
+//!   does not arise there. DVM flit routing remains residue
+//!   (no DVM payload packing in the SnpFlit profile and no
+//!   SnpDVMOpResp form in `ChiRspOp` yet); the wire refuses
+//!   DVM flits counted, never silently.
 //! - Speculative demand (spec 1.1/3.1/3.2/4.1/4.2): a C1 offer
 //!   captures into a per-lane slot (two deep, so a fresh group per
 //!   cycle never waits on the C3 resolution of an older offer on
@@ -109,14 +140,14 @@
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LAT};
 use crate::cl::pl2_chi::{CohState, SnoopOp, SnoopRespKind};
 use crate::cl::types::{
-    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, ICacheMemReq, ICacheMemResp,
-    IcInvAck, IcInvReq, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp,
-    MMUADResp, MMUADWrite, MMUPL2Req, MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush,
-    Pl2LookupOffer, Pl2Resolve, Pl2ReturnHint, ReleaseAck, ReleaseEvent, SnoopInvAck,
-    SnoopInvReq, UndrainedProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
-    CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_ACCESS_DATA,
-    MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER, MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
-    RELEASE_ID_NONE,
+    BTBFlushReq, CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, ICacheFlushAck,
+    ICacheFlushReq, ICacheMemReq, ICacheMemResp, IcInvAck, IcInvReq, L1DPL2LoadReq, L1DPL2LoadResp,
+    L1DPL2StoreReq, L1DPL2StoreResp, MMUADResp, MMUADWrite, MMUPL2Req, MMUPL2Resp, PL2MemReq,
+    PL2MemResp, PL2RefillPush, Pl2LookupOffer, Pl2Resolve, Pl2ReturnHint, ReleaseAck, ReleaseEvent,
+    SnoopInvAck, SnoopInvReq, UndrainedProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
+    CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FLUSH_INVALIDATE_ALL,
+    FLUSH_INVALIDATE_BY_VA, MEM_ACCESS_DATA, MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER,
+    MEM_TYPE_CACHEABLE, MEM_TYPE_NC, RELEASE_ID_NONE,
 };
 use ratchet::{
     cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState,
@@ -266,6 +297,11 @@ pub struct ExtSnoopResp {
     pub departed_d: bool,
     pub final_invalid: bool,
     pub dirty_transfer: bool,
+    /// Resident state at the snoop order point and the final
+    /// state retained after it (spec 5.1/5.3): the adapter
+    /// encodes Resp from these, never from the opcode alone.
+    pub resident_state: CohState,
+    pub final_state: CohState,
 }
 
 pub const EXT_SNOOP_RESP_EMPTY: ExtSnoopResp = ExtSnoopResp {
@@ -275,6 +311,100 @@ pub const EXT_SNOOP_RESP_EMPTY: ExtSnoopResp = ExtSnoopResp {
     departed_d: false,
     final_invalid: false,
     dirty_transfer: false,
+    resident_state: CohState::Invalid,
+    final_state: CohState::Invalid,
+};
+
+/// CleanUnique seam (spec 5.1): a local write to a Shared
+/// resident requests Unique permission; the write holds until
+/// the grant returns a Unique state. A Shared grant is a
+/// refused/downgraded upgrade: the write re-requests (a
+/// conflicting invalidation meanwhile turns it into a miss).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PermUpgradeReq {
+    pub line_addr: u64,
+    pub resident_state: CohState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PermUpgradeGrant {
+    pub line_addr: u64,
+    pub granted_state: CohState,
+}
+
+/// Adapter report of a returned fill/grant state (spec 5.1:
+/// final permission comes from the returned state and dirty
+/// transfer indication). Applies to a resident line only; an
+/// absent line is ignored (the fill install carries its own
+/// state until a later report).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PermUpdate {
+    pub line_addr: u64,
+    pub state: CohState,
+}
+
+/// DVM operations (spec 5.3; mirrors `pl2_chi::DvmOp`).
+pub const DVM_OP_TLBI: u8 = 0;
+pub const DVM_OP_BP_INV: u8 = 1;
+pub const DVM_OP_IC_INV_PHYS: u8 = 2;
+pub const DVM_OP_IC_INV_VIRT: u8 = 3;
+pub const DVM_OP_SYNC: u8 = 4;
+pub const PL2_DVM_SLOTS: usize = 4;
+
+/// One part of a DVM snoop (spec 5.3): both parts (`part` 0
+/// and 1, same `dvm_id`/`op`/`tid`) must arrive before the
+/// selected participant starts. No data tag lookup occurs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ExtDvmReq {
+    pub dvm_id: u16,
+    pub op: u8,
+    pub part: u8,
+    pub tid: usize,
+    pub addr: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ExtDvmResp {
+    pub dvm_id: u16,
+    pub op: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct DvmSlot {
+    pub valid: bool,
+    pub dvm_id: u16,
+    pub op: u8,
+    pub tid: usize,
+    pub addr: u64,
+    pub part0: bool,
+    pub part1: bool,
+    pub sent: bool,
+    pub acked: bool,
+}
+
+pub const DVM_SLOT_EMPTY: DvmSlot = DvmSlot {
+    valid: false,
+    dvm_id: 0,
+    op: DVM_OP_SYNC,
+    tid: 0,
+    addr: 0,
+    part0: false,
+    part1: false,
+    sent: false,
+    acked: false,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PermUpgSlot {
+    pub valid: bool,
+    pub line_addr: u64,
+    pub sent: bool,
+}
+
+pub const PERM_UPG_SLOT_EMPTY: PermUpgSlot = PermUpgSlot {
+    valid: false,
+    line_addr: 0,
+    sent: false,
 };
 
 /// Snoop slots (spec 7.2: eight slots, one issue per cycle).
@@ -312,6 +442,8 @@ pub struct SnoopSlot {
     pub departed_d: bool,
     pub release_needed: bool,
     pub release_sent: bool,
+    pub resident_state: CohState,
+    pub final_state: CohState,
     pub final_invalid: bool,
     pub resp_data: bool,
     pub dirty_transfer: bool,
@@ -338,6 +470,8 @@ pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
     departed_d: false,
     release_needed: false,
     release_sent: false,
+    resident_state: CohState::Invalid,
+    final_state: CohState::Invalid,
     final_invalid: false,
     resp_data: false,
     dirty_transfer: false,
@@ -786,8 +920,32 @@ struct ArrInstallOp {
     tag: u64,
     data: CacheLineBytes,
     dirty: bool,
+    shared: bool,
     wseq: u64,
 }
+
+/// Permission-state delta for one resident way; commit applies
+/// it only while the way still holds `tag`, so a grant/update
+/// staged before a same-tick replacement cannot mark the new
+/// key Shared or dirty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct SharedOp {
+    index: usize,
+    way: usize,
+    tag: u64,
+    shared: bool,
+    dirty: bool,
+    apply_dirty: bool,
+}
+
+const SHARED_OP_EMPTY: SharedOp = SharedOp {
+    index: 0,
+    way: 0,
+    tag: 0,
+    shared: false,
+    dirty: false,
+    apply_dirty: false,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ArrMergeOp {
@@ -838,6 +996,11 @@ struct PL2StepDelta<
     pres_d_clears: [SetWay; 4],
     pres_i_clear_count: usize,
     pres_i_clears: [SetWay; 4],
+    shared_op_count: usize,
+    shared_ops: [SharedOp; 8],
+    next_dvm: [DvmSlot; PL2_DVM_SLOTS],
+    next_dvm_hold: [Option<ExtDvmReq>; 4],
+    next_perm_upg: [PermUpgSlot; 4],
     next_snoop: [SnoopSlot; PL2_SNOOP_SLOTS],
     next_snoop_id_alloc: u16,
     next_snoop_seq: u64,
@@ -1229,6 +1392,11 @@ pub struct PL2CacheCL<
     pub state_data: [[CacheLineBytes; ASSOC]; NUM_SETS],
     #[state(default = [[false; ASSOC]; NUM_SETS])]
     pub state_dirty: [[bool; ASSOC]; NUM_SETS],
+    /// Shared permission bit (spec 5.1): with valid/dirty this
+    /// is the stable SC/SD vs UC/UD distinction. Only a Unique
+    /// copy permits local modification.
+    #[state(default = [[false; ASSOC]; NUM_SETS])]
+    pub state_shared: [[bool; ASSOC]; NUM_SETS],
     #[state(default = [0; NUM_SETS])]
     pub state_repl_bits: [u32; NUM_SETS],
     /// Write sequence that last dirtied each way (§6.3 order cuts).
@@ -1312,6 +1480,14 @@ pub struct PL2CacheCL<
     // identity allocator for victim/maintenance withdrawals.
     #[state(default = [SNOOP_SLOT_EMPTY; PL2_SNOOP_SLOTS])]
     pub state_snoop: [SnoopSlot; PL2_SNOOP_SLOTS],
+    #[state(default = [DVM_SLOT_EMPTY; PL2_DVM_SLOTS])]
+    pub state_dvm: [DvmSlot; PL2_DVM_SLOTS],
+    #[state(default = [PERM_UPG_SLOT_EMPTY; 4])]
+    pub state_perm_upg: [PermUpgSlot; 4],
+    /// DVM parts held while every slot is live (a part joining
+    /// a live identity never waits for a free slot).
+    #[state(default = [None; 4])]
+    state_dvm_hold: [Option<ExtDvmReq>; 4],
     #[state(default = 1)]
     state_snoop_id_alloc: u16,
     #[state(default = 1)]
@@ -1352,6 +1528,16 @@ pub struct PL2CacheCL<
     pending_ic_ack: Pending<IcInvAck>,
     #[pending(vis = bypass)]
     pending_release_ack: Pending<ReleaseAck>,
+    #[pending(vis = bypass)]
+    pending_ext_dvm: PendingBatch<ExtDvmReq, 4>,
+    #[pending(vis = bypass)]
+    pending_dvm_tlbi_complete: Pending<usize>,
+    #[pending(vis = bypass)]
+    pending_dvm_ic_ack: Pending<ICacheFlushAck>,
+    #[pending(vis = bypass)]
+    pending_perm_grant: Pending<PermUpgradeGrant>,
+    #[pending(vis = bypass)]
+    pending_perm_update: Pending<PermUpdate>,
     #[pending(vis = bypass)]
     pending_spec_offer: PendingBatch<Pl2LookupOffer, N_RD>,
     #[pending(vis = bypass)]
@@ -1401,6 +1587,24 @@ pub struct PL2CacheCL<
     /// External snoop completion to the CHI adapter seam.
     #[caller]
     pub ext_snoop_resp: Caller<ExtSnoopResp, ()>,
+    /// CleanUnique upgrade request to the CHI adapter seam.
+    #[caller]
+    pub perm_upgrade_req: Caller<PermUpgradeReq, ()>,
+    /// DVM participant: TLBI barrier request by tid (MMU
+    /// spec 3.6 `tlbi_req`).
+    #[caller]
+    pub dvm_tlbi_req: Caller<usize, ()>,
+    /// DVM participant: ICache invalidation flush.
+    #[caller]
+    pub dvm_ic_flush_req: Caller<ICacheFlushReq, ()>,
+    /// DVM participant: branch-predictor (BTB) flush; the
+    /// port has no ack, acceptance completes the participant.
+    #[caller]
+    pub dvm_bp_flush_req: Caller<BTBFlushReq, ()>,
+    /// DVM completion to the CHI adapter seam, after both
+    /// parts and the selected participant finish (5.3).
+    #[caller]
+    pub ext_dvm_resp: Caller<ExtDvmResp, ()>,
     /// Spec 1.1 `pl2_return_hint` optional pulse (4.2).
     #[caller]
     pub pl2_return_hint: Caller<Pl2ReturnHint, ()>,
@@ -1550,6 +1754,25 @@ impl<
         }
     }
 
+    /// Host/TB stable coherence state of a resident line
+    /// (spec 5.1); Invalid when absent.
+    pub fn peek_coh_state(&self, line_addr: u64) -> CohState {
+        let la = line_addr & !(CACHE_BLK_SIZE as u64 - 1);
+        let index = ((la >> 6) as usize) & (NUM_SETS - 1);
+        let tag = la >> (6 + self.index_bits);
+        for w in 0..ASSOC {
+            if self.state_valid[index][w] && self.state_tag[index][w] == tag {
+                return match (self.state_shared[index][w], self.state_dirty[index][w]) {
+                    (true, true) => CohState::SharedDirty,
+                    (true, false) => CohState::SharedClean,
+                    (false, true) => CohState::UniqueDirty,
+                    (false, false) => CohState::UniqueClean,
+                };
+            }
+        }
+        CohState::Invalid
+    }
+
     /// Host/TB coherent 8-byte update for Svadu A/D CAS writes (`mmu_pl2_ad_write`):
     /// updates any matching resident PL2 line, writeback buffer entry, or STORE MSHR waiter.
     pub fn patch_word(&mut self, paddr: u64, val: u64) {
@@ -1569,6 +1792,7 @@ impl<
             if self.state_valid[index][w] && self.state_tag[index][w] == tag {
                 self.state_data[index][w][off..off + 8].copy_from_slice(&bytes);
                 self.state_dirty[index][w] = true;
+                self.state_shared[index][w] = false;
             }
         }
         for m in &mut self.state_mshr {
@@ -1920,7 +2144,6 @@ impl<
         (data, cover)
     }
 
-
     /// Patch staged consumers of `la` with newer bytes (A5): a drain
     /// merge, install, WB completion or A/D write must not leave a
     /// token/push/fill/service capture publishing the older version.
@@ -2117,6 +2340,39 @@ impl<
         self.pending_release_ack.set(ack);
     }
 
+    /// DVM snoop part intake (spec 5.3): granted for a live
+    /// slot with the same identity or a free slot.
+    #[callee(rdy = self.pending_ext_dvm.len() < 4, vis = bypass)]
+    pub fn ext_dvm_req(&mut self, req: ExtDvmReq) {
+        self.pending_ext_dvm.push(req);
+    }
+
+    /// TLBI barrier completion (MMU spec 3.6 `tlbi_complete`);
+    /// shared with local barriers, unmatched reports ignored.
+    #[callee(rdy = !self.pending_dvm_tlbi_complete.valid(), vis = bypass)]
+    pub fn dvm_tlbi_complete(&mut self, tid: usize) {
+        self.pending_dvm_tlbi_complete.set(tid);
+    }
+
+    /// ICache flush completion; shared with local flushes,
+    /// unmatched reports ignored.
+    #[callee(rdy = !self.pending_dvm_ic_ack.valid(), vis = bypass)]
+    pub fn dvm_ic_flush_ack(&mut self, ack: ICacheFlushAck) {
+        self.pending_dvm_ic_ack.set(ack);
+    }
+
+    /// CleanUnique grant from the CHI adapter seam.
+    #[callee(rdy = !self.pending_perm_grant.valid(), vis = bypass)]
+    pub fn perm_upgrade_grant(&mut self, grant: PermUpgradeGrant) {
+        self.pending_perm_grant.set(grant);
+    }
+
+    /// Returned-state report from the CHI adapter seam.
+    #[callee(rdy = !self.pending_perm_update.valid(), vis = bypass)]
+    pub fn perm_update_req(&mut self, upd: PermUpdate) {
+        self.pending_perm_update.set(upd);
+    }
+
     /// Spec 1.1 `pl2_lookup` C1 offer; returns the fixed capture
     /// bit. Capture depends on local capacity only: a free
     /// per-lane slot (a same-edge C3 resolution frees its slot
@@ -2242,6 +2498,11 @@ impl<
         let mut pres_i_clears = [SetWay { index: 0, way: 0 }; 4];
         let mut pres_i_clear_count = 0usize;
         let mut snoops = self.state_snoop;
+        let mut dvms = self.state_dvm;
+        let mut dvm_hold = self.state_dvm_hold;
+        let mut perm_upgs = self.state_perm_upg;
+        let mut shared_ops = [SHARED_OP_EMPTY; 8];
+        let mut shared_op_count = 0usize;
         let mut next_snoop_id_alloc = self.state_snoop_id_alloc;
         let mut next_snoop_seq = self.state_snoop_seq;
         let mut pred_trains = [SetWay { index: 0, way: 0 }; 4];
@@ -2274,6 +2535,186 @@ impl<
             None => self.pending_ctrl_cmd.try_consume(),
         };
         let mem_resp_opt = self.pending_mem_resp.try_consume();
+
+        // Permission grant/update intake (spec 5.1): a Unique
+        // grant clears the shared bit (tag-checked at commit)
+        // and the upgrade slot; a Shared grant frees the slot
+        // so the held write re-requests. An update records the
+        // returned state of a resident line.
+        if let Some(grant) = self.pending_perm_grant.try_consume() {
+            let la = pure::line_addr_of(grant.line_addr);
+            let mut ui = 0;
+            while ui < 4 {
+                if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
+                    perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
+                }
+                ui += 1;
+            }
+            if grant.granted_state == CohState::UniqueClean
+                || grant.granted_state == CohState::UniqueDirty
+            {
+                let index = pure::extract_index(la, NUM_SETS);
+                let tg = pure::extract_tag(la, idx_bits);
+                let mut w = 0;
+                while w < ASSOC {
+                    if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                        if shared_op_count < 8 {
+                            shared_ops[shared_op_count] = SharedOp {
+                                index,
+                                way: w,
+                                tag: tg,
+                                shared: false,
+                                dirty: false,
+                                apply_dirty: false,
+                            };
+                            shared_op_count = shared_op_count.wrapping_add(1);
+                        }
+                        break;
+                    }
+                    w += 1;
+                }
+            }
+        }
+        if let Some(upd) = self.pending_perm_update.try_consume() {
+            if upd.state != CohState::Invalid {
+                let la = pure::line_addr_of(upd.line_addr);
+                let index = pure::extract_index(la, NUM_SETS);
+                let tg = pure::extract_tag(la, idx_bits);
+                let mut w = 0;
+                while w < ASSOC {
+                    if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                        if shared_op_count < 8 {
+                            shared_ops[shared_op_count] = SharedOp {
+                                index,
+                                way: w,
+                                tag: tg,
+                                shared: upd.state == CohState::SharedClean
+                                    || upd.state == CohState::SharedDirty,
+                                dirty: upd.state == CohState::SharedDirty
+                                    || upd.state == CohState::UniqueDirty,
+                                apply_dirty: true,
+                            };
+                            shared_op_count = shared_op_count.wrapping_add(1);
+                        }
+                        break;
+                    }
+                    w += 1;
+                }
+            }
+        }
+        // DVM part intake (spec 5.3): join a live identity or
+        // allocate; a new identity with no free slot holds.
+        // No data tag lookup occurs for a DVM operation.
+        {
+            let mut parts = [None; 8];
+            let mut part_count = 0usize;
+            let mut hi = 0;
+            while hi < 4 {
+                if let Some(r) = dvm_hold[hi] {
+                    parts[part_count] = Some(r);
+                    part_count = part_count.wrapping_add(1);
+                    dvm_hold[hi] = None;
+                }
+                hi += 1;
+            }
+            for r in self.pending_ext_dvm.drain() {
+                if part_count < 8 {
+                    parts[part_count] = Some(r);
+                    part_count = part_count.wrapping_add(1);
+                }
+            }
+            let mut pi = 0;
+            while pi < part_count {
+                let req = parts[pi].expect("dvm part");
+                assert!(req.part <= 1, "PL2CacheCL: DVM part out of range");
+                assert!(req.op <= DVM_OP_SYNC, "PL2CacheCL: DVM op out of range");
+                let mut joined = false;
+                let mut di = 0;
+                while di < PL2_DVM_SLOTS {
+                    if dvms[di].valid && dvms[di].dvm_id == req.dvm_id {
+                        assert!(
+                            dvms[di].op == req.op && dvms[di].tid == req.tid,
+                            "PL2CacheCL: DVM parts disagree on op/tid"
+                        );
+                        if req.part == 0 {
+                            dvms[di].part0 = true;
+                        } else {
+                            dvms[di].part1 = true;
+                        }
+                        joined = true;
+                        break;
+                    }
+                    di += 1;
+                }
+                if !joined {
+                    let mut alloc = false;
+                    let mut di = 0;
+                    while di < PL2_DVM_SLOTS {
+                        if !dvms[di].valid {
+                            dvms[di] = DvmSlot {
+                                valid: true,
+                                dvm_id: req.dvm_id,
+                                op: req.op,
+                                tid: req.tid,
+                                addr: req.addr,
+                                part0: req.part == 0,
+                                part1: req.part == 1,
+                                sent: false,
+                                acked: false,
+                            };
+                            alloc = true;
+                            break;
+                        }
+                        di += 1;
+                    }
+                    if !alloc {
+                        let mut hi = 0;
+                        let mut held = false;
+                        while hi < 4 {
+                            if dvm_hold[hi].is_none() {
+                                dvm_hold[hi] = Some(req);
+                                held = true;
+                                break;
+                            }
+                            hi += 1;
+                        }
+                        assert!(held, "PL2CacheCL: DVM hold overflow");
+                    }
+                }
+                pi += 1;
+            }
+        }
+        if let Some(tid) = self.pending_dvm_tlbi_complete.try_consume() {
+            let mut di = 0;
+            while di < PL2_DVM_SLOTS {
+                if dvms[di].valid
+                    && dvms[di].op == DVM_OP_TLBI
+                    && dvms[di].sent
+                    && !dvms[di].acked
+                    && dvms[di].tid == tid
+                {
+                    dvms[di].acked = true;
+                    break;
+                }
+                di += 1;
+            }
+        }
+        if let Some(ack) = self.pending_dvm_ic_ack.try_consume() {
+            if ack.flush_ack {
+                let mut di = 0;
+                while di < PL2_DVM_SLOTS {
+                    if dvms[di].valid
+                        && (dvms[di].op == DVM_OP_IC_INV_PHYS || dvms[di].op == DVM_OP_IC_INV_VIRT)
+                        && dvms[di].sent
+                        && !dvms[di].acked
+                    {
+                        dvms[di].acked = true;
+                        break;
+                    }
+                    di += 1;
+                }
+            }
+        }
 
         // External snoop acceptance (spec 5.3): allocate before
         // intake so same-cycle demands for the key block behind
@@ -2554,9 +2995,8 @@ impl<
                                     }
                                     k += 1;
                                 }
-                                let at = free_k.expect(
-                                    "PL2: keep without reserved confirmed capacity",
-                                );
+                                let at =
+                                    free_k.expect("PL2: keep without reserved confirmed capacity");
                                 keeps[at] = KeepEntry {
                                     valid: true,
                                     lane: res.lane,
@@ -2614,10 +3054,8 @@ impl<
                                 // already revoked: no grant reads
                                 // the departing copy, and keep
                                 // rechecks behind the order point.
-                                revoked: self.snoop_blocked(
-                                    &snoops,
-                                    pure::line_addr_of(offer.phys_addr),
-                                ),
+                                revoked: self
+                                    .snoop_blocked(&snoops, pure::line_addr_of(offer.phys_addr)),
                             };
                             break;
                         }
@@ -2776,7 +3214,59 @@ impl<
                         tk += 1;
                     }
                 }
+                // Shared resident (spec 3.4/5.1): a local write
+                // needs Unique first. Hold the store (no merge,
+                // no token, no drop) behind a CleanUnique
+                // upgrade request; the grant clears the shared
+                // bit and the held store then merges. Effective
+                // state includes a grant/update staged this tick.
+                let mut shared_hit = false;
                 if let Some(hw) = hit_way {
+                    shared_hit = self.state_shared[index][hw];
+                    let mut soi = 0;
+                    while soi < shared_op_count {
+                        let op = shared_ops[soi];
+                        if op.index == index && op.way == hw && op.tag == tg {
+                            shared_hit = op.shared;
+                        }
+                        soi += 1;
+                    }
+                }
+                if shared_hit {
+                    let hw = hit_way.expect("shared hit way");
+                    let mut slot: Option<usize> = None;
+                    let mut ui = 0;
+                    while ui < 4 {
+                        if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
+                            slot = Some(ui);
+                            break;
+                        }
+                        if !perm_upgs[ui].valid && slot.is_none() {
+                            slot = Some(ui);
+                        }
+                        ui += 1;
+                    }
+                    if let Some(ui) = slot {
+                        if !perm_upgs[ui].valid {
+                            perm_upgs[ui] = PermUpgSlot {
+                                valid: true,
+                                line_addr: la,
+                                sent: false,
+                            };
+                        }
+                        if !perm_upgs[ui].sent && self.perm_upgrade_req.rdy() {
+                            self.perm_upgrade_req.call(PermUpgradeReq {
+                                line_addr: la,
+                                resident_state: if self.state_dirty[index][hw] {
+                                    CohState::SharedDirty
+                                } else {
+                                    CohState::SharedClean
+                                },
+                            });
+                            perm_upgs[ui].sent = true;
+                        }
+                    }
+                } else if let Some(hw) = hit_way {
                     if store_resp_needed && hit_tok.is_none() {
                         // Held for a later cycle; no merge, no drop.
                     } else {
@@ -3416,10 +3906,8 @@ impl<
                         }
                         ni += 1;
                     }
-                } else if !self.snoop_blocked(
-                    &snoops,
-                    pure::line_addr_of(req.phys_addr),
-                ) && !maint_pending_for_line
+                } else if !self.snoop_blocked(&snoops, pure::line_addr_of(req.phys_addr))
+                    && !maint_pending_for_line
                 {
                     let la = pure::line_addr_of(req.phys_addr);
                     if let Some(st) = work_store {
@@ -4349,8 +4837,26 @@ impl<
                     tag: m.tag,
                     data: merged,
                     dirty: install_dirty,
+                    // Store acquisition is Unique; a load refresh
+                    // of a resident line preserves its permission;
+                    // a new load fill installs UniqueClean until
+                    // the adapter reports a Shared returned state.
+                    shared: m.access_class != CLS_STORE
+                        && match existing {
+                            Some(ew) => self.state_shared[index][ew],
+                            None => false,
+                        },
                     wseq: m.wseq,
                 });
+                if m.access_class == CLS_STORE {
+                    let mut ui = 0;
+                    while ui < 4 {
+                        if perm_upgs[ui].valid && perm_upgs[ui].line_addr == m.line_addr {
+                            perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
+                        }
+                        ui += 1;
+                    }
+                }
                 self.patch_consumers(
                     m.line_addr,
                     &merged,
@@ -4519,6 +5025,66 @@ impl<
                         held_conflict = true;
                     }
                 }
+                // Shared resident (spec 3.6/5.1): the engine
+                // obtains Unique before the atomic point. Hold
+                // the CAS (no exclusion taken) behind the same
+                // CleanUnique upgrade seam as a local write; a
+                // snoop meanwhile proceeds and orders first.
+                if !held_conflict {
+                    let index = pure::extract_index(la, NUM_SETS);
+                    let tg = pure::extract_tag(la, idx_bits);
+                    let mut w = 0;
+                    while w < ASSOC {
+                        if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                            let mut shared = self.state_shared[index][w];
+                            let mut soi = 0;
+                            while soi < shared_op_count {
+                                let op = shared_ops[soi];
+                                if op.index == index && op.way == w && op.tag == tg {
+                                    shared = op.shared;
+                                }
+                                soi += 1;
+                            }
+                            if shared {
+                                held_conflict = true;
+                                let mut slot: Option<usize> = None;
+                                let mut ui = 0;
+                                while ui < 4 {
+                                    if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
+                                        slot = Some(ui);
+                                        break;
+                                    }
+                                    if !perm_upgs[ui].valid && slot.is_none() {
+                                        slot = Some(ui);
+                                    }
+                                    ui += 1;
+                                }
+                                if let Some(ui) = slot {
+                                    if !perm_upgs[ui].valid {
+                                        perm_upgs[ui] = PermUpgSlot {
+                                            valid: true,
+                                            line_addr: la,
+                                            sent: false,
+                                        };
+                                    }
+                                    if !perm_upgs[ui].sent && self.perm_upgrade_req.rdy() {
+                                        self.perm_upgrade_req.call(PermUpgradeReq {
+                                            line_addr: la,
+                                            resident_state: if self.state_dirty[index][w] {
+                                                CohState::SharedDirty
+                                            } else {
+                                                CohState::SharedClean
+                                            },
+                                        });
+                                        perm_upgs[ui].sent = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        w += 1;
+                    }
+                }
                 // Defer while a drain merge is staged: the CAS
                 // resident write needs the single merge slot, and
                 // reporting success without it would lose the
@@ -4653,13 +5219,12 @@ impl<
                             // inclusive-peer seam (ADR-0007).
                             let new_line = pure::merge_masked(&fresh, word_mask, &word_line);
                             if !self.snoop_blocked(&snoops, la) {
-                            if let Some(rw) = res_way {
-                                if pres_d_set_count < 4 {
-                                    pres_d_sets[pres_d_set_count] =
-                                        SetWay { index, way: rw };
-                                    pres_d_set_count = pres_d_set_count.wrapping_add(1);
+                                if let Some(rw) = res_way {
+                                    if pres_d_set_count < 4 {
+                                        pres_d_sets[pres_d_set_count] = SetWay { index, way: rw };
+                                        pres_d_set_count = pres_d_set_count.wrapping_add(1);
+                                    }
                                 }
-                            }
                             }
                             let mut ps: Option<usize> = None;
                             let mut pk = 0;
@@ -6026,7 +6591,6 @@ impl<
             ei += 1;
         }
 
-
         // =================================================================
         // PHASE 6: SNOOP / BACK-INVALIDATION ENGINE (spec 5.3/5.4)
         // =================================================================
@@ -6175,29 +6739,67 @@ impl<
                                 }
                             }
                         }
+                        // Resident state from valid/dirty/shared
+                        // (spec 5.1), including a same-tick install
+                        // or merge ordered before the snoop and a
+                        // grant/update staged this tick. A merge
+                        // implies UniqueDirty.
                         let (state, pres_i, pres_d) = match res_way {
-                            Some(wy) => (
-                                if self.state_dirty[index][wy]
-                                    || match arr_install {
-                                        Some(inst) => {
-                                            inst.index == index
-                                                && inst.way == wy
-                                                && inst.dirty
-                                        }
-                                        None => false,
+                            Some(wy) => {
+                                let inst_here = match arr_install {
+                                    Some(inst) => {
+                                        inst.index == index && inst.way == wy && inst.tag == tg
                                     }
-                                    || match arr_merge {
-                                        Some(mg) => mg.index == index && mg.way == wy,
-                                        None => false,
-                                    }
-                                {
-                                    CohState::UniqueDirty
+                                    None => false,
+                                };
+                                let merge_here = match arr_merge {
+                                    Some(mg) => mg.index == index && mg.way == wy,
+                                    None => false,
+                                };
+                                let mut dirty = if inst_here {
+                                    arr_install.expect("install").dirty
                                 } else {
-                                    CohState::UniqueClean
-                                },
-                                self.state_pres_i[index][wy],
-                                self.state_pres_d[index][wy],
-                            ),
+                                    self.state_dirty[index][wy]
+                                };
+                                let mut shared = if inst_here {
+                                    arr_install.expect("install").shared
+                                } else {
+                                    self.state_shared[index][wy]
+                                };
+                                if merge_here {
+                                    dirty = true;
+                                    shared = false;
+                                }
+                                let mut soi = 0;
+                                while soi < shared_op_count {
+                                    let op = shared_ops[soi];
+                                    if op.index == index && op.way == wy && op.tag == tg {
+                                        shared = op.shared;
+                                        if op.apply_dirty {
+                                            dirty = op.dirty;
+                                        }
+                                    }
+                                    soi += 1;
+                                }
+                                (
+                                    match (shared, dirty) {
+                                        (true, true) => CohState::SharedDirty,
+                                        (true, false) => CohState::SharedClean,
+                                        (false, true) => CohState::UniqueDirty,
+                                        (false, false) => CohState::UniqueClean,
+                                    },
+                                    if inst_here {
+                                        false
+                                    } else {
+                                        self.state_pres_i[index][wy]
+                                    },
+                                    if inst_here {
+                                        false
+                                    } else {
+                                        self.state_pres_d[index][wy]
+                                    },
+                                )
+                            }
                             None => (CohState::Invalid, false, false),
                         };
                         let (fin, resp, dirty_transfer, backinv_i, backinv_d, event) =
@@ -6214,6 +6816,8 @@ impl<
                         snoops[sidx].backinv_d = backinv_d;
                         snoops[sidx].ack_i = !backinv_i;
                         snoops[sidx].ack_d = !backinv_d;
+                        snoops[sidx].resident_state = state;
+                        snoops[sidx].final_state = fin;
                         snoops[sidx].final_invalid = fin == CohState::Invalid;
                         snoops[sidx].resp_data = resp == SnoopRespKind::DataToSrc
                             || resp == SnoopRespKind::DataForward;
@@ -6352,6 +6956,20 @@ impl<
                             snoops[sidx].line_data = fresh;
                             snoops[sidx].data_valid =
                                 snoops[sidx].resp_data && cover == u64::MAX;
+                            if snoops[sidx].final_invalid {
+                                // A pending upgrade for a departed
+                                // line must not suppress the next
+                                // request for a later copy.
+                                let mut ui = 0;
+                                while ui < 4 {
+                                    if perm_upgs[ui].valid
+                                        && perm_upgs[ui].line_addr == la
+                                    {
+                                        perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
+                                    }
+                                    ui += 1;
+                                }
+                            }
                             if let Some(wy) = res_way {
                                 if snoops[sidx].final_invalid {
                                     if valid_clear_count < 4 {
@@ -6372,6 +6990,33 @@ impl<
                                     dirty_clears[dirty_clear_count] =
                                         SetWay { index, way: wy };
                                     dirty_clear_count = dirty_clear_count.wrapping_add(1);
+                                }
+                                // Retain the final permission state
+                                // (spec 5.3): a downgrade to Shared
+                                // and a discharged dirty obligation
+                                // persist for the next snoop/write.
+                                // Query/stash-decline change nothing
+                                // and must not resurrect a state a
+                                // grant already replaced.
+                                if !snoops[sidx].final_invalid
+                                    && snoops[sidx].op != SnoopOp::Query
+                                    && snoops[sidx].op != SnoopOp::StashUnique
+                                    && snoops[sidx].op != SnoopOp::StashShared
+                                    && shared_op_count < 8
+                                {
+                                    shared_ops[shared_op_count] = SharedOp {
+                                        index,
+                                        way: wy,
+                                        tag: tg,
+                                        shared: snoops[sidx].final_state == CohState::SharedClean
+                                            || snoops[sidx].final_state
+                                                == CohState::SharedDirty,
+                                        dirty: snoops[sidx].final_state == CohState::SharedDirty
+                                            || snoops[sidx].final_state
+                                                == CohState::UniqueDirty,
+                                        apply_dirty: true,
+                                    };
+                                    shared_op_count = shared_op_count.wrapping_add(1);
                                 }
                             }
                         } else {
@@ -6411,12 +7056,84 @@ impl<
                         departed_d: snoops[sidx].departed_d,
                         final_invalid: snoops[sidx].final_invalid,
                         dirty_transfer: snoops[sidx].dirty_transfer,
+                        resident_state: snoops[sidx].resident_state,
+                        final_state: snoops[sidx].final_state,
                     });
                     snoops[sidx] = SNOOP_SLOT_EMPTY;
                     ext_resp_budget = ext_resp_budget.wrapping_sub(1);
                 }
             }
             sidx += 1;
+        }
+
+        // DVM dispatch (spec 5.3): the selected participant
+        // starts only after both parts arrive; completion
+        // waits for the participant. No tag lookup: resident
+        // lines are untouched by a DVM operation.
+        {
+            let mut di = 0;
+            while di < PL2_DVM_SLOTS {
+                if dvms[di].valid && dvms[di].part0 && dvms[di].part1 {
+                    if !dvms[di].sent {
+                        match dvms[di].op {
+                            DVM_OP_TLBI => {
+                                if self.dvm_tlbi_req.rdy() {
+                                    self.dvm_tlbi_req.call(dvms[di].tid);
+                                    dvms[di].sent = true;
+                                }
+                            }
+                            DVM_OP_IC_INV_PHYS | DVM_OP_IC_INV_VIRT => {
+                                if self.dvm_ic_flush_req.rdy() {
+                                    self.dvm_ic_flush_req.call(ICacheFlushReq {
+                                        valid: true,
+                                        fence: None,
+                                        flush_type: if dvms[di].op == DVM_OP_IC_INV_PHYS {
+                                            FLUSH_INVALIDATE_ALL
+                                        } else {
+                                            FLUSH_INVALIDATE_BY_VA
+                                        },
+                                        vaddr: dvms[di].addr,
+                                        vaddr_end: dvms[di].addr,
+                                        tid: dvms[di].tid,
+                                        cur_priv: 3,
+                                        satp: 0,
+                                        mxr: false,
+                                        sum: false,
+                                        v: false,
+                                        force_virt: false,
+                                        vsatp: 0,
+                                        hgatp: 0,
+                                        hade_m: false,
+                                        hade_h: false,
+                                    });
+                                    dvms[di].sent = true;
+                                }
+                            }
+                            DVM_OP_BP_INV => {
+                                if self.dvm_bp_flush_req.rdy() {
+                                    self.dvm_bp_flush_req.call(BTBFlushReq { valid: true });
+                                    dvms[di].sent = true;
+                                    // No ack port: acceptance is
+                                    // the participant completion.
+                                    dvms[di].acked = true;
+                                }
+                            }
+                            _ => {
+                                dvms[di].sent = true;
+                                dvms[di].acked = true;
+                            }
+                        }
+                    }
+                    if dvms[di].acked && self.ext_dvm_resp.rdy() {
+                        self.ext_dvm_resp.call(ExtDvmResp {
+                            dvm_id: dvms[di].dvm_id,
+                            op: dvms[di].op,
+                        });
+                        dvms[di] = DVM_SLOT_EMPTY;
+                    }
+                }
+                di += 1;
+            }
         }
 
         self.next_step.set(PL2StepDelta {
@@ -6436,6 +7153,11 @@ impl<
             pres_d_clears,
             pres_i_clear_count,
             pres_i_clears,
+            shared_op_count,
+            shared_ops,
+            next_dvm: dvms,
+            next_dvm_hold: dvm_hold,
+            next_perm_upg: perm_upgs,
             next_snoop: snoops,
             next_snoop_id_alloc,
             next_snoop_seq,
@@ -6481,6 +7203,7 @@ impl<
                 self.state_tag[inst.index][inst.way] = inst.tag;
                 self.state_data[inst.index][inst.way] = inst.data;
                 self.state_dirty[inst.index][inst.way] = inst.dirty;
+                self.state_shared[inst.index][inst.way] = inst.shared;
                 self.state_line_wseq[inst.index][inst.way] = if inst.dirty { inst.wseq } else { 0 };
                 // Presence belongs to the resident key: a new key
                 // starts with no L1 copies; the push set below
@@ -6494,7 +7217,23 @@ impl<
                 self.state_data[mg.index][mg.way] =
                     pure::merge_masked(&self.state_data[mg.index][mg.way], mg.mask, &mg.data);
                 self.state_dirty[mg.index][mg.way] = true;
+                self.state_shared[mg.index][mg.way] = false;
                 self.state_line_wseq[mg.index][mg.way] = mg.wseq;
+            }
+            let mut soi = 0;
+            while soi < d.shared_op_count {
+                let op = d.shared_ops[soi];
+                if self.state_valid[op.index][op.way] && self.state_tag[op.index][op.way] == op.tag
+                {
+                    self.state_shared[op.index][op.way] = op.shared;
+                    if op.apply_dirty {
+                        self.state_dirty[op.index][op.way] = op.dirty;
+                        if !op.dirty {
+                            self.state_line_wseq[op.index][op.way] = 0;
+                        }
+                    }
+                }
+                soi += 1;
             }
             let mut ti = 0;
             while ti < d.touch_count {
@@ -6514,6 +7253,7 @@ impl<
             while vi < d.valid_clear_count {
                 let sw = d.valid_clears[vi];
                 self.state_valid[sw.index][sw.way] = false;
+                self.state_shared[sw.index][sw.way] = false;
                 self.state_line_wseq[sw.index][sw.way] = 0;
                 self.state_pf_tag_valid[sw.index][sw.way] = false;
                 self.state_pres_i[sw.index][sw.way] = false;
@@ -6584,6 +7324,9 @@ impl<
             if d.set_drain_err {
                 probe!(self.state_drain_err_sticky = true);
             }
+            self.state_dvm = d.next_dvm;
+            self.state_dvm_hold = d.next_dvm_hold;
+            self.state_perm_upg = d.next_perm_upg;
             self.state_snoop = d.next_snoop;
             self.state_snoop_id_alloc = d.next_snoop_id_alloc;
             self.state_snoop_seq = d.next_snoop_seq;
@@ -6641,12 +7384,41 @@ pub struct PL2ServiceSinkCL {
     next_i_ack_pop: Pending<bool>,
     #[pending]
     next_rel_ack_pop: Pending<bool>,
+    // Standalone permission/DVM auto-completion: a Unique
+    // grant and participant completions the cycle after the
+    // request, so a standalone PL2 never wedges a held write
+    // or DVM. Compositions with a real adapter/participants
+    // rebind these outputs (last bind wins).
+    #[pending]
+    pending_perm_grant: Pending<PermUpgradeGrant>,
+    #[pending]
+    pending_dvm_tlbi_done: Pending<usize>,
+    #[pending]
+    pending_dvm_ic_ack: Pending<ICacheFlushAck>,
+    #[state(default = None)]
+    state_perm_grant_hold: Option<PermUpgradeGrant>,
+    #[state(default = None)]
+    state_dvm_tlbi_hold: Option<usize>,
+    #[state(default = None)]
+    state_dvm_ic_hold: Option<ICacheFlushAck>,
+    #[pending]
+    next_perm_grant_pop: Pending<bool>,
+    #[pending]
+    next_dvm_tlbi_pop: Pending<bool>,
+    #[pending]
+    next_dvm_ic_pop: Pending<bool>,
     #[caller]
     pub snoop_inv_ack_out: Caller<SnoopInvAck, ()>,
     #[caller]
     pub ic_inv_ack_out: Caller<IcInvAck, ()>,
     #[caller]
     pub release_ack_out: Caller<ReleaseAck, ()>,
+    #[caller]
+    pub perm_upgrade_grant_out: Caller<PermUpgradeGrant, ()>,
+    #[caller]
+    pub dvm_tlbi_complete_out: Caller<usize, ()>,
+    #[caller]
+    pub dvm_ic_flush_ack_out: Caller<ICacheFlushAck, ()>,
 }
 
 impl PL2ServiceSinkCL {
@@ -6721,6 +7493,46 @@ impl PL2ServiceSinkCL {
     pub fn ext_snoop_resp_in(&mut self, _m: ExtSnoopResp) {
         self.q.push(12);
     }
+    #[callee(rdy = !self.pending_perm_grant.valid() && self.state_perm_grant_hold.is_none())]
+    pub fn perm_upgrade_req_in(&mut self, m: PermUpgradeReq) {
+        self.q.push(14);
+        self.pending_perm_grant.set(PermUpgradeGrant {
+            line_addr: m.line_addr,
+            granted_state: if m.resident_state == CohState::SharedDirty
+                || m.resident_state == CohState::UniqueDirty
+            {
+                CohState::UniqueDirty
+            } else {
+                CohState::UniqueClean
+            },
+        });
+    }
+    #[callee(rdy = !self.pending_dvm_tlbi_done.valid() && self.state_dvm_tlbi_hold.is_none())]
+    pub fn dvm_tlbi_req_in(&mut self, tid: usize) {
+        self.q.push(15);
+        self.pending_dvm_tlbi_done.set(tid);
+    }
+    #[callee(rdy = !self.pending_dvm_ic_ack.valid() && self.state_dvm_ic_hold.is_none())]
+    pub fn dvm_ic_flush_req_in(&mut self, _m: ICacheFlushReq) {
+        self.q.push(16);
+        self.pending_dvm_ic_ack
+            .set(ICacheFlushAck { flush_ack: true });
+    }
+    #[callee]
+    pub fn dvm_bp_flush_req_in(&mut self, _m: BTBFlushReq) {
+        self.q.push(17);
+    }
+    #[callee]
+    pub fn ext_dvm_resp_in(&mut self, _m: ExtDvmResp) {
+        self.q.push(18);
+    }
+    /// Self-sink forms for the residual binding.
+    #[callee]
+    pub fn perm_upgrade_grant_sink_in(&mut self, _m: PermUpgradeGrant) {}
+    #[callee]
+    pub fn dvm_tlbi_complete_sink_in(&mut self, _m: usize) {}
+    #[callee]
+    pub fn dvm_ic_flush_ack_sink_in(&mut self, _m: ICacheFlushAck) {}
     /// Self-sink for the ack callers when the composition routes
     /// the real acknowledgments (residual binding).
     #[callee]
@@ -6747,6 +7559,24 @@ impl PL2ServiceSinkCL {
             if self.release_ack_out.rdy() {
                 self.release_ack_out.call(ack);
                 self.next_rel_ack_pop.set(true);
+            }
+        }
+        if let Some(g) = self.state_perm_grant_hold {
+            if self.perm_upgrade_grant_out.rdy() {
+                self.perm_upgrade_grant_out.call(g);
+                self.next_perm_grant_pop.set(true);
+            }
+        }
+        if let Some(tid) = self.state_dvm_tlbi_hold {
+            if self.dvm_tlbi_complete_out.rdy() {
+                self.dvm_tlbi_complete_out.call(tid);
+                self.next_dvm_tlbi_pop.set(true);
+            }
+        }
+        if let Some(ack) = self.state_dvm_ic_hold {
+            if self.dvm_ic_flush_ack_out.rdy() {
+                self.dvm_ic_flush_ack_out.call(ack);
+                self.next_dvm_ic_pop.set(true);
             }
         }
     }
@@ -6789,6 +7619,36 @@ impl PL2ServiceSinkCL {
                 self.state_rel_ack_hold = Some(ack);
             }
         }
+        if let Some(pop) = self.next_perm_grant_pop.try_consume() {
+            if pop {
+                self.state_perm_grant_hold = None;
+            }
+        }
+        if let Some(pop) = self.next_dvm_tlbi_pop.try_consume() {
+            if pop {
+                self.state_dvm_tlbi_hold = None;
+            }
+        }
+        if let Some(pop) = self.next_dvm_ic_pop.try_consume() {
+            if pop {
+                self.state_dvm_ic_hold = None;
+            }
+        }
+        if self.state_perm_grant_hold.is_none() {
+            if let Some(g) = self.pending_perm_grant.try_consume() {
+                self.state_perm_grant_hold = Some(g);
+            }
+        }
+        if self.state_dvm_tlbi_hold.is_none() {
+            if let Some(tid) = self.pending_dvm_tlbi_done.try_consume() {
+                self.state_dvm_tlbi_hold = Some(tid);
+            }
+        }
+        if self.state_dvm_ic_hold.is_none() {
+            if let Some(ack) = self.pending_dvm_ic_ack.try_consume() {
+                self.state_dvm_ic_hold = Some(ack);
+            }
+        }
     }
 }
 
@@ -6813,6 +7673,198 @@ impl PL2AckSinkCL {
     pub fn ic_inv_ack_in(&mut self, _m: IcInvAck) {}
     #[callee]
     pub fn release_ack_in(&mut self, _m: ReleaseAck) {}
+    #[callee]
+    pub fn perm_upgrade_grant_in(&mut self, _m: PermUpgradeGrant) {}
+    #[callee]
+    pub fn dvm_tlbi_complete_in(&mut self, _m: usize) {}
+    #[callee]
+    pub fn dvm_ic_flush_ack_in(&mut self, _m: ICacheFlushAck) {}
+}
+
+/// Bind the permission-upgrade and DVM outputs to the service
+/// sink (auto-grant / auto-participant) and route its grant
+/// and DVM completions back into PL2. A composition with a
+/// real CHI adapter or participants rebinds the individual
+/// outputs after this helper (last bind wins); see
+/// `bind_pl2_dvm_tlbi`.
+pub fn bind_pl2_perm_dvm_sink<
+    const NUM_SETS: usize,
+    const ASSOC: usize,
+    const NUM_MSHRS: usize,
+    const MAX_W: usize,
+    const NUM_WB: usize,
+    const NUM_NC: usize,
+    const PUSH_DEPTH: usize,
+    const N_RD: usize,
+    const L2_LAT: usize,
+    const RESP_SLOTS: usize,
+>(
+    dut: &ratchet::CompHandle<
+        PL2CacheCL<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >,
+    >,
+    sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
+) {
+    let mut d = dut.borrow_mut();
+    ratchet::bind(
+        &mut d.perm_upgrade_req,
+        sink,
+        PL2ServiceSinkCL::perm_upgrade_req_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.dvm_tlbi_req,
+        sink,
+        PL2ServiceSinkCL::dvm_tlbi_req_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.dvm_ic_flush_req,
+        sink,
+        PL2ServiceSinkCL::dvm_ic_flush_req_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.dvm_bp_flush_req,
+        sink,
+        PL2ServiceSinkCL::dvm_bp_flush_req_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.ext_dvm_resp,
+        sink,
+        PL2ServiceSinkCL::ext_dvm_resp_in_ref(),
+    );
+    drop(d);
+    let mut sk = sink.borrow_mut();
+    ratchet::bind(
+        &mut sk.perm_upgrade_grant_out,
+        dut,
+        PL2CacheCL::<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >::perm_upgrade_grant_ref(),
+    );
+    ratchet::bind(
+        &mut sk.dvm_tlbi_complete_out,
+        dut,
+        PL2CacheCL::<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >::dvm_tlbi_complete_ref(),
+    );
+    ratchet::bind(
+        &mut sk.dvm_ic_flush_ack_out,
+        dut,
+        PL2CacheCL::<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >::dvm_ic_flush_ack_ref(),
+    );
+}
+
+/// Route DVM TLB invalidation to the real TLBI barrier
+/// controller (MMU spec 3.6) and its completion back into
+/// PL2. Block-harness form: the composed CPU instead routes
+/// through `DvmParticipantCL`, which also merges the local
+/// barrier source and separates completions by origin. Call
+/// after the sink helpers; last bind wins. The
+/// sink auto-completion caller moves to the ack sink so the
+/// PL2 completion callee keeps exactly one calling action.
+/// The completion port is shared with local barriers: PL2
+/// ignores completions with no live DVM for the tid, so a
+/// composition that also needs the completion elsewhere
+/// must fan it out before this bind. Likewise, rebinding
+/// `dvm_ic_flush_req` or `perm_upgrade_req` to a real
+/// participant/adapter must move the matching sink
+/// completion caller to `PL2AckSinkCL`.
+pub fn bind_pl2_dvm_tlbi<
+    const NUM_SETS: usize,
+    const ASSOC: usize,
+    const NUM_MSHRS: usize,
+    const MAX_W: usize,
+    const NUM_WB: usize,
+    const NUM_NC: usize,
+    const PUSH_DEPTH: usize,
+    const N_RD: usize,
+    const L2_LAT: usize,
+    const RESP_SLOTS: usize,
+    const NT: usize,
+>(
+    dut: &ratchet::CompHandle<
+        PL2CacheCL<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >,
+    >,
+    tlbi: &ratchet::CompHandle<crate::cl::tlbi_controller::TlbiControllerCL<NT>>,
+    sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
+    ack_sink: &ratchet::CompHandle<PL2AckSinkCL>,
+) {
+    ratchet::bind(
+        &mut sink.borrow_mut().dvm_tlbi_complete_out,
+        ack_sink,
+        PL2AckSinkCL::dvm_tlbi_complete_in_ref(),
+    );
+    ratchet::bind(
+        &mut dut.borrow_mut().dvm_tlbi_req,
+        tlbi,
+        crate::cl::tlbi_controller::TlbiControllerCL::<NT>::tlbi_req_ref(),
+    );
+    ratchet::bind(
+        &mut tlbi.borrow_mut().tlbi_complete,
+        dut,
+        PL2CacheCL::<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >::dvm_tlbi_complete_ref(),
+    );
 }
 
 /// Bind every PL2 service output to a boundary sink (see
@@ -6926,6 +7978,7 @@ pub fn bind_pl2_service_sink<
         PL2ServiceSinkCL::return_hint_in_ref(),
     );
     drop(d);
+    bind_pl2_perm_dvm_sink(dut, sink);
     let mut sk = sink.borrow_mut();
     ratchet::bind(
         &mut sk.snoop_inv_ack_out,
@@ -7027,6 +8080,14 @@ pub fn bind_pl2_service_sink_residual<
         PL2ServiceSinkCL::return_hint_in_ref(),
     );
     drop(d);
+    // Permission upgrade and DVM participants start
+    // auto-granted/auto-completed by the sink; the composed
+    // CPU rebinds the DVM participants to the real
+    // TLBI/ICache/BTB through its origin-tracking adapter
+    // (last bind wins, sink completion callers move to the
+    // ack sink). The permission grant stays on the sink
+    // until the TXREQ CleanUnique slice.
+    bind_pl2_perm_dvm_sink(dut, sink);
     // The composition routes real snoop acknowledgments; the
     // sink ack callers self-sink so every caller is bound.
     let mut sk = sink.borrow_mut();

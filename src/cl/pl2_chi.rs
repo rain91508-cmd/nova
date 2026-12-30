@@ -32,9 +32,10 @@
 //! L1D/ICache back-invalidation and release-event path; the
 //! directory below remains the standalone reference model.
 //!
-//! Residue (named, not silently dropped): CHI flit encoding and
-//! link activation/credits on the wire; forward-target data
-//! path; DVM wiring into the integrated hierarchy; sector-RAM
+//! Residue (named, not silently dropped): TXREQ issue and
+//! RXRSP/RXDAT transaction intake on the wire (slice A wires
+//! RXSNP/TXRSP/TXDAT plus link credits in pl2_flit);
+//! DVM flit routing; sector-RAM
 //! datapath, waiter merging, reserved-way generations and
 //! copyback/refill data buffers (2.3, 3.3-3.4 data side); exact
 //! CHI-E.b snoopee response encodings (decisions here are

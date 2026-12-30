@@ -15,9 +15,11 @@
 use nova::cl::bac_v2::BACV2;
 use nova::cl::icache_v2::ICacheV2CL;
 use nova::cl::mmu::MMUCL;
-use nova::cl::o3_cpu::O3Cpu;
+use nova::cl::o3_cpu::{DvmParticipantCL, O3Cpu};
 use nova::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT};
-use nova::cl::pl2_cache::PL2CacheCL;
+use nova::cl::pl2_cache::{
+    ExtDvmReq, PL2CacheCL, DVM_OP_BP_INV, DVM_OP_IC_INV_PHYS, DVM_OP_SYNC, DVM_OP_TLBI,
+};
 use nova::cl::types::{
     CacheLineBytes, PL2MemReq, PL2MemResp, CACHE_LINE_ZERO, PL2_MEM_REQ_EMPTY, PL2_MEM_RESP_EMPTY,
     REG_CLASS_INT,
@@ -226,11 +228,13 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
             let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
             bind(&mut set_pc_in, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
             sim.declare_external(&set_pc_in);
+            // Local barriers enter through the DVM participant
+            // adapter so local/DVM completions stay separated.
             let mut tlbi_req: Caller<usize, ()> = Caller::unbound();
             bind(
                 &mut tlbi_req,
-                &cpu.tlbi,
-                nova::cl::tlbi_controller::TlbiControllerCL::<1>::tlbi_req_ref(),
+                &cpu.dvm_participant,
+                DvmParticipantCL::<1>::local_tlbi_req_in_ref(),
             );
             sim.declare_external(&tlbi_req);
             sim.elaborate().expect("elaborate O3Cpu for TLBI test");
@@ -280,4 +284,155 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
         })
         .expect("spawn o3_cpu tlbi test thread");
     handle.join().expect("o3_cpu tlbi test thread panicked");
+}
+
+/// Composed DVM participants (PL2 spec 5.3): PL2 DVM dispatch
+/// reaches the real TLBI barrier, ICache flush and BTB flush
+/// through the origin-tracking adapter, and completions route
+/// only to their originator (a DVM TLBI never lands in the
+/// local completion sink, a local barrier never completes a
+/// DVM operation).
+#[test]
+fn test_o3_cpu_composed_dvm_participants() {
+    let handle = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
+            let mut sim = Sim::new();
+            sim.set_sched_seed(11);
+            let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
+            let mut ram_init = SimpleRamCL::construct();
+            let prog: [u32; 4] = [0x00a0_0093, 0x0200_8113, 0x2000_0193, 0x0021_b023];
+            for (idx, &w) in prog.iter().enumerate() {
+                ram_init.write_word(0x1000 + (idx as u64) * 4, w);
+            }
+            for idx in prog.len()..64 {
+                ram_init.write_word(0x1000 + (idx as u64) * 4, 0x0000_0013);
+            }
+            let ram = sim.add_named("ram", ram_init);
+            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, SimpleRamCL::pl2_mem_req_ref());
+            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
+            let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
+            bind(&mut set_pc_in, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+            sim.declare_external(&set_pc_in);
+            let mut tlbi_req: Caller<usize, ()> = Caller::unbound();
+            bind(
+                &mut tlbi_req,
+                &cpu.dvm_participant,
+                DvmParticipantCL::<1>::local_tlbi_req_in_ref(),
+            );
+            sim.declare_external(&tlbi_req);
+            let mut dvm_req: Caller<ExtDvmReq, ()> = Caller::unbound();
+            bind(&mut dvm_req, &cpu.pl2, Pl2T::ext_dvm_req_ref());
+            sim.declare_external(&dvm_req);
+            sim.elaborate().expect("elaborate O3Cpu for DVM test");
+
+            sim.tick_with(|| set_pc_in.call((0, 0x1000)));
+            for _ in 0..60 {
+                sim.tick();
+            }
+            assert!(cpu.core.control.commit.borrow().state_committed_inst_count[0] >= 4);
+
+            let dvm_part = |sim: &mut Sim, id: u16, op: u8, part: u8| {
+                let c = dvm_req.clone();
+                sim.tick_with(|| {
+                    c.call(ExtDvmReq { dvm_id: id, op, part, tid: 0, addr: 0x1000 })
+                });
+            };
+            let wait_resp = |sim: &mut Sim, n: u64| {
+                for _ in 0..600 {
+                    if cpu.dvm_participant.borrow().state_dvm_resp_count >= n {
+                        return;
+                    }
+                    sim.tick();
+                }
+                panic!("DVM response {n} never arrived");
+            };
+
+            // DVM TLBI: real barrier, completion to PL2 only.
+            dvm_part(&mut sim, 10, DVM_OP_TLBI, 0);
+            for _ in 0..10 {
+                sim.tick();
+            }
+            assert_eq!(cpu.dvm_participant.borrow().state_dvm_resp_count, 0);
+            dvm_part(&mut sim, 10, DVM_OP_TLBI, 1);
+            wait_resp(&mut sim, 1);
+            {
+                let dp = cpu.dvm_participant.borrow();
+                assert_eq!(dp.state_last_dvm_id, 10);
+                assert_eq!(dp.state_last_dvm_op, DVM_OP_TLBI);
+                assert_eq!(dp.state_tlbi_dvm_done, 1);
+                assert_eq!(dp.state_tlbi_local_done, 0);
+            }
+            assert_eq!(cpu.tlbi_complete_sink.borrow().count, 0);
+
+            // Local TLBI: completion to the sink only.
+            let tr = tlbi_req.clone();
+            sim.tick_with(|| tr.call(0));
+            for _ in 0..600 {
+                if cpu.tlbi_complete_sink.borrow().count >= 1 {
+                    break;
+                }
+                sim.tick();
+            }
+            assert_eq!(cpu.tlbi_complete_sink.borrow().count, 1);
+            assert_eq!(cpu.dvm_participant.borrow().state_dvm_resp_count, 1);
+
+            // DVM physical ICache invalidate: real flush (epoch
+            // advances), ack routed to PL2, not the bridge.
+            let epoch0 = cpu.icache.borrow().state_flush_epoch;
+            dvm_part(&mut sim, 11, DVM_OP_IC_INV_PHYS, 0);
+            dvm_part(&mut sim, 11, DVM_OP_IC_INV_PHYS, 1);
+            wait_resp(&mut sim, 2);
+            assert!(cpu.icache.borrow().state_flush_epoch > epoch0);
+            {
+                let dp = cpu.dvm_participant.borrow();
+                assert_eq!(dp.state_ic_dvm_done, 1);
+                assert_eq!(dp.state_ic_local_done, 0);
+            }
+
+            // DVM branch-predictor invalidate: BTB flush merged
+            // into the BPU; acceptance completes it.
+            dvm_part(&mut sim, 12, DVM_OP_BP_INV, 0);
+            dvm_part(&mut sim, 12, DVM_OP_BP_INV, 1);
+            wait_resp(&mut sim, 3);
+            // PL2 completes BP on dispatch acceptance; the
+            // adapter forward to the BPU lands cycles later.
+            for _ in 0..100 {
+                if cpu.dvm_participant.borrow().state_bp_dvm_fwd >= 1 {
+                    break;
+                }
+                sim.tick();
+            }
+            assert!(cpu.dvm_participant.borrow().state_bp_dvm_fwd >= 1);
+
+            // DVM Sync: both parts, no participant traffic.
+            dvm_part(&mut sim, 13, DVM_OP_SYNC, 0);
+            for _ in 0..10 {
+                sim.tick();
+            }
+            assert_eq!(cpu.dvm_participant.borrow().state_dvm_resp_count, 3);
+            dvm_part(&mut sim, 13, DVM_OP_SYNC, 1);
+            wait_resp(&mut sim, 4);
+
+            // Overlapping local + DVM TLBI on one thread: both
+            // barriers complete, each to its own originator.
+            let tr = tlbi_req.clone();
+            sim.tick_with(|| tr.call(0));
+            dvm_part(&mut sim, 14, DVM_OP_TLBI, 0);
+            dvm_part(&mut sim, 14, DVM_OP_TLBI, 1);
+            wait_resp(&mut sim, 5);
+            for _ in 0..600 {
+                if cpu.tlbi_complete_sink.borrow().count >= 2 {
+                    break;
+                }
+                sim.tick();
+            }
+            assert_eq!(cpu.tlbi_complete_sink.borrow().count, 2);
+            let dp = cpu.dvm_participant.borrow();
+            assert_eq!(dp.state_overflow, 0);
+            assert_eq!(dp.state_bad_tid, 0);
+        })
+        .expect("spawn o3_cpu dvm test thread");
+    handle.join().expect("o3_cpu dvm test thread panicked");
 }

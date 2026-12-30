@@ -82,8 +82,8 @@ use crate::cl::lsq_v2::vsq::{
 };
 use crate::cl::types::{
     DirectDtlbReq, DirectDtlbResp, FaultInfo, PairedLoadContinuation, PairedLoadPrologue,
-    PairedLoadResp, PairedLoadStatus, DIRECT_DTLB_FAST_MISS, DIRECT_DTLB_FAULT, DIRECT_DTLB_HIT,
-    FAULT_NONE, MEM_TYPE_CACHEABLE,
+    PairedLoadResp, PairedLoadStatus, Pl2ReturnHint, DIRECT_DTLB_FAST_MISS, DIRECT_DTLB_FAULT,
+    DIRECT_DTLB_HIT, FAULT_NONE, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{
     bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch,
@@ -499,6 +499,13 @@ pub struct PairedTxn {
     pub wake_cancelled: bool,
     pub status_hit: bool,
     pub status_data_on_time: bool,
+    /// PL2 return hint (PL2 spec 4.2): armed on a verified-hit
+    /// hint with sufficient lead, fired as a second early pop
+    /// at `pl2_hint_edge - PL2_HINT_LEAD`. A hint never
+    /// completes the load or releases its identity.
+    pub pl2_hint_armed: bool,
+    pub pl2_hint_fired: bool,
+    pub pl2_hint_edge: u64,
 }
 
 pub const PAIRED_TXN_EMPTY: PairedTxn = PairedTxn {
@@ -528,12 +535,22 @@ pub const PAIRED_TXN_EMPTY: PairedTxn = PairedTxn {
     wake_cancelled: false,
     status_hit: false,
     status_data_on_time: false,
+    pl2_hint_armed: false,
+    pl2_hint_fired: false,
+    pl2_hint_edge: 0,
 };
 
 /// Wakeup signal kinds on `ext_wakeup` (LoadUnit section 3.8).
 pub const WAKE_EARLY: u8 = 0;
 pub const WAKE_NACK: u8 = 1;
 pub const WAKE_REAL: u8 = 2;
+
+/// PL2 return-hint lead (PL2 spec 4.2): the hint early pop
+/// fires this many edges before the hinted LSQ result edge,
+/// the same lead the blind pop uses against the L1 result
+/// (`L1_HIT_LAT - ISS_LAT` at the Parent boundary; the bridge
+/// queue supplies the remaining issue latency).
+pub const PL2_HINT_LEAD: u64 = 2;
 
 /// One wakeup-correction signal for a paired scalar load.
 /// `WAKE_EARLY` is the blind pop; `WAKE_NACK` retracts it when
@@ -637,6 +654,14 @@ pub struct PairedAccounting {
     pub wake_early: usize,
     pub wake_nack: usize,
     pub wake_cancelled: usize,
+    /// PL2 return-hint consumption (PL2 spec 4.2): hints
+    /// processed, early pops fired from a hint, hints
+    /// suppressed (late, duplicate, earlier wakeup live, or
+    /// no live paired key), and slips NACKed after a hint pop.
+    pub hint_seen: usize,
+    pub hint_fired: usize,
+    pub hint_suppressed: usize,
+    pub hint_slip: usize,
     /// Fast direct results cancelled by a squash through the
     /// C1 edge (same-edge squash wins over a translation hit).
     pub squash_cancelled: usize,
@@ -674,6 +699,10 @@ pub const PAIRED_ACCOUNTING_EMPTY: PairedAccounting = PairedAccounting {
     wake_early: 0,
     wake_nack: 0,
     wake_cancelled: 0,
+    hint_seen: 0,
+    hint_fired: 0,
+    hint_suppressed: 0,
+    hint_slip: 0,
     squash_cancelled: 0,
     fwd_queries: 0,
     fwd_resps: 0,
@@ -920,6 +949,20 @@ pub struct LsqV2ParentCL<
     paired_resp_q: [PairedLoadResp; 8],
     #[state(default = 0)]
     paired_resp_q_len: usize,
+    /// Common cycle counter (PL2 spec 7.2): starts at zero
+    /// with the PL2 counter and increments every commit, so a
+    /// hint `expected_edge` compares directly against it. The
+    /// comparison window stays below half the modulus.
+    #[state(default = 0)]
+    pub state_cycle: u64,
+    /// PL2 return hints are registered like status/echo: PL2
+    /// emits from its once, the router consumes next cycle.
+    #[pending]
+    pending_pl2_hint: PendingBatch<Pl2ReturnHint, 8>,
+    #[state(default = [Pl2ReturnHint { lane: 0, tid: 0, idx: 0, is_frag1: false, cflow_hint: 0, expected_edge: 0 }; 8])]
+    pl2_hint_q: [Pl2ReturnHint; 8],
+    #[state(default = 0)]
+    pl2_hint_q_len: usize,
     #[pending(vis = bypass)]
     pending_direct_resp: PendingBatch<DirectDtlbResp, 8>,
 
@@ -1599,6 +1642,14 @@ impl<
         self.pending_paired_resp.push(resp);
     }
 
+    /// PL2 return hint (PL2 spec 1.1/4.2): optional pulse,
+    /// always ready and never back-pressured; a dropped or
+    /// suppressed hint has no architectural effect.
+    #[callee(rdy = true)]
+    pub fn pl2_return_hint(&mut self, hint: Pl2ReturnHint) {
+        self.pending_pl2_hint.push(hint);
+    }
+
     /// Direct DTLB result: fast outcome at C1, or the late walk
     /// result after a fast miss.
     #[callee]
@@ -2025,7 +2076,10 @@ impl<
             // Wakeup correction: a status that does not promise
             // on-time data cancels the blind early pop if it has
             // not fired, and NACKs it if it has (LoadUnit 3.8).
-            if !st.data_on_time && !acct.txns[idx].wake_cancelled {
+            if !st.data_on_time
+                && !acct.txns[idx].wake_cancelled
+                && !acct.txns[idx].pl2_hint_fired
+            {
                 if acct.txns[idx].early_fired && !acct.txns[idx].nack_fired {
                     acct.txns[idx].nack_fired = true;
                     acct.wake_nack += 1;
@@ -2186,6 +2240,93 @@ impl<
             t += 1;
         }
 
+        // PL2 return-hint consumption (PL2 spec 4.2). A hint
+        // arms a second early pop for a paired load whose L1
+        // status was not on time: it fires at
+        // `expected_edge - PL2_HINT_LEAD` on the common cycle
+        // counter. The LSQ suppresses the pop when the hint
+        // arrives late (lead already spent, or the edge is in
+        // the past half-window), when an earlier wakeup is
+        // still live (fired and not NACKed), on a duplicate,
+        // or when no live paired key matches; a hint never
+        // completes the load or releases its identity.
+        let now = self.state_cycle;
+        let mut hi = 0usize;
+        while hi < self.pl2_hint_q_len {
+            let hint = self.pl2_hint_q[hi];
+            hi += 1;
+            acct.hint_seen += 1;
+            let idx = self.acct_find_txn(&acct, hint.tid, hint.cflow_hint);
+            let lead = hint.expected_edge.wrapping_sub(now);
+            if idx >= 16
+                || acct.txns[idx].lane != hint.lane
+                || acct.txns[idx].lq_idx as usize != hint.idx
+                || acct.txns[idx].fate_done
+                || acct.txns[idx].echo_landed
+                || acct.txns[idx].pl2_hint_armed
+                || acct.txns[idx].pl2_hint_fired
+                || (acct.txns[idx].early_fired && !acct.txns[idx].nack_fired)
+                || lead < PL2_HINT_LEAD
+                || lead >= (1u64 << 63)
+            {
+                acct.hint_suppressed += 1;
+                continue;
+            }
+            acct.txns[idx].pl2_hint_armed = true;
+            acct.txns[idx].pl2_hint_edge = hint.expected_edge;
+        }
+        // Armed hint pops and slips. The pop re-arms the NACK
+        // path (`nack_fired` clears) so a slip after the pop
+        // retracts it exactly once; the echo path (bridge
+        // queue, L1D overlay, registered Parent intake) gets
+        // grace edges past `expected_edge` before a slip is
+        // declared, so an on-time return never false-slips. Replay/drop fates settle through the s3
+        // path below and close the key, so they never reach
+        // the slip check with a live key.
+        let mut hwi = 0usize;
+        while hwi < 16 {
+            let txn = acct.txns[hwi];
+            if txn.valid && txn.pl2_hint_armed && !txn.fate_done && !txn.echo_landed {
+                let lead = txn.pl2_hint_edge.wrapping_sub(now);
+                if lead == PL2_HINT_LEAD {
+                    acct.txns[hwi].pl2_hint_armed = false;
+                    acct.txns[hwi].pl2_hint_fired = true;
+                    acct.txns[hwi].early_fired = true;
+                    acct.txns[hwi].nack_fired = false;
+                    acct.wake_early += 1;
+                    acct.hint_fired += 1;
+                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                        valid: true,
+                        kind: WAKE_EARLY,
+                        tid: txn.tid,
+                        rob_idx: txn.rob_idx,
+                        cluster_id: txn.cluster_id,
+                        iq_local_id: txn.iq_local_id,
+                    });
+                }
+            } else if txn.valid
+                && txn.pl2_hint_fired
+                && !txn.nack_fired
+                && !txn.fate_done
+                && !txn.echo_landed
+                && now.wrapping_sub(txn.pl2_hint_edge) >= 4
+                && now.wrapping_sub(txn.pl2_hint_edge) < (1u64 << 63)
+            {
+                acct.txns[hwi].nack_fired = true;
+                acct.wake_nack += 1;
+                acct.hint_slip += 1;
+                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                    valid: true,
+                    kind: WAKE_NACK,
+                    tid: txn.tid,
+                    rob_idx: txn.rob_idx,
+                    cluster_id: txn.cluster_id,
+                    iq_local_id: txn.iq_local_id,
+                });
+            }
+            hwi += 1;
+        }
+
         // Wakeup blind early pop (LoadUnit 3.8): L1 shift
         // register pops at issue + L1_HIT_LAT - ISS_LAT. The
         // paired fast data lands at C4 and ISS_LAT = 2, so the
@@ -2197,6 +2338,8 @@ impl<
                 acct.txns[wi].wake_age += 1;
                 if acct.txns[wi].wake_age == 2
                     && !acct.txns[wi].early_fired
+                    && !acct.txns[wi].pl2_hint_armed
+                    && !acct.txns[wi].pl2_hint_fired
                     && !acct.txns[wi].wake_cancelled
                     && !(acct.txns[wi].status_seen && !acct.txns[wi].status_data_on_time)
                 {
@@ -2816,6 +2959,9 @@ impl<
                                         wake_cancelled: false,
                                         status_hit: false,
                                         status_data_on_time: false,
+                                        pl2_hint_armed: false,
+                                        pl2_hint_fired: false,
+                                        pl2_hint_edge: 0,
                                     };
                                 }
                                 self.acct_push_echo(
@@ -4826,6 +4972,14 @@ impl<
             }
         }
         for _ in self.pending_direct_resp.drain() {}
+        self.pl2_hint_q_len = 0;
+        for hint in self.pending_pl2_hint.drain() {
+            if self.pl2_hint_q_len < 8 {
+                self.pl2_hint_q[self.pl2_hint_q_len] = hint;
+                self.pl2_hint_q_len += 1;
+            }
+        }
+        self.state_cycle = self.state_cycle.wrapping_add(1);
     }
 }
 
