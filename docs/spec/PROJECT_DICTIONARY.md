@@ -167,7 +167,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | stub | noun | A testbench surface that emits synthetic instructions or uops in place of an absent producer, conforming to the frozen payload that the real producer will carry. |
 | suffix truncate | noun | A drop of all entries of one owner from a range start to the end of the queue |
 | tail element | noun | An element at or after the vector length. |
-| tail policy | noun | The rule that selects the policy value for tail elements: agnostic (ones) or undisturbed (saved value). |
+| tail policy | noun | The rule that selects the policy value for tail elements: undisturbed (saved value) for either `vta` value. |
 | test probe | noun | A test-only read of DUT state with no functional reach: it observes a value and never drives or mutates the state it reads. |
 | tracking entry | noun | The per-uop latched record of the iq idx, `rob_idx`, and `tid` that the free edges and the squash drop use. |
 | trap grant | noun | The head walk’s `set_can_wb` grant to below-fault siblings at a store trap. Entry waits for settled cflows and the data condition (PSQ §3.4). |

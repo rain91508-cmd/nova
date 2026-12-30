@@ -24,7 +24,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
 - **Spec reference:** `LSQv2_MergeBuffer_SubBlock_Spec.md` §3.1 #2, §3.4 (tail-agnostic `vta = 1` and mask-agnostic `vma = 1` elements filled with `0xFF`).
 - **Implementation (`src/cl/lsq_v2/merge_buffer.rs`):** `pure::build_policy_fill` and `fof` truncation tail fill preserve `old_vd` (undisturbed) for `vta = 1` and `vma = 1` elements.
 - **Rationale:** RVV 1.0 permits agnostic elements to remain undisturbed or be overwritten with all-ones. Upstream RISC-V Sail (`sail_riscv_sim` with `rv64d_v128_e64.json`) and Nova's Sail-generated vector ALU both use undisturbed (`old_vd`). Filling `0xFF` causes lockstep `--cosim` register mismatches against Sail on masked/tail-agnostic loads.
-- **Disposition:** Retain for Sail lockstep parity; reversible via a single policy constant if the golden model is switched to agnostic-ones.
+- **Disposition:** **CLOSED 2026-12-30 by spec adoption (grill ruling a):** spec adopts undisturbed agnostic fill in both sets; code already conforms.
 
 ## DEV-02 — Split-uop Sibling `fs_idx` Matching by `rob_idx || pc`
 
@@ -52,7 +52,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
   - `VirtualLoadQueueCL::pending_free_edge` batch capacity enlarged from `16` to `160` (`>= VLQ_SZ`).
   - `VLQ`'s 1-cycle `!fresh_cancel` stop in the mark pass is preserved.
 - **Rationale:** Speculative loads cancelled before ever entering `LRQ` have no `LRQ` residency and would otherwise never receive `echo_released = true`, stalling `deq_ptr` permanently and tripping `VLQ::pop_by_retire_pos` on younger retirements.
-- **Disposition:** Spec gap fix; candidate to fold back into `LSQv2_LSQParentCL_SubBlock_Spec.md` / `LSQv2_VirtualLoadQueue_SubBlock_Spec.md`.
+- **Disposition:** **CLOSED by spec fold 2026-12-30** into Parent + VLQ specs, both sets.
 
 ## DEV-05 — Unified `insert_load` `rdy` Gate on `MergeBuffer` Free Count
 
@@ -69,7 +69,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
 - **Spec reference:** `LSQv2_PhysicalStoreQueue_SubBlock_Spec.md` §2 & §3.5 (`uop_meta` lists `link_head` without prescribing LIFO vs. FIFO insertion; Phase 1 prepended at `link_head`).
 - **Implementation (`src/cl/lsq_v2/psq.rs`, `src/cl/lsq_v2/load_unit.rs`):** Added `link_tail: u32` to `PsqUopMeta` so `write_addr` appends cflows in FIFO order and drain pops in FIFO order, and updated `coalesce_vec_flows` to iterate forward (`0..fcnt`) under `ordered = true` to match FIFO drain.
 - **Rationale:** Required for ordered indexed vector stores (`vsoxei*`) and element-order D-Cache drain matching Sail's ordered store-stream comparator.
-- **Disposition:** Spec clarification / correctness improvement; candidate to add `link_tail` to `LSQv2_PhysicalStoreQueue_SubBlock_Spec.md` §2.
+- **Disposition:** **CLOSED by spec fold 2026-12-30**: `link_tail` in PSQ §2 census, FIFO append formation/drain, both sets.
 
 ## DEV-07 — `LsqV2ParentCL` Auto-W46 `fault_state_free` on `commit_loads`
 
