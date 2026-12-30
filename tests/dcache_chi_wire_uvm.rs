@@ -18,6 +18,7 @@ use nova::cl::pl2_cache::PL2CacheCL;
 use nova::cl::pl2_chi::{CohState, SnoopOp, TxChannel};
 use nova::cl::pl2_flit::*;
 use nova::cl::types::{CacheLineBytes, PL2MemReq, PL2MemResp, CACHE_LINE_ZERO, PL2_MEM_RESP_EMPTY};
+use nova::tb::chi_home::{bind_chi_home, ChiHomeMemCL};
 use ratchet::{bind, cl_component, cl_impl, Caller, Pending, PendingBatch, Sim};
 use std::collections::BTreeSet;
 
@@ -77,13 +78,19 @@ fn wire_snoop_resp_and_data_encode() {
 
     // Unique hit, dirty: two SnpRespData beats to the home,
     // Resp = I + PassDirty (0b100), DataID 0b00/0b10, BE all.
-    let req = w.rx_snp(snp(SnoopOp::Unique, false, 0x2000, 100, true)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Unique, false, 0x2000, 100, true))
+        .unwrap();
     assert_eq!(req.op, SnoopOp::Unique);
     assert_eq!(req.line_addr, 0x2000);
     assert!(req.ret_to_src);
     w.on_snoop_resp(resp(req.snoop_id, Some(0xAB), CohState::Invalid, true))
         .unwrap();
-    assert_eq!(w.take_rx_snp_credit_returns(), 1, "slot free returns credit");
+    assert_eq!(
+        w.take_rx_snp_credit_returns(),
+        1,
+        "slot free returns credit"
+    );
     let b0 = DatFlit::decode(w.pop_tx_dat().expect("beat0")).unwrap();
     assert_eq!(b0.op, ChiDatOp::SnpRespData);
     assert_eq!(b0.op.opcode(), 0x1);
@@ -100,18 +107,25 @@ fn wire_snoop_resp_and_data_encode() {
     cov.hit("snp_resp_data_dirty");
 
     // Query miss: SnpResp, Resp = I, no data channel traffic.
-    let req = w.rx_snp(snp(SnoopOp::Query, false, 0x3000, 101, false)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Query, false, 0x3000, 101, false))
+        .unwrap();
     w.on_snoop_resp(resp(req.snoop_id, None, CohState::Invalid, false))
         .unwrap();
     let r = RspFlit::decode(w.pop_tx_rsp().expect("snp resp")).unwrap();
     assert_eq!(r.op, ChiRspOp::SnpResp);
     assert_eq!(r.op.opcode(), 0x1);
-    assert_eq!((r.tgt_node, r.src_node, r.txn_id, r.resp), (HOME, LOCAL, 101, 0b000));
+    assert_eq!(
+        (r.tgt_node, r.src_node, r.txn_id, r.resp),
+        (HOME, LOCAL, 101, 0b000)
+    );
     assert!(w.pop_tx_dat().is_none());
     cov.hit("snp_resp_query_miss");
 
     // Shared downgrade retaining SD: data beats, Resp = SD.
-    let req = w.rx_snp(snp(SnoopOp::Shared, false, 0x2000, 102, true)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Shared, false, 0x2000, 102, true))
+        .unwrap();
     w.on_snoop_resp(resp(req.snoop_id, Some(0x11), CohState::SharedDirty, false))
         .unwrap();
     let b = DatFlit::decode(w.pop_tx_dat().unwrap()).unwrap();
@@ -131,7 +145,9 @@ fn wire_snoop_resp_and_data_encode() {
     cov.hit("snp_resp_data_pass_dirty");
 
     // RetToSrc=0 Unique, clean: data suppressed to SnpResp.
-    let req = w.rx_snp(snp(SnoopOp::Unique, false, 0x2000, 104, false)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Unique, false, 0x2000, 104, false))
+        .unwrap();
     assert!(!req.ret_to_src);
     w.on_snoop_resp(resp(req.snoop_id, Some(0x33), CohState::Invalid, false))
         .unwrap();
@@ -142,7 +158,9 @@ fn wire_snoop_resp_and_data_encode() {
     cov.hit("ret_to_src_suppress");
 
     // RetToSrc=0 Unique, dirty: dirty data always transfers.
-    let req = w.rx_snp(snp(SnoopOp::Unique, false, 0x2000, 105, false)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Unique, false, 0x2000, 105, false))
+        .unwrap();
     w.on_snoop_resp(resp(req.snoop_id, Some(0x44), CohState::Invalid, true))
         .unwrap();
     let b = DatFlit::decode(w.pop_tx_dat().expect("dirty beats")).unwrap();
@@ -168,7 +186,9 @@ fn wire_forward_variants() {
     // SnpUniqueFwd with data: SnpRespDataFwded to the forward
     // target (its node/txn), SnpRespFwded to the home. The DUT
     // seam saw ret_to_src forced (data obligation identical).
-    let req = w.rx_snp(snp(SnoopOp::Unique, true, 0x2000, 200, false)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Unique, true, 0x2000, 200, false))
+        .unwrap();
     assert!(req.ret_to_src, "forward presents data obligation to DUT");
     w.on_snoop_resp(resp(req.snoop_id, Some(0x55), CohState::Invalid, true))
         .unwrap();
@@ -185,7 +205,9 @@ fn wire_forward_variants() {
     cov.hit("fwd_data");
 
     // Forward with no data: only SnpRespFwded to the home.
-    let req = w.rx_snp(snp(SnoopOp::Shared, true, 0x3000, 201, false)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Shared, true, 0x3000, 201, false))
+        .unwrap();
     w.on_snoop_resp(resp(req.snoop_id, None, CohState::Invalid, false))
         .unwrap();
     assert!(w.pop_tx_dat().is_none());
@@ -205,8 +227,12 @@ fn wire_link_credits_gate_both_directions() {
 
     // Two snoops consume the grant; a third arrival is a peer
     // credit overrun: refused, no slot, no credit returned.
-    let a = w.rx_snp(snp(SnoopOp::Query, false, 0x1000, 1, false)).unwrap();
-    let b = w.rx_snp(snp(SnoopOp::Query, false, 0x2000, 2, false)).unwrap();
+    let a = w
+        .rx_snp(snp(SnoopOp::Query, false, 0x1000, 1, false))
+        .unwrap();
+    let b = w
+        .rx_snp(snp(SnoopOp::Query, false, 0x2000, 2, false))
+        .unwrap();
     assert_eq!(w.rx_snp_credit(), 0);
     assert_eq!(
         w.rx_snp(snp(SnoopOp::Query, false, 0x3000, 3, false)),
@@ -222,7 +248,9 @@ fn wire_link_credits_gate_both_directions() {
         .unwrap();
     assert_eq!(w.take_rx_snp_credit_returns(), 1);
     assert_eq!(w.rx_snp_credit(), 1);
-    let c = w.rx_snp(snp(SnoopOp::Query, false, 0x3000, 3, false)).unwrap();
+    let c = w
+        .rx_snp(snp(SnoopOp::Query, false, 0x3000, 3, false))
+        .unwrap();
     cov.hit("rx_credit_return");
 
     // TXRSP credit exhaustion holds flits queued (cap 2, three
@@ -244,16 +272,22 @@ fn wire_link_credits_gate_both_directions() {
 
     // Channel independence: TXDAT exhausted (cap 2 = one line)
     // does not block TXRSP, and the held beat is not dropped.
-    let d = w.rx_snp(snp(SnoopOp::Unique, false, 0x4000, 4, true)).unwrap();
+    let d = w
+        .rx_snp(snp(SnoopOp::Unique, false, 0x4000, 4, true))
+        .unwrap();
     w.on_snoop_resp(resp(d.snoop_id, Some(0x66), CohState::Invalid, false))
         .unwrap();
     assert!(w.pop_tx_dat().is_some());
     assert!(w.pop_tx_dat().is_some());
-    let e = w.rx_snp(snp(SnoopOp::Unique, false, 0x5000, 5, true)).unwrap();
+    let e = w
+        .rx_snp(snp(SnoopOp::Unique, false, 0x5000, 5, true))
+        .unwrap();
     w.on_snoop_resp(resp(e.snoop_id, Some(0x77), CohState::Invalid, false))
         .unwrap();
     assert!(w.pop_tx_dat().is_none(), "TXDAT credit exhausted");
-    let f = w.rx_snp(snp(SnoopOp::Query, false, 0x6000, 6, false)).unwrap();
+    let f = w
+        .rx_snp(snp(SnoopOp::Query, false, 0x6000, 6, false))
+        .unwrap();
     w.on_snoop_resp(resp(f.snoop_id, None, CohState::Invalid, false))
         .unwrap();
     // TXRSP had one credit left after the LCrdReturn cycle
@@ -281,9 +315,15 @@ fn wire_link_credits_gate_both_directions() {
 
     // Transaction forms with no live owner are refused
     // loudly, never dropped silently.
-    let comp = RspFlit { op: ChiRspOp::Comp, ..RspFlit::lcrd_return(HOME, LOCAL) };
+    let comp = RspFlit {
+        op: ChiRspOp::Comp,
+        ..RspFlit::lcrd_return(HOME, LOCAL)
+    };
     assert_eq!(w.rx_rsp(comp.encode().unwrap()), Err(WireError::UnknownTxn));
-    let comp_data = DatFlit { op: ChiDatOp::CompData, ..DatFlit::lcrd_return(HOME, LOCAL) };
+    let comp_data = DatFlit {
+        op: ChiDatOp::CompData,
+        ..DatFlit::lcrd_return(HOME, LOCAL)
+    };
     assert_eq!(
         w.rx_dat(comp_data.encode().unwrap()),
         Err(WireError::UnknownTxn)
@@ -320,7 +360,10 @@ fn wire_refusals_and_link_state() {
     // credit returned.
     let mut wrong = SnpFlit::decode(snp(SnoopOp::Query, false, 0x1000, 1, false)).unwrap();
     wrong.tgt_node = 9;
-    assert_eq!(w.rx_snp(wrong.encode().unwrap()), Err(WireError::WrongTarget));
+    assert_eq!(
+        w.rx_snp(wrong.encode().unwrap()),
+        Err(WireError::WrongTarget)
+    );
     assert_eq!(
         w.rx_snp(snp(SnoopOp::Query, false, 0x1008, 1, false)),
         Err(WireError::BadFlit)
@@ -330,7 +373,10 @@ fn wire_refusals_and_link_state() {
     assert_eq!(w.rx_snp(bad_op.encode().unwrap()), Err(WireError::BadFlit));
     let mut dvm = SnpFlit::lcrd_return(HOME, LOCAL);
     dvm.opcode = SNP_OP_DVM;
-    assert_eq!(w.rx_snp(dvm.encode().unwrap()), Err(WireError::UnsupportedDvm));
+    assert_eq!(
+        w.rx_snp(dvm.encode().unwrap()),
+        Err(WireError::UnsupportedDvm)
+    );
     assert_eq!(w.dvm_refused, 1);
     assert_eq!(
         w.rx_snp(SnpFlit::lcrd_return(HOME, LOCAL).encode().unwrap()),
@@ -343,7 +389,9 @@ fn wire_refusals_and_link_state() {
 
     // Duplicate live wire identity refused; original retained
     // and completes normally.
-    let a = w.rx_snp(snp(SnoopOp::Unique, false, 0x2000, 7, true)).unwrap();
+    let a = w
+        .rx_snp(snp(SnoopOp::Unique, false, 0x2000, 7, true))
+        .unwrap();
     assert_eq!(
         w.rx_snp(snp(SnoopOp::Query, false, 0x3000, 7, false)),
         Err(WireError::DuplicateSnoop)
@@ -390,14 +438,22 @@ fn wire_tx_queue_full_is_all_or_nothing() {
     // completes and frees its slot/credit in turn.
     for i in 0..16u16 {
         let req = w
-            .rx_snp(snp(SnoopOp::Query, false, 0x1000 + (i as u64) * 64, i, false))
+            .rx_snp(snp(
+                SnoopOp::Query,
+                false,
+                0x1000 + (i as u64) * 64,
+                i,
+                false,
+            ))
             .unwrap();
         w.on_snoop_resp(resp(req.snoop_id, None, CohState::Invalid, false))
             .unwrap();
         let _ = w.take_rx_snp_credit_returns();
     }
     assert_eq!(w.tx_rsp_pending(), WIRE_TX_RSP_DEPTH);
-    let req = w.rx_snp(snp(SnoopOp::Query, false, 0x8000, 99, false)).unwrap();
+    let req = w
+        .rx_snp(snp(SnoopOp::Query, false, 0x8000, 99, false))
+        .unwrap();
     assert_eq!(
         w.on_snoop_resp(resp(req.snoop_id, None, CohState::Invalid, false)),
         Err(WireError::TxQueueFull)
@@ -485,7 +541,11 @@ impl RamCL {
             if self.st_len < 16 {
                 self.st_resp[self.st_len] = PL2MemResp {
                     id: req.id,
-                    data: if req.is_write { CACHE_LINE_ZERO } else { self.mem[line_idx] },
+                    data: if req.is_write {
+                        CACHE_LINE_ZERO
+                    } else {
+                        self.mem[line_idx]
+                    },
                     error: false,
                     exok: false,
                 };
@@ -547,7 +607,16 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             let mut sim = Sim::new();
             sim.set_sched_seed(42);
             let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
-            let mut ram_init = RamCL::construct();
+            // CHI home on the sole external wire, cap 1 so
+            // every channel credit pool is one deep and
+            // backpressure is observable; TXDAT credit returns
+            // held for the manual LCrdReturn below. Demand
+            // fills cross TXREQ from the first cycle.
+            let mut ram_init = ChiHomeMemCL::construct();
+            ram_init.local_node = LOCAL;
+            ram_init.home_node = HOME;
+            ram_init.cap = 1;
+            ram_init.hold_tx_dat_credit = true;
             // lui x3,2 (0x2000); ld x4,0(x3); jal x0,0
             ram_init.write_word(0x1000, 0x0000_21b7);
             ram_init.write_word(0x1004, 0x0001_8203);
@@ -557,19 +626,7 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             }
             ram_init.write_u64(0x2000, 42);
             let ram = sim.add_named("ram", ram_init);
-            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, RamCL::pl2_mem_req_ref());
-            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
-
-            // Platform wire sinks replace the default sink.
-            let tx_rsp = sim.add_named("tx_rsp", TxRspSink::construct());
-            let tx_dat = sim.add_named("tx_dat", TxDatSink::construct());
-            let credit = sim.add_named("credit", CreditSink::construct());
-            {
-                let mut sp = cpu.snoop_port.borrow_mut();
-                bind(&mut sp.tx_rsp_out, &tx_rsp, TxRspSink::recv_ref());
-                bind(&mut sp.tx_dat_out, &tx_dat, TxDatSink::recv_ref());
-                bind(&mut sp.rx_snp_credit_out, &credit, CreditSink::recv_ref());
-            }
+            bind_chi_home(&cpu.snoop_port, &ram);
             let _ = &cpu.chi_wire_sink;
             let _ = ChiWireSinkCL::construct;
 
@@ -581,33 +638,56 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
                     caller
                 }};
             }
-            let cfg_in = ext!((u16, u16, u8), SnoopPortCL::chi_config_in_ref());
-            let link_in = ext!(bool, SnoopPortCL::chi_link_cmd_in_ref());
+            let link_in = {
+                let mut caller = Caller::<bool, ()>::unbound();
+                bind(&mut caller, &ram, ChiHomeMemCL::manual_link_in_ref());
+                sim.declare_external(&caller);
+                caller
+            };
             let snp_in = ext!([u64; 2], SnoopPortCL::rx_snp_in_ref());
-            let rsp_in = ext!(u64, SnoopPortCL::rx_rsp_in_ref());
-            let dat_in = ext!([u64; 6], SnoopPortCL::rx_dat_in_ref());
+            let dat_in = {
+                let mut caller = Caller::<[u64; 6], ()>::unbound();
+                bind(&mut caller, &ram, ChiHomeMemCL::manual_dat_in_ref());
+                sim.declare_external(&caller);
+                caller
+            };
             let mut set_pc: Caller<(usize, u64), ()> = Caller::unbound();
-            bind(&mut set_pc, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+            bind(
+                &mut set_pc,
+                &cpu.core.frontend.bac,
+                BACV2::<1>::set_pc_ref(),
+            );
             sim.declare_external(&set_pc);
             sim.elaborate().expect("elaborate composed cpu wire");
+
+            // Snoop-response beats/responses filtered from the
+            // home TX logs (demand traffic shares the wire).
+            let snp_beats = |ram: &ratchet::CompHandle<ChiHomeMemCL>| {
+                ram.borrow()
+                    .dat_flits()
+                    .into_iter()
+                    .filter(|f| f.op == ChiDatOp::SnpRespData)
+                    .collect::<Vec<_>>()
+            };
+            let snp_rsps = |ram: &ratchet::CompHandle<ChiHomeMemCL>| {
+                let home = ram.borrow();
+                home.rsp_log[..home.rsp_len]
+                    .iter()
+                    .filter_map(|w| RspFlit::decode(*w).ok())
+                    .filter(|f| f.op == ChiRspOp::SnpResp)
+                    .collect::<Vec<_>>()
+            };
 
             let sp = set_pc.clone();
             sim.tick_with(|| sp.call((0, 0x1000)));
             for _ in 0..200 {
                 sim.tick();
             }
-            assert!(cpu.l1d.borrow().peek_line(0x2000).is_some(), "D copy resident");
+            assert!(
+                cpu.l1d.borrow().peek_line(0x2000).is_some(),
+                "D copy resident"
+            );
 
-            // Bind node 3 with link cap 1: every channel's
-            // credit pool is one deep, so backpressure is
-            // observable on the wire.
-            let c = cfg_in.clone();
-            sim.tick_with(|| c.call((LOCAL, HOME, 1)));
-            let l = link_in.clone();
-            sim.tick_with(|| l.call(true));
-            for _ in 0..10 {
-                sim.tick();
-            }
             assert!(cpu.snoop_port.borrow().state_wire.link_up());
 
             // SnpUnique on the resident clean line: one TXDAT
@@ -618,25 +698,28 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             sim.tick_with(|| s.call(flit));
             for _ in 0..300 {
                 sim.tick();
-                if !tx_dat.borrow().all().is_empty() {
+                if !snp_beats(&ram).is_empty() {
                     break;
                 }
             }
-            let beats = tx_dat.borrow().all();
+            let beats = snp_beats(&ram);
             assert_eq!(beats.len(), 1, "second beat held by TXDAT credit");
-            let b0 = DatFlit::decode(beats[0]).unwrap();
+            let b0 = beats[0];
             assert_eq!(b0.op, ChiDatOp::SnpRespData);
             assert_eq!((b0.tgt_node, b0.src_node, b0.txn_id), (HOME, LOCAL, 100));
             assert_eq!(b0.resp, 0b000, "clean line: Resp I, no PassDirty");
             assert_eq!(b0.data_id, 0b00);
             assert_eq!(b0.data[0], 42, "freshest line data on the wire");
-            assert!(cpu.l1d.borrow().peek_line(0x2000).is_none(), "D copy departed");
-            let pulses: u64 = credit.borrow().all().iter().map(|p| *p as u64).sum();
+            assert!(
+                cpu.l1d.borrow().peek_line(0x2000).is_none(),
+                "D copy departed"
+            );
+            let pulses: u64 = ram.borrow().credit_snp_pulses;
             assert_eq!(pulses, 1, "one RXSNP credit returned");
             for _ in 0..50 {
                 sim.tick();
             }
-            assert_eq!(tx_dat.borrow().all().len(), 1, "beat held, not dropped");
+            assert_eq!(snp_beats(&ram).len(), 1, "beat held, not dropped");
 
             // Channel independence in the DUT: a Query miss
             // answers on TXRSP while TXDAT is still stalled.
@@ -645,16 +728,16 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             sim.tick_with(|| s.call(flit));
             for _ in 0..300 {
                 sim.tick();
-                if !tx_rsp.borrow().all().is_empty() {
+                if !snp_rsps(&ram).is_empty() {
                     break;
                 }
             }
-            let rsps = tx_rsp.borrow().all();
+            let rsps = snp_rsps(&ram);
             assert_eq!(rsps.len(), 1);
-            let r = RspFlit::decode(rsps[0]).unwrap();
+            let r = rsps[0];
             assert_eq!(r.op, ChiRspOp::SnpResp);
             assert_eq!((r.tgt_node, r.txn_id, r.resp), (HOME, 101, 0b000));
-            assert_eq!(tx_dat.borrow().all().len(), 1, "DAT still stalled");
+            assert_eq!(snp_beats(&ram).len(), 1, "DAT still stalled");
 
             // RXDAT LCrdReturn releases the held beat.
             let d = dat_in.clone();
@@ -662,19 +745,20 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             sim.tick_with(|| d.call(lcrd));
             for _ in 0..100 {
                 sim.tick();
-                if tx_dat.borrow().all().len() == 2 {
+                if snp_beats(&ram).len() == 2 {
                     break;
                 }
             }
-            let beats = tx_dat.borrow().all();
+            let beats = snp_beats(&ram);
             assert_eq!(beats.len(), 2);
-            assert_eq!(DatFlit::decode(beats[1]).unwrap().data_id, 0b10);
+            assert_eq!(beats[1].data_id, 0b10);
 
             // Wrong-target flit: wire error logged, credit
             // returned, no TX traffic, no DUT snoop.
             let errors_before = cpu.snoop_port.borrow().state_wire_error_count;
-            let pulses_before: u64 = credit.borrow().all().iter().map(|p| *p as u64).sum();
-            let mut wrong = SnpFlit::decode(snp(SnoopOp::Query, false, 0x3000, 102, false)).unwrap();
+            let pulses_before: u64 = ram.borrow().credit_snp_pulses;
+            let mut wrong =
+                SnpFlit::decode(snp(SnoopOp::Query, false, 0x3000, 102, false)).unwrap();
             wrong.tgt_node = 9;
             let s = snp_in.clone();
             let flit = wrong.encode().unwrap();
@@ -686,9 +770,9 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
                 cpu.snoop_port.borrow().state_wire_error_count,
                 errors_before + 1
             );
-            let pulses: u64 = credit.borrow().all().iter().map(|p| *p as u64).sum();
+            let pulses: u64 = ram.borrow().credit_snp_pulses;
             assert_eq!(pulses, pulses_before + 1, "refusal returns credit");
-            assert_eq!(tx_rsp.borrow().all().len(), 1, "no spurious TXRSP");
+            assert_eq!(snp_rsps(&ram).len(), 1, "no spurious TXRSP");
 
             // Deactivate idle, then a snoop is refused LinkDown
             // with no credit pulse.
@@ -699,7 +783,7 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             }
             assert!(!cpu.snoop_port.borrow().state_wire.link_up());
             let errors_before = cpu.snoop_port.borrow().state_wire_error_count;
-            let pulses_before: u64 = credit.borrow().all().iter().map(|p| *p as u64).sum();
+            let pulses_before: u64 = ram.borrow().credit_snp_pulses;
             let s = snp_in.clone();
             let flit = snp(SnoopOp::Query, false, 0x3000, 103, false);
             sim.tick_with(|| s.call(flit));
@@ -710,9 +794,8 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
                 cpu.snoop_port.borrow().state_wire_error_count,
                 errors_before + 1
             );
-            let pulses: u64 = credit.borrow().all().iter().map(|p| *p as u64).sum();
+            let pulses: u64 = ram.borrow().credit_snp_pulses;
             assert_eq!(pulses, pulses_before, "down link consumes no credit");
-            let _ = rsp_in;
         })
         .expect("spawn");
     handle.join().expect("thread panicked");

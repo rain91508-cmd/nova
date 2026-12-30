@@ -14,8 +14,12 @@
 //!   3.8: always-ready, payload log + count/overflow probes)
 //! ICache fill requests and MMU walker PTE reads / Svadu A/D CAS
 //! writes route to PL2 service ports; PL2 service responses return
-//! through registered bridge FIFOs (+1 cycle). The only external
-//! backing-memory port is `pl2.pl2_mem_req`, plus
+//! through registered bridge FIFOs (+1 cycle). The sole external
+//! memory interface is the CHI wire on `snoop_port`
+//! (TXREQ/TXRSP/TXDAT out, RXSNP/RXRSP/RXDAT in): demand fill,
+//! writeback and NC issue from PL2 through the wire adapter and
+//! complete by owner identity; the legacy `pl2.pl2_mem_req` port
+//! is unbound here and remains a standalone/TB form only. Plus
 //! `cache_ctrl.cache_ctrl_cmd` and `core.frontend.bac.set_pc` for
 //! system/testbench integration. PL2 probes the L1D Sbuffer and
 //! the bridge store queue at ICache/MMU/PTE service emission, so
@@ -42,51 +46,53 @@
 //! is the TXREQ CleanUnique completion through the same
 //! wire port, echoing the identity-tagged seam
 //! (`PermUpgradeReq` contract in `pl2_cache`), not the
-//! standalone auto-grant sink.
+//! standalone auto-grant sink. Demand miss/writeback/NC
+//! likewise issue through the wire port by owner identity;
+//! no legacy memory port leaves the composed CPU.
 
+use crate::cl::bpred_unit_v2::{BPredUnitV2CL, CPRED_GSHARE};
 use crate::cl::cache_ctrl::CacheCtrlCL;
+use crate::cl::csr_file::CSRFile;
 use crate::cl::frontend::FrontendBridgeCL;
 use crate::cl::icache_v2::ICacheV2CL;
 use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::lsq_v2::psq::{PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY};
 use crate::cl::mmu::MMUCL;
-use crate::cl::tlbi_controller::{TidSinkCL, TlbiControllerCL};
-use crate::cl::bpred_unit_v2::{BPredUnitV2CL, CPRED_GSHARE};
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{
     BPU_GHR_WIDTH, CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT,
     MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
 };
-use crate::cl::csr_file::CSRFile;
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
-    bind_pl2_service_sink_residual, AsyncFault, ExtDvmResp, PL2AckSinkCL, ExtSnoopReq, ExtSnoopResp,
-    IcPrefetchPush, PermUpdate, PermUpgradeGrant, PermUpgradeReq,
-    EXT_SNOOP_REQ_EMPTY, PERM_UPDATE_EMPTY, PERM_UPGRADE_GRANT_EMPTY, PERM_UPGRADE_REQ_EMPTY,
-    PL2CacheCL, PL2ServiceSinkCL, PrefetchFeedback, EXT_SNOOP_RESP_EMPTY, IC_PREFETCH_PUSH_EMPTY,
-    PrefetchReq, PF_DEST_ICACHE,
+    bind_pl2_service_sink_residual, AsyncFault, ExtDvmResp, ExtSnoopReq, ExtSnoopResp,
+    IcPrefetchPush, PL2AckSinkCL, PL2CacheCL, PL2ServiceSinkCL, PermUpdate, PermUpgradeGrant,
+    PermUpgradeReq, PrefetchFeedback, PrefetchReq, EXT_SNOOP_REQ_EMPTY, EXT_SNOOP_RESP_EMPTY,
+    IC_PREFETCH_PUSH_EMPTY, PERM_UPDATE_EMPTY, PERM_UPGRADE_GRANT_EMPTY, PERM_UPGRADE_REQ_EMPTY,
+    PF_DEST_ICACHE,
 };
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
-    pure, ChiSnoopWire, RespErr, WireError, WireSnoopResp, WireTxnReq, WIRE_TXN_REQ_EMPTY,
+    pure, ChiSnoopWire, RespErr, WireError, WireSnoopResp, WireTxnDone, WireTxnReq, PA_BITS,
+    WIRE_TXN_DONE_EMPTY, WIRE_TXN_REQ_EMPTY,
 };
+use crate::cl::tlbi_controller::{TidSinkCL, TlbiControllerCL};
 use crate::cl::types::{
     BTBFlushReq, CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheFlushReq, ICacheMemResp,
-    ICacheToFetchResp, ITLBResp,
-    L1DPL2LoadResp, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUPL2Resp,
-    PL2RefillPush, SQStoreCompleteReq, PairedLoadResp, PairedLoadStatus, StoreDCacheResp,
-    StoreToDCacheReq, TranslateReq, TranslateResult, UndrainedProbeResp, VAProbeResp,
-    IcInvAck, IcInvReq, ReleaseAck, ReleaseEvent, SnoopInvAck, SnoopInvReq, IC_INV_ACK_EMPTY,
-    IC_INV_REQ_EMPTY, RELEASE_EVENT_EMPTY, RELEASE_ID_NONE, SNOOP_INV_ACK_EMPTY,
-    SNOOP_INV_REQ_EMPTY,
-    WBFaultEvent, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO, MEM_TYPE_CACHEABLE,
-    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_MEM_RESP_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY,
-    ICACHE_FLUSH_REQ_EMPTY, ITLB_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY,
-    TRANSLATE_RESULT_EMPTY,
+    ICacheToFetchResp, ITLBResp, IcInvAck, IcInvReq, L1DPL2LoadResp, L1DPL2StoreResp,
+    LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUPL2Resp, PL2MemReq, PL2RefillPush,
+    PairedLoadResp, PairedLoadStatus, ReleaseAck, ReleaseEvent, SQStoreCompleteReq, SnoopInvAck,
+    SnoopInvReq, StoreDCacheResp, StoreToDCacheReq, TranslateReq, TranslateResult,
+    UndrainedProbeResp, VAProbeResp, WBFaultEvent, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO,
+    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_FLUSH_REQ_EMPTY, ICACHE_MEM_RESP_EMPTY,
+    ICACHE_TO_FETCH_RESP_EMPTY, IC_INV_ACK_EMPTY, IC_INV_REQ_EMPTY, ITLB_RESP_EMPTY,
+    MEM_TYPE_CACHEABLE, PL2_REFILL_PUSH_EMPTY, RELEASE_EVENT_EMPTY, RELEASE_ID_NONE,
+    SNOOP_INV_ACK_EMPTY, SNOOP_INV_REQ_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{
-    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Pending, PendingBatch, ProbeState, Sim,
+    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Pending, PendingBatch,
+    ProbeState, Sim,
 };
 
 pub const BRIDGE_Q: usize = 16;
@@ -649,39 +655,39 @@ impl O3CpuBridgeCL {
                 && (st.cbo_type == CBO_NONE || st.cbo_type == CBO_ZERO)
                 && (st.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la
             {
-            if st.use_bank_map {
-                let mut n = 0usize;
-                while n < 16 {
-                    if st.bank_map[n].present {
-                        let off = n + 16 * (st.bank_map[n].bankaddr as usize);
-                        if off < CACHE_BLK_SIZE {
-                            data[off] = if st.cbo_type == CBO_ZERO {
-                                0
-                            } else {
-                                st.beat_data[n]
-                            };
-                            cover |= 1u64 << off;
+                if st.use_bank_map {
+                    let mut n = 0usize;
+                    while n < 16 {
+                        if st.bank_map[n].present {
+                            let off = n + 16 * (st.bank_map[n].bankaddr as usize);
+                            if off < CACHE_BLK_SIZE {
+                                data[off] = if st.cbo_type == CBO_ZERO {
+                                    0
+                                } else {
+                                    st.beat_data[n]
+                                };
+                                cover |= 1u64 << off;
+                            }
                         }
+                        n += 1;
                     }
-                    n += 1;
+                } else if st.cbo_type == CBO_ZERO && (st.size as usize) >= CACHE_BLK_SIZE {
+                    data = CACHE_LINE_ZERO;
+                    cover = u64::MAX;
+                } else {
+                    let off = (st.phys_addr & (CACHE_BLK_SIZE as u64 - 1)) as usize;
+                    let sz = (st.size as usize).min(8);
+                    let mut i = 0usize;
+                    while i < sz && off + i < CACHE_BLK_SIZE {
+                        data[off + i] = if st.cbo_type == CBO_ZERO {
+                            0
+                        } else {
+                            ((st.data >> (i * 8)) & 0xFF) as u8
+                        };
+                        cover |= 1u64 << (off + i);
+                        i += 1;
+                    }
                 }
-            } else if st.cbo_type == CBO_ZERO && (st.size as usize) >= CACHE_BLK_SIZE {
-                data = CACHE_LINE_ZERO;
-                cover = u64::MAX;
-            } else {
-                let off = (st.phys_addr & (CACHE_BLK_SIZE as u64 - 1)) as usize;
-                let sz = (st.size as usize).min(8);
-                let mut i = 0usize;
-                while i < sz && off + i < CACHE_BLK_SIZE {
-                    data[off + i] = if st.cbo_type == CBO_ZERO {
-                        0
-                    } else {
-                        ((st.data >> (i * 8)) & 0xFF) as u8
-                    };
-                    cover |= 1u64 << (off + i);
-                    i += 1;
-                }
-            }
             }
         }
         UndrainedProbeResp { data, cover }
@@ -794,8 +800,9 @@ impl O3CpuBridgeCL {
             if ev.snoop_id != RELEASE_ID_NONE && !self.release_ack_out.rdy() {
                 break;
             }
-            self.lsq_snoop_inv
-                .call(EvictNotify { line_addr: ev.line_addr });
+            self.lsq_snoop_inv.call(EvictNotify {
+                line_addr: ev.line_addr,
+            });
             if ev.snoop_id != RELEASE_ID_NONE {
                 self.release_ack_out.call(ReleaseAck {
                     snoop_id: ev.snoop_id,
@@ -920,12 +927,16 @@ impl O3CpuBridgeCL {
         }
 
         if pops.dtrans_req > 0 {
-            self.st_dtrans_req_head = self.st_dtrans_req_head.wrapping_add(pops.dtrans_req) % BRIDGE_Q;
+            self.st_dtrans_req_head =
+                self.st_dtrans_req_head.wrapping_add(pops.dtrans_req) % BRIDGE_Q;
             self.st_dtrans_req_count = self.st_dtrans_req_count.wrapping_sub(pops.dtrans_req);
         }
         for m in self.q_dtrans_req.drain() {
             if self.st_dtrans_req_count < BRIDGE_Q {
-                let tail = self.st_dtrans_req_head.wrapping_add(self.st_dtrans_req_count) % BRIDGE_Q;
+                let tail = self
+                    .st_dtrans_req_head
+                    .wrapping_add(self.st_dtrans_req_count)
+                    % BRIDGE_Q;
                 self.st_dtrans_req[tail] = m;
                 self.st_dtrans_req_count = self.st_dtrans_req_count.wrapping_add(1);
             }
@@ -1051,14 +1062,12 @@ impl O3CpuBridgeCL {
             }
         }
         if pops.snoop_req > 0 {
-            self.st_snoop_req_head =
-                self.st_snoop_req_head.wrapping_add(pops.snoop_req) % BRIDGE_Q;
+            self.st_snoop_req_head = self.st_snoop_req_head.wrapping_add(pops.snoop_req) % BRIDGE_Q;
             self.st_snoop_req_count = self.st_snoop_req_count.wrapping_sub(pops.snoop_req);
         }
         for m in self.q_snoop_req.drain() {
             if self.st_snoop_req_count < BRIDGE_Q {
-                let tail =
-                    self.st_snoop_req_head.wrapping_add(self.st_snoop_req_count) % BRIDGE_Q;
+                let tail = self.st_snoop_req_head.wrapping_add(self.st_snoop_req_count) % BRIDGE_Q;
                 self.st_snoop_req[tail] = m;
                 self.st_snoop_req_count = self.st_snoop_req_count.wrapping_add(1);
             }
@@ -1075,14 +1084,12 @@ impl O3CpuBridgeCL {
             }
         }
         if pops.snoop_ack > 0 {
-            self.st_snoop_ack_head =
-                self.st_snoop_ack_head.wrapping_add(pops.snoop_ack) % BRIDGE_Q;
+            self.st_snoop_ack_head = self.st_snoop_ack_head.wrapping_add(pops.snoop_ack) % BRIDGE_Q;
             self.st_snoop_ack_count = self.st_snoop_ack_count.wrapping_sub(pops.snoop_ack);
         }
         for m in self.q_snoop_ack.drain() {
             if self.st_snoop_ack_count < BRIDGE_Q {
-                let tail =
-                    self.st_snoop_ack_head.wrapping_add(self.st_snoop_ack_count) % BRIDGE_Q;
+                let tail = self.st_snoop_ack_head.wrapping_add(self.st_snoop_ack_count) % BRIDGE_Q;
                 self.st_snoop_ack[tail] = m;
                 self.st_snoop_ack_count = self.st_snoop_ack_count.wrapping_add(1);
             }
@@ -1428,7 +1435,6 @@ impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
     }
 }
 
-
 /// CHI wire boundary (PL2 spec 5.1-5.3): RXSNP flits decode
 /// in `ChiSnoopWire` and forward to PL2 with backpressure;
 /// the DUT completion encodes onto TXRSP/TXDAT under
@@ -1445,8 +1451,10 @@ impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
 /// issue intake carries the modelled allocate/copyback forms
 /// whose completion routes the returned state to PL2 on
 /// `perm_update_out` and retains the assembled fill for
-/// observation. MSHR-correlated fill installation stays on
-/// the legacy memory port until that reroute lands (residue).
+/// observation. The demand intake carries PL2 fill/copyback/
+/// NC requests by owner mem-id; their exactly-once completion
+/// returns on `demand_txn_done_out` for MSHR-correlated fill
+/// installation, writeback release and NC assembly.
 /// A request stash holds while the link is down or the
 /// adapter backpressures; nothing is dropped. The legacy
 /// internal seam (`ext_snoop_req_in`) stays for block-level
@@ -1465,6 +1473,7 @@ struct SnoopPortDelta {
     pop_config: bool,
     pop_perm_req: bool,
     pop_txn_req: bool,
+    pop_demand_req: bool,
     pop_tx_req_credit: bool,
     resp_pop: bool,
     wire_req_valid: bool,
@@ -1473,6 +1482,10 @@ struct SnoopPortDelta {
     perm_req: PermUpgradeReq,
     txn_req_valid: bool,
     txn_req: WireTxnReq,
+    demand_req_valid: bool,
+    demand_req: WireTxnReq,
+    done_valid: bool,
+    done: WireTxnDone,
     grant_valid: bool,
     grant: PermUpgradeGrant,
     update_valid: bool,
@@ -1528,6 +1541,14 @@ pub struct SnoopPortCL {
     #[state(default = WIRE_TXN_REQ_EMPTY)]
     st_txn_req: WireTxnReq,
     #[state(default = false)]
+    st_demand_req_valid: bool,
+    #[state(default = WIRE_TXN_REQ_EMPTY)]
+    st_demand_req: WireTxnReq,
+    #[state(default = false)]
+    st_done_valid: bool,
+    #[state(default = WIRE_TXN_DONE_EMPTY)]
+    st_done: WireTxnDone,
+    #[state(default = false)]
     st_grant_valid: bool,
     #[state(default = PERM_UPGRADE_GRANT_EMPTY)]
     st_grant: PermUpgradeGrant,
@@ -1565,6 +1586,11 @@ pub struct SnoopPortCL {
     pending_perm_req: Pending<PermUpgradeReq>,
     #[pending(vis = bypass)]
     pending_txn_req: Pending<WireTxnReq>,
+    // Registered intake, as the permission seam: PL2 drives
+    // demand issue from its once and consumes the completion
+    // in the same once.
+    #[pending]
+    pending_demand_req: Pending<WireTxnReq>,
     #[pending(vis = bypass)]
     pending_tx_req_credit: Pending<u8>,
     #[pending]
@@ -1597,6 +1623,10 @@ pub struct SnoopPortCL {
     /// Returned fill/grant state report into PL2.
     #[caller]
     pub perm_update_out: Caller<PermUpdate, ()>,
+    /// Demand completion into PL2, echoing the owner mem-id
+    /// exactly once per accepted demand request.
+    #[caller]
+    pub demand_txn_done_out: Caller<WireTxnDone, ()>,
 }
 
 impl SnoopPortCL {
@@ -1634,6 +1664,16 @@ impl SnoopPortCL {
     pub fn chi_txn_req_in(&mut self, req: WireTxnReq) {
         self.pending_txn_req.set(req);
     }
+    /// PL2 demand issue intake (fill/copyback/NC): held in
+    /// the stash until the adapter issues it (link up, slot
+    /// and queue storage, same-line hazard clear). The
+    /// completion returns on `demand_txn_done_out` echoing
+    /// the owner identity; a malformed shape returns an
+    /// error completion instead of dropping the demand.
+    #[callee(rdy = !self.pending_demand_req.valid())]
+    pub fn demand_txn_req_in(&mut self, req: WireTxnReq) {
+        self.pending_demand_req.set(req);
+    }
     /// Peer TXREQ credit return (LCRDV pulse count).
     #[callee(rdy = !self.pending_tx_req_credit.valid())]
     pub fn tx_req_credit_in(&mut self, pulses: u8) {
@@ -1669,6 +1709,7 @@ impl SnoopPortCL {
             pop_config: false,
             pop_perm_req: false,
             pop_txn_req: false,
+            pop_demand_req: false,
             pop_tx_req_credit: false,
             resp_pop: false,
             wire_req_valid: self.st_wire_req_valid,
@@ -1677,6 +1718,10 @@ impl SnoopPortCL {
             perm_req: self.st_perm_req,
             txn_req_valid: self.st_txn_req_valid,
             txn_req: self.st_txn_req,
+            demand_req_valid: self.st_demand_req_valid,
+            demand_req: self.st_demand_req,
+            done_valid: self.st_done_valid,
+            done: self.st_done,
             grant_valid: self.st_grant_valid,
             grant: self.st_grant,
             update_valid: self.st_update_valid,
@@ -1710,7 +1755,7 @@ impl SnoopPortCL {
                 wire = w;
                 if let Err(e) = r {
                     delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
-                delta.last_wire_error = pure::wire_error_code(e);
+                    delta.last_wire_error = pure::wire_error_code(e);
                 }
             }
             delta.pop_link_cmd = true;
@@ -1723,8 +1768,7 @@ impl SnoopPortCL {
             delta.pop_tx_req_credit = true;
         }
         if self.pending_rx_rsp.valid() {
-            let (w, r) =
-                pure::ChiSnoopWire::rx_rsp_step(wire, self.pending_rx_rsp.peek());
+            let (w, r) = pure::ChiSnoopWire::rx_rsp_step(wire, self.pending_rx_rsp.peek());
             wire = w;
             if let Err(e) = r {
                 delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
@@ -1733,8 +1777,7 @@ impl SnoopPortCL {
             delta.pop_rx_rsp = true;
         }
         if self.pending_rx_dat.valid() {
-            let (w, r) =
-                pure::ChiSnoopWire::rx_dat_step(wire, self.pending_rx_dat.peek());
+            let (w, r) = pure::ChiSnoopWire::rx_dat_step(wire, self.pending_rx_dat.peek());
             wire = w;
             if let Err(e) = r {
                 delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
@@ -1765,7 +1808,7 @@ impl SnoopPortCL {
                     Err(WireError::TxQueueFull) => {}
                     Err(e) => {
                         delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
-                delta.last_wire_error = pure::wire_error_code(e);
+                        delta.last_wire_error = pure::wire_error_code(e);
                         delta.resp_pop = true;
                     }
                 }
@@ -1799,13 +1842,14 @@ impl SnoopPortCL {
             }
             delta.pop_rx_snp = true;
         }
-        // Outbound issue, one per cycle, permission upgrade
-        // first. Backpressure holds the stash; a malformed or
-        // unsupported generic request is dropped counted. A
-        // permission request is never dropped: a
-        // non-backpressure refusal returns one Invalid grant
-        // echoing its identity (held while the grant stash
-        // is occupied).
+        // Outbound issue, one per cycle: permission upgrade,
+        // then PL2 demand, then generic. Backpressure holds
+        // the stash; a malformed generic request is dropped
+        // counted. A permission or demand request is never
+        // dropped: a non-backpressure refusal returns one
+        // Invalid grant / error completion echoing its
+        // identity (held while the routing stash is
+        // occupied), so no waiter hangs on a refused shape.
         if self.pending_perm_req.valid() && !delta.perm_req_valid {
             delta.perm_req = self.pending_perm_req.peek();
             delta.perm_req_valid = true;
@@ -1816,16 +1860,27 @@ impl SnoopPortCL {
             delta.txn_req_valid = true;
             delta.pop_txn_req = true;
         }
+        if self.pending_demand_req.valid() && !delta.demand_req_valid {
+            delta.demand_req = self.pending_demand_req.peek();
+            delta.demand_req_valid = true;
+            delta.pop_demand_req = true;
+        }
         if delta.perm_req_valid {
             let (w, r) = pure::ChiSnoopWire::issue_txn_step(
                 wire,
                 WireTxnReq {
                     op: ChiReqOp::CleanUnique,
-                    line_addr: delta.perm_req.line_addr,
+                    line_addr: delta.perm_req.line_addr & ((1u64 << PA_BITS) - 1),
                     data: [0; 64],
                     exp_comp_ack: false,
                     qos: 0,
                     upgrade_id: delta.perm_req.upgrade_id,
+                    owner_id: 0,
+                    owner_valid: false,
+                    size: 64,
+                    order: 0,
+                    mem_attr: 0,
+                    excl: false,
                 },
             );
             wire = w;
@@ -1837,11 +1892,10 @@ impl SnoopPortCL {
                 | Err(WireError::DuplicateTxn) => {}
                 Err(e) => {
                     if !delta.grant_valid {
-                        delta.wire_error_count =
-                            delta.wire_error_count.wrapping_add(1);
+                        delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
                         delta.last_wire_error = pure::wire_error_code(e);
                         delta.grant = PermUpgradeGrant {
-                            line_addr: delta.perm_req.line_addr,
+                            line_addr: delta.perm_req.line_addr & ((1u64 << PA_BITS) - 1),
                             granted_state: CohState::Invalid,
                             upgrade_id: delta.perm_req.upgrade_id,
                         };
@@ -1850,11 +1904,59 @@ impl SnoopPortCL {
                     }
                 }
             }
+        } else if delta.demand_req_valid {
+            // Demand issue carries the PL2 owner identity and
+            // no upgrade identity; its completion routes to
+            // PL2 exactly once by that identity.
+            let mut demand_req = delta.demand_req;
+            // Core PA form may be sign-extended; the wire
+            // carries the profile PA width. Owner identity,
+            // not the address form, correlates completion.
+            demand_req.line_addr &= (1u64 << PA_BITS) - 1;
+            demand_req.upgrade_id = 0;
+            demand_req.owner_valid = true;
+            let (w, r) = pure::ChiSnoopWire::issue_txn_step(wire, demand_req);
+            wire = w;
+            match r {
+                Ok(_) => delta.demand_req_valid = false,
+                Err(WireError::LinkDown)
+                | Err(WireError::NoTxnSlot)
+                | Err(WireError::TxQueueFull)
+                | Err(WireError::DuplicateTxn) => {}
+                Err(e) => {
+                    if !delta.done_valid {
+                        delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                        delta.last_wire_error = pure::wire_error_code(e);
+                        delta.done = WireTxnDone {
+                            txn_id: 0,
+                            upgrade_id: 0,
+                            owner_id: demand_req.owner_id,
+                            owner_valid: true,
+                            op: demand_req.op,
+                            line_addr: demand_req.line_addr,
+                            size: demand_req.size,
+                            state: CohState::Invalid,
+                            dirty_transfer: false,
+                            resp_err: RespErr::NonDataError,
+                            data_valid: false,
+                            line_data: [0; 64],
+                            dbid_valid: false,
+                            dbid: 0,
+                            read_receipt: false,
+                        };
+                        delta.done_valid = true;
+                        delta.demand_req_valid = false;
+                    }
+                }
+            }
         } else if delta.txn_req_valid {
-            // Generic issue carries no permission identity:
-            // its completion is a state report, never a grant.
+            // Generic issue carries no identity: its
+            // completion is a state report, never a grant or
+            // a demand completion.
             let mut txn_req = delta.txn_req;
+            txn_req.line_addr &= (1u64 << PA_BITS) - 1;
             txn_req.upgrade_id = 0;
+            txn_req.owner_valid = false;
             let (w, r) = pure::ChiSnoopWire::issue_txn_step(wire, txn_req);
             wire = w;
             match r {
@@ -1871,27 +1973,43 @@ impl SnoopPortCL {
             }
         }
         // Exactly-once completion drain, one per cycle while
-        // both routing stashes are free; otherwise the
+        // every routing stash is free; otherwise the
         // completion holds in the adapter queue.
-        if !delta.grant_valid && !delta.update_valid {
+        if !delta.grant_valid && !delta.update_valid && !delta.done_valid {
             let (w, done) = pure::ChiSnoopWire::pop_completion_step(wire);
             wire = w;
             if let Some(done) = done {
                 delta.txn_done_count = delta.txn_done_count.wrapping_add(1);
-                let failed = done.resp_err == RespErr::DataError
-                    || done.resp_err == RespErr::NonDataError;
+                let failed =
+                    done.resp_err == RespErr::DataError || done.resp_err == RespErr::NonDataError;
                 // Final permission folds PassDirty into the
                 // dirty bit (5.1): SharedClean with dirty
                 // transfer is SharedDirty; UniqueDirty and
                 // SharedDirty already carry it, Invalid stays.
-                let final_state = if done.state == CohState::SharedClean
-                    && done.dirty_transfer
-                {
+                let final_state = if done.state == CohState::SharedClean && done.dirty_transfer {
                     CohState::SharedDirty
                 } else {
                     done.state
                 };
-                if done.upgrade_id != 0 {
+                if done.owner_valid {
+                    // Demand completion: PL2 installs/releases
+                    // by owner identity; the returned state
+                    // folds PassDirty as for a grant.
+                    let mut routed = done;
+                    routed.state = if failed {
+                        CohState::Invalid
+                    } else {
+                        final_state
+                    };
+                    delta.done = routed;
+                    delta.done_valid = true;
+                    if done.data_valid && !failed {
+                        delta.fill_count = delta.fill_count.wrapping_add(1);
+                        delta.last_fill_addr = done.line_addr;
+                        delta.last_fill_state = final_state;
+                        delta.last_fill_data = done.line_data;
+                    }
+                } else if done.upgrade_id != 0 {
                     // The one grant owed to this request,
                     // echoing its identity exactly once.
                     delta.grant = PermUpgradeGrant {
@@ -1928,6 +2046,10 @@ impl SnoopPortCL {
         if delta.update_valid && self.perm_update_out.rdy() {
             self.perm_update_out.call(delta.update);
             delta.update_valid = false;
+        }
+        if delta.done_valid && self.demand_txn_done_out.rdy() {
+            self.demand_txn_done_out.call(delta.done);
+            delta.done_valid = false;
         }
         // One seam request per cycle into PL2, wire first.
         if delta.wire_req_valid && self.ext_snoop_req_out.rdy() {
@@ -2012,6 +2134,9 @@ impl SnoopPortCL {
             if delta.pop_txn_req {
                 let _ = self.pending_txn_req.try_consume();
             }
+            if delta.pop_demand_req {
+                let _ = self.pending_demand_req.try_consume();
+            }
             if delta.pop_tx_req_credit {
                 let _ = self.pending_tx_req_credit.try_consume();
             }
@@ -2025,6 +2150,10 @@ impl SnoopPortCL {
             self.st_perm_req = delta.perm_req;
             self.st_txn_req_valid = delta.txn_req_valid;
             self.st_txn_req = delta.txn_req;
+            self.st_demand_req_valid = delta.demand_req_valid;
+            self.st_demand_req = delta.demand_req;
+            self.st_done_valid = delta.done_valid;
+            self.st_done = delta.done;
             self.st_grant_valid = delta.grant_valid;
             self.st_grant = delta.grant;
             self.st_update_valid = delta.update_valid;
@@ -2050,6 +2179,36 @@ impl SnoopPortCL {
             } else {
                 self.state_resp_overflow = self.state_resp_overflow.wrapping_add(1);
             }
+        }
+    }
+}
+
+/// Named legacy sink for PL2's standalone/TB memory port in
+/// the composed CPU: demand traffic crosses the CHI wire, so
+/// this count must stay zero; the port is bound here only to
+/// satisfy elaboration and to make any legacy use observable.
+#[cl_component]
+pub struct PL2LegacyMemSinkCL {
+    #[state(default = 0)]
+    pub state_req_count: u64,
+    #[pending]
+    q: PendingBatch<PL2MemReq, 4>,
+}
+impl PL2LegacyMemSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl PL2LegacyMemSinkCL {
+    #[callee]
+    pub fn pl2_mem_req_in(&mut self, _req: PL2MemReq) {
+        self.q.push(_req);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _req in self.q.drain() {
+            self.state_req_count = self.state_req_count.wrapping_add(1);
         }
     }
 }
@@ -2137,16 +2296,13 @@ impl ChiWireSinkCL {
             self.state_last_tx_dat = words;
         }
         for pulses in self.q_credit.drain() {
-            self.state_credit_pulses =
-                self.state_credit_pulses.wrapping_add(pulses as u64);
+            self.state_credit_pulses = self.state_credit_pulses.wrapping_add(pulses as u64);
         }
         for pulses in self.q_credit_rsp.drain() {
-            self.state_credit_pulses_rsp =
-                self.state_credit_pulses_rsp.wrapping_add(pulses as u64);
+            self.state_credit_pulses_rsp = self.state_credit_pulses_rsp.wrapping_add(pulses as u64);
         }
         for pulses in self.q_credit_dat.drain() {
-            self.state_credit_pulses_dat =
-                self.state_credit_pulses_dat.wrapping_add(pulses as u64);
+            self.state_credit_pulses_dat = self.state_credit_pulses_dat.wrapping_add(pulses as u64);
         }
     }
 }
@@ -2415,7 +2571,8 @@ impl<const NT: usize> DvmParticipantCL<NT> {
                     false
                 }
             } else if self.local_ic_ack_out.rdy() {
-                self.local_ic_ack_out.call(ICacheFlushAck { flush_ack: true });
+                self.local_ic_ack_out
+                    .call(ICacheFlushAck { flush_ack: true });
                 d.ic_local_done = d.ic_local_done.wrapping_add(1);
                 true
             } else {
@@ -2565,9 +2722,8 @@ pub struct O3Cpu<
     pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>>,
     pub mmu: CompHandle<MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>>,
-    pub l1d: CompHandle<
-        L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>,
-    >,
+    pub l1d:
+        CompHandle<L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>>,
     pub pl2: CompHandle<PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>>,
     pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
     pub bridge: CompHandle<O3CpuBridgeCL>,
@@ -2603,6 +2759,9 @@ pub struct O3Cpu<
     /// `chi_wire_sink` until rebound.
     pub snoop_port: CompHandle<SnoopPortCL>,
     pub chi_wire_sink: CompHandle<ChiWireSinkCL>,
+    /// Legacy PL2 memory-port sink (standalone/TB form only;
+    /// count stays zero in composition, sole external wire).
+    pub pl2_legacy_mem_sink: CompHandle<PL2LegacyMemSinkCL>,
 }
 
 impl<
@@ -2615,46 +2774,38 @@ impl<
         const L1_CPRED: u8,
         const L2_CPRED: u8,
         const PREFETCH_PORT: bool,
-    > O3Cpu<
-        NT,
-        ROB_SZ,
-        LQ_SZ,
-        SQ_SZ,
-        L2_ENABLE,
-        LATENCY,
-        L1_CPRED,
-        L2_CPRED,
-        PREFETCH_PORT,
-    >
+    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, PREFETCH_PORT>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
         // Spec section 2 default geometry, in parameter order:
-    // DTLBEntries 64, ITLBEntries 16, WalkCacheEntriesPerLevel 32,
-    // L2Sets 256, L2Ways 8, NumWalkers 4, MissQueueDepth 8,
-    // RespQueueDepth 16, DTLBWays 4, DTLBBanks 8, ITLBWays 4,
-    // L2Banks 2, L2ReqPerCycle 2, DTLBPorts 7. The last two
-    // parameters keep defaults: WalkCacheLookupsPerCycle 1, NT.
+        // DTLBEntries 64, ITLBEntries 16, WalkCacheEntriesPerLevel 32,
+        // L2Sets 256, L2Ways 8, NumWalkers 4, MissQueueDepth 8,
+        // RespQueueDepth 16, DTLBWays 4, DTLBBanks 8, ITLBWays 4,
+        // L2Banks 2, L2ReqPerCycle 2, DTLBPorts 7. The last two
+        // parameters keep defaults: WalkCacheLookupsPerCycle 1, NT.
         type MmuT = MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
-        type L1dT =
-            L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
+        type L1dT = L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
         type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
 
-        let core = O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::build(
-            sim,
-            &format!("{prefix}_core"),
-            trap_latency,
-            ipred_enabled,
-        );
+        let core =
+            O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::build(
+                sim,
+                &format!("{prefix}_core"),
+                trap_latency,
+                ipred_enabled,
+            );
         let icache = sim.add_named(&format!("{prefix}_icache"), IcT::construct());
         let mmu = sim.add_named(&format!("{prefix}_mmu"), MmuT::construct());
         let l1d = sim.add_named(&format!("{prefix}_l1d"), L1dT::construct());
-        let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct());
+        let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct_demand_wire());
         let cache_ctrl = sim.add_named(&format!("{prefix}_cctrl"), CcT::construct());
         let bridge = sim.add_named(&format!("{prefix}_bridge"), O3CpuBridgeCL::construct());
-        let pl2_service_sink =
-            sim.add_named(&format!("{prefix}_pl2_service_sink"), PL2ServiceSinkCL::construct());
+        let pl2_service_sink = sim.add_named(
+            &format!("{prefix}_pl2_service_sink"),
+            PL2ServiceSinkCL::construct(),
+        );
         let pl2_ack_sink =
             sim.add_named(&format!("{prefix}_pl2_ack_sink"), PL2AckSinkCL::construct());
         bind_pl2_service_sink_residual(&pl2, &pl2_service_sink, &pl2_ack_sink);
@@ -2670,17 +2821,21 @@ impl<
             &format!("{prefix}_tlbi"),
             TlbiControllerCL::<NT>::construct(),
         );
-        let tlbi_complete_sink = sim.add_named(
-            &format!("{prefix}_tlbi_complete"),
-            TidSinkCL::construct(),
-        );
-        let snoop_port = sim.add_named(
-            &format!("{prefix}_snoop_port"),
-            SnoopPortCL::construct(),
-        );
+        let tlbi_complete_sink =
+            sim.add_named(&format!("{prefix}_tlbi_complete"), TidSinkCL::construct());
+        let snoop_port = sim.add_named(&format!("{prefix}_snoop_port"), SnoopPortCL::construct());
         let chi_wire_sink = sim.add_named(
             &format!("{prefix}_chi_wire_sink"),
             ChiWireSinkCL::construct(),
+        );
+        let pl2_legacy_mem_sink = sim.add_named(
+            &format!("{prefix}_pl2_legacy_mem_sink"),
+            PL2LegacyMemSinkCL::construct(),
+        );
+        bind(
+            &mut pl2.borrow_mut().pl2_mem_req,
+            &pl2_legacy_mem_sink,
+            PL2LegacyMemSinkCL::pl2_mem_req_in_ref(),
         );
         let dvm_participant = sim.add_named(
             &format!("{prefix}_dvm_participant"),
@@ -2957,11 +3112,7 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::pl2_ic_inv_req_in_ref(),
             );
-            bind(
-                &mut l2.release_event,
-                &cache_ctrl,
-                CcT::release_event_ref(),
-            );
+            bind(&mut l2.release_event, &cache_ctrl, CcT::release_event_ref());
             bind(
                 &mut l2.ext_snoop_resp,
                 &snoop_port,
@@ -3010,11 +3161,7 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::icache_flush_ack_ref(),
             );
-            bind(
-                &mut dp.dvm_ic_ack_out,
-                &pl2,
-                Pl2T::dvm_ic_flush_ack_ref(),
-            );
+            bind(&mut dp.dvm_ic_ack_out, &pl2, Pl2T::dvm_ic_flush_ack_ref());
             bind(
                 &mut dp.bp_flush_out,
                 &core.frontend.bpu,
@@ -3033,9 +3180,21 @@ impl<
         );
         {
             let mut sp = snoop_port.borrow_mut();
-            bind(&mut sp.tx_req_out, &chi_wire_sink, ChiWireSinkCL::tx_req_in_ref());
-            bind(&mut sp.tx_rsp_out, &chi_wire_sink, ChiWireSinkCL::tx_rsp_in_ref());
-            bind(&mut sp.tx_dat_out, &chi_wire_sink, ChiWireSinkCL::tx_dat_in_ref());
+            bind(
+                &mut sp.tx_req_out,
+                &chi_wire_sink,
+                ChiWireSinkCL::tx_req_in_ref(),
+            );
+            bind(
+                &mut sp.tx_rsp_out,
+                &chi_wire_sink,
+                ChiWireSinkCL::tx_rsp_in_ref(),
+            );
+            bind(
+                &mut sp.tx_dat_out,
+                &chi_wire_sink,
+                ChiWireSinkCL::tx_dat_in_ref(),
+            );
             bind(
                 &mut sp.rx_snp_credit_out,
                 &chi_wire_sink,
@@ -3058,11 +3217,9 @@ impl<
                 &pl2,
                 Pl2T::perm_upgrade_grant_ref(),
             );
-            bind(
-                &mut sp.perm_update_out,
-                &pl2,
-                Pl2T::perm_update_req_ref(),
-            );
+            bind(&mut sp.perm_update_out, &pl2, Pl2T::perm_update_req_ref());
+            // Demand completion into PL2 by owner identity.
+            bind(&mut sp.demand_txn_done_out, &pl2, Pl2T::chi_txn_done_ref());
         }
         // PL2 permission-upgrade seam into the wire port: a
         // Shared-resident write issues CleanUnique on TXREQ
@@ -3071,6 +3228,14 @@ impl<
             &mut pl2.borrow_mut().perm_upgrade_req,
             &snoop_port,
             SnoopPortCL::perm_upgrade_req_in_ref(),
+        );
+        // PL2 demand seam into the wire port: fill, copyback
+        // and NC issue on TXREQ; the legacy memory port stays
+        // unbound in the composed CPU (sole external wire).
+        bind(
+            &mut pl2.borrow_mut().chi_txn_req,
+            &snoop_port,
+            SnoopPortCL::demand_txn_req_in_ref(),
         );
         // Platform prefetcher source into PL2; IPF epoch stamping
         // reads the ICache flush epoch at forward time.
@@ -3185,11 +3350,7 @@ impl<
                 L1dT::snoop_inv_req_ref(),
             );
             bind(&mut br.ic_inv_req_out, &icache, IcT::ic_inv_req_ref());
-            bind(
-                &mut br.pl2_snoop_ack_out,
-                &pl2,
-                Pl2T::snoop_inv_ack_ref(),
-            );
+            bind(&mut br.pl2_snoop_ack_out, &pl2, Pl2T::snoop_inv_ack_ref());
             bind(&mut br.pl2_ic_ack_out, &pl2, Pl2T::ic_inv_ack_ref());
             bind(
                 &mut br.release_ack_out,
@@ -3276,6 +3437,7 @@ impl<
             dvm_participant,
             snoop_port,
             chi_wire_sink,
+            pl2_legacy_mem_sink,
         }
     }
 }

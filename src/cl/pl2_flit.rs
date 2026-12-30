@@ -18,15 +18,14 @@
 //! link-state rules (spec 5.1-5.2).
 //! Residue (named): wiring the endpoint map into the
 //! `PL2CacheCL` NC scheduler (its `pure::endpoint_key` seam
-//! keeps the fallback behaviour this map reproduces); NC
-//! ReadNoSnp/WriteNoSnp wire issue (the exact-size NC route
-//! stays on the legacy memory port); DVM flit routing to the
+//! keeps the fallback behaviour this map reproduces); DVM
+//! flit routing to the
 //! `ExtDvmReq` seam (no DVM payload packing or SnpDVMOpResp
 //! form in this profile, refused counted); link deactivation
 //! handshake beyond refusing while busy.
 
-use crate::cl::pl2_chi::{CohState, SnoopReq, TxChannel, PRODUCTION_PROFILE};
 pub use crate::cl::pl2_chi::{ChiReqOp, SnoopOp};
+use crate::cl::pl2_chi::{CohState, SnoopReq, TxChannel, PRODUCTION_PROFILE};
 use ratchet::ClTrace;
 
 /// Purity seam (Ratchet section 2): helpers a CL body may call
@@ -1318,11 +1317,13 @@ impl LinkCreditBank {
 //
 // Outbound transactions (5.1/5.2): `issue_txn` allocates a
 // unique TxnID and slot and queues the TXREQ flit for the
-// modelled full-line forms (ReadClean/ReadUnique allocate,
+// modelled forms (ReadClean/ReadUnique allocate,
 // CleanUnique/MakeUnique permission, CleanShared/
 // CleanInvalid/MakeInvalid/Evict maintenance,
 // WriteCleanFull/WriteBackFull copyback with a DBID data
-// phase). A live same-line transaction refuses a second
+// phase, and exact-size ReadNoSnp/WriteNoSnpFull/
+// WriteNoSnpPtl under 6.1-6.3). A live same-line
+// transaction refuses a second
 // issue (`DuplicateTxn`): CHI hazard rules serialize one
 // key, and the caller holds the request. Completion is
 // exactly once through `pop_completion`; the slot and TxnID
@@ -1385,7 +1386,6 @@ pub const WIRE_DONE_DEPTH: usize = 16;
 /// (1.5/7.2).
 pub const WIRE_DEFAULT_HOME: u16 = 0;
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum WireError {
     BadFlit,
@@ -1437,10 +1437,20 @@ pub struct WireSnoopResp {
 /// One PL2-originated outbound request presented for TXREQ
 /// issue (5.1). `data` is the retained copyback payload for
 /// the write forms and is ignored otherwise; for an
-/// allocating read it is overwritten by the fill beats.
-/// `upgrade_id` is the PL2 CleanUnique seam identity
-/// (nonzero only for a permission-upgrade issue, echoed in
-/// the completion); zero marks generic issue.
+/// allocating read it is overwritten by the fill beats. For
+/// an NC form `line_addr` is the exact transfer address,
+/// `size` the exact byte count (a power of two within one
+/// line; the PL2 NC scheduler partitions a wider exact span
+/// into such transfers, 6.1), `data[0..size]` the write
+/// payload in span order, and `order`/`mem_attr`/`excl` the
+/// 6.1-6.3 attributes. Coherent forms are full-line
+/// (`size` 64, line-aligned) and the engine derives their
+/// attributes. `upgrade_id` is the PL2 CleanUnique seam
+/// identity (nonzero only for a permission-upgrade issue,
+/// echoed in the completion); `owner_id`/`owner_valid` is
+/// the PL2 demand identity (MSHR/writeback/NC mem-id)
+/// echoed in the completion for exactly-once correlation.
+/// Both zero/false marks generic issue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WireTxnReq {
     pub op: ChiReqOp,
@@ -1449,6 +1459,12 @@ pub struct WireTxnReq {
     pub exp_comp_ack: bool,
     pub qos: u8,
     pub upgrade_id: u16,
+    pub owner_id: u16,
+    pub owner_valid: bool,
+    pub size: u8,
+    pub order: u8,
+    pub mem_attr: u8,
+    pub excl: bool,
 }
 
 /// Exactly-once outbound completion (5.2): returned state and
@@ -1459,8 +1475,11 @@ pub struct WireTxnReq {
 pub struct WireTxnDone {
     pub txn_id: u16,
     pub upgrade_id: u16,
+    pub owner_id: u16,
+    pub owner_valid: bool,
     pub op: ChiReqOp,
     pub line_addr: u64,
+    pub size: u8,
     pub state: CohState,
     pub dirty_transfer: bool,
     pub resp_err: RespErr,
@@ -1478,13 +1497,22 @@ pub const WIRE_TXN_REQ_EMPTY: WireTxnReq = WireTxnReq {
     exp_comp_ack: false,
     qos: 0,
     upgrade_id: 0,
+    owner_id: 0,
+    owner_valid: false,
+    size: 64,
+    order: CHI_ORDER_NONE,
+    mem_attr: 0,
+    excl: false,
 };
 
-const WIRE_TXN_DONE_EMPTY: WireTxnDone = WireTxnDone {
+pub const WIRE_TXN_DONE_EMPTY: WireTxnDone = WireTxnDone {
     txn_id: 0,
     upgrade_id: 0,
+    owner_id: 0,
+    owner_valid: false,
     op: ChiReqOp::ReadClean,
     line_addr: 0,
+    size: 64,
     state: CohState::Invalid,
     dirty_transfer: false,
     resp_err: RespErr::Ok,
@@ -1595,8 +1623,14 @@ struct WireTxnSlot {
     valid: bool,
     txn_id: u16,
     upgrade_id: u16,
+    owner_id: u16,
+    owner_valid: bool,
     op: ChiReqOp,
     line_addr: u64,
+    size: u8,
+    order: u8,
+    mem_attr: u8,
+    excl: bool,
     qos: u8,
     exp_comp_ack: bool,
     issued: bool,
@@ -1633,8 +1667,14 @@ const WIRE_TXN_SLOT_EMPTY: WireTxnSlot = WireTxnSlot {
     valid: false,
     txn_id: 0,
     upgrade_id: 0,
+    owner_id: 0,
+    owner_valid: false,
     op: ChiReqOp::ReadClean,
     line_addr: 0,
+    size: 64,
+    order: CHI_ORDER_NONE,
+    mem_attr: 0,
+    excl: false,
     qos: 0,
     exp_comp_ack: false,
     issued: false,
@@ -1806,15 +1846,9 @@ impl ChiSnoopWire {
         if w.bank.rx[slot] < w.bank.cap {
             w.bank.rx[slot] += 1;
             match ch {
-                RxChannel::Rsp => {
-                    w.rx_rsp_returns_owed = w.rx_rsp_returns_owed.saturating_add(1)
-                }
-                RxChannel::Dat => {
-                    w.rx_dat_returns_owed = w.rx_dat_returns_owed.saturating_add(1)
-                }
-                RxChannel::Snp => {
-                    w.rx_snp_returns_owed = w.rx_snp_returns_owed.saturating_add(1)
-                }
+                RxChannel::Rsp => w.rx_rsp_returns_owed = w.rx_rsp_returns_owed.saturating_add(1),
+                RxChannel::Dat => w.rx_dat_returns_owed = w.rx_dat_returns_owed.saturating_add(1),
+                RxChannel::Snp => w.rx_snp_returns_owed = w.rx_snp_returns_owed.saturating_add(1),
             }
         }
         w
@@ -1862,7 +1896,28 @@ impl ChiSnoopWire {
     }
 
     fn op_expect_data(op: ChiReqOp) -> bool {
-        op == ChiReqOp::ReadClean || op == ChiReqOp::ReadUnique
+        op == ChiReqOp::ReadClean || op == ChiReqOp::ReadUnique || op == ChiReqOp::ReadNoSnp
+    }
+    fn op_is_nc(op: ChiReqOp) -> bool {
+        op == ChiReqOp::ReadNoSnp || op == ChiReqOp::WriteNoSnpFull || op == ChiReqOp::WriteNoSnpPtl
+    }
+    /// DAT beats a read completion must assemble: both beats
+    /// for a full line, only the beats the exact NC span
+    /// touches otherwise (6.1: no widened transfer).
+    fn req_beat_mask(op: ChiReqOp, addr: u64, size: u8) -> u8 {
+        if !pure::ChiSnoopWire::op_is_nc(op) {
+            return 0b11;
+        }
+        let off = (addr & 63) as usize;
+        let end = off + size as usize;
+        let mut mask = 0u8;
+        if off < 32 {
+            mask |= 0b01;
+        }
+        if end > 32 {
+            mask |= 0b10;
+        }
+        mask
     }
     fn op_supported(op: ChiReqOp) -> bool {
         match op {
@@ -1875,24 +1930,32 @@ impl ChiSnoopWire {
             | ChiReqOp::MakeInvalid
             | ChiReqOp::Evict
             | ChiReqOp::WriteCleanFull
-            | ChiReqOp::WriteBackFull => true,
-            ChiReqOp::ReadNoSnp
+            | ChiReqOp::WriteBackFull
+            | ChiReqOp::ReadNoSnp
             | ChiReqOp::WriteNoSnpFull
-            | ChiReqOp::WriteNoSnpPtl
-            | ChiReqOp::PCrdReturn => false,
+            | ChiReqOp::WriteNoSnpPtl => true,
+            ChiReqOp::PCrdReturn => false,
         }
     }
 
-    /// REQ flit for a slot: full-line coherent form (5.1).
-    /// Allocate is set only on the allocating reads; every
-    /// form is Cacheable/EWA/SnpAttr, no order, 64-byte size.
+    /// REQ flit for a slot. Coherent forms are full-line
+    /// (5.1): Allocate only on the allocating reads, every
+    /// form Cacheable/EWA/SnpAttr, no order, 64-byte size.
+    /// NC forms carry the exact address/size and the 6.1
+    /// attributes the scheduler selected (SnpAttr/Cacheable/
+    /// Allocate/EWA zero, Device per class, Endpoint Order
+    /// for an ordered stream, exclusive form for LR/SC).
     /// `return_node`/`return_txn` name the completion target
     /// identity (home node, this transaction).
     fn req_flit_step(self, idx: usize, allow_retry: bool, pcrd_type: u8) -> ReqFlit {
         let slot = self.txns[idx];
+        let nc = pure::ChiSnoopWire::op_is_nc(slot.op);
         let mut mem_attr = MEM_ATTR_CACHEABLE | MEM_ATTR_EWA | MEM_ATTR_SNP_ATTR;
-        if pure::ChiSnoopWire::op_expect_data(slot.op) {
+        if slot.op == ChiReqOp::ReadClean || slot.op == ChiReqOp::ReadUnique {
             mem_attr |= MEM_ATTR_ALLOCATE;
+        }
+        if nc {
+            mem_attr = slot.mem_attr;
         }
         ReqFlit {
             qos: slot.qos,
@@ -1903,13 +1966,25 @@ impl ChiSnoopWire {
             return_txn: slot.txn_id,
             opcode: pure::ChiReqOp::opcode(slot.op),
             addr: slot.line_addr,
-            size: 6,
-            order: CHI_ORDER_NONE,
+            size: if nc {
+                match slot.size {
+                    1 => 0,
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    16 => 4,
+                    32 => 5,
+                    _ => 6,
+                }
+            } else {
+                6
+            },
+            order: if nc { slot.order } else { CHI_ORDER_NONE },
             mem_attr,
             allow_retry,
             pcrd_type,
             exp_comp_ack: slot.exp_comp_ack,
-            excl: false,
+            excl: nc && slot.excl,
         }
     }
 
@@ -1987,7 +2062,9 @@ impl ChiSnoopWire {
     fn txn_complete(self, idx: usize) -> bool {
         let slot = self.txns[idx];
         slot.comp_received
-            && (!pure::ChiSnoopWire::op_expect_data(slot.op) || slot.data_mask == 0b11)
+            && (!pure::ChiSnoopWire::op_expect_data(slot.op)
+                || slot.data_mask
+                    == pure::ChiSnoopWire::req_beat_mask(slot.op, slot.line_addr, slot.size))
             && (!pure::ChiReqOp::expects_dbid(slot.op) || slot.data_queued)
     }
 
@@ -2006,17 +2083,35 @@ impl ChiSnoopWire {
             return w;
         }
         let slot = w.txns[idx];
+        // NC read data presents span-relative (`data[0]` is
+        // the exact address byte), matching the legacy
+        // response form the NC scheduler assembles from;
+        // coherent fill data is the full line.
+        let mut done_data = slot.line_data;
+        if slot.op == ChiReqOp::ReadNoSnp {
+            let off = (slot.line_addr & 63) as usize;
+            let mut shifted = [0u8; 64];
+            let mut i = 0usize;
+            while i < slot.size as usize && off + i < 64 {
+                shifted[i] = slot.line_data[off + i];
+                i += 1;
+            }
+            done_data = shifted;
+        }
         let tail = (w.done_head + w.done_len) % WIRE_DONE_DEPTH;
         w.done_q[tail] = WireTxnDone {
             txn_id: slot.txn_id,
             upgrade_id: slot.upgrade_id,
+            owner_id: slot.owner_id,
+            owner_valid: slot.owner_valid,
             op: slot.op,
             line_addr: slot.line_addr,
+            size: slot.size,
             state: slot.state,
             dirty_transfer: slot.dirty_transfer,
             resp_err: slot.resp_err,
             data_valid: pure::ChiSnoopWire::op_expect_data(slot.op),
-            line_data: slot.line_data,
+            line_data: done_data,
             dbid_valid: slot.dbid_valid,
             dbid: slot.dbid,
             read_receipt: slot.receipt,
@@ -2044,56 +2139,80 @@ impl ChiSnoopWire {
     fn pump_step(self) -> Self {
         let mut w = self;
         // Write data phase, gated on the DBID (5.2): payload
-        // retained in the slot until both beats queue.
+        // retained in the slot until its beats queue (both
+        // beats for a copyback, only the beats the exact NC
+        // span touches for a WriteNoSnp, with exact byte
+        // enables so no byte outside the span is enabled).
         let mut i = 0usize;
         while i < WIRE_TXN_SLOTS {
-            if w.txns[i].valid
-                && w.txns[i].data_pending
-                && w.tx_dat_len + 2 <= WIRE_TX_DAT_DEPTH
-            {
-                let slot = w.txns[i];
+            let slot0 = w.txns[i];
+            let beat_mask =
+                pure::ChiSnoopWire::req_beat_mask(slot0.op, slot0.line_addr, slot0.size);
+            let n_beats = (beat_mask & 1) as usize + ((beat_mask >> 1) & 1) as usize;
+            if slot0.valid && slot0.data_pending && w.tx_dat_len + n_beats <= WIRE_TX_DAT_DEPTH {
+                let slot = slot0;
+                let nc = pure::ChiSnoopWire::op_is_nc(slot.op);
                 let resp_code = if slot.op == ChiReqOp::WriteBackFull {
                     pure::encode_resp(CohState::Invalid, true)
+                } else if nc {
+                    pure::encode_resp(CohState::Invalid, false)
                 } else {
                     // WriteCleanFull retains a UniqueClean copy;
                     // the completion Resp confirms the state.
                     pure::encode_resp(CohState::UniqueClean, false)
                 };
+                let span_off = (slot.line_addr & 63) as usize;
                 let mut beat = 0usize;
                 while beat < 2 {
-                    let mut data = [0u64; 4];
-                    let mut wi = 0usize;
-                    while wi < 4 {
-                        let off = beat.wrapping_mul(32).wrapping_add(wi.wrapping_mul(8));
-                        let mut word = 0u64;
-                        let mut b = 0usize;
-                        while b < 8 {
-                            word |= (slot.line_data[off.wrapping_add(b)] as u64)
-                                .wrapping_shl(b.wrapping_mul(8) as u32);
-                            b = b.wrapping_add(1);
+                    if beat_mask & (1u8 << beat) != 0 {
+                        let mut data = [0u64; 4];
+                        let mut be = 0u32;
+                        let mut lane = 0usize;
+                        while lane < 32 {
+                            let line_off = beat * 32 + lane;
+                            // Payload byte for this lane: the
+                            // full line for a copyback, the
+                            // span-relative byte for NC.
+                            let (present, byte) = if nc {
+                                if line_off >= span_off && line_off < span_off + slot.size as usize
+                                {
+                                    (true, slot.line_data[line_off - span_off])
+                                } else {
+                                    (false, 0)
+                                }
+                            } else {
+                                (true, slot.line_data[line_off])
+                            };
+                            if present {
+                                be |= 1u32 << lane;
+                                data[lane / 8] |= (byte as u64).wrapping_shl((lane % 8) as u32 * 8);
+                            }
+                            lane += 1;
                         }
-                        data[wi] = word;
-                        wi += 1;
+                        let data_id = match pure::beat_data_id(beat) {
+                            Some(v) => v,
+                            None => 0,
+                        };
+                        let tail = (w.tx_dat_head + w.tx_dat_len) % WIRE_TX_DAT_DEPTH;
+                        w.tx_dat[tail] = DatFlit {
+                            qos: slot.qos,
+                            tgt_node: slot.dbid_src,
+                            src_node: w.local_node,
+                            txn_id: slot.dbid,
+                            op: if nc {
+                                ChiDatOp::NonCopyBackWrData
+                            } else {
+                                ChiDatOp::CopyBackWrData
+                            },
+                            resp: resp_code,
+                            resp_err: RespErr::Ok,
+                            dbid: slot.dbid,
+                            data_id,
+                            be,
+                            data,
+                        };
+                        w.tx_dat_len += 1;
                     }
-                    let data_id = match pure::beat_data_id(beat) {
-                        Some(v) => v,
-                        None => 0,
-                    };
-                    let tail = (w.tx_dat_head + w.tx_dat_len) % WIRE_TX_DAT_DEPTH;
-                    w.tx_dat[tail] = DatFlit {
-                        qos: slot.qos,
-                        tgt_node: slot.dbid_src,
-                        src_node: w.local_node,
-                        txn_id: slot.dbid,
-                        op: ChiDatOp::CopyBackWrData,
-                        resp: resp_code,
-                        resp_err: RespErr::Ok,
-                        dbid: slot.dbid,
-                        data_id,
-                        be: u32::MAX,
-                        data,
-                    };
-                    w.tx_dat_len += 1;
                     beat += 1;
                 }
                 w.txns[i].data_pending = false;
@@ -2106,10 +2225,7 @@ impl ChiSnoopWire {
         // CompAck, once, after the required responses (5.2).
         let mut i = 0usize;
         while i < WIRE_TXN_SLOTS {
-            if w.txns[i].valid
-                && w.txns[i].comp_ack_pending
-                && w.tx_rsp_len < WIRE_TX_RSP_DEPTH
-            {
+            if w.txns[i].valid && w.txns[i].comp_ack_pending && w.tx_rsp_len < WIRE_TX_RSP_DEPTH {
                 let slot = w.txns[i];
                 let tail = (w.tx_rsp_head + w.tx_rsp_len) % WIRE_TX_RSP_DEPTH;
                 w.tx_rsp[tail] = RspFlit {
@@ -2135,10 +2251,7 @@ impl ChiSnoopWire {
         // PCrdReturn on the TXREQ queue.
         let mut i = 0usize;
         while i < WIRE_TXN_SLOTS {
-            if w.txns[i].valid
-                && w.txns[i].retry_pending
-                && w.tx_req_len < WIRE_TX_REQ_DEPTH
-            {
+            if w.txns[i].valid && w.txns[i].retry_pending && w.tx_req_len < WIRE_TX_REQ_DEPTH {
                 let flit = pure::ChiSnoopWire::req_flit_step(w, i, false, w.txns[i].pcrd_type);
                 let entry = TxReqEntry {
                     flit,
@@ -2153,9 +2266,7 @@ impl ChiSnoopWire {
                 w.txns[i].retry_queued = true;
                 w.retries_queued += 1;
             }
-            if w.txns[i].valid
-                && w.txns[i].pcrd_return_pending
-                && w.tx_req_len < WIRE_TX_REQ_DEPTH
+            if w.txns[i].valid && w.txns[i].pcrd_return_pending && w.tx_req_len < WIRE_TX_REQ_DEPTH
             {
                 let slot = w.txns[i];
                 let entry = TxReqEntry {
@@ -2195,8 +2306,12 @@ impl ChiSnoopWire {
     /// `TxQueueFull`, `DuplicateTxn` for a live same-line
     /// transaction, which CHI hazard rules serialize) holds
     /// the request at the caller; nothing is dropped and no
-    /// identity is consumed on refusal. NC forms are
-    /// `UnsupportedOp` in this slice.
+    /// identity is consumed on refusal. A malformed shape
+    /// (unaligned coherent line, NC size not a power of two
+    /// within one line, WriteNoSnpFull not a full line,
+    /// NC attributes outside 6.1, exclusive on a coherent
+    /// form) is `BadFlit`: the caller faults the owner
+    /// before any side effect (6.1).
     pub fn issue_txn_step(self, req: WireTxnReq) -> (Self, Result<u16, WireError>) {
         let mut w = self;
         if !pure::ChiSnoopWire::op_supported(req.op) {
@@ -2205,14 +2320,27 @@ impl ChiSnoopWire {
         if !w.link_up {
             return (w, Err(WireError::LinkDown));
         }
-        if req.line_addr & 63 != 0 || req.line_addr >> PA_BITS != 0 {
+        let nc = pure::ChiSnoopWire::op_is_nc(req.op);
+        let shape_ok = if nc {
+            (req.size != 0 && req.size & (req.size - 1) == 0)
+                && req.size <= 64
+                && (req.line_addr & 63) as usize + req.size as usize <= 64
+                && req.order <= 0b11
+                && req.mem_attr & !MEM_ATTR_DEVICE == 0
+                && (req.op != ChiReqOp::WriteNoSnpFull
+                    || (req.size == 64 && req.line_addr & 63 == 0))
+                && (req.op != ChiReqOp::WriteNoSnpPtl || req.size < 64)
+        } else {
+            req.line_addr & 63 == 0 && req.size == 64 && !req.excl
+        };
+        if !shape_ok || req.line_addr >> PA_BITS != 0 {
             return (w, Err(WireError::BadFlit));
         }
         w = pure::ChiSnoopWire::pump_step(w);
         let mut slot_idx = WIRE_TXN_SLOTS;
         let mut i = 0usize;
         while i < WIRE_TXN_SLOTS {
-            if w.txns[i].valid && w.txns[i].line_addr == req.line_addr {
+            if w.txns[i].valid && (w.txns[i].line_addr & !63) == (req.line_addr & !63) {
                 return (w, Err(WireError::DuplicateTxn));
             }
             if !w.txns[i].valid && slot_idx == WIRE_TXN_SLOTS {
@@ -2236,8 +2364,14 @@ impl ChiSnoopWire {
             valid: true,
             txn_id: id,
             upgrade_id: req.upgrade_id,
+            owner_id: req.owner_id,
+            owner_valid: req.owner_valid,
             op: req.op,
             line_addr: req.line_addr,
+            size: req.size,
+            order: req.order,
+            mem_attr: req.mem_attr,
+            excl: req.excl,
             qos: req.qos,
             exp_comp_ack: req.exp_comp_ack,
             issued: false,
@@ -2572,10 +2706,7 @@ impl ChiSnoopWire {
     /// (all-or-nothing against queue storage), free the slot
     /// and return the RXSNP credit. `TxQueueFull` retains the
     /// slot so the caller retries the same completion.
-    pub fn on_snoop_resp_step(
-        self,
-        resp: WireSnoopResp,
-    ) -> (Self, Result<(), WireError>) {
+    pub fn on_snoop_resp_step(self, resp: WireSnoopResp) -> (Self, Result<(), WireError>) {
         let mut w = self;
         let mut slot_idx = WIRE_SNOOP_SLOTS;
         let mut i = 0usize;
@@ -2831,10 +2962,7 @@ impl ChiSnoopWire {
         }
         // While a retry is outstanding the original request
         // was not accepted: only the credit pairing may arrive.
-        if slot.retry_ack
-            && flit.op != ChiRspOp::RetryAck
-            && flit.op != ChiRspOp::PCrdGrant
-        {
+        if slot.retry_ack && flit.op != ChiRspOp::RetryAck && flit.op != ChiRspOp::PCrdGrant {
             w.proto_errors += 1;
             return (
                 pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
@@ -3093,6 +3221,17 @@ impl ChiSnoopWire {
                 Err(WireError::DuplicateBeat),
             );
         }
+        if pure::ChiSnoopWire::req_beat_mask(slot.op, slot.line_addr, slot.size) & (1u8 << beat)
+            == 0
+        {
+            // A beat outside the exact NC span widens the
+            // transfer (6.1); refused, transaction retained.
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::ProtocolError),
+            );
+        }
         let (w2, ok) = pure::ChiSnoopWire::record_resp_step(
             w,
             idx,
@@ -3147,12 +3286,7 @@ impl ChiSnoopWire {
         w.bank = LinkCreditBank::new(cap);
         w
     }
-    pub fn configure(
-        &mut self,
-        local_node: u16,
-        home_node: u16,
-        cap: u8,
-    ) -> Result<(), WireError> {
+    pub fn configure(&mut self, local_node: u16, home_node: u16, cap: u8) -> Result<(), WireError> {
         let (w, r) = self.configure_step(local_node, home_node, cap);
         *self = w;
         r

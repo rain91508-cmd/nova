@@ -1,6 +1,7 @@
 //! DCache spec slice B composed tests: freshness (undrained
 //! L1D/Sbuffer stores visible to PL2 ICache/MMU/PTE service),
-//! PMA access class on `pl2_mem`, prefetch source/consumer wiring
+//! CHI opcode intent on TXREQ (access class does not cross the
+//! wire), prefetch source/consumer wiring
 //! (IPF/DPF boundary port, its `ENABLE`/`PREFETCH_PORT` inclusion
 //! switch, ICache install consumer, feedback),
 //! and async-fault recorder IRQ delivery (mip.MEIP).
@@ -17,92 +18,14 @@ use nova::cl::params::{DCACHE_READ_PORTS, L2_HIT_LAT};
 use nova::cl::pl2_cache::{
     PL2CacheCL, PrefetchReq, PF_ATTR_CACHEABLE, PF_DEST_ICACHE, PF_DEST_L1D, PF_EV_DELIVERED,
 };
+use nova::cl::pl2_chi::ChiReqOp;
+use nova::cl::pl2_flit::ReqFlit;
 use nova::cl::types::{
-    CacheLineBytes, ICacheMemResp, MMUADResp, MMUADWrite, MMUPL2Req, PL2MemReq, PL2MemResp,
-    CACHE_LINE_ZERO, MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER, PL2_MEM_RESP_EMPTY,
-    REG_CLASS_INT,
+    CacheLineBytes, ICacheMemResp, MMUADResp, MMUADWrite, MMUPL2Req, CACHE_LINE_ZERO, REG_CLASS_INT,
 };
 use nova::tb::cachehier_tb::{CacheHierConfig, O3CoreCachehierTb};
+use nova::tb::chi_home::{bind_chi_home, ChiHomeMemCL};
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, TapReceiver};
-
-const RAM_LINES: usize = 8192; // 512 KiB
-
-#[cl_component]
-struct RamCL {
-    #[state(default = [CACHE_LINE_ZERO; RAM_LINES])]
-    pub mem: [CacheLineBytes; RAM_LINES],
-    #[state(default = [PL2_MEM_RESP_EMPTY; 8])]
-    st_resp: [PL2MemResp; 8],
-    #[state(default = 0)]
-    st_len: usize,
-    #[pending]
-    q: PendingBatch<PL2MemReq, 8>,
-    #[caller]
-    pub pl2_mem_resp: Caller<PL2MemResp, ()>,
-}
-
-impl RamCL {
-    fn construct() -> Self {
-        Self::cl_new()
-    }
-    fn write_word(&mut self, paddr: u64, word: u32) {
-        let line = ((paddr >> 6) as usize) % RAM_LINES;
-        let off = (paddr & 63) as usize;
-        self.mem[line][off..off + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    fn write_u64(&mut self, paddr: u64, v: u64) {
-        let line = ((paddr >> 6) as usize) % RAM_LINES;
-        let off = (paddr & 63) as usize;
-        self.mem[line][off..off + 8].copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-#[cl_impl]
-impl RamCL {
-    #[callee]
-    pub fn pl2_mem_req(&mut self, req: PL2MemReq) {
-        self.q.push(req);
-    }
-    #[once]
-    pub fn up_respond(&mut self) {
-        let mut j = 0;
-        while j < self.st_len {
-            if self.pl2_mem_resp.rdy() {
-                self.pl2_mem_resp.call(self.st_resp[j]);
-            }
-            j += 1;
-        }
-    }
-    #[commit]
-    pub fn commit(&mut self) {
-        self.st_len = 0;
-        for req in self.q.drain() {
-            let line_idx = ((req.paddr >> 6) as usize) % RAM_LINES;
-            if req.is_write {
-                let off = (req.paddr & 63) as usize;
-                let sz = (req.size as usize).min(64 - off);
-                let mut bi = 0;
-                while bi < sz {
-                    self.mem[line_idx][off + bi] = req.data[bi];
-                    bi += 1;
-                }
-            }
-            if self.st_len < 8 {
-                self.st_resp[self.st_len] = PL2MemResp {
-                    id: req.id,
-                    data: if req.is_write {
-                        CACHE_LINE_ZERO
-                    } else {
-                        self.mem[line_idx]
-                    },
-                    error: false,
-                    exok: false,
-                };
-                self.st_len = self.st_len.wrapping_add(1);
-            }
-        }
-    }
-}
 
 /// Sink for the standalone prefetch-port test: counts forwarded
 /// IPF/DPF requests and answers the ICache epoch query.
@@ -211,33 +134,24 @@ fn prefetch_port_intake<const ENABLE: bool>() -> (bool, bool, usize) {
 struct Harness {
     sim: Sim,
     cpu: O3Cpu<1, 32, 16, 16>,
-    ram: CompHandle<RamCL>,
+    ram: CompHandle<ChiHomeMemCL>,
     set_pc: Caller<(usize, u64), ()>,
     ipf_in: Caller<PrefetchReq, ()>,
     dpf_in: Caller<PrefetchReq, ()>,
     irq_clear: Caller<(), ()>,
     ic_resp_tap: TapReceiver<ICacheMemResp, ()>,
-    mem_req_tap: TapReceiver<PL2MemReq, ()>,
+    mem_req_tap: TapReceiver<[u64; 2], ()>,
     mmu_req_tap: TapReceiver<MMUPL2Req, ()>,
     ad_resp_tap: TapReceiver<MMUADResp, ()>,
 }
 
-fn harness(ram_init: RamCL) -> Harness {
+fn harness(ram_init: ChiHomeMemCL) -> Harness {
     type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
     let mut sim = Sim::new();
     sim.set_sched_seed(42);
     let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
     let ram = sim.add_named("ram", ram_init);
-    bind(
-        &mut cpu.pl2.borrow_mut().pl2_mem_req,
-        &ram,
-        RamCL::pl2_mem_req_ref(),
-    );
-    bind(
-        &mut ram.borrow_mut().pl2_mem_resp,
-        &cpu.pl2,
-        Pl2T::pl2_mem_resp_ref(),
-    );
+    bind_chi_home(&cpu.snoop_port, &ram);
     let mut set_pc: Caller<(usize, u64), ()> = Caller::unbound();
     bind(
         &mut set_pc,
@@ -267,10 +181,11 @@ fn harness(ram_init: RamCL) -> Harness {
     );
     sim.declare_external(&irq_clear);
     let ic_resp_tap = sim.tap(&cpu.pl2.borrow().ic_mem_resp.clone(), "ic_mem_resp");
-    let mem_req_tap = sim.tap(&cpu.pl2.borrow().pl2_mem_req.clone(), "pl2_mem_req");
+    let mem_req_tap = sim.tap(&cpu.snoop_port.borrow().tx_req_out.clone(), "tx_req");
     let mmu_req_tap = sim.tap(&cpu.mmu.borrow().mmu_pl2_req.clone(), "mmu_pl2_req");
     let ad_resp_tap = sim.tap(&cpu.pl2.borrow().mmu_pl2_ad_resp.clone(), "mmu_ad_resp");
-    sim.elaborate().expect("elaborate composed O3Cpu + RamCL");
+    sim.elaborate()
+        .expect("elaborate composed O3Cpu + CHI home");
     Harness {
         sim,
         cpu,
@@ -328,7 +243,7 @@ fn run<F: FnOnce() + Send + 'static>(f: F) {
 #[test]
 fn freshness_fetch_sees_undrained_sbuffer_store() {
     run(|| {
-        let mut ram = RamCL::construct();
+        let mut ram = ChiHomeMemCL::construct();
         // RAM code at 0x2000: addi x5,x0,1; jal x0,0
         ram.write_word(0x2000, 0x0010_0293);
         ram.write_word(0x2004, 0x0000_006f);
@@ -343,12 +258,17 @@ fn freshness_fetch_sees_undrained_sbuffer_store() {
             h.sim.tick();
         }
         assert_eq!(xreg(&h, 5), 7, "fetch must observe undrained store bytes");
-        let mem_reqs: Vec<_> = h.mem_req_tap.drain().into_iter().map(|e| e.args).collect();
+        let mem_reqs: Vec<_> = h
+            .mem_req_tap
+            .drain()
+            .into_iter()
+            .filter_map(|e| ReqFlit::decode(e.args).ok())
+            .collect();
         assert!(
-            mem_reqs.iter().any(|r| !r.is_write
-                && (r.paddr & !63) == 0x2000
-                && r.access_class == MEM_ACCESS_FETCH),
-            "code fill must carry fetch PMA class: {mem_reqs:?}"
+            mem_reqs
+                .iter()
+                .any(|r| r.op() == Some(ChiReqOp::ReadClean) && (r.addr & !63) == 0x2000),
+            "code fill must be a ReadClean on TXREQ: {mem_reqs:?}"
         );
     });
 }
@@ -361,7 +281,7 @@ fn freshness_walk_and_ad_cas_see_undrained_pte_store() {
         // VA 0x2000 exists ONLY as an undrained Sbuffer store
         // (RAM holds 0); A/D clear so the walk also takes the
         // Svadu CAS, which must defer until the store drains.
-        let mut ram = RamCL::construct();
+        let mut ram = ChiHomeMemCL::construct();
         let pte = |pa: u64, flags: u64| ((pa >> 12) << 10) | flags;
         ram.write_u64(0x1_0000, pte(0x1_1000, 0x1));
         ram.write_u64(0x1_1000, pte(0x1_2000, 0x1));
@@ -392,21 +312,26 @@ fn freshness_walk_and_ad_cas_see_undrained_pte_store() {
             ad_resps.iter().any(|r| r.success && r.fault == 0),
             "A/D CAS must succeed after drain: {ad_resps:?}"
         );
-        let mem_reqs: Vec<_> = h.mem_req_tap.drain().into_iter().map(|e| e.args).collect();
-        // Walker fills carry walker class; the leaf line itself
-        // arrives via the undrained store's merge fill (store
-        // class), which is why no walker fill for 0x1_2000 exists.
+        let mem_reqs: Vec<_> = h
+            .mem_req_tap
+            .drain()
+            .into_iter()
+            .filter_map(|e| ReqFlit::decode(e.args).ok())
+            .collect();
+        // Walker fills are ReadClean; the leaf line itself
+        // arrives via the undrained store's merge fill
+        // (ReadUnique, the store-intent wire form).
         assert!(
             mem_reqs
                 .iter()
-                .any(|r| !r.is_write && r.access_class == MEM_ACCESS_WALKER),
-            "PTE fills must carry walker PMA class"
+                .any(|r| r.op() == Some(ChiReqOp::ReadClean) && (r.addr & !63) == 0x1_0000),
+            "PTE fills must be ReadClean on TXREQ: {mem_reqs:?}"
         );
         assert!(
-            mem_reqs.iter().any(|r| !r.is_write
-                && (r.paddr & !63) == 0x1_2000
-                && r.access_class == MEM_ACCESS_STORE),
-            "undrained PTE store merge fill must carry store class"
+            mem_reqs
+                .iter()
+                .any(|r| r.op() == Some(ChiReqOp::ReadUnique) && (r.addr & !63) == 0x1_2000),
+            "undrained PTE store merge fill must be ReadUnique: {mem_reqs:?}"
         );
         let _ = h.mmu_req_tap.drain();
     });
@@ -434,7 +359,7 @@ fn prefetch_port_enable_switch_gates_intake_and_forwarding() {
 #[test]
 fn prefetch_ipf_installs_icache_and_dpf_delivers_l1d() {
     run(|| {
-        let mut ram = RamCL::construct();
+        let mut ram = ChiHomeMemCL::construct();
         // Code line 0x3000: addi x6,x0,9; jal x0,0
         ram.write_word(0x3000, 0x0090_0313);
         ram.write_word(0x3004, 0x0000_006f);
@@ -514,7 +439,7 @@ fn prefetch_ipf_installs_icache_and_dpf_delivers_l1d() {
 #[test]
 fn recorder_irq_drives_meip_and_handler_takes_it() {
     run(|| {
-        let mut ram = RamCL::construct();
+        let mut ram = ChiHomeMemCL::construct();
         // Main 0x1000: jal x0,0. Handler 0x5000: addi x7,x0,1; jal x0,0
         ram.write_word(0x1000, 0x0000_006f);
         ram.write_word(0x5000, 0x0010_0393);

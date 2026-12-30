@@ -21,6 +21,7 @@ use nova::cl::pl2_cache::PL2CacheCL;
 use nova::cl::pl2_chi::{ChiReqOp, CohState, SnoopOp, TxChannel};
 use nova::cl::pl2_flit::*;
 use nova::cl::types::{CacheLineBytes, PL2MemReq, PL2MemResp, CACHE_LINE_ZERO, PL2_MEM_RESP_EMPTY};
+use nova::tb::chi_home::{bind_chi_home, ChiHomeMemCL};
 use ratchet::{bind, cl_component, cl_impl, Caller, Pending, PendingBatch, Sim};
 use std::collections::BTreeSet;
 
@@ -43,6 +44,12 @@ fn txn(op: ChiReqOp, addr: u64) -> WireTxnReq {
         exp_comp_ack: false,
         qos: 0,
         upgrade_id: 0,
+        owner_id: 0,
+        owner_valid: false,
+        size: 64,
+        order: 0,
+        mem_attr: 0,
+        excl: false,
     }
 }
 
@@ -279,7 +286,10 @@ fn txreq_read_allocate_compdata_fill() {
     let ack = RspFlit::decode(w.pop_tx_rsp().expect("CompAck queued")).unwrap();
     assert_eq!(ack.op, ChiRspOp::CompAck);
     assert_eq!(ack.op.opcode(), 0x2);
-    assert_eq!((ack.tgt_node, ack.src_node, ack.txn_id), (HOME, LOCAL, 0x123));
+    assert_eq!(
+        (ack.tgt_node, ack.src_node, ack.txn_id),
+        (HOME, LOCAL, 0x123)
+    );
     assert!(w.pop_tx_rsp().is_none(), "CompAck exactly once");
     assert_eq!(w.live_txns(), 0);
     cov.hit("comp_ack");
@@ -303,10 +313,26 @@ fn txreq_read_allocate_compdata_fill() {
 
     // Forwarded fill data owes the home completion.
     let (id, _) = issue_pop(&mut w, txn(ChiReqOp::ReadClean, 0x3080));
-    w.rx_dat(dat_from(FWD, ChiDatOp::SnpRespDataFwded, id, 0b010, 0b00, 0x33, 0))
-        .unwrap();
-    w.rx_dat(dat_from(FWD, ChiDatOp::SnpRespDataFwded, id, 0b010, 0b10, 0x44, 0))
-        .unwrap();
+    w.rx_dat(dat_from(
+        FWD,
+        ChiDatOp::SnpRespDataFwded,
+        id,
+        0b010,
+        0b00,
+        0x33,
+        0,
+    ))
+    .unwrap();
+    w.rx_dat(dat_from(
+        FWD,
+        ChiDatOp::SnpRespDataFwded,
+        id,
+        0b010,
+        0b10,
+        0x44,
+        0,
+    ))
+    .unwrap();
     assert!(w.pop_completion().is_none(), "home Comp still owed");
     w.rx_rsp(rsp(ChiRspOp::Comp, id, 0b010, 9)).unwrap();
     let done = w.pop_completion().unwrap();
@@ -531,11 +557,14 @@ fn txreq_refusals_and_table_backpressure() {
     let mut cov = Cov(BTreeSet::new());
     let mut w = up(8);
 
-    // Unsupported NC forms and malformed addresses refuse at
-    // issue with no slot or identity consumed.
-    for op in [ChiReqOp::ReadNoSnp, ChiReqOp::WriteNoSnpFull, ChiReqOp::PCrdReturn] {
-        assert_eq!(w.issue_txn(txn(op, 0x6000)), Err(WireError::UnsupportedOp));
-    }
+    // PCrdReturn is not an issueable demand form, and
+    // malformed addresses refuse at issue with no slot or
+    // identity consumed. (Exact NoSnp forms issue since the
+    // demand-wire landing; see dcache_demand_wire_uvm.)
+    assert_eq!(
+        w.issue_txn(txn(ChiReqOp::PCrdReturn, 0x6000)),
+        Err(WireError::UnsupportedOp)
+    );
     assert_eq!(
         w.issue_txn(txn(ChiReqOp::ReadClean, 0x6008)),
         Err(WireError::BadFlit),
@@ -561,7 +590,10 @@ fn txreq_refusals_and_table_backpressure() {
     );
     let mut wrong_tgt = RspFlit::decode(rsp(ChiRspOp::Comp, 1, 0b010, 0)).unwrap();
     wrong_tgt.tgt_node = 9;
-    assert_eq!(w.rx_rsp(wrong_tgt.encode().unwrap()), Err(WireError::WrongTarget));
+    assert_eq!(
+        w.rx_rsp(wrong_tgt.encode().unwrap()),
+        Err(WireError::WrongTarget)
+    );
     assert_eq!(
         w.rx_rsp(rsp(ChiRspOp::SnpResp, 1, 0b000, 0)),
         Err(WireError::UnexpectedRxRsp)
@@ -607,7 +639,10 @@ fn txreq_refusals_and_table_backpressure() {
     // caller and issues once a completion pops.
     let mut ids = Vec::new();
     for i in 0..16u64 {
-        ids.push(w.issue_txn(txn(ChiReqOp::CleanUnique, 0x8000 + i * 64)).unwrap());
+        ids.push(
+            w.issue_txn(txn(ChiReqOp::CleanUnique, 0x8000 + i * 64))
+                .unwrap(),
+        );
     }
     let mut uniq = ids.clone();
     uniq.sort_unstable();
@@ -738,7 +773,9 @@ fn txreq_tx_storage_backpressure_pumps() {
         .unwrap();
     w.rx_dat(dat(ChiDatOp::CompData, id, 0b001, 0b10, 0x22, 0x42))
         .unwrap();
-    let done = w.pop_completion().expect("completion not held by CompAck storage");
+    let done = w
+        .pop_completion()
+        .expect("completion not held by CompAck storage");
     assert_eq!(done.state, CohState::SharedClean);
     assert_eq!(w.live_txns(), 1, "slot retained for CompAck");
     assert_eq!(w.comp_acks_queued, 0);
@@ -801,7 +838,10 @@ fn txreq_tx_storage_backpressure_pumps() {
     // Drain two snoop beats; the pump queues both copyback
     // beats and the completion delivers.
     let _ = w.pop_tx_dat().unwrap();
-    assert!(w.pop_completion().is_none(), "one beat of storage is not two");
+    assert!(
+        w.pop_completion().is_none(),
+        "one beat of storage is not two"
+    );
     let _ = w.pop_tx_dat().unwrap();
     let done = w.pop_completion().expect("completion after data storage");
     assert_eq!(done.dbid, 0x77);
@@ -887,7 +927,11 @@ impl RamCL {
             if self.st_len < 16 {
                 self.st_resp[self.st_len] = PL2MemResp {
                     id: req.id,
-                    data: if req.is_write { CACHE_LINE_ZERO } else { self.mem[line_idx] },
+                    data: if req.is_write {
+                        CACHE_LINE_ZERO
+                    } else {
+                        self.mem[line_idx]
+                    },
                     error: false,
                     exok: false,
                 };
@@ -951,7 +995,14 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
             let mut sim = Sim::new();
             sim.set_sched_seed(42);
             let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
-            let mut ram_init = RamCL::construct();
+            // CHI home on the sole external wire; CleanUnique
+            // grants held for the manual Comp below, demand
+            // fills answered from home memory.
+            let mut ram_init = ChiHomeMemCL::construct();
+            ram_init.local_node = LOCAL;
+            ram_init.home_node = HOME;
+            ram_init.cap = 4;
+            ram_init.auto_clean_unique = false;
             // 0x1000: lui x3,2; ld x4,0(x3); addi x6,x0,500;
             // loop: addi x6,x6,-1; bne x6,x0,loop;
             // addi x5,x0,77; sd x5,0(x3); jal x0,0. The delay
@@ -969,25 +1020,11 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
                 ram_init.write_word(0x1000 + i * 4, 0x0000_0013);
             }
             ram_init.write_u64(0x2000, 42);
+            // Generic-allocate fill pattern at 0x3000.
+            ram_init.write_u64(0x3000, 0xA5);
+            ram_init.write_u64(0x3038, 0xB5u64 << 56);
             let ram = sim.add_named("ram", ram_init);
-            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, RamCL::pl2_mem_req_ref());
-            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
-
-            let tx_req = sim.add_named("tx_req", TxReqSink::construct());
-            let tx_rsp = sim.add_named("tx_rsp", TxRspSink::construct());
-            let tx_dat = sim.add_named("tx_dat", TxDatSink::construct());
-            let credit = sim.add_named("credit", CreditSink::construct());
-            let credit_rsp = sim.add_named("credit_rsp", CreditSink::construct());
-            let credit_dat = sim.add_named("credit_dat", CreditSink::construct());
-            {
-                let mut sp = cpu.snoop_port.borrow_mut();
-                bind(&mut sp.tx_req_out, &tx_req, TxReqSink::recv_ref());
-                bind(&mut sp.tx_rsp_out, &tx_rsp, TxRspSink::recv_ref());
-                bind(&mut sp.tx_dat_out, &tx_dat, TxDatSink::recv_ref());
-                bind(&mut sp.rx_snp_credit_out, &credit, CreditSink::recv_ref());
-                bind(&mut sp.rx_rsp_credit_out, &credit_rsp, CreditSink::recv_ref());
-                bind(&mut sp.rx_dat_credit_out, &credit_dat, CreditSink::recv_ref());
-            }
+            bind_chi_home(&cpu.snoop_port, &ram);
 
             macro_rules! ext {
                 ($ty:ty, $callee:expr) => {{
@@ -997,16 +1034,34 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
                     caller
                 }};
             }
-            let cfg_in = ext!((u16, u16, u8), SnoopPortCL::chi_config_in_ref());
-            let link_in = ext!(bool, SnoopPortCL::chi_link_cmd_in_ref());
             let snp_in = ext!([u64; 2], SnoopPortCL::rx_snp_in_ref());
-            let rsp_in = ext!(u64, SnoopPortCL::rx_rsp_in_ref());
-            let dat_in = ext!([u64; 6], SnoopPortCL::rx_dat_in_ref());
+            let rsp_in = {
+                let mut caller = Caller::<u64, ()>::unbound();
+                bind(&mut caller, &ram, ChiHomeMemCL::manual_rsp_in_ref());
+                sim.declare_external(&caller);
+                caller
+            };
             let txn_in = ext!(WireTxnReq, SnoopPortCL::chi_txn_req_in_ref());
             let mut set_pc: Caller<(usize, u64), ()> = Caller::unbound();
             bind(&mut set_pc, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
             sim.declare_external(&set_pc);
             sim.elaborate().expect("elaborate composed cpu txreq");
+
+            let tx_reqs = |ram: &ratchet::CompHandle<ChiHomeMemCL>| ram.borrow().req_flits();
+            let snp_beats = |ram: &ratchet::CompHandle<ChiHomeMemCL>| {
+                ram.borrow()
+                    .dat_flits()
+                    .into_iter()
+                    .filter(|f| f.op == ChiDatOp::SnpRespData)
+                    .collect::<Vec<_>>()
+            };
+            let copyback_beats = |ram: &ratchet::CompHandle<ChiHomeMemCL>| {
+                ram.borrow()
+                    .dat_flits()
+                    .into_iter()
+                    .filter(|f| f.op == ChiDatOp::CopyBackWrData)
+                    .collect::<Vec<_>>()
+            };
 
             let sp = set_pc.clone();
             sim.tick_with(|| sp.call((0, 0x1000)));
@@ -1020,13 +1075,6 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
                 "load fill installs UniqueClean"
             );
 
-            let c = cfg_in.clone();
-            sim.tick_with(|| c.call((LOCAL, HOME, 4)));
-            let l = link_in.clone();
-            sim.tick_with(|| l.call(true));
-            for _ in 0..10 {
-                sim.tick();
-            }
             assert!(cpu.snoop_port.borrow().state_wire.link_up());
             assert_eq!(cpu.snoop_port.borrow().state_wire.home_node(), HOME);
 
@@ -1050,13 +1098,13 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
             sim.tick_with(|| s.call(snp));
             for _ in 0..300 {
                 sim.tick();
-                if tx_dat.borrow().all().len() >= 2 {
+                if snp_beats(&ram).len() >= 2 {
                     break;
                 }
             }
-            let beats = tx_dat.borrow().all();
+            let beats = snp_beats(&ram);
             assert_eq!(beats.len(), 2, "snoop data beats");
-            let b0 = DatFlit::decode(beats[0]).unwrap();
+            let b0 = beats[0];
             assert_eq!(b0.op, ChiDatOp::SnpRespData);
             assert_eq!(b0.resp, 0b001, "retained SharedClean");
             assert_eq!(b0.data[0], 42);
@@ -1066,17 +1114,26 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
             // loop: held behind a CleanUnique on TXREQ,
             // exactly one request, line stays SharedClean
             // until the grant returns.
-            assert!(tx_req.borrow().all().is_empty(), "store not yet issued");
+            // Demand fills (fetch + load) already crossed
+            // TXREQ; the CleanUnique is the next request.
+            let req_base = tx_reqs(&ram).len();
+            assert!(
+                tx_reqs(&ram)
+                    .iter()
+                    .all(|r| r.op() == Some(ChiReqOp::ReadClean)),
+                "only demand ReadClean fills so far: {:?}",
+                tx_reqs(&ram)
+            );
             for _ in 0..20000 {
                 sim.tick();
-                if !tx_req.borrow().all().is_empty() {
+                if tx_reqs(&ram).len() > req_base {
                     break;
                 }
             }
-            let reqs = tx_req.borrow().all();
+            let reqs = tx_reqs(&ram);
             assert_eq!(
                 reqs.len(),
-                1,
+                req_base + 1,
                 "one CleanUnique issued: live_txns={} tx_req_pending={} proto_errors={} wire_errors={} perm_upg={:?} pl2_state={:?} l1d={:?}",
                 cpu.snoop_port.borrow().state_wire.live_txns(),
                 cpu.snoop_port.borrow().state_wire.tx_req_pending(),
@@ -1086,7 +1143,7 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
                 cpu.pl2.borrow().peek_coh_state(0x2000),
                 cpu.l1d.borrow().peek_line(0x2000).map(|(d, _)| d[0]),
             );
-            let cu = ReqFlit::decode(reqs[0]).unwrap();
+            let cu = reqs[req_base];
             assert_eq!(cu.opcode, 0x0B, "CleanUnique on the wire");
             assert!(
                 cpu.pl2
@@ -1101,7 +1158,7 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
             for _ in 0..100 {
                 sim.tick();
             }
-            assert_eq!(tx_req.borrow().all().len(), 1, "no duplicate issue");
+            assert_eq!(tx_reqs(&ram).len(), req_base + 1, "no duplicate issue");
             assert_eq!(
                 cpu.pl2.borrow().peek_coh_state(0x2000),
                 CohState::SharedClean,
@@ -1110,6 +1167,8 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
 
             // RXRSP Comp UniqueClean grants; the held store
             // lands and the line becomes UniqueDirty.
+            let done_base = cpu.snoop_port.borrow().state_txn_done_count;
+            let rsp_pulse_base = ram.borrow().credit_rsp_pulses;
             let r = rsp_in.clone();
             let comp = rsp(ChiRspOp::Comp, cu.txn_id, 0b010, 0);
             sim.tick_with(|| r.call(comp));
@@ -1130,9 +1189,12 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
             );
             let (line, _cover) = cpu.pl2.borrow().peek_fresh(0x2000).expect("resident");
             assert_eq!(u64::from_le_bytes(line[0..8].try_into().unwrap()), 77);
-            assert_eq!(cpu.snoop_port.borrow().state_txn_done_count, 1);
-            let rsp_pulses: u64 = credit_rsp.borrow().all().iter().map(|p| *p as u64).sum();
-            assert_eq!(rsp_pulses, 1, "one RXRSP credit returned");
+            assert_eq!(cpu.snoop_port.borrow().state_txn_done_count, done_base + 1);
+            assert_eq!(
+                ram.borrow().credit_rsp_pulses,
+                rsp_pulse_base + 1,
+                "one RXRSP credit returned for the Comp"
+            );
 
             // Duplicate Comp is a counted refusal, no second
             // grant and no new TXREQ.
@@ -1143,96 +1205,64 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
                 sim.tick();
             }
             assert_eq!(cpu.snoop_port.borrow().state_wire_error_count, errors + 1);
-            assert_eq!(tx_req.borrow().all().len(), 1);
-            assert_eq!(cpu.snoop_port.borrow().state_txn_done_count, 1);
+            assert_eq!(tx_reqs(&ram).len(), req_base + 1);
+            assert_eq!(cpu.snoop_port.borrow().state_txn_done_count, done_base + 1);
 
             // Generic allocate issue: ReadClean fill assembles
-            // through RXDAT CompData beats into the port fill
-            // record with the returned SharedClean state.
+            // through RXDAT CompData beats from the home into
+            // the port fill record with the returned state.
+            let fill_base = cpu.snoop_port.borrow().state_fill_count;
+            let dat_pulse_base = ram.borrow().credit_dat_pulses;
             let t = txn_in.clone();
             sim.tick_with(|| t.call(txn(ChiReqOp::ReadClean, 0x3000)));
             for _ in 0..200 {
                 sim.tick();
-                if tx_req.borrow().all().len() >= 2 {
+                if cpu.snoop_port.borrow().state_fill_count > fill_base {
                     break;
                 }
             }
-            let reqs = tx_req.borrow().all();
-            assert_eq!(reqs.len(), 2);
-            let rc = ReqFlit::decode(reqs[1]).unwrap();
+            let reqs = tx_reqs(&ram);
+            let rc = *reqs.last().unwrap();
             assert_eq!(rc.opcode, 0x02, "ReadClean on the wire");
             assert_eq!(rc.addr, 0x3000);
-            let d = dat_in.clone();
-            let beat1 = dat(ChiDatOp::CompData, rc.txn_id, 0b001, 0b10, 0xB5, 0x55);
-            sim.tick_with(|| d.call(beat1));
-            for _ in 0..20 {
-                sim.tick();
-            }
-            let d = dat_in.clone();
-            let beat0 = dat(ChiDatOp::CompData, rc.txn_id, 0b001, 0b00, 0xA5, 0x55);
-            sim.tick_with(|| d.call(beat0));
-            for _ in 0..200 {
-                sim.tick();
-                if cpu.snoop_port.borrow().state_fill_count >= 1 {
-                    break;
-                }
-            }
-            assert_eq!(cpu.snoop_port.borrow().state_fill_count, 1);
+            assert_eq!(cpu.snoop_port.borrow().state_fill_count, fill_base + 1);
             assert_eq!(cpu.snoop_port.borrow().state_last_fill_addr, 0x3000);
             assert_eq!(
                 cpu.snoop_port.borrow().state_last_fill_state,
-                CohState::SharedClean
+                CohState::UniqueClean
             );
             assert_eq!(cpu.snoop_port.borrow().state_last_fill_data[0], 0xA5);
             assert_eq!(cpu.snoop_port.borrow().state_last_fill_data[63], 0xB5);
-            let dat_pulses: u64 = credit_dat.borrow().all().iter().map(|p| *p as u64).sum();
-            assert_eq!(dat_pulses, 2, "two RXDAT credits returned");
+            assert_eq!(
+                ram.borrow().credit_dat_pulses,
+                dat_pulse_base + 2,
+                "two RXDAT credits returned"
+            );
 
             // Generic copyback issue: WriteBackFull DBID phase
-            // drives CopyBackWrData beats to the subordinate.
+            // drives CopyBackWrData beats to the home, whose
+            // Comp completes the transaction exactly once.
+            let done_base = cpu.snoop_port.borrow().state_txn_done_count;
             let mut wb = txn(ChiReqOp::WriteBackFull, 0x4000);
             wb.data = [0x5A; 64];
             let t = txn_in.clone();
             sim.tick_with(|| t.call(wb));
-            for _ in 0..200 {
+            for _ in 0..400 {
                 sim.tick();
-                if tx_req.borrow().all().len() >= 3 {
+                if cpu.snoop_port.borrow().state_txn_done_count > done_base {
                     break;
                 }
             }
-            let reqs = tx_req.borrow().all();
-            assert_eq!(reqs.len(), 3);
-            let wbf = ReqFlit::decode(reqs[2]).unwrap();
+            let reqs = tx_reqs(&ram);
+            let wbf = *reqs.last().unwrap();
             assert_eq!(wbf.opcode, 0x1B, "WriteBackFull on the wire");
-            let dat_before = tx_dat.borrow().all().len();
-            let r = rsp_in.clone();
-            let dbid = rsp_from(SN, ChiRspOp::DBIDRespOrd, wbf.txn_id, 0, 0x66, 0);
-            sim.tick_with(|| r.call(dbid));
-            for _ in 0..200 {
-                sim.tick();
-                if tx_dat.borrow().all().len() >= dat_before + 2 {
-                    break;
-                }
-            }
-            let beats = tx_dat.borrow().all();
-            assert_eq!(beats.len(), dat_before + 2, "copyback beats");
-            let cb = DatFlit::decode(beats[dat_before]).unwrap();
-            assert_eq!(cb.op, ChiDatOp::CopyBackWrData);
-            assert_eq!((cb.tgt_node, cb.txn_id), (SN, 0x66));
-            assert_eq!(cb.data, [0x5A5A_5A5A_5A5A_5A5A; 4]);
-            let r = rsp_in.clone();
-            let comp = rsp(ChiRspOp::Comp, wbf.txn_id, 0b000, 0x66);
-            sim.tick_with(|| r.call(comp));
-            for _ in 0..200 {
-                sim.tick();
-                if cpu.snoop_port.borrow().state_txn_done_count >= 3 {
-                    break;
-                }
-            }
-            assert_eq!(cpu.snoop_port.borrow().state_txn_done_count, 3);
+            let beats = copyback_beats(&ram);
+            assert_eq!(beats.len(), 2, "copyback beats");
+            assert_eq!(beats[0].tgt_node, HOME);
+            assert_eq!(beats[0].data, [0x5A5A_5A5A_5A5A_5A5A; 4]);
+            assert_eq!(ram.borrow().peek_line(0x4000), [0x5A; 64]);
+            assert_eq!(cpu.snoop_port.borrow().state_txn_done_count, done_base + 1);
             assert_eq!(cpu.snoop_port.borrow().state_wire.live_txns(), 0);
-            let _ = &tx_rsp;
-            let _ = &credit;
         })
         .expect("spawn");
     handle.join().expect("thread panicked");

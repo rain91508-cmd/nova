@@ -1,6 +1,6 @@
 //! Full-system composed O3Cpu integration test:
 //! O3Core [35] + ICacheV2CL + MMUCL + L1DCacheCL + PL2CacheCL + CacheCtrlCL +
-//! O3CpuBridgeCL + backing SimpleRamCL.
+//! O3CpuBridgeCL + CHI home responder on the sole external wire.
 //!
 //! Runs a real RV64I program out of backing DRAM at 0x1000:
 //!   0x1000: addi x1, x0, 10        -> x1 = 10
@@ -20,95 +20,9 @@ use nova::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT};
 use nova::cl::pl2_cache::{
     ExtDvmReq, PL2CacheCL, DVM_OP_BP_INV, DVM_OP_IC_INV_PHYS, DVM_OP_SYNC, DVM_OP_TLBI,
 };
-use nova::cl::types::{
-    CacheLineBytes, PL2MemReq, PL2MemResp, CACHE_LINE_ZERO, PL2_MEM_REQ_EMPTY, PL2_MEM_RESP_EMPTY,
-    REG_CLASS_INT,
-};
-use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
-
-const RAM_LINES: usize = 128; // 128 * 64B = 8 KiB physical backing memory (0x0000..0x2000)
-
-/// Backing RAM behind PL2's sole external memory port. ICache fills
-/// and MMU walker reads are PL2-served inside `O3Cpu`.
-#[cl_component]
-struct SimpleRamCL {
-    #[state(default = [CACHE_LINE_ZERO; RAM_LINES])]
-    pub mem: [CacheLineBytes; RAM_LINES],
-
-    #[state(default = [PL2_MEM_RESP_EMPTY; 8])]
-    st_pl2_resp: [PL2MemResp; 8],
-    #[state(default = 0)]
-    st_pl2_len: usize,
-
-    #[pending]
-    q_pl2: PendingBatch<PL2MemReq, 8>,
-
-    #[caller]
-    pub pl2_mem_resp: Caller<PL2MemResp, ()>,
-}
-
-impl SimpleRamCL {
-    fn construct() -> Self {
-        Self::cl_new()
-    }
-
-    fn write_word(&mut self, paddr: u64, word: u32) {
-        let line = ((paddr >> 6) as usize) % RAM_LINES;
-        let off = (paddr & 63) as usize;
-        let bytes = word.to_le_bytes();
-        self.mem[line][off] = bytes[0];
-        self.mem[line][off + 1] = bytes[1];
-        self.mem[line][off + 2] = bytes[2];
-        self.mem[line][off + 3] = bytes[3];
-    }
-}
-
-#[cl_impl]
-impl SimpleRamCL {
-    #[callee]
-    pub fn pl2_mem_req(&mut self, req: PL2MemReq) {
-        self.q_pl2.push(req);
-    }
-
-    #[once]
-    pub fn up_respond(&mut self) {
-        let mut j = 0;
-        while j < self.st_pl2_len {
-            if self.pl2_mem_resp.rdy() {
-                self.pl2_mem_resp.call(self.st_pl2_resp[j]);
-            }
-            j += 1;
-        }
-    }
-
-    #[commit]
-    pub fn commit(&mut self) {
-        self.st_pl2_len = 0;
-        for req in self.q_pl2.drain() {
-            let line_idx = ((req.paddr >> 6) as usize) % RAM_LINES;
-            if req.is_write {
-                self.mem[line_idx] = req.data;
-                if self.st_pl2_len < 8 {
-                    self.st_pl2_resp[self.st_pl2_len] = PL2MemResp {
-                        id: req.id,
-                        data: CACHE_LINE_ZERO,
-                        error: false,
-                        exok: false,
-                    };
-                    self.st_pl2_len = self.st_pl2_len.wrapping_add(1);
-                }
-            } else if self.st_pl2_len < 8 {
-                self.st_pl2_resp[self.st_pl2_len] = PL2MemResp {
-                    id: req.id,
-                    data: self.mem[line_idx],
-                    error: false,
-                    exok: false,
-                };
-                self.st_pl2_len = self.st_pl2_len.wrapping_add(1);
-            }
-        }
-    }
-}
+use nova::cl::types::REG_CLASS_INT;
+use nova::tb::chi_home::{bind_chi_home, ChiHomeMemCL};
+use ratchet::{bind, Caller, Sim};
 
 #[test]
 fn test_o3_cpu_41_component_full_system_store_load_alu_and_fst() {
@@ -121,7 +35,7 @@ fn test_o3_cpu_41_component_full_system_store_load_alu_and_fst() {
             sim.set_sched_seed(42);
 
             let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
-            let mut ram_init = SimpleRamCL::construct();
+            let mut ram_init = ChiHomeMemCL::construct();
             // Load 6-instruction RV64I program at 0x1000 (+ trailing NOPs so fetch doesn't fault):
             //   0x1000: addi x1, x0, 10        (0x00a0_0093)
             //   0x1004: addi x2, x1, 32        (0x0200_8113)
@@ -146,20 +60,23 @@ fn test_o3_cpu_41_component_full_system_store_load_alu_and_fst() {
             }
             let ram = sim.add_named("ram", ram_init);
 
-            // Wire CPU <-> RAM: PL2 memory port only.
-            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, SimpleRamCL::pl2_mem_req_ref());
-            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
+            // Sole external memory interface: the CHI wire.
+            bind_chi_home(&cpu.snoop_port, &ram);
 
             let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
-            bind(&mut set_pc_in, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+            bind(
+                &mut set_pc_in,
+                &cpu.core.frontend.bac,
+                BACV2::<1>::set_pc_ref(),
+            );
             sim.declare_external(&set_pc_in);
 
             sim.elaborate()
-                .expect("elaborate composed O3Cpu + SimpleRamCL");
+                .expect("elaborate composed O3Cpu + CHI home");
 
             // Boot at PC = 0x1000 and run 60 cycles through ICache + ITLB + Core + DTLB + L1D + PL2 + RAM.
             sim.tick_with(|| set_pc_in.call((0, 0x1000)));
-            for _ in 0..60 {
+            for _ in 0..160 {
                 sim.tick();
             }
 
@@ -192,7 +109,6 @@ fn test_o3_cpu_41_component_full_system_store_load_alu_and_fst() {
             let bytes = std::fs::read(&path).expect("fst readable");
             assert!(bytes.len() > 100);
             let _ = std::fs::remove_file(&path);
-            let _ = PL2_MEM_REQ_EMPTY;
         })
         .expect("spawn o3_cpu test thread");
     handle.join().expect("o3_cpu test thread panicked");
@@ -212,7 +128,7 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
             let mut sim = Sim::new();
             sim.set_sched_seed(7);
             let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
-            let mut ram_init = SimpleRamCL::construct();
+            let mut ram_init = ChiHomeMemCL::construct();
             let prog: [u32; 4] = [0x00a0_0093, 0x0200_8113, 0x2000_0193, 0x0021_b023];
             for (idx, &w) in prog.iter().enumerate() {
                 ram_init.write_word(0x1000 + (idx as u64) * 4, w);
@@ -221,12 +137,16 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
                 ram_init.write_word(0x1000 + (idx as u64) * 4, 0x0000_0013);
             }
             let ram = sim.add_named("ram", ram_init);
-            // Wire CPU <-> RAM: PL2 memory port only. ICache fills
-            // and MMU walker reads are PL2-served inside O3Cpu.
-            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, SimpleRamCL::pl2_mem_req_ref());
-            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
+            // Sole external memory interface: the CHI wire.
+            // ICache fills and MMU walker reads are PL2-served
+            // inside O3Cpu and cross TXREQ as demand fills.
+            bind_chi_home(&cpu.snoop_port, &ram);
             let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
-            bind(&mut set_pc_in, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+            bind(
+                &mut set_pc_in,
+                &cpu.core.frontend.bac,
+                BACV2::<1>::set_pc_ref(),
+            );
             sim.declare_external(&set_pc_in);
             // Local barriers enter through the DVM participant
             // adapter so local/DVM completions stay separated.
@@ -240,7 +160,7 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
             sim.elaborate().expect("elaborate O3Cpu for TLBI test");
 
             sim.tick_with(|| set_pc_in.call((0, 0x1000)));
-            for _ in 0..60 {
+            for _ in 0..160 {
                 sim.tick();
             }
             let before = cpu.core.control.commit.borrow().state_committed_inst_count[0];
@@ -264,7 +184,7 @@ fn test_o3_cpu_external_tlbi_barrier_completes_twice() {
             // is not populated), so resume-after-TLBI is a named
             // residue, not asserted here. Barrier completion and
             // a second barrier are the B60 composed checks.
-            for _ in 0..60 {
+            for _ in 0..160 {
                 sim.tick();
             }
             let after = cpu.core.control.commit.borrow().state_committed_inst_count[0];
@@ -301,7 +221,7 @@ fn test_o3_cpu_composed_dvm_participants() {
             let mut sim = Sim::new();
             sim.set_sched_seed(11);
             let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
-            let mut ram_init = SimpleRamCL::construct();
+            let mut ram_init = ChiHomeMemCL::construct();
             let prog: [u32; 4] = [0x00a0_0093, 0x0200_8113, 0x2000_0193, 0x0021_b023];
             for (idx, &w) in prog.iter().enumerate() {
                 ram_init.write_word(0x1000 + (idx as u64) * 4, w);
@@ -310,10 +230,13 @@ fn test_o3_cpu_composed_dvm_participants() {
                 ram_init.write_word(0x1000 + (idx as u64) * 4, 0x0000_0013);
             }
             let ram = sim.add_named("ram", ram_init);
-            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, SimpleRamCL::pl2_mem_req_ref());
-            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
+            bind_chi_home(&cpu.snoop_port, &ram);
             let mut set_pc_in: Caller<(usize, u64), ()> = Caller::unbound();
-            bind(&mut set_pc_in, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+            bind(
+                &mut set_pc_in,
+                &cpu.core.frontend.bac,
+                BACV2::<1>::set_pc_ref(),
+            );
             sim.declare_external(&set_pc_in);
             let mut tlbi_req: Caller<usize, ()> = Caller::unbound();
             bind(
@@ -328,7 +251,7 @@ fn test_o3_cpu_composed_dvm_participants() {
             sim.elaborate().expect("elaborate O3Cpu for DVM test");
 
             sim.tick_with(|| set_pc_in.call((0, 0x1000)));
-            for _ in 0..60 {
+            for _ in 0..160 {
                 sim.tick();
             }
             assert!(cpu.core.control.commit.borrow().state_committed_inst_count[0] >= 4);
@@ -336,7 +259,13 @@ fn test_o3_cpu_composed_dvm_participants() {
             let dvm_part = |sim: &mut Sim, id: u16, op: u8, part: u8| {
                 let c = dvm_req.clone();
                 sim.tick_with(|| {
-                    c.call(ExtDvmReq { dvm_id: id, op, part, tid: 0, addr: 0x1000 })
+                    c.call(ExtDvmReq {
+                        dvm_id: id,
+                        op,
+                        part,
+                        tid: 0,
+                        addr: 0x1000,
+                    })
                 });
             };
             let wait_resp = |sim: &mut Sim, n: u64| {

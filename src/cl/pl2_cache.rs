@@ -96,15 +96,27 @@
 //!   snoop orders before an unpermissioned held write/CAS
 //!   (its bytes are excluded from the snoop data), so no
 //!   snoop waits for a grant that may depend on its response
-//!   (5.4). A load fill installs UniqueClean (a legal
-//!   ReadClean retained state) until the adapter reports
-//!   Shared; a store fill installs UniqueDirty. The legacy
-//!   memory port carries no returned Resp state, so that
-//!   report is the adapter seam; the demand-miss fill
-//!   install join stays on the legacy memory port (residue
-//!   below). Composed, the grant is the TXREQ CleanUnique
-//!   completion through `SnoopPortCL`, echoing the request
-//!   identity (see `PermUpgradeReq` for the exact contract);
+//!   (5.4).
+//! - Demand wire routing (spec 5.1/5.2/6.1-6.3): composed
+//!   (`construct_demand_wire`), demand/service/prefetch fill
+//!   (ReadClean, ReadUnique for a store-merge acquisition),
+//!   victim/maintenance copyback (WriteBackFull, or
+//!   WriteCleanFull for a retained CLEAN) and exact-size NC
+//!   (ReadNoSnp/WriteNoSnp, normal-NC spans partitioned into
+//!   aligned power-of-two transfers, device/exclusive spans
+//!   one exact transfer or a pre-issue fault) issue on
+//!   `chi_txn_req` with the mem-id as owner identity; the
+//!   exactly-one `chi_txn_done` completion installs the fill
+//!   with the returned Resp permission, releases the
+//!   writeback (restoring dirty on a failed retained clean)
+//!   or assembles the NC span, matched by owner, operation
+//!   and address so a duplicate/stale completion changes no
+//!   state. The legacy `pl2_mem_req`/`pl2_mem_resp` port is
+//!   the standalone/TB form only: it carries no Resp state,
+//!   so a legacy load fill installs UniqueClean and a store
+//!   fill UniqueDirty. Composed, the CleanUnique grant is
+//!   likewise the TXREQ completion through `SnoopPortCL`,
+//!   echoing the request identity (see `PermUpgradeReq`);
 //!   a standalone PL2 keeps the auto-grant sink binding,
 //!   which echoes the identity and defines no semantics.
 //! - DVM wiring (spec 5.3): `ext_dvm_req` parts join in four
@@ -147,7 +159,8 @@
 //!   I6 (WB-before-FILL per line).
 
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LAT};
-use crate::cl::pl2_chi::{CohState, SnoopOp, SnoopRespKind};
+use crate::cl::pl2_chi::{ChiReqOp, CohState, SnoopOp, SnoopRespKind};
+use crate::cl::pl2_flit::{RespErr, WireTxnDone, WireTxnReq, MEM_ATTR_DEVICE, PA_BITS};
 use crate::cl::types::{
     BTBFlushReq, CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, ICacheFlushAck,
     ICacheFlushReq, ICacheMemReq, ICacheMemResp, IcInvAck, IcInvReq, L1DPL2LoadReq, L1DPL2LoadResp,
@@ -632,6 +645,13 @@ pub struct MSHREntry<const MAX_W: usize = 8> {
     pub access_class: u8,
     pub mem_id: u16,
     pub fill_data: CacheLineBytes,
+    /// Returned CHI permission for the fill (spec 5.1: the
+    /// Resp state, never the opcode, decides install
+    /// permission). `fill_state_valid` is false on the legacy
+    /// memory port, which carries no Resp state; install
+    /// then keeps the legacy UniqueClean/UniqueDirty form.
+    pub fill_state: CohState,
+    pub fill_state_valid: bool,
     pub fault: u16,
     pub push_needed: bool,
     pub push_done: bool,
@@ -656,6 +676,11 @@ pub struct WbEntry {
     pub mem_id: u16,
     pub issued: bool,
     pub wseq: u64,
+    /// CLEAN retains the resident copy: on the wire this is
+    /// `WriteCleanFull` (retained UC/SC on success, dirty
+    /// obligation retained on error, spec 3.9/5.1); a victim
+    /// or FLUSH/INVAL removal is `WriteBackFull`.
+    pub retain: bool,
 }
 
 pub const WB_ENTRY_EMPTY: WbEntry = WbEntry {
@@ -665,6 +690,7 @@ pub const WB_ENTRY_EMPTY: WbEntry = WbEntry {
     mem_id: 0,
     issued: false,
     wseq: 0,
+    retain: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -704,6 +730,17 @@ pub struct NcSlot {
     pub chi_order: u8,
     pub chi_device: bool,
     pub beat_data: [u8; 16],
+    /// Wire sub-transfer sequencing (spec 6.1): a normal-NC
+    /// exact span partitions into power-of-two CHI transfers
+    /// within one line each; `sub_off` bytes of the span have
+    /// completed into `resp_buf` (span-relative), and
+    /// `cur_addr`/`cur_size` name the transfer in flight.
+    /// The legacy port issues the whole span at once and
+    /// leaves these at their defaults.
+    pub sub_off: u8,
+    pub cur_addr: u64,
+    pub cur_size: u8,
+    pub resp_buf: CacheLineBytes,
 }
 
 pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
@@ -735,6 +772,10 @@ pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
     chi_order: CHI_ORDER_NONE,
     chi_device: false,
     beat_data: DCACHE_BEAT_ZERO,
+    sub_off: 0,
+    cur_addr: 0,
+    cur_size: 0,
+    resp_buf: CACHE_LINE_ZERO,
 };
 
 /// Speculative capture depth per fast lane (spec 1.1/3.1): an
@@ -1154,6 +1195,8 @@ pub mod pure {
             access_class: CLS_LOAD,
             mem_id: 0,
             fill_data: CACHE_LINE_ZERO,
+            fill_state: super::CohState::Invalid,
+            fill_state_valid: false,
             fault: 0,
             push_needed: false,
             push_done: false,
@@ -1530,7 +1573,7 @@ pub struct PL2CacheCL<
     pub state_pred: [u8; NUM_SETS],
 
     // Miss / writeback / uncached / refill-push / response-token tables.
-    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0 }; NUM_MSHRS])]
+    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fill_state: CohState::Invalid, fill_state_valid: false, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0 }; NUM_MSHRS])]
     pub state_mshr: [MSHREntry<MAX_W>; NUM_MSHRS],
     #[state(default = [WB_ENTRY_EMPTY; NUM_WB])]
     pub state_wb_buf: [WbEntry; NUM_WB],
@@ -1616,6 +1659,8 @@ pub struct PL2CacheCL<
     #[pending(vis = bypass)]
     pending_mem_resp: Pending<PL2MemResp>,
     #[pending(vis = bypass)]
+    pending_chi_done: Pending<WireTxnDone>,
+    #[pending(vis = bypass)]
     pending_ic_req: Pending<ICacheMemReq>,
     #[pending(vis = bypass)]
     pending_mmu_req: Pending<MMUPL2Req>,
@@ -1662,8 +1707,25 @@ pub struct PL2CacheCL<
     pub l1d_pl2_store_resp: Caller<L1DPL2StoreResp, ()>,
     #[caller]
     pub pl2_refill_push: Caller<PL2RefillPush, ()>,
+    /// Legacy flat memory port: standalone/TB binding only.
+    /// The composed CPU leaves it unbound and routes demand
+    /// miss/writeback/NC through `chi_txn_req` (sole external
+    /// wire, spec 5.1/6.1); `chi_demand_wire` selects.
     #[caller]
     pub pl2_mem_req: Caller<PL2MemReq, ()>,
+    /// Demand transaction issue to the CHI RN-F adapter
+    /// (spec 5.1/5.2/6.1): ReadClean/ReadUnique fill,
+    /// WriteBackFull/WriteCleanFull copyback, exact-size
+    /// ReadNoSnp/WriteNoSnp. `owner_id` is the PL2 mem-id
+    /// correlating the MSHR/writeback/NC slot; the adapter
+    /// returns exactly one `chi_txn_done` echoing it, with
+    /// RetryAck/PCrd and DBID data phase internal. Issue
+    /// refusal at the adapter (link down, slot/queue full,
+    /// same-line hazard) is backpressure at this caller or
+    /// in the adapter stash, never a dropped demand; a
+    /// malformed shape returns an error completion.
+    #[caller]
+    pub chi_txn_req: Caller<WireTxnReq, ()>,
     #[caller]
     pub cache_ctrl_ack: Caller<CacheCtrlAck, ()>,
     #[caller]
@@ -1730,6 +1792,11 @@ pub struct PL2CacheCL<
     pub assoc_levels: usize,
     pub mem_id_mask: u16,
     pub wb_prio_threshold: usize,
+    /// Demand routing select (elaboration config, survives
+    /// reset): true routes demand miss/writeback/NC through
+    /// the CHI wire seam and never touches `pl2_mem_req`;
+    /// false is the standalone legacy memory port.
+    pub chi_demand_wire: bool,
 }
 
 impl<
@@ -1772,7 +1839,22 @@ impl<
         let id_bits = (id_pool - 1).next_power_of_two().trailing_zeros().max(1);
         let mem_id_mask = (1u16.wrapping_shl(id_bits)).wrapping_sub(1);
         let wb_prio_threshold = NUM_WB / 2;
-        Self::cl_new(index_bits, assoc_levels, mem_id_mask, wb_prio_threshold)
+        Self::cl_new(
+            index_bits,
+            assoc_levels,
+            mem_id_mask,
+            wb_prio_threshold,
+            false,
+        )
+    }
+
+    /// Composed form: demand miss/writeback/NC issue on the
+    /// CHI wire seam (`chi_txn_req`/`chi_txn_done`); the
+    /// legacy `pl2_mem_req` port is never driven.
+    pub fn construct_demand_wire() -> Self {
+        let mut s = Self::construct();
+        s.chi_demand_wire = true;
+        s
     }
 
     /// Host-side per-byte-lane freshest view of `line_addr`
@@ -2079,17 +2161,12 @@ impl<
     /// slot frees and rechecks (spec 5.4). A snoop still at
     /// its order point does not block: a merge this cycle
     /// orders before it and enters its decision.
-    fn snoop_decided_blocked(
-        &self,
-        snoops: &[SnoopSlot; PL2_SNOOP_SLOTS],
-        line_addr: u64,
-    ) -> bool {
+    fn snoop_decided_blocked(&self, snoops: &[SnoopSlot; PL2_SNOOP_SLOTS], line_addr: u64) -> bool {
         let mut i = 0;
         while i < PL2_SNOOP_SLOTS {
             if snoops[i].valid
                 && snoops[i].line_addr == line_addr
-                && !(snoops[i].kind == SNOOP_KIND_EXT
-                    && snoops[i].stage == SNOOP_STAGE_WAIT_ORDER)
+                && !(snoops[i].kind == SNOOP_KIND_EXT && snoops[i].stage == SNOOP_STAGE_WAIT_ORDER)
             {
                 return true;
             }
@@ -2103,8 +2180,7 @@ impl<
         while i < PL2_SNOOP_SLOTS {
             if snoops[i].valid
                 && snoops[i].line_addr == line_addr
-                && !(snoops[i].kind == SNOOP_KIND_EXT
-                    && snoops[i].stage == SNOOP_STAGE_WAIT_ORDER)
+                && !(snoops[i].kind == SNOOP_KIND_EXT && snoops[i].stage == SNOOP_STAGE_WAIT_ORDER)
             {
                 return true;
             }
@@ -2418,6 +2494,16 @@ impl<
         self.pending_mem_resp.set(resp);
     }
 
+    /// CHI demand completion from the RN-F adapter: exactly
+    /// one per presented `chi_txn_req`, echoing `owner_id`.
+    /// A completion matching no live issued slot (duplicate,
+    /// stale, unsolicited) is ignored and changes no state,
+    /// so fill installation is exactly-once by mem-id.
+    #[callee(rdy = !self.pending_chi_done.valid(), vis = bypass)]
+    pub fn chi_txn_done(&mut self, done: WireTxnDone) {
+        self.pending_chi_done.set(done);
+    }
+
     #[callee(rdy = !self.pending_ic_req.valid() && self.svc_count(SVC_IC) < 4, vis = bypass)]
     pub fn ic_mem_req(&mut self, req: ICacheMemReq) {
         self.pending_ic_req.set(req);
@@ -2671,7 +2757,40 @@ impl<
             Some(c) => Some(c),
             None => self.pending_ctrl_cmd.try_consume(),
         };
-        let mem_resp_opt = self.pending_mem_resp.try_consume();
+        // Demand completion intake: exactly one source is
+        // live by elaboration config. The CHI completion
+        // maps onto the same mem-id correlation as the
+        // legacy response (owner_id is the issued mem-id),
+        // carrying the returned Resp state and operation so
+        // phase 2 can verify the match and install with the
+        // returned permission (5.1). A completion from the
+        // inactive source is consumed and ignored.
+        let legacy_resp = self.pending_mem_resp.try_consume();
+        let chi_done = self.pending_chi_done.try_consume();
+        let mut resp_state: Option<CohState> = None;
+        let mut resp_op: Option<ChiReqOp> = None;
+        let mut resp_addr: u64 = 0;
+        let mut resp_size: u8 = 0;
+        let mem_resp_opt = if self.chi_demand_wire {
+            match chi_done {
+                Some(done) if done.owner_valid => {
+                    resp_state = Some(done.state);
+                    resp_op = Some(done.op);
+                    resp_addr = done.line_addr;
+                    resp_size = done.size;
+                    Some(PL2MemResp {
+                        id: done.owner_id,
+                        data: done.line_data,
+                        error: done.resp_err == RespErr::DataError
+                            || done.resp_err == RespErr::NonDataError,
+                        exok: done.resp_err == RespErr::ExOk,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            legacy_resp
+        };
 
         // Permission grant/update intake (spec 5.1/5.4): only
         // a grant matching a live presented request by line
@@ -2942,8 +3061,7 @@ impl<
             while li0 < N_RD {
                 if let Some(r) = work_loads[li0] {
                     if r.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 24 {
-                        rank3_sets[rank3_count] =
-                            pure::extract_index(r.phys_addr, NUM_SETS);
+                        rank3_sets[rank3_count] = pure::extract_index(r.phys_addr, NUM_SETS);
                         rank3_count += 1;
                     }
                 }
@@ -2960,15 +3078,13 @@ impl<
             }
             if let Some(st) = work_store {
                 if st.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 24 {
-                    rank3_sets[rank3_count] =
-                        pure::extract_index(st.phys_addr, NUM_SETS);
+                    rank3_sets[rank3_count] = pure::extract_index(st.phys_addr, NUM_SETS);
                     rank3_count += 1;
                 }
             }
             if let Some(cmd) = work_ctrl {
                 if rank3_count < 24 {
-                    rank3_sets[rank3_count] =
-                        pure::extract_index(cmd.line_addr, NUM_SETS);
+                    rank3_sets[rank3_count] = pure::extract_index(cmd.line_addr, NUM_SETS);
                     rank3_count += 1;
                 }
             }
@@ -3076,8 +3192,7 @@ impl<
                                 let mut hit_way: Option<usize> = None;
                                 let mut w = 0;
                                 while w < ASSOC {
-                                    if self.state_valid[index][w]
-                                        && self.state_tag[index][w] == tg
+                                    if self.state_valid[index][w] && self.state_tag[index][w] == tg
                                     {
                                         hit_way = Some(w);
                                         break;
@@ -3128,8 +3243,7 @@ impl<
                                 // since the grant is not live.
                                 let mut live = cap.live_result && !cap.revoked;
                                 if live && cap.hit_way_valid {
-                                    let index =
-                                        pure::extract_index(cap.phys_addr, NUM_SETS);
+                                    let index = pure::extract_index(cap.phys_addr, NUM_SETS);
                                     let tg = pure::extract_tag(
                                         pure::line_addr_of(cap.phys_addr),
                                         idx_bits,
@@ -3816,6 +3930,7 @@ impl<
                                 mem_id: 0,
                                 issued: false,
                                 wseq: self.state_line_wseq[index][wy],
+                                retain: is_clean,
                             };
                             if dirty_clear_count < 4 {
                                 dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
@@ -3981,6 +4096,10 @@ impl<
                             chi_order: pure::chi_order_of(st.memory_type),
                             chi_device: pure::mem_type_device(st.memory_type),
                             beat_data: st.beat_data,
+                            sub_off: 0,
+                            cur_addr: 0,
+                            cur_size: 0,
+                            resp_buf: CACHE_LINE_ZERO,
                         };
                         next_nc_seq = next_nc_seq.wrapping_add(1);
                         work_store = None;
@@ -4130,13 +4249,17 @@ impl<
                                 chi_order: pure::chi_order_of(req.memory_type),
                                 chi_device: pure::mem_type_device(req.memory_type),
                                 beat_data: DCACHE_BEAT_ZERO,
+                                sub_off: 0,
+                                cur_addr: 0,
+                                cur_size: 0,
+                                resp_buf: CACHE_LINE_ZERO,
                             };
                             next_nc_seq = next_nc_seq.wrapping_add(1);
                             if li < N_RD {
-                                    work_loads[li] = None;
-                                } else {
-                                    keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
-                                }
+                                work_loads[li] = None;
+                            } else {
+                                keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
+                            }
                             break;
                         }
                         ni += 1;
@@ -4303,10 +4426,10 @@ impl<
                                 }
                             }
                             if li < N_RD {
-                                    work_loads[li] = None;
-                                } else {
-                                    keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
-                                }
+                                work_loads[li] = None;
+                            } else {
+                                keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
+                            }
                         }
                     } else if {
                         // One acquisition per key (5.1): a load
@@ -4412,10 +4535,10 @@ impl<
                         }
                         if attached {
                             if li < N_RD {
-                                    work_loads[li] = None;
-                                } else {
-                                    keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
-                                }
+                                work_loads[li] = None;
+                            } else {
+                                keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
+                            }
                         }
                     }
                 }
@@ -4531,9 +4654,7 @@ impl<
             // the resulting copy and cannot be undone by a
             // later merge or grant.
             if let Some(st) = work_store {
-                if st.memory_type == MEM_TYPE_CACHEABLE
-                    && pure::line_addr_of(st.phys_addr) == la
-                {
+                if st.memory_type == MEM_TYPE_CACHEABLE && pure::line_addr_of(st.phys_addr) == la {
                     maint_hazard = true;
                 }
             }
@@ -4547,10 +4668,7 @@ impl<
                 }
                 let mut ak = 0;
                 while ak < 2 {
-                    if ads[ak].valid
-                        && !ads[ak].done
-                        && pure::line_addr_of(ads[ak].paddr) == la
-                    {
+                    if ads[ak].valid && !ads[ak].done && pure::line_addr_of(ads[ak].paddr) == la {
                         maint_hazard = true;
                     }
                     ak += 1;
@@ -4600,6 +4718,7 @@ impl<
                         mem_id: 0,
                         issued: false,
                         wseq: self.state_line_wseq[index][wy],
+                        retain: is_clean,
                     };
                     if dirty_clear_count < 4 {
                         dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
@@ -4819,9 +4938,24 @@ impl<
             let mut matched = false;
             let mut k = 0;
             while k < NUM_MSHRS {
-                if mshrs[k].valid && mshrs[k].state == ST_MEM_ISSUED && mshrs[k].mem_id == resp.id {
+                if mshrs[k].valid
+                    && mshrs[k].state == ST_MEM_ISSUED
+                    && mshrs[k].mem_id == resp.id
+                    && match resp_op {
+                        None => true,
+                        Some(op) => {
+                            (op == ChiReqOp::ReadClean || op == ChiReqOp::ReadUnique)
+                                && (resp_addr & ((1u64 << PA_BITS) - 1))
+                                    == (mshrs[k].line_addr & ((1u64 << PA_BITS) - 1))
+                        }
+                    }
+                {
                     matched = true;
-                    if resp.error {
+                    // A fill returning Invalid without an error
+                    // code granted no copy: fault the demand,
+                    // install nothing (5.1).
+                    let fill_error = resp.error || resp_state == Some(CohState::Invalid);
+                    if fill_error {
                         mshrs[k].fault = 1;
                         mshrs[k].push_needed = false;
                         mshrs[k].push_done = true;
@@ -4841,6 +4975,10 @@ impl<
                         }
                     } else {
                         mshrs[k].fill_data = resp.data;
+                        if let Some(st) = resp_state {
+                            mshrs[k].fill_state = st;
+                            mshrs[k].fill_state_valid = true;
+                        }
                         mshrs[k].state = ST_FILL_DONE;
                         mshrs[k].fill_done_cycle = cyc;
                         install_mshr_idx = Some(k);
@@ -4852,7 +4990,19 @@ impl<
             if !matched {
                 let mut wk = 0;
                 while wk < NUM_WB {
-                    if wbs[wk].valid && wbs[wk].issued && wbs[wk].mem_id == resp.id {
+                    if wbs[wk].valid
+                        && wbs[wk].issued
+                        && wbs[wk].mem_id == resp.id
+                        && match resp_op {
+                            None => true,
+                            Some(op) => {
+                                ((op == ChiReqOp::WriteCleanFull && wbs[wk].retain)
+                                    || (op == ChiReqOp::WriteBackFull && !wbs[wk].retain))
+                                    && (resp_addr & ((1u64 << PA_BITS) - 1))
+                                        == (wbs[wk].line_addr & ((1u64 << PA_BITS) - 1))
+                            }
+                        }
+                    {
                         matched = true;
                         // A5: cover is about to disappear; staged
                         // consumers take the writeback version first.
@@ -4867,7 +5017,51 @@ impl<
                             &mut mshrs,
                             &mut svcs,
                         );
-                        if resp.error {
+                        // A retained clean (WriteCleanFull)
+                        // confirms the resident permission from
+                        // the returned state; a failed clean
+                        // cannot certify a clean copy, so the
+                        // dirty obligation is restored on the
+                        // resident way (3.9/5.1). An Invalid
+                        // return for a retained copy is a
+                        // failed clean, never a silent discard.
+                        let wb_error =
+                            resp.error || (wbs[wk].retain && resp_state == Some(CohState::Invalid));
+                        if wbs[wk].retain {
+                            let r_index = pure::extract_index(wb_la, NUM_SETS);
+                            let r_tag = pure::extract_tag(wb_la, idx_bits);
+                            let mut rw = 0;
+                            while rw < ASSOC {
+                                if self.state_valid[r_index][rw]
+                                    && self.state_tag[r_index][rw] == r_tag
+                                    && shared_op_count < 8
+                                {
+                                    let (sh, di) = if wb_error {
+                                        (self.state_shared[r_index][rw], true)
+                                    } else {
+                                        match resp_state {
+                                            Some(CohState::SharedClean) => (true, false),
+                                            Some(CohState::SharedDirty) => (true, true),
+                                            Some(CohState::UniqueDirty) => (false, true),
+                                            _ => (false, false),
+                                        }
+                                    };
+                                    shared_ops[shared_op_count] = SharedOp {
+                                        index: r_index,
+                                        way: rw,
+                                        tag: r_tag,
+                                        shared: sh,
+                                        dirty: di,
+                                        apply_dirty: true,
+                                        after_merge: false,
+                                    };
+                                    shared_op_count = shared_op_count.wrapping_add(1);
+                                    break;
+                                }
+                                rw += 1;
+                            }
+                        }
+                        if wb_error {
                             set_wb_err = true;
                             if async_wb.is_none() {
                                 async_wb = Some(AsyncFault {
@@ -4889,7 +5083,7 @@ impl<
                         while tk < RESP_SLOTS {
                             if toks[tk].valid && toks[tk].gate_wb == Some(wk) {
                                 toks[tk].gate_ok = true;
-                                if resp.error {
+                                if wb_error {
                                     toks[tk].fault = 1;
                                 }
                             }
@@ -4903,7 +5097,21 @@ impl<
             if !matched {
                 let mut nk = 0;
                 while nk < NUM_NC {
-                    if ncs[nk].valid && ncs[nk].issued && !ncs[nk].done && ncs[nk].mem_id == resp.id
+                    if ncs[nk].valid
+                        && ncs[nk].issued
+                        && !ncs[nk].done
+                        && ncs[nk].mem_id == resp.id
+                        && match resp_op {
+                            None => true,
+                            Some(op) => {
+                                (op == ChiReqOp::ReadNoSnp
+                                    || op == ChiReqOp::WriteNoSnpFull
+                                    || op == ChiReqOp::WriteNoSnpPtl)
+                                    && (resp_addr & ((1u64 << PA_BITS) - 1))
+                                        == (ncs[nk].cur_addr & ((1u64 << PA_BITS) - 1))
+                                    && resp_size == ncs[nk].cur_size
+                            }
+                        }
                     {
                         if ncs[nk].seq_beat {
                             // One exact byte landed for lane `beat_next`.
@@ -4927,7 +5135,51 @@ impl<
                                     ncs[nk].issued = false;
                                 }
                             }
+                        } else if resp_op.is_some()
+                            && !resp.error
+                            && (ncs[nk].sub_off as usize).wrapping_add(ncs[nk].cur_size as usize)
+                                < if ncs[nk].use_bank_map {
+                                    let info = pure::nc_beat_info(&ncs[nk].bank_map);
+                                    (((info >> 16) & 0xFF) as usize)
+                                        .wrapping_sub(((info >> 8) & 0xFF) as usize)
+                                        .wrapping_add(1)
+                                } else {
+                                    ncs[nk].size as usize
+                                }
+                        {
+                            // One partitioned sub-transfer of an
+                            // exact normal-NC span landed (6.1):
+                            // assemble span-relative and issue
+                            // the next chunk; the slot stays
+                            // live and ordered until the span
+                            // completes or faults.
+                            let base = ncs[nk].sub_off as usize;
+                            let mut bi = 0usize;
+                            while bi < ncs[nk].cur_size as usize
+                                && base.wrapping_add(bi) < CACHE_BLK_SIZE
+                            {
+                                ncs[nk].resp_buf[base.wrapping_add(bi)] = resp.data[bi];
+                                bi += 1;
+                            }
+                            ncs[nk].sub_off = ncs[nk].sub_off.wrapping_add(ncs[nk].cur_size);
+                            ncs[nk].issued = false;
                         } else {
+                            // Final sub-transfer: fold its bytes
+                            // into the assembled span so the
+                            // derivation below sees the whole
+                            // exact span in span order.
+                            let mut final_data = resp.data;
+                            if resp_op.is_some() && !resp.error {
+                                let base = ncs[nk].sub_off as usize;
+                                let mut bi = 0usize;
+                                while bi < ncs[nk].cur_size as usize
+                                    && base.wrapping_add(bi) < CACHE_BLK_SIZE
+                                {
+                                    ncs[nk].resp_buf[base.wrapping_add(bi)] = resp.data[bi];
+                                    bi += 1;
+                                }
+                                final_data = ncs[nk].resp_buf;
+                            }
                             ncs[nk].done = true;
                             ncs[nk].resp_error = resp.error;
                             // §6.3: relay the monitor verdict as
@@ -4937,7 +5189,7 @@ impl<
                                 ncs[nk].resp_data = if resp.error {
                                     0
                                 } else {
-                                    pure::extract_bytes(&resp.data, 0, ncs[nk].size as usize)
+                                    pure::extract_bytes(&final_data, 0, ncs[nk].size as usize)
                                 };
                                 ncs[nk].resp_beat_data = DCACHE_BEAT_ZERO;
                             } else {
@@ -4954,7 +5206,7 @@ impl<
                                                 ncs[nk].bank_map[bn].bankaddr as usize,
                                             ));
                                         if off >= lo && off.wrapping_sub(lo) < CACHE_BLK_SIZE {
-                                            beat[bn] = resp.data[off.wrapping_sub(lo)];
+                                            beat[bn] = final_data[off.wrapping_sub(lo)];
                                         }
                                     }
                                     bn += 1;
@@ -4963,7 +5215,7 @@ impl<
                                 let poff = pure::byte_offset(ncs[nk].phys_addr);
                                 ncs[nk].resp_data = if poff >= lo {
                                     pure::extract_bytes(
-                                        &resp.data,
+                                        &final_data,
                                         poff.wrapping_sub(lo),
                                         ncs[nk].size as usize,
                                     )
@@ -5023,8 +5275,7 @@ impl<
             // write merges or reacquires (spec 3.8/5.1: each
             // key serializes upgrades with replacement).
             if existing.is_none() && self.state_valid[index][victim] {
-                let v_la =
-                    pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
+                let v_la = pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
                 let mut ui = 0;
                 while ui < PL2_PERM_UPG_SLOTS {
                     if perm_upgs[ui].valid && perm_upgs[ui].line_addr == v_la {
@@ -5039,8 +5290,7 @@ impl<
                 && self.state_valid[index][victim]
                 && (self.state_pres_i[index][victim] || self.state_pres_d[index][victim])
             {
-                let v_la =
-                    pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
+                let v_la = pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
                 if !self.snoop_blocked(&snoops, v_la) {
                     self.alloc_internal_snoop(
                         &mut snoops,
@@ -5097,6 +5347,7 @@ impl<
                         mem_id: 0,
                         issued: false,
                         wseq: self.state_line_wseq[index][victim],
+                        retain: false,
                     };
                 }
                 if existing.is_none()
@@ -5128,7 +5379,24 @@ impl<
                         wi += 1;
                     }
                 }
+                // Returned permission decides install state
+                // (5.1) when the wire supplied it: Shared
+                // installs Shared, a dirty return keeps the
+                // obligation. A store merge always dirties;
+                // if a ReadUnique returned Shared the merged
+                // copy installs SharedDirty (bytes preserved,
+                // a later write upgrades) rather than
+                // discarding accepted drain bytes. Legacy
+                // fills carry no state and keep the form
+                // below.
+                let returned_shared = m.fill_state_valid
+                    && (m.fill_state == CohState::SharedClean
+                        || m.fill_state == CohState::SharedDirty);
+                let returned_dirty = m.fill_state_valid
+                    && (m.fill_state == CohState::SharedDirty
+                        || m.fill_state == CohState::UniqueDirty);
                 let install_dirty = m.access_class == CLS_STORE
+                    || returned_dirty
                     || match existing {
                         Some(ew) => self.state_dirty[index][ew],
                         None => false,
@@ -5139,15 +5407,20 @@ impl<
                     tag: m.tag,
                     data: merged,
                     dirty: install_dirty,
-                    // Store acquisition is Unique; a load refresh
-                    // of a resident line preserves its permission;
-                    // a new load fill installs UniqueClean until
-                    // the adapter reports a Shared returned state.
-                    shared: m.access_class != CLS_STORE
-                        && match existing {
-                            Some(ew) => self.state_shared[index][ew],
-                            None => false,
-                        },
+                    // Wire fill: the returned state. Legacy
+                    // fill: a load refresh of a resident line
+                    // preserves its permission and a new load
+                    // fill installs UniqueClean; a store
+                    // acquisition is Unique.
+                    shared: if m.fill_state_valid {
+                        returned_shared
+                    } else {
+                        m.access_class != CLS_STORE
+                            && match existing {
+                                Some(ew) => self.state_shared[index][ew],
+                                None => false,
+                            }
+                    },
                     wseq: m.wseq,
                 });
                 if m.access_class == CLS_STORE {
@@ -5414,8 +5687,7 @@ impl<
                                             sent: false,
                                             upgrade_id: next_perm_upg_id,
                                         };
-                                        next_perm_upg_id =
-                                            next_perm_upg_id.wrapping_add(1);
+                                        next_perm_upg_id = next_perm_upg_id.wrapping_add(1);
                                         if next_perm_upg_id == 0 {
                                             next_perm_upg_id = 1;
                                         }
@@ -5803,8 +6075,7 @@ impl<
                                             if pres_d_set_count < 4 {
                                                 pres_d_sets[pres_d_set_count] =
                                                     SetWay { index, way: rw };
-                                                pres_d_set_count =
-                                                    pres_d_set_count.wrapping_add(1);
+                                                pres_d_set_count = pres_d_set_count.wrapping_add(1);
                                             }
                                         }
                                         self.pf_fb_enqueue(
@@ -5833,8 +6104,7 @@ impl<
                                 // the copy can be accepted (2.4).
                                 if let Some(rw) = res_way {
                                     if pres_i_set_count < 4 {
-                                        pres_i_sets[pres_i_set_count] =
-                                            SetWay { index, way: rw };
+                                        pres_i_sets[pres_i_set_count] = SetWay { index, way: rw };
                                         pres_i_set_count = pres_i_set_count.wrapping_add(1);
                                     }
                                 }
@@ -5858,8 +6128,7 @@ impl<
                             if sv.kind == SVC_IC {
                                 if let Some(rw) = res_way {
                                     if pres_i_set_count < 4 {
-                                        pres_i_sets[pres_i_set_count] =
-                                            SetWay { index, way: rw };
+                                        pres_i_sets[pres_i_set_count] = SetWay { index, way: rw };
                                         pres_i_set_count = pres_i_set_count.wrapping_add(1);
                                     }
                                 }
@@ -6182,7 +6451,49 @@ impl<
                 }
                 probe = probe.wrapping_add(1);
             }
-            if self.pl2_mem_req.rdy() && free_id.is_some() {
+            // Issue sink by elaboration config: the CHI wire
+            // seam in the composed CPU, the legacy memory
+            // port standalone. Backpressure at the sink holds
+            // the chosen class; nothing issues partially.
+            let issue_ready = if self.chi_demand_wire {
+                self.chi_txn_req.rdy()
+            } else {
+                self.pl2_mem_req.rdy()
+            };
+            // A device/exclusive NC span with no single legal
+            // CHI form faults before any side effect (6.1:
+            // one exact transaction, never partitioned or
+            // widened). Normal NC partitions below.
+            let mut nc_wire_fault = false;
+            if self.chi_demand_wire && cls == 2 {
+                if let Some(ns) = nc_first {
+                    let nc = ncs[ns];
+                    if (nc.chi_device || nc.excl) && !nc.seq_beat {
+                        let (span_addr, span_size) = if nc.use_bank_map {
+                            let info = pure::nc_beat_info(&nc.bank_map);
+                            let lo = ((info >> 8) & 0xFF) as usize;
+                            let hi = ((info >> 16) & 0xFF) as usize;
+                            (
+                                pure::line_addr_of(nc.phys_addr).wrapping_add(lo as u64),
+                                hi.wrapping_sub(lo).wrapping_add(1),
+                            )
+                        } else {
+                            (nc.phys_addr, nc.size as usize)
+                        };
+                        if (span_size == 0 || span_size & (span_size - 1) != 0)
+                            || span_size > CACHE_BLK_SIZE
+                            || (span_addr & 63) as usize + span_size > CACHE_BLK_SIZE
+                        {
+                            nc_wire_fault = true;
+                            ncs[ns].done = true;
+                            ncs[ns].resp_error = true;
+                            ncs[ns].resp_exok = false;
+                            next_rr_ptr = cls.wrapping_add(1) % 3;
+                        }
+                    }
+                }
+            }
+            if !nc_wire_fault && issue_ready && free_id.is_some() {
                 let mid = match free_id {
                     Some(v) => v,
                     None => 0,
@@ -6191,19 +6502,40 @@ impl<
                 next_rr_ptr = cls.wrapping_add(1) % 3;
                 if cls == 0 {
                     if let Some(ws) = wb_first {
-                        self.pl2_mem_req.call(PL2MemReq {
-                            paddr: wbs[ws].line_addr,
-                            size: CACHE_BLK_SIZE as u8,
-                            is_write: true,
-                            access_class: MEM_ACCESS_STORE,
-                            data: wbs[ws].line_data,
-                            id: mid,
-                            memory_type: MEM_TYPE_CACHEABLE,
-                            excl: false,
-                            chi_order: CHI_ORDER_NONE,
-                            chi_device: false,
-                            endpoint: 0,
-                        });
+                        if self.chi_demand_wire {
+                            self.chi_txn_req.call(WireTxnReq {
+                                op: if wbs[ws].retain {
+                                    ChiReqOp::WriteCleanFull
+                                } else {
+                                    ChiReqOp::WriteBackFull
+                                },
+                                line_addr: wbs[ws].line_addr,
+                                data: wbs[ws].line_data,
+                                exp_comp_ack: false,
+                                qos: 0,
+                                upgrade_id: 0,
+                                owner_id: mid,
+                                owner_valid: true,
+                                size: CACHE_BLK_SIZE as u8,
+                                order: CHI_ORDER_NONE,
+                                mem_attr: 0,
+                                excl: false,
+                            });
+                        } else {
+                            self.pl2_mem_req.call(PL2MemReq {
+                                paddr: wbs[ws].line_addr,
+                                size: CACHE_BLK_SIZE as u8,
+                                is_write: true,
+                                access_class: MEM_ACCESS_STORE,
+                                data: wbs[ws].line_data,
+                                id: mid,
+                                memory_type: MEM_TYPE_CACHEABLE,
+                                excl: false,
+                                chi_order: CHI_ORDER_NONE,
+                                chi_device: false,
+                                endpoint: 0,
+                            });
+                        }
                         wbs[ws].issued = true;
                         wbs[ws].mem_id = mid;
                     }
@@ -6244,19 +6576,46 @@ impl<
                             }
                             adi += 1;
                         }
-                        self.pl2_mem_req.call(PL2MemReq {
-                            paddr: mshrs[fs].line_addr,
-                            size: CACHE_BLK_SIZE as u8,
-                            is_write: false,
-                            access_class,
-                            data: CACHE_LINE_ZERO,
-                            id: mid,
-                            memory_type: MEM_TYPE_CACHEABLE,
-                            excl: false,
-                            chi_order: CHI_ORDER_NONE,
-                            chi_device: false,
-                            endpoint: 0,
-                        });
+                        if self.chi_demand_wire {
+                            // Store-merge/PTE acquisition needs
+                            // Unique with data (ReadUnique);
+                            // demand/service/prefetch read is
+                            // ReadClean (5.1). The returned
+                            // state, not this opcode, installs
+                            // permission.
+                            self.chi_txn_req.call(WireTxnReq {
+                                op: if mshrs[fs].access_class == CLS_STORE {
+                                    ChiReqOp::ReadUnique
+                                } else {
+                                    ChiReqOp::ReadClean
+                                },
+                                line_addr: mshrs[fs].line_addr,
+                                data: CACHE_LINE_ZERO,
+                                exp_comp_ack: false,
+                                qos: 0,
+                                upgrade_id: 0,
+                                owner_id: mid,
+                                owner_valid: true,
+                                size: CACHE_BLK_SIZE as u8,
+                                order: CHI_ORDER_NONE,
+                                mem_attr: 0,
+                                excl: false,
+                            });
+                        } else {
+                            self.pl2_mem_req.call(PL2MemReq {
+                                paddr: mshrs[fs].line_addr,
+                                size: CACHE_BLK_SIZE as u8,
+                                is_write: false,
+                                access_class,
+                                data: CACHE_LINE_ZERO,
+                                id: mid,
+                                memory_type: MEM_TYPE_CACHEABLE,
+                                excl: false,
+                                chi_order: CHI_ORDER_NONE,
+                                chi_device: false,
+                                endpoint: 0,
+                            });
+                        }
                         mshrs[fs].state = ST_MEM_ISSUED;
                         mshrs[fs].mem_id = mid;
                     }
@@ -6314,25 +6673,92 @@ impl<
                             }
                         }
                     }
-                    self.pl2_mem_req.call(PL2MemReq {
-                        paddr: req_paddr,
-                        size: req_size,
-                        is_write: !nc.is_load,
-                        access_class: if nc.is_load {
-                            MEM_ACCESS_DATA
-                        } else {
-                            MEM_ACCESS_STORE
-                        },
-                        data: req_data,
-                        id: mid,
-                        memory_type: nc.memory_type,
-                        // §6.3 exclusive form: only the NC slot's
-                        // LR/SC flag reaches the system monitor.
-                        excl: nc.excl,
-                        chi_order: nc.chi_order,
-                        chi_device: nc.chi_device,
-                        endpoint: nc.endpoint,
-                    });
+                    // Wire form: partition the exact span
+                    // into the largest aligned power-of-two
+                    // chunk within one line (6.1); device and
+                    // exclusive spans already proved a single
+                    // legal chunk above, scattered beats are
+                    // one byte. Data rides span-relative.
+                    let mut wire_addr = req_paddr;
+                    let mut wire_size = req_size;
+                    let mut wire_data = req_data;
+                    if self.chi_demand_wire && !nc.seq_beat {
+                        let done_off = nc.sub_off as usize;
+                        wire_addr = req_paddr.wrapping_add(done_off as u64);
+                        let remaining = (req_size as usize).wrapping_sub(done_off);
+                        let mut chunk = 1usize;
+                        while chunk.wrapping_mul(2) <= remaining {
+                            chunk = chunk.wrapping_mul(2);
+                        }
+                        while chunk > 1
+                            && (wire_addr as usize % chunk != 0
+                                || (wire_addr & 63) as usize + chunk > CACHE_BLK_SIZE)
+                        {
+                            chunk /= 2;
+                        }
+                        wire_size = chunk as u8;
+                        wire_data = CACHE_LINE_ZERO;
+                        let mut bi = 0usize;
+                        while bi < chunk {
+                            wire_data[bi] = req_data[done_off.wrapping_add(bi)];
+                            bi += 1;
+                        }
+                    }
+                    ncs[ns].cur_addr = if self.chi_demand_wire {
+                        wire_addr
+                    } else {
+                        req_paddr
+                    };
+                    ncs[ns].cur_size = if self.chi_demand_wire {
+                        wire_size
+                    } else {
+                        req_size
+                    };
+                    if self.chi_demand_wire {
+                        self.chi_txn_req.call(WireTxnReq {
+                            op: if nc.is_load {
+                                ChiReqOp::ReadNoSnp
+                            } else if wire_size as usize == CACHE_BLK_SIZE && wire_addr & 63 == 0 {
+                                ChiReqOp::WriteNoSnpFull
+                            } else {
+                                ChiReqOp::WriteNoSnpPtl
+                            },
+                            line_addr: wire_addr,
+                            data: wire_data,
+                            exp_comp_ack: false,
+                            qos: 0,
+                            upgrade_id: 0,
+                            owner_id: mid,
+                            owner_valid: true,
+                            size: wire_size,
+                            order: nc.chi_order,
+                            mem_attr: if nc.chi_device { MEM_ATTR_DEVICE } else { 0 },
+                            // 6.3 exclusive form: only the NC
+                            // slot LR/SC flag reaches the
+                            // system monitor.
+                            excl: nc.excl,
+                        });
+                    } else {
+                        self.pl2_mem_req.call(PL2MemReq {
+                            paddr: req_paddr,
+                            size: req_size,
+                            is_write: !nc.is_load,
+                            access_class: if nc.is_load {
+                                MEM_ACCESS_DATA
+                            } else {
+                                MEM_ACCESS_STORE
+                            },
+                            data: req_data,
+                            id: mid,
+                            memory_type: nc.memory_type,
+                            // §6.3 exclusive form: only the NC slot's
+                            // LR/SC flag reaches the system monitor.
+                            excl: nc.excl,
+                            chi_order: nc.chi_order,
+                            chi_device: nc.chi_device,
+                            endpoint: nc.endpoint,
+                        });
+                    }
                     ncs[ns].issued = true;
                     ncs[ns].mem_id = mid;
                 }
@@ -6659,10 +7085,7 @@ impl<
         let mut si = 0;
         while si < 32 {
             let sv = svcs[si];
-            if sv.valid
-                && sv.done
-                && !self.snoop_blocked(&snoops, pure::line_addr_of(sv.paddr))
-            {
+            if sv.valid && sv.done && !self.snoop_blocked(&snoops, pure::line_addr_of(sv.paddr)) {
                 if sv.kind == SVC_IC && !ic_sent && self.ic_mem_resp.rdy() {
                     // Fresh-at-response for instruction fills too.
                     let (fresh, cover) = self.fresh_line(
@@ -6679,11 +7102,17 @@ impl<
                     let (fresh, _) = {
                         let mut data = fresh;
                         let mut cover = 0u64;
-                        if let Some(pr) = self.l1d_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                        if let Some(pr) = self
+                            .l1d_undrained_probe
+                            .try_call(pure::line_addr_of(sv.paddr))
+                        {
                             data = pure::merge_masked(&data, pr.cover, &pr.data);
                             cover |= pr.cover;
                         }
-                        if let Some(pr) = self.bridge_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                        if let Some(pr) = self
+                            .bridge_undrained_probe
+                            .try_call(pure::line_addr_of(sv.paddr))
+                        {
                             data = pure::merge_masked(&data, pr.cover, &pr.data);
                             cover |= pr.cover;
                         }
@@ -6696,8 +7125,7 @@ impl<
                         let tg_i = pure::extract_tag(la_i, idx_bits);
                         let mut wi = 0;
                         while wi < ASSOC {
-                            if self.state_valid[index_i][wi]
-                                && self.state_tag[index_i][wi] == tg_i
+                            if self.state_valid[index_i][wi] && self.state_tag[index_i][wi] == tg_i
                             {
                                 if pres_i_set_count < 4 {
                                     pres_i_sets[pres_i_set_count] = SetWay {
@@ -6737,11 +7165,17 @@ impl<
                     let (fresh, _) = {
                         let mut data = fresh;
                         let mut cover = 0u64;
-                        if let Some(pr) = self.l1d_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                        if let Some(pr) = self
+                            .l1d_undrained_probe
+                            .try_call(pure::line_addr_of(sv.paddr))
+                        {
                             data = pure::merge_masked(&data, pr.cover, &pr.data);
                             cover |= pr.cover;
                         }
-                        if let Some(pr) = self.bridge_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                        if let Some(pr) = self
+                            .bridge_undrained_probe
+                            .try_call(pure::line_addr_of(sv.paddr))
+                        {
                             data = pure::merge_masked(&data, pr.cover, &pr.data);
                             cover |= pr.cover;
                         }
@@ -6776,11 +7210,17 @@ impl<
                     let (fresh, _) = {
                         let mut data = fresh;
                         let mut cover = 0u64;
-                        if let Some(pr) = self.l1d_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                        if let Some(pr) = self
+                            .l1d_undrained_probe
+                            .try_call(pure::line_addr_of(sv.paddr))
+                        {
                             data = pure::merge_masked(&data, pr.cover, &pr.data);
                             cover |= pr.cover;
                         }
-                        if let Some(pr) = self.bridge_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                        if let Some(pr) = self
+                            .bridge_undrained_probe
+                            .try_call(pure::line_addr_of(sv.paddr))
+                        {
                             data = pure::merge_masked(&data, pr.cover, &pr.data);
                             cover |= pr.cover;
                         }
@@ -6793,8 +7233,7 @@ impl<
                         let tg_i = pure::extract_tag(la_i, idx_bits);
                         let mut wi = 0;
                         while wi < ASSOC {
-                            if self.state_valid[index_i][wi]
-                                && self.state_tag[index_i][wi] == tg_i
+                            if self.state_valid[index_i][wi] && self.state_tag[index_i][wi] == tg_i
                             {
                                 if pres_i_set_count < 4 {
                                     pres_i_sets[pres_i_set_count] = SetWay {
@@ -7175,8 +7614,8 @@ impl<
                         snoops[sidx].resident_state = state;
                         snoops[sidx].final_state = fin;
                         snoops[sidx].final_invalid = fin == CohState::Invalid;
-                        snoops[sidx].resp_data = resp == SnoopRespKind::DataToSrc
-                            || resp == SnoopRespKind::DataForward;
+                        snoops[sidx].resp_data =
+                            resp == SnoopRespKind::DataToSrc || resp == SnoopRespKind::DataForward;
                         snoops[sidx].dirty_transfer = dirty_transfer;
                         snoops[sidx].release_needed = event;
                         // Revoke older fill publications and stale
@@ -7288,13 +7727,11 @@ impl<
                         }
                         if let Some(wy) = res_way {
                             if snoops[sidx].backinv_d && pres_d_clear_count < 4 {
-                                pres_d_clears[pres_d_clear_count] =
-                                    SetWay { index, way: wy };
+                                pres_d_clears[pres_d_clear_count] = SetWay { index, way: wy };
                                 pres_d_clear_count = pres_d_clear_count.wrapping_add(1);
                             }
                             if snoops[sidx].backinv_i && pres_i_clear_count < 4 {
-                                pres_i_clears[pres_i_clear_count] =
-                                    SetWay { index, way: wy };
+                                pres_i_clears[pres_i_clear_count] = SetWay { index, way: wy };
                                 pres_i_clear_count = pres_i_clear_count.wrapping_add(1);
                             }
                         }
@@ -7316,17 +7753,14 @@ impl<
                                 None,
                             );
                             snoops[sidx].line_data = fresh;
-                            snoops[sidx].data_valid =
-                                snoops[sidx].resp_data && cover == u64::MAX;
+                            snoops[sidx].data_valid = snoops[sidx].resp_data && cover == u64::MAX;
                             if snoops[sidx].final_invalid {
                                 // A pending upgrade for a departed
                                 // line must not suppress the next
                                 // request for a later copy.
                                 let mut ui = 0;
                                 while ui < PL2_PERM_UPG_SLOTS {
-                                    if perm_upgs[ui].valid
-                                        && perm_upgs[ui].line_addr == la
-                                    {
+                                    if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
                                         perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
                                     }
                                     ui += 1;
@@ -7335,22 +7769,15 @@ impl<
                             if let Some(wy) = res_way {
                                 if snoops[sidx].final_invalid {
                                     if valid_clear_count < 4 {
-                                        valid_clears[valid_clear_count] =
-                                            SetWay { index, way: wy };
-                                        valid_clear_count =
-                                            valid_clear_count.wrapping_add(1);
+                                        valid_clears[valid_clear_count] = SetWay { index, way: wy };
+                                        valid_clear_count = valid_clear_count.wrapping_add(1);
                                     }
                                     if dirty_clear_count < 4 {
-                                        dirty_clears[dirty_clear_count] =
-                                            SetWay { index, way: wy };
-                                        dirty_clear_count =
-                                            dirty_clear_count.wrapping_add(1);
+                                        dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
+                                        dirty_clear_count = dirty_clear_count.wrapping_add(1);
                                     }
-                                } else if snoops[sidx].dirty_transfer
-                                    && dirty_clear_count < 4
-                                {
-                                    dirty_clears[dirty_clear_count] =
-                                        SetWay { index, way: wy };
+                                } else if snoops[sidx].dirty_transfer && dirty_clear_count < 4 {
+                                    dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
                                     dirty_clear_count = dirty_clear_count.wrapping_add(1);
                                 }
                                 // Retain the final permission state
@@ -7371,11 +7798,9 @@ impl<
                                         way: wy,
                                         tag: tg,
                                         shared: snoops[sidx].final_state == CohState::SharedClean
-                                            || snoops[sidx].final_state
-                                                == CohState::SharedDirty,
+                                            || snoops[sidx].final_state == CohState::SharedDirty,
                                         dirty: snoops[sidx].final_state == CohState::SharedDirty
-                                            || snoops[sidx].final_state
-                                                == CohState::UniqueDirty,
+                                            || snoops[sidx].final_state == CohState::UniqueDirty,
                                         apply_dirty: true,
                                         after_merge: true,
                                     };
@@ -7742,6 +8167,13 @@ pub struct PL2ServiceSinkCL {
     pub state_events: ProbeState<u64>,
     #[pending]
     q: PendingBatch<u8, 64>,
+    // Demand-wire requests sunk in standalone legacy mode:
+    // counted, must stay zero there (demand rides the
+    // legacy port); demand-wire benches rebind the caller.
+    #[state(default = 0)]
+    pub state_chi_txn_count: u64,
+    #[pending]
+    q_chi_txn: PendingBatch<WireTxnReq, 4>,
     // Standalone snoop auto-acknowledgment: one held ack per
     // channel, emitted the cycle after the request. Departed is
     // reported false: a standalone PL2 has no L1 copy to depart.
@@ -7847,6 +8279,10 @@ impl PL2ServiceSinkCL {
     #[callee]
     pub fn async_fault_in(&mut self, _m: AsyncFault) {
         self.q.push(8);
+    }
+    #[callee]
+    pub fn chi_txn_req_in(&mut self, m: WireTxnReq) {
+        self.q_chi_txn.push(m);
     }
     #[callee(rdy = !self.pending_d_ack.valid() && self.state_d_ack_hold.is_none())]
     pub fn snoop_inv_req_in(&mut self, m: SnoopInvReq) {
@@ -7970,6 +8406,9 @@ impl PL2ServiceSinkCL {
     pub fn commit(&mut self) {
         for _ in self.q.drain() {
             probe!(self.state_events += 1);
+        }
+        for _ in self.q_chi_txn.drain() {
+            self.state_chi_txn_count = self.state_chi_txn_count.wrapping_add(1);
         }
         if let Some(pop) = self.next_d_ack_pop.try_consume() {
             if pop {
@@ -8363,6 +8802,11 @@ pub fn bind_pl2_service_sink<
         &mut d.pl2_return_hint,
         sink,
         PL2ServiceSinkCL::return_hint_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.chi_txn_req,
+        sink,
+        PL2ServiceSinkCL::chi_txn_req_in_ref(),
     );
     drop(d);
     bind_pl2_perm_dvm_sink(dut, sink);
