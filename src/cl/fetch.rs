@@ -626,6 +626,16 @@ impl<
         }
     }
 
+    /// F6 second response lane; ready only in the dual-request
+    /// form. Pushes the same batch after lane 0, so batch order
+    /// is ring order and derived ready gives per-lane backpressure.
+    #[callee(rdy = LANES == 2, vis = bypass)]
+    pub fn icache_resp2(&mut self, resp: ICacheToFetchResp) {
+        if resp.valid {
+            self.pending_icache_resps.push(resp);
+        }
+    }
+
     #[callee(rdy = !self.pending_bc.valid(), vis = bypass)]
     pub fn backward_ctrl(&mut self, req: FetchBackwardCtrl<NT>) {
         self.pending_bc.set(req);

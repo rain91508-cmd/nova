@@ -54,7 +54,7 @@ impl FetchReqLanes {
 pub const PAGE_OFFSET_WIDTH: u32 = 12;
 pub const PAGE_SIZE: u64 = 1u64 << PAGE_OFFSET_WIDTH;
 pub const MAX_WAITERS_CAP: usize = 8;
-pub const MAX_RESP_PUSH: usize = MAX_WAITERS_CAP + 2;
+pub const MAX_RESP_PUSH: usize = MAX_WAITERS_CAP + 8;
 
 pub const FLUSH_IDLE: u8 = 0;
 pub const FLUSH_TRANSLATE: u8 = 1;
@@ -187,13 +187,14 @@ struct FlushInvOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ICacheStepDelta {
     twb_push: [Option<TWBEntry>; 2],
-    twb_translated: [Option<(u16, u64)>; 4],
-    twb_remove: [Option<u16>; 4],
-    twb_void: [Option<u16>; 4],
+    twb_translated: [Option<(u16, u64)>; 8],
+    twb_remove: [Option<u16>; 8],
+    twb_void: [Option<u16>; 8],
     twb_retranslate: [Option<u16>; 2],
     skid_set: [Option<ITLBResp>; 2],
     bank_conflict_inc: bool,
     skid_clear: bool,
+    skid_aged: bool,
     next_seq: u64,
     mshr_alloc: Option<MSHRAllocOp>,
     mshr_coalesce: [Option<MSHRCoalesceOp>; 2],
@@ -497,6 +498,11 @@ pub struct ICacheV2CL<
     state_flush_paddr: u64,
     #[state(default = [None; 2])]
     state_skid: [Option<ITLBResp>; 2],
+    /// Skid responses have waited behind a parked resolution and
+    /// take priority next cycle (Spec 4.3: no skid entry waits
+    /// behind a second parked resolution in sequence).
+    #[state(default = false)]
+    state_skid_aged: bool,
     /// Bank-conflict probe counter (FE-1 ruling: count before hashing).
     #[state(default = 0)]
     pub state_bank_conflict_count: u64,
@@ -535,6 +541,12 @@ pub struct ICacheV2CL<
     // External caller outputs.
     #[caller]
     pub icache_to_fetch: Caller<ICacheToFetchResp, ()>,
+    /// F6 second response lane. Driven only at LANES=2; the
+    /// single-request form leaves it unbound and never calls it,
+    /// so exactly one response port stands at LANES=1. Distinct
+    /// call site per lane for SV emission (per-lane ready).
+    #[caller]
+    pub icache_to_fetch2: Caller<ICacheToFetchResp, ()>,
     #[caller]
     pub itlb_req: Caller<ITLBReq, ()>,
     /// Slice 3 second translation lane. Driven only at LANES=2;
@@ -568,8 +580,8 @@ impl<
             "ICacheV2CL: NUM_SETS ({NUM_SETS}) must be a power of two"
         );
         assert!(
-            ASSOC >= 1 && ASSOC.is_power_of_two(),
-            "ICacheV2CL: ASSOC ({ASSOC}) must be a power of two"
+            ASSOC >= 1 && ASSOC <= 32 && ASSOC.is_power_of_two(),
+            "ICacheV2CL: ASSOC ({ASSOC}) must be a power of two at most 32 (tree-PLRU bits)"
         );
         assert!(
             LINE_BYTES >= FT_SIZE && LINE_BYTES <= 64 && LINE_BYTES.is_power_of_two(),
@@ -585,7 +597,10 @@ impl<
             NUM_MSHRS >= 1 && NUM_MSHRS.is_power_of_two(),
             "ICacheV2CL: NUM_MSHRS ({NUM_MSHRS}) must be a power of two (MissIdWidth)"
         );
-        assert!(MAX_WAITERS >= 1 && MAX_WAITERS <= MAX_WAITERS_CAP);
+        assert!(
+            MAX_WAITERS >= 1 && MAX_WAITERS <= MAX_WAITERS_CAP,
+            "ICacheV2CL: MAX_WAITERS ({MAX_WAITERS}) must be in [1, {MAX_WAITERS_CAP}]"
+        );
         assert!(TWB_SIZE >= 1);
         assert!(
             LANES == 1 || LANES == 2,
@@ -596,8 +611,8 @@ impl<
             "ICacheV2CL: NUM_BANKS ({NUM_BANKS}) must be a power of two"
         );
         assert!(
-            NUM_BANKS <= 2 * NUM_SETS,
-            "ICacheV2CL: NUM_BANKS ({NUM_BANKS}) above 2*NUM_SETS"
+            NUM_BANKS <= NUM_SETS * (LINE_BYTES / FT_SIZE),
+            "ICacheV2CL: NUM_BANKS ({NUM_BANKS}) above NUM_SETS*LINE_BYTES/FT_SIZE"
         );
         assert!(
             NUM_SETS * (LINE_BYTES / FT_SIZE) % NUM_BANKS == 0
@@ -646,6 +661,48 @@ impl<
         cnt
     }
 
+    /// Responses owed to Fetch (Spec 4.5/4.8, F2 ring credit):
+    /// ring occupancy plus every accepted request that has not yet
+    /// generated its response. An accepted request stands in
+    /// exactly one of the TWB (awaiting translation, parked, or
+    /// skid-held) or a miss-entry waiter list; generation moves it
+    /// to the ring (or straight to Fetch from an empty ring), and
+    /// delivery removes it. The count therefore names each owed
+    /// response exactly once across hit, fault, fill-waiter, and
+    /// epoch-void/retranslate paths, with no separate counter to
+    /// drift from the structures.
+    fn resp_owed_count(&self) -> usize {
+        let mut owed = self.state_resp_count;
+        let mut i = 0;
+        while i < TWB_SIZE {
+            if self.state_twb[i].valid {
+                owed = owed.wrapping_add(1);
+            }
+            i += 1;
+        }
+        let mut m = 0;
+        while m < NUM_MSHRS {
+            if self.state_mshr[m].valid {
+                owed = owed.wrapping_add(self.state_mshr[m].num_waiters);
+            }
+            m += 1;
+        }
+        owed
+    }
+
+    /// Free response-ring credit: acceptance is gated so owed
+    /// responses never exceed  (Spec 4.8). Delivery to
+    /// Fetch returns credit; the common case never binds because
+    /// the ring (36/40) far exceeds the Fetch ledger (8/thread).
+    fn resp_credit_free(&self) -> usize {
+        let owed = self.resp_owed_count();
+        if owed >= RESP_DEPTH {
+            0
+        } else {
+            RESP_DEPTH - owed
+        }
+    }
+
     fn twb_find(&self, txn_id: u16) -> Option<TWBEntry> {
         let mut i = 0;
         while i < TWB_SIZE {
@@ -658,6 +715,58 @@ impl<
         None
     }
 
+    /// F4: a Fetch txn_id is outstanding from acceptance until its
+    /// response is delivered. In state it stands in exactly one of
+    /// the TWB (awaiting translation, parked, or skid-held), a
+    /// miss-entry waiter list, or the response ring; the pending
+    /// intake slot is checked at the callee. Fetch retains the
+    /// ledger slot until the response arrives (Fetch spec 4.2,
+    /// txn_id globally unique), and the composed response path
+    /// queues through the bridge, so a legitimate reuse
+    /// presentation always follows the commit that removes the
+    /// txn from these structures.
+    fn txn_outstanding(&self, txn_id: u16) -> bool {
+        let mut i = 0;
+        while i < TWB_SIZE {
+            if self.state_twb[i].valid && self.state_twb[i].txn_id == txn_id {
+                return true;
+            }
+            i += 1;
+        }
+        let mut si = 0;
+        while si < 2 {
+            if let Some(sk) = self.state_skid[si] {
+                if sk.txn_id == txn_id {
+                    return true;
+                }
+            }
+            si += 1;
+        }
+        let mut m = 0;
+        while m < NUM_MSHRS {
+            let e = self.state_mshr[m];
+            if e.valid {
+                let mut w = 0;
+                while w < e.num_waiters && w < MAX_WAITERS {
+                    if e.waiters[w].txn_id == txn_id {
+                        return true;
+                    }
+                    w += 1;
+                }
+            }
+            m += 1;
+        }
+        let mut r = 0;
+        while r < self.state_resp_count {
+            let idx = self.state_resp_head.wrapping_add(r) % RESP_DEPTH;
+            if self.state_resp_q[idx].valid && self.state_resp_q[idx].txn_id == txn_id {
+                return true;
+            }
+            r += 1;
+        }
+        false
+    }
+
     #[callee]
     pub fn twb_free_query(&self) -> usize {
         self.twb_free_count()
@@ -667,7 +776,11 @@ impl<
     /// Slice 2 accepts both lanes in different banks; a same-bank pair
     /// accepts the older lane only and counts one bank conflict. The
     /// refused younger lane stays with Fetch, unduplicated.
+    /// Acceptance also takes response-ring credit (Spec 4.8):
+    /// the accepted prefix never makes owed responses exceed
+    /// `RESP_DEPTH`.
     #[callee(rdy = !self.pending_fetch_req.valid()
+                 && self.resp_credit_free() > 0
                  && self.twb_free_count() > 0
                  && self.state_mshr_free_count > 0
                  && !self.state_stall_coalesce_full
@@ -688,6 +801,11 @@ impl<
         }
         if accepted > self.twb_free_count() {
             accepted = self.twb_free_count();
+        }
+        // F2 ring credit: the accepted prefix must fit the free
+        // response credit, so owed responses stay within the ring.
+        if accepted > self.resp_credit_free() {
+            accepted = self.resp_credit_free();
         }
         let mut out = FETCH_REQ_LANES_EMPTY;
         let mut bank_conflict = false;
@@ -724,6 +842,22 @@ impl<
                     break;
                 }
             }
+            let mut pending_dup = false;
+            if self.pending_fetch_req.valid() {
+                let pf = self.pending_fetch_req.peek();
+                let mut pi = 0;
+                while pi < pf.lanes.count {
+                    if pf.lanes.reqs[pi].valid && pf.lanes.reqs[pi].txn_id == req.txn_id {
+                        pending_dup = true;
+                    }
+                    pi += 1;
+                }
+            }
+            assert!(
+                !pending_dup && !self.txn_outstanding(req.txn_id),
+                "ICacheV2CL: protocol violation, duplicate outstanding txn_id {}",
+                req.txn_id
+            );
             out.reqs[i] = req;
             i += 1;
         }
@@ -792,12 +926,13 @@ impl<
         let index_bits = pure::log2_pow2(NUM_SETS);
 
         let mut twb_push: [Option<TWBEntry>; 2] = [None; 2];
-        let mut twb_translated: [Option<(u16, u64)>; 4] = [None; 4];
-        let mut twb_remove: [Option<u16>; 4] = [None; 4];
-        let mut twb_void: [Option<u16>; 4] = [None; 4];
+        let mut twb_translated: [Option<(u16, u64)>; 8] = [None; 8];
+        let mut twb_remove: [Option<u16>; 8] = [None; 8];
+        let mut twb_void: [Option<u16>; 8] = [None; 8];
         let mut twb_retranslate: [Option<u16>; 2] = [None; 2];
         let mut skid_set: [Option<ITLBResp>; 2] = [None; 2];
         let mut skid_clear = false;
+        let skid_aged_next;
         let mut bank_conflict_inc = false;
         let mut next_seq = self.state_next_seq;
         let mut mshr_alloc: Option<MSHRAllocOp> = None;
@@ -830,9 +965,22 @@ impl<
         // (a) Memory response: cache fill / error (Spec §3.6)
         // ------------------------------------------------------------
         if let Some(resp) = self.pending_mem_resp.try_consume() {
-            if resp.valid && resp.mshr_id < NUM_MSHRS {
+            if resp.valid {
+                // F4: a memory response names a live miss entry
+                // (Spec 3.3/6). A stale-epoch entry is still valid:
+                // flush never frees a miss entry, the ack waits for
+                // drain, and the fill below answers its waiters
+                // without installing. Reset frees every entry and
+                // the composed neighbour/bridge queues reset with
+                // it, so a response naming a free entry is never a
+                // legitimate late arrival.
+                assert!(
+                    resp.mshr_id < NUM_MSHRS && self.state_mshr[resp.mshr_id].valid,
+                    "ICacheV2CL: protocol violation, memory response for invalid/free miss entry {}",
+                    resp.mshr_id
+                );
                 let m = self.state_mshr[resp.mshr_id];
-                if m.valid {
+                {
                     let stale = m.epoch != self.state_flush_epoch;
                     let mut w = 0usize;
                     while w < m.num_waiters && w < MAX_WAITERS {
@@ -1015,26 +1163,28 @@ impl<
         // (c) Translation response & (d) Parked retry: up to LANES
         // resolutions, different banks, older first (Spec §4.1/§4.3).
         // ------------------------------------------------------------
-        // Parked translated entries, oldest first.
-        let mut parked: [Option<TWBEntry>; 2] = [None; 2];
+        // Parked translated entries, oldest first (all of them:
+        // selection needs the oldest entry in each bank).
+        let mut parked: [Option<TWBEntry>; 8] = [None; 8];
         let mut parked_count = 0usize;
         {
             let mut i = 0;
             while i < TWB_SIZE {
                 let e = self.state_twb[i];
                 if e.valid && e.translated && e.epoch == self.state_flush_epoch {
-                    if parked_count < 2 {
+                    if parked_count < 8 {
                         parked[parked_count] = Some(e);
                         parked_count += 1;
-                    } else if e.seq < parked[1].unwrap().seq {
-                        parked[1] = Some(e);
+                    } else if e.seq < parked[7].unwrap().seq {
+                        parked[7] = Some(e);
                     }
-                    if parked_count == 2
-                        && parked[1].unwrap().seq < parked[0].unwrap().seq
-                    {
-                        let t = parked[0];
-                        parked[0] = parked[1];
-                        parked[1] = t;
+                    // Bubble the inserted entry to its seq position.
+                    let mut k = parked_count - 1;
+                    while k > 0 && parked[k].unwrap().seq < parked[k - 1].unwrap().seq {
+                        let t = parked[k];
+                        parked[k] = parked[k - 1];
+                        parked[k - 1] = t;
+                        k -= 1;
                     }
                 }
                 i += 1;
@@ -1090,146 +1240,251 @@ impl<
                 fetch_resp_count += 1;
             }
         }
-        // Resolution priority: skid responses first (never wait behind
-        // a second parked resolution), then parked, then the new
-        // response; a new response behind full parked slots skids.
-        let mut chosen_resp: [Option<ITLBResp>; 2] = [None; 2];
-        let mut chosen_count = 0usize;
-        let mut skid_count = 0usize;
-        let mut si = 0;
-        while si < 2 {
-            if self.state_skid[si].is_some() {
-                skid_count += 1;
-            }
-            si += 1;
-        }
-        if skid_count > 0 {
-            chosen_resp = self.state_skid;
-            chosen_count = skid_count;
-            skid_clear = true;
-            let mut fi = 0;
-            while fi < fetch_resp_count {
-                skid_set[fi] = fetch_resps[fi];
-                fi += 1;
-            }
-        } else if parked_count >= LANES {
-            let mut fi = 0;
-            while fi < fetch_resp_count {
-                skid_set[fi] = fetch_resps[fi];
-                fi += 1;
-            }
-        } else {
-            chosen_resp = fetch_resps;
-            chosen_count = fetch_resp_count;
-        }
-
-        // Expand chosen responses to lookup candidates. A shared
-        // response expands to both lanes; the younger physical
-        // address splices its own page offset onto the shared page.
+        // Resolution scheduler (Spec 4.1/4.3/5, F1 conformance):
+        // up to LANES resolutions in distinct banks. Priority:
+        // aged skid (waited behind parked last cycle; never waits
+        // behind a second parked resolution), oldest parked,
+        // unaged skid, new responses. A bank-conflict younger
+        // candidate stays parked translated; a new response behind
+        // full parked slots skids one cycle. Fault/permission/void
+        // responses read no bank and do not consume a slot.
         let mut lookups: [Option<(TWBEntry, u64)>; 2] = [None; 2];
         let mut lookup_count = 0usize;
         let mut remove_count = 0usize;
-        let mut overflow_count = 0usize;
         let mut void_count = 0usize;
-        let mut ci = 0;
-        while ci < chosen_count {
-            let t = chosen_resp[ci].unwrap();
-            // Primary entry plus shared sibling, if any.
-            let mut entries: [Option<TWBEntry>; 2] = [None; 2];
-            let mut entry_count = 0usize;
-            let mut i = 0;
-            while i < TWB_SIZE {
-                let e = self.state_twb[i];
-                if e.valid
-                    && (e.txn_id == t.txn_id
-                        || (e.share_valid && e.share_txn == t.txn_id))
-                {
-                    entries[entry_count] = Some(e);
-                    entry_count += 1;
+        let mut translated_count = 0usize;
+        // Lookup candidates per response class: (entry, paddr, resp idx).
+        let mut skid_cands: [Option<(TWBEntry, u64, usize)>; 4] = [None; 4];
+        let mut skid_cand_count = 0usize;
+        let mut new_cands: [Option<(TWBEntry, u64, usize)>; 4] = [None; 4];
+        let mut new_cand_count = 0usize;
+        let mut class = 0usize;
+        while class < 2 {
+            let resps = if class == 0 { self.state_skid } else { fetch_resps };
+            let resp_count = if class == 0 {
+                let mut n = 0usize;
+                let mut si = 0;
+                while si < 2 {
+                    if resps[si].is_some() {
+                        n += 1;
+                    }
+                    si += 1;
                 }
-                i += 1;
-            }
-            let mut j = 0;
-            while j < 2 {
-                if let Some(e) = just_accepted[j] {
-                    if e.txn_id == t.txn_id
-                        || (e.share_valid && e.share_txn == t.txn_id)
+                n
+            } else {
+                fetch_resp_count
+            };
+            let mut ci = 0;
+            while ci < resp_count {
+                let t = resps[ci].unwrap();
+                if class == 1 {
+                    // F4: exactly one response per translation
+                    // (Spec 3.4/6). A new response duplicating the
+                    // skid-held response, or the other lane's
+                    // same-cycle response, is a violation. The skid
+                    // class itself is that one response reprocessed,
+                    // never a duplicate.
+                    let mut si = 0;
+                    while si < 2 {
+                        if let Some(sk) = self.state_skid[si] {
+                            assert!(
+                                sk.txn_id != t.txn_id,
+                                "ICacheV2CL: protocol violation, duplicate translation response for txn_id {}",
+                                t.txn_id
+                            );
+                        }
+                        si += 1;
+                    }
+                    let mut k = 0;
+                    while k < ci {
+                        assert!(
+                            resps[k].unwrap().txn_id != t.txn_id,
+                            "ICacheV2CL: protocol violation, duplicate translation response for txn_id {}",
+                            t.txn_id
+                        );
+                        k += 1;
+                    }
+                }
+                // Primary entry plus shared sibling, if any.
+                let mut entries: [Option<TWBEntry>; 2] = [None; 2];
+                let mut entry_count = 0usize;
+                let mut i = 0;
+                while i < TWB_SIZE {
+                    let e = self.state_twb[i];
+                    if e.valid
+                        && (e.txn_id == t.txn_id
+                            || (e.share_valid && e.share_txn == t.txn_id))
                     {
                         entries[entry_count] = Some(e);
                         entry_count += 1;
                     }
+                    i += 1;
                 }
-                j += 1;
-            }
-            assert!(
-                entry_count > 0,
-                "ICacheV2CL: protocol violation, translation response for unknown txn_id {}",
-                t.txn_id
-            );
-            if entry_count == 2 && entries[1].unwrap().seq < entries[0].unwrap().seq {
-                let tmp = entries[0];
-                entries[0] = entries[1];
-                entries[1] = tmp;
-            }
-            let mut ei = 0;
-            while ei < entry_count {
-                let entry = entries[ei].unwrap();
-                if entry.epoch != self.state_flush_epoch {
-                    // F15: pre-epoch translation is void on arrival.
-                    twb_void[void_count] = Some(entry.txn_id);
-                    void_count += 1;
-                } else if t.fault != ITLB_FAULT_NONE {
-                    resp_push[resp_push_count] = ICacheToFetchResp {
-                        valid: true,
-                        data: Bits::<512>::ZERO,
-                        txn_id: entry.txn_id,
-                        fault: t.fault,
-                        fault_addr: if entry.txn_id == t.txn_id {
-                            t.fault_addr
-                        } else {
-                            entry.vaddr
-                        },
-                        fault_addr2: t.fault_addr2,
-                        fault_inst: t.fault_inst,
-                    };
-                    resp_push_count = resp_push_count.wrapping_add(1);
-                    twb_remove[remove_count] = Some(entry.txn_id);
-                    remove_count += 1;
-                } else if (t.perm & ITLB_PERM_X) == 0 {
-                    resp_push[resp_push_count] = ICacheToFetchResp {
-                        valid: true,
-                        data: Bits::<512>::ZERO,
-                        txn_id: entry.txn_id,
-                        fault: ICACHE_FAULT_INSTR_ACCESS,
-                        fault_addr: entry.vaddr,
-                        fault_addr2: 0,
-                        fault_inst: 0,
-                    };
-                    resp_push_count = resp_push_count.wrapping_add(1);
-                    twb_remove[remove_count] = Some(entry.txn_id);
-                    remove_count += 1;
-                } else if lookup_count < LANES {
-                    let paddr = if entry.txn_id == t.txn_id {
-                        t.paddr
+                let mut j = 0;
+                while j < 2 {
+                    if let Some(e) = just_accepted[j] {
+                        if e.txn_id == t.txn_id
+                            || (e.share_valid && e.share_txn == t.txn_id)
+                        {
+                            entries[entry_count] = Some(e);
+                            entry_count += 1;
+                        }
+                    }
+                    j += 1;
+                }
+                assert!(
+                    entry_count > 0,
+                    "ICacheV2CL: protocol violation, translation response for unknown txn_id {}",
+                    t.txn_id
+                );
+                if entry_count == 2 && entries[1].unwrap().seq < entries[0].unwrap().seq {
+                    let tmp = entries[0];
+                    entries[0] = entries[1];
+                    entries[1] = tmp;
+                }
+                if class == 1 {
+                    let mut primary: Option<TWBEntry> = None;
+                    let mut pi = 0;
+                    while pi < entry_count {
+                        let e = entries[pi].unwrap();
+                        assert!(
+                            e.awaiting && !e.translated,
+                            "ICacheV2CL: protocol violation, duplicate translation response for txn_id {}",
+                            t.txn_id
+                        );
+                        if e.txn_id == t.txn_id {
+                            primary = Some(e);
+                        }
+                        pi += 1;
+                    }
+                    // The response names the translation identity:
+                    // the primary entry issued it. A shared younger
+                    // lane issued no translation of its own, so a
+                    // response naming it is spurious; after an epoch
+                    // void the pair retranslates separately and
+                    // share_valid is clear.
+                    assert!(
+                        primary.is_some() && !primary.unwrap().share_valid,
+                        "ICacheV2CL: protocol violation, duplicate translation response for txn_id {}",
+                        t.txn_id
+                    );
+                }
+                let mut ei = 0;
+                while ei < entry_count {
+                    let entry = entries[ei].unwrap();
+                    if entry.epoch != self.state_flush_epoch {
+                        // F15: pre-epoch translation is void on arrival.
+                        twb_void[void_count] = Some(entry.txn_id);
+                        void_count += 1;
+                    } else if t.fault != ITLB_FAULT_NONE {
+                        resp_push[resp_push_count] = ICacheToFetchResp {
+                            valid: true,
+                            data: Bits::<512>::ZERO,
+                            txn_id: entry.txn_id,
+                            fault: t.fault,
+                            fault_addr: if entry.txn_id == t.txn_id {
+                                t.fault_addr
+                            } else {
+                                entry.vaddr
+                            },
+                            fault_addr2: t.fault_addr2,
+                            fault_inst: t.fault_inst,
+                        };
+                        resp_push_count = resp_push_count.wrapping_add(1);
+                        twb_remove[remove_count] = Some(entry.txn_id);
+                        remove_count += 1;
+                    } else if (t.perm & ITLB_PERM_X) == 0 {
+                        resp_push[resp_push_count] = ICacheToFetchResp {
+                            valid: true,
+                            data: Bits::<512>::ZERO,
+                            txn_id: entry.txn_id,
+                            fault: ICACHE_FAULT_INSTR_ACCESS,
+                            fault_addr: entry.vaddr,
+                            fault_addr2: 0,
+                            fault_inst: 0,
+                        };
+                        resp_push_count = resp_push_count.wrapping_add(1);
+                        twb_remove[remove_count] = Some(entry.txn_id);
+                        remove_count += 1;
                     } else {
-                        (t.paddr & !(PAGE_SIZE - 1)) | (entry.vaddr & (PAGE_SIZE - 1))
-                    };
+                        let paddr = if entry.txn_id == t.txn_id {
+                            t.paddr
+                        } else {
+                            (t.paddr & !(PAGE_SIZE - 1)) | (entry.vaddr & (PAGE_SIZE - 1))
+                        };
+                        if class == 0 {
+                            skid_cands[skid_cand_count] = Some((entry, paddr, ci));
+                            skid_cand_count += 1;
+                        } else {
+                            new_cands[new_cand_count] = Some((entry, paddr, ci));
+                            new_cand_count += 1;
+                        }
+                    }
+                    ei += 1;
+                }
+                ci += 1;
+            }
+            class += 1;
+        }
+        // Candidates oldest first within each class.
+        let mut a = 0;
+        while a < skid_cand_count {
+            let mut b = a + 1;
+            while b < skid_cand_count {
+                if skid_cands[b].unwrap().0.seq < skid_cands[a].unwrap().0.seq {
+                    let t = skid_cands[a];
+                    skid_cands[a] = skid_cands[b];
+                    skid_cands[b] = t;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        let mut a = 0;
+        while a < new_cand_count {
+            let mut b = a + 1;
+            while b < new_cand_count {
+                if new_cands[b].unwrap().0.seq < new_cands[a].unwrap().0.seq {
+                    let t = new_cands[a];
+                    new_cands[a] = new_cands[b];
+                    new_cands[b] = t;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        // Disposition per candidate: 0 unselected, 1 selected,
+        // 2 park translated, 3 stays/goes to skid.
+        let mut skid_disp = [0u8; 4];
+        let mut new_disp = [0u8; 4];
+        let mut parked_selected = 0usize;
+        // Phase 1: aged skid.
+        if self.state_skid_aged {
+            let mut i = 0;
+            while i < skid_cand_count {
+                let (entry, paddr, _) = skid_cands[i].unwrap();
+                let bank = pure::bank_index(entry.vaddr, NUM_BANKS);
+                let mut conflict = false;
+                let mut li = 0;
+                while li < lookup_count {
+                    if pure::bank_index(lookups[li].unwrap().0.vaddr, NUM_BANKS) == bank {
+                        conflict = true;
+                    }
+                    li += 1;
+                }
+                if lookup_count < LANES && !conflict {
                     lookups[lookup_count] = Some((entry, paddr));
                     lookup_count += 1;
+                    skid_disp[i] = 1;
                 } else {
-                    // No resolution slot: park translated for retry.
-                    twb_translated[2 + overflow_count] = Some((
-                        entry.txn_id,
-                        (t.paddr & !(PAGE_SIZE - 1)) | (entry.vaddr & (PAGE_SIZE - 1)),
-                    ));
-                    overflow_count += 1;
+                    twb_translated[translated_count] = Some((entry.txn_id, paddr));
+                    translated_count += 1;
+                    skid_disp[i] = 2;
                 }
-                ei += 1;
+                i += 1;
             }
-            ci += 1;
         }
-        // Fill remaining resolution slots with parked entries whose
-        // bank differs from every selected lookup.
+        // Phase 2: oldest parked, distinct banks.
         let mut pi = 0;
         while pi < parked_count && lookup_count < LANES {
             let e = parked[pi].unwrap();
@@ -1245,9 +1500,137 @@ impl<
             if !conflict {
                 lookups[lookup_count] = Some((e, e.paddr));
                 lookup_count += 1;
+                parked_selected += 1;
             }
             pi += 1;
         }
+        // Phase 3: unaged skid. Slot-full waits in skid (aged next
+        // cycle if parked resolved); bank conflict with a free slot
+        // parks translated (partial shared pair).
+        if !self.state_skid_aged {
+            let mut i = 0;
+            while i < skid_cand_count {
+                let (entry, paddr, _) = skid_cands[i].unwrap();
+                let bank = pure::bank_index(entry.vaddr, NUM_BANKS);
+                let mut conflict = false;
+                let mut li = 0;
+                while li < lookup_count {
+                    if pure::bank_index(lookups[li].unwrap().0.vaddr, NUM_BANKS) == bank {
+                        conflict = true;
+                    }
+                    li += 1;
+                }
+                if lookup_count < LANES && !conflict {
+                    lookups[lookup_count] = Some((entry, paddr));
+                    lookup_count += 1;
+                    skid_disp[i] = 1;
+                } else if lookup_count >= LANES {
+                    skid_disp[i] = 3;
+                } else {
+                    twb_translated[translated_count] = Some((entry.txn_id, paddr));
+                    translated_count += 1;
+                    skid_disp[i] = 2;
+                }
+                i += 1;
+            }
+        }
+        // Phase 4: new responses. Bank conflict parks translated;
+        // slot-full behind parked skids (capacity permitting).
+        let mut skid_resp_used = [false; 2];
+        let mut skid_resp_count = 0usize;
+        {
+            let mut i = 0;
+            while i < skid_cand_count {
+                if skid_disp[i] == 3 && !skid_resp_used[skid_cands[i].unwrap().2] {
+                    skid_resp_used[skid_cands[i].unwrap().2] = true;
+                    skid_resp_count += 1;
+                }
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < new_cand_count {
+            let (entry, paddr, ridx) = new_cands[i].unwrap();
+            let bank = pure::bank_index(entry.vaddr, NUM_BANKS);
+            let mut conflict = false;
+            let mut li = 0;
+            while li < lookup_count {
+                if pure::bank_index(lookups[li].unwrap().0.vaddr, NUM_BANKS) == bank {
+                    conflict = true;
+                }
+                li += 1;
+            }
+            if lookup_count < LANES && !conflict {
+                lookups[lookup_count] = Some((entry, paddr));
+                lookup_count += 1;
+                new_disp[i] = 1;
+            } else if lookup_count >= LANES {
+                // Whole response skids only if no sibling candidate
+                // was selected or parked, and skid capacity allows.
+                let mut partial = false;
+                let mut k = 0;
+                while k < new_cand_count {
+                    if new_cands[k].unwrap().2 == ridx && new_disp[k] != 0 && new_disp[k] != 3 {
+                        partial = true;
+                    }
+                    k += 1;
+                }
+                let mut already = false;
+                let mut k = 0;
+                while k < i {
+                    if new_disp[k] == 3 && new_cands[k].unwrap().2 == ridx {
+                        already = true;
+                    }
+                    k += 1;
+                }
+                if !partial && (already || skid_resp_count < 2) {
+                    new_disp[i] = 3;
+                    if !already {
+                        skid_resp_count += 1;
+                    }
+                } else {
+                    twb_translated[translated_count] = Some((entry.txn_id, paddr));
+                    translated_count += 1;
+                    new_disp[i] = 2;
+                }
+            } else {
+                twb_translated[translated_count] = Some((entry.txn_id, paddr));
+                translated_count += 1;
+                new_disp[i] = 2;
+            }
+            i += 1;
+        }
+        // Skid next state: clear, then re-place remaining/new skid
+        // responses. Aged iff they waited behind a parked resolution.
+        if self.state_skid[0].is_some() || self.state_skid[1].is_some() {
+            skid_clear = true;
+        }
+        let mut skid_set_count = 0usize;
+        {
+            let mut placed = [false; 2];
+            let mut i = 0;
+            while i < skid_cand_count {
+                let ridx = skid_cands[i].unwrap().2;
+                if skid_disp[i] == 3 && !placed[ridx] {
+                    placed[ridx] = true;
+                    skid_set[skid_set_count] = self.state_skid[ridx];
+                    skid_set_count += 1;
+                }
+                i += 1;
+            }
+            let mut placed_new = [false; 2];
+            let mut i = 0;
+            while i < new_cand_count {
+                let ridx = new_cands[i].unwrap().2;
+                if new_disp[i] == 3 && !placed_new[ridx] {
+                    placed_new[ridx] = true;
+                    skid_set[skid_set_count] = fetch_resps[ridx];
+                    skid_set_count += 1;
+                }
+                i += 1;
+            }
+        }
+        skid_aged_next = skid_set_count > 0 && parked_selected > 0;
         // Older first: miss allocation and replacement merge order.
         if lookup_count == 2 && lookups[1].unwrap().0.seq < lookups[0].unwrap().0.seq {
             let tmp = lookups[0];
@@ -1256,16 +1639,13 @@ impl<
         }
 
         // Fresh bank read + physical tag compare per lookup (Q4).
-        let mut translated_count = 0usize;
         let mut repl_count = 0usize;
         let mut coalesce_count = 0usize;
         let mut li = 0;
         while li < lookup_count {
             let (entry, t_paddr) = lookups[li].unwrap();
-            if translated_count < 2 {
-                twb_translated[translated_count] = Some((entry.txn_id, t_paddr));
-                translated_count += 1;
-            }
+            twb_translated[translated_count] = Some((entry.txn_id, t_paddr));
+            translated_count += 1;
             let index = pure::extract_index(entry.vaddr, block_offset_bits, NUM_SETS);
             let bank = pure::bank_index(entry.vaddr, NUM_BANKS);
             let bset = pure::bank_set(
@@ -1317,8 +1697,23 @@ impl<
                 let line = pure::line_base_paddr(t_paddr, LINE_BYTES);
                 let mut matched_mshr: Option<usize> = None;
                 let mut matched_waiters = 0usize;
+                // A same-line entry freed by this cycle fill: the
+                // lookup skips it and parks to retry against the
+                // installed line (Spec 4.3/5); it must not allocate
+                // a duplicate entry for the same line (Spec 4.4).
+                let mut freed_match = false;
                 let mut mi = 0;
                 while mi < NUM_MSHRS {
+                    if mshr_free_id == Some(mi) {
+                        let m = self.state_mshr[mi];
+                        if m.valid
+                            && m.epoch == self.state_flush_epoch
+                            && pure::line_base_paddr(m.paddr, LINE_BYTES) == line
+                            && m.size == entry.size
+                        {
+                            freed_match = true;
+                        }
+                    }
                     if mshr_free_id != Some(mi) {
                         let m = self.state_mshr[mi];
                         if m.valid
@@ -1364,7 +1759,7 @@ impl<
                     } else {
                         stall_coalesce_full = true;
                     }
-                } else if mshr_alloc.is_none() && self.state_mshr_free_count > 0 {
+                } else if !freed_match && mshr_alloc.is_none() && self.state_mshr_free_count > 0 {
                     let mshr_id =
                         self.state_mshr_free_list[self.state_mshr_free_count.wrapping_sub(1)];
                     mshr_alloc = Some(MSHRAllocOp {
@@ -1389,6 +1784,23 @@ impl<
                 // Else: stays parked translated; retry next cycle.
             }
             li += 1;
+        }
+
+        // Epoch void of parked translated entries (Spec 4.3): a
+        // flush accepted after an entry parked with its translation
+        // voids the held translation; the entry retranslates once
+        // the flush is idle. Without this scan the entry is never
+        // collected (epoch mismatch) and the request is lost.
+        {
+            let mut i = 0;
+            while i < TWB_SIZE && void_count < 8 {
+                let e = self.state_twb[i];
+                if e.valid && e.translated && e.epoch != self.state_flush_epoch {
+                    twb_void[void_count] = Some(e.txn_id);
+                    void_count += 1;
+                }
+                i += 1;
+            }
         }
 
         // ------------------------------------------------------------
@@ -1530,24 +1942,31 @@ impl<
         // ------------------------------------------------------------
         // Up to LANES responses per cycle, ring order first; fresh
         // responses send only from an empty ring (Spec §4.5).
+        // F6: one caller field and call site per response lane,
+        // per-lane ready. Lane 0 sends the oldest response; lane 1
+        // sends the next only after lane 0 sends, so ring order
+        // holds and lane-1 backpressure gives partial acceptance
+        // (lane 0 only), never reordering. At LANES=1 the lane-1
+        // caller is unbound and neither checked nor called.
         let mut resp_pop_count = 0usize;
         let mut resp_forwarded = 0usize;
         if self.state_resp_count > 0 {
-            while resp_pop_count < LANES
-                && resp_pop_count < self.state_resp_count
-                && self.icache_to_fetch.rdy()
-            {
-                let idx = self.state_resp_head.wrapping_add(resp_pop_count) % RESP_DEPTH;
+            if self.icache_to_fetch.rdy() {
+                let idx = self.state_resp_head % RESP_DEPTH;
                 self.icache_to_fetch.call(self.state_resp_q[idx]);
-                resp_pop_count += 1;
+                resp_pop_count = 1;
+                if LANES == 2 && self.state_resp_count > 1 && self.icache_to_fetch2.rdy() {
+                    let idx2 = self.state_resp_head.wrapping_add(1) % RESP_DEPTH;
+                    self.icache_to_fetch2.call(self.state_resp_q[idx2]);
+                    resp_pop_count = 2;
+                }
             }
-        } else {
-            while resp_forwarded < LANES
-                && resp_forwarded < resp_push_count
-                && self.icache_to_fetch.rdy()
-            {
-                self.icache_to_fetch.call(resp_push[resp_forwarded]);
-                resp_forwarded += 1;
+        } else if resp_push_count > 0 && self.icache_to_fetch.rdy() {
+            self.icache_to_fetch.call(resp_push[0]);
+            resp_forwarded = 1;
+            if LANES == 2 && resp_push_count > 1 && self.icache_to_fetch2.rdy() {
+                self.icache_to_fetch2.call(resp_push[1]);
+                resp_forwarded = 2;
             }
         }
 
@@ -1559,6 +1978,7 @@ impl<
             twb_retranslate,
             skid_set,
             skid_clear,
+            skid_aged: skid_aged_next,
             bank_conflict_inc,
             next_seq,
             mshr_alloc,
@@ -1622,7 +2042,7 @@ impl<
                 pk += 1;
             }
             let mut tk = 0;
-            while tk < 4 {
+            while tk < 8 {
                 if let Some((t_txn, t_paddr)) = d.twb_translated[tk] {
                     let mut i = 0;
                     while i < TWB_SIZE {
@@ -1668,6 +2088,7 @@ impl<
             if d.skid_clear {
                 self.state_skid = [None; 2];
             }
+            self.state_skid_aged = d.skid_aged;
             let mut sk = 0;
             while sk < 2 {
                 if let Some(sk_resp) = d.skid_set[sk] {
@@ -1691,7 +2112,7 @@ impl<
             }
             self.state_next_seq = d.next_seq;
             let mut rk = 0;
-            while rk < 4 {
+            while rk < 8 {
                 if let Some(rm_txn) = d.twb_remove[rk] {
                     let mut i = 0;
                     while i < TWB_SIZE {

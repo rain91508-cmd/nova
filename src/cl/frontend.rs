@@ -105,6 +105,8 @@ pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS> {
     pending_bc: Pending<FrontendBackwardCtrl<NT>>,
     #[pending(vis = bypass)]
     pending_icache_resp: Pending<ICacheToFetchResp>,
+    #[pending(vis = bypass)]
+    pending_icache_resp2: Pending<ICacheToFetchResp>,
 
     // Registered Decode -> BAC correction (NO vis = bypass, breaks §5 cycle).
     #[pending]
@@ -119,6 +121,9 @@ pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS> {
     pub call_bac_bc: Caller<BACBackwardCtrlBus<NT>, ()>,
     #[caller]
     pub call_fetch_icache: Caller<ICacheToFetchResp, ()>,
+    /// F6 second response lane; driven only in the dual-request form.
+    #[caller]
+    pub call_fetch_icache2: Caller<ICacheToFetchResp, ()>,
 }
 
 impl<const NT: usize> FrontendBridgeCL<NT> {
@@ -140,6 +145,14 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
         self.pending_icache_resp.set(resp);
     }
 
+    #[callee(
+        rdy = MAX_FETCH_REQ_PER_CYCLE == 2 && !self.pending_icache_resp2.valid(),
+        vis = bypass
+    )]
+    pub fn icache_resp2(&mut self, resp: ICacheToFetchResp) {
+        self.pending_icache_resp2.set(resp);
+    }
+
     /// Registered sink for DecodeCL::decode_bpu_correction (F-41).
     #[callee(rdy = !self.pending_dec_corr.valid())]
     pub fn decode_bpu_correction(&mut self, req: DecodeBPUCorrectionReq) {
@@ -148,10 +161,21 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
 
     #[once]
     pub fn up_dispatch(&mut self) {
-        if let Some(ir) = self.pending_icache_resp.try_consume() {
-            if self.call_fetch_icache.rdy() {
-                self.call_fetch_icache.call(ir);
-            }
+        // F6 per-lane forwarding, lane 0 first; a lane forwards
+        // only when Fetch accepts it, else it stays pending and
+        // the younger lane waits behind it (ring order).
+        let mut lane0_sent = !self.pending_icache_resp.valid();
+        if self.pending_icache_resp.valid() && self.call_fetch_icache.rdy() {
+            let ir = self.pending_icache_resp.consume();
+            self.call_fetch_icache.call(ir);
+            lane0_sent = true;
+        }
+        if lane0_sent
+            && self.pending_icache_resp2.valid()
+            && self.call_fetch_icache2.rdy()
+        {
+            let ir = self.pending_icache_resp2.consume();
+            self.call_fetch_icache2.call(ir);
         }
 
         let bc_opt = self.pending_bc.try_consume();
@@ -508,6 +532,7 @@ impl<
             bind(&mut br.call_decode_bc, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::backward_ctrl_ref());
             bind(&mut br.call_bac_bc, &bac, BacT::<NT>::tick_req_ref());
             bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::icache_resp_ref());
+            bind(&mut br.call_fetch_icache2, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::icache_resp2_ref());
         }
 
         // 2. BAC <-> BTB (or paired clear), BPU, WindowTransport (if L2), FTQ.

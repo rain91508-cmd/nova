@@ -81,6 +81,10 @@ its home spec. This table references that home. The width
 parameters name interface field widths. No width parameter
 is a separate configuration input.
 
+`PageOffsetWidth` is 12.
+`AddrWidth` is 64. `FaultWidth` is 16. `TxnIdWidth` is 16.
+These widths are fixed. No configuration sets a width.
+
 | Parameter | Default | Meaning |
 |---|---|---|
 | `NumSets` | 4 | Cache sets in the array |
@@ -107,6 +111,14 @@ the configuration input. Construction refuses a `NumSets`,
 `Assoc`, or `CacheLineWidth` that is not a power of two.
 Construction refuses `NumMissEntries`, `MaxWaiters`, or
 `TWBSize` below 1.
+
+`CacheLineWidth` is at most 64.
+Construction refuses a larger value. `Assoc` is at most 32.
+Construction refuses a larger value.
+
+`MaxWaiters` is at most 8. Construction refuses a larger value.
+`NumMissEntries` is a power of two. Construction refuses
+another value.
 
 Size fields carry a byte count. No log encoding stands on
 any size field. The width of a size field is derived. The
@@ -138,8 +150,8 @@ runtime split exists.
 
 `NumBanks` is a power of two. Construction refuses another
 value. Construction refuses `NumBanks` above
-`2 * NumSets`. The bank granularity is one `FT_SIZE`
-window. The bank index is the window chunk index modulo
+`NumSets * CacheLineWidth / FT_SIZE`. The bank
+granularity is one `FT_SIZE` window. The bank index is the window chunk index modulo
 `NumBanks`. The chunk index is the virtual address divided
 by `FT_SIZE`. At the dual-request default, address bits
 `[6:5]` name the bank. The bank index comes from the
@@ -219,7 +231,14 @@ through from translation. The second address and instruction
 value pass through with a guest fault. A synthesized fault
 carries zero in both tail fields.
 
-The translation fault address passes through. A synthesized
+Each response lane has its own ready level. Lane 0 sends the
+oldest response. Lane 1 sends the next response. Lane 1 sends
+only in a cycle where lane 0 sends. A low lane 1 ready level
+holds the second response. The first response still sends.
+
+The translation fault address passes through to the lane that
+issued the translation. A shared translation gives the younger
+lane its own request address as the fault address. A synthesized
 fault carries the request address. No fault field stands on
 a data response.
 
@@ -284,7 +303,8 @@ The transaction identity names a translation request and its reply. No
 miss-entry identity stands on the translation ports.
 
 The translation fault address is the translation request
-address.
+address. For a shared pair, the younger Fetch response carries
+the younger request address. Section 3.2 states that rule.
 
 Each translation request gets exactly one response. A
 shared translation gives one response for the pair. The
@@ -468,6 +488,12 @@ holds `ResponseDepth` responses. Ring order is response
 generation order. Fill answers precede a same-cycle
 resolution answer in the ring.
 
+Acceptance takes ring
+credit. The ring occupancy and the accepted requests
+without a response together name the owed responses. The
+owed responses never exceed `ResponseDepth`. A delivered
+response returns its credit. Ring overflow does not occur.
+
 Delivery sends up to `maxFetchReqPerCycle` responses each
 cycle. The ring head sends first. The next ring entry
 sends second in the dual-request form. Fetch ready gates
@@ -540,11 +566,23 @@ cycle is a rare-event cost.
 ### 4.8 Backpressure
 
 Full miss entries deassert the request ready levels. A full
-waiter list deasserts those levels. A full translation-wait buffer
-deasserts those levels. A flush that owns the translation ports
-deasserts those levels. A bank conflict deasserts the
-younger lane ready level only. Fetch holds and re-presents the request
-(Fetch §3.4).
+translation-wait buffer deasserts those levels. A flush that owns
+the translation ports deasserts those levels. A bank conflict
+deasserts the younger lane ready level only. Fetch holds and
+re-presents the request (Fetch §3.4).
+
+A full waiter list alone deasserts no ready level. An unrelated
+request proceeds. A request that coalesces onto a full waiter
+list parks translated. The parked request is not lost. The stall
+deasserts the request ready levels while the request parks. The
+parked request retries after the fill. After a successful fill,
+the retry hits the installed line. After an error fill, the retry
+allocates a new miss entry.
+
+Exhausted ring credit deasserts the request ready levels.
+Partial ring credit accepts the older lane only in the
+dual-request form. The younger lane waits for credit.
+Delivery to Fetch returns credit (§4.5).
 
 Backpressure names unaccepted requests only. An accepted
 request parks or completes. No outstanding fetch transaction

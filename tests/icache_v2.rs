@@ -221,6 +221,7 @@ impl Harness {
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.icache_to_fetch, &fetch_sink, FetchRespSink::recv_ref());
+            bind(&mut d.icache_to_fetch2, &fetch_sink, FetchRespSink::recv_ref());
             bind(&mut d.mem_req, &mem_sink, MemReqSink::recv_ref());
             bind(&mut d.flush_ack, &flush_sink, FlushAckSink::recv_ref());
             bind(&mut d.mmu_fence, &fence_receiver, FenceReceiver::fence_ref());

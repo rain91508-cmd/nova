@@ -41,7 +41,7 @@ use crate::cl::tlbi_controller::{TidSinkCL, TlbiControllerCL};
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{
-    CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH,
+    CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
 };
 use crate::cl::csr_file::CSRFile;
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
@@ -342,6 +342,9 @@ pub struct O3CpuBridgeCL {
     // Outbound registered response callers.
     #[caller]
     pub fe_icache_resp: Caller<ICacheToFetchResp, ()>,
+    /// F6 second response lane; driven only in the dual-request form.
+    #[caller]
+    pub fe_icache_resp2: Caller<ICacheToFetchResp, ()>,
     #[caller]
     pub ic_itlb_resp: Caller<ITLBResp, ()>,
     /// FE-1 slice 3 second translation response lane; the ICache
@@ -390,6 +393,12 @@ impl O3CpuBridgeCL {
 impl O3CpuBridgeCL {
     #[callee(rdy = self.st_ic_count + self.q_ic_resp.len() < BRIDGE_Q)]
     pub fn icache_to_fetch_in(&mut self, resp: ICacheToFetchResp) {
+        self.q_ic_resp.push(resp);
+    }
+
+    /// F6 second response lane into the same ordered queue.
+    #[callee(rdy = self.st_ic_count + self.q_ic_resp.len() < BRIDGE_Q)]
+    pub fn icache_to_fetch_in2(&mut self, resp: ICacheToFetchResp) {
         self.q_ic_resp.push(resp);
     }
 
@@ -604,12 +613,20 @@ impl O3CpuBridgeCL {
             afault: 0,
         };
 
-        while pops.ic < self.st_ic_count && self.fe_icache_resp.rdy() {
+        if pops.ic < self.st_ic_count && self.fe_icache_resp.rdy() {
             let idx = self.st_ic_head.wrapping_add(pops.ic) % BRIDGE_Q;
             self.fe_icache_resp.call(self.st_ic_resp[idx]);
             pops.ic = pops.ic.wrapping_add(1);
+            if MAX_FETCH_REQ_PER_CYCLE == 2
+                && pops.ic < self.st_ic_count
+                && self.fe_icache_resp2.rdy()
+            {
+                let idx = self.st_ic_head.wrapping_add(pops.ic) % BRIDGE_Q;
+                self.fe_icache_resp2.call(self.st_ic_resp[idx]);
+                pops.ic = pops.ic.wrapping_add(1);
+            }
         }
-        while pops.itlb < self.st_itlb_count && self.ic_itlb_resp.rdy() {
+        if pops.itlb < self.st_itlb_count && self.ic_itlb_resp.rdy() {
             let idx = self.st_itlb_head.wrapping_add(pops.itlb) % BRIDGE_Q;
             self.ic_itlb_resp.call(self.st_itlb_resp[idx]);
             pops.itlb = pops.itlb.wrapping_add(1);
@@ -1340,6 +1357,11 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::icache_to_fetch_in_ref(),
             );
+            bind(
+                &mut ic.icache_to_fetch2,
+                &bridge,
+                O3CpuBridgeCL::icache_to_fetch_in2_ref(),
+            );
             bind(&mut ic.itlb_req, &mmu, MmuT::itlb_req_ref());
             bind(&mut ic.itlb_req2, &mmu, MmuT::itlb_req2_ref());
             bind(&mut ic.mmu_fence, &mmu, MmuT::mmu_fence_ref());
@@ -1569,6 +1591,11 @@ impl<
                 &mut br.fe_icache_resp,
                 &core.frontend.bridge,
                 FrontendBridgeCL::<NT>::icache_resp_ref(),
+            );
+            bind(
+                &mut br.fe_icache_resp2,
+                &core.frontend.bridge,
+                FrontendBridgeCL::<NT>::icache_resp2_ref(),
             );
             bind(&mut br.ic_itlb_resp, &icache, IcT::itlb_resp_ref());
             bind(&mut br.ic_itlb_resp2, &icache, IcT::itlb_resp2_ref());

@@ -122,6 +122,7 @@ impl IcHarness {
         {
             let mut d = dut.borrow_mut();
             bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());
+            bind(&mut d.icache_to_fetch2, &resp_sink, RespSink::recv_ref());
             bind(&mut d.mem_req, &mem_sink, MemSink::recv_ref());
             bind(&mut d.itlb_req, &itlb0, ItlbSink::recv_ref());
             bind(&mut d.itlb_req2, &itlb1, ItlbSink::recv_ref());
@@ -591,6 +592,7 @@ fn single_request_form_keeps_one_itlb_port() {
         bind(&mut d.itlb_req, &itlb0, ItlbSink::recv_ref());
         bind(&mut d.itlb_req2, &itlb1, ItlbSink::recv_ref());
         bind(&mut d.icache_to_fetch, &rsink, RespSink::recv_ref());
+        bind(&mut d.icache_to_fetch2, &rsink, RespSink::recv_ref());
         bind(&mut d.mem_req, &msink, MemSink::recv_ref());
         bind(&mut d.flush_ack, &ack, AckSink::recv_ref());
         bind(&mut d.mmu_fence, &fsink, FenceSink::recv_ref());
