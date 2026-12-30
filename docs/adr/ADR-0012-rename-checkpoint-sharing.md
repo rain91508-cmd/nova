@@ -39,7 +39,7 @@ A model of the nine scalar regions with ideal supply and approximate Dispatch ad
 
 ## Proposed physical ROB organization
 
-The owner requested a banked implementation proposal. The physical layout and timing remain open for validation. TC-24 settles checkpoint sharing independently.
+The owner requested a banked implementation proposal. The physical layout and timing remain open for validation. TC-24 settles checkpoint sharing independently. [ADR-0014](ADR-0014-compact-banked-rob.md) refines this proposal with derived identity, compact payload, and shared fault/serialization/checkpoint state; the experiment uses that entry layout rather than duplicating the owner and fault metadata in each entry.
 
 Use eight interleaved banks with four slots each in the default integrated core and 24 each in the [192-entry study](../../src/cl/params.rs#L38) with one thread. Apply the existing [physical slot mapping](../../src/cl/rob.rs#L259) first. Bank is the low three bits of the physical slot and row is the remaining bits. Wrap at the configured ROB size. Keep one generation-qualified ROB identity per micro-op. Each slot retains independent completion, fault attribution and recovery state. Preserve each instruction's PC or an exact reconstruction for discontinuous trace paths.
 
