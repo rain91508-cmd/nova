@@ -933,7 +933,10 @@ If A stalls, B cannot pass. If a correction would add a second
 call, retry B alone. A cancelled lane allocates
 nothing.
 
-Each transfer confirms the original FTQ entry. Neither free FTQ space
+Each transfer confirms the original FT token, including the original lane offset.
+In five-stage operation S5 supplies the final facts and row to FTQ §3.3a.
+
+A blocked B cannot repeat A's effects. Neither free FTQ space
 nor Fetch readiness gates finalize. A stall preserves all live
 results and stops issue at capacity.
 
@@ -948,6 +951,7 @@ Use all hinted A member keys in order for the B path folds.
 
 Read a separate B direction counter with its conditional key and
 post-A history. Read pair confidence with A's PC and pre-A history.
+Neither table consumes trace preference or delivery feedback (BACv2 §6.2b).
 Both tables require strong confidence for issue.
 
 The reference configuration uses two-bit saturating counters. It

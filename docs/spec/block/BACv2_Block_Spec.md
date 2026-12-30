@@ -77,7 +77,7 @@ serves every branch class. The formula serves both instruction sizes.
 The FT end needs no `inst_size` value. The end therefore agrees with the
 record address.
 
-All predictor keys use the last-2-byte address. All counter indices use
+All branch predictor keys use the last-2-byte address. Branch direction indices use
 the last-2-byte address. Direction training uses that address. Gshare
 and conditional predictor lookups use that address. BTB indexing and
 tagging use that address.
@@ -276,7 +276,8 @@ is the valid strobe. A cycle with no insert call makes no FT entry.
 | `ftq_is_branch` | 1 | This FT ends the BB |
 | `ftq_term_kind` | 2 | FT end kind |
 | `ftq_term_slot` | 4 | Last FT granule in window granules |
-| `ftq_bb_idx` | `BBRowIdxWidth` | BB row index of the FT |
+| `ftq_bb_idx` | `BBRowIdxWidth` | BB row only on final insertion |
+| `ftq_trace_hint` | 2 | Validity and preference of §6.2b |
 | `ftq_slots_valid` | 16 | Member bitmap in absolute granules |
 
 A final insert starts at `bacPC`. §6.2a defines provisional starts.
@@ -330,8 +331,10 @@ stand in the FT level fields. Absolute indexing serves the row bitmap
 prefix count. Two FTs can share one window after a straddle. Each row
 marks only its own members.
 
-History validity is implicit at insert. No history valid field stands on
-the insert. The FTQ pop is unconditional. FTQ owns the queue entry and
+The insertion mode determines row validity.
+Early insertion supplies no row. FTQ §3.3a supplies the final row.
+
+An accepted pop needs no response. FTQ owns the queue entry and
 pop mechanisms.
 
 ### 3.2 FTQ control and status
@@ -1426,13 +1429,16 @@ The address and member rules of §6.1 apply. BPredUnitv2 §4.6a defines
 the transport. BACv2 issues at most one group per cycle.
 
 The start of A is `lookaheadPC`. A taken A with a valid target can
-supply the start of B. The two entries have independent window bases,
+supply the start of B. The two FTs have independent window bases,
 end facts and FT tokens. The last admitted lane supplies the next
 `lookaheadPC`.
 
 BACv2 accepts the longest legal prefix with transport and FTQ
-capacity. FTQ §3.1a defines the token grant. One remaining credit
-permits A alone.
+capacity. FTQ §3.1a defines the token grant.
+
+At S1 one slot reserves the admitted prefix.
+Send each token to the predictor and the registered append.
+A lane resource shortage can restrict the prefix to A.
 
 The selected prefix enters the FTQ and predictor together. A refusal
 changes neither PC nor history. No ICache grant gates this transfer.
@@ -1464,6 +1470,89 @@ order. It uses the existing FTQ entry.
 No held final insert follows. A full queue stops new issue only. A
 blocked confirmation retains its token and result. No cancelled FT
 advances `bacPC`.
+
+### 6.2b Trace preference
+
+BACv2 owns the Trace Confidence Table.
+The TCT predicts the benefit of entry from ordinary Decode.
+It cannot authorize delivery, change a branch prediction or suppress the initial ICache data request.
+BPredUnitv2 §6.6b owns pair confidence separately.
+
+| Parameter | Reference value | Meaning |
+|---|---:|---|
+| `tctEntries` | 512 | Power of two, at least 32 |
+| `tctReadLanes` | 1 | Leader only, or both lanes at 2 |
+| `tctRetryPeriod` | 16 | Eligible low-score opportunities per trial |
+| `tctThreshold` | 8 | Original instructions for one reward |
+| `tctFeedbackDepth` | 4 | Ordered updates per thread |
+| `tctEnable` | true | False permits every eligible switch |
+
+Each thread has its own untagged table.
+The key uses the FT start, including the halfword offset.
+Different starts at one index share preference and retry state only.
+
+```
+w = log2(tctEntries)
+x = ((startPC >> 1) XOR (startPC >> (w + 1))) mod tctEntries
+index = x with bit 4 replaced by startPC[5]
+confidence[index] = 2 bits, reset 2, prefer trace at 2 or 3
+retry[index] = ceil(log2(tctRetryPeriod)) bits, reset 0
+```
+
+The reference table has 128 bytes of confidence and 256 bytes of retry state per thread.
+The predictor reads A beside S1. The optional B read uses the registered candidate start.
+
+Index bit 4 selects the bank in dual mode.
+A wins a conflict. A missing, late or cancelled result means no hint.
+A hint cannot delay admission, next-PC selection or confirmation.
+
+Register the result against the original FT token.
+FTQ §3.1a and FTQ §4.5a control its lifetime.
+Ignore a result that missed the registered append.
+
+A new presentation lane cannot change the hint owner.
+Preserve the index with the start through FTQ pop.
+An unhinted start can train by its actual entry key.
+
+An eligible start has an available trace prefix and satisfies Decode §2.
+Evaluate only the oldest such start at its ownership decision.
+For each eligible start outside trace mode, apply these rules in order.
+
+1. If the TCT is disabled, permit the switch without feedback.
+2. If no hint exists or confidence favors trace, permit the switch.
+3. If the first bank already has `renameWidth` contiguous validated scalar instructions, permit the switch.
+4. Otherwise increment the retry count once for the original eligible start.
+5. At the retry period, clear the count and permit one trial. Otherwise retain ordinary service.
+
+The override needs the actual validated prefix of TraceCache §3.2.
+It never waits for further evidence. A vector expansion cannot satisfy it.
+
+A held decision stays stable. A repeated presentation cannot advance the retry count.
+A refusal is neither a trace demand miss nor a negative update.
+No hint interrupts an active trace run.
+
+Decode §4 supplies accepted observations.
+Keep the original index, active bit and count per thread.
+The count saturates at `tctThreshold`.
+The first transfer at or above that threshold emits one increment and clears the retry count.
+
+An earlier genuine return emits one decrement.
+Either event closes the observation until a new run starts.
+A stall or an incomplete micro-op sequence cannot end the observation.
+A simultaneous cancellation wins. A later redirect preserves a completed update.
+No retirement event trains the TCT.
+
+Each single-source append emits at most one confidence update.
+A FIFO record holds the index and direction.
+Apply at most one record per cycle in order with saturation from zero to three.
+Use the latest counter for each update, including a prior write to the same index.
+A concurrent prediction reads the previous registered value.
+
+Apply an older retry clear before a younger increment.
+On overflow discard the newest update and count the loss.
+Feedback cannot stall either source.
+Reset or a context change discards old hints, active observations and queued feedback for the thread.
+Restore the cold state before hints resume.
 
 ## 7. Timing
 

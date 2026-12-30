@@ -169,6 +169,18 @@ separately. FE-2 must also work with scalar Fetch.
 | FE-4 | B | open | none | BAC, BPU and BTB | Use a [lookahead paired BTB](records/adjudication_2026-12-29-fe-4-lookahead-paired-btb.md). Register a candidate from an earlier block for parallel lane prediction. Apply [D2](records/adjudication_2026-12-29-fe-4-d2-direction.md) with independent direction predictions, strong confidence and complete B fall-through support. Check suffix evidence and feedback on suppressed attempts. Check actual L1 capacity against BTBv2 §2. Validate leader, prefix, targets and context. Test scalar fallback, stalls, correction, eviction, refill, delayed feedback, stale candidates and consecutive pairs. Measure useful coverage, wrong hints and S1 timing. |
 | FE-5 | B | open | none | BAC, BPU, TAGE-SC and FTQ | Implement [full A and sparse B validation](records/adjudication_2026-12-29-fe-5-sparse-validation.md). Keep both L2 BTB windows. Carry B's slot and result validity. Test S3 and S4 uncovering an unpredicted key, stale tokens, partial S5 transfer, scalar replay from B and training progress. Never fill missing counters with a default prediction. Verify composed TAGE geometry before measuring bandwidth. |
 
+## Decoded trace delivery
+
+The [spec landing](records/landing_2026-12-30-decoded-trace-delivery.md) settles the design. The [phased implementation plan](plans/2026-12-30-paired-frontend-trace-implementation.md) covers FE-1 through FE-10. The following implementation and verification work is separate from the parity counts. FE-1 through FE-5 remain open.
+
+| id | class | state | closing record | batch | issues |
+|---|---|---|---|---|---|
+| FE-6 | B | open | none | BAC, BPU and FTQ | Integrate the per-FT confirmation and hint paths with FE-2. Implement TCT retries, leader and dual reads, correction and delivery feedback. Check scalar Fetch with paired insertion and stalled B. |
+| FE-7 | B | open | none | Fetch, ICache and PL2 | Implement the joint fill arbiter, access-only requests, data recovery, line references, masks and invalidation acknowledgements. Check same-page splits, faults, continuation, aliases, wrap and races. |
+| FE-8 | B | open | none | TraceCache and Decode | Implement directory, payload, buffer, capture and retirement publication. Compare against ordinary decode, including vector expansion, handoff, delivery credits and trace-disabled behavior. |
+| FE-9 | B | open | none | Rename, ROB and Commit | Implement [checkpoint sharing](adr/ADR-0012-rename-checkpoint-sharing.md) and recovery. Compare banked and unbanked ROB designs for both configured sizes before selecting a physical layout. |
+| FE-10 | B | open | none | Dispatch and integration | Implement FIFO credits, five issue queue limits, dependencies and atomic store admission. Run the controlled bandwidth, recovery, power and timing studies in the landing record. |
+
 ## Spec migration — BAC v2, fetch, and ICache
 
 Migration items are separate from the parity counts above,

@@ -2,7 +2,7 @@
 
 This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
-The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, L1DCache, PL2 and MMU specs. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, and Fetch. A new term is added here when a spec first uses it.
+The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, L1DCache, PL2 and MMU specs. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, Fetch, TraceCache and Decode. Rename and Dispatch are neighbouring blocks. A new term is added here when a spec first uses it.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
@@ -50,7 +50,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | completion record | noun | The record a clean completion enqueues at its slot's release, carrying the full completion payload to the fire. |
 | convoy | noun | The promotion pattern under wait-behind: younger stores promote one per cycle at the grant rate while the parked head waits. |
 | covered retry | noun | A same-class violation retry whose anchor is at or behind an older pending anchor |
-| credit | noun | One unit of the PSQ admission balance that a store uop reserves at dispatch. |
+| credit | noun | One unit of admission capacity. For PSQ this is the unit that a store uop reserves at dispatch. For Decode and Dispatch it reserves one FIFO position. |
 | credit-blocked | adjective | Held only because the shared credit balance is below the entry's pre-decoded need |
 | data condition | noun | The condition `allValid ∨ has_exception ∨ sc_failed ∨ nc_sc_ready` over a uop's cflows (PSQ §3.4). |
 | data-only park | noun | A PSQ entry that holds store data and nothing else, allocated before the uop’s STA lands. |
@@ -130,7 +130,8 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | re-translation | noun | A new translation for a cflow that already translated once, as on a Nack retry or replay. |
 | read mesh | noun | The set of cross-child combinational reads that the parent routes between children |
 | release fold | noun | The computation of a new entry's initial `released` value from the current cycle's pending release and the previous cycle's release. |
-| Rename | noun | The neighbouring rename block. It assigns physical destination registers and owns LMUL grouping. |
+| Rename | noun | The block that assigns physical registers and owns map recovery. |
+| rename checkpoint | noun | A saved speculative register map through one instruction boundary. Younger branches may recover from it by replaying surviving register mappings in order. |
 | renamed destination | noun | The physical destination register a uop writes, as named at rename. |
 | replay search | noun | The PSQ-owned search, triggered at a failed allocation or park edge, that walks the PSQ chain youngest-first and returns a replay victim or an empty result. |
 | replay-free | noun | The free of a replay search's victim uop, whose entries return to the free list and whose outstanding credit counter remainder is paid in the search's own pass. |
@@ -192,6 +193,26 @@ Each home names the spec that owns the mechanism.
 |---|---|---|---|
 | fetch target | noun | A byte span `[start_pc, end_pc)` in at most one aligned window. BACv2 makes fetch targets. Fetch consumes them in order. | BACv2 |
 | FT | noun | The short name of a fetch target. | BACv2 |
+| decoded trace | noun | A sequence of decoded instructions in execution order along one control-flow path. | Frontend |
+| unified decoded trace cache | noun | One cache for sequential decoded traces and decoded traces that cross taken branches. | Frontend |
+| delivery queue | noun | The per-thread FIFO of expanded micro-ops at the input to Rename. | Frontend |
+| Trace Confidence Table | noun | The predictor alongside BACv2 that estimates the benefit of starting trace delivery at a fetch target. | BACv2 |
+| TCT | noun | The short name of the Trace Confidence Table. | BACv2 |
+| trace preference | noun | A source selection hint for one fetch target from the Trace Confidence Table. | BACv2 |
+| trace mode | noun | The per-thread source selection state for established trace delivery. | Frontend |
+| trace run | noun | A contiguous sequence of instructions supplied by the trace cache in one thread. | Frontend |
+| vector instruction template | noun | The static description of one vector instruction before expansion into micro-ops using current vector state. | Frontend |
+| trace demand miss | noun | The absence of a usable trace at an eligible instruction start requested for delivery. | Frontend |
+| trace candidate | noun | A sequence of static instruction templates and path information awaiting qualification for trace cache installation. | Frontend |
+| trace builder | noun | The logic that assembles decoded instructions and path information into trace cache entries. | Frontend |
+| trace continuation | noun | A trace lookup at the first unserved instruction within the final FT of a preceding trace. | Frontend |
+| resume granule | noun | The index of the first unserved instruction start in the current FT window, in units of two bytes. | Fetch |
+| trace variant | noun | One of the distinct decoded paths with the same starting instruction address in the same execution context. | Frontend |
+| trace tag bank | noun | An independently addressed partition of the trace directory that holds tags and path metadata. | Frontend |
+| trace buffer | noun | The ordered storage for decoded instructions read from the trace cache before transfer to the delivery queue. | Frontend |
+| trace buffer row | noun | An eight-position storage unit in the trace buffer for the payload of one trace bank. | Frontend |
+| trace bank | noun | One of the two separately readable groups of eight instruction positions in a decoded trace entry. | Frontend |
+| partial trace hit | noun | A match for an initial part of a decoded trace that ends at a fetch target boundary before the first mismatched fetch target. | Frontend |
 | terminal | noun | The first BTB-resident branch in an FT that the predictor predicts taken. Any branch type can be a terminal. | BACv2 |
 | member | noun | A BTB-resident branch record inside an FT. | BACv2 |
 | leading member | noun | A direct conditional member that the predictor predicts not taken. Leading members come before the terminal. | BACv2 |
@@ -227,7 +248,8 @@ Each home names the spec that owns the mechanism.
 | pair descriptor | noun | BTB information for a candidate prediction group after an earlier group. | BTBv2 |
 | provisional FT | noun | An FT in the FTQ without confirmation or a BB row. | FTQ |
 | confirmation | noun | The transfer of the final FT facts and valid row to a live FTQ entry. | FTQ |
-| FT token | noun | The thread, slot and generation that identify one FTQ allocation. | FTQ |
+| FTQ confirmation sidecar | noun | The storage for the BB row index and confirmation state of each FT in an FTQ entry. | FTQ |
+| FT token | noun | The thread, pair entry slot, original FT offset and generation that identify one allocated FT. | FTQ |
 | override | noun | A later prediction for a live provisional FT that changes its path or history. | BPredUnitv2 |
 | statistical corrector | noun | The history-based direction predictor that can change the TAGE provider prediction. | TAGEv2 |
 | SC | noun | The short name of the statistical corrector. | TAGEv2 |
@@ -259,9 +281,9 @@ Each home names the spec that owns the mechanism.
 | never-seated | adjective | Describing a request cursor that names the head entry. | FTQ |
 | parked cursor | noun | A request cursor past the tail. The cursor names nothing. The next append re-seats it. The phrase is not the LSQv2 park state. | FTQ |
 | flush record | noun | The per-squash record of discarded rows. The record holds a mask and a sequence. | FTQ |
-| pop | noun | The positional free of the FTQ head entry at fill. | FTQ |
-| fill | noun | The assemble-stage move of bytes and stamp. The move frees the ledger and FTQ head. | Fetch |
-| stamp | noun | The final FT facts that Fetch takes at assemble-stage fill. | Fetch |
+| pop | noun | The positional removal of a head FT at fill. | FTQ |
+| fill | noun | The transfer of an FT and its final stamp to an assemble stage or validated trace buffer storage. | Fetch |
+| stamp | noun | The final FT facts that Fetch takes at fill. | Fetch |
 | ledger | noun | The Fetch queue of requested FTs. | Fetch |
 | assemble stage | noun | The Fetch stage that holds filled bytes and stamp. | Fetch |
 | provider | noun | In TAGEv2, the longest matching tagged table for one branch. The base table is the provider of last resort. | TAGEv2 |
@@ -271,7 +293,7 @@ Each home names the spec that owns the mechanism.
 | tagged table | noun | A counter table that a branch reaches by tag match. | TAGEv2 |
 | base table | noun | The untagged counter table that a branch reaches by PC index. | TAGEv2 |
 | path history | noun | The raw branch-key history. Table folds derive from the path history. | TAGEv2 |
-| snapshot | noun | The per-slot provider, alternate, and saturation record of one lookup stage. | TAGEv2 |
+| snapshot | noun | In TAGEv2, the per-slot provider, alternate and saturation record of one lookup stage. In Rename, the saved register map of a rename checkpoint. | TAGEv2, Rename |
 | saturation bitmap | noun | The row bitmap of strict saturation for each member of one BB. | BPredUnitv2 |
 | saturation filter | noun | The withholding of one training write. The decision precedes table addressing. | BPredUnitv2 |
 | install admission | noun | The class-only condition set that gates one BTB install at resolve. | BPredUnitv2 |
@@ -332,7 +354,17 @@ Regular inflection of a registered term is permitted.
 | row bitmap | noun | The member bitmap form that one BB row records. | BPredUnitv2 |
 | priority chain | noun | The ordered list of BACv2 event classes. The first live class wins the tick. | BACv2 |
 | retry notice | noun | The signal that a refused presentation needs a later offer. | BPredUnitv2 |
-| Decode | noun | The neighbour block that decodes fetched instructions. The neighbour spec is outside this set. | Frontend |
+| Decode | noun | The frontend block for ordinary instruction decode, vector expansion and delivery. | Frontend |
+| TraceCache | noun | The frontend block that owns the unified decoded trace cache. | Frontend |
+| Dispatch | noun | The block that moves renamed micro-ops to the issue queues. | Dispatch |
+| micro-op | noun | One operation from an instruction, also called a uop. | Decode |
+| ROB | noun | The reorder buffer that holds accepted micro-ops in program order through retirement or cancellation. | Rename |
+| FIFO | noun | A queue that removes entries in their order of insertion. | Decode, Dispatch |
+| issue queue | noun | A queue that holds dispatched operations until issue or cancellation. | Dispatch |
+| static instruction template | noun | The architectural facts for one instruction before dynamic state and register renaming. | Decode |
+| trace directory | noun | The tags, path descriptors and source references for decoded traces. | TraceCache |
+| line reference | noun | The set, way and generation that identify one occurrence of a resident instruction line. | ICache |
+| trace fill | noun | The transfer of validated coverage and its stamp to the trace buffer. | Fetch |
 | Commit | noun | The neighbour block that retires instructions. The neighbour spec is outside this set. | Frontend |
 | Control | noun | The neighbour source of control redirects. The neighbour spec is outside this set. | Frontend |
 | ICache | noun | The neighbour instruction cache block. | ICache |
@@ -395,6 +427,8 @@ owns the mechanism.
 | cache line | noun | The unit of storage and validity in a cache. | ICache, L1DCache, PL2 |
 | cache set | noun | The group of ways that one set index names. | ICache |
 | cache way | noun | One line slot inside one cache set. | ICache |
+| ICache line generation | noun | The version that distinguishes successive occupants of an instruction cache line slot. | ICache |
+| trace start mask | noun | A per-window bitmap of hashed instruction offsets that may start resident traces. | ICache |
 | tag | noun | The physical address part that one way compares. | ICache |
 | miss entry | noun | The tracker entry of one outstanding line fetch. | ICache |
 | waiter | noun | A request that awaits the result of a tracked acquisition. | ICache, PL2 |
