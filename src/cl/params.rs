@@ -22,6 +22,11 @@ pub const MAX_FT_PER_CYCLE: usize = 1;
 /// Frontend spec section 2 `maxFetchReqPerCycle`: 1 (parity) or 2 (dual).
 pub const MAX_FETCH_REQ_PER_CYCLE: usize = 1;
 const _: () = assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE == 2);
+/// ICache conditional defaults (ICache spec section 2): dual-request
+/// form banks 4 / TWB 8 / response ring 40; single form 1 / 4 / 36.
+pub const ICACHE_NUM_BANKS: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 4 } else { 1 };
+pub const ICACHE_TWB_SIZE: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 8 } else { 4 };
+pub const ICACHE_RESP_DEPTH: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 40 } else { 36 };
 pub const MAX_TAKEN_PRED_PER_CYCLE: usize = 1;
 
 // ---- Core sizing ----
