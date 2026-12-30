@@ -14,7 +14,8 @@ use nova::cl::o3_cpu::{O3Cpu, SnoopPortCL};
 use nova::cl::params::{DCACHE_READ_PORTS, L2_HIT_LAT};
 use nova::cl::pl2_cache::{
     bind_pl2_service_sink_residual, AsyncFault, ExtSnoopReq, ExtSnoopResp, IcPrefetchPush,
-    PL2AckSinkCL, PL2CacheCL, PL2ServiceSinkCL, PrefetchFeedback, EXT_SNOOP_RESP_EMPTY, IC_PREFETCH_PUSH_EMPTY,
+    PL2AckSinkCL, PL2CacheCL, PL2ServiceSinkCL, PrefetchFeedback, EXT_SNOOP_RESP_EMPTY,
+    IC_PREFETCH_PUSH_EMPTY,
 };
 use nova::cl::pl2_chi::SnoopOp;
 use nova::cl::types::{
@@ -23,11 +24,12 @@ use nova::cl::types::{
     LoadToDCacheReq, MMUADResp, MMUFence, MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush,
     PairedLoadResp, PairedLoadStatus, ReleaseAck, ReleaseEvent, SnoopInvAck, SnoopInvReq,
     StoreDCacheResp, StoreToDCacheReq, VAProbeResp, CACHE_LINE_ZERO, CBO_FLUSH, CBO_NONE,
-    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FETCH_TO_ICACHE_REQ_EMPTY, ITLB_PERM_FULL,
-    MEM_TYPE_CACHEABLE, PL2_MEM_RESP_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY, L1D_PL2_STORE_REQ_EMPTY,
-    REG_CLASS_INT, RELEASE_EVENT_EMPTY, SNOOP_INV_ACK_EMPTY, ICACHE_MEM_RESP_EMPTY,
-    IC_INV_ACK_EMPTY, IC_INV_REQ_EMPTY, PL2_REFILL_PUSH_EMPTY, SNOOP_INV_REQ_EMPTY,
+    DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_MEM_RESP_EMPTY,
+    ICACHE_TO_FETCH_RESP_EMPTY, IC_INV_ACK_EMPTY, IC_INV_REQ_EMPTY, ITLB_PERM_FULL,
+    L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE, PL2_MEM_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY,
+    REG_CLASS_INT, RELEASE_EVENT_EMPTY, SNOOP_INV_ACK_EMPTY, SNOOP_INV_REQ_EMPTY,
 };
+use nova::tb::chi_home::{bind_chi_home, ChiHomeMemCL};
 use ratchet::{
     bind, cl_component, cl_impl, Caller, CompHandle, Pending, PendingBatch, Sim, TapReceiver,
 };
@@ -74,21 +76,125 @@ macro_rules! sink {
     };
 }
 
-sink!(LoadRespSink, LoadDCacheResp, LoadDCacheResp { idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, beat_data: DCACHE_BEAT_ZERO, exok: false });
-sink!(StoreRespSink, StoreDCacheResp, StoreDCacheResp { idx: 0, is_frag1: false, fault: 0, exok: false });
-sink!(ProbeRespSink, VAProbeResp, VAProbeResp { tag: 0, hit: false, data: 0 });
-sink!(PairedStatusSink, PairedLoadStatus, PairedLoadStatus { valid: false, lane: 0, tid: 0, idx: 0, is_frag1: false, cflow_hint: 0, hit: false, data_on_time: false });
-sink!(PairedRespSink, PairedLoadResp, PairedLoadResp { lane: 0, tid: 0, idx: 0, is_frag1: false, cflow_hint: 0, data: 0, beat_data: DCACHE_BEAT_ZERO, fault: 0, exok: false, retry: false });
+sink!(
+    LoadRespSink,
+    LoadDCacheResp,
+    LoadDCacheResp {
+        idx: 0,
+        is_frag1: false,
+        data: 0,
+        fault: 0,
+        cflow_hint: 0,
+        beat_data: DCACHE_BEAT_ZERO,
+        exok: false
+    }
+);
+sink!(
+    StoreRespSink,
+    StoreDCacheResp,
+    StoreDCacheResp {
+        idx: 0,
+        is_frag1: false,
+        fault: 0,
+        exok: false
+    }
+);
+sink!(
+    ProbeRespSink,
+    VAProbeResp,
+    VAProbeResp {
+        tag: 0,
+        hit: false,
+        data: 0
+    }
+);
+sink!(
+    PairedStatusSink,
+    PairedLoadStatus,
+    PairedLoadStatus {
+        valid: false,
+        lane: 0,
+        tid: 0,
+        idx: 0,
+        is_frag1: false,
+        cflow_hint: 0,
+        hit: false,
+        data_on_time: false
+    }
+);
+sink!(
+    PairedRespSink,
+    PairedLoadResp,
+    PairedLoadResp {
+        lane: 0,
+        tid: 0,
+        idx: 0,
+        is_frag1: false,
+        cflow_hint: 0,
+        data: 0,
+        beat_data: DCACHE_BEAT_ZERO,
+        fault: 0,
+        exok: false,
+        retry: false
+    }
+);
 sink!(EvictSink, EvictNotify, EvictNotify { line_addr: 0 });
 sink!(CtrlAckSink, CacheCtrlAck, CacheCtrlAck { tag: 0 });
 sink!(FetchRespSink, ICacheToFetchResp, ICACHE_TO_FETCH_RESP_EMPTY);
-sink!(FlushAckSink, ICacheFlushAck, ICacheFlushAck { flush_ack: false });
-sink!(FenceSink, MMUFence, MMUFence { form: 0, scope: nova::cl::types::MMUFenceScope { addr: None, asid: None, vmid: None } });
-sink!(MmuRespSink, MMUPL2Resp, MMUPL2Resp { id: 0, data: 0, fault: 0 });
-sink!(AdRespSink, MMUADResp, MMUADResp { id: 0, success: false, fault: 0 });
+sink!(
+    FlushAckSink,
+    ICacheFlushAck,
+    ICacheFlushAck { flush_ack: false }
+);
+sink!(
+    FenceSink,
+    MMUFence,
+    MMUFence {
+        form: 0,
+        scope: nova::cl::types::MMUFenceScope {
+            addr: None,
+            asid: None,
+            vmid: None
+        }
+    }
+);
+sink!(
+    MmuRespSink,
+    MMUPL2Resp,
+    MMUPL2Resp {
+        id: 0,
+        data: 0,
+        fault: 0
+    }
+);
+sink!(
+    AdRespSink,
+    MMUADResp,
+    MMUADResp {
+        id: 0,
+        success: false,
+        fault: 0
+    }
+);
 sink!(IcPfSink, IcPrefetchPush, IC_PREFETCH_PUSH_EMPTY);
-sink!(FeedbackSink, PrefetchFeedback, PrefetchFeedback { source_id: 0, event: 0 });
-sink!(AsyncFaultSink, AsyncFault, AsyncFault { kind: 0, line_addr: 0, hart: 0, priv_mode: 0 });
+sink!(
+    FeedbackSink,
+    PrefetchFeedback,
+    PrefetchFeedback {
+        source_id: 0,
+        event: 0
+    }
+);
+sink!(
+    AsyncFaultSink,
+    AsyncFault,
+    AsyncFault {
+        kind: 0,
+        line_addr: 0,
+        hart: 0,
+        priv_mode: 0
+    }
+);
 sink!(ExtRespSink, ExtSnoopResp, EXT_SNOOP_RESP_EMPTY);
 sink!(Pl2StoreSink, L1DPL2StoreReq, L1D_PL2_STORE_REQ_EMPTY);
 sink!(SnoopAckSink2, SnoopInvAck, SNOOP_INV_ACK_EMPTY);
@@ -172,7 +278,11 @@ impl RamCL {
             if self.st_len < 16 {
                 self.st_resp[self.st_len] = PL2MemResp {
                     id: req.id,
-                    data: if req.is_write { CACHE_LINE_ZERO } else { self.mem[line_idx] },
+                    data: if req.is_write {
+                        CACHE_LINE_ZERO
+                    } else {
+                        self.mem[line_idx]
+                    },
                     error: false,
                     exok: false,
                 };
@@ -219,7 +329,9 @@ impl ReleaseSinkCL {
     pub fn recv(&mut self, ev: ReleaseEvent) {
         self.q.push(ev);
         if ev.snoop_id != nova::cl::types::RELEASE_ID_NONE {
-            self.pending_ack.set(ReleaseAck { snoop_id: ev.snoop_id });
+            self.pending_ack.set(ReleaseAck {
+                snoop_id: ev.snoop_id,
+            });
         }
     }
     #[once]
@@ -367,14 +479,43 @@ macro_rules! relay {
         }
     };
 }
-relay!(LoadRespRelay, nova::cl::types::L1DPL2LoadResp, nova::cl::types::L1DPL2LoadResp { idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, phys_addr: 0, size: 0, beat_data: DCACHE_BEAT_ZERO, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, exok: false });
-relay!(StoreRespRelay, nova::cl::types::L1DPL2StoreResp, nova::cl::types::L1DPL2StoreResp { idx: 0, is_frag1: false, fault: 0, exok: false });
+relay!(
+    LoadRespRelay,
+    nova::cl::types::L1DPL2LoadResp,
+    nova::cl::types::L1DPL2LoadResp {
+        idx: 0,
+        is_frag1: false,
+        data: 0,
+        fault: 0,
+        cflow_hint: 0,
+        phys_addr: 0,
+        size: 0,
+        beat_data: DCACHE_BEAT_ZERO,
+        bank_map: DCACHE_BANK_MAP_EMPTY,
+        use_bank_map: false,
+        exok: false
+    }
+);
+relay!(
+    StoreRespRelay,
+    nova::cl::types::L1DPL2StoreResp,
+    nova::cl::types::L1DPL2StoreResp {
+        idx: 0,
+        is_frag1: false,
+        fault: 0,
+        exok: false
+    }
+);
 relay!(RefillRelay, PL2RefillPush, PL2_REFILL_PUSH_EMPTY);
 relay!(SnoopReqRelay, SnoopInvReq, SNOOP_INV_REQ_EMPTY);
 relay!(SnoopAckRelay, SnoopInvAck, SNOOP_INV_ACK_EMPTY);
 relay!(IcInvRelay, IcInvReq, IC_INV_REQ_EMPTY);
 relay!(IcAckRelay, IcInvAck, IC_INV_ACK_EMPTY);
-relay!(IcMemRelay, nova::cl::types::ICacheMemResp, ICACHE_MEM_RESP_EMPTY);
+relay!(
+    IcMemRelay,
+    nova::cl::types::ICacheMemResp,
+    ICACHE_MEM_RESP_EMPTY
+);
 
 type L1dT = L1DCacheCL<4, 2, 2, 8, 4>;
 type Pl2T = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 10, 32>;
@@ -467,39 +608,111 @@ impl Hier {
         let ic_inv_relay = sim.add_named("ic_inv_relay", IcInvRelay::construct());
         let ic_ack_relay = sim.add_named("ic_ack_relay", IcAckRelay::construct());
         let ic_mem_relay = sim.add_named("ic_mem_relay", IcMemRelay::construct());
-        bind(&mut load_resp_relay.borrow_mut().out, &l1d, L1dT::l1d_pl2_load_resp_ref());
-        bind(&mut store_resp_relay.borrow_mut().out, &l1d, L1dT::l1d_pl2_store_resp_ref());
-        bind(&mut refill_relay.borrow_mut().out, &l1d, L1dT::pl2_refill_push_ref());
-        bind(&mut snoop_req_relay.borrow_mut().out, &l1d, L1dT::snoop_inv_req_ref());
-        bind(&mut snoop_ack_relay.borrow_mut().out, &pl2, Pl2T::snoop_inv_ack_ref());
-        bind(&mut ic_inv_relay.borrow_mut().out, &icache, IcT::ic_inv_req_ref());
-        bind(&mut ic_ack_relay.borrow_mut().out, &pl2, Pl2T::ic_inv_ack_ref());
-        bind(&mut ic_mem_relay.borrow_mut().out, &icache, IcT::mem_resp_ref());
+        bind(
+            &mut load_resp_relay.borrow_mut().out,
+            &l1d,
+            L1dT::l1d_pl2_load_resp_ref(),
+        );
+        bind(
+            &mut store_resp_relay.borrow_mut().out,
+            &l1d,
+            L1dT::l1d_pl2_store_resp_ref(),
+        );
+        bind(
+            &mut refill_relay.borrow_mut().out,
+            &l1d,
+            L1dT::pl2_refill_push_ref(),
+        );
+        bind(
+            &mut snoop_req_relay.borrow_mut().out,
+            &l1d,
+            L1dT::snoop_inv_req_ref(),
+        );
+        bind(
+            &mut snoop_ack_relay.borrow_mut().out,
+            &pl2,
+            Pl2T::snoop_inv_ack_ref(),
+        );
+        bind(
+            &mut ic_inv_relay.borrow_mut().out,
+            &icache,
+            IcT::ic_inv_req_ref(),
+        );
+        bind(
+            &mut ic_ack_relay.borrow_mut().out,
+            &pl2,
+            Pl2T::ic_inv_ack_ref(),
+        );
+        bind(
+            &mut ic_mem_relay.borrow_mut().out,
+            &icache,
+            IcT::mem_resp_ref(),
+        );
         let ack_sink = sim.add_named("ack_sink", PL2AckSinkCL::construct());
         bind_pl2_service_sink_residual(&pl2, &svc_sink, &ack_sink);
 
         {
             let mut d = l1d.borrow_mut();
-            bind(&mut d.lsq_dcache_load_resp, &load_resp, LoadRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_store_resp, &store_resp, StoreRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp, ProbeRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_paired_status, &paired_status, PairedStatusSink::recv_ref());
-            bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp, PairedRespSink::recv_ref());
+            bind(
+                &mut d.lsq_dcache_load_resp,
+                &load_resp,
+                LoadRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_store_resp,
+                &store_resp,
+                StoreRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_va_probe_resp,
+                &probe_resp,
+                ProbeRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_paired_status,
+                &paired_status,
+                PairedStatusSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_paired_load_resp,
+                &paired_resp,
+                PairedRespSink::recv_ref(),
+            );
             bind(&mut d.evict_notify, &cache_ctrl, CcT::evict_notify_ref());
-            bind(&mut d.cache_ctrl_ack, &cache_ctrl, CcT::cache_ctrl_ack_l1d_ref());
+            bind(
+                &mut d.cache_ctrl_ack,
+                &cache_ctrl,
+                CcT::cache_ctrl_ack_l1d_ref(),
+            );
             bind(&mut d.l1d_pl2_load_req, &pl2, Pl2T::l1d_pl2_load_req_ref());
-            bind(&mut d.l1d_pl2_store_req, &pl2, Pl2T::l1d_pl2_store_req_ref());
-            bind(&mut d.snoop_inv_ack, &snoop_ack_relay, SnoopAckRelay::recv_ref());
+            bind(
+                &mut d.l1d_pl2_store_req,
+                &pl2,
+                Pl2T::l1d_pl2_store_req_ref(),
+            );
+            bind(
+                &mut d.snoop_inv_ack,
+                &snoop_ack_relay,
+                SnoopAckRelay::recv_ref(),
+            );
             // Integrated speculative demand: real PL2 capture.
             bind(&mut d.pl2_lookup, &pl2, Pl2T::pl2_lookup_ref());
             bind(&mut d.pl2_resolve, &pl2, Pl2T::pl2_resolve_ref());
         }
         {
             let mut ic = icache.borrow_mut();
-            bind(&mut ic.icache_to_fetch, &fetch_resp, FetchRespSink::recv_ref());
+            bind(
+                &mut ic.icache_to_fetch,
+                &fetch_resp,
+                FetchRespSink::recv_ref(),
+            );
             // Single-lane form never drives lane 2; bind its
             // callers to the same sinks for elaboration.
-            bind(&mut ic.icache_to_fetch2, &fetch_resp, FetchRespSink::recv_ref());
+            bind(
+                &mut ic.icache_to_fetch2,
+                &fetch_resp,
+                FetchRespSink::recv_ref(),
+            );
             bind(&mut ic.itlb_req2, &itlb, ItlbAutoCL::recv_ref());
             bind(&mut ic.flush_ack, &flush_ack, FlushAckSink::recv_ref());
             bind(&mut ic.mmu_fence, &fence, FenceSink::recv_ref());
@@ -507,33 +720,78 @@ impl Hier {
             bind(&mut ic.mem_req, &pl2, Pl2T::ic_mem_req_ref());
             bind(&mut ic.ic_inv_ack, &ic_ack_relay, IcAckRelay::recv_ref());
         }
-        bind(&mut itlb.borrow_mut().itlb_resp_out, &icache, IcT::itlb_resp_ref());
+        bind(
+            &mut itlb.borrow_mut().itlb_resp_out,
+            &icache,
+            IcT::itlb_resp_ref(),
+        );
         {
             let mut l2 = pl2.borrow_mut();
-            bind(&mut l2.l1d_pl2_load_resp, &load_resp_relay, LoadRespRelay::recv_ref());
-            bind(&mut l2.l1d_pl2_store_resp, &store_resp_relay, StoreRespRelay::recv_ref());
-            bind(&mut l2.pl2_refill_push, &refill_relay, RefillRelay::recv_ref());
+            bind(
+                &mut l2.l1d_pl2_load_resp,
+                &load_resp_relay,
+                LoadRespRelay::recv_ref(),
+            );
+            bind(
+                &mut l2.l1d_pl2_store_resp,
+                &store_resp_relay,
+                StoreRespRelay::recv_ref(),
+            );
+            bind(
+                &mut l2.pl2_refill_push,
+                &refill_relay,
+                RefillRelay::recv_ref(),
+            );
             bind(&mut l2.pl2_mem_req, &ram, RamCL::pl2_mem_req_ref());
-            bind(&mut l2.cache_ctrl_ack, &cache_ctrl, CcT::cache_ctrl_ack_pl2_ref());
+            bind(
+                &mut l2.chi_txn_req,
+                &svc_sink,
+                PL2ServiceSinkCL::chi_txn_req_in_ref(),
+            );
+            bind(
+                &mut l2.cache_ctrl_ack,
+                &cache_ctrl,
+                CcT::cache_ctrl_ack_pl2_ref(),
+            );
             bind(&mut l2.ic_mem_resp, &ic_mem_relay, IcMemRelay::recv_ref());
             bind(&mut l2.mmu_pl2_resp, &mmu_resp, MmuRespSink::recv_ref());
             bind(&mut l2.mmu_pl2_ad_resp, &ad_resp, AdRespSink::recv_ref());
             bind(&mut l2.ic_prefetch_push, &ic_pf, IcPfSink::recv_ref());
             bind(&mut l2.ipf_feedback, &feedback, FeedbackSink::recv_ref());
             bind(&mut l2.dpf_feedback, &feedback, FeedbackSink::recv_ref());
-            bind(&mut l2.async_fault, &async_fault, AsyncFaultSink::recv_ref());
-            bind(&mut l2.snoop_inv_req, &snoop_req_relay, SnoopReqRelay::recv_ref());
+            bind(
+                &mut l2.async_fault,
+                &async_fault,
+                AsyncFaultSink::recv_ref(),
+            );
+            bind(
+                &mut l2.snoop_inv_req,
+                &snoop_req_relay,
+                SnoopReqRelay::recv_ref(),
+            );
             bind(&mut l2.ic_inv_req, &ic_inv_relay, IcInvRelay::recv_ref());
             bind(&mut l2.release_event, &cache_ctrl, CcT::release_event_ref());
-            bind(&mut l2.ext_snoop_resp, &ext_resp_sink, ExtRespSink::recv_ref());
-            bind(&mut l2.l1d_undrained_probe, &l1d, L1dT::undrained_probe_ref());
+            bind(
+                &mut l2.ext_snoop_resp,
+                &ext_resp_sink,
+                ExtRespSink::recv_ref(),
+            );
+            bind(
+                &mut l2.l1d_undrained_probe,
+                &l1d,
+                L1dT::undrained_probe_ref(),
+            );
             bind(
                 &mut l2.bridge_undrained_probe,
                 &svc_sink,
                 PL2ServiceSinkCL::undrained_probe_in_ref(),
             );
         }
-        bind(&mut ram.borrow_mut().pl2_mem_resp, &pl2, Pl2T::pl2_mem_resp_ref());
+        bind(
+            &mut ram.borrow_mut().pl2_mem_resp,
+            &pl2,
+            Pl2T::pl2_mem_resp_ref(),
+        );
         {
             let mut cc = cache_ctrl.borrow_mut();
             bind(&mut cc.release, &release_sink, ReleaseSinkCL::recv_ref());
@@ -646,8 +904,16 @@ impl Hier {
     fn coverage(&self) -> Coverage {
         let mut cov = Coverage::default();
         cov.snoop_req = self.snoop_req_log.len();
-        cov.snoop_ack_departed = self.snoop_ack_log.iter().filter(|(_, a)| a.departed).count();
-        cov.snoop_ack_absent = self.snoop_ack_log.iter().filter(|(_, a)| !a.departed).count();
+        cov.snoop_ack_departed = self
+            .snoop_ack_log
+            .iter()
+            .filter(|(_, a)| a.departed)
+            .count();
+        cov.snoop_ack_absent = self
+            .snoop_ack_log
+            .iter()
+            .filter(|(_, a)| !a.departed)
+            .count();
         cov.ic_inv = self.ic_inv_log.len();
         cov.ic_ack = self.ic_ack_log.len();
         cov.release = self.release_log.len();
@@ -764,7 +1030,13 @@ impl Hier {
     }
     fn ctrl(&mut self, op: u8, line: u64, tag: u16) {
         let caller = self.ctrl_in.clone();
-        self.tick_with(|| caller.call(CacheCtrlCmd { op, line_addr: line, tag }));
+        self.tick_with(|| {
+            caller.call(CacheCtrlCmd {
+                op,
+                line_addr: line,
+                tag,
+            })
+        });
         for _ in 0..400 {
             if self.ctrl_ack.borrow().all().iter().any(|a| a.tag == tag) {
                 return;
@@ -808,15 +1080,41 @@ fn snoop_hit_departs_clears_exactly_once() {
     let resp = h.snoop(SnoopOp::Unique, 0x1000, 7);
     assert!(resp.departed_d, "resident D copy must depart: {resp:?}");
     assert!(resp.data_valid && resp.final_invalid);
-    assert_eq!(u64::from_le_bytes(resp.line_data[0..8].try_into().unwrap()), 0xA0);
+    assert_eq!(
+        u64::from_le_bytes(resp.line_data[0..8].try_into().unwrap()),
+        0xA0
+    );
     h.run(10);
     assert!(!h.l1d_has(0x1000), "L1D way cleared");
     assert!(!h.pl2_has(0x1000), "PL2 line invalidated");
-    assert_eq!(h.snoop_ack_log.iter().filter(|(_, a)| a.snoop_id == 7).count(), 1);
-    assert_eq!(h.release_log.iter().filter(|(_, e)| e.snoop_id == 7).count(), 1);
-    assert_eq!(h.release_sink.borrow().all().iter().filter(|e| e.snoop_id == 7).count(), 1);
+    assert_eq!(
+        h.snoop_ack_log
+            .iter()
+            .filter(|(_, a)| a.snoop_id == 7)
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.release_log
+            .iter()
+            .filter(|(_, e)| e.snoop_id == 7)
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.release_sink
+            .borrow()
+            .all()
+            .iter()
+            .filter(|e| e.snoop_id == 7)
+            .count(),
+        1
+    );
     let cov = h.coverage();
-    assert!(cov.snoop_req >= 1 && cov.snoop_ack_departed >= 1 && cov.release >= 1 && cov.refill >= 1, "{cov:?}");
+    assert!(
+        cov.snoop_req >= 1 && cov.snoop_ack_departed >= 1 && cov.release >= 1 && cov.refill >= 1,
+        "{cov:?}"
+    );
     // Reload after invalidation obtains the backing data again.
     let r2 = h.load(0x1000, 2);
     assert_eq!(r2.data, 0xA0);
@@ -829,8 +1127,20 @@ fn snoop_miss_departed_zero_one_release() {
     assert!(!resp.departed_d, "absent line departed=0: {resp:?}");
     assert!(!resp.data_valid && resp.final_invalid);
     h.run(10);
-    assert_eq!(h.release_log.iter().filter(|(_, e)| e.snoop_id == 8).count(), 1);
-    assert_eq!(h.snoop_ack_log.iter().filter(|(_, a)| a.snoop_id == 8).count(), 0);
+    assert_eq!(
+        h.release_log
+            .iter()
+            .filter(|(_, e)| e.snoop_id == 8)
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.snoop_ack_log
+            .iter()
+            .filter(|(_, a)| a.snoop_id == 8)
+            .count(),
+        0
+    );
     assert!(h.coverage().ext_resp_absent >= 1);
 }
 
@@ -884,7 +1194,11 @@ fn backinv_revokes_older_fill_and_blocks_new_copy() {
     });
     h.run(30);
     assert!(
-        h.ext_resp_sink.borrow().all().iter().all(|r| r.snoop_id != 10),
+        h.ext_resp_sink
+            .borrow()
+            .all()
+            .iter()
+            .all(|r| r.snoop_id != 10),
         "snoop orders behind the older fill"
     );
     h.ram.borrow_mut().stall = false;
@@ -921,8 +1235,20 @@ fn icache_backinv_clears_copy_and_presence() {
     assert!(resp.final_invalid && !resp.departed_d);
     h.run(10);
     assert!(!h.ic_has(0x1000), "I copy withdrawn");
-    assert_eq!(h.ic_inv_log.iter().filter(|(_, r)| r.snoop_id == 11).count(), 1);
-    assert_eq!(h.ic_ack_log.iter().filter(|(_, a)| a.snoop_id == 11).count(), 1);
+    assert_eq!(
+        h.ic_inv_log
+            .iter()
+            .filter(|(_, r)| r.snoop_id == 11)
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.ic_ack_log
+            .iter()
+            .filter(|(_, a)| a.snoop_id == 11)
+            .count(),
+        1
+    );
     let cov = h.coverage();
     assert!(cov.ic_inv >= 1 && cov.ic_ack >= 1, "{cov:?}");
 }
@@ -941,7 +1267,10 @@ fn victim_withdrawal_before_way_reuse() {
     assert!(h.pl2_has(0x1800));
     let victim_gone = !h.l1d_has(0x1000) || !h.l1d_has(0x1400);
     assert!(victim_gone, "victim L1 copy withdrawn");
-    assert!(!h.snoop_req_log.is_empty(), "withdrawal drove snoop_inv_req");
+    assert!(
+        !h.snoop_req_log.is_empty(),
+        "withdrawal drove snoop_inv_req"
+    );
     assert!(h.coverage().snoop_ack_departed >= 1);
 }
 
@@ -986,16 +1315,38 @@ fn release_stall_holds_external_completion() {
     });
     h.run(60);
     assert!(
-        h.ext_resp_sink.borrow().all().iter().all(|r| r.snoop_id != 12),
+        h.ext_resp_sink
+            .borrow()
+            .all()
+            .iter()
+            .all(|r| r.snoop_id != 12),
         "completion waits for LSQ release acceptance"
     );
-    assert_eq!(h.snoop_ack_log.iter().filter(|(_, a)| a.snoop_id == 12).count(), 1);
+    assert_eq!(
+        h.snoop_ack_log
+            .iter()
+            .filter(|(_, a)| a.snoop_id == 12)
+            .count(),
+        1
+    );
     h.release_sink.borrow_mut().stall = false;
     let resp = h.wait_ext_resp(12);
     assert!(resp.departed_d);
     h.run(10);
-    assert_eq!(h.release_log.iter().filter(|(_, e)| e.snoop_id == 12).count(), 1);
-    assert_eq!(h.snoop_ack_log.iter().filter(|(_, a)| a.snoop_id == 12).count(), 1);
+    assert_eq!(
+        h.release_log
+            .iter()
+            .filter(|(_, e)| e.snoop_id == 12)
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.snoop_ack_log
+            .iter()
+            .filter(|(_, a)| a.snoop_id == 12)
+            .count(),
+        1
+    );
 }
 
 /// L1D standalone rig for drain ordering and ack backpressure.
@@ -1036,15 +1387,39 @@ impl L1Rig {
         bind_spec_lookup_sink(&dut, &spec_sink);
         {
             let mut d = dut.borrow_mut();
-            bind(&mut d.lsq_dcache_load_resp, &load_resp, LoadRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_store_resp, &store_resp, StoreRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp, ProbeRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_paired_status, &paired_status, PairedStatusSink::recv_ref());
-            bind(&mut d.lsq_dcache_paired_load_resp, &paired_resp, PairedRespSink::recv_ref());
+            bind(
+                &mut d.lsq_dcache_load_resp,
+                &load_resp,
+                LoadRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_store_resp,
+                &store_resp,
+                StoreRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_va_probe_resp,
+                &probe_resp,
+                ProbeRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_paired_status,
+                &paired_status,
+                PairedStatusSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_paired_load_resp,
+                &paired_resp,
+                PairedRespSink::recv_ref(),
+            );
             bind(&mut d.evict_notify, &evict, EvictSink::recv_ref());
             bind(&mut d.cache_ctrl_ack, &ctrl_ack, CtrlAckSink::recv_ref());
             bind(&mut d.l1d_pl2_load_req, &pl2_load, Pl2LoadSink::recv_ref());
-            bind(&mut d.l1d_pl2_store_req, &pl2_store, Pl2StoreSink::recv_ref());
+            bind(
+                &mut d.l1d_pl2_store_req,
+                &pl2_store,
+                Pl2StoreSink::recv_ref(),
+            );
             bind(&mut d.snoop_inv_ack, &ack_sink, SnoopAckSink2::recv_ref());
         }
         let drain_tap = sim.tap(&dut.borrow().l1d_pl2_store_req.clone(), "drain");
@@ -1131,11 +1506,31 @@ impl L1Rig {
     }
     fn snoop(&mut self, line: u64, id: u16) {
         let caller = self.snoop_in.clone();
-        self.tick_with(|| caller.call(SnoopInvReq { line_addr: line, snoop_id: id }));
+        self.tick_with(|| {
+            caller.call(SnoopInvReq {
+                line_addr: line,
+                snoop_id: id,
+            })
+        });
     }
 }
 
-sink!(Pl2LoadSink, nova::cl::types::L1DPL2LoadReq, nova::cl::types::L1DPL2LoadReq { phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false });
+sink!(
+    Pl2LoadSink,
+    nova::cl::types::L1DPL2LoadReq,
+    nova::cl::types::L1DPL2LoadReq {
+        phys_addr: 0,
+        size: 0,
+        idx: 0,
+        is_frag1: false,
+        memory_type: 0,
+        want_refill: false,
+        cflow_hint: 0,
+        bank_map: DCACHE_BANK_MAP_EMPTY,
+        use_bank_map: false,
+        excl: false
+    }
+);
 
 #[test]
 fn l1d_stalled_drain_precedes_snoop_ack() {
@@ -1169,8 +1564,15 @@ fn l1d_stalled_drain_precedes_snoop_ack() {
         .find(|(_, a)| a.snoop_id == 21)
         .expect("ack after drain");
     assert!(ack.1.departed);
-    assert!(drain_cyc <= ack.0, "drain {drain_cyc} precedes ack {}", ack.0);
-    assert_eq!(h.ack_log.iter().filter(|(_, a)| a.snoop_id == 21).count(), 1);
+    assert!(
+        drain_cyc <= ack.0,
+        "drain {drain_cyc} precedes ack {}",
+        ack.0
+    );
+    assert_eq!(
+        h.ack_log.iter().filter(|(_, a)| a.snoop_id == 21).count(),
+        1
+    );
     assert!(h.dut.borrow().peek_line(0x1000).is_none());
 }
 
@@ -1181,7 +1583,10 @@ fn l1d_ack_backpressure_exactly_once_and_miss() {
     h.ack_sink.borrow_mut().stall = true;
     h.snoop(0x1000, 22);
     h.run(20);
-    assert!(h.ack_log.is_empty(), "ack held by backpressure, not dropped");
+    assert!(
+        h.ack_log.is_empty(),
+        "ack held by backpressure, not dropped"
+    );
     h.ack_sink.borrow_mut().stall = false;
     h.run(20);
     assert_eq!(h.ack_log.len(), 1);
@@ -1203,7 +1608,7 @@ fn composed_cpu_snoop_departs_and_core_continues() {
             let mut sim = Sim::new();
             sim.set_sched_seed(42);
             let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);
-            let mut ram_init = RamCL::construct();
+            let mut ram_init = ChiHomeMemCL::construct();
             // lui x3,2 (0x2000); ld x4,0(x3); jal x0,0
             ram_init.write_word(0x1000, 0x0000_21b7);
             ram_init.write_word(0x1004, 0x0001_8203);
@@ -1213,13 +1618,20 @@ fn composed_cpu_snoop_departs_and_core_continues() {
             }
             ram_init.write_u64(0x2000, 42);
             let ram = sim.add_named("ram", ram_init);
-            bind(&mut cpu.pl2.borrow_mut().pl2_mem_req, &ram, RamCL::pl2_mem_req_ref());
-            bind(&mut ram.borrow_mut().pl2_mem_resp, &cpu.pl2, Pl2T2::pl2_mem_resp_ref());
+            bind_chi_home(&cpu.snoop_port, &ram);
             let mut set_pc: Caller<(usize, u64), ()> = Caller::unbound();
-            bind(&mut set_pc, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+            bind(
+                &mut set_pc,
+                &cpu.core.frontend.bac,
+                BACV2::<1>::set_pc_ref(),
+            );
             sim.declare_external(&set_pc);
             let mut ext_in: Caller<ExtSnoopReq, ()> = Caller::unbound();
-            bind(&mut ext_in, &cpu.snoop_port, SnoopPortCL::ext_snoop_req_in_ref());
+            bind(
+                &mut ext_in,
+                &cpu.snoop_port,
+                SnoopPortCL::ext_snoop_req_in_ref(),
+            );
             sim.declare_external(&ext_in);
             sim.elaborate().expect("elaborate composed cpu");
             let sp = set_pc.clone();
@@ -1233,7 +1645,10 @@ fn composed_cpu_snoop_departs_and_core_continues() {
                 prf.read_reg(0, rm.state_arch_map[0][REG_CLASS_INT][4])
             };
             assert_eq!(x4, 42, "load landed before snoop");
-            assert!(cpu.l1d.borrow().peek_line(0x2000).is_some(), "D copy resident");
+            assert!(
+                cpu.l1d.borrow().peek_line(0x2000).is_some(),
+                "D copy resident"
+            );
             let releases_before = cpu.bridge.borrow().state_release_count.get();
             let ext = ext_in.clone();
             sim.tick_with(|| {
@@ -1257,17 +1672,15 @@ fn composed_cpu_snoop_departs_and_core_continues() {
             assert!(port.state_last_resp.departed_d);
             assert_eq!(port.state_last_resp.snoop_id, 31);
             drop(port);
-            assert!(cpu.l1d.borrow().peek_line(0x2000).is_none(), "D copy departed");
+            assert!(
+                cpu.l1d.borrow().peek_line(0x2000).is_none(),
+                "D copy departed"
+            );
             assert!(
                 cpu.bridge.borrow().state_release_count.get() > releases_before,
                 "release reached the LSQ through the bridge"
             );
-            let committed = cpu
-                .core
-                .control
-                .commit
-                .borrow()
-                .state_committed_inst_count[0];
+            let committed = cpu.core.control.commit.borrow().state_committed_inst_count[0];
             for _ in 0..50 {
                 sim.tick();
             }

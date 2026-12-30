@@ -5,16 +5,22 @@
 //! `L1DCacheCL` + `PL2CacheCL` + `CacheCtrlCL` + `O3CpuBridgeCL` +
 //! async-fault recorder) with a host-side backing-memory responder.
 //! ICache fills and MMU walker PTE reads / Svadu A/D CAS writes are
-//! PL2-served inside `O3Cpu`; the only external memory port is
-//! `pl2.pl2_mem_req`:
+//! PL2-served inside `O3Cpu`; the sole external memory interface
+//! is the CHI wire on `cpu.snoop_port`, answered by the host
+//! home responder below (demand fill, writeback and NC all cross
+//! TXREQ; the legacy `pl2.pl2_mem_req` port is unbound):
 //! - 4 KiB lazily-allocated sparse paged memory (`pages: HashMap<u64, Box<[u8; 4096]>>`)
 //! - Zero-dependency ELF64 (`EM_RISCV`, `PT_LOAD`) loader with BSS zero-fill
 //! - Out-of-band per-byte-lane freshness composition (`d_fresh_line` /
 //!   `d_fresh_word`): `RAM -> PL2::peek_fresh -> L1D::peek_line`, now a
 //!   host readout only (no longer serving fills or walker reads)
-//! - FIFO latency-modeled PL2 backing-memory responder (`pl2.pl2_mem_req`,
-//!   `PYO3_PL2_MEM_LAT`, default 10, min 1) preserving writeback-before-refill
-//!   ordering at memory while delaying only the response
+//! - FIFO latency-modeled CHI home responder (`PYO3_PL2_MEM_LAT`,
+//!   default 10, min 1): CompData/DBID/Comp responses delayed by
+//!   the modeled latency, write data applied on arrival, link
+//!   credits returned on every channel. PMA intent comes from
+//!   the opcode (ReadUnique/write forms are store-intent,
+//!   ReadClean is read-intent); fetch execute permission is
+//!   MMU-enforced, as fetch and data ReadClean are one wire form
 //! - `PYO3_IC_MEM_LAT` / `ic_mem_latency` retained as a no-op config
 //!   knob: fetch fill latency is PL2 service + `pl2_mem_latency`
 //! - Zero-perturbation `Sim::tap` on `lsq.dcache_store_pa_req` for magic
@@ -29,12 +35,12 @@ use std::path::Path;
 use crate::cl::bac_v2::BACV2;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::cache_ctrl::CacheCtrlCL;
-use crate::cl::o3_cpu::O3Cpu;
-use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT};
-use crate::cl::pl2_cache::PL2CacheCL;
+use crate::cl::o3_cpu::{O3Cpu, SnoopPortCL};
+use crate::cl::params::CACHE_BLK_SIZE;
+use crate::cl::pl2_chi::ChiReqOp;
+use crate::cl::pl2_flit::{ChiDatOp, ChiRspOp, DatFlit, ReqFlit, RespErr, RspFlit};
 use crate::cl::types::{
-    CacheCtrlCmd, CacheLineBytes, MMUADResp, MMUADWrite, PL2MemReq, PL2MemResp, StoreToDCacheReq,
-    CACHE_LINE_ZERO, MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER, PL2_MEM_REQ_EMPTY,
+    CacheCtrlCmd, CacheLineBytes, MMUADResp, MMUADWrite, StoreToDCacheReq, CACHE_LINE_ZERO,
     REG_CLASS_INT,
 };
 use crate::tb::bare_metal_tb::{parse_elf64, DEFAULT_EXIT_ADDR};
@@ -44,20 +50,45 @@ const PAGE_SIZE: usize = 4096;
 const DEFAULT_IC_MEM_LATENCY: usize = 10;
 const DEFAULT_PL2_MEM_LATENCY: usize = 10;
 
-/// Pure Ratchet CL boundary capture sink attached to `O3Cpu`'s sole
-/// external backing-memory outbound port (`pl2.pl2_mem_req`).
-/// Latches each cycle's requests at `#[commit]` into a `#[state]`
-/// array so `O3CoreCachehierTb` can service them with configurable
-/// latency and zero §5 combinational cycles.
+/// Pure Ratchet CL boundary capture sink on the composed
+/// CPU's sole external memory interface (the CHI wire port).
+/// Latches each cycle's TX flits and RX credit pulses at
+/// `#[commit]` into `#[state]` arrays so `O3CoreCachehierTb`
+/// can answer as the CHI home node with configurable latency
+/// and zero combinational cycles.
 #[cl_component]
 pub struct CacheHierMemAgentCL {
-    #[state(default = [PL2_MEM_REQ_EMPTY; 8])]
-    pub st_pl2_mem_reqs: [PL2MemReq; 8],
+    #[state(default = [[0; 2]; 8])]
+    pub st_tx_reqs: [[u64; 2]; 8],
     #[state(default = 0)]
-    pub st_pl2_mem_len: usize,
+    pub st_tx_req_len: usize,
+    #[state(default = [0; 8])]
+    pub st_tx_rsps: [u64; 8],
+    #[state(default = 0)]
+    pub st_tx_rsp_len: usize,
+    #[state(default = [[0; 6]; 8])]
+    pub st_tx_dats: [[u64; 6]; 8],
+    #[state(default = 0)]
+    pub st_tx_dat_len: usize,
+    #[state(default = 0)]
+    pub st_credit_snp: u8,
+    #[state(default = 0)]
+    pub st_credit_rsp: u8,
+    #[state(default = 0)]
+    pub st_credit_dat: u8,
 
     #[pending]
-    q_pl2_mem: PendingBatch<PL2MemReq, 8>,
+    q_tx_req: PendingBatch<[u64; 2], 8>,
+    #[pending]
+    q_tx_rsp: PendingBatch<u64, 8>,
+    #[pending]
+    q_tx_dat: PendingBatch<[u64; 6], 8>,
+    #[pending]
+    q_credit_snp: PendingBatch<u8, 8>,
+    #[pending]
+    q_credit_rsp: PendingBatch<u8, 8>,
+    #[pending]
+    q_credit_dat: PendingBatch<u8, 8>,
 }
 
 impl CacheHierMemAgentCL {
@@ -69,20 +100,79 @@ impl CacheHierMemAgentCL {
 #[cl_impl]
 impl CacheHierMemAgentCL {
     #[callee]
-    pub fn pl2_mem_req(&mut self, r: PL2MemReq) {
-        self.q_pl2_mem.push(r);
+    pub fn tx_req_in(&mut self, words: [u64; 2]) {
+        self.q_tx_req.push(words);
+    }
+    #[callee]
+    pub fn tx_rsp_in(&mut self, word: u64) {
+        self.q_tx_rsp.push(word);
+    }
+    #[callee]
+    pub fn tx_dat_in(&mut self, words: [u64; 6]) {
+        self.q_tx_dat.push(words);
+    }
+    #[callee]
+    pub fn credit_snp_in(&mut self, pulses: u8) {
+        self.q_credit_snp.push(pulses);
+    }
+    #[callee]
+    pub fn credit_rsp_in(&mut self, pulses: u8) {
+        self.q_credit_rsp.push(pulses);
+    }
+    #[callee]
+    pub fn credit_dat_in(&mut self, pulses: u8) {
+        self.q_credit_dat.push(pulses);
     }
 
     #[commit]
     pub fn commit(&mut self) {
-        self.st_pl2_mem_len = 0;
-        for r in self.q_pl2_mem.drain() {
-            if self.st_pl2_mem_len < 8 {
-                self.st_pl2_mem_reqs[self.st_pl2_mem_len] = r;
-                self.st_pl2_mem_len = self.st_pl2_mem_len.wrapping_add(1);
+        self.st_tx_req_len = 0;
+        for words in self.q_tx_req.drain() {
+            if self.st_tx_req_len < 8 {
+                self.st_tx_reqs[self.st_tx_req_len] = words;
+                self.st_tx_req_len = self.st_tx_req_len.wrapping_add(1);
             }
         }
+        self.st_tx_rsp_len = 0;
+        for word in self.q_tx_rsp.drain() {
+            if self.st_tx_rsp_len < 8 {
+                self.st_tx_rsps[self.st_tx_rsp_len] = word;
+                self.st_tx_rsp_len = self.st_tx_rsp_len.wrapping_add(1);
+            }
+        }
+        self.st_tx_dat_len = 0;
+        for words in self.q_tx_dat.drain() {
+            if self.st_tx_dat_len < 8 {
+                self.st_tx_dats[self.st_tx_dat_len] = words;
+                self.st_tx_dat_len = self.st_tx_dat_len.wrapping_add(1);
+            }
+        }
+        self.st_credit_snp = 0;
+        for pulses in self.q_credit_snp.drain() {
+            self.st_credit_snp = self.st_credit_snp.saturating_add(pulses);
+        }
+        self.st_credit_rsp = 0;
+        for pulses in self.q_credit_rsp.drain() {
+            self.st_credit_rsp = self.st_credit_rsp.saturating_add(pulses);
+        }
+        self.st_credit_dat = 0;
+        for pulses in self.q_credit_dat.drain() {
+            self.st_credit_dat = self.st_credit_dat.saturating_add(pulses);
+        }
     }
+}
+
+/// One host-side write transaction awaiting its TXDAT phase.
+struct HostPendWrite {
+    txn_id: u16,
+    addr: u64,
+    size: usize,
+    op: ChiReqOp,
+    excl: bool,
+    beat_mask: u8,
+    beats_seen: u8,
+    error: bool,
+    exok: bool,
 }
 
 /// Configuration for `O3CoreCachehierTb`.
@@ -187,8 +277,13 @@ pub struct O3CoreCachehierTb<
 
     // External callers into O3Cpu.
     call_set_pc: Caller<(usize, u64), ()>,
-    call_pl2_mem_resp: Caller<PL2MemResp, ()>,
     call_cache_ctrl_cmd: Caller<CacheCtrlCmd, ()>,
+    // CHI home drive into the wire port.
+    call_chi_config: Caller<(u16, u16, u8), ()>,
+    call_chi_link: Caller<bool, ()>,
+    call_rx_rsp: Caller<u64, ()>,
+    call_rx_dat: Caller<[u64; 6], ()>,
+    call_tx_req_credit: Caller<u8, ()>,
 
     // Zero-perturbation tap on LSQ -> L1D store stream.
     store_tap: TapReceiver<StoreToDCacheReq, ()>,
@@ -198,15 +293,23 @@ pub struct O3CoreCachehierTb<
     ad_resp_tap: TapReceiver<MMUADResp, ()>,
     pending_ad_writes: Vec<(usize, u64, u64)>,
 
-    // Latency-modeled backing memory response queues: (resp, ready_cycle).
-    pl2_mem_resp_q: VecDeque<(PL2MemResp, u64)>,
-    // System reservation monitor (PL2 spec 6.3): the legacy memory
-    // port carries no hart/monitor identity, so one reservation
-    // (addr, size) stands for the single outstanding NC LR the LSQ
-    // allows per hart. An exclusive read registers it and is
-    // granted; an exclusive write succeeds (and is performed) only
-    // on an exact reservation match; any other write overlapping
-    // the reservation revokes it.
+    // CHI home state: link stage (0 config, 1 activate, 2 up),
+    // latency-modeled RX queues (flit, ready_cycle), granted RX
+    // credits, TXREQ credit returns owed, write data phases.
+    chi_stage: u8,
+    rx_rsp_q: VecDeque<(u64, u64)>,
+    rx_dat_q: VecDeque<([u64; 6], u64)>,
+    rsp_credit: u8,
+    dat_credit: u8,
+    tx_req_credit_owed: u8,
+    host_pend_writes: HashMap<u16, HostPendWrite>,
+    next_dbid: u16,
+    // System reservation monitor (PL2 spec 6.3): one reservation
+    // (addr, size) stands for the single outstanding NC LR the
+    // LSQ allows per hart. An exclusive read registers it and is
+    // granted; an exclusive write succeeds (and is performed)
+    // only on an exact reservation match; any other write
+    // overlapping the reservation revokes it.
     excl_reservation: Option<(u64, u8)>,
     pending_cctrl_cmds: VecDeque<CacheCtrlCmd>,
 }
@@ -221,7 +324,6 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
     O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
 {
     pub fn new_configured(mut cfg: CacheHierConfig) -> Self {
-        type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
 
         cfg.ic_mem_latency = cfg.ic_mem_latency.max(1);
@@ -235,33 +337,95 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
         cpu.mmu.borrow_mut().pma_check_en = cfg.pma_check;
         let mem_agent = sim.add_named("tb_mem_agent", CacheHierMemAgentCL::construct());
 
-        // Bind O3Cpu's sole external memory request port to the agent.
-        bind(
-            &mut cpu.pl2.borrow_mut().pl2_mem_req,
-            &mem_agent,
-            CacheHierMemAgentCL::pl2_mem_req_ref(),
-        );
+        // Bind the wire port's TX channels and credit pulses to
+        // the capture agent (rebinds the default wire sink); the
+        // legacy PL2 memory port stays unbound.
+        {
+            let mut sp = cpu.snoop_port.borrow_mut();
+            bind(
+                &mut sp.tx_req_out,
+                &mem_agent,
+                CacheHierMemAgentCL::tx_req_in_ref(),
+            );
+            bind(
+                &mut sp.tx_rsp_out,
+                &mem_agent,
+                CacheHierMemAgentCL::tx_rsp_in_ref(),
+            );
+            bind(
+                &mut sp.tx_dat_out,
+                &mem_agent,
+                CacheHierMemAgentCL::tx_dat_in_ref(),
+            );
+            bind(
+                &mut sp.rx_snp_credit_out,
+                &mem_agent,
+                CacheHierMemAgentCL::credit_snp_in_ref(),
+            );
+            bind(
+                &mut sp.rx_rsp_credit_out,
+                &mem_agent,
+                CacheHierMemAgentCL::credit_rsp_in_ref(),
+            );
+            bind(
+                &mut sp.rx_dat_credit_out,
+                &mem_agent,
+                CacheHierMemAgentCL::credit_dat_in_ref(),
+            );
+        }
 
         // Bind external callers into O3Cpu.
         let mut call_set_pc: Caller<(usize, u64), ()> = Caller::unbound();
-        let mut call_pl2_mem_resp: Caller<PL2MemResp, ()> = Caller::unbound();
         let mut call_cache_ctrl_cmd: Caller<CacheCtrlCmd, ()> = Caller::unbound();
+        let mut call_chi_config: Caller<(u16, u16, u8), ()> = Caller::unbound();
+        let mut call_chi_link: Caller<bool, ()> = Caller::unbound();
+        let mut call_rx_rsp: Caller<u64, ()> = Caller::unbound();
+        let mut call_rx_dat: Caller<[u64; 6], ()> = Caller::unbound();
+        let mut call_tx_req_credit: Caller<u8, ()> = Caller::unbound();
 
         bind(
             &mut call_set_pc,
             &cpu.core.frontend.bac,
             BACV2::<1>::set_pc_ref(),
         );
-        bind(&mut call_pl2_mem_resp, &cpu.pl2, Pl2T::pl2_mem_resp_ref());
         bind(
             &mut call_cache_ctrl_cmd,
             &cpu.cache_ctrl,
             CcT::cache_ctrl_cmd_ref(),
         );
+        bind(
+            &mut call_chi_config,
+            &cpu.snoop_port,
+            SnoopPortCL::chi_config_in_ref(),
+        );
+        bind(
+            &mut call_chi_link,
+            &cpu.snoop_port,
+            SnoopPortCL::chi_link_cmd_in_ref(),
+        );
+        bind(
+            &mut call_rx_rsp,
+            &cpu.snoop_port,
+            SnoopPortCL::rx_rsp_in_ref(),
+        );
+        bind(
+            &mut call_rx_dat,
+            &cpu.snoop_port,
+            SnoopPortCL::rx_dat_in_ref(),
+        );
+        bind(
+            &mut call_tx_req_credit,
+            &cpu.snoop_port,
+            SnoopPortCL::tx_req_credit_in_ref(),
+        );
 
         sim.declare_external(&call_set_pc);
-        sim.declare_external(&call_pl2_mem_resp);
         sim.declare_external(&call_cache_ctrl_cmd);
+        sim.declare_external(&call_chi_config);
+        sim.declare_external(&call_chi_link);
+        sim.declare_external(&call_rx_rsp);
+        sim.declare_external(&call_rx_dat);
+        sim.declare_external(&call_tx_req_credit);
 
         // Tap LSQ -> L1D store stream for exit_addr detection & Sail cosim.
         let store_tap = {
@@ -295,13 +459,24 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
             last_ptw_writes: Vec::new(),
             pc_seeded: false,
             call_set_pc,
-            call_pl2_mem_resp,
             call_cache_ctrl_cmd,
+            call_chi_config,
+            call_chi_link,
+            call_rx_rsp,
+            call_rx_dat,
+            call_tx_req_credit,
             store_tap,
             ad_write_tap,
             ad_resp_tap,
             pending_ad_writes: Vec::new(),
-            pl2_mem_resp_q: VecDeque::new(),
+            chi_stage: 0,
+            rx_rsp_q: VecDeque::new(),
+            rx_dat_q: VecDeque::new(),
+            rsp_credit: 0,
+            dat_credit: 0,
+            tx_req_credit_owed: 0,
+            host_pend_writes: HashMap::new(),
+            next_dbid: 0x40,
             excl_reservation: None,
             pending_cctrl_cmds: VecDeque::new(),
         }
@@ -525,7 +700,14 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
         let _ = self.ad_write_tap.drain();
         let _ = self.ad_resp_tap.drain();
         self.pending_ad_writes.clear();
-        self.pl2_mem_resp_q.clear();
+        self.chi_stage = 0;
+        self.rx_rsp_q.clear();
+        self.rx_dat_q.clear();
+        self.rsp_credit = 0;
+        self.dat_credit = 0;
+        self.tx_req_credit_owed = 0;
+        self.host_pend_writes.clear();
+        self.next_dbid = 0x40;
         self.excl_reservation = None;
         self.pending_cctrl_cmds.clear();
     }
@@ -553,11 +735,47 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
             None
         };
 
-        let due_pl2: Option<PL2MemResp> = match self.pl2_mem_resp_q.front() {
-            Some(&(_, ready_cyc)) if ready_cyc <= now && self.call_pl2_mem_resp.rdy() => {
-                self.pl2_mem_resp_q.pop_front().map(|(r, _)| r)
+        // CHI home drive: configure, activate, then one RX
+        // flit per channel per cycle within granted credits,
+        // plus TXREQ credit returns.
+        let chi_config = if self.chi_stage == 0 && self.call_chi_config.rdy() {
+            self.chi_stage = 1;
+            self.rsp_credit = 8;
+            self.dat_credit = 8;
+            Some((1u16, 0u16, 8u8))
+        } else {
+            None
+        };
+        let chi_link = if self.chi_stage == 1 && self.call_chi_link.rdy() {
+            self.chi_stage = 2;
+            Some(true)
+        } else {
+            None
+        };
+        let due_rsp: Option<u64> = match self.rx_rsp_q.front() {
+            Some(&(_, ready_cyc))
+                if ready_cyc <= now && self.rsp_credit > 0 && self.call_rx_rsp.rdy() =>
+            {
+                self.rsp_credit -= 1;
+                self.rx_rsp_q.pop_front().map(|(w, _)| w)
             }
             _ => None,
+        };
+        let due_dat: Option<[u64; 6]> = match self.rx_dat_q.front() {
+            Some(&(_, ready_cyc))
+                if ready_cyc <= now && self.dat_credit > 0 && self.call_rx_dat.rdy() =>
+            {
+                self.dat_credit -= 1;
+                self.rx_dat_q.pop_front().map(|(w, _)| w)
+            }
+            _ => None,
+        };
+        let due_req_credit = if self.tx_req_credit_owed > 0 && self.call_tx_req_credit.rdy() {
+            let n = self.tx_req_credit_owed;
+            self.tx_req_credit_owed = 0;
+            Some(n)
+        } else {
+            None
         };
 
         let due_cctrl = if self.call_cache_ctrl_cmd.rdy() {
@@ -568,15 +786,31 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
 
         // 2. Step the Sim and fire external callers.
         let set_pc_c = self.call_set_pc.clone();
-        let pl2_c = self.call_pl2_mem_resp.clone();
         let cctrl_c = self.call_cache_ctrl_cmd.clone();
+        let config_c = self.call_chi_config.clone();
+        let link_c = self.call_chi_link.clone();
+        let rsp_c = self.call_rx_rsp.clone();
+        let dat_c = self.call_rx_dat.clone();
+        let credit_c = self.call_tx_req_credit.clone();
 
         self.sim.tick_with(|| {
             if let Some(pc) = seed_pc {
                 set_pc_c.call((0, pc));
             }
-            if let Some(resp) = due_pl2 {
-                pl2_c.call(resp);
+            if let Some(cfg) = chi_config {
+                config_c.call(cfg);
+            }
+            if let Some(up) = chi_link {
+                link_c.call(up);
+            }
+            if let Some(w) = due_rsp {
+                rsp_c.call(w);
+            }
+            if let Some(w) = due_dat {
+                dat_c.call(w);
+            }
+            if let Some(n) = due_req_credit {
+                credit_c.call(n);
             }
             if let Some(cmd) = due_cctrl {
                 if cctrl_c.rdy() {
@@ -619,95 +853,286 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
             }
         }
 
-        // 4. Drain backing-memory requests latched by CacheHierMemAgentCL.
-        let (pl2_reqs, pl2_len) = {
+        // 4. Drain TX flits and credit pulses latched by the agent.
+        let (tx_reqs, tx_req_len, tx_rsp_len, tx_dats, tx_dat_len, credit_rsp, credit_dat) = {
             let ag = self.mem_agent.borrow();
-            (ag.st_pl2_mem_reqs, ag.st_pl2_mem_len)
+            (
+                ag.st_tx_reqs,
+                ag.st_tx_req_len,
+                ag.st_tx_rsp_len,
+                ag.st_tx_dats,
+                ag.st_tx_dat_len,
+                ag.st_credit_rsp,
+                ag.st_credit_dat,
+            )
         };
+        self.rsp_credit = self.rsp_credit.saturating_add(credit_rsp).min(8);
+        self.dat_credit = self.dat_credit.saturating_add(credit_dat).min(8);
 
         let next_cyc = now + 1;
+        let ready = next_cyc + (self.cfg.pl2_mem_latency.saturating_sub(1)) as u64;
 
-        // 4a. PL2 backing-memory requests (FIFO: writebacks land at RAM
-        // immediately before subsequent refills). ICache fills and
-        // walker reads reach RAM only through this port now.
-        let pl2_ready = next_cyc + (self.cfg.pl2_mem_latency.saturating_sub(1)) as u64;
-        for req in &pl2_reqs[..pl2_len] {
-            let pa = Self::norm_addr(req.paddr);
-            let sz = (req.size as usize).min(CACHE_BLK_SIZE);
-            // PMA by access class: fetch needs execute permission
-            // (ROM/MMIO excluded), store and walker-write need
-            // write permission, data/walker reads need read. A
-            // fetch fill of a line no segment loaded is an error,
-            // not a zero line.
-            let pma_error = if self.cfg.pma_check || self.cfg.mem_pma_check {
-                let is_fetch = req.access_class == MEM_ACCESS_FETCH;
-                // Store class needs write permission even for the
-                // merge-fill read (store to ROM faults as
-                // store_merge_fill, PL2 spec 3.9); walker writes
-                // (A/D) likewise, walker reads need read.
-                let is_store = req.access_class == MEM_ACCESS_STORE
-                    || (req.is_write && req.access_class == MEM_ACCESS_WALKER);
-                !pma_allows(pa, req.size as u64, is_fetch, is_store)
-            } else {
-                false
-            };
-            let fetch_unloaded = req.access_class == MEM_ACCESS_FETCH
-                && !req.is_write
-                && !self.is_addr_loaded(pa);
-            if req.is_write {
-                // Monitor verdict for an SC: performed only while
-                // the reservation is intact. A plain write that
-                // overlaps the reservation revokes it.
-                let exok = if req.excl {
-                    let ok = self.excl_reservation == Some((pa, req.size));
+        // TXRSP/TXDAT arrivals return one TX credit each via
+        // LCrdReturn on the matching RX channel.
+        for _ in 0..tx_rsp_len {
+            let w = RspFlit::lcrd_return(0, 1).encode().unwrap_or(0);
+            self.rx_rsp_q.push_back((w, next_cyc));
+        }
+        for _ in 0..tx_dat_len {
+            let w = DatFlit::lcrd_return(0, 1).encode().unwrap_or([0; 6]);
+            self.rx_dat_q.push_back((w, next_cyc));
+        }
+
+        // TXREQ transactions, in arrival order (writebacks land
+        // at memory before subsequent refills read it).
+        for words in &tx_reqs[..tx_req_len] {
+            self.tx_req_credit_owed = self.tx_req_credit_owed.saturating_add(1);
+            self.host_on_req(*words, ready);
+        }
+        // Write data phases apply on arrival; Comp follows at
+        // the modeled latency.
+        for words in &tx_dats[..tx_dat_len] {
+            self.host_on_write_data(*words, ready);
+        }
+
+        self.cycles = next_cyc;
+    }
+
+    fn host_rsp(
+        &mut self,
+        op: ChiRspOp,
+        txn_id: u16,
+        resp: u8,
+        err: RespErr,
+        dbid: u16,
+        ready: u64,
+    ) {
+        let w = RspFlit {
+            qos: 0,
+            tgt_node: 1,
+            src_node: 0,
+            txn_id,
+            op,
+            resp,
+            resp_err: err,
+            dbid,
+            pcrd_type: 0,
+        }
+        .encode()
+        .unwrap_or(0);
+        self.rx_rsp_q.push_back((w, ready));
+    }
+
+    fn host_dat_beat(
+        &mut self,
+        txn_id: u16,
+        resp: u8,
+        err: RespErr,
+        beat: usize,
+        line: &CacheLineBytes,
+        ready: u64,
+    ) {
+        let mut data = [0u64; 4];
+        for wi in 0..4 {
+            let off = beat * 32 + wi * 8;
+            data[wi] = u64::from_le_bytes(line[off..off + 8].try_into().unwrap());
+        }
+        let w = DatFlit {
+            qos: 0,
+            tgt_node: 1,
+            src_node: 0,
+            txn_id,
+            op: ChiDatOp::CompData,
+            resp,
+            resp_err: err,
+            dbid: 0x20,
+            data_id: if beat == 0 { 0b00 } else { 0b10 },
+            be: u32::MAX,
+            data,
+        }
+        .encode()
+        .unwrap_or([0; 6]);
+        self.rx_dat_q.push_back((w, ready));
+    }
+
+    /// Answer one TXREQ as the CHI home node. PMA intent is
+    /// the opcode: ReadUnique and the write/permission forms
+    /// need write permission (a store merge-fill to ROM faults
+    /// as store_merge_fill, PL2 spec 3.9), ReadClean and
+    /// ReadNoSnp need read. Fetch execute permission is
+    /// MMU-enforced (`pma_check_en`); fetch and data ReadClean
+    /// are the same wire form, so the responder cannot fault
+    /// fetch alone.
+    fn host_on_req(&mut self, words: [u64; 2], ready: u64) {
+        let Ok(flit) = ReqFlit::decode(words) else {
+            return;
+        };
+        let Some(op) = flit.op() else {
+            return;
+        };
+        let pa = Self::norm_addr(flit.addr);
+        let size = (1usize << flit.size).min(CACHE_BLK_SIZE);
+        let is_store = matches!(
+            op,
+            ChiReqOp::ReadUnique
+                | ChiReqOp::CleanUnique
+                | ChiReqOp::MakeUnique
+                | ChiReqOp::WriteBackFull
+                | ChiReqOp::WriteCleanFull
+                | ChiReqOp::WriteNoSnpFull
+                | ChiReqOp::WriteNoSnpPtl
+        );
+        let pma_error = (self.cfg.pma_check || self.cfg.mem_pma_check)
+            && !pma_allows(pa, size as u64, false, is_store);
+        match op {
+            ChiReqOp::ReadClean | ChiReqOp::ReadUnique => {
+                let line = self.mem_read_bytes(pa & !63, CACHE_BLK_SIZE);
+                let (resp, err) = if pma_error {
+                    (0, RespErr::DataError)
+                } else {
+                    (0b010, RespErr::Ok)
+                };
+                for beat in 0..2 {
+                    self.host_dat_beat(flit.txn_id, resp, err, beat, &line, ready);
+                }
+            }
+            ChiReqOp::ReadNoSnp => {
+                let line = self.mem_read_bytes(pa & !63, CACHE_BLK_SIZE);
+                let exok = flit.excl && !pma_error;
+                if exok {
+                    self.excl_reservation = Some((pa, size as u8));
+                }
+                let err = if pma_error {
+                    RespErr::DataError
+                } else if exok {
+                    RespErr::ExOk
+                } else {
+                    RespErr::Ok
+                };
+                let off = (pa & 63) as usize;
+                for beat in 0..2 {
+                    if off < (beat + 1) * 32 && off + size > beat * 32 {
+                        self.host_dat_beat(flit.txn_id, 0, err, beat, &line, ready);
+                    }
+                }
+            }
+            ChiReqOp::WriteBackFull
+            | ChiReqOp::WriteCleanFull
+            | ChiReqOp::WriteNoSnpFull
+            | ChiReqOp::WriteNoSnpPtl => {
+                let dbid = self.next_dbid;
+                self.next_dbid = self.next_dbid.wrapping_add(1);
+                let exok = if flit.excl {
+                    let ok = self.excl_reservation == Some((pa, size as u8));
                     self.excl_reservation = None;
                     ok
                 } else {
                     if let Some((ra, rs)) = self.excl_reservation {
-                        if pa < ra + rs as u64 && ra < pa + sz as u64 {
+                        if pa < ra + rs as u64 && ra < pa + size as u64 {
                             self.excl_reservation = None;
                         }
                     }
                     false
                 };
-                if (!req.excl || exok) && !pma_error {
-                    self.mem_write_bytes(pa, &req.data[..sz]);
+                let off = (pa & 63) as usize;
+                let mut beat_mask = 0u8;
+                if off < 32 {
+                    beat_mask |= 0b01;
                 }
-                self.pl2_mem_resp_q.push_back((
-                    PL2MemResp {
-                        id: req.id,
-                        data: CACHE_LINE_ZERO,
+                if off + size > 32 {
+                    beat_mask |= 0b10;
+                }
+                if op == ChiReqOp::WriteBackFull || op == ChiReqOp::WriteCleanFull {
+                    beat_mask = 0b11;
+                }
+                self.host_pend_writes.insert(
+                    dbid,
+                    HostPendWrite {
+                        txn_id: flit.txn_id,
+                        addr: pa,
+                        size,
+                        op,
+                        excl: flit.excl,
+                        beat_mask,
+                        beats_seen: 0,
                         error: pma_error,
-                        exok: exok && !pma_error,
-                    },
-                    pl2_ready,
-                ));
-            } else {
-                let error = pma_error || fetch_unloaded;
-                let data = if error {
-                    CACHE_LINE_ZERO
-                } else {
-                    self.mem_read_bytes(pa, sz)
-                };
-                // Monitor verdict for an LR: registration granted
-                // (replacing any prior reservation) unless faulted.
-                let exok = req.excl && !error;
-                if exok {
-                    self.excl_reservation = Some((pa, req.size));
-                }
-                self.pl2_mem_resp_q.push_back((
-                    PL2MemResp {
-                        id: req.id,
-                        data,
-                        error,
                         exok,
                     },
-                    pl2_ready,
-                ));
+                );
+                let rsp_op = if flit.order == 0b11 {
+                    ChiRspOp::DBIDRespOrd
+                } else {
+                    ChiRspOp::DBIDResp
+                };
+                self.host_rsp(rsp_op, flit.txn_id, 0, RespErr::Ok, dbid, ready);
+            }
+            ChiReqOp::CleanUnique | ChiReqOp::MakeUnique => {
+                let (resp, err) = if pma_error {
+                    (0, RespErr::NonDataError)
+                } else {
+                    (0b010, RespErr::Ok)
+                };
+                self.host_rsp(ChiRspOp::Comp, flit.txn_id, resp, err, 0, ready);
+            }
+            ChiReqOp::CleanShared
+            | ChiReqOp::CleanInvalid
+            | ChiReqOp::MakeInvalid
+            | ChiReqOp::Evict => {
+                let resp = if op == ChiReqOp::CleanShared {
+                    0b001
+                } else {
+                    0
+                };
+                self.host_rsp(ChiRspOp::Comp, flit.txn_id, resp, RespErr::Ok, 0, ready);
+            }
+            ChiReqOp::PCrdReturn => {}
+        }
+    }
+
+    fn host_on_write_data(&mut self, words: [u64; 6], ready: u64) {
+        let Ok(flit) = DatFlit::decode(words) else {
+            return;
+        };
+        if flit.op != ChiDatOp::CopyBackWrData && flit.op != ChiDatOp::NonCopyBackWrData {
+            return;
+        }
+        let beat = match flit.data_id {
+            0b00 => 0usize,
+            0b10 => 1usize,
+            _ => return,
+        };
+        let Some(pend) = self.host_pend_writes.get_mut(&flit.txn_id) else {
+            return;
+        };
+        let (addr, error, excl, exok) = (pend.addr, pend.error, pend.excl, pend.exok);
+        if !error && (!excl || exok) {
+            for lane in 0..32 {
+                if flit.be & (1u32 << lane) != 0 {
+                    let byte = (flit.data[lane / 8] >> ((lane % 8) * 8)) as u8;
+                    let a = (addr & !63) + (beat * 32 + lane) as u64;
+                    self.mem_write_bytes(a, &[byte]);
+                }
             }
         }
-
-        self.cycles = next_cyc;
+        let pend = self.host_pend_writes.get_mut(&flit.txn_id).unwrap();
+        pend.beats_seen |= 1u8 << beat;
+        if pend.beats_seen == pend.beat_mask {
+            let pend = self.host_pend_writes.remove(&flit.txn_id).unwrap();
+            let resp = if pend.op == ChiReqOp::WriteCleanFull {
+                0b010
+            } else {
+                0
+            };
+            let err = if pend.error {
+                RespErr::NonDataError
+            } else if pend.excl && pend.exok {
+                RespErr::ExOk
+            } else {
+                RespErr::Ok
+            };
+            self.host_rsp(ChiRspOp::Comp, pend.txn_id, resp, err, flit.txn_id, ready);
+        }
+        let _ = CACHE_LINE_ZERO;
     }
 
     pub fn run_until_halt(&mut self) -> Result<u64, String> {

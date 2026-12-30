@@ -39,8 +39,9 @@ One request names one window. The window lies inside one cache
 line. No request straddles a line. Validity stays
 line-granular. The dual-request form splits data storage
 into banks. One bank holds one window span of each line
-half. Tag storage stands in each bank of a line pair. The
-response carries the requested window bytes.
+half. Tag storage stands in each bank of a line pair. A successful data response carries the requested bytes.
+
+Section §4.8b defines a check without data.
 
 Every accepted request gets exactly one response. No accepted
 request is lost. A response names its request by `txn_id`.
@@ -71,8 +72,7 @@ target fact. ICache learns no prediction fact.
 
 A reserved maintenance interface exists by name only. The ports
 `cache_ctrl_cmd_icache` and `cache_ctrl_ack_icache` are reserved.
-No such port is implemented. The flush port is the only
-maintenance path.
+No such port is implemented. The flush port and the physical invalidation interface of §4.8b are independent.
 
 ## 2. Parameters and Configuration
 
@@ -170,19 +170,23 @@ The request and response signals in §3.1 and §3.2 apply per
 lane. Frontend §2 defines `fetchFTWidth`. §4.8a defines dual
 service. Each lane has independent valid and ready signals.
 
-Fetch issues one window-aligned request for each fetch target.
+Fetch issues one initial window request per FT. Fetch §4.4a controls reissue.
+
 Each request lane carries one request. Lane 0 carries the
 older request. Acceptance is a prefix of the lanes. No
 cycle accepts the younger lane and refuses the older lane.
+
 Two lanes that name one bank conflict. The older lane
 wins the bank. The younger lane stays unaccepted. Fetch
 retains the younger request (Fetch §3.4).
+
 The request carries the virtual-machine context. The translation
 neighbour needs no other state. Fetch privilege is the actual
 privilege. Modified-privilege controls do not apply to fetch.
 
 | Signal | Width | Meaning |
 |---|---|---|
+| `icache_req_check_only[maxFetchReqPerCycle]` | 1 | Access and line check without a data read |
 | `icache_req_valid[maxFetchReqPerCycle]` | 1 | Request is valid |
 | `icache_req_ready[maxFetchReqPerCycle]` | 1 | ICache accepts the request |
 | `icache_req_vaddr[maxFetchReqPerCycle]` | `AddrWidth` | Window-aligned virtual address |
@@ -218,7 +222,11 @@ No response follows. The presentation is a protocol violation.
 |---|---|---|
 | `icache_resp_valid[maxFetchReqPerCycle]` | 1 | Response is valid |
 | `icache_resp_ready[maxFetchReqPerCycle]` | 1 | Fetch accepts the response |
-| `icache_resp_data[maxFetchReqPerCycle]` | `CacheLineWidth * 8` | Window bytes of the line |
+| `icache_resp_data[maxFetchReqPerCycle]` | `CacheLineWidth * 8` | Bytes on a successful data response |
+| `icache_resp_kind[maxFetchReqPerCycle]` | 2 | Data, check hit, check miss or fault |
+| `icache_resp_line_valid[maxFetchReqPerCycle]` | 1 | Valid line reference |
+| `icache_resp_line[maxFetchReqPerCycle]` | `lineRefWidth` | Line reference on a resident hit |
+| `icache_resp_mask[maxFetchReqPerCycle]` | `traceMaskWidth` | Start mask for the selected window |
 | `icache_resp_txn_id[maxFetchReqPerCycle]` | `TxnIdWidth` | Transaction identity |
 | `icache_resp_fault[maxFetchReqPerCycle]` | `FaultWidth` | Fault cause, or 0 |
 | `icache_resp_fault_addr[maxFetchReqPerCycle]` | `AddrWidth` | Fault address, or 0 |
@@ -354,9 +362,10 @@ different banks read in parallel. Two lanes in one bank
 never resolve in one cycle. The older lane resolves
 first. The younger lane stays parked.
 
-A hit extracts the requested window. The hit updates replacement
-state. The hit sends the response in that cycle. A miss allocates a miss
+For a data request, a hit extracts the requested window. The hit updates replacement
+state. The hit sends the response in that cycle. A data miss allocates a miss
 entry. The physical address is already known at allocation.
+
 One cycle allocates one miss entry at most. The older
 miss allocates first. A younger different-line miss stays
 parked. The younger miss retries in the next cycle. A
@@ -613,12 +622,10 @@ cancellation cannot release an accepted transaction.
 4. The bank index is the window chunk index modulo
 `NumBanks` (§2). Two lanes that name one bank
 conflict. Acceptance then takes the older lane only.
-Lanes in distinct banks can both accept. A bank
-conflict costs latency, not bandwidth.
+Lanes in distinct banks can both accept.
+A conflict reduces the accepted count in that cycle.
 
-The refused
-younger request pairs with the next request at
-re-presentation.
+The refused younger request can pair with the next request at re-presentation.
 
 Each lane has a translation port in the dual-request
 form. A different-page pair translates in parallel.
@@ -652,12 +659,12 @@ The request retranslates after the flush. A shared
 pair retranslates as separate lane requests after an
 epoch void.
 
-Each bank gives one tag read and one data read in a
-cycle. Resolutions in one cycle name distinct banks
+Each bank permits one tag read and at most one data read per cycle. Resolutions in one cycle name distinct banks
 (§4.3). Both hits can complete in one cycle, also
 for different lines. Same-set replacement updates
 merge in request order, older first (§4.6). Fills
 and invalidations update both banks of the line pair.
+
 A parked retry has priority over a new lookup on its
 bank (§4.3).
 
@@ -680,6 +687,64 @@ lane has its own ready level (§3.2). Lane 1 sends
 only in a cycle where lane 0 sends. A low lane 1
 ready level holds the second response in the ring.
 Each accepted window returns exactly once.
+
+### 4.8b Trace access and invalidation
+
+| Parameter | Reference value | Meaning |
+|---|---|---|
+| `lineGenerationWidth` | 8 | Bits of the ICache line generation |
+| `traceMaskWidth` | 4 | Power of two, bits per window |
+| `lineRefWidth` | Derived | `IndexWidth + ceil(log2(Assoc)) + lineGenerationWidth` |
+
+Each resident line has one generation across all its banks.
+Each window has a separate trace start mask.
+A line reference contains set, way and generation.
+
+ICache verifies the physical tag against the current translation.
+No reference conveys execute permission.
+A data response without a live installation cannot authorize trace capture.
+The response carries a line reference validity bit for this purpose.
+
+A request with `icache_req_check_only` uses the ordinary translation, permission and bank rules.
+A fault returns the ordinary fault fields.
+Otherwise a resident physical hit returns a check hit with its line reference and mask.
+
+An absence returns a check miss.
+Neither result reads data, allocates a miss nor joins an existing miss.
+All kinds use the same response credits and transaction rules.
+The data field has meaning only for a successful data request.
+
+The trace builder sends the starting line reference, window and granule before publication.
+Set the corresponding mask bit only on a live reference.
+At the default width the bit index is `PC[2:1] XOR PC[4:3]`.
+For other widths fold the four offset bits by XOR into `log2(traceMaskWidth)` bits.
+A width of one always selects bit zero.
+
+Merge concurrent sets by OR. A trace victim never clears a shared bit.
+A mask update can wait or fail. Failure cancels the installation.
+
+The bit must be visible at publication.
+Only a complete current mask can exclude a start.
+A set bit never proves a hit. A late mask cannot delay demand service.
+
+ICache checks every source reference again before publication and before transfer.
+Both checks use the current line identity. A conflict defers the optional work.
+Replacement, flush and invalidation revoke all affected references before use.
+
+Clear both masks and advance the generation on a change of occupant.
+Prevent reuse of a generation until all old references die.
+A wrap can invalidate the trace directory and drain old captures before reuse.
+An instruction synchronization event also cancels affected transient work.
+
+The physical invalidation port accepts `ic_inv_req(line_addr, snoop_id)` from PL2 §2.4.
+Block new copies for that physical line and revoke every alias and pending fill.
+Invalidate the associated trace dependencies, even for a stalled response.
+Hold the response stable and mark its reference unusable separately.
+
+TraceCache §5 cancels affected transfers and pending publications.
+Return `ic_inv_ack(snoop_id)` only after no older copy can become usable.
+A concurrent install or transfer loses to invalidation.
+This path does not rely on a translation epoch change.
 
 ### 4.9 Reset
 
@@ -757,9 +822,8 @@ stands in a tag. No address-space identity stands in a tag. No
 synonym or duplicate-tag detection exists. No runtime request split exists.
 
 No separate guard signal exists beside ready. No eviction
-notice exists. No coherence snoop port exists. No implemented
-maintenance port exists. The reserved maintenance names name
-no mechanism.
+notice exists. The reserved maintenance names have no effect.
+Section §4.8b defines the separate physical invalidation port.
 
 No accepted request is dropped. No memory fetch is dropped. No
 waiter is answered twice. No stale-epoch fill installs a line.
