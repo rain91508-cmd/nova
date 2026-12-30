@@ -3,17 +3,18 @@
 //! (`docs/spec/block/LSQv2_StoreUnit_SubBlock_Spec.md`).
 
 use crate::cl::lsq_v2::config::{
-    LRSC_RSV_SET_EXP_DEFAULT, MAX_FLOW_NUM, PARITY_VSTD_ENTRIES, STORE_ADDR_PORTS,
+    DTLB_PORTS, LRSC_RSV_SET_EXP_DEFAULT, MAX_FLOW_NUM, PARITY_VSTD_ENTRIES, STORE_ADDR_PORTS,
     VLENB, VSTORE_ADDR_PORTS,
 };
+use crate::cl::lsq_v2::types::{DtlbTranslateReq, DtlbTranslateResult, DTLB_TRANSLATE_REQ_EMPTY, DTLB_TRANSLATE_RESULT_EMPTY};
 use crate::cl::lsq_v2::load_unit::{
     self, CoalescePlan, COALESCE_PLAN_EMPTY,
 };
 use crate::cl::lsq_v2::psq::{SC_STATE_FAILED, SC_STATE_SUCCEEDED};
 use crate::cl::lsq_v2::types::{
-    self, BankByteEntry, UopId, BANK_BYTE_EMPTY,
+    self, BankByteEntry, UopId, BANK_BYTE_EMPTY, CMD_ATOM_W, CMD_CBO_M, CMD_ST,
 };
-use crate::cl::types::{FaultInfo, CBO_NONE, FAULT_NONE, MEM_TYPE_CACHEABLE};
+use crate::cl::types::{FaultInfo, CBO_NONE, CBO_ZERO, FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
 pub const STA_LANES: usize = STORE_ADDR_PORTS + VSTORE_ADDR_PORTS; // 3
@@ -173,11 +174,37 @@ pub struct AmoOldValueReq {
     pub tid: usize,
     pub sq_phys_idx: u32,
     pub vsq_pos: u64,
+    pub ps_idx: usize,
+    pub line_off: usize,
     pub old_data: u64,
     pub rs2_data: u64,
     pub amo_op: u8,
     pub size: u8,
 }
+
+/// Computed AMO RMW output read by Parent to issue PSQ resolution `write_data` + VSQ `set_executed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct AmoResOut {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_id: u32,
+    pub vsq_pos: u64,
+    pub ps_idx: usize,
+    pub line_off: usize,
+    pub size: u8,
+    pub value: u64,
+}
+
+pub const AMO_RES_OUT_EMPTY: AmoResOut = AmoResOut {
+    valid: false,
+    tid: 0,
+    vsq_id: 0,
+    vsq_pos: 0,
+    ps_idx: 0,
+    line_off: 0,
+    size: 0,
+    value: 0,
+};
 
 /// Zero-participation vector store completion event (StoreUnit §3.1a, VectorLSQ §3.3 #3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -250,6 +277,11 @@ pub struct StaPassLatch {
     pub is_release_call: bool,
     pub is_last_cflow: bool,
     pub vaddr: u64,
+    pub line_paddr: u64,
+    pub memory_type: u8,
+    pub nack: bool,
+    pub tlb_sent: bool,
+    pub tlb_hint: u32,
     pub bank_map: [BankByteEntry; VLENB],
     pub bank_to_reg: [u8; VLENB],
     pub elem_set: [u8; MAX_FLOW_NUM],
@@ -261,6 +293,8 @@ pub struct StaPassLatch {
     pub priv_mode: u8,
     pub fault: FaultInfo,
     pub fault_elem: u16,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
 }
 
 pub const STA_PASS_LATCH_EMPTY: StaPassLatch = StaPassLatch {
@@ -277,6 +311,11 @@ pub const STA_PASS_LATCH_EMPTY: StaPassLatch = StaPassLatch {
     is_release_call: false,
     is_last_cflow: false,
     vaddr: 0,
+    line_paddr: 0,
+    memory_type: MEM_TYPE_CACHEABLE,
+    nack: false,
+    tlb_sent: false,
+    tlb_hint: 0,
     bank_map: [BANK_BYTE_EMPTY; VLENB],
     bank_to_reg: [0; VLENB],
     elem_set: [0; MAX_FLOW_NUM],
@@ -288,6 +327,8 @@ pub const STA_PASS_LATCH_EMPTY: StaPassLatch = StaPassLatch {
     priv_mode: 3,
     fault: FAULT_NONE,
     fault_elem: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
 };
 
 /// Cacheable SC resolution request evaluated against `state_rsv[tid]` (StoreUnit §3.4 #2-#3).
@@ -321,6 +362,19 @@ pub mod pure {
         AMO_OP_ADD, AMO_OP_AND, AMO_OP_MAX, AMO_OP_MAXU, AMO_OP_MIN, AMO_OP_MINU, AMO_OP_OR,
         AMO_OP_SWAP, AMO_OP_XOR,
     };
+
+    /// Build `bank_to_reg` mapping for a scalar store slice at `(vaddr, byte_len)` starting at `reg_off`.
+    pub fn build_scalar_bank_to_reg(vaddr: u64, byte_len: usize, reg_off: usize) -> [u8; super::VLENB] {
+        let mut b2r = [0u8; super::VLENB];
+        let line_off = (vaddr & 0x3F) as usize;
+        let mut i = 0usize;
+        while i < byte_len && i < super::VLENB {
+            let bank = (line_off + i) % super::VLENB;
+            b2r[bank] = (reg_off + i) as u8;
+            i += 1;
+        }
+        b2r
+    }
 
     /// `same_set(a, b)` over aligned `2^exp`-byte reservation set (StoreUnit §3.4 #3, Block §2.3).
     pub fn same_rsv_set(a: u64, b: u64, exp: u32) -> bool {
@@ -424,6 +478,11 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     // Cross-line scalar low-side second-cycle holding latch (high line issues first, low second).
     #[state(default = [STA_PASS_LATCH_EMPTY; STORE_ADDR_PORTS])]
     pub scalar_low_hold: [StaPassLatch; STORE_ADDR_PORTS],
+    // Small scalar STA intake queue so held s0 lanes never drop incoming requests.
+    #[state(default = [SCALAR_EXEC_STORE_ADDR_EMPTY; 8])]
+    pub scalar_sta_q: [ScalarExecStoreAddrReq; 8],
+    #[state(default = 0)]
+    pub scalar_sta_q_len: usize,
 
     // Deferred port-1 cross-line scalar STD slot (StoreUnit §3.3 #1 cross-line accept cap).
     #[state(default = EXEC_STORE_DATA_EMPTY)]
@@ -457,7 +516,15 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     #[state(default = 0)]
     pub amo_res_tid: usize,
     #[state(default = 0)]
+    pub amo_res_vsq_id: u32,
+    #[state(default = 0)]
     pub amo_res_vsq_pos: u64,
+    #[state(default = 0)]
+    pub amo_res_ps_idx: usize,
+    #[state(default = 0)]
+    pub amo_res_line_off: usize,
+    #[state(default = 0)]
+    pub amo_res_size: u8,
     #[state(default = 0)]
     pub amo_res_value: u64,
 
@@ -478,6 +545,10 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     pending_squash: Pending<StoreSquashReq>,
     #[pending]
     pending_clear_rsv: PendingBatch<usize, 4>,
+    #[pending]
+    pending_tlb_sent: PendingBatch<(usize, u32), STA_LANES>,
+    #[pending]
+    pending_tlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
 
     pub rob_id_w: u32,
     pub rsv_set_exp: u32,
@@ -579,6 +650,46 @@ impl<const NT: usize> StoreUnitCL<NT> {
     }
 
     #[callee]
+    pub fn peek_s0_translate_req(&self, lane: usize, tag_idx_w: usize) -> (bool, DtlbTranslateReq) {
+        assert!(lane < STA_LANES, "StoreUnit::peek_s0_translate_req lane OOB");
+        let p = self.sta_s0[lane];
+        if !p.valid || p.fault.fault_valid || p.tlb_sent {
+            return (false, DTLB_TRANSLATE_REQ_EMPTY);
+        }
+        let mask = (1usize.wrapping_shl(tag_idx_w as u32)).wrapping_sub(1);
+        let tag = types::pure::encode_req_tag(true, false, (p.vsq_id as usize) & mask, tag_idx_w);
+        let cmd = if p.is_atomic || p.is_sc {
+            CMD_ATOM_W
+        } else if p.cbo_class != CBO_NONE && p.cbo_class != CBO_ZERO {
+            CMD_CBO_M
+        } else {
+            CMD_ST
+        };
+        (
+            true,
+            DtlbTranslateReq {
+                tag,
+                vaddr: p.vaddr,
+                tid: p.tid,
+                cmd,
+                tlb_hint: 0,
+                force_virt: p.force_virt,
+                is_sq: true,
+            },
+        )
+    }
+
+    #[callee]
+    pub fn mark_s0_tlb_sent(&mut self, pair: (usize, u32)) {
+        self.pending_tlb_sent.push(pair);
+    }
+
+    #[callee]
+    pub fn deliver_tlb_result(&mut self, res: DtlbTranslateResult) {
+        self.pending_tlb_res.push(res);
+    }
+
+    #[callee]
     pub fn read_sta_s1(&self, lane: usize) -> StaPassLatch {
         assert!(lane < STA_LANES, "StoreUnit::read_sta_s1 lane OOB");
         self.sta_s1[lane]
@@ -587,6 +698,20 @@ impl<const NT: usize> StoreUnitCL<NT> {
     #[callee]
     pub fn read_zero_part(&self) -> ZeroPartEvent {
         self.zero_part_event
+    }
+
+    #[callee]
+    pub fn read_amo_res(&self) -> AmoResOut {
+        AmoResOut {
+            valid: self.amo_res_valid,
+            tid: self.amo_res_tid,
+            vsq_id: self.amo_res_vsq_id,
+            vsq_pos: self.amo_res_vsq_pos,
+            ps_idx: self.amo_res_ps_idx,
+            line_off: self.amo_res_line_off,
+            size: self.amo_res_size,
+            value: self.amo_res_value,
+        }
     }
 
     #[callee]
@@ -617,7 +742,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
         for sr in self.pending_set_rsv.drain() {
             let cur = self.state_rsv[sr.tid];
             if !cur.valid
-                || !types::pure::is_after(sr.rob_idx, cur.rob_idx, self.rob_id_w)
+                || types::pure::is_not_before(sr.rob_idx, cur.rob_idx, self.rob_id_w)
             {
                 self.state_rsv[sr.tid] = ReservationState {
                     valid: true,
@@ -665,8 +790,31 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 {
                     self.sta_s1[l] = STA_PASS_LATCH_EMPTY;
                 }
+                if l < STORE_ADDR_PORTS
+                    && self.scalar_low_hold[l].valid
+                    && self.scalar_low_hold[l].tid == sq.tid
+                    && self.scalar_low_hold[l].vsq_pos >= sq.vsq_snap_pos
+                {
+                    self.scalar_low_hold[l] = STA_PASS_LATCH_EMPTY;
+                }
                 l = l.wrapping_add(1);
             }
+            let mut wq = 0usize;
+            let mut rq = 0usize;
+            while rq < self.scalar_sta_q_len {
+                let q = self.scalar_sta_q[rq];
+                if !(q.tid == sq.tid && q.vsq_pos >= sq.vsq_snap_pos) {
+                    self.scalar_sta_q[wq] = q;
+                    wq = wq.wrapping_add(1);
+                }
+                rq = rq.wrapping_add(1);
+            }
+            let mut zq = wq;
+            while zq < self.scalar_sta_q_len {
+                self.scalar_sta_q[zq] = SCALAR_EXEC_STORE_ADDR_EMPTY;
+                zq = zq.wrapping_add(1);
+            }
+            self.scalar_sta_q_len = wq;
             let mut vi = 0usize;
             while vi < VSTD_CAP {
                 let r = self.vstd[vi];
@@ -696,12 +844,34 @@ impl<const NT: usize> StoreUnitCL<NT> {
         if let Some(ao) = self.pending_amo_old.try_consume() {
             self.amo_res_valid = true;
             self.amo_res_tid = ao.tid;
+            self.amo_res_vsq_id = ao.sq_phys_idx;
             self.amo_res_vsq_pos = ao.vsq_pos;
+            self.amo_res_ps_idx = ao.ps_idx;
+            self.amo_res_line_off = ao.line_off;
+            self.amo_res_size = ao.size;
             self.amo_res_value =
                 pure::compute_amo_rmw(ao.amo_op, ao.old_data, ao.rs2_data, ao.size);
         }
 
+        // 2b. Latch TLB-sent acknowledgements & drain incoming store-side DTLB results.
+        for (lane_i, hint) in self.pending_tlb_sent.drain() {
+            if lane_i < STA_LANES && self.sta_s0[lane_i].valid {
+                self.sta_s0[lane_i].tlb_sent = true;
+                self.sta_s0[lane_i].tlb_hint = hint;
+            }
+        }
+        let mut tlb_resps = [DTLB_TRANSLATE_RESULT_EMPTY; DTLB_PORTS];
+        let mut tlb_cnt = 0usize;
+        for tr in self.pending_tlb_res.drain() {
+            if tr.is_sq && tlb_cnt < DTLB_PORTS {
+                tlb_resps[tlb_cnt] = tr;
+                tlb_cnt = tlb_cnt.wrapping_add(1);
+            }
+        }
+
         // 3. Advance STA s0 -> s1 (reclaim VStd record after final vector cflow leaves sta_s1, §3.5 #2).
+        //    Non-faulting STA passes wait in sta_s0 until their DTLB translation result lands.
+        let mut hold_s0 = [false; STA_LANES];
         let mut l = 0;
         while l < STA_LANES {
             let prev = self.sta_s1[l];
@@ -719,8 +889,37 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     vi = vi.wrapping_add(1);
                 }
             }
-            self.sta_s1[l] = self.sta_s0[l];
-            self.sta_s0[l] = STA_PASS_LATCH_EMPTY;
+            let mut cur = self.sta_s0[l];
+            self.sta_s1[l] = STA_PASS_LATCH_EMPTY;
+            if cur.valid {
+                if cur.fault.fault_valid {
+                    self.sta_s1[l] = cur;
+                    self.sta_s0[l] = STA_PASS_LATCH_EMPTY;
+                } else if cur.tlb_sent {
+                    let mut matched = false;
+                    let mut ti = 0usize;
+                    while ti < tlb_cnt {
+                        let tr = tlb_resps[ti];
+                        if tr.tlb_hint == cur.tlb_hint {
+                            cur.line_paddr = tr.paddr;
+                            cur.memory_type = tr.memory_type;
+                            cur.fault = tr.fault;
+                            cur.nack = false; // direct DTLB result is final (B63), no probe miss
+                            matched = true;
+                            break;
+                        }
+                        ti = ti.wrapping_add(1);
+                    }
+                    if matched {
+                        self.sta_s1[l] = cur;
+                        self.sta_s0[l] = STA_PASS_LATCH_EMPTY;
+                    } else {
+                        hold_s0[l] = true;
+                    }
+                } else {
+                    hold_s0[l] = true;
+                }
+            }
             l += 1;
         }
 
@@ -784,7 +983,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
 
         // 5. STA s0 intake:
         //    - Lane 2 (VStoreAddrPorts): vector cflow stream (1 cflow/cycle).
-        if self.vec_active.valid && self.vec_cursor < self.vec_plan.count {
+        if !hold_s0[STORE_ADDR_PORTS] && self.vec_active.valid && self.vec_cursor < self.vec_plan.count {
             let cf = self.vec_plan.cflows[self.vec_cursor];
             let v = self.vec_active;
             let is_first = self.vec_cursor == 0;
@@ -814,6 +1013,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 is_release_call: is_first,
                 is_last_cflow: is_last,
                 vaddr: cf.line_vaddr,
+                line_paddr: 0,
+                memory_type: MEM_TYPE_CACHEABLE,
+                nack: false,
+                tlb_sent: false,
+                tlb_hint: 0,
                 bank_map: cf.bank_map,
                 bank_to_reg: cf.bank_to_reg,
                 elem_set: cf.elem_set,
@@ -825,6 +1029,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 priv_mode: v.priv_mode,
                 fault: flt,
                 fault_elem: cf.fault_elem,
+                cluster_id: v.cluster_id,
+                iq_local_id: v.iq_local_id,
             };
             self.vec_cursor += 1;
             if self.vec_cursor >= self.vec_plan.count {
@@ -834,22 +1040,29 @@ impl<const NT: usize> StoreUnitCL<NT> {
 
         //    - Lanes 0..STORE_ADDR_PORTS: scalar STA (low-line continuation beats new scalar;
         //      high line issues first, low line issues second so prepend puts low line at link_head, §3.6).
-        let mut sc_reqs = [SCALAR_EXEC_STORE_ADDR_EMPTY; STORE_ADDR_PORTS];
-        let mut sc_len = 0usize;
         for sr in self.pending_sta_scalar.drain() {
-            if sr.valid && !sr.barrier && sc_len < STORE_ADDR_PORTS {
-                sc_reqs[sc_len] = sr;
-                sc_len += 1;
+            let sr_killed = match sq_opt {
+                Some(sq) => sr.tid == sq.tid && sr.vsq_pos >= sq.vsq_snap_pos,
+                None => false,
+            };
+            let is_placeholder = sr.barrier && !sr.is_release && !sr.is_atomic && !sr.is_sc && !sr.is_cbo;
+            if sr.valid && !is_placeholder && !sr_killed && self.scalar_sta_q_len < 8 {
+                self.scalar_sta_q[self.scalar_sta_q_len] = sr;
+                self.scalar_sta_q_len = self.scalar_sta_q_len.wrapping_add(1);
             }
         }
         let mut sc_used = 0usize;
         let mut lane = 0usize;
         while lane < STORE_ADDR_PORTS {
+            if hold_s0[lane] {
+                lane += 1;
+                continue;
+            }
             if self.scalar_low_hold[lane].valid {
                 self.sta_s0[lane] = self.scalar_low_hold[lane];
                 self.scalar_low_hold[lane] = STA_PASS_LATCH_EMPTY;
-            } else if sc_used < sc_len {
-                let sr = sc_reqs[sc_used];
+            } else if sc_used < self.scalar_sta_q_len {
+                let sr = self.scalar_sta_q[sc_used];
                 sc_used += 1;
                 let atomic_misaligned = (sr.is_sc || sr.is_atomic)
                     && sr.size > 0
@@ -857,6 +1070,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 let crosses = !atomic_misaligned
                     && !sr.is_sc
                     && !sr.is_atomic
+                    && !sr.is_cbo
                     && load_unit::pure::scalar_crosses_line(sr.vaddr, sr.size);
                 if atomic_misaligned {
                     self.sta_s0[lane] = StaPassLatch {
@@ -873,6 +1087,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_release_call: true,
                         is_last_cflow: true,
                         vaddr: sr.vaddr,
+                        line_paddr: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        nack: false,
+                        tlb_sent: false,
+                        tlb_hint: 0,
                         bank_map: [BANK_BYTE_EMPTY; VLENB],
                         bank_to_reg: [0; VLENB],
                         elem_set: [0; MAX_FLOW_NUM],
@@ -884,12 +1103,14 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         priv_mode: sr.priv_mode,
                         fault: FaultInfo {
                             fault_valid: true,
-                            fault_code: 6, // Store/AMO address misaligned
+                            fault_code: 7, // Store/AMO access fault (CA-3 / sail.json misaligned.exceptions.{amo,lrsc}=AccessFault)
                             fault_addr: sr.vaddr,
                             fault_addr2: 0,
                             fault_inst: 0,
                         },
                         fault_elem: 0,
+                        cluster_id: sr.cluster_id,
+                        iq_local_id: sr.iq_local_id,
                     };
                 } else if crosses {
                     let (bm_lo, lo_bytes) =
@@ -914,8 +1135,13 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_release_call: true,
                         is_last_cflow: false,
                         vaddr: hi_vaddr,
+                        line_paddr: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        nack: false,
+                        tlb_sent: false,
+                        tlb_hint: 0,
                         bank_map: bm_hi,
-                        bank_to_reg: [0; VLENB],
+                        bank_to_reg: pure::build_scalar_bank_to_reg(hi_vaddr, hi_bytes, lo_bytes),
                         elem_set: [0; MAX_FLOW_NUM],
                         size: hi_bytes as u8,
                         cbo_class: sr.cbo_class,
@@ -925,6 +1151,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         priv_mode: sr.priv_mode,
                         fault: FAULT_NONE,
                         fault_elem: 0,
+                        cluster_id: sr.cluster_id,
+                        iq_local_id: sr.iq_local_id,
                     };
                     self.scalar_low_hold[lane] = StaPassLatch {
                         valid: true,
@@ -940,8 +1168,13 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_release_call: false,
                         is_last_cflow: true,
                         vaddr: sr.vaddr,
+                        line_paddr: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        nack: false,
+                        tlb_sent: false,
+                        tlb_hint: 0,
                         bank_map: bm_lo,
-                        bank_to_reg: [0; VLENB],
+                        bank_to_reg: pure::build_scalar_bank_to_reg(sr.vaddr, lo_bytes, 0),
                         elem_set: [0; MAX_FLOW_NUM],
                         size: lo_bytes as u8,
                         cbo_class: sr.cbo_class,
@@ -951,9 +1184,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         priv_mode: sr.priv_mode,
                         fault: FAULT_NONE,
                         fault_elem: 0,
+                        cluster_id: sr.cluster_id,
+                        iq_local_id: sr.iq_local_id,
                     };
                 } else {
-                    let (bm, _) = load_unit::pure::build_scalar_line_bank_map(sr.vaddr, sr.size);
+                    let (bm, cnt_b) = load_unit::pure::build_scalar_line_bank_map(sr.vaddr, sr.size);
                     self.sta_s0[lane] = StaPassLatch {
                         valid: true,
                         tid: sr.tid,
@@ -968,8 +1203,13 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_release_call: true,
                         is_last_cflow: true,
                         vaddr: sr.vaddr,
+                        line_paddr: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                        nack: false,
+                        tlb_sent: false,
+                        tlb_hint: 0,
                         bank_map: bm,
-                        bank_to_reg: [0; VLENB],
+                        bank_to_reg: pure::build_scalar_bank_to_reg(sr.vaddr, cnt_b, 0),
                         elem_set: [0; MAX_FLOW_NUM],
                         size: sr.size,
                         cbo_class: sr.cbo_class,
@@ -979,10 +1219,25 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         priv_mode: sr.priv_mode,
                         fault: FAULT_NONE,
                         fault_elem: 0,
+                        cluster_id: sr.cluster_id,
+                        iq_local_id: sr.iq_local_id,
                     };
                 }
             }
             lane += 1;
+        }
+        if sc_used > 0 {
+            let rem = self.scalar_sta_q_len.saturating_sub(sc_used);
+            let mut qi = 0usize;
+            while qi < rem {
+                self.scalar_sta_q[qi] = self.scalar_sta_q[qi.wrapping_add(sc_used)];
+                qi = qi.wrapping_add(1);
+            }
+            while qi < self.scalar_sta_q_len {
+                self.scalar_sta_q[qi] = SCALAR_EXEC_STORE_ADDR_EMPTY;
+                qi = qi.wrapping_add(1);
+            }
+            self.scalar_sta_q_len = rem;
         }
 
         // 6. STD / VStd intake (with cross-line scalar STD accept cap, §3.3 #1).

@@ -359,20 +359,21 @@ impl<const RAW_SZ: usize, const NT: usize> LoadQueueRawCL<RAW_SZ, NT> {
 
     #[once]
     pub fn up_emit(&mut self) {
-        let mut any = self.staged_p3.settle_sta_pulse || self.staged_p3.settle_deferred_pulse;
+        let p3 = RawP3Output {
+            nuke: self.pipe_p2,
+            settle_sta_pulse: self.pipe_p2_sta_valid,
+            settle_deferred_pulse: self.pipe_p2_def_valid,
+        };
+        let mut any = p3.settle_sta_pulse || p3.settle_deferred_pulse;
         let mut t = 0;
         while t < NT {
-            if self.staged_p3.nuke[t].valid {
+            if p3.nuke[t].valid {
                 any = true;
             }
             t += 1;
         }
-        if any && self.out_p3.try_call(self.staged_p3).is_some() {
-            self.staged_p3_next.set(RawP3Output {
-                nuke: [RAW_NUKE_OUT_EMPTY; NT],
-                settle_sta_pulse: false,
-                settle_deferred_pulse: false,
-            });
+        if any {
+            let _ = self.out_p3.try_call(p3);
         }
     }
 

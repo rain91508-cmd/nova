@@ -131,6 +131,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
     let mut fwd_r: Caller<(usize, PsqForwardResp), ()> = Caller::unbound();
     let mut dc_r: Caller<LoadPaResp, ()> = Caller::unbound();
     let mut s3_r: Caller<usize, LoadLaneS3Out> = Caller::unbound();
+    let mut ns_head: Caller<(usize, u32), ()> = Caller::unbound();
 
     bind(&mut ex, &lu, LoadUnitCL::<1>::execute_load_ref());
     bind(&mut tlb, &lu, LoadUnitCL::<1>::deliver_tlb_result_ref());
@@ -139,6 +140,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
     bind(&mut fwd_r, &lu, LoadUnitCL::<1>::deliver_fwd_resp_ref());
     bind(&mut dc_r, &lu, LoadUnitCL::<1>::deliver_dcache_resp_ref());
     bind(&mut s3_r, &lu, LoadUnitCL::<1>::read_s3_out_ref());
+    bind(&mut ns_head, &lu, LoadUnitCL::<1>::notify_non_spec_head_ref());
 
     let id_ex = sim.declare_external(&ex);
     let id_tlb = sim.declare_external(&tlb);
@@ -147,6 +149,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
     let id_fwd = sim.declare_external(&fwd_r);
     let id_dc = sim.declare_external(&dc_r);
     let id_s3 = sim.declare_external(&s3_r);
+    let id_ns = sim.declare_external(&ns_head);
     sim.elaborate().expect("elaborate LoadUnitCL");
 
     // Cycle 0: Issue 3 scalar loads into s0.
@@ -182,13 +185,17 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
     })]);
     // Tick 1 COMMIT: Cycle 0 inputs enter s0_l.
     sim.tick();
-    // Tick 2 COMMIT: parent ack queues the lane requests and
-    // s0_l -> s1_l; deliver TLB results for Tick 3 s1_l -> s2_l.
-    sim.tick_parts(&mut [(id_ack, &mut || {
-        ack.call(0);
-        ack.call(1);
-        ack.call(2);
-    }), (id_tlb, &mut || {
+    // Tick 2: parent ack queues the lane requests (direct DTLB) and the
+    // ROB-head release for the device load (rob=3) is delivered;
+    // TLB results are delivered for the s1_l -> s2_l advance.
+    sim.tick_parts(&mut [
+        (id_ack, &mut || {
+            ack.call(0);
+            ack.call(1);
+            ack.call(2);
+        }),
+        (id_ns, &mut || ns_head.call((0, 3))),
+        (id_tlb, &mut || {
         tlb.call(DtlbTranslateResult {
             tag: 1,
             paddr: 0x8000_1000,
@@ -219,11 +226,12 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             tlb_hint: 3,
             is_sq: false,
         });
-    })]);
+        }),
+    ]);
     sim.tick(); // Tick 3 COMMIT: ack + TLB latch, s0_l -> s1_l
     sim.tick(); // Tick 4 COMMIT: s1_l -> s2_l
 
-    // Tick 4 COMMIT: s2_l -> s3_l; Tick 4 ONCE: deliver s3 responses for Tick 5 s3 evaluation!
+    // Tick 5 COMMIT: s2_l -> s3_l; Tick 5 ONCE: deliver s3 responses for Tick 6 s3 evaluation!
     let mut b0 = CFLOW_BEAT_EMPTY;
     b0.data[0] = 0x78;
     b0.data[1] = 0x56;
@@ -281,7 +289,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             ))
         }),
     ]);
-    // Tick 5 COMMIT: s3_l evaluates into s3_out; Tick 5 ONCE: read s3_out!
+    // Tick 6 COMMIT: s3_l evaluates into s3_out; Tick 6 ONCE: read s3_out!
     let mut o0 = LoadLaneS3Out::default();
     let mut o1 = LoadLaneS3Out::default();
     let mut o2 = LoadLaneS3Out::default();
@@ -325,6 +333,8 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
     let mut sc_eval: Caller<ScPollReq, ScPollResp> = Caller::unbound();
     let mut amo: Caller<AmoOldValueReq, ()> = Caller::unbound();
     let mut s1_r: Caller<usize, StaPassLatch> = Caller::unbound();
+    let mut tlb_sent: Caller<(usize, u32), ()> = Caller::unbound();
+    let mut tlb_res: Caller<DtlbTranslateResult, ()> = Caller::unbound();
 
     bind(&mut sta_sc, &su, StoreUnitCL::<1>::execute_store_addr_ref());
     bind(&mut sta_vec, &su, StoreUnitCL::<1>::execute_vec_store_ref());
@@ -333,6 +343,8 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
     bind(&mut sc_eval, &su, StoreUnitCL::<1>::eval_sc_verdict_ref());
     bind(&mut amo, &su, StoreUnitCL::<1>::amo_old_value_ref());
     bind(&mut s1_r, &su, StoreUnitCL::<1>::read_sta_s1_ref());
+    bind(&mut tlb_sent, &su, StoreUnitCL::<1>::mark_s0_tlb_sent_ref());
+    bind(&mut tlb_res, &su, StoreUnitCL::<1>::deliver_tlb_result_ref());
 
     let id_sc = sim.declare_external(&sta_sc);
     let id_vc = sim.declare_external(&sta_vec);
@@ -341,6 +353,8 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
     let id_ev = sim.declare_external(&sc_eval);
     let id_amo = sim.declare_external(&amo);
     let id_s1 = sim.declare_external(&s1_r);
+    let id_ts = sim.declare_external(&tlb_sent);
+    let id_tr = sim.declare_external(&tlb_res);
     sim.elaborate().expect("elaborate StoreUnitCL");
 
     // Cycle 0:
@@ -379,17 +393,18 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
             })
         }),
         (id_rsv, &mut || {
+            // Younger LR (rob=8) wins over late older LR (rob=5) per RISC-V Zalrsc (sc_pairs_latest_lrr).
             set_rsv.call(SetReservationReq {
                 tid: 0,
                 paddr: 0x8000_2000,
                 size: 8,
-                rob_idx: 5,
+                rob_idx: 8,
             });
             set_rsv.call(SetReservationReq {
                 tid: 0,
                 paddr: 0x8000_3000,
                 size: 8,
-                rob_idx: 8,
+                rob_idx: 5,
             });
         }),
         (id_amo, &mut || {
@@ -397,6 +412,8 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
                 tid: 0,
                 sq_phys_idx: 4,
                 vsq_pos: 4,
+                ps_idx: 0,
+                line_off: 0,
                 old_data: 100,
                 rs2_data: 23,
                 amo_op: AMO_OP_ADD,
@@ -406,8 +423,22 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
     ]);
 
     // Cycle 1: Cycle 0 commits -> high line @ 0x1040 enters sta_s0[0]; zero_part_fired=true; amo_res=123;
-    // reservation set at 0x8000_2000 (rob=5). Evaluate cacheable SC at 0x8000_2004 (same 8B set, rob=9 > 5) -> SUCCEEDS!
-    sim.tick();
+    // younger LR at 0x8000_2000 (rob=8) wins over late older LR at 0x8000_3000 (rob=5). Deliver DTLB translate for high line (hint=1 -> PA 0x8000_1040).
+    sim.tick_parts(&mut [
+        (id_ts, &mut || tlb_sent.call((0, 1))),
+        (id_tr, &mut || {
+            tlb_res.call(DtlbTranslateResult {
+                tag: 1,
+                is_sq: true,
+                tlb_hint: 1,
+                paddr: 0x8000_1040,
+                memory_type: MEM_TYPE_CACHEABLE,
+                l1_hit: false,
+                l1_data: 0,
+                fault: FAULT_NONE,
+            })
+        }),
+    ]);
     assert!(su.borrow().zero_part_fired);
     assert!(su.borrow().amo_res_valid && su.borrow().amo_res_value == 123);
 
@@ -416,8 +447,7 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
         valid: false,
         ..su.borrow().read_sta_s1(0)
     };
-    // Tick 2 COMMIT: high line -> sta_s1[0], low line -> sta_s0[0].
-    // Tick 2 ONCE: verify cacheable SC succeeds, read HIGH line from sta_s1[0], and send E1 snoop_inv!
+    // Cycle 2: high line is in sta_s1[0], low line @ 0x103E is in sta_s0[0]; deliver DTLB translate for low line (hint=2 -> PA 0x8000_103E).
     sim.tick_parts(&mut [
         (id_ev, &mut || {
             sc_ok = sc_eval.call(ScPollReq {
@@ -429,11 +459,30 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
         }),
         (id_s1, &mut || hi_s1 = s1_r.call(0)),
         (id_sn, &mut || snoop.call(0x8000_2000)),
+        (id_ts, &mut || tlb_sent.call((0, 2))),
+        (id_tr, &mut || {
+            tlb_res.call(DtlbTranslateResult {
+                tag: 1,
+                is_sq: true,
+                tlb_hint: 2,
+                paddr: 0x8000_103E,
+                memory_type: MEM_TYPE_CACHEABLE,
+                l1_hit: false,
+                l1_data: 0,
+                fault: FAULT_NONE,
+            })
+        }),
     ]);
     assert!(sc_ok.is_cacheable && sc_ok.sc_outcome == SC_STATE_SUCCEEDED && sc_ok.rd_val == 0);
-    assert!(hi_s1.valid && hi_s1.vaddr == 0x1040 && hi_s1.is_release_call && !hi_s1.is_last_cflow);
+    assert!(
+        hi_s1.valid
+            && hi_s1.vaddr == 0x1040
+            && hi_s1.line_paddr == 0x8000_1040
+            && hi_s1.is_release_call
+            && !hi_s1.is_last_cflow
+    );
 
-    // Cycle 3: sta_s1[0] has LOW line @ 0x103E (is_last_cflow=true), and reservation is cleared -> SC fails!
+    // Cycle 3: sta_s1[0] has LOW line @ 0x103E (translated PA 0x8000_103E, is_last_cflow=true), and reservation is cleared -> SC fails!
     let mut lo_s1 = hi_s1;
     let mut sc_fail = ScPollResp::default();
     sim.tick_parts(&mut [
@@ -447,6 +496,12 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
             })
         }),
     ]);
-    assert!(lo_s1.valid && lo_s1.vaddr == 0x103E && !lo_s1.is_release_call && lo_s1.is_last_cflow);
+    assert!(
+        lo_s1.valid
+            && lo_s1.vaddr == 0x103E
+            && lo_s1.line_paddr == 0x8000_103E
+            && !lo_s1.is_release_call
+            && lo_s1.is_last_cflow
+    );
     assert!(sc_fail.sc_outcome == SC_STATE_FAILED && sc_fail.rd_val == 1);
 }

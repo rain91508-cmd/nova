@@ -2438,6 +2438,12 @@ impl<
                     }
                 } else {
                     let la = pure::line_addr_of(req.phys_addr);
+                    if let Some(st) = work_store {
+                        if pure::line_addr_of(st.phys_addr) == la {
+                            li += 1;
+                            continue;
+                        }
+                    }
                     let index = pure::extract_index(la, NUM_SETS);
                     let tg = pure::extract_tag(la, idx_bits);
                     let mut hit_way: Option<usize> = None;

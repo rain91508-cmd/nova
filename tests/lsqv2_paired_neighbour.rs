@@ -108,7 +108,7 @@ sink!(EvictSink, EvictNotify);
 
 #[cl_component]
 struct ScalarSink {
-    #[state(default = [ParentScalarRespOut { valid: false, tid: 0, rob_idx: 0, dest_phys_reg: 0, data: 0, fault: FAULT_NONE, cluster_id: 0, iq_local_id: 0 }; 32])]
+    #[state(default = [ParentScalarRespOut { valid: false, tid: 0, rob_idx: 0, dest_phys_reg: 0, data: 0, fault: FAULT_NONE, cluster_id: 0, iq_local_id: 0, is_store: false, is_sc: false }; 32])]
     pub log: [ParentScalarRespOut; 32],
     #[state(default = 0)]
     pub len: usize,

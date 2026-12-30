@@ -84,6 +84,8 @@ pub struct LrqResolvedAddr {
     pub line_paddr: u64,
     pub paddr_valid: bool,
     pub bank_map: [BankByteEntry; VLENB],
+    pub vec_reg_byte_mask: u16,
+    pub vec_reg_to_bank: [u8; VLENB],
 }
 
 pub const LRQ_RESOLVED_ADDR_EMPTY: LrqResolvedAddr = LrqResolvedAddr {
@@ -91,6 +93,8 @@ pub const LRQ_RESOLVED_ADDR_EMPTY: LrqResolvedAddr = LrqResolvedAddr {
     line_paddr: 0,
     paddr_valid: false,
     bank_map: [BANK_BYTE_EMPTY; VLENB],
+    vec_reg_byte_mask: 0,
+    vec_reg_to_bank: [0; VLENB],
 };
 
 impl Default for LrqResolvedAddr {
@@ -158,6 +162,8 @@ pub struct LrqGenItem {
     pub cause: u8,
     pub block_ref: u32,
     pub resolved_addr: LrqResolvedAddr,
+    pub memory_type: u8,
+    pub already_replay: bool,
     pub mb_index: u16,
     pub mb_valid: bool,
     pub cluster_id: usize,
@@ -171,6 +177,8 @@ pub const LRQ_GEN_ITEM_EMPTY: LrqGenItem = LrqGenItem {
     cause: C_FF,
     block_ref: 0,
     resolved_addr: LRQ_RESOLVED_ADDR_EMPTY,
+    memory_type: MEM_TYPE_CACHEABLE,
+    already_replay: false,
     mb_index: 0,
     mb_valid: false,
     cluster_id: 0,
@@ -1200,9 +1208,9 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                         !self.entries[slot].allocated,
                         "LRQ: FreeList returned already-allocated slot"
                     );
-                    self.entries[slot] = LrqEntry {
+                    let mut ent = LrqEntry {
                         allocated: true,
-                        scheduled: true,
+                        scheduled: !it.already_replay,
                         pass_in_flight: false,
                         committed: false,
                         commit_priv: 0,
@@ -1211,18 +1219,26 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                         cluster_id: it.cluster_id,
                         iq_local_id: it.iq_local_id,
                         resolved_addr: it.resolved_addr,
-                        memory_type: MEM_TYPE_CACHEABLE,
+                        memory_type: it.memory_type,
                         mb_index: it.mb_index,
                         mb_valid: it.mb_valid,
                         cause: it.cause,
                         blocking: false,
                         block_ref: it.block_ref,
-                        tlb_hint_id: LRQ_HINT_NONE,
+                        tlb_hint_id: if it.already_replay && it.cause == C_TM {
+                            slot as u32
+                        } else {
+                            LRQ_HINT_NONE
+                        },
                         walk_fault: FAULT_NONE,
                         echo_pending: false,
                         tlb_echo_pending: false,
-                        newly_ready_this_pass: false,
+                        newly_ready_this_pass: it.already_replay,
                     };
+                    if it.already_replay && it.cause != C_TM {
+                        ent.blocking = self.eval_cause_blocking(ent, st, slot);
+                    }
+                    self.entries[slot] = ent;
                 }
                 g_i += 1;
             }

@@ -42,7 +42,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
   - `LsqV2CoreBridgeCL` latches incoming `execute_vec_load` requests and holds `v2_exec_vec_load` until all older SQ stores (`sq_alloc < sq_snap`) have globally drained (`drain_completed == true`), and holds scalar loads behind older undrained vector stores.
 - **Rationale:** Guarantees exact cross-domain (scalar↔vector) and intra-vector store-to-load ordering during incremental cutover before full `PSQ::forward_query` + `RAW` violation replay are wired end-to-end across scalar and vector paths.
 - **Impact:** Architecturally exact; conservative latency on store-followed-by-load sequences.
-- **Disposition:** Interim Phase 3 cutover simplification; to be retired when scalar + vector paths are unified on live `PSQ::forward_query` + `RAW`.
+- **Disposition:** **RETIRED (2026-12-30, Phase 4 `LSQ-5` / `LSQ-6` on `feat/lsqv2-scalar-cutover`).** Scalar and vector loads/stores now execute unified through `LsqV2Subsystem` with live `PSQ::forward_query` STLF, `LoadQueueRawCL` violation replay, and `LoadQueueReplayCL` replay across scalar↔scalar, scalar↔vector, and vector↔vector streams; the conservative drain gate in `LsqV2CoreBridgeCL` has been removed (only architectural `FENCE`/barrier and `LR`/`AMO` ordering remains).
 
 ## DEV-04 — `LsqV2ParentCL` Cancel-Hole `deliver_lq_free_edge` for Non-LRQ Loads
 
@@ -62,7 +62,7 @@ This record documents every intentional deviation between the operative LSQv2 bl
   - `LsqV2CoreBridgeCL::insert_load` gates `rdy` on `!self.v2_recovering[0] && self.v2_mb_free > self.pending_ins_load.len() && self.lq_count[0] + self.pending_ins_load.len() < self.lq_pt`.
 - **Rationale:** `DispatchCL` uses a single `lsq_insert_load` caller whose `rdy` predicate cannot inspect whether the incoming request is vector or scalar. Without gating `rdy`, speculative bursts before `vsetvl` commit overflow the 8-entry `MergeBuffer`.
 - **Impact:** May briefly backpressure scalar loads when all 8 `MergeBuffer` slots are full.
-- **Disposition:** Interim seam constraint until `DispatchCL` checks a dedicated vector-load readiness/credit query.
+- **Disposition:** **RETIRED (2026-12-30, Phase 4 `LSQ-5` on `feat/lsqv2-scalar-cutover`).** `LsqV2CoreBridgeCL::insert_load` no longer gates scalar load admission on `MergeBuffer` free count.
 
 ## DEV-06 — `PhysicalStoreQueueCL` FIFO `link_head` / `link_tail` Cflow Chain
 

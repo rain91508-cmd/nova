@@ -567,14 +567,24 @@ pub mod pure {
     }
 
     /// Compute freshest buffered `(line_data, byte_mask)` for `line_addr`
-    /// combining committed `state_sbuf` + same-cycle absorb/intake store.
+    /// combining 2-cycle `recent_drain` + committed `state_sbuf` + same-cycle absorb/intake store.
     pub fn sbuf_fresh(
         line_addr: u64,
+        recent_drain: &[SbufEntry; 2],
         sbuf: &[SbufEntry],
         intake_store: Option<StoreToDCacheReq>,
     ) -> (CacheLineBytes, u64) {
         let mut data = CACHE_LINE_ZERO;
         let mut mask = 0u64;
+        let mut ri = 2usize;
+        while ri > 0 {
+            ri = ri.wrapping_sub(1);
+            let rd = recent_drain[ri];
+            if rd.valid && rd.line_addr == line_addr {
+                data = overlay_lines(&data, &rd.line_data, rd.line_mask);
+                mask |= rd.line_mask;
+            }
+        }
         let mut i = 0;
         while i < sbuf.len() {
             let e = sbuf[i];
@@ -898,7 +908,7 @@ impl<
                 break;
             }
         }
-        let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, self.state_held_store);
+        let (fd, fm) = pure::sbuf_fresh(la, &self.state_recent_drain, &self.state_sbuf, self.state_held_store);
         match arr_line {
             None => {
                 if fm != 0 {
@@ -1051,7 +1061,10 @@ impl<
                 w += 1;
             }
         }
-        let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store);
+        // Paired lookup keeps HEAD classification/timing: recent-drain
+        // bytes reach a paired demand via the PL2 relay overlay, not
+        // via sbuf_cover here, so this call takes an empty set.
+        let (fd, fm) = pure::sbuf_fresh(la, &[SBUF_ENTRY_EMPTY; 2], &self.state_sbuf, intake_store);
         res.fresh_data = fd;
         res.fresh_mask = fm;
         let span = if use_bank_map {
@@ -1101,10 +1114,11 @@ impl<
     #[callee]
     pub fn undrained_probe(&self, line_addr: u64) -> UndrainedProbeResp {
         let la = pure::line_addr_of(line_addr);
-        let (mut data, mut cover) = pure::sbuf_fresh(la, &self.state_sbuf, self.state_held_store);
+        let (mut data, mut cover) =
+            pure::sbuf_fresh(la, &[SBUF_ENTRY_EMPTY; 2], &self.state_sbuf, self.state_held_store);
         if self.pending_store_req.valid() {
             let intake = self.pending_store_req.peek();
-            let (d2, m2) = pure::sbuf_fresh(la, &[], Some(intake));
+            let (d2, m2) = pure::sbuf_fresh(la, &[SBUF_ENTRY_EMPTY; 2], &[], Some(intake));
             data = pure::overlay_lines(&data, &d2, m2);
             cover |= m2;
         }
@@ -1735,7 +1749,7 @@ impl<
                                 }
                             }
                             let (fd, fm) =
-                                pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
+                                pure::sbuf_fresh(la, &self.state_recent_drain, &self.state_sbuf, intake_store_snap);
                             let off = pure::byte_offset(req.paddr);
                             let span = if req.use_bank_map {
                                 pure::bank_map_mask(&req.bank_map)
@@ -2197,7 +2211,7 @@ impl<
                     // legacy data word carries the freshest bytes
                     // (§3.9 overlay over the resident/staged line).
                     if a_hit {
-                        let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
+                        let (fd, fm) = pure::sbuf_fresh(la, &self.state_recent_drain, &self.state_sbuf, intake_store_snap);
                         let fresh = pure::overlay_lines(&base_line, &fd, fm);
                         hit = true;
                         word = pure::extract_word(&fresh, pa.paddr);
@@ -2271,6 +2285,7 @@ impl<
             if let Some(at) = paired_at {
                 let (fd, fm) = pure::sbuf_fresh(
                     pure::line_addr_of(lr.phys_addr),
+                    &self.state_recent_drain,
                     &self.state_sbuf,
                     intake_store_snap,
                 );
@@ -2312,6 +2327,7 @@ impl<
                 let overlay = lr.fault == 0 && bypass_at.is_none();
                 let (fd, fm) = pure::sbuf_fresh(
                     pure::line_addr_of(lr.phys_addr),
+                    &self.state_recent_drain,
                     &self.state_sbuf,
                     intake_store_snap,
                 );
@@ -2477,7 +2493,10 @@ impl<
                         base = pure::overlay_lines(&base, &rd.line_data, rd.line_mask);
                     }
                 }
-                let (fd, fm) = pure::sbuf_fresh(rf_la, &self.state_sbuf, intake_store_snap);
+                // Recent-drain bytes already overlay `base` above under the
+                // dropped-line guard; passing them again here would resurrect
+                // a same-cycle INVAL drop, so this call takes an empty set.
+                let (fd, fm) = pure::sbuf_fresh(rf_la, &[SBUF_ENTRY_EMPTY; 2], &self.state_sbuf, intake_store_snap);
                 Some(RefillCommitOp {
                     line_addr: rf_la,
                     victim_way: refill_victim_way,
