@@ -10,17 +10,23 @@
 //! `ChiSnoopWire` -- RXSNP decode into the PL2 external-snoop
 //! seam, TXRSP/TXDAT encode of the completion, and link-credit
 //! gating in both directions (spec 5.1-5.3), driven from
-//! `SnoopPortCL` in the composed CPU.
+//! `SnoopPortCL` in the composed CPU. The TXREQ slice extends
+//! the same adapter with outbound transaction issue (TXREQ
+//! queue, TxnID allocation, RetryAck/PCrd handling) and
+//! RXRSP/RXDAT transaction intake (Comp/DBID/receipt/separate
+//! response and CompData beats) under the same credit and
+//! link-state rules (spec 5.1-5.2).
 //! Residue (named): wiring the endpoint map into the
 //! `PL2CacheCL` NC scheduler (its `pure::endpoint_key` seam
-//! keeps the fallback behaviour this map reproduces); TXREQ
-//! issue and RXRSP/RXDAT transaction intake (only their
-//! LCrdReturn forms are consumed here, to replenish TX
-//! credits); DVM flit routing to the `ExtDvmReq` seam; link
-//! deactivation handshake beyond refusing while busy.
+//! keeps the fallback behaviour this map reproduces); NC
+//! ReadNoSnp/WriteNoSnp wire issue (the exact-size NC route
+//! stays on the legacy memory port); DVM flit routing to the
+//! `ExtDvmReq` seam (no DVM payload packing or SnpDVMOpResp
+//! form in this profile, refused counted); link deactivation
+//! handshake beyond refusing while busy.
 
-use crate::cl::pl2_chi::{ChiReqOp, CohState, SnoopReq, TxChannel, PRODUCTION_PROFILE};
-pub use crate::cl::pl2_chi::SnoopOp;
+use crate::cl::pl2_chi::{CohState, SnoopReq, TxChannel, PRODUCTION_PROFILE};
+pub use crate::cl::pl2_chi::{ChiReqOp, SnoopOp};
 use ratchet::ClTrace;
 
 /// Purity seam (Ratchet section 2): helpers a CL body may call
@@ -29,8 +35,8 @@ use ratchet::ClTrace;
 #[ratchet::cl_pure]
 pub mod pure {
     pub use super::{
-        ChiDatOp, ChiRspOp, ChiSnoopWire, DatFlit, Packer, RespErr, RspFlit, SnoopOp, SnpFlit,
-        Unpacker,
+        ChiDatOp, ChiReqOp, ChiRspOp, ChiSnoopWire, DatFlit, Packer, ReqFlit, RespErr, RspFlit,
+        SnoopOp, SnpFlit, Unpacker, WireTxnDone, WireTxnReq,
     };
     use super::{CohState, WireError};
 
@@ -50,6 +56,14 @@ pub mod pure {
             WireError::UnexpectedRxDat => 11,
             WireError::UnknownSnoopResp => 12,
             WireError::TxQueueFull => 13,
+            WireError::UnknownTxn => 14,
+            WireError::DuplicateTxn => 15,
+            WireError::NoTxnSlot => 16,
+            WireError::UnsupportedOp => 17,
+            WireError::DuplicateBeat => 18,
+            WireError::DuplicateResp => 19,
+            WireError::ProtocolError => 20,
+            WireError::WrongSource => 21,
         }
     }
 
@@ -82,8 +96,25 @@ pub mod pure {
             _ => None,
         }
     }
+
+    /// Inverse of `encode_resp`: state plus PassDirty. Plain
+    /// 0b010 reads UniqueClean (a retained UniqueDirty shares
+    /// the code without PassDirty); 0b110 is UniqueDirty with
+    /// dirty responsibility passing.
+    pub fn decode_resp(code: u8) -> Option<(CohState, bool)> {
+        let pass_dirty = code & 0b100 != 0;
+        let state = match (code & 0b011, pass_dirty) {
+            (0b000, _) => CohState::Invalid,
+            (0b001, _) => CohState::SharedClean,
+            (0b010, true) => CohState::UniqueDirty,
+            (0b010, false) => CohState::UniqueClean,
+            (0b011, _) => CohState::SharedDirty,
+            _ => return None,
+        };
+        Some((state, pass_dirty))
+    }
 }
-pub use pure::{beat_data_id, encode_resp};
+pub use pure::{beat_data_id, decode_resp, encode_resp};
 
 /// Refusals from the encoding and endpoint-map layer. A refused
 /// flit or NC target is a protocol/fault outcome, never a
@@ -138,57 +169,56 @@ pub const REQ_OP_LCRD_RETURN: u8 = 0x00;
 pub const SNP_OP_LCRD_RETURN: u8 = 0x00;
 pub const SNP_OP_DVM: u8 = 0x0D;
 
+#[ratchet::cl_pure]
 impl ChiReqOp {
     /// CHI-E.b REQ opcode (7 bits).
     pub fn opcode(self) -> u8 {
-        use ChiReqOp::*;
         match self {
-            ReadClean => 0x02,
-            ReadNoSnp => 0x04,
-            PCrdReturn => 0x05,
-            ReadUnique => 0x07,
-            CleanShared => 0x08,
-            CleanInvalid => 0x09,
-            MakeInvalid => 0x0A,
-            CleanUnique => 0x0B,
-            MakeUnique => 0x0C,
-            Evict => 0x0D,
-            WriteCleanFull => 0x17,
-            WriteBackFull => 0x1B,
-            WriteNoSnpPtl => 0x1C,
-            WriteNoSnpFull => 0x1D,
+            ChiReqOp::ReadClean => 0x02,
+            ChiReqOp::ReadNoSnp => 0x04,
+            ChiReqOp::PCrdReturn => 0x05,
+            ChiReqOp::ReadUnique => 0x07,
+            ChiReqOp::CleanShared => 0x08,
+            ChiReqOp::CleanInvalid => 0x09,
+            ChiReqOp::MakeInvalid => 0x0A,
+            ChiReqOp::CleanUnique => 0x0B,
+            ChiReqOp::MakeUnique => 0x0C,
+            ChiReqOp::Evict => 0x0D,
+            ChiReqOp::WriteCleanFull => 0x17,
+            ChiReqOp::WriteBackFull => 0x1B,
+            ChiReqOp::WriteNoSnpPtl => 0x1C,
+            ChiReqOp::WriteNoSnpFull => 0x1D,
         }
     }
     pub fn from_opcode(code: u8) -> Option<Self> {
-        use ChiReqOp::*;
         Some(match code {
-            0x02 => ReadClean,
-            0x04 => ReadNoSnp,
-            0x05 => PCrdReturn,
-            0x07 => ReadUnique,
-            0x08 => CleanShared,
-            0x09 => CleanInvalid,
-            0x0A => MakeInvalid,
-            0x0B => CleanUnique,
-            0x0C => MakeUnique,
-            0x0D => Evict,
-            0x17 => WriteCleanFull,
-            0x1B => WriteBackFull,
-            0x1C => WriteNoSnpPtl,
-            0x1D => WriteNoSnpFull,
+            0x02 => ChiReqOp::ReadClean,
+            0x04 => ChiReqOp::ReadNoSnp,
+            0x05 => ChiReqOp::PCrdReturn,
+            0x07 => ChiReqOp::ReadUnique,
+            0x08 => ChiReqOp::CleanShared,
+            0x09 => ChiReqOp::CleanInvalid,
+            0x0A => ChiReqOp::MakeInvalid,
+            0x0B => ChiReqOp::CleanUnique,
+            0x0C => ChiReqOp::MakeUnique,
+            0x0D => ChiReqOp::Evict,
+            0x17 => ChiReqOp::WriteCleanFull,
+            0x1B => ChiReqOp::WriteBackFull,
+            0x1C => ChiReqOp::WriteNoSnpPtl,
+            0x1D => ChiReqOp::WriteNoSnpFull,
             _ => return None,
         })
     }
     /// Requests with a write-data phase gated on a DBID response
     /// (5.2): copyback/eviction-clean and uncached writes.
     pub fn expects_dbid(self) -> bool {
-        matches!(
-            self,
+        match self {
             ChiReqOp::WriteCleanFull
-                | ChiReqOp::WriteBackFull
-                | ChiReqOp::WriteNoSnpPtl
-                | ChiReqOp::WriteNoSnpFull
-        )
+            | ChiReqOp::WriteBackFull
+            | ChiReqOp::WriteNoSnpPtl
+            | ChiReqOp::WriteNoSnpFull => true,
+            _ => false,
+        }
     }
 }
 
@@ -307,30 +337,27 @@ impl ChiRspOp {
             _ => return None,
         })
     }
-}
-
-impl ChiRspOp {
     /// Responses that carry a DBID the requester must retain for
     /// the data phase (5.2), including the ordered form an
     /// ordered write stream waits for (6.2).
     pub fn carries_dbid(self) -> bool {
-        matches!(
-            self,
-            ChiRspOp::CompDBIDResp | ChiRspOp::DBIDResp | ChiRspOp::DBIDRespOrd
-        )
+        match self {
+            ChiRspOp::CompDBIDResp | ChiRspOp::DBIDResp | ChiRspOp::DBIDRespOrd => true,
+            _ => false,
+        }
     }
     /// Ordering indications for an ordered stream (6.2): a read
     /// receipt (or ChiRspOp::RespSepData) and a DBID response. Neither
     /// completes the operation by itself.
     pub fn is_ordering_indication(self) -> bool {
-        matches!(
-            self,
+        match self {
             ChiRspOp::ReadReceipt
-                | ChiRspOp::RespSepData
-                | ChiRspOp::CompDBIDResp
-                | ChiRspOp::DBIDResp
-                | ChiRspOp::DBIDRespOrd
-        )
+            | ChiRspOp::RespSepData
+            | ChiRspOp::CompDBIDResp
+            | ChiRspOp::DBIDResp
+            | ChiRspOp::DBIDRespOrd => true,
+            _ => false,
+        }
     }
 }
 
@@ -415,21 +442,6 @@ impl RespErr {
     }
 }
 
-pub fn decode_resp(code: u8) -> Option<(CohState, bool)> {
-    let pass_dirty = code & 0b100 != 0;
-    let state = match (code & 0b011, pass_dirty) {
-        (0b000, _) => CohState::Invalid,
-        (0b001, _) => CohState::SharedClean,
-        // 110 is UD with dirty responsibility passing; plain 010
-        // reads as UC (a retained UD shares the code).
-        (0b010, true) => CohState::UniqueDirty,
-        (0b010, false) => CohState::UniqueClean,
-        (0b011, _) => CohState::SharedDirty,
-        _ => return None,
-    };
-    Some((state, pass_dirty))
-}
-
 /// Size field (3 bits): log2 of the transfer byte count, 1..64.
 pub fn encode_size(bytes: usize) -> Option<u8> {
     if bytes == 0 || bytes > 64 || !bytes.is_power_of_two() {
@@ -498,21 +510,6 @@ impl<const N: usize> Packer<N> {
     }
 }
 
-impl<const N: usize> Packer<N> {
-    fn put(&mut self, value: u64, bits: u32) -> Result<(), FlitError> {
-        match self.put_step(value, bits) {
-            Ok(p) => {
-                *self = p;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
-    }
-    fn put_bool(&mut self, value: bool) -> Result<(), FlitError> {
-        self.put(value as u64, 1)
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Unpacker<const N: usize> {
     words: [u64; N],
@@ -562,37 +559,13 @@ impl<const N: usize> Unpacker<N> {
     }
 }
 
-impl<const N: usize> Unpacker<N> {
-    fn get(&mut self, bits: u32) -> u64 {
-        let (u, v) = self.get_step(bits);
-        *self = u;
-        v
-    }
-    fn get_bool(&mut self) -> bool {
-        self.get(1) != 0
-    }
-    fn finish(&self) -> Result<(), FlitError> {
-        // Every bit past the last field is reserved and zero.
-        let mut pos = self.pos;
-        while pos < (N as u32).wrapping_mul(64) {
-            let word = pos.wrapping_div(64) as usize;
-            let shift = pos.wrapping_rem(64);
-            if self.words[word].wrapping_shr(shift) != 0 {
-                return Err(FlitError::BadFlit);
-            }
-            pos = (word as u32).wrapping_add(1).wrapping_mul(64);
-        }
-        Ok(())
-    }
-}
-
 /// REQ flit (TXREQ): acquisition, permission, copyback,
 /// eviction, maintenance, uncached transfer, protocol-credit
 /// return and link-credit return (5.1). `return_node` /
 /// `return_txn` name the ChiRspOp::CompAck target where the flow requires
 /// one; `pcrd_type` is the granted protocol-credit type on a
 /// retry (AllowRetry = 0) or a PCrdReturn (5.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ReqFlit {
     pub qos: u8,
     pub tgt_node: u16,
@@ -611,6 +584,7 @@ pub struct ReqFlit {
     pub excl: bool,
 }
 
+#[ratchet::cl_pure]
 impl ReqFlit {
     pub fn lcrd_return(src_node: u16, tgt_node: u16) -> Self {
         ReqFlit {
@@ -633,75 +607,77 @@ impl ReqFlit {
     }
     /// Interpret the raw opcode; `None` cannot occur on a flit
     /// that passed encode/decode validation.
-    pub fn op(&self) -> Option<ChiReqOp> {
-        ChiReqOp::from_opcode(self.opcode)
+    pub fn op(self) -> Option<ChiReqOp> {
+        pure::ChiReqOp::from_opcode(self.opcode)
     }
-    pub fn is_lcrd_return(&self) -> bool {
+    pub fn is_lcrd_return(self) -> bool {
         self.opcode == REQ_OP_LCRD_RETURN
     }
-    pub fn encode(&self) -> Result<[u64; 2], FlitError> {
-        if decode_size(self.size).is_none()
+    pub fn encode(self) -> Result<[u64; 2], FlitError> {
+        if self.size > 6
             || self.order > 0b11
-            || (self.opcode != REQ_OP_LCRD_RETURN && ChiReqOp::from_opcode(self.opcode).is_none())
+            || (self.opcode != REQ_OP_LCRD_RETURN
+                && pure::ChiReqOp::from_opcode(self.opcode).is_none())
         {
             return Err(FlitError::BadFlit);
         }
-        let mut p = Packer::<2>::new();
-        p.put(self.qos as u64, 4)?;
-        p.put(self.tgt_node as u64, NODE_ID_BITS)?;
-        p.put(self.src_node as u64, NODE_ID_BITS)?;
-        p.put(self.txn_id as u64, TXN_ID_BITS)?;
-        p.put(self.return_node as u64, NODE_ID_BITS)?;
-        p.put(self.return_txn as u64, TXN_ID_BITS)?;
-        p.put(self.opcode as u64, 7)?;
-        p.put(self.addr, PA_BITS)?;
-        p.put(self.size as u64, 3)?;
-        p.put(self.order as u64, 2)?;
-        p.put(self.mem_attr as u64, 5)?;
-        p.put_bool(self.allow_retry)?;
-        p.put(self.pcrd_type as u64, 4)?;
-        p.put_bool(self.exp_comp_ack)?;
-        p.put_bool(self.excl)?;
+        let p = pure::Packer::<2>::new();
+        let p = pure::Packer::<2>::put_step(p, self.qos as u64, 4)?;
+        let p = pure::Packer::<2>::put_step(p, self.tgt_node as u64, NODE_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.src_node as u64, NODE_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.txn_id as u64, TXN_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.return_node as u64, NODE_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.return_txn as u64, TXN_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.opcode as u64, 7)?;
+        let p = pure::Packer::<2>::put_step(p, self.addr, PA_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.size as u64, 3)?;
+        let p = pure::Packer::<2>::put_step(p, self.order as u64, 2)?;
+        let p = pure::Packer::<2>::put_step(p, self.mem_attr as u64, 5)?;
+        let p = pure::Packer::<2>::put_bool_step(p, self.allow_retry)?;
+        let p = pure::Packer::<2>::put_step(p, self.pcrd_type as u64, 4)?;
+        let p = pure::Packer::<2>::put_bool_step(p, self.exp_comp_ack)?;
+        let p = pure::Packer::<2>::put_bool_step(p, self.excl)?;
         Ok(p.words)
     }
     pub fn decode(words: [u64; 2]) -> Result<Self, FlitError> {
-        let mut u = Unpacker::<2>::new(words);
-        let qos = u.get(4) as u8;
-        let tgt_node = u.get(NODE_ID_BITS) as u16;
-        let src_node = u.get(NODE_ID_BITS) as u16;
-        let txn_id = u.get(TXN_ID_BITS) as u16;
-        let return_node = u.get(NODE_ID_BITS) as u16;
-        let return_txn = u.get(TXN_ID_BITS) as u16;
-        let opcode = u.get(7) as u8;
-        if opcode != REQ_OP_LCRD_RETURN && ChiReqOp::from_opcode(opcode).is_none() {
+        let u = pure::Unpacker::<2>::new(words);
+        let (u, qos) = pure::Unpacker::<2>::get_step(u, 4);
+        let (u, tgt_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
+        let (u, src_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
+        let (u, txn_id) = pure::Unpacker::<2>::get_step(u, TXN_ID_BITS);
+        let (u, return_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
+        let (u, return_txn) = pure::Unpacker::<2>::get_step(u, TXN_ID_BITS);
+        let (u, opcode) = pure::Unpacker::<2>::get_step(u, 7);
+        let opcode = opcode as u8;
+        if opcode != REQ_OP_LCRD_RETURN && pure::ChiReqOp::from_opcode(opcode).is_none() {
             return Err(FlitError::BadFlit);
         }
-        let addr = u.get(PA_BITS);
-        let size = u.get(3) as u8;
-        let order = u.get(2) as u8;
-        let mem_attr = u.get(5) as u8;
-        let allow_retry = u.get_bool();
-        let pcrd_type = u.get(4) as u8;
-        let exp_comp_ack = u.get_bool();
-        let excl = u.get_bool();
-        u.finish()?;
-        if decode_size(size).is_none() {
+        let (u, addr) = pure::Unpacker::<2>::get_step(u, PA_BITS);
+        let (u, size) = pure::Unpacker::<2>::get_step(u, 3);
+        let (u, order) = pure::Unpacker::<2>::get_step(u, 2);
+        let (u, mem_attr) = pure::Unpacker::<2>::get_step(u, 5);
+        let (u, allow_retry) = pure::Unpacker::<2>::get_bool_step(u);
+        let (u, pcrd_type) = pure::Unpacker::<2>::get_step(u, 4);
+        let (u, exp_comp_ack) = pure::Unpacker::<2>::get_bool_step(u);
+        let (u, excl) = pure::Unpacker::<2>::get_bool_step(u);
+        pure::Unpacker::<2>::finish_step(u)?;
+        if size > 6 {
             return Err(FlitError::BadFlit);
         }
         Ok(ReqFlit {
-            qos,
-            tgt_node,
-            src_node,
-            txn_id,
-            return_node,
-            return_txn,
+            qos: qos as u8,
+            tgt_node: tgt_node as u16,
+            src_node: src_node as u16,
+            txn_id: txn_id as u16,
+            return_node: return_node as u16,
+            return_txn: return_txn as u16,
             opcode,
             addr,
-            size,
-            order,
-            mem_attr,
+            size: size as u8,
+            order: order as u8,
+            mem_attr: mem_attr as u8,
             allow_retry,
-            pcrd_type,
+            pcrd_type: pcrd_type as u8,
             exp_comp_ack,
             excl,
         })
@@ -1294,9 +1270,9 @@ impl LinkCreditBank {
     }
 }
 
-// ------------------------------------- snoop wire adapter (5.1-5.3, slice A)
+// ------------------------------------- wire adapter (5.1-5.3, slice A + TXREQ)
 //
-// `ChiSnoopWire` is the RN-F link adapter for the snoop path:
+// `ChiSnoopWire` is the RN-F link adapter. Snoop path:
 // RXSNP flits decode into the PL2 external-snoop seam
 // (`ExtSnoopReq` shape, mirrored here so this module does not
 // import the cache), the DUT completion encodes onto TXRSP
@@ -1324,15 +1300,41 @@ impl LinkCreditBank {
 // - TX flits consume one credit of their channel at send;
 //   exhaustion is backpressure (the flit stays queued, never
 //   dropped). The peer replenishes TXRSP/TXDAT credits with
-//   LCrdReturn flits on RXRSP/RXDAT, consumed by
-//   `rx_rsp_lcrd` / `rx_dat_lcrd`. Non-LCrdReturn RXRSP/RXDAT
-//   intake and the TXREQ credit-return path are the next
-//   slice; such flits are refused here, never silently
-//   dropped. An LCrdReturn on RXSNP is unexpected (this RN-F
-//   has no TXSNP channel) and is a protocol error.
+//   LCrdReturn flits on RXRSP/RXDAT, consumed by `rx_rsp` /
+//   `rx_dat` beside transaction intake; TXREQ credits return
+//   as LCRDV pulses (`grant_tx_req_credit`), since this RN-F
+//   has no RXREQ channel to carry an LCrdReturn flit. An
+//   LCrdReturn on RXSNP is unexpected (no TXSNP channel) and
+//   is a protocol error.
+// - RXRSP/RXDAT arrivals consume one granted credit of their
+//   channel and return it (an owed LCRDV pulse) once the
+//   flit is consumed into transaction-slot state or refused;
+//   the slot is the sink secured before capacity returns
+//   (3.4). A down link and a credit overrun consume none.
 // - Traffic is accepted only while the link is up (5.1);
-//   deactivation is refused while snoops or TX flits are live
-//   (the full deactivation handshake is residue).
+//   deactivation is refused while snoops, transactions or TX
+//   flits are live (the full deactivation handshake is
+//   residue).
+//
+// Outbound transactions (5.1/5.2): `issue_txn` allocates a
+// unique TxnID and slot and queues the TXREQ flit for the
+// modelled full-line forms (ReadClean/ReadUnique allocate,
+// CleanUnique/MakeUnique permission, CleanShared/
+// CleanInvalid/MakeInvalid/Evict maintenance,
+// WriteCleanFull/WriteBackFull copyback with a DBID data
+// phase). A live same-line transaction refuses a second
+// issue (`DuplicateTxn`): CHI hazard rules serialize one
+// key, and the caller holds the request. Completion is
+// exactly once through `pop_completion`; the slot and TxnID
+// are retained until the completion pops and any CompAck /
+// PCrdReturn has secured TX queue storage, so a late or
+// duplicate response can never alias a new owner. Final
+// permission comes from the returned Resp state and dirty
+// transfer, never the request opcode (5.1). A CleanUnique
+// issued for the PL2 permission seam carries its
+// `upgrade_id` in the slot and completion, so the port
+// returns exactly one grant echoing it; generic issue
+// carries zero and completes as a state report.
 //
 // Identity (5.2): a snoop is identified on the wire by
 // (src_node, txn_id); the adapter allocates the DUT-internal
@@ -1347,9 +1349,10 @@ impl LinkCreditBank {
 // way -- and owns the destination choice at encode time.
 // `prefer_unique_grant` is presented false (SnoopOp::Shared action,
 // always legal); the exclusive-sequence grant decision is
-// residue. `do_not_go_to_sd` is recorded and counted when a
-// retained SharedDirty outcome would need suppression the
-// DUT does not yet perform (residue, named in the counter).
+// residue. `do_not_go_to_sd` is forwarded on the seam
+// request and the DUT performs the suppression (retained
+// SharedClean, dirty data transfers); the counter below
+// now counts a DUT final state that violates it.
 // RetToSrc=0 suppression is honored at the wire: clean data
 // for the SnoopOp::Unique family with no forward target is suppressed
 // to a SnpResp; dirty data always transfers.
@@ -1366,6 +1369,22 @@ pub const WIRE_TX_DAT_DEPTH: usize = 32;
 /// node IDs and link capacity (1.5/7.2): node 1, cap 8.
 pub const WIRE_DEFAULT_NODE: u16 = 1;
 pub const WIRE_DEFAULT_CAP: u8 = 8;
+/// Outbound transaction slots (spec 5.2 identity map). Sixteen
+/// live TXREQ transactions bound the adapter; the PL2 MSHR pool
+/// remains the demand-side limiter and issue backpressures on
+/// `NoTxnSlot` rather than dropping a request.
+pub const WIRE_TXN_SLOTS: usize = 16;
+/// TXREQ queue storage: one queued flit per live transaction
+/// worst case (issue or retry), secured before issue accepts.
+pub const WIRE_TX_REQ_DEPTH: usize = 16;
+/// Completion queue: one exactly-once completion per live
+/// transaction; a slot is retained until its completion pops,
+/// so this queue cannot overflow.
+pub const WIRE_DONE_DEPTH: usize = 16;
+/// Default home node until the platform map supplies node IDs
+/// (1.5/7.2).
+pub const WIRE_DEFAULT_HOME: u16 = 0;
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum WireError {
@@ -1382,6 +1401,14 @@ pub enum WireError {
     UnexpectedRxDat,
     UnknownSnoopResp,
     TxQueueFull,
+    UnknownTxn,
+    DuplicateTxn,
+    NoTxnSlot,
+    UnsupportedOp,
+    DuplicateBeat,
+    DuplicateResp,
+    ProtocolError,
+    WrongSource,
 }
 
 /// Decoded RXSNP presented to the PL2 external-snoop seam.
@@ -1392,6 +1419,7 @@ pub struct WireSnoopReq {
     pub op: SnoopOp,
     pub ret_to_src: bool,
     pub prefer_unique_grant: bool,
+    pub do_not_go_to_sd: bool,
 }
 
 /// DUT completion presented back for TX encode. `final_state`
@@ -1405,6 +1433,67 @@ pub struct WireSnoopResp {
     pub final_state: CohState,
     pub dirty_transfer: bool,
 }
+
+/// One PL2-originated outbound request presented for TXREQ
+/// issue (5.1). `data` is the retained copyback payload for
+/// the write forms and is ignored otherwise; for an
+/// allocating read it is overwritten by the fill beats.
+/// `upgrade_id` is the PL2 CleanUnique seam identity
+/// (nonzero only for a permission-upgrade issue, echoed in
+/// the completion); zero marks generic issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct WireTxnReq {
+    pub op: ChiReqOp,
+    pub line_addr: u64,
+    pub data: [u8; 64],
+    pub exp_comp_ack: bool,
+    pub qos: u8,
+    pub upgrade_id: u16,
+}
+
+/// Exactly-once outbound completion (5.2): returned state and
+/// dirty transfer decide final permission, `line_data` is the
+/// assembled fill for an allocating read, and `resp_err`
+/// carries the platform verdict (EXOK distinct from error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct WireTxnDone {
+    pub txn_id: u16,
+    pub upgrade_id: u16,
+    pub op: ChiReqOp,
+    pub line_addr: u64,
+    pub state: CohState,
+    pub dirty_transfer: bool,
+    pub resp_err: RespErr,
+    pub data_valid: bool,
+    pub line_data: [u8; 64],
+    pub dbid_valid: bool,
+    pub dbid: u16,
+    pub read_receipt: bool,
+}
+
+pub const WIRE_TXN_REQ_EMPTY: WireTxnReq = WireTxnReq {
+    op: ChiReqOp::ReadClean,
+    line_addr: 0,
+    data: [0; 64],
+    exp_comp_ack: false,
+    qos: 0,
+    upgrade_id: 0,
+};
+
+const WIRE_TXN_DONE_EMPTY: WireTxnDone = WireTxnDone {
+    txn_id: 0,
+    upgrade_id: 0,
+    op: ChiReqOp::ReadClean,
+    line_addr: 0,
+    state: CohState::Invalid,
+    dirty_transfer: false,
+    resp_err: RespErr::Ok,
+    data_valid: false,
+    line_data: [0; 64],
+    dbid_valid: false,
+    dbid: 0,
+    read_receipt: false,
+};
 
 const RSP_FLIT_EMPTY: RspFlit = RspFlit {
     qos: 0,
@@ -1459,13 +1548,142 @@ const WIRE_SLOT_EMPTY: WireSlot = WireSlot {
     do_not_go_to_sd: false,
 };
 
+const REQ_FLIT_EMPTY: ReqFlit = ReqFlit {
+    qos: 0,
+    tgt_node: 0,
+    src_node: 0,
+    txn_id: 0,
+    return_node: 0,
+    return_txn: 0,
+    opcode: 0,
+    addr: 0,
+    size: 0,
+    order: CHI_ORDER_NONE,
+    mem_attr: 0,
+    allow_retry: false,
+    pcrd_type: 0,
+    exp_comp_ack: false,
+    excl: false,
+};
+
+/// TXREQ queue entry kind: initial issue, protocol-credit
+/// retry, or protocol-credit return. Sending an issue/retry
+/// entry marks the transaction state the peer can answer.
+const TX_REQ_ISSUE: u8 = 0;
+const TX_REQ_RETRY: u8 = 1;
+const TX_REQ_PCRD_RETURN: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct TxReqEntry {
+    flit: ReqFlit,
+    txn_id: u16,
+    kind: u8,
+}
+const TX_REQ_ENTRY_EMPTY: TxReqEntry = TxReqEntry {
+    flit: REQ_FLIT_EMPTY,
+    txn_id: 0,
+    kind: TX_REQ_ISSUE,
+};
+
+/// One live outbound transaction (5.2 identity map): owner
+/// operation and line, completion/data/DBID obligations,
+/// protocol-credit state and exactly-once delivery state.
+/// `line_data` is the retained copyback payload before the
+/// DBID data phase and the assembled fill afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct WireTxnSlot {
+    valid: bool,
+    txn_id: u16,
+    upgrade_id: u16,
+    op: ChiReqOp,
+    line_addr: u64,
+    qos: u8,
+    exp_comp_ack: bool,
+    issued: bool,
+    retried: bool,
+    retry_queued: bool,
+    state_valid: bool,
+    state: CohState,
+    dirty_transfer: bool,
+    resp_err: RespErr,
+    comp_received: bool,
+    data_mask: u8,
+    line_data: [u8; 64],
+    dbid_valid: bool,
+    dbid: u16,
+    dbid_src: u16,
+    ack_dbid_valid: bool,
+    ack_dbid: u16,
+    comp_src: u16,
+    receipt: bool,
+    retry_ack: bool,
+    pcrd_type_valid: bool,
+    pcrd_type: u8,
+    pcrd_granted: bool,
+    retry_pending: bool,
+    pcrd_return_pending: bool,
+    data_pending: bool,
+    data_queued: bool,
+    comp_ack_pending: bool,
+    comp_ack_queued: bool,
+    done_queued: bool,
+    done_popped: bool,
+}
+const WIRE_TXN_SLOT_EMPTY: WireTxnSlot = WireTxnSlot {
+    valid: false,
+    txn_id: 0,
+    upgrade_id: 0,
+    op: ChiReqOp::ReadClean,
+    line_addr: 0,
+    qos: 0,
+    exp_comp_ack: false,
+    issued: false,
+    retried: false,
+    retry_queued: false,
+    state_valid: false,
+    state: CohState::Invalid,
+    dirty_transfer: false,
+    resp_err: RespErr::Ok,
+    comp_received: false,
+    data_mask: 0,
+    line_data: [0; 64],
+    dbid_valid: false,
+    dbid: 0,
+    dbid_src: 0,
+    ack_dbid_valid: false,
+    ack_dbid: 0,
+    comp_src: 0,
+    receipt: false,
+    retry_ack: false,
+    pcrd_type_valid: false,
+    pcrd_type: 0,
+    pcrd_granted: false,
+    retry_pending: false,
+    pcrd_return_pending: false,
+    data_pending: false,
+    data_queued: false,
+    comp_ack_pending: false,
+    comp_ack_queued: false,
+    done_queued: false,
+    done_popped: false,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ChiSnoopWire {
     local_node: u16,
+    home_node: u16,
     link_up: bool,
     bank: LinkCreditBank,
     slots: [WireSlot; WIRE_SNOOP_SLOTS],
     next_id: u16,
+    txns: [WireTxnSlot; WIRE_TXN_SLOTS],
+    next_txn_id: u16,
+    tx_req: [TxReqEntry; WIRE_TX_REQ_DEPTH],
+    tx_req_head: usize,
+    tx_req_len: usize,
+    done_q: [WireTxnDone; WIRE_DONE_DEPTH],
+    done_head: usize,
+    done_len: usize,
     tx_rsp: [RspFlit; WIRE_TX_RSP_DEPTH],
     tx_rsp_head: usize,
     tx_rsp_len: usize,
@@ -1473,6 +1691,8 @@ pub struct ChiSnoopWire {
     tx_dat_head: usize,
     tx_dat_len: usize,
     rx_snp_returns_owed: u8,
+    rx_rsp_returns_owed: u8,
+    rx_dat_returns_owed: u8,
     pub proto_errors: u64,
     pub rx_snp_accepted: u64,
     pub tx_rsp_sent: u64,
@@ -1480,12 +1700,21 @@ pub struct ChiSnoopWire {
     pub dvm_refused: u64,
     pub data_suppressed: u64,
     pub sd_suppression_owed: u64,
+    pub tx_req_issued: u64,
+    pub tx_req_sent: u64,
+    pub rx_rsp_accepted: u64,
+    pub rx_dat_accepted: u64,
+    pub txn_completed: u64,
+    pub retries_queued: u64,
+    pub pcrd_returns_queued: u64,
+    pub comp_acks_queued: u64,
 }
 
 #[ratchet::cl_pure]
 impl ChiSnoopWire {
     pub const DEFAULT: Self = ChiSnoopWire {
         local_node: WIRE_DEFAULT_NODE,
+        home_node: WIRE_DEFAULT_HOME,
         link_up: false,
         bank: LinkCreditBank {
             tx: [WIRE_DEFAULT_CAP; 3],
@@ -1494,6 +1723,14 @@ impl ChiSnoopWire {
         },
         slots: [WIRE_SLOT_EMPTY; WIRE_SNOOP_SLOTS],
         next_id: 1,
+        txns: [WIRE_TXN_SLOT_EMPTY; WIRE_TXN_SLOTS],
+        next_txn_id: 0,
+        tx_req: [TX_REQ_ENTRY_EMPTY; WIRE_TX_REQ_DEPTH],
+        tx_req_head: 0,
+        tx_req_len: 0,
+        done_q: [WIRE_TXN_DONE_EMPTY; WIRE_DONE_DEPTH],
+        done_head: 0,
+        done_len: 0,
         tx_rsp: [RSP_FLIT_EMPTY; WIRE_TX_RSP_DEPTH],
         tx_rsp_head: 0,
         tx_rsp_len: 0,
@@ -1501,6 +1738,8 @@ impl ChiSnoopWire {
         tx_dat_head: 0,
         tx_dat_len: 0,
         rx_snp_returns_owed: 0,
+        rx_rsp_returns_owed: 0,
+        rx_dat_returns_owed: 0,
         proto_errors: 0,
         rx_snp_accepted: 0,
         tx_rsp_sent: 0,
@@ -1508,6 +1747,14 @@ impl ChiSnoopWire {
         dvm_refused: 0,
         data_suppressed: 0,
         sd_suppression_owed: 0,
+        tx_req_issued: 0,
+        tx_req_sent: 0,
+        rx_rsp_accepted: 0,
+        rx_dat_accepted: 0,
+        txn_completed: 0,
+        retries_queued: 0,
+        pcrd_returns_queued: 0,
+        comp_acks_queued: 0,
     };
 
     pub fn link_up(self) -> bool {
@@ -1550,14 +1797,571 @@ impl ChiSnoopWire {
         self.bank.rx[RxChannel::Snp as usize]
     }
 
-    fn return_rx_snp_credit_step(self) -> Self {
+    /// Generalised RX credit return: the slot/storage for the
+    /// arrival is secured (or the flit refused), so one granted
+    /// credit returns to the peer as an owed LCRDV pulse.
+    fn rx_credit_return_step(self, ch: RxChannel) -> Self {
         let mut w = self;
-        let slot = RxChannel::Snp as usize;
+        let slot = ch as usize;
         if w.bank.rx[slot] < w.bank.cap {
             w.bank.rx[slot] += 1;
-            w.rx_snp_returns_owed = w.rx_snp_returns_owed.saturating_add(1);
+            match ch {
+                RxChannel::Rsp => {
+                    w.rx_rsp_returns_owed = w.rx_rsp_returns_owed.saturating_add(1)
+                }
+                RxChannel::Dat => {
+                    w.rx_dat_returns_owed = w.rx_dat_returns_owed.saturating_add(1)
+                }
+                RxChannel::Snp => {
+                    w.rx_snp_returns_owed = w.rx_snp_returns_owed.saturating_add(1)
+                }
+            }
         }
         w
+    }
+
+    pub fn home_node(self) -> u16 {
+        self.home_node
+    }
+    pub fn live_txns(self) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < WIRE_TXN_SLOTS {
+            if self.txns[i].valid {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+    pub fn owns_txn(self, txn_id: u16) -> bool {
+        pure::ChiSnoopWire::txn_index(self, txn_id) < WIRE_TXN_SLOTS
+    }
+    pub fn tx_req_pending(self) -> usize {
+        self.tx_req_len
+    }
+    pub fn done_pending(self) -> usize {
+        self.done_len
+    }
+    pub fn rx_rsp_credit(self) -> u8 {
+        self.bank.rx[RxChannel::Rsp as usize]
+    }
+    pub fn rx_dat_credit(self) -> u8 {
+        self.bank.rx[RxChannel::Dat as usize]
+    }
+
+    fn txn_index(self, txn_id: u16) -> usize {
+        let mut i = 0usize;
+        while i < WIRE_TXN_SLOTS {
+            if self.txns[i].valid && self.txns[i].txn_id == txn_id {
+                return i;
+            }
+            i += 1;
+        }
+        WIRE_TXN_SLOTS
+    }
+
+    fn op_expect_data(op: ChiReqOp) -> bool {
+        op == ChiReqOp::ReadClean || op == ChiReqOp::ReadUnique
+    }
+    fn op_supported(op: ChiReqOp) -> bool {
+        match op {
+            ChiReqOp::ReadClean
+            | ChiReqOp::ReadUnique
+            | ChiReqOp::CleanUnique
+            | ChiReqOp::MakeUnique
+            | ChiReqOp::CleanShared
+            | ChiReqOp::CleanInvalid
+            | ChiReqOp::MakeInvalid
+            | ChiReqOp::Evict
+            | ChiReqOp::WriteCleanFull
+            | ChiReqOp::WriteBackFull => true,
+            ChiReqOp::ReadNoSnp
+            | ChiReqOp::WriteNoSnpFull
+            | ChiReqOp::WriteNoSnpPtl
+            | ChiReqOp::PCrdReturn => false,
+        }
+    }
+
+    /// REQ flit for a slot: full-line coherent form (5.1).
+    /// Allocate is set only on the allocating reads; every
+    /// form is Cacheable/EWA/SnpAttr, no order, 64-byte size.
+    /// `return_node`/`return_txn` name the completion target
+    /// identity (home node, this transaction).
+    fn req_flit_step(self, idx: usize, allow_retry: bool, pcrd_type: u8) -> ReqFlit {
+        let slot = self.txns[idx];
+        let mut mem_attr = MEM_ATTR_CACHEABLE | MEM_ATTR_EWA | MEM_ATTR_SNP_ATTR;
+        if pure::ChiSnoopWire::op_expect_data(slot.op) {
+            mem_attr |= MEM_ATTR_ALLOCATE;
+        }
+        ReqFlit {
+            qos: slot.qos,
+            tgt_node: self.home_node,
+            src_node: self.local_node,
+            txn_id: slot.txn_id,
+            return_node: self.home_node,
+            return_txn: slot.txn_id,
+            opcode: pure::ChiReqOp::opcode(slot.op),
+            addr: slot.line_addr,
+            size: 6,
+            order: CHI_ORDER_NONE,
+            mem_attr,
+            allow_retry,
+            pcrd_type,
+            exp_comp_ack: slot.exp_comp_ack,
+            excl: false,
+        }
+    }
+
+    fn queue_tx_req_step(self, entry: TxReqEntry) -> Self {
+        let mut w = self;
+        let tail = (w.tx_req_head + w.tx_req_len) % WIRE_TX_REQ_DEPTH;
+        w.tx_req[tail] = entry;
+        w.tx_req_len += 1;
+        w
+    }
+
+    /// Free a slot once its completion has popped and every
+    /// queued obligation (CompAck, PCrdReturn, write data,
+    /// retry) has secured TX queue storage. Queued-but-unsent
+    /// CompAck/PCrdReturn flits carry their own identity and
+    /// do not retain the slot.
+    fn maybe_free_step(self, idx: usize) -> Self {
+        let mut w = self;
+        let slot = w.txns[idx];
+        if slot.valid
+            && slot.done_popped
+            && !slot.comp_ack_pending
+            && !slot.pcrd_return_pending
+            && !slot.data_pending
+            && !slot.retry_pending
+        {
+            w.txns[idx] = WIRE_TXN_SLOT_EMPTY;
+        }
+        w
+    }
+
+    /// Record a completion-form Resp/RespErr (and the DBID a
+    /// CompAck must name) on a slot. The returned state is
+    /// authoritative (5.1); a later form naming a different
+    /// state or dirty transfer is a protocol error and the
+    /// flit is refused with no state change. Returns false on
+    /// refusal.
+    fn record_resp_step(
+        self,
+        idx: usize,
+        resp: u8,
+        err: RespErr,
+        dbid: u16,
+        capture_ack_dbid: bool,
+    ) -> (Self, bool) {
+        let mut w = self;
+        let (state, dirty) = match pure::decode_resp(resp) {
+            Some(v) => v,
+            None => return (w, false),
+        };
+        if w.txns[idx].state_valid
+            && (w.txns[idx].state != state || w.txns[idx].dirty_transfer != dirty)
+        {
+            return (w, false);
+        }
+        w.txns[idx].state_valid = true;
+        w.txns[idx].state = state;
+        w.txns[idx].dirty_transfer = dirty;
+        if w.txns[idx].resp_err == RespErr::Ok {
+            w.txns[idx].resp_err = err;
+        }
+        if capture_ack_dbid {
+            if !w.txns[idx].ack_dbid_valid {
+                w.txns[idx].ack_dbid_valid = true;
+                w.txns[idx].ack_dbid = dbid;
+            } else if w.txns[idx].ack_dbid != dbid {
+                // A second, different DBID for one completion:
+                // counted, the first identity is retained.
+                w.proto_errors += 1;
+            }
+        }
+        (w, true)
+    }
+
+    fn txn_complete(self, idx: usize) -> bool {
+        let slot = self.txns[idx];
+        slot.comp_received
+            && (!pure::ChiSnoopWire::op_expect_data(slot.op) || slot.data_mask == 0b11)
+            && (!pure::ChiReqOp::expects_dbid(slot.op) || slot.data_queued)
+    }
+
+    /// Queue the exactly-once completion once every obligation
+    /// is discharged: completion form received, both data
+    /// beats assembled for an allocating read, write data
+    /// queued for a copyback. A required CompAck and a held
+    /// protocol credit become pending TX flits; the slot is
+    /// retained until they queue and the completion pops.
+    fn finalize_step(self, idx: usize) -> Self {
+        let mut w = self;
+        if !w.txns[idx].valid
+            || w.txns[idx].done_queued
+            || !pure::ChiSnoopWire::txn_complete(w, idx)
+        {
+            return w;
+        }
+        let slot = w.txns[idx];
+        let tail = (w.done_head + w.done_len) % WIRE_DONE_DEPTH;
+        w.done_q[tail] = WireTxnDone {
+            txn_id: slot.txn_id,
+            upgrade_id: slot.upgrade_id,
+            op: slot.op,
+            line_addr: slot.line_addr,
+            state: slot.state,
+            dirty_transfer: slot.dirty_transfer,
+            resp_err: slot.resp_err,
+            data_valid: pure::ChiSnoopWire::op_expect_data(slot.op),
+            line_data: slot.line_data,
+            dbid_valid: slot.dbid_valid,
+            dbid: slot.dbid,
+            read_receipt: slot.receipt,
+        };
+        w.done_len += 1;
+        w.txns[idx].done_queued = true;
+        w.txn_completed += 1;
+        if slot.exp_comp_ack && !slot.comp_ack_queued {
+            w.txns[idx].comp_ack_pending = true;
+        }
+        if slot.pcrd_granted && !slot.retry_pending {
+            // Grant raced completion with no retry to consume
+            // it: return the credit (5.2).
+            w.txns[idx].pcrd_granted = false;
+            w.txns[idx].pcrd_return_pending = true;
+        }
+        w
+    }
+
+    /// Queue pending TX flits whose storage has freed: write
+    /// data beats (TXDAT, two-beat all-or-nothing), CompAck
+    /// (TXRSP), retry and PCrdReturn (TXREQ). Called after
+    /// every intake, issue and TX pop; queueing never drops
+    /// an obligation, it only waits for storage.
+    fn pump_step(self) -> Self {
+        let mut w = self;
+        // Write data phase, gated on the DBID (5.2): payload
+        // retained in the slot until both beats queue.
+        let mut i = 0usize;
+        while i < WIRE_TXN_SLOTS {
+            if w.txns[i].valid
+                && w.txns[i].data_pending
+                && w.tx_dat_len + 2 <= WIRE_TX_DAT_DEPTH
+            {
+                let slot = w.txns[i];
+                let resp_code = if slot.op == ChiReqOp::WriteBackFull {
+                    pure::encode_resp(CohState::Invalid, true)
+                } else {
+                    // WriteCleanFull retains a UniqueClean copy;
+                    // the completion Resp confirms the state.
+                    pure::encode_resp(CohState::UniqueClean, false)
+                };
+                let mut beat = 0usize;
+                while beat < 2 {
+                    let mut data = [0u64; 4];
+                    let mut wi = 0usize;
+                    while wi < 4 {
+                        let off = beat.wrapping_mul(32).wrapping_add(wi.wrapping_mul(8));
+                        let mut word = 0u64;
+                        let mut b = 0usize;
+                        while b < 8 {
+                            word |= (slot.line_data[off.wrapping_add(b)] as u64)
+                                .wrapping_shl(b.wrapping_mul(8) as u32);
+                            b = b.wrapping_add(1);
+                        }
+                        data[wi] = word;
+                        wi += 1;
+                    }
+                    let data_id = match pure::beat_data_id(beat) {
+                        Some(v) => v,
+                        None => 0,
+                    };
+                    let tail = (w.tx_dat_head + w.tx_dat_len) % WIRE_TX_DAT_DEPTH;
+                    w.tx_dat[tail] = DatFlit {
+                        qos: slot.qos,
+                        tgt_node: slot.dbid_src,
+                        src_node: w.local_node,
+                        txn_id: slot.dbid,
+                        op: ChiDatOp::CopyBackWrData,
+                        resp: resp_code,
+                        resp_err: RespErr::Ok,
+                        dbid: slot.dbid,
+                        data_id,
+                        be: u32::MAX,
+                        data,
+                    };
+                    w.tx_dat_len += 1;
+                    beat += 1;
+                }
+                w.txns[i].data_pending = false;
+                w.txns[i].data_queued = true;
+                w = pure::ChiSnoopWire::finalize_step(w, i);
+                w = pure::ChiSnoopWire::maybe_free_step(w, i);
+            }
+            i += 1;
+        }
+        // CompAck, once, after the required responses (5.2).
+        let mut i = 0usize;
+        while i < WIRE_TXN_SLOTS {
+            if w.txns[i].valid
+                && w.txns[i].comp_ack_pending
+                && w.tx_rsp_len < WIRE_TX_RSP_DEPTH
+            {
+                let slot = w.txns[i];
+                let tail = (w.tx_rsp_head + w.tx_rsp_len) % WIRE_TX_RSP_DEPTH;
+                w.tx_rsp[tail] = RspFlit {
+                    qos: slot.qos,
+                    tgt_node: slot.comp_src,
+                    src_node: w.local_node,
+                    txn_id: slot.ack_dbid,
+                    op: ChiRspOp::CompAck,
+                    resp: 0,
+                    resp_err: RespErr::Ok,
+                    dbid: slot.ack_dbid,
+                    pcrd_type: 0,
+                };
+                w.tx_rsp_len += 1;
+                w.txns[i].comp_ack_pending = false;
+                w.txns[i].comp_ack_queued = true;
+                w.comp_acks_queued += 1;
+                w = pure::ChiSnoopWire::maybe_free_step(w, i);
+            }
+            i += 1;
+        }
+        // Retry (AllowRetry=0, granted credit type) and
+        // PCrdReturn on the TXREQ queue.
+        let mut i = 0usize;
+        while i < WIRE_TXN_SLOTS {
+            if w.txns[i].valid
+                && w.txns[i].retry_pending
+                && w.tx_req_len < WIRE_TX_REQ_DEPTH
+            {
+                let flit = pure::ChiSnoopWire::req_flit_step(w, i, false, w.txns[i].pcrd_type);
+                let entry = TxReqEntry {
+                    flit,
+                    txn_id: w.txns[i].txn_id,
+                    kind: TX_REQ_RETRY,
+                };
+                w = pure::ChiSnoopWire::queue_tx_req_step(w, entry);
+                w.txns[i].retry_pending = false;
+                w.txns[i].retry_ack = false;
+                w.txns[i].pcrd_granted = false;
+                w.txns[i].retried = true;
+                w.txns[i].retry_queued = true;
+                w.retries_queued += 1;
+            }
+            if w.txns[i].valid
+                && w.txns[i].pcrd_return_pending
+                && w.tx_req_len < WIRE_TX_REQ_DEPTH
+            {
+                let slot = w.txns[i];
+                let entry = TxReqEntry {
+                    flit: ReqFlit {
+                        qos: slot.qos,
+                        tgt_node: w.home_node,
+                        src_node: w.local_node,
+                        txn_id: slot.txn_id,
+                        return_node: w.home_node,
+                        return_txn: slot.txn_id,
+                        opcode: pure::ChiReqOp::opcode(ChiReqOp::PCrdReturn),
+                        addr: slot.line_addr,
+                        size: 6,
+                        order: CHI_ORDER_NONE,
+                        mem_attr: 0,
+                        allow_retry: false,
+                        pcrd_type: slot.pcrd_type,
+                        exp_comp_ack: false,
+                        excl: false,
+                    },
+                    txn_id: slot.txn_id,
+                    kind: TX_REQ_PCRD_RETURN,
+                };
+                w = pure::ChiSnoopWire::queue_tx_req_step(w, entry);
+                w.txns[i].pcrd_return_pending = false;
+                w.pcrd_returns_queued += 1;
+                w = pure::ChiSnoopWire::maybe_free_step(w, i);
+            }
+            i += 1;
+        }
+        w
+    }
+
+    /// Issue one PL2-originated request (5.1/5.2): allocate a
+    /// unique TxnID and slot, secure TXREQ queue storage, and
+    /// queue the flit. Backpressure (`LinkDown`, `NoTxnSlot`,
+    /// `TxQueueFull`, `DuplicateTxn` for a live same-line
+    /// transaction, which CHI hazard rules serialize) holds
+    /// the request at the caller; nothing is dropped and no
+    /// identity is consumed on refusal. NC forms are
+    /// `UnsupportedOp` in this slice.
+    pub fn issue_txn_step(self, req: WireTxnReq) -> (Self, Result<u16, WireError>) {
+        let mut w = self;
+        if !pure::ChiSnoopWire::op_supported(req.op) {
+            return (w, Err(WireError::UnsupportedOp));
+        }
+        if !w.link_up {
+            return (w, Err(WireError::LinkDown));
+        }
+        if req.line_addr & 63 != 0 || req.line_addr >> PA_BITS != 0 {
+            return (w, Err(WireError::BadFlit));
+        }
+        w = pure::ChiSnoopWire::pump_step(w);
+        let mut slot_idx = WIRE_TXN_SLOTS;
+        let mut i = 0usize;
+        while i < WIRE_TXN_SLOTS {
+            if w.txns[i].valid && w.txns[i].line_addr == req.line_addr {
+                return (w, Err(WireError::DuplicateTxn));
+            }
+            if !w.txns[i].valid && slot_idx == WIRE_TXN_SLOTS {
+                slot_idx = i;
+            }
+            i += 1;
+        }
+        if slot_idx == WIRE_TXN_SLOTS {
+            return (w, Err(WireError::NoTxnSlot));
+        }
+        if w.tx_req_len >= WIRE_TX_REQ_DEPTH {
+            return (w, Err(WireError::TxQueueFull));
+        }
+        let id_mask: u16 = (1u16 << TXN_ID_BITS) - 1;
+        let mut id = w.next_txn_id & id_mask;
+        while pure::ChiSnoopWire::owns_txn(w, id) {
+            id = id.wrapping_add(1) & id_mask;
+        }
+        w.next_txn_id = id.wrapping_add(1) & id_mask;
+        w.txns[slot_idx] = WireTxnSlot {
+            valid: true,
+            txn_id: id,
+            upgrade_id: req.upgrade_id,
+            op: req.op,
+            line_addr: req.line_addr,
+            qos: req.qos,
+            exp_comp_ack: req.exp_comp_ack,
+            issued: false,
+            retried: false,
+            retry_queued: false,
+            state_valid: false,
+            state: CohState::Invalid,
+            dirty_transfer: false,
+            resp_err: RespErr::Ok,
+            comp_received: false,
+            data_mask: 0,
+            line_data: req.data,
+            dbid_valid: false,
+            dbid: 0,
+            dbid_src: 0,
+            ack_dbid_valid: false,
+            ack_dbid: 0,
+            comp_src: w.home_node,
+            receipt: false,
+            retry_ack: false,
+            pcrd_type_valid: false,
+            pcrd_type: 0,
+            pcrd_granted: false,
+            retry_pending: false,
+            pcrd_return_pending: false,
+            data_pending: false,
+            data_queued: false,
+            comp_ack_pending: false,
+            comp_ack_queued: false,
+            done_queued: false,
+            done_popped: false,
+        };
+        let flit = pure::ChiSnoopWire::req_flit_step(w, slot_idx, true, 0);
+        let entry = TxReqEntry {
+            flit,
+            txn_id: id,
+            kind: TX_REQ_ISSUE,
+        };
+        w = pure::ChiSnoopWire::queue_tx_req_step(w, entry);
+        w.tx_req_issued += 1;
+        (w, Ok(id))
+    }
+
+    /// Send one queued TXREQ flit if the link is up and a
+    /// TXREQ credit is available; otherwise hold it queued.
+    /// Sending marks the transaction issued (responses are
+    /// protocol errors before this point).
+    pub fn pop_tx_req_step(self) -> (Self, Option<[u64; 2]>) {
+        let mut w = pure::ChiSnoopWire::pump_step(self);
+        while w.link_up && w.tx_req_len > 0 {
+            let slot = TxChannel::Req as usize;
+            if w.bank.tx[slot] == 0 {
+                return (w, None);
+            }
+            w.bank.tx[slot] -= 1;
+            let entry = w.tx_req[w.tx_req_head];
+            w.tx_req_head = (w.tx_req_head + 1) % WIRE_TX_REQ_DEPTH;
+            w.tx_req_len -= 1;
+            let idx = pure::ChiSnoopWire::txn_index(w, entry.txn_id);
+            if idx < WIRE_TXN_SLOTS {
+                if entry.kind == TX_REQ_ISSUE {
+                    w.txns[idx].issued = true;
+                } else if entry.kind == TX_REQ_RETRY {
+                    w.txns[idx].retry_queued = false;
+                }
+            }
+            match pure::ReqFlit::encode(entry.flit) {
+                Ok(words) => {
+                    w.tx_req_sent += 1;
+                    w = pure::ChiSnoopWire::pump_step(w);
+                    return (w, Some(words));
+                }
+                Err(_) => w.proto_errors += 1,
+            }
+        }
+        (w, None)
+    }
+
+    /// Peer TXREQ credit return (LCRDV pulse count; there is
+    /// no RXREQ channel to carry an LCrdReturn flit for this
+    /// direction). Surplus grants clamp at the cap.
+    pub fn grant_tx_req_credit_step(self, n: u8) -> Self {
+        let mut w = self;
+        let slot = TxChannel::Req as usize;
+        let mut i = 0u8;
+        while i < n {
+            if w.bank.tx[slot] < w.bank.cap {
+                w.bank.tx[slot] += 1;
+            }
+            i = i.wrapping_add(1);
+        }
+        w
+    }
+
+    /// Pop one exactly-once completion, freeing its slot once
+    /// every queued obligation has storage. Consumer
+    /// backpressure is transaction-slot backpressure at issue.
+    pub fn pop_completion_step(self) -> (Self, Option<WireTxnDone>) {
+        let mut w = self;
+        if w.done_len == 0 {
+            return (w, None);
+        }
+        let done = w.done_q[w.done_head];
+        w.done_head = (w.done_head + 1) % WIRE_DONE_DEPTH;
+        w.done_len -= 1;
+        let idx = pure::ChiSnoopWire::txn_index(w, done.txn_id);
+        if idx < WIRE_TXN_SLOTS {
+            w.txns[idx].done_popped = true;
+            w = pure::ChiSnoopWire::maybe_free_step(w, idx);
+        }
+        (w, Some(done))
+    }
+
+    pub fn take_rx_rsp_credit_returns_step(self) -> (Self, u8) {
+        let mut w = self;
+        let n = w.rx_rsp_returns_owed;
+        w.rx_rsp_returns_owed = 0;
+        (w, n)
+    }
+    pub fn take_rx_dat_credit_returns_step(self) -> (Self, u8) {
+        let mut w = self;
+        let n = w.rx_dat_returns_owed;
+        w.rx_dat_returns_owed = 0;
+        (w, n)
     }
 
     /// Platform binding (1.5/7.2): only while the link is down
@@ -1566,27 +2370,34 @@ impl ChiSnoopWire {
     pub fn configure_step(
         self,
         local_node: u16,
+        home_node: u16,
         cap: u8,
     ) -> (Self, Result<(), WireError>) {
         let mut w = self;
         if w.link_up
             || pure::ChiSnoopWire::live_snoops(w) > 0
+            || pure::ChiSnoopWire::live_txns(w) > 0
+            || w.tx_req_len > 0
+            || w.done_len > 0
             || w.tx_rsp_len > 0
             || w.tx_dat_len > 0
         {
             return (w, Err(WireError::LinkBusy));
         }
-        if local_node >= (1u16 << NODE_ID_BITS) {
+        if local_node >= (1u16 << NODE_ID_BITS) || home_node >= (1u16 << NODE_ID_BITS) {
             return (w, Err(WireError::BadFlit));
         }
         let cap = cap.clamp(1, WIRE_SNOOP_SLOTS as u8);
         w.local_node = local_node;
+        w.home_node = home_node;
         w.bank = LinkCreditBank {
             tx: [cap; 3],
             rx: [cap; 3],
             cap,
         };
         w.rx_snp_returns_owed = 0;
+        w.rx_rsp_returns_owed = 0;
+        w.rx_dat_returns_owed = 0;
         (w, Ok(()))
     }
 
@@ -1598,6 +2409,9 @@ impl ChiSnoopWire {
     pub fn deactivate_step(self) -> (Self, Result<(), WireError>) {
         let mut w = self;
         if pure::ChiSnoopWire::live_snoops(w) > 0
+            || pure::ChiSnoopWire::live_txns(w) > 0
+            || w.tx_req_len > 0
+            || w.done_len > 0
             || w.tx_rsp_len > 0
             || w.tx_dat_len > 0
         {
@@ -1638,7 +2452,7 @@ impl ChiSnoopWire {
             Err(_) => {
                 w.proto_errors += 1;
                 return (
-                    pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                     Err(WireError::BadFlit),
                 );
             }
@@ -1646,7 +2460,7 @@ impl ChiSnoopWire {
         if flit.opcode == SNP_OP_LCRD_RETURN {
             w.proto_errors += 1;
             return (
-                pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                 Err(WireError::UnexpectedLcrdReturn),
             );
         }
@@ -1654,21 +2468,21 @@ impl ChiSnoopWire {
             w.dvm_refused += 1;
             w.proto_errors += 1;
             return (
-                pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                 Err(WireError::UnsupportedDvm),
             );
         }
         if flit.tgt_node != w.local_node {
             w.proto_errors += 1;
             return (
-                pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                 Err(WireError::WrongTarget),
             );
         }
         if flit.addr & 63 != 0 {
             w.proto_errors += 1;
             return (
-                pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                 Err(WireError::BadFlit),
             );
         }
@@ -1677,7 +2491,7 @@ impl ChiSnoopWire {
             None => {
                 w.proto_errors += 1;
                 return (
-                    pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                     Err(WireError::BadFlit),
                 );
             }
@@ -1690,7 +2504,7 @@ impl ChiSnoopWire {
             {
                 w.proto_errors += 1;
                 return (
-                    pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                     Err(WireError::DuplicateSnoop),
                 );
             }
@@ -1707,7 +2521,7 @@ impl ChiSnoopWire {
         if slot_idx == WIRE_SNOOP_SLOTS {
             w.proto_errors += 1;
             return (
-                pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                 Err(WireError::NoSnoopSlot),
             );
         }
@@ -1749,6 +2563,7 @@ impl ChiSnoopWire {
                 // is chosen at encode.
                 ret_to_src: flit.ret_to_src || fwd,
                 prefer_unique_grant: false,
+                do_not_go_to_sd: flit.do_not_go_to_sd,
             }),
         )
     }
@@ -1866,7 +2681,7 @@ impl ChiSnoopWire {
         }
         w.slots[slot_idx] = WIRE_SLOT_EMPTY;
         (
-            pure::ChiSnoopWire::return_rx_snp_credit_step(w),
+            pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
             Ok(()),
         )
     }
@@ -1887,6 +2702,7 @@ impl ChiSnoopWire {
             match pure::RspFlit::encode(flit) {
                 Ok(word) => {
                     w.tx_rsp_sent += 1;
+                    w = pure::ChiSnoopWire::pump_step(w);
                     return (w, Some(word));
                 }
                 Err(_) => w.proto_errors += 1,
@@ -1911,6 +2727,7 @@ impl ChiSnoopWire {
             match pure::DatFlit::encode(flit) {
                 Ok(words) => {
                     w.tx_dat_sent += 1;
+                    w = pure::ChiSnoopWire::pump_step(w);
                     return (w, Some(words));
                 }
                 Err(_) => w.proto_errors += 1,
@@ -1919,53 +2736,402 @@ impl ChiSnoopWire {
         (w, None)
     }
 
-    /// RXRSP intake for this slice: only the LCrdReturn form,
-    /// replenishing one TXRSP credit. Anything else belongs to
-    /// the transaction-intake slice and is refused loudly.
-    pub fn rx_rsp_lcrd_step(self, word: u64) -> (Self, Result<(), WireError>) {
+    /// RXRSP intake (5.1/5.2): LCrdReturn replenishes one
+    /// TXRSP credit; Comp/CompDBIDResp/RespSepData record the
+    /// completion form, DBIDResp/DBIDRespOrd capture the write
+    /// destination and enable the data phase, ReadReceipt is
+    /// an ordering indication only, and RetryAck/PCrdGrant
+    /// pair in either order into one AllowRetry=0 retry.
+    /// Every arrival consumes one granted RX credit and
+    /// returns it once the flit is consumed into slot state
+    /// or refused; a down link and a credit overrun consume
+    /// none. Refusals are counted, never silently dropped,
+    /// and retain the live transaction.
+    pub fn rx_rsp_step(self, word: u64) -> (Self, Result<(), WireError>) {
         let mut w = self;
-        match pure::RspFlit::decode(word) {
-            Ok(f) => {
-                if f.op == ChiRspOp::RespLCrdReturn {
-                    let slot = TxChannel::Rsp as usize;
-                    if w.bank.tx[slot] < w.bank.cap {
-                        w.bank.tx[slot] += 1;
-                    }
-                    (w, Ok(()))
-                } else {
-                    w.proto_errors += 1;
-                    (w, Err(WireError::UnexpectedRxRsp))
-                }
-            }
+        if !w.link_up {
+            w.proto_errors += 1;
+            return (w, Err(WireError::LinkDown));
+        }
+        let rx_slot = RxChannel::Rsp as usize;
+        if w.bank.rx[rx_slot] == 0 {
+            w.proto_errors += 1;
+            return (w, Err(WireError::RxCreditExhausted));
+        }
+        w.bank.rx[rx_slot] -= 1;
+        let flit = match pure::RspFlit::decode(word) {
+            Ok(f) => f,
             Err(_) => {
                 w.proto_errors += 1;
-                (w, Err(WireError::BadFlit))
+                return (
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                    Err(WireError::BadFlit),
+                );
+            }
+        };
+        if flit.tgt_node != w.local_node {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Err(WireError::WrongTarget),
+            );
+        }
+        if flit.op == ChiRspOp::RespLCrdReturn {
+            let slot = TxChannel::Rsp as usize;
+            if w.bank.tx[slot] < w.bank.cap {
+                w.bank.tx[slot] += 1;
+            }
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Ok(()),
+            );
+        }
+        if flit.op == ChiRspOp::SnpResp
+            || flit.op == ChiRspOp::SnpRespFwded
+            || flit.op == ChiRspOp::CompAck
+        {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Err(WireError::UnexpectedRxRsp),
+            );
+        }
+        let idx = pure::ChiSnoopWire::txn_index(w, flit.txn_id);
+        if idx >= WIRE_TXN_SLOTS {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Err(WireError::UnknownTxn),
+            );
+        }
+        let slot = w.txns[idx];
+        // A response to a request (or retry) still queued on
+        // TXREQ cannot have been produced by the peer.
+        if !slot.issued || slot.retry_queued {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Err(WireError::ProtocolError),
+            );
+        }
+        // Completion, receipt-source and protocol-credit forms
+        // come from the home; DBID forms may come from the
+        // subordinate that owns the write buffer.
+        if (flit.op == ChiRspOp::Comp
+            || flit.op == ChiRspOp::RespSepData
+            || flit.op == ChiRspOp::RetryAck
+            || flit.op == ChiRspOp::PCrdGrant)
+            && flit.src_node != w.home_node
+        {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Err(WireError::WrongSource),
+            );
+        }
+        // While a retry is outstanding the original request
+        // was not accepted: only the credit pairing may arrive.
+        if slot.retry_ack
+            && flit.op != ChiRspOp::RetryAck
+            && flit.op != ChiRspOp::PCrdGrant
+        {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Err(WireError::ProtocolError),
+            );
+        }
+        let mut refusal = WireError::ProtocolError;
+        let mut accepted = false;
+        match flit.op {
+            ChiRspOp::RetryAck => {
+                if slot.retried || slot.retry_ack {
+                    refusal = WireError::DuplicateResp;
+                } else if slot.comp_received {
+                    refusal = WireError::ProtocolError;
+                } else if slot.pcrd_type_valid && slot.pcrd_type != flit.pcrd_type {
+                    refusal = WireError::ProtocolError;
+                } else {
+                    w.txns[idx].retry_ack = true;
+                    w.txns[idx].pcrd_type_valid = true;
+                    w.txns[idx].pcrd_type = flit.pcrd_type;
+                    if w.txns[idx].pcrd_granted {
+                        w.txns[idx].retry_pending = true;
+                    }
+                    accepted = true;
+                }
+            }
+            ChiRspOp::PCrdGrant => {
+                if slot.retried {
+                    // AllowRetry=0: no second retry cycle.
+                    refusal = WireError::ProtocolError;
+                } else if slot.pcrd_granted || slot.retry_pending {
+                    refusal = WireError::DuplicateResp;
+                } else if slot.pcrd_type_valid && slot.pcrd_type != flit.pcrd_type {
+                    refusal = WireError::ProtocolError;
+                } else {
+                    w.txns[idx].pcrd_granted = true;
+                    w.txns[idx].pcrd_type_valid = true;
+                    w.txns[idx].pcrd_type = flit.pcrd_type;
+                    if w.txns[idx].retry_ack {
+                        w.txns[idx].retry_pending = true;
+                    }
+                    accepted = true;
+                }
+            }
+            ChiRspOp::ReadReceipt => {
+                if !pure::ChiSnoopWire::op_expect_data(slot.op) {
+                    refusal = WireError::UnexpectedRxRsp;
+                } else if slot.receipt {
+                    refusal = WireError::DuplicateResp;
+                } else {
+                    w.txns[idx].receipt = true;
+                    accepted = true;
+                }
+            }
+            ChiRspOp::DBIDResp | ChiRspOp::DBIDRespOrd => {
+                if !pure::ChiReqOp::expects_dbid(slot.op) {
+                    refusal = WireError::ProtocolError;
+                } else if slot.dbid_valid {
+                    refusal = WireError::DuplicateResp;
+                } else {
+                    w.txns[idx].dbid_valid = true;
+                    w.txns[idx].dbid = flit.dbid;
+                    w.txns[idx].dbid_src = flit.src_node;
+                    w.txns[idx].data_pending = true;
+                    accepted = true;
+                }
+            }
+            ChiRspOp::CompDBIDResp => {
+                if !pure::ChiReqOp::expects_dbid(slot.op) {
+                    refusal = WireError::ProtocolError;
+                } else if slot.dbid_valid || slot.comp_received {
+                    refusal = WireError::DuplicateResp;
+                } else {
+                    let (w2, ok) = pure::ChiSnoopWire::record_resp_step(
+                        w,
+                        idx,
+                        flit.resp,
+                        flit.resp_err,
+                        flit.dbid,
+                        true,
+                    );
+                    w = w2;
+                    if ok {
+                        w.txns[idx].dbid_valid = true;
+                        w.txns[idx].dbid = flit.dbid;
+                        w.txns[idx].dbid_src = flit.src_node;
+                        w.txns[idx].data_pending = true;
+                        w.txns[idx].comp_received = true;
+                        w.txns[idx].comp_src = flit.src_node;
+                        accepted = true;
+                    }
+                }
+            }
+            ChiRspOp::Comp => {
+                if slot.comp_received {
+                    refusal = WireError::DuplicateResp;
+                } else if pure::ChiReqOp::expects_dbid(slot.op) && !slot.dbid_valid {
+                    // A copyback completes with its buffer
+                    // identity (CompDBIDResp) or after DBIDResp.
+                    refusal = WireError::ProtocolError;
+                } else {
+                    let (w2, ok) = pure::ChiSnoopWire::record_resp_step(
+                        w,
+                        idx,
+                        flit.resp,
+                        flit.resp_err,
+                        flit.dbid,
+                        true,
+                    );
+                    w = w2;
+                    if ok {
+                        w.txns[idx].comp_received = true;
+                        w.txns[idx].comp_src = flit.src_node;
+                        accepted = true;
+                    }
+                }
+            }
+            ChiRspOp::RespSepData => {
+                if !pure::ChiSnoopWire::op_expect_data(slot.op) {
+                    refusal = WireError::ProtocolError;
+                } else if slot.comp_received {
+                    refusal = WireError::DuplicateResp;
+                } else {
+                    let (w2, ok) = pure::ChiSnoopWire::record_resp_step(
+                        w,
+                        idx,
+                        flit.resp,
+                        flit.resp_err,
+                        flit.dbid,
+                        true,
+                    );
+                    w = w2;
+                    if ok {
+                        w.txns[idx].comp_received = true;
+                        w.txns[idx].comp_src = flit.src_node;
+                        accepted = true;
+                    }
+                }
+            }
+            _ => {
+                refusal = WireError::UnexpectedRxRsp;
             }
         }
+        if !accepted {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+                Err(refusal),
+            );
+        }
+        w.rx_rsp_accepted += 1;
+        w = pure::ChiSnoopWire::finalize_step(w, idx);
+        w = pure::ChiSnoopWire::pump_step(w);
+        (
+            pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Rsp),
+            Ok(()),
+        )
     }
 
-    /// RXDAT intake for this slice: only the LCrdReturn form,
-    /// replenishing one TXDAT credit.
-    pub fn rx_dat_lcrd_step(self, words: [u64; 6]) -> (Self, Result<(), WireError>) {
+    /// RXDAT intake (5.1/5.2, 3.4): LCrdReturn replenishes
+    /// one TXDAT credit; CompData beats assemble the fill line
+    /// by DataID in either arrival order and carry the
+    /// completion form, DataSepResp beats owe a separate
+    /// response, and SnpRespDataFwded beats are forwarded fill
+    /// data owing the home completion. The slot is the sink
+    /// secured before the RX credit returns. Duplicate beats,
+    /// unknown identities and state-inconsistent beats are
+    /// refused counted with the transaction retained.
+    pub fn rx_dat_step(self, words: [u64; 6]) -> (Self, Result<(), WireError>) {
         let mut w = self;
-        match pure::DatFlit::decode(words) {
-            Ok(f) => {
-                if f.op == ChiDatOp::DataLCrdReturn {
-                    let slot = TxChannel::Dat as usize;
-                    if w.bank.tx[slot] < w.bank.cap {
-                        w.bank.tx[slot] += 1;
-                    }
-                    (w, Ok(()))
-                } else {
-                    w.proto_errors += 1;
-                    (w, Err(WireError::UnexpectedRxDat))
-                }
-            }
+        if !w.link_up {
+            w.proto_errors += 1;
+            return (w, Err(WireError::LinkDown));
+        }
+        let rx_slot = RxChannel::Dat as usize;
+        if w.bank.rx[rx_slot] == 0 {
+            w.proto_errors += 1;
+            return (w, Err(WireError::RxCreditExhausted));
+        }
+        w.bank.rx[rx_slot] -= 1;
+        let flit = match pure::DatFlit::decode(words) {
+            Ok(f) => f,
             Err(_) => {
                 w.proto_errors += 1;
-                (w, Err(WireError::BadFlit))
+                return (
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                    Err(WireError::BadFlit),
+                );
             }
+        };
+        if flit.tgt_node != w.local_node {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::WrongTarget),
+            );
         }
+        if flit.op == ChiDatOp::DataLCrdReturn {
+            let slot = TxChannel::Dat as usize;
+            if w.bank.tx[slot] < w.bank.cap {
+                w.bank.tx[slot] += 1;
+            }
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Ok(()),
+            );
+        }
+        if flit.op != ChiDatOp::CompData
+            && flit.op != ChiDatOp::DataSepResp
+            && flit.op != ChiDatOp::SnpRespDataFwded
+        {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::UnexpectedRxDat),
+            );
+        }
+        let idx = pure::ChiSnoopWire::txn_index(w, flit.txn_id);
+        if idx >= WIRE_TXN_SLOTS {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::UnknownTxn),
+            );
+        }
+        let slot = w.txns[idx];
+        if !slot.issued || slot.retry_queued || slot.retry_ack {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::ProtocolError),
+            );
+        }
+        if !pure::ChiSnoopWire::op_expect_data(slot.op) {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::ProtocolError),
+            );
+        }
+        let beat = match flit.data_id {
+            0b00 => 0usize,
+            0b10 => 1usize,
+            _ => {
+                w.proto_errors += 1;
+                return (
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                    Err(WireError::BadFlit),
+                );
+            }
+        };
+        if slot.data_mask & (1u8 << beat) != 0 {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::DuplicateBeat),
+            );
+        }
+        let (w2, ok) = pure::ChiSnoopWire::record_resp_step(
+            w,
+            idx,
+            flit.resp,
+            flit.resp_err,
+            flit.dbid,
+            flit.op != ChiDatOp::SnpRespDataFwded,
+        );
+        w = w2;
+        if !ok {
+            w.proto_errors += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+                Err(WireError::ProtocolError),
+            );
+        }
+        let mut wi = 0usize;
+        while wi < 4 {
+            let off = beat.wrapping_mul(32).wrapping_add(wi.wrapping_mul(8));
+            let mut b = 0usize;
+            while b < 8 {
+                w.txns[idx].line_data[off.wrapping_add(b)] =
+                    (flit.data[wi].wrapping_shr(b.wrapping_mul(8) as u32) & 0xFF) as u8;
+                b = b.wrapping_add(1);
+            }
+            wi += 1;
+        }
+        w.txns[idx].data_mask |= 1u8 << beat;
+        if flit.op == ChiDatOp::CompData {
+            w.txns[idx].comp_received = true;
+            w.txns[idx].comp_src = flit.src_node;
+        }
+        w.rx_dat_accepted += 1;
+        w = pure::ChiSnoopWire::finalize_step(w, idx);
+        w = pure::ChiSnoopWire::pump_step(w);
+        (
+            pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Dat),
+            Ok(()),
+        )
     }
 }
 
@@ -1973,15 +3139,21 @@ impl ChiSnoopWire {
 /// the checked by-value steps above. CL bodies call the steps
 /// through `pure::ChiSnoopWire::..._step`.
 impl ChiSnoopWire {
-    pub fn new(local_node: u16, cap: u8) -> Self {
+    pub fn new(local_node: u16, home_node: u16, cap: u8) -> Self {
         let cap = cap.clamp(1, WIRE_SNOOP_SLOTS as u8);
         let mut w = Self::DEFAULT;
         w.local_node = local_node;
+        w.home_node = home_node;
         w.bank = LinkCreditBank::new(cap);
         w
     }
-    pub fn configure(&mut self, local_node: u16, cap: u8) -> Result<(), WireError> {
-        let (w, r) = self.configure_step(local_node, cap);
+    pub fn configure(
+        &mut self,
+        local_node: u16,
+        home_node: u16,
+        cap: u8,
+    ) -> Result<(), WireError> {
+        let (w, r) = self.configure_step(local_node, home_node, cap);
         *self = w;
         r
     }
@@ -2018,14 +3190,42 @@ impl ChiSnoopWire {
         *self = w;
         r
     }
-    pub fn rx_rsp_lcrd(&mut self, word: u64) -> Result<(), WireError> {
-        let (w, r) = self.rx_rsp_lcrd_step(word);
+    pub fn rx_rsp(&mut self, word: u64) -> Result<(), WireError> {
+        let (w, r) = self.rx_rsp_step(word);
         *self = w;
         r
     }
-    pub fn rx_dat_lcrd(&mut self, words: [u64; 6]) -> Result<(), WireError> {
-        let (w, r) = self.rx_dat_lcrd_step(words);
+    pub fn rx_dat(&mut self, words: [u64; 6]) -> Result<(), WireError> {
+        let (w, r) = self.rx_dat_step(words);
         *self = w;
         r
+    }
+    pub fn issue_txn(&mut self, req: WireTxnReq) -> Result<u16, WireError> {
+        let (w, r) = self.issue_txn_step(req);
+        *self = w;
+        r
+    }
+    pub fn pop_tx_req(&mut self) -> Option<[u64; 2]> {
+        let (w, r) = self.pop_tx_req_step();
+        *self = w;
+        r
+    }
+    pub fn pop_completion(&mut self) -> Option<WireTxnDone> {
+        let (w, r) = self.pop_completion_step();
+        *self = w;
+        r
+    }
+    pub fn grant_tx_req_credit(&mut self, n: u8) {
+        *self = self.grant_tx_req_credit_step(n);
+    }
+    pub fn take_rx_rsp_credit_returns(&mut self) -> u8 {
+        let (w, n) = self.take_rx_rsp_credit_returns_step();
+        *self = w;
+        n
+    }
+    pub fn take_rx_dat_credit_returns(&mut self) -> u8 {
+        let (w, n) = self.take_rx_dat_credit_returns_step();
+        *self = w;
+        n
     }
 }

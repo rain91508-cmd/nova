@@ -53,7 +53,7 @@ fn resp(id: u16, data: Option<u8>, fin: CohState, dirty: bool) -> WireSnoopResp 
 }
 
 fn up(cap: u8) -> ChiSnoopWire {
-    let mut w = ChiSnoopWire::new(LOCAL, cap);
+    let mut w = ChiSnoopWire::new(LOCAL, HOME, cap);
     w.activate();
     w
 }
@@ -237,7 +237,7 @@ fn wire_link_credits_gate_both_directions() {
     assert_eq!(w.tx_credit(TxChannel::Rsp), 0);
     assert!(w.pop_tx_rsp().is_none(), "held, not dropped");
     assert_eq!(w.tx_rsp_pending(), 1);
-    w.rx_rsp_lcrd(RspFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
+    w.rx_rsp(RspFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
         .unwrap();
     assert!(w.pop_tx_rsp().is_some());
     cov.hit("tx_rsp_credit_stall");
@@ -259,11 +259,11 @@ fn wire_link_credits_gate_both_directions() {
     // TXRSP had one credit left after the LCrdReturn cycle
     // above spent it; grant one and prove RSP flows while DAT
     // is still stalled.
-    w.rx_rsp_lcrd(RspFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
+    w.rx_rsp(RspFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
         .unwrap();
     assert!(w.pop_tx_rsp().is_some(), "RSP flows while DAT stalled");
     assert!(w.pop_tx_dat().is_none());
-    w.rx_dat_lcrd(DatFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
+    w.rx_dat(DatFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
         .unwrap();
     let beat = DatFlit::decode(w.pop_tx_dat().expect("held beat")).unwrap();
     assert_eq!(beat.txn_id, 5);
@@ -273,20 +273,20 @@ fn wire_link_credits_gate_both_directions() {
     // Surplus LCrdReturns clamp at the cap: no manufactured
     // capacity.
     for _ in 0..5 {
-        w.rx_dat_lcrd(DatFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
+        w.rx_dat(DatFlit::lcrd_return(HOME, LOCAL).encode().unwrap())
             .unwrap();
     }
     assert_eq!(w.tx_credit(TxChannel::Dat), 2);
     cov.hit("credit_clamp");
 
-    // Non-LCrdReturn RXRSP/RXDAT are refused loudly (next
-    // slice owns transaction intake), never dropped silently.
+    // Transaction forms with no live owner are refused
+    // loudly, never dropped silently.
     let comp = RspFlit { op: ChiRspOp::Comp, ..RspFlit::lcrd_return(HOME, LOCAL) };
-    assert_eq!(w.rx_rsp_lcrd(comp.encode().unwrap()), Err(WireError::UnexpectedRxRsp));
+    assert_eq!(w.rx_rsp(comp.encode().unwrap()), Err(WireError::UnknownTxn));
     let comp_data = DatFlit { op: ChiDatOp::CompData, ..DatFlit::lcrd_return(HOME, LOCAL) };
     assert_eq!(
-        w.rx_dat_lcrd(comp_data.encode().unwrap()),
-        Err(WireError::UnexpectedRxDat)
+        w.rx_dat(comp_data.encode().unwrap()),
+        Err(WireError::UnknownTxn)
     );
     cov.hit("unexpected_rx_refused");
 
@@ -303,7 +303,7 @@ fn wire_link_credits_gate_both_directions() {
 #[test]
 fn wire_refusals_and_link_state() {
     let mut cov = Cov(BTreeSet::new());
-    let mut w = ChiSnoopWire::new(LOCAL, 4);
+    let mut w = ChiSnoopWire::new(LOCAL, HOME, 4);
 
     // Down link accepts no traffic and consumes no credit.
     assert_eq!(
@@ -368,10 +368,10 @@ fn wire_refusals_and_link_state() {
     cov.hit("deactivate_idle");
 
     // Configure only while down and idle.
-    w.configure(5, 2).unwrap();
+    w.configure(5, HOME, 2).unwrap();
     assert_eq!(w.local_node(), 5);
     w.activate();
-    assert_eq!(w.configure(6, 2), Err(WireError::LinkBusy));
+    assert_eq!(w.configure(6, HOME, 2), Err(WireError::LinkBusy));
     cov.hit("configure_gate");
 
     cov.close(&[
@@ -581,7 +581,7 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
                     caller
                 }};
             }
-            let cfg_in = ext!((u16, u8), SnoopPortCL::chi_config_in_ref());
+            let cfg_in = ext!((u16, u16, u8), SnoopPortCL::chi_config_in_ref());
             let link_in = ext!(bool, SnoopPortCL::chi_link_cmd_in_ref());
             let snp_in = ext!([u64; 2], SnoopPortCL::rx_snp_in_ref());
             let rsp_in = ext!(u64, SnoopPortCL::rx_rsp_in_ref());
@@ -602,7 +602,7 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             // credit pool is one deep, so backpressure is
             // observable on the wire.
             let c = cfg_in.clone();
-            sim.tick_with(|| c.call((LOCAL, 1)));
+            sim.tick_with(|| c.call((LOCAL, HOME, 1)));
             let l = link_in.clone();
             sim.tick_with(|| l.call(true));
             for _ in 0..10 {

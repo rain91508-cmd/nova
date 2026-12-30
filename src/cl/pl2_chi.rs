@@ -32,9 +32,12 @@
 //! L1D/ICache back-invalidation and release-event path; the
 //! directory below remains the standalone reference model.
 //!
-//! Residue (named, not silently dropped): TXREQ issue and
-//! RXRSP/RXDAT transaction intake on the wire (slice A wires
-//! RXSNP/TXRSP/TXDAT plus link credits in pl2_flit);
+//! Residue (named, not silently dropped): NC ReadNoSnp/
+//! WriteNoSnp wire issue and the PL2 miss/writeback reroute
+//! from the legacy memory port onto TXREQ (the wire adapter
+//! in pl2_flit issues the modelled full-line forms and
+//! consumes RXRSP/RXDAT transaction intake; the tracker
+//! below remains the standalone obligation reference);
 //! DVM flit routing; sector-RAM
 //! datapath, waiter merging, reserved-way generations and
 //! copyback/refill data buffers (2.3, 3.3-3.4 data side); exact
@@ -756,7 +759,7 @@ pub fn work_rank(class: WorkClass, eligible_losses: usize, compulsory: bool) -> 
 
 // ---------------------------------------------------- request selection (5.1)
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum ChiReqOp {
     ReadClean,
     ReadUnique,
@@ -1253,6 +1256,10 @@ pub struct SnoopReq {
     /// SnpPreferUnique exclusive-sequence outcome, decided by
     /// the adapter from CHI state; true = Unique action.
     pub prefer_unique_grant: bool,
+    /// CHI DoNotGoToSD: a Shared-action outcome must not
+    /// retain SharedDirty; dirty responsibility transfers
+    /// and the retained state is SharedClean (5.1/5.3).
+    pub do_not_go_to_sd: bool,
     /// A prerequisite L1D drain for this line is still
     /// unaccepted: drain precedence defers snoop acceptance
     /// (5.4). A simultaneous matching drain has precedence at
@@ -1318,6 +1325,7 @@ const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
         ret_to_src: false,
         fwd: None,
         prefer_unique_grant: false,
+        do_not_go_to_sd: false,
         prerequisite_drain_pending: false,
     },
     plan: SnoopPlan {
@@ -1397,11 +1405,12 @@ pub mod pure {
         ret_to_src: bool,
         has_fwd: bool,
         prefer_unique_grant: bool,
+        do_not_go_to_sd: bool,
     ) -> (CohState, SnoopRespKind, bool, bool, bool, bool) {
         let valid = state != CohState::Invalid;
         let dirty = is_dirty(state);
         // (final, resp, dirty_transfer, backinv_i, backinv_d, event)
-        match op {
+        let (fin, resp, dt, bi, bd, event) = match op {
             SnoopOp::Query => (state, SnoopRespKind::NoData, false, false, false, false),
             SnoopOp::StashUnique | SnoopOp::StashShared => {
                 (state, SnoopRespKind::Declined, false, false, false, false)
@@ -1446,6 +1455,7 @@ pub mod pure {
                 ret_to_src,
                 has_fwd,
                 false,
+                do_not_go_to_sd,
             ),
             SnoopOp::Unique
             | SnoopOp::CleanInvalid
@@ -1461,6 +1471,33 @@ pub mod pure {
                 pres_d,
                 true,
             ),
+        };
+        // DoNotGoToSD suppression (CHI-E.b snoopee tables via
+        // spec 5.1/5.3): a Shared-action outcome that would
+        // retain SharedDirty instead discharges the dirty
+        // obligation with the data and retains SharedClean.
+        // The dirty data obligation stands even when clean
+        // data could be suppressed (RetToSrc=0, no forward):
+        // responsibility cannot transfer without the bytes.
+        // Query and stash-decline change no state and are not
+        // suppressed. A retained clean D copy may stay; the
+        // dirty-era D copy is withdrawn as in CleanShared.
+        if do_not_go_to_sd
+            && fin == CohState::SharedDirty
+            && (op == SnoopOp::Shared
+                || op == SnoopOp::Clean
+                || op == SnoopOp::PreferUnique)
+        {
+            (
+                CohState::SharedClean,
+                data_resp(true, valid, has_fwd),
+                true,
+                bi,
+                bd || pres_d,
+                event,
+            )
+        } else {
+            (fin, resp, dt, bi, bd, event)
         }
     }
 }
@@ -2200,6 +2237,7 @@ impl<
             req.ret_to_src,
             req.fwd.is_some(),
             req.prefer_unique_grant,
+            req.do_not_go_to_sd,
         );
         // Block the line + start back-invalidation when resident
         // and the snoop changes state or withdraws copies.

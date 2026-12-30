@@ -56,6 +56,7 @@ fn snoop_req(op: SnoopOp, addr: u64, txn: u16) -> SnoopReq {
         ret_to_src: true,
         fwd: None,
         prefer_unique_grant: false,
+        do_not_go_to_sd: false,
         prerequisite_drain_pending: false,
     }
 }
@@ -765,7 +766,7 @@ fn snoop_decision_table_spot_checks() {
     use CohState::*;
     // Absent: invalidation event, no data/backinv.
     let (fin, resp, dt, bi, bd, ev) =
-        snoop_decision(SnoopOp::Unique, Invalid, false, false, true, false, false);
+        snoop_decision(SnoopOp::Unique, Invalid, false, false, true, false, false, false);
     assert_eq!(
         (fin, resp, dt, bi, bd, ev),
         (Invalid, SnoopRespKind::NoData, false, false, false, true)
@@ -779,11 +780,12 @@ fn snoop_decision_table_spot_checks() {
         true,
         false,
         false,
+        false,
     );
     assert_eq!((fin, dt), (SharedClean, true));
     // Clean on SharedClean: no data needed, state retained.
     let (fin, resp, ..) =
-        snoop_decision(SnoopOp::Clean, SharedClean, true, true, false, false, false);
+        snoop_decision(SnoopOp::Clean, SharedClean, true, true, false, false, false, false);
     assert_eq!((fin, resp), (SharedClean, SnoopRespKind::NoData));
     // Race actions (5.4).
     assert_eq!(

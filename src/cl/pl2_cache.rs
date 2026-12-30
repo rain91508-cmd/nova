@@ -88,16 +88,25 @@
 //!   Shared is not forgotten), the adapter reports a returned
 //!   fill/grant state on `perm_update_req`, and a local write
 //!   (drain/scalar/CBO.ZERO merge, PTE A/D CAS) to a Shared
-//!   resident holds behind a `perm_upgrade_req` (CleanUnique
-//!   seam) until `perm_upgrade_grant` returns Unique. A load
-//!   fill installs UniqueClean (a legal ReadClean retained
-//!   state) until the adapter reports Shared; a store fill
-//!   installs UniqueDirty. The legacy memory port carries no
-//!   returned Resp state, so that report is the adapter seam.
-//!   Composed, the grant still comes from the auto-grant
-//!   sink: the real CleanUnique needs the TXREQ issue slice
-//!   (home-node binding, transaction identity, RetryAck/PCrd
-//!   handling, RXRSP Comp intake), named residue.
+//!   resident holds behind an identity-tagged
+//!   `perm_upgrade_req` (CleanUnique seam) until the matching
+//!   `perm_upgrade_grant` returns Unique; a Shared/Invalid
+//!   grant or a conflicting snoop makes the held write
+//!   re-request or reacquire, never modify a lost copy. A
+//!   snoop orders before an unpermissioned held write/CAS
+//!   (its bytes are excluded from the snoop data), so no
+//!   snoop waits for a grant that may depend on its response
+//!   (5.4). A load fill installs UniqueClean (a legal
+//!   ReadClean retained state) until the adapter reports
+//!   Shared; a store fill installs UniqueDirty. The legacy
+//!   memory port carries no returned Resp state, so that
+//!   report is the adapter seam; the demand-miss fill
+//!   install join stays on the legacy memory port (residue
+//!   below). Composed, the grant is the TXREQ CleanUnique
+//!   completion through `SnoopPortCL`, echoing the request
+//!   identity (see `PermUpgradeReq` for the exact contract);
+//!   a standalone PL2 keeps the auto-grant sink binding,
+//!   which echoes the identity and defines no semantics.
 //! - DVM wiring (spec 5.3): `ext_dvm_req` parts join in four
 //!   slots with no data tag lookup; dispatch to the selected
 //!   participant (TLBI barrier by tid, ICache flush, BTB flush)
@@ -266,6 +275,15 @@ pub struct AsyncFault {
 /// adapter identity carried through back-invalidation, the
 /// release event and the response; it must differ from
 /// `RELEASE_ID_NONE` and from every live snoop identity.
+/// `prefer_unique_grant` is the adapter's SnpPreferUnique
+/// exclusive-sequence outcome: true takes the Unique
+/// (invalidate) action, false the Shared (downgrade) action;
+/// presenting false is always a legal Shared action, so an
+/// adapter without exclusive-sequence state may do so.
+/// `do_not_go_to_sd` is the CHI DoNotGoToSD field: a
+/// Shared-action outcome must not retain SharedDirty (the
+/// dirty obligation transfers with the data and the retained
+/// state is SharedClean).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ExtSnoopReq {
     pub line_addr: u64,
@@ -273,6 +291,7 @@ pub struct ExtSnoopReq {
     pub op: SnoopOp,
     pub ret_to_src: bool,
     pub prefer_unique_grant: bool,
+    pub do_not_go_to_sd: bool,
 }
 
 pub const EXT_SNOOP_REQ_EMPTY: ExtSnoopReq = ExtSnoopReq {
@@ -281,6 +300,7 @@ pub const EXT_SNOOP_REQ_EMPTY: ExtSnoopReq = ExtSnoopReq {
     op: SnoopOp::Query,
     ret_to_src: false,
     prefer_unique_grant: false,
+    do_not_go_to_sd: false,
 };
 
 /// External snoop completion (spec 5.3/5.4): emitted only after
@@ -315,21 +335,67 @@ pub const EXT_SNOOP_RESP_EMPTY: ExtSnoopResp = ExtSnoopResp {
     final_state: CohState::Invalid,
 };
 
-/// CleanUnique seam (spec 5.1): a local write to a Shared
-/// resident requests Unique permission; the write holds until
-/// the grant returns a Unique state. A Shared grant is a
-/// refused/downgraded upgrade: the write re-requests (a
-/// conflicting invalidation meanwhile turns it into a miss).
+/// CleanUnique seam (spec 5.1/5.4): a local write (drain,
+/// scalar/CBO.ZERO store, PTE A/D CAS) to a Shared resident
+/// requests Unique permission on `perm_upgrade_req`; the
+/// write holds in protected storage, unmerged and without a
+/// response, until the matching grant returns Unique.
+///
+/// Contract for the CHI adapter (the TXREQ wire layer):
+/// - PL2 allocates `upgrade_id` (nonzero, unique among live
+///   requests, fresh on every re-request) and presents at
+///   most four live requests; a fifth held write waits in
+///   PL2 with no request presented (backpressure, no drop).
+///   Requests for one line coalesce: a held store and a held
+///   CAS for the same line share one request and release in
+///   store-then-CAS order on one Unique grant.
+/// - The adapter issues one CleanUnique per accepted request
+///   (rechecking its own transaction state at issue, 5.1;
+///   `resident_state` is the Shared state at presentation,
+///   SC or SD, and a retained data source exists) and
+///   returns exactly one `PermUpgradeGrant` per request on
+///   `perm_upgrade_grant`, echoing `line_addr` and
+///   `upgrade_id`. RetryAck/PCrd handling stays inside the
+///   adapter: a retry is not a second request or grant.
+/// - `granted_state` is the final permission from the
+///   completion Resp and dirty-transfer indication, never
+///   the request opcode (5.1): UC/UD grants Unique, SC/SD
+///   is a refused/downgraded upgrade, Invalid reports the
+///   copy lost to a conflicting invalidation. The adapter
+///   folds PassDirty into the dirty bit of `granted_state`.
+/// - A grant may arrive while a snoop for the line is live
+///   or after the line was invalidated, downgraded or
+///   replaced: PL2 rechecks the resident copy at grant and
+///   never modifies or resurrects a lost copy. A grant whose
+///   identity matches no live request (duplicate, stale, or
+///   unsolicited) is ignored and changes no state.
+/// - On a Shared grant PL2 retains the granted Shared state
+///   (dirty obligation is never dropped by a grant: the
+///   retained dirty bit is resident-dirty OR granted-dirty)
+///   and re-requests with a fresh identity. On Invalid with
+///   the copy already gone the held write reacquires as a
+///   miss; on Invalid with the copy still resident PL2
+///   retains it and re-requests rather than discarding
+///   dirty bytes, so the adapter presents Invalid only as
+///   the completion after a conflicting invalidation.
+/// - PL2 presents no request while a snoop for the line is
+///   live, and a snoop orders before an unpermissioned held
+///   write, so the adapter never has to serialize a
+///   CleanUnique issue against its own snoop response for
+///   the same line at this seam; CHI hazard rules for the
+///   issued transaction remain the adapter's (5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PermUpgradeReq {
     pub line_addr: u64,
     pub resident_state: CohState,
+    pub upgrade_id: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PermUpgradeGrant {
     pub line_addr: u64,
     pub granted_state: CohState,
+    pub upgrade_id: u16,
 }
 
 /// Adapter report of a returned fill/grant state (spec 5.1:
@@ -342,6 +408,21 @@ pub struct PermUpdate {
     pub line_addr: u64,
     pub state: CohState,
 }
+
+pub const PERM_UPGRADE_REQ_EMPTY: PermUpgradeReq = PermUpgradeReq {
+    line_addr: 0,
+    resident_state: CohState::Invalid,
+    upgrade_id: 0,
+};
+pub const PERM_UPGRADE_GRANT_EMPTY: PermUpgradeGrant = PermUpgradeGrant {
+    line_addr: 0,
+    granted_state: CohState::Invalid,
+    upgrade_id: 0,
+};
+pub const PERM_UPDATE_EMPTY: PermUpdate = PermUpdate {
+    line_addr: 0,
+    state: CohState::Invalid,
+};
 
 /// DVM operations (spec 5.3; mirrors `pl2_chi::DvmOp`).
 pub const DVM_OP_TLBI: u8 = 0;
@@ -394,18 +475,31 @@ pub const DVM_SLOT_EMPTY: DvmSlot = DvmSlot {
     acked: false,
 };
 
+/// One live CleanUnique upgrade (spec 5.1): allocated when a
+/// held write first needs Unique, presented once (`sent`)
+/// with its identity, retired exactly once by the matching
+/// grant, a conflicting invalidation, or a store-fill
+/// install that reacquired the line Unique.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PermUpgSlot {
     pub valid: bool,
     pub line_addr: u64,
     pub sent: bool,
+    pub upgrade_id: u16,
 }
 
 pub const PERM_UPG_SLOT_EMPTY: PermUpgSlot = PermUpgSlot {
     valid: false,
     line_addr: 0,
     sent: false,
+    upgrade_id: 0,
 };
+
+/// Concurrent CleanUnique upgrades presented to the adapter.
+/// Held writes beyond this wait in PL2 (rare-case capacity:
+/// one held store plus one CAS head can request at once in
+/// this structure, the rest is snoop/grant overlap headroom).
+pub const PL2_PERM_UPG_SLOTS: usize = 4;
 
 /// Snoop slots (spec 7.2: eight slots, one issue per cycle).
 pub const PL2_SNOOP_SLOTS: usize = 8;
@@ -433,6 +527,7 @@ pub struct SnoopSlot {
     pub op: SnoopOp,
     pub ret_to_src: bool,
     pub prefer_unique_grant: bool,
+    pub do_not_go_to_sd: bool,
     pub backinv_i: bool,
     pub backinv_d: bool,
     pub sent_i: bool,
@@ -461,6 +556,7 @@ pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
     op: SnoopOp::Query,
     ret_to_src: false,
     prefer_unique_grant: false,
+    do_not_go_to_sd: false,
     backinv_i: false,
     backinv_d: false,
     sent_i: false,
@@ -927,7 +1023,11 @@ struct ArrInstallOp {
 /// Permission-state delta for one resident way; commit applies
 /// it only while the way still holds `tag`, so a grant/update
 /// staged before a same-tick replacement cannot mark the new
-/// key Shared or dirty.
+/// key Shared or dirty. Grant/update deltas order before a
+/// same-tick merge (the merge they release sets UD after
+/// them); a snoop final-state delta orders after it (the
+/// merge ordered before the snoop decision, the retained
+/// final state is the snoop's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct SharedOp {
     index: usize,
@@ -936,6 +1036,7 @@ struct SharedOp {
     shared: bool,
     dirty: bool,
     apply_dirty: bool,
+    after_merge: bool,
 }
 
 const SHARED_OP_EMPTY: SharedOp = SharedOp {
@@ -945,6 +1046,7 @@ const SHARED_OP_EMPTY: SharedOp = SharedOp {
     shared: false,
     dirty: false,
     apply_dirty: false,
+    after_merge: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -1000,7 +1102,8 @@ struct PL2StepDelta<
     shared_ops: [SharedOp; 8],
     next_dvm: [DvmSlot; PL2_DVM_SLOTS],
     next_dvm_hold: [Option<ExtDvmReq>; 4],
-    next_perm_upg: [PermUpgSlot; 4],
+    next_perm_upg: [PermUpgSlot; PL2_PERM_UPG_SLOTS],
+    next_perm_upg_id_alloc: u16,
     next_snoop: [SnoopSlot; PL2_SNOOP_SLOTS],
     next_snoop_id_alloc: u16,
     next_snoop_seq: u64,
@@ -1482,8 +1585,12 @@ pub struct PL2CacheCL<
     pub state_snoop: [SnoopSlot; PL2_SNOOP_SLOTS],
     #[state(default = [DVM_SLOT_EMPTY; PL2_DVM_SLOTS])]
     pub state_dvm: [DvmSlot; PL2_DVM_SLOTS],
-    #[state(default = [PERM_UPG_SLOT_EMPTY; 4])]
-    pub state_perm_upg: [PermUpgSlot; 4],
+    #[state(default = [PERM_UPG_SLOT_EMPTY; PL2_PERM_UPG_SLOTS])]
+    pub state_perm_upg: [PermUpgSlot; PL2_PERM_UPG_SLOTS],
+    /// CleanUnique identity allocator: nonzero, fresh on
+    /// every (re-)request, never reused while live.
+    #[state(default = 1)]
+    state_perm_upg_id_alloc: u16,
     /// DVM parts held while every slot is live (a part joining
     /// a live identity never waits for a free slot).
     #[state(default = [None; 4])]
@@ -1587,7 +1694,8 @@ pub struct PL2CacheCL<
     /// External snoop completion to the CHI adapter seam.
     #[caller]
     pub ext_snoop_resp: Caller<ExtSnoopResp, ()>,
-    /// CleanUnique upgrade request to the CHI adapter seam.
+    /// CleanUnique upgrade request to the CHI adapter seam
+    /// (contract on `PermUpgradeReq`).
     #[caller]
     pub perm_upgrade_req: Caller<PermUpgradeReq, ()>,
     /// DVM participant: TLBI barrier request by tid (MMU
@@ -1957,6 +2065,32 @@ impl<
         let mut i = 0;
         while i < PL2_SNOOP_SLOTS {
             if snoops[i].valid && snoops[i].line_addr == line_addr {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// A same-line snoop past its order point (decision
+    /// taken, or an internal withdrawal): a local merge/CAS
+    /// now would modify the copy behind a final state the
+    /// snoop already fixed, so the write holds until the
+    /// slot frees and rechecks (spec 5.4). A snoop still at
+    /// its order point does not block: a merge this cycle
+    /// orders before it and enters its decision.
+    fn snoop_decided_blocked(
+        &self,
+        snoops: &[SnoopSlot; PL2_SNOOP_SLOTS],
+        line_addr: u64,
+    ) -> bool {
+        let mut i = 0;
+        while i < PL2_SNOOP_SLOTS {
+            if snoops[i].valid
+                && snoops[i].line_addr == line_addr
+                && !(snoops[i].kind == SNOOP_KIND_EXT
+                    && snoops[i].stage == SNOOP_STAGE_WAIT_ORDER)
+            {
                 return true;
             }
             i += 1;
@@ -2361,7 +2495,9 @@ impl<
         self.pending_dvm_ic_ack.set(ack);
     }
 
-    /// CleanUnique grant from the CHI adapter seam.
+    /// CleanUnique grant from the CHI adapter seam: exactly
+    /// one per presented `perm_upgrade_req`, echoing its
+    /// `line_addr`/`upgrade_id` (see `PermUpgradeReq`).
     #[callee(rdy = !self.pending_perm_grant.valid(), vis = bypass)]
     pub fn perm_upgrade_grant(&mut self, grant: PermUpgradeGrant) {
         self.pending_perm_grant.set(grant);
@@ -2501,6 +2637,7 @@ impl<
         let mut dvms = self.state_dvm;
         let mut dvm_hold = self.state_dvm_hold;
         let mut perm_upgs = self.state_perm_upg;
+        let mut next_perm_upg_id = self.state_perm_upg_id_alloc;
         let mut shared_ops = [SHARED_OP_EMPTY; 8];
         let mut shared_op_count = 0usize;
         let mut next_snoop_id_alloc = self.state_snoop_id_alloc;
@@ -2536,23 +2673,43 @@ impl<
         };
         let mem_resp_opt = self.pending_mem_resp.try_consume();
 
-        // Permission grant/update intake (spec 5.1): a Unique
-        // grant clears the shared bit (tag-checked at commit)
-        // and the upgrade slot; a Shared grant frees the slot
-        // so the held write re-requests. An update records the
+        // Permission grant/update intake (spec 5.1/5.4): only
+        // a grant matching a live presented request by line
+        // and identity retires its slot, exactly once; a
+        // duplicate, stale or unsolicited grant changes no
+        // state. The resident copy is rechecked at grant: a
+        // Unique/Shared grant applies to the resident way
+        // only (tag-checked again at commit), so a grant for
+        // a copy lost to a snoop or replacement neither
+        // resurrects it nor releases the held write into it
+        // (the write reacquires as a miss). A Shared grant
+        // retains the granted Shared state and the held write
+        // re-requests with a fresh identity; an Invalid grant
+        // retains a still-resident copy (dirty bytes are
+        // never discarded by a grant) and likewise
+        // re-requests. A grant never drops the dirty
+        // obligation: retained dirty is resident-dirty OR
+        // granted-dirty, so SC->UC, SD->UD, and a UC grant
+        // for an SD resident all keep the obligation until
+        // the write merges to UD. An update records the
         // returned state of a resident line.
         if let Some(grant) = self.pending_perm_grant.try_consume() {
             let la = pure::line_addr_of(grant.line_addr);
+            let mut matched = false;
             let mut ui = 0;
-            while ui < 4 {
-                if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
+            while ui < PL2_PERM_UPG_SLOTS {
+                if perm_upgs[ui].valid
+                    && perm_upgs[ui].sent
+                    && perm_upgs[ui].line_addr == la
+                    && perm_upgs[ui].upgrade_id == grant.upgrade_id
+                {
                     perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
+                    matched = true;
+                    break;
                 }
                 ui += 1;
             }
-            if grant.granted_state == CohState::UniqueClean
-                || grant.granted_state == CohState::UniqueDirty
-            {
+            if matched && grant.granted_state != CohState::Invalid {
                 let index = pure::extract_index(la, NUM_SETS);
                 let tg = pure::extract_tag(la, idx_bits);
                 let mut w = 0;
@@ -2563,9 +2720,16 @@ impl<
                                 index,
                                 way: w,
                                 tag: tg,
-                                shared: false,
-                                dirty: false,
-                                apply_dirty: false,
+                                shared: grant.granted_state == CohState::SharedClean
+                                    || grant.granted_state == CohState::SharedDirty,
+                                // Only a granted dirty obligation
+                                // is applied; resident dirty and
+                                // a same-tick merge dirty are
+                                // never cleared by a grant.
+                                dirty: true,
+                                apply_dirty: grant.granted_state == CohState::SharedDirty
+                                    || grant.granted_state == CohState::UniqueDirty,
+                                after_merge: false,
                             };
                             shared_op_count = shared_op_count.wrapping_add(1);
                         }
@@ -2593,6 +2757,7 @@ impl<
                                 dirty: upd.state == CohState::SharedDirty
                                     || upd.state == CohState::UniqueDirty,
                                 apply_dirty: true,
+                                after_merge: false,
                             };
                             shared_op_count = shared_op_count.wrapping_add(1);
                         }
@@ -2750,6 +2915,7 @@ impl<
                 op: req.op,
                 ret_to_src: req.ret_to_src,
                 prefer_unique_grant: req.prefer_unique_grant,
+                do_not_go_to_sd: req.do_not_go_to_sd,
                 ..SNOOP_SLOT_EMPTY
             };
         }
@@ -3214,29 +3380,55 @@ impl<
                         tk += 1;
                     }
                 }
-                // Shared resident (spec 3.4/5.1): a local write
+                // Shared resident (spec 3.5/5.1): a local write
                 // needs Unique first. Hold the store (no merge,
                 // no token, no drop) behind a CleanUnique
-                // upgrade request; the grant clears the shared
-                // bit and the held store then merges. Effective
-                // state includes a grant/update staged this tick.
+                // upgrade request; the matching Unique grant
+                // clears the shared bit and the held store then
+                // merges exactly once. Effective state includes
+                // a grant/update staged this tick. A snoop past
+                // its order point holds the store in protected
+                // storage without merging or requesting: the
+                // snoop orders first (5.4) and the store
+                // rechecks the retained state after it.
                 let mut shared_hit = false;
+                let mut dirty_hit = false;
                 if let Some(hw) = hit_way {
                     shared_hit = self.state_shared[index][hw];
+                    dirty_hit = self.state_dirty[index][hw];
                     let mut soi = 0;
                     while soi < shared_op_count {
                         let op = shared_ops[soi];
                         if op.index == index && op.way == hw && op.tag == tg {
                             shared_hit = op.shared;
+                            if op.apply_dirty {
+                                dirty_hit = op.dirty;
+                            }
                         }
                         soi += 1;
                     }
                 }
-                if shared_hit {
-                    let hw = hit_way.expect("shared hit way");
+                let mut perm_sent_live = false;
+                {
+                    let mut ui = 0;
+                    while ui < PL2_PERM_UPG_SLOTS {
+                        if perm_upgs[ui].valid
+                            && perm_upgs[ui].sent
+                            && perm_upgs[ui].line_addr == la
+                        {
+                            perm_sent_live = true;
+                        }
+                        ui += 1;
+                    }
+                }
+                if self.snoop_decided_blocked(&snoops, la) {
+                    // Held behind the snoop order point; the
+                    // drain is accepted into protected storage
+                    // and excluded from the snoop data.
+                } else if shared_hit {
                     let mut slot: Option<usize> = None;
                     let mut ui = 0;
-                    while ui < 4 {
+                    while ui < PL2_PERM_UPG_SLOTS {
                         if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
                             slot = Some(ui);
                             break;
@@ -3252,21 +3444,44 @@ impl<
                                 valid: true,
                                 line_addr: la,
                                 sent: false,
+                                upgrade_id: next_perm_upg_id,
                             };
+                            next_perm_upg_id = next_perm_upg_id.wrapping_add(1);
+                            if next_perm_upg_id == 0 {
+                                next_perm_upg_id = 1;
+                            }
                         }
-                        if !perm_upgs[ui].sent && self.perm_upgrade_req.rdy() {
+                        // Present no request while a snoop for
+                        // the line is live: the snoop orders
+                        // first and the presented resident
+                        // state is the retained final state.
+                        if !perm_upgs[ui].sent
+                            && !self.snoop_blocked(&snoops, la)
+                            && self.perm_upgrade_req.rdy()
+                        {
                             self.perm_upgrade_req.call(PermUpgradeReq {
                                 line_addr: la,
-                                resident_state: if self.state_dirty[index][hw] {
+                                resident_state: if dirty_hit {
                                     CohState::SharedDirty
                                 } else {
                                     CohState::SharedClean
                                 },
+                                upgrade_id: perm_upgs[ui].upgrade_id,
                             });
                             perm_upgs[ui].sent = true;
                         }
                     }
                 } else if let Some(hw) = hit_way {
+                    let mut ui = 0;
+                    while ui < PL2_PERM_UPG_SLOTS {
+                        if perm_upgs[ui].valid
+                            && !perm_upgs[ui].sent
+                            && perm_upgs[ui].line_addr == la
+                        {
+                            perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
+                        }
+                        ui += 1;
+                    }
                     if store_resp_needed && hit_tok.is_none() {
                         // Held for a later cycle; no merge, no drop.
                     } else {
@@ -3337,8 +3552,28 @@ impl<
                         }
                         work_store = None;
                     }
+                } else if perm_sent_live {
+                    // The copy was lost while its CleanUnique
+                    // is still presented: reacquisition waits
+                    // for the matching grant to retire the
+                    // slot (one acquisition per key, 5.1), then
+                    // the held write misses and reacquires.
                 } else {
                     // Miss: coalesce into ALLOCATED/MEM_ISSUED CLS_STORE MSHR or allocate.
+                    // An unpresented slot for the lost copy is
+                    // retired here; no grant is owed for it.
+                    {
+                        let mut ui = 0;
+                        while ui < PL2_PERM_UPG_SLOTS {
+                            if perm_upgs[ui].valid
+                                && !perm_upgs[ui].sent
+                                && perm_upgs[ui].line_addr == la
+                            {
+                                perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
+                            }
+                            ui += 1;
+                        }
+                    }
                     let dw = PL2Waiter {
                         idx: st.idx,
                         is_frag1: st.is_frag1,
@@ -4073,6 +4308,26 @@ impl<
                                     keeps[li - N_RD] = KEEP_ENTRY_EMPTY;
                                 }
                         }
+                    } else if {
+                        // One acquisition per key (5.1): a load
+                        // miss for a line whose CleanUnique is
+                        // still presented waits for the grant
+                        // to retire; a hit above needs no
+                        // permission and proceeds.
+                        let mut live = false;
+                        let mut ui = 0;
+                        while ui < PL2_PERM_UPG_SLOTS {
+                            if perm_upgs[ui].valid
+                                && perm_upgs[ui].sent
+                                && perm_upgs[ui].line_addr == la
+                            {
+                                live = true;
+                            }
+                            ui += 1;
+                        }
+                        live
+                    } {
+                        // Held load; rechecks next cycle.
                     } else {
                         // Miss: coalesce into ALLOCATED/MEM_ISSUED CLS_LOAD MSHR or allocate.
                         let lw = PL2Waiter {
@@ -4268,6 +4523,38 @@ impl<
                     break;
                 }
                 hw2 += 1;
+            }
+            // Spec 3.8: maintenance serializes with writes
+            // and upgrades for the key. A held write, a live
+            // CleanUnique slot, or an unfinished CAS for the
+            // line completes first; the command then acts on
+            // the resulting copy and cannot be undone by a
+            // later merge or grant.
+            if let Some(st) = work_store {
+                if st.memory_type == MEM_TYPE_CACHEABLE
+                    && pure::line_addr_of(st.phys_addr) == la
+                {
+                    maint_hazard = true;
+                }
+            }
+            {
+                let mut ui = 0;
+                while ui < PL2_PERM_UPG_SLOTS {
+                    if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
+                        maint_hazard = true;
+                    }
+                    ui += 1;
+                }
+                let mut ak = 0;
+                while ak < 2 {
+                    if ads[ak].valid
+                        && !ads[ak].done
+                        && pure::line_addr_of(ads[ak].paddr) == la
+                    {
+                        maint_hazard = true;
+                    }
+                    ak += 1;
+                }
             }
             let mut maint_tok: Option<usize> = None;
             let mut mtk = 0;
@@ -4731,6 +5018,21 @@ impl<
             };
             // Defer if same-tick merge/clear targets the victim way.
             let mut conflict = self.snoop_install_blocked(&snoops, m.line_addr);
+            // A victim under a live CleanUnique upgrade is
+            // not reused until the grant retires and the held
+            // write merges or reacquires (spec 3.8/5.1: each
+            // key serializes upgrades with replacement).
+            if existing.is_none() && self.state_valid[index][victim] {
+                let v_la =
+                    pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
+                let mut ui = 0;
+                while ui < PL2_PERM_UPG_SLOTS {
+                    if perm_upgs[ui].valid && perm_upgs[ui].line_addr == v_la {
+                        conflict = true;
+                    }
+                    ui += 1;
+                }
+            }
             // Inclusive replacement (spec 2.4/5.4): a victim with
             // L1 presence is withdrawn before its way is reused.
             if existing.is_none()
@@ -4850,7 +5152,7 @@ impl<
                 });
                 if m.access_class == CLS_STORE {
                     let mut ui = 0;
-                    while ui < 4 {
+                    while ui < PL2_PERM_UPG_SLOTS {
                         if perm_upgs[ui].valid && perm_upgs[ui].line_addr == m.line_addr {
                             perm_upgs[ui] = PERM_UPG_SLOT_EMPTY;
                         }
@@ -5025,6 +5327,47 @@ impl<
                         held_conflict = true;
                     }
                 }
+                // A snoop past its order point orders before
+                // the atomic point: hold with no exclusion and
+                // no request presented, then recheck (5.4). A
+                // presented upgrade for a lost copy likewise
+                // retires before reacquisition (one
+                // acquisition per key, 5.1).
+                if self.snoop_decided_blocked(&snoops, la) {
+                    held_conflict = true;
+                }
+                {
+                    let mut ui = 0;
+                    while ui < PL2_PERM_UPG_SLOTS {
+                        if perm_upgs[ui].valid
+                            && perm_upgs[ui].sent
+                            && perm_upgs[ui].line_addr == la
+                        {
+                            // Resident Shared still needs the
+                            // grant; absent/Unique rechecks
+                            // after it retires. The shared
+                            // branch below presents no second
+                            // request for the live slot.
+                            let index = pure::extract_index(la, NUM_SETS);
+                            let tg = pure::extract_tag(la, idx_bits);
+                            let mut resident_shared = false;
+                            let mut w = 0;
+                            while w < ASSOC {
+                                if self.state_valid[index][w]
+                                    && self.state_tag[index][w] == tg
+                                    && self.state_shared[index][w]
+                                {
+                                    resident_shared = true;
+                                }
+                                w += 1;
+                            }
+                            if !resident_shared {
+                                held_conflict = true;
+                            }
+                        }
+                        ui += 1;
+                    }
+                }
                 // Shared resident (spec 3.6/5.1): the engine
                 // obtains Unique before the atomic point. Hold
                 // the CAS (no exclusion taken) behind the same
@@ -5037,11 +5380,15 @@ impl<
                     while w < ASSOC {
                         if self.state_valid[index][w] && self.state_tag[index][w] == tg {
                             let mut shared = self.state_shared[index][w];
+                            let mut dirty = self.state_dirty[index][w];
                             let mut soi = 0;
                             while soi < shared_op_count {
                                 let op = shared_ops[soi];
                                 if op.index == index && op.way == w && op.tag == tg {
                                     shared = op.shared;
+                                    if op.apply_dirty {
+                                        dirty = op.dirty;
+                                    }
                                 }
                                 soi += 1;
                             }
@@ -5049,7 +5396,7 @@ impl<
                                 held_conflict = true;
                                 let mut slot: Option<usize> = None;
                                 let mut ui = 0;
-                                while ui < 4 {
+                                while ui < PL2_PERM_UPG_SLOTS {
                                     if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
                                         slot = Some(ui);
                                         break;
@@ -5065,16 +5412,26 @@ impl<
                                             valid: true,
                                             line_addr: la,
                                             sent: false,
+                                            upgrade_id: next_perm_upg_id,
                                         };
+                                        next_perm_upg_id =
+                                            next_perm_upg_id.wrapping_add(1);
+                                        if next_perm_upg_id == 0 {
+                                            next_perm_upg_id = 1;
+                                        }
                                     }
-                                    if !perm_upgs[ui].sent && self.perm_upgrade_req.rdy() {
+                                    if !perm_upgs[ui].sent
+                                        && !self.snoop_blocked(&snoops, la)
+                                        && self.perm_upgrade_req.rdy()
+                                    {
                                         self.perm_upgrade_req.call(PermUpgradeReq {
                                             line_addr: la,
-                                            resident_state: if self.state_dirty[index][w] {
+                                            resident_state: if dirty {
                                                 CohState::SharedDirty
                                             } else {
                                                 CohState::SharedClean
                                             },
+                                            upgrade_id: perm_upgs[ui].upgrade_id,
                                         });
                                         perm_upgs[ui].sent = true;
                                     }
@@ -6259,7 +6616,13 @@ impl<
                 }
 
                 // Retire if all waiters done & push gate satisfied.
-                let mut all_done = true;
+                // A load waiter may respond from the fill data
+                // before a deferred install (victim under a
+                // live upgrade, decided snoop): the entry
+                // retires only after installation/fault
+                // settlement (ST_PUSH_PENDING), never losing
+                // the install.
+                let mut all_done = mshrs[mk3].state >= ST_PUSH_PENDING;
                 let mut rwi = 0;
                 while rwi < mshrs[mk3].num_waiters && rwi < MAX_W {
                     if mshrs[mk3].waiters[rwi].drain_mask != 0 {
@@ -6698,26 +7061,18 @@ impl<
                         }
                         wk += 1;
                     }
-                    let mut ak = 0;
-                    while ak < 2 {
-                        if ads[ak].valid
-                            && !ads[ak].done
-                            && pure::line_addr_of(ads[ak].paddr) == la
-                        {
-                            hazard = true;
-                        }
-                        ak += 1;
-                    }
-                    if let Some(st) = work_store {
-                        if st.memory_type == MEM_TYPE_CACHEABLE
-                            && pure::line_addr_of(st.phys_addr) == la
-                            && (st.line_mask != 0
-                                || st.cbo_type == CBO_NONE
-                                || st.cbo_type == CBO_ZERO)
-                        {
-                            hazard = true;
-                        }
-                    }
+                    // An unpermissioned held write/CAS is not
+                    // a hazard (spec 5.4): the snoop orders
+                    // before it, its bytes are excluded from
+                    // the snoop data below, and it rechecks
+                    // the retained state (re-request or
+                    // reacquire) after the snoop. Blocking
+                    // here would deadlock against a grant
+                    // that depends on this snoop response. A
+                    // write/CAS that merged this cycle is
+                    // already in the resident state and data
+                    // selection; a store-miss MSHR or dirty
+                    // writeback above still serializes first.
                     if !hazard {
                         let index = pure::extract_index(la, NUM_SETS);
                         let tg = pure::extract_tag(la, idx_bits);
@@ -6811,6 +7166,7 @@ impl<
                                 snoops[sidx].ret_to_src,
                                 false,
                                 snoops[sidx].prefer_unique_grant,
+                                snoops[sidx].do_not_go_to_sd,
                             );
                         snoops[sidx].backinv_i = backinv_i;
                         snoops[sidx].backinv_d = backinv_d;
@@ -6943,6 +7299,12 @@ impl<
                             }
                         }
                         if snoops[sidx].kind == SNOOP_KIND_EXT {
+                            // Deferred local write excluded
+                            // (5.4): a held store that has not
+                            // merged has no permission and its
+                            // bytes must not enter snoop data;
+                            // a merged store is in the resident
+                            // copy / staged merge already.
                             let (fresh, cover) = self.fresh_line(
                                 la,
                                 CACHE_LINE_ZERO,
@@ -6951,7 +7313,7 @@ impl<
                                 &wbs,
                                 arr_install,
                                 arr_merge,
-                                work_store,
+                                None,
                             );
                             snoops[sidx].line_data = fresh;
                             snoops[sidx].data_valid =
@@ -6961,7 +7323,7 @@ impl<
                                 // line must not suppress the next
                                 // request for a later copy.
                                 let mut ui = 0;
-                                while ui < 4 {
+                                while ui < PL2_PERM_UPG_SLOTS {
                                     if perm_upgs[ui].valid
                                         && perm_upgs[ui].line_addr == la
                                     {
@@ -7015,6 +7377,7 @@ impl<
                                             || snoops[sidx].final_state
                                                 == CohState::UniqueDirty,
                                         apply_dirty: true,
+                                        after_merge: true,
                                     };
                                     shared_op_count = shared_op_count.wrapping_add(1);
                                 }
@@ -7158,6 +7521,7 @@ impl<
             next_dvm: dvms,
             next_dvm_hold: dvm_hold,
             next_perm_upg: perm_upgs,
+            next_perm_upg_id_alloc: next_perm_upg_id,
             next_snoop: snoops,
             next_snoop_id_alloc,
             next_snoop_seq,
@@ -7213,27 +7577,41 @@ impl<
                 self.state_repl_bits[inst.index] =
                     pure::plru_touch_bits(self.state_repl_bits[inst.index], inst.way, a_lvls);
             }
-            if let Some(mg) = d.arr_merge {
-                self.state_data[mg.index][mg.way] =
-                    pure::merge_masked(&self.state_data[mg.index][mg.way], mg.mask, &mg.data);
-                self.state_dirty[mg.index][mg.way] = true;
-                self.state_shared[mg.index][mg.way] = false;
-                self.state_line_wseq[mg.index][mg.way] = mg.wseq;
-            }
-            let mut soi = 0;
-            while soi < d.shared_op_count {
-                let op = d.shared_ops[soi];
-                if self.state_valid[op.index][op.way] && self.state_tag[op.index][op.way] == op.tag
-                {
-                    self.state_shared[op.index][op.way] = op.shared;
-                    if op.apply_dirty {
-                        self.state_dirty[op.index][op.way] = op.dirty;
-                        if !op.dirty {
-                            self.state_line_wseq[op.index][op.way] = 0;
+            // Grant/update permission deltas, then the merge
+            // they may release, then snoop final-state deltas
+            // (see SharedOp ordering).
+            let mut pass = 0;
+            while pass < 2 {
+                let mut soi = 0;
+                while soi < d.shared_op_count {
+                    let op = d.shared_ops[soi];
+                    if op.after_merge == (pass == 1)
+                        && self.state_valid[op.index][op.way]
+                        && self.state_tag[op.index][op.way] == op.tag
+                    {
+                        self.state_shared[op.index][op.way] = op.shared;
+                        if op.apply_dirty {
+                            self.state_dirty[op.index][op.way] = op.dirty;
+                            if !op.dirty {
+                                self.state_line_wseq[op.index][op.way] = 0;
+                            }
                         }
                     }
+                    soi += 1;
                 }
-                soi += 1;
+                if pass == 0 {
+                    if let Some(mg) = d.arr_merge {
+                        self.state_data[mg.index][mg.way] = pure::merge_masked(
+                            &self.state_data[mg.index][mg.way],
+                            mg.mask,
+                            &mg.data,
+                        );
+                        self.state_dirty[mg.index][mg.way] = true;
+                        self.state_shared[mg.index][mg.way] = false;
+                        self.state_line_wseq[mg.index][mg.way] = mg.wseq;
+                    }
+                }
+                pass += 1;
             }
             let mut ti = 0;
             while ti < d.touch_count {
@@ -7327,6 +7705,7 @@ impl<
             self.state_dvm = d.next_dvm;
             self.state_dvm_hold = d.next_dvm_hold;
             self.state_perm_upg = d.next_perm_upg;
+            self.state_perm_upg_id_alloc = d.next_perm_upg_id_alloc;
             self.state_snoop = d.next_snoop;
             self.state_snoop_id_alloc = d.next_snoop_id_alloc;
             self.state_snoop_seq = d.next_snoop_seq;
@@ -7385,10 +7764,12 @@ pub struct PL2ServiceSinkCL {
     #[pending]
     next_rel_ack_pop: Pending<bool>,
     // Standalone permission/DVM auto-completion: a Unique
-    // grant and participant completions the cycle after the
-    // request, so a standalone PL2 never wedges a held write
-    // or DVM. Compositions with a real adapter/participants
-    // rebind these outputs (last bind wins).
+    // grant (echoing the request identity) and participant
+    // completions the cycle after the request, so a
+    // standalone PL2 never wedges a held write or DVM. This
+    // sink is a boundary placeholder, not grant semantics:
+    // compositions with a real adapter/participants rebind
+    // these outputs (last bind wins).
     #[pending]
     pending_perm_grant: Pending<PermUpgradeGrant>,
     #[pending]
@@ -7505,6 +7886,7 @@ impl PL2ServiceSinkCL {
             } else {
                 CohState::UniqueClean
             },
+            upgrade_id: m.upgrade_id,
         });
     }
     #[callee(rdy = !self.pending_dvm_tlbi_done.valid() && self.state_dvm_tlbi_hold.is_none())]
@@ -7686,7 +8068,12 @@ impl PL2AckSinkCL {
 /// and DVM completions back into PL2. A composition with a
 /// real CHI adapter or participants rebinds the individual
 /// outputs after this helper (last bind wins); see
-/// `bind_pl2_dvm_tlbi`.
+/// `bind_pl2_dvm_tlbi`. For the CleanUnique adapter the
+/// rebind is exactly: `dut.perm_upgrade_req` to the
+/// adapter's request callee, the sink's
+/// `perm_upgrade_grant_out` to `PL2AckSinkCL` (so the PL2
+/// grant callee keeps one calling action), and the
+/// adapter's grant caller to `dut.perm_upgrade_grant`.
 pub fn bind_pl2_perm_dvm_sink<
     const NUM_SETS: usize,
     const ASSOC: usize,
@@ -8084,9 +8471,11 @@ pub fn bind_pl2_service_sink_residual<
     // auto-granted/auto-completed by the sink; the composed
     // CPU rebinds the DVM participants to the real
     // TLBI/ICache/BTB through its origin-tracking adapter
-    // (last bind wins, sink completion callers move to the
-    // ack sink). The permission grant stays on the sink
-    // until the TXREQ CleanUnique slice.
+    // and the permission upgrade to the TXREQ CleanUnique
+    // transaction in `SnoopPortCL` (last bind wins, sink
+    // completion callers move to the ack sink). The seam
+    // contract the wire adapter drives is on
+    // `PermUpgradeReq`.
     bind_pl2_perm_dvm_sink(dut, sink);
     // The composition routes real snoop acknowledgments; the
     // sink ack callers self-sink so every caller is bound.

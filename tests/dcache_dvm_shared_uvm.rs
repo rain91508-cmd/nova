@@ -105,7 +105,8 @@ sink!(
     PermUpgradeReq,
     PermUpgradeReq {
         line_addr: 0,
-        resident_state: CohState::Invalid
+        resident_state: CohState::Invalid,
+        upgrade_id: 0
     }
 );
 sink!(
@@ -499,6 +500,7 @@ impl Hier {
                 op,
                 ret_to_src: true,
                 prefer_unique_grant: false,
+                do_not_go_to_sd: false,
             })
         });
         for _ in 0..200 {
@@ -526,11 +528,19 @@ impl Hier {
         } else {
             self.cov.grant_refused_shared += 1;
         }
+        // Echo the identity of the latest presented request
+        // for the line, as the TXREQ adapter must.
+        let upgrade_id = self
+            .perm_reqs(line)
+            .last()
+            .map(|r| r.upgrade_id)
+            .unwrap_or(0);
         let c = self.grant_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpgradeGrant {
                 line_addr: line,
                 granted_state: st,
+                upgrade_id,
             })
         });
     }

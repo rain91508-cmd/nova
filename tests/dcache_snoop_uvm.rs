@@ -718,6 +718,7 @@ impl Hier {
                 op,
                 ret_to_src: true,
                 prefer_unique_grant: false,
+                do_not_go_to_sd: false,
             })
         });
         self.wait_ext_resp(id)
@@ -878,6 +879,7 @@ fn backinv_revokes_older_fill_and_blocks_new_copy() {
             op: SnoopOp::Unique,
             ret_to_src: true,
             prefer_unique_grant: false,
+            do_not_go_to_sd: false,
         })
     });
     h.run(30);
@@ -979,6 +981,7 @@ fn release_stall_holds_external_completion() {
             op: SnoopOp::Unique,
             ret_to_src: true,
             prefer_unique_grant: false,
+            do_not_go_to_sd: false,
         })
     });
     h.run(60);
@@ -1240,6 +1243,7 @@ fn composed_cpu_snoop_departs_and_core_continues() {
                     op: SnoopOp::Unique,
                     ret_to_src: true,
                     prefer_unique_grant: false,
+                    do_not_go_to_sd: false,
                 })
             });
             for _ in 0..200 {

@@ -1063,6 +1063,7 @@ fn spec_snoop_revoke_forces_confirmed_recheck() {
             op: SnoopOp::Unique,
             ret_to_src: true,
             prefer_unique_grant: false,
+            do_not_go_to_sd: false,
         })
     });
     let (cs, st) = h.wait_status(5);

@@ -26,6 +26,7 @@ fn snoop(op: SnoopOp, addr: u64, txn: u16) -> SnoopReq {
         ret_to_src: true,
         fwd: None,
         prefer_unique_grant: false,
+        do_not_go_to_sd: false,
         prerequisite_drain_pending: false,
     }
 }
