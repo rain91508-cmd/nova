@@ -112,6 +112,9 @@ pub struct TageTrainReq {
     pub alternate: PredSide,
     pub base_index: usize,
     pub d6_sat: bool,
+    pub sc_ghr: u64,
+    pub sc_participated: bool,
+    pub sc_low_margin: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -122,11 +125,14 @@ pub struct TageWindowReq {
     pub path_mode: bool,
     pub branch_keys: [u64; FT_SIZE_SLOTS],
     pub branch_count: usize,
+    pub ghr: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct TageStage1Req {
     pub count: usize,
+    pub keys: [u64; FT_SIZE_SLOTS],
+    pub ghr: u64,
     pub indices: [[usize; TAGE_NUM_TABLES]; FT_SIZE_SLOTS],
     pub tags: [[u16; TAGE_NUM_TABLES]; FT_SIZE_SLOTS],
     pub base_indices: [usize; FT_SIZE_SLOTS],
@@ -136,6 +142,8 @@ pub struct TageStage1Req {
 
 pub const TAGE_STAGE1_EMPTY: TageStage1Req = TageStage1Req {
     count: 0,
+    keys: [0; FT_SIZE_SLOTS],
+    ghr: 0,
     indices: [[0; TAGE_NUM_TABLES]; FT_SIZE_SLOTS],
     tags: [[0; TAGE_NUM_TABLES]; FT_SIZE_SLOTS],
     base_indices: [0; FT_SIZE_SLOTS],
@@ -163,6 +171,8 @@ pub const TAGE_SLOT_READS_EMPTY: TageSlotReads = TageSlotReads {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct TageStage2Reads {
     pub count: usize,
+    pub keys: [u64; FT_SIZE_SLOTS],
+    pub ghr: u64,
     pub slots: [TageSlotReads; FT_SIZE_SLOTS],
     pub h_i: [u16; TAGE_NUM_TABLES],
     pub id: u64,
@@ -170,6 +180,8 @@ pub struct TageStage2Reads {
 
 pub const TAGE_STAGE2_EMPTY: TageStage2Reads = TageStage2Reads {
     count: 0,
+    keys: [0; FT_SIZE_SLOTS],
+    ghr: 0,
     slots: [TAGE_SLOT_READS_EMPTY; FT_SIZE_SLOTS],
     h_i: [0; TAGE_NUM_TABLES],
     id: 0,
@@ -498,6 +510,7 @@ pub struct TageV2CL<
     const TABLE_SIZE: usize = TAGE_TAGGED_TABLES,
     const BANKS: usize = TAGE_BANKS,
     const BUF_DEPTH: usize = TAGE_TRAIN_BUF_DEPTH,
+    const SC_ENABLE: bool = false,
 > {
     // 8 tagged tables + 1 base table.
     #[state(default = [[TAGE_ENTRY_INVALID; TABLE_SIZE]; TAGE_NUM_TABLES])]
@@ -509,7 +522,13 @@ pub struct TageV2CL<
     #[state(default = [[[TAGE_BUF_EMPTY; BUF_DEPTH]; BANKS]; TAGE_NUM_ARRAYS])]
     pub buffers: [[[TageBufSlot; BUF_DEPTH]; BANKS]; TAGE_NUM_ARRAYS],
 
-    // 4-stage pipeline registers.
+    // Optional Statistical Corrector (SC) tables & write buffers (active when SC_ENABLE == true).
+    #[state(default = [[0; SC_TABLE_SIZE]; SC_NUM_TABLES])]
+    pub sc_tables: [[i8; SC_TABLE_SIZE]; SC_NUM_TABLES],
+    #[state(default = [[[SC_BUF_EMPTY; SC_TRAIN_BUF_DEPTH]; SC_BANKS]; SC_NUM_TABLES])]
+    pub sc_buffers: [[[ScBufSlot; SC_TRAIN_BUF_DEPTH]; SC_BANKS]; SC_NUM_TABLES],
+
+    // 4-stage (TAGE) or 5-stage (TAGE-SC) pipeline registers.
     #[state(default = TAGE_STAGE1_EMPTY)]
     stage1_req: TageStage1Req,
     #[state(default = false)]
@@ -520,8 +539,16 @@ pub struct TageV2CL<
     stage2_valid: bool,
     #[state(default = TAGE_WINDOW_RESULT_EMPTY)]
     stage3_result: TageWindowResult,
+    #[state(default = [0; FT_SIZE_SLOTS])]
+    stage3_keys: [u64; FT_SIZE_SLOTS],
+    #[state(default = 0)]
+    stage3_ghr: u64,
     #[state(default = false)]
     stage3_valid: bool,
+    #[state(default = TAGE_WINDOW_RESULT_EMPTY)]
+    stage4_result: TageWindowResult,
+    #[state(default = false)]
+    stage4_valid: bool,
     #[state(default = 0)]
     accept_seq: u64,
 
@@ -544,6 +571,8 @@ pub struct TageV2CL<
     #[pending]
     pending_train_writes: Pending<[TagePendingWrite; TAGE_MAX_WRITES]>,
     #[pending]
+    pending_sc_train: Pending<ScTrainReq>,
+    #[pending]
     pending_finalize: Pending<TageFinalizePathReq>,
     #[pending]
     pending_retry_path: Pending<()>,
@@ -551,8 +580,8 @@ pub struct TageV2CL<
     pending_squash_path: Pending<TageSquashPathReq>,
 }
 
-impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
-    TageV2CL<TABLE_SIZE, BANKS, BUF_DEPTH>
+impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const SC_ENABLE: bool>
+    TageV2CL<TABLE_SIZE, BANKS, BUF_DEPTH, SC_ENABLE>
 {
     pub fn construct() -> Self {
         assert!(TABLE_SIZE > 0 && TABLE_SIZE <= TAGE_TAGGED_TABLES);
@@ -563,8 +592,8 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
 }
 
 #[cl_impl]
-impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
-    TageV2CL<TABLE_SIZE, BANKS, BUF_DEPTH>
+impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const SC_ENABLE: bool>
+    TageV2CL<TABLE_SIZE, BANKS, BUF_DEPTH, SC_ENABLE>
 {
     fn read_tagged_merged(&self, table: usize, index: usize) -> TageEntry {
         let bank = index & (BANKS - 1);
@@ -574,6 +603,20 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
             let slot = self.buffers[table][bank][j];
             if slot.valid && slot.index == index {
                 out = slot.entry;
+            }
+            j += 1;
+        }
+        out
+    }
+
+    fn read_sc_merged(&self, table: usize, index: usize) -> i8 {
+        let bank = index & (SC_BANKS - 1);
+        let mut out = self.sc_tables[table][index];
+        let mut j = 0;
+        while j < SC_TRAIN_BUF_DEPTH {
+            let sl = self.sc_buffers[table][bank][j];
+            if sl.valid && sl.index == index {
+                out = sl.val;
             }
             j += 1;
         }
@@ -782,18 +825,26 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
 
     // ---- Ports (§1.6.2a) ----
 
-    #[callee(rdy = !self.pending_window.valid() && (!self.stage1_valid || !self.stage2_valid || !self.stage3_valid || self.pending_result_consumed.valid()))]
+    #[callee(rdy = !self.pending_window.valid() && (!self.stage1_valid || !self.stage2_valid || !self.stage3_valid || (SC_ENABLE && !self.stage4_valid) || self.pending_result_consumed.valid()))]
     pub fn window_at_req(&mut self, req: TageWindowReq) {
         self.pending_window.set(req);
     }
 
-    #[callee(rdy = self.stage3_valid && !self.pending_result_consumed.valid(), vis = bypass)]
+    #[callee(rdy = (if SC_ENABLE { self.stage4_valid } else { self.stage3_valid }) && !self.pending_result_consumed.valid(), vis = bypass)]
     pub fn window_result_req(&mut self) -> Option<TageWindowResult> {
-        if !self.stage3_valid || self.pending_result_consumed.valid() {
-            return None;
+        if SC_ENABLE {
+            if !self.stage4_valid || self.pending_result_consumed.valid() {
+                return None;
+            }
+            self.pending_result_consumed.set(());
+            Some(self.stage4_result)
+        } else {
+            if !self.stage3_valid || self.pending_result_consumed.valid() {
+                return None;
+            }
+            self.pending_result_consumed.set(());
+            Some(self.stage3_result)
         }
-        self.pending_result_consumed.set(());
-        Some(self.stage3_result)
     }
 
     #[callee]
@@ -834,6 +885,17 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
             };
         }
         self.pending_train_writes.set(writes);
+        if SC_ENABLE && req.valid && req.sc_participated && (req.taken != req.predicted_taken || req.sc_low_margin) && !self.pending_sc_train.valid() {
+            self.pending_sc_train.set(ScTrainReq {
+                valid: true,
+                key: req.key,
+                ghr: req.sc_ghr,
+                actual_taken: req.taken,
+                final_pred_taken: req.predicted_taken,
+                sc_participated: req.sc_participated,
+                low_margin: req.sc_low_margin,
+            });
+        }
         TageTrainResult {
             accepted: true,
             uroom,
@@ -939,13 +1001,58 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
             };
         }
 
-        // 4-stage pipeline view (flush presents an empty pipeline view).
+        // Optional SC train enqueue into per-(table, bank) buffers.
+        if SC_ENABLE {
+            if let Some(st) = self.pending_sc_train.try_consume() {
+                if st.valid {
+                    let mut ti = 0usize;
+                    while ti < SC_NUM_TABLES {
+                        let idx = pure::sc_index(st.key, st.ghr, ti);
+                        let bank = idx & (SC_BANKS - 1);
+                        let cur = self.read_sc_merged(ti, idx);
+                        let nxt = pure::sc_step(cur, st.actual_taken);
+                        let mut merged = false;
+                        let mut j = 0usize;
+                        while j < SC_TRAIN_BUF_DEPTH {
+                            if self.sc_buffers[ti][bank][j].valid
+                                && self.sc_buffers[ti][bank][j].index == idx
+                            {
+                                self.sc_buffers[ti][bank][j].val = nxt;
+                                merged = true;
+                                break;
+                            }
+                            j = j.wrapping_add(1);
+                        }
+                        if !merged {
+                            let mut j2 = 0usize;
+                            while j2 < SC_TRAIN_BUF_DEPTH {
+                                if !self.sc_buffers[ti][bank][j2].valid {
+                                    self.sc_buffers[ti][bank][j2] = ScBufSlot {
+                                        valid: true,
+                                        index: idx,
+                                        val: nxt,
+                                    };
+                                    break;
+                                }
+                                j2 = j2.wrapping_add(1);
+                            }
+                        }
+                        ti = ti.wrapping_add(1);
+                    }
+                }
+            }
+        }
+
+        // 4-stage (TAGE) or 5-stage (TAGE-SC) pipeline view (flush presents an empty pipeline view).
         let flushed = self.pending_flush.try_consume().is_some();
         let consumed = self.pending_result_consumed.try_consume().is_some() && !flushed;
         let s1_v = self.stage1_valid && !flushed;
         let s2_v = self.stage2_valid && !flushed;
         let s3_v = self.stage3_valid && !flushed;
-        let s3_accept = s2_v && (!s3_v || consumed);
+        let s4_v = SC_ENABLE && self.stage4_valid && !flushed;
+        let s4_accept = SC_ENABLE && s3_v && (!s4_v || consumed);
+        let s3_consumed = if SC_ENABLE { s4_accept } else { consumed };
+        let s3_accept = s2_v && (!s3_v || s3_consumed);
         let s2_free_pre = !s2_v || s3_accept;
         let s2_reading = s1_v && s2_free_pre;
 
@@ -974,6 +1081,59 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
                 a += 1;
             }
         }
+        // S4 SC correction stage (active only when SC_ENABLE == true).
+        if SC_ENABLE {
+            if !s4_accept {
+                let mut ti = 0usize;
+                while ti < SC_NUM_TABLES {
+                    let mut b = 0usize;
+                    while b < SC_BANKS {
+                        if self.sc_buffers[ti][b][0].valid {
+                            let sl = self.sc_buffers[ti][b][0];
+                            let mut j = 0usize;
+                            while j + 1 < SC_TRAIN_BUF_DEPTH {
+                                self.sc_buffers[ti][b][j] = self.sc_buffers[ti][b][j + 1];
+                                j = j.wrapping_add(1);
+                            }
+                            self.sc_buffers[ti][b][SC_TRAIN_BUF_DEPTH - 1] = SC_BUF_EMPTY;
+                            self.sc_tables[ti][sl.index] = sl.val;
+                        }
+                        b = b.wrapping_add(1);
+                    }
+                    ti = ti.wrapping_add(1);
+                }
+            }
+            if s4_accept {
+                let mut res = self.stage3_result;
+                let mut i = 0usize;
+                while i < res.count && i < FT_SIZE_SLOTS {
+                    let key = self.stage3_keys[i];
+                    let ghr = self.stage3_ghr;
+                    let i0 = pure::sc_index(key, ghr, 0);
+                    let i1 = pure::sc_index(key, ghr, 1);
+                    let i2 = pure::sc_index(key, ghr, 2);
+                    let c0 = self.read_sc_merged(0, i0);
+                    let c1 = self.read_sc_merged(1, i1);
+                    let c2 = self.read_sc_merged(2, i2);
+                    let scr = pure::eval_sc_slot(res.slots[i].value, c0, c1, c2, [i0 as u16, i1 as u16, i2 as u16]);
+                    res.slots[i].sc_participated = scr.sc_participated;
+                    res.slots[i].sc_low_margin = scr.low_margin;
+                    if scr.flipped {
+                        res.slots[i].value = if scr.final_taken { 2 } else { 1 };
+                        res.slots[i].sat = false;
+                    }
+                    i = i.wrapping_add(1);
+                }
+                self.stage4_result = res;
+                self.stage4_valid = true;
+            } else if s4_v && !consumed {
+                // hold stage4
+            } else {
+                self.stage4_result = TAGE_WINDOW_RESULT_EMPTY;
+                self.stage4_valid = false;
+            }
+        }
+
         if s3_accept {
             let mut slots = [SLOT_PRED_EMPTY; FT_SIZE_SLOTS];
             let mut i = 0;
@@ -987,11 +1147,15 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
                 slots,
                 h_i: self.stage2_reads.h_i,
             };
+            self.stage3_keys = self.stage2_reads.keys;
+            self.stage3_ghr = self.stage2_reads.ghr;
             self.stage3_valid = true;
-        } else if s3_v && !consumed {
+        } else if s3_v && !s3_consumed {
             // hold stage3
         } else {
             self.stage3_result = TAGE_WINDOW_RESULT_EMPTY;
+            self.stage3_keys = [0; FT_SIZE_SLOTS];
+            self.stage3_ghr = 0;
             self.stage3_valid = false;
         }
 
@@ -1018,6 +1182,8 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
             }
             self.stage2_reads = TageStage2Reads {
                 count: self.stage1_req.count,
+                keys: self.stage1_req.keys,
+                ghr: self.stage1_req.ghr,
                 slots: reads,
                 h_i: self.stage1_req.h_i,
                 id: self.stage1_req.id,
@@ -1061,6 +1227,8 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize>
                 }
                 self.stage1_req = TageStage1Req {
                     count,
+                    keys: wreq.keys,
+                    ghr: wreq.ghr,
                     indices,
                     tags,
                     base_indices,

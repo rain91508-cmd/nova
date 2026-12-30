@@ -71,6 +71,7 @@ pub enum BpuMode {
     L2Bimodal,
     #[default]
     L2Tage,
+    L2TageSc,
 }
 
 impl BpuMode {
@@ -80,9 +81,10 @@ impl BpuMode {
             "1c-bimodal" | "bimodal" => Ok(Self::OneCycleBimodal),
             "l2-gshare" | "l2" => Ok(Self::L2Gshare),
             "l2-bimodal" => Ok(Self::L2Bimodal),
-            "l2-tage" | "tage" => Ok(Self::L2Tage),
+            "l2-tage" | "tage" | "e4" => Ok(Self::L2Tage),
+            "l2-tage-sc" | "tage-sc" | "e5" => Ok(Self::L2TageSc),
             other => Err(format!(
-                "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, or l2-tage)"
+                "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, l2-tage, or l2-tage-sc)"
             )),
         }
     }
@@ -94,6 +96,7 @@ impl BpuMode {
             Self::L2Gshare => "l2-gshare",
             Self::L2Bimodal => "l2-bimodal",
             Self::L2Tage => "l2-tage",
+            Self::L2TageSc => "l2-tage-sc",
         }
     }
 }
@@ -134,8 +137,8 @@ impl BPredConfig {
         );
         if self.cpred_l2_type == CPredEngine::Tage {
             assert!(
-                self.l2_enable && self.predict_latency == 4,
-                "TAGE requires l2_enable=true and predict_latency=4"
+                self.l2_enable && (self.predict_latency == 4 || self.predict_latency == 5),
+                "TAGE requires l2_enable=true and predict_latency=4 (SC off) or 5 (SC on)"
             );
         }
         if self.l2_enable {
@@ -357,7 +360,7 @@ pub mod pure {
         (ft_bitmap & mask).count_ones()
     }
 
-    pub fn build_tage_window_req(window_base: u64, conditional_mask: u16) -> TageWindowReq {
+    pub fn build_tage_window_req(window_base: u64, conditional_mask: u16, ghr: u64) -> TageWindowReq {
         let mut keys = [0u64; FT_SIZE_SLOTS];
         let mut slot = 0;
         while slot < FT_SIZE_SLOTS {
@@ -380,6 +383,7 @@ pub mod pure {
             path_mode: true,
             branch_keys,
             branch_count,
+            ghr,
         }
     }
 
@@ -922,6 +926,9 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                                 alternate: PRED_SIDE_BASE,
                                 base_index: tckpt.base_index as usize,
                                 d6_sat: !req.mispredict && tckpt.sat,
+                                sc_ghr: tckpt.ghr as u64,
+                                sc_participated: tckpt.sc_participated,
+                                sc_low_margin: tckpt.sc_low_margin,
                             };
                             match self.tage_train_resolve[l2_port].try_call(treq) {
                                 Some(res) if res.accepted => {}
@@ -1716,6 +1723,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         self.tage_window_at[l2_port].call(pure::build_tage_window_req(
                             req.window_base,
                             selection.conditional_mask,
+                            history_image,
                         ));
                     }
                     let prov = self.l2_transport_accept[l2_port].call(stage1);

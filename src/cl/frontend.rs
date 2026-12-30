@@ -40,7 +40,7 @@ use crate::cl::params::{
     RAS_DEPTH,
 };
 use crate::cl::ras::RAS;
-use crate::cl::tage_v2::{TageScUnitCL, TageV2CL};
+use crate::cl::tage_v2::{TageScUnitCL, TageV2CL, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH};
 use crate::cl::trace_buffer::TraceBufferCL;
 use crate::cl::trace_builder::TraceBuilderCL;
 use crate::cl::trace_cache::TraceCacheCL;
@@ -288,10 +288,13 @@ impl<const C: usize, const G: u32, const H: usize> L1CPredHandle<C, G, H> {
 }
 
 /// Monomorphized L2 conditional predictor handle selected by `L2_CPRED` when `L2_ENABLE == true`.
+pub type TageScL2T = TageV2CL<4, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH, true>;
+
 pub enum L2CPredHandle<const C: usize, const G: u32, const H: usize> {
     Gshare(CompHandle<GshL2T<C, G, H>>),
     Bimodal(CompHandle<BimL2T<C, H>>),
     Tage(CompHandle<TageV2CL<4>>),
+    TageSc(CompHandle<TageScL2T>),
 }
 
 impl<const C: usize, const G: u32, const H: usize> L2CPredHandle<C, G, H> {
@@ -312,6 +315,13 @@ impl<const C: usize, const G: u32, const H: usize> L2CPredHandle<C, G, H> {
     pub fn as_tage(&self) -> Option<&CompHandle<TageV2CL<4>>> {
         match self {
             Self::Tage(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    pub fn as_tage_sc(&self) -> Option<&CompHandle<TageScL2T>> {
+        match self {
+            Self::TageSc(h) => Some(h),
             _ => None,
         }
     }
@@ -485,8 +495,8 @@ impl<
             );
             if L2_CPRED == CPRED_TAGE {
                 assert!(
-                    L2_ENABLE && LATENCY == 4,
-                    "CPRED_TAGE requires L2_ENABLE=true and LATENCY=4"
+                    L2_ENABLE && (LATENCY == 4 || LATENCY == 5),
+                    "CPRED_TAGE requires L2_ENABLE=true and LATENCY=4 (TAGE) or 5 (TAGE-SC)"
                 );
             }
             if L2_ENABLE {
@@ -575,10 +585,17 @@ impl<
                     &format!("{prefix}_bim_l2"),
                     BimL2T::<CPRED_L2_COUNTERS, HIST_DEPTH>::construct(),
                 )),
-                CPRED_TAGE => L2CPredHandle::Tage(sim.add_named(
-                    &format!("{prefix}_tage_l2"),
-                    TageV2CL::<4>::construct(),
-                )),
+                CPRED_TAGE => if LATENCY == 5 {
+                    L2CPredHandle::TageSc(sim.add_named(
+                        &format!("{prefix}_tage_sc_l2"),
+                        TageScL2T::construct(),
+                    ))
+                } else {
+                    L2CPredHandle::Tage(sim.add_named(
+                        &format!("{prefix}_tage_l2"),
+                        TageV2CL::<4>::construct(),
+                    ))
+                },
                 _ => unreachable!(),
             };
             (Some(tr), Some(bl2), Some(cp), Some(c2))
@@ -758,6 +775,16 @@ impl<
                         bind(&mut p.tage_squash_path[0], t2, TageV2CL::<4>::squash_path_req_ref());
                         bind(&mut p.tage_checkpoint_image[0], t2, TageV2CL::<4>::checkpoint_image_req_ref());
                         bind(&mut p.tage_train_resolve[0], t2, TageV2CL::<4>::train_resolve_req_ref());
+                    }
+                    L2CPredHandle::TageSc(t2) => {
+                        bind(&mut p.tage_window_at[0], t2, TageScL2T::window_at_req_ref());
+                        bind(&mut p.tage_window_result[0], t2, TageScL2T::window_result_req_ref());
+                        bind(&mut p.tage_flush_pipeline[0], t2, TageScL2T::flush_pipeline_req_ref());
+                        bind(&mut p.tage_finalize_path[0], t2, TageScL2T::finalize_path_req_ref());
+                        bind(&mut p.tage_retry_path[0], t2, TageScL2T::retry_path_req_ref());
+                        bind(&mut p.tage_squash_path[0], t2, TageScL2T::squash_path_req_ref());
+                        bind(&mut p.tage_checkpoint_image[0], t2, TageScL2T::checkpoint_image_req_ref());
+                        bind(&mut p.tage_train_resolve[0], t2, TageScL2T::train_resolve_req_ref());
                     }
                 }
             }

@@ -2764,6 +2764,11 @@ pub fn run_elf_cosim_with_sail_mode(
             tb.load_elf(elf_path)?;
             Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
         }
+        BpuMode::L2TageSc => {
+            let mut tb = O3CoreBareMetalTb::<true, 5, CPRED_GSHARE, CPRED_TAGE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
     }
 }
 
@@ -2837,6 +2842,11 @@ pub fn run_elf_cachehier_cosim_with_sail_mode(
         }
         BpuMode::L2Tage => {
             let mut tb = O3CoreCachehierTb::<true, 4, CPRED_GSHARE, CPRED_TAGE>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2TageSc => {
+            let mut tb = O3CoreCachehierTb::<true, 5, CPRED_GSHARE, CPRED_TAGE>::new_configured(tb_cfg);
             tb.load_elf(elf_path)?;
             Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
         }

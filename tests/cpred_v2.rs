@@ -7,13 +7,14 @@ use nova::cl::bimodal_v2::{pure as bimodal_pure, BimodalV2CL};
 use nova::cl::gshare_v2::{pure as gshare_pure, GshareV2CL};
 use nova::cl::params::FT_SIZE_SLOTS;
 use nova::cl::tage_v2::{
-    pure as tage_pure, TageEntry, TageFinalizePathReq, TageSquashPathReq, TageTrainReq, TageV2CL,
-    TageWindowReq, TAGE_BANKS, TAGE_BASE_ARRAY, TAGE_NUM_TABLES,
+    pure as tage_pure, TageEntry, TageFinalizePathReq, TageSquashPathReq, TageTrainReq,
+    TageTrainResult, TageV2CL, TageWindowReq, TAGE_BANKS, TAGE_BASE_ARRAY,
+    TAGE_NUM_TABLES,
 };
 use nova::cl::types::{
     CPredBatchLookupReq, CPredBatchLookupResp, CPredChkptAllocReq, CPredFillReqV2,
     CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2, CPredUpdateHistReqV2, CPredWindowReq,
-    PredSide,
+    PredSide, TageWindowResult, PRED_SIDE_BASE,
 };
 use ratchet::{bind, Bits, Caller, Sim};
 
@@ -522,6 +523,9 @@ fn test_tage_v2_train_d6_uroom_and_atomic_refusal() {
             alternate: PredSide::default(),
             base_index: bidx,
             d6_sat: true,
+            sc_ghr: 0,
+            sc_participated: false,
+            sc_low_margin: false,
         });
     });
     sim.tick();
@@ -545,6 +549,9 @@ fn test_tage_v2_train_d6_uroom_and_atomic_refusal() {
             alternate: PredSide::default(),
             base_index: bidx,
             d6_sat: true, // exemption does NOT withhold on mispredict!
+            sc_ghr: 0,
+            sc_participated: false,
+            sc_low_margin: false,
         });
     });
     sim.tick();
@@ -568,6 +575,7 @@ fn test_tage_v2_train_d6_uroom_and_atomic_refusal() {
             path_mode: false,
             branch_keys: [0; FT_SIZE_SLOTS],
             branch_count: 0,
+            ghr: 0,
         });
     });
     sim.tick(); // stage1_valid = true (stage-2 will read on next commit)
@@ -606,6 +614,9 @@ fn test_tage_v2_train_d6_uroom_and_atomic_refusal() {
             alternate: PredSide::default(),
             base_index: bidx,
             d6_sat: false,
+            sc_ghr: 0,
+            sc_participated: false,
+            sc_low_margin: false,
         });
     });
     assert!(!res.accepted);
@@ -673,6 +684,7 @@ fn test_tage_v2_4stage_pipeline_and_path_ownership() {
             path_mode: true,
             branch_keys: bkeys,
             branch_count: 2,
+            ghr: 0,
         });
     });
     // Cycle 1 commit: stage1 accepts + lookahead advances; front untouched!
@@ -733,4 +745,97 @@ fn test_tage_v2_4stage_pipeline_and_path_ownership() {
     });
     assert_eq!(img.0, expected_sq);
     assert_eq!(img.1, tage_pure::path_folds(expected_sq));
+}
+
+
+#[test]
+fn tage_v2_sc_5stage_flips_weak_provider_and_trains_sc_tables() {
+    type TSc = TageV2CL<16, TAGE_BANKS, 4, true>;
+    let mut sim = Sim::new();
+    let tage = sim.add_named("tage_sc", TSc::construct());
+
+    let mut wa: Caller<TageWindowReq, ()> = Caller::unbound();
+    let mut wr: Caller<(), Option<TageWindowResult>> = Caller::unbound();
+    let mut tr: Caller<TageTrainReq, TageTrainResult> = Caller::unbound();
+    bind(&mut wa, &tage, TSc::window_at_req_ref());
+    bind(&mut wr, &tage, TSc::window_result_req_ref());
+    bind(&mut tr, &tage, TSc::train_resolve_req_ref());
+    sim.declare_external(&wa);
+    sim.declare_external(&wr);
+    sim.declare_external(&tr);
+    sim.elaborate().expect("elaborate 5-stage TageV2CL with SC_ENABLE=true");
+
+    let key = 0x1004u64;
+    let ghr = 0x5Au64;
+    // Train base table toward weak-taken (2) and SC strongly toward NOT-taken (-6 across all 3 tables).
+    // First push base counter from 0 -> 2 (2 taken updates with sc_participated=false).
+    for _ in 0..2 {
+        sim.tick_with(|| {
+            let r = tr.call(TageTrainReq {
+                valid: true,
+                key,
+                taken: true,
+                predicted_taken: false,
+                h_i: [0; TAGE_NUM_TABLES],
+                use_snapshot: false,
+                provider: PRED_SIDE_BASE,
+                alternate: PRED_SIDE_BASE,
+                base_index: tage_pure::tage_base_index(key) % 16,
+                d6_sat: false,
+                sc_ghr: ghr,
+                sc_participated: false,
+                sc_low_margin: false,
+            });
+            assert!(r.accepted);
+        });
+        sim.tick();
+    }
+    // Train SC 6 times toward NOT-taken (low_margin=true so SC trains every time).
+    for _ in 0..6 {
+        sim.tick_with(|| {
+            let r = tr.call(TageTrainReq {
+                valid: true,
+                key,
+                taken: false,
+                predicted_taken: false,
+                h_i: [0; TAGE_NUM_TABLES],
+                use_snapshot: false,
+                provider: PRED_SIDE_BASE,
+                alternate: PRED_SIDE_BASE,
+                base_index: tage_pure::tage_base_index(key) % 16,
+                d6_sat: false,
+                sc_ghr: ghr,
+                sc_participated: true,
+                sc_low_margin: true,
+            });
+            assert!(r.accepted);
+        });
+        sim.tick();
+    }
+    // Issue a 1-slot window request and verify 4 ticks later (S1->S2->S3->S4) SC result is ready.
+    let mut keys = [0u64; FT_SIZE_SLOTS];
+    keys[0] = key;
+    sim.tick_with(|| {
+        wa.call(TageWindowReq {
+            keys,
+            count: 1,
+            h_i: [0; TAGE_NUM_TABLES],
+            path_mode: false,
+            branch_keys: [0; FT_SIZE_SLOTS],
+            branch_count: 0,
+            ghr,
+        });
+    });
+    // After S1, S2, S3 (3 ticks), stage4 is not ready yet; after 4th tick (S4), result is ready!
+    sim.tick();
+    sim.tick();
+    sim.tick();
+    let mut got = None;
+    sim.tick_with(|| {
+        got = wr.call(());
+    });
+    let res = got.expect("5-stage TAGE-SC result ready at S4");
+    assert_eq!(res.count, 1);
+    assert!(res.slots[0].sc_participated, "SC must participate in 5-stage mode");
+    assert!(res.slots[0].value < 2, "SC should keep/flip weak provider to NOT-taken");
 }

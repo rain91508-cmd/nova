@@ -91,7 +91,7 @@ fn usage() {
          Options:\n\
          \x20 --elf <path>           RISC-V ELF64 binary to run (required)\n\
          \x20 --tb <mode>            Testbench: bare_metal (default) or cachehier (or PYO3_TB)\n\
-         \x20 --bpu-mode <mode>      BPU config: l2-tage (default), 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal (or PYO3_BPU_MODE)\n\
+         \x20 --bpu-mode <mode>      BPU config: l2-tage (default), l2-tage-sc (e5), 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal (or PYO3_BPU_MODE)\n\
          \x20 --max-cycles <N>       Cycle budget (default: 100000)\n\
          \x20 --exit-addr <addr>     Magic tohost/exit store PA (default: 0x80001000)\n\
          \x20 --mem-latency <N>      Bare-metal D-Cache latency cycles (default: 0)\n\
@@ -424,6 +424,7 @@ fn main() -> ExitCode {
                     BpuMode::L2Gshare => run_standalone_cachehier::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                     BpuMode::L2Bimodal => run_standalone_cachehier::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                     BpuMode::L2Tage => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageSc => run_standalone_cachehier::<true, 5, CPRED_GSHARE, CPRED_TAGE>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                 }
             } else {
                 match bpu_mode {
@@ -432,6 +433,7 @@ fn main() -> ExitCode {
                     BpuMode::L2Gshare => run_standalone_bare_metal::<true, 2, CPRED_GSHARE, CPRED_GSHARE>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                     BpuMode::L2Bimodal => run_standalone_bare_metal::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                     BpuMode::L2Tage => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageSc => run_standalone_bare_metal::<true, 5, CPRED_GSHARE, CPRED_TAGE>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                 }
             }
         })
