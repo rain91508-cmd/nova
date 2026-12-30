@@ -692,6 +692,8 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             bind(&mut d.iq_free_count[CLUSTER_MEM], &mem_iq, MemCluster::<NT>::free_count_dispatch_ref());
             bind(&mut d.lsq_insert_load, &lsq, LsqT::<NT>::insert_load_ref());
             bind(&mut d.lsq_insert_store, &lsq, LsqT::<NT>::insert_store_ref());
+            bind(&mut d.lsq_mb_free, &lsq, LsqT::<NT>::mb_free_entries_ref());
+            bind(&mut d.lsq_psq_free, &lsq, LsqT::<NT>::psq_free_credits_ref());
             bind(&mut d.sb_set_producer, &scoreboard, Scoreboard::set_producer_ref());
             bind(&mut d.sb_get_producer, &scoreboard, Scoreboard::get_producer_ref());
             bind(&mut d.iq_set_dependency, &adapter, IEWAdapterCL::iq_set_dependency_ref());

@@ -941,7 +941,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                         int_pending[tid] = false;
                         int_cause[tid] = 0;
                         took_interrupt = true;
-                    } else if h0.strictly_ordered && !h0.can_commit && self.lsq_non_spec_release.rdy() {
+                    } else if (h0.strictly_ordered || h0.is_load || h0.is_sc) && !h0.can_commit && self.lsq_non_spec_release.rdy() {
                         self.lsq_non_spec_release.call(h0.rob_idx);
                     } else if h0.can_commit && h0.fault.fault_valid {
                         // Precise trap or return-from-trap (fault_code == 0) at ROB head.

@@ -101,6 +101,14 @@ impl MockLSQ {
         self.load_q.push(req);
         idx
     }
+    #[callee]
+    pub fn mb_free_entries(&self) -> usize {
+        8
+    }
+    #[callee]
+    pub fn psq_free_credits(&self) -> usize {
+        16
+    }
     #[callee(rdy = !self.stall_store)]
     pub fn insert_store(&mut self, req: LSQInsertStoreReq) -> usize {
         let idx = self.store_len.wrapping_add(self.store_q.len());
@@ -283,6 +291,8 @@ impl Harness {
             }
             bind(&mut d.lsq_insert_load, &lsq, MockLSQ::insert_load_ref());
             bind(&mut d.lsq_insert_store, &lsq, MockLSQ::insert_store_ref());
+            bind(&mut d.lsq_mb_free, &lsq, MockLSQ::mb_free_entries_ref());
+            bind(&mut d.lsq_psq_free, &lsq, MockLSQ::psq_free_credits_ref());
             bind(&mut d.sb_set_producer, &sb, MockSB::set_producer_ref());
             bind(&mut d.sb_get_producer, &sb, MockSB::get_producer_ref());
             bind(&mut d.iq_set_dependency, &dep, DepSink::recv_ref());

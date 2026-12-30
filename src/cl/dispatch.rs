@@ -263,6 +263,10 @@ pub struct DispatchCL<
     #[caller]
     pub lsq_insert_store: Caller<LSQInsertStoreReq, usize>,
     #[caller]
+    pub lsq_mb_free: Caller<(), usize>,
+    #[caller]
+    pub lsq_psq_free: Caller<(), usize>,
+    #[caller]
     pub sb_set_producer: Caller<(usize, usize, u16), ()>,
     #[caller]
     pub sb_get_producer: Caller<usize, (bool, usize, u16)>,
@@ -387,6 +391,10 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
         let mut batch_clusters = [0usize; W];
         let mut batch_reqs = [IQ_DISPATCH_REQ_EMPTY; W];
         let mut batch_count = 0usize;
+        let mb_free_init = self.lsq_mb_free.call(());
+        let psq_free_init = self.lsq_psq_free.call(());
+        let mut batch_vec_loads = 0usize;
+        let mut batch_psq_credits = 0usize;
 
         let mut offset = 0;
         while offset < NT && dispatched_count < W {
@@ -400,10 +408,22 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     let is_fence = pure::is_fence_category(rec.category);
                     let is_aq_plain_load = rec.is_load && !rec.is_store && rec.is_acquire;
 
-                    let load_blocked = rec.is_load && !self.lsq_insert_load.rdy();
-                    let store_blocked =
-                        (rec.is_store || is_fence || is_aq_plain_load)
-                            && !self.lsq_insert_store.rdy();
+                    let need_mb = rec.is_load && rec.vec_uop.isvec;
+                    let psq_need = if rec.is_store {
+                        if rec.vec_uop.isvec {
+                            if rec.vec_uop.ns_ls_elem > 0 { rec.vec_uop.ns_ls_elem as usize } else { 16usize }
+                        } else {
+                            2usize
+                        }
+                    } else {
+                        0usize
+                    };
+                    let load_blocked = rec.is_load
+                        && (!self.lsq_insert_load.rdy()
+                            || (need_mb && mb_free_init <= batch_vec_loads));
+                    let store_blocked = (rec.is_store || is_fence || is_aq_plain_load)
+                        && (!self.lsq_insert_store.rdy()
+                            || (psq_need > 0 && psq_free_init < batch_psq_credits.wrapping_add(psq_need)));
 
                     let cid = pure::cluster_for_category(rec.category);
                     let target_free = self.iq_free_count[cid].call(());
@@ -426,6 +446,12 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     }
 
                     batch_cluster_slots[cid] = batch_cluster_slots[cid].wrapping_add(slot_cost);
+                    if need_mb {
+                        batch_vec_loads = batch_vec_loads.wrapping_add(1);
+                    }
+                    if psq_need > 0 {
+                        batch_psq_credits = batch_psq_credits.wrapping_add(psq_need);
+                    }
 
                     // LSQ inserts (store first so AMO can carry sq_idx into LQ).
                     let mut sq_idx_opt: Option<usize> = None;

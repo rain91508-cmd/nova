@@ -187,7 +187,7 @@ pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
     #[pending]
     pending_enq: Pending<VlqEnqAllocReq>,
     #[pending]
-    pending_mark: Pending<VlqMarkCommittedReq>,
+    pending_mark: PendingBatch<VlqMarkCommittedReq, 4>,
     #[pending]
     pending_dst_init: PendingBatch<VlqEntryRef, 4>,
     #[pending]
@@ -293,7 +293,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
     pub fn mark_committed(&mut self, req: VlqMarkCommittedReq) {
         assert!(req.tid < NT, "VLQ::mark_committed tid out of range");
         assert!(req.len <= VLQ_MARK_MAX, "VLQ::mark_committed len overflow");
-        self.pending_mark.set(req);
+        self.pending_mark.push(req);
     }
 
     #[callee]
@@ -506,7 +506,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
         }
 
         // Step 4: Apply pending_mark_committed (same-cycle cancel drops silently, §3.2).
-        if let Some(m) = self.pending_mark.try_consume() {
+        for m in self.pending_mark.drain() {
             let tid = m.tid;
             let mut i = 0;
             while i < m.len {

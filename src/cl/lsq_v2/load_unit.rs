@@ -10,15 +10,17 @@ use crate::cl::lsq_v2::config::{
 };
 use crate::cl::lsq_v2::dtlb_probe::{DtlbTranslateReq, DtlbTranslateResult};
 use crate::cl::lsq_v2::lrq::{
-    LrqKillCflowReq, LrqReissueItem, LrqUopInfo, C_DM, C_FF, C_RAR, C_RAW,
-    C_SMF, C_TM, LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
+    LrqKillCflowReq, LrqReissueItem, LrqResolvedAddr, LrqUopInfo, C_DM, C_FF, C_MA, C_RAR, C_RAW,
+    C_SMF, C_TM, LRQ_REISSUE_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
 };
+
+const LRQ_HINT_BIT: usize = 1usize << 12;
 use crate::cl::lsq_v2::psq::{
-    PsqForwardResp, FWD_OUT_CBO_BLOCKED, FWD_OUT_DATA_INVALID, FWD_OUT_HIT, FWD_OUT_INCOMPLETE,
-    PSQ_FWD_RESP_EMPTY,
+    PsqForwardResp, PsqFwdQueryItem, FWD_OUT_CBO_BLOCKED, FWD_OUT_DATA_INVALID, FWD_OUT_HIT,
+    FWD_OUT_INCOMPLETE, PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_FWD_RESP_EMPTY,
 };
-use crate::cl::lsq_v2::rar::{RarResp, RAR_ALLOC_NONE, RAR_RESP_EMPTY};
-use crate::cl::lsq_v2::raw::{RawResp, RAW_ALLOC_NONE, RAW_RESP_EMPTY};
+use crate::cl::lsq_v2::rar::{RarQueryItem, RarResp, RAR_ALLOC_NONE, RAR_QUERY_ITEM_EMPTY, RAR_RESP_EMPTY};
+use crate::cl::lsq_v2::raw::{RawRegItem, RawResp, RAW_ALLOC_NONE, RAW_REG_ITEM_EMPTY, RAW_RESP_EMPTY};
 use crate::cl::lsq_v2::types::{
     self, BankByteEntry, CflowBeat, ASYNC_FAULT_DEVICE_LOAD, ASYNC_FAULT_NC_LR_UNSUPPORTED,
     BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_LD, VIOL_RAR_FLUSH_AFTER,
@@ -263,6 +265,11 @@ pub struct LoadLaneS3Out {
     pub vec_beat_data: [u8; VLENB],
     pub vec_dst_byte_mask: u16,
     pub mb_index: u16,
+    pub mb_valid: bool,
+    pub from_lrq: bool,
+    pub uop: LrqUopInfo,
+    pub resolved_addr: LrqResolvedAddr,
+    pub memory_type: u8,
 
     // Orthogonal RAR violation fire (row 4)
     pub rar_violation: bool,
@@ -309,6 +316,11 @@ pub const LOAD_LANE_S3_OUT_EMPTY: LoadLaneS3Out = LoadLaneS3Out {
     vec_beat_data: [0; VLENB],
     vec_dst_byte_mask: 0,
     mb_index: 0,
+    mb_valid: false,
+    from_lrq: false,
+    uop: LRQ_UOP_INFO_EMPTY,
+    resolved_addr: LRQ_RESOLVED_ADDR_EMPTY,
+    memory_type: MEM_TYPE_CACHEABLE,
     rar_violation: false,
     rar_include_anchor: false,
     fire_set_reservation: false,
@@ -589,8 +601,15 @@ pub struct LoadPassLatch {
     pub raw_alloc_id: u32,
     pub queried_s2: bool,
     pub dcache_sent: bool,
+    pub dcache_hint: usize,
     pub tlb_sent: bool,
     pub tlb_done: bool,
+    pub split_pair: bool,
+    pub split_orig_size: u8,
+    pub split_lo_bytes: u8,
+    pub from_lrq: bool,
+    pub ss_dep_valid: bool,
+    pub ss_dep_sq_idx: u32,
 }
 
 pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
@@ -619,9 +638,49 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     raw_alloc_id: RAW_ALLOC_NONE,
     queried_s2: false,
     dcache_sent: false,
+    dcache_hint: 0,
     tlb_sent: false,
     tlb_done: false,
+    split_pair: false,
+    split_orig_size: 0,
+    split_lo_bytes: 0,
+    from_lrq: false,
+    ss_dep_valid: false,
+    ss_dep_sq_idx: 0,
 };
+
+/// Persistent split-load merge record keyed by `(tid, lq_idx)` (LoadUnit §3.6, B-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SplitLoadRecord {
+    pub valid: bool,
+    pub tid: usize,
+    pub lq_idx: u32,
+    pub rob_idx: u32,
+    pub lo_done: bool,
+    pub hi_done: bool,
+    pub lo_val: u64,
+    pub hi_val: u64,
+    pub orig_size: u8,
+    pub lo_bytes: u8,
+    pub is_signed: bool,
+}
+
+pub const SPLIT_LOAD_REC_EMPTY: SplitLoadRecord = SplitLoadRecord {
+    valid: false,
+    tid: 0,
+    lq_idx: 0,
+    rob_idx: 0,
+    lo_done: false,
+    hi_done: false,
+    lo_val: 0,
+    hi_val: 0,
+    orig_size: 0,
+    lo_bytes: 0,
+    is_signed: false,
+};
+
+pub const SPLIT_LOAD_CAP: usize = 8;
+const SPLIT_FRAG1_HINT_BIT: usize = 1usize << 14;
 
 /// Redirect kill filter state pushed by Parent each cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -644,6 +703,10 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pub s3_l: [LoadPassLatch; LOAD_PORTS],
     #[state(default = [LOAD_PASS_LATCH_EMPTY; LOAD_PORTS])]
     pub hold_park: [LoadPassLatch; LOAD_PORTS],
+    #[state(default = [false; LOAD_PORTS])]
+    pub s3_parked: [bool; LOAD_PORTS],
+    #[state(default = 0)]
+    pub lrq_pass_gen: u8,
     #[state(default = [0; LOAD_PORTS])]
     pub s0_loss_streak: [usize; LOAD_PORTS],
 
@@ -654,6 +717,28 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pub vec_plan: CoalescePlan,
     #[state(default = 0)]
     pub vec_cursor: usize,
+
+    // Cross-line scalar high-side injection latches (s0 priority 1, LoadUnit §3.6, B-3).
+    #[state(default = [LOAD_PASS_LATCH_EMPTY; LOAD_PORTS])]
+    pub scalar_high_hold: [LoadPassLatch; LOAD_PORTS],
+    // Per-lane LRQ reissue hold latch so reissues are never dropped when s0 is busy.
+    #[state(default = [LRQ_REISSUE_ITEM_EMPTY; LOAD_PORTS])]
+    pub reissue_hold: [LrqReissueItem; LOAD_PORTS],
+    // Bounded scalar load intake queue so fresh scalar loads are never dropped when s0 is busy or preempted.
+    #[state(default = [SCALAR_EXEC_LOAD_EMPTY; 16])]
+    pub scalar_ld_q: [ScalarExecLoadReq; 16],
+    #[state(default = 0)]
+    pub scalar_ld_q_len: usize,
+    // Persistent split-load merge records (LoadUnit §3.6 #4).
+    #[state(default = [SPLIT_LOAD_REC_EMPTY; SPLIT_LOAD_CAP])]
+    pub state_split: [SplitLoadRecord; SPLIT_LOAD_CAP],
+    // Per-thread ROB-head non-spec release latch for C_SO / IO-device / NC-LR commit gate (B-4).
+    #[state(default = [false; NT])]
+    pub non_spec_head_valid: [bool; NT],
+    #[state(default = [0; NT])]
+    pub non_spec_head_rob: [u32; NT],
+    #[state(default = [false; NT])]
+    pub excl_in_flight: [bool; NT],
 
     // Per-lane outputs read by Parent after each commit edge.
     #[state(default = [LOAD_LANE_S3_OUT_EMPTY; LOAD_PORTS])]
@@ -682,6 +767,8 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pending_redirect: Pending<LoadRedirectFilter<NT>>,
     #[pending]
     pending_kill: Pending<LrqKillCflowReq<32>>,
+    #[pending]
+    pending_non_spec: PendingBatch<(usize, u32), 4>,
 
     pub rob_id_w: u32,
 }
@@ -748,6 +835,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
     }
 
     #[callee]
+    pub fn notify_non_spec_head(&mut self, pair: (usize, u32)) {
+        self.pending_non_spec.push(pair);
+    }
+
+    #[callee]
     pub fn vec_busy(&self) -> bool {
         self.vec_active.valid && self.vec_cursor < self.vec_plan.count
     }
@@ -762,6 +854,76 @@ impl<const NT: usize> LoadUnitCL<NT> {
     pub fn read_pa_req_out(&self, lane: usize) -> LoadPaReq {
         assert!(lane < LOAD_PORTS, "LoadUnit::read_pa_req_out lane OOB");
         self.pa_req_out[lane]
+    }
+
+    /// Build a W3 `RarQueryItem` for lane `lane`'s s2 latch (called by Parent router).
+    #[callee]
+    pub fn peek_s2_rar_query(&self, lane: usize) -> RarQueryItem {
+        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_rar_query lane OOB");
+        let p = self.s2_l[lane];
+        if !p.valid || self.s3_parked[lane] || p.fault.fault_valid || p.replay_valid {
+            return RAR_QUERY_ITEM_EMPTY;
+        }
+        RarQueryItem {
+            valid: true,
+            tid: p.uop.tid,
+            slot: lane,
+            lq_idx: p.uop.lq_idx,
+            rob_idx: p.uop.rob_idx,
+            uop_idx: p.uop.uop_idx,
+            paddr: p.line_paddr,
+            is_nc_or_device: !types::pure::is_cacheable(p.memory_type),
+            data_valid: false,
+            requery: false,
+            alloc_id: RAR_ALLOC_NONE,
+        }
+    }
+
+    /// Build a W3 `RawRegItem` for lane `lane`'s s2 latch (called by Parent router).
+    #[callee]
+    pub fn peek_s2_raw_reg(&self, lane: usize) -> RawRegItem {
+        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_raw_reg lane OOB");
+        let p = self.s2_l[lane];
+        if !p.valid || self.s3_parked[lane] || p.fault.fault_valid || p.replay_valid {
+            return RAW_REG_ITEM_EMPTY;
+        }
+        RawRegItem {
+            valid: true,
+            tid: p.uop.tid,
+            slot: lane,
+            lq_idx: p.uop.lq_idx,
+            lrq_idx: p.lrq_entry_id,
+            sq_snap: p.uop.sq_snap,
+            rob_idx: p.uop.rob_idx,
+            uop_idx: p.uop.uop_idx,
+            vsq_ref_valid: false,
+            vsq_ref: 0,
+            sre_id: p.uop.sre_id,
+            pc: p.uop.pc,
+            paddr: p.line_paddr,
+            byte_present: p.byte_present,
+        }
+    }
+
+    /// Build a W3 `PsqFwdQueryItem` for lane `lane`'s s2 latch (called by Parent router).
+    #[callee]
+    pub fn peek_s2_fwd_query(&self, lane: usize) -> PsqFwdQueryItem {
+        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_fwd_query lane OOB");
+        let p = self.s2_l[lane];
+        if !p.valid || self.s3_parked[lane] || p.fault.fault_valid || p.replay_valid || p.uop.is_lr || p.uop.is_amo_half {
+            return PSQ_FWD_QUERY_ITEM_EMPTY;
+        }
+        PsqFwdQueryItem {
+            valid: true,
+            tid: p.uop.tid,
+            slot: lane,
+            line_paddr: p.line_paddr,
+            byte_set: p.byte_present,
+            sq_snap: p.uop.sq_snap,
+            memory_type: p.memory_type,
+            pair_vsq_ref_valid: false,
+            pair_vsq_ref: 0,
+        }
     }
 
     /// Build a `DtlbTranslateReq` for lane `lane`'s s0 latch (called by Parent router).
@@ -795,7 +957,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 vaddr: p.vaddr,
                 tid: p.uop.tid,
                 cmd: if p.uop.is_amo_half { CMD_ATOM_W } else { CMD_LD },
-                tlb_hint: p.lrq_entry_id as u32,
+                tlb_hint: (if p.from_lrq { LRQ_HINT_BIT | p.lrq_entry_id } else { p.lrq_entry_id }) as u32,
                 force_virt: p.uop.force_virt,
                 is_sq: false,
             },
@@ -822,6 +984,51 @@ impl<const NT: usize> LoadUnitCL<NT> {
             include_inst: [false; NT],
         });
         let _kill_opt = self.pending_kill.try_consume();
+        // Clear any split-load records or pending high-side injections killed by redirect (B-1/B-3).
+        let mut sh = 0usize;
+        while sh < LOAD_PORTS {
+            let h = self.scalar_high_hold[sh];
+            if h.valid && self.is_killed(redir, h.uop.tid, h.uop.rob_idx) {
+                self.scalar_high_hold[sh] = LOAD_PASS_LATCH_EMPTY;
+            }
+            let rh = self.reissue_hold[sh];
+            if rh.valid && self.is_killed(redir, rh.tid, rh.uop.rob_idx) {
+                self.reissue_hold[sh] = LRQ_REISSUE_ITEM_EMPTY;
+            }
+            sh = sh.wrapping_add(1);
+        }
+        if self.scalar_ld_q_len > 0 {
+            let mut keep = 0usize;
+            let mut qi = 0usize;
+            while qi < self.scalar_ld_q_len {
+                let q = self.scalar_ld_q[qi];
+                if q.valid && !self.is_killed(redir, q.tid, q.rob_idx) {
+                    self.scalar_ld_q[keep] = q;
+                    keep = keep.wrapping_add(1);
+                }
+                qi = qi.wrapping_add(1);
+            }
+            let mut zi = keep;
+            while zi < self.scalar_ld_q_len {
+                self.scalar_ld_q[zi] = SCALAR_EXEC_LOAD_EMPTY;
+                zi = zi.wrapping_add(1);
+            }
+            self.scalar_ld_q_len = keep;
+        }
+        let mut si = 0usize;
+        while si < SPLIT_LOAD_CAP {
+            let sr = self.state_split[si];
+            if sr.valid && self.is_killed(redir, sr.tid, sr.rob_idx) {
+                self.state_split[si] = SPLIT_LOAD_REC_EMPTY;
+            }
+            si = si.wrapping_add(1);
+        }
+        for (tid, rob_idx) in self.pending_non_spec.drain() {
+            if tid < NT {
+                self.non_spec_head_valid[tid] = true;
+                self.non_spec_head_rob[tid] = rob_idx;
+            }
+        }
 
         // Collect per-lane responses arriving this cycle.
         let mut rar_r = [RAR_RESP_EMPTY; LOAD_PORTS];
@@ -861,11 +1068,40 @@ impl<const NT: usize> LoadUnitCL<NT> {
 
         // ---- s3: evaluate §3.4 decision table on s3_l[lane] ----
         let mut hold_s3 = [false; LOAD_PORTS];
+        let mut was_parked_lane = [false; LOAD_PORTS];
         let mut lane = 0usize;
         while lane < LOAD_PORTS {
             self.s3_out[lane] = LOAD_LANE_S3_OUT_EMPTY;
             let p = self.s3_l[lane];
+            let was_parked = self.s3_parked[lane];
+            was_parked_lane[lane] = was_parked;
+            if !p.valid {
+                self.s3_parked[lane] = false;
+            }
             if p.valid {
+                let own_rar_id = if !was_parked && rar_r[lane].valid && rar_r[lane].alloc_id != RAR_ALLOC_NONE {
+                    rar_r[lane].alloc_id
+                } else {
+                    p.rar_alloc_id
+                };
+                let own_raw_id = if !was_parked && raw_r[lane].valid && raw_r[lane].alloc_id != RAW_ALLOC_NONE {
+                    raw_r[lane].alloc_id
+                } else {
+                    p.raw_alloc_id
+                };
+                // Any RAR/RAW response arriving while s3 is already parked belongs to the held s2_l
+                // from the cycle s3 first parked -> revoke immediately to prevent slot leaks.
+                let spec_s2_rar_id = if was_parked && rar_r[lane].valid && rar_r[lane].alloc_id != RAR_ALLOC_NONE {
+                    rar_r[lane].alloc_id
+                } else {
+                    RAR_ALLOC_NONE
+                };
+                let spec_s2_raw_id = if was_parked && raw_r[lane].valid && raw_r[lane].alloc_id != RAW_ALLOC_NONE {
+                    raw_r[lane].alloc_id
+                } else {
+                    RAW_ALLOC_NONE
+                };
+
                 let mut out = LoadLaneS3Out {
                     valid: true,
                     tid: p.uop.tid,
@@ -881,59 +1117,107 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     cluster_id: p.cluster_id,
                     iq_local_id: p.iq_local_id,
                     mb_index: p.mb_index,
+                    mb_valid: p.mb_valid,
+                    from_lrq: p.from_lrq,
+                    uop: p.uop,
+                    resolved_addr: LrqResolvedAddr {
+                        paddr_valid: p.tlb_done && !p.fault.fault_valid,
+                        vaddr: p.vaddr,
+                        line_paddr: p.line_paddr,
+                        bank_map: p.bank_map,
+                        vec_reg_byte_mask: p.vec_reg_byte_mask,
+                        vec_reg_to_bank: p.vec_reg_to_bank,
+                    },
+                    memory_type: p.memory_type,
                     vec_dst_byte_mask: p.vec_reg_byte_mask,
-                    rar_revoke_id: p.rar_alloc_id,
-                    raw_revoke_id: p.raw_alloc_id,
+                    rar_revoke_id: spec_s2_rar_id,
+                    raw_revoke_id: spec_s2_raw_id,
                     ..LOAD_LANE_S3_OUT_EMPTY
                 };
 
                 // Row 1: Redirect kill filter.
                 if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
                     out.dropped = true;
+                    if out.rar_revoke_id == RAR_ALLOC_NONE {
+                        out.rar_revoke_id = own_rar_id;
+                    }
+                    if out.raw_revoke_id == RAW_ALLOC_NONE {
+                        out.raw_revoke_id = own_raw_id;
+                    }
+                    self.s3_parked[lane] = false;
                     self.s3_out[lane] = out;
                 } else if p.fault.fault_valid {
-                    // Row 2: Latched fault.
-                    out.completed = true;
-                    out.fault = p.fault;
+                    // Row 2: Latched fault (for split pair, settle & clear record; drop duplicate sibling fault).
+                    if out.rar_revoke_id == RAR_ALLOC_NONE {
+                        out.rar_revoke_id = own_rar_id;
+                    }
+                    if out.raw_revoke_id == RAW_ALLOC_NONE {
+                        out.raw_revoke_id = own_raw_id;
+                    }
+                    if p.split_pair {
+                        let mut si = 0usize;
+                        let mut found = false;
+                        while si < SPLIT_LOAD_CAP {
+                            let sr = self.state_split[si];
+                            if sr.valid && sr.tid == p.uop.tid && sr.lq_idx == p.uop.lq_idx {
+                                self.state_split[si] = SPLIT_LOAD_REC_EMPTY;
+                                found = true;
+                                break;
+                            }
+                            si = si.wrapping_add(1);
+                        }
+                        if found {
+                            out.completed = true;
+                            out.fault = p.fault;
+                        } else {
+                            out.dropped = true;
+                        }
+                    } else {
+                        out.completed = true;
+                        out.fault = p.fault;
+                    }
+                    self.s3_parked[lane] = false;
                     self.s3_out[lane] = out;
                 } else {
-                    // Merge any replay causes from s1/s2 + RAR/RAW Nack + PSQ forward_resp.
+                    // Merge any replay causes from s1/s2 + RAR/RAW Nack + PSQ forward_resp (only on first s3 cycle!).
                     let mut rep_v = p.replay_valid;
                     let mut rep_c = p.replay_cause;
                     let mut rep_ref = p.replay_block_ref;
 
-                    if rar_r[lane].valid && rar_r[lane].nacked {
-                        let new_c = pure::pick_higher_cause(rep_v, rep_c, C_RAR);
-                        if !rep_v || new_c != rep_c {
-                            rep_v = true;
-                            rep_c = new_c;
-                            rep_ref = p.uop.lq_idx;
-                        }
-                    }
-                    if raw_r[lane].valid && raw_r[lane].nacked {
-                        let new_c = pure::pick_higher_cause(rep_v, rep_c, C_RAW);
-                        if !rep_v || new_c != rep_c {
-                            rep_v = true;
-                            rep_c = new_c;
-                            rep_ref = p.uop.sq_snap;
-                        }
-                    }
-                    if fwd_r[lane].valid {
-                        if fwd_r[lane].outcome == FWD_OUT_DATA_INVALID {
-                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_FF);
+                    if !was_parked {
+                        if rar_r[lane].valid && rar_r[lane].nacked {
+                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_RAR);
                             if !rep_v || new_c != rep_c {
                                 rep_v = true;
                                 rep_c = new_c;
-                                rep_ref = fwd_r[lane].block_ref;
+                                rep_ref = p.uop.lq_idx;
                             }
-                        } else if fwd_r[lane].outcome == FWD_OUT_INCOMPLETE
-                            || fwd_r[lane].outcome == FWD_OUT_CBO_BLOCKED
-                        {
-                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_SMF);
+                        }
+                        if raw_r[lane].valid && raw_r[lane].nacked {
+                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_RAW);
                             if !rep_v || new_c != rep_c {
                                 rep_v = true;
                                 rep_c = new_c;
-                                rep_ref = fwd_r[lane].block_ref;
+                                rep_ref = p.uop.sq_snap;
+                            }
+                        }
+                        if fwd_r[lane].valid && !p.uop.is_lr && !p.uop.is_amo_half {
+                            if fwd_r[lane].outcome == FWD_OUT_DATA_INVALID {
+                                let new_c = pure::pick_higher_cause(rep_v, rep_c, C_FF);
+                                if !rep_v || new_c != rep_c {
+                                    rep_v = true;
+                                    rep_c = new_c;
+                                    rep_ref = fwd_r[lane].block_ref;
+                                }
+                            } else if fwd_r[lane].outcome == FWD_OUT_INCOMPLETE
+                                || fwd_r[lane].outcome == FWD_OUT_CBO_BLOCKED
+                            {
+                                let new_c = pure::pick_higher_cause(rep_v, rep_c, C_SMF);
+                                if !rep_v || new_c != rep_c {
+                                    rep_v = true;
+                                    rep_c = new_c;
+                                    rep_ref = fwd_r[lane].block_ref;
+                                }
                             }
                         }
                     }
@@ -943,26 +1227,35 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         out.is_replay = true;
                         out.replay_cause = rep_c;
                         out.replay_block_ref = rep_ref;
+                        if out.rar_revoke_id == RAR_ALLOC_NONE {
+                            out.rar_revoke_id = own_rar_id;
+                        }
+                        if out.raw_revoke_id == RAW_ALLOC_NONE {
+                            out.raw_revoke_id = own_raw_id;
+                        }
+                        self.s3_parked[lane] = false;
                         self.s3_out[lane] = out;
                     } else {
-                        // Row 4: Orthogonal RAR violation check.
-                        if rar_r[lane].valid && rar_r[lane].violation {
+                        // Row 4: Orthogonal RAR violation check (first s3 cycle only).
+                        if !was_parked && rar_r[lane].valid && rar_r[lane].violation {
                             out.rar_violation = true;
                             out.rar_include_anchor = rar_r[lane].include_anchor;
                         }
 
-                        // Look for matching D-Cache response by cflow_hint == lrq_entry_id.
+                        // Look for matching D-Cache response by per-pass cflow_hint.
+                        let exp_hint = p.dcache_hint;
                         let mut matched_dc = LOAD_PA_RESP_EMPTY;
                         let mut d_i = 0;
                         while d_i < dc_cnt {
-                            if dc_resps[d_i].valid && dc_resps[d_i].cflow_hint == p.lrq_entry_id {
+                            if dc_resps[d_i].valid && dc_resps[d_i].cflow_hint == exp_hint {
                                 matched_dc = dc_resps[d_i];
                                 break;
                             }
                             d_i += 1;
                         }
 
-                        let fwd_hit = fwd_r[lane].valid
+                        let fwd_hit = !was_parked
+                            && fwd_r[lane].valid
                             && fwd_r[lane].outcome == FWD_OUT_HIT
                             && !p.uop.is_lr
                             && !p.uop.is_amo_half;
@@ -988,12 +1281,64 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 out.async_fault_addr = p.line_paddr;
                                 out.async_fault_priv = p.commit_priv;
                             } else {
-                                out.scalar_data = pure::extract_scalar_from_beat(
-                                    &beat_data,
-                                    line_off,
-                                    p.uop.size,
-                                    p.uop.is_signed,
-                                );
+                                if p.split_pair {
+                                    let half_val = pure::extract_scalar_from_beat(
+                                        &beat_data,
+                                        line_off,
+                                        p.uop.size,
+                                        false,
+                                    );
+                                    let mut si = 0usize;
+                                    let mut rec_idx = SPLIT_LOAD_CAP;
+                                    while si < SPLIT_LOAD_CAP {
+                                        let sr = self.state_split[si];
+                                        if sr.valid && sr.tid == p.uop.tid && sr.lq_idx == p.uop.lq_idx {
+                                            rec_idx = si;
+                                            break;
+                                        }
+                                        si = si.wrapping_add(1);
+                                    }
+                                    if rec_idx == SPLIT_LOAD_CAP {
+                                        // Sibling already settled via fault -> drop quietly (§3.6 #5).
+                                        out.completed = false;
+                                        out.dropped = true;
+                                    } else {
+                                        if p.uop.is_frag1 {
+                                            self.state_split[rec_idx].hi_val = half_val;
+                                            self.state_split[rec_idx].hi_done = true;
+                                        } else {
+                                            self.state_split[rec_idx].lo_val = half_val;
+                                            self.state_split[rec_idx].lo_done = true;
+                                        }
+                                        let sr = self.state_split[rec_idx];
+                                        if sr.lo_done && sr.hi_done {
+                                            let mut merged = sr.lo_val
+                                                | sr.hi_val.wrapping_shl((sr.lo_bytes as u32) * 8);
+                                            if sr.is_signed && sr.orig_size > 0 && sr.orig_size < 8 {
+                                                let sign_bit =
+                                                    1u64.wrapping_shl((sr.orig_size as u32) * 8 - 1);
+                                                if (merged & sign_bit) != 0 {
+                                                    let ext = !(1u64
+                                                        .wrapping_shl((sr.orig_size as u32) * 8)
+                                                        .wrapping_sub(1));
+                                                    merged |= ext;
+                                                }
+                                            }
+                                            out.scalar_data = merged;
+                                            out.completed = true;
+                                            self.state_split[rec_idx] = SPLIT_LOAD_REC_EMPTY;
+                                        } else {
+                                            out.completed = false;
+                                        }
+                                    }
+                                } else {
+                                    out.scalar_data = pure::extract_scalar_from_beat(
+                                        &beat_data,
+                                        line_off,
+                                        p.uop.size,
+                                        p.uop.is_signed,
+                                    );
+                                }
                                 if p.uop.isvec {
                                     let mut vec_data = [0u8; VLENB];
                                     let mut rb = 0usize;
@@ -1012,28 +1357,44 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                     out.fire_set_reservation = true;
                                     out.rsv_paddr = p.line_paddr;
                                     out.rsv_size = p.uop.size;
-                                } else if is_nc_lr && matched_dc.valid && !matched_dc.exok {
-                                    out.fire_async_fault = true;
-                                    out.async_fault_type = ASYNC_FAULT_NC_LR_UNSUPPORTED;
-                                    out.async_fault_addr = p.line_paddr;
-                                    out.async_fault_priv = p.commit_priv;
+                                } else if is_nc_lr && matched_dc.valid {
+                                    self.excl_in_flight[p.uop.tid] = false;
+                                    if !matched_dc.exok {
+                                        out.fire_async_fault = true;
+                                        out.async_fault_type = ASYNC_FAULT_NC_LR_UNSUPPORTED;
+                                        out.async_fault_addr = p.line_paddr;
+                                        out.async_fault_priv = p.commit_priv;
+                                    }
                                 }
                                 if p.uop.is_amo_half {
                                     out.fire_amo_old_value = true;
                                     out.amo_size = p.uop.size;
                                 }
                             }
+                            self.s3_parked[lane] = false;
                             self.s3_out[lane] = out;
                         } else if p.dcache_sent || types::pure::is_cacheable(p.memory_type) {
                             // Row 5 / accepted-request hold: hold s3_l in place until LoadDCacheResp lands.
+                            let mut p_hold = p;
+                            p_hold.rar_alloc_id = own_rar_id;
+                            p_hold.raw_alloc_id = own_raw_id;
+                            self.s3_l[lane] = p_hold;
+                            self.s3_parked[lane] = true;
                             out.parked = true;
                             hold_s3[lane] = true;
-                            self.hold_park[lane] = p;
+                            self.hold_park[lane] = p_hold;
                             self.s3_out[lane] = out;
                         } else {
                             // Plain NC non-accept -> C_DM replay (never parks).
                             out.is_replay = true;
                             out.replay_cause = C_DM;
+                            if out.rar_revoke_id == RAR_ALLOC_NONE {
+                                out.rar_revoke_id = own_rar_id;
+                            }
+                            if out.raw_revoke_id == RAW_ALLOC_NONE {
+                                out.raw_revoke_id = own_raw_id;
+                            }
+                            self.s3_parked[lane] = false;
                             self.s3_out[lane] = out;
                         }
                     }
@@ -1049,26 +1410,55 @@ impl<const NT: usize> LoadUnitCL<NT> {
             self.pa_req_out[l2] = LOAD_PA_REQ_EMPTY;
             if hold_s3[l2] {
                 hold_s2[l2] = self.s2_l[l2].valid;
+            } else if was_parked_lane[l2] {
+                // s2 RAR/RAW/FWD queries were suppressed while s3 was parked; hold s2 one cycle so it queries cleanly next cycle.
+                hold_s2[l2] = self.s2_l[l2].valid;
+                self.s3_l[l2] = LOAD_PASS_LATCH_EMPTY;
             } else {
                 let mut p = self.s2_l[l2];
                 if p.valid {
-                    if !p.fault.fault_valid && !p.replay_valid {
-                        let is_nc_lr = p.uop.is_lr && !types::pure::is_cacheable(p.memory_type);
-                        self.pa_req_out[l2] = LoadPaReq {
-                            valid: true,
-                            paddr: p.line_paddr,
-                            size: p.uop.size,
-                            bank_map: p.bank_map,
-                            idx: p.uop.lq_idx as usize,
-                            is_frag1: p.uop.is_frag1,
-                            memory_type: p.memory_type,
-                            cflow_hint: p.lrq_entry_id,
-                            excl: is_nc_lr,
-                        };
-                        p.dcache_sent = true;
-                        p.queried_s2 = true;
+                    let is_nc_lr = p.uop.is_lr && !types::pure::is_cacheable(p.memory_type);
+                    let is_side_effect = (p.memory_type & 0b110) != 0;
+                    let needs_head = p.uop.strictly_ordered || is_side_effect || is_nc_lr;
+                    let at_head = self.non_spec_head_valid[p.uop.tid]
+                        && self.non_spec_head_rob[p.uop.tid] == p.uop.rob_idx;
+                    let gate_blocked = !p.fault.fault_valid
+                        && !p.replay_valid
+                        && ((needs_head && !at_head)
+                            || (is_nc_lr && self.excl_in_flight[p.uop.tid]));
+                    if gate_blocked {
+                        hold_s2[l2] = true;
+                        self.s3_l[l2] = LOAD_PASS_LATCH_EMPTY;
+                    } else {
+                        if !p.fault.fault_valid && !p.replay_valid {
+                            let hint = if p.from_lrq {
+                                self.lrq_pass_gen = self.lrq_pass_gen.wrapping_add(1);
+                                LRQ_HINT_BIT
+                                    | ((self.lrq_pass_gen as usize) << 16)
+                                    | (p.lrq_entry_id & 0x3FFF)
+                            } else {
+                                p.lrq_entry_id
+                            };
+                            p.dcache_hint = hint;
+                            self.pa_req_out[l2] = LoadPaReq {
+                                valid: true,
+                                paddr: p.line_paddr,
+                                size: p.uop.size,
+                                bank_map: p.bank_map,
+                                idx: p.uop.lq_idx as usize,
+                                is_frag1: p.uop.is_frag1,
+                                memory_type: p.memory_type,
+                                cflow_hint: hint,
+                                excl: is_nc_lr,
+                            };
+                            p.dcache_sent = true;
+                            p.queried_s2 = true;
+                            if is_nc_lr {
+                                self.excl_in_flight[p.uop.tid] = true;
+                            }
+                        }
+                        self.s3_l[l2] = p;
                     }
-                    self.s3_l[l2] = p;
                 } else {
                     self.s3_l[l2] = LOAD_PASS_LATCH_EMPTY;
                 }
@@ -1095,7 +1485,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     let mut t_i = 0;
                     while t_i < tlb_cnt {
                         let tr = tlb_resps[t_i];
-                        if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == p.lrq_entry_id {
+                        let exp_hint = if p.from_lrq {
+                            LRQ_HINT_BIT | p.lrq_entry_id
+                        } else {
+                            p.lrq_entry_id
+                        };
+                        if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == exp_hint {
                             tlb_used[t_i] = true;
                             p.tlb_done = true;
                             if tr.miss {
@@ -1107,17 +1502,22 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 p.line_paddr = tr.paddr;
                                 p.memory_type = tr.memory_type;
                                 p.l1_hit = tr.l1_hit;
-                                // NC/MMIO AMO faults (Block §5.3, LoadUnit §3.9).
+                                // NC/MMIO AMO faults (Block §5.3, LoadUnit §3.9, CA-3: Store/AMO Access Fault = 7).
                                 if p.uop.is_amo_half
                                     && !types::pure::is_cacheable(tr.memory_type)
                                 {
                                     p.fault = FaultInfo {
                                         fault_valid: true,
-                                        fault_code: 5, // Load access fault
+                                        fault_code: 7, // Store/AMO access fault (CA-3)
                                         fault_addr: p.vaddr,
                                         fault_addr2: 0,
                                         fault_inst: 0,
                                     };
+                                } else if !p.from_lrq && p.ss_dep_valid && !p.replay_valid {
+                                    // StoreSet MDP prediction -> C_MA replay in LRQ (LoadUnit §3.3, LRQ §3.2).
+                                    p.replay_valid = true;
+                                    p.replay_cause = C_MA;
+                                    p.replay_block_ref = p.ss_dep_sq_idx;
                                 }
                             }
                             break;
@@ -1159,7 +1559,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     let mut t_i = 0;
                     while t_i < tlb_cnt {
                         let tr = tlb_resps[t_i];
-                        if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == p.lrq_entry_id {
+                        let exp_hint = if p.from_lrq {
+                            LRQ_HINT_BIT | p.lrq_entry_id
+                        } else {
+                            p.lrq_entry_id
+                        };
+                        if !tlb_used[t_i] && !tr.is_sq && (tr.tlb_hint as usize) == exp_hint {
                             tlb_used[t_i] = true;
                             p.tlb_done = true;
                             if tr.miss {
@@ -1234,18 +1639,15 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
 
         // ---- s0/s0b: Source arbitration with ReissuePreemptBound (§1.0) ----
-        let mut reissues = [crate::cl::lsq_v2::lrq::LRQ_REISSUE_ITEM_EMPTY; LOAD_PORTS];
         for ri in self.pending_reissue.drain() {
-            if ri.valid && ri.bank < LOAD_PORTS {
-                reissues[ri.bank] = ri;
+            if ri.valid && ri.bank < LOAD_PORTS && !self.is_killed(redir, ri.tid, ri.uop.rob_idx) {
+                self.reissue_hold[ri.bank] = ri;
             }
         }
-        let mut scalars = [SCALAR_EXEC_LOAD_EMPTY; LOAD_PORTS];
-        let mut sc_len = 0usize;
         for sc in self.pending_scalar.drain() {
-            if sc.valid && sc_len < LOAD_PORTS {
-                scalars[sc_len] = sc;
-                sc_len += 1;
+            if sc.valid && !self.is_killed(redir, sc.tid, sc.rob_idx) && self.scalar_ld_q_len < 16 {
+                self.scalar_ld_q[self.scalar_ld_q_len] = sc;
+                self.scalar_ld_q_len = self.scalar_ld_q_len.wrapping_add(1);
             }
         }
 
@@ -1256,16 +1658,22 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 inst += 1;
                 continue;
             }
-            let has_reissue = reissues[inst].valid;
+            let has_high = self.scalar_high_hold[inst].valid;
+            let has_reissue = self.reissue_hold[inst].valid;
             let has_vec = inst == 0 && self.vec_active.valid && self.vec_cursor < self.vec_plan.count;
-            let has_scalar = sc_used < sc_len;
+            let has_scalar = sc_used < self.scalar_ld_q_len;
             let has_fresh = has_vec || has_scalar;
 
             let fresh_promoted = has_fresh && self.s0_loss_streak[inst] >= REISSUE_PREEMPT_BOUND;
 
-            if has_reissue && !fresh_promoted {
-                let ri = reissues[inst];
+            if has_high {
+                self.s0_l[inst] = self.scalar_high_hold[inst];
+                self.scalar_high_hold[inst] = LOAD_PASS_LATCH_EMPTY;
+            } else if has_reissue && !fresh_promoted {
+                let ri = self.reissue_hold[inst];
+                self.reissue_hold[inst] = LRQ_REISSUE_ITEM_EMPTY;
                 let bp = types::pure::expand_bank_map_to_line_mask(&ri.resolved_addr.bank_map);
+                let pa_ok = ri.resolved_addr.paddr_valid && !ri.walk_fault.fault_valid;
                 self.s0_l[inst] = LoadPassLatch {
                     valid: true,
                     uop: ri.uop,
@@ -1277,11 +1685,16 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     memory_type: ri.memory_type,
                     mb_index: ri.mb_index,
                     mb_valid: ri.mb_valid,
+                    vec_reg_byte_mask: ri.resolved_addr.vec_reg_byte_mask,
+                    vec_reg_to_bank: ri.resolved_addr.vec_reg_to_bank,
                     cluster_id: ri.cluster_id,
                     iq_local_id: ri.iq_local_id,
                     committed: ri.committed,
                     commit_priv: ri.commit_priv,
                     fault: ri.walk_fault,
+                    tlb_sent: pa_ok,
+                    tlb_done: pa_ok,
+                    from_lrq: true,
                     ..LOAD_PASS_LATCH_EMPTY
                 };
                 if has_fresh && self.s0_loss_streak[inst] < REISSUE_PREEMPT_BOUND {
@@ -1336,17 +1749,22 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 }
                 self.s0_loss_streak[inst] = 0;
             } else if has_scalar {
-                let sc = scalars[sc_used];
+                let sc = self.scalar_ld_q[sc_used];
                 sc_used += 1;
                 let atomic_misaligned = (sc.is_lr || sc.is_amo_half)
                     && sc.size > 0
                     && (sc.vaddr % (sc.size as u64)) != 0;
-                let (bm, _) = pure::build_scalar_line_bank_map(sc.vaddr, sc.size);
+                let crosses = !atomic_misaligned
+                    && !sc.is_lr
+                    && !sc.is_amo_half
+                    && pure::scalar_crosses_line(sc.vaddr, sc.size);
+                let (bm, lo_bytes) = pure::build_scalar_line_bank_map(sc.vaddr, sc.size);
                 let bp = types::pure::expand_bank_map_to_line_mask(&bm);
                 let flt = if atomic_misaligned {
                     FaultInfo {
                         fault_valid: true,
-                        fault_code: 4, // Load address misaligned
+                        // CA-3 / sail.json misaligned.exceptions.{amo,lrsc}=AccessFault: 5 for LR, 7 for AMO.
+                        fault_code: if sc.is_amo_half { 7 } else { 5 },
                         fault_addr: sc.vaddr,
                         fault_addr2: 0,
                         fault_inst: 0,
@@ -1354,6 +1772,68 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 } else {
                     FAULT_NONE
                 };
+                if crosses {
+                    let mut si = 0usize;
+                    while si < SPLIT_LOAD_CAP {
+                        if !self.state_split[si].valid {
+                            self.state_split[si] = SplitLoadRecord {
+                                valid: true,
+                                tid: sc.tid,
+                                lq_idx: sc.lq_idx,
+                                rob_idx: sc.rob_idx,
+                                lo_done: false,
+                                hi_done: false,
+                                lo_val: 0,
+                                hi_val: 0,
+                                orig_size: sc.size,
+                                lo_bytes: lo_bytes as u8,
+                                is_signed: sc.is_signed,
+                            };
+                            break;
+                        }
+                        si = si.wrapping_add(1);
+                    }
+                    let hi_va = (sc.vaddr & !0x3F).wrapping_add(64);
+                    let hi_sz = sc.size.saturating_sub(lo_bytes as u8);
+                    let (bm_hi, _) = pure::build_scalar_line_bank_map(hi_va, hi_sz);
+                    let bp_hi = types::pure::expand_bank_map_to_line_mask(&bm_hi);
+                    self.scalar_high_hold[inst] = LoadPassLatch {
+                        valid: true,
+                        uop: LrqUopInfo {
+                            tid: sc.tid,
+                            rob_idx: sc.rob_idx,
+                            uop_idx: 0,
+                            lq_idx: sc.lq_idx,
+                            lq_pos: sc.lq_pos,
+                            sq_snap: sc.sq_snap,
+                            sre_id: sc.sre_id,
+                            pc: sc.pc,
+                            size: hi_sz,
+                            is_signed: false,
+                            dest_phys_reg: sc.dest_phys_reg,
+                            isvec: false,
+                            is_lr: false,
+                            is_amo_half: false,
+                            strictly_ordered: sc.strictly_ordered,
+                            force_virt: sc.force_virt,
+                            is_frag1: true,
+                            block_ref_is_strict: sc.ss_dep_strict,
+                        },
+                        lrq_entry_id: SPLIT_FRAG1_HINT_BIT | (sc.lq_idx as usize),
+                        vaddr: hi_va,
+                        bank_map: bm_hi,
+                        byte_present: bp_hi,
+                        cluster_id: sc.cluster_id,
+                        iq_local_id: sc.iq_local_id,
+                        fault: FAULT_NONE,
+                        split_pair: true,
+                        split_orig_size: sc.size,
+                        split_lo_bytes: lo_bytes as u8,
+                        ss_dep_valid: sc.ss_dep_valid,
+                        ss_dep_sq_idx: sc.ss_dep_sq_idx,
+                        ..LOAD_PASS_LATCH_EMPTY
+                    };
+                }
                 self.s0_l[inst] = LoadPassLatch {
                     valid: true,
                     uop: LrqUopInfo {
@@ -1365,8 +1845,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         sq_snap: sc.sq_snap,
                         sre_id: sc.sre_id,
                         pc: sc.pc,
-                        size: sc.size,
-                        is_signed: sc.is_signed,
+                        size: if crosses { lo_bytes as u8 } else { sc.size },
+                        is_signed: if crosses { false } else { sc.is_signed },
                         dest_phys_reg: sc.dest_phys_reg,
                         isvec: false,
                         is_lr: sc.is_lr,
@@ -1383,6 +1863,9 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     cluster_id: sc.cluster_id,
                     iq_local_id: sc.iq_local_id,
                     fault: flt,
+                    split_pair: crosses,
+                    split_orig_size: sc.size,
+                    split_lo_bytes: lo_bytes as u8,
                     ..LOAD_PASS_LATCH_EMPTY
                 };
                 self.s0_loss_streak[inst] = 0;
@@ -1390,6 +1873,19 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 self.s0_loss_streak[inst] = 0;
             }
             inst += 1;
+        }
+        if sc_used > 0 {
+            let rem = self.scalar_ld_q_len.saturating_sub(sc_used);
+            let mut qi = 0usize;
+            while qi < rem {
+                self.scalar_ld_q[qi] = self.scalar_ld_q[qi.wrapping_add(sc_used)];
+                qi = qi.wrapping_add(1);
+            }
+            while qi < self.scalar_ld_q_len {
+                self.scalar_ld_q[qi] = SCALAR_EXEC_LOAD_EMPTY;
+                qi = qi.wrapping_add(1);
+            }
+            self.scalar_ld_q_len = rem;
         }
 
         let _ = (VLEN, LRQ_RESOLVED_ADDR_EMPTY);

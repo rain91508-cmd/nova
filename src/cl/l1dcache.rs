@@ -359,14 +359,24 @@ pub mod pure {
     }
 
     /// Compute freshest buffered `(line_data, byte_mask)` for `line_addr`
-    /// combining committed `state_sbuf` + same-cycle absorb/intake store.
+    /// combining 2-cycle `recent_drain` + committed `state_sbuf` + same-cycle absorb/intake store.
     pub fn sbuf_fresh(
         line_addr: u64,
+        recent_drain: &[SbufEntry; 2],
         sbuf: &[SbufEntry],
         intake_store: Option<StoreToDCacheReq>,
     ) -> (CacheLineBytes, u64) {
         let mut data = CACHE_LINE_ZERO;
         let mut mask = 0u64;
+        let mut ri = 2usize;
+        while ri > 0 {
+            ri = ri.wrapping_sub(1);
+            let rd = recent_drain[ri];
+            if rd.valid && rd.line_addr == line_addr {
+                data = overlay_lines(&data, &rd.line_data, rd.line_mask);
+                mask |= rd.line_mask;
+            }
+        }
         let mut i = 0;
         while i < sbuf.len() {
             let e = sbuf[i];
@@ -568,7 +578,7 @@ impl<
                 break;
             }
         }
-        let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, self.state_held_store);
+        let (fd, fm) = pure::sbuf_fresh(la, &self.state_recent_drain, &self.state_sbuf, self.state_held_store);
         match arr_line {
             None => {
                 if fm != 0 {
@@ -899,7 +909,7 @@ impl<
                             w += 1;
                         }
                     }
-                    let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
+                    let (fd, fm) = pure::sbuf_fresh(la, &self.state_recent_drain, &self.state_sbuf, intake_store_snap);
                     let off = pure::byte_offset(req.paddr);
                     let span = if req.use_bank_map {
                         pure::bank_map_mask(&req.bank_map)
@@ -1191,7 +1201,7 @@ impl<
                             w += 1;
                         }
                     }
-                    let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
+                    let (fd, fm) = pure::sbuf_fresh(la, &self.state_recent_drain, &self.state_sbuf, intake_store_snap);
                     let woff = pure::byte_offset(pa.paddr) & !7usize;
                     let wspan = pure::span_mask(woff, 8);
                     if a_hit || (fm & wspan) == wspan {
@@ -1248,7 +1258,7 @@ impl<
         if let Some(lr) = work_pl2_load {
             if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
                 let (fd, fm) =
-                    pure::sbuf_fresh(pure::line_addr_of(lr.phys_addr), &self.state_sbuf, intake_store_snap);
+                    pure::sbuf_fresh(pure::line_addr_of(lr.phys_addr), &self.state_recent_drain, &self.state_sbuf, intake_store_snap);
                 let data = pure::overlay_payload(lr.data, lr.phys_addr, lr.size as usize, &fd, fm);
                 let beat_data = if lr.use_bank_map {
                     pure::overlay_beat_bytes(lr.beat_data, &lr.bank_map, &fd, fm)
@@ -1389,7 +1399,7 @@ impl<
                         base = pure::overlay_lines(&base, &rd.line_data, rd.line_mask);
                     }
                 }
-                let (fd, fm) = pure::sbuf_fresh(rf.line_addr, &self.state_sbuf, intake_store_snap);
+                let (fd, fm) = pure::sbuf_fresh(rf.line_addr, &self.state_recent_drain, &self.state_sbuf, intake_store_snap);
                 Some(RefillCommitOp {
                     line_addr: rf.line_addr,
                     victim_way: refill_victim_way,

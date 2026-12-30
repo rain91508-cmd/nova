@@ -49,6 +49,7 @@ pub struct VsqEntry {
     pub ns_ls_elem: u8,
     pub barrier: bool,
     pub is_fence: bool,
+    pub is_sc: bool,
     pub amo_op: u8,
     pub amo_pair_lq_idx: u32,
     pub force_virt: bool,
@@ -56,6 +57,8 @@ pub struct VsqEntry {
     pub sew: u8,
     pub ordered: bool,
     pub dest_phys_reg: usize,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
 
     // 10 lifecycle fields (cleared at enq_alloc):
     pub barrier_processed: bool,
@@ -81,6 +84,7 @@ pub const VSQ_ENTRY_EMPTY: VsqEntry = VsqEntry {
     ns_ls_elem: 0,
     barrier: false,
     is_fence: false,
+    is_sc: false,
     amo_op: 0,
     amo_pair_lq_idx: 0,
     force_virt: false,
@@ -88,6 +92,8 @@ pub const VSQ_ENTRY_EMPTY: VsqEntry = VsqEntry {
     sew: 0,
     ordered: false,
     dest_phys_reg: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
     barrier_processed: false,
     can_wb: false,
     executed: false,
@@ -112,6 +118,7 @@ pub struct VsqEnqItem {
     /// True for FENCE placeholder (requires `resp_frontier` past it to free);
     /// false for aq-load placeholder or normal store.
     pub is_fence: bool,
+    pub is_sc: bool,
     pub amo_op: u8,
     pub amo_pair_lq_idx: u32,
     pub force_virt: bool,
@@ -119,6 +126,8 @@ pub struct VsqEnqItem {
     pub sew: u8,
     pub ordered: bool,
     pub dest_phys_reg: usize,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
 }
 
 pub const VSQ_ENQ_ITEM_EMPTY: VsqEnqItem = VsqEnqItem {
@@ -128,6 +137,7 @@ pub const VSQ_ENQ_ITEM_EMPTY: VsqEnqItem = VsqEnqItem {
     ns_ls_elem: 0,
     barrier: false,
     is_fence: false,
+    is_sc: false,
     amo_op: 0,
     amo_pair_lq_idx: 0,
     force_virt: false,
@@ -135,6 +145,46 @@ pub const VSQ_ENQ_ITEM_EMPTY: VsqEnqItem = VsqEnqItem {
     sew: 0,
     ordered: false,
     dest_phys_reg: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
+};
+
+/// Result of VSQ ROB-keyed / SC-pending lookup for Parent nonSpecInstReady & SC verdict poll (S2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqRobLookupResp {
+    pub found: bool,
+    pub pos: u64,
+    pub vsq_id: u32,
+    pub rob_idx: u32,
+    pub ns_ls_elem: u8,
+    pub barrier: bool,
+    pub is_fence: bool,
+    pub is_sc: bool,
+    pub amo_op: u8,
+    pub dest_phys_reg: usize,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub barrier_processed: bool,
+    pub sc_verdict_pending: bool,
+    pub executed: bool,
+}
+
+pub const VSQ_ROB_LOOKUP_EMPTY: VsqRobLookupResp = VsqRobLookupResp {
+    found: false,
+    pos: 0,
+    vsq_id: 0,
+    rob_idx: 0,
+    ns_ls_elem: 0,
+    barrier: false,
+    is_fence: false,
+    is_sc: false,
+    amo_op: 0,
+    dest_phys_reg: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
+    barrier_processed: false,
+    sc_verdict_pending: false,
+    executed: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -620,6 +670,77 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         self.entries[idx]
     }
 
+    /// Find live VSQ entry matching `(tid, rob_idx)` for `non_spec_inst_ready` & AMO pairing (S2).
+    #[callee]
+    pub fn find_by_rob(&self, key: (usize, u32)) -> VsqRobLookupResp {
+        let (tid, rob_idx) = key;
+        if tid >= NT {
+            return VSQ_ROB_LOOKUP_EMPTY;
+        }
+        let w = self.vsq_id_w();
+        let mut p = self.dealloc_ptr[tid];
+        while p < self.enq_ptr[tid] {
+            let idx = self.slot_idx(tid, p);
+            let e = self.entries[idx];
+            if e.allocated && !e.marked && e.rob_idx == rob_idx {
+                return VsqRobLookupResp {
+                    found: true,
+                    pos: p,
+                    vsq_id: types::pure::age_key(p, w),
+                    rob_idx: e.rob_idx,
+                    ns_ls_elem: e.ns_ls_elem,
+                    barrier: e.barrier,
+                    is_fence: e.is_fence,
+                    is_sc: e.is_sc,
+                    amo_op: e.amo_op,
+                    dest_phys_reg: e.dest_phys_reg,
+                    cluster_id: e.cluster_id,
+                    iq_local_id: e.iq_local_id,
+                    barrier_processed: e.barrier_processed,
+                    sc_verdict_pending: e.sc_verdict_pending,
+                    executed: e.executed,
+                };
+            }
+            p = p.wrapping_add(1);
+        }
+        VSQ_ROB_LOOKUP_EMPTY
+    }
+
+    /// Return oldest live VSQ entry for `tid` with `sc_verdict_pending == true` (Parent §3.4, S2).
+    #[callee]
+    pub fn oldest_sc_pending(&self, tid: usize) -> VsqRobLookupResp {
+        if tid >= NT {
+            return VSQ_ROB_LOOKUP_EMPTY;
+        }
+        let w = self.vsq_id_w();
+        let mut p = self.dealloc_ptr[tid];
+        while p < self.enq_ptr[tid] {
+            let idx = self.slot_idx(tid, p);
+            let e = self.entries[idx];
+            if e.allocated && !e.marked && e.sc_verdict_pending {
+                return VsqRobLookupResp {
+                    found: true,
+                    pos: p,
+                    vsq_id: types::pure::age_key(p, w),
+                    rob_idx: e.rob_idx,
+                    ns_ls_elem: e.ns_ls_elem,
+                    barrier: e.barrier,
+                    is_fence: e.is_fence,
+                    is_sc: e.is_sc,
+                    amo_op: e.amo_op,
+                    dest_phys_reg: e.dest_phys_reg,
+                    cluster_id: e.cluster_id,
+                    iq_local_id: e.iq_local_id,
+                    barrier_processed: e.barrier_processed,
+                    sc_verdict_pending: e.sc_verdict_pending,
+                    executed: e.executed,
+                };
+            }
+            p = p.wrapping_add(1);
+        }
+        VSQ_ROB_LOOKUP_EMPTY
+    }
+
     /// Combinational age relation `is_before(a, b)` over `VSQIdW` (VSQ §1.3).
     #[callee]
     pub fn age_matrix(&self, q: VsqAgeQuery) -> bool {
@@ -993,6 +1114,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     ns_ls_elem: item.ns_ls_elem,
                     barrier: item.barrier,
                     is_fence: item.is_fence,
+                    is_sc: item.is_sc,
                     amo_op: item.amo_op,
                     amo_pair_lq_idx: item.amo_pair_lq_idx,
                     force_virt: item.force_virt,
@@ -1000,6 +1122,8 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     sew: item.sew,
                     ordered: item.ordered,
                     dest_phys_reg: item.dest_phys_reg,
+                    cluster_id: item.cluster_id,
+                    iq_local_id: item.iq_local_id,
                     barrier_processed: false,
                     can_wb: false,
                     executed: false,

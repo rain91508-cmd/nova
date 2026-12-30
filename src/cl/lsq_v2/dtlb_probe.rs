@@ -5,7 +5,7 @@
 //! - No epoch stamp anywhere; freshness is structural under the echo hold.
 //! - In-flight tables key on `(is_sq, tlb_hint)`, never on routing `tag`.
 //! - `DTLBPorts = 7` service width; LQ VA-probe group = 3, SQ VA-probe group = 2.
-//! - 3-valued `cmd ∈ {CMD_LD, CMD_ST, CMD_ATOM_W}`.
+//! - 4-valued `cmd ∈ {CMD_LD, CMD_ST, CMD_ATOM_W, CMD_CBO_M}` (CA-3).
 //! - L1 VA probe fires regardless of `memory_type` (no probe-skip port).
 //! - `classify_mem_type(&pma_table, paddr, pbmt)` runs at translation time.
 //! - `tlb_walk_done[tid]` means outstanding set for `tid` is empty.
