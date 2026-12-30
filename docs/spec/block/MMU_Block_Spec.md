@@ -224,9 +224,10 @@ The permission bit order is read, write, execute. The bits are
 `txn_id`. Responses can arrive late. Responses can arrive out
 of order.
 
-ICache §4.8a permits two compatible windows to share a successful
-translation. The instruction port still accepts at most one
-translation request per cycle.
+A same-page pair with one context shares one translation
+(ICache §3.4, §4.8a). The share is an optimization. A
+different-page pair takes two translations in one cycle, one
+on each instruction port. No page relation gates acceptance.
 
 ### 3.4 Page table ports
 

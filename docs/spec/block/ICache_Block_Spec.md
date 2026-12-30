@@ -263,7 +263,7 @@ physical line address. The response names its miss entry.
 
 ### 3.4 Translation ports
 
-ICache issues one translation for each accepted request. A
+Each accepted request takes one translation. A
 same-page pair with one context shares one translation.
 The shared response serves both requests. A different-page
 pair takes two translations. The neighbour accepts up to
@@ -592,49 +592,94 @@ reserved flush identity is never accepted (§3.1).
 
 ### 4.8a Dual service
 
-Dual service requires 32-byte windows, 64-byte lines and at least two
-translation-wait slots. Accept the oldest feasible prefix. Two
-requests need distinct `txn_id` values, the same thread, identical
-translation context, matching epoch and one 4 KiB virtual page.
+Dual service is the dual-request form. `dualFetch` true
+selects that form (Frontend §2). `maxFetchReqPerCycle`
+and `fetchFTWidth` are 2 in that form. The single-request
+form serves one lane.
 
-Address bit 5 must differ. Otherwise accept at most the older
-request. A refused lane stays with Fetch.
+This section adds no requirement to
+that form.
 
-Use one translation request for the older window. Associate both
-waiters with that translation identity until its response drains.
-Keep each virtual address, context, epoch and response identity.
-A Fetch cancellation cannot release an accepted cache transaction.
+Acceptance is the oldest feasible prefix of the lanes.
+Two requests need distinct `txn_id` values. Both lanes
+belong to the granted thread. No page relation gates
+acceptance. No context relation gates acceptance.
 
-Share only a successful mapping that covers both complete windows.
-Form each physical address with its own low 12 bits. Check execute
-permission and access protection independently for each window.
+A refused lane stays with Fetch. Fetch retains the refused
+request and re-presents it (Fetch §3.4). A Fetch
+cancellation cannot release an accepted transaction.
 
-If independent checks are unavailable, translate the second window
-separately. On a translation fault, deliver the exact older fault.
-Translate the younger window separately for its own fault and guest
-metadata. Never copy a fault across lanes.
+`NumBanks` is a parameter. The dual-request default is
+4. The bank index is the window chunk index modulo
+`NumBanks` (§2). Two lanes that name one bank
+conflict. Acceptance then takes the older lane only.
+Lanes in distinct banks can both accept. A bank
+conflict costs latency, not bandwidth.
 
-The epoch checks of §4.3 apply to both waiters. Drain an obsolete response
-before reuse. Retranslate affected requests after the flush.
-The single translation port serves retries and new work with bounded
-wait under downstream progress.
+The refused
+younger request pairs with the next request at
+re-presentation.
 
-Provide independent tag reads and one data read per 32-byte bank.
-Both hits can complete in one cycle even for different lines. Apply
-same-set replacement updates in request order.
+Each lane has a translation port in the dual-request
+form. A different-page pair translates in parallel.
+Each lane gets its own physical address, permission,
+and fault.
 
-Fills and invalidations update all tag views. A bank conflict retains
-the blocked lookup for a fresh read. Give a parked retry priority
-over a new lookup on its bank. Retain blocked translation replies.
+A same-page pair with one context shares
+one translation (§3.4). The share is an optimization.
+The share is never an acceptance precondition. The
+shared response serves both requests. Each physical
+address takes its own low 12 bits. Execute permission
+checks independently for each window.
 
-Coalesce same-line misses with distinct waiters. With one free
-allocation port, park the second different-line miss. A younger hit
-can complete before an older miss. Reserve response capacity before
-completion or hold the result.
+A shared fault
+gives the younger lane its own request address as the
+fault address (§3.2). No separate younger
+translation follows a shared fault.
 
-Serve queued responses first. The response ring and bridge support
-two independent transfers per cycle. Hold each refused response
-stable until acceptance. Each accepted window returns exactly once.
+The page walk stays single. One walk serves one
+instruction miss at a time. A second lane miss queues
+behind the walk. Translation misses serialize at the
+walker.
+
+Translation hits do not serialize. Retries and
+new work share the translation ports with bounded wait
+under downstream progress.
+
+The epoch checks of §4.3 apply to both lanes. An
+epoch change voids a held translation on each lane.
+The request retranslates after the flush. A shared
+pair retranslates as separate lane requests after an
+epoch void.
+
+Each bank gives one tag read and one data read in a
+cycle. Resolutions in one cycle name distinct banks
+(§4.3). Both hits can complete in one cycle, also
+for different lines. Same-set replacement updates
+merge in request order, older first (§4.6). Fills
+and invalidations update both banks of the line pair.
+A parked retry has priority over a new lookup on its
+bank (§4.3).
+
+A same-bank younger resolution parks
+translated and retries with parked priority.
+
+Miss allocation stays single. The older miss allocates
+first. A same-line younger miss coalesces as a waiter
+on that entry. A different-line younger miss parks
+translated and retries. The retry allocates after the
+older allocation.
+
+The memory line port stays single.
+A younger hit can complete before an older miss.
+
+Acceptance takes ring credit (§4.5). Partial ring
+credit accepts the older lane only (§4.8). Queued
+responses send before fresh responses. Each response
+lane has its own ready level (§3.2). Lane 1 sends
+only in a cycle where lane 0 sends. A low lane 1
+ready level holds the second response in the ring.
+Each accepted window returns exactly once.
 
 ### 4.9 Reset
 

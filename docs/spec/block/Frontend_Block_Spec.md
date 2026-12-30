@@ -77,6 +77,15 @@ The parity configuration uses one prediction lane. Early mode
 requires `L2Enable`. Paired mode requires early mode and the TAGE
 engine.
 
+`earlyFTQ`, `pairEnable`, and `dualFetch` are independent
+enables. `earlyFTQ` selects provisional FTQ entries.
+`pairEnable` selects paired prediction. `dualFetch` selects
+dual fetch service.
+
+A provisional entry is an entry state.
+A pair entry is the entry storage form (FTQ §0). The two
+forms are orthogonal. Either form stands without the other.
+
 `dualFetch` selects Fetch width independently of prediction width. A
 single thread supplies each prediction group. Scalar operation uses
 lane A. Lane B is the optional younger FT. `dualFetch` true selects
