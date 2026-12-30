@@ -178,7 +178,7 @@ The [spec landing](records/landing_2026-12-30-decoded-trace-delivery.md) settles
 | FE-6 | B | open | none | BAC, BPU and FTQ | Integrate the per-FT confirmation and hint paths with FE-2. Implement TCT retries, leader and dual reads, correction and delivery feedback. Check scalar Fetch with paired insertion and stalled B. |
 | FE-7 | B | open | none | Fetch, ICache and PL2 | Implement the joint fill arbiter, access-only requests, data recovery, line references, masks and invalidation acknowledgements. Check same-page splits, faults, continuation, aliases, wrap and races. |
 | FE-8 | B | open | none | TraceCache and Decode | Implement directory, payload, buffer, capture and retirement publication. Compare against ordinary decode, including vector expansion, handoff, delivery credits and trace-disabled behavior. |
-| FE-9 | B | open | none | Rename, ROB and Commit | Implement [checkpoint sharing](adr/ADR-0012-rename-checkpoint-sharing.md) and recovery. Compare banked and unbanked ROB designs for both configured sizes before selecting a physical layout. |
+| FE-9 | B | open | none | Rename, ROB and Commit | Implement [checkpoint sharing](adr/ADR-0012-rename-checkpoint-sharing.md) and recovery. Compare banked and unbanked ROB designs for both configured sizes using the [compact ROB proposal](adr/ADR-0014-compact-banked-rob.md) before selecting a physical layout. |
 | FE-10 | B | open | none | Dispatch and integration | Implement FIFO credits, five issue queue limits, dependencies and atomic store admission. Run the controlled bandwidth, recovery, power and timing studies in the landing record. |
 
 ## Spec migration — BAC v2, fetch, and ICache
