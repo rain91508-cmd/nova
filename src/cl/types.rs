@@ -753,8 +753,9 @@ pub struct PairedLoadPrologue {
     pub bank_map: [DcacheBankByte; 16],
 }
 
-/// Spec 1.4 PA continuation on the reserved lane at C1: the direct
-/// DTLB broadcast result (Q2: no DTLBProbe join). The spec payload
+/// Spec 1.4 PA continuation on the reserved lane at C1: the LSQ
+/// forwards the DTLB result it received (ADR-0010; L1DCache has
+/// no direct DTLB result port). The spec payload
 /// is `(pa_valid, paddr, memory_type)`; `tid`/`cflow_hint` repeat
 /// the slot key as an encoding guard so a late walk result cannot
 /// consume the continuation slot of a later prologue (ADR-0005).
@@ -833,9 +834,9 @@ pub struct DirectDtlbReq {
     pub force_virt: bool,
 }
 
-/// Direct DTLB broadcast result. On the fast slot (C1) it drives
-/// the paired continuation (`pa_valid` only for `Hit`) and the
-/// LSQ address checks from the same broadcast. A result that
+/// Direct DTLB result to the LSQ only (ADR-0010). On the fast
+/// slot (C1) the LSQ drives the paired continuation (`pa_valid`
+/// only for a live `Hit`) and its own address checks. A result that
 /// arrives after a `FastMiss` is the late walk result: it wakes
 /// the replay entry and must never consume a continuation slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]

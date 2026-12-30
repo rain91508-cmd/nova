@@ -1117,7 +1117,7 @@ impl<
     // command, not only a same-set one). The continuation and
     // status slots are structural (the lane pipeline advances
     // every cycle) and the DTLB grant is the LSQ/MMU side of the
-    // joint acceptance (Q2 direct broadcast). A refusal creates
+    // joint acceptance (LSQ-owned PA, ADR-0010). A refusal creates
     // no state or response (spec 0.3).
     #[callee(rdy = self.pending_paired_prologue.len() < N_RD
         && self.paired_reservations().wrapping_add(self.pending_paired_prologue.len()) < RESP_DEPTH

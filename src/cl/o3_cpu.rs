@@ -22,8 +22,11 @@
 //! undrained stores are visible to fetch and page walks. The
 //! platform prefetcher boundary (`PrefetchPortCL`) sources IPF/DPF
 //! requests and consumes feedback; the ICache installs epoch-
-//! qualified prefetch pushes. The async-fault recorder raises the
-//! platform external interrupt (mip.MEIP) while a record is
+//! qualified prefetch pushes. `PREFETCH_PORT` (default included)
+//! can exclude that port at elaboration: its request intake is
+//! then never ready and nothing forwards to PL2. The
+//! async-fault recorder raises the platform external interrupt
+//! (mip.MEIP) while a record is
 //! unacknowledged. Only order-cut completion stays on the counted
 //! residual sink (LSQ order port not yet wired).
 
@@ -1040,12 +1043,20 @@ impl AsyncFaultRecorderCL {
 /// at forward time (spec 1.3). Feedback returns to the source
 /// here and is logged/counted; a full feedback log drops the
 /// sample, never demand traffic (spec 1.4).
+///
+/// `ENABLE` (default `true`) is the elaboration-time inclusion
+/// switch, threaded from `O3Cpu`'s `PREFETCH_PORT`. When
+/// `false` the port is not included: both request intakes are
+/// never ready, nothing is queued or forwarded to PL2, and
+/// feedback stays always-ready as a sink so PL2 never stalls
+/// on it. The component and its bindings stay in place, so
+/// the composed wiring is identical either way.
 pub const PF_PORT_IPF_DEPTH: usize = 8;
 pub const PF_PORT_DPF_DEPTH: usize = 16;
 pub const PF_FB_LOG_DEPTH: usize = 16;
 
 #[cl_component]
-pub struct PrefetchPortCL {
+pub struct PrefetchPortCL<const ENABLE: bool = true> {
     #[state(default = [PrefetchReq { line_addr: 0, destination: 0, attributes: 0, source_id: 0, epoch: 0 }; PF_PORT_IPF_DEPTH])]
     st_ipf: [PrefetchReq; PF_PORT_IPF_DEPTH],
     #[state(default = 0)]
@@ -1093,20 +1104,20 @@ pub struct PrefetchPortCL {
     pub ic_epoch_query: Caller<(), u64>,
 }
 
-impl PrefetchPortCL {
+impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
     pub fn construct() -> Self {
         Self::cl_new()
     }
 }
 
 #[cl_impl]
-impl PrefetchPortCL {
-    #[callee(rdy = self.st_ipf_count + self.q_ipf.len() < PF_PORT_IPF_DEPTH)]
+impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
+    #[callee(rdy = ENABLE && self.st_ipf_count + self.q_ipf.len() < PF_PORT_IPF_DEPTH)]
     pub fn ipf_req_in(&mut self, req: PrefetchReq) {
         self.q_ipf.push(req);
     }
 
-    #[callee(rdy = self.st_dpf_count + self.q_dpf.len() < PF_PORT_DPF_DEPTH)]
+    #[callee(rdy = ENABLE && self.st_dpf_count + self.q_dpf.len() < PF_PORT_DPF_DEPTH)]
     pub fn dpf_req_in(&mut self, req: PrefetchReq) {
         self.q_dpf.push(req);
     }
@@ -1124,7 +1135,7 @@ impl PrefetchPortCL {
     #[once]
     pub fn up_forward(&mut self) {
         let mut pops = (0usize, 0usize);
-        if self.st_ipf_count > 0 && self.ipf_req_out.rdy() {
+        if ENABLE && self.st_ipf_count > 0 && self.ipf_req_out.rdy() {
             let mut req = self.st_ipf[self.st_ipf_head];
             if req.destination == PF_DEST_ICACHE {
                 if let Some(epoch) = self.ic_epoch_query.try_call(()) {
@@ -1134,7 +1145,7 @@ impl PrefetchPortCL {
             self.ipf_req_out.call(req);
             pops.0 = 1;
         }
-        if self.st_dpf_count > 0 && self.dpf_req_out.rdy() {
+        if ENABLE && self.st_dpf_count > 0 && self.dpf_req_out.rdy() {
             let req = self.st_dpf[self.st_dpf_head];
             self.dpf_req_out.call(req);
             pops.1 = 1;
@@ -1151,7 +1162,7 @@ impl PrefetchPortCL {
             self.st_ipf_count -= 1;
         }
         for req in self.q_ipf.drain() {
-            if self.st_ipf_count < PF_PORT_IPF_DEPTH {
+            if ENABLE && self.st_ipf_count < PF_PORT_IPF_DEPTH {
                 let tail = (self.st_ipf_head + self.st_ipf_count) % PF_PORT_IPF_DEPTH;
                 self.st_ipf[tail] = req;
                 self.st_ipf_count += 1;
@@ -1163,7 +1174,7 @@ impl PrefetchPortCL {
             self.st_dpf_count -= 1;
         }
         for req in self.q_dpf.drain() {
-            if self.st_dpf_count < PF_PORT_DPF_DEPTH {
+            if ENABLE && self.st_dpf_count < PF_PORT_DPF_DEPTH {
                 let tail = (self.st_dpf_head + self.st_dpf_count) % PF_PORT_DPF_DEPTH;
                 self.st_dpf[tail] = req;
                 self.st_dpf_count += 1;
@@ -1192,6 +1203,9 @@ impl PrefetchPortCL {
 /// Composed full-system O3 CPU (`O3Core` [35] + `ICacheV2CL` +
 /// `MMUCL` + `L1DCacheCL` + `PL2CacheCL` + `CacheCtrlCL` +
 /// `O3CpuBridgeCL` + residual service sink + async-fault recorder).
+/// `PREFETCH_PORT` (default `true`, last so existing positional
+/// instantiations are unchanged) includes or excludes the
+/// platform prefetch port; see `PrefetchPortCL`.
 pub struct O3Cpu<
     const NT: usize = 1,
     const ROB_SZ: usize = 32,
@@ -1201,6 +1215,7 @@ pub struct O3Cpu<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
+    const PREFETCH_PORT: bool = true,
 > {
     pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>>,
@@ -1222,7 +1237,9 @@ pub struct O3Cpu<
     pub async_fault_recorder: CompHandle<AsyncFaultRecorderCL>,
     /// Platform prefetcher boundary (PL2 spec 1.4): IPF/DPF
     /// request intake and feedback log for the external source.
-    pub prefetch_port: CompHandle<PrefetchPortCL>,
+    /// Excluded when `PREFETCH_PORT` is `false`: intake is then
+    /// never ready and nothing forwards to PL2.
+    pub prefetch_port: CompHandle<PrefetchPortCL<PREFETCH_PORT>>,
 }
 
 impl<
@@ -1234,7 +1251,18 @@ impl<
         const LATENCY: usize,
         const L1_CPRED: u8,
         const L2_CPRED: u8,
-    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+        const PREFETCH_PORT: bool,
+    > O3Cpu<
+        NT,
+        ROB_SZ,
+        LQ_SZ,
+        SQ_SZ,
+        L2_ENABLE,
+        LATENCY,
+        L1_CPRED,
+        L2_CPRED,
+        PREFETCH_PORT,
+    >
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
@@ -1265,7 +1293,7 @@ impl<
         );
         let prefetch_port = sim.add_named(
             &format!("{prefix}_prefetch_port"),
-            PrefetchPortCL::construct(),
+            PrefetchPortCL::<PREFETCH_PORT>::construct(),
         );
 
         // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
@@ -1437,12 +1465,12 @@ impl<
             bind(
                 &mut l2.ipf_feedback,
                 &prefetch_port,
-                PrefetchPortCL::ipf_feedback_in_ref(),
+                PrefetchPortCL::<PREFETCH_PORT>::ipf_feedback_in_ref(),
             );
             bind(
                 &mut l2.dpf_feedback,
                 &prefetch_port,
-                PrefetchPortCL::dpf_feedback_in_ref(),
+                PrefetchPortCL::<PREFETCH_PORT>::dpf_feedback_in_ref(),
             );
             // Freshness probes: undrained L1D/bridge store bytes
             // overlay PL2 ICache/MMU/PTE service responses.

@@ -1,7 +1,8 @@
 //! DCache spec slice B composed tests: freshness (undrained
 //! L1D/Sbuffer stores visible to PL2 ICache/MMU/PTE service),
 //! PMA access class on `pl2_mem`, prefetch source/consumer wiring
-//! (IPF/DPF boundary port, ICache install consumer, feedback),
+//! (IPF/DPF boundary port, its `ENABLE`/`PREFETCH_PORT` inclusion
+//! switch, ICache install consumer, feedback),
 //! and async-fault recorder IRQ delivery (mip.MEIP).
 //!
 //! Undrained stores are staged by poking Sbuffer entries behind a
@@ -101,6 +102,110 @@ impl RamCL {
             }
         }
     }
+}
+
+/// Sink for the standalone prefetch-port test: counts forwarded
+/// IPF/DPF requests and answers the ICache epoch query.
+#[cl_component]
+struct PrefetchSinkCL {
+    #[state(default = 0)]
+    pub state_epoch: u64,
+    #[state(default = 0)]
+    pub state_len: usize,
+    #[pending]
+    q: PendingBatch<PrefetchReq, 4>,
+}
+
+impl PrefetchSinkCL {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl PrefetchSinkCL {
+    #[callee]
+    pub fn recv(&mut self, req: PrefetchReq) {
+        self.q.push(req);
+    }
+    #[callee]
+    pub fn epoch_query(&self) -> u64 {
+        self.state_epoch
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.state_len += 1;
+        }
+    }
+}
+
+/// Standalone `PrefetchPortCL<ENABLE>` against `PrefetchSinkCL`:
+/// returns `(ipf_rdy, dpf_rdy, forwarded)`. The enabled port is
+/// driven with one IPF and one DPF request; the disabled port
+/// additionally gets queued entries poked in, which must still
+/// not forward.
+fn prefetch_port_intake<const ENABLE: bool>() -> (bool, bool, usize) {
+    let mut sim = Sim::new();
+    sim.set_sched_seed(42);
+    let port = sim.add_named("prefetch_port", PrefetchPortCL::<ENABLE>::construct());
+    let ipf_sink = sim.add_named("ipf_sink", PrefetchSinkCL::construct());
+    let dpf_sink = sim.add_named("dpf_sink", PrefetchSinkCL::construct());
+    {
+        let mut pf = port.borrow_mut();
+        bind(&mut pf.ipf_req_out, &ipf_sink, PrefetchSinkCL::recv_ref());
+        bind(&mut pf.dpf_req_out, &dpf_sink, PrefetchSinkCL::recv_ref());
+        bind(
+            &mut pf.ic_epoch_query,
+            &ipf_sink,
+            PrefetchSinkCL::epoch_query_ref(),
+        );
+    }
+    let mut ipf_in: Caller<PrefetchReq, ()> = Caller::unbound();
+    bind(
+        &mut ipf_in,
+        &port,
+        PrefetchPortCL::<ENABLE>::ipf_req_in_ref(),
+    );
+    sim.declare_external(&ipf_in);
+    let mut dpf_in: Caller<PrefetchReq, ()> = Caller::unbound();
+    bind(
+        &mut dpf_in,
+        &port,
+        PrefetchPortCL::<ENABLE>::dpf_req_in_ref(),
+    );
+    sim.declare_external(&dpf_in);
+    sim.elaborate().expect("elaborate PrefetchPortCL");
+    sim.tick();
+    let ready = (ipf_in.rdy(), dpf_in.rdy());
+    if ENABLE {
+        let ipf_in = ipf_in.clone();
+        let dpf_in = dpf_in.clone();
+        sim.tick_with(|| {
+            ipf_in.call(PrefetchReq {
+                line_addr: 0x3000,
+                destination: PF_DEST_ICACHE,
+                attributes: PF_ATTR_CACHEABLE,
+                source_id: 7,
+                epoch: 0,
+            });
+            dpf_in.call(PrefetchReq {
+                line_addr: 0x4000,
+                destination: PF_DEST_L1D,
+                attributes: PF_ATTR_CACHEABLE,
+                source_id: 9,
+                epoch: 0,
+            });
+        });
+    } else {
+        port.borrow_mut().st_ipf_count = 1;
+        port.borrow_mut().st_dpf_count = 1;
+    }
+    for _ in 0..4 {
+        sim.tick();
+    }
+    let forwarded = ipf_sink.borrow().state_len + dpf_sink.borrow().state_len;
+    (ready.0, ready.1, forwarded)
 }
 
 struct Harness {
@@ -304,6 +409,25 @@ fn freshness_walk_and_ad_cas_see_undrained_pte_store() {
             "undrained PTE store merge fill must carry store class"
         );
         let _ = h.mmu_req_tap.drain();
+    });
+}
+
+#[test]
+fn prefetch_port_enable_switch_gates_intake_and_forwarding() {
+    run(|| {
+        // Default (`ENABLE = true`, as in the composed harness
+        // above): both intakes ready, both requests forward.
+        let (ipf_rdy, dpf_rdy, forwarded) = prefetch_port_intake::<true>();
+        assert!(ipf_rdy, "enabled port IPF intake must be ready");
+        assert!(dpf_rdy, "enabled port DPF intake must be ready");
+        assert_eq!(forwarded, 2, "enabled port forwards IPF and DPF");
+        // Excluded (`ENABLE = false`, via `O3Cpu`'s
+        // `PREFETCH_PORT`): intake never ready, and even queued
+        // entries forward nothing.
+        let (ipf_rdy, dpf_rdy, forwarded) = prefetch_port_intake::<false>();
+        assert!(!ipf_rdy, "disabled port IPF intake must not be ready");
+        assert!(!dpf_rdy, "disabled port DPF intake must not be ready");
+        assert_eq!(forwarded, 0, "disabled port forwards nothing");
     });
 }
 

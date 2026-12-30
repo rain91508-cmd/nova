@@ -24,8 +24,8 @@ use nova::cl::lsq_v2::load_unit::{
 use nova::cl::lsq_v2::merge_buffer::{MbCreateVecLoadOut, MbVrfWriteBatch};
 use nova::cl::lsq_v2::parent::{
     LsqV2Minimal, LsqV2ParentCL, ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq,
-    ParentInsertStoreResp, ParentScalarRespOut, ParentViolationSignal, ParentWakeupOut,
-    WAKE_EARLY, WAKE_NACK,
+    ParentInsertStoreResp, ParentScalarRespOut, ParentSquashReq, ParentViolationSignal,
+    ParentWakeupOut, WAKE_EARLY, WAKE_NACK,
 };
 use nova::cl::lsq_v2::store_unit::{
     ExecStoreDataReq, ScalarExecStoreAddrReq, EXEC_STORE_DATA_EMPTY,
@@ -801,12 +801,14 @@ struct Harness {
     ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp>,
     ex_sta: Caller<ScalarExecStoreAddrReq, ()>,
     ex_std: Caller<ExecStoreDataReq, ()>,
+    sq: Caller<ParentSquashReq, ()>,
     id_il: ratchet::ExternalId,
     id_el: ratchet::ExternalId,
     id_rf: ratchet::ExternalId,
     id_is: ratchet::ExternalId,
     id_sta: ratchet::ExternalId,
     id_std: ratchet::ExternalId,
+    id_sq: ratchet::ExternalId,
     tap_pro: TapReceiver<PairedLoadPrologue, ()>,
     tap_cont: TapReceiver<PairedLoadContinuation, ()>,
     tap_status: TapReceiver<PairedLoadStatus, ()>,
@@ -824,6 +826,7 @@ struct Harness {
     board: Scoreboard,
     cov: Coverage,
     next_rob: u32,
+    last_lq_pos: u64,
 }
 
 impl Harness {
@@ -1002,18 +1005,21 @@ impl Harness {
             Caller::unbound();
         let mut ex_sta: Caller<ScalarExecStoreAddrReq, ()> = Caller::unbound();
         let mut ex_std: Caller<ExecStoreDataReq, ()> = Caller::unbound();
+        let mut sq: Caller<ParentSquashReq, ()> = Caller::unbound();
         bind(&mut ins_ld, &sub.parent, ParT::insert_load_ref());
         bind(&mut ex_ld, &sub.parent, ParT::execute_load_ref());
         bind(&mut refill, &dut, Dut::pl2_refill_push_ref());
         bind(&mut ins_st, &sub.parent, ParT::insert_store_ref());
         bind(&mut ex_sta, &sub.parent, ParT::execute_store_addr_ref());
         bind(&mut ex_std, &sub.parent, ParT::execute_store_data_ref());
+        bind(&mut sq, &sub.parent, ParT::ic_squash_ref());
         let id_il = sim.declare_external(&ins_ld);
         let id_el = sim.declare_external(&ex_ld);
         let id_rf = sim.declare_external(&refill);
         let id_is = sim.declare_external(&ins_st);
         let id_sta = sim.declare_external(&ex_sta);
         let id_std = sim.declare_external(&ex_std);
+        let id_sq = sim.declare_external(&sq);
         sim.elaborate().expect("elaborate paired neighbour env");
         Harness {
             sim,
@@ -1030,12 +1036,14 @@ impl Harness {
             ins_st,
             ex_sta,
             ex_std,
+            sq,
             id_il,
             id_el,
             id_rf,
             id_is,
             id_sta,
             id_std,
+            id_sq,
             tap_pro,
             tap_cont,
             tap_status,
@@ -1053,6 +1061,7 @@ impl Harness {
             board: Scoreboard::default(),
             cov: Coverage::new(),
             next_rob: 1,
+            last_lq_pos: 0,
         }
     }
 
@@ -1136,6 +1145,7 @@ impl Harness {
             })]);
             self.drain_taps();
         }
+        self.last_lq_pos = lq_pos;
         {
             let (id, ex) = (self.id_el, &mut self.ex_ld);
             self.sim.tick_parts(&mut [(id, &mut || {
@@ -1157,6 +1167,23 @@ impl Harness {
             self.drain_taps();
         }
         (rob, lq_idx)
+    }
+    /// One tick carrying a squash that includes the load at
+    /// (`rob`, `lq_pos`): the external call is scheduled before
+    /// Parent's router, so a direct-DTLB result emitted in the
+    /// same tick meets the squash on the C1 edge.
+    fn squash_load_tick(&mut self, rob: u32, lq_pos: u64) {
+        let (id, sq) = (self.id_sq, &mut self.sq);
+        self.sim.tick_parts(&mut [(id, &mut || {
+            sq.call(ParentSquashReq {
+                tid: 0,
+                boundary_rob_idx: rob,
+                vsq_snap_pos: 0,
+                lq_snap_pos: lq_pos,
+                include_inst: true,
+            })
+        })]);
+        self.drain_taps();
     }
     /// Insert + execute one scalar store; returns its vsq_id.
     /// The store stays uncommitted in PSQ so a younger load's
@@ -1597,5 +1624,86 @@ fn wakeup_correction_and_psq_query_wiring() {
     assert_eq!(acct.fwd_resps, 3, "PSQ responses delivered to s3");
     assert_eq!(acct.wake_early, 3);
     assert_eq!(acct.wake_nack, 2);
+    h.board.check();
+}
+
+/// ADR-0010 / L1DCache section 3.3: a squash through the C1
+/// edge wins over a direct-DTLB hit. The continuation carries
+/// `pa_valid = 0`, no demand and no data echo are owed, and no
+/// independent PA read or replay resurrects the killed load;
+/// the C3 status (`hit = 0`) and the translation-landed
+/// accounting still land exactly once.
+#[test]
+fn paired_same_edge_squash_cancels_c1_hit() {
+    let mut h = Harness::build();
+    h.ticks(2);
+    h.refill_line(0x2000);
+
+    h.program(hit_plan(0x2000));
+    let (rob, lq) = h.issue_load(0x2000);
+    let lq_pos = h.last_lq_pos;
+    h.board.expect_status(0, lq as usize, 0, false, false);
+
+    // Advance to the C0 joint issue, then squash in the C1
+    // cycle itself, the tick the direct hit is emitted.
+    for _ in 0..32 {
+        if !h.pro_log.is_empty() {
+            break;
+        }
+        h.tick();
+    }
+    assert_eq!(h.pro_log.len(), 1, "prologue issued");
+    assert_eq!(h.direct_req_log.len(), 1, "direct request issued");
+    assert!(h.cont_log.is_empty(), "continuation not yet due");
+    h.squash_load_tick(rob, lq_pos);
+
+    assert_eq!(h.direct_resp_log.len(), 1);
+    assert_eq!(
+        h.direct_resp_log[0].1.outcome, DIRECT_DTLB_HIT,
+        "translation hit on the squash edge"
+    );
+    assert_eq!(h.cont_log.len(), 1, "exactly one continuation");
+    assert_eq!(h.cont_log[0].0, h.pro_log[0].0 + 1, "continuation at C1");
+    assert_eq!(
+        h.cont_log[0].0, h.direct_resp_log[0].0,
+        "squash, hit and continuation share the C1 cycle"
+    );
+    assert!(!h.cont_log[0].1.pa_valid, "same-edge squash clears pa_valid");
+
+    // One more tick commits the C1 accounting: cancelled, no
+    // demand, no echo owed, translation landed.
+    h.tick();
+    let acct = h.acct();
+    assert_eq!(acct.squash_cancelled, 1, "squash-cancelled count");
+    let txn = acct
+        .txns
+        .iter()
+        .find(|t| t.valid)
+        .expect("paired txn still open for the owed status");
+    assert!(!txn.demand, "no demand created");
+    assert!(!txn.echo_owed, "no data echo owed");
+    assert!(txn.tlb_landed, "translation landed accounting kept");
+
+    // Status still owed exactly once at C3, hit = 0; then the
+    // key closes with no echo, no PL2 demand, no independent
+    // PA read and no scalar completion for the killed load.
+    h.wait_acct_closed();
+    h.ticks(6);
+    assert_eq!(h.status_log.len(), 1, "exactly one status");
+    assert_eq!(h.status_log[0].0, h.pro_log[0].0 + 3, "status at C3");
+    assert!(!h.status_log[0].1.hit, "status hit = 0");
+    assert!(!h.status_log[0].1.data_on_time);
+    assert!(h.resp_log.is_empty(), "no data echo");
+    assert_eq!(h.pl2.borrow().len, 0, "cancelled hit must not reach PL2");
+    assert_eq!(
+        h.converter.borrow().pa_len,
+        0,
+        "killed load issues no independent PA read"
+    );
+    assert!(h.scalar_of(rob).is_none(), "killed load never completes");
+    let acct = h.acct();
+    assert_eq!(acct.status_seen, 1);
+    assert_eq!(acct.echo_landed, 0);
+    assert_eq!(acct.duplicate_dropped, 0, "no duplicate obligations");
     h.board.check();
 }

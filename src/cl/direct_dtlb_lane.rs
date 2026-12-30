@@ -13,7 +13,7 @@
 //!   bridge supplies `DirectDtlbContext` (MMU spec 3.1: context
 //!   rides each request); the adapter fabricates none of it.
 //! - Fast slot: a result delivered through `on_result` before
-//!   `deadline()` is the C1 broadcast (`Hit`/`Fault`). At the
+//!   `deadline()` is the C1 result to the LSQ (`Hit`/`Fault`). At the
 //!   deadline every still-pending fast slot emits exactly one
 //!   `FastMiss`; the walk and its echo stay live and the slot is
 //!   NOT freed.
@@ -206,7 +206,7 @@ impl<const N: usize> DirectDtlbLane<N> {
         }
     }
 
-    /// Deliver an MMU result. Returns the broadcast response, or
+    /// Deliver an MMU result. Returns the LSQ-bound response, or
     /// `None` for a stale/duplicate result (dropped, counted).
     /// A final outcome frees the slot exactly once.
     pub fn on_result(&mut self, result: TranslateResult) -> Option<DirectDtlbResp> {

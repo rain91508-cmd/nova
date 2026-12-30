@@ -430,7 +430,10 @@ pub struct PairedAccepted {
 /// demand bit Parent actually created: `demand` is set only
 /// when a cacheable continuation was accepted by L1D at C1, so
 /// s2 PA suppression and s3 echo parking key on it, never on
-/// the raw outcome alone.
+/// the raw outcome alone. `squashed` marks a same-edge squash
+/// through C1 (ADR-0010): the pass is dead, so it must not
+/// issue an independent PA read, replay or complete; it drops
+/// at s3 while Parent still accounts the owed C3 status.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PairedDirectOutcome {
     pub lane: usize,
@@ -441,6 +444,7 @@ pub struct PairedDirectOutcome {
     pub memory_type: u8,
     pub fault: FaultInfo,
     pub demand: bool,
+    pub squashed: bool,
 }
 
 /// One buffered paired data echo per lane, held until the s3
@@ -748,6 +752,9 @@ pub struct LoadPassLatch {
     pub paired_status_seen: bool,
     pub paired_hit: bool,
     pub paired_data_on_time: bool,
+    /// Same-edge squash through C1 cancelled this paired pass:
+    /// no s2 PA read or PSQ query, dropped at s3.
+    pub paired_squashed: bool,
     /// Parent issued the s2 PSQ `forward_query` for this pass;
     /// s3 must not complete/replay until the response is seen
     /// (LoadUnit stage map: query at s2, response at s3).
@@ -789,6 +796,7 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     paired_status_seen: false,
     paired_hit: false,
     paired_data_on_time: false,
+    paired_squashed: false,
     fwd_query_owed: false,
     fwd_resp_seen: false,
 };
@@ -932,6 +940,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
         let p = self.s2_l[lane];
         let eligible = p.valid
             && p.tlb_done
+            && !p.paired_squashed
             && !p.fault.fault_valid
             && !p.replay_valid
             && !p.queried_s2
@@ -1261,7 +1270,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     {
                         stages[i].tlb_sent = true;
                         stages[i].tlb_done = true;
-                        if o.outcome == crate::cl::types::DIRECT_DTLB_HIT {
+                        if o.squashed {
+                            // Dead pass: latch no fault/replay and
+                            // no demand; s3 drops it.
+                            stages[i].paired_squashed = true;
+                            stages[i].paired_demand = false;
+                            stages[i].replay_valid = false;
+                        } else if o.outcome == crate::cl::types::DIRECT_DTLB_HIT {
                             stages[i].line_paddr = o.paddr;
                             stages[i].memory_type = o.memory_type;
                             stages[i].paired_demand = o.demand;
@@ -1356,8 +1371,9 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 let paired_buf = self.paired_resp_buf[lane];
                 let matched_paired =
                     paired_buf.valid && p.paired_sent && paired_buf.cflow_hint == p.lrq_entry_id;
-                // Row 1: Redirect kill filter.
-                if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
+                // Row 1: Redirect kill filter (including a
+                // same-edge squash latched at C1).
+                if p.paired_squashed || self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
                     out.dropped = true;
                     if matched_paired {
                         self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
@@ -1598,9 +1614,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
             } else {
                 let mut p = self.s2_l[l2];
                 if p.valid {
-                    if p.paired_demand {
+                    if p.paired_demand || p.paired_squashed {
                         // Cacheable continuation already created
-                        // the L1D demand; no independent PA read.
+                        // the L1D demand, or a same-edge squash
+                        // killed the pass; either way no
+                        // independent PA read.
                         p.queried_s2 = true;
                     } else if !p.fault.fault_valid && !p.replay_valid {
                         let is_nc_lr = p.uop.is_lr && !types::pure::is_cacheable(p.memory_type);

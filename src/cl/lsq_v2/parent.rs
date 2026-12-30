@@ -379,6 +379,10 @@ pub struct PairedTxn {
     pub tid: usize,
     pub cflow_hint: usize,
     pub lq_idx: u32,
+    /// Dispatch position of the load: the same-edge squash
+    /// test at C1 compares it against `lq_snap_pos`
+    /// (ADR-0010, L1DCache section 3.3).
+    pub lq_pos: u64,
     pub age: usize,
     pub direct_awaiting_fast: bool,
     pub walk_awaiting: bool,
@@ -410,6 +414,7 @@ pub const PAIRED_TXN_EMPTY: PairedTxn = PairedTxn {
     tid: 0,
     cflow_hint: 0,
     lq_idx: 0,
+    lq_pos: 0,
     age: 0,
     direct_awaiting_fast: false,
     walk_awaiting: false,
@@ -579,6 +584,9 @@ pub struct PairedAccounting {
     pub wake_early: usize,
     pub wake_nack: usize,
     pub wake_cancelled: usize,
+    /// Fast direct results cancelled by a squash through the
+    /// C1 edge (same-edge squash wins over a translation hit).
+    pub squash_cancelled: usize,
     pub fwd_queries: usize,
     pub fwd_resps: usize,
 }
@@ -613,6 +621,7 @@ pub const PAIRED_ACCOUNTING_EMPTY: PairedAccounting = PairedAccounting {
     wake_early: 0,
     wake_nack: 0,
     wake_cancelled: 0,
+    squash_cancelled: 0,
     fwd_queries: 0,
     fwd_resps: 0,
 };
@@ -1689,6 +1698,7 @@ impl<
                         memory_type: MEM_TYPE_CACHEABLE,
                         fault: FAULT_NONE,
                         demand: false,
+                        squashed: false,
                     });
                 }
             }
@@ -1708,6 +1718,18 @@ impl<
                 acct.txns[idx].direct_awaiting_fast = false;
                 let txn = acct.txns[idx];
                 let hit = resp.outcome == DIRECT_DTLB_HIT;
+                // Same-edge squash wins over a translation hit
+                // (ADR-0010, L1DCache section 3.3): a squash
+                // through the C1 edge clears `pa_valid`, so no
+                // demand and no data echo are owed. The C3
+                // status and the translation-landed accounting
+                // below stay owed exactly once.
+                let squashed = self.pending_squash.valid()
+                    && self.pending_squash.peek().tid == resp.tid
+                    && txn.lq_pos >= self.pending_squash.peek().lq_snap_pos;
+                if squashed {
+                    acct.squash_cancelled += 1;
+                }
                 let mut cont_sent = false;
                 if self.ext_paired_continuation.rdy() {
                     cont_sent = self
@@ -1716,13 +1738,14 @@ impl<
                             lane: txn.lane,
                             tid: resp.tid,
                             cflow_hint: resp.cflow_hint,
-                            pa_valid: hit,
+                            pa_valid: hit && !squashed,
                             paddr: resp.paddr,
                             memory_type: resp.memory_type,
                         })
                         .is_some();
                 }
                 let demand = hit
+                    && !squashed
                     && cont_sent
                     && crate::cl::lsq_v2::types::pure::is_cacheable(resp.memory_type);
                 acct.txns[idx].demand = demand;
@@ -1761,6 +1784,7 @@ impl<
                     memory_type: resp.memory_type,
                     fault: resp.fault,
                     demand,
+                    squashed,
                 });
             } else if acct.txns[idx].walk_awaiting && resp.outcome != DIRECT_DTLB_FAST_MISS {
                 acct.txns[idx].walk_awaiting = false;
@@ -2370,6 +2394,7 @@ impl<
                                         tid: cand.tid,
                                         cflow_hint: lrq_idx,
                                         lq_idx: cand.uop.lq_idx,
+                                        lq_pos: cand.uop.lq_pos,
                                         age: 0,
                                         direct_awaiting_fast: true,
                                         walk_awaiting: false,
