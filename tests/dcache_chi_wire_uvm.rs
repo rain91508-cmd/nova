@@ -55,7 +55,7 @@ fn resp(id: u16, data: Option<u8>, fin: CohState, dirty: bool) -> WireSnoopResp 
 
 fn up(cap: u8) -> ChiSnoopWire {
     let mut w = ChiSnoopWire::new(LOCAL, HOME, cap);
-    w.activate();
+    w.activate().unwrap();
     w
 }
 
@@ -354,10 +354,12 @@ fn wire_refusals_and_link_state() {
     assert_eq!(w.take_rx_snp_credit_returns(), 0);
     cov.hit("link_down");
 
-    w.activate();
-    // Wrong target, unaligned address, unknown opcode, DVM and
-    // an RXSNP LCrdReturn are each refused with the arrival
-    // credit returned.
+    w.activate().unwrap();
+    // Wrong target, unaligned address, unknown opcode, a
+    // malformed DVM part (reserved fwd_node nonzero; DVM
+    // routing itself is dcache_dvm_flit_uvm) and an RXSNP
+    // LCrdReturn are each refused with the arrival credit
+    // returned.
     let mut wrong = SnpFlit::decode(snp(SnoopOp::Query, false, 0x1000, 1, false)).unwrap();
     wrong.tgt_node = 9;
     assert_eq!(
@@ -373,10 +375,8 @@ fn wire_refusals_and_link_state() {
     assert_eq!(w.rx_snp(bad_op.encode().unwrap()), Err(WireError::BadFlit));
     let mut dvm = SnpFlit::lcrd_return(HOME, LOCAL);
     dvm.opcode = SNP_OP_DVM;
-    assert_eq!(
-        w.rx_snp(dvm.encode().unwrap()),
-        Err(WireError::UnsupportedDvm)
-    );
+    dvm.fwd_node = 1;
+    assert_eq!(w.rx_snp(dvm.encode().unwrap()), Err(WireError::BadFlit));
     assert_eq!(w.dvm_refused, 1);
     assert_eq!(
         w.rx_snp(SnpFlit::lcrd_return(HOME, LOCAL).encode().unwrap()),
@@ -397,7 +397,10 @@ fn wire_refusals_and_link_state() {
         Err(WireError::DuplicateSnoop)
     );
     assert_eq!(w.live_snoops(), 1);
-    // Deactivation refused while a snoop is live.
+    // Deactivation with a live snoop enters Deactivating and
+    // drains; a duplicate request is already-in-progress.
+    w.deactivate().unwrap();
+    assert_eq!(w.link_state(), LinkState::Deactivating);
     assert_eq!(w.deactivate(), Err(WireError::LinkBusy));
     cov.hit("duplicate_and_busy");
     w.on_snoop_resp(resp(a.snoop_id, None, CohState::Invalid, false))
@@ -407,10 +410,13 @@ fn wire_refusals_and_link_state() {
         w.on_snoop_resp(resp(999, None, CohState::Invalid, false)),
         Err(WireError::UnknownSnoopResp)
     );
-    // Deactivation refused while TX flits are queued, then
-    // succeeds once drained; TX holds while down.
-    assert_eq!(w.deactivate(), Err(WireError::LinkBusy));
+    // Queued TX and the owed credit return hold the drain;
+    // completion lands at Down once both flush.
+    assert_eq!(w.link_state(), LinkState::Deactivating);
     assert!(w.pop_tx_rsp().is_some());
+    assert_eq!(w.link_state(), LinkState::Deactivating);
+    assert!(w.take_rx_snp_credit_returns() > 0);
+    assert_eq!(w.link_state(), LinkState::Down);
     w.deactivate().unwrap();
     assert!(!w.link_up());
     cov.hit("deactivate_idle");
@@ -418,7 +424,7 @@ fn wire_refusals_and_link_state() {
     // Configure only while down and idle.
     w.configure(5, HOME, 2).unwrap();
     assert_eq!(w.local_node(), 5);
-    w.activate();
+    w.activate().unwrap();
     assert_eq!(w.configure(6, HOME, 2), Err(WireError::LinkBusy));
     cov.hit("configure_gate");
 

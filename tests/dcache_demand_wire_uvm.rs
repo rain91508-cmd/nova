@@ -63,6 +63,8 @@ fn txn(op: ChiReqOp, addr: u64) -> WireTxnReq {
         order: 0,
         mem_attr: 0,
         excl: false,
+        tgt_node: 0,
+        tgt_valid: false,
     }
 }
 
@@ -120,7 +122,7 @@ fn dat_beat(
 fn wire_nc_exact_forms_and_refusals() {
     let mut cov = Cov(BTreeSet::new());
     let mut w = ChiSnoopWire::new(LOCAL, HOME, 4);
-    w.activate();
+    w.activate().unwrap();
 
     // Malformed shapes refuse as BadFlit, no identity spent:
     // non-power-of-two size, WriteNoSnpFull not a full line,

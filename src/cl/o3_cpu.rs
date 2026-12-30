@@ -66,7 +66,7 @@ use crate::cl::params::{
 };
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
-    bind_pl2_service_sink_residual, AsyncFault, ExtDvmResp, ExtSnoopReq, ExtSnoopResp,
+    bind_pl2_service_sink_residual, AsyncFault, ExtDvmReq, ExtDvmResp, ExtSnoopReq, ExtSnoopResp,
     IcPrefetchPush, PL2AckSinkCL, PL2CacheCL, PL2ServiceSinkCL, PermUpdate, PermUpgradeGrant,
     PermUpgradeReq, PrefetchFeedback, PrefetchReq, EXT_SNOOP_REQ_EMPTY, EXT_SNOOP_RESP_EMPTY,
     IC_PREFETCH_PUSH_EMPTY, PERM_UPDATE_EMPTY, PERM_UPGRADE_GRANT_EMPTY, PERM_UPGRADE_REQ_EMPTY,
@@ -74,8 +74,8 @@ use crate::cl::pl2_cache::{
 };
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
-    pure, ChiSnoopWire, RespErr, WireError, WireSnoopResp, WireTxnDone, WireTxnReq, PA_BITS,
-    WIRE_TXN_DONE_EMPTY, WIRE_TXN_REQ_EMPTY,
+    pure, ChiSnoopWire, EndpointRange, LinkState, RespErr, WireDvmResp, WireError, WireSnoopResp,
+    WireTxnDone, WireTxnReq, PA_BITS, SNP_OP_DVM, WIRE_TXN_DONE_EMPTY, WIRE_TXN_REQ_EMPTY,
 };
 use crate::cl::tlbi_controller::{TidSinkCL, TlbiControllerCL};
 use crate::cl::types::{
@@ -1435,6 +1435,15 @@ impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
     }
 }
 
+const EXT_DVM_REQ_EMPTY: ExtDvmReq = ExtDvmReq {
+    dvm_id: 0,
+    op: 0,
+    part: 0,
+    tid: 0,
+    addr: 0,
+};
+const EXT_DVM_RESP_EMPTY: ExtDvmResp = ExtDvmResp { dvm_id: 0, op: 0 };
+
 /// CHI wire boundary (PL2 spec 5.1-5.3): RXSNP flits decode
 /// in `ChiSnoopWire` and forward to PL2 with backpressure;
 /// the DUT completion encodes onto TXRSP/TXDAT under
@@ -1454,7 +1463,29 @@ impl<const ENABLE: bool> PrefetchPortCL<ENABLE> {
 /// observation. The demand intake carries PL2 fill/copyback/
 /// NC requests by owner mem-id; their exactly-once completion
 /// returns on `demand_txn_done_out` for MSHR-correlated fill
-/// installation, writeback release and NC assembly.
+/// installation, writeback release and NC assembly. DVM
+/// snoop parts (5.3) decode into a bounded adapter queue and
+/// forward one per cycle to the PL2 `ext_dvm_req` seam while
+/// its intake is ready, never dropped; the PL2
+/// `ext_dvm_resp` completion encodes back through the wire
+/// as SnpResp Resp=I (queue-full retains it for retry) and a
+/// copy forwards to the participant count/last log.
+/// Platform NC endpoint ranges arrive on
+/// `endpoint_cfg_in` and forward to PL2, which installs
+/// them only while no NC work is live (refused counted
+/// there); this is PL2-side state, independent of link
+/// state. Link deactivation (5.1/6.4) is requested with
+/// `chi_link_cmd_in(false)`: the adapter enters
+/// `Deactivating`, new issue holds in its stash as
+/// backpressure and new RXSNP is refused counted, accepted
+/// work drains per channel, and completion is the
+/// transition to `Down`, observed on `state_link_state` /
+/// `state_link_deactivations_completed` and emitted on
+/// `link_state_out` at each state change. Warm-shutdown
+/// ordering versus PL2 dirty clean/withdraw is the
+/// platform/PL2 maintenance sequence; this port guarantees
+/// only no new offers plus drain, and held stashes issue
+/// after re-activation unless the platform withdraws them.
 /// A request stash holds while the link is down or the
 /// adapter backpressures; nothing is dropped. The legacy
 /// internal seam (`ext_snoop_req_in`) stays for block-level
@@ -1471,6 +1502,7 @@ struct SnoopPortDelta {
     pop_rx_dat: bool,
     pop_link_cmd: bool,
     pop_config: bool,
+    pop_endpoint_cfg: bool,
     pop_perm_req: bool,
     pop_txn_req: bool,
     pop_demand_req: bool,
@@ -1490,9 +1522,26 @@ struct SnoopPortDelta {
     grant: PermUpgradeGrant,
     update_valid: bool,
     update: PermUpdate,
+    dvm_q: [ExtDvmReq; 8],
+    dvm_head: usize,
+    dvm_count: usize,
+    dvm_resp_q: [ExtDvmResp; 8],
+    dvm_resp_head: usize,
+    dvm_resp_count: usize,
+    dvm_log_valid: bool,
+    dvm_log: ExtDvmResp,
+    dvm_part_count: u64,
+    dvm_resp_done_count: u64,
+    last_dvm_id: u16,
+    last_dvm_op: u8,
+    dvm_overflow: u64,
     credit_pulses: u8,
     credit_pulses_rsp: u8,
     credit_pulses_dat: u8,
+    link_state: LinkState,
+    link_deactivations_completed: u64,
+    link_state_out_valid: bool,
+    link_state_out: LinkState,
     wire_error_count: u64,
     last_wire_error: u8,
     txn_done_count: u64,
@@ -1514,6 +1563,40 @@ pub struct SnoopPortCL {
     st_wire_req_valid: bool,
     #[state(default = EXT_SNOOP_REQ_EMPTY)]
     st_wire_req: ExtSnoopReq,
+    // DVM part queue: decoded parts held while the PL2 DVM
+    // intake backpressures (bounded, counted, never dropped;
+    // RXSNP decode of a DVM flit gates on room here).
+    #[state(default = [EXT_DVM_REQ_EMPTY; 8])]
+    st_dvm_q: [ExtDvmReq; 8],
+    #[state(default = 0)]
+    st_dvm_head: usize,
+    #[state(default = 0)]
+    st_dvm_count: usize,
+    #[state(default = 0)]
+    pub state_dvm_queue_len: usize,
+    #[state(default = 0)]
+    pub state_dvm_part_count: u64,
+    // DVM completion queue + participant-log stash: a
+    // completion holds here while TXRSP storage or the log
+    // forward backpressures.
+    #[state(default = [EXT_DVM_RESP_EMPTY; 8])]
+    st_dvm_resp_q: [ExtDvmResp; 8],
+    #[state(default = 0)]
+    st_dvm_resp_head: usize,
+    #[state(default = 0)]
+    st_dvm_resp_count: usize,
+    #[state(default = false)]
+    st_dvm_log_valid: bool,
+    #[state(default = EXT_DVM_RESP_EMPTY)]
+    st_dvm_log: ExtDvmResp,
+    #[state(default = 0)]
+    pub state_dvm_resp_count: u64,
+    #[state(default = 0)]
+    pub state_last_dvm_id: u16,
+    #[state(default = 0)]
+    pub state_last_dvm_op: u8,
+    #[state(default = 0)]
+    pub state_dvm_overflow: u64,
     #[state(default = [EXT_SNOOP_RESP_EMPTY; 8])]
     st_resp_q: [ExtSnoopResp; 8],
     #[state(default = 0)]
@@ -1530,6 +1613,16 @@ pub struct SnoopPortCL {
     pub state_credit_pulses_dat: u8,
     #[state(default = 0)]
     pub state_wire_error_count: u64,
+    /// Link state observation (5.1): `Down` / `Active` /
+    /// `Deactivating`; deactivation completes at `Down`.
+    #[state(default = LinkState::Down)]
+    pub state_link_state: LinkState,
+    #[state(default = 0)]
+    pub state_link_deactivations_completed: u64,
+    #[state(default = false)]
+    st_link_state_out_valid: bool,
+    #[state(default = LinkState::Down)]
+    st_link_state_out: LinkState,
     #[state(default = 0)]
     pub state_last_wire_error: u8,
     #[state(default = false)]
@@ -1578,6 +1671,8 @@ pub struct SnoopPortCL {
     pending_link_cmd: Pending<bool>,
     #[pending(vis = bypass)]
     pending_config: Pending<(u16, u16, u8)>,
+    #[pending(vis = bypass)]
+    pending_endpoint_cfg: Pending<EndpointRange>,
     // Registered intake: PL2 drives the CleanUnique seam
     // from its once and consumes the grant in the same once,
     // so a bypass edge here would close a combinational loop
@@ -1595,10 +1690,26 @@ pub struct SnoopPortCL {
     pending_tx_req_credit: Pending<u8>,
     #[pending]
     q_resp: PendingBatch<ExtSnoopResp, 8>,
+    // Registered intake, as the snoop completion: PL2 drives
+    // `ext_dvm_resp` from its once, so no bypass edge may
+    // enter this once. Ready while the completion queue has
+    // room for everything already accepted, so PL2 holds an
+    // acked DVM slot instead of the port dropping a
+    // completion.
+    #[pending]
+    q_dvm_resp: PendingBatch<ExtDvmResp, 4>,
     #[pending]
     next_delta: Pending<SnoopPortDelta>,
     #[caller]
     pub ext_snoop_req_out: Caller<ExtSnoopReq, ()>,
+    /// Decoded DVM part into the PL2 DVM seam (5.3).
+    #[caller]
+    pub ext_dvm_req_out: Caller<ExtDvmReq, ()>,
+    /// Copy of each PL2 DVM completion for the participant
+    /// count/last log, after the wire encode is secured (or
+    /// refused counted).
+    #[caller]
+    pub ext_dvm_resp_log_out: Caller<ExtDvmResp, ()>,
     /// TXREQ flit words (outbound transaction issue/retry).
     #[caller]
     pub tx_req_out: Caller<[u64; 2], ()>,
@@ -1627,6 +1738,19 @@ pub struct SnoopPortCL {
     /// exactly once per accepted demand request.
     #[caller]
     pub demand_txn_done_out: Caller<WireTxnDone, ()>,
+    /// Link state at each change (5.1): `Deactivating` on an
+    /// accepted deactivate request that must drain, `Down`
+    /// when deactivation completes, `Active` on activation.
+    /// Held while the sink is not ready; a newer change
+    /// replaces a held older state (state observation, not
+    /// an event queue -- the completed count is exact).
+    #[caller]
+    pub link_state_out: Caller<LinkState, ()>,
+    /// Platform NC endpoint range into PL2 (PL2 spec
+    /// 1.5/6.1); PL2 installs it only while no NC work is
+    /// live, refused counted there.
+    #[caller]
+    pub endpoint_cfg_out: Caller<EndpointRange, ()>,
 }
 
 impl SnoopPortCL {
@@ -1645,12 +1769,28 @@ impl SnoopPortCL {
     pub fn ext_snoop_resp_in(&mut self, resp: ExtSnoopResp) {
         self.q_resp.push(resp);
     }
+    /// PL2 DVM completion: held in the completion queue
+    /// until the wire encodes it (or refuses it counted).
+    #[callee(rdy = self.q_dvm_resp.len() + self.st_dvm_resp_count < 8)]
+    pub fn ext_dvm_resp_in(&mut self, resp: ExtDvmResp) {
+        self.q_dvm_resp.push(resp);
+    }
     /// Platform binding (local node, home node, link cap);
     /// accepted only while the link is down and idle, else a
     /// wire error is logged.
     #[callee(rdy = !self.pending_config.valid())]
     pub fn chi_config_in(&mut self, cfg: (u16, u16, u8)) {
         self.pending_config.set(cfg);
+    }
+    /// Platform binding (NC endpoint address map, PL2 spec
+    /// 1.5/6.1): one endpoint range per call, forwarded to
+    /// PL2, which installs it only while no NC slot/record/
+    /// intake is live (refused counted there, map
+    /// unchanged). Default empty map: exact fallback
+    /// ordering/routing.
+    #[callee(rdy = !self.pending_endpoint_cfg.valid())]
+    pub fn endpoint_cfg_in(&mut self, range: EndpointRange) {
+        self.pending_endpoint_cfg.set(range);
     }
     /// PL2 CleanUnique seam: held in the stash until the
     /// adapter issues it (link up, slot and queue storage).
@@ -1679,7 +1819,10 @@ impl SnoopPortCL {
     pub fn tx_req_credit_in(&mut self, pulses: u8) {
         self.pending_tx_req_credit.set(pulses);
     }
-    /// Link activation (`true`) / deactivation (`false`).
+    /// Link activation (`true`, legal only from `Down`) /
+    /// deactivation request (`false`: enters `Deactivating`
+    /// and drains accepted work to `Down`; idempotent in
+    /// `Down`, already-in-progress in `Deactivating`).
     #[callee(rdy = !self.pending_link_cmd.valid())]
     pub fn chi_link_cmd_in(&mut self, up: bool) {
         self.pending_link_cmd.set(up);
@@ -1707,6 +1850,7 @@ impl SnoopPortCL {
             pop_rx_dat: false,
             pop_link_cmd: false,
             pop_config: false,
+            pop_endpoint_cfg: false,
             pop_perm_req: false,
             pop_txn_req: false,
             pop_demand_req: false,
@@ -1726,9 +1870,26 @@ impl SnoopPortCL {
             grant: self.st_grant,
             update_valid: self.st_update_valid,
             update: self.st_update,
+            dvm_q: self.st_dvm_q,
+            dvm_head: self.st_dvm_head,
+            dvm_count: self.st_dvm_count,
+            dvm_resp_q: self.st_dvm_resp_q,
+            dvm_resp_head: self.st_dvm_resp_head,
+            dvm_resp_count: self.st_dvm_resp_count,
+            dvm_log_valid: self.st_dvm_log_valid,
+            dvm_log: self.st_dvm_log,
+            dvm_part_count: self.state_dvm_part_count,
+            dvm_resp_done_count: self.state_dvm_resp_count,
+            last_dvm_id: self.state_last_dvm_id,
+            last_dvm_op: self.state_last_dvm_op,
+            dvm_overflow: self.state_dvm_overflow,
             credit_pulses: self.state_credit_pulses,
             credit_pulses_rsp: self.state_credit_pulses_rsp,
             credit_pulses_dat: self.state_credit_pulses_dat,
+            link_state: self.state_link_state,
+            link_deactivations_completed: self.state_link_deactivations_completed,
+            link_state_out_valid: self.st_link_state_out_valid,
+            link_state_out: self.st_link_state_out,
             wire_error_count: self.state_wire_error_count,
             last_wire_error: self.state_last_wire_error,
             txn_done_count: self.state_txn_done_count,
@@ -1747,9 +1908,18 @@ impl SnoopPortCL {
             }
             delta.pop_config = true;
         }
+        if self.pending_endpoint_cfg.valid() && self.endpoint_cfg_out.rdy() {
+            self.endpoint_cfg_out.call(self.pending_endpoint_cfg.peek());
+            delta.pop_endpoint_cfg = true;
+        }
         if self.pending_link_cmd.valid() {
             if self.pending_link_cmd.peek() {
-                wire = pure::ChiSnoopWire::activate_step(wire);
+                let (w, r) = pure::ChiSnoopWire::activate_step(wire);
+                wire = w;
+                if let Err(e) = r {
+                    delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                    delta.last_wire_error = pure::wire_error_code(e);
+                }
             } else {
                 let (w, r) = pure::ChiSnoopWire::deactivate_step(wire);
                 wire = w;
@@ -1818,12 +1988,87 @@ impl SnoopPortCL {
                 delta.resp_pop = true;
             }
         }
-        // RXSNP decode into the one-deep seam stash; the
-        // pending flit buffer holds intake while it is full.
-        if self.pending_rx_snp.valid() && !delta.wire_req_valid {
+        // DVM completion encode (5.3): SnpResp Resp=I through
+        // the wire, freeing the identity and returning the
+        // held credit. The participant log copy forwards
+        // first so its stash is free; queue-full retains the
+        // completion at the head for retry, an unknown or
+        // mismatched completion is refused counted and
+        // logged, never encoded twice.
+        if delta.dvm_log_valid && self.ext_dvm_resp_log_out.rdy() {
+            self.ext_dvm_resp_log_out.call(delta.dvm_log);
+            delta.dvm_log_valid = false;
+        }
+        if delta.dvm_resp_count > 0 && !delta.dvm_log_valid {
+            let resp = delta.dvm_resp_q[delta.dvm_resp_head];
+            let (w, r) = pure::ChiSnoopWire::on_dvm_resp_step(
+                wire,
+                WireDvmResp {
+                    dvm_id: resp.dvm_id,
+                    op: resp.op,
+                },
+            );
+            wire = w;
+            match r {
+                Ok(()) => {
+                    delta.dvm_resp_head = (delta.dvm_resp_head + 1) % 8;
+                    delta.dvm_resp_count -= 1;
+                    delta.dvm_log = resp;
+                    delta.dvm_log_valid = true;
+                    delta.dvm_resp_done_count = delta.dvm_resp_done_count.wrapping_add(1);
+                    delta.last_dvm_id = resp.dvm_id;
+                    delta.last_dvm_op = resp.op;
+                }
+                // TX storage backpressure: hold the
+                // completion, retry next cycle.
+                Err(WireError::TxQueueFull) => {}
+                Err(e) => {
+                    delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                    delta.last_wire_error = pure::wire_error_code(e);
+                    delta.dvm_resp_head = (delta.dvm_resp_head + 1) % 8;
+                    delta.dvm_resp_count -= 1;
+                    delta.dvm_log = resp;
+                    delta.dvm_log_valid = true;
+                    delta.dvm_resp_done_count = delta.dvm_resp_done_count.wrapping_add(1);
+                    delta.last_dvm_id = resp.dvm_id;
+                    delta.last_dvm_op = resp.op;
+                }
+            }
+        }
+        // RXSNP decode into the one-deep seam stash (snoop)
+        // or the bounded DVM part queue; the pending flit
+        // buffer holds intake while the destination for its
+        // form is full, so a decoded part is never dropped.
+        // The peek only selects the gate: decode, refusal and
+        // credit rules stay in the adapter step.
+        let rx_snp_room = if self.pending_rx_snp.valid() {
+            match pure::SnpFlit::decode(self.pending_rx_snp.peek()) {
+                Ok(f) if f.opcode == SNP_OP_DVM => delta.dvm_count < 8,
+                _ => !delta.wire_req_valid,
+            }
+        } else {
+            false
+        };
+        if rx_snp_room {
             let (w, r) = pure::ChiSnoopWire::rx_snp_step(wire, self.pending_rx_snp.peek());
             wire = w;
             match r {
+                Ok(req) if req.dvm_valid => {
+                    if delta.dvm_count < 8 {
+                        let tail = (delta.dvm_head + delta.dvm_count) % 8;
+                        delta.dvm_q[tail] = ExtDvmReq {
+                            dvm_id: req.dvm.dvm_id,
+                            op: req.dvm.op,
+                            part: req.dvm.part,
+                            tid: req.dvm.tid,
+                            addr: req.dvm.addr,
+                        };
+                        delta.dvm_count += 1;
+                        delta.dvm_part_count = delta.dvm_part_count.wrapping_add(1);
+                    } else {
+                        delta.dvm_overflow = delta.dvm_overflow.wrapping_add(1);
+                    }
+                }
                 Ok(req) => {
                     delta.wire_req = ExtSnoopReq {
                         line_addr: req.line_addr,
@@ -1842,7 +2087,8 @@ impl SnoopPortCL {
             }
             delta.pop_rx_snp = true;
         }
-        // Outbound issue, one per cycle: permission upgrade,
+        // Outbound issue, one per cycle while `Active`:
+        // permission upgrade,
         // then PL2 demand, then generic. Backpressure holds
         // the stash; a malformed generic request is dropped
         // counted. A permission or demand request is never
@@ -1865,7 +2111,8 @@ impl SnoopPortCL {
             delta.demand_req_valid = true;
             delta.pop_demand_req = true;
         }
-        if delta.perm_req_valid {
+        let link_active = pure::ChiSnoopWire::link_state(wire) == LinkState::Active;
+        if delta.perm_req_valid && link_active {
             let (w, r) = pure::ChiSnoopWire::issue_txn_step(
                 wire,
                 WireTxnReq {
@@ -1881,12 +2128,15 @@ impl SnoopPortCL {
                     order: 0,
                     mem_attr: 0,
                     excl: false,
+                    tgt_node: 0,
+                    tgt_valid: false,
                 },
             );
             wire = w;
             match r {
                 Ok(_) => delta.perm_req_valid = false,
                 Err(WireError::LinkDown)
+                | Err(WireError::LinkDeactivating)
                 | Err(WireError::NoTxnSlot)
                 | Err(WireError::TxQueueFull)
                 | Err(WireError::DuplicateTxn) => {}
@@ -1904,7 +2154,7 @@ impl SnoopPortCL {
                     }
                 }
             }
-        } else if delta.demand_req_valid {
+        } else if delta.demand_req_valid && link_active {
             // Demand issue carries the PL2 owner identity and
             // no upgrade identity; its completion routes to
             // PL2 exactly once by that identity.
@@ -1920,6 +2170,7 @@ impl SnoopPortCL {
             match r {
                 Ok(_) => delta.demand_req_valid = false,
                 Err(WireError::LinkDown)
+                | Err(WireError::LinkDeactivating)
                 | Err(WireError::NoTxnSlot)
                 | Err(WireError::TxQueueFull)
                 | Err(WireError::DuplicateTxn) => {}
@@ -1949,7 +2200,7 @@ impl SnoopPortCL {
                     }
                 }
             }
-        } else if delta.txn_req_valid {
+        } else if delta.txn_req_valid && link_active {
             // Generic issue carries no identity: its
             // completion is a state report, never a grant or
             // a demand completion.
@@ -1962,6 +2213,7 @@ impl SnoopPortCL {
             match r {
                 Ok(_) => delta.txn_req_valid = false,
                 Err(WireError::LinkDown)
+                | Err(WireError::LinkDeactivating)
                 | Err(WireError::NoTxnSlot)
                 | Err(WireError::TxQueueFull)
                 | Err(WireError::DuplicateTxn) => {}
@@ -2051,6 +2303,13 @@ impl SnoopPortCL {
             self.demand_txn_done_out.call(delta.done);
             delta.done_valid = false;
         }
+        // One DVM part per cycle into PL2 while its intake
+        // is ready; backpressure holds the part in the queue.
+        if delta.dvm_count > 0 && self.ext_dvm_req_out.rdy() {
+            self.ext_dvm_req_out.call(delta.dvm_q[delta.dvm_head]);
+            delta.dvm_head = (delta.dvm_head + 1) % 8;
+            delta.dvm_count -= 1;
+        }
         // One seam request per cycle into PL2, wire first.
         if delta.wire_req_valid && self.ext_snoop_req_out.rdy() {
             self.ext_snoop_req_out.call(delta.wire_req);
@@ -2103,6 +2362,22 @@ impl SnoopPortCL {
             self.rx_dat_credit_out.call(delta.credit_pulses_dat);
             delta.credit_pulses_dat = 0;
         }
+        // Link state observation: mirror the adapter state
+        // and completed count, and emit each change. Owed
+        // credit returns flush from the adapter into the
+        // credit-pulse stashes above before `Down` can
+        // complete; pulse emission itself may lag sink
+        // readiness in the stash.
+        delta.link_state = pure::ChiSnoopWire::link_state(wire);
+        delta.link_deactivations_completed = wire.link_deactivations_completed;
+        if delta.link_state != self.state_link_state {
+            delta.link_state_out = delta.link_state;
+            delta.link_state_out_valid = true;
+        }
+        if delta.link_state_out_valid && self.link_state_out.rdy() {
+            self.link_state_out.call(delta.link_state_out);
+            delta.link_state_out_valid = false;
+        }
         delta.wire = wire;
         self.next_delta.set(delta);
     }
@@ -2128,6 +2403,9 @@ impl SnoopPortCL {
             if delta.pop_config {
                 let _ = self.pending_config.try_consume();
             }
+            if delta.pop_endpoint_cfg {
+                let _ = self.pending_endpoint_cfg.try_consume();
+            }
             if delta.pop_perm_req {
                 let _ = self.pending_perm_req.try_consume();
             }
@@ -2146,6 +2424,20 @@ impl SnoopPortCL {
             }
             self.st_wire_req_valid = delta.wire_req_valid;
             self.st_wire_req = delta.wire_req;
+            self.st_dvm_q = delta.dvm_q;
+            self.st_dvm_head = delta.dvm_head;
+            self.st_dvm_count = delta.dvm_count;
+            self.state_dvm_queue_len = delta.dvm_count;
+            self.state_dvm_part_count = delta.dvm_part_count;
+            self.st_dvm_resp_q = delta.dvm_resp_q;
+            self.st_dvm_resp_head = delta.dvm_resp_head;
+            self.st_dvm_resp_count = delta.dvm_resp_count;
+            self.st_dvm_log_valid = delta.dvm_log_valid;
+            self.st_dvm_log = delta.dvm_log;
+            self.state_dvm_resp_count = delta.dvm_resp_done_count;
+            self.state_last_dvm_id = delta.last_dvm_id;
+            self.state_last_dvm_op = delta.last_dvm_op;
+            self.state_dvm_overflow = delta.dvm_overflow;
             self.st_perm_req_valid = delta.perm_req_valid;
             self.st_perm_req = delta.perm_req;
             self.st_txn_req_valid = delta.txn_req_valid;
@@ -2161,6 +2453,10 @@ impl SnoopPortCL {
             self.state_credit_pulses = delta.credit_pulses;
             self.state_credit_pulses_rsp = delta.credit_pulses_rsp;
             self.state_credit_pulses_dat = delta.credit_pulses_dat;
+            self.state_link_state = delta.link_state;
+            self.state_link_deactivations_completed = delta.link_deactivations_completed;
+            self.st_link_state_out_valid = delta.link_state_out_valid;
+            self.st_link_state_out = delta.link_state_out;
             self.state_wire_error_count = delta.wire_error_count;
             self.state_last_wire_error = delta.last_wire_error;
             self.state_txn_done_count = delta.txn_done_count;
@@ -2168,6 +2464,18 @@ impl SnoopPortCL {
             self.state_last_fill_addr = delta.last_fill_addr;
             self.state_last_fill_state = delta.last_fill_state;
             self.state_last_fill_data = delta.last_fill_data;
+        }
+        for resp in self.q_dvm_resp.drain() {
+            if self.st_dvm_resp_count < 8 {
+                let tail = (self.st_dvm_resp_head + self.st_dvm_resp_count) % 8;
+                self.st_dvm_resp_q[tail] = resp;
+                self.st_dvm_resp_count += 1;
+            } else {
+                // The callee ready gate bounds accepted
+                // completions to the queue; counted if a
+                // direct drive ever overruns it.
+                self.state_dvm_overflow = self.state_dvm_overflow.wrapping_add(1);
+            }
         }
         for resp in self.q_resp.drain() {
             self.state_resp_count = self.state_resp_count.wrapping_add(1);
@@ -2214,9 +2522,11 @@ impl PL2LegacyMemSinkCL {
 }
 
 /// Default platform sink for the CHI wire port in the composed
-/// CPU: counts TX flits and credit pulses and retains the
-/// last of each, until a platform/testbench binding replaces
-/// it (last bind wins, as with the PL2 return hint).
+/// CPU: counts TX flits and credit pulses, retains the last
+/// of each, and records link-state changes (a `Down`
+/// emission is one completed deactivation), until a
+/// platform/testbench binding replaces it (last bind wins,
+/// as with the PL2 return hint).
 #[cl_component]
 pub struct ChiWireSinkCL {
     #[state(default = 0)]
@@ -2237,6 +2547,10 @@ pub struct ChiWireSinkCL {
     pub state_credit_pulses_rsp: u64,
     #[state(default = 0)]
     pub state_credit_pulses_dat: u64,
+    #[state(default = LinkState::Down)]
+    pub state_link_state: LinkState,
+    #[state(default = 0)]
+    pub state_link_deactivation_count: u64,
     #[pending]
     q_req: PendingBatch<[u64; 2], 4>,
     #[pending]
@@ -2249,6 +2563,8 @@ pub struct ChiWireSinkCL {
     q_credit_rsp: PendingBatch<u8, 4>,
     #[pending]
     q_credit_dat: PendingBatch<u8, 4>,
+    #[pending]
+    q_link_state: PendingBatch<LinkState, 4>,
 }
 impl ChiWireSinkCL {
     pub fn construct() -> Self {
@@ -2281,6 +2597,10 @@ impl ChiWireSinkCL {
     pub fn credit_dat_in(&mut self, pulses: u8) {
         self.q_credit_dat.push(pulses);
     }
+    #[callee]
+    pub fn link_state_in(&mut self, state: LinkState) {
+        self.q_link_state.push(state);
+    }
     #[commit]
     pub fn commit(&mut self) {
         for words in self.q_req.drain() {
@@ -2303,6 +2623,13 @@ impl ChiWireSinkCL {
         }
         for pulses in self.q_credit_dat.drain() {
             self.state_credit_pulses_dat = self.state_credit_pulses_dat.wrapping_add(pulses as u64);
+        }
+        for state in self.q_link_state.drain() {
+            self.state_link_state = state;
+            if state == LinkState::Down {
+                self.state_link_deactivation_count =
+                    self.state_link_deactivation_count.wrapping_add(1);
+            }
         }
     }
 }
@@ -2333,10 +2660,9 @@ impl ChiWireSinkCL {
 /// - BTB flush: invalidate-all with no ack port; local and
 ///   DVM requests pending in the same cycle coalesce into
 ///   one flush, which satisfies both.
-/// - `ext_dvm_resp` lands in the count/last log until DVM
-///   flit routing gives it a TXRSP encode (residue: the
-///   SnpFlit profile carries no DVM payload packing and
-///   `ChiRspOp` has no SnpDVMOpResp form yet).
+/// - `ext_dvm_resp` is wire-encoded by `SnoopPortCL` as
+///   SnpResp Resp=I; the count/last log here receives a
+///   forwarded copy of each completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct DvmParticipantDelta<const NT: usize> {
     tlbi_active: [u8; NT],
@@ -2750,7 +3076,8 @@ pub struct O3Cpu<
     pub tlbi_complete_sink: CompHandle<TidSinkCL>,
     /// DVM participant merge (PL2 spec 5.3): real TLBI/ICache/
     /// BTB participants with origin-tracked completions;
-    /// `ext_dvm_resp` is logged here until DVM flit routing.
+    /// `ext_dvm_resp` wire-encodes in `snoop_port` and a copy
+    /// lands in the count/last log here.
     pub dvm_participant: CompHandle<DvmParticipantCL<NT>>,
     /// CHI wire port (PL2 spec 5.1-5.3): drive
     /// `rx_snp_in`/`rx_rsp_in`/`rx_dat_in` after
@@ -3144,10 +3471,12 @@ impl<
                 &dvm_participant,
                 DvmParticipantCL::<NT>::dvm_bp_flush_in_ref(),
             );
+            // DVM completion to the wire port for the SnpResp
+            // encode; a copy forwards to the participant log.
             bind(
                 &mut l2.ext_dvm_resp,
-                &dvm_participant,
-                DvmParticipantCL::<NT>::ext_dvm_resp_in_ref(),
+                &snoop_port,
+                SnoopPortCL::ext_dvm_resp_in_ref(),
             );
         }
         // Participant adapter outputs: ICache flush/ack split
@@ -3177,6 +3506,18 @@ impl<
             &mut snoop_port.borrow_mut().ext_snoop_req_out,
             &pl2,
             Pl2T::ext_snoop_req_ref(),
+        );
+        // Decoded DVM parts into PL2; completion log copy to
+        // the participant adapter.
+        bind(
+            &mut snoop_port.borrow_mut().ext_dvm_req_out,
+            &pl2,
+            Pl2T::ext_dvm_req_ref(),
+        );
+        bind(
+            &mut snoop_port.borrow_mut().ext_dvm_resp_log_out,
+            &dvm_participant,
+            DvmParticipantCL::<NT>::ext_dvm_resp_in_ref(),
         );
         {
             let mut sp = snoop_port.borrow_mut();
@@ -3210,6 +3551,11 @@ impl<
                 &chi_wire_sink,
                 ChiWireSinkCL::credit_dat_in_ref(),
             );
+            bind(
+                &mut sp.link_state_out,
+                &chi_wire_sink,
+                ChiWireSinkCL::link_state_in_ref(),
+            );
             // CleanUnique grant and returned-state report into
             // PL2 (rebinds the residual auto-grant sink).
             bind(
@@ -3220,6 +3566,9 @@ impl<
             bind(&mut sp.perm_update_out, &pl2, Pl2T::perm_update_req_ref());
             // Demand completion into PL2 by owner identity.
             bind(&mut sp.demand_txn_done_out, &pl2, Pl2T::chi_txn_done_ref());
+            // Platform NC endpoint map into PL2 (default
+            // empty; ranges install only while NC is idle).
+            bind(&mut sp.endpoint_cfg_out, &pl2, Pl2T::endpoint_cfg_in_ref());
         }
         // PL2 permission-upgrade seam into the wire port: a
         // Shared-resident write issues CleanUnique on TXREQ

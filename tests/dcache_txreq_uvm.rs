@@ -32,7 +32,7 @@ const FWD: u16 = 9;
 
 fn up(cap: u8) -> ChiSnoopWire {
     let mut w = ChiSnoopWire::new(LOCAL, HOME, cap);
-    w.activate();
+    w.activate().unwrap();
     w
 }
 
@@ -50,6 +50,8 @@ fn txn(op: ChiReqOp, addr: u64) -> WireTxnReq {
         order: 0,
         mem_attr: 0,
         excl: false,
+        tgt_node: 0,
+        tgt_valid: false,
     }
 }
 
@@ -140,7 +142,7 @@ fn txreq_clean_unique_grant_credits_and_link_gate() {
     assert_eq!(w.proto_errors, 0);
     cov.hit("issue_link_down");
 
-    w.activate();
+    w.activate().unwrap();
     let (id, flit) = issue_pop(&mut w, txn(ChiReqOp::CleanUnique, 0x2000));
     assert_eq!(flit.opcode, 0x0B, "CleanUnique opcode");
     assert_eq!(flit.addr, 0x2000);
@@ -215,13 +217,18 @@ fn txreq_clean_unique_grant_credits_and_link_gate() {
     assert_eq!(w.tx_credit(TxChannel::Req), 2, "clamped at cap");
     cov.hit("tx_req_credit_stall");
 
-    // Deactivation refused while a transaction is live, then
-    // succeeds; traffic on the down link is refused counted.
+    // Deactivation with a live transaction enters
+    // Deactivating and drains to Down; traffic on the down
+    // link is refused counted.
+    w.deactivate().unwrap();
+    assert_eq!(w.link_state(), LinkState::Deactivating);
     assert_eq!(w.deactivate(), Err(WireError::LinkBusy));
     w.rx_rsp(rsp(ChiRspOp::Comp, _id3, 0b110, 0)).unwrap();
     let done = w.pop_completion().unwrap();
     assert_eq!(done.state, CohState::UniqueDirty);
     assert!(done.dirty_transfer);
+    assert_eq!(w.take_rx_rsp_credit_returns(), 1);
+    assert_eq!(w.link_state(), LinkState::Down);
     w.deactivate().unwrap();
     let errors = w.proto_errors;
     assert_eq!(
