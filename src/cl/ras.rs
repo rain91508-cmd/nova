@@ -1,5 +1,6 @@
-//! RAS: Return Address Stack with checkpoint-based speculative update and
-//! O(1) linked-list rollback, converted from `ras_cl.py`.
+//! RAS: Return Address Stack with checkpoint-based speculative update,
+//! O(1) linked-list rollback, and Phase 1F early-mode pending call tracking
+//! (RAS_SubBlock_Spec.md §4.1a), converted from `ras_cl.py`.
 //!
 //! Timing & ordering:
 //! - `push_req` (`vis = bypass`) reserves a checkpoint slot and buffers the
@@ -9,13 +10,96 @@
 //!   `Some(bb_idx)` -> restore `tos`/`used` from checkpoint and splice younger
 //!   checkpoints back to the free list) and `commit_req` (`release_head`)
 //!   commit at `#[commit]` in `push -> pop -> squash_to -> commit` order.
+//! - Early mode (§4.1a): pending RAS effects are tracked per thread in FT token
+//!   order (`MAX_PENDING_RAS = 16`). A scalar return forwards `key + 2` from the
+//!   youngest older live `DirectCall` (including one finalizing in the same cycle),
+//!   holds on an unresolved/pop/indirect-call effect without consuming FT credit,
+//!   or falls back to `peek_tos`. Corrections/cancellations prune affected pending
+//!   effects before dependent returns use them.
 
 use crate::cl::params::{MAX_BPU_HISTORY_DEPTH, MAX_THREADS, RAS_DEPTH};
 use crate::cl::types::{
-    RASChkptEntry, RASCommitReq, RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq,
-    RAS_CHKPT_EMPTY,
+    FtToken, RASChkptEntry, RASCommitReq, RASPopReq, RASPopResp, RASPushReq, RASPushResp,
+    RASSquashToReq, FT_TOKEN_EMPTY, RAS_CHKPT_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
+
+pub const MAX_PENDING_RAS: usize = 16;
+
+/// Pending RAS effect kind in early mode (RAS §4.1a).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum RasPendingKind {
+    #[default]
+    DirectCall,
+    IndirectCall,
+    Return,
+    Unresolved,
+}
+
+/// One pending RAS effect tracked in FT token order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RasPendingEffect {
+    pub valid: bool,
+    pub tid: usize,
+    pub token: FtToken,
+    pub kind: RasPendingKind,
+    /// `key + 2` for `DirectCall` (0 otherwise).
+    pub return_addr: u64,
+}
+
+pub const RAS_PENDING_EFFECT_EMPTY: RasPendingEffect = RasPendingEffect {
+    valid: false,
+    tid: 0,
+    token: FT_TOKEN_EMPTY,
+    kind: RasPendingKind::DirectCall,
+    return_addr: 0,
+};
+
+/// Result of early-mode return target forwarding (RAS §4.1a).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RasForwardResp {
+    pub target: u64,
+    pub valid: bool,
+    /// True when youngest older live effect is a pop, indirect call, or unresolved.
+    pub hold_unresolved: bool,
+    /// True when forwarded from a pending or same-cycle finalizing direct call.
+    pub forwarded: bool,
+    /// True when stack is empty and no pending call exists.
+    pub empty: bool,
+}
+
+/// Cancel pending RAS effects starting at `token` (inclusive for retry, exclusive for override).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RasPendingCancelReq {
+    pub tid: usize,
+    pub token: FtToken,
+    pub inclusive: bool,
+}
+
+/// Finalize (remove) the oldest pending RAS effect matching `token`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RasPendingFinalizeReq {
+    pub tid: usize,
+    pub token: FtToken,
+}
+
+#[ratchet::cl_pure]
+pub mod pure {
+    /// Allowed direct call link registers for paired mode (BTBv2 §4.2a / RAS §4.1a): x1 or x5.
+    pub fn is_paired_direct_call_rd(rd: u8) -> bool {
+        rd == 1 || rd == 5
+    }
+
+    /// At most one direct call across lane A and lane B; two calls must serialize.
+    pub fn can_admit_group_calls(a_is_call: bool, b_is_call: bool) -> bool {
+        !(a_is_call && b_is_call)
+    }
+
+    /// Fixed RAS return address formula (RAS §0): `key + 2`.
+    pub fn return_addr_from_key(last2_key: u64) -> u64 {
+        last2_key.wrapping_add(2)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct RasPushOp {
@@ -70,6 +154,14 @@ pub struct RAS<
     #[state(default = true)]
     boot: bool,
 
+    // Phase 1F (RAS §4.1a): per-thread pending RAS effects in FT token order.
+    #[state(default = [[RAS_PENDING_EFFECT_EMPTY; MAX_PENDING_RAS]; NUM_THREADS])]
+    pub pend_ring: [[RasPendingEffect; MAX_PENDING_RAS]; NUM_THREADS],
+    #[state(default = [0; NUM_THREADS])]
+    pub pend_head: [usize; NUM_THREADS],
+    #[state(default = [0; NUM_THREADS])]
+    pub pend_count: [usize; NUM_THREADS],
+
     // Same-cycle push -> pop visibility via `vis = bypass` on `push_batch`.
     #[pending(vis = bypass)]
     push_batch: PendingBatch<RasPushOp, MAX_STACK_WRITES>,
@@ -79,6 +171,14 @@ pub struct RAS<
     pending_squash: Pending<RASSquashToReq>,
     #[pending]
     commit_batch: PendingBatch<RASCommitReq, HIST_DEPTH>,
+
+    // Early-mode pending effect updates.
+    #[pending(vis = bypass)]
+    pending_enq_effect: PendingBatch<RasPendingEffect, 2>,
+    #[pending(vis = bypass)]
+    pending_fin_effect: PendingBatch<RasPendingFinalizeReq, 2>,
+    #[pending(vis = bypass)]
+    pending_cancel_effect: Pending<RasPendingCancelReq>,
 }
 
 impl<
@@ -143,6 +243,102 @@ impl<
         } else {
             None
         }
+    }
+
+    /// Early-mode scalar return target forwarding (RAS §4.1a).
+    /// Checks youngest live pending RAS effect (including same-cycle finalizing call),
+    /// then same-cycle `push_batch`, then registered `peek_tos`. Mutates nothing.
+    #[callee(vis = bypass)]
+    pub fn forward_return(&mut self, tid: usize) -> RasForwardResp {
+        let t = tid % NUM_THREADS;
+        // 1. Check youngest live pending effect in token order.
+        if self.pend_count[t] > 0 {
+            let youngest_pos =
+                (self.pend_head[t].wrapping_add(self.pend_count[t].wrapping_sub(1)))
+                    % MAX_PENDING_RAS;
+            let eff = self.pend_ring[t][youngest_pos];
+            if eff.valid {
+                match eff.kind {
+                    RasPendingKind::DirectCall => {
+                        return RasForwardResp {
+                            target: eff.return_addr,
+                            valid: true,
+                            hold_unresolved: false,
+                            forwarded: true,
+                            empty: false,
+                        };
+                    }
+                    RasPendingKind::IndirectCall
+                    | RasPendingKind::Return
+                    | RasPendingKind::Unresolved => {
+                        return RasForwardResp {
+                            target: 0,
+                            valid: false,
+                            hold_unresolved: true,
+                            forwarded: false,
+                            empty: false,
+                        };
+                    }
+                }
+            }
+        }
+
+        // 2. Check same-cycle finalizing push in `push_batch` (newest matching tid wins).
+        let mut same_cyc_addr: Option<u64> = None;
+        for op in self.push_batch.as_slice() {
+            if op.tid == t {
+                same_cyc_addr = Some(op.addr);
+            }
+        }
+        if let Some(addr) = same_cyc_addr {
+            return RasForwardResp {
+                target: addr,
+                valid: true,
+                hold_unresolved: false,
+                forwarded: true,
+                empty: false,
+            };
+        }
+
+        // 3. Fall back to registered stack top (`peek_tos`).
+        if self.used[t] > 0 {
+            let pop_idx = (self.tos[t] + DEPTH - 1) % DEPTH;
+            RasForwardResp {
+                target: self.stack[t][pop_idx],
+                valid: true,
+                hold_unresolved: false,
+                forwarded: false,
+                empty: false,
+            }
+        } else {
+            RasForwardResp {
+                target: 0,
+                valid: false,
+                hold_unresolved: false,
+                forwarded: false,
+                empty: true,
+            }
+        }
+    }
+
+    /// Register a pending early-mode RAS effect at S1 admission.
+    #[callee(vis = bypass)]
+    pub fn enqueue_pending_effect(&mut self, eff: RasPendingEffect) {
+        if eff.valid {
+            self.pending_enq_effect.push(eff);
+        }
+    }
+
+    /// Mark an older pending RAS effect as finalized (removes oldest matching token).
+    #[callee(vis = bypass)]
+    pub fn finalize_pending_effect(&mut self, req: RasPendingFinalizeReq) {
+        self.pending_fin_effect.push(req);
+    }
+
+    /// Cancel pending RAS effects from `req.token` (inclusive for retry, exclusive for override).
+    #[callee(vis = bypass)]
+    pub fn cancel_pending_from(&mut self, req: RasPendingCancelReq) {
+        self.pending_cancel_effect.set(req);
     }
 
     #[callee]
@@ -345,6 +541,8 @@ impl<
                 self.ckpt_tail[t] = None;
                 self.tos[t] = 0;
                 self.used[t] = 0;
+                self.pend_head[t] = 0;
+                self.pend_count[t] = 0;
                 t += 1;
             }
             self.ckpt_free_head = Some(0);
@@ -417,9 +615,20 @@ impl<
             self.used[op.tid] -= 1;
         }
 
-        // 3. Apply buffered squash_to (restore tos/used + O(1) checkpoint truncation).
+        // 3. Apply buffered squash_to (restore tos/used + O(1) checkpoint truncation + clear pending effects).
+        let mut squashed_tid = [false; NUM_THREADS];
         if let Some(sq) = self.pending_squash.try_consume() {
             let tid = sq.tid;
+            squashed_tid[tid] = true;
+            // External squash clears all early-mode pending RAS effects for this thread.
+            let mut k = 0usize;
+            while k < MAX_PENDING_RAS {
+                self.pend_ring[tid][k] = RAS_PENDING_EFFECT_EMPTY;
+                k = k.wrapping_add(1);
+            }
+            self.pend_head[tid] = 0;
+            self.pend_count[tid] = 0;
+
             match sq.bb_idx {
                 None => {
                     // P3 invalid-anchor edge: clear the thread's entire checkpoint list.
@@ -487,6 +696,54 @@ impl<
                 if self.ckpt_head[tid].is_none() {
                     self.ckpt_tail[tid] = None;
                 }
+            }
+        }
+
+        // 5. Early-mode pending RAS effect lifecycle: cancel -> finalize -> enqueue.
+        if let Some(c) = self.pending_cancel_effect.try_consume() {
+            let t = c.tid % NUM_THREADS;
+            if !squashed_tid[t] && self.pend_count[t] > 0 {
+                let mut found_rel: Option<usize> = None;
+                let mut i = 0usize;
+                while i < self.pend_count[t] {
+                    let pos = (self.pend_head[t].wrapping_add(i)) % MAX_PENDING_RAS;
+                    if self.pend_ring[t][pos].valid && self.pend_ring[t][pos].token == c.token {
+                        found_rel = Some(i);
+                        break;
+                    }
+                    i = i.wrapping_add(1);
+                }
+                if let Some(rel) = found_rel {
+                    let keep = if c.inclusive { rel } else { rel.wrapping_add(1) };
+                    let mut d = keep;
+                    while d < self.pend_count[t] {
+                        let pos = (self.pend_head[t].wrapping_add(d)) % MAX_PENDING_RAS;
+                        self.pend_ring[t][pos] = RAS_PENDING_EFFECT_EMPTY;
+                        d = d.wrapping_add(1);
+                    }
+                    self.pend_count[t] = keep;
+                }
+            }
+        }
+
+        for fin in self.pending_fin_effect.drain() {
+            let t = fin.tid % NUM_THREADS;
+            if !squashed_tid[t] && self.pend_count[t] > 0 {
+                let h = self.pend_head[t];
+                if self.pend_ring[t][h].valid && self.pend_ring[t][h].token == fin.token {
+                    self.pend_ring[t][h] = RAS_PENDING_EFFECT_EMPTY;
+                    self.pend_head[t] = (h.wrapping_add(1)) % MAX_PENDING_RAS;
+                    self.pend_count[t] = self.pend_count[t].wrapping_sub(1);
+                }
+            }
+        }
+
+        for eff in self.pending_enq_effect.drain() {
+            let t = eff.tid % NUM_THREADS;
+            if !squashed_tid[t] && self.pend_count[t] < MAX_PENDING_RAS {
+                let pos = (self.pend_head[t].wrapping_add(self.pend_count[t])) % MAX_PENDING_RAS;
+                self.pend_ring[t][pos] = eff;
+                self.pend_count[t] = self.pend_count[t].wrapping_add(1);
             }
         }
     }
