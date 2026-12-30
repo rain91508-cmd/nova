@@ -1,12 +1,11 @@
 //! Shared CL message and identifier types, converted from
 //! `gem5/src/cpu/pyo3/pymtl3/o3/interfaces/`.
 
-use crate::cl::params::{
-    CACHE_BLK_SIZE, FT_SIZE,
-    ALL_ONES_BYTE_ENABLE, ALLOC_WIDTH, FT_SIZE_SLOTS, MAX_DEST_REGS, MAX_MISC_REGS, MAX_SRC_REGS,
-    MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
-};
 use crate::cl::lsq_v2::types::{VecLsqUop, VEC_LSQ_UOP_EMPTY};
+use crate::cl::params::{
+    ALLOC_WIDTH, ALL_ONES_BYTE_ENABLE, CACHE_BLK_SIZE, FT_SIZE, FT_SIZE_SLOTS, MAX_DEST_REGS,
+    MAX_MISC_REGS, MAX_SRC_REGS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
+};
 use ratchet::{Bits, ClTrace, ProbeVal};
 
 /// Sentinel packed 16-bit ROB tag meaning "no producer / unset" (ADR-0005).
@@ -52,7 +51,13 @@ pub mod pure {
     }
 
     /// True iff `(a_gen, a_idx)` is older than or equal to `(b_gen, b_idx)` in a circular ROB of size `max_e`.
-    pub fn rob_tag_older_or_eq(a_gen: u8, a_idx: usize, b_gen: u8, b_idx: usize, max_e: usize) -> bool {
+    pub fn rob_tag_older_or_eq(
+        a_gen: u8,
+        a_idx: usize,
+        b_gen: u8,
+        b_idx: usize,
+        max_e: usize,
+    ) -> bool {
         if max_e == 0 {
             return true;
         }
@@ -2696,11 +2701,22 @@ impl Default for PL2RefillPush {
 /// NC LR/SC: the system reservation monitor at the memory endpoint
 /// registers (LR) or checks (SC) the reservation; PL2 itself holds
 /// no reservation state and must not derive the verdict locally.
+/// Access class on the PL2 backing-memory port (PMA selection):
+/// the platform responder checks fetch (execute), store (write),
+/// walker (PTE read / A/D write) and ordinary data permissions
+/// distinctly. `is_write` separates read from write within a class.
+pub const MEM_ACCESS_DATA: u8 = 0;
+pub const MEM_ACCESS_FETCH: u8 = 1;
+pub const MEM_ACCESS_STORE: u8 = 2;
+pub const MEM_ACCESS_WALKER: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2MemReq {
     pub paddr: u64,
     pub size: u8,
     pub is_write: bool,
+    /// One of `MEM_ACCESS_*`: PMA class of the originating access.
+    pub access_class: u8,
     pub data: CacheLineBytes,
     pub id: u16,
     pub memory_type: u8,
@@ -2719,6 +2735,7 @@ pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
     paddr: 0,
     size: 64,
     is_write: false,
+    access_class: MEM_ACCESS_DATA,
     data: CACHE_LINE_ZERO,
     id: 0,
     memory_type: MEM_TYPE_CACHEABLE,
@@ -2758,6 +2775,31 @@ pub const PL2_MEM_RESP_EMPTY: PL2MemResp = PL2MemResp {
 impl Default for PL2MemResp {
     fn default() -> Self {
         PL2_MEM_RESP_EMPTY
+    }
+}
+
+/// Undrained-store probe response (freshness): byte lanes of one
+/// line that a younger store structure (L1D Sbuffer/held intake or
+/// the bridge store queue) still owns, with their cover mask. PL2
+/// overlays these over its freshest local line before an ICache /
+/// MMU / PTE service response, so an undrained store is visible to
+/// instruction fetch and page walks (PL2 spec 0, 3.6). Only store
+/// bytes ride the probe; a resident L1D copy never does (it can be
+/// older than the PL2 line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct UndrainedProbeResp {
+    pub data: CacheLineBytes,
+    pub cover: u64,
+}
+
+pub const UNDRAINED_PROBE_EMPTY: UndrainedProbeResp = UndrainedProbeResp {
+    data: CACHE_LINE_ZERO,
+    cover: 0,
+};
+
+impl Default for UndrainedProbeResp {
+    fn default() -> Self {
+        UNDRAINED_PROBE_EMPTY
     }
 }
 

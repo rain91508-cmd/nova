@@ -17,10 +17,10 @@
 
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH};
 use crate::cl::types::{
-    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
-    L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    DcacheBankByte, PairedLoadContinuation, PairedLoadPrologue, PairedLoadResp,
-    PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, VAProbeCancel, VAProbePA, VAProbeReq,
+    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq,
+    L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq,
+    PL2RefillPush, PairedLoadContinuation, PairedLoadPrologue, PairedLoadResp, PairedLoadStatus,
+    StoreDCacheResp, StoreToDCacheReq, UndrainedProbeResp, VAProbeCancel, VAProbePA, VAProbeReq,
     VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
 };
@@ -205,7 +205,6 @@ struct LookupRes {
     fresh_data: CacheLineBytes,
     fresh_mask: u64,
 }
-
 
 const CHAN_PROBE: u8 = 0;
 const CHAN_LOAD: u8 = 1;
@@ -832,17 +831,35 @@ impl<
     > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>
 {
     pub fn construct() -> Self {
-        assert!(NUM_SETS.is_power_of_two() && NUM_SETS >= 2, "L1DCacheCL: NUM_SETS must be pow2 and at least two (spec 7.1)");
-        assert!(ASSOC.is_power_of_two() && ASSOC >= 2, "L1DCacheCL: ASSOC must be pow2 and at least two (spec 7.1)");
-        assert!(NUM_SBUF.is_power_of_two(), "L1DCacheCL: NUM_SBUF must be pow2");
+        assert!(
+            NUM_SETS.is_power_of_two() && NUM_SETS >= 2,
+            "L1DCacheCL: NUM_SETS must be pow2 and at least two (spec 7.1)"
+        );
+        assert!(
+            ASSOC.is_power_of_two() && ASSOC >= 2,
+            "L1DCacheCL: ASSOC must be pow2 and at least two (spec 7.1)"
+        );
+        assert!(
+            NUM_SBUF.is_power_of_two(),
+            "L1DCacheCL: NUM_SBUF must be pow2"
+        );
         assert!(
             NUM_SETS * CACHE_BLK_SIZE <= 4096,
             "L1DCacheCL: no-alias VIPT violated (I2): NUM_SETS*64={} > 4096",
             NUM_SETS * CACHE_BLK_SIZE
         );
-        assert!(N_RD >= 1, "L1DCacheCL: load width must be positive (spec 7.1)");
-        assert!(RESP_DEPTH >= N_RD * 4, "L1DCacheCL: RESP_DEPTH must hold at least R x 4 entries (spec 7.1)");
-        assert!(N_RD * 2 <= L1D_TOUCH_CAP, "L1DCacheCL: N_RD too wide for touch staging");
+        assert!(
+            N_RD >= 1,
+            "L1DCacheCL: load width must be positive (spec 7.1)"
+        );
+        assert!(
+            RESP_DEPTH >= N_RD * 4,
+            "L1DCacheCL: RESP_DEPTH must hold at least R x 4 entries (spec 7.1)"
+        );
+        assert!(
+            N_RD * 2 <= L1D_TOUCH_CAP,
+            "L1DCacheCL: N_RD too wide for touch staging"
+        );
         let index_bits = NUM_SETS.trailing_zeros();
         let assoc_levels = ASSOC.trailing_zeros() as usize;
         let sbuf_levels = NUM_SBUF.trailing_zeros() as usize;
@@ -1056,6 +1073,26 @@ impl<
         self.pending_store_req.set(msg);
     }
 
+    /// Undrained-store probe (freshness for PL2 ICache/MMU/PTE
+    /// service): the Sbuffer entry, held store and same-cycle store
+    /// intake bytes for `line_addr`, youngest last. Resident array
+    /// bytes never ride the probe: the PL2 line can be younger.
+    /// Combinational read of committed state plus bypass intake;
+    /// the caller (PL2 service emission / A/D CAS) is the
+    /// serialization point.
+    #[callee]
+    pub fn undrained_probe(&self, line_addr: u64) -> UndrainedProbeResp {
+        let la = pure::line_addr_of(line_addr);
+        let (mut data, mut cover) = pure::sbuf_fresh(la, &self.state_sbuf, self.state_held_store);
+        if self.pending_store_req.valid() {
+            let intake = self.pending_store_req.peek();
+            let (d2, m2) = pure::sbuf_fresh(la, &[], Some(intake));
+            data = pure::overlay_lines(&data, &d2, m2);
+            cover |= m2;
+        }
+        UndrainedProbeResp { data, cover }
+    }
+
     #[callee(rdy = self.pending_probe_req.len() < self.probe_track_free_slots(), vis = bypass)]
     pub fn lsq_dcache_va_probe_req(&mut self, msg: VAProbeReq) {
         self.pending_probe_req.push(msg);
@@ -1210,7 +1247,12 @@ impl<
         let mut work_paired_pipe = self.state_paired_pipe;
         let mut work_paired_pool = self.state_paired_pool;
         let mut work_paired_stamp = self.state_paired_stamp;
-        let mut trains = [TrainOp { index: 0, way: 0, tag: 0, fingerprint: 0 }; N_RD];
+        let mut trains = [TrainOp {
+            index: 0,
+            way: 0,
+            tag: 0,
+            fingerprint: 0,
+        }; N_RD];
         let mut train_count = 0usize;
 
         let bypass_snapshot = self.state_bypass;
@@ -1240,9 +1282,7 @@ impl<
                     si += 1;
                 }
                 let ctrl_inval_same = match work_ctrl {
-                    Some(cmd) => {
-                        cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == la
-                    }
+                    Some(cmd) => cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == la,
                     None => false,
                 };
                 if ctrl_inval_same {
@@ -1319,7 +1359,8 @@ impl<
                 }
                 refill_victim_way = vw;
                 if self.state_tag_valid[index][vw] {
-                    let ev_la = pure::line_addr_from(self.state_tag_tag[index][vw], index, idx_bits);
+                    let ev_la =
+                        pure::line_addr_from(self.state_tag_tag[index][vw], index, idx_bits);
                     refill_evict_line = Some(ev_la);
                     evict_push[evict_push_count] = ev_la;
                     evict_push_count = evict_push_count.wrapping_add(1);
@@ -1348,7 +1389,10 @@ impl<
             let maint_reserve = (if work_store.is_some() { 1 } else { 0 })
                 + (if work_ctrl.is_some() { 1 } else { 0 });
             let room_suppress = refill_evict_line.is_some()
-                && self.state_evict_count.wrapping_add(1).wrapping_add(maint_reserve)
+                && self
+                    .state_evict_count
+                    .wrapping_add(1)
+                    .wrapping_add(maint_reserve)
                     > L1D_EVICT_Q_DEPTH;
             if st_suppress || cmd_suppress || room_suppress {
                 refill_suppress = true;
@@ -1620,8 +1664,7 @@ impl<
                             let tg = pure::extract_tag(la, idx_bits);
                             let mut w = 0;
                             while w < ASSOC {
-                                if self.state_tag_valid[idx][w]
-                                    && self.state_tag_tag[idx][w] == tg
+                                if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg
                                 {
                                     if inval_count < 2 {
                                         invals[inval_count] = InvalOp { index: idx, way: w };
@@ -1779,8 +1822,7 @@ impl<
                     // legacy data word carries the freshest bytes
                     // (§3.9 overlay over the resident/staged line).
                     if a_hit {
-                        let (fd, fm) =
-                            pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
+                        let (fd, fm) = pure::sbuf_fresh(la, &self.state_sbuf, intake_store_snap);
                         let fresh = pure::overlay_lines(&base_line, &fd, fm);
                         hit = true;
                         word = pure::extract_word(&fresh, pa.paddr);
@@ -1816,8 +1858,8 @@ impl<
                             is_frag1: false,
                             data: 0,
                             beat_data: DCACHE_BEAT_ZERO,
-                        exok: false,
-                        hit: false,
+                            exok: false,
+                            hit: false,
                             fault: 0,
                             cflow_hint: 0,
                         };
@@ -1840,8 +1882,11 @@ impl<
             let mut pi = 0usize;
             while pi < RESP_DEPTH {
                 let e = work_paired_pool[pi];
-                if e.valid && e.state == DEMAND_WAIT_PL2 && e.idx == lr.idx
-                    && e.is_frag1 == lr.is_frag1 && e.cflow_hint == lr.cflow_hint
+                if e.valid
+                    && e.state == DEMAND_WAIT_PL2
+                    && e.idx == lr.idx
+                    && e.is_frag1 == lr.is_frag1
+                    && e.cflow_hint == lr.cflow_hint
                 {
                     paired_at = Some(pi);
                     break;
@@ -1850,7 +1895,9 @@ impl<
             }
             if let Some(at) = paired_at {
                 let (fd, fm) = pure::sbuf_fresh(
-                    pure::line_addr_of(lr.phys_addr), &self.state_sbuf, intake_store_snap,
+                    pure::line_addr_of(lr.phys_addr),
+                    &self.state_sbuf,
+                    intake_store_snap,
                 );
                 let mut dem = work_paired_pool[at];
                 dem.state = DEMAND_RESULT;
@@ -1888,8 +1935,11 @@ impl<
                     bi += 1;
                 }
                 let overlay = lr.fault == 0 && bypass_at.is_none();
-                let (fd, fm) =
-                    pure::sbuf_fresh(pure::line_addr_of(lr.phys_addr), &self.state_sbuf, intake_store_snap);
+                let (fd, fm) = pure::sbuf_fresh(
+                    pure::line_addr_of(lr.phys_addr),
+                    &self.state_sbuf,
+                    intake_store_snap,
+                );
                 let data = if lr.fault != 0 {
                     0
                 } else if overlay {
@@ -2258,7 +2308,12 @@ impl<
                 let mut ii = 0usize;
                 while ii < inval_count {
                     let iv = invals[ii];
-                    if pure::line_addr_from(self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits) == la {
+                    if pure::line_addr_from(
+                        self.state_tag_tag[iv.index][iv.way],
+                        iv.index,
+                        idx_bits,
+                    ) == la
+                    {
                         hazard = true;
                     }
                     ii += 1;
@@ -2283,8 +2338,14 @@ impl<
                     continue;
                 }
                 let lk = self.lookup_line(
-                    dem.paddr, dem.size, dem.use_bank_map, &dem.bank_map,
-                    refill_opt, refill_suppress, refill_victim_way, intake_store_snap,
+                    dem.paddr,
+                    dem.size,
+                    dem.use_bank_map,
+                    &dem.bank_map,
+                    refill_opt,
+                    refill_suppress,
+                    refill_victim_way,
+                    intake_store_snap,
                 );
                 if lk.hit || lk.sbuf_cover {
                     // Bank grant for a resident read; Sbuffer-only
@@ -2294,8 +2355,10 @@ impl<
                     if lk.hit && lk.hit_way_valid && !lk.staged_hit {
                         let set = pure::extract_index(dem.paddr, NUM_SETS);
                         let smask = pure::sector_mask(
-                            pure::byte_offset(dem.paddr), dem.size as usize,
-                            dem.use_bank_map, &dem.bank_map,
+                            pure::byte_offset(dem.paddr),
+                            dem.size as usize,
+                            dem.use_bank_map,
+                            &dem.bank_map,
                         );
                         let mut sec = 0usize;
                         while sec < 4 {
@@ -2314,9 +2377,7 @@ impl<
                         if bank_ok && claimed_count < RESP_DEPTH {
                             let mut sec2 = 0usize;
                             while sec2 < 4 {
-                                if (smask >> sec2) & 1 != 0
-                                    && claimed_count < RESP_DEPTH
-                                {
+                                if (smask >> sec2) & 1 != 0 && claimed_count < RESP_DEPTH {
                                     claimed_banks[claimed_count] =
                                         pure::bank_id(set, lk.hit_way, sec2, NUM_SETS, ASSOC);
                                     claimed_count += 1;
@@ -2332,7 +2393,9 @@ impl<
                     }
                     let fresh = pure::overlay_lines(&lk.base_line, &lk.fresh_data, lk.fresh_mask);
                     let data = pure::extract_bytes(
-                        &fresh, pure::byte_offset(dem.paddr), dem.size as usize,
+                        &fresh,
+                        pure::byte_offset(dem.paddr),
+                        dem.size as usize,
                     );
                     let beat = if dem.use_bank_map {
                         pure::extract_beat_bytes(&fresh, &dem.bank_map)
@@ -2405,7 +2468,9 @@ impl<
                         while ii < inval_count {
                             let iv = invals[ii];
                             if pure::line_addr_from(
-                                self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits,
+                                self.state_tag_tag[iv.index][iv.way],
+                                iv.index,
+                                idx_bits,
                             ) == la
                             {
                                 hazard = true;
@@ -2450,7 +2515,8 @@ impl<
                         let mut i = 0usize;
                         while i < RESP_DEPTH {
                             let e = work_paired_pool[i];
-                            if e.valid && e.lane == lane
+                            if e.valid
+                                && e.lane == lane
                                 && ((e.state == DEMAND_RESULT && e.due_in <= 2)
                                     || (e.state == DEMAND_LOCAL && e.due_in <= 1))
                             {
@@ -2479,9 +2545,8 @@ impl<
                             }
                             i += 1;
                         }
-                        let at = free_at.expect(
-                            "L1DCacheCL: paired pool allocation without reservation",
-                        );
+                        let at = free_at
+                            .expect("L1DCacheCL: paired pool allocation without reservation");
                         work_paired_pool[at] = PairedDemand {
                             valid: true,
                             state: if slot.miss && !slot.hazard_retry {
@@ -2530,7 +2595,9 @@ impl<
                     while ii < inval_count {
                         let iv = invals[ii];
                         if pure::line_addr_from(
-                            self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits,
+                            self.state_tag_tag[iv.index][iv.way],
+                            iv.index,
+                            idx_bits,
                         ) == la
                         {
                             hazard = true;
@@ -2590,9 +2657,8 @@ impl<
                                 }
                                 i += 1;
                             }
-                            let at = free_at.expect(
-                                "L1DCacheCL: paired pool allocation without reservation",
-                            );
+                            let at = free_at
+                                .expect("L1DCacheCL: paired pool allocation without reservation");
                             work_paired_pool[at] = PairedDemand {
                                 valid: true,
                                 state: DEMAND_WAIT_PL2,
@@ -2624,8 +2690,10 @@ impl<
                         let set = pure::extract_index(slot.paddr, NUM_SETS);
                         if slot.hit_way_valid && !slot.staged_hit {
                             if touch_count < L1D_TOUCH_CAP {
-                                touches[touch_count] =
-                                    TouchOp { index: set, way: slot.hit_way };
+                                touches[touch_count] = TouchOp {
+                                    index: set,
+                                    way: slot.hit_way,
+                                };
                                 touch_count += 1;
                             }
                             if train_count < N_RD {
@@ -2643,15 +2711,18 @@ impl<
                         // grant, free return lane, no blocked older
                         // store on the line.
                         let smask = pure::sector_mask(
-                            pure::byte_offset(slot.paddr), slot.size as usize,
-                            slot.use_bank_map, &slot.bank_map,
+                            pure::byte_offset(slot.paddr),
+                            slot.size as usize,
+                            slot.use_bank_map,
+                            &slot.bank_map,
                         );
                         let single_sector = smask != 0 && (smask & (smask - 1)) == 0;
                         let mut lane_blocked = blocked_absorb_line == Some(la);
                         let mut i = 0usize;
                         while i < RESP_DEPTH {
                             let e = work_paired_pool[i];
-                            if e.valid && e.lane == lane
+                            if e.valid
+                                && e.lane == lane
                                 && (e.state == DEMAND_RESULT
                                     || (e.state == DEMAND_LOCAL && e.due_in <= 1))
                             {
@@ -2667,8 +2738,7 @@ impl<
                             && !lane_blocked
                         {
                             let sector = smask.trailing_zeros() as usize;
-                            let bank =
-                                pure::bank_id(set, slot.hit_way, sector, NUM_SETS, ASSOC);
+                            let bank = pure::bank_id(set, slot.hit_way, sector, NUM_SETS, ASSOC);
                             let mut conflict = false;
                             let mut ci = 0usize;
                             while ci < fast_claimed_count {
@@ -2726,8 +2796,13 @@ impl<
                         } else {
                             slot.outcome = PAIRED_DEMAND;
                             let lk = self.lookup_line(
-                                c.paddr, slot.size, slot.use_bank_map, &slot.bank_map,
-                                refill_opt, refill_suppress, refill_victim_way,
+                                c.paddr,
+                                slot.size,
+                                slot.use_bank_map,
+                                &slot.bank_map,
+                                refill_opt,
+                                refill_suppress,
+                                refill_victim_way,
                                 intake_store_snap,
                             );
                             slot.hit = lk.hit;
@@ -2742,7 +2817,9 @@ impl<
                             while ii < inval_count {
                                 let iv = invals[ii];
                                 if pure::line_addr_from(
-                                    self.state_tag_tag[iv.index][iv.way], iv.index, idx_bits,
+                                    self.state_tag_tag[iv.index][iv.way],
+                                    iv.index,
+                                    idx_bits,
                                 ) == la
                                 {
                                     hazard = true;
@@ -2808,9 +2885,9 @@ impl<
                     if pro.use_bank_map {
                         pure::bank_map_mask(&pro.bank_map) != 0
                     } else {
-                        pro.size >= 1 && pro.size <= 8
-                            && pure::byte_offset(pro.vaddr) + (pro.size as usize)
-                                <= CACHE_BLK_SIZE
+                        pro.size >= 1
+                            && pro.size <= 8
+                            && pure::byte_offset(pro.vaddr) + (pro.size as usize) <= CACHE_BLK_SIZE
                     },
                     "L1DCacheCL: paired prologue byte selection out of form"
                 );
@@ -3020,8 +3097,7 @@ impl<
             }
             let mut ai = 0;
             while ai < d.ack_push_count {
-                let dst =
-                    self.state_ack_head.wrapping_add(self.state_ack_count) % L1D_ACK_Q_DEPTH;
+                let dst = self.state_ack_head.wrapping_add(self.state_ack_count) % L1D_ACK_Q_DEPTH;
                 self.state_ack_data[dst] = d.ack_push[ai];
                 self.state_ack_count = self.state_ack_count.wrapping_add(1);
                 ai += 1;

@@ -17,9 +17,15 @@
 //! through registered bridge FIFOs (+1 cycle). The only external
 //! backing-memory port is `pl2.pl2_mem_req`, plus
 //! `cache_ctrl.cache_ctrl_cmd` and `core.frontend.bac.set_pc` for
-//! system/testbench integration. Residual PL2 outputs (ICache
-//! prefetch push, prefetch feedback, order-cut completion) stay on
-//! the counted service sink until their consumers are wired.
+//! system/testbench integration. PL2 probes the L1D Sbuffer and
+//! the bridge store queue at ICache/MMU/PTE service emission, so
+//! undrained stores are visible to fetch and page walks. The
+//! platform prefetcher boundary (`PrefetchPortCL`) sources IPF/DPF
+//! requests and consumes feedback; the ICache installs epoch-
+//! qualified prefetch pushes. The async-fault recorder raises the
+//! platform external interrupt (mip.MEIP) while a record is
+//! unacknowledged. Only order-cut completion stays on the counted
+//! residual sink (LSQ order port not yet wired).
 
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::frontend::FrontendBridgeCL;
@@ -31,14 +37,19 @@ use crate::cl::mmu::MMUCL;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT, RESPONSE_BUFFER_DEPTH};
+use crate::cl::csr_file::CSRFile;
+use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
-    bind_pl2_service_sink_residual, AsyncFault, PL2CacheCL, PL2ServiceSinkCL,
+    bind_pl2_service_sink_residual, AsyncFault, IcPrefetchPush, PL2CacheCL, PL2ServiceSinkCL,
+    PrefetchFeedback, IC_PREFETCH_PUSH_EMPTY,
+    PrefetchReq, PF_DEST_ICACHE,
 };
 use crate::cl::types::{
     CacheCtrlAck, EvictNotify, ICacheFlushAck, ICacheMemResp, ICacheToFetchResp, ITLBResp,
     L1DPL2LoadResp, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUPL2Resp,
     PL2RefillPush, SQStoreCompleteReq, PairedLoadResp, PairedLoadStatus, StoreDCacheResp,
-    StoreToDCacheReq, TranslateReq, TranslateResult, VAProbeResp, WBFaultEvent,
+    StoreToDCacheReq, TranslateReq, TranslateResult, UndrainedProbeResp, VAProbeResp,
+    WBFaultEvent, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO, MEM_TYPE_CACHEABLE,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_MEM_RESP_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY,
     ITLB_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
@@ -90,6 +101,7 @@ struct BridgePopCounts {
     refill: usize,
     release: usize,
     ic_mem: usize,
+    ic_pf: usize,
     mmu_resp: usize,
     ad_resp: usize,
     afault: usize,
@@ -219,6 +231,16 @@ pub struct O3CpuBridgeCL {
     #[state(default = 0)]
     st_ic_mem_count: usize,
 
+    // ICache prefetch push (registered, +1 cycle): direct
+    // PL2 -> ICache would close a once-cycle through
+    // ICache -> MMU -> PL2.
+    #[state(default = [IC_PREFETCH_PUSH_EMPTY; BRIDGE_Q])]
+    st_ic_pf: [IcPrefetchPush; BRIDGE_Q],
+    #[state(default = 0)]
+    st_ic_pf_head: usize,
+    #[state(default = 0)]
+    st_ic_pf_count: usize,
+
     #[state(default = [MMUPL2Resp { id: 0, data: 0, fault: 0 }; BRIDGE_Q])]
     st_mmu_resp: [MMUPL2Resp; BRIDGE_Q],
     #[state(default = 0)]
@@ -301,6 +323,8 @@ pub struct O3CpuBridgeCL {
     #[pending]
     q_ic_mem_resp: PendingBatch<ICacheMemResp, 8>,
     #[pending]
+    q_ic_pf: PendingBatch<IcPrefetchPush, 8>,
+    #[pending]
     q_mmu_resp: PendingBatch<MMUPL2Resp, 8>,
     #[pending]
     q_ad_resp: PendingBatch<MMUADResp, 8>,
@@ -336,6 +360,8 @@ pub struct O3CpuBridgeCL {
     pub l1d_refill_push: Caller<PL2RefillPush, ()>,
     #[caller]
     pub ic_mem_resp_out: Caller<ICacheMemResp, ()>,
+    #[caller]
+    pub ic_pf_push_out: Caller<IcPrefetchPush, ()>,
     #[caller]
     pub mmu_pl2_resp_out: Caller<MMUPL2Resp, ()>,
     #[caller]
@@ -447,6 +473,11 @@ impl O3CpuBridgeCL {
         self.q_ic_mem_resp.push(resp);
     }
 
+    #[callee(rdy = self.st_ic_pf_count + self.q_ic_pf.len() < BRIDGE_Q)]
+    pub fn pl2_ic_prefetch_push_in(&mut self, push: IcPrefetchPush) {
+        self.q_ic_pf.push(push);
+    }
+
     #[callee(rdy = self.st_mmu_resp_count + self.q_mmu_resp.len() < BRIDGE_Q)]
     pub fn pl2_mmu_resp_in(&mut self, resp: MMUPL2Resp) {
         self.q_mmu_resp.push(resp);
@@ -479,6 +510,68 @@ impl O3CpuBridgeCL {
         });
     }
 
+    /// Undrained-store probe (freshness): cacheable store bytes
+    /// still queued in the bridge ring or this cycle's intake,
+    /// oldest first. PL2 overlays these youngest, after the L1D
+    /// Sbuffer probe. NC/IO, exclusive and maintenance stores do
+    /// not ride the probe: they order through PL2 itself.
+    #[callee]
+    pub fn undrained_probe(&self, line_addr: u64) -> UndrainedProbeResp {
+        let la = line_addr & !(CACHE_BLK_SIZE as u64 - 1);
+        let mut data = CACHE_LINE_ZERO;
+        let mut cover = 0u64;
+        let total = self.st_st_req_count + self.q_st_req.len();
+        let mut k = 0usize;
+        while k < total {
+            let st = if k < self.st_st_req_count {
+                self.st_st_req[(self.st_st_req_head + k) % BRIDGE_Q]
+            } else {
+                self.q_st_req[k - self.st_st_req_count]
+            };
+            k += 1;
+            if st.memory_type == MEM_TYPE_CACHEABLE
+                && !st.excl
+                && (st.cbo_type == CBO_NONE || st.cbo_type == CBO_ZERO)
+                && (st.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la
+            {
+            if st.use_bank_map {
+                let mut n = 0usize;
+                while n < 16 {
+                    if st.bank_map[n].present {
+                        let off = n + 16 * (st.bank_map[n].bankaddr as usize);
+                        if off < CACHE_BLK_SIZE {
+                            data[off] = if st.cbo_type == CBO_ZERO {
+                                0
+                            } else {
+                                st.beat_data[n]
+                            };
+                            cover |= 1u64 << off;
+                        }
+                    }
+                    n += 1;
+                }
+            } else if st.cbo_type == CBO_ZERO && (st.size as usize) >= CACHE_BLK_SIZE {
+                data = CACHE_LINE_ZERO;
+                cover = u64::MAX;
+            } else {
+                let off = (st.phys_addr & (CACHE_BLK_SIZE as u64 - 1)) as usize;
+                let sz = (st.size as usize).min(8);
+                let mut i = 0usize;
+                while i < sz && off + i < CACHE_BLK_SIZE {
+                    data[off + i] = if st.cbo_type == CBO_ZERO {
+                        0
+                    } else {
+                        ((st.data >> (i * 8)) & 0xFF) as u8
+                    };
+                    cover |= 1u64 << (off + i);
+                    i += 1;
+                }
+            }
+            }
+        }
+        UndrainedProbeResp { data, cover }
+    }
+
     #[once]
     pub fn up_forward(&mut self) {
         let mut pops = BridgePopCounts {
@@ -495,6 +588,7 @@ impl O3CpuBridgeCL {
             refill: 0,
             release: 0,
             ic_mem: 0,
+            ic_pf: 0,
             mmu_resp: 0,
             ad_resp: 0,
             afault: 0,
@@ -569,6 +663,11 @@ impl O3CpuBridgeCL {
             self.ic_mem_resp_out.call(self.st_ic_mem_resp[idx]);
             pops.ic_mem = pops.ic_mem.wrapping_add(1);
         }
+        while pops.ic_pf < self.st_ic_pf_count && self.ic_pf_push_out.rdy() {
+            let idx = self.st_ic_pf_head.wrapping_add(pops.ic_pf) % BRIDGE_Q;
+            self.ic_pf_push_out.call(self.st_ic_pf[idx]);
+            pops.ic_pf = pops.ic_pf.wrapping_add(1);
+        }
         while pops.mmu_resp < self.st_mmu_resp_count && self.mmu_pl2_resp_out.rdy() {
             let idx = self.st_mmu_resp_head.wrapping_add(pops.mmu_resp) % BRIDGE_Q;
             self.mmu_pl2_resp_out.call(self.st_mmu_resp[idx]);
@@ -605,6 +704,7 @@ impl O3CpuBridgeCL {
             refill: 0,
             release: 0,
             ic_mem: 0,
+            ic_pf: 0,
             mmu_resp: 0,
             ad_resp: 0,
             afault: 0,
@@ -785,6 +885,18 @@ impl O3CpuBridgeCL {
             }
         }
 
+        if pops.ic_pf > 0 {
+            self.st_ic_pf_head = self.st_ic_pf_head.wrapping_add(pops.ic_pf) % BRIDGE_Q;
+            self.st_ic_pf_count = self.st_ic_pf_count.wrapping_sub(pops.ic_pf);
+        }
+        for m in self.q_ic_pf.drain() {
+            if self.st_ic_pf_count < BRIDGE_Q {
+                let tail = self.st_ic_pf_head.wrapping_add(self.st_ic_pf_count) % BRIDGE_Q;
+                self.st_ic_pf[tail] = m;
+                self.st_ic_pf_count = self.st_ic_pf_count.wrapping_add(1);
+            }
+        }
+
         if pops.mmu_resp > 0 {
             self.st_mmu_resp_head = self.st_mmu_resp_head.wrapping_add(pops.mmu_resp) % BRIDGE_Q;
             self.st_mmu_resp_count = self.st_mmu_resp_count.wrapping_sub(pops.mmu_resp);
@@ -836,12 +948,16 @@ impl O3CpuBridgeCL {
     }
 }
 
-/// Platform async-fault recorder (LSQ spec 3.8 return path, minus
-/// IRQ raising, which is platform integration): always-ready
-/// intake, payload log of the first `AFAULT_LOG_DEPTH` records,
-/// total count and log-overflow probes. Recording capacity and
-/// overflow policy are the recorder's business per spec; overflow
-/// drops the payload, never back-pressures a producer.
+/// Platform async-fault recorder (LSQ spec 3.8 return path):
+/// always-ready intake, payload log of the first
+/// `AFAULT_LOG_DEPTH` records, total count and log-overflow
+/// probes. Recording capacity and overflow policy are the
+/// recorder's business per spec; overflow drops the payload,
+/// never back-pressures a producer. The recorder raises the
+/// platform external interrupt (`irq_out` level, mip.MEIP in the
+/// composed CPU) while a record is unacknowledged; the handler
+/// reads the log and pulses `irq_clear` to deassert. A record
+/// arriving after the clear re-raises the line.
 pub const AFAULT_LOG_DEPTH: usize = 16;
 
 #[cl_component]
@@ -854,8 +970,16 @@ pub struct AsyncFaultRecorderCL {
     pub state_count: ProbeState<u64>,
     #[probe(state, layer = "perf", default = 0)]
     pub state_overflow: ProbeState<u64>,
+    /// Unacknowledged-record level driving `irq_out`.
+    #[state(default = false)]
+    pub state_irq_pending: bool,
     #[pending]
     q: PendingBatch<PsqAsyncFaultOut, 16>,
+    #[pending]
+    q_clear: PendingBatch<bool, 4>,
+    /// External interrupt level to the core (tid, level).
+    #[caller]
+    pub irq_out: Caller<(usize, bool), ()>,
 }
 
 impl AsyncFaultRecorderCL {
@@ -871,10 +995,30 @@ impl AsyncFaultRecorderCL {
         self.q.push(ev);
     }
 
+    /// Handler acknowledgment: deassert the interrupt level. The
+    /// log itself is retained for readout.
+    #[callee]
+    pub fn irq_clear(&mut self) {
+        self.q_clear.push(true);
+    }
+
+    #[once]
+    pub fn up_irq(&mut self) {
+        // Level output, re-driven every cycle so the core's MEIP
+        // always reflects the unacknowledged state.
+        if self.irq_out.rdy() {
+            self.irq_out.call((0, self.state_irq_pending));
+        }
+    }
+
     #[commit]
     pub fn commit(&mut self) {
+        for _ in self.q_clear.drain() {
+            self.state_irq_pending = false;
+        }
         for ev in self.q.drain() {
             probe!(self.state_count += 1);
+            self.state_irq_pending = true;
             if self.state_log_len < AFAULT_LOG_DEPTH {
                 self.state_log[self.state_log_len] = ev;
                 self.state_log_len = self.state_log_len.wrapping_add(1);
@@ -884,6 +1028,166 @@ impl AsyncFaultRecorderCL {
         }
     }
 }
+
+/// Platform prefetcher boundary (PL2 spec 1.4): the composed CPU
+/// has no internal prefetcher policy block, so IPF/DPF requests
+/// enter here from the platform/testbench prefetcher, which owns
+/// translation, permission and issue authority (spec 1.4: the
+/// source supplies a translated, permitted, cacheable address).
+/// Requests queue (IPF 8 / DPF 16, spec 7.2 depths) and forward to
+/// PL2 one per class per cycle; an IPF request for the ICache
+/// destination is stamped with the ICache's current flush epoch
+/// at forward time (spec 1.3). Feedback returns to the source
+/// here and is logged/counted; a full feedback log drops the
+/// sample, never demand traffic (spec 1.4).
+pub const PF_PORT_IPF_DEPTH: usize = 8;
+pub const PF_PORT_DPF_DEPTH: usize = 16;
+pub const PF_FB_LOG_DEPTH: usize = 16;
+
+#[cl_component]
+pub struct PrefetchPortCL {
+    #[state(default = [PrefetchReq { line_addr: 0, destination: 0, attributes: 0, source_id: 0, epoch: 0 }; PF_PORT_IPF_DEPTH])]
+    st_ipf: [PrefetchReq; PF_PORT_IPF_DEPTH],
+    #[state(default = 0)]
+    st_ipf_head: usize,
+    #[state(default = 0)]
+    pub st_ipf_count: usize,
+    #[state(default = [PrefetchReq { line_addr: 0, destination: 0, attributes: 0, source_id: 0, epoch: 0 }; PF_PORT_DPF_DEPTH])]
+    st_dpf: [PrefetchReq; PF_PORT_DPF_DEPTH],
+    #[state(default = 0)]
+    st_dpf_head: usize,
+    #[state(default = 0)]
+    pub st_dpf_count: usize,
+    #[state(default = [PrefetchFeedback { source_id: 0, event: 0 }; PF_FB_LOG_DEPTH])]
+    pub state_ipf_fb_log: [PrefetchFeedback; PF_FB_LOG_DEPTH],
+    #[state(default = 0)]
+    pub state_ipf_fb_len: usize,
+    #[state(default = [PrefetchFeedback { source_id: 0, event: 0 }; PF_FB_LOG_DEPTH])]
+    pub state_dpf_fb_log: [PrefetchFeedback; PF_FB_LOG_DEPTH],
+    #[state(default = 0)]
+    pub state_dpf_fb_len: usize,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_ipf_sent: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_dpf_sent: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_fb_overflow: ProbeState<u64>,
+
+    #[pending]
+    q_ipf: PendingBatch<PrefetchReq, 4>,
+    #[pending]
+    q_dpf: PendingBatch<PrefetchReq, 4>,
+    #[pending]
+    q_ipf_fb: PendingBatch<PrefetchFeedback, 4>,
+    #[pending]
+    q_dpf_fb: PendingBatch<PrefetchFeedback, 4>,
+    #[pending]
+    next_pops: Pending<(usize, usize)>,
+
+    #[caller]
+    pub ipf_req_out: Caller<PrefetchReq, ()>,
+    #[caller]
+    pub dpf_req_out: Caller<PrefetchReq, ()>,
+    /// ICache flush-epoch query for IPF stamping (spec 1.3).
+    #[caller]
+    pub ic_epoch_query: Caller<(), u64>,
+}
+
+impl PrefetchPortCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl PrefetchPortCL {
+    #[callee(rdy = self.st_ipf_count + self.q_ipf.len() < PF_PORT_IPF_DEPTH)]
+    pub fn ipf_req_in(&mut self, req: PrefetchReq) {
+        self.q_ipf.push(req);
+    }
+
+    #[callee(rdy = self.st_dpf_count + self.q_dpf.len() < PF_PORT_DPF_DEPTH)]
+    pub fn dpf_req_in(&mut self, req: PrefetchReq) {
+        self.q_dpf.push(req);
+    }
+
+    #[callee]
+    pub fn ipf_feedback_in(&mut self, fb: PrefetchFeedback) {
+        self.q_ipf_fb.push(fb);
+    }
+
+    #[callee]
+    pub fn dpf_feedback_in(&mut self, fb: PrefetchFeedback) {
+        self.q_dpf_fb.push(fb);
+    }
+
+    #[once]
+    pub fn up_forward(&mut self) {
+        let mut pops = (0usize, 0usize);
+        if self.st_ipf_count > 0 && self.ipf_req_out.rdy() {
+            let mut req = self.st_ipf[self.st_ipf_head];
+            if req.destination == PF_DEST_ICACHE {
+                if let Some(epoch) = self.ic_epoch_query.try_call(()) {
+                    req.epoch = epoch;
+                }
+            }
+            self.ipf_req_out.call(req);
+            pops.0 = 1;
+        }
+        if self.st_dpf_count > 0 && self.dpf_req_out.rdy() {
+            let req = self.st_dpf[self.st_dpf_head];
+            self.dpf_req_out.call(req);
+            pops.1 = 1;
+        }
+        self.next_pops.set(pops);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        let pops = self.next_pops.try_consume().unwrap_or((0, 0));
+        if pops.0 > 0 {
+            probe!(self.state_ipf_sent += 1);
+            self.st_ipf_head = (self.st_ipf_head + 1) % PF_PORT_IPF_DEPTH;
+            self.st_ipf_count -= 1;
+        }
+        for req in self.q_ipf.drain() {
+            if self.st_ipf_count < PF_PORT_IPF_DEPTH {
+                let tail = (self.st_ipf_head + self.st_ipf_count) % PF_PORT_IPF_DEPTH;
+                self.st_ipf[tail] = req;
+                self.st_ipf_count += 1;
+            }
+        }
+        if pops.1 > 0 {
+            probe!(self.state_dpf_sent += 1);
+            self.st_dpf_head = (self.st_dpf_head + 1) % PF_PORT_DPF_DEPTH;
+            self.st_dpf_count -= 1;
+        }
+        for req in self.q_dpf.drain() {
+            if self.st_dpf_count < PF_PORT_DPF_DEPTH {
+                let tail = (self.st_dpf_head + self.st_dpf_count) % PF_PORT_DPF_DEPTH;
+                self.st_dpf[tail] = req;
+                self.st_dpf_count += 1;
+            }
+        }
+        for fb in self.q_ipf_fb.drain() {
+            if self.state_ipf_fb_len < PF_FB_LOG_DEPTH {
+                self.state_ipf_fb_log[self.state_ipf_fb_len] = fb;
+                self.state_ipf_fb_len += 1;
+            } else {
+                probe!(self.state_fb_overflow += 1);
+            }
+        }
+        for fb in self.q_dpf_fb.drain() {
+            if self.state_dpf_fb_len < PF_FB_LOG_DEPTH {
+                self.state_dpf_fb_log[self.state_dpf_fb_len] = fb;
+                self.state_dpf_fb_len += 1;
+            } else {
+                probe!(self.state_fb_overflow += 1);
+            }
+        }
+    }
+}
+
 
 /// Composed full-system O3 CPU (`O3Core` [35] + `ICacheV2CL` +
 /// `MMUCL` + `L1DCacheCL` + `PL2CacheCL` + `CacheCtrlCL` +
@@ -907,14 +1211,18 @@ pub struct O3Cpu<
     pub pl2: CompHandle<PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>>,
     pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
     pub bridge: CompHandle<O3CpuBridgeCL>,
-    /// PL2 residual service boundary sink: ICache prefetch push,
-    /// prefetch feedback, and order-cut completion are counted
-    /// here until their consumers are wired. ICache/MMU service
-    /// responses route to their owners via the bridge.
+    /// PL2 residual service boundary sink: order-cut completion
+    /// is counted here until the LSQ order port is wired.
+    /// ICache/MMU service responses route to their owners via the
+    /// bridge; the ICache prefetch push installs in the ICache.
     pub pl2_service_sink: CompHandle<PL2ServiceSinkCL>,
     /// Platform async-fault recorder (LSQ spec 3.8): LSQ and PL2
-    /// records merge in the bridge ring and drain here.
+    /// records merge in the bridge ring and drain here; the
+    /// recorder raises mip.MEIP while a record is unacknowledged.
     pub async_fault_recorder: CompHandle<AsyncFaultRecorderCL>,
+    /// Platform prefetcher boundary (PL2 spec 1.4): IPF/DPF
+    /// request intake and feedback log for the external source.
+    pub prefetch_port: CompHandle<PrefetchPortCL>,
 }
 
 impl<
@@ -954,6 +1262,10 @@ impl<
         let async_fault_recorder = sim.add_named(
             &format!("{prefix}_async_fault_recorder"),
             AsyncFaultRecorderCL::construct(),
+        );
+        let prefetch_port = sim.add_named(
+            &format!("{prefix}_prefetch_port"),
+            PrefetchPortCL::construct(),
         );
 
         // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
@@ -1026,15 +1338,21 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::l1d_load_resp_in_ref(),
             );
+            // Paired status/echo route to the LSQ Parent router
+            // (ADR-0005), not the bridge sink. The Parent paired
+            // prologue/continuation bind to L1D below; joint
+            // acceptance still refuses until the direct DTLB lane
+            // (MMU slice, B63) replaces the never-ready sink, so
+            // scalar loads keep the Parent DTLBProbe fallback.
             bind(
                 &mut d.lsq_dcache_paired_status,
-                &bridge,
-                O3CpuBridgeCL::l1d_paired_status_ref(),
+                &core.iew.lsq_v2.sub.parent,
+                crate::cl::lsq_v2::parent::LsqV2ParentCL::<24, 32, 16, 8, NT>::paired_status_ref(),
             );
             bind(
                 &mut d.lsq_dcache_paired_load_resp,
-                &bridge,
-                O3CpuBridgeCL::l1d_paired_load_resp_ref(),
+                &core.iew.lsq_v2.sub.parent,
+                crate::cl::lsq_v2::parent::LsqV2ParentCL::<24, 32, 16, 8, NT>::paired_resp_ref(),
             );
             bind(
                 &mut d.lsq_dcache_store_resp,
@@ -1053,6 +1371,19 @@ impl<
                 CcT::cache_ctrl_ack_l1d_ref(),
             );
             bind(&mut d.evict_notify, &cache_ctrl, CcT::evict_notify_ref());
+        }
+        {
+            let mut p = core.iew.lsq_v2.sub.parent.borrow_mut();
+            bind(
+                &mut p.ext_paired_prologue,
+                &l1d,
+                L1dT::lsq_dcache_paired_prologue_ref(),
+            );
+            bind(
+                &mut p.ext_paired_continuation,
+                &l1d,
+                L1dT::lsq_dcache_paired_continuation_ref(),
+            );
         }
         {
             let mut l2 = pl2.borrow_mut();
@@ -1097,7 +1428,53 @@ impl<
                 &bridge,
                 O3CpuBridgeCL::pl2_async_fault_in_ref(),
             );
+            // Prefetch delivery/feedback to their real consumers.
+            bind(
+                &mut l2.ic_prefetch_push,
+                &bridge,
+                O3CpuBridgeCL::pl2_ic_prefetch_push_in_ref(),
+            );
+            bind(
+                &mut l2.ipf_feedback,
+                &prefetch_port,
+                PrefetchPortCL::ipf_feedback_in_ref(),
+            );
+            bind(
+                &mut l2.dpf_feedback,
+                &prefetch_port,
+                PrefetchPortCL::dpf_feedback_in_ref(),
+            );
+            // Freshness probes: undrained L1D/bridge store bytes
+            // overlay PL2 ICache/MMU/PTE service responses.
+            bind(
+                &mut l2.l1d_undrained_probe,
+                &l1d,
+                L1dT::undrained_probe_ref(),
+            );
+            bind(
+                &mut l2.bridge_undrained_probe,
+                &bridge,
+                O3CpuBridgeCL::undrained_probe_ref(),
+            );
         }
+        // Platform prefetcher source into PL2; IPF epoch stamping
+        // reads the ICache flush epoch at forward time.
+        {
+            let mut pf = prefetch_port.borrow_mut();
+            bind(&mut pf.ipf_req_out, &pl2, Pl2T::ipf_req_ref());
+            bind(&mut pf.dpf_req_out, &pl2, Pl2T::dpf_req_ref());
+            bind(
+                &mut pf.ic_epoch_query,
+                &icache,
+                IcT::flush_epoch_query_ref(),
+            );
+        }
+        // Recorder IRQ level into the core CSR file (mip.MEIP).
+        bind(
+            &mut async_fault_recorder.borrow_mut().irq_out,
+            &core.iew.csr_file,
+            CSRFile::<NT, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>::ext_irq_in_ref(),
+        );
         // LSQ async fault records (spec 3.8) into the shared ring.
         bind(
             &mut core.iew.lsq.borrow_mut().async_fault_record,
@@ -1172,6 +1549,7 @@ impl<
             );
             bind(&mut br.l1d_refill_push, &l1d, L1dT::pl2_refill_push_ref());
             bind(&mut br.ic_mem_resp_out, &icache, IcT::mem_resp_ref());
+            bind(&mut br.ic_pf_push_out, &icache, IcT::ic_prefetch_push_ref());
             bind(&mut br.mmu_pl2_resp_out, &mmu, MmuT::mmu_pl2_resp_ref());
             bind(&mut br.mmu_ad_resp_out, &mmu, MmuT::mmu_pl2_ad_resp_ref());
             bind(
@@ -1196,6 +1574,7 @@ impl<
             bridge,
             pl2_service_sink,
             async_fault_recorder,
+            prefetch_port,
         }
     }
 }

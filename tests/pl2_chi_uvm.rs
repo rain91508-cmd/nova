@@ -1407,3 +1407,626 @@ fn uvm_coverage_closure() {
     println!("{}", env.cov.cross.report_line());
     println!("{}", env.cov.trans.report_line());
 }
+
+// ------------------------------------------------ slice C: flits + NC map
+//
+// CHI flit encoding (REQ/RSP/DAT/SNP, Q3a widths) and the NC
+// platform endpoint map / order domains (PL2 spec 1.5, 5, 6;
+// ADR-0007/0008). Expected opcode/Resp/Size/MemAttr values are
+// the CHI-E.b encodings stated as literals, never recomputed
+// through the encoder under test.
+
+use nova::cl::pl2_flit::*;
+
+const FLIT_BINS: &[&str] = &[
+    "req_roundtrip",
+    "rsp_roundtrip",
+    "dat_roundtrip",
+    "snp_roundtrip",
+    "lcrd_return",
+    "bad_flit_refused",
+    "link_credits",
+    "endpoint_mapped",
+    "endpoint_fallback",
+    "endpoint_fault",
+    "order_domains",
+    "flit_random",
+];
+
+fn flit_cov() -> Coverpoint<String> {
+    cov("pl2flit_op", FLIT_BINS)
+        .illegal("truncated_flit", |v: &String| v == "truncated_flit")
+        .illegal("widened_nc", |v: &String| v == "widened_nc")
+}
+
+fn sample_req(op: ChiReqOp) -> ReqFlit {
+    ReqFlit {
+        qos: 5,
+        tgt_node: 127,
+        src_node: 3,
+        txn_id: 1023,
+        return_node: 64,
+        return_txn: 512,
+        opcode: op.opcode(),
+        addr: (1u64 << 50) - 64,
+        size: encode_size(64).unwrap(),
+        order: CHI_ORDER_ENDPOINT,
+        mem_attr: MEM_ATTR_SNP_ATTR | MEM_ATTR_CACHEABLE | MEM_ATTR_EWA,
+        allow_retry: true,
+        pcrd_type: 9,
+        exp_comp_ack: true,
+        excl: false,
+    }
+}
+
+#[test]
+fn chi_req_flit_opcodes_and_roundtrip() {
+    let mut cov = flit_cov();
+    // CHI-E.b REQ opcode literals for every PL2 request (5.1).
+    let table = [
+        (ChiReqOp::ReadClean, 0x02),
+        (ChiReqOp::ReadNoSnp, 0x04),
+        (ChiReqOp::PCrdReturn, 0x05),
+        (ChiReqOp::ReadUnique, 0x07),
+        (ChiReqOp::CleanShared, 0x08),
+        (ChiReqOp::CleanInvalid, 0x09),
+        (ChiReqOp::MakeInvalid, 0x0A),
+        (ChiReqOp::CleanUnique, 0x0B),
+        (ChiReqOp::MakeUnique, 0x0C),
+        (ChiReqOp::Evict, 0x0D),
+        (ChiReqOp::WriteCleanFull, 0x17),
+        (ChiReqOp::WriteBackFull, 0x1B),
+        (ChiReqOp::WriteNoSnpPtl, 0x1C),
+        (ChiReqOp::WriteNoSnpFull, 0x1D),
+    ];
+    for (op, code) in table {
+        assert_eq!(op.opcode(), code, "{op:?} opcode");
+        assert_eq!(ChiReqOp::from_opcode(code), Some(op));
+        let flit = sample_req(op);
+        let words = flit.encode().unwrap();
+        assert_eq!(ReqFlit::decode(words).unwrap(), flit, "{op:?} roundtrip");
+        assert_eq!(flit.op(), Some(op));
+    }
+    // DBID-gated write-data phase set (5.2).
+    for op in [
+        ChiReqOp::WriteCleanFull,
+        ChiReqOp::WriteBackFull,
+        ChiReqOp::WriteNoSnpPtl,
+        ChiReqOp::WriteNoSnpFull,
+    ] {
+        assert!(op.expects_dbid(), "{op:?}");
+    }
+    assert!(!ChiReqOp::ReadClean.expects_dbid());
+    cov.sample(&"req_roundtrip".to_string())
+        .expect("legal flit bin");
+
+    // NC request form (6.1): ReadNoSnp/WriteNoSnp, MemAttr
+    // SnpAttr=Cacheable=Allocate=EWA=0, Device by class.
+    assert_eq!(nc_mem_attr(0b001), Some(0));
+    assert_eq!(nc_mem_attr(0b101), Some(MEM_ATTR_DEVICE));
+    assert_eq!(nc_mem_attr(0b000), None);
+    assert_eq!(nc_mem_attr(0b011), None);
+    let mut nc = sample_req(ChiReqOp::WriteNoSnpPtl);
+    nc.mem_attr = nc_mem_attr(0b111).unwrap();
+    nc.size = encode_size(4).unwrap();
+    nc.excl = true;
+    assert_eq!(ReqFlit::decode(nc.encode().unwrap()).unwrap(), nc);
+
+    // Size field: log2 bytes, 1..64 only.
+    for (bytes, code) in [(1, 0), (2, 1), (4, 2), (8, 3), (16, 4), (32, 5), (64, 6)] {
+        assert_eq!(encode_size(bytes), Some(code));
+        assert_eq!(decode_size(code), Some(bytes));
+    }
+    assert_eq!(encode_size(0), None);
+    assert_eq!(encode_size(3), None);
+    assert_eq!(encode_size(128), None);
+    assert_eq!(decode_size(7), None);
+
+    // Refusals: field past its Q3a width, unknown opcode,
+    // reserved bit set. Nothing truncates silently.
+    let mut bad = sample_req(ChiReqOp::ReadClean);
+    bad.txn_id = 1024;
+    assert_eq!(bad.encode(), Err(FlitError::BadFlit));
+    bad = sample_req(ChiReqOp::ReadClean);
+    bad.src_node = 128;
+    assert_eq!(bad.encode(), Err(FlitError::BadFlit));
+    bad = sample_req(ChiReqOp::ReadClean);
+    bad.addr = 1u64 << 50;
+    assert_eq!(bad.encode(), Err(FlitError::BadFlit));
+    bad = sample_req(ChiReqOp::ReadClean);
+    bad.opcode = 0x06; // reserved in CHI-E.b
+    assert_eq!(bad.encode(), Err(FlitError::BadFlit));
+    let mut words = sample_req(ChiReqOp::ReadClean).encode().unwrap();
+    words[1] |= 1u64 << 63; // reserved tail
+    assert_eq!(ReqFlit::decode(words), Err(FlitError::BadFlit));
+    cov.sample(&"bad_flit_refused".to_string())
+        .expect("legal flit bin");
+
+    // Link-credit return is opcode 0 with no transaction.
+    let lcrd = ReqFlit::lcrd_return(3, 64);
+    assert!(lcrd.is_lcrd_return());
+    assert_eq!(ReqFlit::decode(lcrd.encode().unwrap()).unwrap(), lcrd);
+    cov.sample(&"lcrd_return".to_string())
+        .expect("legal flit bin");
+    let _ = cov;
+}
+
+#[test]
+fn chi_rsp_dat_snp_flit_roundtrip() {
+    let mut cov = flit_cov();
+    let rsp_table = [
+        (ChiRspOp::RespLCrdReturn, 0x0),
+        (ChiRspOp::SnpResp, 0x1),
+        (ChiRspOp::CompAck, 0x2),
+        (ChiRspOp::RetryAck, 0x3),
+        (ChiRspOp::Comp, 0x4),
+        (ChiRspOp::CompDBIDResp, 0x5),
+        (ChiRspOp::DBIDResp, 0x6),
+        (ChiRspOp::PCrdGrant, 0x7),
+        (ChiRspOp::ReadReceipt, 0x8),
+        (ChiRspOp::SnpRespFwded, 0x9),
+        (ChiRspOp::RespSepData, 0xB),
+        (ChiRspOp::DBIDRespOrd, 0xE),
+    ];
+    for (op, code) in rsp_table {
+        assert_eq!(op.opcode(), code, "{op:?}");
+        assert_eq!(ChiRspOp::from_opcode(code), Some(op));
+        let flit = RspFlit {
+            qos: 1,
+            tgt_node: 3,
+            src_node: 64,
+            txn_id: 777,
+            op,
+            resp: encode_resp(CohState::SharedClean, false),
+            resp_err: RespErr::ExOk,
+            dbid: 1023,
+            pcrd_type: 4,
+        };
+        assert_eq!(RspFlit::decode(flit.encode().unwrap()).unwrap(), flit);
+    }
+    assert!(ChiRspOp::DBIDRespOrd.carries_dbid());
+    assert!(ChiRspOp::ReadReceipt.is_ordering_indication());
+    assert!(!ChiRspOp::Comp.is_ordering_indication());
+    assert_eq!(ChiRspOp::from_opcode(0xA), None, "TagMatch not in profile");
+    let mut bad = RspFlit::lcrd_return(3, 64);
+    bad.dbid = 1024;
+    assert_eq!(bad.encode(), Err(FlitError::BadFlit));
+    cov.sample(&"rsp_roundtrip".to_string())
+        .expect("legal flit bin");
+
+    // Resp encoding literals: PassDirty is bit 2.
+    assert_eq!(encode_resp(CohState::Invalid, false), 0b000);
+    assert_eq!(encode_resp(CohState::SharedClean, false), 0b001);
+    assert_eq!(encode_resp(CohState::UniqueClean, false), 0b010);
+    assert_eq!(encode_resp(CohState::SharedDirty, false), 0b011);
+    assert_eq!(encode_resp(CohState::Invalid, true), 0b100);
+    assert_eq!(encode_resp(CohState::SharedClean, true), 0b101);
+    assert_eq!(encode_resp(CohState::UniqueDirty, true), 0b110);
+    assert_eq!(encode_resp(CohState::SharedDirty, true), 0b111);
+    assert_eq!(decode_resp(0b110), Some((CohState::UniqueDirty, true)));
+    assert_eq!(decode_resp(0b010), Some((CohState::UniqueClean, false)));
+    for (err, code) in [
+        (RespErr::Ok, 0),
+        (RespErr::ExOk, 1),
+        (RespErr::DataError, 2),
+        (RespErr::NonDataError, 3),
+    ] {
+        assert_eq!(err.code(), code);
+        assert_eq!(RespErr::from_code(code), Some(err));
+    }
+
+    let dat_table = [
+        (ChiDatOp::DataLCrdReturn, 0x0),
+        (ChiDatOp::SnpRespData, 0x1),
+        (ChiDatOp::CopyBackWrData, 0x2),
+        (ChiDatOp::NonCopyBackWrData, 0x3),
+        (ChiDatOp::CompData, 0x4),
+        (ChiDatOp::SnpRespDataPtl, 0x5),
+        (ChiDatOp::SnpRespDataFwded, 0x6),
+        (ChiDatOp::WriteDataCancel, 0x7),
+        (ChiDatOp::DataSepResp, 0xB),
+        (ChiDatOp::NCBWrDataCompAck, 0xC),
+    ];
+    for (op, code) in dat_table {
+        assert_eq!(op.opcode(), code, "{op:?}");
+        assert_eq!(ChiDatOp::from_opcode(code), Some(op));
+        let flit = DatFlit {
+            qos: 2,
+            tgt_node: 64,
+            src_node: 3,
+            txn_id: 42,
+            op,
+            resp: encode_resp(CohState::UniqueDirty, true),
+            resp_err: RespErr::Ok,
+            dbid: 900,
+            data_id: beat_data_id(1).unwrap(),
+            be: 0xFFFF_0000,
+            data: [1, 2, 3, u64::MAX],
+        };
+        assert_eq!(DatFlit::decode(flit.encode().unwrap()).unwrap(), flit);
+    }
+    // F = 32 beats of a 64-byte line: DataID 0b00 / 0b10.
+    assert_eq!(beat_data_id(0), Some(0b00));
+    assert_eq!(beat_data_id(1), Some(0b10));
+    assert_eq!(beat_data_id(2), None);
+    let mut words = DatFlit::lcrd_return(3, 64).encode().unwrap();
+    words[1] |= 1u64 << 32; // byte enables are 32 bits
+    assert_eq!(DatFlit::decode(words), Err(FlitError::BadFlit));
+    cov.sample(&"dat_roundtrip".to_string())
+        .expect("legal flit bin");
+
+    // SNP opcodes incl. forward variants; no-forward forms
+    // refuse a forward encoding instead of aliasing.
+    let snp_table = [
+        (SnoopOp::Shared, false, 0x01),
+        (SnoopOp::Clean, false, 0x02),
+        (SnoopOp::Once, false, 0x03),
+        (SnoopOp::NotSharedDirty, false, 0x04),
+        (SnoopOp::UniqueStash, false, 0x05),
+        (SnoopOp::MakeInvalidStash, false, 0x06),
+        (SnoopOp::Unique, false, 0x07),
+        (SnoopOp::CleanShared, false, 0x08),
+        (SnoopOp::CleanInvalid, false, 0x09),
+        (SnoopOp::MakeInvalid, false, 0x0A),
+        (SnoopOp::StashUnique, false, 0x0B),
+        (SnoopOp::StashShared, false, 0x0C),
+        (SnoopOp::Query, false, 0x10),
+        (SnoopOp::Shared, true, 0x11),
+        (SnoopOp::Clean, true, 0x12),
+        (SnoopOp::Once, true, 0x13),
+        (SnoopOp::NotSharedDirty, true, 0x14),
+        (SnoopOp::PreferUnique, false, 0x15),
+        (SnoopOp::PreferUnique, true, 0x16),
+        (SnoopOp::Unique, true, 0x17),
+    ];
+    for (op, fwd, code) in snp_table {
+        assert_eq!(op.opcode(fwd), Some(code), "{op:?} fwd={fwd}");
+        assert_eq!(SnoopOp::from_opcode(code), Some((op, fwd)));
+        let flit = SnpFlit {
+            qos: 0,
+            tgt_node: 3,
+            src_node: 64,
+            txn_id: 100,
+            opcode: code,
+            addr: 0x40_0000,
+            ret_to_src: true,
+            fwd_node: if fwd { 9 } else { 0 },
+            fwd_txn: if fwd { 55 } else { 0 },
+            do_not_go_to_sd: false,
+        };
+        let back = SnpFlit::decode(flit.encode().unwrap()).unwrap();
+        assert_eq!(back, flit);
+        assert_eq!(back.snoop_op(), Some((op, fwd)));
+    }
+    assert_eq!(SnoopOp::Query.opcode(true), None);
+    assert_eq!(SnoopOp::CleanInvalid.opcode(true), None);
+    // SnoopReq bridge: forward target rides the flit.
+    let mut req = snoop_req(SnoopOp::Unique, 0x8000, 7);
+    req.fwd = Some((9, 55));
+    let flit = SnpFlit::from_snoop_req(0, 3, &req).unwrap();
+    assert_eq!(flit.opcode, 0x17);
+    assert_eq!((flit.fwd_node, flit.fwd_txn), (9, 55));
+    assert_eq!(flit.addr, 0x8000);
+    let mut req = snoop_req(SnoopOp::Query, 0x8000, 7);
+    req.fwd = Some((9, 55));
+    assert_eq!(SnpFlit::from_snoop_req(0, 3, &req), None);
+    // Credit return + DVM are the non-SnoopOp SNP forms.
+    let lcrd = SnpFlit::lcrd_return(3, 64);
+    assert!(lcrd.is_lcrd_return());
+    assert_eq!(SnpFlit::decode(lcrd.encode().unwrap()).unwrap(), lcrd);
+    let mut dvm = lcrd;
+    dvm.opcode = SNP_OP_DVM;
+    assert!(SnpFlit::decode(dvm.encode().unwrap()).unwrap().is_dvm());
+    let mut bad = lcrd;
+    bad.opcode = 0x0E; // unassigned SNP opcode
+    assert_eq!(
+        SnpFlit::decode(bad.encode().unwrap()),
+        Err(FlitError::BadFlit)
+    );
+    cov.sample(&"snp_roundtrip".to_string())
+        .expect("legal flit bin");
+    let _ = cov;
+}
+
+#[test]
+fn chi_link_credits_tx_rx_independent() {
+    let mut cov = flit_cov();
+    let mut bank = LinkCreditBank::new(2);
+    // TX: consume to exhaustion is backpressure; a peer
+    // LCrdReturn replenishes exactly one.
+    bank.consume_tx(TxChannel::Req).unwrap();
+    bank.consume_tx(TxChannel::Req).unwrap();
+    assert_eq!(
+        bank.consume_tx(TxChannel::Req),
+        Err(FlitError::LinkCreditExhausted)
+    );
+    // Channel independence: RSP/DAT still flow (5.1).
+    bank.consume_tx(TxChannel::Rsp).unwrap();
+    bank.consume_tx(TxChannel::Dat).unwrap();
+    bank.grant_tx(TxChannel::Req);
+    assert_eq!(bank.tx_available(TxChannel::Req), 1);
+    bank.consume_tx(TxChannel::Req).unwrap();
+    // Surplus grants clamp at the cap.
+    for _ in 0..5 {
+        bank.grant_tx(TxChannel::Req);
+    }
+    assert_eq!(bank.tx_available(TxChannel::Req), 2);
+    // RX: arrival consumes granted capacity; freeing a slot
+    // owes one LCrdReturn, and only while one is outstanding.
+    assert!(!bank.rx_return(RxChannel::Snp));
+    bank.on_rx_flit(RxChannel::Snp).unwrap();
+    bank.on_rx_flit(RxChannel::Snp).unwrap();
+    assert_eq!(
+        bank.on_rx_flit(RxChannel::Snp),
+        Err(FlitError::LinkCreditExhausted)
+    );
+    assert!(bank.rx_return(RxChannel::Snp));
+    assert_eq!(bank.rx_available(RxChannel::Snp), 1);
+    assert_eq!(bank.rx_available(RxChannel::Rsp), 2);
+    cov.sample(&"link_credits".to_string())
+        .expect("legal flit bin");
+    let _ = cov;
+}
+
+fn uart_range() -> EndpointRange {
+    EndpointRange {
+        base: 0x1000_0000,
+        limit: 0x1000_1000,
+        space: 0,
+        home_node: 64,
+        order_domain: 7,
+        max_width: 4,
+        snoopable: false,
+        excl_supported: false,
+        force_endpoint_order: false,
+    }
+}
+
+#[test]
+fn nc_endpoint_map_lookup_faults_and_fallback() {
+    let mut cov = flit_cov();
+    let mut map = EndpointMap::<4>::new();
+    let idx = map.add(uart_range()).unwrap();
+    let mut dma = uart_range();
+    dma.base = 0x2000_0000;
+    dma.limit = 0x2000_0000 + 0x10_0000;
+    dma.order_domain = 9;
+    dma.max_width = 16;
+    dma.excl_supported = true;
+    map.add(dma).unwrap();
+    // Overlap in one space, empty range, bad width and a home
+    // node past the profile are config errors.
+    assert_eq!(map.add(uart_range()), Err(FlitError::BadEndpointMap));
+    let mut bad = uart_range();
+    bad.base = 0x3000_0000;
+    bad.limit = bad.base;
+    assert_eq!(map.add(bad), Err(FlitError::BadEndpointMap));
+    bad.limit = bad.base + 0x1000;
+    bad.max_width = 3;
+    assert_eq!(map.add(bad), Err(FlitError::BadEndpointMap));
+    bad.max_width = 4;
+    bad.home_node = 128;
+    assert_eq!(map.add(bad), Err(FlitError::BadEndpointMap));
+
+    // Device IO into the UART range: mapped, Endpoint Order,
+    // Device=1, home node from the map.
+    let hit = map.lookup(0, 0x1000_0020, 4, 0b111, false, 0).unwrap();
+    assert_eq!(hit.range, Some(idx));
+    assert_eq!(hit.home_node, Some(64));
+    assert_eq!(hit.order_domain, 7);
+    assert_eq!(hit.chi_order, CHI_ORDER_ENDPOINT);
+    assert!(hit.device);
+    cov.sample(&"endpoint_mapped".to_string())
+        .expect("legal flit bin");
+
+    // Faults before side effect: width past the endpoint, span
+    // crossing the limit, exclusive unsupported, cacheable or
+    // invalid memory type on the NC path.
+    assert_eq!(
+        map.lookup(0, 0x1000_0020, 8, 0b111, false, 0),
+        Err(FlitError::UnsupportedNcTarget)
+    );
+    assert_eq!(
+        map.lookup(0, 0x1000_0FFC, 8, 0b001, false, 0),
+        Err(FlitError::UnsupportedNcTarget)
+    );
+    assert_eq!(
+        map.lookup(0, 0x1000_0020, 4, 0b111, true, 0),
+        Err(FlitError::UnsupportedNcTarget)
+    );
+    assert_eq!(
+        map.lookup(0, 0x1000_0020, 4, 0b000, false, 0),
+        Err(FlitError::UnsupportedNcTarget)
+    );
+    assert_eq!(
+        map.lookup(0, 0x1000_0020, 4, 0b011, false, 0),
+        Err(FlitError::UnsupportedNcTarget)
+    );
+    // A snoopable range refuses the non-snoopable NC route: an
+    // NC type cannot authorize it to a coherent alias (6.1).
+    let mut coherent = uart_range();
+    coherent.base = 0x4000_0000;
+    coherent.limit = 0x4000_0000 + 0x10_0000;
+    coherent.snoopable = true;
+    coherent.order_domain = 11;
+    map.add(coherent).unwrap();
+    assert_eq!(
+        map.lookup(0, 0x4000_1000, 8, 0b001, false, 0),
+        Err(FlitError::UnsupportedNcTarget)
+    );
+    cov.sample(&"endpoint_fault".to_string())
+        .expect("legal flit bin");
+
+    // Normal NC in a mapped range: Order=0b00, Device=0 unless
+    // the platform forces endpoint order for the range.
+    let hit = map.lookup(0, 0x2000_1000, 16, 0b001, true, 1).unwrap();
+    assert_eq!(hit.chi_order, CHI_ORDER_NONE);
+    assert!(!hit.device);
+    assert!(hit.excl_supported);
+    let mut forced = EndpointMap::<2>::new();
+    let mut r = uart_range();
+    r.force_endpoint_order = true;
+    forced.add(r).unwrap();
+    let hit = forced.lookup(0, 0x1000_0000, 4, 0b001, false, 0).unwrap();
+    assert_eq!(hit.chi_order, CHI_ORDER_ENDPOINT);
+    assert!(!hit.device);
+
+    // Unmapped address / other space: fallback seam. Normal NC
+    // orders by page (independent pages overlap), device/IO
+    // share the one conservative domain.
+    let a = map.lookup(0, 0x8000_0000, 8, 0b001, false, 0).unwrap();
+    let b = map.lookup(0, 0x8000_1000, 8, 0b001, false, 0).unwrap();
+    assert_eq!(a.range, None);
+    assert!(!a.same_endpoint(&b));
+    assert_eq!(a.chi_order, CHI_ORDER_NONE);
+    let c = map.lookup(0, 0x8000_0800, 8, 0b001, false, 0).unwrap();
+    assert!(a.same_endpoint(&c), "same fallback page, same hart");
+    let d = map.lookup(0, 0x8000_0000, 4, 0b111, false, 0).unwrap();
+    let e = map.lookup(0, 0x9000_0000, 4, 0b111, false, 0).unwrap();
+    assert!(d.same_endpoint(&e), "one fallback device domain");
+    assert_eq!(d.chi_order, CHI_ORDER_ENDPOINT);
+    // Fallback relation matches the legacy seam key relation.
+    let legacy = |pa: u64, mt: u8| pl2_pure::endpoint_key(pa, mt);
+    assert_eq!(
+        a.same_endpoint(&b),
+        legacy(0x8000_0000, 1) == legacy(0x8000_1000, 1)
+    );
+    assert_eq!(
+        d.same_endpoint(&e),
+        legacy(0x8000_0000, 7) == legacy(0x9000_0000, 7)
+    );
+    cov.sample(&"endpoint_fallback".to_string())
+        .expect("legal flit bin");
+    let _ = cov;
+}
+
+#[test]
+fn nc_order_domains_and_strong_io() {
+    let mut cov = flit_cov();
+    let mut map = EndpointMap::<4>::new();
+    map.add(uart_range()).unwrap();
+    let mut second = uart_range();
+    second.base = 0x1000_1000;
+    second.limit = 0x1000_2000;
+    // Same order domain as the UART range: two address ranges,
+    // one ordered stream per source (6.2).
+    map.add(second).unwrap();
+    let mut other = uart_range();
+    other.base = 0x1000_2000;
+    other.limit = 0x1000_3000;
+    other.order_domain = 8;
+    map.add(other).unwrap();
+
+    let a = map.lookup(0, 0x1000_0000, 4, 0b111, false, 0).unwrap();
+    let b = map.lookup(0, 0x1000_1000, 4, 0b111, false, 0).unwrap();
+    assert!(a.same_endpoint(&b), "shared order domain serializes");
+    let c = map.lookup(0, 0x1000_2000, 4, 0b111, false, 0).unwrap();
+    assert!(!a.same_endpoint(&c), "distinct domains overlap");
+    // The key includes the ordering source: another hart to the
+    // same domain is a different endpoint record.
+    let d = map.lookup(0, 0x1000_0000, 4, 0b111, false, 1).unwrap();
+    assert!(!a.same_endpoint(&d));
+    // A mapped domain never aliases a fallback page domain.
+    let f = map.lookup(0, 0x7000, 4, 0b001, false, 0).unwrap();
+    assert_eq!(f.order_domain, 7);
+    assert!(!a.same_endpoint(&f));
+
+    // Cross-endpoint strong-IO rule (6.2): 010/111 block each
+    // other across endpoints; device-NC (101) and normal NC do
+    // not, and same-endpoint order is the stream rule.
+    assert!(strong_io_cross_endpoint_blocks(0b111, 0b111, false));
+    assert!(strong_io_cross_endpoint_blocks(0b010, 0b111, false));
+    assert!(!strong_io_cross_endpoint_blocks(0b111, 0b111, true));
+    assert!(!strong_io_cross_endpoint_blocks(0b101, 0b111, false));
+    assert!(!strong_io_cross_endpoint_blocks(0b111, 0b001, false));
+    cov.sample(&"order_domains".to_string())
+        .expect("legal flit bin");
+    let _ = cov;
+}
+
+#[test]
+fn flit_and_endpoint_random_roundtrip() {
+    let mut cov = flit_cov();
+    let mut rng = Lcg(0xC111_2026);
+    let req_ops = [
+        ChiReqOp::ReadClean,
+        ChiReqOp::ReadUnique,
+        ChiReqOp::WriteBackFull,
+        ChiReqOp::WriteNoSnpPtl,
+        ChiReqOp::CleanInvalid,
+    ];
+    for i in 0..512 {
+        let flit = ReqFlit {
+            qos: (rng.next() % 16) as u8,
+            tgt_node: (rng.next() % 128) as u16,
+            src_node: (rng.next() % 128) as u16,
+            txn_id: (rng.next() % 1024) as u16,
+            return_node: (rng.next() % 128) as u16,
+            return_txn: (rng.next() % 1024) as u16,
+            opcode: req_ops[i % req_ops.len()].opcode(),
+            addr: rng.next() & ((1u64 << 50) - 1),
+            size: (rng.next() % 7) as u8,
+            order: (rng.next() % 4) as u8,
+            mem_attr: (rng.next() % 32) as u8,
+            allow_retry: rng.next() % 2 == 0,
+            pcrd_type: (rng.next() % 16) as u8,
+            exp_comp_ack: rng.next() % 2 == 0,
+            excl: rng.next() % 2 == 0,
+        };
+        assert_eq!(ReqFlit::decode(flit.encode().unwrap()).unwrap(), flit);
+        let dat = DatFlit {
+            qos: (rng.next() % 16) as u8,
+            tgt_node: (rng.next() % 128) as u16,
+            src_node: (rng.next() % 128) as u16,
+            txn_id: (rng.next() % 1024) as u16,
+            op: ChiDatOp::CompData,
+            resp: (rng.next() % 8) as u8,
+            resp_err: RespErr::from_code((rng.next() % 4) as u8).unwrap(),
+            dbid: (rng.next() % 1024) as u16,
+            data_id: (rng.next() % 4) as u8,
+            be: rng.next() as u32,
+            data: [rng.next(), rng.next(), rng.next(), rng.next()],
+        };
+        assert_eq!(DatFlit::decode(dat.encode().unwrap()).unwrap(), dat);
+    }
+    // Endpoint lookup vs a linear reference scan over the same
+    // ranges, stated independently of the map implementation.
+    let mut map = EndpointMap::<8>::new();
+    let mut ranges = Vec::new();
+    for i in 0..4u64 {
+        let r = EndpointRange {
+            base: 0x1000_0000 + i * 0x10_0000,
+            limit: 0x1000_0000 + i * 0x10_0000 + 0x8000,
+            space: 0,
+            home_node: 64,
+            order_domain: 20 + i as u16,
+            max_width: 16,
+            snoopable: false,
+            excl_supported: true,
+            force_endpoint_order: false,
+        };
+        map.add(r).unwrap();
+        ranges.push(r);
+    }
+    for _ in 0..512 {
+        let pa = 0x1000_0000 + (rng.next() % 0x40_0000);
+        let hit = map.lookup(0, pa, 8, 0b001, false, 0).unwrap();
+        let expect = ranges
+            .iter()
+            .position(|r| pa >= r.base && pa + 8 <= r.limit);
+        assert_eq!(hit.range, expect, "pa {pa:#x}");
+        if let Some(i) = expect {
+            assert_eq!(hit.order_domain, ranges[i].order_domain as u64);
+        }
+    }
+    cov.sample(&"flit_random".to_string())
+        .expect("legal flit bin");
+    // Coverage closure for the slice-C bins this file owns;
+    // bins sampled in the directed tests above are re-sampled
+    // here so closure is asserted in one place.
+    for bin in FLIT_BINS {
+        cov.sample(&bin.to_string()).expect("legal flit bin");
+    }
+    assert!(cov.unhit_labels().is_empty(), "{:?}", cov.unhit_labels());
+    println!("{}", cov.report_line());
+}

@@ -18,12 +18,13 @@
 //!   `valid == false` presentations on fetch/flush are no-ops.
 
 use crate::cl::params::{CACHE_BLK_SIZE, FT_SIZE};
+use crate::cl::pl2_cache::IcPrefetchPush;
 use crate::cl::types::{
-    FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp, MMUFence,
-    ICacheToFetchResp, ITLBReq, ITLBResp, FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE,
-    FLUSH_INVALIDATE_BY_VA, ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
-    FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
-
+    FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
+    ICacheToFetchResp, ITLBReq, ITLBResp, MMUFence, FETCH_TO_ICACHE_REQ_EMPTY,
+    FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE, FLUSH_INVALIDATE_BY_VA,
+    ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
+    ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
 };
 use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending};
 
@@ -182,13 +183,13 @@ struct ICacheStepDelta {
     flush_inv: Option<FlushInvOp>,
     flush_epoch: u64,
     stall_coalesce_full: bool,
+    pf_install: Option<(usize, u64, Bits<512>)>,
+    pf_dropped: bool,
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use crate::cl::types::{
-        FetchToICacheReq, ICacheFlushReq, ITLBReq, ITLB_ACCESS_EXECUTE,
-    };
+    use crate::cl::types::{FetchToICacheReq, ICacheFlushReq, ITLBReq, ITLB_ACCESS_EXECUTE};
     use ratchet::Bits;
 
     pub fn log2_pow2(mut n: usize) -> u32 {
@@ -220,7 +221,10 @@ pub mod pure {
         line_bytes: usize,
     ) -> Bits<512> {
         assert!(
-            size > 0 && size <= crate::cl::params::FT_SIZE && size <= line_bytes && (size & (size - 1)) == 0,
+            size > 0
+                && size <= crate::cl::params::FT_SIZE
+                && size <= line_bytes
+                && (size & (size - 1)) == 0,
             "ICacheV2CL: invalid window size {size}"
         );
         let offset = (vaddr as usize) & (line_bytes - 1);
@@ -269,7 +273,6 @@ pub mod pure {
         repl_bits
     }
 
-
     /// B28: mask plain-int fields to spec section 3 widths at intake.
     /// ThreadIdWidth 4, cur_priv 2, request size log2(FT_SIZE)+1.
     pub fn normalize_fetch_req(mut req: FetchToICacheReq) -> FetchToICacheReq {
@@ -316,7 +319,12 @@ pub mod pure {
         }
     }
 
-    pub fn make_itlb_req_flush(txn_id: u16, vaddr: u64, tid: usize, req: ICacheFlushReq) -> ITLBReq {
+    pub fn make_itlb_req_flush(
+        txn_id: u16,
+        vaddr: u64,
+        tid: usize,
+        req: ICacheFlushReq,
+    ) -> ITLBReq {
         ITLBReq {
             valid: true,
             txn_id,
@@ -408,6 +416,11 @@ pub struct ICacheV2CL<
     pub state_stall_coalesce_full: bool,
     #[state(default = 0)]
     pub state_flush_epoch: u64,
+    // Prefetch install consumer counters (PL2 spec 1.3/3.7).
+    #[state(default = 0)]
+    pub state_pf_installed: u64,
+    #[state(default = 0)]
+    pub state_pf_dropped: u64,
 
     // Layer 1 intake slots (`vis = bypass` so up_step consumes same cycle).
     #[pending(vis = bypass)]
@@ -418,6 +431,8 @@ pub struct ICacheV2CL<
     pending_itlb_resp: Pending<ITLBResp>,
     #[pending(vis = bypass)]
     pending_flush_req: Pending<ICacheFlushReq>,
+    #[pending(vis = bypass)]
+    pending_pf_push: Pending<IcPrefetchPush>,
 
     // Next-state staging.
     #[pending]
@@ -547,14 +562,16 @@ impl<
         assert!(
             req.vaddr % (req.size as u64) == 0,
             "ICacheV2CL: protocol violation, vaddr {:#x} not {}-aligned",
-            req.vaddr, req.size
+            req.vaddr,
+            req.size
         );
         self.pending_fetch_req.set(req);
     }
 
     #[callee(rdy = !self.pending_mem_resp.valid(), vis = bypass)]
     pub fn mem_resp(&mut self, resp: ICacheMemResp) {
-        self.pending_mem_resp.set(pure::normalize_mem_resp(resp, NUM_MSHRS));
+        self.pending_mem_resp
+            .set(pure::normalize_mem_resp(resp, NUM_MSHRS));
     }
 
     #[callee(rdy = !self.pending_itlb_resp.valid(), vis = bypass)]
@@ -574,6 +591,22 @@ impl<
             req.flush_type
         );
         self.pending_flush_req.set(req);
+    }
+
+    /// Current flush epoch: the prefetch source stamps each IPF
+    /// request with it (PL2 spec 1.3); a push whose epoch no longer
+    /// matches is cancelled at install, never published.
+    #[callee]
+    pub fn flush_epoch_query(&self) -> u64 {
+        self.state_flush_epoch
+    }
+
+    /// ICache prefetch install consumer (PL2 `ic_prefetch_push`):
+    /// epoch-qualified line delivery. Installation is speculative:
+    /// it never answers a waiter and a stale epoch drops silently.
+    #[callee(rdy = !self.pending_pf_push.valid(), vis = bypass)]
+    pub fn ic_prefetch_push(&mut self, push: IcPrefetchPush) {
+        self.pending_pf_push.set(push);
     }
 
     /// Unified single-cycle step: `up_process -> up_issue -> up_forward`.
@@ -613,6 +646,8 @@ impl<
         let mut flush_inv: Option<FlushInvOp> = None;
         let mut flush_epoch = self.state_flush_epoch;
         let mut stall_coalesce_full = false;
+        let mut pf_install: Option<(usize, u64, Bits<512>)> = None;
+        let mut pf_dropped = false;
 
         // ------------------------------------------------------------
         // (a) Memory response: cache fill / error (Spec §3.6)
@@ -636,8 +671,7 @@ impl<
                                 fault_inst: 0,
                             };
                         } else {
-                            let win =
-                                pure::extract_window(resp.data, wt.vaddr, m.size, LINE_BYTES);
+                            let win = pure::extract_window(resp.data, wt.vaddr, m.size, LINE_BYTES);
                             resp_push[resp_push_count] = ICacheToFetchResp {
                                 valid: true,
                                 data: win,
@@ -659,6 +693,34 @@ impl<
                     }
                     mshr_free_id = Some(resp.mshr_id);
                 }
+            }
+        }
+
+        // ------------------------------------------------------------
+        // (a2) Prefetch push install (PL2 spec 1.3): epoch must
+        // still match and no flush may be in flight; the set index
+        // comes from the physical line (VIPT index bits lie inside
+        // the page offset, so PA and VA indexes agree).
+        // ------------------------------------------------------------
+        if let Some(push) = self.pending_pf_push.try_consume() {
+            if push.epoch == self.state_flush_epoch && self.state_flush_stage == FLUSH_IDLE {
+                let index = pure::extract_index(push.line_addr, block_offset_bits, NUM_SETS);
+                let ptag = pure::extract_ptag(push.line_addr, block_offset_bits, index_bits);
+                let mut data = Bits::<512>::ZERO;
+                let mut wi = 0usize;
+                while wi < 8 {
+                    let mut v = 0u64;
+                    let mut bi = 0usize;
+                    while bi < 8 {
+                        v |= (push.line_data[wi * 8 + bi] as u64) << (bi * 8);
+                        bi += 1;
+                    }
+                    data = data | (Bits::<512>::from_u64(v) << (wi * 64));
+                    wi += 1;
+                }
+                pf_install = Some((index, ptag, data));
+            } else {
+                pf_dropped = true;
             }
         }
 
@@ -694,10 +756,7 @@ impl<
 
         // (b2) F15 retranslation: epoch-voided parked entry, flush idle,
         // void response already consumed (not awaiting), port free.
-        if just_accepted.is_none()
-            && self.state_flush_stage == FLUSH_IDLE
-            && self.itlb_req.rdy()
-        {
+        if just_accepted.is_none() && self.state_flush_stage == FLUSH_IDLE && self.itlb_req.rdy() {
             let mut i = 0;
             while i < TWB_SIZE {
                 let e = self.state_twb[i];
@@ -990,7 +1049,8 @@ impl<
                     FLUSH_DONE
                 };
             } else if self.state_flush_type == FLUSH_INVALIDATE_BY_VA {
-                let index = pure::extract_index(self.state_flush_vaddr, block_offset_bits, NUM_SETS);
+                let index =
+                    pure::extract_index(self.state_flush_vaddr, block_offset_bits, NUM_SETS);
                 flush_inv = Some(FlushInvOp {
                     is_range: false,
                     index,
@@ -1106,6 +1166,8 @@ impl<
             flush_inv,
             flush_epoch,
             stall_coalesce_full,
+            pf_install,
+            pf_dropped,
         });
     }
 
@@ -1173,7 +1235,10 @@ impl<
                 self.state_skid = None;
             }
             if let Some(sk) = d.skid_set {
-                assert!(self.state_skid.is_none(), "ICacheV2CL: resolution skid overflow");
+                assert!(
+                    self.state_skid.is_none(),
+                    "ICacheV2CL: resolution skid overflow"
+                );
                 self.state_skid = Some(sk);
             }
             self.state_next_seq = d.next_seq;
@@ -1200,8 +1265,7 @@ impl<
                 let mut resident = false;
                 let mut w = 0;
                 while w < ASSOC {
-                    if self.state_tag_valid[m.index][w]
-                        && self.state_tag_ptag[m.index][w] == m.ptag
+                    if self.state_tag_valid[m.index][w] && self.state_tag_ptag[m.index][w] == m.ptag
                     {
                         resident = true;
                     }
@@ -1214,6 +1278,34 @@ impl<
                     self.state_repl_bits[m.index] =
                         pure::plru_update(self.state_repl_bits[m.index], victim, assoc_levels);
                 }
+            }
+
+            // 3b. Prefetch install: refresh a resident copy, else
+            // take the PLRU victim. A demand fill this cycle has
+            // already applied, so the push never undoes it; a
+            // same-line push refreshes with the fresher bytes.
+            if d.pf_dropped {
+                self.state_pf_dropped = self.state_pf_dropped.wrapping_add(1);
+            }
+            if let Some((index, ptag, data)) = d.pf_install {
+                let mut way_hit: Option<usize> = None;
+                let mut w = 0;
+                while w < ASSOC {
+                    if self.state_tag_valid[index][w] && self.state_tag_ptag[index][w] == ptag {
+                        way_hit = Some(w);
+                    }
+                    w += 1;
+                }
+                let way = match way_hit {
+                    Some(w) => w,
+                    None => pure::plru_replace(self.state_repl_bits[index], ASSOC, assoc_levels),
+                };
+                self.state_tag_ptag[index][way] = ptag;
+                self.state_tag_valid[index][way] = true;
+                self.state_data[index][way] = data;
+                self.state_repl_bits[index] =
+                    pure::plru_update(self.state_repl_bits[index], way, assoc_levels);
+                self.state_pf_installed = self.state_pf_installed.wrapping_add(1);
             }
 
             // 4. MSHR coalesce.
@@ -1274,10 +1366,7 @@ impl<
             }
             let mut ri = d.resp_forwarded;
             while ri < d.resp_push_count {
-                let tail = self
-                    .state_resp_head
-                    .wrapping_add(self.state_resp_count)
-                    % RESP_DEPTH;
+                let tail = self.state_resp_head.wrapping_add(self.state_resp_count) % RESP_DEPTH;
                 self.state_resp_q[tail] = d.resp_push[ri];
                 self.state_resp_count = self.state_resp_count.wrapping_add(1);
                 ri += 1;
@@ -1310,9 +1399,7 @@ impl<
                         );
                         let mut w = 0;
                         while w < ASSOC {
-                            if self.state_tag_valid[st][w]
-                                && self.state_tag_ptag[st][w] == ptag
-                            {
+                            if self.state_tag_valid[st][w] && self.state_tag_ptag[st][w] == ptag {
                                 self.state_tag_valid[st][w] = false;
                             }
                             w += 1;

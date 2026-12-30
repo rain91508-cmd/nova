@@ -226,6 +226,16 @@ pub enum ChiError {
     DvmIncomplete,
     UnknownDvm,
     IllegalTransition,
+    CasQueueFull,
+    UnknownCas,
+    CasNotHead,
+    CasNotExcluded,
+    CasSnoopLive,
+    CasNoUnique,
+    /// Snoop deferred: a PTE CAS holds the short local exclusion
+    /// for this key (3.6 atomic point). Retry after the atomic
+    /// step; no snoop slot or release event was consumed.
+    CasExcluded,
 }
 
 // ---------------------------------------------------------------- line key
@@ -1283,6 +1293,14 @@ struct SnoopSlot {
     ack_i: bool,
     ack_d: bool,
     event_acked: bool,
+    /// Order sequence at acceptance; a CAS completion with a
+    /// smaller sequence precedes this snoop (3.6).
+    begin_seq: u64,
+    /// Snapshot of the latest completed PTE CAS write for this
+    /// key at acceptance: (byte offset, new PTE). Data selection
+    /// patches a stale supplied word with it, so a completed
+    /// write precedes later snoop data (3.6).
+    cas_patch: Option<(u64, u64)>,
 }
 
 const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
@@ -1318,6 +1336,8 @@ const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
     ack_i: false,
     ack_d: false,
     event_acked: false,
+    begin_seq: 0,
+    cas_patch: None,
 };
 
 /// Pure snoop decision (5.3 table) given resident state and
@@ -1441,6 +1461,109 @@ pub fn snoop_race_action(live: LiveOp) -> RaceAction {
         LiveOp::PteUpdate => RaceAction::AtomicPointRule,
     }
 }
+
+// ------------------------------------------------- PTE A/D CAS (3.6, 5.4)
+//
+// One shared engine, queue depth 2 (PL2 spec 3.6; the datapath
+// compare/write lives in PL2CacheCL, this is the coherence seam
+// that orders it against snoops). Atomicity contract:
+// - While the engine waits for Unique permission (external wait)
+//   it holds NO local exclusion: a snoop for the key proceeds and
+//   forces a restart (permission re-acquire + fresh compare).
+// - Grant takes the short local exclusion. A snoop for the key
+//   during exclusion is deferred (CasExcluded, nothing consumed)
+//   until the single atomic compare/write step completes; the
+//   exclusion is bounded by that one step, so snoop progress
+//   cannot deadlock behind an external wait.
+// - A completed write precedes any later snoop data selection:
+//   begin_snoop snapshots the latest completed CAS word for the
+//   key and snoop_pte_word patches a stale supplied word.
+// - No CAS completes while a snoop for its key is live: grant is
+//   refused under a live snoop, and a snoop that removes Unique
+//   permission restart-marks an acquiring CAS.
+
+/// PTE A/D CAS request (3.6). Only A/D bits (0xC0) may change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PteCasReq {
+    pub id: usize,
+    pub paddr: u64,
+    pub expected_pte: u64,
+    pub new_pte: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PteCasState {
+    /// Waiting for Unique permission; no exclusion held.
+    Acquiring,
+    /// Unique granted, short local exclusion held; the next
+    /// atomic step is the atomic point.
+    Excluded,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PteCasOutcome {
+    Success {
+        new_pte: u64,
+    },
+    /// success=0, fault=0: walker re-reads the PTE (3.6).
+    Mismatch,
+    Fault,
+    /// A snoop ordered before the atomic point revoked the
+    /// permission; re-acquire and compare fresh data.
+    Restart,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CasSlot {
+    valid: bool,
+    req: PteCasReq,
+    key: LineKey,
+    state: PteCasState,
+    restart_pending: bool,
+    restarts: u64,
+    outcome: Option<PteCasOutcome>,
+    accept_seq: u64,
+}
+
+const CAS_SLOT_EMPTY: CasSlot = CasSlot {
+    valid: false,
+    req: PteCasReq {
+        id: 0,
+        paddr: 0,
+        expected_pte: 0,
+        new_pte: 0,
+    },
+    key: LineKey {
+        space: 0,
+        line_addr: 0,
+    },
+    state: PteCasState::Acquiring,
+    restart_pending: false,
+    restarts: 0,
+    outcome: None,
+    accept_seq: 0,
+};
+
+#[derive(Clone, Copy, Debug)]
+struct CasCompleted {
+    valid: bool,
+    key: LineKey,
+    offset: u64,
+    new_pte: u64,
+    seq: u64,
+}
+
+const CAS_COMPLETED_EMPTY: CasCompleted = CasCompleted {
+    valid: false,
+    key: LineKey {
+        space: 0,
+        line_addr: 0,
+    },
+    offset: 0,
+    new_pte: 0,
+    seq: 0,
+};
 
 // ------------------------------------------------------------------- DVM
 
@@ -1922,6 +2045,12 @@ pub struct Pl2Chi<
     pub link: LinkCredits,
     snoops: [SnoopSlot; SNOOPS],
     dvms: [DvmSlot; 4],
+    cas: [CasSlot; 2],
+    cas_completed: [CasCompleted; 8],
+    cas_completed_next: usize,
+    seq: u64,
+    pub cas_restarts: u64,
+    pub cas_snoops_deferred: u64,
     /// Exactly-once counters for scoreboard/ADR evidence.
     pub release_events_issued: u64,
     pub snoops_completed: u64,
@@ -1960,6 +2089,12 @@ impl<
             link: LinkCredits::new(8),
             snoops: [SNOOP_SLOT_EMPTY; SNOOPS],
             dvms: [DVM_SLOT_EMPTY; 4],
+            cas: [CAS_SLOT_EMPTY; 2],
+            cas_completed: [CAS_COMPLETED_EMPTY; 8],
+            cas_completed_next: 0,
+            seq: 0,
+            cas_restarts: 0,
+            cas_snoops_deferred: 0,
             release_events_issued: 0,
             snoops_completed: 0,
             dvms_completed: 0,
@@ -1975,6 +2110,9 @@ impl<
         self.txns.reset();
         self.snoops = [SNOOP_SLOT_EMPTY; SNOOPS];
         self.dvms = [DVM_SLOT_EMPTY; 4];
+        self.cas = [CAS_SLOT_EMPTY; 2];
+        self.cas_completed = [CAS_COMPLETED_EMPTY; 8];
+        self.cas_completed_next = 0;
     }
 
     /// RXSNP intake grants link capacity only for available
@@ -1992,6 +2130,18 @@ impl<
     pub fn begin_snoop(&mut self, req: SnoopReq) -> Result<SnoopPlan, ChiError> {
         if req.prerequisite_drain_pending {
             return Err(ChiError::DrainPrecedence);
+        }
+        // 3.6: the CAS atomic point is inside the short local
+        // exclusion. Defer the snoop (consume nothing) until the
+        // one atomic step completes; it then orders after the
+        // write and its data selection sees the new PTE.
+        if self
+            .cas
+            .iter()
+            .any(|c| c.valid && c.key == req.key && c.state == PteCasState::Excluded)
+        {
+            self.cas_snoops_deferred += 1;
+            return Err(ChiError::CasExcluded);
         }
         let slot = self
             .snoops
@@ -2030,6 +2180,31 @@ impl<
             }
         }
         self.lookup.revoke_key(req.key);
+        // 3.6: a snoop ordered before the atomic point that
+        // removes Unique permission (or discards/transfers the
+        // line) forces an acquiring CAS to restart. The engine
+        // holds no exclusion during its external wait, so this
+        // snoop is never blocked by the CAS. Query/stash-decline
+        // and SnpOnce retaining Unique do not restart it.
+        let loses_unique = entry.is_some()
+            && !matches!(final_state, CohState::UniqueClean | CohState::UniqueDirty);
+        if loses_unique {
+            for c in self.cas.iter_mut() {
+                if c.valid && c.key == req.key && c.state == PteCasState::Acquiring {
+                    c.restart_pending = true;
+                    c.restarts += 1;
+                    self.cas_restarts += 1;
+                }
+            }
+        }
+        self.seq += 1;
+        let begin_seq = self.seq;
+        let cas_patch = self
+            .cas_completed
+            .iter()
+            .filter(|c| c.valid && c.key == req.key && c.seq < begin_seq)
+            .max_by_key(|c| c.seq)
+            .map(|c| (c.offset, c.new_pte));
         let plan = SnoopPlan {
             slot,
             op: req.op,
@@ -2049,6 +2224,8 @@ impl<
             ack_i: !bi,
             ack_d: !bd,
             event_acked: !event,
+            begin_seq,
+            cas_patch,
         };
         if event {
             self.release_events_issued += 1;
@@ -2149,6 +2326,184 @@ impl<
         self.snoops[slot] = SNOOP_SLOT_EMPTY;
         self.snoops_completed += 1;
         Ok(s.plan)
+    }
+
+    // ------------------------------------------------ PTE A/D CAS (3.6)
+
+    /// Accept a CAS into the depth-2 queue. Unaligned or
+    /// non-A/D-changing requests complete immediately as Fault
+    /// (no write), matching the PL2CacheCL engine. Acceptance
+    /// is the only entry; the walker waits only after it (3.6).
+    pub fn cas_submit(&mut self, space: u8, req: PteCasReq) -> Result<usize, ChiError> {
+        let slot = self
+            .cas
+            .iter()
+            .position(|c| !c.valid)
+            .ok_or(ChiError::CasQueueFull)?;
+        self.seq += 1;
+        let bad = (req.paddr & 7) != 0 || ((req.new_pte ^ req.expected_pte) & !0xC0u64) != 0;
+        self.cas[slot] = CasSlot {
+            valid: true,
+            req,
+            key: LineKey::from_pa(space, req.paddr),
+            state: if bad {
+                PteCasState::Done
+            } else {
+                PteCasState::Acquiring
+            },
+            restart_pending: false,
+            restarts: 0,
+            outcome: if bad {
+                Some(PteCasOutcome::Fault)
+            } else {
+                None
+            },
+            accept_seq: self.seq,
+        };
+        Ok(slot)
+    }
+
+    fn cas_head(&self) -> Option<usize> {
+        self.cas
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.valid && c.state != PteCasState::Done)
+            .min_by_key(|(_, c)| c.accept_seq)
+            .map(|(i, _)| i)
+    }
+
+    pub fn cas_state(&self, slot: usize) -> Result<PteCasState, ChiError> {
+        self.cas
+            .get(slot)
+            .filter(|c| c.valid)
+            .map(|c| c.state)
+            .ok_or(ChiError::UnknownCas)
+    }
+
+    pub fn cas_restart_pending(&self, slot: usize) -> Result<bool, ChiError> {
+        self.cas
+            .get(slot)
+            .filter(|c| c.valid)
+            .map(|c| c.restart_pending)
+            .ok_or(ChiError::UnknownCas)
+    }
+
+    /// Grant Unique permission and take the short local
+    /// exclusion. Refused while a snoop for the key is live
+    /// (the snoop orders first) or the directory does not hold
+    /// the line Unique and unblocked. Only the queue head (one
+    /// shared engine) may be granted. A restart-pending CAS is
+    /// re-granted only through here, after the snoop finalized.
+    pub fn cas_grant_unique(&mut self, slot: usize) -> Result<(), ChiError> {
+        let c = *self
+            .cas
+            .get(slot)
+            .filter(|c| c.valid)
+            .ok_or(ChiError::UnknownCas)?;
+        if c.state != PteCasState::Acquiring {
+            return Err(ChiError::IllegalTransition);
+        }
+        if self.cas_head() != Some(slot) {
+            return Err(ChiError::CasNotHead);
+        }
+        if self.snoops.iter().any(|s| s.valid && s.req.key == c.key) {
+            return Err(ChiError::CasSnoopLive);
+        }
+        let entry = self.dir.lookup(c.key).ok_or(ChiError::CasNoUnique)?;
+        if entry.blocked || !matches!(entry.state, CohState::UniqueClean | CohState::UniqueDirty) {
+            return Err(ChiError::CasNoUnique);
+        }
+        self.cas[slot].state = PteCasState::Excluded;
+        self.cas[slot].restart_pending = false;
+        Ok(())
+    }
+
+    /// The atomic point: compare the latest PTE and, on
+    /// equality, write new_pte and mark the line UniqueDirty,
+    /// as one step inside the exclusion (3.6). The caller merges
+    /// the returned word into every authoritative copy in the
+    /// same step (PL2CacheCL phase 2b does). Mismatch writes
+    /// nothing and returns success=0/fault=0 semantics.
+    pub fn cas_atomic_step(
+        &mut self,
+        slot: usize,
+        current_pte: u64,
+    ) -> Result<PteCasOutcome, ChiError> {
+        let c = *self
+            .cas
+            .get(slot)
+            .filter(|c| c.valid)
+            .ok_or(ChiError::UnknownCas)?;
+        if c.state != PteCasState::Excluded {
+            return Err(ChiError::CasNotExcluded);
+        }
+        if c.restart_pending {
+            // Defensive: grant clears this; never write under a
+            // revoked permission.
+            self.cas[slot].state = PteCasState::Acquiring;
+            return Ok(PteCasOutcome::Restart);
+        }
+        let outcome = if current_pte != c.req.expected_pte {
+            PteCasOutcome::Mismatch
+        } else {
+            PteCasOutcome::Success {
+                new_pte: c.req.new_pte,
+            }
+        };
+        if let PteCasOutcome::Success { new_pte } = outcome {
+            self.dir.set_state(c.key, CohState::UniqueDirty)?;
+            self.seq += 1;
+            let rec = CasCompleted {
+                valid: true,
+                key: c.key,
+                offset: c.req.paddr & 63,
+                new_pte,
+                seq: self.seq,
+            };
+            let idx = self.cas_completed_next;
+            self.cas_completed[idx] = rec;
+            self.cas_completed_next = (idx + 1) % self.cas_completed.len();
+        }
+        self.cas[slot].state = PteCasState::Done;
+        self.cas[slot].outcome = Some(outcome);
+        Ok(outcome)
+    }
+
+    /// Consume a Done outcome and free the queue slot. The
+    /// response is delivered exactly once.
+    pub fn cas_retire(&mut self, slot: usize) -> Result<PteCasOutcome, ChiError> {
+        let c = *self
+            .cas
+            .get(slot)
+            .filter(|c| c.valid)
+            .ok_or(ChiError::UnknownCas)?;
+        let outcome = c.outcome.ok_or(ChiError::IllegalTransition)?;
+        self.cas[slot] = CAS_SLOT_EMPTY;
+        Ok(outcome)
+    }
+
+    /// Snoop data selection for the PTE word (3.6): a CAS write
+    /// completed before this snoop was accepted precedes the
+    /// selection, so a stale supplied word is patched with the
+    /// completed new PTE at the same offset.
+    pub fn snoop_pte_word(
+        &self,
+        slot: usize,
+        pte_paddr: u64,
+        supplied_word: u64,
+    ) -> Result<u64, ChiError> {
+        let s = self
+            .snoops
+            .get(slot)
+            .filter(|s| s.valid)
+            .ok_or(ChiError::UnknownSnoop)?;
+        if LineKey::from_pa(s.req.key.space, pte_paddr) != s.req.key {
+            return Ok(supplied_word);
+        }
+        match s.cas_patch {
+            Some((offset, new_pte)) if offset == (pte_paddr & 63) => Ok(new_pte),
+            _ => Ok(supplied_word),
+        }
     }
 
     // ------------------------------------------------------------ DVM

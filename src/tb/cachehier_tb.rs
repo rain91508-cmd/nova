@@ -27,14 +27,15 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use crate::cl::bac_v2::BACV2;
-use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
+use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::o3_cpu::O3Cpu;
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT};
 use crate::cl::pl2_cache::PL2CacheCL;
 use crate::cl::types::{
     CacheCtrlCmd, CacheLineBytes, MMUADResp, MMUADWrite, PL2MemReq, PL2MemResp, StoreToDCacheReq,
-    CACHE_LINE_ZERO, PL2_MEM_REQ_EMPTY, REG_CLASS_INT,
+    CACHE_LINE_ZERO, MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER, PL2_MEM_REQ_EMPTY,
+    REG_CLASS_INT,
 };
 use crate::tb::bare_metal_tb::{parse_elf64, DEFAULT_EXIT_ADDR};
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, TapReceiver};
@@ -95,6 +96,10 @@ pub struct CacheHierConfig {
     pub trap_latency: usize,
     pub ipred_enabled: bool,
     pub pma_check: bool,
+    /// Responder-side PMA only (MMU check stays off): models a
+    /// platform memory fault behind a permitting translation,
+    /// the async-fault path (PL2 spec 3.9).
+    pub mem_pma_check: bool,
     pub sched_seed: u64,
 }
 
@@ -127,6 +132,7 @@ impl Default for CacheHierConfig {
             trap_latency: 1,
             ipred_enabled: false,
             pma_check: false,
+            mem_pma_check: false,
             sched_seed: 42,
         }
     }
@@ -211,12 +217,8 @@ impl O3CoreCachehierTb {
     }
 }
 
-impl<
-        const L2_ENABLE: bool,
-        const LATENCY: usize,
-        const L1_CPRED: u8,
-        const L2_CPRED: u8,
-    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_CPRED: u8>
+    O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
 {
     pub fn new_configured(mut cfg: CacheHierConfig) -> Self {
         type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
@@ -352,7 +354,11 @@ impl<
         let base = Self::norm_addr(addr);
         for i in 0..size {
             let a = base.wrapping_add(i as u64);
-            let byte = if i < 8 { ((data >> (i * 8)) & 0xFF) as u8 } else { 0 };
+            let byte = if i < 8 {
+                ((data >> (i * 8)) & 0xFF) as u8
+            } else {
+                0
+            };
             let page = self.get_page_mut(a >> 12);
             page[(a & 0xFFF) as usize] = byte;
         }
@@ -381,7 +387,8 @@ impl<
             page[(a & 0xFFF) as usize] = 0;
         }
         if total > 0 {
-            self.loaded_ranges.push((base, base.wrapping_add(total as u64)));
+            self.loaded_ranges
+                .push((base, base.wrapping_add(total as u64)));
         }
     }
 
@@ -393,7 +400,11 @@ impl<
         if self.pages.contains_key(&(na >> 12)) {
             return true;
         }
-        if self.loaded_ranges.iter().any(|&(lo, hi)| na >= lo && na < hi) {
+        if self
+            .loaded_ranges
+            .iter()
+            .any(|&(lo, hi)| na >= lo && na < hi)
+        {
             return true;
         }
         let la = na & !(CACHE_BLK_SIZE as u64 - 1);
@@ -596,7 +607,10 @@ impl<
         }
         for ev in self.ad_resp_tap.drain() {
             let resp = ev.args;
-            if let Some(pos) = self.pending_ad_writes.iter().position(|&(id, _, _)| id == resp.id)
+            if let Some(pos) = self
+                .pending_ad_writes
+                .iter()
+                .position(|&(id, _, _)| id == resp.id)
             {
                 let (_, pa, new_pte) = self.pending_ad_writes.remove(pos);
                 if resp.success {
@@ -620,6 +634,26 @@ impl<
         for req in &pl2_reqs[..pl2_len] {
             let pa = Self::norm_addr(req.paddr);
             let sz = (req.size as usize).min(CACHE_BLK_SIZE);
+            // PMA by access class: fetch needs execute permission
+            // (ROM/MMIO excluded), store and walker-write need
+            // write permission, data/walker reads need read. A
+            // fetch fill of a line no segment loaded is an error,
+            // not a zero line.
+            let pma_error = if self.cfg.pma_check || self.cfg.mem_pma_check {
+                let is_fetch = req.access_class == MEM_ACCESS_FETCH;
+                // Store class needs write permission even for the
+                // merge-fill read (store to ROM faults as
+                // store_merge_fill, PL2 spec 3.9); walker writes
+                // (A/D) likewise, walker reads need read.
+                let is_store = req.access_class == MEM_ACCESS_STORE
+                    || (req.is_write && req.access_class == MEM_ACCESS_WALKER);
+                !pma_allows(pa, req.size as u64, is_fetch, is_store)
+            } else {
+                false
+            };
+            let fetch_unloaded = req.access_class == MEM_ACCESS_FETCH
+                && !req.is_write
+                && !self.is_addr_loaded(pa);
             if req.is_write {
                 // Monitor verdict for an SC: performed only while
                 // the reservation is intact. A plain write that
@@ -636,24 +670,20 @@ impl<
                     }
                     false
                 };
-                if !req.excl || exok {
+                if (!req.excl || exok) && !pma_error {
                     self.mem_write_bytes(pa, &req.data[..sz]);
                 }
                 self.pl2_mem_resp_q.push_back((
                     PL2MemResp {
                         id: req.id,
                         data: CACHE_LINE_ZERO,
-                        error: false,
-                        exok,
+                        error: pma_error,
+                        exok: exok && !pma_error,
                     },
                     pl2_ready,
                 ));
             } else {
-                let error = if self.cfg.pma_check {
-                    !pma_allows(pa, req.size as u64, false, false)
-                } else {
-                    false
-                };
+                let error = pma_error || fetch_unloaded;
                 let data = if error {
                     CACHE_LINE_ZERO
                 } else {
@@ -700,13 +730,18 @@ impl<
     // ------------------------------------------------------------------
 
     pub fn read_xreg(&self, arch_reg: usize) -> u64 {
-        let phys = self.cpu.core.control.rename_map.borrow().state_arch_map[0][REG_CLASS_INT]
-            [arch_reg];
+        let phys =
+            self.cpu.core.control.rename_map.borrow().state_arch_map[0][REG_CLASS_INT][arch_reg];
         self.cpu.core.iew.prf.borrow().read_reg(0, phys) as u64
     }
 
     pub fn committed_inst_count(&self) -> u64 {
-        self.cpu.core.control.commit.borrow().state_committed_inst_count[0]
+        self.cpu
+            .core
+            .control
+            .commit
+            .borrow()
+            .state_committed_inst_count[0]
     }
 
     pub fn commit_pc(&self) -> u64 {

@@ -23,10 +23,15 @@ use nova::cl::lsq_v2::load_unit::{
 };
 use nova::cl::lsq_v2::merge_buffer::{MbCreateVecLoadOut, MbVrfWriteBatch};
 use nova::cl::lsq_v2::parent::{
-    LsqV2Minimal, LsqV2ParentCL, ParentInsertLoadReq, ParentInsertLoadResp, ParentScalarRespOut,
-    ParentViolationSignal,
+    LsqV2Minimal, LsqV2ParentCL, ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq,
+    ParentInsertStoreResp, ParentScalarRespOut, ParentViolationSignal, ParentWakeupOut,
+    WAKE_EARLY, WAKE_NACK,
 };
-use nova::cl::lsq_v2::psq::{PsqAsyncFaultOut, PsqDrainPaReq, PsqForwardResp, FWD_OUT_HIT};
+use nova::cl::lsq_v2::store_unit::{
+    ExecStoreDataReq, ScalarExecStoreAddrReq, EXEC_STORE_DATA_EMPTY,
+    SCALAR_EXEC_STORE_ADDR_EMPTY,
+};
+use nova::cl::lsq_v2::psq::{PsqAsyncFaultOut, PsqDrainPaReq};
 use nova::cl::lsq_v2::types::{
     CflowBeat, PmaRegion, PmaTable, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY, PBMT_PMA,
 };
@@ -37,7 +42,9 @@ use nova::cl::types::{
     StoreDCacheResp, VAProbeResp, CACHE_LINE_ZERO, DCACHE_BANK_MAP_EMPTY, DIRECT_DTLB_FAST_MISS,
     DIRECT_DTLB_FAULT, DIRECT_DTLB_HIT, FAULT_NONE, MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
 };
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Next, PendingBatch, Sim, TapReceiver};
+use ratchet::{
+    bind, cl_component, cl_impl, Caller, CompHandle, Next, PendingBatch, Sim, TapReceiver,
+};
 use ratchet::{ClTrace, ProbeVal};
 use ratchet_verify::prelude::{Coverpoint, Transitions};
 
@@ -242,7 +249,10 @@ impl DirectResponder {
                         n += 1;
                     }
                 } else if n < 16 {
-                    next[n] = StagedResp { delay: st.delay - 1, ..st };
+                    next[n] = StagedResp {
+                        delay: st.delay - 1,
+                        ..st
+                    };
                     n += 1;
                 }
             }
@@ -297,7 +307,11 @@ impl DirectResponder {
                 slot += 1;
             }
             if slot < 16 {
-                self.staged[slot] = StagedResp { valid: true, delay: 0, resp };
+                self.staged[slot] = StagedResp {
+                    valid: true,
+                    delay: 0,
+                    resp,
+                };
                 self.resp_len += 1;
             }
             if plan.outcome == DIRECT_DTLB_FAST_MISS && plan.walk_delay > 0 {
@@ -404,7 +418,10 @@ impl Pl2Responder {
                         n += 1;
                     }
                 } else if n < 16 {
-                    next[n] = StagedPl2 { delay: st.delay - 1, ..st };
+                    next[n] = StagedPl2 {
+                        delay: st.delay - 1,
+                        ..st
+                    };
                     n += 1;
                 }
             }
@@ -665,7 +682,10 @@ struct Scoreboard {
 }
 impl Scoreboard {
     fn expect_status(&mut self, tid: usize, idx: usize, occ: usize, hit: bool, data_on_time: bool) {
-        assert!(self.status_expected.insert((tid, idx, occ), (hit, data_on_time)).is_none());
+        assert!(self
+            .status_expected
+            .insert((tid, idx, occ), (hit, data_on_time))
+            .is_none());
     }
     fn expect_echo(&mut self, tid: usize, idx: usize, occ: usize, data: u64) {
         assert!(self.echo_expected.insert((tid, idx, occ), data).is_none());
@@ -678,10 +698,15 @@ impl Scoreboard {
             o
         };
         assert!(
-            self.status_actual.insert((st.tid, st.idx, occ), (st.hit, st.data_on_time)).is_none(),
+            self.status_actual
+                .insert((st.tid, st.idx, occ), (st.hit, st.data_on_time))
+                .is_none(),
             "duplicate status {st:?}"
         );
-        assert!(!st.data_on_time || st.hit, "data_on_time without hit {st:?}");
+        assert!(
+            !st.data_on_time || st.hit,
+            "data_on_time without hit {st:?}"
+        );
     }
     fn actual_echo(&mut self, resp: PairedLoadResp) {
         let occ = {
@@ -691,19 +716,31 @@ impl Scoreboard {
             o
         };
         assert!(
-            self.echo_actual.insert((resp.tid, resp.idx, occ), resp.data).is_none(),
+            self.echo_actual
+                .insert((resp.tid, resp.idx, occ), resp.data)
+                .is_none(),
             "duplicate echo {resp:?}"
         );
     }
     fn check(&self) {
-        assert_eq!(self.status_expected, self.status_actual, "status scoreboard");
+        assert_eq!(
+            self.status_expected, self.status_actual,
+            "status scoreboard"
+        );
         assert_eq!(self.echo_expected, self.echo_actual, "echo scoreboard");
     }
 }
 
 const OUTCOMES: &[&str] = &[
-    "hit_recovery", "hit_fast", "miss_pl2", "fault", "fast_miss_late_walk",
-    "nc_no_demand", "refusal_legacy", "psq_hit_echo", "pipeline_group",
+    "hit_recovery",
+    "hit_fast",
+    "miss_pl2",
+    "fault",
+    "fast_miss_late_walk",
+    "nc_no_demand",
+    "refusal_legacy",
+    "psq_hit_echo",
+    "pipeline_group",
 ];
 struct Coverage {
     outcome: Coverpoint<String>,
@@ -729,12 +766,22 @@ impl Coverage {
         Coverage { outcome, trans }
     }
     fn sample(&mut self, label: &str) {
-        self.outcome.sample(&label.to_string()).expect("coverage sample");
+        self.outcome
+            .sample(&label.to_string())
+            .expect("coverage sample");
         self.trans.sample_label(label).expect("transition sample");
     }
     fn check_closed(&self) {
-        assert!(self.outcome.unhit_labels().is_empty(), "{}", self.outcome.report_line());
-        assert!(self.trans.unhit_labels().is_empty(), "transitions unhit {:?}", self.trans.unhit_labels());
+        assert!(
+            self.outcome.unhit_labels().is_empty(),
+            "{}",
+            self.outcome.report_line()
+        );
+        assert!(
+            self.trans.unhit_labels().is_empty(),
+            "transitions unhit {:?}",
+            self.trans.unhit_labels()
+        );
     }
 }
 
@@ -751,17 +798,23 @@ struct Harness {
     ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp>,
     ex_ld: Caller<ScalarExecLoadReq, ()>,
     refill: Caller<PL2RefillPush, ()>,
-    fwd: Caller<(usize, PsqForwardResp), ()>,
+    ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp>,
+    ex_sta: Caller<ScalarExecStoreAddrReq, ()>,
+    ex_std: Caller<ExecStoreDataReq, ()>,
     id_il: ratchet::ExternalId,
     id_el: ratchet::ExternalId,
     id_rf: ratchet::ExternalId,
-    id_fw: ratchet::ExternalId,
+    id_is: ratchet::ExternalId,
+    id_sta: ratchet::ExternalId,
+    id_std: ratchet::ExternalId,
     tap_pro: TapReceiver<PairedLoadPrologue, ()>,
     tap_cont: TapReceiver<PairedLoadContinuation, ()>,
     tap_status: TapReceiver<PairedLoadStatus, ()>,
     tap_resp: TapReceiver<PairedLoadResp, ()>,
     tap_direct_req: TapReceiver<DirectDtlbReq, ()>,
     tap_direct_resp: TapReceiver<DirectDtlbResp, ()>,
+    tap_wake: TapReceiver<ParentWakeupOut, ()>,
+    wake_log: Vec<(u64, ParentWakeupOut)>,
     pro_log: Vec<(u64, PairedLoadPrologue)>,
     cont_log: Vec<(u64, PairedLoadContinuation)>,
     status_log: Vec<(u64, PairedLoadStatus)>,
@@ -811,59 +864,156 @@ impl Harness {
             bind(&mut p.ext_vec_resp, &vec_sink, VecRespSink::recv_ref());
             bind(&mut p.ext_vrf_write, &vrf_sink, VrfSink::recv_ref());
             bind(&mut p.ext_violation, &viol_sink, ViolSink::recv_ref());
-            bind(&mut p.ext_dcache_load_pa, &converter, LegacyConverter::recv_pa_ref());
-            bind(&mut p.ext_dcache_store_pa, &store_pa_sink, StorePaSink::recv_ref());
-            bind(&mut p.ext_async_fault, &afault_sink, AsyncFaultSink::recv_ref());
+            bind(
+                &mut p.ext_dcache_load_pa,
+                &converter,
+                LegacyConverter::recv_pa_ref(),
+            );
+            bind(
+                &mut p.ext_dcache_store_pa,
+                &store_pa_sink,
+                StorePaSink::recv_ref(),
+            );
+            bind(
+                &mut p.ext_async_fault,
+                &afault_sink,
+                AsyncFaultSink::recv_ref(),
+            );
             // Rebind paired neighbours from the never-ready sink
             // to the real L1D + direct DTLB responder.
-            bind(&mut p.ext_paired_prologue, &dut, Dut::lsq_dcache_paired_prologue_ref());
-            bind(&mut p.ext_paired_continuation, &dut, Dut::lsq_dcache_paired_continuation_ref());
-            bind(&mut p.ext_direct_dtlb_req, &direct, DirectResponder::recv_req_ref());
+            bind(
+                &mut p.ext_paired_prologue,
+                &dut,
+                Dut::lsq_dcache_paired_prologue_ref(),
+            );
+            bind(
+                &mut p.ext_paired_continuation,
+                &dut,
+                Dut::lsq_dcache_paired_continuation_ref(),
+            );
+            bind(
+                &mut p.ext_direct_dtlb_req,
+                &direct,
+                DirectResponder::recv_req_ref(),
+            );
         }
         {
             let mut d = dut.borrow_mut();
-            bind(&mut d.lsq_dcache_paired_status, &sub.parent, ParT::paired_status_ref());
-            bind(&mut d.lsq_dcache_paired_load_resp, &sub.parent, ParT::paired_resp_ref());
+            bind(
+                &mut d.lsq_dcache_paired_status,
+                &sub.parent,
+                ParT::paired_status_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_paired_load_resp,
+                &sub.parent,
+                ParT::paired_resp_ref(),
+            );
             bind(&mut d.l1d_pl2_load_req, &pl2, Pl2Responder::recv_req_ref());
-            bind(&mut d.lsq_dcache_load_resp, &converter, LegacyConverter::recv_resp_ref());
-            bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());
-            bind(&mut d.l1d_pl2_store_req, &pl2_store_sink, Pl2StoreSink::recv_ref());
+            bind(
+                &mut d.lsq_dcache_load_resp,
+                &converter,
+                LegacyConverter::recv_resp_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_store_resp,
+                &store_resp_sink,
+                StoreRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.lsq_dcache_va_probe_resp,
+                &probe_resp_sink,
+                ProbeRespSink::recv_ref(),
+            );
+            bind(
+                &mut d.l1d_pl2_store_req,
+                &pl2_store_sink,
+                Pl2StoreSink::recv_ref(),
+            );
             bind(&mut d.cache_ctrl_ack, &ack_sink, AckSink::recv_ref());
             bind(&mut d.evict_notify, &evict_sink, EvictSink::recv_ref());
         }
-        bind(&mut direct.borrow_mut().out_resp, &sub.parent, ParT::direct_dtlb_resp_ref());
-        bind(&mut pl2.borrow_mut().out_resp, &dut, Dut::l1d_pl2_load_resp_ref());
-        bind(&mut converter.borrow_mut().out_load, &dut, Dut::lsq_dcache_load_pa_req_ref());
-        bind(&mut converter.borrow_mut().out_resp, &sub.parent, ParT::dcache_load_resp_ref());
+        bind(
+            &mut direct.borrow_mut().out_resp,
+            &sub.parent,
+            ParT::direct_dtlb_resp_ref(),
+        );
+        bind(
+            &mut pl2.borrow_mut().out_resp,
+            &dut,
+            Dut::l1d_pl2_load_resp_ref(),
+        );
+        bind(
+            &mut converter.borrow_mut().out_load,
+            &dut,
+            Dut::lsq_dcache_load_pa_req_ref(),
+        );
+        bind(
+            &mut converter.borrow_mut().out_resp,
+            &sub.parent,
+            ParT::dcache_load_resp_ref(),
+        );
         {
             let mut dp = sub.dtlb_probe.borrow_mut();
             bind(&mut dp.out_mmu_req, &mmu, MmuResponder::recv_req_ref());
-            bind(&mut dp.out_va_probe_req, &va_req_sink, VaProbeReqSink::recv_ref());
-            bind(&mut dp.out_va_probe_pa, &va_pa_sink, VaProbePaSink::recv_ref());
+            bind(
+                &mut dp.out_va_probe_req,
+                &va_req_sink,
+                VaProbeReqSink::recv_ref(),
+            );
+            bind(
+                &mut dp.out_va_probe_pa,
+                &va_pa_sink,
+                VaProbePaSink::recv_ref(),
+            );
         }
-        bind(&mut mmu.borrow_mut().out_mmu_resp, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dtlb_resp_ref());
-        bind(&mut mmu.borrow_mut().out_probe_resp, &sub.dtlb_probe, DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref());
+        bind(
+            &mut mmu.borrow_mut().out_mmu_resp,
+            &sub.dtlb_probe,
+            DtlbProbeV2CL::<1>::dtlb_resp_ref(),
+        );
+        bind(
+            &mut mmu.borrow_mut().out_probe_resp,
+            &sub.dtlb_probe,
+            DtlbProbeV2CL::<1>::dcache_va_probe_resp_ref(),
+        );
 
         let tap_pro = sim.tap(&sub.parent.borrow().ext_paired_prologue.clone(), "prologue");
-        let tap_cont = sim.tap(&sub.parent.borrow().ext_paired_continuation.clone(), "continuation");
+        let tap_cont = sim.tap(
+            &sub.parent.borrow().ext_paired_continuation.clone(),
+            "continuation",
+        );
         let tap_status = sim.tap(&dut.borrow().lsq_dcache_paired_status.clone(), "status");
-        let tap_resp = sim.tap(&dut.borrow().lsq_dcache_paired_load_resp.clone(), "paired_resp");
-        let tap_direct_req = sim.tap(&sub.parent.borrow().ext_direct_dtlb_req.clone(), "direct_req");
+        let tap_resp = sim.tap(
+            &dut.borrow().lsq_dcache_paired_load_resp.clone(),
+            "paired_resp",
+        );
+        let tap_direct_req = sim.tap(
+            &sub.parent.borrow().ext_direct_dtlb_req.clone(),
+            "direct_req",
+        );
         let tap_direct_resp = sim.tap(&direct.borrow().out_resp.clone(), "direct_resp");
+        let tap_wake = sim.tap(&sub.parent.borrow().ext_wakeup.clone(), "wakeup");
 
         let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
         let mut ex_ld: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
         let mut refill: Caller<PL2RefillPush, ()> = Caller::unbound();
-        let mut fwd: Caller<(usize, PsqForwardResp), ()> = Caller::unbound();
+        let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> =
+            Caller::unbound();
+        let mut ex_sta: Caller<ScalarExecStoreAddrReq, ()> = Caller::unbound();
+        let mut ex_std: Caller<ExecStoreDataReq, ()> = Caller::unbound();
         bind(&mut ins_ld, &sub.parent, ParT::insert_load_ref());
         bind(&mut ex_ld, &sub.parent, ParT::execute_load_ref());
         bind(&mut refill, &dut, Dut::pl2_refill_push_ref());
-        bind(&mut fwd, &sub.load_unit, nova::cl::lsq_v2::load_unit::LoadUnitCL::<1>::deliver_fwd_resp_ref());
+        bind(&mut ins_st, &sub.parent, ParT::insert_store_ref());
+        bind(&mut ex_sta, &sub.parent, ParT::execute_store_addr_ref());
+        bind(&mut ex_std, &sub.parent, ParT::execute_store_data_ref());
         let id_il = sim.declare_external(&ins_ld);
         let id_el = sim.declare_external(&ex_ld);
         let id_rf = sim.declare_external(&refill);
-        let id_fw = sim.declare_external(&fwd);
+        let id_is = sim.declare_external(&ins_st);
+        let id_sta = sim.declare_external(&ex_sta);
+        let id_std = sim.declare_external(&ex_std);
         sim.elaborate().expect("elaborate paired neighbour env");
         Harness {
             sim,
@@ -877,17 +1027,23 @@ impl Harness {
             ins_ld,
             ex_ld,
             refill,
-            fwd,
+            ins_st,
+            ex_sta,
+            ex_std,
             id_il,
             id_el,
             id_rf,
-            id_fw,
+            id_is,
+            id_sta,
+            id_std,
             tap_pro,
             tap_cont,
             tap_status,
             tap_resp,
             tap_direct_req,
             tap_direct_resp,
+            tap_wake,
+            wake_log: Vec::new(),
             pro_log: Vec::new(),
             cont_log: Vec::new(),
             status_log: Vec::new(),
@@ -921,6 +1077,9 @@ impl Harness {
         for ev in self.tap_direct_resp.drain() {
             self.direct_resp_log.push((ev.cycle, ev.args));
         }
+        for ev in self.tap_wake.drain() {
+            self.wake_log.push((ev.cycle, ev.args));
+        }
     }
     fn tick(&mut self) {
         self.sim.tick();
@@ -934,17 +1093,26 @@ impl Harness {
     fn refill_line(&mut self, line: u64) {
         let (id, refill) = (self.id_rf, &mut self.refill);
         self.sim.tick_parts(&mut [(id, &mut || {
-            refill.call(PL2RefillPush { line_addr: line, line_data: line_seed(line) })
+            refill.call(PL2RefillPush {
+                line_addr: line,
+                line_data: line_seed(line),
+            })
         })]);
         self.drain_taps();
         self.ticks(3);
-        assert!(self.dut.borrow().peek_line(line).is_some(), "line {line:#x} resident");
+        assert!(
+            self.dut.borrow().peek_line(line).is_some(),
+            "line {line:#x} resident"
+        );
     }
     fn program(&mut self, plan: Plan) {
         self.direct.borrow_mut().program(plan);
     }
     /// Insert + execute one scalar load; returns (rob, lq_idx).
     fn issue_load(&mut self, vaddr: u64) -> (u32, u32) {
+        self.issue_load_snap(vaddr, 0)
+    }
+    fn issue_load_snap(&mut self, vaddr: u64, sq_snap: u32) -> (u32, u32) {
         let rob = self.next_rob;
         self.next_rob += 1;
         let mut lq_idx = 0u32;
@@ -979,6 +1147,7 @@ impl Harness {
                     pc: 0x8000_0000 + (rob as u64) * 4,
                     lq_idx,
                     lq_pos,
+                    sq_snap,
                     vaddr,
                     size: 4,
                     dest_phys_reg: 10 + rob as usize,
@@ -988,6 +1157,65 @@ impl Harness {
             self.drain_taps();
         }
         (rob, lq_idx)
+    }
+    /// Insert + execute one scalar store; returns its vsq_id.
+    /// The store stays uncommitted in PSQ so a younger load's
+    /// forward query through Parent must hit it.
+    fn issue_store(&mut self, vaddr: u64, data: u64) -> u32 {
+        let rob = self.next_rob;
+        self.next_rob += 1;
+        let mut vsq_id = 0u32;
+        let mut vsq_pos = 0u64;
+        {
+            let (id, ins) = (self.id_is, &mut self.ins_st);
+            self.sim.tick_parts(&mut [(id, &mut || {
+                let r = ins.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(rob as u64),
+                    pc: 0x8000_0000 + (rob as u64) * 4,
+                    rob_idx: rob,
+                    mem_size: 4,
+                    ..ParentInsertStoreReq::default()
+                });
+                assert!(r.accepted, "insert store rob {rob}");
+                vsq_id = r.vsq_id;
+                vsq_pos = r.vsq_pos;
+            })]);
+            self.drain_taps();
+        }
+        {
+            let (id, sta) = (self.id_sta, &mut self.ex_sta);
+            self.sim.tick_parts(&mut [(id, &mut || {
+                sta.call(ScalarExecStoreAddrReq {
+                    valid: true,
+                    tid: 0,
+                    vsq_id,
+                    vsq_pos,
+                    vaddr,
+                    size: 4,
+                    rob_idx: rob,
+                    pc: 0x8000_0000 + (rob as u64) * 4,
+                    ..SCALAR_EXEC_STORE_ADDR_EMPTY
+                })
+            })]);
+            self.drain_taps();
+        }
+        {
+            let (id, std) = (self.id_std, &mut self.ex_std);
+            self.sim.tick_parts(&mut [(id, &mut || {
+                std.call(ExecStoreDataReq {
+                    valid: true,
+                    tid: 0,
+                    vsq_id,
+                    vsq_pos,
+                    scalar_data: data,
+                    ..EXEC_STORE_DATA_EMPTY
+                })
+            })]);
+            self.drain_taps();
+        }
+        self.ticks(12);
+        vsq_id
     }
     fn scalar_of(&self, rob: u32) -> Option<ParentScalarRespOut> {
         let s = self.scalar.borrow();
@@ -1000,7 +1228,10 @@ impl Harness {
             }
             self.tick();
         }
-        panic!("timeout waiting scalar rob {rob}; acct {:?}", self.sub.parent.borrow().paired_acct);
+        panic!(
+            "timeout waiting scalar rob {rob}; acct {:?}",
+            self.sub.parent.borrow().paired_acct
+        );
     }
     fn acct(&self) -> nova::cl::lsq_v2::parent::PairedAccounting {
         self.sub.parent.borrow().paired_acct
@@ -1017,7 +1248,14 @@ impl Harness {
 }
 
 fn hit_plan(vaddr: u64) -> Plan {
-    Plan { valid: true, outcome: DIRECT_DTLB_HIT, vaddr, paddr: vaddr, memory_type: MEM_TYPE_CACHEABLE, ..PLAN_EMPTY }
+    Plan {
+        valid: true,
+        outcome: DIRECT_DTLB_HIT,
+        vaddr,
+        paddr: vaddr,
+        memory_type: MEM_TYPE_CACHEABLE,
+        ..PLAN_EMPTY
+    }
 }
 
 #[test]
@@ -1032,7 +1270,8 @@ fn paired_neighbour_directed_closure() {
     h.program(hit_plan(0x2000));
     let (rob, lq) = h.issue_load(0x2000);
     h.board.expect_status(0, lq as usize, 0, true, false);
-    h.board.expect_echo(0, lq as usize, 0, extract(0x2000, 0, 4));
+    h.board
+        .expect_echo(0, lq as usize, 0, extract(0x2000, 0, 4));
     let r = h.wait_scalar(rob);
     assert_eq!(r.data, extract(0x2000, 0, 4));
     assert!(!r.fault.fault_valid);
@@ -1043,14 +1282,19 @@ fn paired_neighbour_directed_closure() {
     assert_eq!(h.cont_log[0].0, h.pro_log[0].0 + 1, "continuation at C1");
     assert_eq!(h.status_log[0].0, h.pro_log[0].0 + 3, "status at C3");
     assert_eq!(h.pl2.borrow().len, 0, "hit must not reach PL2");
-    assert_eq!(h.converter.borrow().pa_len, 0, "paired demand suppresses independent PA");
+    assert_eq!(
+        h.converter.borrow().pa_len,
+        0,
+        "paired demand suppresses independent PA"
+    );
     h.cov.sample("hit_recovery");
 
     // 2. Hit, fast return (predictor trained).
     h.program(hit_plan(0x2000));
     let (rob, lq) = h.issue_load(0x2000);
     h.board.expect_status(0, lq as usize, 0, true, true);
-    h.board.expect_echo(0, lq as usize, 0, extract(0x2000, 0, 4));
+    h.board
+        .expect_echo(0, lq as usize, 0, extract(0x2000, 0, 4));
     let r = h.wait_scalar(rob);
     assert_eq!(r.data, extract(0x2000, 0, 4));
     h.wait_acct_closed();
@@ -1060,7 +1304,8 @@ fn paired_neighbour_directed_closure() {
     h.program(hit_plan(0x4040));
     let (rob, lq) = h.issue_load(0x4040);
     h.board.expect_status(0, lq as usize, 0, false, false);
-    h.board.expect_echo(0, lq as usize, 0, extract(0x4040, 0, 4));
+    h.board
+        .expect_echo(0, lq as usize, 0, extract(0x4040, 0, 4));
     let r = h.wait_scalar(rob);
     assert_eq!(r.data, extract(0x4040, 0, 4));
     h.wait_acct_closed();
@@ -1079,7 +1324,10 @@ fn paired_neighbour_directed_closure() {
     let (rob, lq) = h.issue_load(0x3000);
     h.board.expect_status(0, lq as usize, 0, false, false);
     let r = h.wait_scalar(rob);
-    assert!(r.fault.fault_valid && r.fault.fault_code == 13, "fault resp {r:?}");
+    assert!(
+        r.fault.fault_valid && r.fault.fault_code == 13,
+        "fault resp {r:?}"
+    );
     h.wait_acct_closed();
     assert_eq!(h.pl2.borrow().len, 1, "fault must not reach PL2");
     h.cov.sample("fault");
@@ -1102,13 +1350,21 @@ fn paired_neighbour_directed_closure() {
     let (rob, lq) = h.issue_load(0x2080);
     h.board.expect_status(0, lq as usize, 0, false, false);
     h.board.expect_status(0, lq as usize, 1, true, false);
-    h.board.expect_echo(0, lq as usize, 0, extract(0x2080, 0, 4));
+    h.board
+        .expect_echo(0, lq as usize, 0, extract(0x2080, 0, 4));
     let r = h.wait_scalar(rob);
     assert_eq!(r.data, extract(0x2080, 0, 4));
     h.wait_acct_closed();
     assert_eq!(h.acct().late_walk, 1);
-    assert_eq!(h.cont_log.len(), cont_before + 2, "cancel + hit continuations only");
-    assert!(!h.cont_log[cont_before].1.pa_valid, "fast-miss continuation cancelled");
+    assert_eq!(
+        h.cont_log.len(),
+        cont_before + 2,
+        "cancel + hit continuations only"
+    );
+    assert!(
+        !h.cont_log[cont_before].1.pa_valid,
+        "fast-miss continuation cancelled"
+    );
     assert!(h.cont_log[cont_before + 1].1.pa_valid);
     h.cov.sample("fast_miss_late_walk");
 
@@ -1128,9 +1384,16 @@ fn paired_neighbour_directed_closure() {
     let r = h.wait_scalar(rob);
     assert_eq!(r.data, extract(0x5000, 0, 4));
     h.wait_acct_closed();
-    assert_eq!(h.converter.borrow().pa_len, pa_before + 1, "NC independent PA");
+    assert_eq!(
+        h.converter.borrow().pa_len,
+        pa_before + 1,
+        "NC independent PA"
+    );
     assert_eq!(h.pl2.borrow().len, pl2_before + 1);
-    assert!(!h.pl2.borrow().log[pl2_before].want_refill, "NC forwards want_refill=0");
+    assert!(
+        !h.pl2.borrow().log[pl2_before].want_refill,
+        "NC forwards want_refill=0"
+    );
     h.cov.sample("nc_no_demand");
 
     // 7. Refusal: direct lane not ready -> no prologue, no
@@ -1150,7 +1413,11 @@ fn paired_neighbour_directed_closure() {
     h.ticks(4);
     h.direct.borrow_mut().stall = false;
     assert_eq!(h.pro_log.len(), pro_b, "refusal creates no prologue");
-    assert_eq!(h.direct_req_log.len(), dir_b, "refusal creates no direct request");
+    assert_eq!(
+        h.direct_req_log.len(),
+        dir_b,
+        "refusal creates no direct request"
+    );
     assert_eq!(h.cont_log.len(), cont_b);
     assert_eq!(h.status_log.len(), st_b, "refusal owes no status");
     assert_eq!(h.resp_log.len(), resp_b, "refusal owes no echo");
@@ -1158,37 +1425,26 @@ fn paired_neighbour_directed_closure() {
     assert!(h.acct().refused >= 1);
     h.cov.sample("refusal_legacy");
 
-    // 8. PSQ forward hit wins while paired echo is in flight;
+    // 8. PSQ forward hit (real store in PSQ, query wired
+    // through Parent) wins while paired echo is in flight;
     // echo still lands exactly once, no second completion.
+    let vsq_id = h.issue_store(0x6000, 0xAABB_CCDD);
     h.pl2.borrow_mut().delay = 12;
     h.program(hit_plan(0x6000));
-    let (rob, lq) = h.issue_load(0x6000);
+    let (rob, lq) = h.issue_load_snap(0x6000, vsq_id.wrapping_add(1));
     h.board.expect_status(0, lq as usize, 0, false, false);
-    h.board.expect_echo(0, lq as usize, 0, extract(0x6000, 0, 4));
+    h.board
+        .expect_echo(0, lq as usize, 0, extract(0x6000, 0, 4));
     let scalar_before = h.scalar.borrow().len;
-    let mut fwd_data = [0u8; 16];
-    fwd_data[0..4].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
-    for _ in 0..200 {
-        if h.scalar_of(rob).is_some() {
-            break;
-        }
-        let (id, fwd) = (h.id_fw, &mut h.fwd);
-        h.sim.tick_parts(&mut [(id, &mut || {
-            fwd.call((0usize, PsqForwardResp {
-                valid: true,
-                outcome: FWD_OUT_HIT,
-                data: fwd_data,
-                mask: 0xF,
-                block_ref: 0,
-            }))
-        })]);
-        h.drain_taps();
-    }
-    let r = h.scalar_of(rob).expect("psq-hit scalar");
+    let r = h.wait_scalar(rob);
     assert_eq!(r.data, 0xAABB_CCDD, "forward data wins");
     h.wait_acct_closed();
     h.ticks(4);
-    assert_eq!(h.scalar.borrow().len, scalar_before + 1, "echo must not re-complete");
+    assert_eq!(
+        h.scalar.borrow().len,
+        scalar_before + 1,
+        "echo must not re-complete"
+    );
     h.pl2.borrow_mut().delay = 0;
     h.cov.sample("psq_hit_echo");
 
@@ -1221,7 +1477,8 @@ fn paired_neighbour_directed_closure() {
         h.drain_taps();
         lqs[i] = lq_idx;
         h.board.expect_status(0, lq_idx as usize, 0, i != 1, i == 0);
-        h.board.expect_echo(0, lq_idx as usize, 0, extract(*addr, 0, 4));
+        h.board
+            .expect_echo(0, lq_idx as usize, 0, extract(*addr, 0, 4));
     }
     // Execute all three in one cycle (lanes 0,1,2).
     {
@@ -1255,7 +1512,10 @@ fn paired_neighbour_directed_closure() {
     h.wait_acct_closed();
     let group = &h.pro_log[pro_b..];
     assert_eq!(group.len(), 3, "three prologues");
-    assert!(group.iter().all(|(c, _)| *c == group[0].0), "joint group one cycle: {group:?}");
+    assert!(
+        group.iter().all(|(c, _)| *c == group[0].0),
+        "joint group one cycle: {group:?}"
+    );
     let mut lanes: Vec<usize> = group.iter().map(|(_, p)| p.lane).collect();
     lanes.sort_unstable();
     assert_eq!(lanes, vec![0, 1, 2]);
@@ -1265,8 +1525,77 @@ fn paired_neighbour_directed_closure() {
     h.board.check();
     h.cov.check_closed();
     let acct = h.acct();
-    assert_eq!(acct.duplicate_dropped, 0, "no duplicate obligations: {acct:?}");
+    assert_eq!(
+        acct.duplicate_dropped, 0,
+        "no duplicate obligations: {acct:?}"
+    );
     assert_eq!(acct.deadline_miss, 0);
     assert_eq!(acct.status_seen, h.status_log.len());
-    assert_eq!(acct.echo_landed, h.resp_log.len() + 1, "paired echoes + NC independent echo");
+    assert_eq!(
+        acct.echo_landed,
+        h.resp_log.len() + 1,
+        "paired echoes + NC independent echo"
+    );
+}
+
+/// Slice A: `data_on_time` wakeup correction (LoadUnit 3.8) and
+/// PSQ forward-query wiring through Parent (W3). Blind early pop
+/// fires for every paired load; a not-on-time C3 status NACKs
+/// it, an on-time status leaves it standing. Every s2 query
+/// issued through Parent gets exactly one delivered response.
+#[test]
+fn wakeup_correction_and_psq_query_wiring() {
+    let mut h = Harness::build();
+    h.ticks(2);
+    h.refill_line(0x2000);
+
+    let wakes_for = |h: &Harness, rob: u32| -> Vec<u8> {
+        h.wake_log
+            .iter()
+            .filter(|(_, w)| w.rob_idx == rob)
+            .map(|(_, w)| w.kind)
+            .collect()
+    };
+
+    // Recovery hit: data not on time -> early, then NACK.
+    h.program(hit_plan(0x2000));
+    let (rob1, lq1) = h.issue_load(0x2000);
+    h.board.expect_status(0, lq1 as usize, 0, true, false);
+    h.board
+        .expect_echo(0, lq1 as usize, 0, extract(0x2000, 0, 4));
+    let r = h.wait_scalar(rob1);
+    assert_eq!(r.data, extract(0x2000, 0, 4));
+    h.wait_acct_closed();
+    assert_eq!(wakes_for(&h, rob1), vec![WAKE_EARLY, WAKE_NACK]);
+
+    // Fast hit: data on time -> early stands, no NACK.
+    h.program(hit_plan(0x2000));
+    let (rob2, lq2) = h.issue_load(0x2000);
+    h.board.expect_status(0, lq2 as usize, 0, true, true);
+    h.board
+        .expect_echo(0, lq2 as usize, 0, extract(0x2000, 0, 4));
+    let r = h.wait_scalar(rob2);
+    assert_eq!(r.data, extract(0x2000, 0, 4));
+    h.wait_acct_closed();
+    assert_eq!(wakes_for(&h, rob2), vec![WAKE_EARLY]);
+
+    // Miss: status hit=0, data_on_time=0 -> early, then NACK.
+    h.program(hit_plan(0x4040));
+    let (rob3, lq3) = h.issue_load(0x4040);
+    h.board.expect_status(0, lq3 as usize, 0, false, false);
+    h.board
+        .expect_echo(0, lq3 as usize, 0, extract(0x4040, 0, 4));
+    let r = h.wait_scalar(rob3);
+    assert_eq!(r.data, extract(0x4040, 0, 4));
+    h.wait_acct_closed();
+    assert_eq!(wakes_for(&h, rob3), vec![WAKE_EARLY, WAKE_NACK]);
+
+    // PSQ query wiring: one query per paired pass above, each
+    // answered exactly once through Parent.
+    let acct = h.acct();
+    assert_eq!(acct.fwd_queries, 3, "s2 PSQ queries through Parent");
+    assert_eq!(acct.fwd_resps, 3, "PSQ responses delivered to s3");
+    assert_eq!(acct.wake_early, 3);
+    assert_eq!(acct.wake_nack, 2);
+    h.board.check();
 }

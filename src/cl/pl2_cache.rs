@@ -78,8 +78,9 @@ use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LA
 use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, ICacheMemReq, ICacheMemResp,
     L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, MMUADResp, MMUADWrite,
-    MMUPL2Req, MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO, CBO_CLEAN,
-    CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO,
+    MMUPL2Req, MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush, UndrainedProbeResp,
+    CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY,
+    DCACHE_BEAT_ZERO, MEM_ACCESS_DATA, MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER,
     MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
 };
 use ratchet::{
@@ -267,8 +268,6 @@ pub struct MSHREntry<const MAX_W: usize = 8> {
     pub wseq: u64,
 }
 
-
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WbEntry {
     pub valid: bool,
@@ -444,7 +443,10 @@ pub struct EpEntry {
     pub valid: bool,
     pub key: u64,
 }
-pub const EP_ENTRY_EMPTY: EpEntry = EpEntry { valid: false, key: 0 };
+pub const EP_ENTRY_EMPTY: EpEntry = EpEntry {
+    valid: false,
+    key: 0,
+};
 
 /// Live order cut (§6.3) with PL2 accept-sequence watermarks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -694,11 +696,7 @@ pub mod pure {
         out
     }
 
-    pub fn merge_masked(
-        base: &CacheLineBytes,
-        mask: u64,
-        over: &CacheLineBytes,
-    ) -> CacheLineBytes {
+    pub fn merge_masked(base: &CacheLineBytes, mask: u64, over: &CacheLineBytes) -> CacheLineBytes {
         let mut out = *base;
         let mut i = 0;
         while i < CACHE_BLK_SIZE {
@@ -794,10 +792,18 @@ pub mod pure {
         }
     }
     pub fn chi_order_of(mt: u8) -> u8 {
-        if mt == 1 { 0 } else { 3 }
+        if mt == 1 {
+            0
+        } else {
+            3
+        }
     }
     pub fn order_class_of(mt: u8) -> u8 {
-        if mt == 1 { 2 } else { 4 }
+        if mt == 1 {
+            2
+        } else {
+            4
+        }
     }
 
     pub fn plru_walk(bits: u32, levels: usize, assoc: usize) -> usize {
@@ -1035,7 +1041,8 @@ pub struct PL2CacheCL<
 
     // Staged commit delta.
     #[pending]
-    next_step: Pending<PL2StepDelta<NUM_MSHRS, MAX_W, NUM_WB, NUM_NC, PUSH_DEPTH, N_RD, RESP_SLOTS>>,
+    next_step:
+        Pending<PL2StepDelta<NUM_MSHRS, MAX_W, NUM_WB, NUM_NC, PUSH_DEPTH, N_RD, RESP_SLOTS>>,
 
     // Caller outputs.
     #[caller]
@@ -1064,6 +1071,14 @@ pub struct PL2CacheCL<
     pub order_done: Caller<OrderDone, ()>,
     #[caller]
     pub async_fault: Caller<AsyncFault, ()>,
+    /// Undrained-store probes (freshness): synchronous reads of the
+    /// L1D Sbuffer/held intake and the bridge store queue. Bound in
+    /// the composed CPU; unbound in standalone PL2 block tests,
+    /// where no younger store structure exists.
+    #[caller]
+    pub l1d_undrained_probe: Caller<u64, UndrainedProbeResp>,
+    #[caller]
+    pub bridge_undrained_probe: Caller<u64, UndrainedProbeResp>,
 
     // Derived constants.
     pub index_bits: u32,
@@ -1102,7 +1117,10 @@ impl<
         assert!(ASSOC.is_power_of_two(), "PL2: ASSOC must be pow2");
         assert!(L2_LAT >= L1_HIT_LAT, "I7: L2_LAT >= L1_HIT_LAT");
         assert!(NUM_MSHRS >= 2 && NUM_WB >= 2 && NUM_NC >= 2 && PUSH_DEPTH >= 2);
-        assert!(MAX_W >= 1 && RESP_SLOTS >= 1 && N_RD >= 1, "PL2: shared and protected capacities must be nonzero (spec 7.2)");
+        assert!(
+            MAX_W >= 1 && RESP_SLOTS >= 1 && N_RD >= 1,
+            "PL2: shared and protected capacities must be nonzero (spec 7.2)"
+        );
         let index_bits = NUM_SETS.trailing_zeros();
         let assoc_levels = ASSOC.trailing_zeros() as usize;
         let id_pool = NUM_MSHRS + NUM_WB + NUM_NC;
@@ -1142,17 +1160,18 @@ impl<
             }
         }
 
-        let apply_mask = |dst: &mut CacheLineBytes, cov: &mut u64, src: &CacheLineBytes, mask: u64| {
-            if mask == 0 {
-                return;
-            }
-            for i in 0..CACHE_BLK_SIZE {
-                if ((mask >> i) & 1) != 0 {
-                    dst[i] = src[i];
+        let apply_mask =
+            |dst: &mut CacheLineBytes, cov: &mut u64, src: &CacheLineBytes, mask: u64| {
+                if mask == 0 {
+                    return;
                 }
-            }
-            *cov |= mask;
-        };
+                for i in 0..CACHE_BLK_SIZE {
+                    if ((mask >> i) & 1) != 0 {
+                        dst[i] = src[i];
+                    }
+                }
+                *cov |= mask;
+            };
 
         // 3. STORE-class MSHR waiters (accepted; merged at fill install).
         for m in &self.state_mshr {
@@ -1170,7 +1189,9 @@ impl<
 
         // 4. Held backpressured store intake (youngest PL2-side store).
         if let Some(st) = self.state_held_store {
-            if st.memory_type == MEM_TYPE_CACHEABLE && (st.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la {
+            if st.memory_type == MEM_TYPE_CACHEABLE
+                && (st.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la
+            {
                 if st.line_mask != 0 {
                     apply_mask(&mut data, &mut cover, &st.line_data, st.line_mask);
                 } else if st.cbo_type == CBO_ZERO {
@@ -1239,7 +1260,9 @@ impl<
             }
         }
         for t in &mut self.state_resp_tok {
-            if t.valid && t.kind == TOK_LOAD && t.fault == 0
+            if t.valid
+                && t.kind == TOK_LOAD
+                && t.fault == 0
                 && (t.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la
             {
                 let poff = (t.phys_addr as usize) & (CACHE_BLK_SIZE - 1);
@@ -1409,7 +1432,8 @@ impl<
             if mg.index == index {
                 let mut w2 = 0;
                 while w2 < ASSOC {
-                    if w2 == mg.way && self.state_valid[index][w2]
+                    if w2 == mg.way
+                        && self.state_valid[index][w2]
                         && self.state_tag[index][w2] == tg
                     {
                         data = pure::merge_masked(&data, mg.mask, &mg.data);
@@ -1425,7 +1449,9 @@ impl<
         let mut k = 0;
         while k < mshrs.len() {
             let m = &mshrs[k];
-            if m.valid && m.line_addr == la && m.access_class == CLS_STORE
+            if m.valid
+                && m.line_addr == la
+                && m.access_class == CLS_STORE
                 && m.state < ST_PUSH_PENDING
             {
                 let mut j = 0;
@@ -1462,6 +1488,7 @@ impl<
         (data, cover)
     }
 
+
     /// Patch staged consumers of `la` with newer bytes (A5): a drain
     /// merge, install, WB completion or A/D write must not leave a
     /// token/push/fill/service capture publishing the older version.
@@ -1478,7 +1505,9 @@ impl<
         let mut ti = 0;
         while ti < toks.len() {
             let t = &mut toks[ti];
-            if t.valid && t.kind == TOK_LOAD && t.fault == 0
+            if t.valid
+                && t.kind == TOK_LOAD
+                && t.fault == 0
                 && pure::line_addr_of(t.phys_addr) == la
             {
                 let poff = pure::byte_offset(t.phys_addr);
@@ -1496,7 +1525,9 @@ impl<
                     let mut n = 0usize;
                     while n < 16 {
                         if t.bank_map[n].present {
-                            let bo = n.wrapping_add(16usize.wrapping_mul(t.bank_map[n].bankaddr as usize));
+                            let bo = n.wrapping_add(
+                                16usize.wrapping_mul(t.bank_map[n].bankaddr as usize),
+                            );
                             if bo < CACHE_BLK_SIZE && (mask.wrapping_shr(bo as u32) & 1) != 0 {
                                 t.beat_data[n] = line[bo];
                             }
@@ -1536,7 +1567,12 @@ impl<
         let mut i = 0;
         while i < 8 {
             if !fb[i].valid {
-                fb[i] = PfFbEntry { valid: true, is_ipf, source_id, event };
+                fb[i] = PfFbEntry {
+                    valid: true,
+                    is_ipf,
+                    source_id,
+                    event,
+                };
                 return;
             }
             i += 1;
@@ -1649,7 +1685,12 @@ impl<
         let mut next_write_seq = self.state_write_seq;
         let mut async_wb = self.state_async_wb;
         let mut async_merge = self.state_async_merge;
-        let mut pf_tag_sets = [PfTagOp { index: 0, way: 0, src: 0, is_ipf: false }; 4];
+        let mut pf_tag_sets = [PfTagOp {
+            index: 0,
+            way: 0,
+            src: 0,
+            is_ipf: false,
+        }; 4];
         let mut pf_tag_set_count = 0usize;
         let mut pf_tag_clears = [SetWay { index: 0, way: 0 }; 4];
         let mut pf_tag_clear_count = 0usize;
@@ -1804,58 +1845,72 @@ impl<
                     if store_resp_needed && hit_tok.is_none() {
                         // Held for a later cycle; no merge, no drop.
                     } else {
-                    let wseq = next_write_seq;
-                    next_write_seq = next_write_seq.wrapping_add(1);
-                    arr_merge = Some(ArrMergeOp {
-                        index,
-                        way: hw,
-                        mask: st.line_mask,
-                        data: st.line_data,
-                        wseq,
-                    });
-                    // A5: staged consumers see the drained bytes.
-                    self.patch_consumers(la, &st.line_data, st.line_mask,
-                        &mut toks, &mut push_q, &mut mshrs, &mut svcs);
-                    if self.state_pf_tag_valid[index][hw] && pf_tag_clear_count < 4 {
-                        self.pf_fb_enqueue(&mut pf_fb, self.state_pf_tag_ipf[index][hw],
-                            self.state_pf_tag_src[index][hw], PF_EV_USEFUL);
-                        pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: hw };
-                        pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
-                    }
-                    let mut pk = 0;
-                    while pk < PUSH_DEPTH {
-                        if push_q[pk].valid && push_q[pk].line_addr == la {
-                            push_q[pk].line_data =
-                                pure::merge_masked(&push_q[pk].line_data, st.line_mask, &st.line_data);
-                            push_q[pk].upd_cycle = cyc;
+                        let wseq = next_write_seq;
+                        next_write_seq = next_write_seq.wrapping_add(1);
+                        arr_merge = Some(ArrMergeOp {
+                            index,
+                            way: hw,
+                            mask: st.line_mask,
+                            data: st.line_data,
+                            wseq,
+                        });
+                        // A5: staged consumers see the drained bytes.
+                        self.patch_consumers(
+                            la,
+                            &st.line_data,
+                            st.line_mask,
+                            &mut toks,
+                            &mut push_q,
+                            &mut mshrs,
+                            &mut svcs,
+                        );
+                        if self.state_pf_tag_valid[index][hw] && pf_tag_clear_count < 4 {
+                            self.pf_fb_enqueue(
+                                &mut pf_fb,
+                                self.state_pf_tag_ipf[index][hw],
+                                self.state_pf_tag_src[index][hw],
+                                PF_EV_USEFUL,
+                            );
+                            pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: hw };
+                            pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
                         }
-                        pk += 1;
-                    }
-                    if touch_count < 4 {
-                        touches[touch_count] = SetWay { index, way: hw };
-                        touch_count = touch_count.wrapping_add(1);
-                    }
-                    if let Some(tk) = hit_tok {
-                        toks[tk] = RespToken {
-                            valid: true,
-                            kind: TOK_STORE,
-                            idx: st.idx,
-                            is_frag1: st.is_frag1,
-                            cflow_hint: 0,
-                            data: 0,
-                            fault: 0,
-                            phys_addr: 0,
-                            size: 0,
-                            ready_cycle: cyc,
-                            gate_wb: None,
-                            gate_ok: false,
-                            beat_data: DCACHE_BEAT_ZERO,
-                            bank_map: DCACHE_BANK_MAP_EMPTY,
-                            use_bank_map: false,
-                            exok: false,
-                        };
-                    }
-                    work_store = None;
+                        let mut pk = 0;
+                        while pk < PUSH_DEPTH {
+                            if push_q[pk].valid && push_q[pk].line_addr == la {
+                                push_q[pk].line_data = pure::merge_masked(
+                                    &push_q[pk].line_data,
+                                    st.line_mask,
+                                    &st.line_data,
+                                );
+                                push_q[pk].upd_cycle = cyc;
+                            }
+                            pk += 1;
+                        }
+                        if touch_count < 4 {
+                            touches[touch_count] = SetWay { index, way: hw };
+                            touch_count = touch_count.wrapping_add(1);
+                        }
+                        if let Some(tk) = hit_tok {
+                            toks[tk] = RespToken {
+                                valid: true,
+                                kind: TOK_STORE,
+                                idx: st.idx,
+                                is_frag1: st.is_frag1,
+                                cflow_hint: 0,
+                                data: 0,
+                                fault: 0,
+                                phys_addr: 0,
+                                size: 0,
+                                ready_cycle: cyc,
+                                gate_wb: None,
+                                gate_ok: false,
+                                beat_data: DCACHE_BEAT_ZERO,
+                                bank_map: DCACHE_BANK_MAP_EMPTY,
+                                use_bank_map: false,
+                                exok: false,
+                            };
+                        }
+                        work_store = None;
                     }
                 } else {
                     // Miss: coalesce into ALLOCATED/MEM_ISSUED CLS_STORE MSHR or allocate.
@@ -2082,8 +2137,12 @@ impl<
                         if is_inval || is_flush {
                             if let Some(wy) = way_opt {
                                 if self.state_pf_tag_valid[index][wy] && pf_tag_clear_count < 4 {
-                                    self.pf_fb_enqueue(&mut pf_fb, self.state_pf_tag_ipf[index][wy],
-                                        self.state_pf_tag_src[index][wy], PF_EV_UNUSED);
+                                    self.pf_fb_enqueue(
+                                        &mut pf_fb,
+                                        self.state_pf_tag_ipf[index][wy],
+                                        self.state_pf_tag_src[index][wy],
+                                        PF_EV_UNUSED,
+                                    );
                                     pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: wy };
                                     pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
                                 }
@@ -2319,7 +2378,8 @@ impl<
                         nc_done = true;
                         nc_fault = true;
                         nc_seq = false;
-                    } else if pure::mem_type_device(req.memory_type) && !req.use_bank_map
+                    } else if pure::mem_type_device(req.memory_type)
+                        && !req.use_bank_map
                         && req.size != 0
                         && pure::byte_offset(req.phys_addr).wrapping_add(req.size as usize)
                             > CACHE_BLK_SIZE
@@ -2469,8 +2529,12 @@ impl<
                                 touch_count = touch_count.wrapping_add(1);
                             }
                             if self.state_pf_tag_valid[index][hw] && pf_tag_clear_count < 4 {
-                                self.pf_fb_enqueue(&mut pf_fb, self.state_pf_tag_ipf[index][hw],
-                                    self.state_pf_tag_src[index][hw], PF_EV_USEFUL);
+                                self.pf_fb_enqueue(
+                                    &mut pf_fb,
+                                    self.state_pf_tag_ipf[index][hw],
+                                    self.state_pf_tag_src[index][hw],
+                                    PF_EV_USEFUL,
+                                );
                                 pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: hw };
                                 pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
                             }
@@ -2478,13 +2542,11 @@ impl<
                             // predictor (3.2); a refill push sets D
                             // presence before L1 can accept (2.4).
                             if pred_train_count < 4 {
-                                pred_trains[pred_train_count] =
-                                    SetWay { index, way: hw };
+                                pred_trains[pred_train_count] = SetWay { index, way: hw };
                                 pred_train_count = pred_train_count.wrapping_add(1);
                             }
                             if push_slot.is_some() && pres_d_set_count < 4 {
-                                pres_d_sets[pres_d_set_count] =
-                                    SetWay { index, way: hw };
+                                pres_d_sets[pres_d_set_count] = SetWay { index, way: hw };
                                 pres_d_set_count = pres_d_set_count.wrapping_add(1);
                             }
                             if let Some(ps) = push_slot {
@@ -2682,8 +2744,12 @@ impl<
                 if is_inval || is_flush {
                     if let Some(wy) = way_opt {
                         if self.state_pf_tag_valid[index][wy] && pf_tag_clear_count < 4 {
-                            self.pf_fb_enqueue(&mut pf_fb, self.state_pf_tag_ipf[index][wy],
-                                self.state_pf_tag_src[index][wy], PF_EV_UNUSED);
+                            self.pf_fb_enqueue(
+                                &mut pf_fb,
+                                self.state_pf_tag_ipf[index][wy],
+                                self.state_pf_tag_src[index][wy],
+                                PF_EV_UNUSED,
+                            );
                             pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: wy };
                             pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
                         }
@@ -2748,7 +2814,6 @@ impl<
             si += 1;
         }
 
-
         // 1d. Service / A/D / order intake (§§1.2-1.4). Admission was
         // gated at the callee by per-class queue depth; shapes that
         // cannot issue complete as fault/feedback entries here so
@@ -2758,15 +2823,24 @@ impl<
                 let mut si = 0;
                 while si < 32 {
                     if !svcs[si].valid {
-                        let bad = req.size == 0 || req.size > CACHE_BLK_SIZE
-                            || pure::byte_offset(req.paddr).wrapping_add(req.size)
-                                > CACHE_BLK_SIZE;
+                        let bad = req.size == 0
+                            || req.size > CACHE_BLK_SIZE
+                            || pure::byte_offset(req.paddr).wrapping_add(req.size) > CACHE_BLK_SIZE;
                         svcs[si] = SvcEntry {
-                            valid: true, kind: SVC_IC, id: req.mshr_id, tid: req.tid,
-                            paddr: req.paddr, size: req.size as u8, epoch: 0,
-                            dest: PF_DEST_ICACHE, source_id: 0,
-                            done: bad, fault: if bad { 1 } else { 0 },
-                            data: CACHE_LINE_ZERO, accept_cycle: cyc, merged_demand: false,
+                            valid: true,
+                            kind: SVC_IC,
+                            id: req.mshr_id,
+                            tid: req.tid,
+                            paddr: req.paddr,
+                            size: req.size as u8,
+                            epoch: 0,
+                            dest: PF_DEST_ICACHE,
+                            source_id: 0,
+                            done: bad,
+                            fault: if bad { 1 } else { 0 },
+                            data: CACHE_LINE_ZERO,
+                            accept_cycle: cyc,
+                            merged_demand: false,
                         };
                         break;
                     }
@@ -2781,11 +2855,20 @@ impl<
                     // §3.6: an aligned PTE read selects eight bytes.
                     let bad = req.size != 8 || (req.paddr & 7) != 0;
                     svcs[si] = SvcEntry {
-                        valid: true, kind: SVC_MMU_RD, id: req.id, tid: 0,
-                        paddr: req.paddr, size: 8, epoch: 0,
-                        dest: PF_DEST_PL2, source_id: 0,
-                        done: bad, fault: if bad { 1 } else { 0 },
-                        data: CACHE_LINE_ZERO, accept_cycle: cyc, merged_demand: false,
+                        valid: true,
+                        kind: SVC_MMU_RD,
+                        id: req.id,
+                        tid: 0,
+                        paddr: req.paddr,
+                        size: 8,
+                        epoch: 0,
+                        dest: PF_DEST_PL2,
+                        source_id: 0,
+                        done: bad,
+                        fault: if bad { 1 } else { 0 },
+                        data: CACHE_LINE_ZERO,
+                        accept_cycle: cyc,
+                        merged_demand: false,
                     };
                     break;
                 }
@@ -2802,9 +2885,7 @@ impl<
             };
             if let Some(req) = req_opt {
                 let la = pure::line_addr_of(req.line_addr);
-                if req.destination > PF_DEST_L1D
-                    || (req.attributes & PF_ATTR_CACHEABLE) == 0
-                {
+                if req.destination > PF_DEST_L1D || (req.attributes & PF_ATTR_CACHEABLE) == 0 {
                     self.pf_fb_enqueue(&mut pf_fb, is_ipf, req.source_id, PF_EV_REJECTED);
                 } else {
                     let mut dup = false;
@@ -2828,11 +2909,20 @@ impl<
                         while sj < 32 {
                             if !svcs[sj].valid {
                                 svcs[sj] = SvcEntry {
-                                    valid: true, kind, id: req.source_id, tid: 0,
-                                    paddr: la, size: CACHE_BLK_SIZE as u8,
-                                    epoch: req.epoch, dest: req.destination,
-                                    source_id: req.source_id, done: false, fault: 0,
-                                    data: CACHE_LINE_ZERO, accept_cycle: cyc, merged_demand: false,
+                                    valid: true,
+                                    kind,
+                                    id: req.source_id,
+                                    tid: 0,
+                                    paddr: la,
+                                    size: CACHE_BLK_SIZE as u8,
+                                    epoch: req.epoch,
+                                    dest: req.destination,
+                                    source_id: req.source_id,
+                                    done: false,
+                                    fault: 0,
+                                    data: CACHE_LINE_ZERO,
+                                    accept_cycle: cyc,
+                                    merged_demand: false,
                                 };
                                 break;
                             }
@@ -2848,9 +2938,14 @@ impl<
             while ai < 2 {
                 if !ads[ai].valid {
                     ads[ai] = AdEntry {
-                        valid: true, paddr: req.paddr,
-                        expected_pte: req.expected_pte, new_pte: req.new_pte,
-                        id: req.id, done: false, success: false, fault: 0,
+                        valid: true,
+                        paddr: req.paddr,
+                        expected_pte: req.expected_pte,
+                        new_pte: req.new_pte,
+                        id: req.id,
+                        done: false,
+                        success: false,
+                        fault: 0,
                         accept_cycle: cyc,
                     };
                     break;
@@ -2863,9 +2958,14 @@ impl<
             while oi < 4 {
                 if !orders[oi].valid {
                     orders[oi] = OrderEntry {
-                        valid: true, tid: req.tid, cut: req.cut,
-                        pred: req.pred, succ: req.succ, id: req.id,
-                        nc_cut_seq: next_nc_seq, write_cut: next_write_seq,
+                        valid: true,
+                        tid: req.tid,
+                        cut: req.cut,
+                        pred: req.pred,
+                        succ: req.succ,
+                        id: req.id,
+                        nc_cut_seq: next_nc_seq,
+                        write_cut: next_write_seq,
                     };
                     break;
                 }
@@ -2921,8 +3021,15 @@ impl<
                         // consumers take the writeback version first.
                         let wb_la = wbs[wk].line_addr;
                         let wb_data = wbs[wk].line_data;
-                        self.patch_consumers(wb_la, &wb_data, u64::MAX,
-                            &mut toks, &mut push_q, &mut mshrs, &mut svcs);
+                        self.patch_consumers(
+                            wb_la,
+                            &wb_data,
+                            u64::MAX,
+                            &mut toks,
+                            &mut push_q,
+                            &mut mshrs,
+                            &mut svcs,
+                        );
                         if resp.error {
                             set_wb_err = true;
                             if async_wb.is_none() {
@@ -2959,7 +3066,8 @@ impl<
             if !matched {
                 let mut nk = 0;
                 while nk < NUM_NC {
-                    if ncs[nk].valid && ncs[nk].issued && !ncs[nk].done && ncs[nk].mem_id == resp.id {
+                    if ncs[nk].valid && ncs[nk].issued && !ncs[nk].done && ncs[nk].mem_id == resp.id
+                    {
                         if ncs[nk].seq_beat {
                             // One exact byte landed for lane `beat_next`.
                             let lane = ncs[nk].beat_next as usize;
@@ -3004,11 +3112,10 @@ impl<
                                 let mut bn = 0usize;
                                 while bn < 16 {
                                     if ncs[nk].bank_map[bn].present {
-                                        let off = bn.wrapping_add(
-                                            16usize.wrapping_mul(
+                                        let off =
+                                            bn.wrapping_add(16usize.wrapping_mul(
                                                 ncs[nk].bank_map[bn].bankaddr as usize,
-                                            ),
-                                        );
+                                            ));
                                         if off >= lo && off.wrapping_sub(lo) < CACHE_BLK_SIZE {
                                             beat[bn] = resp.data[off.wrapping_sub(lo)];
                                         }
@@ -3119,12 +3226,18 @@ impl<
                         wseq: self.state_line_wseq[index][victim],
                     };
                 }
-                if existing.is_none() && self.state_valid[index][victim]
-                    && self.state_pf_tag_valid[index][victim] && pf_tag_clear_count < 4
+                if existing.is_none()
+                    && self.state_valid[index][victim]
+                    && self.state_pf_tag_valid[index][victim]
+                    && pf_tag_clear_count < 4
                 {
                     // §3.7 replacement before use reports unused.
-                    self.pf_fb_enqueue(&mut pf_fb, self.state_pf_tag_ipf[index][victim],
-                        self.state_pf_tag_src[index][victim], PF_EV_UNUSED);
+                    self.pf_fb_enqueue(
+                        &mut pf_fb,
+                        self.state_pf_tag_ipf[index][victim],
+                        self.state_pf_tag_src[index][victim],
+                        PF_EV_UNUSED,
+                    );
                     pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: victim };
                     pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
                 }
@@ -3155,8 +3268,15 @@ impl<
                     dirty: install_dirty,
                     wseq: m.wseq,
                 });
-                self.patch_consumers(m.line_addr, &merged, u64::MAX,
-                    &mut toks, &mut push_q, &mut mshrs, &mut svcs);
+                self.patch_consumers(
+                    m.line_addr,
+                    &merged,
+                    u64::MAX,
+                    &mut toks,
+                    &mut push_q,
+                    &mut mshrs,
+                    &mut svcs,
+                );
                 mshrs[mk].fill_data = merged;
                 mshrs[mk].state = ST_PUSH_PENDING;
                 if m.push_needed {
@@ -3194,8 +3314,7 @@ impl<
                         }
                         mshrs[mk].push_enq_cycle = cyc;
                         if pres_d_set_count < 4 {
-                            pres_d_sets[pres_d_set_count] =
-                                SetWay { index, way: victim };
+                            pres_d_sets[pres_d_set_count] = SetWay { index, way: victim };
                             pres_d_set_count = pres_d_set_count.wrapping_add(1);
                         }
                     }
@@ -3251,12 +3370,12 @@ impl<
                     let r_tag = pure::extract_tag(la, idx_bits);
                     let mut rw = 0;
                     while rw < ASSOC {
-                        if self.state_valid[r_index][rw]
-                            && self.state_tag[r_index][rw] == r_tag
-                        {
+                        if self.state_valid[r_index][rw] && self.state_tag[r_index][rw] == r_tag {
                             if pres_d_set_count < 4 {
-                                pres_d_sets[pres_d_set_count] =
-                                    SetWay { index: r_index, way: rw };
+                                pres_d_sets[pres_d_set_count] = SetWay {
+                                    index: r_index,
+                                    way: rw,
+                                };
                                 pres_d_set_count = pres_d_set_count.wrapping_add(1);
                             }
                             break;
@@ -3267,7 +3386,6 @@ impl<
             }
             mk2 += 1;
         }
-
 
         // =================================================================
         // PHASE 2b: PTE A/D CAS ENGINE (§3.6) + SERVICE PROGRESS (§§3.6-3.7)
@@ -3310,7 +3428,8 @@ impl<
                 if let Some(mg) = arr_merge {
                     let index = pure::extract_index(la, NUM_SETS);
                     let tg = pure::extract_tag(la, idx_bits);
-                    if mg.index == index && self.state_valid[index][mg.way]
+                    if mg.index == index
+                        && self.state_valid[index][mg.way]
                         && self.state_tag[index][mg.way] == tg
                     {
                         held_conflict = true;
@@ -3321,9 +3440,35 @@ impl<
                 // reporting success without it would lose the
                 // A/D update. Merges are finite, so this retries.
                 if !held_conflict && arr_merge.is_none() {
-                    let (fresh, cover) = self.fresh_line(la, CACHE_LINE_ZERO, 0,
-                        &mshrs, &wbs, arr_install, arr_merge, work_store);
-                    if cover == u64::MAX {
+                    let (fresh, cover) = self.fresh_line(
+                        la,
+                        CACHE_LINE_ZERO,
+                        0,
+                        &mshrs,
+                        &wbs,
+                        arr_install,
+                        arr_merge,
+                        work_store,
+                    );
+                    // Freshness (3.6 orders older writes): an
+                    // undrained store covering the PTE word must
+                    // drain before the CAS, else its drain would
+                    // overwrite the A/D update after success.
+                    let (_, undrained_cover) = {
+                        let mut data = fresh;
+                        let mut cover = 0u64;
+                        if let Some(pr) = self.l1d_undrained_probe.try_call(la) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        if let Some(pr) = self.bridge_undrained_probe.try_call(la) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        (data, cover)
+                    };
+                    let word_cover = pure::span_mask(off, 8);
+                    if cover == u64::MAX && (undrained_cover & word_cover) == 0 {
                         let pte = pure::extract_bytes(&fresh, off, 8);
                         if pte != ad.expected_pte {
                             // Mismatch: no write, walker re-reads.
@@ -3343,9 +3488,7 @@ impl<
                             let mut res_way: Option<usize> = None;
                             let mut w = 0;
                             while w < ASSOC {
-                                if self.state_valid[index][w]
-                                    && self.state_tag[index][w] == tg
-                                {
+                                if self.state_valid[index][w] && self.state_tag[index][w] == tg {
                                     res_way = Some(w);
                                     break;
                                 }
@@ -3363,8 +3506,11 @@ impl<
                             if let Some(rw) = res_way {
                                 if arr_merge.is_none() {
                                     arr_merge = Some(ArrMergeOp {
-                                        index, way: rw, mask: word_mask,
-                                        data: word_line, wseq: next_write_seq,
+                                        index,
+                                        way: rw,
+                                        mask: word_mask,
+                                        data: word_line,
+                                        wseq: next_write_seq,
                                     });
                                     next_write_seq = next_write_seq.wrapping_add(1);
                                 }
@@ -3375,7 +3521,10 @@ impl<
                             while wk < NUM_WB {
                                 if wbs[wk].valid && wbs[wk].line_addr == la {
                                     wbs[wk].line_data = pure::merge_masked(
-                                        &wbs[wk].line_data, word_mask, &word_line);
+                                        &wbs[wk].line_data,
+                                        word_mask,
+                                        &word_line,
+                                    );
                                 }
                                 wk += 1;
                             }
@@ -3384,14 +3533,20 @@ impl<
                                 if mshrs[mk].valid && mshrs[mk].line_addr == la {
                                     if mshrs[mk].state >= ST_FILL_DONE {
                                         mshrs[mk].fill_data = pure::merge_masked(
-                                            &mshrs[mk].fill_data, word_mask, &word_line);
+                                            &mshrs[mk].fill_data,
+                                            word_mask,
+                                            &word_line,
+                                        );
                                     }
                                     let mut j = 0;
                                     while j < mshrs[mk].num_waiters && j < MAX_W {
                                         let wt = &mut mshrs[mk].waiters[j];
                                         if !wt.is_load && wt.drain_mask != 0 {
                                             wt.line_data = pure::merge_masked(
-                                                &wt.line_data, word_mask, &word_line);
+                                                &wt.line_data,
+                                                word_mask,
+                                                &word_line,
+                                            );
                                             wt.drain_mask |= word_mask;
                                         }
                                         j += 1;
@@ -3399,8 +3554,15 @@ impl<
                                 }
                                 mk += 1;
                             }
-                            self.patch_consumers(la, &word_line, word_mask,
-                                &mut toks, &mut push_q, &mut mshrs, &mut svcs);
+                            self.patch_consumers(
+                                la,
+                                &word_line,
+                                word_mask,
+                                &mut toks,
+                                &mut push_q,
+                                &mut mshrs,
+                                &mut svcs,
+                            );
                             // Refresh a possible L1D copy with the
                             // post-CAS line; if the push path is full
                             // the stale-copy withdrawal is the
@@ -3431,9 +3593,11 @@ impl<
                                     push_q[slot].upd_cycle = cyc;
                                 } else {
                                     push_q[slot] = PushEntry {
-                                        valid: true, line_addr: la,
+                                        valid: true,
+                                        line_addr: la,
                                         line_data: new_line,
-                                        enq_cycle: cyc, upd_cycle: cyc,
+                                        enq_cycle: cyc,
+                                        upd_cycle: cyc,
                                     };
                                 }
                             }
@@ -3441,6 +3605,9 @@ impl<
                             ads[ah].success = true;
                             ads[ah].fault = 0;
                         }
+                    } else if cover == u64::MAX {
+                        // Undrained PTE-word store: wait for its
+                        // drain; the line is already resident.
                     } else {
                         // Acquire the line through the shared fill
                         // path (Unique permission is the CHI seam).
@@ -3455,9 +3622,7 @@ impl<
                         }
                         match mshr_same {
                             Some(mk) => {
-                                if mshrs[mk].fault != 0
-                                    && mshrs[mk].state >= ST_PUSH_PENDING
-                                {
+                                if mshrs[mk].fault != 0 && mshrs[mk].state >= ST_PUSH_PENDING {
                                     ads[ah].done = true;
                                     ads[ah].fault = 1;
                                 }
@@ -3503,12 +3668,19 @@ impl<
                     sqi += 1;
                 }
                 if is_pf && suppressed {
-                    self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                        sv.source_id, PF_EV_DROPPED);
+                    self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF, sv.source_id, PF_EV_DROPPED);
                     svcs[si] = SVC_ENTRY_EMPTY;
                 } else {
-                    let (fresh, cover) = self.fresh_line(la, CACHE_LINE_ZERO, 0,
-                        &mshrs, &wbs, arr_install, arr_merge, work_store);
+                    let (fresh, cover) = self.fresh_line(
+                        la,
+                        CACHE_LINE_ZERO,
+                        0,
+                        &mshrs,
+                        &wbs,
+                        arr_install,
+                        arr_merge,
+                        work_store,
+                    );
                     // Resident/install way, for PL2-destination tags
                     // and demand-use feedback.
                     let index = pure::extract_index(la, NUM_SETS);
@@ -3529,15 +3701,18 @@ impl<
                             }
                         }
                     }
-                    if cover == u64::MAX && !(is_pf && sv.dest == PF_DEST_PL2 && res_way.is_none()) {
+                    if cover == u64::MAX && !(is_pf && sv.dest == PF_DEST_PL2 && res_way.is_none())
+                    {
                         if is_pf {
                             // Promotion: a demand coalesced into the
                             // hint acquisition before its return.
                             let mut promoted = false;
                             let mut mk = 0;
                             while mk < NUM_MSHRS {
-                                if mshrs[mk].valid && mshrs[mk].line_addr == la
-                                    && mshrs[mk].pf_kind != 0 && mshrs[mk].pf_promoted
+                                if mshrs[mk].valid
+                                    && mshrs[mk].line_addr == la
+                                    && mshrs[mk].pf_kind != 0
+                                    && mshrs[mk].pf_promoted
                                 {
                                     promoted = true;
                                     break;
@@ -3545,17 +3720,27 @@ impl<
                                 mk += 1;
                             }
                             if promoted || sv.merged_demand {
-                                self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                                    sv.source_id, PF_EV_LATE);
+                                self.pf_fb_enqueue(
+                                    &mut pf_fb,
+                                    sv.kind == SVC_IPF,
+                                    sv.source_id,
+                                    PF_EV_LATE,
+                                );
                                 svcs[si] = SVC_ENTRY_EMPTY;
                             } else if sv.dest == PF_DEST_PL2 {
                                 if let Some(rw) = res_way {
                                     if self.state_pf_tag_valid[index][rw] {
-                                        self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                                            sv.source_id, PF_EV_DROPPED);
+                                        self.pf_fb_enqueue(
+                                            &mut pf_fb,
+                                            sv.kind == SVC_IPF,
+                                            sv.source_id,
+                                            PF_EV_DROPPED,
+                                        );
                                     } else if pf_tag_set_count < 4 {
                                         pf_tag_sets[pf_tag_set_count] = PfTagOp {
-                                            index, way: rw, src: sv.source_id,
+                                            index,
+                                            way: rw,
+                                            src: sv.source_id,
                                             is_ipf: sv.kind == SVC_IPF,
                                         };
                                         pf_tag_set_count = pf_tag_set_count.wrapping_add(1);
@@ -3589,19 +3774,29 @@ impl<
                                             push_q[slot].upd_cycle = cyc;
                                         } else {
                                             push_q[slot] = PushEntry {
-                                                valid: true, line_addr: la,
+                                                valid: true,
+                                                line_addr: la,
                                                 line_data: fresh,
-                                                enq_cycle: cyc, upd_cycle: cyc,
+                                                enq_cycle: cyc,
+                                                upd_cycle: cyc,
                                             };
                                         }
-                                        self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                                            sv.source_id, PF_EV_DELIVERED);
+                                        self.pf_fb_enqueue(
+                                            &mut pf_fb,
+                                            sv.kind == SVC_IPF,
+                                            sv.source_id,
+                                            PF_EV_DELIVERED,
+                                        );
                                     }
                                     None => {
                                         // Push path lacks capacity: omit
                                         // the speculative copy (§3.7).
-                                        self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                                            sv.source_id, PF_EV_DROPPED);
+                                        self.pf_fb_enqueue(
+                                            &mut pf_fb,
+                                            sv.kind == SVC_IPF,
+                                            sv.source_id,
+                                            PF_EV_DROPPED,
+                                        );
                                     }
                                 }
                                 svcs[si] = SVC_ENTRY_EMPTY;
@@ -3614,14 +3809,14 @@ impl<
                             }
                         } else {
                             if let Some(rw) = res_way {
-                                if self.state_pf_tag_valid[index][rw]
-                                    && pf_tag_clear_count < 4
-                                {
-                                    self.pf_fb_enqueue(&mut pf_fb,
+                                if self.state_pf_tag_valid[index][rw] && pf_tag_clear_count < 4 {
+                                    self.pf_fb_enqueue(
+                                        &mut pf_fb,
                                         self.state_pf_tag_ipf[index][rw],
-                                        self.state_pf_tag_src[index][rw], PF_EV_USEFUL);
-                                    pf_tag_clears[pf_tag_clear_count] =
-                                        SetWay { index, way: rw };
+                                        self.state_pf_tag_src[index][rw],
+                                        PF_EV_USEFUL,
+                                    );
+                                    pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: rw };
                                     pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
                                 }
                             }
@@ -3643,8 +3838,12 @@ impl<
                             wk += 1;
                         }
                         if wb_owns {
-                            self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                                sv.source_id, PF_EV_DROPPED);
+                            self.pf_fb_enqueue(
+                                &mut pf_fb,
+                                sv.kind == SVC_IPF,
+                                sv.source_id,
+                                PF_EV_DROPPED,
+                            );
                             svcs[si] = SVC_ENTRY_EMPTY;
                         }
                     } else {
@@ -3659,21 +3858,24 @@ impl<
                         }
                         match mshr_same {
                             Some(mk) => {
-                                if mshrs[mk].fault != 0
-                                    && mshrs[mk].state >= ST_PUSH_PENDING
-                                {
+                                if mshrs[mk].fault != 0 && mshrs[mk].state >= ST_PUSH_PENDING {
                                     if is_pf {
                                         // Suppress the speculative
                                         // fill on error (§3.7).
-                                        self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                                            sv.source_id, PF_EV_DROPPED);
+                                        self.pf_fb_enqueue(
+                                            &mut pf_fb,
+                                            sv.kind == SVC_IPF,
+                                            sv.source_id,
+                                            PF_EV_DROPPED,
+                                        );
                                         svcs[si] = SVC_ENTRY_EMPTY;
                                     } else {
                                         svcs[si].done = true;
                                         svcs[si].fault = 1;
                                         svcs[si].data = CACHE_LINE_ZERO;
                                     }
-                                } else if is_pf && mshrs[mk].pf_kind == 0
+                                } else if is_pf
+                                    && mshrs[mk].pf_kind == 0
                                     && mshrs[mk].access_class == CLS_LOAD
                                 {
                                     svcs[si].merged_demand = true;
@@ -3694,8 +3896,12 @@ impl<
                                 if is_pf && free_n <= 4 {
                                     // Hints use only the shared
                                     // remainder (§2.3).
-                                    self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                                        sv.source_id, PF_EV_DROPPED);
+                                    self.pf_fb_enqueue(
+                                        &mut pf_fb,
+                                        sv.kind == SVC_IPF,
+                                        sv.source_id,
+                                        PF_EV_DROPPED,
+                                    );
                                     svcs[si] = SVC_ENTRY_EMPTY;
                                 } else if free_n > 0 {
                                     let mut fj2 = 0;
@@ -3761,39 +3967,41 @@ impl<
         let mut fill_first: Option<usize> = None;
         let mut fill_pass = 0usize;
         while fill_pass < 2 && fill_first.is_none() {
-        let mut fi = 0;
-        while fi < NUM_MSHRS {
-            if mshrs[fi].valid && mshrs[fi].state == ST_ALLOCATED && fill_first.is_none()
-                && ((fill_pass == 0 && mshrs[fi].pf_kind == 0)
-                    || (fill_pass == 1 && mshrs[fi].pf_kind != 0))
-            {
-                let la = mshrs[fi].line_addr;
-                // I5: wait if another MSHR already tracks this line.
-                let mut same = 0usize;
-                let mut mk = 0;
-                while mk < NUM_MSHRS {
-                    if mshrs[mk].valid && mshrs[mk].line_addr == la {
-                        same = same.wrapping_add(1);
+            let mut fi = 0;
+            while fi < NUM_MSHRS {
+                if mshrs[fi].valid
+                    && mshrs[fi].state == ST_ALLOCATED
+                    && fill_first.is_none()
+                    && ((fill_pass == 0 && mshrs[fi].pf_kind == 0)
+                        || (fill_pass == 1 && mshrs[fi].pf_kind != 0))
+                {
+                    let la = mshrs[fi].line_addr;
+                    // I5: wait if another MSHR already tracks this line.
+                    let mut same = 0usize;
+                    let mut mk = 0;
+                    while mk < NUM_MSHRS {
+                        if mshrs[mk].valid && mshrs[mk].line_addr == la {
+                            same = same.wrapping_add(1);
+                        }
+                        mk += 1;
                     }
-                    mk += 1;
-                }
-                // I6: WB-before-FILL per line.
-                let mut wb_blk = false;
-                let mut wj = 0;
-                while wj < NUM_WB {
-                    if wbs[wj].valid && wbs[wj].line_addr == la {
-                        wb_blk = true;
-                        break;
+                    // I6: WB-before-FILL per line.
+                    let mut wb_blk = false;
+                    let mut wj = 0;
+                    while wj < NUM_WB {
+                        if wbs[wj].valid && wbs[wj].line_addr == la {
+                            wb_blk = true;
+                            break;
+                        }
+                        wj += 1;
                     }
-                    wj += 1;
+                    if same <= 1 && !wb_blk {
+                        fill_first = Some(fi);
+                    }
                 }
-                if same <= 1 && !wb_blk {
-                    fill_first = Some(fi);
-                }
+                fi += 1;
             }
-            fi += 1;
-        }
-        fill_pass += 1;
+            fill_pass += 1;
         }
 
         // §6.2 scheduler: oldest ready NC slot. Gates, in order:
@@ -3812,7 +4020,8 @@ impl<
                 let mut blocked = false;
                 let mut oi = 0;
                 while oi < 4 {
-                    if orders[oi].valid && cand.seq >= orders[oi].nc_cut_seq
+                    if orders[oi].valid
+                        && cand.seq >= orders[oi].nc_cut_seq
                         && (orders[oi].succ & pure::order_class_of(cand.memory_type)) != 0
                     {
                         blocked = true;
@@ -3835,13 +4044,15 @@ impl<
                             // slot when bytes are disjoint.
                             blocked = true;
                         }
-                        if !blocked && old.span_lo < cand.span_hi
+                        if !blocked
+                            && old.span_lo < cand.span_hi
                             && cand.span_lo < old.span_hi
                             && (!old.is_load || !cand.is_load || old.excl || cand.excl)
                         {
                             blocked = true;
                         }
-                        if !blocked && old.endpoint != cand.endpoint
+                        if !blocked
+                            && old.endpoint != cand.endpoint
                             && pure::mem_type_strong_io(old.memory_type)
                             && pure::mem_type_strong_io(cand.memory_type)
                         {
@@ -3940,6 +4151,7 @@ impl<
                             paddr: wbs[ws].line_addr,
                             size: CACHE_BLK_SIZE as u8,
                             is_write: true,
+                            access_class: MEM_ACCESS_STORE,
                             data: wbs[ws].line_data,
                             id: mid,
                             memory_type: MEM_TYPE_CACHEABLE,
@@ -3953,10 +4165,46 @@ impl<
                     }
                 } else if cls == 1 {
                     if let Some(fs) = fill_first {
+                        // PMA class of the originating access: a
+                        // merged acquisition carries the strictest
+                        // live demand class for the line (fetch
+                        // over walker over data); a store-merge
+                        // fill is a store-class read.
+                        let mut access_class = if mshrs[fs].access_class == CLS_STORE {
+                            MEM_ACCESS_STORE
+                        } else if mshrs[fs].pf_kind == 1 {
+                            MEM_ACCESS_FETCH
+                        } else {
+                            MEM_ACCESS_DATA
+                        };
+                        let mut svi = 0;
+                        while svi < 32 {
+                            let sv = svcs[svi];
+                            if sv.valid && pure::line_addr_of(sv.paddr) == mshrs[fs].line_addr {
+                                if sv.kind == SVC_IC || sv.kind == SVC_IPF {
+                                    access_class = MEM_ACCESS_FETCH;
+                                } else if sv.kind == SVC_MMU_RD && access_class != MEM_ACCESS_FETCH
+                                {
+                                    access_class = MEM_ACCESS_WALKER;
+                                }
+                            }
+                            svi += 1;
+                        }
+                        let mut adi = 0;
+                        while adi < 2 {
+                            if ads[adi].valid
+                                && pure::line_addr_of(ads[adi].paddr) == mshrs[fs].line_addr
+                                && access_class != MEM_ACCESS_FETCH
+                            {
+                                access_class = MEM_ACCESS_WALKER;
+                            }
+                            adi += 1;
+                        }
                         self.pl2_mem_req.call(PL2MemReq {
                             paddr: mshrs[fs].line_addr,
                             size: CACHE_BLK_SIZE as u8,
                             is_write: false,
+                            access_class,
                             data: CACHE_LINE_ZERO,
                             id: mid,
                             memory_type: MEM_TYPE_CACHEABLE,
@@ -4002,8 +4250,7 @@ impl<
                             let info = pure::nc_beat_info(&nc.bank_map);
                             let lo = ((info >> 8) & 0xFF) as usize;
                             let hi = ((info >> 16) & 0xFF) as usize;
-                            req_paddr =
-                                pure::line_addr_of(nc.phys_addr).wrapping_add(lo as u64);
+                            req_paddr = pure::line_addr_of(nc.phys_addr).wrapping_add(lo as u64);
                             req_size = hi.wrapping_sub(lo).wrapping_add(1) as u8;
                             if !nc.is_load {
                                 let mut dl = CACHE_LINE_ZERO;
@@ -4011,7 +4258,8 @@ impl<
                                 while bn < 16 {
                                     if nc.bank_map[bn].present {
                                         let off = bn.wrapping_add(
-                                            16usize.wrapping_mul(nc.bank_map[bn].bankaddr as usize));
+                                            16usize.wrapping_mul(nc.bank_map[bn].bankaddr as usize),
+                                        );
                                         if off >= lo && off.wrapping_sub(lo) < CACHE_BLK_SIZE {
                                             dl[off.wrapping_sub(lo)] = nc.beat_data[bn];
                                         }
@@ -4026,6 +4274,11 @@ impl<
                         paddr: req_paddr,
                         size: req_size,
                         is_write: !nc.is_load,
+                        access_class: if nc.is_load {
+                            MEM_ACCESS_DATA
+                        } else {
+                            MEM_ACCESS_STORE
+                        },
                         data: req_data,
                         id: mid,
                         memory_type: nc.memory_type,
@@ -4062,8 +4315,16 @@ impl<
                 // the freshest PL2-local version, never the version
                 // latched at upsert. A drained store that landed
                 // after enqueue is in the pushed line.
-                let (fresh, _cover) = self.fresh_line(pe.line_addr, pe.line_data, u64::MAX,
-                    &mshrs, &wbs, arr_install, arr_merge, work_store);
+                let (fresh, _cover) = self.fresh_line(
+                    pe.line_addr,
+                    pe.line_data,
+                    u64::MAX,
+                    &mshrs,
+                    &wbs,
+                    arr_install,
+                    arr_merge,
+                    work_store,
+                );
                 self.pl2_refill_push.call(PL2RefillPush {
                     line_addr: pe.line_addr,
                     line_data: fresh,
@@ -4098,7 +4359,8 @@ impl<
             if t.valid && cyc >= t.ready_cycle && (t.gate_wb.is_none() || t.gate_ok) {
                 if t.kind == TOK_ACK {
                     if ack_budget > 0 && self.cache_ctrl_ack.rdy() {
-                        self.cache_ctrl_ack.call(CacheCtrlAck { tag: t.data as u16 });
+                        self.cache_ctrl_ack
+                            .call(CacheCtrlAck { tag: t.data as u16 });
                         ack_budget = ack_budget.wrapping_sub(1);
                         toks[tk] = RESP_TOKEN_EMPTY;
                     }
@@ -4109,13 +4371,24 @@ impl<
                         let mut resp_beat = t.beat_data;
                         if t.fault == 0 {
                             let la = pure::line_addr_of(t.phys_addr);
-                            let (fresh, cover) = self.fresh_line(la, CACHE_LINE_ZERO, 0,
-                                &mshrs, &wbs, arr_install, arr_merge, work_store);
-                            let span = pure::span_mask(pure::byte_offset(t.phys_addr),
-                                t.size as usize);
+                            let (fresh, cover) = self.fresh_line(
+                                la,
+                                CACHE_LINE_ZERO,
+                                0,
+                                &mshrs,
+                                &wbs,
+                                arr_install,
+                                arr_merge,
+                                work_store,
+                            );
+                            let span =
+                                pure::span_mask(pure::byte_offset(t.phys_addr), t.size as usize);
                             if (cover & span) == span {
-                                resp_data = pure::extract_bytes(&fresh,
-                                    pure::byte_offset(t.phys_addr), t.size as usize);
+                                resp_data = pure::extract_bytes(
+                                    &fresh,
+                                    pure::byte_offset(t.phys_addr),
+                                    t.size as usize,
+                                );
                             }
                             if t.use_bank_map && cover == u64::MAX {
                                 resp_beat = pure::extract_beat_bytes(&fresh, &t.bank_map);
@@ -4224,8 +4497,15 @@ impl<
                             // landed after the fill is in the waiter
                             // response, not the latched fill version.
                             let (fresh, _cover) = self.fresh_line(
-                                mshrs[mk3].line_addr, mshrs[mk3].fill_data, u64::MAX,
-                                &mshrs, &wbs, arr_install, arr_merge, work_store);
+                                mshrs[mk3].line_addr,
+                                mshrs[mk3].fill_data,
+                                u64::MAX,
+                                &mshrs,
+                                &wbs,
+                                arr_install,
+                                arr_merge,
+                                work_store,
+                            );
                             let val = if mshrs[mk3].fault != 0 {
                                 0
                             } else {
@@ -4291,7 +4571,6 @@ impl<
             mk3 += 1;
         }
 
-
         // 5d. Service / A/D / feedback / order / async emission.
         // One transfer per channel per cycle; entries retain their
         // payload until the sink accepts (exactly once).
@@ -4304,20 +4583,66 @@ impl<
             if sv.valid && sv.done {
                 if sv.kind == SVC_IC && !ic_sent && self.ic_mem_resp.rdy() {
                     // Fresh-at-response for instruction fills too.
-                    let (fresh, cover) = self.fresh_line(pure::line_addr_of(sv.paddr),
-                        sv.data, u64::MAX, &mshrs, &wbs, arr_install, arr_merge, work_store);
+                    let (fresh, cover) = self.fresh_line(
+                        pure::line_addr_of(sv.paddr),
+                        sv.data,
+                        u64::MAX,
+                        &mshrs,
+                        &wbs,
+                        arr_install,
+                        arr_merge,
+                        work_store,
+                    );
                     let _ = cover;
+                    let (fresh, _) = {
+                        let mut data = fresh;
+                        let mut cover = 0u64;
+                        if let Some(pr) = self.l1d_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        if let Some(pr) = self.bridge_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        (data, cover)
+                    };
                     self.ic_mem_resp.call(ICacheMemResp {
                         valid: true,
-                        data: if sv.fault != 0 { Bits::<512>::ZERO } else { self.line_to_bits(&fresh) },
+                        data: if sv.fault != 0 {
+                            Bits::<512>::ZERO
+                        } else {
+                            self.line_to_bits(&fresh)
+                        },
                         mshr_id: sv.id,
                         error: sv.fault != 0,
                     });
                     ic_sent = true;
                     svcs[si] = SVC_ENTRY_EMPTY;
                 } else if sv.kind == SVC_MMU_RD && !mmu_sent && self.mmu_pl2_resp.rdy() {
-                    let (fresh, _cover) = self.fresh_line(pure::line_addr_of(sv.paddr),
-                        sv.data, u64::MAX, &mshrs, &wbs, arr_install, arr_merge, work_store);
+                    let (fresh, _cover) = self.fresh_line(
+                        pure::line_addr_of(sv.paddr),
+                        sv.data,
+                        u64::MAX,
+                        &mshrs,
+                        &wbs,
+                        arr_install,
+                        arr_merge,
+                        work_store,
+                    );
+                    let (fresh, _) = {
+                        let mut data = fresh;
+                        let mut cover = 0u64;
+                        if let Some(pr) = self.l1d_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        if let Some(pr) = self.bridge_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        (data, cover)
+                    };
                     self.mmu_pl2_resp.call(MMUPL2Resp {
                         id: sv.id,
                         data: if sv.fault != 0 {
@@ -4330,18 +4655,44 @@ impl<
                     mmu_sent = true;
                     svcs[si] = SVC_ENTRY_EMPTY;
                 } else if (sv.kind == SVC_IPF || sv.kind == SVC_DPF)
-                    && sv.dest == PF_DEST_ICACHE && !icpf_sent
+                    && sv.dest == PF_DEST_ICACHE
+                    && !icpf_sent
                     && self.ic_prefetch_push.rdy()
                 {
-                    let (fresh, _cover) = self.fresh_line(pure::line_addr_of(sv.paddr),
-                        sv.data, u64::MAX, &mshrs, &wbs, arr_install, arr_merge, work_store);
+                    let (fresh, _cover) = self.fresh_line(
+                        pure::line_addr_of(sv.paddr),
+                        sv.data,
+                        u64::MAX,
+                        &mshrs,
+                        &wbs,
+                        arr_install,
+                        arr_merge,
+                        work_store,
+                    );
+                    let (fresh, _) = {
+                        let mut data = fresh;
+                        let mut cover = 0u64;
+                        if let Some(pr) = self.l1d_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        if let Some(pr) = self.bridge_undrained_probe.try_call(pure::line_addr_of(sv.paddr)) {
+                            data = pure::merge_masked(&data, pr.cover, &pr.data);
+                            cover |= pr.cover;
+                        }
+                        (data, cover)
+                    };
                     self.ic_prefetch_push.call(IcPrefetchPush {
                         line_addr: pure::line_addr_of(sv.paddr),
                         line_data: fresh,
                         epoch: sv.epoch,
                     });
-                    self.pf_fb_enqueue(&mut pf_fb, sv.kind == SVC_IPF,
-                        sv.source_id, PF_EV_DELIVERED);
+                    self.pf_fb_enqueue(
+                        &mut pf_fb,
+                        sv.kind == SVC_IPF,
+                        sv.source_id,
+                        PF_EV_DELIVERED,
+                    );
                     icpf_sent = true;
                     svcs[si] = SVC_ENTRY_EMPTY;
                 }
@@ -4368,13 +4719,15 @@ impl<
             let fb = pf_fb[fi];
             if fb.valid && fb.is_ipf && !ipf_fb_sent && self.ipf_feedback.rdy() {
                 self.ipf_feedback.call(PrefetchFeedback {
-                    source_id: fb.source_id, event: fb.event,
+                    source_id: fb.source_id,
+                    event: fb.event,
                 });
                 pf_fb[fi] = PF_FB_EMPTY;
                 ipf_fb_sent = true;
             } else if fb.valid && !fb.is_ipf && !dpf_fb_sent && self.dpf_feedback.rdy() {
                 self.dpf_feedback.call(PrefetchFeedback {
-                    source_id: fb.source_id, event: fb.event,
+                    source_id: fb.source_id,
+                    event: fb.event,
                 });
                 pf_fb[fi] = PF_FB_EMPTY;
                 dpf_fb_sent = true;
@@ -4392,7 +4745,8 @@ impl<
                 if (ord.pred & (ORDER_CLASS_NC | ORDER_CLASS_IO)) != 0 {
                     let mut nk = 0;
                     while nk < NUM_NC {
-                        if ncs[nk].valid && ncs[nk].seq < ord.nc_cut_seq
+                        if ncs[nk].valid
+                            && ncs[nk].seq < ord.nc_cut_seq
                             && (ord.pred & pure::order_class_of(ncs[nk].memory_type)) != 0
                         {
                             complete = false;
@@ -4409,7 +4763,8 @@ impl<
                     }
                     let mut mk = 0;
                     while complete && mk < NUM_MSHRS {
-                        if mshrs[mk].valid && mshrs[mk].access_class == CLS_STORE
+                        if mshrs[mk].valid
+                            && mshrs[mk].access_class == CLS_STORE
                             && mshrs[mk].wseq < ord.write_cut
                         {
                             complete = false;
@@ -4432,7 +4787,10 @@ impl<
                     }
                 }
                 if complete && self.order_done.rdy() {
-                    self.order_done.call(OrderDone { tid: ord.tid, id: ord.id });
+                    self.order_done.call(OrderDone {
+                        tid: ord.tid,
+                        id: ord.id,
+                    });
                     orders[oi] = ORDER_ENTRY_EMPTY;
                     break;
                 }
@@ -4521,8 +4879,7 @@ impl<
                 self.state_tag[inst.index][inst.way] = inst.tag;
                 self.state_data[inst.index][inst.way] = inst.data;
                 self.state_dirty[inst.index][inst.way] = inst.dirty;
-                self.state_line_wseq[inst.index][inst.way] =
-                    if inst.dirty { inst.wseq } else { 0 };
+                self.state_line_wseq[inst.index][inst.way] = if inst.dirty { inst.wseq } else { 0 };
                 // Presence belongs to the resident key: a new key
                 // starts with no L1 copies; the push set below
                 // re-marks D presence in the same commit.
@@ -4678,6 +5035,12 @@ impl PL2ServiceSinkCL {
     pub fn order_done_in(&mut self, _m: OrderDone) {
         self.q.push(7);
     }
+    /// Standalone PL2 has no L1D/bridge store queue: the
+    /// undrained probe answers empty (no undrained bytes).
+    #[callee]
+    pub fn undrained_probe_in(&self, _la: u64) -> UndrainedProbeResp {
+        crate::cl::types::UNDRAINED_PROBE_EMPTY
+    }
     #[callee]
     pub fn async_fault_in(&mut self, _m: AsyncFault) {
         self.q.push(8);
@@ -4709,27 +5072,80 @@ pub fn bind_pl2_service_sink<
     const RESP_SLOTS: usize,
 >(
     dut: &ratchet::CompHandle<
-        PL2CacheCL<NUM_SETS, ASSOC, NUM_MSHRS, MAX_W, NUM_WB, NUM_NC, PUSH_DEPTH, N_RD, L2_LAT, RESP_SLOTS>,
+        PL2CacheCL<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
 ) {
     let mut d = dut.borrow_mut();
-    ratchet::bind(&mut d.ic_mem_resp, sink, PL2ServiceSinkCL::ic_mem_resp_in_ref());
-    ratchet::bind(&mut d.mmu_pl2_resp, sink, PL2ServiceSinkCL::mmu_pl2_resp_in_ref());
-    ratchet::bind(&mut d.mmu_pl2_ad_resp, sink, PL2ServiceSinkCL::mmu_pl2_ad_resp_in_ref());
-    ratchet::bind(&mut d.ic_prefetch_push, sink, PL2ServiceSinkCL::ic_prefetch_push_in_ref());
-    ratchet::bind(&mut d.ipf_feedback, sink, PL2ServiceSinkCL::ipf_feedback_in_ref());
-    ratchet::bind(&mut d.dpf_feedback, sink, PL2ServiceSinkCL::dpf_feedback_in_ref());
-    ratchet::bind(&mut d.order_done, sink, PL2ServiceSinkCL::order_done_in_ref());
-    ratchet::bind(&mut d.async_fault, sink, PL2ServiceSinkCL::async_fault_in_ref());
+    ratchet::bind(
+        &mut d.ic_mem_resp,
+        sink,
+        PL2ServiceSinkCL::ic_mem_resp_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.mmu_pl2_resp,
+        sink,
+        PL2ServiceSinkCL::mmu_pl2_resp_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.mmu_pl2_ad_resp,
+        sink,
+        PL2ServiceSinkCL::mmu_pl2_ad_resp_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.ic_prefetch_push,
+        sink,
+        PL2ServiceSinkCL::ic_prefetch_push_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.ipf_feedback,
+        sink,
+        PL2ServiceSinkCL::ipf_feedback_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.dpf_feedback,
+        sink,
+        PL2ServiceSinkCL::dpf_feedback_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.order_done,
+        sink,
+        PL2ServiceSinkCL::order_done_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.async_fault,
+        sink,
+        PL2ServiceSinkCL::async_fault_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.l1d_undrained_probe,
+        sink,
+        PL2ServiceSinkCL::undrained_probe_in_ref(),
+    );
+    ratchet::bind(
+        &mut d.bridge_undrained_probe,
+        sink,
+        PL2ServiceSinkCL::undrained_probe_in_ref(),
+    );
 }
 
-/// Bind only the residual PL2 service outputs whose consumers are
-/// not yet routed in the composed CPU: ICache prefetch push,
-/// prefetch feedback, and order-cut completion stay sunk (counted)
-/// until the prefetchers and the LSQ order port are wired. The
-/// ICache/MMU service responses and the async-fault output are
-/// bound by the composition to their real consumers.
+/// Bind only the residual PL2 service output whose consumer is
+/// not yet routed in the composed CPU: order-cut completion stays
+/// sunk (counted) until the LSQ order port is wired. ICache/MMU
+/// service responses, the ICache prefetch push, prefetch feedback
+/// and the async-fault output are bound by the composition to
+/// their real consumers.
 pub fn bind_pl2_service_sink_residual<
     const NUM_SETS: usize,
     const ASSOC: usize,
@@ -4743,13 +5159,25 @@ pub fn bind_pl2_service_sink_residual<
     const RESP_SLOTS: usize,
 >(
     dut: &ratchet::CompHandle<
-        PL2CacheCL<NUM_SETS, ASSOC, NUM_MSHRS, MAX_W, NUM_WB, NUM_NC, PUSH_DEPTH, N_RD, L2_LAT, RESP_SLOTS>,
+        PL2CacheCL<
+            NUM_SETS,
+            ASSOC,
+            NUM_MSHRS,
+            MAX_W,
+            NUM_WB,
+            NUM_NC,
+            PUSH_DEPTH,
+            N_RD,
+            L2_LAT,
+            RESP_SLOTS,
+        >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
 ) {
     let mut d = dut.borrow_mut();
-    ratchet::bind(&mut d.ic_prefetch_push, sink, PL2ServiceSinkCL::ic_prefetch_push_in_ref());
-    ratchet::bind(&mut d.ipf_feedback, sink, PL2ServiceSinkCL::ipf_feedback_in_ref());
-    ratchet::bind(&mut d.dpf_feedback, sink, PL2ServiceSinkCL::dpf_feedback_in_ref());
-    ratchet::bind(&mut d.order_done, sink, PL2ServiceSinkCL::order_done_in_ref());
+    ratchet::bind(
+        &mut d.order_done,
+        sink,
+        PL2ServiceSinkCL::order_done_in_ref(),
+    );
 }

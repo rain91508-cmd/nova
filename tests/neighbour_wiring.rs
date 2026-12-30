@@ -19,9 +19,9 @@ use nova::cl::params::{DCACHE_READ_PORTS, L2_HIT_LAT};
 use nova::cl::pl2_cache::{AsyncFault, PL2CacheCL, PL2_ASYNC_STORE_WRITEBACK};
 use nova::cl::types::{
     CacheLineBytes, EvictNotify, ICacheMemResp, ICacheToFetchResp, ITLBResp, L1DPL2LoadResp,
-    L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUADWrite, MMUPL2Req,
-    MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush, SQStoreCompleteReq, StoreToDCacheReq,
-    TranslateReq, TranslateResult, CACHE_LINE_ZERO, PL2_MEM_RESP_EMPTY, REG_CLASS_INT,
+    L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUADWrite, MMUPL2Req, MMUPL2Resp,
+    PL2MemReq, PL2MemResp, PL2RefillPush, SQStoreCompleteReq, StoreToDCacheReq, TranslateReq,
+    TranslateResult, CACHE_LINE_ZERO, PL2_MEM_RESP_EMPTY, REG_CLASS_INT,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, TapReceiver};
 
@@ -140,7 +140,11 @@ fn harness(ram_init: RamCL) -> Harness {
         Pl2T::pl2_mem_resp_ref(),
     );
     let mut set_pc: Caller<(usize, u64), ()> = Caller::unbound();
-    bind(&mut set_pc, &cpu.core.frontend.bac, BACV2::<1>::set_pc_ref());
+    bind(
+        &mut set_pc,
+        &cpu.core.frontend.bac,
+        BACV2::<1>::set_pc_ref(),
+    );
     sim.declare_external(&set_pc);
     let ic_resp_tap = sim.tap(&cpu.pl2.borrow().ic_mem_resp.clone(), "ic_mem_resp");
     let mem_req_tap = sim.tap(&cpu.pl2.borrow().pl2_mem_req.clone(), "pl2_mem_req");
@@ -164,7 +168,12 @@ fn harness(ram_init: RamCL) -> Harness {
 }
 
 fn committed(h: &Harness) -> u64 {
-    h.cpu.core.control.commit.borrow().state_committed_inst_count[0]
+    h.cpu
+        .core
+        .control
+        .commit
+        .borrow()
+        .state_committed_inst_count[0]
 }
 
 #[test]
@@ -331,6 +340,10 @@ impl BridgeSinkCL {
     pub fn mmu_resp(&mut self, _m: MMUPL2Resp) {}
     #[callee]
     pub fn ad_resp(&mut self, _m: MMUADResp) {}
+    #[callee]
+    pub fn irq_in(&mut self, _m: (usize, bool)) {}
+    #[callee]
+    pub fn ic_pf_in(&mut self, _m: nova::cl::pl2_cache::IcPrefetchPush) {}
 }
 
 #[test]
@@ -348,18 +361,39 @@ fn simultaneous_lsq_and_pl2_async_faults_both_recorded() {
         let mut br = bridge.borrow_mut();
         bind(&mut br.fe_icache_resp, &sink, BridgeSinkCL::ic_resp_ref());
         bind(&mut br.ic_itlb_resp, &sink, BridgeSinkCL::itlb_resp_ref());
-        bind(&mut br.mmu_translate_req, &sink, BridgeSinkCL::xlate_req_ref());
+        bind(
+            &mut br.mmu_translate_req,
+            &sink,
+            BridgeSinkCL::xlate_req_ref(),
+        );
         bind(&mut br.l1d_store_pa_req, &sink, BridgeSinkCL::st_req_ref());
         bind(&mut br.l1d_load_pa_req, &sink, BridgeSinkCL::ld_req_ref());
-        bind(&mut br.lsq_translate_result, &sink, BridgeSinkCL::xlate_res_ref());
+        bind(
+            &mut br.lsq_translate_result,
+            &sink,
+            BridgeSinkCL::xlate_res_ref(),
+        );
         bind(&mut br.lq_dcache_resp, &sink, BridgeSinkCL::ld_resp_ref());
-        bind(&mut br.sq_store_complete, &sink, BridgeSinkCL::st_comp_ref());
+        bind(
+            &mut br.sq_store_complete,
+            &sink,
+            BridgeSinkCL::st_comp_ref(),
+        );
         bind(&mut br.lsq_snoop_inv, &sink, BridgeSinkCL::snoop_ref());
         bind(&mut br.l1d_pl2_load_resp, &sink, BridgeSinkCL::pl2_ld_ref());
-        bind(&mut br.l1d_pl2_store_resp, &sink, BridgeSinkCL::pl2_st_ref());
+        bind(
+            &mut br.l1d_pl2_store_resp,
+            &sink,
+            BridgeSinkCL::pl2_st_ref(),
+        );
         bind(&mut br.l1d_refill_push, &sink, BridgeSinkCL::refill_ref());
         bind(&mut br.ic_mem_resp_out, &sink, BridgeSinkCL::ic_mem_ref());
-        bind(&mut br.mmu_pl2_resp_out, &sink, BridgeSinkCL::mmu_resp_ref());
+        bind(&mut br.ic_pf_push_out, &sink, BridgeSinkCL::ic_pf_in_ref());
+        bind(
+            &mut br.mmu_pl2_resp_out,
+            &sink,
+            BridgeSinkCL::mmu_resp_ref(),
+        );
         bind(&mut br.mmu_ad_resp_out, &sink, BridgeSinkCL::ad_resp_ref());
         bind(
             &mut br.async_fault_record_out,
@@ -367,11 +401,23 @@ fn simultaneous_lsq_and_pl2_async_faults_both_recorded() {
             AsyncFaultRecorderCL::record_ref(),
         );
     }
+    {
+        let mut rec = recorder.borrow_mut();
+        bind(&mut rec.irq_out, &sink, BridgeSinkCL::irq_in_ref());
+    }
     let mut lsq_in: Caller<PsqAsyncFaultOut, ()> = Caller::unbound();
-    bind(&mut lsq_in, &bridge, O3CpuBridgeCL::lsq_async_fault_in_ref());
+    bind(
+        &mut lsq_in,
+        &bridge,
+        O3CpuBridgeCL::lsq_async_fault_in_ref(),
+    );
     sim.declare_external(&lsq_in);
     let mut pl2_in: Caller<AsyncFault, ()> = Caller::unbound();
-    bind(&mut pl2_in, &bridge, O3CpuBridgeCL::pl2_async_fault_in_ref());
+    bind(
+        &mut pl2_in,
+        &bridge,
+        O3CpuBridgeCL::pl2_async_fault_in_ref(),
+    );
     sim.declare_external(&pl2_in);
     sim.elaborate().expect("elaborate bridge + recorder");
 

@@ -10,12 +10,12 @@ use crate::cl::lsq_v2::config::{
 };
 use crate::cl::lsq_v2::dtlb_probe::{DtlbTranslateReq, DtlbTranslateResult};
 use crate::cl::lsq_v2::lrq::{
-    LrqKillCflowReq, LrqReissueItem, LrqUopInfo, C_DM, C_FF, C_RAR, C_RAW,
-    C_SMF, C_TM, LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
+    LrqKillCflowReq, LrqReissueItem, LrqUopInfo, C_DM, C_FF, C_RAR, C_RAW, C_SMF, C_TM,
+    LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
 };
 use crate::cl::lsq_v2::psq::{
-    PsqForwardResp, FWD_OUT_CBO_BLOCKED, FWD_OUT_DATA_INVALID, FWD_OUT_HIT, FWD_OUT_INCOMPLETE,
-    PSQ_FWD_RESP_EMPTY,
+    PsqForwardResp, PsqFwdQueryItem, FWD_OUT_CBO_BLOCKED, FWD_OUT_DATA_INVALID, FWD_OUT_HIT,
+    FWD_OUT_INCOMPLETE, PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_FWD_RESP_EMPTY,
 };
 use crate::cl::lsq_v2::rar::{RarResp, RAR_ALLOC_NONE, RAR_RESP_EMPTY};
 use crate::cl::lsq_v2::raw::{RawResp, RAW_ALLOC_NONE, RAW_RESP_EMPTY};
@@ -24,8 +24,8 @@ use crate::cl::lsq_v2::types::{
     BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY, CMD_ATOM_W, CMD_LD, VIOL_RAR_FLUSH_AFTER,
 };
 use crate::cl::types::{
-    DcacheBankByte, FaultInfo, PairedLoadResp, PairedLoadStatus, DCACHE_BANK_MAP_EMPTY,
-    FAULT_NONE, MEM_TYPE_CACHEABLE,
+    DcacheBankByte, FaultInfo, PairedLoadResp, PairedLoadStatus, DCACHE_BANK_MAP_EMPTY, FAULT_NONE,
+    MEM_TYPE_CACHEABLE,
 };
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
@@ -468,13 +468,11 @@ pub const PAIRED_RESP_BUF_EMPTY: PairedRespBuf = PairedRespBuf {
 /// Shared pure coalescing, scalar alignment, and cause-priority helpers.
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{
-        CoalescePlan, BANK_BYTE_EMPTY, COALESCED_CFLOW_EMPTY, COALESCE_PLAN_EMPTY,
-    };
+    use super::{CoalescePlan, BANK_BYTE_EMPTY, COALESCED_CFLOW_EMPTY, COALESCE_PLAN_EMPTY};
     use crate::cl::lsq_v2::config::{MAX_FLOW_NUM, VLEN, VLENB};
     use crate::cl::lsq_v2::lrq::{C_DM, C_FF, C_MA, C_RAR, C_RAW, C_SMF, C_SO, C_ST, C_TM};
     use crate::cl::lsq_v2::types::BankByteEntry;
-    
+
     /// Build a `bank_map` for a scalar access within one 64 B cache line.
     /// Returns `(bank_map, byte_count_in_first_line)`.
     pub fn build_scalar_line_bank_map(vaddr: u64, size: u8) -> ([BankByteEntry; VLENB], usize) {
@@ -562,14 +560,19 @@ pub mod pure {
         ordered: bool,
     ) -> CoalescePlan {
         let mut plan = COALESCE_PLAN_EMPTY;
-        let fcnt = crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count_with_idx(vec_mode, eew, idx_eew);
+        let fcnt =
+            crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count_with_idx(vec_mode, eew, idx_eew);
         let eew_bytes = (eew as usize) / 8;
         let elems_per_reg = VLEN / (eew as usize);
         let chunk_base = (chunk_idx as usize).wrapping_mul(fcnt);
         let is_idx_sub = (vec_mode == crate::cl::lsq_v2::types::VEC_MODE_INDEXED
             || vec_mode == crate::cl::lsq_v2::types::VEC_MODE_SEGMENT_INDEXED)
             && idx_eew > eew;
-        let local_e_base = if is_idx_sub { chunk_base % elems_per_reg } else { 0 };
+        let local_e_base = if is_idx_sub {
+            chunk_base % elems_per_reg
+        } else {
+            0
+        };
 
         let mut step = 0usize;
         while step < fcnt {
@@ -745,6 +748,11 @@ pub struct LoadPassLatch {
     pub paired_status_seen: bool,
     pub paired_hit: bool,
     pub paired_data_on_time: bool,
+    /// Parent issued the s2 PSQ `forward_query` for this pass;
+    /// s3 must not complete/replay until the response is seen
+    /// (LoadUnit stage map: query at s2, response at s3).
+    pub fwd_query_owed: bool,
+    pub fwd_resp_seen: bool,
 }
 
 pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
@@ -781,6 +789,8 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     paired_status_seen: false,
     paired_hit: false,
     paired_data_on_time: false,
+    fwd_query_owed: false,
+    fwd_resp_seen: false,
 };
 
 /// Redirect kill filter state pushed by Parent each cycle.
@@ -838,6 +848,8 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pending_raw_resp: PendingBatch<(usize, RawResp), LOAD_PORTS>,
     #[pending]
     pending_fwd_resp: PendingBatch<(usize, PsqForwardResp), LOAD_PORTS>,
+    #[pending]
+    pending_fwd_issued: PendingBatch<usize, LOAD_PORTS>,
     #[pending]
     pending_dcache_resp: PendingBatch<LoadPaResp, LOAD_PORTS>,
     #[pending]
@@ -902,6 +914,47 @@ impl<const NT: usize> LoadUnitCL<NT> {
         self.pending_fwd_resp.push(pair);
     }
 
+    /// Parent issued this lane's s2 PSQ forward query; the s3
+    /// fate is gated on the response (see `fwd_query_owed`).
+    #[callee]
+    pub fn deliver_fwd_query_issued(&mut self, lane: usize) {
+        self.pending_fwd_issued.push(lane);
+    }
+
+    /// Offer lane `lane`'s s2 latch as a PSQ forward-query item
+    /// (Parent W3: query bundle fires at s2, response at s3), or
+    /// an invalid item. LR/AMO passes do not query: they never
+    /// complete on forwarded data (LoadUnit section 3.9) and
+    /// their ordering gate is the drain frontier, not PSQ.
+    #[callee]
+    pub fn peek_s2_fwd_query(&self, lane: usize) -> PsqFwdQueryItem {
+        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_fwd_query lane OOB");
+        let p = self.s2_l[lane];
+        let eligible = p.valid
+            && p.tlb_done
+            && !p.fault.fault_valid
+            && !p.replay_valid
+            && !p.queried_s2
+            && !p.fwd_query_owed
+            && !p.uop.is_lr
+            && !p.uop.is_amo_half
+            && p.byte_present != 0;
+        if !eligible {
+            return PSQ_FWD_QUERY_ITEM_EMPTY;
+        }
+        PsqFwdQueryItem {
+            valid: true,
+            tid: p.uop.tid,
+            slot: lane,
+            line_paddr: p.line_paddr & !0x3F,
+            byte_set: p.byte_present,
+            sq_snap: p.uop.sq_snap,
+            memory_type: p.memory_type,
+            pair_vsq_ref_valid: false,
+            pair_vsq_ref: 0,
+        }
+    }
+
     #[callee]
     pub fn deliver_dcache_resp(&mut self, resp: LoadPaResp) {
         self.pending_dcache_resp.push(resp);
@@ -935,7 +988,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
     /// keep the DTLBProbe path.
     #[callee]
     pub fn peek_s0_paired_candidate(&self, lane: usize) -> PairedCandidate {
-        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s0_paired_candidate lane OOB");
+        assert!(
+            lane < LOAD_PORTS,
+            "LoadUnit::peek_s0_paired_candidate lane OOB"
+        );
         let p = self.s0_l[lane];
         let eligible = p.valid
             && !p.fault.fault_valid
@@ -1036,7 +1092,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 tag,
                 vaddr: p.vaddr,
                 tid: p.uop.tid,
-                cmd: if p.uop.is_amo_half { CMD_ATOM_W } else { CMD_LD },
+                cmd: if p.uop.is_amo_half {
+                    CMD_ATOM_W
+                } else {
+                    CMD_LD
+                },
                 tlb_hint: p.lrq_entry_id as u32,
                 force_virt: p.uop.force_virt,
                 is_sq: false,
@@ -1058,11 +1118,14 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[commit]
     pub fn commit_state(&mut self) {
         let _ = VIOL_RAR_FLUSH_AFTER;
-        let redir = self.pending_redirect.try_consume().unwrap_or(LoadRedirectFilter {
-            active: [false; NT],
-            rob_idx: [0; NT],
-            include_inst: [false; NT],
-        });
+        let redir = self
+            .pending_redirect
+            .try_consume()
+            .unwrap_or(LoadRedirectFilter {
+                active: [false; NT],
+                rob_idx: [0; NT],
+                include_inst: [false; NT],
+            });
         let _kill_opt = self.pending_kill.try_consume();
 
         // Collect per-lane responses arriving this cycle.
@@ -1082,6 +1145,30 @@ impl<const NT: usize> LoadUnitCL<NT> {
         for (slot, r) in self.pending_fwd_resp.drain() {
             if slot < LOAD_PORTS {
                 fwd_r[slot] = r;
+                if r.valid {
+                    if self.s3_l[slot].valid {
+                        self.s3_l[slot].fwd_resp_seen = true;
+                    }
+                    if self.hold_park[slot].valid {
+                        self.hold_park[slot].fwd_resp_seen = true;
+                    }
+                    if self.s2_l[slot].valid {
+                        self.s2_l[slot].fwd_resp_seen = true;
+                    }
+                }
+            }
+        }
+        for lane in self.pending_fwd_issued.drain() {
+            if lane < LOAD_PORTS {
+                if self.s2_l[lane].valid {
+                    self.s2_l[lane].fwd_query_owed = true;
+                }
+                if self.s3_l[lane].valid {
+                    self.s3_l[lane].fwd_query_owed = true;
+                }
+                if self.hold_park[lane].valid {
+                    self.hold_park[lane].fwd_query_owed = true;
+                }
             }
         }
         let mut dc_resps = [LOAD_PA_RESP_EMPTY; LOAD_PORTS];
@@ -1092,7 +1179,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 dc_cnt += 1;
             }
         }
-        let mut tlb_resps = [crate::cl::lsq_v2::dtlb_probe::DTLB_TRANSLATE_RESULT_EMPTY; DTLB_PORTS];
+        let mut tlb_resps =
+            [crate::cl::lsq_v2::dtlb_probe::DTLB_TRANSLATE_RESULT_EMPTY; DTLB_PORTS];
         let mut tlb_cnt = 0usize;
         for tr in self.pending_tlb_res.drain() {
             if tlb_cnt < DTLB_PORTS {
@@ -1266,9 +1354,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 };
 
                 let paired_buf = self.paired_resp_buf[lane];
-                let matched_paired = paired_buf.valid
-                    && p.paired_sent
-                    && paired_buf.cflow_hint == p.lrq_entry_id;
+                let matched_paired =
+                    paired_buf.valid && p.paired_sent && paired_buf.cflow_hint == p.lrq_entry_id;
                 // Row 1: Redirect kill filter.
                 if self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
                     out.dropped = true;
@@ -1283,6 +1370,15 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     if matched_paired {
                         self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
                     }
+                    self.s3_out[lane] = out;
+                } else if p.fwd_query_owed && !p.fwd_resp_seen && !fwd_r[lane].valid {
+                    // PSQ forward response still owed: park s3.
+                    // Completing on the data echo first would
+                    // bypass an older store the query has not
+                    // yet ruled on (PSQ section 3.3 order).
+                    out.parked = true;
+                    hold_s3[lane] = true;
+                    self.hold_park[lane] = p;
                     self.s3_out[lane] = out;
                 } else {
                     // Merge any replay causes from s1/s2 + RAR/RAW Nack + PSQ forward_resp.
@@ -1402,7 +1498,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             let is_nc_lr = p.uop.is_lr && !is_cacheable;
                             let is_side_effect = (p.memory_type & 0b110) != 0;
 
-                            if matched_dc.valid && matched_dc.fault != 0 && (is_side_effect || is_nc_lr) {
+                            if matched_dc.valid
+                                && matched_dc.fault != 0
+                                && (is_side_effect || is_nc_lr)
+                            {
                                 // Commit-gated faulted response: complete with 0 + async fault `device_load`.
                                 out.scalar_data = 0;
                                 out.fire_async_fault = true;
@@ -1412,14 +1511,16 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             } else if matched_paired && !fwd_hit {
                                 // Scalar paired form carries the
                                 // extracted bytes in `data`.
-                                let n = if p.uop.size > 8 { 8usize } else { p.uop.size as usize };
+                                let n = if p.uop.size > 8 {
+                                    8usize
+                                } else {
+                                    p.uop.size as usize
+                                };
                                 let mut val = paired_buf.data;
                                 if p.uop.is_signed && n > 0 && n < 8 {
                                     let sign_bit = 1u64.wrapping_shl((n * 8 - 1) as u32);
                                     if (val & sign_bit) != 0 {
-                                        val |= !(1u64
-                                            .wrapping_shl((n * 8) as u32)
-                                            .wrapping_sub(1));
+                                        val |= !(1u64.wrapping_shl((n * 8) as u32).wrapping_sub(1));
                                     }
                                 }
                                 out.scalar_data = val;
@@ -1559,9 +1660,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 p.memory_type = tr.memory_type;
                                 p.l1_hit = tr.l1_hit;
                                 // NC/MMIO AMO faults (Block §5.3, LoadUnit §3.9).
-                                if p.uop.is_amo_half
-                                    && !types::pure::is_cacheable(tr.memory_type)
-                                {
+                                if p.uop.is_amo_half && !types::pure::is_cacheable(tr.memory_type) {
                                     p.fault = FaultInfo {
                                         fault_valid: true,
                                         fault_code: 5, // Load access fault
@@ -1622,9 +1721,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 p.line_paddr = tr.paddr;
                                 p.memory_type = tr.memory_type;
                                 p.l1_hit = tr.l1_hit;
-                                if p.uop.is_amo_half
-                                    && !types::pure::is_cacheable(tr.memory_type)
-                                {
+                                if p.uop.is_amo_half && !types::pure::is_cacheable(tr.memory_type) {
                                     p.fault = FaultInfo {
                                         fault_valid: true,
                                         fault_code: 5,
@@ -1708,7 +1805,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 continue;
             }
             let has_reissue = reissues[inst].valid;
-            let has_vec = inst == 0 && self.vec_active.valid && self.vec_cursor < self.vec_plan.count;
+            let has_vec =
+                inst == 0 && self.vec_active.valid && self.vec_cursor < self.vec_plan.count;
             let has_scalar = sc_used < sc_len;
             let has_fresh = has_vec || has_scalar;
 

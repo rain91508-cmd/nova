@@ -18,8 +18,7 @@ use crate::cl::lsq_v2::lrq::{
     LrqEnqueueItem, LrqEnqueueReq, LrqFreeEdgeOut, LrqGenAllocReq, LrqGenAllocResp, LrqGenItem,
     LrqKillCflowReq, LrqReissueItem, LrqReissueOut, LrqResolvedAddr, LrqSquashReq, LrqTlbWakeItem,
     LrqTlbWakeReq, LrqUopInfo, LrqWriteAddrItem, LrqWriteAddrReq, LRQ_ECHO_ITEM_EMPTY,
-    LRQ_ENQUEUE_ITEM_EMPTY, LRQ_GEN_ITEM_EMPTY, LRQ_TLB_WAKE_ITEM_EMPTY,
-    LRQ_WRITE_ADDR_ITEM_EMPTY,
+    LRQ_ENQUEUE_ITEM_EMPTY, LRQ_GEN_ITEM_EMPTY, LRQ_TLB_WAKE_ITEM_EMPTY, LRQ_WRITE_ADDR_ITEM_EMPTY,
 };
 use crate::cl::lsq_v2::merge_buffer::{
     MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem, MbCreateVecLoadOut,
@@ -29,21 +28,20 @@ use crate::cl::lsq_v2::merge_buffer::{
 };
 use crate::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut, PsqDrainPaReq,
-    PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReserveCreditsReq, PsqReserveItem,
-    PsqSetCanWbReq, PsqSettlePulsesIn, PsqTlbRespIn, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq,
-    PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY,
-    PSQ_DRAIN_PA_REQ_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_VEC_UOP,
+    PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem, PsqNcScVerdictOut, PsqRedirectCleanReq,
+    PsqReissueTlbOut, PsqReserveCreditsReq, PsqReserveItem, PsqSetCanWbReq, PsqSettlePulsesIn,
+    PsqTlbRespIn, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp, PsqWriteDataReq,
+    PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY, PSQ_FWD_QUERY_ITEM_EMPTY,
+    PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_VEC_UOP,
 };
-use crate::cl::lsq_v2::rar::{
-    LoadQueueRarCL, RarSquashReq,
-};
+use crate::cl::lsq_v2::rar::{LoadQueueRarCL, RarSquashReq};
 use crate::cl::lsq_v2::raw::{
-    LoadQueueRawCL, RawP3Output, RawSquashReq,
-    RawStoreSlot, RawStoreWritebackReq, RAW_CHAN_DEFERRED, RAW_STORE_SLOT_EMPTY,
+    LoadQueueRawCL, RawP3Output, RawSquashReq, RawStoreSlot, RawStoreWritebackReq,
+    RAW_CHAN_DEFERRED, RAW_STORE_SLOT_EMPTY,
 };
 use crate::cl::lsq_v2::store_set::{
-    MdpWakeupReq, SsAllocItem, SsAllocStoreReq, SsCheckReq, SsCheckResp,
-    SsSquashReq, SsStoreKey, SsViolationReq, StoreSetV2CL, SS_ALLOC_ITEM_EMPTY,
+    MdpWakeupReq, SsAllocItem, SsAllocStoreReq, SsCheckReq, SsCheckResp, SsSquashReq, SsStoreKey,
+    SsViolationReq, StoreSetV2CL, SS_ALLOC_ITEM_EMPTY,
 };
 use crate::cl::lsq_v2::store_unit::{
     AmoOldValueReq, ExecStoreDataReq, ScalarExecStoreAddrReq, SetReservationReq, StaPassLatch,
@@ -64,9 +62,9 @@ use crate::cl::lsq_v2::vlq::{
 };
 use crate::cl::lsq_v2::vsq::{
     VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp, VsqEnqItem,
-    VsqEntryRef, VsqExecItem, VsqFaultRec, VsqFreeNotifyReq, VsqRedirectCleanReq,
-    VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY,
-    VSQ_EXEC_MAX, VSQ_FAULT_NONE, VSQ_RETIRE_HEADS_MAX,
+    VsqEntryRef, VsqExecItem, VsqFaultRec, VsqFreeNotifyReq, VsqRedirectCleanReq, VsqRetireWalkReq,
+    VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_EXEC_MAX,
+    VSQ_FAULT_NONE, VSQ_RETIRE_HEADS_MAX,
 };
 use crate::cl::types::{
     DirectDtlbReq, DirectDtlbResp, FaultInfo, PairedLoadContinuation, PairedLoadPrologue,
@@ -74,7 +72,9 @@ use crate::cl::types::{
     FAULT_NONE, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{
-    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch, ProbeState, Sim, ProbeVal};
+    bind, cl_component, cl_impl, probe, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch,
+    ProbeState, ProbeVal, Sim,
+};
 
 // ---- External parent-boundary request/response structs (Block §3.1) ----
 
@@ -390,6 +390,18 @@ pub struct PairedTxn {
     pub tlb_landed: bool,
     pub fate_done: bool,
     pub fate_replay: bool,
+    /// Wakeup correction (LoadUnit section 3.8, ADR-0005):
+    /// blind early pop, cancelled by a not-on-time status
+    /// before the pop, NACKed by one after it.
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+    pub rob_idx: u32,
+    pub wake_age: usize,
+    pub early_fired: bool,
+    pub nack_fired: bool,
+    pub wake_cancelled: bool,
+    pub status_hit: bool,
+    pub status_data_on_time: bool,
 }
 
 pub const PAIRED_TXN_EMPTY: PairedTxn = PairedTxn {
@@ -409,6 +421,85 @@ pub const PAIRED_TXN_EMPTY: PairedTxn = PairedTxn {
     tlb_landed: false,
     fate_done: false,
     fate_replay: false,
+    cluster_id: 0,
+    iq_local_id: 0,
+    rob_idx: 0,
+    wake_age: 0,
+    early_fired: false,
+    nack_fired: false,
+    wake_cancelled: false,
+    status_hit: false,
+    status_data_on_time: false,
+};
+
+/// Scalar STD data stashed in Parent until the STA write_addr
+/// lands (or vice versa): scalar store data must reach PSQ so
+/// the forward query can hit it (PSQ section 3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ScalarStdStash {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_pos: u64,
+    pub vsq_id: u32,
+    pub data: u64,
+}
+pub const SCALAR_STD_STASH_EMPTY: ScalarStdStash = ScalarStdStash {
+    valid: false,
+    tid: 0,
+    vsq_pos: 0,
+    vsq_id: 0,
+    data: 0,
+};
+
+/// Scalar STA placement stashed until STD data lands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ScalarStaStash {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_pos: u64,
+    pub vsq_id: u32,
+    pub ps_idx: u32,
+    pub vaddr: u64,
+    pub bank_map: [crate::cl::lsq_v2::types::BankByteEntry; VLENB],
+}
+pub const SCALAR_STA_STASH_EMPTY: ScalarStaStash = ScalarStaStash {
+    valid: false,
+    tid: 0,
+    vsq_pos: 0,
+    vsq_id: 0,
+    ps_idx: 0,
+    vaddr: 0,
+    bank_map: [crate::cl::lsq_v2::types::BANK_BYTE_EMPTY; VLENB],
+};
+
+/// Wakeup signal kinds on `ext_wakeup` (LoadUnit section 3.8).
+pub const WAKE_EARLY: u8 = 0;
+pub const WAKE_NACK: u8 = 1;
+pub const WAKE_REAL: u8 = 2;
+
+/// One wakeup-correction signal for a paired scalar load.
+/// `WAKE_EARLY` is the blind pop; `WAKE_NACK` retracts it when
+/// the C3 status says the data is not on time (or the pass
+/// replays); `WAKE_REAL` settles an early whose pass was
+/// dropped/killed with no scalar response. A completing pass
+/// settles through `ext_scalar_resp` instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ParentWakeupOut {
+    pub valid: bool,
+    pub kind: u8,
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub cluster_id: usize,
+    pub iq_local_id: usize,
+}
+
+pub const PARENT_WAKEUP_EMPTY: ParentWakeupOut = ParentWakeupOut {
+    valid: false,
+    kind: WAKE_EARLY,
+    tid: 0,
+    rob_idx: 0,
+    cluster_id: 0,
+    iq_local_id: 0,
 };
 
 /// Staged LRQ s3 fate: enqueued the cycle after it is recorded
@@ -485,6 +576,11 @@ pub struct PairedAccounting {
     pub late_walk: usize,
     pub deadline_miss: usize,
     pub duplicate_dropped: usize,
+    pub wake_early: usize,
+    pub wake_nack: usize,
+    pub wake_cancelled: usize,
+    pub fwd_queries: usize,
+    pub fwd_resps: usize,
 }
 
 pub const PAIRED_ACCOUNTING_EMPTY: PairedAccounting = PairedAccounting {
@@ -514,6 +610,11 @@ pub const PAIRED_ACCOUNTING_EMPTY: PairedAccounting = PairedAccounting {
     late_walk: 0,
     deadline_miss: 0,
     duplicate_dropped: 0,
+    wake_early: 0,
+    wake_nack: 0,
+    wake_cancelled: 0,
+    fwd_queries: 0,
+    fwd_resps: 0,
 };
 
 /// Default paired-neighbour sink bound by `LsqV2Subsystem::build`:
@@ -560,6 +661,8 @@ impl PairedNeighbourSinkCL {
     pub fn recv_continuation(&mut self, _msg: PairedLoadContinuation) {}
     #[callee(rdy = false)]
     pub fn recv_direct_req(&mut self, _msg: DirectDtlbReq) {}
+    #[callee]
+    pub fn recv_wakeup(&mut self, _msg: ParentWakeupOut) {}
 }
 
 /// `LSQv2ParentCL`: owns all external Block §3 ports, NSQ, pending table,
@@ -628,6 +731,22 @@ pub struct LsqV2ParentCL<
     pub paired_acct: PairedAccounting,
     #[next]
     paired_acct_next: Next<PairedAccounting>,
+
+    /// Lanes with a PSQ forward query issued last cycle whose
+    /// registered response is read and delivered this cycle.
+    #[state(default = [false; LOAD_PORTS])]
+    pub fwd_resp_pending: [bool; LOAD_PORTS],
+    #[next]
+    fwd_resp_pending_next: Next<[bool; LOAD_PORTS]>,
+
+    #[state(default = [SCALAR_STD_STASH_EMPTY; 8])]
+    pub scalar_std_stash: [ScalarStdStash; 8],
+    #[next]
+    scalar_std_stash_next: Next<[ScalarStdStash; 8]>,
+    #[state(default = [SCALAR_STA_STASH_EMPTY; 8])]
+    pub scalar_sta_stash: [ScalarStaStash; 8],
+    #[next]
+    scalar_sta_stash_next: Next<[ScalarStaStash; 8]>,
 
     #[state(default = [false; NT])]
     pub tlbi_pending: [bool; NT],
@@ -935,6 +1054,16 @@ pub struct LsqV2ParentCL<
     pub c_lu_paired_resp: Caller<PairedLoadResp, ()>,
     #[caller]
     pub c_lu_direct_outcome: Caller<PairedDirectOutcome, ()>,
+    #[caller]
+    pub c_lu_fwd_query: Caller<usize, PsqFwdQueryItem>,
+    #[caller]
+    pub c_lu_fwd_issued: Caller<usize, ()>,
+    #[caller]
+    pub c_lu_fwd_resp: Caller<(usize, PsqForwardResp), ()>,
+    #[caller]
+    pub c_psq_fwd_query: Caller<PsqForwardQueryReq, ()>,
+    #[caller]
+    pub c_psq_fwd_resp: Caller<usize, PsqForwardResp>,
 
     #[caller]
     pub c_su_sta: Caller<ScalarExecStoreAddrReq, ()>,
@@ -983,12 +1112,60 @@ pub struct LsqV2ParentCL<
     /// Direct DTLB fast-lane request (ADR-0005 Q2).
     #[caller]
     pub ext_direct_dtlb_req: Caller<DirectDtlbReq, ()>,
+    /// Wakeup correction signals (LoadUnit section 3.8);
+    /// bound to the neighbour sink until the composed bridge
+    /// routes them to IQ `fu_early_complete`/`fu_nack`.
+    #[caller]
+    pub ext_wakeup: Caller<ParentWakeupOut, ()>,
 
     pub lq_id_w: u32,
     pub vsq_id_w: u32,
     pub rob_id_w: u32,
     pub req_tag_idx_w: usize,
 }
+
+#[ratchet::cl_pure]
+pub mod pure {
+    use super::{PsqWriteDataReq, VLENB, WD_FORM_CFLOW};
+
+    /// Scalar STD data placed into its PSQ entry (CFLOW form)
+    /// by the STA bank map (PSQ section 3.2).
+    pub fn scalar_wdata_req(
+        tid: usize,
+        vsq_id: u32,
+        ps_idx: u32,
+        vaddr: u64,
+        bank_map: [crate::cl::lsq_v2::types::BankByteEntry; VLENB],
+        data: u64,
+    ) -> PsqWriteDataReq {
+        let mut beat = [0u8; VLENB];
+        let mut lanes = 0u16;
+        let base = (vaddr & 0x3F) as usize;
+        let mut b = 0usize;
+        while b < VLENB {
+            if bank_map[b].present {
+                let line_off = (bank_map[b].bankaddr as usize) * VLENB + b;
+                if line_off >= base && line_off - base < 8 {
+                    beat[b] = (data >> ((line_off - base) * 8)) as u8;
+                    lanes |= 1u16.wrapping_shl(b as u32);
+                }
+            }
+            b += 1;
+        }
+        PsqWriteDataReq {
+            tid,
+            form: WD_FORM_CFLOW,
+            entry_or_vsq: ps_idx as usize,
+            vsq_id,
+            byte_lanes: lanes,
+            data: beat,
+            sc_outcome: 0,
+            amo_is_capture: false,
+            cbo_zero: false,
+        }
+    }
+}
+
 
 impl<
         const VLQ_SZ: usize,
@@ -1197,7 +1374,10 @@ impl<
 
     #[callee]
     pub fn fault_state_free(&mut self, req: MbFaultStateFreeReq) {
-        assert!(req.tid < NT, "LSQv2Parent::fault_state_free tid out of range");
+        assert!(
+            req.tid < NT,
+            "LSQv2Parent::fault_state_free tid out of range"
+        );
         self.pending_fs_free.push(req);
     }
 
@@ -1362,7 +1542,10 @@ impl<
     fn acct_find_txn(&self, acct: &PairedAccounting, tid: usize, cflow_hint: usize) -> usize {
         let mut i = 0usize;
         while i < 16 {
-            if acct.txns[i].valid && acct.txns[i].tid == tid && acct.txns[i].cflow_hint == cflow_hint {
+            if acct.txns[i].valid
+                && acct.txns[i].tid == tid
+                && acct.txns[i].cflow_hint == cflow_hint
+            {
                 return i;
             }
             i += 1;
@@ -1411,7 +1594,14 @@ impl<
         }
     }
 
-    fn acct_push_waddr(&self, acct: &mut PairedAccounting, tid: usize, lrq_idx: usize, paddr: u64, memory_type: u8) {
+    fn acct_push_waddr(
+        &self,
+        acct: &mut PairedAccounting,
+        tid: usize,
+        lrq_idx: usize,
+        paddr: u64,
+        memory_type: u8,
+    ) {
         if acct.waddr_len < 8 {
             acct.waddr_q[acct.waddr_len] = LrqWriteAddrItem {
                 valid: true,
@@ -1424,7 +1614,12 @@ impl<
         }
     }
 
-    fn acct_push_wake(&self, acct: &mut PairedAccounting, cflow_hint: usize, walk_fault: FaultInfo) {
+    fn acct_push_wake(
+        &self,
+        acct: &mut PairedAccounting,
+        cflow_hint: usize,
+        walk_fault: FaultInfo,
+    ) {
         if acct.wake_len < 8 {
             acct.wake_q[acct.wake_len] = LrqTlbWakeItem {
                 valid: true,
@@ -1542,7 +1737,10 @@ impl<
                     self.acct_push_echo(
                         &mut acct.tlb_land_q,
                         &mut acct.tlb_land_len,
-                        LrqEchoItem { tid: resp.tid, lrq_idx: resp.cflow_hint },
+                        LrqEchoItem {
+                            tid: resp.tid,
+                            lrq_idx: resp.cflow_hint,
+                        },
                     );
                     if hit {
                         self.acct_push_waddr(
@@ -1571,7 +1769,10 @@ impl<
                 self.acct_push_echo(
                     &mut acct.tlb_land_q,
                     &mut acct.tlb_land_len,
-                    LrqEchoItem { tid: resp.tid, lrq_idx: resp.cflow_hint },
+                    LrqEchoItem {
+                        tid: resp.tid,
+                        lrq_idx: resp.cflow_hint,
+                    },
                 );
                 if resp.outcome == DIRECT_DTLB_HIT {
                     self.acct_push_waddr(
@@ -1606,7 +1807,30 @@ impl<
                 continue;
             }
             acct.txns[idx].status_seen = true;
+            acct.txns[idx].status_hit = st.hit;
+            acct.txns[idx].status_data_on_time = st.data_on_time;
             acct.status_seen += 1;
+            // Wakeup correction: a status that does not promise
+            // on-time data cancels the blind early pop if it has
+            // not fired, and NACKs it if it has (LoadUnit 3.8).
+            if !st.data_on_time && !acct.txns[idx].wake_cancelled {
+                if acct.txns[idx].early_fired && !acct.txns[idx].nack_fired {
+                    acct.txns[idx].nack_fired = true;
+                    acct.wake_nack += 1;
+                    let txn = acct.txns[idx];
+                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                        valid: true,
+                        kind: WAKE_NACK,
+                        tid: txn.tid,
+                        rob_idx: txn.rob_idx,
+                        cluster_id: txn.cluster_id,
+                        iq_local_id: txn.iq_local_id,
+                    });
+                } else if !acct.txns[idx].early_fired {
+                    acct.txns[idx].wake_cancelled = true;
+                    acct.wake_cancelled += 1;
+                }
+            }
             if !acct.txns[idx].fate_done {
                 let _ = self.c_lu_paired_status.try_call(*st);
             }
@@ -1644,7 +1868,8 @@ impl<
             l += 1;
         }
         if any_sc {
-            self.staged_scalar_resp_next.set([PARENT_SCALAR_RESP_EMPTY; LOAD_PORTS]);
+            self.staged_scalar_resp_next
+                .set([PARENT_SCALAR_RESP_EMPTY; LOAD_PORTS]);
         }
 
         let mut lp = 0;
@@ -1657,11 +1882,16 @@ impl<
             lp += 1;
         }
         if any_lp {
-            self.staged_load_pa_next.set([LOAD_PA_REQ_EMPTY; LOAD_PORTS]);
+            self.staged_load_pa_next
+                .set([LOAD_PA_REQ_EMPTY; LOAD_PORTS]);
         }
 
         if self.staged_store_pa.valid {
-            if self.ext_dcache_store_pa.try_call(self.staged_store_pa).is_some() {
+            if self
+                .ext_dcache_store_pa
+                .try_call(self.staged_store_pa)
+                .is_some()
+            {
                 self.staged_store_pa_next.set(PSQ_DRAIN_PA_REQ_EMPTY);
             }
         }
@@ -1705,7 +1935,11 @@ impl<
             }
         }
         if self.staged_async_fault.valid {
-            if self.ext_async_fault.try_call(self.staged_async_fault).is_some() {
+            if self
+                .ext_async_fault
+                .try_call(self.staged_async_fault)
+                .is_some()
+            {
                 self.staged_async_fault_next.set(PSQ_ASYNC_FAULT_EMPTY);
             }
         }
@@ -1714,10 +1948,82 @@ impl<
         let mut t = 0;
         while t < NT {
             if self.state_violation_hold[t].active {
-                let _ = self.ext_violation.try_call(self.state_violation_hold[t].payload);
+                let _ = self
+                    .ext_violation
+                    .try_call(self.state_violation_hold[t].payload);
             }
             t += 1;
         }
+
+        // Wakeup blind early pop (LoadUnit 3.8): L1 shift
+        // register pops at issue + L1_HIT_LAT - ISS_LAT. The
+        // paired fast data lands at C4 and ISS_LAT = 2, so the
+        // pop is 2 cycles after joint issue, blind to hit; the
+        // C3 status correction above cancels or NACKs it.
+        let mut wi = 0usize;
+        while wi < 16 {
+            if acct.txns[wi].valid && !acct.txns[wi].fate_done {
+                acct.txns[wi].wake_age += 1;
+                if acct.txns[wi].wake_age == 2
+                    && !acct.txns[wi].early_fired
+                    && !acct.txns[wi].wake_cancelled
+                    && !(acct.txns[wi].status_seen && !acct.txns[wi].status_data_on_time)
+                {
+                    acct.txns[wi].early_fired = true;
+                    acct.wake_early += 1;
+                    let txn = acct.txns[wi];
+                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                        valid: true,
+                        kind: WAKE_EARLY,
+                        tid: txn.tid,
+                        rob_idx: txn.rob_idx,
+                        cluster_id: txn.cluster_id,
+                        iq_local_id: txn.iq_local_id,
+                    });
+                }
+            }
+            wi += 1;
+        }
+
+        // PSQ forward query through Parent (LoadUnit stage map,
+        // Parent W3): deliver last cycle's registered responses
+        // to LoadUnit s3, then issue this cycle's s2 query
+        // bundle. The LoadUnit fate gate holds completion until
+        // the response lands, so an echo cannot bypass an older
+        // store the query has not ruled on.
+        let mut fwd_pending_next = [false; LOAD_PORTS];
+        let mut fl = 0usize;
+        while fl < LOAD_PORTS {
+            if self.fwd_resp_pending[fl] {
+                let resp = self.c_psq_fwd_resp.call(fl);
+                if resp.valid {
+                    acct.fwd_resps += 1;
+                    let _ = self.c_lu_fwd_resp.try_call((fl, resp));
+                }
+            }
+            fl += 1;
+        }
+        let mut fwd_reqs = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
+        let mut fwd_len = 0usize;
+        let mut ql = 0usize;
+        while ql < LOAD_PORTS {
+            let item = self.c_lu_fwd_query.call(ql);
+            if item.valid {
+                fwd_reqs[fwd_len] = item;
+                fwd_len += 1;
+                fwd_pending_next[ql] = true;
+                acct.fwd_queries += 1;
+                let _ = self.c_lu_fwd_issued.try_call(ql);
+            }
+            ql += 1;
+        }
+        if fwd_len > 0 {
+            let _ = self.c_psq_fwd_query.try_call(PsqForwardQueryReq {
+                len: fwd_len,
+                reqs: fwd_reqs,
+            });
+        }
+        self.fwd_resp_pending_next.set(fwd_pending_next);
 
         // 2. Poll LoadUnit lanes: paired candidates (s0), PA
         // requests (s2) and s3 fates. Joint acceptance is
@@ -1765,6 +2071,36 @@ impl<
                     if idx < 16 {
                         acct.txns[idx].fate_done = true;
                         acct.txns[idx].fate_replay = s3.is_replay;
+                        // Wakeup settlement: replay retracts a
+                        // fired early with NACK; a dropped pass
+                        // settles it with a compensating REAL
+                        // (no scalar response follows). Completion
+                        // settles through ext_scalar_resp.
+                        if acct.txns[idx].early_fired && !acct.txns[idx].nack_fired {
+                            if s3.is_replay {
+                                acct.txns[idx].nack_fired = true;
+                                acct.wake_nack += 1;
+                                let txn = acct.txns[idx];
+                                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                                    valid: true,
+                                    kind: WAKE_NACK,
+                                    tid: txn.tid,
+                                    rob_idx: txn.rob_idx,
+                                    cluster_id: txn.cluster_id,
+                                    iq_local_id: txn.iq_local_id,
+                                });
+                            } else if s3.dropped {
+                                let txn = acct.txns[idx];
+                                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                                    valid: true,
+                                    kind: WAKE_REAL,
+                                    tid: txn.tid,
+                                    rob_idx: txn.rob_idx,
+                                    cluster_id: txn.cluster_id,
+                                    iq_local_id: txn.iq_local_id,
+                                });
+                            }
+                        }
                     }
                 }
                 if s3.lrq_allocated {
@@ -2045,12 +2381,24 @@ impl<
                                         tlb_landed: false,
                                         fate_done: false,
                                         fate_replay: false,
+                                        cluster_id: cand.cluster_id,
+                                        iq_local_id: cand.iq_local_id,
+                                        rob_idx: cand.uop.rob_idx,
+                                        wake_age: 0,
+                                        early_fired: false,
+                                        nack_fired: false,
+                                        wake_cancelled: false,
+                                        status_hit: false,
+                                        status_data_on_time: false,
                                     };
                                 }
                                 self.acct_push_echo(
                                     &mut acct.tlb_iss_q,
                                     &mut acct.tlb_iss_len,
-                                    LrqEchoItem { tid: cand.tid, lrq_idx },
+                                    LrqEchoItem {
+                                        tid: cand.tid,
+                                        lrq_idx,
+                                    },
                                 );
                                 let _ = self.c_lu_paired_accepted.try_call(PairedAccepted {
                                     lane: cand.lane,
@@ -2271,7 +2619,10 @@ impl<
                 let tag = types::pure::encode_req_tag(
                     true,
                     false,
-                    (rt.vsq_id as usize) & 1usize.wrapping_shl(self.req_tag_idx_w as u32).wrapping_sub(1),
+                    (rt.vsq_id as usize)
+                        & 1usize
+                            .wrapping_shl(self.req_tag_idx_w as u32)
+                            .wrapping_sub(1),
                     self.req_tag_idx_w,
                 );
                 let _ = self.c_dtlb_req.try_call(DtlbTranslateReq {
@@ -2380,8 +2731,48 @@ impl<
         if self.pending_exec_vec_sta.valid() {
             let _ = self.c_su_sta_vec.try_call(self.pending_exec_vec_sta.peek());
         }
+        let mut std_stash = self.scalar_std_stash;
+        let mut sta_stash = self.scalar_sta_stash;
         for std in self.pending_exec_std.iter() {
             let _ = self.c_su_std.try_call(*std);
+            if std.valid && !std.is_vec {
+                // Scalar STD: write PSQ data now if STA already
+                // landed, else stash until write_addr.
+                let mut done = false;
+                let mut si = 0usize;
+                while si < 8 {
+                    let st = sta_stash[si];
+                    if st.valid && st.tid == std.tid && st.vsq_pos == std.vsq_pos {
+                        let _ = self.c_psq_wdata.try_call(pure::scalar_wdata_req(
+                            std.tid,
+                            st.vsq_id,
+                            st.ps_idx,
+                            st.vaddr,
+                            st.bank_map,
+                            std.scalar_data,
+                        ));
+                        sta_stash[si] = SCALAR_STA_STASH_EMPTY;
+                        done = true;
+                        break;
+                    }
+                    si += 1;
+                }
+                if !done {
+                    let mut slot = 0usize;
+                    while slot < 8 && std_stash[slot].valid {
+                        slot += 1;
+                    }
+                    if slot < 8 {
+                        std_stash[slot] = ScalarStdStash {
+                            valid: true,
+                            tid: std.tid,
+                            vsq_pos: std.vsq_pos,
+                            vsq_id: std.vsq_id,
+                            data: std.scalar_data,
+                        };
+                    }
+                }
+            }
             if std.valid && std.is_vec {
                 let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
                     tid: std.tid,
@@ -2462,6 +2853,44 @@ impl<
                     force_virt: st.force_virt,
                     priv_mode: st.priv_mode,
                 });
+                if !st.is_vec && wr.ok && !st.fault.fault_valid {
+                    let mut done = false;
+                    let mut si = 0usize;
+                    while si < 8 {
+                        let sd = std_stash[si];
+                        if sd.valid && sd.tid == st.tid && sd.vsq_pos == st.vsq_pos {
+                            let _ = self.c_psq_wdata.try_call(pure::scalar_wdata_req(
+                                st.tid,
+                                st.vsq_id,
+                                wr.ps_idx,
+                                st.vaddr,
+                                st.bank_map,
+                                sd.data,
+                            ));
+                            std_stash[si] = SCALAR_STD_STASH_EMPTY;
+                            done = true;
+                            break;
+                        }
+                        si += 1;
+                    }
+                    if !done {
+                        let mut slot = 0usize;
+                        while slot < 8 && sta_stash[slot].valid {
+                            slot += 1;
+                        }
+                        if slot < 8 {
+                            sta_stash[slot] = ScalarStaStash {
+                                valid: true,
+                                tid: st.tid,
+                                vsq_pos: st.vsq_pos,
+                                vsq_id: st.vsq_id,
+                                ps_idx: wr.ps_idx,
+                                vaddr: st.vaddr,
+                                bank_map: st.bank_map,
+                            };
+                        }
+                    }
+                }
                 if st.is_vec && wr.ok {
                     let (has_vstd, vs_val) = self.c_su_vstd.call((st.tid, st.vsq_id, st.uop_idx));
                     if has_vstd {
@@ -2518,6 +2947,8 @@ impl<
             }
             s_lane = s_lane.wrapping_add(1);
         }
+        self.scalar_std_stash_next.set(std_stash);
+        self.scalar_sta_stash_next.set(sta_stash);
         if vsq_exec_cnt > 0 {
             let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
                 tid: vsq_exec_tid,
@@ -2595,8 +3026,6 @@ impl<
                 resp_frontier_pos: self.state_vsq_enq_shadow[cs.tid],
             });
         }
-
-
 
         // Forward buffered dispatch inserts to VLQ / VSQ / PSQ / StoreSet / MergeBuffer / VectorLSQ.
         if !self.pending_ins_load.is_empty() {
@@ -3237,7 +3666,10 @@ impl<
             let mut k = 0usize;
             while k < fr.len {
                 let it = fr.items[k];
-                let slot = it.tid.wrapping_mul(vsq_pt).wrapping_add((it.pos as usize).wrapping_rem(vsq_pt));
+                let slot = it
+                    .tid
+                    .wrapping_mul(vsq_pt)
+                    .wrapping_add((it.pos as usize).wrapping_rem(vsq_pt));
                 if slot < VSQ_SZ
                     && self.state_nsq[slot].valid
                     && self.state_nsq[slot].tid == it.tid
@@ -3271,7 +3703,10 @@ impl<
         for il in self.pending_ins_load.drain() {
             let pos = self.state_vlq_enq_shadow[il.tid];
             let lq_idx = types::pure::age_key(pos, self.lq_id_w);
-            let slot = il.tid.wrapping_mul(vlq_pt).wrapping_add((pos as usize).wrapping_rem(vlq_pt));
+            let slot = il
+                .tid
+                .wrapping_mul(vlq_pt)
+                .wrapping_add((pos as usize).wrapping_rem(vlq_pt));
             let mb_idx = if ins_i < ins_meta.len {
                 ins_meta.mb_index[ins_i]
             } else {
@@ -3451,8 +3886,7 @@ impl<
         const MB_SZ: usize,
         const TRACK_CAP: usize,
         const NT: usize,
-    >
-    LsqV2Subsystem<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, LRQ_SZ, RAR_SZ, RAW_SZ, MB_SZ, TRACK_CAP, NT>
+    > LsqV2Subsystem<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, LRQ_SZ, RAR_SZ, RAW_SZ, MB_SZ, TRACK_CAP, NT>
 {
     pub fn build(sim: &mut Sim, prefix: &str, rob_id_w: u32, pma_table: PmaTable) -> Self {
         let vlq_pt = VLQ_SZ / NT;
@@ -3462,8 +3896,13 @@ impl<
         let max_pt = if vlq_pt > vsq_pt { vlq_pt } else { vsq_pt };
         let req_tag_idx_w = crate::cl::lsq_v2::config::ceil_log2(max_pt);
 
-        type ParT<const VLQ: usize, const VSQ: usize, const PSQ: usize, const ORB: usize, const N: usize> =
-            LsqV2ParentCL<VLQ, VSQ, PSQ, ORB, N>;
+        type ParT<
+            const VLQ: usize,
+            const VSQ: usize,
+            const PSQ: usize,
+            const ORB: usize,
+            const N: usize,
+        > = LsqV2ParentCL<VLQ, VSQ, PSQ, ORB, N>;
 
         let parent = sim.add_named(
             &format!("{prefix}.parent"),
@@ -3474,8 +3913,14 @@ impl<
                 req_tag_idx_w,
             ),
         );
-        let vlq = sim.add_named(&format!("{prefix}.vlq"), VirtualLoadQueueCL::<VLQ_SZ, NT>::construct());
-        let vsq = sim.add_named(&format!("{prefix}.vsq"), VirtualStoreQueueCL::<VSQ_SZ, NT>::construct());
+        let vlq = sim.add_named(
+            &format!("{prefix}.vlq"),
+            VirtualLoadQueueCL::<VLQ_SZ, NT>::construct(),
+        );
+        let vsq = sim.add_named(
+            &format!("{prefix}.vsq"),
+            VirtualStoreQueueCL::<VSQ_SZ, NT>::construct(),
+        );
         let store_set = sim.add_named(
             &format!("{prefix}.store_set"),
             StoreSetV2CL::<VSQ_SZ, NT>::construct_default(),
@@ -3524,136 +3969,591 @@ impl<
         // Bind Parent -> Child callers.
         {
             let mut p = parent.borrow_mut();
-            bind(&mut p.c_vlq_enq, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::enq_alloc_ref());
-            bind(&mut p.c_vlq_mark, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::mark_committed_ref());
-            bind(&mut p.c_vlq_cancel, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::cancel_after_ref());
-            bind(&mut p.c_vlq_retire, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::pop_by_retire_pos_ref());
-            bind(&mut p.c_vlq_fe, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::deliver_lq_free_edge_ref());
-            bind(&mut p.c_vlq_dst_init, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::dst_initialised_set_ref());
-            bind(&mut p.c_vlq_rec, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::set_recovering_ref());
-            bind(&mut p.c_vlq_free, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::free_count_ref());
+            bind(
+                &mut p.c_vlq_enq,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::enq_alloc_ref(),
+            );
+            bind(
+                &mut p.c_vlq_mark,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::mark_committed_ref(),
+            );
+            bind(
+                &mut p.c_vlq_cancel,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::cancel_after_ref(),
+            );
+            bind(
+                &mut p.c_vlq_retire,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::pop_by_retire_pos_ref(),
+            );
+            bind(
+                &mut p.c_vlq_fe,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::deliver_lq_free_edge_ref(),
+            );
+            bind(
+                &mut p.c_vlq_dst_init,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::dst_initialised_set_ref(),
+            );
+            bind(
+                &mut p.c_vlq_rec,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::set_recovering_ref(),
+            );
+            bind(
+                &mut p.c_vlq_free,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::free_count_ref(),
+            );
 
-            bind(&mut p.c_vsq_enq, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::enq_alloc_ref());
-            bind(&mut p.c_vsq_retire, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::retire_walk_ref());
-            bind(&mut p.c_vsq_cancel, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::cancel_after_ref());
-            bind(&mut p.c_vsq_exec, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_executed_ref());
-            bind(&mut p.c_vsq_drained, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::uop_drained_ref());
-            bind(&mut p.c_vsq_free, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::vsq_free_ref());
+            bind(
+                &mut p.c_vsq_enq,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::enq_alloc_ref(),
+            );
+            bind(
+                &mut p.c_vsq_retire,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::retire_walk_ref(),
+            );
+            bind(
+                &mut p.c_vsq_cancel,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::cancel_after_ref(),
+            );
+            bind(
+                &mut p.c_vsq_exec,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::set_executed_ref(),
+            );
+            bind(
+                &mut p.c_vsq_drained,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::uop_drained_ref(),
+            );
+            bind(
+                &mut p.c_vsq_free,
+                &vsq,
+                VirtualStoreQueueCL::<VSQ_SZ, NT>::vsq_free_ref(),
+            );
 
-            bind(&mut p.c_ss_check, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::check_inst_ref());
-            bind(&mut p.c_ss_alloc, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::alloc_store_ref());
-            bind(&mut p.c_ss_viol, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::violation_ref());
-            bind(&mut p.c_ss_squash, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::squash_ref());
-            bind(&mut p.c_ss_free, &store_set, StoreSetV2CL::<VSQ_SZ, NT>::free_store_ref());
+            bind(
+                &mut p.c_ss_check,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::check_inst_ref(),
+            );
+            bind(
+                &mut p.c_ss_alloc,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::alloc_store_ref(),
+            );
+            bind(
+                &mut p.c_ss_viol,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::violation_ref(),
+            );
+            bind(
+                &mut p.c_ss_squash,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::squash_ref(),
+            );
+            bind(
+                &mut p.c_ss_free,
+                &store_set,
+                StoreSetV2CL::<VSQ_SZ, NT>::free_store_ref(),
+            );
 
-            bind(&mut p.c_rar_release, &rar, LoadQueueRarCL::<RAR_SZ, NT>::release_ref());
-            bind(&mut p.c_rar_squash, &rar, LoadQueueRarCL::<RAR_SZ, NT>::squash_cancel_ref());
-            bind(&mut p.c_raw_wb, &raw, LoadQueueRawCL::<RAW_SZ, NT>::store_addr_writeback_ref());
-            bind(&mut p.c_raw_squash, &raw, LoadQueueRawCL::<RAW_SZ, NT>::squash_cancel_ref());
+            bind(
+                &mut p.c_rar_release,
+                &rar,
+                LoadQueueRarCL::<RAR_SZ, NT>::release_ref(),
+            );
+            bind(
+                &mut p.c_rar_squash,
+                &rar,
+                LoadQueueRarCL::<RAR_SZ, NT>::squash_cancel_ref(),
+            );
+            bind(
+                &mut p.c_raw_wb,
+                &raw,
+                LoadQueueRawCL::<RAW_SZ, NT>::store_addr_writeback_ref(),
+            );
+            bind(
+                &mut p.c_raw_squash,
+                &raw,
+                LoadQueueRawCL::<RAW_SZ, NT>::squash_cancel_ref(),
+            );
 
-            bind(&mut p.c_lrq_enq, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::enqueue_ref());
-            bind(&mut p.c_lrq_squash, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::squash_cancel_ref());
-            bind(&mut p.c_lrq_mdp, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::mdp_wakeup_ref());
-            bind(&mut p.c_lrq_tlb_wake, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_wake_pulse_ref());
-            bind(&mut p.c_lrq_cmt, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::mark_committed_retire_ref());
-            bind(&mut p.c_lrq_gen_alloc, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::generation_alloc_ref());
-            bind(&mut p.c_lrq_write_addr, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::write_resolved_addr_ref());
-            bind(&mut p.c_lrq_dc_echo_issued, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::dcache_echo_issued_ref());
-            bind(&mut p.c_lrq_dc_echo_landed, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::dcache_echo_landed_ref());
-            bind(&mut p.c_lrq_tlb_echo_issued, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_echo_issued_ref());
-            bind(&mut p.c_lrq_tlb_echo_landed, &lrq, LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_echo_landed_ref());
+            bind(
+                &mut p.c_lrq_enq,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::enqueue_ref(),
+            );
+            bind(
+                &mut p.c_lrq_squash,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::squash_cancel_ref(),
+            );
+            bind(
+                &mut p.c_lrq_mdp,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::mdp_wakeup_ref(),
+            );
+            bind(
+                &mut p.c_lrq_tlb_wake,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_wake_pulse_ref(),
+            );
+            bind(
+                &mut p.c_lrq_cmt,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::mark_committed_retire_ref(),
+            );
+            bind(
+                &mut p.c_lrq_gen_alloc,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::generation_alloc_ref(),
+            );
+            bind(
+                &mut p.c_lrq_write_addr,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::write_resolved_addr_ref(),
+            );
+            bind(
+                &mut p.c_lrq_dc_echo_issued,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::dcache_echo_issued_ref(),
+            );
+            bind(
+                &mut p.c_lrq_dc_echo_landed,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::dcache_echo_landed_ref(),
+            );
+            bind(
+                &mut p.c_lrq_tlb_echo_issued,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_echo_issued_ref(),
+            );
+            bind(
+                &mut p.c_lrq_tlb_echo_landed,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_echo_landed_ref(),
+            );
 
-            bind(&mut p.c_psq_resv, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::reserve_credits_ref());
-            bind(&mut p.c_psq_waddr, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_addr_ref());
-            bind(&mut p.c_psq_wdata, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_data_ref());
-            bind(&mut p.c_psq_can_wb, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::set_can_wb_ref());
-            bind(&mut p.c_psq_redirect, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::redirect_clean_ref());
-            bind(&mut p.c_psq_cancel_ret, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::cancel_return_ref());
-            bind(&mut p.c_psq_dc_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::dcache_store_resp_ref());
-            bind(&mut p.c_psq_tlb_resp, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::tlb_resp_ref());
-            bind(&mut p.c_psq_settle, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::settle_pulses_ref());
-            bind(&mut p.c_psq_zero_part, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::zero_participation_release_ref());
-            bind(&mut p.c_psq_is_sta_done, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::is_sta_done_ref());
-            bind(&mut p.c_psq_free_credits, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::free_credits_read_ref());
+            bind(
+                &mut p.c_psq_resv,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::reserve_credits_ref(),
+            );
+            bind(
+                &mut p.c_psq_waddr,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_addr_ref(),
+            );
+            bind(
+                &mut p.c_psq_wdata,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::write_data_ref(),
+            );
+            bind(
+                &mut p.c_psq_can_wb,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::set_can_wb_ref(),
+            );
+            bind(
+                &mut p.c_psq_redirect,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::redirect_clean_ref(),
+            );
+            bind(
+                &mut p.c_psq_cancel_ret,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::cancel_return_ref(),
+            );
+            bind(
+                &mut p.c_psq_dc_resp,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::dcache_store_resp_ref(),
+            );
+            bind(
+                &mut p.c_psq_tlb_resp,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::tlb_resp_ref(),
+            );
+            bind(
+                &mut p.c_psq_settle,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::settle_pulses_ref(),
+            );
+            bind(
+                &mut p.c_psq_zero_part,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::zero_participation_release_ref(
+                ),
+            );
+            bind(
+                &mut p.c_psq_is_sta_done,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::is_sta_done_ref(),
+            );
+            bind(
+                &mut p.c_psq_free_credits,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::free_credits_read_ref(),
+            );
 
-            bind(&mut p.c_mb_alloc, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::alloc_slot_ref());
-            bind(&mut p.c_mb_ctx, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::vec_exec_context_ref());
-            bind(&mut p.c_mb_beat, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_beat_ref());
-            bind(&mut p.c_mb_fault, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_fault_ref());
-            bind(&mut p.c_mb_squash, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::squash_ref());
-            bind(&mut p.c_mb_fs_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::fault_state_free_ref());
-            bind(&mut p.c_mb_free, &merge_buffer, MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::mb_free_count_ref());
+            bind(
+                &mut p.c_mb_alloc,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::alloc_slot_ref(),
+            );
+            bind(
+                &mut p.c_mb_ctx,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::vec_exec_context_ref(),
+            );
+            bind(
+                &mut p.c_mb_beat,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_beat_ref(),
+            );
+            bind(
+                &mut p.c_mb_fault,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::cflow_return_fault_ref(),
+            );
+            bind(
+                &mut p.c_mb_squash,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::squash_ref(),
+            );
+            bind(
+                &mut p.c_mb_fs_free,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::fault_state_free_ref(),
+            );
+            bind(
+                &mut p.c_mb_free,
+                &merge_buffer,
+                MergeBufferCL::<MB_SZ, VLQ_SZ, NT>::mb_free_count_ref(),
+            );
 
-            bind(&mut p.c_vlsq_acc, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::accept_vec_uop_ref());
-            bind(&mut p.c_vlsq_fl, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::free_load_on_exec_ref());
-            bind(&mut p.c_vlsq_sdd, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::set_store_delivery_done_ref());
-            bind(&mut p.c_vlsq_squash, &vector_lsq, VectorLsqCL::<TRACK_CAP, NT>::squash_ref());
+            bind(
+                &mut p.c_vlsq_acc,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::accept_vec_uop_ref(),
+            );
+            bind(
+                &mut p.c_vlsq_fl,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::free_load_on_exec_ref(),
+            );
+            bind(
+                &mut p.c_vlsq_sdd,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::set_store_delivery_done_ref(),
+            );
+            bind(
+                &mut p.c_vlsq_squash,
+                &vector_lsq,
+                VectorLsqCL::<TRACK_CAP, NT>::squash_ref(),
+            );
 
-            bind(&mut p.c_dtlb_req, &dtlb_probe, DtlbProbeV2CL::<NT>::translate_req_ref());
-            bind(&mut p.c_dtlb_walk_done, &dtlb_probe, DtlbProbeV2CL::<NT>::tlb_walk_done_ref());
+            bind(
+                &mut p.c_dtlb_req,
+                &dtlb_probe,
+                DtlbProbeV2CL::<NT>::translate_req_ref(),
+            );
+            bind(
+                &mut p.c_dtlb_walk_done,
+                &dtlb_probe,
+                DtlbProbeV2CL::<NT>::tlb_walk_done_ref(),
+            );
 
-            bind(&mut p.c_lu_exec, &load_unit, LoadUnitCL::<NT>::execute_load_ref());
-            bind(&mut p.c_lu_exec_vec, &load_unit, LoadUnitCL::<NT>::execute_vec_load_ref());
-            bind(&mut p.c_lu_reissue, &load_unit, LoadUnitCL::<NT>::lrq_reissue_ref());
-            bind(&mut p.c_lu_tlb_res, &load_unit, LoadUnitCL::<NT>::deliver_tlb_result_ref());
-            bind(&mut p.c_lu_dc_resp, &load_unit, LoadUnitCL::<NT>::deliver_dcache_resp_ref());
-            bind(&mut p.c_lu_redir, &load_unit, LoadUnitCL::<NT>::set_redirect_filter_ref());
-            bind(&mut p.c_lu_kill, &load_unit, LoadUnitCL::<NT>::kill_cflow_ref());
-            bind(&mut p.c_lu_s3_out, &load_unit, LoadUnitCL::<NT>::read_s3_out_ref());
-            bind(&mut p.c_lu_pa_out, &load_unit, LoadUnitCL::<NT>::read_pa_req_out_ref());
-            bind(&mut p.c_lu_s0_tlb, &load_unit, LoadUnitCL::<NT>::peek_s0_translate_req_ref());
-            bind(&mut p.c_lu_paired_candidate, &load_unit, LoadUnitCL::<NT>::peek_s0_paired_candidate_ref());
-            bind(&mut p.c_lu_paired_accepted, &load_unit, LoadUnitCL::<NT>::deliver_paired_accepted_ref());
-            bind(&mut p.c_lu_paired_status, &load_unit, LoadUnitCL::<NT>::deliver_paired_status_ref());
-            bind(&mut p.c_lu_paired_resp, &load_unit, LoadUnitCL::<NT>::deliver_paired_resp_ref());
-            bind(&mut p.c_lu_direct_outcome, &load_unit, LoadUnitCL::<NT>::deliver_direct_dtlb_outcome_ref());
-            bind(&mut p.ext_paired_prologue, &paired_neighbour_sink, PairedNeighbourSinkCL::recv_prologue_ref());
-            bind(&mut p.ext_paired_continuation, &paired_neighbour_sink, PairedNeighbourSinkCL::recv_continuation_ref());
-            bind(&mut p.ext_direct_dtlb_req, &paired_neighbour_sink, PairedNeighbourSinkCL::recv_direct_req_ref());
+            bind(
+                &mut p.c_lu_exec,
+                &load_unit,
+                LoadUnitCL::<NT>::execute_load_ref(),
+            );
+            bind(
+                &mut p.c_lu_exec_vec,
+                &load_unit,
+                LoadUnitCL::<NT>::execute_vec_load_ref(),
+            );
+            bind(
+                &mut p.c_lu_reissue,
+                &load_unit,
+                LoadUnitCL::<NT>::lrq_reissue_ref(),
+            );
+            bind(
+                &mut p.c_lu_tlb_res,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_tlb_result_ref(),
+            );
+            bind(
+                &mut p.c_lu_dc_resp,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_dcache_resp_ref(),
+            );
+            bind(
+                &mut p.c_lu_redir,
+                &load_unit,
+                LoadUnitCL::<NT>::set_redirect_filter_ref(),
+            );
+            bind(
+                &mut p.c_lu_kill,
+                &load_unit,
+                LoadUnitCL::<NT>::kill_cflow_ref(),
+            );
+            bind(
+                &mut p.c_lu_s3_out,
+                &load_unit,
+                LoadUnitCL::<NT>::read_s3_out_ref(),
+            );
+            bind(
+                &mut p.c_lu_pa_out,
+                &load_unit,
+                LoadUnitCL::<NT>::read_pa_req_out_ref(),
+            );
+            bind(
+                &mut p.c_lu_s0_tlb,
+                &load_unit,
+                LoadUnitCL::<NT>::peek_s0_translate_req_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_candidate,
+                &load_unit,
+                LoadUnitCL::<NT>::peek_s0_paired_candidate_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_accepted,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_paired_accepted_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_status,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_paired_status_ref(),
+            );
+            bind(
+                &mut p.c_lu_paired_resp,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_paired_resp_ref(),
+            );
+            bind(
+                &mut p.c_lu_direct_outcome,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_direct_dtlb_outcome_ref(),
+            );
+            bind(
+                &mut p.c_lu_fwd_query,
+                &load_unit,
+                LoadUnitCL::<NT>::peek_s2_fwd_query_ref(),
+            );
+            bind(
+                &mut p.c_lu_fwd_issued,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_fwd_query_issued_ref(),
+            );
+            bind(
+                &mut p.c_lu_fwd_resp,
+                &load_unit,
+                LoadUnitCL::<NT>::deliver_fwd_resp_ref(),
+            );
+            bind(
+                &mut p.c_psq_fwd_query,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::forward_query_ref(),
+            );
+            bind(
+                &mut p.c_psq_fwd_resp,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::read_forward_resp_ref(),
+            );
+            bind(
+                &mut p.ext_wakeup,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_wakeup_ref(),
+            );
+            bind(
+                &mut p.ext_paired_prologue,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_prologue_ref(),
+            );
+            bind(
+                &mut p.ext_paired_continuation,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_continuation_ref(),
+            );
+            bind(
+                &mut p.ext_direct_dtlb_req,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::recv_direct_req_ref(),
+            );
 
-            bind(&mut p.c_su_sta, &store_unit, StoreUnitCL::<NT>::execute_store_addr_ref());
-            bind(&mut p.c_su_sta_vec, &store_unit, StoreUnitCL::<NT>::execute_vec_store_ref());
-            bind(&mut p.c_su_std, &store_unit, StoreUnitCL::<NT>::execute_store_data_ref());
-            bind(&mut p.c_su_set_rsv, &store_unit, StoreUnitCL::<NT>::set_reservation_ref());
-            bind(&mut p.c_su_snoop, &store_unit, StoreUnitCL::<NT>::snoop_inv_ref());
-            bind(&mut p.c_su_sta_s1, &store_unit, StoreUnitCL::<NT>::read_sta_s1_ref());
-            bind(&mut p.c_su_zero_part, &store_unit, StoreUnitCL::<NT>::read_zero_part_ref());
-            bind(&mut p.c_su_vstd, &store_unit, StoreUnitCL::<NT>::read_vstd_for_uop_ref());
-            bind(&mut p.c_su_amo, &store_unit, StoreUnitCL::<NT>::amo_old_value_ref());
-            bind(&mut p.c_su_squash, &store_unit, StoreUnitCL::<NT>::squash_ref());
+            bind(
+                &mut p.c_su_sta,
+                &store_unit,
+                StoreUnitCL::<NT>::execute_store_addr_ref(),
+            );
+            bind(
+                &mut p.c_su_sta_vec,
+                &store_unit,
+                StoreUnitCL::<NT>::execute_vec_store_ref(),
+            );
+            bind(
+                &mut p.c_su_std,
+                &store_unit,
+                StoreUnitCL::<NT>::execute_store_data_ref(),
+            );
+            bind(
+                &mut p.c_su_set_rsv,
+                &store_unit,
+                StoreUnitCL::<NT>::set_reservation_ref(),
+            );
+            bind(
+                &mut p.c_su_snoop,
+                &store_unit,
+                StoreUnitCL::<NT>::snoop_inv_ref(),
+            );
+            bind(
+                &mut p.c_su_sta_s1,
+                &store_unit,
+                StoreUnitCL::<NT>::read_sta_s1_ref(),
+            );
+            bind(
+                &mut p.c_su_zero_part,
+                &store_unit,
+                StoreUnitCL::<NT>::read_zero_part_ref(),
+            );
+            bind(
+                &mut p.c_su_vstd,
+                &store_unit,
+                StoreUnitCL::<NT>::read_vstd_for_uop_ref(),
+            );
+            bind(
+                &mut p.c_su_amo,
+                &store_unit,
+                StoreUnitCL::<NT>::amo_old_value_ref(),
+            );
+            bind(
+                &mut p.c_su_squash,
+                &store_unit,
+                StoreUnitCL::<NT>::squash_ref(),
+            );
         }
 
         // Bind Child -> Parent feedback callers (all buffered on Parent -> zero §5 cycles).
         {
             let mut v = vsq.borrow_mut();
-            bind(&mut v.out_set_can_wb, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_can_wb_ref());
-            bind(&mut v.out_redirect_clean, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_redirect_ref());
-            bind(&mut v.out_free_notify, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_free_ref());
+            bind(
+                &mut v.out_set_can_wb,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_can_wb_ref(),
+            );
+            bind(
+                &mut v.out_redirect_clean,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_redirect_ref(),
+            );
+            bind(
+                &mut v.out_free_notify,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_free_ref(),
+            );
         }
-        bind(&mut store_set.borrow_mut().out_mdp_wakeup, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_ss_wakeup_ref());
-        bind(&mut raw.borrow_mut().out_p3, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_raw_p3_ref());
+        bind(
+            &mut store_set.borrow_mut().out_mdp_wakeup,
+            &parent,
+            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_ss_wakeup_ref(),
+        );
+        bind(
+            &mut raw.borrow_mut().out_p3,
+            &parent,
+            ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_raw_p3_ref(),
+        );
         {
             let mut l = lrq.borrow_mut();
-            bind(&mut l.out_reissue, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_reissue_ref());
-            bind(&mut l.out_kill_cflow, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_kill_ref());
-            bind(&mut l.out_breaker, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_breaker_ref());
-            bind(&mut l.out_free_edge, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_fe_ref());
+            bind(
+                &mut l.out_reissue,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_reissue_ref(),
+            );
+            bind(
+                &mut l.out_kill_cflow,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_kill_ref(),
+            );
+            bind(
+                &mut l.out_breaker,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_breaker_ref(),
+            );
+            bind(
+                &mut l.out_free_edge,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_lrq_fe_ref(),
+            );
         }
         {
             let mut p = psq.borrow_mut();
-            bind(&mut p.out_drain_pa, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_drain_ref());
-            bind(&mut p.out_uop_drained, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_uop_drained_ref());
-            bind(&mut p.out_reissue_tlb, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_reissue_tlb_ref());
-            bind(&mut p.out_deferred_raw, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_def_raw_ref());
-            bind(&mut p.out_async_fault, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_afault_ref());
-            bind(&mut p.out_nc_sc_verdict, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_ncsc_ref());
+            bind(
+                &mut p.out_drain_pa,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_drain_ref(),
+            );
+            bind(
+                &mut p.out_uop_drained,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_uop_drained_ref(),
+            );
+            bind(
+                &mut p.out_reissue_tlb,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_reissue_tlb_ref(),
+            );
+            bind(
+                &mut p.out_deferred_raw,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_def_raw_ref(),
+            );
+            bind(
+                &mut p.out_async_fault,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_afault_ref(),
+            );
+            bind(
+                &mut p.out_nc_sc_verdict,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_ncsc_ref(),
+            );
         }
         {
             let mut m = merge_buffer.borrow_mut();
-            bind(&mut m.out_vrf_write, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_vrf_ref());
-            bind(&mut m.out_create_vec_load, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_create_ref());
-            bind(&mut m.out_dst_init, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_dst_init_ref());
-            bind(&mut m.out_drop_name, &parent, ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_drop_ref());
+            bind(
+                &mut m.out_vrf_write,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_vrf_ref(),
+            );
+            bind(
+                &mut m.out_create_vec_load,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_create_ref(),
+            );
+            bind(
+                &mut m.out_dst_init,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_dst_init_ref(),
+            );
+            bind(
+                &mut m.out_drop_name,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_mb_drop_ref(),
+            );
         }
         bind(
             &mut dtlb_probe.borrow_mut().out_translate_result,
