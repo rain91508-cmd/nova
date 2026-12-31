@@ -945,6 +945,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
             released_rows[tid] = [0; 4];
         }
         let mut total_used = self.state_total_used;
+        let mut ckpt_allocs_this_cycle = 0usize;
         let mut cur_bb = self.state_cur_bb_idx;
         let mut anb_armed = self.state_anb_armed;
         let mut ftq_full = self.state_ftq_full;
@@ -1368,7 +1369,8 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                         }
                     }
                     let pool_ready_p = (rows_needed == 0 || (rows_needed == 1 && free_a.is_some()) || (rows_needed == 2 && free_b.is_some()))
-                        && (rows_needed == 0 || (self.cpred_chkpt_alloc.rdy()
+                        && (rows_needed == 0 || (self.state_total_used.wrapping_add(ckpt_allocs_this_cycle).wrapping_add(rows_needed) <= HIST_DEPTH
+                            && self.cpred_chkpt_alloc.rdy()
                             && (if tage_enabled {
                                 self.cpred_chkpt_write[l2_port].rdy()
                             } else {
@@ -1489,6 +1491,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                     let row_idx_a = if need_alloc_a { free_a.unwrap() } else { cur_bb[tid].unwrap() };
                     let row_a = if need_alloc_a {
                         let ckpt_idx = Some(self.cpred_chkpt_alloc.call(CPredChkptAllocReq { ghr: w.history_image }));
+                        ckpt_allocs_this_cycle = ckpt_allocs_this_cycle.wrapping_add(1);
                         let l2_ckpt_idx = if tage_enabled {
                             let mut tckpt = crate::cl::tage_v2::pure::checkpoint_alloc(p_before_a, w.history_image as u32);
                             if vet_a_opt.is_some() && w.provisional.terminal_idx >= 0 {
@@ -1596,6 +1599,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                         };
                         let row_b = if need_alloc_b {
                             let ckpt_idx = Some(self.cpred_chkpt_alloc.call(CPredChkptAllocReq { ghr: wb.history_image }));
+                            ckpt_allocs_this_cycle = ckpt_allocs_this_cycle.wrapping_add(1);
                             let l2_ckpt_idx = if tage_enabled {
                                 let mut tckpt = crate::cl::tage_v2::pure::checkpoint_alloc(p_after_a, wb.history_image as u32);
                                 if vet_b_opt.is_some() && wb.provisional.terminal_idx >= 0 {
