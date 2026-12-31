@@ -662,7 +662,7 @@ relay!(RefillRelay, PL2RefillPush, PL2_REFILL_PUSH_EMPTY);
 relay!(SnoopReqRelay, SnoopInvReq, SNOOP_INV_REQ_EMPTY);
 relay!(SnoopAckRelay, SnoopInvAck, SNOOP_INV_ACK_EMPTY);
 
-type L1dT = L1DCacheCL<4, 2, 2, 8, 4>;
+type L1dT = L1DCacheCL<4, 2, 2, 8, 4, 2>;
 type Pl2T = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 10, 32, 2, 4, 1, 1, 1>;
 type CcT = CacheCtrlCL<8, 64>;
 

@@ -473,7 +473,7 @@ fn pl2_order_cut_by_tid_and_order() {
 
 // ---------------------------------------------------------------- L1D rig
 
-type L1d = L1DCacheCL<4, 2, 2, 8, 4>;
+type L1d = L1DCacheCL<4, 2, 2, 8, 4, 2>;
 
 struct L1dRig {
     sim: Sim,

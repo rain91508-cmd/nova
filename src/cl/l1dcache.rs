@@ -72,6 +72,34 @@
 //! pipeline: every eligible cacheable C1 continuation offers a
 //! speculative lookup to PL2 on the same edge (the VA prologue
 //! itself has no PL2 effect, L1DCache spec 0.2); the fixed
+//! Structural RAM organization (spec 2.1/2.3/2.8/2.9): each
+//! load lane owns a tag replica and the maintenance path owns
+//! its own; a replica is two RAM banks selected by the low set
+//! bit with `TAG_ROWS = NUM_SETS / 2` rows, one row holding all
+//! tags of a set, and the valid bits are shared registers. The
+//! data array is `ASSOC x 4` sector RAM banks indexed
+//! `[group][slice][set]` under the spec 2.1 bank mapping, one
+//! 16-byte sector per row; a fill selects all sectors of its
+//! way and a demand read activates only its requested sectors.
+//! Microtag fingerprints are per-lane replicas with shared
+//! prediction-valid bits. A fill travels as an explicit staged
+//! slot `(valid, line_addr, line_data, way, written_sectors,
+//! suppressed)`; publication writes every tag replica and every
+//! written data sector before the shared valid bit is set, and
+//! the valid bit is set only when all sectors are written
+//! (2.8). Per-cycle RAM port claims are recorded in a claim
+//! ledger and exposed as probe counters (`state_ram_perf`):
+//! arbitrated data-bank reads claim through the ledger and a
+//! second claim on a bank defers through the existing
+//! arbitration (2.7/3.8); a second operation on a tag bank in
+//! one cycle is counted as a port conflict, never silently
+//! dropped. Classification scans on the maintenance replica
+//! still execute combinationally in their existing phases, so
+//! a cycle with two maintenance lookups on one bank counts a
+//! conflict instead of deferring one lookup: serializing those
+//! scans behind a single maintenance port would move lookup
+//! decisions across cycles and change the C2/C3 schedule, so
+//! that residue is measured, not hidden.
 //! capture bit is recorded in the lane slot. A captured miss
 //! issues no ordinary C2 demand: at C3 the slot resolves keep
 //! (live uncovered miss) or cancel (local hit, complete Sbuffer
@@ -89,9 +117,97 @@ use crate::cl::types::{
     CBO_INVAL, CBO_NONE, CBO_ZERO, RELEASE_ID_NONE, SNOOP_INV_ACK_EMPTY,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
 };
-use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState};
 
 pub const L1D_NUM_SBUF_LINES: usize = 16;
+/// Data sectors per line (spec 7 `SectorsPerLine`): 64-byte
+/// line, 16-byte sector RAM rows (spec 2.1).
+pub const L1D_SECTORS_PER_LINE: usize = 4;
+pub const L1D_SECTOR_BYTES: usize = 16;
+/// One data RAM row: a single sector.
+pub type L1dSectorBytes = [u8; L1D_SECTOR_BYTES];
+pub const L1D_SECTOR_ZERO: L1dSectorBytes = [0; L1D_SECTOR_BYTES];
+/// All sectors written: the publication gate mask (spec 2.8).
+pub const L1D_SECTOR_MASK_ALL: u8 = 0xF;
+
+/// Staged fill slot (spec 2.3): owns its destination way from
+/// victim selection through publication or suppression.
+/// `written_sectors` records the sectors prepared for the data
+/// RAM write; publication sets the shared valid bit only when
+/// it is `L1D_SECTOR_MASK_ALL` (spec 2.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct StagedFillSlot {
+    pub valid: bool,
+    pub line_addr: u64,
+    pub line_data: CacheLineBytes,
+    pub way: usize,
+    pub written_sectors: u8,
+    pub suppressed: bool,
+}
+pub const STAGED_FILL_EMPTY: StagedFillSlot = StagedFillSlot {
+    valid: false,
+    line_addr: 0,
+    line_data: CACHE_LINE_ZERO,
+    way: 0,
+    written_sectors: 0,
+    suppressed: false,
+};
+
+/// Per-cycle RAM port activity (spec 2.1/2.7), accumulated in
+/// the step delta and exposed to the testbench as probe state.
+/// Design logic never reads it. `ram_port_conflicts` counts a
+/// second operation claimed on one RAM bank in one cycle
+/// (tag replica bank, microtag replica, or a data bank write
+/// against a claimed read); arbitrated data reads never grant
+/// twice -- they defer and count in `data_bank_deferrals`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct L1dRamPerf {
+    pub tag_lane_reads: u64,
+    pub tag_maint_reads: u64,
+    pub tag_replica_writes: u64,
+    pub microtag_reads: u64,
+    pub microtag_writes: u64,
+    pub data_sector_reads: u64,
+    pub data_sector_writes: u64,
+    pub data_bank_deferrals: u64,
+    pub ram_port_conflicts: u64,
+    pub fill_publications: u64,
+}
+pub const L1D_RAM_PERF_ZERO: L1dRamPerf = L1dRamPerf {
+    tag_lane_reads: 0,
+    tag_maint_reads: 0,
+    tag_replica_writes: 0,
+    microtag_reads: 0,
+    microtag_writes: 0,
+    data_sector_reads: 0,
+    data_sector_writes: 0,
+    data_bank_deferrals: 0,
+    ram_port_conflicts: 0,
+    fill_publications: 0,
+};
+
+/// One cycle of RAM port claims (spec 2.1: each RAM is 1RW,
+/// one operation per cycle). A claim returns false when the
+/// bank already carries an operation this cycle; the caller
+/// either defers through its existing arbitration (data reads)
+/// or counts a port conflict (tag classification scans whose
+/// phase schedule is fixed). Identical-sector data reads share
+/// one claim (spec 2.7).
+#[derive(Clone, Copy)]
+struct RamPortLedger {
+    tag_lane: [[bool; 2]; 4],
+    tag_maint: [bool; 2],
+    microtag: [bool; 4],
+    data_read: [Option<(u64, usize)>; 128],
+    data_write: [bool; 128],
+}
+const RAM_LEDGER_EMPTY: RamPortLedger = RamPortLedger {
+    tag_lane: [[false; 2]; 4],
+    tag_maint: [false; 2],
+    microtag: [false; 4],
+    data_read: [None; 128],
+    data_write: [false; 128],
+};
 pub const L1D_EVICT_STAGE_CAP: usize = 3;
 pub const L1D_EVICT_Q_DEPTH: usize = 4;
 pub const L1D_ACK_Q_DEPTH: usize = 2;
@@ -585,13 +701,6 @@ pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
-struct RefillCommitOp {
-    line_addr: u64,
-    victim_way: usize,
-    fresh_data: CacheLineBytes,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: usize> {
     /// Response storage after this cycle's per-channel emission
     /// (spec 1.6/1.7 widths, 2.5 independent store storage) and
@@ -621,7 +730,16 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     sbuf_drain: Option<DrainOp>,
     touch_count: usize,
     touches: [TouchOp; L1D_TOUCH_CAP],
-    refill_commit: Option<RefillCommitOp>,
+    refill_commit: Option<StagedFillSlot>,
+    ram_perf: L1dRamPerf,
+    /// Data-bank 1RW overlaps this cycle (spec 0.2): a write
+    /// bank (refill commit or Sbuffer drain merge) that a
+    /// granted read bank or the other write also names.
+    /// Independent reads defer against the refill write in
+    /// Phase B.1; fast/pool prior reservations and the drain
+    /// merge are counted here so any residue is visible
+    /// rather than silent. Must stay zero.
+    data_1rw_violation_count: usize,
     next_held_load: [Option<LoadToDCacheReq>; N_RD],
     next_held_load_defer: [u8; N_RD],
     next_sbuf_defer: [u8; NUM_SBUF],
@@ -1000,6 +1118,111 @@ pub mod pure {
             (group << 2) | slice
         } else {
             way.wrapping_mul(4).wrapping_add(sector)
+        }
+    }
+
+    /// Tag RAM bank for a set (spec 2.1): the low set bit.
+    pub fn tag_bank(set: usize) -> usize {
+        set & 1
+    }
+    /// Tag RAM row for a set (spec 2.1): the remaining set bits.
+    pub fn tag_row(set: usize) -> usize {
+        set >> 1
+    }
+    /// Data RAM group (bank high bits) for `(set, way, sector)`
+    /// under the spec 2.1 mapping; the storage array is indexed
+    /// `[group][slice][set]`.
+    pub fn data_group(set: usize, way: usize, sector: usize, num_sets: usize, assoc: usize) -> usize {
+        bank_id(set, way, sector, num_sets, assoc) >> 2
+    }
+    /// Data RAM slice (bank low bits) for `(set, way, sector)`.
+    pub fn data_slice(set: usize, way: usize, sector: usize, num_sets: usize, assoc: usize) -> usize {
+        bank_id(set, way, sector, num_sets, assoc) & 3
+    }
+    /// Accumulate one cycle of RAM port activity into the
+    /// probe total (testbench-visible only).
+    pub fn ram_perf_add(a: super::L1dRamPerf, b: super::L1dRamPerf) -> super::L1dRamPerf {
+        super::L1dRamPerf {
+            tag_lane_reads: a.tag_lane_reads.wrapping_add(b.tag_lane_reads),
+            tag_maint_reads: a.tag_maint_reads.wrapping_add(b.tag_maint_reads),
+            tag_replica_writes: a.tag_replica_writes.wrapping_add(b.tag_replica_writes),
+            microtag_reads: a.microtag_reads.wrapping_add(b.microtag_reads),
+            microtag_writes: a.microtag_writes.wrapping_add(b.microtag_writes),
+            data_sector_reads: a.data_sector_reads.wrapping_add(b.data_sector_reads),
+            data_sector_writes: a.data_sector_writes.wrapping_add(b.data_sector_writes),
+            data_bank_deferrals: a.data_bank_deferrals.wrapping_add(b.data_bank_deferrals),
+            ram_port_conflicts: a.ram_port_conflicts.wrapping_add(b.ram_port_conflicts),
+            fill_publications: a.fill_publications.wrapping_add(b.fill_publications),
+        }
+    }
+
+    pub fn claim_tag_lane(l: &mut super::RamPortLedger, lane: usize, set: usize) -> bool {
+        if lane >= 4 {
+            return false;
+        }
+        let bank = set & 1;
+        if l.tag_lane[lane][bank] {
+            return false;
+        }
+        l.tag_lane[lane][bank] = true;
+        true
+    }
+    pub fn claim_tag_maint(l: &mut super::RamPortLedger, set: usize) -> bool {
+        let bank = set & 1;
+        if l.tag_maint[bank] {
+            return false;
+        }
+        l.tag_maint[bank] = true;
+        true
+    }
+    pub fn claim_microtag(l: &mut super::RamPortLedger, lane: usize) -> bool {
+        if lane >= 4 || l.microtag[lane] {
+            return false;
+        }
+        l.microtag[lane] = true;
+        true
+    }
+    /// Data read claim; the identical `(line, sector)` shares
+    /// the earlier read (spec 2.7), any other owner conflicts.
+    pub fn claim_data_read(
+        l: &mut super::RamPortLedger,
+        bank: usize,
+        line: u64,
+        sector: usize,
+    ) -> bool {
+        if bank >= 128 {
+            return false;
+        }
+        match l.data_read[bank] {
+            None => {
+                l.data_read[bank] = Some((line, sector));
+                true
+            }
+            Some(owner) => owner == (line, sector),
+        }
+    }
+    /// Data write claim; conflicts with a claimed read or an
+    /// earlier write on the bank this cycle.
+    pub fn claim_data_write(l: &mut super::RamPortLedger, bank: usize) -> bool {
+        if bank >= 128 || l.data_write[bank] || l.data_read[bank].is_some() {
+            return false;
+        }
+        l.data_write[bank] = true;
+        true
+    }
+    /// Tag write against a read already claimed on the same
+    /// replica bank this cycle (fill publication at the edge
+    /// against a C0/maintenance read of the old row).
+    pub fn tag_write_conflicts(
+        l: &super::RamPortLedger,
+        lane: Option<usize>,
+        set: usize,
+    ) -> bool {
+        let bank = set & 1;
+        match lane {
+            Some(lane) if lane < 4 => l.tag_lane[lane][bank],
+            Some(_) => true,
+            None => l.tag_maint[bank],
         }
     }
 
@@ -1501,14 +1724,36 @@ pub struct L1DCacheCL<
     const N_RD: usize = DCACHE_READ_PORTS,
     const RESP_DEPTH: usize = RESPONSE_BUFFER_DEPTH,
     const NUM_SBUF: usize = L1D_NUM_SBUF_LINES,
+    // Tag RAM rows per bank (spec 2.1): `NUM_SETS / 2`. A
+    // derived array dimension cannot be spelled in const
+    // generics, so it is an explicit parameter with the
+    // production default, as in PL2/ICache bank geometry;
+    // `construct` refuses `TAG_ROWS * 2 != NUM_SETS`.
+    const TAG_ROWS: usize = 32,
 > {
-    // Tag/data arrays (never dirty — I1) + tree-PLRU replacement bits.
+    // Tag/data RAM arrays (never dirty — I1) + tree-PLRU bits.
+    // Shared valid bits in registers (spec 2.1): one per
+    // (set, way), read by every replica.
     #[state(default = [[false; ASSOC]; NUM_SETS])]
     pub state_tag_valid: [[bool; ASSOC]; NUM_SETS],
-    #[state(default = [[0; ASSOC]; NUM_SETS])]
-    pub state_tag_tag: [[u64; ASSOC]; NUM_SETS],
-    #[state(default = [[CACHE_LINE_ZERO; ASSOC]; NUM_SETS])]
-    pub state_data: [[CacheLineBytes; ASSOC]; NUM_SETS],
+    /// Per-load-lane tag replicas (spec 2.1):
+    /// `[lane][bank = set[0]][row = set >> 1][way]`, one row
+    /// holding all tags of a set. Distinct storage per lane;
+    /// a fill publication writes every replica (spec 3.4).
+    #[state(default = [[[[0; ASSOC]; TAG_ROWS]; 2]; N_RD])]
+    pub state_tag_lane: [[[[u64; ASSOC]; TAG_ROWS]; 2]; N_RD],
+    /// Maintenance tag replica (spec 2.1): physical lookups,
+    /// drains, fills, commands and snoops read this copy,
+    /// never a lane replica.
+    #[state(default = [[[0; ASSOC]; TAG_ROWS]; 2])]
+    pub state_tag_maint: [[[u64; ASSOC]; TAG_ROWS]; 2],
+    /// Data RAM banks (spec 2.1): `ASSOC x SectorsPerLine`
+    /// banks indexed `[group][slice][row = set]`, each row one
+    /// 16-byte sector, under the `pure::bank_id` mapping
+    /// (`group = bank >> 2`, `slice = bank & 3`).
+    #[state(default = [[[L1D_SECTOR_ZERO; NUM_SETS]; L1D_SECTORS_PER_LINE]; ASSOC])]
+    pub state_data_bank:
+        [[[L1dSectorBytes; NUM_SETS]; L1D_SECTORS_PER_LINE]; ASSOC],
     #[state(default = [0; NUM_SETS])]
     pub state_repl_bits: [u32; NUM_SETS],
 
@@ -1570,6 +1815,10 @@ pub struct L1DCacheCL<
     pub state_microtag: [[[u8; ASSOC]; NUM_SETS]; N_RD],
     #[state(default = [[false; ASSOC]; NUM_SETS])]
     pub state_microtag_valid: [[bool; ASSOC]; NUM_SETS],
+    /// RAM port activity counters (spec 2.1/2.7): probe state,
+    /// testbench-visible only, never read by design logic.
+    #[probe(state, layer = "perf", default = L1D_RAM_PERF_ZERO)]
+    pub state_ram_perf: ProbeState<L1dRamPerf>,
     #[state(default = [[PAIRED_SLOT_EMPTY; L1D_PAIRED_STAGES]; N_RD])]
     pub state_paired_pipe: [[PairedSlot; L1D_PAIRED_STAGES]; N_RD],
     #[state(default = [PAIRED_DEMAND_EMPTY; RESP_DEPTH])]
@@ -1599,6 +1848,14 @@ pub struct L1DCacheCL<
     /// priority over maintenance (spec 3.8).
     #[state(default = [0; NUM_SBUF])]
     state_sbuf_defer: [u8; NUM_SBUF],
+    /// Data-bank 1RW overlap count (spec 0.2), folded from
+    /// the per-cycle delta. Tag-replica publication is not
+    /// counted here: the staged-fill slot owns its way from
+    /// victim selection through publication (spec 2.3/2.8)
+    /// and replica write timing is structural, not an
+    /// arbitration grant.
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_data_1rw_violations: ratchet::ProbeState<u64>,
     /// Drain-selected but PL2-unaccepted entries (spec 3.10
     /// stalled drain): set when the selected drain loses the
     /// store port, cleared on drain, drop or reallocation. A
@@ -1701,7 +1958,8 @@ impl<
         const N_RD: usize,
         const RESP_DEPTH: usize,
         const NUM_SBUF: usize,
-    > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>
+        const TAG_ROWS: usize,
+    > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF, TAG_ROWS>
 {
     pub fn construct() -> Self {
         assert!(
@@ -1749,6 +2007,13 @@ impl<
             N_RD * 2 <= L1D_TOUCH_CAP,
             "L1DCacheCL: N_RD too wide for touch staging"
         );
+        // Last, so the pre-existing geometry rejections above
+        // keep their exact panic identity for invalid configs
+        // that also leave TAG_ROWS at its production default.
+        assert!(
+            TAG_ROWS * 2 == NUM_SETS,
+            "L1DCacheCL: TAG_ROWS must be NUM_SETS / 2 (spec 2.1 tag banks)"
+        );
         let index_bits = NUM_SETS.trailing_zeros();
         let assoc_levels = ASSOC.trailing_zeros() as usize;
         let sbuf_levels = NUM_SBUF.trailing_zeros() as usize;
@@ -1772,8 +2037,18 @@ impl<
         let tg = pure::extract_tag(la, self.index_bits);
         let mut arr_line: Option<CacheLineBytes> = None;
         for w in 0..ASSOC {
-            if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
-                arr_line = Some(self.state_data[index][w]);
+            if self.state_tag_valid[index][w]
+                && self.state_tag_maint[pure::tag_bank(index)][pure::tag_row(index)][w] == tg
+            {
+                // Assemble the line from its four sector banks.
+                let mut line = CACHE_LINE_ZERO;
+                for sec in 0..L1D_SECTORS_PER_LINE {
+                    let g = pure::data_group(index, w, sec, NUM_SETS, ASSOC);
+                    let sl = pure::data_slice(index, w, sec, NUM_SETS, ASSOC);
+                    line[sec * L1D_SECTOR_BYTES..(sec + 1) * L1D_SECTOR_BYTES]
+                        .copy_from_slice(&self.state_data_bank[g][sl][index]);
+                }
+                arr_line = Some(line);
                 break;
             }
         }
@@ -1806,8 +2081,16 @@ impl<
         let tg = pure::extract_tag(la, self.index_bits);
         let bytes = val.to_le_bytes();
         for w in 0..ASSOC {
-            if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
-                self.state_data[index][w][off..off + 8].copy_from_slice(&bytes);
+            if self.state_tag_valid[index][w]
+                && self.state_tag_maint[pure::tag_bank(index)][pure::tag_row(index)][w] == tg
+            {
+                // An 8-byte aligned word lies in one sector bank.
+                let sec = off / L1D_SECTOR_BYTES;
+                let within = off % L1D_SECTOR_BYTES;
+                let g = pure::data_group(index, w, sec, NUM_SETS, ASSOC);
+                let sl = pure::data_slice(index, w, sec, NUM_SETS, ASSOC);
+                self.state_data_bank[g][sl][index][within..within + 8]
+                    .copy_from_slice(&bytes);
             }
         }
         let wmask = pure::span_mask(off, 8);
@@ -1833,8 +2116,44 @@ impl<
         const N_RD: usize,
         const RESP_DEPTH: usize,
         const NUM_SBUF: usize,
-    > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>
+        const TAG_ROWS: usize,
+    > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF, TAG_ROWS>
 {
+    /// Maintenance replica tag for `(set, way)` (spec 2.1).
+    fn maint_tag(&self, set: usize, way: usize) -> u64 {
+        self.state_tag_maint[pure::tag_bank(set)][pure::tag_row(set)][way]
+    }
+    /// Load-lane replica tag for `(lane, set, way)` (spec 2.1).
+    fn lane_tag(&self, lane: usize, set: usize, way: usize) -> u64 {
+        self.state_tag_lane[lane][pure::tag_bank(set)][pure::tag_row(set)][way]
+    }
+    /// One data sector row for `(set, way, sector)` from its
+    /// RAM bank (spec 2.1).
+    fn data_sector(&self, set: usize, way: usize, sector: usize) -> L1dSectorBytes {
+        let g = pure::data_group(set, way, sector, NUM_SETS, ASSOC);
+        let sl = pure::data_slice(set, way, sector, NUM_SETS, ASSOC);
+        self.state_data_bank[g][sl][set]
+    }
+    /// Assemble a resident line from its four sector banks.
+    /// Callers that model a demand read claim only the
+    /// requested sectors in the port ledger (spec 2.1/2.7);
+    /// assembly itself is the selected-byte mux behind the
+    /// claimed banks.
+    fn data_line(&self, set: usize, way: usize) -> CacheLineBytes {
+        let mut line = CACHE_LINE_ZERO;
+        let mut sec = 0usize;
+        while sec < L1D_SECTORS_PER_LINE {
+            let bytes = self.data_sector(set, way, sec);
+            let mut i = 0usize;
+            while i < L1D_SECTOR_BYTES {
+                line[sec * L1D_SECTOR_BYTES + i] = bytes[i];
+                i += 1;
+            }
+            sec += 1;
+        }
+        line
+    }
+
     /// Free held slots for PL2 load responses (spec 1.10
     /// intake width R): intake refuses beyond held capacity,
     /// so an accepted response is never dropped.
@@ -1890,6 +2209,8 @@ impl<
         refill_suppress: bool,
         refill_victim_way: usize,
         intake_store: Option<StoreToDCacheReq>,
+        ledger: &mut RamPortLedger,
+        perf: &mut L1dRamPerf,
     ) -> LookupRes {
         let la = pure::line_addr_of(paddr);
         let mut res = LookupRes {
@@ -1913,14 +2234,20 @@ impl<
         }
         let index = pure::extract_index(paddr, NUM_SETS);
         if !res.hit {
+            // Resident scan reads the maintenance replica; a
+            // staged hit reads no tag RAM (spec 2.3 precedence).
+            perf.tag_maint_reads = perf.tag_maint_reads.wrapping_add(1);
+            if !pure::claim_tag_maint(ledger, index) {
+                perf.ram_port_conflicts = perf.ram_port_conflicts.wrapping_add(1);
+            }
             let tg = pure::extract_tag(paddr, self.index_bits);
             let mut w = 0;
             while w < ASSOC {
-                if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
+                if self.state_tag_valid[index][w] && self.maint_tag(index, w) == tg {
                     res.hit = true;
                     res.hit_way_valid = true;
                     res.hit_way = w;
-                    res.base_line = self.state_data[index][w];
+                    res.base_line = self.data_line(index, w);
                     break;
                 }
                 w += 1;
@@ -2050,7 +2377,7 @@ impl<
         inval_count: usize,
         sbuf_drop_idx: [Option<usize>; 2],
         sbuf_drain: Option<DrainOp>,
-        refill_commit: Option<RefillCommitOp>,
+        refill_commit: Option<StagedFillSlot>,
     ) -> bool {
         if snoop_line == Some(la) {
             return true;
@@ -2058,7 +2385,7 @@ impl<
         let mut ii = 0usize;
         while ii < inval_count {
             let iv = invals[ii];
-            if pure::line_addr_from(self.state_tag_tag[iv.index][iv.way], iv.index, self.index_bits)
+            if pure::line_addr_from(self.maint_tag(iv.index, iv.way), iv.index, self.index_bits)
                 == la
             {
                 return true;
@@ -2088,7 +2415,7 @@ impl<
                 && way_valid
                 && pure::extract_index(rc.line_addr, NUM_SETS)
                     == pure::extract_index(la, NUM_SETS)
-                && rc.victim_way == way
+                && rc.way == way
             {
                 return true;
             }
@@ -2306,6 +2633,11 @@ impl<
         let mut touches = [TouchOp { index: 0, way: 0 }; L1D_TOUCH_CAP];
         let mut touch_count = 0usize;
 
+        // RAM port claim ledger + activity counters for this
+        // cycle (spec 2.1/2.7); folded into probe state at
+        // commit through the step delta.
+        let mut ram_ledger = RAM_LEDGER_EMPTY;
+        let mut ram_perf = L1D_RAM_PERF_ZERO;
         let mut sbuf_absorb: Option<SbufAbsorb> = None;
         let mut sbuf_drop_idx: [Option<usize>; 2] = [None, None];
         let mut sbuf_prio_idx: Option<usize> = None;
@@ -2734,10 +3066,16 @@ impl<
             let rf_la = pure::line_addr_of(rf.line_addr);
             let index = pure::extract_index(rf_la, NUM_SETS);
             let tg = pure::extract_tag(rf_la, idx_bits);
+            // Victim/refresh scan reads the maintenance replica.
+            ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+            if !pure::claim_tag_maint(&mut ram_ledger, index) {
+                ram_perf.ram_port_conflicts =
+                    ram_perf.ram_port_conflicts.wrapping_add(1);
+            }
             let mut hit_way: Option<usize> = None;
             let mut w = 0;
             while w < ASSOC {
-                if self.state_tag_valid[index][w] && self.state_tag_tag[index][w] == tg {
+                if self.state_tag_valid[index][w] && self.maint_tag(index, w) == tg {
                     if hit_way.is_none() {
                         hit_way = Some(w);
                     } else if inval_count < 4 {
@@ -2766,7 +3104,7 @@ impl<
                 refill_victim_way = vw;
                 if self.state_tag_valid[index][vw] {
                     let ev_la =
-                        pure::line_addr_from(self.state_tag_tag[index][vw], index, idx_bits);
+                        pure::line_addr_from(self.maint_tag(index, vw), index, idx_bits);
                     refill_evict_line = Some(ev_la);
                     evict_push[evict_push_count] = ev_la;
                     evict_push_count = evict_push_count.wrapping_add(1);
@@ -2810,6 +3148,23 @@ impl<
                 }
             }
         }
+
+        // Staged fill slot (spec 2.3): owns the destination way
+        // from victim selection through publication/suppression.
+        // Sector preparation completes in Phase B2, which sets
+        // `written_sectors`; until then no sector is written and
+        // the shared valid bit cannot publish the line (2.8).
+        let staged_fill = match refill_opt {
+            Some(rf) => StagedFillSlot {
+                valid: true,
+                line_addr: pure::line_addr_of(rf.line_addr),
+                line_data: rf.line_data,
+                way: refill_victim_way,
+                written_sectors: 0,
+                suppressed: refill_suppress,
+            },
+            None => STAGED_FILL_EMPTY,
+        };
 
         // ---- Phase B.1: Load classification (§3.1) ----
         // Promoted reads (MaxDeferrals losses) classify first so
@@ -2909,15 +3264,22 @@ impl<
                             }
                             let index = pure::extract_index(req.paddr, NUM_SETS);
                             if !hit {
+                                // Physical lookup: maintenance replica.
+                                ram_perf.tag_maint_reads =
+                                    ram_perf.tag_maint_reads.wrapping_add(1);
+                                if !pure::claim_tag_maint(&mut ram_ledger, index) {
+                                    ram_perf.ram_port_conflicts =
+                                        ram_perf.ram_port_conflicts.wrapping_add(1);
+                                }
                                 let tg = pure::extract_tag(req.paddr, idx_bits);
                                 let mut w = 0;
                                 while w < ASSOC {
                                     if self.state_tag_valid[index][w]
-                                        && self.state_tag_tag[index][w] == tg
+                                        && self.maint_tag(index, w) == tg
                                     {
                                         hit = true;
                                         hit_array_way = Some(w);
-                                        base_line = self.state_data[index][w];
+                                        base_line = self.data_line(index, w);
                                         break;
                                     }
                                     w += 1;
@@ -2943,6 +3305,7 @@ impl<
                             let mut fast_conflict = false;
                             let mut pool_conflict = false;
                             let mut indep_conflict = false;
+                            let mut fill_write_conflict = false;
                             if let Some(aw) = hit_array_way {
                                 let smask = pure::sector_mask(
                                     off,
@@ -2976,6 +3339,39 @@ impl<
                                             }
                                             ci += 1;
                                         }
+                                        // Fill write grant (0.2 1RW,
+                                        // 3.8): this cycle's staged
+                                        // refill writes every sector
+                                        // bank of its victim way; a
+                                        // resident read naming one
+                                        // defers and counts toward
+                                        // MaxDeferrals promotion. The
+                                        // fill itself never defers
+                                        // after acceptance, so its
+                                        // deferral bound is zero and
+                                        // the read retries against
+                                        // the published line.
+                                        if let Some(rf) = refill_opt {
+                                            if !refill_suppress {
+                                                let rf_index = pure::extract_index(
+                                                    rf.line_addr, NUM_SETS,
+                                                );
+                                                let mut rsec = 0usize;
+                                                while rsec < 4 {
+                                                    if pure::bank_id(
+                                                        rf_index,
+                                                        refill_victim_way,
+                                                        rsec,
+                                                        NUM_SETS,
+                                                        ASSOC,
+                                                    ) == bank
+                                                    {
+                                                        fill_write_conflict = true;
+                                                    }
+                                                    rsec += 1;
+                                                }
+                                            }
+                                        }
                                     }
                                     sec += 1;
                                 }
@@ -2983,8 +3379,11 @@ impl<
                             let bank_defer = hit_array_way.is_some()
                                 && (fast_conflict
                                     || indep_conflict
+                                    || fill_write_conflict
                                     || (pool_conflict && !promoted_load));
                             if (hit || (fm & span) == span) && bank_defer {
+                                ram_perf.data_bank_deferrals =
+                                    ram_perf.data_bank_deferrals.wrapping_add(1);
                                 if work_held_load_defer[li] < L1D_MAX_DEFERRALS {
                                     work_held_load_defer[li] += 1;
                                 }
@@ -3046,15 +3445,28 @@ impl<
                                         );
                                         let mut sec = 0usize;
                                         while sec < 4 {
-                                            if smask.wrapping_shr(sec as u32) & 1 != 0
-                                                && indep_claimed_count < 16
-                                            {
-                                                indep_claimed[indep_claimed_count] = (
-                                                    pure::bank_id(index, aw, sec, NUM_SETS, ASSOC),
-                                                    la,
-                                                    sec,
+                                            if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                                                // Only requested sectors
+                                                // activate (spec 2.1).
+                                                let bank = pure::bank_id(
+                                                    index, aw, sec, NUM_SETS, ASSOC,
                                                 );
-                                                indep_claimed_count += 1;
+                                                ram_perf.data_sector_reads = ram_perf
+                                                    .data_sector_reads
+                                                    .wrapping_add(1);
+                                                if !pure::claim_data_read(
+                                                    &mut ram_ledger, bank, la, sec,
+                                                )
+                                                {
+                                                    ram_perf.ram_port_conflicts = ram_perf
+                                                        .ram_port_conflicts
+                                                        .wrapping_add(1);
+                                                }
+                                                if indep_claimed_count < 16 {
+                                                    indep_claimed[indep_claimed_count] =
+                                                        (bank, la, sec);
+                                                    indep_claimed_count += 1;
+                                                }
                                             }
                                             sec += 1;
                                         }
@@ -3189,8 +3601,12 @@ impl<
                         let idx = pure::extract_index(la, NUM_SETS);
                         let tg = pure::extract_tag(la, idx_bits);
                         let mut w = 0;
+                        ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+                        if !pure::claim_tag_maint(&mut ram_ledger, idx) {
+                            ram_perf.ram_port_conflicts = ram_perf.ram_port_conflicts.wrapping_add(1);
+                        }
                         while w < ASSOC {
-                            if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
+                            if self.state_tag_valid[idx][w] && self.maint_tag(idx, w) == tg {
                                 if inval_count < 4 {
                                     invals[inval_count] = InvalOp { index: idx, way: w };
                                     inval_count = inval_count.wrapping_add(1);
@@ -3242,8 +3658,12 @@ impl<
                             let idx = pure::extract_index(la, NUM_SETS);
                             let tg = pure::extract_tag(la, idx_bits);
                             let mut w = 0;
+                            ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+                            if !pure::claim_tag_maint(&mut ram_ledger, idx) {
+                                ram_perf.ram_port_conflicts = ram_perf.ram_port_conflicts.wrapping_add(1);
+                            }
                             while w < ASSOC {
-                                if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg
+                                if self.state_tag_valid[idx][w] && self.maint_tag(idx, w) == tg
                                 {
                                     if inval_count < 4 {
                                         invals[inval_count] = InvalOp { index: idx, way: w };
@@ -3635,8 +4055,12 @@ impl<
                 let idx = pure::extract_index(la, NUM_SETS);
                 let tg = pure::extract_tag(la, idx_bits);
                 let mut w = 0;
+                ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+                if !pure::claim_tag_maint(&mut ram_ledger, idx) {
+                    ram_perf.ram_port_conflicts = ram_perf.ram_port_conflicts.wrapping_add(1);
+                }
                 while w < ASSOC {
-                    if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
+                    if self.state_tag_valid[idx][w] && self.maint_tag(idx, w) == tg {
                         if inval_count < 4 {
                             invals[inval_count] = InvalOp { index: idx, way: w };
                             inval_count = inval_count.wrapping_add(1);
@@ -3670,8 +4094,12 @@ impl<
                     let idx = pure::extract_index(la, NUM_SETS);
                     let tg = pure::extract_tag(la, idx_bits);
                     let mut w = 0;
+                    ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+                    if !pure::claim_tag_maint(&mut ram_ledger, idx) {
+                        ram_perf.ram_port_conflicts = ram_perf.ram_port_conflicts.wrapping_add(1);
+                    }
                     while w < ASSOC {
-                        if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
+                        if self.state_tag_valid[idx][w] && self.maint_tag(idx, w) == tg {
                             if inval_count < 4 {
                                 invals[inval_count] = InvalOp { index: idx, way: w };
                                 inval_count = inval_count.wrapping_add(1);
@@ -3703,9 +4131,12 @@ impl<
         }
 
         // ---- Phase B2 (§3.9 (b)): Freshest refill commit + one Sbuffer drain write ----
+        // The staged slot's sectors are prepared here (freshest
+        // overlay applied); `written_sectors` becomes all
+        // sectors and commit publishes under the 2.8 gate.
         let refill_commit = match refill_opt {
-            Some(rf) if !refill_suppress => {
-                let mut base = rf.line_data;
+            Some(rf) if staged_fill.valid && !staged_fill.suppressed => {
+                let mut base = staged_fill.line_data;
                 // Overlay drains from the last 2 cycles (older first, then newer) so a
                 // PL2RefillPush already in flight across O3CpuBridgeCL cannot clobber
                 // a just-drained Sbuffer line.
@@ -3728,14 +4159,52 @@ impl<
                 // dropped-line guard; passing them again here would resurrect
                 // a same-cycle INVAL drop, so this call takes an empty set.
                 let (fd, fm) = pure::sbuf_fresh(rf_la, &[SBUF_ENTRY_EMPTY; 2], &self.state_sbuf, intake_store_snap);
-                Some(RefillCommitOp {
+                Some(StagedFillSlot {
+                    valid: true,
                     line_addr: rf_la,
-                    victim_way: refill_victim_way,
-                    fresh_data: pure::overlay_lines(&base, &fd, fm),
+                    line_data: pure::overlay_lines(&base, &fd, fm),
+                    way: staged_fill.way,
+                    written_sectors: L1D_SECTOR_MASK_ALL,
+                    suppressed: false,
                 })
             }
             _ => None,
         };
+
+        if let Some(slot) = refill_commit {
+            // Publication claims: tag write to every replica and
+            // one data write per written sector (spec 2.1/3.4).
+            let index = pure::extract_index(slot.line_addr, NUM_SETS);
+            ram_perf.fill_publications = ram_perf.fill_publications.wrapping_add(1);
+            ram_perf.tag_replica_writes = ram_perf
+                .tag_replica_writes
+                .wrapping_add((N_RD + 1) as u64);
+            if pure::tag_write_conflicts(&ram_ledger, None, index) {
+                ram_perf.ram_port_conflicts =
+                    ram_perf.ram_port_conflicts.wrapping_add(1);
+            }
+            let mut lane = 0usize;
+            while lane < N_RD {
+                if pure::tag_write_conflicts(&ram_ledger, Some(lane), index) {
+                    ram_perf.ram_port_conflicts =
+                        ram_perf.ram_port_conflicts.wrapping_add(1);
+                }
+                lane += 1;
+            }
+            let mut sec = 0usize;
+            while sec < L1D_SECTORS_PER_LINE {
+                if (slot.written_sectors >> sec) & 1 != 0 {
+                    ram_perf.data_sector_writes =
+                        ram_perf.data_sector_writes.wrapping_add(1);
+                    let bank = pure::bank_id(index, slot.way, sec, NUM_SETS, ASSOC);
+                    if !pure::claim_data_write(&mut ram_ledger, bank) {
+                        ram_perf.ram_port_conflicts =
+                            ram_perf.ram_port_conflicts.wrapping_add(1);
+                    }
+                }
+                sec += 1;
+            }
+        }
 
         let mut sbuf_drain: Option<DrainOp> = None;
         let mut oldest_idx: Option<usize> = None;
@@ -3843,10 +4312,14 @@ impl<
             let idx = pure::extract_index(e.line_addr, NUM_SETS);
             let tg = pure::extract_tag(e.line_addr, idx_bits);
             let mut mi: Option<usize> = None;
+            ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+            if !pure::claim_tag_maint(&mut ram_ledger, idx) {
+                ram_perf.ram_port_conflicts = ram_perf.ram_port_conflicts.wrapping_add(1);
+            }
             let mut mw = 0usize;
             let mut w = 0;
             while w < ASSOC {
-                if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
+                if self.state_tag_valid[idx][w] && self.maint_tag(idx, w) == tg {
                     mi = Some(idx);
                     mw = w;
                     break;
@@ -3860,6 +4333,22 @@ impl<
                 line_data: eff_data,
                 line_mask: eff_mask,
             });
+            if let Some(mi2) = mi {
+                // Masked merge activates only selected sectors.
+                let mut sec = 0usize;
+                while sec < L1D_SECTORS_PER_LINE {
+                    if (eff_mask >> (sec * L1D_SECTOR_BYTES)) & 0xFFFF != 0 {
+                        ram_perf.data_sector_writes =
+                            ram_perf.data_sector_writes.wrapping_add(1);
+                        let bank = pure::bank_id(mi2, mw, sec, NUM_SETS, ASSOC);
+                        if !pure::claim_data_write(&mut ram_ledger, bank) {
+                            ram_perf.ram_port_conflicts =
+                                ram_perf.ram_port_conflicts.wrapping_add(1);
+                        }
+                    }
+                    sec += 1;
+                }
+            }
             }
         }
         // Stalled-drain marking (3.10): the selected drain that
@@ -3940,9 +4429,13 @@ impl<
                 let idx = pure::extract_index(sla, NUM_SETS);
                 let tg = pure::extract_tag(sla, idx_bits);
                 let mut departed_way: Option<usize> = None;
+                ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+                if !pure::claim_tag_maint(&mut ram_ledger, idx) {
+                    ram_perf.ram_port_conflicts = ram_perf.ram_port_conflicts.wrapping_add(1);
+                }
                 let mut w = 0;
                 while w < ASSOC {
-                    if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
+                    if self.state_tag_valid[idx][w] && self.maint_tag(idx, w) == tg {
                         departed_way = Some(w);
                         break;
                     }
@@ -4210,6 +4703,8 @@ impl<
                                 refill_suppress,
                                 refill_victim_way,
                                 intake_store_snap,
+                                &mut ram_ledger,
+                                &mut ram_perf,
                             );
                             let (d, b, c) = self.payload_from_lookup(
                                 dem.paddr,
@@ -4277,7 +4772,7 @@ impl<
                 while ii < inval_count {
                     let iv = invals[ii];
                     if pure::line_addr_from(
-                        self.state_tag_tag[iv.index][iv.way],
+                        self.maint_tag(iv.index, iv.way),
                         iv.index,
                         idx_bits,
                     ) == la
@@ -4378,6 +4873,8 @@ impl<
                         refill_suppress,
                         refill_victim_way,
                         intake_store_snap,
+                        &mut ram_ledger,
+                        &mut ram_perf,
                     );
                     hit = lk.hit;
                     staged_hit = lk.staged_hit;
@@ -4430,9 +4927,20 @@ impl<
                                     if bank < 128 {
                                         claimed_mask[bank] = true;
                                     }
+                                    // Only requested sectors activate.
+                                    ram_perf.data_sector_reads =
+                                        ram_perf.data_sector_reads.wrapping_add(1);
+                                    if !pure::claim_data_read(&mut ram_ledger, bank, la, sec2) {
+                                        ram_perf.ram_port_conflicts = ram_perf
+                                            .ram_port_conflicts
+                                            .wrapping_add(1);
+                                    }
                                 }
                                 sec2 += 1;
                             }
+                        } else {
+                            ram_perf.data_bank_deferrals =
+                                ram_perf.data_bank_deferrals.wrapping_add(1);
                         }
                     }
                     if !bank_ok || lane_presented[dem.lane] {
@@ -4549,7 +5057,7 @@ impl<
                         while ii < inval_count {
                             let iv = invals[ii];
                             if pure::line_addr_from(
-                                self.state_tag_tag[iv.index][iv.way],
+                                self.maint_tag(iv.index, iv.way),
                                 iv.index,
                                 idx_bits,
                             ) == la
@@ -4714,7 +5222,7 @@ impl<
                             };
                             if way < ASSOC
                                 && self.state_tag_valid[set][way]
-                                && self.state_tag_tag[set][way] == tg
+                                && self.lane_tag(lane, set, way) == tg
                                 && !intake_touch
                                 && !self.payload_commit_touch(
                                     la,
@@ -4730,7 +5238,38 @@ impl<
                                     refill_commit,
                                 )
                             {
-                                let base = self.state_data[set][way];
+                                // Registered payload read activates
+                                // only the requested sectors.
+                                {
+                                    let smask = pure::sector_mask(
+                                        pure::byte_offset(slot.paddr),
+                                        slot.size as usize,
+                                        slot.use_bank_map,
+                                        &slot.bank_map,
+                                    );
+                                    let mut sec = 0usize;
+                                    while sec < 4 {
+                                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                                            ram_perf.data_sector_reads = ram_perf
+                                                .data_sector_reads
+                                                .wrapping_add(1);
+                                            let bank = pure::bank_id(
+                                                set, way, sec, NUM_SETS, ASSOC,
+                                            );
+                                            if !pure::claim_data_read(&mut ram_ledger, 
+                                                bank,
+                                                pure::line_addr_of(slot.paddr),
+                                                sec,
+                                            ) {
+                                                ram_perf.ram_port_conflicts = ram_perf
+                                                    .ram_port_conflicts
+                                                    .wrapping_add(1);
+                                            }
+                                        }
+                                        sec += 1;
+                                    }
+                                }
+                                let base = self.data_line(set, way);
                                 payload_data = pure::extract_bytes(
                                     &base,
                                     pure::byte_offset(slot.paddr),
@@ -4876,7 +5415,7 @@ impl<
                         while ii < inval_count {
                             let iv = invals[ii];
                             if pure::line_addr_from(
-                                self.state_tag_tag[iv.index][iv.way],
+                                self.maint_tag(iv.index, iv.way),
                                 iv.index,
                                 idx_bits,
                             ) == la
@@ -4918,7 +5457,7 @@ impl<
                     while ii < inval_count {
                         let iv = invals[ii];
                         if pure::line_addr_from(
-                            self.state_tag_tag[iv.index][iv.way],
+                            self.maint_tag(iv.index, iv.way),
                             iv.index,
                             idx_bits,
                         ) == la
@@ -5130,6 +5669,9 @@ impl<
                                 fast_claimed[fast_claimed_count] = bank;
                                 fast_claimed_count += 1;
                                 slot.data_on_time = true;
+                            } else {
+                                ram_perf.data_bank_deferrals =
+                                    ram_perf.data_bank_deferrals.wrapping_add(1);
                             }
                         }
                     }
@@ -5249,7 +5791,7 @@ impl<
                             while ii < inval_count {
                                 let iv = invals[ii];
                                 if pure::line_addr_from(
-                                    self.state_tag_tag[iv.index][iv.way],
+                                    self.maint_tag(iv.index, iv.way),
                                     iv.index,
                                     idx_bits,
                                 ) == la
@@ -5366,6 +5908,20 @@ impl<
                 // in later stages, so no C0 result is consumed
                 // combinationally by a later cloud this cycle.
                 let set = pure::extract_index(pro.vaddr, NUM_SETS);
+                // C0 reads this lane's tag replica bank and its
+                // microtag replica (spec 2.1/2.9); one prologue
+                // per lane per cycle is asserted above, so the
+                // claim is granted by construction.
+                ram_perf.tag_lane_reads = ram_perf.tag_lane_reads.wrapping_add(1);
+                if !pure::claim_tag_lane(&mut ram_ledger, pro.lane, set) {
+                    ram_perf.ram_port_conflicts =
+                        ram_perf.ram_port_conflicts.wrapping_add(1);
+                }
+                ram_perf.microtag_reads = ram_perf.microtag_reads.wrapping_add(1);
+                if !pure::claim_microtag(&mut ram_ledger, pro.lane) {
+                    ram_perf.ram_port_conflicts =
+                        ram_perf.ram_port_conflicts.wrapping_add(1);
+                }
                 let fp = pure::microtag_fingerprint(pro.vaddr);
                 let mut pred_match = 0u32;
                 let mut tag_row_tag = [0u64; L1D_PAIRED_TAG_ROW_WAYS];
@@ -5377,7 +5933,7 @@ impl<
                     {
                         pred_match |= 1u32.wrapping_shl(w as u32);
                     }
-                    tag_row_tag[w] = self.state_tag_tag[set][w];
+                    tag_row_tag[w] = self.lane_tag(pro.lane, set, w);
                     if self.state_tag_valid[set][w] {
                         tag_row_valid |= 1u32.wrapping_shl(w as u32);
                     }
@@ -5813,6 +6369,85 @@ impl<
             }
         }
 
+        ram_perf.microtag_writes = ram_perf
+            .microtag_writes
+            .wrapping_add((train_count * N_RD) as u64);
+        // Data-bank 1RW overlap accounting (spec 0.2): write
+        // banks are the refill commit (all sector banks of
+        // the victim way) and the Sbuffer drain merge (masked
+        // sector banks of the merge way); read banks are the
+        // granted independent reads and the fast/pool prior
+        // reservations. Independent reads already defer
+        // against the refill write above, so a nonzero count
+        // names a fast/pool reservation or drain merge that
+        // arbitration did not separate from a write.
+        let mut data_1rw_violation_count = 0usize;
+        {
+            let mut write_banks = [usize::MAX; 8];
+            let mut write_count = 0usize;
+            if let Some(rc) = refill_commit {
+                let rc_index = pure::extract_index(rc.line_addr, NUM_SETS);
+                let mut sec = 0usize;
+                while sec < 4 {
+                    write_banks[write_count] =
+                        pure::bank_id(rc_index, rc.way, sec, NUM_SETS, ASSOC);
+                    write_count += 1;
+                    sec += 1;
+                }
+            }
+            if let Some(dr) = sbuf_drain {
+                if let Some(mi) = dr.merge_index {
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        let sector_mask = if sec == 3 {
+                            dr.line_mask >> 48
+                        } else {
+                            (dr.line_mask >> (sec * 16)) & 0xFFFF
+                        };
+                        if sector_mask != 0 && write_count < 8 {
+                            write_banks[write_count] =
+                                pure::bank_id(mi, dr.merge_way, sec, NUM_SETS, ASSOC);
+                            write_count += 1;
+                        }
+                        sec += 1;
+                    }
+                }
+            }
+            let mut wi = 0usize;
+            while wi < write_count {
+                let wb = write_banks[wi];
+                let mut wj = wi + 1;
+                while wj < write_count {
+                    if write_banks[wj] == wb {
+                        data_1rw_violation_count += 1;
+                    }
+                    wj += 1;
+                }
+                let mut ci = 0usize;
+                while ci < indep_claimed_count {
+                    if indep_claimed[ci].0 == wb {
+                        data_1rw_violation_count += 1;
+                    }
+                    ci += 1;
+                }
+                let mut ci = 0usize;
+                while ci < reserved_fast_count {
+                    if reserved_fast_banks[ci] == wb {
+                        data_1rw_violation_count += 1;
+                    }
+                    ci += 1;
+                }
+                let mut ci = 0usize;
+                while ci < reserved_pool_count {
+                    if reserved_pool_banks[ci] == wb {
+                        data_1rw_violation_count += 1;
+                    }
+                    ci += 1;
+                }
+                wi += 1;
+            }
+        }
+
         self.next_step.set(L1DStepDelta {
             next_fifo_data,
             next_fifo_count,
@@ -5838,6 +6473,8 @@ impl<
             touch_count,
             touches,
             refill_commit,
+            ram_perf,
+            data_1rw_violation_count,
             next_held_load: work_loads,
             next_held_load_defer: work_held_load_defer,
             next_sbuf_defer,
@@ -5871,6 +6508,12 @@ impl<
             self.state_store_fifo_count = d.next_store_fifo_count;
             self.state_held_load_defer = d.next_held_load_defer;
             self.state_sbuf_defer = d.next_sbuf_defer;
+            if d.data_1rw_violation_count > 0 {
+                ratchet::probe!(
+                    self.state_data_1rw_violations
+                        += d.data_1rw_violation_count as u64
+                );
+            }
 
             // 2. Evict & Ack notification queues.
             if d.evict_pop_count > 0 {
@@ -6019,11 +6662,28 @@ impl<
                 self.state_sbuf[dr.entry_idx].valid = false;
                 if let Some(mi) = dr.merge_index {
                     if self.state_tag_valid[mi][dr.merge_way] {
-                        self.state_data[mi][dr.merge_way] = pure::overlay_lines(
-                            &self.state_data[mi][dr.merge_way],
-                            &dr.line_data,
-                            dr.line_mask,
-                        );
+                        // Masked sector merge (spec 2.7): only
+                        // sectors with selected bytes activate.
+                        let mut sec = 0usize;
+                        while sec < L1D_SECTORS_PER_LINE {
+                            let sector_mask =
+                                (dr.line_mask >> (sec * L1D_SECTOR_BYTES)) & 0xFFFF;
+                            if sector_mask != 0 {
+                                let g =
+                                    pure::data_group(mi, dr.merge_way, sec, NUM_SETS, ASSOC);
+                                let sl =
+                                    pure::data_slice(mi, dr.merge_way, sec, NUM_SETS, ASSOC);
+                                let mut i = 0usize;
+                                while i < L1D_SECTOR_BYTES {
+                                    if (sector_mask >> i) & 1 != 0 {
+                                        self.state_data_bank[g][sl][mi][i] =
+                                            dr.line_data[sec * L1D_SECTOR_BYTES + i];
+                                    }
+                                    i += 1;
+                                }
+                            }
+                            sec += 1;
+                        }
                     }
                 }
             }
@@ -6037,22 +6697,56 @@ impl<
                 ti += 1;
             }
 
-            // 6. Refill commit (with freshest-view Sbuffer overlay).
-            if let Some(rc) = d.refill_commit {
-                let index = pure::extract_index(rc.line_addr, NUM_SETS);
-                let tg = pure::extract_tag(rc.line_addr, idx_bits);
-                let way = rc.victim_way;
-                if self.state_tag_valid[index][way] && self.state_tag_tag[index][way] != tg {
-                    // Replacement clears prediction validity (2.9);
-                    // a same-line refresh keeps it.
-                    self.state_microtag_valid[index][way] = false;
+            // 6. Staged-fill publication (spec 2.3/2.8/3.4): a
+            // replacement clears the old valid bit before the
+            // first overwrite; the tag writes every replica and
+            // each written sector writes its data bank; the
+            // shared valid bit is set last, only when all
+            // sectors are written. A lookup therefore never
+            // combines a tag of one line with data of another.
+            if let Some(slot) = d.refill_commit {
+                if slot.valid && !slot.suppressed {
+                    let index = pure::extract_index(slot.line_addr, NUM_SETS);
+                    let tg = pure::extract_tag(slot.line_addr, idx_bits);
+                    let way = slot.way;
+                    let bank = pure::tag_bank(index);
+                    let row = pure::tag_row(index);
+                    if self.state_tag_valid[index][way] && self.maint_tag(index, way) != tg {
+                        // Replacement: old valid clears first;
+                        // prediction validity clears with it
+                        // (2.9). A same-line refresh keeps both.
+                        self.state_tag_valid[index][way] = false;
+                        self.state_microtag_valid[index][way] = false;
+                    }
+                    self.state_tag_maint[bank][row][way] = tg;
+                    let mut lane = 0usize;
+                    while lane < N_RD {
+                        self.state_tag_lane[lane][bank][row][way] = tg;
+                        lane += 1;
+                    }
+                    let mut sec = 0usize;
+                    while sec < L1D_SECTORS_PER_LINE {
+                        if (slot.written_sectors >> sec) & 1 != 0 {
+                            let g = pure::data_group(index, way, sec, NUM_SETS, ASSOC);
+                            let sl = pure::data_slice(index, way, sec, NUM_SETS, ASSOC);
+                            let mut i = 0usize;
+                            while i < L1D_SECTOR_BYTES {
+                                self.state_data_bank[g][sl][index][i] =
+                                    slot.line_data[sec * L1D_SECTOR_BYTES + i];
+                                i += 1;
+                            }
+                        }
+                        sec += 1;
+                    }
+                    self.state_tag_valid[index][way] =
+                        slot.written_sectors == L1D_SECTOR_MASK_ALL;
+                    self.state_repl_bits[index] =
+                        pure::plru_touch_bits(self.state_repl_bits[index], way, a_lvls);
                 }
-                self.state_tag_tag[index][way] = tg;
-                self.state_tag_valid[index][way] = true;
-                self.state_data[index][way] = rc.fresh_data;
-                self.state_repl_bits[index] =
-                    pure::plru_touch_bits(self.state_repl_bits[index], way, a_lvls);
             }
+            probe!(
+                self.state_ram_perf = pure::ram_perf_add(self.state_ram_perf, d.ram_perf)
+            );
 
             // 7. Held requests.
             self.state_held_load = d.next_held_load;
@@ -6075,7 +6769,7 @@ impl<
             while tri < d.train_count {
                 let tr = d.trains[tri];
                 if self.state_tag_valid[tr.index][tr.way]
-                    && self.state_tag_tag[tr.index][tr.way] == tr.tag
+                    && self.maint_tag(tr.index, tr.way) == tr.tag
                 {
                     let mut lane = 0;
                     while lane < N_RD {
@@ -6130,8 +6824,9 @@ pub fn bind_l1d_snoop_ack_sink<
     const N_RD: usize,
     const RESP_DEPTH: usize,
     const NUM_SBUF: usize,
+    const TAG_ROWS: usize,
 >(
-    dut: &ratchet::CompHandle<L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>>,
+    dut: &ratchet::CompHandle<L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF, TAG_ROWS>>,
     sink: &ratchet::CompHandle<SnoopAckSinkCL>,
 ) {
     ratchet::bind(
@@ -6187,8 +6882,9 @@ pub fn bind_spec_lookup_sink<
     const N_RD: usize,
     const RESP_DEPTH: usize,
     const NUM_SBUF: usize,
+    const TAG_ROWS: usize,
 >(
-    dut: &ratchet::CompHandle<L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>>,
+    dut: &ratchet::CompHandle<L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF, TAG_ROWS>>,
     sink: &ratchet::CompHandle<SpecLookupSinkCL>,
 ) {
     let mut d = dut.borrow_mut();

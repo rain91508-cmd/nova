@@ -46,7 +46,7 @@ use ratchet::{
 use ratchet::{ClTrace, ProbeVal};
 use ratchet_verify::prelude::{Coverpoint, Transitions};
 
-type Dut = L1DCacheCL<16, 2, 3, 12, 4>;
+type Dut = L1DCacheCL<16, 2, 3, 12, 4, 8>;
 type ParT = LsqV2ParentCL<24, 32, 16, 8, 1>;
 
 fn line_seed(line: u64) -> CacheLineBytes {

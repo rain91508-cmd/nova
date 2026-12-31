@@ -40,7 +40,7 @@ use ratchet_verify::prelude::*;
 // 16 sets x 2 ways, 3 read lanes (spec R), 12-deep response pool
 // (spec 7.1 minimum R x 4), 4-entry Sbuffer: small enough that
 // pool-full refusal and same-set way behaviour are reachable.
-type Dut = L1DCacheCL<16, 2, 3, 12, 4>;
+type Dut = L1DCacheCL<16, 2, 3, 12, 4, 8>;
 
 // ---------------------------------------------------------------- sinks
 macro_rules! sink {

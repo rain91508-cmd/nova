@@ -182,7 +182,7 @@ fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
 }
 
 // L1D 16 sets x 2 ways R=3 pool 12; PL2 32 sets x 4 ways, L2_LAT 6.
-type L1T = L1DCacheCL<16, 2, 3, 12, 4>;
+type L1T = L1DCacheCL<16, 2, 3, 12, 4, 8>;
 type P2T = PL2CacheCL<32, 4, 16, 8, 4, 4, 8, 3, 6, 32, 2, 4, 4, 2, 2>;
 
 #[derive(Default, Clone, Copy)]

@@ -143,7 +143,7 @@ fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
 
 // ================================================================ L1D rig
 // 16 sets x 2 ways, R=3, pool 12 (spec 7.1 minimum R x 4), Sbuffer 4.
-type L1Dut = L1DCacheCL<16, 2, 3, 12, 4>;
+type L1Dut = L1DCacheCL<16, 2, 3, 12, 4, 8>;
 
 struct L1 {
     sim: Sim,

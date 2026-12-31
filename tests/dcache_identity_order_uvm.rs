@@ -1117,7 +1117,7 @@ impl SpecRecCL {
     }
 }
 
-type L1d = L1DCacheCL<4, 2, 2, 8, 4>;
+type L1d = L1DCacheCL<4, 2, 2, 8, 4, 2>;
 
 struct L1dRig {
     sim: Sim,

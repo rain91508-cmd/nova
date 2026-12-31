@@ -196,7 +196,7 @@ impl ReleaseRelay {
 
 // ================================================================ L1D rig
 // 4 sets x 2 ways, R=2, response FIFO 8, Sbuffer 4.
-type Dut = L1DCacheCL<4, 2, 2, 8, 4>;
+type Dut = L1DCacheCL<4, 2, 2, 8, 4, 2>;
 
 struct Rig {
     sim: Sim,

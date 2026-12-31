@@ -50,7 +50,7 @@ use ratchet_verify::prelude::*;
 // 4 sets x 2 ways, 2 read ports, 4-deep response FIFO, 4-entry Sbuffer:
 // small geometry so full/held/evict corners are reachable in directed
 // stimulus (same geometry as tests/l1dcache.rs).
-type Dut = L1DCacheCL<4, 2, 2, 8, 4>;
+type Dut = L1DCacheCL<4, 2, 2, 8, 4, 2>;
 
 // ---------------------------------------------------------------- sinks
 macro_rules! sink {

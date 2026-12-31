@@ -342,7 +342,18 @@
 //!   unchanged; only a genuine subbank/way-sector/port
 //!   conflict defers the losing operation, and a hit data
 //!   stage deferral is absorbed by the L2_LAT slack before
-//!   the ready edge moves.
+//!   the ready edge moves. Ledger arrays are sized from
+//!   the C/K/U/ASSOC geometry parameters (smaller and
+//!   larger than spec alike), every service class gates
+//!   on its cluster service port (drain, maintenance and
+//!   confirmed retry included, with rank-2 reservations
+//!   for aged work), a hint waiting on its own acquisition
+//!   holds no service port, and fresh-at-send/response
+//!   captures, refill-push send, snoop capture and the
+//!   warm-shutdown scan claim their tag/data RAMs and
+//!   defer exactly once on a loss. The way predictor RAM
+//!   is selected by the spec cluster/bank/subbank slices;
+//!   only the remaining line bits fold into its row.
 //! - Memory-port arbitration (§3.10): WB priority when `wb_occ >= NUM_WB / 2`,
 //!   else 3-way RR over WB / FILL / NCIO; I5 (1 outstanding req per line) and
 //!   I6 (WB-before-FILL per line).
@@ -382,6 +393,24 @@ pub const ST_ALLOCATED: u8 = 0;
 pub const ST_MEM_ISSUED: u8 = 1;
 pub const ST_FILL_DONE: u8 = 2;
 pub const ST_PUSH_PENDING: u8 = 3;
+
+/// Transaction local phases (spec 3.10), scheduler-visible
+/// form (`pure::txn_phase`): FREE/SELECT/ACTIVE/SETTLE/
+/// RETIRE are distinguished by the entry state; READY is
+/// collapsed into SELECT (the reservation probe and the
+/// issue grant are one cycle, so no stored ready bit
+/// exists) and REPLAY is collapsed into a re-SELECT of the
+/// same entry (waiter identities are preserved in place;
+/// no separate replay state clears CHI obligations).
+/// Making READY/REPLAY stored states needs a transaction
+/// engine change, not a scheduler change.
+pub const TXN_PHASE_FREE: u8 = 0;
+pub const TXN_PHASE_SELECT: u8 = 1;
+pub const TXN_PHASE_READY: u8 = 2;
+pub const TXN_PHASE_ACTIVE: u8 = 3;
+pub const TXN_PHASE_SETTLE: u8 = 4;
+pub const TXN_PHASE_REPLAY: u8 = 5;
+pub const TXN_PHASE_RETIRE: u8 = 6;
 
 pub const CLS_LOAD: u8 = 0;
 pub const CLS_STORE: u8 = 1;
@@ -1396,6 +1425,14 @@ pub struct SvcEntry {
     /// ICache/MMU it only marks the retained waiter. A merged
     /// waiter holds no service port until the fill lands.
     pub merged_waiting: bool,
+    /// Hint waiting on its own acquisition (spec 2.2/3.7):
+    /// the retained record is a waiter on the fill it
+    /// allocated, not a new array operation, so it holds no
+    /// service port while the fill is outstanding and
+    /// arbitrates once for its capture grant when the fill
+    /// lands. Unlike `merged_waiting` this is not a late
+    /// sample: capture delivers normally.
+    pub fill_waiting: bool,
 }
 pub const SVC_ENTRY_EMPTY: SvcEntry = SvcEntry {
     valid: false,
@@ -1412,6 +1449,7 @@ pub const SVC_ENTRY_EMPTY: SvcEntry = SvcEntry {
     data: CACHE_LINE_ZERO,
     accept_cycle: 0,
     merged_waiting: false,
+    fill_waiting: false,
 };
 
 /// One PTE A/D CAS entry (§3.6, queue depth 2, one shared engine).
@@ -1660,38 +1698,44 @@ struct SetWay {
 /// same RAM loses and retries next cycle. Service-port
 /// counts are per cluster; only the write-capable subset
 /// admits a write. The ledger is tick-local arbitration
-/// state, rebuilt every cycle in rank order.
+/// state, rebuilt every cycle in rank order. Its arrays are
+/// nested by the geometry coordinates -- tag/predictor
+/// `[cluster][bank][subbank]`, data
+/// `[cluster][bank][way][sector]`, service ports
+/// `[cluster]` -- so they are sized exactly from the
+/// C/K/U/ASSOC parameters (each dimension a direct
+/// parameter, since derived array lengths cannot be
+/// spelled) and geometries smaller and larger than the
+/// spec organization (C2/K4/U2) neither fold distinct
+/// RAMs together nor overflow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
-struct SchedLedger {
-    tag_valid: [bool; 16],
-    tag_line: [u64; 16],
-    tag_write: [bool; 16],
-    pred_claimed: [bool; 16],
-    // Data RAM identity: ((cluster*K + bank)*16 + way)*4 + sector.
-    data_valid: [bool; 512],
-    data_line: [u64; 512],
-    data_write: [bool; 512],
-    svc_ports: [usize; PL2_CLUSTERS],
-    svc_write_ports: [usize; PL2_CLUSTERS],
+struct SchedLedger<const C: usize, const K: usize, const U: usize, const W: usize> {
+    tag_valid: [[[bool; U]; K]; C],
+    tag_line: [[[u64; U]; K]; C],
+    tag_write: [[[bool; U]; K]; C],
+    /// Exclusive tag claim (warm-shutdown scan of an empty
+    /// set): no same-line coalescing, any other operation
+    /// on the RAM conflicts.
+    tag_exclusive: [[[bool; U]; K]; C],
+    pred_claimed: [[[bool; U]; K]; C],
+    data_valid: [[[[bool; 4]; W]; K]; C],
+    data_line: [[[[u64; 4]; W]; K]; C],
+    data_write: [[[[bool; 4]; W]; K]; C],
+    svc_ports: [usize; C],
+    svc_write_ports: [usize; C],
+    /// Proceeded-despite-failed-claim count (spec 1/2.2 1RW):
+    /// a caller that discards a claim result increments this
+    /// if the claim failed, so a nonzero value is a second
+    /// operation on one RAM in one cycle, not a deferral.
+    onerw_violations: usize,
     tag_conflicts: usize,
     data_conflicts: usize,
     svc_deferrals: usize,
 }
 
-const SCHED_LEDGER_EMPTY: SchedLedger = SchedLedger {
-    tag_valid: [false; 16],
-    tag_line: [0; 16],
-    tag_write: [false; 16],
-    pred_claimed: [false; 16],
-    data_valid: [false; 512],
-    data_line: [0; 512],
-    data_write: [false; 512],
-    svc_ports: [0; PL2_CLUSTERS],
-    svc_write_ports: [0; PL2_CLUSTERS],
-    tag_conflicts: 0,
-    data_conflicts: 0,
-    svc_deferrals: 0,
-};
+/// The grant ledger of one geometry instantiation.
+type SchedLedgerFor<const C: usize, const K: usize, const U: usize, const W: usize> =
+    SchedLedger<C, K, U, W>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct PL2StepDelta<
@@ -1789,6 +1833,8 @@ struct PL2StepDelta<
     next_sched_rr_svc: usize,
     next_sched_load_losses: [u8; N_RD],
     next_sched_ctrl_losses: u8,
+    next_sched_store_losses: u8,
+    sched_onerw_violation_count: usize,
     sched_tag_conflict_count: usize,
     sched_data_conflict_count: usize,
     sched_svc_deferral_count: usize,
@@ -1813,8 +1859,9 @@ struct PL2StepDelta<
     next_ws_pass_count: u64,
     /// Data-RAM sector read enables granted this cycle, per
     /// sector (spec 2.1); commit folds them into the probe
-    /// counters. Freshness-overlay reads of the resident
-    /// array are not granted RAM operations and do not count.
+    /// counters. A fresh-line capture claims its consumed
+    /// sectors in the grant ledger; the overlay beyond
+    /// those sectors is forwarding and counts no enable.
     sector_rd_en: [u64; PL2_NUM_SECTORS],
 }
 
@@ -2410,19 +2457,83 @@ pub mod pure {
         }
     }
 
-    /// Predictor row (3.2): the physical line number folded by
-    /// XOR into the predictor row width (mirrors
-    /// pl2_chi::fold_index over the line number).
-    pub fn pred_row(line_addr: u64, num_sets: usize) -> usize {
-        let bits = num_sets.trailing_zeros();
-        let mask = (num_sets.wrapping_sub(1)) as u64;
-        let mut x = line_addr.wrapping_shr(6);
+    /// Predictor index (spec 2.1/3.2): the predictor RAM is
+    /// selected by the spec mapping slices of the physical
+    /// line number -- cluster (`L mod C`, PA bit 6 at the
+    /// spec geometry), bank within cluster (PA bits 8:7),
+    /// tag subbank (PA bit 9) -- so a line trains and reads
+    /// the predictor of its own tag subbank, never a folded
+    /// neighbour. Only the remaining line-number bits (tag
+    /// row and tag) fold by XOR into the predictor row
+    /// width (`TAG_ROWS`). The result is the flat predictor
+    /// index `cluster + C*(bank + K*(subbank + U*row))`,
+    /// which the `*_of` slicing helpers invert exactly.
+    /// Training and lookup share this one function.
+    pub fn pred_index(
+        line_addr: u64,
+        num_clusters: usize,
+        num_banks: usize,
+        num_subbanks: usize,
+        tag_rows: usize,
+    ) -> usize {
+        let l = line_addr.wrapping_shr(6);
+        let cluster = (l & num_clusters.wrapping_sub(1) as u64) as usize;
+        let bank = (l
+            .wrapping_shr(num_clusters.trailing_zeros())
+            & num_banks.wrapping_sub(1) as u64) as usize;
+        let subbank = (l
+            .wrapping_shr(
+                num_clusters
+                    .trailing_zeros()
+                    .wrapping_add(num_banks.trailing_zeros()),
+            )
+            & num_subbanks.wrapping_sub(1) as u64) as usize;
+        // Fold the line-number bits above the RAM-select
+        // slices into the row width.
+        let row_bits = tag_rows.trailing_zeros();
+        let row_mask = tag_rows.wrapping_sub(1) as u64;
+        let mut x = l.wrapping_shr(
+            num_clusters
+                .trailing_zeros()
+                .wrapping_add(num_banks.trailing_zeros())
+                .wrapping_add(num_subbanks.trailing_zeros()),
+        );
         let mut acc = 0u64;
-        while x != 0 {
-            acc ^= x & mask;
-            x = x.wrapping_shr(bits);
+        if row_bits != 0 {
+            while x != 0 {
+                acc ^= x & row_mask;
+                x = x.wrapping_shr(row_bits);
+            }
         }
-        (acc & mask) as usize
+        let row = (acc & row_mask) as usize;
+        flat_index(
+            cluster,
+            bank,
+            subbank.wrapping_add(num_subbanks.wrapping_mul(row)),
+            num_clusters,
+            num_banks,
+        )
+    }
+
+    /// Transaction local phase (spec 3.10) of one entry, in
+    /// scheduler-visible form: an unallocated entry is
+    /// FREE, an allocated entry awaiting issue is SELECT
+    /// (READY collapsed, see `TXN_PHASE_READY`), an issued
+    /// entry is ACTIVE, a fill-complete entry is SETTLE,
+    /// and a settled entry discharging push/waiter
+    /// obligations is RETIRE. REPLAY has no stored form.
+    pub fn txn_phase(valid: bool, state: u8) -> u8 {
+        if !valid {
+            super::TXN_PHASE_FREE
+        } else if state == super::ST_ALLOCATED {
+            super::TXN_PHASE_SELECT
+        } else if state == super::ST_MEM_ISSUED {
+            super::TXN_PHASE_ACTIVE
+        } else if state == super::ST_FILL_DONE {
+            super::TXN_PHASE_SETTLE
+        } else {
+            super::TXN_PHASE_RETIRE
+        }
     }
 
     /// Predicted way from a packed entry (3.2): only a valid
@@ -2448,41 +2559,62 @@ pub mod pure {
         }
     }
 
-    /// Cluster of a set index (spec 2.1: PA bit 6, index
-    /// bit 0), slicing with the sector mapping at the spec
-    /// geometry (`PL2_CLUSTERS` x `PL2_BANKS_PER_CLUSTER` x
-    /// `PL2_TAG_SUBBANKS_PER_BANK`); the ledger index bits
-    /// are the sector cluster/bank/subbank fields.
+    /// Cluster of a set index at one geometry (spec 2.1:
+    /// `L mod C`, PA bit 6 at the spec geometry).
+    pub fn sched_cluster_geom(index: usize, num_clusters: usize) -> usize {
+        cluster_of(index, num_clusters)
+    }
+    /// Bank within the cluster at one geometry (spec 2.1:
+    /// PA bits 8:7 at the spec geometry).
+    pub fn sched_bank_geom(index: usize, num_clusters: usize, num_banks: usize) -> usize {
+        bank_of(index, num_clusters, num_banks)
+    }
+    /// Tag subbank RAM identity at one geometry (spec
+    /// 2.1/2.2): the cluster, bank and subbank fields packed
+    /// low-to-high, in `0..C*K*U`; higher index bits are
+    /// the tag row inside that RAM. Correct for geometries
+    /// smaller and larger than the spec organization: no
+    /// folding of distinct RAMs, no overflow past the
+    /// ledger arrays sized from the same parameters.
+    pub fn sched_tag_ram_geom(
+        index: usize,
+        num_clusters: usize,
+        num_banks: usize,
+        num_subbanks: usize,
+    ) -> usize {
+        let sub = subbank_of(index, num_clusters, num_banks, num_subbanks);
+        sched_cluster_geom(index, num_clusters)
+            .wrapping_add(
+                num_clusters.wrapping_mul(sched_bank_geom(index, num_clusters, num_banks)),
+            )
+            .wrapping_add(num_clusters.wrapping_mul(num_banks).wrapping_mul(sub))
+    }
+    /// Cluster of a set index at the spec geometry
+    /// (`PL2_CLUSTERS` x `PL2_BANKS_PER_CLUSTER` x
+    /// `PL2_TAG_SUBBANKS_PER_BANK`).
     pub fn sched_cluster(index: usize) -> usize {
-        cluster_of(index, super::PL2_CLUSTERS)
+        sched_cluster_geom(index, super::PL2_CLUSTERS)
     }
-    /// Bank within the cluster (spec 2.1: PA bits 8:7).
+    /// Bank within the cluster at the spec geometry.
     pub fn sched_bank(index: usize) -> usize {
-        bank_of(index, super::PL2_CLUSTERS, super::PL2_BANKS_PER_CLUSTER)
+        sched_bank_geom(index, super::PL2_CLUSTERS, super::PL2_BANKS_PER_CLUSTER)
     }
-    /// Tag subbank RAM identity (spec 2.1/2.2): the sector
-    /// cluster, bank and subbank fields packed low-to-high
-    /// (the low four index bits at the spec geometry);
-    /// higher index bits are the tag row inside that RAM.
-    /// Geometries with fewer than 16 sets fold to the RAMs
-    /// that exist.
+    /// Tag subbank RAM identity at the spec geometry; the
+    /// `num_sets` argument is retained for callers that
+    /// name their set count, and a geometry under the spec
+    /// RAM count folds to the RAMs that exist there. The
+    /// scheduler itself uses `sched_tag_ram_geom` with the
+    /// instantiation geometry.
     pub fn sched_tag_ram(index: usize, num_sets: usize) -> usize {
         if num_sets < 16 {
             return index & num_sets.wrapping_sub(1);
         }
-        let sub = subbank_of(
+        sched_tag_ram_geom(
             index,
             super::PL2_CLUSTERS,
             super::PL2_BANKS_PER_CLUSTER,
             super::PL2_TAG_SUBBANKS_PER_BANK,
-        );
-        sched_cluster(index)
-            .wrapping_add(super::PL2_CLUSTERS.wrapping_mul(sched_bank(index)))
-            .wrapping_add(
-                super::PL2_CLUSTERS
-                    .wrapping_mul(super::PL2_BANKS_PER_CLUSTER)
-                    .wrapping_mul(sub),
-            )
+        )
     }
     /// Sector mask (16-byte sectors, spec 2.1) of a byte mask.
     pub fn sched_sector_mask(mask: u64) -> usize {
@@ -2516,18 +2648,89 @@ pub mod pure {
         }
         out
     }
-    /// Bank data RAM identity (spec 2.1): one RAM per bank,
-    /// way and sector; the set within the bank is its row, so
-    /// different rows of one RAM still conflict.
-    pub fn sched_data_ram(index: usize, way: usize, sector: usize) -> usize {
-        let bank_id = sched_cluster(index)
-            .wrapping_mul(super::PL2_BANKS_PER_CLUSTER)
-            .wrapping_add(sched_bank(index));
+    /// Bank data RAM identity at one geometry (spec 2.1):
+    /// one RAM per bank, way and sector, in
+    /// `0..C*K*ASSOC*4`; the set within the bank is its
+    /// row, so different rows of one RAM still conflict.
+    pub fn sched_data_ram_geom(
+        index: usize,
+        num_clusters: usize,
+        num_banks: usize,
+        assoc: usize,
+        way: usize,
+        sector: usize,
+    ) -> usize {
+        let bank_id = sched_cluster_geom(index, num_clusters)
+            .wrapping_mul(num_banks)
+            .wrapping_add(sched_bank_geom(index, num_clusters, num_banks));
+        let way = if way < assoc { way } else { assoc.wrapping_sub(1) };
         bank_id
-            .wrapping_mul(16)
-            .wrapping_add(way & 15)
+            .wrapping_mul(assoc)
+            .wrapping_add(way)
             .wrapping_mul(4)
             .wrapping_add(sector & 3)
+    }
+    /// Bank data RAM identity at the spec geometry with a
+    /// 16-way envelope (the scheduler itself uses
+    /// `sched_data_ram_geom` with the instantiation
+    /// geometry and associativity).
+    pub fn sched_data_ram(index: usize, way: usize, sector: usize) -> usize {
+        sched_data_ram_geom(
+            index,
+            super::PL2_CLUSTERS,
+            super::PL2_BANKS_PER_CLUSTER,
+            16,
+            way,
+            sector,
+        )
+    }
+
+    /// Whether `ram` is among the first `count` entries of
+    /// a scheduler RAM list (prerequisite subbanks an aged
+    /// claim must not block).
+    pub fn sched_ram_listed(ram: usize, rams: &[usize], count: usize) -> bool {
+        let mut i = 0usize;
+        while i < count && i < rams.len() {
+            if rams[i] == ram {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Rotating-priority distance of return source
+    /// `source` among `sources` sources from cursor `rr`
+    /// (spec 4.2): smaller wins an equal-ready tie.
+    pub fn ret_rotation(source: usize, sources: usize, rr: usize) -> usize {
+        (source.wrapping_add(sources).wrapping_sub(rr % sources)) % sources
+    }
+
+    /// Load-return winner comparison (spec 4.2): ready age
+    /// first, then rotating source priority, then kind
+    /// (token before MSHR waiter within one cluster), then
+    /// scan order within the kind. This is the global form
+    /// of per-cluster candidate selection: each source's
+    /// candidate is its minimum-ready, earliest-scanned
+    /// entry, and the winner is the minimum over sources,
+    /// so no per-cluster candidate array is spelled from
+    /// the cluster count.
+    pub fn ret_better(
+        ready: u64,
+        rot: usize,
+        kind: usize,
+        scan: usize,
+        win_ready: u64,
+        win_rot: usize,
+        win_kind: usize,
+        win_scan: usize,
+    ) -> bool {
+        ready < win_ready
+            || (ready == win_ready
+                && (rot < win_rot
+                    || (rot == win_rot
+                        && (kind < win_kind
+                            || (kind == win_kind && scan < win_scan)))))
     }
 
     /// Victim rank (3.3, mirrors pl2_chi::victim_rank): invalid,
@@ -2689,11 +2892,12 @@ pub struct PL2CacheCL<
     #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
     pub state_pres_d: [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
     // Way predictor (3.2): packed 6-bit entries, one RAM per
-    // tag subbank [cluster][bank][subbank][row]. The index
-    // still folds the line number by XOR into the flat
-    // NUM_SETS width (pl2_chi::fold_index) and slices into
-    // subbank coordinates, so aliasing is unchanged; folding
-    // into the per-subbank row width is a later slice.
+    // tag subbank [cluster][bank][subbank][row]. The RAM is
+    // selected by the spec mapping slices of the line number
+    // (cluster/bank/subbank) and only the remaining bits
+    // fold by XOR into the row width (`pure::pred_index`),
+    // so training and lookup touch the predictor of the
+    // line's own tag subbank.
     #[state(default = [[[[0; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
     pub state_pred: [[[[u8; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
     /// Reserved-way table (spec 2.3/3.3): one record per
@@ -2931,6 +3135,19 @@ pub struct PL2CacheCL<
     pub state_sched_load_losses: [u8; N_RD],
     #[state(default = 0)]
     pub state_sched_ctrl_losses: u8,
+    /// Eligible grant losses of the held store/drain (spec
+    /// 2.2): at AgeLimit it enters rank 2 and claims before
+    /// aged service work, so an aged-service stream naming
+    /// its subbank cannot starve the drain. Saturates at
+    /// 255 like the lane/maintenance counters; resets when
+    /// the store channel empties.
+    #[state(default = 0)]
+    pub state_sched_store_losses: u8,
+    /// 1RW violations (spec 1/2.2): operations that proceeded
+    /// on a tag/data RAM after their ledger claim failed.
+    /// Deferrals do not count; this must stay zero.
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_sched_1rw_violations: ProbeState<u64>,
     /// Scheduler accounting (spec 2.2/4.2): losing tag/data
     /// grants, service-port deferrals, and load returns
     /// selected per cluster / from the uncached engine.
@@ -3414,12 +3631,27 @@ impl<
             [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
     }
 
-    /// Predictor entry by flat folded row (see `state_pred`).
+    /// Predictor entry by flat predictor index
+    /// (`pure::pred_index`: cluster/bank/subbank slices plus
+    /// folded row; see `state_pred`).
     pub fn peek_pred_row(&self, row: usize) -> u8 {
         self.state_pred[pure::cluster_of(row, NUM_CLUSTERS)]
             [pure::bank_of(row, NUM_CLUSTERS, NUM_BANKS)]
             [pure::subbank_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
             [pure::tag_row_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+    }
+
+    /// Predictor entry a line trains and reads (spec
+    /// 2.1/3.2): the entry in its own tag subbank's
+    /// predictor RAM at the folded row. Read-only.
+    pub fn peek_pred_for_line(&self, line_addr: u64) -> u8 {
+        self.peek_pred_row(pure::pred_index(
+            line_addr,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            NUM_SUBBANKS,
+            TAG_ROWS,
+        ))
     }
 
     /// Host/TB coherent 8-byte update for Svadu A/D CAS writes (`mmu_pl2_ad_write`):
@@ -4087,6 +4319,12 @@ impl<
     /// waiters, held store) over `base`. Returns (line, byte cover).
     /// In hardware this is the array read at the send/response grant
     /// plus transient forwarding; the overlay is the model form.
+    /// Callers claim the tag row and the sectors they consume
+    /// through the grant ledger before capturing
+    /// (`sched_fresh_claim`, or the service grant for a
+    /// service/A-D capture); resident bytes outside the
+    /// consumed sectors and the transient sources are
+    /// forwarding, not RAM enables.
     fn fresh_line(
         &self,
         la: u64,
@@ -4132,7 +4370,7 @@ impl<
             let mut k = 0;
             while k < mshrs.len() {
                 let m = &mshrs[k];
-                if m.valid && m.line_addr == la && m.state == ST_FILL_DONE && m.fault == 0 {
+                if m.valid && m.line_addr == la && pure::txn_phase(true, m.state) == TXN_PHASE_SETTLE && m.fault == 0 {
                     data = m.fill_data;
                     cover = u64::MAX;
                     break;
@@ -4341,17 +4579,53 @@ impl<
     /// Tag-subbank grant check (spec 2.2): the RAM is free, or
     /// already granted to the same line (coalesced operation)
     /// with no second writer.
-    fn sched_tag_peek(&self, led: &SchedLedger, index: usize, line: u64, write: bool) -> bool {
-        let ram = pure::sched_tag_ram(index, NUM_SETS);
-        !led.tag_valid[ram]
-            || (led.tag_line[ram] == line && !(write && led.tag_write[ram]))
+    fn sched_tag_peek(&self, led: &SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, index: usize, line: u64, write: bool) -> bool {
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let sub = pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
+        !led.tag_valid[cl][bk][sub]
+            || (!led.tag_exclusive[cl][bk][sub]
+                && led.tag_line[cl][bk][sub] == line
+                && !(write && led.tag_write[cl][bk][sub]))
+    }
+
+    /// Whether the tag subbank of `index` is already
+    /// granted this cycle (any line).
+    fn sched_tag_claimed(&self, led: &SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, index: usize) -> bool {
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let sub = pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
+        led.tag_valid[cl][bk][sub]
+    }
+
+    /// Claim the predictor RAM of `index`'s subbank for a
+    /// read riding a speculative grant (spec 3.2).
+    fn sched_pred_claim(&self, led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, index: usize) {
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let sub = pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
+        led.pred_claimed[cl][bk][sub] = true;
+    }
+
+    /// Claim the predictor RAM of `index`'s subbank for a
+    /// rank-5 training update; false when a read or an
+    /// earlier update already claimed it.
+    fn sched_pred_try_claim(&self, led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, index: usize) -> bool {
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let sub = pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
+        if led.pred_claimed[cl][bk][sub] {
+            return false;
+        }
+        led.pred_claimed[cl][bk][sub] = true;
+        true
     }
 
     /// Claim the tag-subbank grant; a loss is counted and the
     /// caller retries the operation next cycle.
     fn sched_tag_claim(
         &self,
-        led: &mut SchedLedger,
+        led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>,
         index: usize,
         line: u64,
         write: bool,
@@ -4360,10 +4634,12 @@ impl<
             led.tag_conflicts = led.tag_conflicts.wrapping_add(1);
             return false;
         }
-        let ram = pure::sched_tag_ram(index, NUM_SETS);
-        led.tag_valid[ram] = true;
-        led.tag_line[ram] = line;
-        led.tag_write[ram] = led.tag_write[ram] || write;
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let sub = pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
+        led.tag_valid[cl][bk][sub] = true;
+        led.tag_line[cl][bk][sub] = line;
+        led.tag_write[cl][bk][sub] = led.tag_write[cl][bk][sub] || write;
         true
     }
 
@@ -4372,22 +4648,24 @@ impl<
     /// the same line with no second writer.
     fn sched_data_peek(
         &self,
-        led: &SchedLedger,
+        led: &SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>,
         index: usize,
         way: usize,
         sectors: usize,
         line: u64,
         write: bool,
     ) -> bool {
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let wy = if way < ASSOC { way } else { ASSOC - 1 };
         let mut sec = 0usize;
         while sec < 4 {
-            if sectors.wrapping_shr(sec as u32) & 1 != 0 {
-                let ram = pure::sched_data_ram(index, way, sec);
-                if led.data_valid[ram]
-                    && (led.data_line[ram] != line || (write && led.data_write[ram]))
-                {
-                    return false;
-                }
+            if sectors.wrapping_shr(sec as u32) & 1 != 0
+                && led.data_valid[cl][bk][wy][sec]
+                && (led.data_line[cl][bk][wy][sec] != line
+                    || (write && led.data_write[cl][bk][wy][sec]))
+            {
+                return false;
             }
             sec += 1;
         }
@@ -4397,7 +4675,7 @@ impl<
     /// Claim the bank data grant for `sectors` of `way`.
     fn sched_data_claim(
         &self,
-        led: &mut SchedLedger,
+        led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>,
         index: usize,
         way: usize,
         sectors: usize,
@@ -4408,15 +4686,95 @@ impl<
             led.data_conflicts = led.data_conflicts.wrapping_add(1);
             return false;
         }
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let wy = if way < ASSOC { way } else { ASSOC - 1 };
         let mut sec = 0usize;
         while sec < 4 {
             if sectors.wrapping_shr(sec as u32) & 1 != 0 {
-                let ram = pure::sched_data_ram(index, way, sec);
-                led.data_valid[ram] = true;
-                led.data_line[ram] = line;
-                led.data_write[ram] = led.data_write[ram] || write;
+                led.data_valid[cl][bk][wy][sec] = true;
+                led.data_line[cl][bk][wy][sec] = line;
+                led.data_write[cl][bk][wy][sec] =
+                    led.data_write[cl][bk][wy][sec] || write;
             }
             sec += 1;
+        }
+        true
+    }
+
+    /// Exclusive tag-subbank claim (spec 2.2): the RAM is
+    /// free and no same-line operation may coalesce into
+    /// it. Used by the warm-shutdown scan, whose empty-set
+    /// step names no line. A loss is counted and the scan
+    /// retries the same set next cycle.
+    fn sched_tag_claim_exclusive(&self, led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, index: usize) -> bool {
+        let cl = pure::cluster_of(index, NUM_CLUSTERS);
+        let bk = pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS);
+        let sub = pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
+        if led.tag_valid[cl][bk][sub] {
+            led.tag_conflicts = led.tag_conflicts.wrapping_add(1);
+            return false;
+        }
+        led.tag_valid[cl][bk][sub] = true;
+        led.tag_write[cl][bk][sub] = true;
+        led.tag_exclusive[cl][bk][sub] = true;
+        true
+    }
+
+    /// Service-port grant check (spec 2.2/7.2): the cluster
+    /// admits `PL2_SERVICE_PORTS_PER_CLUSTER` service
+    /// operations per cycle and a write needs the
+    /// write-capable subset. Every service class -- drain,
+    /// maintenance, confirmed retry (keep), instruction,
+    /// MMU, A/D, prefetch -- gates on this, not only the
+    /// service-queue classes.
+    fn sched_svc_peek(&self, led: &SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, cluster: usize, write: bool) -> bool {
+        led.svc_ports[cluster] < PL2_SERVICE_PORTS_PER_CLUSTER
+            && (!write || led.svc_write_ports[cluster] < PL2_WRITE_PORTS_PER_CLUSTER)
+    }
+
+    /// Claim one service port of `cluster`; a loss is
+    /// counted as a service deferral and the caller holds
+    /// the operation for the next cycle (exactly once).
+    fn sched_svc_claim(&self, led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, cluster: usize, write: bool) -> bool {
+        if !self.sched_svc_peek(led, cluster, write) {
+            led.svc_deferrals = led.svc_deferrals.wrapping_add(1);
+            return false;
+        }
+        led.svc_ports[cluster] = led.svc_ports[cluster].wrapping_add(1);
+        if write {
+            led.svc_write_ports[cluster] = led.svc_write_ports[cluster].wrapping_add(1);
+        }
+        true
+    }
+
+    /// Fresh-line array grant (spec 2.2): a fresh-at-send /
+    /// fresh-at-response capture reads the tag row and the
+    /// consumed sectors of the resident way, so it claims
+    /// exactly those RAMs through the same ledger as
+    /// demand/service/install. Both grants are peeked
+    /// before either is claimed, so a loss claims nothing
+    /// and the caller retains the entry and retries next
+    /// cycle. Transient overlay sources (fill buffer,
+    /// staged merge, held drain) are forwarding, not RAM
+    /// reads, and claim nothing; sectors the caller does
+    /// not consume are not claimed.
+    fn sched_fresh_claim(&self, led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>, la: u64, sectors: usize) -> bool {
+        let index = pure::extract_index(la, NUM_SETS);
+        let tg = pure::extract_tag(la, self.index_bits);
+        let way = self.sched_resident_way(index, tg);
+        let tag_ok = self.sched_tag_peek(led, index, la, false);
+        let data_ok = match way {
+            Some(wy) => self.sched_data_peek(led, index, wy, sectors, la, false),
+            None => true,
+        };
+        if !(tag_ok && data_ok) {
+            led.tag_conflicts = led.tag_conflicts.wrapping_add(1);
+            return false;
+        }
+        let _ = self.sched_tag_claim(led, index, la, false);
+        if let Some(wy) = way {
+            let _ = self.sched_data_claim(led, index, wy, sectors, la, false);
         }
         true
     }
@@ -4445,7 +4803,7 @@ impl<
         &self,
         toks: &mut [RespToken],
         push_q: &mut [PushEntry],
-        led: &mut SchedLedger,
+        led: &mut SchedLedgerFor<NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, ASSOC>,
         cyc: u64,
         force_ready: bool,
         sector_rd_en: &mut [u64; PL2_NUM_SECTORS],
@@ -5066,12 +5424,28 @@ impl<
         let mut ret_rr_store = self.state_ret_rr_store;
         // Cluster/bank grant ledger for this cycle (spec 2.2),
         // claimed in rank order by every phase below.
-        let mut sched = SCHED_LEDGER_EMPTY;
+        let mut sched = SchedLedger {
+            tag_valid: [[[false; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+            tag_line: [[[0; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+            tag_write: [[[false; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+            tag_exclusive: [[[false; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+            pred_claimed: [[[false; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+            data_valid: [[[[false; 4]; ASSOC]; NUM_BANKS]; NUM_CLUSTERS],
+            data_line: [[[[0; 4]; ASSOC]; NUM_BANKS]; NUM_CLUSTERS],
+            data_write: [[[[false; 4]; ASSOC]; NUM_BANKS]; NUM_CLUSTERS],
+            svc_ports: [0; NUM_CLUSTERS],
+            svc_write_ports: [0; NUM_CLUSTERS],
+            onerw_violations: 0,
+            tag_conflicts: 0,
+            data_conflicts: 0,
+            svc_deferrals: 0,
+        };
         let mut sched_rr_lane = self.state_sched_rr_lane;
         let mut sched_rr_spec = self.state_sched_rr_spec;
         let mut sched_rr_svc = self.state_sched_rr_svc;
         let mut sched_load_losses = self.state_sched_load_losses;
         let mut sched_ctrl_losses = self.state_sched_ctrl_losses;
+        let mut sched_store_losses = self.state_sched_store_losses;
         let mut sched_ret_cluster0_count = 0usize;
         let mut sched_ret_cluster1_count = 0usize;
         let mut sched_ret_nc_count = 0usize;
@@ -5760,7 +6134,8 @@ impl<
                 while mk2 < NUM_MSHRS {
                     if mshrs[mk2].valid
                         && mshrs[mk2].line_addr == la2
-                        && mshrs[mk2].state < ST_PUSH_PENDING
+                        && pure::txn_phase(true, mshrs[mk2].state)
+                            < TXN_PHASE_RETIRE
                     {
                         hazard = true;
                     }
@@ -5791,120 +6166,463 @@ impl<
         // must merge, a live permission upgrade that must
         // retire) keeps its grant path: an aged claim must
         // not block the very work its own progress waits for.
-        let mut prereq_ram = [false; 16];
+        // Prerequisite subbank list (one held drain plus
+        // every live permission upgrade); a list, not a
+        // per-RAM array, so no derived array length is
+        // spelled from the geometry parameters.
+        let mut prereq_rams = [0usize; 1 + PL2_PERM_UPG_SLOTS];
+        let mut prereq_count = 0usize;
         if let Some(st0) = work_store {
             if st0.memory_type == MEM_TYPE_CACHEABLE {
-                let ram = pure::sched_tag_ram(
-                    pure::extract_index(st0.phys_addr, NUM_SETS), NUM_SETS,
+                prereq_rams[prereq_count] = pure::sched_tag_ram_geom(
+                    pure::extract_index(st0.phys_addr, NUM_SETS),
+                    NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
                 );
-                prereq_ram[ram] = true;
+                prereq_count += 1;
             }
         }
         {
             let mut ui = 0usize;
             while ui < PL2_PERM_UPG_SLOTS {
                 if perm_upgs[ui].valid {
-                    let ram = pure::sched_tag_ram(
+                    prereq_rams[prereq_count] = pure::sched_tag_ram_geom(
                         pure::extract_index(perm_upgs[ui].line_addr, NUM_SETS),
-                        NUM_SETS,
+                        NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
                     );
-                    prereq_ram[ram] = true;
+                    prereq_count += 1;
                 }
                 ui += 1;
             }
         }
         // Aged maintenance (rank 2 after AgeLimit losses)
-        // claims its tag subbank and data sectors before
-        // ordinary rank-3 intake, so a contested subbank
-        // cannot starve it (spec 2.2).
+        // claims its tag subbank before ordinary rank-3
+        // intake, so a contested subbank cannot starve it
+        // (spec 2.2). The tag claim is not gated on the data
+        // sectors or the service port: an older hit data
+        // stage may hold a sector RAM this cycle, and gating
+        // the tag claim on it let a demand stream renew that
+        // data claim every cycle and starve the command past
+        // AgeLimit. With the tag claimed, new intake on the
+        // subbank blocks, the in-flight hit stages drain in
+        // bounded cycles, and the data claim then lands. The
+        // data sectors and the write-capable service port
+        // are each claimed in the same rank-2 step when
+        // available, so a drain/keep stream on the cluster
+        // cannot spend the port while the command waits for
+        // data; the command itself still waits for tag, data
+        // and port before it proceeds, and the maintenance
+        // gate below spends these claims instead of
+        // re-arbitrating against its own write claims.
         let mut ctrl_sched_granted = false;
+        let mut ctrl_svc_claimed = false;
+        let mut ctrl_aged_tag_claimed = false;
+        let mut ctrl_aged_data_claimed = false;
         if sched_ctrl_losses as usize >= PL2_AGE_LIMIT {
             if let Some(cmd0) = work_ctrl {
                 let la0 = pure::line_addr_of(cmd0.line_addr);
                 let index0 = pure::extract_index(la0, NUM_SETS);
                 if !self.snoop_blocked(&snoops, la0)
-                    && !prereq_ram[pure::sched_tag_ram(index0, NUM_SETS)]
+                    && !pure::sched_ram_listed(pure::sched_tag_ram_geom(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS), &prereq_rams, prereq_count)
                 {
                     let tg0 = pure::extract_tag(la0, idx_bits);
                     let way0 = self.sched_resident_way(index0, tg0);
-                    let data_ok = match way0 {
-                        Some(wy) => self.sched_data_peek(
-                            &sched, index0, wy, 0xF, la0, true,
-                        ),
-                        None => true,
-                    };
-                    if data_ok
-                        && self.sched_tag_claim(&mut sched, index0, la0, true)
-                    {
-                        if let Some(wy) = way0 {
-                            let _ = self.sched_data_claim(
+                    if self.sched_tag_claim(&mut sched, index0, la0, true) {
+                        ctrl_aged_tag_claimed = true;
+                        ctrl_aged_data_claimed = match way0 {
+                            Some(wy) => self.sched_data_claim(
                                 &mut sched, index0, wy, 0xF, la0, true,
-                            );
+                            ),
+                            None => true,
+                        };
+                        let cluster0 =
+                            pure::sched_cluster_geom(index0, NUM_CLUSTERS);
+                        if self.sched_svc_peek(&sched, cluster0, true) {
+                            let _ =
+                                self.sched_svc_claim(&mut sched, cluster0, true);
+                            ctrl_svc_claimed = true;
                         }
-                        ctrl_sched_granted = true;
+                        ctrl_sched_granted =
+                            ctrl_aged_data_claimed && ctrl_svc_claimed;
                     }
                 }
             }
         }
 
         let mut aged_install_granted: Option<usize> = None;
+        let mut aged_install_data_granted = false;
         let mut aged_ad_granted = [false; 2];
-        // Aged fill/service work (rank 2) likewise claims its
-        // tag subbank before ordinary intake: a fill waiting
-        // AgeLimit cycles to install, or an instruction/MMU/
-        // A-D request waiting AgeLimit cycles for a service
-        // grant, cannot be starved by a demand stream naming
-        // the same subbank every cycle (spec 2.2).
+        // Service ports reserved by the aged claim below:
+        // the service arbitration spends the reservation
+        // instead of re-arbitrating against drain/keep/
+        // maintenance occupancy counted before it.
+        let mut aged_svc_port = [false; 32];
+        let mut aged_ad_port = [false; 2];
+        let mut store_aged_granted = false;
+        let mut store_aged_data_ok = false;
+        // Aged compulsory work (rank 2, spec 2.2) claims its
+        // tag subbank -- and, where the way is known, its data
+        // sectors and service port -- before ordinary rank-3
+        // intake, in this order: aged fill install, aged
+        // store/drain, aged load lanes/keeps, aged instruction/
+        // MMU service, aged A/D. (Aged maintenance claims
+        // above.) Equal-rank order among these classes is a
+        // judgment call; what the bound needs is that every
+        // aged class claims before every rank-3 phase, which
+        // the phase order alone did not give: the store phase
+        // preceded load arbitration, so a drain stream starved
+        // an aged lane, and service-port counts were spent by
+        // rank-3 keeps/drains/maintenance before the service
+        // arbitration saw an aged instruction/MMU/A-D entry.
+        // A claim that fails (rank-1 snoop, prerequisite work,
+        // an older hit data stage) retries next cycle; those
+        // holders are bounded steps, and new rank-3 work on
+        // the subbank is blocked by the aged claim meanwhile.
         {
-            let mut mk3 = 0usize;
-            while mk3 < NUM_MSHRS {
-                if mshrs[mk3].valid
-                    && mshrs[mk3].state == ST_FILL_DONE
-                    && cyc.wrapping_sub(mshrs[mk3].fill_done_cycle) as usize
-                        >= PL2_AGE_LIMIT
-                {
-                    if !prereq_ram[pure::sched_tag_ram(mshrs[mk3].index, NUM_SETS)]
-                        && self.sched_tag_claim(
-                            &mut sched, mshrs[mk3].index, mshrs[mk3].line_addr, true,
-                        )
+            // Aged fills, oldest fill first: try each aged
+            // fill in age order until one claims, so a snoop
+            // or prerequisite on the oldest fill's subbank
+            // does not leave a younger aged fill unclaimed
+            // (and uninstalled) cycle after cycle.
+            let mut tried_fill = [false; NUM_MSHRS];
+            let mut fill_round = 0usize;
+            while fill_round < NUM_MSHRS && aged_install_granted.is_none() {
+                fill_round += 1;
+                let mut pick: Option<usize> = None;
+                let mut mk3 = 0usize;
+                while mk3 < NUM_MSHRS {
+                    if !tried_fill[mk3]
+                        && mshrs[mk3].valid
+                        && mshrs[mk3].state == ST_FILL_DONE
+                        && cyc.wrapping_sub(mshrs[mk3].fill_done_cycle) as usize
+                            >= PL2_AGE_LIMIT
                     {
-                        aged_install_granted = Some(mk3);
+                        let better = match pick {
+                            None => true,
+                            Some(b) => {
+                                mshrs[mk3].fill_done_cycle
+                                    < mshrs[b].fill_done_cycle
+                            }
+                        };
+                        if better {
+                            pick = Some(mk3);
+                        }
                     }
-                    break;
+                    mk3 += 1;
                 }
-                mk3 += 1;
+                let mk3 = match pick {
+                    Some(v) => v,
+                    None => break,
+                };
+                tried_fill[mk3] = true;
+                if pure::sched_ram_listed(
+                    pure::sched_tag_ram_geom(
+                        mshrs[mk3].index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
+                    ),
+                    &prereq_rams,
+                    prereq_count,
+                ) {
+                    continue;
+                }
+                if self.sched_tag_claim(
+                    &mut sched, mshrs[mk3].index, mshrs[mk3].line_addr, true,
+                ) {
+                    aged_install_granted = Some(mk3);
+                    // Claim the install data sectors too, so a
+                    // demand stream hitting the victim way
+                    // cannot defer the aged install through the
+                    // data peek after the tag claim succeeded.
+                    let way = if mshrs[mk3].resv.valid {
+                        Some(mshrs[mk3].resv.way)
+                    } else {
+                        self.sched_resident_way(mshrs[mk3].index, mshrs[mk3].tag)
+                    };
+                    aged_install_data_granted = match way {
+                        Some(wy) => self.sched_data_claim(
+                            &mut sched,
+                            mshrs[mk3].index,
+                            wy,
+                            0xF,
+                            mshrs[mk3].line_addr,
+                            true,
+                        ),
+                        None => false,
+                    };
+                }
             }
-            let mut svi = 0usize;
-            while svi < 32 {
-                if svcs[svi].valid
-                    && !svcs[svi].done
-                    && (svcs[svi].kind == SVC_IC || svcs[svi].kind == SVC_MMU_RD)
-                    && cyc.wrapping_sub(svcs[svi].accept_cycle) as usize
-                        >= PL2_AGE_LIMIT
-                {
-                    let la = pure::line_addr_of(svcs[svi].paddr);
-                    let index = pure::extract_index(la, NUM_SETS);
-                    if !prereq_ram[pure::sched_tag_ram(index, NUM_SETS)] {
-                        let _ = self.sched_tag_claim(&mut sched, index, la, false);
+            // Aged store/drain: claim before aged service, so
+            // an aged instruction/MMU stream naming this
+            // subbank cannot starve the drain indefinitely.
+            if sched_store_losses as usize >= PL2_AGE_LIMIT {
+                if let Some(st0) = work_store {
+                    if st0.memory_type == MEM_TYPE_CACHEABLE
+                        && !(st0.line_mask == 0
+                            && self.snoop_blocked(
+                                &snoops,
+                                pure::line_addr_of(st0.phys_addr),
+                            ))
+                    {
+                        let la = pure::line_addr_of(st0.phys_addr);
+                        let index = pure::extract_index(la, NUM_SETS);
+                        let tg = pure::extract_tag(la, idx_bits);
+                        let way = self.sched_resident_way(index, tg);
+                        let sectors = if st0.line_mask != 0 {
+                            pure::sched_sector_mask(st0.line_mask)
+                        } else if st0.cbo_type == CBO_CLEAN
+                            || st0.cbo_type == CBO_FLUSH
+                            || st0.cbo_type == CBO_INVAL
+                            || st0.cbo_type == CBO_INVAL_DESTRUCTIVE
+                        {
+                            0xF
+                        } else {
+                            pure::sched_span_sectors(
+                                pure::byte_offset(st0.phys_addr),
+                                st0.size as usize,
+                            )
+                        };
+                        if self.sched_tag_claim(&mut sched, index, la, true) {
+                            store_aged_granted = true;
+                            store_aged_data_ok = match way {
+                                Some(wy) => self.sched_data_claim(
+                                    &mut sched, index, wy, sectors, la, true,
+                                ),
+                                None => true,
+                            };
+                        }
                     }
                 }
-                svi += 1;
             }
-            let mut adi = 0usize;
-            while adi < 2 {
-                if ads[adi].valid
-                    && !ads[adi].done
-                    && cyc.wrapping_sub(ads[adi].accept_cycle) as usize
-                        >= PL2_AGE_LIMIT
-                {
-                    let la = pure::line_addr_of(ads[adi].paddr);
-                    let index = pure::extract_index(la, NUM_SETS);
-                    if !prereq_ram[pure::sched_tag_ram(index, NUM_SETS)] {
-                        aged_ad_granted[adi] =
-                            self.sched_tag_claim(&mut sched, index, la, true);
+            // Aged load lanes and keeps: pre-claim the tag
+            // subbank so the store phase (which precedes load
+            // arbitration) cannot take it from rank-2 work.
+            // The load arbitration claim then coalesces with
+            // this read claim for the same line.
+            let mut li3 = 0usize;
+            while li3 < N_RD {
+                if sched_load_losses[li3] as usize >= PL2_AGE_LIMIT {
+                    if let Some(r) = work_loads[li3] {
+                        if r.memory_type == MEM_TYPE_CACHEABLE {
+                            let la = pure::line_addr_of(r.phys_addr);
+                            let index = pure::extract_index(la, NUM_SETS);
+                            let _ = self.sched_tag_claim(
+                                &mut sched, index, la, false,
+                            );
+                        }
                     }
                 }
-                adi += 1;
+                li3 += 1;
+            }
+            let mut tried_keep = [false; PL2_KEEP_DEPTH];
+            let mut keep_round = 0usize;
+            while keep_round < PL2_KEEP_DEPTH {
+                keep_round += 1;
+                let mut pick: Option<usize> = None;
+                let mut kk = 0usize;
+                while kk < PL2_KEEP_DEPTH {
+                    if !tried_keep[kk]
+                        && keeps[kk].valid
+                        && cyc.wrapping_sub(keeps[kk].base_cycle) as usize
+                            >= PL2_AGE_LIMIT
+                    {
+                        let better = match pick {
+                            None => true,
+                            Some(b) => keeps[kk].base_cycle < keeps[b].base_cycle,
+                        };
+                        if better {
+                            pick = Some(kk);
+                        }
+                    }
+                    kk += 1;
+                }
+                let kk = match pick {
+                    Some(v) => v,
+                    None => break,
+                };
+                tried_keep[kk] = true;
+                let la = pure::line_addr_of(keeps[kk].req.phys_addr);
+                let index = pure::extract_index(la, NUM_SETS);
+                let _ = self.sched_tag_claim(&mut sched, index, la, false);
+            }
+            // Aged instruction/MMU service, then aged A/D
+            // (equal-rank order: maintenance, fill, drain,
+            // lane/keep, service, A/D): candidates reserve
+            // tag, data and service port together,
+            // peek-all-claim-all, oldest first within each
+            // class, so no partial claim blocks other work
+            // while its owner still loses the port, and no
+            // rank-3 drain/keep/maintenance occupancy can
+            // spend the port before the service arbitration.
+            // A waiter merged into (or a hint waiting on) a
+            // live acquisition is port-free and reserves
+            // nothing. This is the one aged service/A-D
+            // reservation mechanism; the arbitration below
+            // spends it without a second charge.
+            let mut aged_attempted = [false; 34];
+            let mut aged_class_pass = 0usize;
+            while aged_class_pass < 2 {
+                aged_class_pass += 1;
+                let mut aged_round = 0usize;
+                while aged_round < 34 {
+                    aged_round += 1;
+                    let mut pick: Option<usize> = None;
+                    let mut pick_age = u64::MAX;
+                    let mut cand = 0usize;
+                    while cand < 34 {
+                        if !aged_attempted[cand]
+                            && (aged_class_pass == 1) == (cand < 32)
+                        {
+                            let accept: Option<u64> = if cand < 32 {
+                                let sv = svcs[cand];
+                                if sv.valid
+                                    && !sv.done
+                                    && (sv.kind == SVC_IC || sv.kind == SVC_MMU_RD)
+                                    && cyc.wrapping_sub(sv.accept_cycle) as usize
+                                        >= PL2_AGE_LIMIT
+                                    && !self.snoop_blocked(
+                                        &snoops,
+                                        pure::line_addr_of(sv.paddr),
+                                    )
+                                {
+                                    Some(sv.accept_cycle)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let ad = ads[cand - 32];
+                                if ad.valid
+                                    && !ad.done
+                                    && cyc.wrapping_sub(ad.accept_cycle) as usize
+                                        >= PL2_AGE_LIMIT
+                                {
+                                    Some(ad.accept_cycle)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(acc) = accept {
+                                if acc < pick_age {
+                                    pick = Some(cand);
+                                    pick_age = acc;
+                                }
+                            }
+                        }
+                        cand += 1;
+                    }
+                    let cand = match pick {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    aged_attempted[cand] = true;
+                    let (addr, write, sectors) = if cand < 32 {
+                        let sv = svcs[cand];
+                        // Port-free waiter on a live acquisition:
+                        // reserve nothing until the fill lands.
+                        let mut waiting = false;
+                        if sv.merged_waiting || sv.fill_waiting {
+                            let mut mk = 0;
+                            while mk < NUM_MSHRS {
+                                if mshrs[mk].valid
+                                    && mshrs[mk].line_addr
+                                        == pure::line_addr_of(sv.paddr)
+                                    && pure::txn_phase(true, mshrs[mk].state)
+                                        < TXN_PHASE_SETTLE
+                                {
+                                    waiting = true;
+                                    break;
+                                }
+                                mk += 1;
+                            }
+                        }
+                        if waiting {
+                            continue;
+                        }
+                        (
+                            sv.paddr,
+                            false,
+                            if sv.kind == SVC_MMU_RD {
+                                pure::sched_span_sectors(pure::byte_offset(sv.paddr), 8)
+                            } else {
+                                0xF
+                            },
+                        )
+                    } else {
+                        let ad = ads[cand - 32];
+                        (
+                            ad.paddr,
+                            true,
+                            pure::sched_span_sectors(pure::byte_offset(ad.paddr), 8),
+                        )
+                    };
+                    let la = pure::line_addr_of(addr);
+                    let index = pure::extract_index(la, NUM_SETS);
+                    if pure::sched_ram_listed(
+                        pure::sched_tag_ram_geom(
+                            index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
+                        ),
+                        &prereq_rams,
+                        prereq_count,
+                    ) {
+                        continue;
+                    }
+                    let cluster = pure::sched_cluster_geom(index, NUM_CLUSTERS);
+                    let tg = pure::extract_tag(la, idx_bits);
+                    let res_way = self.sched_resident_way(index, tg);
+                    let data_ok = match res_way {
+                        Some(wy) => {
+                            self.sched_data_peek(&sched, index, wy, sectors, la, write)
+                        }
+                        None => true,
+                    };
+                    if data_ok
+                        && self.sched_tag_peek(&sched, index, la, write)
+                        && self.sched_svc_peek(&sched, cluster, write)
+                    {
+                        let _ = self.sched_svc_claim(&mut sched, cluster, write);
+                        let _ = self.sched_tag_claim(&mut sched, index, la, write);
+                        if let Some(wy) = res_way {
+                            let _ = self.sched_data_claim(
+                                &mut sched, index, wy, sectors, la, write,
+                            );
+                        }
+                        if cand < 32 {
+                            aged_svc_port[cand] = true;
+                        } else {
+                            aged_ad_port[cand - 32] = true;
+                            aged_ad_granted[cand - 32] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Aged refill push (rank 2 after AgeLimit waiting):
+        // the oldest ready push claims its fresh-at-send
+        // tag/data grant before ordinary intake, so a demand
+        // stream naming the same RAMs cannot starve the
+        // push send below (spec 2.2). The send claim then
+        // coalesces with this same-line grant.
+        {
+            let mut best_push: Option<usize> = None;
+            let mut best_enq = 0u64;
+            let mut pk = 0;
+            while pk < PUSH_DEPTH {
+                if push_q[pk].valid
+                    && push_q[pk].data_ready
+                    && !self.snoop_blocked(&snoops, push_q[pk].line_addr)
+                    && (best_push.is_none() || push_q[pk].enq_cycle < best_enq)
+                {
+                    best_push = Some(pk);
+                    best_enq = push_q[pk].enq_cycle;
+                }
+                pk += 1;
+            }
+            if let Some(bp) = best_push {
+                if cyc.wrapping_sub(push_q[bp].enq_cycle) as usize >= PL2_AGE_LIMIT {
+                    let _ = self.sched_fresh_claim(
+                        &mut sched,
+                        push_q[bp].line_addr,
+                        0xF,
+                    );
+                }
             }
         }
 
@@ -5932,7 +6650,7 @@ impl<
             while li0 < N_RD {
                 if let Some(r) = work_loads[li0] {
                     if r.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 40 {
-                        rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(r.phys_addr, NUM_SETS), NUM_SETS);
+                        rank3_sets[rank3_count] = pure::sched_tag_ram_geom(pure::extract_index(r.phys_addr, NUM_SETS), NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
                         rank3_count += 1;
                     }
                 }
@@ -5941,20 +6659,20 @@ impl<
             let mut ki0 = 0;
             while ki0 < PL2_KEEP_DEPTH {
                 if keeps[ki0].valid && rank3_count < 40 {
-                    rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(keeps[ki0].req.phys_addr, NUM_SETS), NUM_SETS);
+                    rank3_sets[rank3_count] = pure::sched_tag_ram_geom(pure::extract_index(keeps[ki0].req.phys_addr, NUM_SETS), NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
                     rank3_count += 1;
                 }
                 ki0 += 1;
             }
             if let Some(st) = work_store {
                 if st.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 40 {
-                    rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(st.phys_addr, NUM_SETS), NUM_SETS);
+                    rank3_sets[rank3_count] = pure::sched_tag_ram_geom(pure::extract_index(st.phys_addr, NUM_SETS), NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
                     rank3_count += 1;
                 }
             }
             if let Some(cmd) = work_ctrl {
                 if rank3_count < 40 {
-                    rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(cmd.line_addr, NUM_SETS), NUM_SETS);
+                    rank3_sets[rank3_count] = pure::sched_tag_ram_geom(pure::extract_index(cmd.line_addr, NUM_SETS), NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
                     rank3_count += 1;
                 }
             }
@@ -5966,9 +6684,9 @@ impl<
                         && (svcs[svi].kind == SVC_IC || svcs[svi].kind == SVC_MMU_RD)
                         && rank3_count < 40
                     {
-                        rank3_sets[rank3_count] = pure::sched_tag_ram(
+                        rank3_sets[rank3_count] = pure::sched_tag_ram_geom(
                             pure::extract_index(svcs[svi].paddr, NUM_SETS),
-                            NUM_SETS,
+                            NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
                         );
                         rank3_count += 1;
                     }
@@ -5977,9 +6695,9 @@ impl<
                 let mut adi = 0usize;
                 while adi < 2 {
                     if ads[adi].valid && !ads[adi].done && rank3_count < 40 {
-                        rank3_sets[rank3_count] = pure::sched_tag_ram(
+                        rank3_sets[rank3_count] = pure::sched_tag_ram_geom(
                             pure::extract_index(ads[adi].paddr, NUM_SETS),
-                            NUM_SETS,
+                            NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
                         );
                         rank3_count += 1;
                     }
@@ -6062,7 +6780,7 @@ impl<
                                     && cap.accept_cycle.wrapping_add(1) == cyc));
                         if due {
                             let index = pure::extract_index(cap.phys_addr, NUM_SETS);
-                            let ram = pure::sched_tag_ram(index, NUM_SETS);
+                            let ram = pure::sched_tag_ram_geom(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS);
                             let mut blocked = false;
                             let mut ci = 0;
                             while ci < rank3_count {
@@ -6075,7 +6793,7 @@ impl<
                             // rank-1 snoop claim or an earlier
                             // speculative grant on this RAM (any
                             // row, any line) blocks the grant.
-                            if sched.tag_valid[ram] {
+                            if self.sched_tag_claimed(&sched, index) {
                                 blocked = true;
                             }
                             if blocked {
@@ -6086,12 +6804,15 @@ impl<
                                 };
                             } else {
                                 let la_g = pure::line_addr_of(cap.phys_addr);
-                                let _ = self.sched_tag_claim(
+                                if !self.sched_tag_claim(
                                     &mut sched, index, la_g, false,
-                                );
+                                ) {
+                                    sched.onerw_violations =
+                                        sched.onerw_violations.wrapping_add(1);
+                                }
                                 // Predictor read rides the grant;
                                 // training loses to it (rank 5).
-                                sched.pred_claimed[ram] = true;
+                                self.sched_pred_claim(&mut sched, index);
                                 sched_rr_spec = (l + 1) % N_RD;
                                 let la = pure::line_addr_of(cap.phys_addr);
                                 let tg = pure::extract_tag(la, idx_bits);
@@ -6105,7 +6826,7 @@ impl<
                                     }
                                     w += 1;
                                 }
-                                let row = pure::pred_row(la, NUM_SETS);
+                                let row = pure::pred_index(la, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, TAG_ROWS);
                                 let pred = pure::pred_predict_packed(self.state_pred[pure::cluster_of(row, NUM_CLUSTERS)][pure::bank_of(row, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]);
                                 spec_caps[l][d].grant = if pass == 0 {
                                     SPEC_GRANT_RETRY_GRANTED
@@ -6343,9 +7064,39 @@ impl<
                     ),
                     None => true,
                 };
-                store_sched_hold = !(tag_ok && data_ok);
+                // Drain is a service class (spec 2.2): the
+                // write-capable service port of its cluster
+                // gates it like every other service class,
+                // not only counts its occupancy afterwards.
+                // Aged maintenance/service reservations taken
+                // before intake are already in the ledger, so
+                // a rank-2 reservation defers the drain. An
+                // aged drain's own rank-2 tag/data write
+                // claim is not a conflict with itself, but
+                // it holds no service-port reservation: the
+                // port gate still applies, so an aged
+                // maintenance write port ahead of it defers
+                // it one bounded cycle instead of the port
+                // being double-booked.
+                let svc_ok = self.sched_svc_peek(
+                    &sched,
+                    pure::sched_cluster_geom(store_sched_index, NUM_CLUSTERS),
+                    true,
+                );
+                let tag_ok = tag_ok || store_aged_granted;
+                let data_ok = data_ok
+                    || (store_aged_granted && store_aged_data_ok);
+                store_sched_hold = !(tag_ok && data_ok && svc_ok);
                 if store_sched_hold {
                     sched.tag_conflicts = sched.tag_conflicts.wrapping_add(1);
+                    if tag_ok && data_ok && !svc_ok {
+                        sched.svc_deferrals =
+                            sched.svc_deferrals.wrapping_add(1);
+                    }
+                    if sched_store_losses < 255 {
+                        sched_store_losses =
+                            sched_store_losses.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -7376,26 +8127,34 @@ impl<
             && store_sched_cacheable
             && (work_store.is_none() || arr_merge.is_some())
         {
-            // Drain is a service class (spec 2.2): it occupies
-            // one service port of its own cluster, and the
-            // write-capable subset, for this cycle.
-            let cluster = pure::sched_cluster(store_sched_index);
-            sched.svc_ports[cluster] = sched.svc_ports[cluster].wrapping_add(1);
-            sched.svc_write_ports[cluster] =
-                sched.svc_write_ports[cluster].wrapping_add(1);
-            let _ = self.sched_tag_claim(
+            // Drain is a service class (spec 2.2): claim the
+            // write-capable service port its gate peeked.
+            let cluster = pure::sched_cluster_geom(store_sched_index, NUM_CLUSTERS);
+            let _ = self.sched_svc_claim(&mut sched, cluster, true);
+            if !self.sched_tag_claim(
                 &mut sched, store_sched_index, store_sched_line, true,
-            );
+            ) && !store_aged_granted
+            {
+                sched.onerw_violations =
+                    sched.onerw_violations.wrapping_add(1);
+            }
             if let Some(wy) = store_sched_way {
-                let _ = self.sched_data_claim(
+                if !self.sched_data_claim(
                     &mut sched,
                     store_sched_index,
                     wy,
                     store_sched_sectors,
                     store_sched_line,
                     true,
-                );
+                ) && !store_aged_granted
+                {
+                    sched.onerw_violations =
+                        sched.onerw_violations.wrapping_add(1);
+                }
             }
+        }
+        if work_store.is_none() {
+            sched_store_losses = 0;
         }
 
         // 1b. Load channel (N_RD ordinary slots, then confirmed
@@ -7483,14 +8242,22 @@ impl<
                     attempted[slot] = true;
                     let la = pure::line_addr_of(addr);
                     let index = pure::extract_index(la, NUM_SETS);
-                    if self.sched_tag_claim(&mut sched, index, la, false) {
+                    // Confirmed retry (keep) is a service
+                    // class (spec 2.2): its cluster service
+                    // port gates the grant. The port is
+                    // peeked before the tag claim, so a keep
+                    // that loses the port claims no subbank
+                    // and stays held exactly once; aged keeps
+                    // arbitrate in the earlier passes.
+                    let keep_cluster =
+                        pure::sched_cluster_geom(index, NUM_CLUSTERS);
+                    let svc_ok = slot < N_RD
+                        || self.sched_svc_peek(&sched, keep_cluster, false);
+                    if svc_ok && self.sched_tag_claim(&mut sched, index, la, false) {
                         load_grant[slot] = true;
                         if slot >= N_RD {
-                            // Confirmed retry is a service
-                            // class: one port of its cluster.
-                            let cluster = pure::sched_cluster(index);
-                            sched.svc_ports[cluster] =
-                                sched.svc_ports[cluster].wrapping_add(1);
+                            let _ = self
+                                .sched_svc_claim(&mut sched, keep_cluster, false);
                         }
                         if slot < N_RD {
                             sched_rr_lane = (slot + 1) % N_RD;
@@ -7498,6 +8265,9 @@ impl<
                     } else if slot < N_RD && sched_load_losses[slot] < 255 {
                         sched_load_losses[slot] =
                             sched_load_losses[slot].wrapping_add(1);
+                    } else if slot >= N_RD && !svc_ok {
+                        sched.svc_deferrals =
+                            sched.svc_deferrals.wrapping_add(1);
                     }
                 }
                 pass += 1;
@@ -7897,13 +8667,10 @@ impl<
                             // subbank, with no functional effect
                             // (spec 2.2/3.2).
                             if pred_train_count < 4
-                                && !sched.pred_claimed
-                                    [pure::sched_tag_ram(index, NUM_SETS)]
+                                && self.sched_pred_try_claim(&mut sched, index)
                             {
-                                sched.pred_claimed
-                                    [pure::sched_tag_ram(index, NUM_SETS)] = true;
                                 pred_trains[pred_train_count] = SetWay {
-                                    index: pure::pred_row(la, NUM_SETS),
+                                    index: pure::pred_index(la, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS, TAG_ROWS),
                                     way: hw,
                                 };
                                 pred_train_count = pred_train_count.wrapping_add(1);
@@ -8200,19 +8967,38 @@ impl<
             let tg0 = pure::extract_tag(ctrl_sched_line, idx_bits);
             ctrl_sched_way = self.sched_resident_way(ctrl_sched_index, tg0);
             if !ctrl_sched_granted {
-                let tag_ok = self.sched_tag_peek(
-                    &sched, ctrl_sched_index, ctrl_sched_line, true,
-                );
-                let data_ok = match ctrl_sched_way {
-                    Some(wy) => self.sched_data_peek(
-                        &sched, ctrl_sched_index, wy, 0xF, ctrl_sched_line, true,
-                    ),
-                    None => true,
-                };
-                ctrl_sched_hold = !(tag_ok && data_ok);
+                let tag_ok = ctrl_aged_tag_claimed
+                    || self.sched_tag_peek(
+                        &sched, ctrl_sched_index, ctrl_sched_line, true,
+                    );
+                let data_ok = ctrl_aged_data_claimed
+                    || match ctrl_sched_way {
+                        Some(wy) => self.sched_data_peek(
+                            &sched, ctrl_sched_index, wy, 0xF, ctrl_sched_line, true,
+                        ),
+                        None => true,
+                    };
+                // Maintenance is a service class (spec
+                // 2.2): the write-capable service port of
+                // its cluster gates it. Drain/keep occupancy
+                // and aged reservations are already in the
+                // ledger; a loss holds the command exactly
+                // once and ages it toward the rank-2
+                // reservation above.
+                let svc_ok = ctrl_svc_claimed
+                    || self.sched_svc_peek(
+                        &sched,
+                        pure::sched_cluster_geom(ctrl_sched_index, NUM_CLUSTERS),
+                        true,
+                    );
+                ctrl_sched_hold = !(tag_ok && data_ok && svc_ok);
                 if ctrl_sched_hold && sched_ctrl_losses < 255 {
                     sched_ctrl_losses = sched_ctrl_losses.wrapping_add(1);
                     sched.tag_conflicts = sched.tag_conflicts.wrapping_add(1);
+                    if tag_ok && data_ok && !svc_ok {
+                        sched.svc_deferrals =
+                            sched.svc_deferrals.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -8507,20 +9293,31 @@ impl<
         }
 
         if work_ctrl.is_none() && ctrl_sched_present {
-            // Maintenance is a service class (spec 2.2): one
-            // write-capable port of its own cluster.
-            let cluster = pure::sched_cluster(ctrl_sched_index);
-            sched.svc_ports[cluster] = sched.svc_ports[cluster].wrapping_add(1);
-            sched.svc_write_ports[cluster] =
-                sched.svc_write_ports[cluster].wrapping_add(1);
+            // Maintenance is a service class (spec 2.2):
+            // claim the write-capable port its gate peeked
+            // (an aged reservation already claimed it).
+            let cluster = pure::sched_cluster_geom(ctrl_sched_index, NUM_CLUSTERS);
+            if !ctrl_svc_claimed {
+                let _ = self.sched_svc_claim(&mut sched, cluster, true);
+            }
             if !ctrl_sched_granted {
-                let _ = self.sched_tag_claim(
-                    &mut sched, ctrl_sched_index, ctrl_sched_line, true,
-                );
+                if !ctrl_aged_tag_claimed
+                    && !self.sched_tag_claim(
+                        &mut sched, ctrl_sched_index, ctrl_sched_line, true,
+                    )
+                {
+                    sched.onerw_violations =
+                        sched.onerw_violations.wrapping_add(1);
+                }
                 if let Some(wy) = ctrl_sched_way {
-                    let _ = self.sched_data_claim(
-                        &mut sched, ctrl_sched_index, wy, 0xF, ctrl_sched_line, true,
-                    );
+                    if !ctrl_aged_data_claimed
+                        && !self.sched_data_claim(
+                            &mut sched, ctrl_sched_index, wy, 0xF, ctrl_sched_line, true,
+                        )
+                    {
+                        sched.onerw_violations =
+                            sched.onerw_violations.wrapping_add(1);
+                    }
                 }
             }
             sched_ctrl_losses = 0;
@@ -8553,6 +9350,7 @@ impl<
                             data: CACHE_LINE_ZERO,
                             accept_cycle: cyc,
                             merged_waiting: false,
+                            fill_waiting: false,
                         };
                         break;
                     }
@@ -8581,6 +9379,7 @@ impl<
                         data: CACHE_LINE_ZERO,
                         accept_cycle: cyc,
                         merged_waiting: false,
+                        fill_waiting: false,
                     };
                     break;
                 }
@@ -8635,6 +9434,7 @@ impl<
                                     data: CACHE_LINE_ZERO,
                                     accept_cycle: cyc,
                                     merged_waiting: false,
+                                    fill_waiting: false,
                                 };
                                 break;
                             }
@@ -9088,13 +9888,33 @@ impl<
             }
         }
 
-        // If no arrival triggered install, pick first ST_FILL_DONE MSHR to install.
+        // Fill deferral bound (spec 2.2 rank 2): an aged fill
+        // that claimed its subbank installs this cycle, ahead
+        // of an arrival-triggered younger fill. Without this
+        // the arrival pick took the one install slot every
+        // cycle and the aged claim only blocked demands on
+        // its subbank while the fill itself never installed.
+        // The displaced arrival stays ST_FILL_DONE and
+        // installs on a later cycle, exactly once.
+        if let Some(aged_mk) = aged_install_granted {
+            install_mshr_idx = Some(aged_mk);
+        }
+        // If no arrival triggered install, pick the oldest
+        // ST_FILL_DONE MSHR (age within the class, spec 2.2),
+        // not the lowest slot.
         if install_mshr_idx.is_none() {
             let mut k = 0;
             while k < NUM_MSHRS {
                 if mshrs[k].valid && mshrs[k].state == ST_FILL_DONE {
-                    install_mshr_idx = Some(k);
-                    break;
+                    let better = match install_mshr_idx {
+                        None => true,
+                        Some(b) => {
+                            mshrs[k].fill_done_cycle < mshrs[b].fill_done_cycle
+                        }
+                    };
+                    if better {
+                        install_mshr_idx = Some(k);
+                    }
                 }
                 k += 1;
             }
@@ -9378,9 +10198,11 @@ impl<
             // from the fill buffer is unaffected.
             if (aged_install_granted != Some(mk)
                 && !self.sched_tag_peek(&sched, index, m.line_addr, true))
-                || !self.sched_data_peek(
-                    &sched, index, victim, 0xF, m.line_addr, true,
-                )
+                || !(aged_install_granted == Some(mk)
+                    && aged_install_data_granted)
+                    && !self.sched_data_peek(
+                        &sched, index, victim, 0xF, m.line_addr, true,
+                    )
             {
                 conflict = true;
                 sched.tag_conflicts = sched.tag_conflicts.wrapping_add(1);
@@ -9451,10 +10273,21 @@ impl<
                 }
             }
             if !conflict && (!victim_dirty || wb_slot.is_some()) {
-                let _ = self.sched_tag_claim(&mut sched, index, m.line_addr, true);
-                let _ = self.sched_data_claim(
-                    &mut sched, index, victim, 0xF, m.line_addr, true,
-                );
+                if aged_install_granted != Some(mk)
+                    && !self.sched_tag_claim(&mut sched, index, m.line_addr, true)
+                {
+                    sched.onerw_violations =
+                        sched.onerw_violations.wrapping_add(1);
+                }
+                if !(aged_install_granted == Some(mk)
+                    && aged_install_data_granted)
+                    && !self.sched_data_claim(
+                        &mut sched, index, victim, 0xF, m.line_addr, true,
+                    )
+                {
+                    sched.onerw_violations =
+                        sched.onerw_violations.wrapping_add(1);
+                }
                 if let Some(ws) = wb_slot {
                     // The victim copyback owns the coherent
                     // snapshot and its dirty generation
@@ -9830,23 +10663,26 @@ impl<
                         } else {
                             let sv = svcs[cand - 1];
                             // A service record merged into a
-                            // live acquisition is a waiter, not
-                            // a new array operation: it holds
-                            // no service port while the fill is
-                            // outstanding, so lower-rank service
-                            // in its cluster is not starved by
+                            // live acquisition -- or a hint
+                            // waiting on its own acquisition --
+                            // is a waiter, not a new array
+                            // operation: it holds no service
+                            // port while the fill is
+                            // outstanding, so same-cluster
+                            // service is not starved by
                             // re-arbitration. It arbitrates
                             // again for its capture grant once
                             // the fill lands (or the entry
                             // retires without installing).
                             let mut merged_wait = false;
-                            if sv.valid && sv.merged_waiting {
+                            if sv.valid && (sv.merged_waiting || sv.fill_waiting) {
                                 let mut mk = 0;
                                 while mk < NUM_MSHRS {
                                     if mshrs[mk].valid
                                         && mshrs[mk].line_addr
                                             == pure::line_addr_of(sv.paddr)
-                                        && mshrs[mk].state < ST_FILL_DONE
+                                        && pure::txn_phase(true, mshrs[mk].state)
+                                            < TXN_PHASE_SETTLE
                                     {
                                         merged_wait = true;
                                         break;
@@ -9921,7 +10757,7 @@ impl<
                 };
                 let la = pure::line_addr_of(addr);
                 let index = pure::extract_index(la, NUM_SETS);
-                let cluster = pure::sched_cluster(index);
+                let cluster = pure::sched_cluster_geom(index, NUM_CLUSTERS);
                 let tg = pure::extract_tag(la, idx_bits);
                 let res_way = self.sched_resident_way(index, tg);
                 // Data sectors the operation reads/writes when
@@ -9940,39 +10776,55 @@ impl<
                 } else {
                     0xF
                 };
-                let port_ok = sched.svc_ports[cluster]
-                    < PL2_SERVICE_PORTS_PER_CLUSTER
-                    && (!write
-                        || sched.svc_write_ports[cluster]
-                            < PL2_WRITE_PORTS_PER_CLUSTER);
-                // An aged A-D request already holds its
-                // rank-2 tag grant; its own write claim is
-                // not a conflict with itself.
+                // An aged candidate already reserved its
+                // service port, tag and data grants before
+                // intake; spend the reservation instead of
+                // re-arbitrating against drain/keep/
+                // maintenance occupancy.
+                let aged_port = if cand == 0 {
+                    match ad_head {
+                        Some(ah) => aged_ad_port[ah],
+                        None => false,
+                    }
+                } else {
+                    aged_svc_port[cand - 1]
+                };
+                let port_ok = aged_port
+                    || self.sched_svc_peek(&sched, cluster, write);
                 let aged_ad = cand == 0
                     && match ad_head {
                         Some(ah) => aged_ad_granted[ah],
                         None => false,
                     };
-                let tag_ok = aged_ad
+                let tag_ok = aged_port
+                    || aged_ad
                     || self.sched_tag_peek(&sched, index, la, write);
-                let data_ok = match res_way {
-                    Some(wy) => self.sched_data_peek(
-                        &sched, index, wy, sectors, la, write,
-                    ),
-                    None => true,
-                };
+                let data_ok = aged_port
+                    || match res_way {
+                        Some(wy) => self.sched_data_peek(
+                            &sched, index, wy, sectors, la, write,
+                        ),
+                        None => true,
+                    };
                 if port_ok && tag_ok && data_ok {
-                    sched.svc_ports[cluster] += 1;
-                    if write {
-                        sched.svc_write_ports[cluster] += 1;
+                    if !aged_port {
+                        let _ = self.sched_svc_claim(&mut sched, cluster, write);
                     }
-                    if !aged_ad {
-                        let _ = self.sched_tag_claim(&mut sched, index, la, write);
+                    if !aged_port
+                        && !self.sched_tag_claim(&mut sched, index, la, write)
+                    {
+                        sched.onerw_violations =
+                            sched.onerw_violations.wrapping_add(1);
                     }
                     if let Some(wy) = res_way {
-                        let _ = self.sched_data_claim(
-                            &mut sched, index, wy, sectors, la, write,
-                        );
+                        if !aged_port
+                            && !self.sched_data_claim(
+                                &mut sched, index, wy, sectors, la, write,
+                            )
+                        {
+                            sched.onerw_violations =
+                                sched.onerw_violations.wrapping_add(1);
+                        }
                     }
                     if cand == 0 {
                         ad_allowed = true;
@@ -10659,6 +11511,34 @@ impl<
                                     // store acquisition: merged,
                                     // late sample (3.7).
                                     svcs[si].merged_waiting = true;
+                                } else if is_pf {
+                                    // Hint behind a hint
+                                    // acquisition (spec 2.2/3.7):
+                                    // its own acquisition makes
+                                    // the retained record a
+                                    // waiter on that fill, so it
+                                    // holds no service port and
+                                    // does not re-arbitrate (and
+                                    // starve same-cluster hints)
+                                    // every cycle while the fill
+                                    // is outstanding; it
+                                    // arbitrates once for the
+                                    // capture grant when the
+                                    // fill lands, and capture
+                                    // delivers normally. A
+                                    // different hint's acquisition
+                                    // is a redundant duplicate:
+                                    // merged, late sample.
+                                    let own = mshrs[mk].pf_src == sv.source_id
+                                        && ((sv.kind == SVC_IPF
+                                            && mshrs[mk].pf_kind == 1)
+                                            || (sv.kind == SVC_DPF
+                                                && mshrs[mk].pf_kind == 2));
+                                    if own {
+                                        svcs[si].fill_waiting = true;
+                                    } else {
+                                        svcs[si].merged_waiting = true;
+                                    }
                                 } else if !is_pf {
                                     // ICache/MMU merged into the
                                     // live acquisition (promoting
@@ -10774,7 +11654,8 @@ impl<
             let mut fi = 0;
             while fi < NUM_MSHRS {
                 if mshrs[fi].valid
-                    && mshrs[fi].state == ST_ALLOCATED
+                    && pure::txn_phase(true, mshrs[fi].state)
+                        == TXN_PHASE_SELECT
                     && fill_first.is_none()
                     && ((fill_pass == 0
                         && (mshrs[fi].pf_kind == 0 || mshrs[fi].pf_promoted))
@@ -11437,7 +12318,14 @@ impl<
             pk += 1;
         }
         if let Some(bp) = best_push {
-            if self.pl2_refill_push.rdy() {
+            // Fresh-at-send reads the tag row and every
+            // sector of the resident way (spec 2.2): claim
+            // those RAMs through the ledger. A loss retains
+            // the push entry exactly once and retries next
+            // cycle; an aged push already holds the grant.
+            if self.pl2_refill_push.rdy()
+                && self.sched_fresh_claim(&mut sched, push_q[bp].line_addr, 0xF)
+            {
                 let pe = push_q[bp];
                 // A5/H22 fresh-at-send: content is recomputed from
                 // the freshest PL2-local version, never the version
@@ -11518,14 +12406,24 @@ impl<
             true,
             &mut sector_rd_en,
         );
-        let mut cluster_budget = [N_RD; PL2_CLUSTERS];
+        let mut cluster_budget = [N_RD; NUM_CLUSTERS];
         while load_budget > 0 && self.l1d_pl2_load_resp.rdy() {
-            // Candidate per source: (ready_cycle, kind, a, b)
-            // source 0/1 = cluster, 2 = NC; kind 0 = token
-            // (a = slot, b = queue position), 1 = NC slot,
-            // 2 = MSHR waiter (a = MSHR, b = waiter).
-            let mut cand: [(u64, usize, usize, usize); 3] =
-                [(u64::MAX, 0, 0, 0), (u64::MAX, 0, 0, 0), (u64::MAX, 1, 0, 0)];
+            // Winner over sources 0..NUM_CLUSTERS (cluster)
+            // and NUM_CLUSTERS (NC); kind 0 = token (a =
+            // slot, b = queue position), 1 = NC slot, 2 =
+            // MSHR waiter (a = MSHR, b = waiter). The
+            // global comparison (`pure::ret_better`) is the
+            // per-cluster candidate selection without an
+            // array sized from the cluster count, so larger
+            // geometries return from every cluster, not
+            // only the spec two.
+            let mut win_source = usize::MAX;
+            let mut win_ready = u64::MAX;
+            let mut win_rot = usize::MAX;
+            let mut win_kind = usize::MAX;
+            let mut win_scan = usize::MAX;
+            let mut win_a = 0usize;
+            let mut win_b = 0usize;
             {
                 let mut pos = 0usize;
                 while pos < RESP_SLOTS {
@@ -11538,13 +12436,28 @@ impl<
                                 && cyc >= t.ready_cycle
                                 && (t.gate_wb.is_none() || t.gate_ok)
                             {
-                                let cluster = pure::sched_cluster(
+                                let cluster = pure::sched_cluster_geom(
                                     pure::extract_index(t.phys_addr, NUM_SETS),
+                                    NUM_CLUSTERS,
                                 );
-                                if cluster_budget[cluster] > 0
-                                    && t.ready_cycle < cand[cluster].0
-                                {
-                                    cand[cluster] = (t.ready_cycle, 0, tk, pos);
+                                if cluster_budget[cluster] > 0 {
+                                    let rot = pure::ret_rotation(
+                                        cluster,
+                                        NUM_CLUSTERS + 1,
+                                        ret_rr_load,
+                                    );
+                                    if pure::ret_better(
+                                        t.ready_cycle, rot, 0, pos,
+                                        win_ready, win_rot, win_kind, win_scan,
+                                    ) {
+                                        win_source = cluster;
+                                        win_ready = t.ready_cycle;
+                                        win_rot = rot;
+                                        win_kind = 0;
+                                        win_scan = pos;
+                                        win_a = tk;
+                                        win_b = pos;
+                                    }
                                 }
                             }
                         }
@@ -11556,8 +12469,24 @@ impl<
                 let mut nk = 0;
                 while nk < NUM_NC {
                     let nc = ncs[nk];
-                    if nc.valid && nc.done && nc.is_load && nc.ready_cycle < cand[2].0 {
-                        cand[2] = (nc.ready_cycle, 1, nk, 0);
+                    if nc.valid && nc.done && nc.is_load {
+                        let rot = pure::ret_rotation(
+                            NUM_CLUSTERS,
+                            NUM_CLUSTERS + 1,
+                            ret_rr_load,
+                        );
+                        if pure::ret_better(
+                            nc.ready_cycle, rot, 1, nk,
+                            win_ready, win_rot, win_kind, win_scan,
+                        ) {
+                            win_source = NUM_CLUSTERS;
+                            win_ready = nc.ready_cycle;
+                            win_rot = rot;
+                            win_kind = 1;
+                            win_scan = nk;
+                            win_a = nk;
+                            win_b = 0;
+                        }
                     }
                     nk += 1;
                 }
@@ -11577,7 +12506,7 @@ impl<
                         && mshrs[mk].crit_mask != 0
                         && mshrs[mk].fault == 0;
                     if mshrs[mk].valid && (mshrs[mk].state >= ST_FILL_DONE || crit_live) {
-                        let cluster = pure::sched_cluster(mshrs[mk].index);
+                        let cluster = pure::sched_cluster_geom(mshrs[mk].index, NUM_CLUSTERS);
                         if cluster_budget[cluster] > 0 {
                             // Byte cover of the received beats.
                             let mut crit_cover = 0u64;
@@ -11636,8 +12565,28 @@ impl<
                                         } else {
                                             floor2
                                         };
-                                        if cyc >= ready && ready < cand[cluster].0 {
-                                            cand[cluster] = (ready, 2, mk, wi);
+                                        if cyc >= ready {
+                                            let rot = pure::ret_rotation(
+                                                cluster,
+                                                NUM_CLUSTERS + 1,
+                                                ret_rr_load,
+                                            );
+                                            let scan = mk
+                                                .wrapping_mul(MAX_W)
+                                                .wrapping_add(wi);
+                                            if pure::ret_better(
+                                                ready, rot, 2, scan,
+                                                win_ready, win_rot,
+                                                win_kind, win_scan,
+                                            ) {
+                                                win_source = cluster;
+                                                win_ready = ready;
+                                                win_rot = rot;
+                                                win_kind = 2;
+                                                win_scan = scan;
+                                                win_a = mk;
+                                                win_b = wi;
+                                            }
                                         }
                                     }
                                 }
@@ -11648,34 +12597,13 @@ impl<
                     mk += 1;
                 }
             }
-            let mut winner: Option<usize> = None;
-            {
-                let mut ci = 0;
-                while ci < 3 {
-                    if cand[ci].0 != u64::MAX {
-                        let better = match winner {
-                            None => true,
-                            Some(w) => {
-                                cand[ci].0 < cand[w].0
-                                    || (cand[ci].0 == cand[w].0
-                                        && (ci + 3 - ret_rr_load) % 3
-                                            < (w + 3 - ret_rr_load) % 3)
-                            }
-                        };
-                        if better {
-                            winner = Some(ci);
-                        }
-                    }
-                    ci += 1;
-                }
+            if win_source == usize::MAX {
+                break;
             }
-            let win = match winner {
-                Some(w) => w,
-                None => break,
-            };
-            let win_kind = cand[win].1;
+            let win = win_source;
+            let cand_win = (win_ready, win_kind, win_a, win_b);
             if win_kind == 0 {
-                let tk = cand[win].2;
+                let tk = cand_win.2;
                 let t = toks[tk];
                 let mut resp_data = t.data;
                 let mut resp_beat = t.beat_data;
@@ -11738,9 +12666,9 @@ impl<
                     exok: t.exok,
                 });
                 toks[tk] = RESP_TOKEN_EMPTY;
-                self.ret_remove(&mut ret_load, cand[win].3);
+                self.ret_remove(&mut ret_load, cand_win.3);
             } else if win_kind == 1 {
-                let nk = cand[win].2;
+                let nk = cand_win.2;
                 let nc = ncs[nk];
                 let fault = if nc.resp_error { 1u16 } else { 0u16 };
                 self.l1d_pl2_load_resp.call(L1DPL2LoadResp { space: pure::key_space(nc.phys_addr), tid: nc.tid,
@@ -11758,9 +12686,34 @@ impl<
                 });
                 ncs[nk] = NC_SLOT_EMPTY;
             } else {
-                let mk = cand[win].2;
-                let wi = cand[win].3;
+                let mk = cand_win.2;
+                let wi = cand_win.3;
                 let wt = mshrs[mk].waiters[wi];
+                // Fresh-at-response reads the tag row and
+                // the waiter's consumed sectors of the
+                // resident way (spec 2.2): claim them
+                // through the ledger. A loss retains the
+                // waiter exactly once and retries next
+                // cycle (return arbitration retains the
+                // losing result, spec 4.2); a faulted
+                // waiter consumes no array data.
+                if mshrs[mk].fault == 0 {
+                    let sectors = if wt.use_bank_map {
+                        pure::sched_beat_sectors(&wt.bank_map)
+                    } else {
+                        pure::sched_span_sectors(
+                            pure::byte_offset(wt.phys_addr),
+                            wt.size as usize,
+                        )
+                    };
+                    if !self.sched_fresh_claim(
+                        &mut sched,
+                        mshrs[mk].line_addr,
+                        sectors,
+                    ) {
+                        break;
+                    }
+                }
                 if mshrs[mk].state < ST_FILL_DONE {
                     crit_early_count = crit_early_count.wrapping_add(1);
                 }
@@ -11822,19 +12775,22 @@ impl<
                 });
                 mshrs[mk].waiters[wi].resp_issued = true;
             }
-            if win < PL2_CLUSTERS {
+            if win < NUM_CLUSTERS {
                 cluster_budget[win] = cluster_budget[win].wrapping_sub(1);
+                // Probe counters name the first two clusters
+                // (the spec geometry); returns from further
+                // clusters spend their budget uncounted.
                 if win == 0 {
                     sched_ret_cluster0_count =
                         sched_ret_cluster0_count.wrapping_add(1);
-                } else {
+                } else if win == 1 {
                     sched_ret_cluster1_count =
                         sched_ret_cluster1_count.wrapping_add(1);
                 }
             } else {
                 sched_ret_nc_count = sched_ret_nc_count.wrapping_add(1);
             }
-            ret_rr_load = (win + 1) % 3;
+            ret_rr_load = (win + 1) % (NUM_CLUSTERS + 1);
             load_budget = load_budget.wrapping_sub(1);
         }
         while store_budget > 0 && self.l1d_pl2_store_resp.rdy() {
@@ -12027,7 +12983,16 @@ impl<
         while si < 32 {
             let sv = svcs[si];
             if sv.valid && sv.done && !self.snoop_blocked(&snoops, pure::line_addr_of(sv.paddr)) {
-                if sv.kind == SVC_IC && !ic_sent && self.ic_mem_resp.rdy() {
+                if sv.kind == SVC_IC
+                    && !ic_sent
+                    && self.ic_mem_resp.rdy()
+                    && (sv.fault != 0
+                        || self.sched_fresh_claim(
+                            &mut sched,
+                            pure::line_addr_of(sv.paddr),
+                            0xF,
+                        ))
+                {
                     // Fresh-at-response for instruction fills too.
                     let (fresh, cover) = self.fresh_line(
                         pure::line_addr_of(sv.paddr),
@@ -12092,7 +13057,19 @@ impl<
                     });
                     ic_sent = true;
                     svcs[si] = SVC_ENTRY_EMPTY;
-                } else if sv.kind == SVC_MMU_RD && !mmu_sent && self.mmu_pl2_resp.rdy() {
+                } else if sv.kind == SVC_MMU_RD
+                    && !mmu_sent
+                    && self.mmu_pl2_resp.rdy()
+                    && (sv.fault != 0
+                        || self.sched_fresh_claim(
+                            &mut sched,
+                            pure::line_addr_of(sv.paddr),
+                            pure::sched_span_sectors(
+                                pure::byte_offset(sv.paddr),
+                                8,
+                            ),
+                        ))
+                {
                     let (fresh, _cover) = self.fresh_line(
                         pure::line_addr_of(sv.paddr),
                         sv.data,
@@ -12137,6 +13114,12 @@ impl<
                     && sv.dest == PF_DEST_ICACHE
                     && !icpf_sent
                     && self.ic_prefetch_push.rdy()
+                    && (sv.fault != 0
+                        || self.sched_fresh_claim(
+                            &mut sched,
+                            pure::line_addr_of(sv.paddr),
+                            0xF,
+                        ))
                 {
                     let (fresh, _cover) = self.fresh_line(
                         pure::line_addr_of(sv.paddr),
@@ -12736,13 +13719,34 @@ impl<
                     // data grant (spec 2.2/5.3); a loss retries
                     // next cycle with acknowledgments latched.
                     let snoop_data_ok = if snoops[sidx].ack_i && snoops[sidx].ack_d {
+                        // Capture reads the tag row as well
+                        // as every data sector: peek both
+                        // grants before claiming either, so a
+                        // loss retries next cycle with
+                        // acknowledgments latched.
                         let index_d = pure::extract_index(la, NUM_SETS);
                         let tg_d = pure::extract_tag(la, idx_bits);
-                        match self.sched_resident_way(index_d, tg_d) {
-                            Some(wy) => self.sched_data_claim(
-                                &mut sched, index_d, wy, 0xF, la, false,
-                            ),
+                        let way_d = self.sched_resident_way(index_d, tg_d);
+                        let tag_ok =
+                            self.sched_tag_peek(&sched, index_d, la, false);
+                        let data_ok = match way_d {
+                            Some(wy) => self
+                                .sched_data_peek(&sched, index_d, wy, 0xF, la, false),
                             None => true,
+                        };
+                        if tag_ok && data_ok {
+                            let _ =
+                                self.sched_tag_claim(&mut sched, index_d, la, false);
+                            if let Some(wy) = way_d {
+                                let _ = self.sched_data_claim(
+                                    &mut sched, index_d, wy, 0xF, la, false,
+                                );
+                            }
+                            true
+                        } else {
+                            sched.tag_conflicts =
+                                sched.tag_conflicts.wrapping_add(1);
+                            false
                         }
                     } else {
                         false
@@ -13184,7 +14188,15 @@ impl<
                 }
                 match ws_way {
                     None => {
-                        ws_set = ws_set.wrapping_add(1);
+                        // Scanning the tag row is a tag-RAM
+                        // operation (spec 2.2): claim the
+                        // subbank exclusively (the step names
+                        // no line). A loss defers the scan
+                        // step; the same set retries next
+                        // cycle, so no set is skipped.
+                        if self.sched_tag_claim_exclusive(&mut sched, ws_set) {
+                            ws_set = ws_set.wrapping_add(1);
+                        }
                     }
                     Some(wy) => {
                         ws_pass_found = true;
@@ -13272,7 +14284,71 @@ impl<
                             }
                             mi += 1;
                         }
+                        // Array grant for the scan action
+                        // (spec 2.2): the tag row (metadata
+                        // mutation / presence read) and, for
+                        // a dirty capture, every data sector
+                        // claim through the ledger like
+                        // demand/maintenance. Peek both
+                        // before claiming either; a loss
+                        // defers this scan step exactly once
+                        // (same set/way next cycle, nothing
+                        // staged, no count taken). A step
+                        // that cannot stage (no copyback
+                        // slot / delta capacity) claims
+                        // nothing, so the work that would
+                        // free capacity is not blocked.
+                        let mut ws_granted = true;
                         if !ws_wait {
+                            let ws_dirty = self.state_dirty[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy];
+                            let ws_pres = self.state_pres_i[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
+                                || self.state_pres_d[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy];
+                            let ws_can_stage = if ws_dirty {
+                                dirty_clear_count < 4
+                                    && {
+                                        let mut free_wb = false;
+                                        let mut wi = 0;
+                                        while wi < NUM_WB {
+                                            if !wbs[wi].valid {
+                                                free_wb = true;
+                                            }
+                                            wi += 1;
+                                        }
+                                        free_wb
+                                    }
+                            } else if ws_pres {
+                                true
+                            } else {
+                                valid_clear_count < 4 && dirty_clear_count < 4
+                            };
+                            if ws_can_stage {
+                                let tag_ok = self
+                                    .sched_tag_peek(&sched, ws_set, la, true);
+                                let data_ok = if ws_dirty {
+                                    self.sched_data_peek(
+                                        &sched, ws_set, wy, 0xF, la, false,
+                                    )
+                                } else {
+                                    true
+                                };
+                                if tag_ok && data_ok {
+                                    let _ = self.sched_tag_claim(
+                                        &mut sched, ws_set, la, true,
+                                    );
+                                    if ws_dirty {
+                                        let _ = self.sched_data_claim(
+                                            &mut sched, ws_set, wy, 0xF, la,
+                                            false,
+                                        );
+                                    }
+                                } else {
+                                    ws_granted = false;
+                                    sched.tag_conflicts =
+                                        sched.tag_conflicts.wrapping_add(1);
+                                }
+                            }
+                        }
+                        if !ws_wait && ws_granted {
                             if self.state_dirty[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] {
                                 // Clean dirty retained first
                                 // (WriteCleanFull): the copy and
@@ -13486,6 +14562,8 @@ impl<
             next_sched_rr_svc: sched_rr_svc,
             next_sched_load_losses: sched_load_losses,
             next_sched_ctrl_losses: sched_ctrl_losses,
+            next_sched_store_losses: sched_store_losses,
+            sched_onerw_violation_count: sched.onerw_violations,
             sched_tag_conflict_count: sched.tag_conflicts,
             sched_data_conflict_count: sched.data_conflicts,
             sched_svc_deferral_count: sched.svc_deferrals,
@@ -13773,6 +14851,13 @@ impl<
             self.state_sched_rr_svc = d.next_sched_rr_svc;
             self.state_sched_load_losses = d.next_sched_load_losses;
             self.state_sched_ctrl_losses = d.next_sched_ctrl_losses;
+            self.state_sched_store_losses = d.next_sched_store_losses;
+            if d.sched_onerw_violation_count > 0 {
+                probe!(
+                    self.state_sched_1rw_violations
+                        += d.sched_onerw_violation_count as u64
+                );
+            }
             if d.sched_tag_conflict_count > 0 {
                 probe!(
                     self.state_sched_tag_conflicts += d.sched_tag_conflict_count as u64

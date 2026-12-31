@@ -15,7 +15,7 @@ use nova::cl::types::{
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
 
 // Small 4-set x 2-way L1D with 2 read ports, 4-deep resp FIFO, 4-entry Sbuffer for fast exhaustive tests.
-type DUT = L1DCacheCL<4, 2, 2, 8, 4>;
+type DUT = L1DCacheCL<4, 2, 2, 8, 4, 2>;
 
 #[cl_component]
 struct LoadRespSink {

@@ -176,7 +176,7 @@ sink!(
 );
 
 // 16 sets x 2 ways, R = 3 read lanes, 12-deep response pool.
-type Dut = L1DCacheCL<16, 2, 3, 12, 4>;
+type Dut = L1DCacheCL<16, 2, 3, 12, 4, 8>;
 
 struct Rig {
     sim: Sim,
