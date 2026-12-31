@@ -123,7 +123,6 @@ struct Harness<const SZ: usize = 8, const BASE: usize = 24, const W: usize = 1> 
     wb_nack: Caller<IQWakeupMsg, ()>,
     set_sre: Caller<(usize, SreThreadShadow), ()>,
     lane_ready: Caller<[bool; MEM_LANES], ()>,
-    non_spec: Caller<usize, ()>,
 }
 
 impl<const SZ: usize, const BASE: usize, const W: usize> Harness<SZ, BASE, W> {
@@ -158,7 +157,6 @@ impl<const SZ: usize, const BASE: usize, const W: usize> Harness<SZ, BASE, W> {
         let mut wb_nack = Caller::unbound();
         let mut set_sre = Caller::unbound();
         let mut lane_ready = Caller::unbound();
-        let mut non_spec = Caller::unbound();
 
         bind(&mut dispatch, &dut, MQ::<SZ, BASE, W>::iq_dispatch_ref());
         bind(&mut free_count, &dut, MQ::<SZ, BASE, W>::free_count_ref());
@@ -179,7 +177,6 @@ impl<const SZ: usize, const BASE: usize, const W: usize> Harness<SZ, BASE, W> {
         bind(&mut wb_nack, &dut, MQ::<SZ, BASE, W>::wb_nack_ref());
         bind(&mut set_sre, &dut, MQ::<SZ, BASE, W>::set_sre_shadow_ref());
         bind(&mut lane_ready, &dut, MQ::<SZ, BASE, W>::set_lane_ready_ref());
-        bind(&mut non_spec, &dut, MQ::<SZ, BASE, W>::schedule_non_spec_ref());
 
         sim.declare_external(&dispatch);
         sim.declare_external(&free_count);
@@ -192,7 +189,6 @@ impl<const SZ: usize, const BASE: usize, const W: usize> Harness<SZ, BASE, W> {
         sim.declare_external(&wb_nack);
         sim.declare_external(&set_sre);
         sim.declare_external(&lane_ready);
-        sim.declare_external(&non_spec);
         sim.elaborate().expect("elaborate MemIQCL");
 
         Harness {
@@ -212,7 +208,6 @@ impl<const SZ: usize, const BASE: usize, const W: usize> Harness<SZ, BASE, W> {
             wb_nack,
             set_sre,
             lane_ready,
-            non_spec,
         }
     }
 
@@ -961,37 +956,17 @@ fn test_dev_s5b_mem_iq_coverage_closure() {
     );
 }
 
-/// DEV-S5d collision check (FENCE/barrier gate coverage,
-/// MemIQ leg): an `is_non_spec` entry is ineligible while
-/// held, a younger speculative entry still issues past it,
-/// and `schedule_non_spec(rob_idx)` releases exactly the
-/// held entry, which then issues. The release callee was a
-/// no-op stub, so a held entry could never issue.
+/// Ruling C 2026-12-30: no MemIQ non-spec gate/release.
+/// Ready loads issue in age order with no release call;
+/// LSQ nonSpecInstReady placeholder mechanism is separate
+/// (lsqv2_integration) and untouched.
 #[test]
-fn test_dev_s5d_non_spec_hold_and_release() {
+fn test_ruling_c_no_mem_iq_non_spec_gate() {
     let mut h = Harness::<8, 24>::new(None);
-    let mut held = mk_mem_req(10, true, false, false, true, true);
-    held.is_non_speculative = true;
-    held.inst.is_non_speculative = true;
+    let older = mk_mem_req(10, true, false, false, true, true);
     let younger = mk_mem_req(11, true, false, false, true, true);
-    h.dispatch_reqs(&[held, younger]);
-    h.sim.tick();
-    h.sim.tick();
+    h.dispatch_reqs(&[older, younger]);
+    h.sim.tick(); h.sim.tick(); h.sim.tick();
     let seqs: Vec<u64> = h.issued_seqs().iter().map(|&(s, _)| s).collect();
-    assert_eq!(
-        seqs,
-        vec![11],
-        "non-spec held entry must not issue; younger speculative entry proceeds"
-    );
-    // Release by rob_idx (mk_mem_req sets rob_idx = seqnum).
-    let ns = h.non_spec.clone();
-    h.sim.tick_with(|| ns.call(10));
-    h.sim.tick();
-    h.sim.tick();
-    let seqs: Vec<u64> = h.issued_seqs().iter().map(|&(s, _)| s).collect();
-    assert_eq!(
-        seqs,
-        vec![11, 10],
-        "schedule_non_spec must release the held entry to issue"
-    );
+    assert_eq!(seqs, vec![10, 11], "ready loads issue in age order, no non-spec hold");
 }

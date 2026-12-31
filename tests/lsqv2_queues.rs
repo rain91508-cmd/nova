@@ -618,7 +618,6 @@ fn lrq_partial_accept_echo_hold_wakes_diversion_and_breaker() {
         rar_full: false,
         raw_full: false,
         dcache_load_pa_rdy: [true; LOAD_PORTS],
-        gen_stalled: [false],
         stale_block_ref_mask: ENTRY_MASK_EMPTY,
     };
 

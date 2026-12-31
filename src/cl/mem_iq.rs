@@ -63,7 +63,6 @@ pub struct MemIQEntry {
     pub uop_type: MemUopType,
     pub src_ready: [bool; MAX_SRC_REGS],
     pub all_srcs_ready: bool,
-    pub is_non_spec: bool,
     pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub rob_gen: u8,
@@ -91,7 +90,6 @@ pub const MEM_IQ_ENTRY_EMPTY: MemIQEntry = MemIQEntry {
     uop_type: MemUopType::None,
     src_ready: [false; MAX_SRC_REGS],
     all_srcs_ready: false,
-    is_non_spec: false,
     seqnum: ProbeVal::new(0),
     rob_idx: 0,
     rob_gen: 0,
@@ -288,7 +286,6 @@ pub mod pure {
             uop_type,
             src_ready: src_rdy,
             all_srcs_ready: all_rdy,
-            is_non_spec: req.is_non_speculative,
             seqnum: req.inst.seqnum,
             rob_idx: req.inst.rob_idx,
             rob_gen: req.inst.rob_gen,
@@ -360,7 +357,6 @@ pub struct MemIQCL<
     #[pending]
     pending_lane_ready: Pending<[bool; MEM_LANES]>,
     #[pending]
-    pending_non_spec_release: Pending<usize>,
 
     // Layer 2-4 -> Layer 5 deferred mutations.
     #[pending]
@@ -564,16 +560,6 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
         }
     }
 
-    /// Non-speculative release (DEV-S5d): an `is_non_spec`
-    /// entry is ineligible in select until this release names
-    /// its `rob_idx`. The release clears every entry with
-    /// that `rob_idx`, so a split STA/STD pair releases
-    /// together. Same form as the integer IQ release.
-    #[callee(rdy = !self.pending_non_spec_release.valid())]
-    pub fn schedule_non_spec(&mut self, rob_idx: usize) {
-        self.pending_non_spec_release.set(rob_idx);
-    }
-
     /// Present per-lane ready levels (DEV-S5a form, DEV-S5b port
     /// lanes). Level semantics: the presented vector is
     /// registered at commit and holds until the next presentation;
@@ -712,15 +698,7 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
             let e = self.state_entries[ei];
             class_of[ei] = pure::mem_class(e.inst.category, e.uop_type);
             if e.valid && !e.issued && e.all_srcs_ready {
-                let entry_sq = pure::entry_is_wrong_path(
-                    e.was_squashed,
-                    e.tid,
-                    e.rob_idx,
-                    e.sre_id,
-                    p_sre,
-                    s_sre,
-                );
-                eligible[ei] = entry_sq || !e.is_non_spec;
+                eligible[ei] = true;
             }
             ei += 1;
         }
@@ -813,20 +791,6 @@ impl<const IQ_SIZE: usize, const CLUSTER_BASE: usize, const ISSUE_W: usize, cons
                 }
             } else {
                 self.state_entries[op.idx].issued = true;
-            }
-        }
-
-        // 1a. Apply non-speculative release (DEV-S5d).
-        if let Some(target_rob_idx) = self.pending_non_spec_release.try_consume() {
-            let mut i = 0;
-            while i < IQ_SIZE {
-                if self.state_entries[i].valid
-                    && self.state_entries[i].is_non_spec
-                    && self.state_entries[i].rob_idx == target_rob_idx
-                {
-                    self.state_entries[i].is_non_spec = false;
-                }
-                i += 1;
             }
         }
 

@@ -313,8 +313,6 @@ pub struct LrqStatusTick<const NT: usize = 1> {
     pub rar_full: bool,
     pub raw_full: bool,
     pub dcache_load_pa_rdy: [bool; LOAD_PORTS],
-    /// Stalled-thread bitmap for §3.9 breaker detection.
-    pub gen_stalled: [bool; NT],
     /// Optional mask of entries whose VSQ `block_ref` failed liveness gate (`!allocated || marked`).
     pub stale_block_ref_mask: EntryMask,
 }
@@ -474,7 +472,6 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
         rar_full: false,
         raw_full: false,
         dcache_load_pa_rdy: [true; LOAD_PORTS],
-        gen_stalled: [false; NT],
         stale_block_ref_mask: ENTRY_MASK_EMPTY,
     })]
     pub last_status: LrqStatusTick<NT>,
@@ -503,6 +500,17 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     // Layer-1 buffered inputs.
     #[pending]
     pending_gen: Pending<LrqGenAllocReq>,
+    // Stalled-thread bitmap for §3.9 breaker detection, derived
+    // in `generation_alloc` from the refused tail: a thread is
+    // stalled when its generation is held by `free_count == 0`
+    // (§3.9). Detection and selection are the LRQ's (Parent
+    // §3.5); no status-tick input carries this, because
+    // `free_count` and the refusal are both LRQ-internal
+    // (§1.2 lists no such read). Layer-1 buffer only: consumed
+    // by the same pass's detection step, never latched, so a
+    // source that stops presenting cannot fire the breaker.
+    #[pending]
+    pending_gen_stalled: Pending<[bool; NT]>,
     #[pending]
     pending_enq: Pending<LrqEnqueueReq>,
     #[pending]
@@ -648,6 +656,21 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             trimmed.len = accept;
             self.pending_gen.set(trimmed);
         }
+        // Refused tail = generation held by `free_count == 0`
+        // for those threads (§3.9 stalled-thread event). The
+        // sources hold and re-present (§3.1, §3.8), so a
+        // persistent jam re-presents the refusal every cycle
+        // until detection fires or a slot frees.
+        let mut gen_stalled = [false; NT];
+        let mut r_i = accept;
+        while r_i < req.len {
+            let it = req.items[r_i];
+            if it.valid && it.tid < NT {
+                gen_stalled[it.tid] = true;
+            }
+            r_i += 1;
+        }
+        self.pending_gen_stalled.set(gen_stalled);
         resp
     }
 
@@ -1245,6 +1268,12 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         }
 
         // ---- Step (5b): §3.9 LRQ-full squash-breaker detection ----
+        // Consumed every pass, fired or not: the bitmap names
+        // this cycle's refused generation only.
+        let gen_stalled = self
+            .pending_gen_stalled
+            .try_consume()
+            .unwrap_or([false; NT]);
         if !self.breaker_pending_valid
             && lq_support::pure::fl_free_count(&self.free_list) == 0
         {
@@ -1252,7 +1281,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             let mut step = 1;
             while step <= NT && !fired {
                 let t = (self.breaker_last_victim + step) % NT;
-                if st.gen_stalled[t] {
+                if gen_stalled[t] {
                     // Class 1: oldest uncommitted IO/device entry not at rob_head.
                     let mut c1_found = false;
                     let mut c1_idx = 0usize;

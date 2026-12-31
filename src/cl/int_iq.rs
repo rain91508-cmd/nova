@@ -36,7 +36,6 @@ pub struct IntIQEntry {
     pub tid: usize,
     pub src_ready: [bool; MAX_SRC_REGS],
     pub all_srcs_ready: bool,
-    pub is_non_spec: bool,
     pub seqnum: ProbeVal<u64>,
     pub rob_idx: usize,
     pub rob_gen: u8,
@@ -58,7 +57,6 @@ pub const INT_IQ_ENTRY_EMPTY: IntIQEntry = IntIQEntry {
     tid: 0,
     src_ready: [false; MAX_SRC_REGS],
     all_srcs_ready: false,
-    is_non_spec: false,
     seqnum: ProbeVal::new(0),
     rob_idx: 0,
     rob_gen: 0,
@@ -209,7 +207,6 @@ pub struct IntIQCL<
     #[pending]
     pending_inserts: Pending<PendingInsertBatch>,
     #[pending]
-    pending_non_spec_release: Pending<usize>,
     #[pending(vis = bypass)]
     pending_add_consumers: PendingBatch<AddConsumerOp, MAX_PENDING_ADD_CONSUMERS>,
     #[pending]
@@ -402,11 +399,6 @@ impl<
         }
     }
 
-    #[callee(rdy = !self.pending_non_spec_release.valid())]
-    pub fn schedule_non_spec(&mut self, rob_idx: usize) {
-        self.pending_non_spec_release.set(rob_idx);
-    }
-
     /// ADR 0033 §10 / §12: fire same-cycle wakeup & NACK broadcasts from
     /// `fu_real_complete`, `fu_early_complete`, and `fu_nack` (including
     /// same-cycle `add_consumer` bits).
@@ -512,8 +504,7 @@ impl<
                     let e = self.state_entries[i];
                     if e.valid && !e.issued {
                         let entry_sq = pure::entry_is_wrong_path(e.was_squashed, e.tid, e.rob_idx, e.sre_id, p_sre, s_sre);
-                        let non_spec_ok = entry_sq || !e.is_non_spec;
-                        if non_spec_ok && e.all_srcs_ready {
+                        if e.all_srcs_ready {
                             let mut is_oldest = true;
                             let mut j = 0;
                             while j < IQ_SIZE {
@@ -524,11 +515,8 @@ impl<
                                     && self.state_entries[j].all_srcs_ready
                                     && self.state_age_matrix[j][i]
                                 {
-                                    let je = self.state_entries[j];
-                                    if !je.is_non_spec || pure::entry_is_wrong_path(je.was_squashed, je.tid, je.rob_idx, je.sre_id, p_sre, s_sre) {
-                                        is_oldest = false;
-                                        break;
-                                    }
+                                    is_oldest = false;
+                                    break;
                                 }
                                 j += 1;
                             }
@@ -639,7 +627,6 @@ impl<
                     tid: req.inst.tid,
                     src_ready: src_rdy,
                     all_srcs_ready: all_rdy,
-                    is_non_spec: req.is_non_speculative,
                     seqnum: req.inst.seqnum,
                     rob_idx: req.inst.rob_idx,
                     rob_gen: req.inst.rob_gen,
@@ -773,21 +760,6 @@ impl<
                             }
                         }
                     }
-                }
-                i += 1;
-            }
-        }
-
-        // 4. Apply non-speculative release (Commit -> IQ, P2 rob_idx match).
-        if let Some(target_rob_idx) = self.pending_non_spec_release.try_consume() {
-            let mut i = 0;
-            while i < IQ_SIZE {
-                if self.state_entries[i].valid
-                    && self.state_entries[i].is_non_spec
-                    && self.state_entries[i].rob_idx == target_rob_idx
-                {
-                    self.state_entries[i].is_non_spec = false;
-                    break;
                 }
                 i += 1;
             }

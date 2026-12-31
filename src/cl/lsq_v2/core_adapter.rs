@@ -694,7 +694,7 @@ pub struct LsqV2CoreBridgeCL<
     #[pending]
     pending_v2_kill_rc: PendingBatch<(usize, usize), 16>,
     #[pending]
-    pending_v2_store_replay: PendingBatch<(usize, u64), 8>,
+    pending_v2_store_replay: PendingBatch<(usize, u64, bool), 8>,
 
     // Outbound callers to core & memory hierarchy.
     #[caller]
@@ -980,7 +980,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         self.pending_v2_kill_rc.push(r);
     }
     #[callee]
-    pub fn v2_recv_store_replay(&mut self, r: (usize, u64)) {
+    pub fn v2_recv_store_replay(&mut self, r: (usize, u64, bool)) {
         self.pending_v2_store_replay.push(r);
     }
 
@@ -2633,15 +2633,23 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 self.state_kill_rc_len = self.state_kill_rc_len.wrapping_add(1);
             }
         }
-        for (rtid, rpos) in self.pending_v2_store_replay.drain() {
+        for (rtid, rpos, re_present_sta) in self.pending_v2_store_replay.drain() {
+            // Kind-split (StoreUnit 3.5 #4 / 3.7 / 3.9): a
+            // park-victim hit re-presents STD only; the waiting
+            // uop stays live, no replay_freed mark, its STA pass
+            // (done or in flight) must not re-present. NSQ
+            // promotion after self-replay re-presents STA+STD
+            // fresh. Payload bit carries the kind.
             let mut si = 0usize;
             while si < SQ_SZ {
                 let s = self.sq[si];
                 if s.valid && s.tid == rtid && s.v2_vsq_pos == rpos && !s.can_wb {
-                    self.sq[si].v2_sta_sent = false;
+                    if re_present_sta {
+                        self.sq[si].v2_sta_sent = false;
+                        self.sq[si].v2_exec_sent = false;
+                        self.sq[si].sta_resp_rcvd = false;
+                    }
                     self.sq[si].v2_std_sent = false;
-                    self.sq[si].v2_exec_sent = false;
-                    self.sq[si].sta_resp_rcvd = false;
                     break;
                 }
                 si = si.wrapping_add(1);

@@ -297,7 +297,7 @@ pub mod pure {
         r.is_sc = dr.is_sc;
         r.is_lr = is_lr;
         r.inst_word = dr.static_opcode;
-        r.strictly_ordered = dr.is_non_speculative || dr.is_sc;
+        r.strictly_ordered = dr.is_sc;
         r.serialize_after = dr.serialize_after;
         r.fault = dr.fault;
         r.fault_addr = dr.fault_addr;
@@ -346,7 +346,6 @@ pub mod pure {
         rec.is_acquire = is_acq;
         rec.is_release = is_rel;
         rec.force_virt = dr.force_virt;
-        rec.is_non_speculative = dr.is_non_speculative;
         rec.is_floating = is_floating_op(dr.op_class);
         rec.is_control = dr.is_branch || dr.is_uncond || dr.is_return;
         rec.pred_pc = dr.pred_pc;
@@ -1183,7 +1182,7 @@ impl<
                 rob_req.valid[ri] = true;
                 rob_req.inst[ri] = pure::build_rob_insert_inst(&dr, pd);
                 rob_req.set_can_commit[ri] =
-                    dr.is_nop || dr.is_barrier || dr.is_non_speculative;
+                    dr.is_nop || dr.is_barrier;
                 rob_req.set_executed[ri] = dr.is_nop;
                 ri += 1;
             }

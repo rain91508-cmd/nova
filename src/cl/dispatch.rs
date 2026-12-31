@@ -160,7 +160,6 @@ pub mod pure {
         inst.vec_uop = rec.vec_uop;
         inst.vec_uop_count = rec.vec_uop_count;
         inst.is_lr = rec.is_lr;
-        inst.is_non_speculative = rec.is_non_speculative;
         inst.is_release = rec.is_release;
         inst.is_sc = rec.is_sc;
         inst.seqnum = rec.seqnum;
@@ -217,7 +216,6 @@ pub mod pure {
         req.is_store = rec.is_store;
         req.is_atomic = rec.is_atomic;
         req.is_sc = rec.is_sc;
-        req.is_non_speculative = rec.is_non_speculative;
         req.sre_id = rec.sre_id;
         (req, malformed)
     }

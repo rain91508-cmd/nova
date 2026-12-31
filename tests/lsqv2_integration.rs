@@ -76,8 +76,8 @@ pub struct LsqV2ExtSinkCL {
     pub kill_rcs: [(usize, usize); 16],
     #[state(default = 0)]
     pub kill_rc_cnt: usize,
-    #[state(default = [(0, 0); 16])]
-    pub store_replays: [(usize, u64); 16],
+    #[state(default = [(0, 0, false); 16])]
+    pub store_replays: [(usize, u64, bool); 16],
     #[state(default = 0)]
     pub store_replay_cnt: usize,
 
@@ -104,7 +104,7 @@ pub struct LsqV2ExtSinkCL {
     #[pending]
     p_kill_rc: PendingBatch<(usize, usize), 8>,
     #[pending]
-    p_store_replay: PendingBatch<(usize, u64), 8>,
+    p_store_replay: PendingBatch<(usize, u64, bool), 8>,
     #[pending]
     p_mmu: PendingBatch<DtlbTranslateReq, 8>,
 }
@@ -150,7 +150,7 @@ impl LsqV2ExtSinkCL {
         self.p_kill_rc.push(r);
     }
     #[callee]
-    pub fn recv_store_replay(&mut self, r: (usize, u64)) {
+    pub fn recv_store_replay(&mut self, r: (usize, u64, bool)) {
         self.p_store_replay.push(r);
     }
     #[callee]
@@ -2508,7 +2508,7 @@ fn lsqv2_gap1_nsq_credit_parking_and_repromotion() {
     }
     assert!(!sub.parent.borrow().state_nsq[12].parked, "Store 12 must be promoted out of NSQ once 2 credits free");
     assert!(sink.borrow().store_replay_cnt >= 1, "NSQ promotion must emit ext_store_replay");
-    assert_eq!(sink.borrow().store_replays[0], (0, 12), "ext_store_replay must name promoted store (tid=0, vsq_pos=12)");
+    assert_eq!(sink.borrow().store_replays[0], (0, 12, true), "ext_store_replay must name promoted store (tid=0, vsq_pos=12)");
 }
 
 

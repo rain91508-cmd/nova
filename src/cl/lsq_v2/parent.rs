@@ -774,7 +774,7 @@ impl PairedNeighbourSinkCL {
     #[callee]
     pub fn recv_kill_rc(&mut self, _msg: (usize, usize)) {}
     #[callee]
-    pub fn recv_store_replay(&mut self, _msg: (usize, u64)) {}
+    pub fn recv_store_replay(&mut self, _msg: (usize, u64, bool)) {}
 }
 
 /// `LSQv2ParentCL`: owns all external Block §3 ports, NSQ, pending table,
@@ -1363,7 +1363,7 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub ext_kill_rc: Caller<(usize, usize), ()>,
     #[caller]
-    pub ext_store_replay: Caller<(usize, u64), ()>,
+    pub ext_store_replay: Caller<(usize, u64, bool), ()>,
 
     pub lq_id_w: u32,
     pub vsq_id_w: u32,
@@ -2789,7 +2789,6 @@ impl<
             rar_full: false,
             raw_full: false,
             dcache_load_pa_rdy: [true; LOAD_PORTS],
-            gen_stalled: [false; NT],
             stale_block_ref_mask: crate::cl::lsq_v2::lq_support::ENTRY_MASK_EMPTY,
         });
         if rar_viol_out.valid {
@@ -3530,7 +3529,7 @@ impl<
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { std.vsq_pos };
                     self.next_nsq_park.push((std.tid, target_pos));
                     if rsr.found {
-                        let _ = self.ext_store_replay.try_call((std.tid, std.vsq_pos));
+                        let _ = self.ext_store_replay.try_call((std.tid, std.vsq_pos, false));
                     }
                 }
                 // Delivery-done needs sta_acked (VectorLSQ §3.3
@@ -3580,7 +3579,7 @@ impl<
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { std.vsq_pos };
                     self.next_nsq_park.push((std.tid, target_pos));
                     if rsr.found {
-                        let _ = self.ext_store_replay.try_call((std.tid, std.vsq_pos));
+                        let _ = self.ext_store_replay.try_call((std.tid, std.vsq_pos, false));
                     }
                 }
             }
@@ -3807,7 +3806,7 @@ impl<
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { st.vsq_pos };
                     self.next_nsq_park.push((st.tid, target_pos));
                     if rsr.found {
-                        let _ = self.ext_store_replay.try_call((st.tid, st.vsq_pos));
+                        let _ = self.ext_store_replay.try_call((st.tid, st.vsq_pos, false));
                     }
                 }
                 if wr.ok && !st.fault.fault_valid && !st.nack {
@@ -4267,7 +4266,7 @@ impl<
                                 items: p_items,
                             });
                             self.next_nsq_promote.push((best_slot, t_cand));
-                            let _ = self.ext_store_replay.try_call((t_cand, n.vsq_pos));
+                            let _ = self.ext_store_replay.try_call((t_cand, n.vsq_pos, true));
                             break;
                         }
                     }

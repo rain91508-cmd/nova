@@ -5,7 +5,7 @@ use nova::cl::int_iq::{BranchIQCL, IntIQCL};
 use nova::cl::types::{
     IQDispatchBatchReq, IQDispatchBatchResp, IQDispatchReq, IQIssueReq, IQWakeupMsg, InstCategory,
     SreShadowEntry, SreThreadShadow, INST_SNAPSHOT_EMPTY, IQ_DISPATCH_BATCH_REQ_EMPTY,
-    IQ_DISPATCH_REQ_EMPTY, IQ_ISSUE_REQ_EMPTY, SRE_IDLE, SRE_SQUASHING, SRE_THREAD_SHADOW_EMPTY,
+    IQ_DISPATCH_REQ_EMPTY, IQ_ISSUE_REQ_EMPTY, SRE_SQUASHING, SRE_THREAD_SHADOW_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, ProbeVal};
 
@@ -75,7 +75,7 @@ impl WakeupSink {
     }
 }
 
-fn mk_req(seqnum: u64, ready: bool, non_spec: bool, cat: InstCategory) -> IQDispatchReq {
+fn mk_req(seqnum: u64, ready: bool, cat: InstCategory) -> IQDispatchReq {
     let mut inst = INST_SNAPSHOT_EMPTY;
     inst.category = cat;
     inst.seqnum = ProbeVal::new(seqnum);
@@ -86,7 +86,6 @@ fn mk_req(seqnum: u64, ready: bool, non_spec: bool, cat: InstCategory) -> IQDisp
     r.inst = inst;
     r.num_src_regs = 1;
     r.ready_src_idx[0] = ready;
-    r.is_non_speculative = non_spec;
     r.sre_id = Some(0);
     r
 }
@@ -107,7 +106,6 @@ struct Harness<const SZ: usize, const BASE: usize, const SER_BR: bool> {
     wb_wake: Caller<IQWakeupMsg, ()>,
     wb_nack: Caller<IQWakeupMsg, ()>,
     set_sre: Caller<(usize, SreThreadShadow), ()>,
-    sched_ns: Caller<usize, ()>,
 }
 
 impl<const SZ: usize, const BASE: usize, const SER_BR: bool> Harness<SZ, BASE, SER_BR> {
@@ -139,7 +137,6 @@ impl<const SZ: usize, const BASE: usize, const SER_BR: bool> Harness<SZ, BASE, S
         let mut wb_wake = Caller::unbound();
         let mut wb_nack = Caller::unbound();
         let mut set_sre = Caller::unbound();
-        let mut sched_ns = Caller::unbound();
 
         bind(&mut dispatch, &dut, IQ::<SZ, BASE, SER_BR>::iq_dispatch_ref());
         bind(&mut free_count, &dut, IQ::<SZ, BASE, SER_BR>::free_count_ref());
@@ -171,11 +168,6 @@ impl<const SZ: usize, const BASE: usize, const SER_BR: bool> Harness<SZ, BASE, S
             &dut,
             IQ::<SZ, BASE, SER_BR>::set_sre_shadow_ref(),
         );
-        bind(
-            &mut sched_ns,
-            &dut,
-            IQ::<SZ, BASE, SER_BR>::schedule_non_spec_ref(),
-        );
 
         sim.declare_external(&dispatch);
         sim.declare_external(&free_count);
@@ -187,7 +179,6 @@ impl<const SZ: usize, const BASE: usize, const SER_BR: bool> Harness<SZ, BASE, S
         sim.declare_external(&wb_wake);
         sim.declare_external(&wb_nack);
         sim.declare_external(&set_sre);
-        sim.declare_external(&sched_ns);
         sim.elaborate().expect("elaborate IntIQCL");
 
         Harness {
@@ -206,7 +197,6 @@ impl<const SZ: usize, const BASE: usize, const SER_BR: bool> Harness<SZ, BASE, S
             wb_wake,
             wb_nack,
             set_sre,
-            sched_ns,
         }
     }
 
@@ -237,8 +227,8 @@ fn test_batched_dispatch_age_order_issue_and_capacity() {
     let mut h = Harness::<4, 0, false>::new(None);
     let mut b = IQ_DISPATCH_BATCH_REQ_EMPTY;
     b.count = 2;
-    b.reqs[0] = mk_req(10, true, false, InstCategory::IntAluRr);
-    b.reqs[1] = mk_req(11, true, false, InstCategory::IntAluRr);
+    b.reqs[0] = mk_req(10, true, InstCategory::IntAluRr);
+    b.reqs[1] = mk_req(11, true, InstCategory::IntAluRr);
 
     let d = h.dispatch.clone();
     let mut resp = IQDispatchBatchResp::default();
@@ -269,8 +259,8 @@ fn test_adr0033_wakeup_early_complete_nack_and_same_cycle_add_consumer() {
     // Dispatch producer (seq 1, unready so pinned) and consumer (seq 2, unready).
     let mut b = IQ_DISPATCH_BATCH_REQ_EMPTY;
     b.count = 2;
-    b.reqs[0] = mk_req(1, false, false, InstCategory::IntAluRr);
-    b.reqs[1] = mk_req(2, false, false, InstCategory::IntAluRr);
+    b.reqs[0] = mk_req(1, false, InstCategory::IntAluRr);
+    b.reqs[1] = mk_req(2, false, InstCategory::IntAluRr);
     let d = h.dispatch.clone();
     let mut resp = IQDispatchBatchResp::default();
     h.sim.tick_with(|| resp = d.call(b));
@@ -327,50 +317,30 @@ fn test_adr0033_wakeup_early_complete_nack_and_same_cycle_add_consumer() {
 }
 
 #[test]
-fn test_adr0034_sre_lazy_squash_sticky_and_non_spec_release() {
+fn test_adr0034_sre_lazy_squash_sticky_csr_issues_without_non_spec_gate() {
+    // Ruling C 2026-12-30: no IQ non-spec gate. CSR entries issue
+    // on readiness/age like any entry; SRE squash still marks
+    // wrong-path entries squashed.
     let mut h = Harness::<8, 0, false>::new(None);
-    // Dispatch two non-speculative entries: seq 5 (survives) and seq 12 (wrong-path).
     let mut b = IQ_DISPATCH_BATCH_REQ_EMPTY;
     b.count = 2;
-    b.reqs[0] = mk_req(5, true, true, InstCategory::Csr);
-    b.reqs[1] = mk_req(12, true, true, InstCategory::Csr);
+    b.reqs[0] = mk_req(5, true, InstCategory::Csr);
+    b.reqs[1] = mk_req(12, true, InstCategory::Csr);
     let d = h.dispatch.clone();
-    h.sim.tick_with(|| {
-        let _ = d.call(b);
-    });
+    h.sim.tick_with(|| { let _ = d.call(b); });
     h.sim.tick();
-    assert!(h.issued().is_empty()); // both blocked by is_non_spec
-
-    // Broadcast SRE shadow SQUASHING with boundary_pos=8 (alloc_count=15, tail_ptr=15, M=32):
-    // seq 5 -> alloc_no=5 <= 8 (NOT squashed); seq 12 -> alloc_no=12 > 8 (SQUASHED!).
+    assert_eq!(h.issued().len(), 1);
+    assert_eq!(h.issued()[0].inst.seqnum.probe_value(), 5);
+    assert!(!h.issued()[0].squashed);
     let mut sh = SRE_THREAD_SHADOW_EMPTY;
     sh.valid = true;
-    sh.entries[0] = SreShadowEntry {
-        state: SRE_SQUASHING,
-        boundary: 8,
-        boundary_pos: 8,
-        alloc_count: 15,
-        tail_ptr: 15,
-        max_entries: 32,
-    };
+    sh.entries[0] = SreShadowEntry { state: SRE_SQUASHING, boundary: 8, boundary_pos: 8, alloc_count: 15, tail_ptr: 15, max_entries: 32 };
     let ss = h.set_sre.clone();
     h.sim.tick_with(|| ss.call((0, sh)));
-    // Seq 12 issues immediately as squashed NOP even though is_non_spec=true!
-    assert_eq!(h.issued().len(), 1);
-    assert_eq!(h.issued()[0].inst.seqnum.probe_value(), 12);
-    assert!(h.issued()[0].squashed);
-
-    // Recycle SRE to IDLE and release non-spec seq 5 by rob_idx=5 -> seq 5 issues non-squashed!
-    sh.entries[0].state = SRE_IDLE;
-    let ns = h.sched_ns.clone();
-    h.sim.tick_with(|| {
-        ss.call((0, sh));
-        ns.call(5);
-    });
     h.sim.tick();
     assert_eq!(h.issued().len(), 2);
-    assert_eq!(h.issued()[1].inst.seqnum.probe_value(), 5);
-    assert!(!h.issued()[1].squashed);
+    assert_eq!(h.issued()[1].inst.seqnum.probe_value(), 12);
+    assert!(h.issued()[1].squashed);
 }
 
 #[test]
@@ -378,8 +348,8 @@ fn test_branch_iq_serialization_and_seed_invariance_and_trace() {
     let mut h = Harness::<8, 36, true>::new(None);
     let mut b = IQ_DISPATCH_BATCH_REQ_EMPTY;
     b.count = 2;
-    b.reqs[0] = mk_req(1, true, false, InstCategory::Branch);
-    b.reqs[1] = mk_req(2, true, false, InstCategory::Branch);
+    b.reqs[0] = mk_req(1, true, InstCategory::Branch);
+    b.reqs[1] = mk_req(2, true, InstCategory::Branch);
     let d = h.dispatch.clone();
     let mut resp = IQDispatchBatchResp::default();
     h.sim.tick_with(|| resp = d.call(b));

@@ -64,17 +64,13 @@
 //!   (exclusive), true for `raw_nuke` and `breaker` (inclusive,
 //!   anchor squashed; breaker `include_inst` is True).
 //! The breaker scenario runs at the LRQ seam (LRQ §3.9 victim
-//! selection under LRQ-full + `gen_stalled`), because the
-//! composed Parent presentation cannot be driven today: the
-//! Parent status tick hard-sets `gen_stalled` false, so
-//! detection never fires composed, and the Parent feedback
-//! port has exactly one calling action (the LRQ), so testbench
-//! injection there violates unique-call-site. That is a
-//! pre-existing gap outside DEV-S3, flagged in the landing
-//! record. The Parent hard-set `boundary_prev = true` for
-//! `breaker` is the same form as the `raw_nuke` arm verified
-//! end-to-end here, and the inclusive squash range is checked
-//! paired in `tests/commit.rs`. The squash range itself
+//! selection under LRQ-full with a held generation). The
+//! composed Parent presentation was not driven in DEV-S3
+//! (the Parent status tick then hard-set the stalled bitmap
+//! false, so detection never fired composed); the residual
+//! breaker scope below drives it through Parent ports. The
+//! inclusive squash range is checked paired in
+//! `tests/commit.rs`. The squash range itself
 //! and the redirect `next_pc` are Commit's (Commit §3.7); they
 //! are checked paired in `tests/commit.rs`, and the adapter's
 //! `next_pc` selection (anchor pc inclusive, successor pc
@@ -154,6 +150,22 @@
 //! take exhausts credits, and the dispatch leaf reads equal
 //! the live counts every cycle across a free/release.
 //!
+//! Residual breaker scope (LRQ §3.9 + Parent §3.5): a thread
+//! is stalled when its generation is held by `free_count == 0`;
+//! detection and selection are the LRQ's, and the Parent
+//! presents kind `breaker` inclusive (`boundary_prev = true`),
+//! exempt from violation class-pending and non-training. The
+//! LRQ-seam scenario fills the LRQ, checks no firing while no
+//! generation is held, then presents a generation the full
+//! LRQ refuses and expects the class-1 IO/device victim. The
+//! composed scenario (small-LRQ subsystem, Parent ports only)
+//! fills the LRQ with class-2 blocking waiters, holds a fifth
+//! load's generation in the Parent replay-generation queue
+//! against the full LRQ, and expects the Parent breaker
+//! presentation anchored at the oldest blocking waiter. No
+//! testbench injection into the LRQ status tick or the Parent
+//! breaker feedback port exists in either scenario.
+//!
 //! Scope honesty: this environment covers only the DEV-S1 clauses
 //! above plus the DEV-S2 dispatch-identity clauses, the
 //! DEV-S3 violation-boundary clauses, and the DEV-S4
@@ -194,7 +206,7 @@ use nova::cl::lsq_v2::merge_buffer::{
     MB_CREATE_VEC_LOAD_EMPTY, MB_IDX_NONE, MB_VRF_WRITE_BATCH_EMPTY,
 };
 use nova::cl::lsq_v2::parent::{
-    LsqV2Minimal, LsqV2ParentCL, ParentCommitLoadsReq, ParentCommitStoresReq,
+    LsqV2Minimal, LsqV2ParentCL, LsqV2Subsystem, ParentCommitLoadsReq, ParentCommitStoresReq,
     ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq, ParentInsertStoreResp,
     ParentScalarRespOut, ParentSquashReq, ParentViolationSignal, PARENT_SCALAR_RESP_EMPTY,
     PARENT_VIOLATION_EMPTY,
@@ -210,7 +222,7 @@ use nova::cl::lsq_v2::store_unit::{
 use nova::cl::lsq_v2::lq_support::ENTRY_MASK_EMPTY;
 use nova::cl::lsq_v2::types::{
     DtlbTranslateReq, DtlbTranslateResult, CFLOW_BEAT_EMPTY, VEC_LSQ_UOP_EMPTY,
-    MEM_TYPE_DEVICE_IO, VEC_MODE_UNIT_STRIDE, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
+    MEM_TYPE_DEVICE_IO, VEC_MODE_UNIT_STRIDE, VIOL_BREAKER, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
     DTLB_TRANSLATE_REQ_EMPTY,
 };
 use nova::cl::lsq_v2::vector_lsq::VectorLsqCL;
@@ -312,6 +324,8 @@ struct Coverage {
     lane_clause: Coverpoint<String>,
     s5d_clause: Coverpoint<String>,
     s6_clause: Coverpoint<String>,
+    breaker_clause: Coverpoint<String>,
+    replay_clause: Coverpoint<String>,
     arm_shape: NCross,
     kind: Coverpoint<String>,
     timing: Coverpoint<String>,
@@ -492,6 +506,32 @@ impl Coverage {
         .illegal("dispatch_free_count_stale", |v: &String| {
             v == "dispatch_free_count_stale"
         });
+        // Residual breaker clause bins (LRQ §3.9 detection on
+        // held generation, Parent §3.5 composed presentation);
+        // illegal bin names firing without a held generation.
+        let breaker_clause = cov(
+            "lsqv2_residual_breaker_clause",
+            &[
+                "lrq_3_9_no_fire_full_without_held_generation",
+                "lrq_3_9_breaker_class1_on_generation_refusal",
+                "lrq_3_9_class2_parent_3_5_breaker_composed_inclusive",
+            ],
+        )
+        .illegal("breaker_fire_without_held_generation", |v: &String| {
+            v == "breaker_fire_without_held_generation"
+        });
+        // Residual replay-in-flight clause bins (StoreUnit
+        // 3.7 double-STA hard error; 3.5 #4 / 3.7 STD
+        // re-presents on a park-victim hit); illegal bin
+        // names a duplicate STA while the first STA pass is
+        // still in flight (sta_done not yet set).
+        let replay_clause = cov(
+            "lsqv2_residual_replay_sta_clause",
+            &["storeunit_3_7_replay_inflight_std_represent_no_duplicate_sta","storeunit_3_7_promotion_represent_sta_std_fresh"],
+        )
+        .illegal("replay_inflight_duplicate_sta", |v: &String| {
+            v == "replay_inflight_duplicate_sta"
+        });
         // Arm x shape cross. Waived (ignore) cells: a partial
         // squash is the promotion arm's shape, bulk/burst/table
         // shapes belong to their named arms, and the alloc NACK
@@ -542,6 +582,8 @@ impl Coverage {
             lane_clause,
             s5d_clause,
             s6_clause,
+            breaker_clause,
+            replay_clause,
             arm_shape,
             kind: cov("lsqv2_dev_s1_kind", &["scalar", "vector"]),
             timing: cov("lsqv2_dev_s1_std_timing", &["before", "partial", "after"]),
@@ -570,6 +612,12 @@ impl Coverage {
     }
     fn sample_s6_clause(&mut self, label: &str) -> Result<(), String> {
         self.s6_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_breaker_clause(&mut self, label: &str) -> Result<(), String> {
+        self.breaker_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_replay_clause(&mut self, label: &str) -> Result<(), String> {
+        self.replay_clause.sample(&label.to_string()).map(|_| ())
     }
     fn sample_arm_shape(&mut self, arm: &str, shape: &str) {
         let _ = self.arm_shape.sample_labels(&[arm, shape]);
@@ -602,6 +650,20 @@ impl Coverage {
             .unhit_labels()
             .into_iter()
             .map(|l| format!("s6_clause:{l}"))
+            .collect()
+    }
+    fn unhit_replay(&self) -> Vec<String> {
+        self.replay_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("replay_clause:{l}"))
+            .collect()
+    }
+    fn unhit_breaker(&self) -> Vec<String> {
+        self.breaker_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("breaker_clause:{l}"))
             .collect()
     }
     fn unhit_lane(&self) -> Vec<String> {
@@ -661,6 +723,8 @@ impl Coverage {
             self.lane_clause.report_line(),
             self.s5d_clause.report_line(),
             self.s6_clause.report_line(),
+            self.breaker_clause.report_line(),
+            self.replay_clause.report_line(),
             self.arm_shape.report_line(),
             self.kind.report_line(),
             self.timing.report_line(),
@@ -685,6 +749,12 @@ impl Coverage {
         self.s6_clause
             .merge(&other.s6_clause)
             .expect("s6 clause merge");
+        self.breaker_clause
+            .merge(&other.breaker_clause)
+            .expect("breaker clause merge");
+        self.replay_clause
+            .merge(&other.replay_clause)
+            .expect("replay clause merge");
         self.arm_shape.merge(&other.arm_shape).expect("arm shape merge");
         self.kind.merge(&other.kind).expect("kind merge");
         self.timing.merge(&other.timing).expect("timing merge");
@@ -836,8 +906,8 @@ pub struct LsqV2UvmSinkCL {
     pub kill_rcs: [(usize, usize); 4],
     #[state(default = 0)]
     pub kill_rc_cnt: usize,
-    #[state(default = [(0, 0); 4])]
-    pub store_replays: [(usize, u64); 4],
+    #[state(default = [(0, 0, false); 4])]
+    pub store_replays: [(usize, u64, bool); 4],
     #[state(default = 0)]
     pub store_replay_cnt: usize,
     #[state(default = [DTLB_TRANSLATE_REQ_EMPTY; 16])]
@@ -861,7 +931,7 @@ pub struct LsqV2UvmSinkCL {
     #[pending]
     p_kill_rc: PendingBatch<(usize, usize), 8>,
     #[pending]
-    p_store_replay: PendingBatch<(usize, u64), 8>,
+    p_store_replay: PendingBatch<(usize, u64, bool), 8>,
     #[pending]
     p_mmu: PendingBatch<DtlbTranslateReq, 8>,
 }
@@ -905,7 +975,7 @@ impl LsqV2UvmSinkCL {
         self.p_kill_rc.push(r);
     }
     #[callee]
-    pub fn recv_store_replay(&mut self, r: (usize, u64)) {
+    pub fn recv_store_replay(&mut self, r: (usize, u64, bool)) {
         self.p_store_replay.push(r);
     }
     #[callee]
@@ -2244,11 +2314,14 @@ async fn viol_raw_scenario(ctx: Ctx, h: Handles) {
 
 /// Breaker victim selection at the LRQ seam (LRQ §3.9): fill
 /// the LRQ (24 entries), one uncommitted IO/device entry at
-/// rob 5 not at rob_head, `gen_stalled` asserted. Expect one
-/// breaker presentation anchored at the victim (rob 5, its
-/// sre_id/lq_idx). The Parent then presents kind `breaker`
-/// with `boundary_prev = true` (inclusive; see the DEV-S3
-/// scope note for why that presentation is not driven here).
+/// rob 5 not at rob_head. While no generation is held, no
+/// firing (full alone is not the trigger). A generation
+/// presentation the full LRQ refuses is the stalled-thread
+/// event (§3.9: generation held by `free_count == 0`); expect
+/// exactly one breaker presentation anchored at the class-1
+/// victim (rob 5, its sre_id/lq_idx). The composed Parent
+/// presentation is driven by the residual breaker scenario
+/// at the end of this file.
 #[cl_component]
 pub struct BreakerSinkCL {
     #[state(default = [LRQ_BREAKER_OUT_EMPTY; 4])]
@@ -2320,7 +2393,7 @@ fn run_breaker_scenario() -> Coverage {
     let id_st = sim.declare_external(&status);
     sim.elaborate().expect("elaborate LRQ breaker env");
 
-    let stalled = LrqStatusTick {
+    let status_tick = LrqStatusTick {
         st_addr_ready: [0],
         drain: [0],
         visibility: [0],
@@ -2331,7 +2404,6 @@ fn run_breaker_scenario() -> Coverage {
         rar_full: false,
         raw_full: false,
         dcache_load_pa_rdy: [true; LOAD_PORTS],
-        gen_stalled: [true],
         stale_block_ref_mask: ENTRY_MASK_EMPTY,
     };
     // Fill all 24 LRQ entries in two generation batches; entry
@@ -2368,18 +2440,53 @@ fn run_breaker_scenario() -> Coverage {
             items[i] = item;
         }
         sim.tick_parts(&mut [
-            (id_st, &mut || status.call(stalled)),
+            (id_st, &mut || status.call(status_tick)),
             (id_gen, &mut || {
                 let r = gen.call(LrqGenAllocReq { len, items });
                 assert_eq!(r.accepted_len, len, "LRQ fill batch {batch} refused");
             }),
         ]);
     }
-    // Breaker detection runs in the tick once the free list is
-    // empty and the stalled status is consumed; the staged
-    // presentation emits on a following tick.
-    for _ in 0..6 {
-        sim.tick_parts(&mut [(id_st, &mut || status.call(stalled))]);
+    // Full alone does not fire: no generation is held yet.
+    for _ in 0..4 {
+        sim.tick_parts(&mut [(id_st, &mut || status.call(status_tick))]);
+    }
+    assert_eq!(
+        sink.borrow().breaker_cnt,
+        0,
+        "breaker fired on LRQ-full without a held generation (LRQ 3.9)"
+    );
+    // Held generation: present one more cflow; the full LRQ
+    // refuses it (accepted_len 0), which is the stalled-thread
+    // event. Re-present each tick, as a held source does
+    // (LRQ §3.1/§3.8), until the breaker presents.
+    let mut held = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
+    held[0] = LrqGenItem {
+        valid: true,
+        tid: 0,
+        uop: LrqUopInfo {
+            tid: 0,
+            rob_idx: 99,
+            lq_idx: 99,
+            lq_pos: 99,
+            sq_snap: 1,
+            sre_id: 99,
+            ..LRQ_UOP_INFO_EMPTY
+        },
+        cause: C_FF,
+        ..LRQ_GEN_ITEM_EMPTY
+    };
+    for _ in 0..8 {
+        sim.tick_parts(&mut [
+            (id_st, &mut || status.call(status_tick)),
+            (id_gen, &mut || {
+                let r = gen.call(LrqGenAllocReq {
+                    len: 1,
+                    items: held,
+                });
+                assert_eq!(r.accepted_len, 0, "held generation must be refused");
+            }),
+        ]);
         if sink.borrow().breaker_cnt >= 1 {
             break;
         }
@@ -2395,6 +2502,10 @@ fn run_breaker_scenario() -> Coverage {
     let mut cov = Coverage::new();
     cov.sample_viol_clause("lrq_3_9_breaker_victim_under_full_stalled")
         .expect("breaker bin");
+    cov.sample_breaker_clause("lrq_3_9_no_fire_full_without_held_generation")
+        .expect("breaker no-fire bin");
+    cov.sample_breaker_clause("lrq_3_9_breaker_class1_on_generation_refusal")
+        .expect("breaker class1 bin");
     cov
 }
 
@@ -4516,6 +4627,28 @@ fn s5d_scenario_fence_vec_store_drain() -> Coverage {
 /// injection there violates unique-call-site; a stub Parent
 /// records launches and answers the `sta_done` query.
 fn s5d_scenario_store_replay_no_duplicate_sta() -> Coverage {
+    replay_scenario_store_replay_no_duplicate_sta(true, false)
+}
+
+/// Residual replay-in-flight leg of the same scenario: the
+/// replay arrives while the first STA pass is still in
+/// flight, so PSQ `sta_done` is still clear (StoreUnit
+/// 3.7: double-STA on one live allocation is a hard
+/// error; 3.5 #4 / 3.7: on a park-victim hit STD
+/// re-presents, STA does not). STD must re-present and
+/// STA must not, exactly as in the STA-done leg.
+fn residual_scenario_replay_inflight_no_duplicate_sta() -> Coverage {
+    replay_scenario_store_replay_no_duplicate_sta(false, false)
+}
+
+/// Promotion leg: self-replay freed the allocation
+/// (replay_freed mark killed the first pass, 3.9), NSQ
+/// promotion re-presents STA+STD fresh (3.7).
+fn residual_scenario_promotion_represent_sta() -> Coverage {
+    replay_scenario_store_replay_no_duplicate_sta(false, true)
+}
+
+fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_present_sta: bool) -> Coverage {
     use nova::cl::lsq_v2::psq::{PsqDcacheRespIn, PsqUopKey};
     use nova::cl::lsq_v2::vsq::{VsqEntry, VsqEntryRef, VSQ_ENTRY_EMPTY};
 
@@ -4700,7 +4833,7 @@ fn s5d_scenario_store_replay_no_duplicate_sta() -> Coverage {
     let ins_st = ext!(LSQInsertStoreReq, usize, insert_store_ref);
     let ex_sta = ext!(LSQExecStoreReq, (), execute_store_ref);
     let ex_std = ext!(SQSetStoreDataReq, (), execute_store_data_ref);
-    let replay = ext!((usize, u64), (), v2_recv_store_replay_ref);
+    let replay = ext!((usize, u64, bool), (), v2_recv_store_replay_ref);
     sim.elaborate().expect("elaborate bridge-only s5d replay");
 
     let slot = Rc::new(Cell::new(usize::MAX));
@@ -4758,17 +4891,24 @@ fn s5d_scenario_store_replay_no_duplicate_sta() -> Coverage {
     }
     assert_eq!(stub.borrow().sta_cnt, 1, "one STA launch before replay");
     assert_eq!(stub.borrow().std_cnt, 1, "one STD launch before replay");
-    // PSQ now reports STA done; replay re-presents from latch.
-    stub.borrow_mut().sta_done = true;
+    // Replay re-presents from the latch. STA-done leg: PSQ
+    // reports STA done. In-flight leg: sta_done stays
+    // clear, the first STA pass has not landed.
+    stub.borrow_mut().sta_done = sta_done_at_replay;
     let c = replay.clone();
-    sim.tick_with(|| c.call((0, 0)));
+    sim.tick_with(|| c.call((0, 0, re_present_sta)));
     for _ in 0..8 {
         sim.tick();
     }
-    if stub.borrow().sta_cnt != 1 {
-        let _ = cov.sample_s5d_clause("replay_duplicate_sta");
+    let want_sta = if re_present_sta { 2 } else { 1 };
+    if stub.borrow().sta_cnt != want_sta {
+        if sta_done_at_replay {
+            let _ = cov.sample_s5d_clause("replay_duplicate_sta");
+        } else {
+            let _ = cov.sample_replay_clause("replay_inflight_duplicate_sta");
+        }
         panic!(
-            "replay after STA done must not re-present STA, sta_cnt {}",
+            "replay (sta_done_at_replay={sta_done_at_replay}) must not re-present STA, sta_cnt {}",
             stub.borrow().sta_cnt
         );
     }
@@ -4777,7 +4917,17 @@ fn s5d_scenario_store_replay_no_duplicate_sta() -> Coverage {
         2,
         "replay must re-present STD from the adapter latch"
     );
-    s5d_sample(&mut cov, "store_replay_represent_std_no_duplicate_sta");
+    if sta_done_at_replay {
+        s5d_sample(&mut cov, "store_replay_represent_std_no_duplicate_sta");
+    } else if re_present_sta {
+        cov.sample_replay_clause("storeunit_3_7_promotion_represent_sta_std_fresh")
+            .unwrap_or_else(|l| panic!("illegal residual replay coverage bin {l}"));
+    } else {
+        cov.sample_replay_clause(
+            "storeunit_3_7_replay_inflight_std_represent_no_duplicate_sta",
+        )
+        .unwrap_or_else(|l| panic!("illegal residual replay coverage bin {l}"));
+    }
     cov
 }
 
@@ -4876,6 +5026,25 @@ fn lsqv2_uvm_dev_s5d_fence_vec_store_drain() {
 #[test]
 fn lsqv2_uvm_dev_s5d_store_replay_no_duplicate_sta() {
     let _ = s5d_scenario_store_replay_no_duplicate_sta();
+}
+
+#[test]
+fn lsqv2_uvm_residual_replay_inflight_no_duplicate_sta() {
+    let _ = residual_scenario_replay_inflight_no_duplicate_sta();
+}
+
+#[test]
+fn lsqv2_uvm_residual_promotion_represent_sta() {
+    let _ = residual_scenario_promotion_represent_sta();
+}
+
+#[test]
+fn lsqv2_uvm_residual_replay_sta_coverage_closure() {
+    let mut cov = Coverage::new();
+    cov.merge(&residual_scenario_replay_inflight_no_duplicate_sta());
+    cov.merge(&residual_scenario_promotion_represent_sta());
+    let unhit = cov.unhit_replay();
+    assert!(unhit.is_empty(), "residual replay clause bins unhit: {unhit:?}");
 }
 
 #[test]
@@ -5326,4 +5495,274 @@ fn lsqv2_uvm_dev_s6_coverage_closure() {
     }
     let unhit = cov.unhit_s6();
     assert!(unhit.is_empty(), "DEV-S6 clause bins unhit: {unhit:?}");
+}
+
+// ---------------------------------------------------------------- residual breaker (composed)
+/// Composed breaker detection (LRQ §3.9 + Parent §3.5): a
+/// small-LRQ subsystem (LRQ 4; the minimal tier's LRQ 24 with
+/// VLQ 24 cannot present a held generation from Parent ports
+/// alone, because the 25th load cannot insert) driven only
+/// through Parent ports. An unresolved older store holds four
+/// loads in C_MA replay residence (class-2 blocking waiters,
+/// LRQ full); no breaker fires while no generation is held.
+/// A fifth load's replay generation is then held against the
+/// full LRQ (Parent replay-generation queue re-presents it),
+/// and the Parent must present kind `breaker` anchored at
+/// the oldest blocking waiter (rob 2) with
+/// `boundary_prev = true` (inclusive, Parent §3.5 rule 6).
+/// Stimulus synchronization peeks LRQ occupancy only; the
+/// check is on the sink-observed Parent presentation.
+fn run_breaker_composed_scenario() -> Coverage {
+    type Sub = LsqV2Subsystem<24, 32, 16, 8, 4, 24, 12, 8, 56, 1>;
+    let mut sim = Sim::new();
+    let sub = Sub::build(&mut sim, "residual_breaker", 16);
+    let sink = sim.add_named("breaker_ext_sink", LsqV2UvmSinkCL::construct());
+    {
+        let mut p = sub.parent.borrow_mut();
+        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+        bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+        bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+    }
+    let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
+    let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
+    let mut ex_ld: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
+    let mut dtlb_r: Caller<DtlbTranslateResult, ()> = Caller::unbound();
+    let mut viol_ack: Caller<usize, ()> = Caller::unbound();
+    bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
+    bind(&mut ins_ld, &sub.parent, Par::insert_load_ref());
+    bind(&mut ex_ld, &sub.parent, Par::execute_load_ref());
+    bind(&mut dtlb_r, &sub.parent, Par::dtlb_result_ref());
+    bind(&mut viol_ack, &sub.parent, Par::violation_ack_ref());
+    let id_is = sim.declare_external(&ins_st);
+    let id_il = sim.declare_external(&ins_ld);
+    let id_el = sim.declare_external(&ex_ld);
+    let id_mr = sim.declare_external(&dtlb_r);
+    let id_va = sim.declare_external(&viol_ack);
+    sim.elaborate().expect("elaborate residual breaker env");
+
+    let lrq_allocated = |sub: &Sub| {
+        sub.lrq
+            .borrow()
+            .entries
+            .iter()
+            .filter(|e| e.allocated)
+            .count()
+    };
+    let mut mmu_answered = 0usize;
+    // One DTLB answer (cacheable, identity offset) or one idle
+    // tick; returns after exactly one tick.
+    macro_rules! service_tick {
+        () => {{
+            if mmu_answered < sink.borrow().mmu_cnt {
+                let req = sink.borrow().mmu_reqs[mmu_answered];
+                mmu_answered += 1;
+                sim.tick_parts(&mut [(id_mr, &mut || {
+                    dtlb_r.call(DtlbTranslateResult {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        paddr: 0x8000_0000 | (req.vaddr & 0xFFFF),
+                        fault: FAULT_NONE,
+                        l1_hit: false,
+                        l1_data: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                    })
+                })]);
+            } else {
+                sim.tick();
+            }
+        }};
+    }
+
+    // Unresolved older store: never STA'd, so the loads'
+    // StoreSet-predicted C_MA wait never wakes.
+    let mut r_st = ParentInsertStoreResp::default();
+    sim.tick_parts(&mut [(id_is, &mut || {
+        r_st = ins_st.call(ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(400),
+            pc: 0x8000_2000,
+            rob_idx: 1,
+            mem_size: 8,
+            ..ParentInsertStoreReq::default()
+        });
+    })]);
+    assert!(r_st.accepted, "insert_store not accepted");
+
+    // Four loads fill the LRQ as C_MA blocking residents.
+    for i in 0..4u32 {
+        let rob = 2 + i;
+        let mut r_ld = ParentInsertLoadResp::default();
+        sim.tick_parts(&mut [(id_il, &mut || {
+            r_ld = ins_ld.call(ParentInsertLoadReq {
+                tid: 0,
+                seqnum: ProbeVal::new(401 + rob as u64),
+                pc: 0x8000_2004 + 4 * rob as u64,
+                rob_idx: rob,
+                sre_id: i,
+                mem_size: 8,
+                dest_phys_reg: 20 + i as usize,
+                ..ParentInsertLoadReq::default()
+            });
+        })]);
+        assert!(r_ld.accepted, "insert_load rob {rob} not accepted");
+        sim.tick_parts(&mut [(id_el, &mut || {
+            ex_ld.call(ScalarExecLoadReq {
+                valid: true,
+                tid: 0,
+                rob_idx: rob,
+                sre_id: i,
+                pc: 0x8000_2004 + 4 * rob as u64,
+                lq_idx: r_ld.lq_idx,
+                lq_pos: r_ld.lq_pos,
+                sq_snap: r_st.vsq_id + 1,
+                vaddr: 0x6000 + 0x100 * i as u64,
+                size: 8,
+                dest_phys_reg: 20 + i as usize,
+                ss_dep_valid: true,
+                ss_dep_sq_idx: r_st.vsq_id,
+                ..SCALAR_EXEC_LOAD_EMPTY
+            });
+        })]);
+        let mut resident = false;
+        for _ in 0..80 {
+            service_tick!();
+            if lrq_allocated(&sub) == (i as usize) + 1 {
+                resident = true;
+                break;
+            }
+        }
+        assert!(
+            resident,
+            "load rob {rob} never became LRQ-resident (allocated {})",
+            lrq_allocated(&sub)
+        );
+    }
+    assert_eq!(lrq_allocated(&sub), 4, "LRQ must be full");
+
+    // Full alone does not fire composed either.
+    for _ in 0..6 {
+        service_tick!();
+    }
+    assert_eq!(
+        sink.borrow().viol_cnt,
+        0,
+        "composed breaker fired on LRQ-full without a held generation (LRQ 3.9)"
+    );
+
+    // Fifth load: its replay generation is held against the
+    // full LRQ and re-presented by the Parent queue.
+    let mut r_ld5 = ParentInsertLoadResp::default();
+    sim.tick_parts(&mut [(id_il, &mut || {
+        r_ld5 = ins_ld.call(ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(410),
+            pc: 0x8000_2020,
+            rob_idx: 6,
+            sre_id: 4,
+            mem_size: 8,
+            dest_phys_reg: 24,
+            ..ParentInsertLoadReq::default()
+        });
+    })]);
+    assert!(r_ld5.accepted, "insert_load rob 6 not accepted");
+    sim.tick_parts(&mut [(id_el, &mut || {
+        ex_ld.call(ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: 6,
+            sre_id: 4,
+            pc: 0x8000_2020,
+            lq_idx: r_ld5.lq_idx,
+            lq_pos: r_ld5.lq_pos,
+            sq_snap: r_st.vsq_id + 1,
+            vaddr: 0x6400,
+            size: 8,
+            dest_phys_reg: 24,
+            ss_dep_valid: true,
+            ss_dep_sq_idx: r_st.vsq_id,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        });
+    })]);
+    let mut presented = false;
+    for _ in 0..120 {
+        service_tick!();
+        if sink.borrow().viol_cnt >= 1 {
+            presented = true;
+            break;
+        }
+    }
+    assert!(
+        presented,
+        "composed breaker never presented: LRQ full (allocated {}), \
+         fifth load generation held, no violation in 120 cycles (LRQ 3.9, Parent 3.5)",
+        lrq_allocated(&sub)
+    );
+    let v = sink.borrow().violations[0];
+    assert!(v.valid && v.tid == 0, "breaker presentation tid");
+    assert_eq!(
+        v.kind, VIOL_BREAKER,
+        "kind must be breaker, got {}",
+        v.kind
+    );
+    assert_eq!(
+        v.load_rob_idx, 2,
+        "breaker must anchor at the oldest blocking waiter rob 2, got rob {}",
+        v.load_rob_idx
+    );
+    assert_eq!(v.load_sre_id, 0, "breaker victim sre_id");
+    assert!(
+        v.boundary_prev,
+        "breaker presented boundary_prev=false; the victim would survive \
+         (Parent 3.5 inclusive squash)"
+    );
+    sim.tick_parts(&mut [(id_va, &mut || viol_ack.call(0usize))]);
+    for _ in 0..4 {
+        service_tick!();
+    }
+    // Every logged presentation is the same breaker victim:
+    // one firing (pending gate, LRQ §3.9), sticky until ack.
+    let sb = sink.borrow();
+    for k in 0..sb.viol_cnt {
+        let p = sb.violations[k];
+        assert!(
+            p.kind == VIOL_BREAKER && p.load_rob_idx == 2 && p.boundary_prev,
+            "unexpected extra violation presentation {p:?}"
+        );
+    }
+    drop(sb);
+    let mut cov = Coverage::new();
+    cov.sample_breaker_clause("lrq_3_9_no_fire_full_without_held_generation")
+        .expect("breaker no-fire bin");
+    cov.sample_breaker_clause("lrq_3_9_class2_parent_3_5_breaker_composed_inclusive")
+        .expect("breaker composed bin");
+    cov
+}
+
+#[test]
+fn lsqv2_uvm_breaker_composed_parent_presentation() {
+    let _cov = run_breaker_composed_scenario();
+}
+
+#[test]
+fn lsqv2_uvm_residual_breaker_coverage_closure() {
+    let mut cov = Coverage::new();
+    cov.merge(&run_breaker_scenario());
+    cov.merge(&run_breaker_composed_scenario());
+    for line in cov.report_lines() {
+        println!("{line}");
+    }
+    let unhit = cov.unhit_breaker();
+    assert!(
+        unhit.is_empty(),
+        "residual breaker coverage not closed, unhit: {}",
+        unhit.join(", ")
+    );
 }
