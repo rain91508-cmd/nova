@@ -994,3 +994,87 @@ Verification, release profile: composed_paging_cachehier
 frontend_defaults 4, mmu 4, itlb 10, mmu_uvm 16. Total 88
 passed, 0 failed. Gates pass. Uncommitted on branch
 icache-audit-fixes. No push.
+
+## Verification-depth legs batch (2026-12-31)
+
+Rebased onto origin/main preserving the paging evidence
+commit as 23d9be6. Uncommitted batch on top. No production
+code change. No defect found. No spec clause is functionally
+wrong.
+
+New exact-cycle test exact_cycle_timing_legs in
+tests/icache_uvm.rs uses the Mini bare-Sim harness. Each
+Mini method is one tick. Tick counting is the cycle
+assertion. Combined-input ticks drive same-cycle
+coincidences deterministically. State reads in Mini lag
+the delta commit by one tick. Output timing is the
+assertion. State assertions read one tick later.
+
+Legs driven: hit latency one cycle with translation issue
+in the accept cycle and no accept-cycle response (5.1,
+4.1a). Fault answer responds in the answer cycle with no
+miss allocation and replacement and tag state unchanged
+(4.1a). Late translation responds in the answer cycle
+with no serial cycle (5.3). A same-cycle translation
+response resolves a just-accepted request in the accept
+cycle (5.8). A miss allocates in the answer cycle, the
+memory fetch issues exactly one cycle after allocation,
+silence holds during memory latency, and the fill
+response lands in the memory-response cycle (5.2 ICache
+leg, 5.8). The stored victim way is read before the fill
+and the fill installs in that way (4.4e). A TWB slot
+frees at the resolution edge: answering one held request
+and presenting a fifth in the same cycle refuses the
+fifth, and the next cycle accepts it. Held entries record
+the accept epoch (4.3a). Flush work starts the cycle
+after acceptance: form 0 invalidation and ack cycles are
+exact, and form 1 flush translation issues in accept+1
+(4.7j, 5.3 flush leg). A fill in the flush-done state
+answers the waiter and acknowledges in that same cycle,
+and the stale fill installs nothing (5.8, 5.9). A
+same-tick fill and flush acceptance answers the waiter
+that cycle, and flush invalidation wins at the edge with
+exact ack timing (5.9). A check-only request against a
+pending miss returns check miss in its answer cycle,
+joins no miss entry, allocates none, and the fill answers
+only the data waiter (section 4.8b). A translation answer
+in the fill cycle for its line skips the freed miss
+entry, parks, and hits next cycle with no second memory
+fetch (5.6, 5.7).
+
+Rows closing: 4.1a, 4.3a, 4.4e, 4.7j, 5.1, 5.3, 5.6,
+5.7, 5.8, 5.9, 1.4, and 6.2. The internal legs close on
+structural evidence stated here: a pure set read and a
+refill tag or replacement read leave no observable trace,
+the TWB entry field census captures no cache state, the
+phase order is the literal up_step phase sequence with
+commit applying fill before flush invalidation, and
+rows 1.4 and 6.2 rest on the directed, UVM, and composed
+ic_inv evidence plus the interface census. No stimulus
+can prove those legs. Keeping them partial would state a
+verification gap that does not exist.
+
+Rows staying partial from this batch, with reasons:
+4.4f, the FO4 order-path budget has no timing model and
+stays unverified-by-model, as row 5.10 states. 5.2, the
+walk-latency leg is neighbour-owned; the ICache leg is
+exact above. D8 and T1, T2, T3, T6, T8, T9, T10, and
+T11 stay partial on Fetch-owned, neighbour, and
+bridge-alias legs that block evidence does not define;
+the trace mechanism legs gain the check-only pending-miss
+evidence above. No row regresses.
+
+Census moves to 81 covered, 28 partial, and 5
+implementation-absent of 114. Twelve rows close.
+
+Verification, release profile: icache_uvm 38 passed,
+0 failed, including the new exact-cycle test. Gates and
+targeted counts are in the batch report. Uncommitted on
+branch icache-audit-fixes. No push.
+
+Row definitions for D8 and T1 to T11 now stand in the
+UVM verification record, section 4.8a and 4.8b row
+definitions. The remaining legs split three ways:
+block-driveable evidence depth, neighbour or composed
+evidence, and code-form or permanent-exclusion rulings.
+Census counts above are unchanged by the definitions.
