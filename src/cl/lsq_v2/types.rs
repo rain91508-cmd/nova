@@ -309,11 +309,11 @@ pub const VEC_LSQ_UOP_EMPTY: VecLsqUop = VecLsqUop {
     dest_vec_reg: 0,
 };
 
-/// One direct data TLB lane request from the queue to the MMU
+/// One direct data TLB lane request from a dedicated lane to the MMU
 /// (MMU spec section 3.1). No era field rides this form; the
 /// core bridge adds epoch and context when it presents the
 /// request to the MMU. `is_sq` names the requester side for
-/// result attribution inside the queue.
+/// result attribution at the parent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct DtlbTranslateReq {
     pub tag: usize,
@@ -335,11 +335,11 @@ pub const DTLB_TRANSLATE_REQ_EMPTY: DtlbTranslateReq = DtlbTranslateReq {
     is_sq: false,
 };
 
-/// One direct data TLB lane result from the MMU to the queue
+/// One direct data TLB lane result from the MMU to the parent
 /// (MMU spec section 3.2). Every accepted request gets exactly
 /// one result, or no result after an epoch kill. There is no
-/// miss arm: a miss answers after the walk, and the lane holds
-/// in the queue meanwhile. `l1_hit` names the data TLB as the
+/// miss arm: a miss answers after the walk, and the tracker entry holds
+/// outstanding meanwhile. `l1_hit` names the data TLB as the
 /// answer source. `memory_type` is the MMU classification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct DtlbTranslateResult {

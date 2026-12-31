@@ -719,11 +719,18 @@ pub struct PhysicalStoreQueueCL<
     // TLB transaction table (16 slots global) & outstanding beats (`PSQ_SZ` slots).
     #[state(default = [TLB_TXN_SLOT_EMPTY; TLB_TXN_SLOTS])]
     pub tlb_txn: [TlbTxnSlot; TLB_TXN_SLOTS],
+    /// tlb_txn allocation cursor: allocation scans from here,
+    /// so a just-freed slot is the last reused and a stale
+    /// duplicate answer cannot alias the next incarnation.
+    #[state(default = 0)]
+    pub tlb_txn_cursor: usize,
     #[state(default = [OUTSTANDING_BEAT_EMPTY; PSQ_SZ])]
     pub outstanding_beats: [OutstandingBeat; PSQ_SZ],
 
-    // settle_record delay lines for STA (3 hops: P0->P1->P2->up_emit, PSQ §2)
-    // and Deferred RAW (4 hops: staged_deferred_raw->P0->P1->P2->up_emit) channels.
+    // settle_record delay lines (PSQ section 2): two 3-stage
+    // lines, STA and deferred RAW. A pair pushed at the
+    // presenting write_addr / deferred fire leaves after the
+    // third stage (fire + 3).
     #[state(default = [[SETTLE_PAIR_EMPTY; PSQ_STA_PORTS]; 3])]
     pub settle_sta_pipe: [[SettlePair; PSQ_STA_PORTS]; 3],
     /// Deferred settle pairs held FIFO until the RAW
@@ -734,6 +741,11 @@ pub struct PhysicalStoreQueueCL<
     pub settle_def_q: [SettlePair; 8],
     #[state(default = 0)]
     pub settle_def_q_len: usize,
+    /// Entry-driven re-issue round-robin thread cursor
+    /// (PSQ section 3.9 arbitration form).
+    #[state(default = 0)]
+    pub reissue_rr_tid: usize,
+
 
     // Forwarding response buffer (s2 -> s3) & drain RR state.
     #[state(default = [PSQ_FWD_RESP_EMPTY; LOAD_PORTS])]
@@ -895,17 +907,49 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
     fn find_free_tlb_txn(&self, skip_count: usize) -> Option<usize> {
         let mut seen = 0usize;
-        let mut i = 0;
-        while i < TLB_TXN_SLOTS {
+        let mut n = 0;
+        while n < TLB_TXN_SLOTS {
+            let i = (self.tlb_txn_cursor + n) % TLB_TXN_SLOTS;
             if !self.tlb_txn[i].pending {
                 if seen == skip_count {
                     return Some(i);
                 }
                 seen += 1;
             }
-            i += 1;
+            n += 1;
         }
         None
+    }
+
+    /// True iff a marked entry wants an entry-driven re-issue
+    /// slot and holds none yet (PSQ section 3.9). Fresh
+    /// `alloc_tlb_txn` is the lower allocation class: it
+    /// reserves this slot ahead of its own allocation, so a
+    /// same-cycle re-issue is served first (PSQ section 2).
+    fn reissue_wants_txn(&self) -> bool {
+        let mut e_i = 0;
+        while e_i < PSQ_SZ {
+            let e = self.entries[e_i];
+            if e.allocated && !e.cancel_marked && e.no_valid_translation {
+                let mut already_pend = false;
+                let mut t_i = 0;
+                while t_i < TLB_TXN_SLOTS {
+                    if self.tlb_txn[t_i].pending
+                        && self.tlb_txn[t_i].entry_driven
+                        && self.tlb_txn[t_i].ps_idx == e_i
+                    {
+                        already_pend = true;
+                        break;
+                    }
+                    t_i += 1;
+                }
+                if !already_pend {
+                    return true;
+                }
+            }
+            e_i += 1;
+        }
+        false
     }
 
     fn find_free_beat_tag(&self) -> Option<usize> {
@@ -931,7 +975,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     #[callee]
     pub fn alloc_tlb_txn(&mut self, req: PsqAllocTlbTxnReq) -> u32 {
         assert!(req.tid < NT, "PSQ::alloc_tlb_txn tid out of range");
-        let already = self.pending_alloc_txn.len();
+        // Entry-driven priority: skip the slot a pending
+        // re-issue will take this cycle, beside the fresh
+        // reservations already made this cycle.
+        let already = self.pending_alloc_txn.len()
+            + if self.reissue_wants_txn() { 1 } else { 0 };
         match self.find_free_tlb_txn(already) {
             Some(slot) => {
                 self.pending_alloc_txn.push((slot, req));
@@ -1692,6 +1740,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         self.settle_sta_pipe[1] = self.settle_sta_pipe[0];
         self.settle_sta_pipe[0] = [SETTLE_PAIR_EMPTY; PSQ_STA_PORTS];
 
+
         if settle_in.sta_pulse {
             let mut k = 0;
             while k < PSQ_STA_PORTS {
@@ -1796,6 +1845,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     // it on cancel_marked/alloc_gen, keeping
                     // pulse-to-pair order exact.
                     self.entries[i].deferred_pending = false;
+
                 }
                 i += 1;
             }
@@ -2115,9 +2165,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             let h = tr.tlb_hint as usize;
             if h < TLB_TXN_SLOTS && self.tlb_txn[h].pending {
                 let txn = self.tlb_txn[h];
-                if !tr.nack {
-                    self.tlb_txn[h] = TLB_TXN_SLOT_EMPTY;
-                }
+                // Every answer match-and-drops its slot. A
+                // Nack answer leaves the entry marked and
+                // retryable: the re-issue below takes a fresh
+                // slot (PSQ section 3.9, DEV2-S5).
+                self.tlb_txn[h] = TLB_TXN_SLOT_EMPTY;
                 if txn.entry_driven && txn.ps_idx < PSQ_SZ {
                     let e = self.entries[txn.ps_idx];
                     if e.allocated && !e.cancel_marked && e.no_valid_translation && !tr.nack {
@@ -2193,60 +2245,126 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 6. Entry-driven re-translation issue (higher priority for tlb_txn slots, §2, §3.9).
-        let mut e_i = 0;
-        while e_i < PSQ_SZ {
-            let e = self.entries[e_i];
-            if e.allocated && !e.cancel_marked && e.no_valid_translation {
-                // Check if already pending in tlb_txn.
-                let mut already_pend = false;
-                let mut t_i = 0;
-                while t_i < TLB_TXN_SLOTS {
-                    if self.tlb_txn[t_i].pending
-                        && self.tlb_txn[t_i].entry_driven
-                        && self.tlb_txn[t_i].ps_idx == e_i
-                    {
-                        already_pend = true;
-                        break;
+        // 6. Entry-driven re-translation issue (PSQ sections
+        // 2/3.9, DEV2-S5): oldest entry first — per thread in
+        // VSQ order, a thread's cflows in link-list order,
+        // across threads round-robin. One re-issue per cycle
+        // on the dedicated retry lane. Allocation skips slots
+        // reserved by same-cycle fresh alloc_tlb_txn calls;
+        // fresh allocation in turn reserves for this class.
+        {
+            let mut best = PSQ_SZ;
+            let mut best_rank = (usize::MAX, u64::MAX, usize::MAX);
+            let mut e_i = 0;
+            while e_i < PSQ_SZ {
+                let e = self.entries[e_i];
+                if e.allocated && !e.cancel_marked && e.no_valid_translation {
+                    let mut already_pend = false;
+                    let mut t_i = 0;
+                    while t_i < TLB_TXN_SLOTS {
+                        if self.tlb_txn[t_i].pending
+                            && self.tlb_txn[t_i].entry_driven
+                            && self.tlb_txn[t_i].ps_idx == e_i
+                        {
+                            already_pend = true;
+                            break;
+                        }
+                        t_i += 1;
                     }
-                    t_i += 1;
+                    if !already_pend {
+                        // Link-list order inside the uop.
+                        let pt = self.vsq_pt();
+                        let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                        let mut link_idx = 0usize;
+                        if mi < self.uop_meta.len() {
+                            let mut cur = self.uop_meta[mi].link_head;
+                            let mut hops = 0usize;
+                            while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
+                                if cur as usize == e_i {
+                                    link_idx = hops;
+                                    break;
+                                }
+                                if (cur as usize) < PSQ_SZ {
+                                    cur = self.entries[cur as usize].link_next;
+                                } else {
+                                    break;
+                                }
+                                hops += 1;
+                            }
+                        }
+                        let tid_rank = if NT > 0 {
+                            (e.tid + NT - (self.reissue_rr_tid % NT)) % NT
+                        } else {
+                            0
+                        };
+                        let rank = (tid_rank, e.vsq_pos, link_idx);
+                        if rank < best_rank {
+                            best_rank = rank;
+                            best = e_i;
+                        }
+                    }
                 }
-                if !already_pend && self.staged_reissue_tlb.len < PSQ_STAGED_Q_DEPTH {
-                    if let Some(slot) = self.find_free_tlb_txn(0) {
-                        self.tlb_txn[slot] = TlbTxnSlot {
-                            pending: true,
-                            entry_driven: true,
-                            tid: e.tid,
-                            vsq_id: e.vsq_id,
-                            ps_idx: e_i,
-                        };
-                        let qi = self.staged_reissue_tlb.len;
-                        self.staged_reissue_tlb.items[qi] = PsqReissueTlbOut {
-                            valid: true,
-                            tid: e.tid,
-                            vsq_id: e.vsq_id,
-                            vaddr: e.vaddr,
-                            cmd: if e.is_atom_w {
-                                CMD_ATOM_W
-                            } else if e.cbo_class != CBO_NONE && e.cbo_class != CBO_ZERO {
-                                CMD_CBO_M
-                            } else {
-                                CMD_ST
-                            },
-                            tlb_hint: slot as u32,
-                            force_virt: e.force_virt,
-                        };
-                        self.staged_reissue_tlb.len += 1;
-                        break; // 1 re-issue per cycle (+1 DTLBPorts lane)
+                e_i += 1;
+            }
+            if best < PSQ_SZ && self.staged_reissue_tlb.len < PSQ_STAGED_Q_DEPTH {
+                // First free slot not reserved by a pending
+                // fresh allocation this cycle.
+                let mut slot_found = TLB_TXN_SLOTS;
+                let mut s_n = 0;
+                while s_n < TLB_TXN_SLOTS {
+                    let s_i = (self.tlb_txn_cursor + s_n) % TLB_TXN_SLOTS;
+                    if !self.tlb_txn[s_i].pending {
+                        let mut reserved = false;
+                        for (rs, _) in self.pending_alloc_txn.iter() {
+                            if *rs == s_i {
+                                reserved = true;
+                            }
+                        }
+                        if !reserved {
+                            slot_found = s_i;
+                            break;
+                        }
+                    }
+                    s_n += 1;
+                }
+                if slot_found < TLB_TXN_SLOTS {
+                    let e = self.entries[best];
+                    self.tlb_txn[slot_found] = TlbTxnSlot {
+                        pending: true,
+                        entry_driven: true,
+                        tid: e.tid,
+                        vsq_id: e.vsq_id,
+                        ps_idx: best,
+                    };
+                    let qi = self.staged_reissue_tlb.len;
+                    self.staged_reissue_tlb.items[qi] = PsqReissueTlbOut {
+                        valid: true,
+                        tid: e.tid,
+                        vsq_id: e.vsq_id,
+                        vaddr: e.vaddr,
+                        cmd: if e.is_atom_w {
+                            CMD_ATOM_W
+                        } else if e.cbo_class != CBO_NONE && e.cbo_class != CBO_ZERO {
+                            CMD_CBO_M
+                        } else {
+                            CMD_ST
+                        },
+                        tlb_hint: slot_found as u32,
+                        force_virt: e.force_virt,
+                    };
+                    self.staged_reissue_tlb.len += 1;
+                    self.tlb_txn_cursor = (slot_found + 1) % TLB_TXN_SLOTS;
+                    if NT > 0 {
+                        self.reissue_rr_tid = (e.tid + 1) % NT;
                     }
                 }
             }
-            e_i += 1;
         }
 
         // Commit fresh StoreUnit alloc_tlb_txn reservations.
         for (slot, at) in self.pending_alloc_txn.drain() {
             if slot < TLB_TXN_SLOTS {
+                self.tlb_txn_cursor = (slot + 1) % TLB_TXN_SLOTS;
                 self.tlb_txn[slot] = TlbTxnSlot {
                     pending: true,
                     entry_driven: false,
@@ -2732,7 +2850,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 free_mask = lq_support::pure::mask_set(free_mask, park_idx);
             }
 
-            if !wa.nack && !wa.has_exception && sta_pipe_idx < PSQ_STA_PORTS {
+            // The presenting write_addr pushes its STA settle
+            // pair on every arm, nack and fault included
+            // (PSQ sections 2/3.1, DEV2-S5 Q8 remainder): the
+            // RAW check presented nothing for a Nack, and the
+            // pair settles the elapsed term only.
+            if sta_pipe_idx < PSQ_STA_PORTS {
                 self.settle_sta_pipe[0][sta_pipe_idx] = SettlePair {
                     valid: true,
                     slot,

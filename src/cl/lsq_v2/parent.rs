@@ -1,10 +1,12 @@
 //! LSQv2_LSQParentCL — top-level LSQ parent, router, NSQ, pending table,
 //! violation class-pending arbiter, 6-frontier status publisher, direct
 //! data TLB lane owner, and `LsqV2Subsystem` composer
-//! (`docs/spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md`). The queue
-//! connects directly to the data TLB (MMU spec sections 1 and 6):
-//! load lanes and the store reissue lane present through the parent
-//! queue, and results fan out to LoadUnit and PSQ by `tlb_hint`.
+//! (`docs/spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md`). The lanes
+//! connect directly to the data TLB (MMU spec sections 1 and 6):
+//! each requester edge (3 load, 2 STA, 1 vector STA, 1 entry-driven
+//! retry) has a dedicated lane with no parent queue and no
+//! arbitration (Parent section 1.2a row 19, DEV2-S5), and results
+//! fan out to LoadUnit and PSQ by `tlb_hint`.
 
 use crate::cl::lsq_v2::config::{
     DTLB_PORTS, LOAD_INSERT_PORTS, LOAD_PORTS, MAX_FLOW_NUM, P0_SLOTS, STORE_INSERT_PORTS, VLENB,
@@ -95,13 +97,16 @@ use ratchet::{
     ProbeState, ProbeVal, Sim,
 };
 
-/// Direct data TLB request queue depth in the parent. Load lanes
-/// hold in s0 and the store reissue holds in PSQ until the parent
-/// queues the request, so this depth bounds burst absorption, not
-/// correctness: backpressure is a ready level, never a drop.
-pub const DTLB_QUEUE_DEPTH: usize = 16;
 /// Outstanding direct data TLB requests the parent tracks for
-/// `tlb_walk_done`. Admission holds when the tracker is full.
+/// `tlb_walk_done`: the lanes-in-flight bound. The lane count
+/// (`DTLB_PORTS` = 7) bounds the presentation rate, not the
+/// outstanding population — a walk holds its request for many
+/// cycles while every lane presents again, so the tracker is
+/// sized to the in-flight population (four peak cycles), and
+/// lane admission holds in the producer (load/STA s0, PSQ
+/// re-issue) when the tracker is full. No parent queue exists
+/// (DEV2-S5): a lane presents in the cycle its producer
+/// presents, while the downstream ready level holds.
 pub const DTLB_TRACKER_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -110,6 +115,15 @@ struct DtlbTrackerEntry {
     is_sq: bool,
     tlb_hint: u32,
     tid: usize,
+    /// Incarnation identity beside the `(is_sq, tlb_hint)` key:
+    /// a recycled hint from a new incarnation (different tag,
+    /// vaddr, or cmd) takes its own entry, and a result frees
+    /// only the entry whose tag it echoes, oldest first.
+    tag: usize,
+    vaddr: u64,
+    cmd: u8,
+    force_virt: bool,
+    gen: u64,
 }
 
 const DTLB_TRACKER_EMPTY: DtlbTrackerEntry = DtlbTrackerEntry {
@@ -117,25 +131,37 @@ const DTLB_TRACKER_EMPTY: DtlbTrackerEntry = DtlbTrackerEntry {
     is_sq: false,
     tlb_hint: 0,
     tid: 0,
+    tag: 0,
+    vaddr: 0,
+    cmd: 0,
+    force_virt: false,
+    gen: 0,
 };
 
-/// One cycle of direct data TLB queue and tracker movement,
-/// staged in `up_route` and applied at the cycle edge.
+/// One cycle of direct data TLB lane presentations and result
+/// frees, staged in `up_route` and applied at the cycle edge.
+/// `sent` holds at most one request per dedicated lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ParentDtlbDelta {
-    enq: [DtlbTranslateReq; DTLB_PORTS],
-    enq_len: usize,
-    sent: usize,
-    res: [(bool, u32); DTLB_PORTS],
+    sent: [DtlbTranslateReq; DTLB_PORTS],
+    sent_len: usize,
+    res: [(bool, u32, usize); DTLB_PORTS],
     res_len: usize,
+    /// The retry-lane skid accepted a request this cycle (or
+    /// presented its held request): the next skid state.
+    retry_hold: DtlbTranslateReq,
+    retry_hold_valid: bool,
+    retry_hold_dirty: bool,
 }
 
 const PARENT_DTLB_DELTA_EMPTY: ParentDtlbDelta = ParentDtlbDelta {
-    enq: [DTLB_TRANSLATE_REQ_EMPTY; DTLB_PORTS],
-    enq_len: 0,
-    sent: 0,
-    res: [(false, 0); DTLB_PORTS],
+    sent: [DTLB_TRANSLATE_REQ_EMPTY; DTLB_PORTS],
+    sent_len: 0,
+    res: [(false, 0, 0); DTLB_PORTS],
     res_len: 0,
+    retry_hold: DTLB_TRANSLATE_REQ_EMPTY,
+    retry_hold_valid: false,
+    retry_hold_dirty: false,
 };
 
 // ---- External parent-boundary request/response structs (Block §3.1) ----
@@ -1250,19 +1276,23 @@ pub struct LsqV2ParentCL<
     #[pending(vis = bypass)]
     fb_dtlb_res: PendingBatch<DtlbTranslateResult, 8>,
 
-    // Direct data TLB lane queue and outstanding tracker. The
-    // queue presents at most DTLB_PORTS requests in one cycle;
-    // the tracker keys on (is_sq, tlb_hint), never on tag.
-    #[state(default = [DTLB_TRANSLATE_REQ_EMPTY; DTLB_QUEUE_DEPTH])]
-    dtlb_q: [DtlbTranslateReq; DTLB_QUEUE_DEPTH],
-    #[state(default = 0)]
-    dtlb_q_head: usize,
-    #[state(default = 0)]
-    dtlb_q_count: usize,
+    // Direct data TLB dedicated lanes and outstanding tracker.
+    // No queue: each lane presents same-cycle while the
+    // downstream ready holds; producers hold in s0 / PSQ
+    // otherwise. The retry lane carries a 1-deep presentation
+    // skid (its producer is entry-driven, with no s0 latch to
+    // hold in). The tracker keys on (is_sq, tlb_hint) with an
+    // incarnation identity beside the key.
     #[state(default = [DTLB_TRACKER_EMPTY; DTLB_TRACKER_DEPTH])]
     dtlb_tracker: [DtlbTrackerEntry; DTLB_TRACKER_DEPTH],
     #[state(default = 0)]
     dtlb_tracker_count: usize,
+    #[state(default = 0)]
+    dtlb_tracker_gen: u64,
+    #[state(default = DTLB_TRANSLATE_REQ_EMPTY)]
+    dtlb_retry_hold: DtlbTranslateReq,
+    #[state(default = false)]
+    dtlb_retry_hold_valid: bool,
     #[pending]
     next_dtlb_delta: Pending<ParentDtlbDelta>,
 
@@ -1638,47 +1668,76 @@ impl<
         const NT: usize,
     > LsqV2ParentCL<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>
 {
-    /// Admission for one direct data TLB request this cycle.
-    /// `reserve` keeps room for already-accepted store reissues.
-    /// A duplicate (is_sq, tlb_hint) key reuses its tracker slot:
-    /// the older request was epoch-killed or squashed, and its
-    /// result, if it ever arrives, names the same key.
+    /// Admission for one dedicated-lane presentation this
+    /// cycle. `reserve` keeps a tracker slot for a pending
+    /// retry-lane request (entry-driven priority). An exact
+    /// re-presentation of a tracked incarnation (same key,
+    /// tag, vaddr, cmd) reuses its entry; a recycled
+    /// `(is_sq, tlb_hint)` key from a new incarnation takes a
+    /// fresh entry, so the older result can never free the
+    /// newer request (P7 incarnation check).
     fn dtlb_admit_ok(&self, delta: &ParentDtlbDelta, req: DtlbTranslateReq, reserve: usize) -> bool {
-        if delta.enq_len >= DTLB_PORTS {
+        if delta.sent_len >= DTLB_PORTS {
             return false;
         }
-        let q_used = self.dtlb_q_count - delta.sent + delta.enq_len + reserve;
-        if q_used >= DTLB_QUEUE_DEPTH {
-            return false;
-        }
-        let mut dup = false;
         let mut i = 0;
         while i < DTLB_TRACKER_DEPTH {
             let e = self.dtlb_tracker[i];
-            if e.valid && e.is_sq == req.is_sq && e.tlb_hint == req.tlb_hint {
-                dup = true;
+            if e.valid
+                && e.is_sq == req.is_sq
+                && e.tlb_hint == req.tlb_hint
+                && e.tid == req.tid
+                && e.tag == req.tag
+                && e.vaddr == req.vaddr
+                && e.cmd == req.cmd
+                && e.force_virt == req.force_virt
+            {
+                return true;
             }
             i += 1;
         }
         let mut new_keys = 0usize;
         let mut j = 0;
-        while j < delta.enq_len {
-            let e = delta.enq[j];
-            if e.is_sq == req.is_sq && e.tlb_hint == req.tlb_hint {
-                dup = true;
+        while j < delta.sent_len {
+            let e = delta.sent[j];
+            if e.is_sq == req.is_sq
+                && e.tlb_hint == req.tlb_hint
+                && e.tid == req.tid
+                && e.tag == req.tag
+                && e.vaddr == req.vaddr
+                && e.cmd == req.cmd
+                && e.force_virt == req.force_virt
+            {
+                return true;
             }
             let mut seen = false;
             let mut k = 0;
             while k < DTLB_TRACKER_DEPTH {
                 let te = self.dtlb_tracker[k];
-                if te.valid && te.is_sq == e.is_sq && te.tlb_hint == e.tlb_hint {
+                if te.valid
+                    && te.is_sq == e.is_sq
+                    && te.tlb_hint == e.tlb_hint
+                    && te.tid == e.tid
+                    && te.tag == e.tag
+                    && te.vaddr == e.vaddr
+                    && te.cmd == e.cmd
+                    && te.force_virt == e.force_virt
+                {
                     seen = true;
                 }
                 k += 1;
             }
             let mut m = 0;
             while m < j {
-                if delta.enq[m].is_sq == e.is_sq && delta.enq[m].tlb_hint == e.tlb_hint {
+                let pe = delta.sent[m];
+                if pe.is_sq == e.is_sq
+                    && pe.tlb_hint == e.tlb_hint
+                    && pe.tid == e.tid
+                    && pe.tag == e.tag
+                    && pe.vaddr == e.vaddr
+                    && pe.cmd == e.cmd
+                    && pe.force_virt == e.force_virt
+                {
                     seen = true;
                 }
                 m += 1;
@@ -1688,7 +1747,7 @@ impl<
             }
             j += 1;
         }
-        dup || self.dtlb_tracker_count + new_keys + reserve < DTLB_TRACKER_DEPTH
+        self.dtlb_tracker_count + new_keys + reserve < DTLB_TRACKER_DEPTH
     }
 
     fn has_parked_nsq_head(&self, tid: usize) -> bool {
@@ -2008,10 +2067,10 @@ impl<
     pub fn fb_recv_psq_uop_drained(&mut self, r: PsqUopDrainedOut<NT>) {
         self.fb_psq_uop_drained.push(r);
     }
-    /// Store reissue admission: ready only with queue and tracker
-    /// room, so PSQ holds its staged request under backpressure.
-    #[callee(rdy = self.dtlb_q_count + self.fb_psq_reissue_tlb.len() < DTLB_QUEUE_DEPTH
-        && self.dtlb_tracker_count + self.fb_psq_reissue_tlb.len() < DTLB_TRACKER_DEPTH)]
+    /// Store reissue admission: ready only while the retry
+    /// lane skid is empty, so PSQ holds its staged request
+    /// under backpressure and no accepted re-issue drops.
+    #[callee(rdy = !self.dtlb_retry_hold_valid && self.fb_psq_reissue_tlb.len() < 1)]
     pub fn fb_recv_psq_reissue_tlb(&mut self, r: PsqReissueTlbOut) {
         self.fb_psq_reissue_tlb.push(r);
     }
@@ -2501,18 +2560,32 @@ impl<
             }
         }
 
-        // Direct data TLB lanes: present queued requests oldest
-        // first, at most DTLB_PORTS in one cycle, while the MMU
-        // side is ready. Unpresented requests hold in the queue.
+        // Direct data TLB dedicated lanes (DEV2-S5): no parent
+        // queue, no arbitration. Each producer lane presents
+        // in its own cycle slot below while the downstream
+        // ready level holds; otherwise the producer holds
+        // (load/STA in s0, re-issue in PSQ / the retry skid).
+        // The retry lane presents first: entry-driven priority
+        // over fresh lanes under downstream backpressure.
         let mut dtlb_delta = PARENT_DTLB_DELTA_EMPTY;
-        while dtlb_delta.sent < self.dtlb_q_count
-            && dtlb_delta.sent < DTLB_PORTS
+        if self.dtlb_retry_hold_valid
             && self.ext_dtlb_req.rdy()
+            && self.dtlb_admit_ok(&dtlb_delta, self.dtlb_retry_hold, 0)
         {
-            let idx = (self.dtlb_q_head + dtlb_delta.sent) % DTLB_QUEUE_DEPTH;
-            self.ext_dtlb_req.call(self.dtlb_q[idx]);
-            dtlb_delta.sent += 1;
+            let req = self.dtlb_retry_hold;
+            { self.ext_dtlb_req.call(req); dtlb_delta.sent[dtlb_delta.sent_len] = req; dtlb_delta.sent_len += 1; }
+            dtlb_delta.retry_hold_valid = false;
+            dtlb_delta.retry_hold_dirty = true;
         }
+        // Tracker reserve for a retry request that is held or
+        // arriving this cycle: fresh lanes never take its slot.
+        let retry_reserve = if (self.dtlb_retry_hold_valid && !dtlb_delta.retry_hold_dirty)
+            || self.fb_psq_reissue_tlb.len() > 0
+        {
+            1
+        } else {
+            0
+        };
 
         // 1. Emit staged external scalar/vector/PA/violation/async-fault outputs.
         let mut l = 0;
@@ -3451,18 +3524,24 @@ impl<
         }
 
         // 2b. Poll StoreUnit STA s0 translate_req -> PSQ
-        // alloc_tlb_txn (W27) -> direct data TLB lane (B63:
-        // no probe block; scalar store translation queues
-        // in the parent exactly like load lanes, reserving
-        // room for accepted PSQ reissues). Admission is
-        // checked before alloc_tlb_txn, whose call reserves
-        // the PSQ txn slot; without lane room the STA latch
-        // holds in s0 and presents again next cycle.
+        // alloc_tlb_txn (W27) -> dedicated STA lane (2 scalar
+        // + 1 vector, DEV2-S5). Admission and the downstream
+        // ready level are checked before alloc_tlb_txn, whose
+        // call reserves the PSQ txn slot; without lane room
+        // the STA latch holds in s0 and presents again next
+        // cycle. A tracker slot stays reserved for a pending
+        // retry-lane request.
         let mut sl = 0usize;
         while sl < STA_LANES {
             let (has_st_tr, mut str_req) = self.c_su_s0_tlb.call((sl, self.req_tag_idx_w));
+            // Admission keys on a sentinel hint: the real
+            // tlb_txn hint is allocated only after admission,
+            // so no exact-incarnation reuse can alias here.
+            let mut admit_req = str_req;
+            admit_req.tlb_hint = u32::MAX;
             if has_st_tr
-                && self.dtlb_admit_ok(&dtlb_delta, str_req, self.fb_psq_reissue_tlb.len())
+                && self.ext_dtlb_req.rdy()
+                && self.dtlb_admit_ok(&dtlb_delta, admit_req, retry_reserve)
             {
                 let hint = self.c_psq_alloc_txn.call(PsqAllocTlbTxnReq {
                     tid: str_req.tid,
@@ -3471,8 +3550,7 @@ impl<
                 });
                 if hint != PSQ_TLB_TXN_NONE {
                     str_req.tlb_hint = hint;
-                    dtlb_delta.enq[dtlb_delta.enq_len] = str_req;
-                    dtlb_delta.enq_len += 1;
+{ self.ext_dtlb_req.call(str_req); dtlb_delta.sent[dtlb_delta.sent_len] = str_req; dtlb_delta.sent_len += 1; }
                     assert!(self.c_su_tlb_sent.try_call((sl, hint)).is_some(), "DEV2-S3 exactly-once: c_su_tlb_sent refused a payload (callee capacity below producer rate)");
                 }
             }
@@ -3759,19 +3837,21 @@ impl<
             }
         }
         // Legacy translate for every lane not jointly issued:
-        // admit to the direct data TLB queue only with queue and
-        // tracker room, reserving room for accepted store
-        // reissues; the ack releases the lane from s0. Without
-        // room the lane holds and presents again next cycle. No
+        // present on the lane's dedicated DTLB lane while the
+        // downstream ready level and tracker room hold,
+        // reserving a tracker slot for a pending retry; the
+        // ack releases the lane from s0. Without room the lane
+        // holds in s0 and presents again next cycle. No
         // request drops, and a jointly issued lane never also
-        // queues a legacy request.
+        // presents a legacy request.
         let mut tl = 0usize;
         while tl < LOAD_PORTS {
             if has_translate[tl] && !paired_issued_lane[tl] {
                 let tr = translate_reqs[tl];
-                if self.dtlb_admit_ok(&dtlb_delta, tr, self.fb_psq_reissue_tlb.len()) {
-                    dtlb_delta.enq[dtlb_delta.enq_len] = tr;
-                    dtlb_delta.enq_len += 1;
+if self.ext_dtlb_req.rdy()
+                    && self.dtlb_admit_ok(&dtlb_delta, tr, retry_reserve)
+                {
+                    { self.ext_dtlb_req.call(tr); dtlb_delta.sent[dtlb_delta.sent_len] = tr; dtlb_delta.sent_len += 1; }
                     assert!(self.c_lu_tlb_ack.try_call(tl).is_some(), "DEV2-S3 exactly-once: c_lu_tlb_ack refused a payload (callee capacity below producer rate)");
                 }
             }
@@ -3960,15 +4040,24 @@ impl<
                     force_virt: rt.force_virt,
                     is_sq: true,
                 };
-                // Admission at the feedback callee reserved room,
-                // and load lanes reserved for this reissue, so
-                // this enqueue always has room.
-                assert!(
-                    self.dtlb_admit_ok(&dtlb_delta, req, 0),
-                    "accepted store reissue lost its reserved lane room"
-                );
-                dtlb_delta.enq[dtlb_delta.enq_len] = req;
-                dtlb_delta.enq_len += 1;
+                // Dedicated retry lane: present same-cycle
+                // while downstream ready and tracker room
+                // hold; otherwise the 1-deep lane skid holds
+                // the request (the feedback callee admitted it
+                // only with the skid empty).
+                if self.ext_dtlb_req.rdy()
+                    && self.dtlb_admit_ok(&dtlb_delta, req, 0)
+                {
+                    { self.ext_dtlb_req.call(req); dtlb_delta.sent[dtlb_delta.sent_len] = req; dtlb_delta.sent_len += 1; }
+                } else {
+                    assert!(
+                        !self.dtlb_retry_hold_valid || dtlb_delta.retry_hold_dirty,
+                        "accepted store reissue lost its retry lane skid"
+                    );
+                    dtlb_delta.retry_hold = req;
+                    dtlb_delta.retry_hold_valid = true;
+                    dtlb_delta.retry_hold_dirty = true;
+                }
             }
         }
         for ri in self.fb_lrq_reissue.iter() {
@@ -4010,7 +4099,7 @@ impl<
         }
         for tr in self.fb_dtlb_res.iter() {
             if dtlb_delta.res_len < DTLB_PORTS {
-                dtlb_delta.res[dtlb_delta.res_len] = (tr.is_sq, tr.tlb_hint);
+                dtlb_delta.res[dtlb_delta.res_len] = (tr.is_sq, tr.tlb_hint, tr.tag);
                 dtlb_delta.res_len += 1;
             }
             if !tr.is_sq {
@@ -5440,48 +5529,66 @@ impl<
             }
         }
 
-        // Direct data TLB queue and tracker movement.
+        // Direct data TLB lane tracker movement: presented
+        // lanes take tracker entries, results free only their
+        // own incarnation, and the retry skid state lands.
         if let Some(d) = self.next_dtlb_delta.try_consume() {
-            let mut sent = d.sent;
-            if sent > self.dtlb_q_count {
-                sent = self.dtlb_q_count;
+            if d.retry_hold_dirty {
+                self.dtlb_retry_hold = d.retry_hold;
+                self.dtlb_retry_hold_valid = d.retry_hold_valid;
             }
-            self.dtlb_q_head = (self.dtlb_q_head + sent) % DTLB_QUEUE_DEPTH;
-            self.dtlb_q_count -= sent;
-            // Free answered keys first: a same-cycle reuse of a
-            // key must not be freed by the older result.
+            // Free answered incarnations first: a same-cycle
+            // reuse of a key must not be freed by the older
+            // result. A result frees the oldest entry whose
+            // key and echoed tag match; an unmatched result
+            // (stale duplicate) frees nothing.
             let mut r = 0;
             while r < d.res_len {
-                let (is_sq, hint) = d.res[r];
+                let (is_sq, hint, tag) = d.res[r];
+                let mut best = DTLB_TRACKER_DEPTH;
+                let mut best_gen = u64::MAX;
                 let mut i = 0;
                 while i < DTLB_TRACKER_DEPTH {
                     let te = self.dtlb_tracker[i];
-                    if te.valid && te.is_sq == is_sq && te.tlb_hint == hint {
-                        self.dtlb_tracker[i] = DTLB_TRACKER_EMPTY;
-                        self.dtlb_tracker_count -= 1;
-                        break;
+                    if te.valid
+                        && te.is_sq == is_sq
+                        && te.tlb_hint == hint
+                        && te.tag == tag
+                        && te.gen < best_gen
+                    {
+                        best = i;
+                        best_gen = te.gen;
                     }
                     i += 1;
+                }
+                if best < DTLB_TRACKER_DEPTH {
+                    self.dtlb_tracker[best] = DTLB_TRACKER_EMPTY;
+                    self.dtlb_tracker_count -= 1;
                 }
                 r += 1;
             }
             let mut e = 0;
-            while e < d.enq_len {
-                let req = d.enq[e];
-                assert!(
-                    self.dtlb_q_count < DTLB_QUEUE_DEPTH,
-                    "direct lane queue overflow past admission"
-                );
-                let tail = (self.dtlb_q_head + self.dtlb_q_count) % DTLB_QUEUE_DEPTH;
-                self.dtlb_q[tail] = req;
-                self.dtlb_q_count += 1;
-                // Tracker: reuse a duplicate key slot, else allocate.
+            while e < d.sent_len {
+                let req = d.sent[e];
+                // Exact incarnation already tracked: reuse.
+                // A recycled key with a different identity
+                // allocates its own entry (P7).
                 let mut slot = DTLB_TRACKER_DEPTH;
+                let mut exact = false;
                 let mut i = 0;
                 while i < DTLB_TRACKER_DEPTH {
                     let te = self.dtlb_tracker[i];
-                    if te.valid && te.is_sq == req.is_sq && te.tlb_hint == req.tlb_hint {
+                    if te.valid
+                        && te.is_sq == req.is_sq
+                        && te.tlb_hint == req.tlb_hint
+                        && te.tid == req.tid
+                        && te.tag == req.tag
+                        && te.vaddr == req.vaddr
+                        && te.cmd == req.cmd
+                        && te.force_virt == req.force_virt
+                    {
                         slot = i;
+                        exact = true;
                         break;
                     }
                     if !te.valid && slot == DTLB_TRACKER_DEPTH {
@@ -5493,15 +5600,21 @@ impl<
                     slot < DTLB_TRACKER_DEPTH,
                     "direct lane tracker overflow past admission"
                 );
-                if !self.dtlb_tracker[slot].valid {
+                if !exact {
                     self.dtlb_tracker_count += 1;
+                    self.dtlb_tracker_gen = self.dtlb_tracker_gen.wrapping_add(1);
+                    self.dtlb_tracker[slot] = DtlbTrackerEntry {
+                        valid: true,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        tid: req.tid,
+                        tag: req.tag,
+                        vaddr: req.vaddr,
+                        cmd: req.cmd,
+                        force_virt: req.force_virt,
+                        gen: self.dtlb_tracker_gen,
+                    };
                 }
-                self.dtlb_tracker[slot] = DtlbTrackerEntry {
-                    valid: true,
-                    is_sq: req.is_sq,
-                    tlb_hint: req.tlb_hint,
-                    tid: req.tid,
-                };
                 e += 1;
             }
         }

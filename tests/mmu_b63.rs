@@ -538,8 +538,9 @@ fn parent_direct_lane_backpressure_tracker_and_fanout() {
     let id_wd = sim.declare_external(&walk_done);
     sim.elaborate().expect("elaborate LsqV2Minimal");
 
-    // Data TLB side not ready: the lane request queues in the
-    // parent and is not presented; nothing drops.
+    // Data TLB side not ready: the dedicated lane holds in
+    // s0 and is not presented; no parent queue, nothing drops
+    // (DEV2-S5).
     sink.borrow_mut().mmu_ready = false;
     let mut ld_idx = 0u32;
     let mut ld_pos = 0u64;
@@ -580,9 +581,9 @@ fn parent_direct_lane_backpressure_tracker_and_fanout() {
     assert_eq!(sink.borrow().mmu_cnt, 0, "not presented while not ready");
     let mut done = true;
     sim.tick_parts(&mut [(id_wd, &mut || done = walk_done.call(0))]);
-    assert!(!done, "tracker holds the outstanding lane request");
+    assert!(done, "unpresented lane request is not yet tracked");
 
-    // Ready: the queued request presents exactly once.
+    // Ready: the held lane request presents exactly once.
     sink.borrow_mut().mmu_ready = true;
     for _ in 0..10 {
         if sink.borrow().mmu_cnt > 0 {

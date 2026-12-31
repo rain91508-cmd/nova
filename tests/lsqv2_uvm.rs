@@ -6883,15 +6883,15 @@ mod dev2 {
         PsqDrainPaReq, PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem,
         PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut,
         PsqReserveCreditsReq, PsqRespPendingOut, PsqSetCanWbReq, PsqTlbRespIn,
-        PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
+        PsqAllocTlbTxnReq, PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
         PsqWriteDataReq, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, FWD_OUT_MISS, PSQ_FWD_QUERY_ITEM_EMPTY,
-        PSQ_IDX_NONE, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
+        PSQ_IDX_NONE, PSQ_REISSUE_TLB_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
         WD_FORM_RESOLVE,
         WD_FORM_VEC_UOP,
     };
     use nova::cl::lsq_v2::store_unit::{
-        ExecStoreDataReq, StoreUnitCL, VecExecStoreReq, VstdDeliveredReq,
-        EXEC_STORE_DATA_EMPTY, VEC_EXEC_STORE_EMPTY,
+        ExecStoreDataReq, ScalarExecStoreAddrReq, StoreUnitCL, VecExecStoreReq, VstdDeliveredReq,
+        EXEC_STORE_DATA_EMPTY, SCALAR_EXEC_STORE_ADDR_EMPTY, VEC_EXEC_STORE_EMPTY,
     };
     use nova::cl::lsq_v2::types::{
         BankByteEntry, DtlbTranslateReq, DtlbTranslateResult, BANK_BYTE_EMPTY,
@@ -6927,10 +6927,6 @@ mod dev2 {
         #[state(default = true)]
         pub ready: bool,
         #[state(default = [0u32; 8])]
-        pub reissue_log: [u32; 8],
-        #[state(default = 0)]
-        pub reissue_cnt: usize,
-        #[state(default = [0u32; 8])]
         pub def_log: [u32; 8],
         #[state(default = 0)]
         pub def_cnt: usize,
@@ -6952,6 +6948,10 @@ mod dev2 {
         p_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
         #[state(default = [PsqRespPendingOut { valid: false, tid: 0, vsq_pos: 0, set: false }; 8])]
         pub resp_log: [PsqRespPendingOut; 8],
+        #[state(default = [PSQ_REISSUE_TLB_EMPTY; 8])]
+        pub reissue_log: [PsqReissueTlbOut; 8],
+        #[state(default = 0)]
+        pub reissue_cnt: usize,
         #[state(default = 0)]
         pub resp_cnt: usize,
         #[pending]
@@ -7004,7 +7004,7 @@ mod dev2 {
             for _ in self.p_drained.drain() {}
             for r in self.p_reissue.drain() {
                 if self.reissue_cnt < 8 {
-                    self.reissue_log[self.reissue_cnt] = r.vsq_id;
+                    self.reissue_log[self.reissue_cnt] = r;
                     self.reissue_cnt += 1;
                 }
             }
@@ -7034,10 +7034,12 @@ mod dev2 {
         sink: CompHandle<Dev2PsqSinkCL>,
         can_wb: Caller<PsqSetCanWbReq, ()>,
         dc_resp: Caller<PsqDcacheRespIn, ()>,
-        tlb_resp: Caller<PsqTlbRespIn, ()>,
         sink_ready: Caller<bool, ()>,
         id_can_wb: ExternalId,
         id_dc_resp: ExternalId,
+        alloc_txn_c: Caller<PsqAllocTlbTxnReq, u32>,
+        tlb_resp_c: Caller<PsqTlbRespIn, ()>,
+        id_alloc_txn: ExternalId,
         id_tlb_resp: ExternalId,
         id_sink_ready: ExternalId,
         resv: Caller<PsqReserveCreditsReq, ()>,
@@ -7109,13 +7111,16 @@ mod dev2 {
             let mut dc_resp: Caller<PsqDcacheRespIn, ()> = Caller::unbound();
             bind(&mut can_wb, &psq, PsqSmall::set_can_wb_ref());
             bind(&mut dc_resp, &psq, PsqSmall::dcache_store_resp_ref());
-            let mut tlb_resp: Caller<PsqTlbRespIn, ()> = Caller::unbound();
             let mut sink_ready: Caller<bool, ()> = Caller::unbound();
-            bind(&mut tlb_resp, &psq, PsqSmall::tlb_resp_ref());
             bind(&mut sink_ready, &sink, Dev2PsqSinkCL::set_ready_ref());
             let id_can_wb = sim.declare_external(&can_wb);
             let id_dc_resp = sim.declare_external(&dc_resp);
-            let id_tlb_resp = sim.declare_external(&tlb_resp);
+            let mut alloc_txn_c: Caller<PsqAllocTlbTxnReq, u32> = Caller::unbound();
+            let mut tlb_resp_c: Caller<PsqTlbRespIn, ()> = Caller::unbound();
+            bind(&mut alloc_txn_c, &psq, PsqSmall::alloc_tlb_txn_ref());
+            bind(&mut tlb_resp_c, &psq, PsqSmall::tlb_resp_ref());
+            let id_alloc_txn = sim.declare_external(&alloc_txn_c);
+            let id_tlb_resp = sim.declare_external(&tlb_resp_c);
             let id_sink_ready = sim.declare_external(&sink_ready);
             sim.elaborate().expect("elaborate dev2 PSQ");
             Self {
@@ -7124,10 +7129,12 @@ mod dev2 {
                 sink,
                 can_wb,
                 dc_resp,
-                tlb_resp,
                 sink_ready,
                 id_can_wb,
                 id_dc_resp,
+                alloc_txn_c,
+                tlb_resp_c,
+                id_alloc_txn,
                 id_tlb_resp,
                 id_sink_ready,
                 resv,
@@ -7254,6 +7261,25 @@ mod dev2 {
             let (sim, zero_part, id) = (&mut self.sim, &mut self.zero_part, self.id_zero_part);
             sim.tick_parts(&mut [(id, &mut || zero_part.call(req))]);
             sim.tick();
+        }
+
+        fn alloc_txn(&mut self, vsq_id: u32) -> u32 {
+            let mut out = nova::cl::lsq_v2::psq::PSQ_TLB_TXN_NONE;
+            let (sim, c, id) = (&mut self.sim, &mut self.alloc_txn_c, self.id_alloc_txn);
+            sim.tick_parts(&mut [(id, &mut || {
+                out = c.call(PsqAllocTlbTxnReq {
+                    tid: 0,
+                    vsq_id,
+                    is_frag1: false,
+                })
+            })]);
+            out
+        }
+
+        fn tlb_resp(&mut self, r: PsqTlbRespIn) {
+            let (sim, c, id) = (&mut self.sim, &mut self.tlb_resp_c, self.id_tlb_resp);
+            sim.tick_parts(&mut [(id, &mut || c.call(r))]);
+            self.sim.tick();
         }
 
         fn entry_slot(&self, pos: u64, data_only: bool) -> Option<usize> {
@@ -8513,10 +8539,9 @@ mod dev2 {
         {
             let s = env.sink.borrow();
             assert_eq!(
-                &s.reissue_log[..s.reissue_cnt],
-                &[0, 1],
-                "unsent staged reissue overwritten, delivered {:?}",
-                &s.reissue_log[..s.reissue_cnt]
+                s.reissue_log[..s.reissue_cnt].iter().map(|r| r.vsq_id).collect::<Vec<_>>(),
+                vec![0, 1],
+                "unsent staged reissue overwritten"
             );
         }
         // Both fresh results land in one cycle (hints are the
@@ -8529,7 +8554,7 @@ mod dev2 {
                 .collect()
         };
         assert_eq!(hints.len(), 2, "two entry-driven txns pending");
-        let (sim, tr, id_tr) = (&mut env.sim, &mut env.tlb_resp, env.id_tlb_resp);
+        let (sim, tr, id_tr) = (&mut env.sim, &mut env.tlb_resp_c, env.id_tlb_resp);
         sim.tick_parts(&mut [(id_tr, &mut || {
             for h in &hints {
                 tr.call(PsqTlbRespIn {
@@ -9009,6 +9034,508 @@ mod dev2 {
             env.sub.parent.borrow().state_fs_idx_latch[0],
             nova::cl::lsq_v2::merge_buffer::MB_FS_IDX_NONE,
             "squash covering sibling 0 clears fs latch"
+        );
+    }
+
+    // ---- DEV2-S5 DTLB dedicated lanes (Grill 4 human-ruled;
+    // P7/Q8 semi-auto). Lane census: 3 load + 2 STA + 1
+    // vector STA + 1 entry-driven retry = DTLBPorts 7, each
+    // dedicated, no Parent queue, no arbitration (Parent
+    // section 1.2a row 19, Block section 2.3). Coverage bins:
+    // lane census, retry priority, nack retry liveness,
+    // tracker incarnation, settle push arms.
+    struct S5Env {
+        sim: Sim,
+        sub: LsqV2Subsystem<24, 32, 16, 8, 4, 24, 12, 8, 56, 1>,
+        sink: CompHandle<super::LsqV2UvmSinkCL>,
+        ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp>,
+        ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp>,
+        ex_ld: Caller<ScalarExecLoadReq, ()>,
+        ex_sta: Caller<ScalarExecStoreAddrReq, ()>,
+        dtlb_r: Caller<DtlbTranslateResult, ()>,
+        walk_done: Caller<usize, bool>,
+        id_is: ExternalId,
+        id_il: ExternalId,
+        id_el: ExternalId,
+        id_es: ExternalId,
+        id_mr: ExternalId,
+        id_wd: ExternalId,
+    }
+
+    impl S5Env {
+        fn new(name: &'static str) -> Self {
+            use super::*;
+            type Sub = LsqV2Subsystem<24, 32, 16, 8, 4, 24, 12, 8, 56, 1>;
+            type Par = nova::cl::lsq_v2::parent::LsqV2ParentCL<24, 32, 16, 8, 1>;
+            let mut sim = Sim::new();
+            let sub = Sub::build(&mut sim, name, 16);
+            let sink = sim.add_named("dev2_s5_sink", LsqV2UvmSinkCL::construct());
+            {
+                let mut p = sub.parent.borrow_mut();
+                bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+                bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+                bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+                bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+                bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+                bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+                bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+                bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+                bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+                bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+            }
+            let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> =
+                Caller::unbound();
+            let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> =
+                Caller::unbound();
+            let mut ex_ld: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
+            let mut ex_sta: Caller<ScalarExecStoreAddrReq, ()> = Caller::unbound();
+            let mut dtlb_r: Caller<DtlbTranslateResult, ()> = Caller::unbound();
+            let mut walk_done: Caller<usize, bool> = Caller::unbound();
+            bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
+            bind(&mut ins_ld, &sub.parent, Par::insert_load_ref());
+            bind(&mut ex_ld, &sub.parent, Par::execute_load_ref());
+            bind(&mut ex_sta, &sub.parent, Par::execute_store_addr_ref());
+            bind(&mut dtlb_r, &sub.parent, Par::dtlb_result_ref());
+            bind(&mut walk_done, &sub.parent, Par::tlb_walk_done_ref());
+            let id_is = sim.declare_external(&ins_st);
+            let id_il = sim.declare_external(&ins_ld);
+            let id_el = sim.declare_external(&ex_ld);
+            let id_es = sim.declare_external(&ex_sta);
+            let id_mr = sim.declare_external(&dtlb_r);
+            let id_wd = sim.declare_external(&walk_done);
+            sim.elaborate().expect("elaborate dev2 s5 subsystem");
+            for _ in 0..4 {
+                sim.tick();
+            }
+            Self {
+                sim,
+                sub,
+                sink,
+                ins_st,
+                ins_ld,
+                ex_ld,
+                ex_sta,
+                dtlb_r,
+                walk_done,
+                id_is,
+                id_il,
+                id_el,
+                id_es,
+                id_mr,
+                id_wd,
+            }
+        }
+
+        fn insert_load(&mut self, rob: u32) -> ParentInsertLoadResp {
+            let mut r = ParentInsertLoadResp::default();
+            let (sim, ins_ld, id) = (&mut self.sim, &mut self.ins_ld, self.id_il);
+            sim.tick_parts(&mut [(id, &mut || {
+                r = ins_ld.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(rob as u64),
+                    pc: 0x8000_1000,
+                    rob_idx: rob,
+                    mem_size: 8,
+                    dest_phys_reg: 20 + rob as usize,
+                    ..ParentInsertLoadReq::default()
+                });
+            })]);
+            assert!(r.accepted, "insert_load rob {rob}");
+            self.sim.tick();
+            r
+        }
+
+        fn insert_store(&mut self, rob: u32) -> ParentInsertStoreResp {
+            let mut r = ParentInsertStoreResp::default();
+            let (sim, ins_st, id) = (&mut self.sim, &mut self.ins_st, self.id_is);
+            sim.tick_parts(&mut [(id, &mut || {
+                r = ins_st.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(rob as u64),
+                    pc: 0x8000_2000,
+                    rob_idx: rob,
+                    mem_size: 8,
+                    ..ParentInsertStoreReq::default()
+                });
+            })]);
+            assert!(r.accepted, "insert_store rob {rob}");
+            self.sim.tick();
+            r
+        }
+
+        fn mmu_reqs(&self) -> Vec<DtlbTranslateReq> {
+            let s = self.sink.borrow();
+            (0..s.mmu_cnt).map(|i| s.mmu_reqs[i]).collect()
+        }
+
+        fn answer(&mut self, req: DtlbTranslateReq) {
+            let (sim, dtlb_r, id) = (&mut self.sim, &mut self.dtlb_r, self.id_mr);
+            sim.tick_parts(&mut [(id, &mut || {
+                dtlb_r.call(DtlbTranslateResult {
+                    tag: req.tag,
+                    is_sq: req.is_sq,
+                    tlb_hint: req.tlb_hint,
+                    paddr: 0x8000_0000 | (req.vaddr & 0xFFFF),
+                    fault: FAULT_NONE,
+                    l1_hit: false,
+                    l1_data: 0,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                })
+            })]);
+            self.sim.tick();
+        }
+
+        fn walk_done(&mut self) -> bool {
+            let mut out = false;
+            let (sim, walk_done, id) = (&mut self.sim, &mut self.walk_done, self.id_wd);
+            sim.tick_parts(&mut [(id, &mut || out = walk_done.call(0))]);
+            out
+        }
+    }
+
+    #[test]
+    fn dev2_s5_peak_lanes_present_same_cycle_no_queue_delay() {
+        use super::*;
+        // 3 load lanes + 2 STA lanes execute in one cycle.
+        // Dedicated lanes present all five in one cycle at
+        // s0-poll latency (exec + 2 ticks in this harness);
+        // the retired Parent queue added one more cycle.
+        let mut env = S5Env::new("dev2_s5_peak");
+        let lds: Vec<_> = (0..3u32).map(|i| env.insert_load(1 + i)).collect();
+        let sts: Vec<_> = (0..2u32).map(|i| env.insert_store(10 + i)).collect();
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        assert_eq!(env.mmu_reqs().len(), 0, "translate before execute");
+        let (sim, ex_ld, ex_sta, id_el, id_es) = (
+            &mut env.sim,
+            &mut env.ex_ld,
+            &mut env.ex_sta,
+            env.id_el,
+            env.id_es,
+        );
+        sim.tick_parts(&mut [
+            (id_el, &mut || {
+                for (i, r) in lds.iter().enumerate() {
+                    ex_ld.call(ScalarExecLoadReq {
+                        valid: true,
+                        tid: 0,
+                        rob_idx: 1 + i as u32,
+                        lq_idx: r.lq_idx,
+                        lq_pos: r.lq_pos,
+                        vaddr: 0x1000 + 0x100 * i as u64,
+                        size: 8,
+                        dest_phys_reg: 21 + i,
+                        ..SCALAR_EXEC_LOAD_EMPTY
+                    });
+                }
+            }),
+            (id_es, &mut || {
+                for (i, r) in sts.iter().enumerate() {
+                    ex_sta.call(ScalarExecStoreAddrReq {
+                        valid: true,
+                        tid: 0,
+                        vsq_id: r.vsq_id,
+                        vsq_pos: r.vsq_pos,
+                        vaddr: 0x2000 + 0x100 * i as u64,
+                        size: 8,
+                        rob_idx: 10 + i as u32,
+                        ..SCALAR_EXEC_STORE_ADDR_EMPTY
+                    });
+                }
+            }),
+        ]);
+        env.sim.tick();
+        assert_eq!(
+            env.mmu_reqs().len(),
+            0,
+            "lane presented before s0 latch poll"
+        );
+        env.sim.tick();
+        let reqs = env.mmu_reqs();
+        assert_eq!(
+            reqs.len(),
+            5,
+            "peak lanes not presented same cycle without queue delay: {reqs:?}"
+        );
+        assert_eq!(reqs.iter().filter(|r| !r.is_sq).count(), 3, "load lane census");
+        assert_eq!(reqs.iter().filter(|r| r.is_sq).count(), 2, "STA lane census");
+        let mut vaddrs: Vec<u64> = reqs.iter().map(|r| r.vaddr).collect();
+        vaddrs.sort_unstable();
+        assert_eq!(vaddrs, vec![0x1000, 0x1100, 0x1200, 0x2000, 0x2100]);
+        // No duplicate presentation in later cycles.
+        for _ in 0..3 {
+            env.sim.tick();
+        }
+        assert_eq!(env.mmu_reqs().len(), 5, "lane request presented twice");
+    }
+
+    #[test]
+    fn dev2_s5_retry_lane_presents_without_queue_delay() {
+        // A Nacked PSQ entry is the retry-lane producer: its
+        // entry-driven re-issue presents on the dedicated
+        // lane, never through a Parent queue.
+        let mut env = S5Env::new("dev2_s5_retry");
+        let st = env.insert_store(10);
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        // Mark the entry Nacked at its write_addr landing
+        // (PSQ section 3.9) through the PSQ seam.
+        {
+            let mut psq = env.sub.psq.borrow_mut();
+            let slot = psq
+                .entries
+                .iter()
+                .position(|e| !e.allocated)
+                .expect("free PSQ slot");
+            psq.entries[slot].allocated = true;
+            psq.entries[slot].tid = 0;
+            psq.entries[slot].vsq_id = st.vsq_id;
+            psq.entries[slot].vsq_pos = st.vsq_pos;
+            psq.entries[slot].vaddr = 0x3000;
+            psq.entries[slot].no_valid_translation = true;
+        }
+        let mut presented_at = None;
+        for t in 0..8 {
+            env.sim.tick();
+            if env.mmu_reqs().iter().any(|r| r.is_sq && r.vaddr == 0x3000) {
+                presented_at = Some(t);
+                break;
+            }
+        }
+        let t = presented_at.expect("retry lane never presented");
+        assert!(
+            t <= 1,
+            "retry presentation took {t} ticks (queue delay or lost re-issue)"
+        );
+        let reqs = env.mmu_reqs();
+        assert_eq!(reqs.len(), 1, "retry presented more than once: {reqs:?}");
+        // Answer it: the mark clears and no second re-issue fires.
+        env.answer(reqs[0]);
+        for _ in 0..6 {
+            env.sim.tick();
+        }
+        assert_eq!(env.mmu_reqs().len(), 1, "answered retry re-issued again");
+        assert!(
+            !env.sub
+                .psq
+                .borrow()
+                .entries
+                .iter()
+                .any(|e| e.allocated && e.no_valid_translation),
+            "fresh retry result did not clear the Nack mark"
+        );
+    }
+
+    #[test]
+    fn dev2_s5_tracker_dup_hint_incarnation_not_freed_by_old_result() {
+        use nova::cl::lsq_v2::load_unit::LOAD_PASS_LATCH_EMPTY;
+        // Same (is_sq, tlb_hint) recycled by a new incarnation
+        // (different tag/vaddr) while the old request is still
+        // outstanding: the old result frees only its own
+        // tracker entry; tlb_walk_done stays false until the
+        // new incarnation answers (P7).
+        let mut env = S5Env::new("dev2_s5_incarnation");
+        {
+            let mut lu = env.sub.load_unit.borrow_mut();
+            let mut p = LOAD_PASS_LATCH_EMPTY;
+            p.valid = true;
+            p.uop.lq_idx = 1;
+            p.lrq_entry_id = 7;
+            p.vaddr = 0x1000;
+            lu.s0_l[0] = p;
+        }
+        for _ in 0..4 {
+            env.sim.tick();
+            if env.mmu_reqs().len() == 1 {
+                break;
+            }
+        }
+        let reqs = env.mmu_reqs();
+        assert_eq!(reqs.len(), 1, "old incarnation not presented: {reqs:?}");
+        let old = reqs[0];
+        assert_eq!(old.tlb_hint, 7);
+        // New incarnation reuses hint 7 with a different tag.
+        {
+            let mut lu = env.sub.load_unit.borrow_mut();
+            let mut p = LOAD_PASS_LATCH_EMPTY;
+            p.valid = true;
+            p.uop.lq_idx = 2;
+            p.lrq_entry_id = 7;
+            p.vaddr = 0x2000;
+            lu.s0_l[0] = p;
+        }
+        for _ in 0..4 {
+            env.sim.tick();
+            if env.mmu_reqs().len() == 2 {
+                break;
+            }
+        }
+        let reqs = env.mmu_reqs();
+        assert_eq!(reqs.len(), 2, "new incarnation not presented: {reqs:?}");
+        let new = reqs[1];
+        assert_eq!(new.tlb_hint, 7);
+        assert_ne!(new.tag, old.tag, "incarnations must differ by tag here");
+        assert!(!env.walk_done(), "walk done with two outstanding");
+        env.answer(old);
+        for _ in 0..3 {
+            env.sim.tick();
+        }
+        assert!(
+            !env.walk_done(),
+            "old result freed the new incarnation tracker entry"
+        );
+        env.answer(new);
+        for _ in 0..3 {
+            env.sim.tick();
+        }
+        assert!(env.walk_done(), "walk not done after both results");
+    }
+
+    #[test]
+    fn dev2_s5_psq_reissue_oldest_order_and_fresh_alloc_priority() {
+        // PSQ sections 2/3.9: entry-driven re-issue in oldest
+        // VSQ order, and it takes the last tlb_txn slot ahead
+        // of a same-cycle fresh alloc_tlb_txn (fresh gets
+        // no-id and retries).
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1)]);
+        // Younger entry lands first (physical slot order is
+        // reverse age), both Nacked.
+        let mut wa1 = PsqEnv::wa_req(1, 1);
+        wa1.nack = true;
+        wa1.line_paddr = 0;
+        let mut wa0 = PsqEnv::wa_req(0, 0);
+        wa0.nack = true;
+        wa0.line_paddr = 0;
+        // Both land in one cycle: younger first in physical
+        // slot order, oldest VSQ entry must re-issue first.
+        env.tick_wa(&[wa1, wa0]);
+        for _ in 0..6 {
+            env.sim.tick();
+            if env.sink.borrow().reissue_cnt >= 2 {
+                break;
+            }
+        }
+        {
+            let s = env.sink.borrow();
+            assert_eq!(s.reissue_cnt, 2, "both marked entries re-issued");
+            assert_eq!(
+                s.reissue_log[0].vsq_id, 0,
+                "oldest VSQ entry re-issues first"
+            );
+            assert_eq!(s.reissue_log[1].vsq_id, 1, "younger re-issues second");
+        }
+        // Priority: fresh env, 15 of 16 txn slots taken, one
+        // marked entry wants the last slot; a fresh alloc in
+        // the re-issue cycle gets no-id.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0)]);
+        for i in 0..15u32 {
+            let id = env.alloc_txn(i);
+            assert_ne!(id, nova::cl::lsq_v2::psq::PSQ_TLB_TXN_NONE, "fill slot {i}");
+        }
+        let mut wa = PsqEnv::wa_req(0, 0);
+        wa.nack = true;
+        wa.line_paddr = 0;
+        env.tick_wa(&[wa]);
+        let fresh = env.alloc_txn(99);
+        assert_eq!(
+            fresh,
+            nova::cl::lsq_v2::psq::PSQ_TLB_TXN_NONE,
+            "fresh alloc took the slot reserved for entry-driven re-issue"
+        );
+        for _ in 0..6 {
+            env.sim.tick();
+            if env.sink.borrow().reissue_cnt >= 1 {
+                break;
+            }
+        }
+        let s = env.sink.borrow();
+        assert_eq!(s.reissue_cnt, 1, "re-issue starved by fresh alloc");
+        assert_eq!(s.reissue_log[0].tlb_hint, 15, "re-issue took the last slot");
+    }
+
+    #[test]
+    fn dev2_s5_psq_nack_result_leaves_retryable_and_settle_push_arms() {
+        // PSQ section 3.9: a Nack answer leaves the entry
+        // marked and retryable with a fresh txn slot (the
+        // answered slot frees). Section 2: the STA settle
+        // pair pushes on nack and fault write_addr arms too;
+        // both settle lines are 3 stages.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1)]);
+        let mut wa0 = PsqEnv::wa_req(0, 0);
+        wa0.nack = true;
+        wa0.line_paddr = 0;
+        let mut wa1 = PsqEnv::wa_req(1, 1);
+        wa1.has_exception = true;
+        env.tick_wa(&[wa0, wa1]);
+        {
+            let psq = env.psq.borrow();
+            assert_eq!(psq.settle_sta_pipe.len(), 3, "STA settle stages");
+            assert_eq!(psq.settle_def_q.len(), 8, "deferred settle FIFO depth");
+            let pushed = psq.settle_sta_pipe[0]
+                .iter()
+                .filter(|p| p.valid)
+                .count();
+            assert_eq!(
+                pushed, 2,
+                "STA settle pair must push on nack and fault arms"
+            );
+        }
+        for _ in 0..6 {
+            env.sim.tick();
+            if env.sink.borrow().reissue_cnt >= 1 {
+                break;
+            }
+        }
+        let first = env.sink.borrow().reissue_log[0];
+        assert_eq!(env.sink.borrow().reissue_cnt, 1, "first re-issue");
+        env.tlb_resp(PsqTlbRespIn {
+            tlb_hint: first.tlb_hint,
+            line_paddr: 0,
+            memory_type: MEM_TYPE_CACHEABLE,
+            fault: false,
+            nack: true,
+        });
+        for _ in 0..8 {
+            env.sim.tick();
+            if env.sink.borrow().reissue_cnt >= 2 {
+                break;
+            }
+        }
+        let s = env.sink.borrow();
+        assert_eq!(
+            s.reissue_cnt, 2,
+            "Nack answer did not leave the entry retryable"
+        );
+        assert_ne!(
+            s.reissue_log[1].tlb_hint, first.tlb_hint,
+            "retry after Nack must take a fresh txn slot"
+        );
+        drop(s);
+        // Fresh answer clears the mark; no third re-issue.
+        let second = env.sink.borrow().reissue_log[1];
+        env.tlb_resp(PsqTlbRespIn {
+            tlb_hint: second.tlb_hint,
+            line_paddr: 0x8000_1000,
+            memory_type: MEM_TYPE_CACHEABLE,
+            fault: false,
+            nack: false,
+        });
+        for _ in 0..6 {
+            env.sim.tick();
+        }
+        assert_eq!(env.sink.borrow().reissue_cnt, 2, "answered entry re-issued");
+        assert!(
+            !env.psq
+                .borrow()
+                .entries
+                .iter()
+                .any(|e| e.allocated && e.no_valid_translation),
+            "fresh answer did not clear the mark"
         );
     }
 }
