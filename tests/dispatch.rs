@@ -492,3 +492,60 @@ fn test_p7_d4_squash_drain_fsm_blocking_seed_and_fst_trace() {
     let _ = std::fs::remove_file(&path);
     let _ = &h.bc;
 }
+
+#[test]
+fn test_c14_dispatch_mem_min_two_slots_store_cap_and_intrabatch_raw_refresh() {
+    let mut h = Harness::new(None);
+
+    // 1. Memory batch requires at least 2 free slots at its start (even for a 1-slot load).
+    h.iqs[CLUSTER_MEM].borrow_mut().free = 1;
+    let mut ld = mk_rec(100, 100, InstCategory::LsuIntLoad);
+    ld.is_load = true;
+    ld.mem_size = 8;
+    ld.num_dests = 1;
+    ld.phys_dest_reg[0] = mk_phys(20);
+    let mut req1 = RENAME_TO_IEW_REQ_EMPTY;
+    req1.valid[0] = true;
+    req1.insts[0] = ld;
+    req1.size = 1;
+    let rn = h.rename_in.clone();
+    h.sim.tick_with(|| rn.call(req1));
+    h.sim.tick();
+    assert_eq!(h.iqs[CLUSTER_MEM].borrow().len, 0, "mem batch must block when free < 2");
+    assert_eq!(h.dut.borrow().state_fsm[0], FSM_BLOCKED);
+
+    // Raise free to 2 -> load dispatches.
+    h.iqs[CLUSTER_MEM].borrow_mut().free = 2;
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.iqs[CLUSTER_MEM].borrow().len, 1);
+
+    // 2. Intra-batch RAW readiness refresh: older producer writes flat_index 42,
+    // younger consumer arrives with stale src_ready[0] = true -> Dispatch must clear ready_src_idx[0].
+    let mut p_prod = mk_rec(200, 200, InstCategory::IntAluRr);
+    p_prod.num_dests = 1;
+    p_prod.phys_dest_reg[0] = mk_phys(42);
+    let mut p_cons = mk_rec(201, 201, InstCategory::IntAluRr);
+    p_cons.num_srcs = 1;
+    p_cons.phys_src_reg[0] = mk_phys(42);
+    p_cons.src_ready[0] = true;
+    p_cons.num_dests = 1;
+    p_cons.phys_dest_reg[0] = mk_phys(43);
+    let mut req2 = RENAME_TO_IEW_REQ_EMPTY;
+    req2.valid[0] = true;
+    req2.insts[0] = p_prod;
+    req2.valid[1] = true;
+    req2.insts[1] = p_cons;
+    req2.size = 2;
+    h.sim.tick_with(|| rn.call(req2));
+    h.sim.tick();
+    h.sim.tick();
+    let ib_len = h.iqs[CLUSTER_INT].borrow().len;
+    assert!(ib_len >= 1);
+    let last_batch = h.iqs[CLUSTER_INT].borrow().batches[ib_len - 1];
+    assert_eq!(last_batch.count, 2);
+    assert!(
+        !last_batch.reqs[1].ready_src_idx[0] && !last_batch.reqs[1].insert_ready_bits[0],
+        "intra-batch producer must override stale Rename readiness"
+    );
+}

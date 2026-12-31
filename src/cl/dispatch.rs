@@ -441,14 +441,20 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
 
                     let cid = pure::cluster_for_category(rec.category);
                     let target_free = self.iq_free_count[cid].call(());
+                    // C14a (Dispatch §2): a memory batch requires at least two free slots at its start.
+                    let mem_batch_min_blocked =
+                        cid == CLUSTER_MEM && batch_cluster_inserts[cid] == 0 && target_free < 2;
                     let slot_cost = if cid == CLUSTER_MEM && rec.is_store {
                         2usize
                     } else {
                         1usize
                     };
                     let avail = target_free.saturating_sub(batch_cluster_slots[cid]);
-                    let iq_blocked = avail < slot_cost
-                        || batch_cluster_inserts[cid] >= pure::cluster_insert_cap(cid)
+                    let cap = pure::cluster_insert_cap(cid);
+                    let iq_blocked = mem_batch_min_blocked
+                        || avail < slot_cost
+                        || batch_cluster_slots[cid].wrapping_add(slot_cost) > cap
+                        || batch_cluster_inserts[cid] >= cap
                         || !self.iq_dispatch[cid].rdy();
 
                     if load_blocked || store_blocked || iq_blocked {
@@ -622,9 +628,9 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
             while pbi < batch_count {
                 let mut s_idx = 0;
                 while s_idx < batch_reqs[pbi].num_src_regs && s_idx < MAX_SRC_REGS {
-                    if !batch_reqs[pbi].ready_src_idx[s_idx] {
-                        let sf = batch_reqs[pbi].phys_src_reg[s_idx].flat_index;
-                        let mut in_batch = false;
+                    let sf = batch_reqs[pbi].phys_src_reg[s_idx].flat_index;
+                    let mut in_batch = false;
+                    if sf != 0 {
                         let mut pk = 0;
                         while pk < pre_len {
                             if pre_flat[pk] == sf {
@@ -633,11 +639,15 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             }
                             pk += 1;
                         }
-                        if !in_batch {
-                            let (ready, _, _) = self.sb_get_producer.call(sf);
-                            if ready {
-                                batch_reqs[pbi].insert_ready_bits[s_idx] = true;
-                            }
+                    }
+                    if in_batch {
+                        // C14a (Dispatch §2): older producer in this batch overrides stale readiness.
+                        batch_reqs[pbi].ready_src_idx[s_idx] = false;
+                        batch_reqs[pbi].insert_ready_bits[s_idx] = false;
+                    } else if !batch_reqs[pbi].ready_src_idx[s_idx] {
+                        let (ready, _, _) = self.sb_get_producer.call(sf);
+                        if ready {
+                            batch_reqs[pbi].insert_ready_bits[s_idx] = true;
                         }
                     }
                     s_idx += 1;
