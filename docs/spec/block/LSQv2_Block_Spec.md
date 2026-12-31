@@ -599,7 +599,7 @@ Derived predicates: `isDeviceRegion = bit2`, `isMMIO = bit1`, `isPbmtNC = bit0 �
 
 ### 5.2 Classification (PMA + PBMT)
 
-`classify(paddr, pbmt)` runs with `pbmt ∈ {PMA(00), NC(01), IO(10)}` from the PTE. Svpbmt carries the value in the DTLB response path. PBMT=11 is reserved and is never a `classify()` input. A PTE that carries 11 faults in the MMU leaf check before translation completes (MMU §4.6). So `classify()` is never reached for PBMT=11:
+`classify(paddr, pbmt)` runs with `pbmt ∈ {PMA(00), NC(01), IO(10)}` from the PTE. Svpbmt carries the value in the DTLB response path. PBMT=11 is reserved and is never a `classify()` input. A PTE that carries 11 faults in the MMU leaf check before translation completes (MMU §4.8). So `classify()` is never reached for PBMT=11:
 
 ```text
 pma = PMA_REGIONS.lookup(paddr)        # (is_device_region, cacheable) — §2.5

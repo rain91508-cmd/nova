@@ -623,7 +623,11 @@ impl<
         const PTE_U: u64 = 1 << 4;
         const PTE_A: u64 = 1 << 6;
         const PTE_D: u64 = 1 << 7;
-        const PTE_UPPER_RSVD: u64 = 0xFFC0_0000_0000_0000; // N + PBMT + reserved [63:54]
+        // N [63] and reserved [60:54]; PBMT [62:61] is
+        // Svpbmt: leaf 1/2 stand, 3 faults, pointer nonzero
+        // faults (MMU spec section 4.8).
+        const PTE_UPPER_RSVD: u64 = 0x9FC0_0000_0000_0000;
+        const PTE_PBMT: u64 = 0x6000_0000_0000_0000;
 
         let mut a = (satp & 0x0FFF_FFFF_FFFF) << 12;
         for level in (0..=2u32).rev() {
@@ -633,13 +637,13 @@ impl<
             if (pte & PTE_V) == 0 || ((pte & PTE_W) != 0 && (pte & PTE_R) == 0) {
                 return Err(fault_code);
             }
-            if (pte & PTE_UPPER_RSVD) != 0 {
+            if (pte & PTE_UPPER_RSVD) != 0 || (pte & PTE_PBMT) == PTE_PBMT {
                 return Err(fault_code);
             }
             let rwx = pte & (PTE_R | PTE_W | PTE_X);
             if rwx == 0 {
                 // Non-leaf pointer.
-                if (pte & (PTE_D | PTE_A | PTE_U)) != 0 || level == 0 {
+                if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT)) != 0 || level == 0 {
                     return Err(fault_code);
                 }
                 a = ((pte >> 10) & 0x0FFF_FFFF_FFFF) << 12;

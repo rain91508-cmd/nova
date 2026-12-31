@@ -196,9 +196,13 @@ A fault from the data TLB or the last-page entry carries
 reserved field has no consumer. MMU drives the reserved field
 with zero.
 
-`memory_type` is valid on a success response. The value is the
-memory classification of the leaf page. The classification
-encoding stands at its home spec. MMU returns the value only.
+`memory_type` is valid on a success response. MMU classifies
+the physical address at translation. The classification
+takes the leaf page-based memory type as its second input
+(§4.8, §4.9). The classification function and the region
+table stand at the LSQ Block spec, sections 2.5 and 5.2.
+The identity path has no page table entry. The identity
+path classifies with the PMA value alone.
 
 ### 3.3 Instruction ports
 
@@ -554,7 +558,26 @@ A table entry must be valid. A reserved combination faults. A
 write-without-read leaf faults. A misaligned superpage leaf faults. A
 nonzero reserved field faults.
 
-A nonzero napot bit faults. A nonzero page-based memory type faults.
+A nonzero napot bit faults.
+
+Svpbmt stands. The leaf entry holds the page-based memory
+type in bits 62 and 61. Value 0 names the PMA table. Value
+1 names non-cacheable memory. Value 2 names I/O memory.
+Value 3 is reserved. Value 3 faults on a leaf entry. Value
+3 faults on a pointer entry. A nonzero value on a pointer
+entry faults.
+
+The filled entry holds the value. The data response
+classification takes the value as its second input. The
+precedence rule stands at LSQ Block section 5.2. A nonzero
+value overrides the cacheable bit of the region.
+
+No enable bit gates the value. The machine and hypervisor
+environment configuration fields gate nothing here. A leaf
+value of 1 or 2 stands in each privilege and stage. The
+instruction response carries no memory type. A fetch leaf
+value of 1 or 2 stands and drops. The fetch answer names
+no memory type.
 
 The user bit checks against privilege. A user page faults for
 supervisor fetch. A user page faults for supervisor data
@@ -579,6 +602,11 @@ The guest leaf gives a guest physical address. A final guest walk
 translates that address. The effective permission is the intersection of
 both stages. The accessed bit is the intersection of both leaves. The
 dirty bit is the intersection of both leaves.
+
+The page-based memory type folds by select. A nonzero
+virtual-supervisor value stands. A zero virtual-supervisor
+value takes the guest value. A skipped stage folds value
+0. The fold forms no reserved value.
 
 One combined entry fills once. The entry carries both identity tags. One
 lookup answers later requests.

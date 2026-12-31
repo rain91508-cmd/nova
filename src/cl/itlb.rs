@@ -298,7 +298,13 @@ pub mod pure {
             user: false,
         };
 
-        if (pte & PTE_RSVD) != 0 || (pte & PTE_N) != 0 || (pte & PTE_PBMT) != 0 {
+        // Svpbmt (MMU spec section 4.8): a leaf PBMT of 1
+        // (NC) or 2 (IO) stands on a fetch walk; the fetch
+        // response carries no memory type, so the value
+        // drops here. The reserved value 3 faults on any
+        // entry, and a nonzero PBMT on a pointer entry
+        // faults below.
+        if (pte & PTE_RSVD) != 0 || (pte & PTE_N) != 0 || (pte & PTE_PBMT) == PTE_PBMT {
             return fault;
         }
 
