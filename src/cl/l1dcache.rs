@@ -485,6 +485,12 @@ pub struct PairedDemand {
     /// a serial age-compare priority scan in the presentation
     /// cycle.
     pub rank: u8,
+    /// Eligible bank losses while due or becoming due
+    /// (spec 3.8): at `L1D_MAX_DEFERRALS` the entry is
+    /// promoted and its grant precedes a fill write and a
+    /// promoted drain merge, bounding bank-retry latency
+    /// under a sustained write stream.
+    pub bank_defer: u8,
     /// Registered selected-byte payload for a local demand:
     /// base bytes with the Sbuffer overlay already applied,
     /// computed in the cycle before presentation eligibility
@@ -545,6 +551,7 @@ pub const PAIRED_DEMAND_EMPTY: PairedDemand = PairedDemand {
     hit_way: 0,
     age: 0,
     rank: 0,
+    bank_defer: 0,
     payload_valid: false,
     payload_hit: false,
     payload_staged: false,
@@ -735,14 +742,16 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     /// Data-bank 1RW overlaps this cycle (spec 0.2): a write
     /// bank (refill commit or Sbuffer drain merge) that a
     /// granted read bank or the other write also names.
-    /// Independent reads defer against the refill write in
-    /// Phase B.1; fast/pool prior reservations and the drain
-    /// merge are counted here so any residue is visible
-    /// rather than silent. Must stay zero.
+    /// Granted reads are the independent reads, C3 payload
+    /// registrations and due pool lookups allocated in the
+    /// reservation scan; a registered payload presents from
+    /// its register and names no read bank. Counted here so
+    /// any arbitration residue is visible. Must stay zero.
     data_1rw_violation_count: usize,
     next_held_load: [Option<LoadToDCacheReq>; N_RD],
     next_held_load_defer: [u8; N_RD],
     next_sbuf_defer: [u8; NUM_SBUF],
+    next_fill_defer: u8,
     next_held_store: Option<StoreToDCacheReq>,
     next_held_pl2_load_resp: [Option<L1DPL2LoadResp>; N_RD],
     next_held_pl2_store_resp: Option<L1DPL2StoreResp>,
@@ -1848,6 +1857,12 @@ pub struct L1DCacheCL<
     /// priority over maintenance (spec 3.8).
     #[state(default = [0; NUM_SBUF])]
     state_sbuf_defer: [u8; NUM_SBUF],
+    /// Eligible bank losses per pending fill while its
+    /// publication waits for a promoted pool entry or drain
+    /// (spec 0.2/3.8); at `L1D_MAX_DEFERRALS` the fill is
+    /// promoted and younger fast grants yield its banks.
+    #[state(default = 0)]
+    state_fill_defer: u8,
     /// Data-bank 1RW overlap count (spec 0.2), folded from
     /// the per-cycle delta. Tag-replica publication is not
     /// counted here: the staged-fill slot owns its way from
@@ -2767,300 +2782,32 @@ impl<
         let mut indep_deferred_banks = [0usize; 16];
         let mut indep_deferred_count = 0usize;
 
-        // ---- Bank reservations for reads due this cycle ----
-        // Fast returns hold their grant from C2 arbitration (3.8):
-        // the C3 status slot reads this cycle, and a due pool
-        // entry presents this cycle. Pool winners are selected in
-        // Phase P.1 order (fast first, then age, one per lane) so
-        // only entries that will actually read reserve a bank.
-        let mut reserved_fast_banks = [0usize; 16];
-        let mut reserved_fast_count = 0usize;
-        let mut pipe_fast_banks = [0usize; 16];
-        let mut pipe_fast_count = 0usize;
-        let mut reserved_pool_banks = [0usize; 16];
-        let mut reserved_pool_count = 0usize;
-        // Registered pool service order, shared by the bank
-        // reservation scan below and Phase P.1: scatter the
-        // live entries by the rank registered at the last
-        // commit edge. The rank order is exactly the former
-        // serial scan order (fast first, then age, then slot
-        // index); a rank set that does not scatter cleanly
-        // (only reachable through host state manipulation)
-        // falls back to recomputing that order directly.
-        let mut pool_order = [usize::MAX; RESP_DEPTH];
-        let mut pool_order_count = 0usize;
-        {
-            let mut scatter_ok = true;
-            let mut i = 0usize;
-            while i < RESP_DEPTH {
-                let e = self.state_paired_pool[i];
-                if e.valid {
-                    let r = e.rank as usize;
-                    if r >= RESP_DEPTH || pool_order[r] != usize::MAX {
-                        scatter_ok = false;
-                        break;
-                    }
-                    pool_order[r] = i;
-                    pool_order_count += 1;
-                }
-                i += 1;
-            }
-            if scatter_ok {
-                let mut r = 0usize;
-                while r < pool_order_count {
-                    if pool_order[r] == usize::MAX {
-                        scatter_ok = false;
-                        break;
-                    }
-                    r += 1;
-                }
-            }
-            if !scatter_ok {
-                pool_order = [usize::MAX; RESP_DEPTH];
-                pool_order_count = 0;
-                let mut i = 0usize;
-                while i < RESP_DEPTH {
-                    if self.state_paired_pool[i].valid {
-                        let e = self.state_paired_pool[i];
-                        let mut at = pool_order_count;
-                        while at > 0 {
-                            let b = self.state_paired_pool[pool_order[at - 1]];
-                            let e_first = (e.fast && !b.fast)
-                                || (e.fast == b.fast && e.age < b.age);
-                            if !e_first {
-                                break;
-                            }
-                            pool_order[at] = pool_order[at - 1];
-                            at -= 1;
-                        }
-                        pool_order[at] = i;
-                        pool_order_count += 1;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        // Bank claim masks mirroring the reservation lists
-        // below: a claim check is one mask bit, not a list scan.
-        let mut reserved_fast_mask = [false; 128];
-        let mut reserved_pool_mask = [false; 128];
-        {
-            let mut lane = 0usize;
-            while lane < N_RD {
-                let slot = self.state_paired_pipe[lane][2];
-                if slot.valid && slot.data_on_time && slot.hit_way_valid {
-                    let set = pure::extract_index(slot.paddr, NUM_SETS);
-                    let smask = pure::sector_mask(
-                        pure::byte_offset(slot.paddr),
-                        slot.size as usize,
-                        slot.use_bank_map,
-                        &slot.bank_map,
-                    );
-                    let mut sec = 0usize;
-                    while sec < 4 {
-                        if smask.wrapping_shr(sec as u32) & 1 != 0 && reserved_fast_count < 16 {
-                            let bank = pure::bank_id(set, slot.hit_way, sec, NUM_SETS, ASSOC);
-                            reserved_fast_banks[reserved_fast_count] = bank;
-                            reserved_fast_count += 1;
-                            if bank < 128 {
-                                reserved_fast_mask[bank] = true;
-                            }
-                            if pipe_fast_count < 16 {
-                                pipe_fast_banks[pipe_fast_count] = bank;
-                                pipe_fast_count += 1;
-                            }
-                        }
-                        sec += 1;
-                    }
-                }
-                lane += 1;
-            }
-            let mut lane_presented = [false; N_RD];
-            let mut iter = 0usize;
-            while iter < pool_order_count {
-                let pi = pool_order[iter];
-                iter += 1;
-                let dem = self.state_paired_pool[pi];
-                if dem.state == DEMAND_WAIT_PL2 || dem.state == DEMAND_NEED_PL2 || dem.due_in > 1 {
-                    continue;
-                }
-                if lane_presented[dem.lane] {
-                    continue;
-                }
-                if dem.state == DEMAND_RESULT {
-                    if self.lsq_dcache_paired_load_resp.rdy() {
-                        lane_presented[dem.lane] = true;
-                    }
-                    continue;
-                }
-                // DEMAND_LOCAL due: reserve its banks if free.
-                if dem.hit_way_valid {
-                    let set = pure::extract_index(dem.paddr, NUM_SETS);
-                    let smask = pure::sector_mask(
-                        pure::byte_offset(dem.paddr),
-                        dem.size as usize,
-                        dem.use_bank_map,
-                        &dem.bank_map,
-                    );
-                    let mut conflict = false;
-                    let mut sec = 0usize;
-                    while sec < 4 {
-                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
-                            let bank = pure::bank_id(set, dem.hit_way, sec, NUM_SETS, ASSOC);
-                            if bank < 128
-                                && (reserved_fast_mask[bank] || reserved_pool_mask[bank])
-                            {
-                                conflict = true;
-                            }
-                        }
-                        sec += 1;
-                    }
-                    if conflict {
-                        continue;
-                    }
-                    let mut sec = 0usize;
-                    while sec < 4 {
-                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
-                            let bank = pure::bank_id(set, dem.hit_way, sec, NUM_SETS, ASSOC);
-                            if dem.fast {
-                                if reserved_fast_count < 16 {
-                                    reserved_fast_banks[reserved_fast_count] = bank;
-                                    reserved_fast_count += 1;
-                                    if bank < 128 {
-                                        reserved_fast_mask[bank] = true;
-                                    }
-                                }
-                            } else if reserved_pool_count < 16 {
-                                reserved_pool_banks[reserved_pool_count] = bank;
-                                reserved_pool_count += 1;
-                                if bank < 128 {
-                                    reserved_pool_mask[bank] = true;
-                                }
-                            }
-                        }
-                        sec += 1;
-                    }
-                }
-                lane_presented[dem.lane] = true;
-            }
-        }
-
-        // ---- Drain promotion (spec 3.8 MaxDeferrals) ----
-        // A drainable Sbuffer entry that has lost the PL2 store
-        // port MaxDeferrals times wins it this cycle; maintenance
-        // and ordered forms hold. A same-line INVAL still drops
-        // the entry first (3.6 discard), so it does not promote
-        // against that operation.
-        let mut drain_promoted = false;
-        {
-            let mut oldest_idx: Option<usize> = None;
-            let mut oldest_stamp = 0u64;
-            let mut si = 0usize;
-            while si < NUM_SBUF {
-                let e = self.state_sbuf[si];
-                if e.valid && (oldest_idx.is_none() || e.stamp < oldest_stamp) {
-                    oldest_idx = Some(si);
-                    oldest_stamp = e.stamp;
-                }
-                si += 1;
-            }
-            let mut si = 0usize;
-            while si < NUM_SBUF {
-                let e = self.state_sbuf[si];
-                let drainable = e.valid && (!e.ordered || oldest_idx == Some(si));
-                if drainable && self.state_sbuf_defer[si] >= L1D_MAX_DEFERRALS {
-                    let inval_same = match work_store {
-                        Some(st) => {
-                            st.cbo_type == CBO_INVAL
-                                && pure::line_addr_of(st.phys_addr) == e.line_addr
-                        }
-                        None => false,
-                    } || match work_ctrl {
-                        Some(cmd) => {
-                            cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == e.line_addr
-                        }
-                        None => false,
-                    };
-                    if !inval_same {
-                        drain_promoted = true;
-                    }
-                }
-                si += 1;
-            }
-        }
-
-        // §3.9 absorb eligibility of this tick's intake store, decided before
-        // any reader overlay: rank-1 forwarding applies only to a store that
-        // absorbs this cycle. A blocked absorb (full buffer / barrier against
-        // a live entry / merge into an ordered entry / same-line CacheCtrl
-        // INVAL) holds the store; same-line loads hold with it rather than
-        // complete around an older buffered write.
-        let mut intake_absorbs = false;
-        let mut blocked_absorb_line: Option<u64> = None;
-        if let Some(st) = work_store {
-            if pure::is_absorbable(&st) {
-                let la = pure::line_addr_of(st.phys_addr);
-                let mut cam: Option<usize> = None;
-                let mut free = false;
-                let mut si = 0;
-                while si < NUM_SBUF {
-                    if self.state_sbuf[si].valid && self.state_sbuf[si].line_addr == la {
-                        cam = Some(si);
-                    }
-                    if !self.state_sbuf[si].valid {
-                        free = true;
-                    }
-                    si += 1;
-                }
-                let ctrl_inval_same = match work_ctrl {
-                    Some(cmd) => cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == la,
-                    None => false,
-                };
-                if snoop_line == Some(la) {
-                    // Spec 3.10: new accesses to the snoop line
-                    // block during the invalidation. The store
-                    // holds and absorbs after the ack, so its
-                    // bytes follow the snoop and are never
-                    // discarded by it.
-                    blocked_absorb_line = Some(la);
-                } else if ctrl_inval_same {
-                    // §3.6: serialize same-line operations. The INVAL (and
-                    // its Sbuffer drop) completes first; absorbing in the
-                    // same cycle would either be discarded by the drop or
-                    // resurrect bytes past the ack, by entry presence.
-                    blocked_absorb_line = Some(la);
-                } else {
-                    match cam {
-                        // §3.9: barrier drains the live entry before
-                        // acceptance; a later store cannot merge into an
-                        // ordered entry. Drain order stays oldest-eligible.
-                        Some(eidx) if st.barrier || self.state_sbuf[eidx].ordered => {
-                            blocked_absorb_line = Some(la);
-                        }
-                        Some(_) => intake_absorbs = true,
-                        None => {
-                            if free {
-                                intake_absorbs = true;
-                            } else {
-                                // Full buffer: hold the alloc until a drain
-                                // frees an entry (a merge above still
-                                // absorbs, §3.9).
-                                blocked_absorb_line = Some(la);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let intake_store_snap = if intake_absorbs { work_store } else { None };
-
         // ---- Phase A (§3.4): Refill staging ----
-        let refill_opt = self.pending_refill.try_consume();
+        // The push is peeked, not consumed, until the bank
+        // arbitration after the reservation scan grants its
+        // write banks. Victim selection and suppression
+        // resolve here so the scan can allocate read grants
+        // against the fill write banks: a promoted pool
+        // entry wins and defers the fill whole, while a C3
+        // fast slot (status not yet issued) and a due pool
+        // entry without a registered payload (bank retry
+        // form) yield their read grant to the fill write; a
+        // registered payload presents beside it. A
+        // suppressed fill always consumes: it writes no bank.
+        let refill_peek = if self.pending_refill.valid() {
+            Some(self.pending_refill.peek())
+        } else {
+            None
+        };
+        let mut refill_opt: Option<PL2RefillPush> = None;
         let mut refill_victim_way = 0usize;
         let mut refill_evict_line: Option<u64> = None;
         let mut refill_suppress = false;
+        let refill_saved_evict_count = evict_push_count;
+        let refill_saved_inval_count = inval_count;
+        let mut refill_bank_mask = [false; 128];
 
-        if let Some(rf) = refill_opt {
+        if let Some(rf) = refill_peek {
             // §1.12: the push names one aligned line; mask defensively so a
             // stray offset cannot alias tag/index extraction downstream.
             let rf_la = pure::line_addr_of(rf.line_addr);
@@ -3146,6 +2893,618 @@ impl<
                 if refill_evict_line.is_some() {
                     evict_push_count = 0;
                 }
+            }
+            // Fill write banks under one grant (spec 2.1):
+            // every sector bank of the victim way. Empty
+            // for a suppressed fill.
+            if !refill_suppress {
+                let mut sec = 0usize;
+                while sec < 4 {
+                    let bank = pure::bank_id(index, refill_victim_way, sec, NUM_SETS, ASSOC);
+                    if bank < 128 {
+                        refill_bank_mask[bank] = true;
+                    }
+                    sec += 1;
+                }
+            }
+        }
+
+        // ---- Drain promotion (spec 3.8 MaxDeferrals) ----
+        // A drainable Sbuffer entry that has lost the PL2 store
+        // port MaxDeferrals times wins it this cycle; maintenance
+        // and ordered forms hold. A same-line INVAL still drops
+        // the entry first (3.6 discard), so it does not promote
+        // against that operation.
+        let mut drain_promoted = false;
+        {
+            let mut oldest_idx: Option<usize> = None;
+            let mut oldest_stamp = 0u64;
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                if e.valid && (oldest_idx.is_none() || e.stamp < oldest_stamp) {
+                    oldest_idx = Some(si);
+                    oldest_stamp = e.stamp;
+                }
+                si += 1;
+            }
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                let drainable = e.valid && (!e.ordered || oldest_idx == Some(si));
+                if drainable && self.state_sbuf_defer[si] >= L1D_MAX_DEFERRALS {
+                    let inval_same = match work_store {
+                        Some(st) => {
+                            st.cbo_type == CBO_INVAL
+                                && pure::line_addr_of(st.phys_addr) == e.line_addr
+                        }
+                        None => false,
+                    } || match work_ctrl {
+                        Some(cmd) => {
+                            cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == e.line_addr
+                        }
+                        None => false,
+                    };
+                    if !inval_same {
+                        drain_promoted = true;
+                    }
+                }
+                si += 1;
+            }
+        }
+
+        // Promoted-drain merge banks (spec 3.8): the oldest
+        // promoted drainable entry reserves its masked sector
+        // banks against younger grants (independent reads, new
+        // fast grants, a due-count pool entry becoming due and
+        // a refill write), so bank deferral of the drain is
+        // bounded by the reservations already granted. The
+        // mask is recomputed from the entry and the resident
+        // way each cycle; an absorb that adds a sector this
+        // cycle is covered from the next cycle, when the entry
+        // mask carries it.
+        let mut promoted_drain_mask = [false; 128];
+        if drain_promoted {
+            let mut oldest_idx: Option<usize> = None;
+            let mut oldest_stamp = 0u64;
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                if e.valid && (oldest_idx.is_none() || e.stamp < oldest_stamp) {
+                    oldest_idx = Some(si);
+                    oldest_stamp = e.stamp;
+                }
+                si += 1;
+            }
+            let mut victim: Option<usize> = None;
+            let mut victim_stamp = u64::MAX;
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                let drainable = e.valid && (!e.ordered || oldest_idx == Some(si));
+                if drainable
+                    && self.state_sbuf_defer[si] >= L1D_MAX_DEFERRALS
+                    && e.stamp < victim_stamp
+                {
+                    let inval_same = match work_store {
+                        Some(st) => {
+                            st.cbo_type == CBO_INVAL
+                                && pure::line_addr_of(st.phys_addr) == e.line_addr
+                        }
+                        None => false,
+                    } || match work_ctrl {
+                        Some(cmd) => {
+                            cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == e.line_addr
+                        }
+                        None => false,
+                    };
+                    if !inval_same {
+                        victim = Some(si);
+                        victim_stamp = e.stamp;
+                    }
+                }
+                si += 1;
+            }
+            if let Some(vi) = victim {
+                let e = self.state_sbuf[vi];
+                let index = pure::extract_index(e.line_addr, NUM_SETS);
+                let tg = pure::extract_tag(e.line_addr, idx_bits);
+                let mut w = 0usize;
+                while w < ASSOC {
+                    if self.state_tag_valid[index][w] && self.maint_tag(index, w) == tg {
+                        let mut sec = 0usize;
+                        while sec < 4 {
+                            if (e.line_mask >> (sec * L1D_SECTOR_BYTES)) & 0xFFFF != 0 {
+                                let bank = pure::bank_id(index, w, sec, NUM_SETS, ASSOC);
+                                if bank < 128 {
+                                    promoted_drain_mask[bank] = true;
+                                }
+                            }
+                            sec += 1;
+                        }
+                        break;
+                    }
+                    w += 1;
+                }
+            }
+        }
+        // Pending-fill bank deferral (spec 0.2/3.8): a fill
+        // whose write banks name a promoted pool entry
+        // (or a promoted drain merge bank) stays pending and
+        // retries next cycle; the push is retained exactly
+        // once in the intake slot, which also keeps prologue
+        // acceptance blocked while the tag update is pending.
+        let mut next_fill_defer = self.state_fill_defer;
+        let fill_promoted = self.state_fill_defer >= L1D_MAX_DEFERRALS;
+        let mut fill_deferred_mask = [false; 128];
+
+        // §3.9 absorb eligibility of this tick's intake store, decided before
+        // any reader overlay: rank-1 forwarding applies only to a store that
+        // absorbs this cycle. A blocked absorb (full buffer / barrier against
+        // a live entry / merge into an ordered entry / same-line CacheCtrl
+        // INVAL) holds the store; same-line loads hold with it rather than
+        // complete around an older buffered write.
+        let mut intake_absorbs = false;
+        let mut blocked_absorb_line: Option<u64> = None;
+        if let Some(st) = work_store {
+            if pure::is_absorbable(&st) {
+                let la = pure::line_addr_of(st.phys_addr);
+                let mut cam: Option<usize> = None;
+                let mut free = false;
+                let mut si = 0;
+                while si < NUM_SBUF {
+                    if self.state_sbuf[si].valid && self.state_sbuf[si].line_addr == la {
+                        cam = Some(si);
+                    }
+                    if !self.state_sbuf[si].valid {
+                        free = true;
+                    }
+                    si += 1;
+                }
+                let ctrl_inval_same = match work_ctrl {
+                    Some(cmd) => cmd.op == CBO_INVAL && pure::line_addr_of(cmd.line_addr) == la,
+                    None => false,
+                };
+                if snoop_line == Some(la) {
+                    // Spec 3.10: new accesses to the snoop line
+                    // block during the invalidation. The store
+                    // holds and absorbs after the ack, so its
+                    // bytes follow the snoop and are never
+                    // discarded by it.
+                    blocked_absorb_line = Some(la);
+                } else if ctrl_inval_same {
+                    // §3.6: serialize same-line operations. The INVAL (and
+                    // its Sbuffer drop) completes first; absorbing in the
+                    // same cycle would either be discarded by the drop or
+                    // resurrect bytes past the ack, by entry presence.
+                    blocked_absorb_line = Some(la);
+                } else {
+                    match cam {
+                        // §3.9: barrier drains the live entry before
+                        // acceptance; a later store cannot merge into an
+                        // ordered entry. Drain order stays oldest-eligible.
+                        Some(eidx) if st.barrier || self.state_sbuf[eidx].ordered => {
+                            blocked_absorb_line = Some(la);
+                        }
+                        Some(_) => intake_absorbs = true,
+                        None => {
+                            if free {
+                                intake_absorbs = true;
+                            } else {
+                                // Full buffer: hold the alloc until a drain
+                                // frees an entry (a merge above still
+                                // absorbs, §3.9).
+                                blocked_absorb_line = Some(la);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let intake_store_snap = if intake_absorbs { work_store } else { None };
+
+        // Predicted drain merge banks (spec 0.2/3.8): the
+        // drain candidate Phase B2 will select, resolved
+        // here so the reservation scan can allocate read
+        // grants against its masked merge banks, exactly as
+        // for the fill write. A promoted pool entry wins
+        // and defers the drain whole in Phase B2; a C3 fast
+        // slot yields only its payload registration (the
+        // presentation lookup keeps the fast slot), a due
+        // pool entry without a registered payload takes its
+        // bank retry, and a registered payload presents
+        // beside the merge. If Phase B2 selects a
+        // different entry (a maintenance beat or a stalled
+        // store sink intervenes), its actual merge banks
+        // are rechecked there against every grant.
+        let mut drain_bank_mask = [false; 128];
+        {
+            let mut oldest_idx: Option<usize> = None;
+            let mut oldest_stamp = 0u64;
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                if e.valid && (oldest_idx.is_none() || e.stamp < oldest_stamp) {
+                    oldest_idx = Some(si);
+                    oldest_stamp = e.stamp;
+                }
+                si += 1;
+            }
+            let mut drainable = [false; NUM_SBUF];
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                let e = self.state_sbuf[si];
+                let dropped = match work_store {
+                    Some(st) => {
+                        st.cbo_type == CBO_INVAL
+                            && pure::line_addr_of(st.phys_addr) == e.line_addr
+                    }
+                    None => false,
+                } || match work_ctrl {
+                    Some(cmd) => {
+                        cmd.op == CBO_INVAL
+                            && pure::line_addr_of(cmd.line_addr) == e.line_addr
+                    }
+                    None => false,
+                };
+                if e.valid && !dropped && (!e.ordered || oldest_idx == Some(si)) {
+                    drainable[si] = true;
+                }
+                si += 1;
+            }
+            let snoop_victim = match snoop_sbuf_idx {
+                Some(v) if drainable[v] && self.state_sbuf_attempted[v] => Some(v),
+                _ => None,
+            };
+            let mut promoted_victim: Option<usize> = None;
+            let mut promoted_stamp = u64::MAX;
+            let mut prio_victim: Option<usize> = None;
+            let mut oldest_eligible: Option<usize> = None;
+            let mut oldest_eligible_stamp = u64::MAX;
+            let mut si = 0usize;
+            while si < NUM_SBUF {
+                if drainable[si] {
+                    let e = self.state_sbuf[si];
+                    if self.state_sbuf_defer[si] >= L1D_MAX_DEFERRALS
+                        && e.stamp < promoted_stamp
+                    {
+                        promoted_victim = Some(si);
+                        promoted_stamp = e.stamp;
+                    }
+                    let prio = match work_store {
+                        Some(st) => {
+                            (st.cbo_type == CBO_CLEAN || st.cbo_type == CBO_FLUSH)
+                                && pure::line_addr_of(st.phys_addr) == e.line_addr
+                        }
+                        None => false,
+                    } || match work_ctrl {
+                        Some(cmd) => {
+                            (cmd.op == CBO_CLEAN || cmd.op == CBO_FLUSH)
+                                && pure::line_addr_of(cmd.line_addr) == e.line_addr
+                        }
+                        None => false,
+                    };
+                    if prio && prio_victim.is_none() {
+                        prio_victim = Some(si);
+                    }
+                    if e.stamp < oldest_eligible_stamp {
+                        oldest_eligible = Some(si);
+                        oldest_eligible_stamp = e.stamp;
+                    }
+                }
+                si += 1;
+            }
+            let victim = match snoop_victim {
+                Some(v) => Some(v),
+                None => match promoted_victim {
+                    Some(v) => Some(v),
+                    None => match prio_victim {
+                        Some(v) => Some(v),
+                        None => oldest_eligible,
+                    },
+                },
+            };
+            if let Some(vi) = victim {
+                let e = self.state_sbuf[vi];
+                let mut eff_mask = e.line_mask;
+                if let Some(st) = intake_store_snap {
+                    if pure::is_absorbable(&st)
+                        && pure::line_addr_of(st.phys_addr) == e.line_addr
+                    {
+                        eff_mask |= if st.use_bank_map && !pure::is_zero_block(&st) {
+                            pure::bank_map_mask(&st.bank_map)
+                        } else {
+                            let (off, sz, _sd) = pure::store_effect(&st);
+                            pure::span_mask(off, sz)
+                        };
+                    }
+                }
+                let index = pure::extract_index(e.line_addr, NUM_SETS);
+                let tg = pure::extract_tag(e.line_addr, idx_bits);
+                let mut w = 0usize;
+                while w < ASSOC {
+                    if self.state_tag_valid[index][w] && self.maint_tag(index, w) == tg {
+                        let mut sec = 0usize;
+                        while sec < 4 {
+                            if (eff_mask >> (sec * L1D_SECTOR_BYTES)) & 0xFFFF != 0 {
+                                let bank = pure::bank_id(index, w, sec, NUM_SETS, ASSOC);
+                                if bank < 128 {
+                                    drain_bank_mask[bank] = true;
+                                }
+                            }
+                            sec += 1;
+                        }
+                        break;
+                    }
+                    w += 1;
+                }
+            }
+        }
+
+        // ---- Bank reservations for reads due this cycle ----
+        // Fast returns hold their grant from C2 arbitration (3.8):
+        // the C3 status slot reads this cycle, and a due pool
+        // entry presents this cycle. Pool winners are selected in
+        // Phase P.1 order (fast first, then age, one per lane) so
+        // only entries that will actually read reserve a bank.
+        let mut reserved_fast_banks = [0usize; 16];
+        let mut reserved_fast_count = 0usize;
+        let mut pipe_fast_banks = [0usize; 16];
+        let mut pipe_fast_count = 0usize;
+        let mut reserved_pool_banks = [0usize; 16];
+        let mut reserved_pool_count = 0usize;
+        // Registered pool service order, shared by the bank
+        // reservation scan below and Phase P.1: scatter the
+        // live entries by the rank registered at the last
+        // commit edge. The rank order is exactly the former
+        // serial scan order (fast first, then age, then slot
+        // index); a rank set that does not scatter cleanly
+        // (only reachable through host state manipulation)
+        // falls back to recomputing that order directly.
+        let mut pool_order = [usize::MAX; RESP_DEPTH];
+        let mut pool_order_count = 0usize;
+        {
+            let mut scatter_ok = true;
+            let mut i = 0usize;
+            while i < RESP_DEPTH {
+                let e = self.state_paired_pool[i];
+                if e.valid {
+                    let r = e.rank as usize;
+                    if r >= RESP_DEPTH || pool_order[r] != usize::MAX {
+                        scatter_ok = false;
+                        break;
+                    }
+                    pool_order[r] = i;
+                    pool_order_count += 1;
+                }
+                i += 1;
+            }
+            if scatter_ok {
+                let mut r = 0usize;
+                while r < pool_order_count {
+                    if pool_order[r] == usize::MAX {
+                        scatter_ok = false;
+                        break;
+                    }
+                    r += 1;
+                }
+            }
+            if !scatter_ok {
+                pool_order = [usize::MAX; RESP_DEPTH];
+                pool_order_count = 0;
+                let mut i = 0usize;
+                while i < RESP_DEPTH {
+                    if self.state_paired_pool[i].valid {
+                        let e = self.state_paired_pool[i];
+                        let mut at = pool_order_count;
+                        while at > 0 {
+                            let b = self.state_paired_pool[pool_order[at - 1]];
+                            let e_first = (e.fast && !b.fast)
+                                || (e.fast == b.fast && e.age < b.age);
+                            if !e_first {
+                                break;
+                            }
+                            pool_order[at] = pool_order[at - 1];
+                            at -= 1;
+                        }
+                        pool_order[at] = i;
+                        pool_order_count += 1;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        // Bank claim masks mirroring the reservation lists
+        // below: a claim check is one mask bit, not a list scan.
+        let mut reserved_fast_mask = [false; 128];
+        let mut reserved_pool_mask = [false; 128];
+        // Promised pool fast returns and promoted pool
+        // recovery entries: the read grants a fill write
+        // defers against (see Phase A).
+        let mut pool_fast_mask = [false; 128];
+        {
+            let mut lane = 0usize;
+            while lane < N_RD {
+                let slot = self.state_paired_pipe[lane][2];
+                if slot.valid && slot.data_on_time && slot.hit_way_valid {
+                    let set = pure::extract_index(slot.paddr, NUM_SETS);
+                    let smask = pure::sector_mask(
+                        pure::byte_offset(slot.paddr),
+                        slot.size as usize,
+                        slot.use_bank_map,
+                        &slot.bank_map,
+                    );
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                            let bank = pure::bank_id(set, slot.hit_way, sec, NUM_SETS, ASSOC);
+                            // A C3 fast slot whose bank a
+                            // fill or drain-merge write names
+                            // yields its read grant: a fill
+                            // revokes data_on_time before the
+                            // status slot issues (recovery
+                            // return), a drain merge only skips
+                            // payload registration and the
+                            // presentation lookup keeps the
+                            // fast slot. No read names the bank
+                            // this cycle.
+                            let grant = !(bank < 128
+                                && (refill_bank_mask[bank] || drain_bank_mask[bank]));
+                            if grant && bank < 128 {
+                                reserved_fast_mask[bank] = true;
+                            }
+                            if grant && reserved_fast_count < 16 {
+                                reserved_fast_banks[reserved_fast_count] = bank;
+                                reserved_fast_count += 1;
+                            }
+                            if grant && pipe_fast_count < 16 {
+                                pipe_fast_banks[pipe_fast_count] = bank;
+                                pipe_fast_count += 1;
+                            }
+                        }
+                        sec += 1;
+                    }
+                }
+                lane += 1;
+            }
+            let mut lane_presented = [false; N_RD];
+            let mut iter = 0usize;
+            while iter < pool_order_count {
+                let pi = pool_order[iter];
+                iter += 1;
+                let dem = self.state_paired_pool[pi];
+                if dem.state == DEMAND_WAIT_PL2 || dem.state == DEMAND_NEED_PL2 || dem.due_in > 1 {
+                    continue;
+                }
+                if lane_presented[dem.lane] {
+                    continue;
+                }
+                if dem.state == DEMAND_RESULT {
+                    if self.lsq_dcache_paired_load_resp.rdy() {
+                        lane_presented[dem.lane] = true;
+                    }
+                    continue;
+                }
+                // DEMAND_LOCAL due: reserve its banks if free.
+                // A registered payload presents from its
+                // register, not the data RAM (spec 4.2), so a
+                // write bank needs no read grant against it:
+                // the entry presents on schedule and the
+                // write proceeds. An entry without a valid
+                // payload repeats the lookup in its
+                // presentation cycle and takes a bank retry
+                // against a fill or drain-merge write, until
+                // MaxDeferrals losses promote it ahead of
+                // the write.
+                let payload_registered = dem.payload_valid
+                    && dem.payload_patch_gen == self.state_patch_gen;
+                if dem.hit_way_valid {
+                    let set = pure::extract_index(dem.paddr, NUM_SETS);
+                    let smask = pure::sector_mask(
+                        pure::byte_offset(dem.paddr),
+                        dem.size as usize,
+                        dem.use_bank_map,
+                        &dem.bank_map,
+                    );
+                    let mut conflict = false;
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                            let bank = pure::bank_id(set, dem.hit_way, sec, NUM_SETS, ASSOC);
+                            if bank < 128
+                                && (reserved_fast_mask[bank]
+                                    || reserved_pool_mask[bank]
+                                    || (!payload_registered
+                                        && dem.bank_defer < L1D_MAX_DEFERRALS
+                                        && (refill_bank_mask[bank]
+                                            || drain_bank_mask[bank])))
+                            {
+                                conflict = true;
+                            }
+                        }
+                        sec += 1;
+                    }
+                    if conflict {
+                        continue;
+                    }
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                            let bank = pure::bank_id(set, dem.hit_way, sec, NUM_SETS, ASSOC);
+                            // No read grant on a write bank
+                            // for a registered payload (see
+                            // above); other sectors reserve
+                            // normally for independent-read
+                            // arbitration.
+                            let grant = !(payload_registered
+                                && bank < 128
+                                && (refill_bank_mask[bank] || drain_bank_mask[bank]));
+                            if grant && dem.fast {
+                                if bank < 128 {
+                                    reserved_fast_mask[bank] = true;
+                                    pool_fast_mask[bank] = true;
+                                }
+                                if reserved_fast_count < 16 {
+                                    reserved_fast_banks[reserved_fast_count] = bank;
+                                    reserved_fast_count += 1;
+                                }
+                            } else if grant {
+                                if bank < 128 {
+                                    reserved_pool_mask[bank] = true;
+                                    if dem.bank_defer >= L1D_MAX_DEFERRALS {
+                                        pool_fast_mask[bank] = true;
+                                    }
+                                }
+                                if reserved_pool_count < 16 {
+                                    reserved_pool_banks[reserved_pool_count] = bank;
+                                    reserved_pool_count += 1;
+                                }
+                            }
+                        }
+                        sec += 1;
+                    }
+                }
+                lane_presented[dem.lane] = true;
+            }
+        }
+
+        // Fill bank grant (spec 0.2 1RW, 3.8): a promoted
+        // pool entry naming a fill write bank, or a
+        // promoted drain merge naming one, defers the fill
+        // whole: the departure staging rolls back, the push
+        // stays pending exactly once, and victim selection
+        // repeats against the then-current arrays. The loss
+        // counts toward promotion, which bars younger fast
+        // grants from these banks; prologue acceptance is
+        // already blocked while the push is pending, so the
+        // entries ahead of the fill are finite. Every other
+        // read grant was allocated against the fill banks
+        // in the reservation scan above.
+        if refill_peek.is_none() {
+            next_fill_defer = 0;
+        } else {
+            let mut refill_bank_conflict = false;
+            let mut bank = 0usize;
+            while bank < 128 {
+                if refill_bank_mask[bank]
+                    && (pool_fast_mask[bank] || promoted_drain_mask[bank])
+                {
+                    refill_bank_conflict = true;
+                }
+                bank += 1;
+            }
+            if refill_bank_conflict {
+                evict_push_count = refill_saved_evict_count;
+                inval_count = refill_saved_inval_count;
+                fill_deferred_mask = refill_bank_mask;
+                ram_perf.data_bank_deferrals =
+                    ram_perf.data_bank_deferrals.wrapping_add(1);
+                if next_fill_defer < L1D_MAX_DEFERRALS {
+                    next_fill_defer += 1;
+                }
+            } else {
+                refill_opt = self.pending_refill.try_consume();
+                next_fill_defer = 0;
             }
         }
 
@@ -3295,17 +3654,20 @@ impl<
                             };
                             // Bank arbitration (0.2 1RW, 3.8 prior
                             // reservations): a resident read defers if a
-                            // granted fast read, a due pool read or an
-                            // earlier independent read takes any of its
-                            // banks this cycle. Identical sectors share
-                            // one independent read (2.7). A promoted read
-                            // may pass a pool recovery reservation (the
-                            // pool entry then defers in P.1), never a
-                            // promised fast return.
+                            // granted fast read, a due pool read, an
+                            // earlier independent read, this cycle's
+                            // fill write or a promoted drain merge
+                            // takes any of its banks this cycle.
+                            // Identical sectors share one independent
+                            // read (2.7). A promoted read may pass a
+                            // pool recovery reservation (the pool
+                            // entry then defers in P.1), never a
+                            // promised fast return or a write grant.
                             let mut fast_conflict = false;
                             let mut pool_conflict = false;
                             let mut indep_conflict = false;
                             let mut fill_write_conflict = false;
+                            let mut drain_write_conflict = false;
                             if let Some(aw) = hit_array_way {
                                 let smask = pure::sector_mask(
                                     off,
@@ -3317,19 +3679,14 @@ impl<
                                 while sec < 4 {
                                     if smask.wrapping_shr(sec as u32) & 1 != 0 {
                                         let bank = pure::bank_id(index, aw, sec, NUM_SETS, ASSOC);
-                                        let mut ci = 0usize;
-                                        while ci < reserved_fast_count {
-                                            if reserved_fast_banks[ci] == bank {
-                                                fast_conflict = true;
-                                            }
-                                            ci += 1;
+                                        if bank < 128 && reserved_fast_mask[bank] {
+                                            fast_conflict = true;
                                         }
-                                        let mut ci = 0usize;
-                                        while ci < reserved_pool_count {
-                                            if reserved_pool_banks[ci] == bank {
-                                                pool_conflict = true;
-                                            }
-                                            ci += 1;
+                                        if bank < 128 && reserved_pool_mask[bank] {
+                                            pool_conflict = true;
+                                        }
+                                        if bank < 128 && promoted_drain_mask[bank] {
+                                            drain_write_conflict = true;
                                         }
                                         let mut ci = 0usize;
                                         while ci < indep_claimed_count {
@@ -3340,17 +3697,18 @@ impl<
                                             ci += 1;
                                         }
                                         // Fill write grant (0.2 1RW,
-                                        // 3.8): this cycle's staged
-                                        // refill writes every sector
+                                        // 3.8): a refill granted in
+                                        // Phase A writes every sector
                                         // bank of its victim way; a
                                         // resident read naming one
                                         // defers and counts toward
-                                        // MaxDeferrals promotion. The
-                                        // fill itself never defers
-                                        // after acceptance, so its
-                                        // deferral bound is zero and
-                                        // the read retries against
-                                        // the published line.
+                                        // MaxDeferrals promotion, and
+                                        // retries against the
+                                        // published line. A fill that
+                                        // lost Phase A to a prior
+                                        // reservation writes nothing
+                                        // this cycle, so it bars no
+                                        // independent read here.
                                         if let Some(rf) = refill_opt {
                                             if !refill_suppress {
                                                 let rf_index = pure::extract_index(
@@ -3380,6 +3738,7 @@ impl<
                                 && (fast_conflict
                                     || indep_conflict
                                     || fill_write_conflict
+                                    || drain_write_conflict
                                     || (pool_conflict && !promoted_load));
                             if (hit || (fm & span) == span) && bank_defer {
                                 ram_perf.data_bank_deferrals =
@@ -4235,6 +4594,11 @@ impl<
             di += 1;
         }
         let mut drain_candidate: Option<usize> = None;
+        // Selected drain deferred whole by bank arbitration
+        // this cycle (spec 0.2/3.8); counts one eligible
+        // loss below and marks the entry attempted, so a
+        // snoop prerequisite waits for its retry.
+        let mut drain_bank_deferred: Option<usize> = None;
         if any_drainable {
             // §3.9: maintenance prerequisite first, else oldest eligible.
             let mut oldest_eligible = 0usize;
@@ -4293,22 +4657,21 @@ impl<
                     }
                 }
             }
-            self.l1d_pl2_store_req.call(L1DPL2StoreReq { space: pure::key_space(e.line_addr), tid: e.tid, order: e.order, barrier: e.ordered,
-                phys_addr: pure::key_pa(e.line_addr),
-                size: CACHE_BLK_SIZE as u8,
-                data: 0,
-                cbo_type: CBO_NONE,
-                idx: 0,
-                is_frag1: false,
-                memory_type: MEM_TYPE_CACHEABLE,
-                line_data: eff_data,
-                line_mask: eff_mask,
-                // Spec 1.10 drain form: no ordered fields.
-                beat_data: DCACHE_BEAT_ZERO,
-                bank_map: DCACHE_BANK_MAP_EMPTY,
-                use_bank_map: false,
-                excl: false,
-            });
+            // Merge-way scan before the PL2 transfer: the
+            // masked merge banks are arbitrated first
+            // (spec 0.2 1RW, 3.8).
+            // A merge bank naming a granted fast/pool read
+            // (a promoted pool entry), a granted independent
+            // read or
+            // this cycle's refill write defers the drain
+            // whole: no PL2 transfer issues, the entry
+            // retains its payload (including a same-cycle
+            // absorb, which commits into it) and retries
+            // next cycle, exactly once. A drain with no
+            // resident merge way writes no data bank and
+            // always issues. Promotion bars younger grants
+            // from these banks (see promoted_drain_mask),
+            // so the deferral is bounded.
             let idx = pure::extract_index(e.line_addr, NUM_SETS);
             let tg = pure::extract_tag(e.line_addr, idx_bits);
             let mut mi: Option<usize> = None;
@@ -4326,27 +4689,67 @@ impl<
                 }
                 w += 1;
             }
-            sbuf_drain = Some(DrainOp {
-                entry_idx: victim,
-                merge_index: mi,
-                merge_way: mw,
-                line_data: eff_data,
-                line_mask: eff_mask,
-            });
+            let mut drain_bank_conflict = false;
             if let Some(mi2) = mi {
-                // Masked merge activates only selected sectors.
                 let mut sec = 0usize;
                 while sec < L1D_SECTORS_PER_LINE {
                     if (eff_mask >> (sec * L1D_SECTOR_BYTES)) & 0xFFFF != 0 {
-                        ram_perf.data_sector_writes =
-                            ram_perf.data_sector_writes.wrapping_add(1);
                         let bank = pure::bank_id(mi2, mw, sec, NUM_SETS, ASSOC);
-                        if !pure::claim_data_write(&mut ram_ledger, bank) {
-                            ram_perf.ram_port_conflicts =
-                                ram_perf.ram_port_conflicts.wrapping_add(1);
+                        if bank < 128
+                            && (reserved_fast_mask[bank]
+                                || reserved_pool_mask[bank]
+                                || ram_ledger.data_read[bank].is_some()
+                                || ram_ledger.data_write[bank])
+                        {
+                            drain_bank_conflict = true;
                         }
                     }
                     sec += 1;
+                }
+            }
+            if drain_bank_conflict {
+                drain_bank_deferred = Some(victim);
+                ram_perf.data_bank_deferrals =
+                    ram_perf.data_bank_deferrals.wrapping_add(1);
+            } else {
+                self.l1d_pl2_store_req.call(L1DPL2StoreReq { space: pure::key_space(e.line_addr), tid: e.tid, order: e.order, barrier: e.ordered,
+                    phys_addr: pure::key_pa(e.line_addr),
+                    size: CACHE_BLK_SIZE as u8,
+                    data: 0,
+                    cbo_type: CBO_NONE,
+                    idx: 0,
+                    is_frag1: false,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                    line_data: eff_data,
+                    line_mask: eff_mask,
+                    // Spec 1.10 drain form: no ordered fields.
+                    beat_data: DCACHE_BEAT_ZERO,
+                    bank_map: DCACHE_BANK_MAP_EMPTY,
+                    use_bank_map: false,
+                    excl: false,
+                });
+                sbuf_drain = Some(DrainOp {
+                    entry_idx: victim,
+                    merge_index: mi,
+                    merge_way: mw,
+                    line_data: eff_data,
+                    line_mask: eff_mask,
+                });
+                if let Some(mi2) = mi {
+                    // Masked merge activates only selected sectors.
+                    let mut sec = 0usize;
+                    while sec < L1D_SECTORS_PER_LINE {
+                        if (eff_mask >> (sec * L1D_SECTOR_BYTES)) & 0xFFFF != 0 {
+                            ram_perf.data_sector_writes =
+                                ram_perf.data_sector_writes.wrapping_add(1);
+                            let bank = pure::bank_id(mi2, mw, sec, NUM_SETS, ASSOC);
+                            if !pure::claim_data_write(&mut ram_ledger, bank) {
+                                ram_perf.ram_port_conflicts =
+                                    ram_perf.ram_port_conflicts.wrapping_add(1);
+                            }
+                        }
+                        sec += 1;
+                    }
                 }
             }
             }
@@ -4378,9 +4781,10 @@ impl<
 
         // MaxDeferrals accounting (3.8): a drainable entry that
         // loses the PL2 store port to maintenance, an ordered
-        // form or another drain counts one eligible loss. A
-        // stalled sink is not a loss; the issued and dropped
-        // entries clear.
+        // form or another drain, or loses bank arbitration to
+        // a prior reservation, a granted read or a fill write,
+        // counts one eligible loss. A stalled sink is not a
+        // loss; the issued and dropped entries clear.
         {
             let mut di = 0usize;
             while di < NUM_SBUF {
@@ -4391,7 +4795,11 @@ impl<
                 };
                 if dropped || !self.state_sbuf[di].valid || issued {
                     next_sbuf_defer[di] = 0;
-                } else if drainable[di] && (store_beat_used || sbuf_drain.is_some()) {
+                } else if drainable[di]
+                    && (store_beat_used
+                        || sbuf_drain.is_some()
+                        || drain_bank_deferred == Some(di))
+                {
                     if self.state_sbuf_defer[di] < L1D_MAX_DEFERRALS {
                         next_sbuf_defer[di] = self.state_sbuf_defer[di] + 1;
                     }
@@ -4539,6 +4947,45 @@ impl<
             }
         }
 
+        // Granted data-bank writes this cycle (spec 0.2):
+        // the refill publication sectors and the drain
+        // merge sectors, already separated from every prior
+        // reservation and granted independent read above.
+        // Younger paired reads that were not reserved at
+        // cycle start (an unreserved due pool entry, a
+        // payload registration) defer against this mask
+        // instead of naming a write bank.
+        let mut write_bank_mask = [false; 128];
+        let mut refill_write_mask = [false; 128];
+        if let Some(rc) = refill_commit {
+            let rc_index = pure::extract_index(rc.line_addr, NUM_SETS);
+            let mut sec = 0usize;
+            while sec < 4 {
+                if (rc.written_sectors >> sec) & 1 != 0 {
+                    let bank = pure::bank_id(rc_index, rc.way, sec, NUM_SETS, ASSOC);
+                    if bank < 128 {
+                        write_bank_mask[bank] = true;
+                        refill_write_mask[bank] = true;
+                    }
+                }
+                sec += 1;
+            }
+        }
+        if let Some(dr) = sbuf_drain {
+            if let Some(mi) = dr.merge_index {
+                let mut sec = 0usize;
+                while sec < 4 {
+                    if (dr.line_mask >> (sec * L1D_SECTOR_BYTES)) & 0xFFFF != 0 {
+                        let bank = pure::bank_id(mi, dr.merge_way, sec, NUM_SETS, ASSOC);
+                        if bank < 128 {
+                            write_bank_mask[bank] = true;
+                        }
+                    }
+                    sec += 1;
+                }
+            }
+        }
+
         // Shared load-response width (spec 1.6): paired
         // presentations and independent FIFO emissions together
         // transfer at most R load results per cycle. Paired
@@ -4583,6 +5030,10 @@ impl<
             // Banks already read this cycle by independent hits
             // and by granted C3 fast returns (0.2 1RW): pool
             // reads on those banks defer to a later cycle.
+            // Granted write banks are checked separately
+            // below and defer only an entry that repeats its
+            // lookup; a registered payload presents from its
+            // register beside the write.
             {
                 let mut ci = 0usize;
                 while ci < indep_claimed_count {
@@ -4650,7 +5101,58 @@ impl<
                     continue;
                 }
                 if dem.due_in > 1 {
-                    dem.due_in -= 1;
+                    // A promoted drain reserves its merge banks
+                    // against younger grants (spec 3.8): a
+                    // recovery entry naming one holds its due
+                    // count instead of becoming a due
+                    // reservation ahead of the drain. The
+                    // payload stage below still runs, so a
+                    // registered payload stays maintained
+                    // across the held cycle.
+                    let mut hold_due = false;
+                    let mut dem_write_conflict = false;
+                    if dem.state == DEMAND_LOCAL && dem.hit_way_valid {
+                        let set = pure::extract_index(dem.paddr, NUM_SETS);
+                        let smask = pure::sector_mask(
+                            pure::byte_offset(dem.paddr),
+                            dem.size as usize,
+                            dem.use_bank_map,
+                            &dem.bank_map,
+                        );
+                        let mut sec = 0usize;
+                        while sec < 4 {
+                            if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                                let bank =
+                                    pure::bank_id(set, dem.hit_way, sec, NUM_SETS, ASSOC);
+                                if bank < 128 && promoted_drain_mask[bank] {
+                                    hold_due = true;
+                                }
+                                if bank < 128 && write_bank_mask[bank] {
+                                    dem_write_conflict = true;
+                                }
+                            }
+                            sec += 1;
+                        }
+                    }
+                    if hold_due
+                        && (dem.bank_defer >= L1D_MAX_DEFERRALS
+                            || (dem.payload_valid
+                                && dem.payload_patch_gen == self.state_patch_gen))
+                    {
+                        // Promoted entry becomes due; the
+                        // promoted drain defers against its
+                        // reservation in Phase B2.
+                        hold_due = false;
+                    }
+                    if hold_due {
+                        ram_perf.data_bank_deferrals =
+                            ram_perf.data_bank_deferrals.wrapping_add(1);
+                        if dem.bank_defer < L1D_MAX_DEFERRALS {
+                            dem.bank_defer += 1;
+                        }
+                    } else {
+                        dem.due_in -= 1;
+                    }
                     if dem.state == DEMAND_LOCAL {
                         // Payload stage for a recovery return:
                         // register the overlay result in this
@@ -4693,7 +5195,11 @@ impl<
                                 dem.beat_data = b;
                                 dem.payload_cover = c;
                             }
-                        } else if snoop_line != Some(la) {
+                        } else if snoop_line != Some(la) && !dem_write_conflict {
+                            // Payload registration reads the
+                            // resident sectors; a granted write
+                            // bank defers registration to the
+                            // presentation lookup (spec 0.2).
                             let lk = self.lookup_line(
                                 dem.paddr,
                                 dem.size,
@@ -4734,6 +5240,31 @@ impl<
                                 sbuf_drain,
                                 refill_commit,
                             );
+                            if dem.payload_valid
+                                && lk.hit
+                                && lk.hit_way_valid
+                                && !lk.staged_hit
+                            {
+                                let set = pure::extract_index(dem.paddr, NUM_SETS);
+                                let smask = pure::sector_mask(
+                                    pure::byte_offset(dem.paddr),
+                                    dem.size as usize,
+                                    dem.use_bank_map,
+                                    &dem.bank_map,
+                                );
+                                let mut sec = 0usize;
+                                while sec < 4 {
+                                    if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                                        let bank = pure::bank_id(
+                                            set, lk.hit_way, sec, NUM_SETS, ASSOC,
+                                        );
+                                        if bank < 128 && write_bank_mask[bank] {
+                                            dem.payload_valid = false;
+                                        }
+                                    }
+                                    sec += 1;
+                                }
+                            }
                         }
                     }
                     work_paired_pool[pi] = dem;
@@ -4798,6 +5329,9 @@ impl<
                 if hazard {
                     dem.fast = false;
                     dem.payload_valid = false;
+                    if dem.bank_defer < L1D_MAX_DEFERRALS {
+                        dem.bank_defer += 1;
+                    }
                     work_paired_pool[pi] = dem;
                     continue;
                 }
@@ -4908,11 +5442,16 @@ impl<
                             dem.use_bank_map,
                             &dem.bank_map,
                         );
+                        let payload_registered = dem.payload_valid
+                            && dem.payload_patch_gen == self.state_patch_gen;
                         let mut sec = 0usize;
                         while sec < 4 {
                             if smask.wrapping_shr(sec as u32) & 1 != 0 {
                                 let bank = pure::bank_id(set, hit_way, sec, NUM_SETS, ASSOC);
-                                if bank < 128 && claimed_mask[bank] {
+                                if bank < 128
+                                    && (claimed_mask[bank]
+                                        || (!payload_registered && write_bank_mask[bank]))
+                                {
                                     bank_ok = false;
                                 }
                             }
@@ -4928,12 +5467,23 @@ impl<
                                         claimed_mask[bank] = true;
                                     }
                                     // Only requested sectors activate.
-                                    ram_perf.data_sector_reads =
-                                        ram_perf.data_sector_reads.wrapping_add(1);
-                                    if !pure::claim_data_read(&mut ram_ledger, bank, la, sec2) {
-                                        ram_perf.ram_port_conflicts = ram_perf
-                                            .ram_port_conflicts
-                                            .wrapping_add(1);
+                                    // A registered payload already
+                                    // activated its sectors in the
+                                    // registration cycle; its
+                                    // presentation claim above only
+                                    // preserves same-bank deferral
+                                    // timing against younger pool
+                                    // reads, with no second RAM read.
+                                    if !payload_registered {
+                                        ram_perf.data_sector_reads =
+                                            ram_perf.data_sector_reads.wrapping_add(1);
+                                        if !pure::claim_data_read(
+                                            &mut ram_ledger, bank, la, sec2,
+                                        ) {
+                                            ram_perf.ram_port_conflicts = ram_perf
+                                                .ram_port_conflicts
+                                                .wrapping_add(1);
+                                        }
                                     }
                                 }
                                 sec2 += 1;
@@ -4946,8 +5496,12 @@ impl<
                     if !bank_ok || lane_presented[dem.lane] {
                         // Retain the resolved payload for the
                         // next cycle unless this cycle's
-                        // commits can change it.
+                        // commits can change it. The loss
+                        // counts toward promotion (spec 3.8).
                         dem.fast = false;
+                        if dem.bank_defer < L1D_MAX_DEFERRALS {
+                            dem.bank_defer += 1;
+                        }
                         dem.data = data;
                         dem.beat_data = beat;
                         dem.payload_cover = cover;
@@ -5099,6 +5653,40 @@ impl<
                         }
                     }
                     if slot.data_on_time {
+                        // A fill write naming the fast bank
+                        // revokes the grant before the status
+                        // slot issues (spec 0.2/3.8): the
+                        // reservation scan withheld the read
+                        // grant, payload registration below
+                        // skips the write bank, and the demand
+                        // pools as a recovery entry. A drain
+                        // merge never names a reserved fast
+                        // bank (it defers in Phase B2), and a
+                        // drain write on an unreserved fast
+                        // bank only skips payload registration;
+                        // the presentation lookup then keeps
+                        // the fast slot.
+                        if slot.hit_way_valid {
+                            let set = pure::extract_index(slot.paddr, NUM_SETS);
+                            let smask = pure::sector_mask(
+                                pure::byte_offset(slot.paddr),
+                                slot.size as usize,
+                                slot.use_bank_map,
+                                &slot.bank_map,
+                            );
+                            let mut sec = 0usize;
+                            while sec < 4 {
+                                if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                                    let bank = pure::bank_id(
+                                        set, slot.hit_way, sec, NUM_SETS, ASSOC,
+                                    );
+                                    if bank < 128 && refill_write_mask[bank] {
+                                        slot.data_on_time = false;
+                                    }
+                                }
+                                sec += 1;
+                            }
+                        }
                         // A result already occupying the return lane
                         // at C4 revokes the fast reservation (3.8).
                         let mut i = 0usize;
@@ -5220,10 +5808,39 @@ impl<
                                 }
                                 None => false,
                             };
+                            // Payload registration reads the
+                            // resident sectors this cycle; a
+                            // granted write bank defers
+                            // registration to the pool lookup
+                            // (spec 0.2). A fast slot whose bank
+                            // a drain merge writes keeps its
+                            // status promise through the
+                            // presentation lookup instead.
+                            let mut payload_write_conflict = false;
+                            {
+                                let smask = pure::sector_mask(
+                                    pure::byte_offset(slot.paddr),
+                                    slot.size as usize,
+                                    slot.use_bank_map,
+                                    &slot.bank_map,
+                                );
+                                let mut sec = 0usize;
+                                while sec < 4 {
+                                    if smask.wrapping_shr(sec as u32) & 1 != 0 {
+                                        let bank =
+                                            pure::bank_id(set, way, sec, NUM_SETS, ASSOC);
+                                        if bank < 128 && write_bank_mask[bank] {
+                                            payload_write_conflict = true;
+                                        }
+                                    }
+                                    sec += 1;
+                                }
+                            }
                             if way < ASSOC
                                 && self.state_tag_valid[set][way]
                                 && self.lane_tag(lane, set, way) == tg
                                 && !intake_touch
+                                && !payload_write_conflict
                                 && !self.payload_commit_touch(
                                     la,
                                     true,
@@ -5333,6 +5950,7 @@ impl<
                             hit_way: slot.hit_way,
                             age: work_paired_stamp,
                             rank: 0,
+                            bank_defer: 0,
                             payload_valid,
                             payload_hit,
                             payload_staged,
@@ -5549,6 +6167,7 @@ impl<
                                 hit_way: 0,
                                 age: work_paired_stamp,
                                 rank: 0,
+                                bank_defer: 0,
                                 payload_valid: false,
                                 payload_hit: false,
                                 payload_staged: false,
@@ -5623,6 +6242,18 @@ impl<
                             let sector = smask.trailing_zeros() as usize;
                             let bank = pure::bank_id(set, slot.hit_way, sector, NUM_SETS, ASSOC);
                             let mut conflict = false;
+                            // A promoted drain merge or promoted
+                            // pending fill reserves its banks
+                            // against younger fast grants
+                            // (spec 3.8), bounding its bank
+                            // deferral to reservations already
+                            // promised.
+                            if bank < 128
+                                && (promoted_drain_mask[bank]
+                                    || (fill_promoted && fill_deferred_mask[bank]))
+                            {
+                                conflict = true;
+                            }
                             let mut ci = 0usize;
                             while ci < fast_claimed_count {
                                 if fast_claimed[ci] == bank {
@@ -6376,11 +7007,22 @@ impl<
         // banks are the refill commit (all sector banks of
         // the victim way) and the Sbuffer drain merge (masked
         // sector banks of the merge way); read banks are the
-        // granted independent reads and the fast/pool prior
-        // reservations. Independent reads already defer
-        // against the refill write above, so a nonzero count
-        // names a fast/pool reservation or drain merge that
-        // arbitration did not separate from a write.
+        // granted independent reads and fast/pool read grants
+        // from the reservation scan (a registered payload
+        // presents from its register and grants no read).
+        // Arbitration separates every pair: independent
+        // reads defer against a granted fill write, a
+        // predicted drain merge and a promoted drain merge;
+        // the scan withholds a C3 fast grant and a due pool
+        // lookup grant from the fill/drain write banks
+        // (status revoked before it issues for a fill,
+        // payload registration skipped for a drain, bank
+        // retry for the pool entry), while a promoted pool
+        // entry or promoted drain merge defers the fill
+        // whole; and a drain defers whole against a granted
+        // read, a granted independent read or the fill
+        // write. A nonzero count therefore names an
+        // arbitration residue, never an expected overlap.
         let mut data_1rw_violation_count = 0usize;
         {
             let mut write_banks = [usize::MAX; 8];
@@ -6478,6 +7120,7 @@ impl<
             next_held_load: work_loads,
             next_held_load_defer: work_held_load_defer,
             next_sbuf_defer,
+            next_fill_defer,
             next_held_store: work_store,
             next_held_pl2_load_resp: work_pl2_loads,
             next_held_pl2_store_resp: work_pl2_store,
@@ -6508,6 +7151,7 @@ impl<
             self.state_store_fifo_count = d.next_store_fifo_count;
             self.state_held_load_defer = d.next_held_load_defer;
             self.state_sbuf_defer = d.next_sbuf_defer;
+            self.state_fill_defer = d.next_fill_defer;
             if d.data_1rw_violation_count > 0 {
                 ratchet::probe!(
                     self.state_data_1rw_violations

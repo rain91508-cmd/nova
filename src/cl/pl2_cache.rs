@@ -6221,7 +6221,77 @@ impl<
             if let Some(cmd0) = work_ctrl {
                 let la0 = pure::line_addr_of(cmd0.line_addr);
                 let index0 = pure::extract_index(la0, NUM_SETS);
-                if !self.snoop_blocked(&snoops, la0)
+                // No reservation while the command itself
+                // cannot proceed: a same-line MSHR/writeback/
+                // held store/upgrade/A-D hazard (the
+                // maintenance gate's own hazard set) or a
+                // pending hit tag stage for a FLUSH/INVAL
+                // must clear first, and each of those steps
+                // needs the subbank/port this claim would
+                // take. Reserving anyway deadlocks the pair
+                // (command waits hazard, hazard waits claim).
+                let mut ctrl_hazard = false;
+                {
+                    let mut hk = 0usize;
+                    while hk < NUM_MSHRS {
+                        if mshrs[hk].valid && mshrs[hk].line_addr == la0 {
+                            ctrl_hazard = true;
+                        }
+                        hk += 1;
+                    }
+                    let mut hw = 0usize;
+                    while hw < NUM_WB {
+                        if wbs[hw].valid && wbs[hw].line_addr == la0 {
+                            ctrl_hazard = true;
+                        }
+                        hw += 1;
+                    }
+                    if let Some(st0) = work_store {
+                        if st0.memory_type == MEM_TYPE_CACHEABLE
+                            && pure::line_addr_of(st0.phys_addr) == la0
+                        {
+                            ctrl_hazard = true;
+                        }
+                    }
+                    let mut ui = 0usize;
+                    while ui < PL2_PERM_UPG_SLOTS {
+                        if perm_upgs[ui].valid
+                            && perm_upgs[ui].line_addr == la0
+                        {
+                            ctrl_hazard = true;
+                        }
+                        ui += 1;
+                    }
+                    let mut ak = 0usize;
+                    while ak < 2 {
+                        if ads[ak].valid
+                            && !ads[ak].done
+                            && pure::line_addr_of(ads[ak].paddr) == la0
+                        {
+                            ctrl_hazard = true;
+                        }
+                        ak += 1;
+                    }
+                    if cmd0.op == CBO_FLUSH
+                        || cmd0.op == CBO_INVAL
+                        || cmd0.op == CBO_INVAL_DESTRUCTIVE
+                    {
+                        let mut ti = 0usize;
+                        while ti < RESP_SLOTS {
+                            if toks[ti].valid
+                                && toks[ti].kind == TOK_LOAD
+                                && toks[ti].stage == TOK_STAGE_TAG
+                                && pure::line_addr_of(toks[ti].phys_addr)
+                                    == la0
+                            {
+                                ctrl_hazard = true;
+                            }
+                            ti += 1;
+                        }
+                    }
+                }
+                if !ctrl_hazard
+                    && !self.snoop_blocked(&snoops, la0)
                     && !pure::sched_ram_listed(pure::sched_tag_ram_geom(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS), &prereq_rams, prereq_count)
                 {
                     let tg0 = pure::extract_tag(la0, idx_bits);
@@ -6259,6 +6329,7 @@ impl<
         let mut aged_ad_port = [false; 2];
         let mut store_aged_granted = false;
         let mut store_aged_data_ok = false;
+        let mut store_aged_svc_claimed = false;
         // Aged compulsory work (rank 2, spec 2.2) claims its
         // tag subbank -- and, where the way is known, its data
         // sectors and service port -- before ordinary rank-3
@@ -6280,9 +6351,15 @@ impl<
         {
             // Aged fills, oldest fill first: try each aged
             // fill in age order until one claims, so a snoop
-            // or prerequisite on the oldest fill's subbank
-            // does not leave a younger aged fill unclaimed
-            // (and uninstalled) cycle after cycle.
+            // on the oldest fill's subbank does not leave a
+            // younger aged fill unclaimed (and uninstalled)
+            // cycle after cycle. The fill claim is not
+            // prerequisite-skipped: install is one bounded
+            // step and is itself the prerequisite of its
+            // service/demand waiters and of a miss drain
+            // that cannot attach to a settling entry, so
+            // skipping it for a drain on the subbank
+            // deadlocks or starves exactly that work.
             let mut tried_fill = [false; NUM_MSHRS];
             let mut fill_round = 0usize;
             while fill_round < NUM_MSHRS && aged_install_granted.is_none() {
@@ -6314,15 +6391,6 @@ impl<
                     None => break,
                 };
                 tried_fill[mk3] = true;
-                if pure::sched_ram_listed(
-                    pure::sched_tag_ram_geom(
-                        mshrs[mk3].index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
-                    ),
-                    &prereq_rams,
-                    prereq_count,
-                ) {
-                    continue;
-                }
                 if self.sched_tag_claim(
                     &mut sched, mshrs[mk3].index, mshrs[mk3].line_addr, true,
                 ) {
@@ -6352,6 +6420,14 @@ impl<
             // Aged store/drain: claim before aged service, so
             // an aged instruction/MMU stream naming this
             // subbank cannot starve the drain indefinitely.
+            // The claim reserves the write-capable service
+            // port with the tag/data grants, in the stated
+            // rank-2 order (drain before service/A-D):
+            // without the port reservation an aged service
+            // or A-D claim on another subbank of the cluster
+            // spends the port every cycle, the prerequisite
+            // drain never merges, and every aged claim its
+            // subbank blocks waits forever.
             if sched_store_losses as usize >= PL2_AGE_LIMIT {
                 if let Some(st0) = work_store {
                     if st0.memory_type == MEM_TYPE_CACHEABLE
@@ -6387,6 +6463,13 @@ impl<
                                 ),
                                 None => true,
                             };
+                            let cluster =
+                                pure::sched_cluster_geom(index, NUM_CLUSTERS);
+                            if self.sched_svc_peek(&sched, cluster, true) {
+                                let _ = self
+                                    .sched_svc_claim(&mut sched, cluster, true);
+                                store_aged_svc_claimed = true;
+                            }
                         }
                     }
                 }
@@ -6456,9 +6539,40 @@ impl<
             // nothing. This is the one aged service/A-D
             // reservation mechanism; the arbitration below
             // spends it without a second charge.
+            // The A/D engine runs only its oldest live
+            // entry, so only that entry may reserve: a
+            // younger aged A/D reservation is spent by no
+            // progress step and, renewed every cycle, takes
+            // the cluster write port from the prerequisite
+            // drain the head entry waits behind.
+            let mut aged_ad_head: Option<usize> = None;
+            {
+                let mut ai = 0usize;
+                while ai < 2 {
+                    if ads[ai].valid && !ads[ai].done {
+                        let better = match aged_ad_head {
+                            None => true,
+                            Some(h) => {
+                                ads[ai].accept_cycle < ads[h].accept_cycle
+                            }
+                        };
+                        if better {
+                            aged_ad_head = Some(ai);
+                        }
+                    }
+                    ai += 1;
+                }
+            }
+            // Aged prefetch claims last, after instruction/
+            // MMU and A/D: a hint is rank 5 while young, but
+            // after AgeLimit waiting for the service grant
+            // it enters the aged claim order, or a sustained
+            // demand stream on its subbank starves it until
+            // quiesce. Its progress step then allocates,
+            // merges, captures or drops exactly once.
             let mut aged_attempted = [false; 34];
             let mut aged_class_pass = 0usize;
-            while aged_class_pass < 2 {
+            while aged_class_pass < 3 {
                 aged_class_pass += 1;
                 let mut aged_round = 0usize;
                 while aged_round < 34 {
@@ -6468,13 +6582,18 @@ impl<
                     let mut cand = 0usize;
                     while cand < 34 {
                         if !aged_attempted[cand]
-                            && (aged_class_pass == 1) == (cand < 32)
+                            && ((aged_class_pass == 2) == (cand >= 32))
                         {
                             let accept: Option<u64> = if cand < 32 {
                                 let sv = svcs[cand];
                                 if sv.valid
                                     && !sv.done
-                                    && (sv.kind == SVC_IC || sv.kind == SVC_MMU_RD)
+                                    && ((aged_class_pass == 1
+                                        && (sv.kind == SVC_IC
+                                            || sv.kind == SVC_MMU_RD))
+                                        || (aged_class_pass == 3
+                                            && (sv.kind == SVC_IPF
+                                                || sv.kind == SVC_DPF)))
                                     && cyc.wrapping_sub(sv.accept_cycle) as usize
                                         >= PL2_AGE_LIMIT
                                     && !self.snoop_blocked(
@@ -6490,6 +6609,7 @@ impl<
                                 let ad = ads[cand - 32];
                                 if ad.valid
                                     && !ad.done
+                                    && aged_ad_head == Some(cand - 32)
                                     && cyc.wrapping_sub(ad.accept_cycle) as usize
                                         >= PL2_AGE_LIMIT
                                 {
@@ -6540,6 +6660,11 @@ impl<
                             false,
                             if sv.kind == SVC_MMU_RD {
                                 pure::sched_span_sectors(pure::byte_offset(sv.paddr), 8)
+                            } else if (sv.kind == SVC_IPF
+                                || sv.kind == SVC_DPF)
+                                && sv.dest == PF_DEST_PL2
+                            {
+                                0
                             } else {
                                 0xF
                             },
@@ -6554,13 +6679,95 @@ impl<
                     };
                     let la = pure::line_addr_of(addr);
                     let index = pure::extract_index(la, NUM_SETS);
-                    if pure::sched_ram_listed(
-                        pure::sched_tag_ram_geom(
-                            index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
-                        ),
-                        &prereq_rams,
-                        prereq_count,
-                    ) {
+                    // Priority transfers to a prerequisite
+                    // only for work that waits on it (spec
+                    // 2.2): an aged service/A-D entry on a
+                    // prerequisite subbank but a different
+                    // line does not wait for the held drain,
+                    // and skipping its claim lets a drain
+                    // stream starve it past any bound while
+                    // each drain completes. Skip only the
+                    // entries whose own progress is blocked
+                    // this cycle -- A/D behind a same-line
+                    // held drain or live upgrade, service
+                    // whose demand acquisition admission
+                    // would refuse with no resident/MSHR/
+                    // writeback cover -- whose reservation
+                    // would be spent by no progress step and
+                    // would block the prerequisite itself.
+                    let mut cand_blocked = false;
+                    if cand >= 32 {
+                        if let Some(st0) = work_store {
+                            if st0.memory_type == MEM_TYPE_CACHEABLE
+                                && pure::line_addr_of(st0.phys_addr) == la
+                            {
+                                cand_blocked = true;
+                            }
+                        }
+                        let mut ui = 0usize;
+                        while ui < PL2_PERM_UPG_SLOTS {
+                            if perm_upgs[ui].valid
+                                && perm_upgs[ui].line_addr == la
+                            {
+                                cand_blocked = true;
+                            }
+                            ui += 1;
+                        }
+                    } else if aged_class_pass == 1
+                        && pure::sched_ram_listed(
+                            pure::sched_tag_ram_geom(
+                                index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS,
+                            ),
+                            &prereq_rams,
+                            prereq_count,
+                        )
+                    {
+                        let tg0 = pure::extract_tag(la, idx_bits);
+                        let mut cover_live =
+                            self.sched_resident_way(index, tg0).is_some();
+                        let mut mk = 0usize;
+                        while mk < NUM_MSHRS {
+                            if mshrs[mk].valid && mshrs[mk].line_addr == la {
+                                cover_live = true;
+                            }
+                            mk += 1;
+                        }
+                        let mut wk = 0usize;
+                        while wk < NUM_WB {
+                            if wbs[wk].valid && wbs[wk].line_addr == la {
+                                cover_live = true;
+                            }
+                            wk += 1;
+                        }
+                        if !cover_live {
+                            let mut free_n = 0usize;
+                            let mut demand_occ = 0usize;
+                            let mut write_occ = 0usize;
+                            let mut fj = 0usize;
+                            while fj < NUM_MSHRS {
+                                if !mshrs[fj].valid {
+                                    free_n = free_n.wrapping_add(1);
+                                } else if mshrs[fj].access_class == CLS_STORE {
+                                    write_occ = write_occ.wrapping_add(1);
+                                } else if mshrs[fj].pf_kind == 0
+                                    || mshrs[fj].pf_promoted
+                                {
+                                    demand_occ = demand_occ.wrapping_add(1);
+                                }
+                                fj += 1;
+                            }
+                            if !pure::alloc_admitted(
+                                ALLOC_DEMAND,
+                                free_n,
+                                demand_occ,
+                                write_occ,
+                                NUM_MSHRS,
+                            ) {
+                                cand_blocked = true;
+                            }
+                        }
+                    }
+                    if cand_blocked {
                         continue;
                     }
                     let cluster = pure::sched_cluster_geom(index, NUM_CLUSTERS);
@@ -6591,6 +6798,85 @@ impl<
                         }
                     }
                 }
+            }
+        }
+
+        // Aged service emission (rank 2 compulsory
+        // response capture, spec 2.2): a done instruction/
+        // MMU/prefetch-push entry still needs its
+        // fresh-at-response tag/data grant at emission,
+        // after every intake claim that cycle. Without an
+        // aged reservation here, each new aged claim takes
+        // the subbank ahead of the emission and a done
+        // entry starves while younger work completes.
+        // Claim the oldest aged done entry per emission
+        // channel before ordinary intake; the emission
+        // claim then coalesces with this same-line grant.
+        {
+            let mut claimed_chan = [false; 3];
+            let mut tried_emit = [false; 32];
+            let mut emit_round = 0usize;
+            while emit_round < 32 {
+                emit_round += 1;
+                let mut pick: Option<usize> = None;
+                let mut pick_age = u64::MAX;
+                let mut si = 0usize;
+                while si < 32 {
+                    let sv = svcs[si];
+                    let chan = if sv.kind == SVC_IC {
+                        Some(0usize)
+                    } else if sv.kind == SVC_MMU_RD {
+                        Some(1usize)
+                    } else if (sv.kind == SVC_IPF || sv.kind == SVC_DPF)
+                        && sv.dest == PF_DEST_ICACHE
+                    {
+                        Some(2usize)
+                    } else {
+                        None
+                    };
+                    if !tried_emit[si]
+                        && sv.valid
+                        && sv.done
+                        && sv.fault == 0
+                        && chan.is_some()
+                        && !claimed_chan[chan.unwrap_or(0)]
+                        && cyc.wrapping_sub(sv.accept_cycle) as usize
+                            >= PL2_AGE_LIMIT
+                        && !self.snoop_blocked(
+                            &snoops,
+                            pure::line_addr_of(sv.paddr),
+                        )
+                        && sv.accept_cycle < pick_age
+                    {
+                        pick = Some(si);
+                        pick_age = sv.accept_cycle;
+                    }
+                    si += 1;
+                }
+                let si = match pick {
+                    Some(v) => v,
+                    None => break,
+                };
+                tried_emit[si] = true;
+                let sv = svcs[si];
+                let chan = if sv.kind == SVC_IC {
+                    0usize
+                } else if sv.kind == SVC_MMU_RD {
+                    1usize
+                } else {
+                    2usize
+                };
+                claimed_chan[chan] = true;
+                let sectors = if sv.kind == SVC_MMU_RD {
+                    pure::sched_span_sectors(pure::byte_offset(sv.paddr), 8)
+                } else {
+                    0xF
+                };
+                let _ = self.sched_fresh_claim(
+                    &mut sched,
+                    pure::line_addr_of(sv.paddr),
+                    sectors,
+                );
             }
         }
 
@@ -7071,18 +7357,21 @@ impl<
                 // Aged maintenance/service reservations taken
                 // before intake are already in the ledger, so
                 // a rank-2 reservation defers the drain. An
-                // aged drain's own rank-2 tag/data write
-                // claim is not a conflict with itself, but
-                // it holds no service-port reservation: the
-                // port gate still applies, so an aged
-                // maintenance write port ahead of it defers
-                // it one bounded cycle instead of the port
-                // being double-booked.
-                let svc_ok = self.sched_svc_peek(
-                    &sched,
-                    pure::sched_cluster_geom(store_sched_index, NUM_CLUSTERS),
-                    true,
-                );
+                // aged drain spends its own rank-2 port
+                // reservation (taken before aged service/A-D
+                // in the stated order); an aged maintenance
+                // write port ahead of it still defers it one
+                // bounded cycle instead of the port being
+                // double-booked.
+                let svc_ok = store_aged_svc_claimed
+                    || self.sched_svc_peek(
+                        &sched,
+                        pure::sched_cluster_geom(
+                            store_sched_index,
+                            NUM_CLUSTERS,
+                        ),
+                        true,
+                    );
                 let tag_ok = tag_ok || store_aged_granted;
                 let data_ok = data_ok
                     || (store_aged_granted && store_aged_data_ok);
@@ -8128,9 +8417,12 @@ impl<
             && (work_store.is_none() || arr_merge.is_some())
         {
             // Drain is a service class (spec 2.2): claim the
-            // write-capable service port its gate peeked.
+            // write-capable service port its gate peeked (an
+            // aged reservation already claimed it).
             let cluster = pure::sched_cluster_geom(store_sched_index, NUM_CLUSTERS);
-            let _ = self.sched_svc_claim(&mut sched, cluster, true);
+            if !store_aged_svc_claimed {
+                let _ = self.sched_svc_claim(&mut sched, cluster, true);
+            }
             if !self.sched_tag_claim(
                 &mut sched, store_sched_index, store_sched_line, true,
             ) && !store_aged_granted
