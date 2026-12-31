@@ -166,7 +166,6 @@ impl CacheHierMemAgentCL {
 struct HostPendWrite {
     txn_id: u16,
     addr: u64,
-    size: usize,
     op: ChiReqOp,
     excl: bool,
     beat_mask: u8,
@@ -1070,7 +1069,6 @@ impl<
                     HostPendWrite {
                         txn_id: flit.txn_id,
                         addr: pa,
-                        size,
                         op,
                         excl: flit.excl,
                         beat_mask,

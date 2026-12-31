@@ -1302,9 +1302,6 @@ struct SnoopSlot {
     ack_i: bool,
     ack_d: bool,
     event_acked: bool,
-    /// Order sequence at acceptance; a CAS completion with a
-    /// smaller sequence precedes this snoop (3.6).
-    begin_seq: u64,
     /// Snapshot of the latest completed PTE CAS write for this
     /// key at acceptance: (byte offset, new PTE). Data selection
     /// patches a stale supplied word with it, so a completed
@@ -1346,7 +1343,6 @@ const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
     ack_i: false,
     ack_d: false,
     event_acked: false,
-    begin_seq: 0,
     cas_patch: None,
 };
 
@@ -2302,7 +2298,6 @@ impl<
             ack_i: !bi,
             ack_d: !bd,
             event_acked: !event,
-            begin_seq,
             cas_patch,
         };
         if event {

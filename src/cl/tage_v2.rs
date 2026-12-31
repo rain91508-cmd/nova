@@ -482,7 +482,7 @@ pub mod pure {
             .wrapping_add(c1 as i16)
             .wrapping_add(c2 as i16)
             .wrapping_add(prov_term);
-        let abs_score = if score < 0 { -score } else { score };
+        let abs_score = if score < 0 { score.wrapping_neg() } else { score };
         let low_margin = abs_score < SC_FLIP_THRESHOLD;
         let sc_favors_taken = score > 0;
         let sc_favors_not_taken = score < 0;

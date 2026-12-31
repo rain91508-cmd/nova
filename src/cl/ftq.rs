@@ -599,7 +599,10 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
         let seat = if self.cursor_parked[tid] {
             None
         } else if self.cursor_seated[tid] {
-            self.cursor_idx[tid].map(|i| (i, self.cursor_off[tid]))
+            match self.cursor_idx[tid] {
+                Some(i) => Some((i, self.cursor_off[tid])),
+                None => None,
+            }
         } else {
             self.head[tid].map(|i| (i, 0))
         };
@@ -611,7 +614,10 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
         let seat = if self.cursor_parked[tid] {
             None
         } else if self.cursor_seated[tid] {
-            self.cursor_idx[tid].map(|i| (i, self.cursor_off[tid]))
+            match self.cursor_idx[tid] {
+                Some(i) => Some((i, self.cursor_off[tid])),
+                None => None,
+            }
         } else {
             self.head[tid].map(|i| (i, 0))
         };
@@ -623,7 +629,10 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
         let seat = if self.cursor_parked[tid] {
             None
         } else if self.cursor_seated[tid] {
-            self.cursor_idx[tid].map(|i| (i, self.cursor_off[tid]))
+            match self.cursor_idx[tid] {
+                Some(i) => Some((i, self.cursor_off[tid])),
+                None => None,
+            }
         } else {
             self.head[tid].map(|i| (i, 0))
         };
@@ -635,7 +644,10 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
         let seat = if self.cursor_parked[tid] {
             None
         } else if self.cursor_seated[tid] {
-            self.cursor_idx[tid].map(|i| (i, self.cursor_off[tid]))
+            match self.cursor_idx[tid] {
+                Some(i) => Some((i, self.cursor_off[tid])),
+                None => None,
+            }
         } else {
             self.head[tid].map(|i| (i, 0))
         };
@@ -647,7 +659,10 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
         let seat = if self.cursor_parked[tid] {
             None
         } else if self.cursor_seated[tid] {
-            self.cursor_idx[tid].map(|i| (i, self.cursor_off[tid]))
+            match self.cursor_idx[tid] {
+                Some(i) => Some((i, self.cursor_off[tid])),
+                None => None,
+            }
         } else {
             self.head[tid].map(|i| (i, 0))
         };
@@ -1128,7 +1143,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
                             {
                                 probe!(self.perf_pop_name_mismatch += 1);
                             }
-                            self.entries[idx].popped_mask |= 1u8 << h;
+                            self.entries[idx].popped_mask |= 1u8.wrapping_shl(h as u32);
                             left -= 1;
                             report += 1;
                             probe!(self.perf_pops += 1);
@@ -1136,7 +1151,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
                         h += 1;
                     }
                     let e = self.entries[idx];
-                    let full_mask = ((1u16 << e.count) - 1) as u8;
+                    let full_mask = (1u16.wrapping_shl(e.count as u32).wrapping_sub(1)) as u8;
                     if (e.popped_mask | e.cancelled_mask) & full_mask == full_mask {
                         let cursor_on_freed = self.cursor_seated[t]
                             && self.cursor_idx[t] == Some(idx);
