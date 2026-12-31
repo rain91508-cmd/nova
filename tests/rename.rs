@@ -129,6 +129,7 @@ fn mk_dr_branch(seq: u64, pc: u64, rs1: usize) -> DynInstDecodeRename {
 struct Harness {
     sim: Sim,
     ren: CompHandle<RenDUT>,
+    rmap: CompHandle<RmapDUT>,
     rob: CompHandle<RobDUT>,
     iew: CompHandle<IewSink>,
     fip: CompHandle<FipSink>,
@@ -190,6 +191,7 @@ impl Harness {
         Harness {
             sim,
             ren,
+            rmap,
             rob,
             iew,
             fip,
@@ -221,24 +223,25 @@ fn test_rename_intra_bundle_raw_sb_unset_and_c5_branch_ckpt_stop() {
     h.sim.tick_with(|| di.call(dreq));
     h.sim.tick();
 
-    // First cycle renamed insts 0 & 1 (C5 stopped at branch); inst 2 renamed on the next cycle!
-    assert!(h.iew.borrow().len >= 1);
+    // ADR-0012 checkpoint sharing: all 3 insts (including inst 2 after branch) rename in ONE bundle,
+    // while checkpoint slot 1 captures the exact prefix through inst 1 (x1 mapped, x2 NOT yet mapped)!
+    assert_eq!(h.iew.borrow().len, 1);
     let b0 = h.iew.borrow().items[0];
-    assert_eq!(b0.size, 2);
+    assert_eq!(b0.size, 3);
     let p_x1 = b0.insts[0].phys_dest_reg[0].flat_index;
+    let p_x2 = b0.insts[2].phys_dest_reg[0].flat_index;
     assert_eq!(b0.insts[1].phys_src_reg[0].flat_index, p_x1); // intra-bundle RAW forwarding!
     assert!(!b0.insts[1].src_ready[0]); // sb_unset ran before sb_query!
     assert_eq!(b0.insts[0].rob_idx, 0);
     assert_eq!(b0.insts[1].rob_idx, 1);
     assert_eq!(b0.insts[1].alloc_no, 1);
-
-    // Cycle +2: inst 2 drains from insts queue and gets rob_idx=2!
-    h.sim.tick();
-    assert_eq!(h.iew.borrow().len, 2);
-    assert_eq!(h.iew.borrow().items[1].size, 1);
-    assert_eq!(h.iew.borrow().items[1].insts[0].seqnum.probe_value(), 3);
-    assert_eq!(h.iew.borrow().items[1].insts[0].rob_idx, 2);
+    assert_eq!(b0.insts[2].seqnum.probe_value(), 3);
+    assert_eq!(b0.insts[2].rob_idx, 2);
     assert_eq!(h.rob.borrow().state_count[0], 3);
+    // Prefix snapshot in slot 1 has x1 -> p_x1, but x2 remains at its pre-bundle mapping (!= p_x2)!
+    assert_eq!(h.rmap.borrow().state_ckpt_map[1][0][1].flat_index, p_x1);
+    assert_ne!(h.rmap.borrow().state_ckpt_map[1][0][2].flat_index, p_x2);
+    assert_eq!(h.rmap.borrow().state_spec_map[0][0][2].flat_index, p_x2);
 }
 
 #[test]

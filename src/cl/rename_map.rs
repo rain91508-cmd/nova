@@ -40,6 +40,7 @@ use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, ProbeState, ProbeV
 struct BypassApplyOp {
     tid: usize,
     valid: [bool; RMAP_RENAME_WIDTH],
+    inst_idx: [u8; RMAP_RENAME_WIDTH],
     reg_class: [usize; RMAP_RENAME_WIDTH],
     arch_idx: [usize; RMAP_RENAME_WIDTH],
     phys_reg: [PhysRegId; RMAP_RENAME_WIDTH],
@@ -307,6 +308,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         let mut rename_resp = RMAP_RENAME_RESP_EMPTY;
 
         let mut bypass_valid = [false; RMAP_RENAME_WIDTH];
+        let mut bypass_inst_idx = [0u8; RMAP_RENAME_WIDTH];
         let mut bypass_class = [0usize; RMAP_RENAME_WIDTH];
         let mut bypass_arch_idx = [0usize; RMAP_RENAME_WIDTH];
         let mut bypass_phys_reg = [PHYS_REG_ZERO; RMAP_RENAME_WIDTH];
@@ -378,6 +380,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                             rename_resp.new_phys_reg[slot] = prev_phys;
                             rename_resp.prev_phys_reg[slot] = prev_phys;
                             bypass_valid[slot] = true;
+                            bypass_inst_idx[slot] = inst_idx as u8;
                             bypass_class[slot] = c;
                             bypass_arch_idx[slot] = a;
                             bypass_phys_reg[slot] = prev_phys;
@@ -387,6 +390,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
                             rename_resp.new_phys_reg[slot] = new_phys;
                             rename_resp.prev_phys_reg[slot] = prev_phys;
                             bypass_valid[slot] = true;
+                            bypass_inst_idx[slot] = inst_idx as u8;
                             bypass_class[slot] = c;
                             bypass_arch_idx[slot] = a;
                             bypass_phys_reg[slot] = new_phys;
@@ -401,6 +405,7 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
         self.pending_bypass.set(BypassApplyOp {
             tid,
             valid: bypass_valid,
+            inst_idx: bypass_inst_idx,
             reg_class: bypass_class,
             arch_idx: bypass_arch_idx,
             phys_reg: bypass_phys_reg,
@@ -791,12 +796,39 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             bypass_op = None;
         }
 
-        // Step 3: Apply bypass to spec_map.
+        // ADR-0012 Step 2b: If a prefix checkpoint save is pending (prefix_count > 0),
+        // seed ckpt_map[sid] with pre-bypass spec_map so Step 3 applies ONLY prefix lanes.
+        let mut prefix_save_seeded = false;
+        if let Some(sv) = save_op {
+            if sv.prefix_count > 0 {
+                let sid = sv.ckpt_id;
+                let mut c = 0;
+                while c < NUM_RENAMEABLE_CLASSES {
+                    let mut a = 0;
+                    while a < self.num_arch_regs[c] {
+                        self.state_ckpt_map[sid][c][a] = self.state_spec_map[sv.tid][c][a];
+                        a += 1;
+                    }
+                    c += 1;
+                }
+                prefix_save_seeded = true;
+            }
+        }
+
+        // Step 3: Apply bypass to spec_map (and prefix subset to ckpt_map if ADR-0012 prefix save).
         if let Some(bo) = bypass_op {
             let mut i = 0;
             while i < RMAP_RENAME_WIDTH {
                 if bo.valid[i] {
                     self.state_spec_map[bo.tid][bo.reg_class[i]][bo.arch_idx[i]] = bo.phys_reg[i];
+                    if prefix_save_seeded {
+                        if let Some(sv) = save_op {
+                            if bo.tid == sv.tid && bo.inst_idx[i] < sv.prefix_count {
+                                self.state_ckpt_map[sv.ckpt_id][bo.reg_class[i]][bo.arch_idx[i]] =
+                                    bo.phys_reg[i];
+                            }
+                        }
+                    }
                 }
                 i += 1;
             }
@@ -831,14 +863,16 @@ impl<const NT: usize, const NUM_CKPT: usize, const MAX_ARCH: usize, const ROB_M:
             // Overflow means overwriting a still-live non-boot slot; the registered
             // free-mask guard in Rename prevents this by construction.
             self.state_ckpt_overflow = self.state_ckpt_valid[sid] && !self.state_ckpt_boot[sid];
-            let mut c = 0;
-            while c < NUM_RENAMEABLE_CLASSES {
-                let mut a = 0;
-                while a < self.num_arch_regs[c] {
-                    self.state_ckpt_map[sid][c][a] = self.state_spec_map[sv.tid][c][a];
-                    a += 1;
+            if !prefix_save_seeded {
+                let mut c = 0;
+                while c < NUM_RENAMEABLE_CLASSES {
+                    let mut a = 0;
+                    while a < self.num_arch_regs[c] {
+                        self.state_ckpt_map[sid][c][a] = self.state_spec_map[sv.tid][c][a];
+                        a += 1;
+                    }
+                    c += 1;
                 }
-                c += 1;
             }
             let mut m = 0;
             while m < NUM_CKPT {

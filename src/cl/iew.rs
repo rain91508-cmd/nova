@@ -77,6 +77,7 @@ pub mod pure {
             dispatch: DispatchBackwardContrib {
                 iew_block: [false; NT],
                 iew_unblock: [false; NT],
+                free_disp_entries: [16; NT],
             },
             iq: IQBackwardContrib {
                 used_iq: [false; NT],
@@ -97,7 +98,7 @@ pub struct IEWBridgeCL<const NT: usize = MAX_THREADS> {
     // Registered backward-control aggregation (no vis = bypass -> zero §5 cycles).
     #[state(default = false)]
     state_disp_bc_valid: bool,
-    #[state(default = DispatchBackwardContrib { iew_block: [false; NT], iew_unblock: [false; NT] })]
+    #[state(default = DispatchBackwardContrib { iew_block: [false; NT], iew_unblock: [false; NT], free_disp_entries: [16; NT] })]
     state_disp_bc: DispatchBackwardContrib<NT>,
     #[state(default = false)]
     state_iq_bc_valid: bool,

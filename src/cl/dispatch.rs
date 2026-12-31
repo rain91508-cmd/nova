@@ -306,7 +306,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
     fn rename_space_ok(&self) -> bool {
         let mut tid = 0;
         while tid < NT {
-            if self.state_fifo_len[tid].wrapping_add(W) > FIFO_CAP {
+            if self.state_fifo_len[tid] >= FIFO_CAP {
                 return false;
             }
             tid += 1;
@@ -885,9 +885,12 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
     pub fn up_bc_contribute(&mut self) {
         let mut block = [false; NT];
         let mut unblock = [false; NT];
+        let mut free_disp = [0u8; NT];
         let mut tid = 0;
         while tid < NT {
-            let fifo_full = self.state_fifo_len[tid].wrapping_add(W) > FIFO_CAP;
+            let free = if self.state_fifo_len[tid] < FIFO_CAP { FIFO_CAP - self.state_fifo_len[tid] } else { 0 };
+            free_disp[tid] = if free > 255 { 255 } else { free as u8 };
+            let fifo_full = free == 0;
             block[tid] = fifo_full;
             unblock[tid] = self.state_was_blocked[tid] && !fifo_full;
             tid += 1;
@@ -895,6 +898,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
         self.bc_contribution.call(DispatchBackwardContrib {
             iew_block: block,
             iew_unblock: unblock,
+            free_disp_entries: free_disp,
         });
     }
 
@@ -903,7 +907,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
         // 0. Snapshot state_was_blocked BEFORE push/pop (W4).
         let mut t0 = 0;
         while t0 < NT {
-            self.state_was_blocked[t0] = self.state_fifo_len[t0].wrapping_add(W) > FIFO_CAP;
+            self.state_was_blocked[t0] = self.state_fifo_len[t0] >= FIFO_CAP;
             t0 += 1;
         }
 
@@ -913,10 +917,9 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
             while pi < d.pushed_count {
                 let tid = d.pushed_tids[pi];
                 let len = self.state_fifo_len[tid];
-                if len < FIFO_CAP {
-                    self.state_fifos[tid][len] = d.pushed_insts[pi];
-                    self.state_fifo_len[tid] = len.wrapping_add(1);
-                }
+                assert!(len < FIFO_CAP, "DispatchCL FIFO overflow (tid={tid}, len={len}, cap={FIFO_CAP})");
+                self.state_fifos[tid][len] = d.pushed_insts[pi];
+                self.state_fifo_len[tid] = len.wrapping_add(1);
                 pi += 1;
             }
 

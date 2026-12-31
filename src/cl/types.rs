@@ -2174,6 +2174,8 @@ pub struct RenameMapCheckpointSaveReq {
     pub seqnum: ProbeVal<u64>,
     pub rob_idx: i32,
     pub gen: u8,
+    /// ADR-0012: when > 0, snapshot spec_map through `inst_idx < prefix_count` only.
+    pub prefix_count: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, ClTrace)]
@@ -2597,6 +2599,8 @@ pub struct IQDepReq {
 pub struct DispatchBackwardContrib<const NT: usize = 1> {
     pub iew_block: [bool; NT],
     pub iew_unblock: [bool; NT],
+    /// FE-10: free slots in Dispatch's registered FIFO (0..=FIFO_CAP) for partial credit admission.
+    pub free_disp_entries: [u8; NT],
 }
 
 impl<const NT: usize> Default for DispatchBackwardContrib<NT> {
@@ -2604,6 +2608,7 @@ impl<const NT: usize> Default for DispatchBackwardContrib<NT> {
         Self {
             iew_block: [false; NT],
             iew_unblock: [false; NT],
+            free_disp_entries: [16; NT],
         }
     }
 }
@@ -3864,6 +3869,7 @@ pub struct RenameBackwardCtrl<const NT: usize = 1> {
     pub free_iq_entries: [usize; NT],
     pub free_lq_entries: [usize; NT],
     pub free_sq_entries: [usize; NT],
+    pub free_disp_entries: [u8; NT],
     pub rob_empty: [bool; NT],
 }
 
@@ -3885,6 +3891,7 @@ impl<const NT: usize> Default for RenameBackwardCtrl<NT> {
             free_iq_entries: [64; NT],
             free_lq_entries: [32; NT],
             free_sq_entries: [32; NT],
+            free_disp_entries: [16; NT],
             rob_empty: [true; NT],
         }
     }

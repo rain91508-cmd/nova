@@ -81,6 +81,8 @@ struct RenameStepDelta<const NT: usize, const Q_CAP: usize> {
     next_skid_head: [usize; NT],
     next_skid_count: [usize; NT],
     next_rob_ins_d1: [usize; NT],
+    next_rob_ins_d2: [usize; NT],
+    next_rob_ins_d3: [usize; NT],
     next_decode_rdy: bool,
 }
 
@@ -405,6 +407,10 @@ pub struct RenameCL<
     pub state_status: [u8; NT],
     #[state(default = [0; NT])]
     pub state_rob_ins_d1: [usize; NT],
+    #[state(default = [0; NT])]
+    pub state_rob_ins_d2: [usize; NT],
+    #[state(default = [0; NT])]
+    pub state_rob_ins_d3: [usize; NT],
     #[state(default = true)]
     pub state_decode_rdy: bool,
     #[state(default = [false; NT])]
@@ -586,6 +592,8 @@ impl<
         let mut next_bc_rename_block = [false; NT];
         let mut next_bc_rename_unblock = [false; NT];
         let mut next_rob_ins_d1 = [0usize; NT];
+        let next_rob_ins_d2 = self.state_rob_ins_d1;
+        let next_rob_ins_d3 = self.state_rob_ins_d2;
 
         let mut insts_data = self.state_insts_data;
         let mut insts_head = self.state_insts_head;
@@ -598,6 +606,7 @@ impl<
         let mut free_iq = [64usize; NT];
         let mut free_lq = [32usize; NT];
         let mut free_sq = [32usize; NT];
+        let mut free_disp = [16usize; NT];
         let mut rob_empty = [true; NT];
         let mut rob_alloc_ptr = [0usize; NT];
         let mut rob_gen = [0u8; NT];
@@ -701,6 +710,8 @@ impl<
                 free_iq[t] = bc.free_iq_entries[t].saturating_sub(self.state_rob_ins_d1[t]);
                 free_lq[t] = bc.free_lq_entries[t];
                 free_sq[t] = bc.free_sq_entries[t];
+                let disp_inflight = self.state_rob_ins_d1[t].wrapping_add(self.state_rob_ins_d2[t]).wrapping_add(self.state_rob_ins_d3[t]);
+                free_disp[t] = (bc.free_disp_entries[t] as usize).saturating_sub(disp_inflight);
                 rob_empty[t] = bc.rob_empty[t];
                 rob_alloc_ptr[t] = bc.rob_alloc_ptr[t];
                 rob_gen[t] = bc.rob_gen[t] & 0x3;
@@ -908,7 +919,6 @@ impl<
 
             if self.state_ckpt_save_pending[tid] {
                 next_ckpt_save_pending[tid] = false;
-                next_interval_counter[tid] = 0;
             }
 
             let q_cnt = if use_skid {
@@ -923,10 +933,15 @@ impl<
                 continue;
             }
 
-            let min_free = if free_rob[tid] < free_iq[tid] {
+            let min_ri = if free_rob[tid] < free_iq[tid] {
                 free_rob[tid]
             } else {
                 free_iq[tid]
+            };
+            let min_free = if min_ri < free_disp[tid] {
+                min_ri
+            } else {
+                free_disp[tid]
             };
             if min_free == 0 {
                 next_bc_rename_block[tid] = true;
@@ -951,6 +966,8 @@ impl<
             let mut lq_rem = free_lq[tid];
             let mut sq_rem = free_sq[tid];
 
+            let mut elapsed_sim = next_interval_counter[tid];
+            let mut fmask_cached: Option<u64> = None;
             let mut off = 0;
             while off < max_insts {
                 let mut inst = if use_skid {
@@ -988,40 +1005,79 @@ impl<
                     break;
                 }
 
-                // ADR 0005 checkpoint trigger check.
-                let is_cond_br = inst.op_class == OPCLASS_COND_BRANCH;
-                let is_ind_br = inst.op_class == OPCLASS_DIRECT_BRANCH;
+                // ADR-0012 checkpoint trigger selection:
+                // - Verified direct unconditional jumps/calls skip ordinary requests.
+                // - Full checkpoint pool suppresses ordinary requests without stalling or
+                //   resetting the interval counter, stopping before mandatory boundaries.
+                // - One precise prefix snapshot per bundle; younger ordinary branches share it.
+                let is_direct_uncond = inst.branch_type == crate::cl::types::BranchType::DirectUncond
+                    || inst.branch_type == crate::cl::types::BranchType::CallDirect;
+                let is_cond_or_ind = inst.op_class == OPCLASS_COND_BRANCH
+                    || (inst.op_class == OPCLASS_DIRECT_BRANCH && !is_direct_uncond)
+                    || inst.branch_type == crate::cl::types::BranchType::IndirectUncond || inst.branch_type == crate::cl::types::BranchType::IndirectCond
+                    || inst.branch_type == crate::cl::types::BranchType::CallIndirect
+                    || inst.branch_type == crate::cl::types::BranchType::Return;
                 let is_ser = inst.serialize_before || inst.serialize_after;
-                let int_hit = next_interval_counter[tid].wrapping_add(off) >= CKPT_INTERVAL;
-                let needs_ckpt = (is_cond_br && !inst.branch_confidence_high)
-                    || is_ind_br
-                    || int_hit
-                    || is_ser
-                    || next_ckpt_forced[tid];
+                let int_hit = elapsed_sim >= CKPT_INTERVAL;
+                let mandatory = next_ckpt_forced[tid] || int_hit || is_ser;
 
-                if needs_ckpt && ckpt_trig_off.is_none() {
+                if mandatory {
+                    if ckpt_trig_off.is_some() {
+                        // Independent mandatory boundary starts the next bundle.
+                        break;
+                    }
                     if self.state_ckpt_save_pending[tid] {
                         ckpt_pending_stall = true;
                         break;
                     }
-                    // HW-friendly allocation guard: read the registered free-slot
-                    // bitmask from RenameMapCL and priority-encode a free slot.
-                    // When all non-boot slots are still live in the ROB (mask == 0),
-                    // stall before rename / ROB insert / IEW dispatch until commit
-                    // retires a checkpointed ROB entry.
-                    if self.rmap_ckpt_free_mask.rdy() {
-                        let fmask = self.rmap_ckpt_free_mask.call(());
-                        if fmask == 0 {
-                            ckpt_pending_stall = true;
-                            break;
+                    let fmask = match fmask_cached {
+                        Some(m) => m,
+                        None => {
+                            let m = if self.rmap_ckpt_free_mask.rdy() {
+                                self.rmap_ckpt_free_mask.call(())
+                            } else {
+                                1u64
+                            };
+                            fmask_cached = Some(m);
+                            m
                         }
-                        ckpt_pick = Some(fmask.trailing_zeros() as usize);
+                    };
+                    if fmask == 0 {
+                        ckpt_pending_stall = true;
+                        break;
                     }
+                    ckpt_pick = Some(fmask.trailing_zeros() as usize);
                     ckpt_trig_off = Some(off);
                     ckpt_trig_seq = inst.seqnum;
-                    if next_ckpt_forced[tid] {
-                        next_ckpt_forced[tid] = false;
+                    elapsed_sim = 0;
+                } else if is_cond_or_ind && ckpt_trig_off.is_none() {
+                    let fmask = match fmask_cached {
+                        Some(m) => m,
+                        None => {
+                            let m = if self.rmap_ckpt_free_mask.rdy() {
+                                self.rmap_ckpt_free_mask.call(())
+                            } else {
+                                1u64
+                            };
+                            fmask_cached = Some(m);
+                            m
+                        }
+                    };
+                    if fmask == 0 {
+                        // ADR-0012 TC-26 B: suppress ordinary save on exhausted pool.
+                        elapsed_sim = elapsed_sim.wrapping_add(1);
+                    } else if self.state_ckpt_save_pending[tid] {
+                        // Busy save path with free capacity stalls before selected lane.
+                        ckpt_pending_stall = true;
+                        break;
+                    } else {
+                        ckpt_pick = Some(fmask.trailing_zeros() as usize);
+                        ckpt_trig_off = Some(off);
+                        ckpt_trig_seq = inst.seqnum;
+                        elapsed_sim = 0;
                     }
+                } else {
+                    elapsed_sim = elapsed_sim.wrapping_add(1);
                 }
 
                 if is_ld {
@@ -1033,8 +1089,8 @@ impl<
                 collected[num_renamed] = inst;
                 num_renamed = num_renamed.wrapping_add(1);
 
-                // C5: stop collecting younger instructions after checkpoint trigger.
-                if ckpt_trig_off == Some(off) {
+                // Preserve existing serialization stop after SerializeAfter.
+                if inst.serialize_after {
                     break;
                 }
                 off += 1;
@@ -1235,7 +1291,8 @@ impl<
             self.rename_to_iew.call(iew_req);
             to_iew_idx = to_iew_idx.wrapping_add(num_accepted);
 
-            // ADR-0005 / Fix C: checkpoint save ONLY after both ROB insert & IEW dispatch succeed.
+            // ADR-0005 / ADR-0012: checkpoint save ONLY after both ROB insert & IEW dispatch succeed.
+            let mut saved_prefix_end: Option<usize> = None;
             if let Some(toff) = ckpt_trig_off {
                 if toff < num_accepted && !self.state_ckpt_save_pending[tid] {
                     let save_slot = match ckpt_pick {
@@ -1259,8 +1316,11 @@ impl<
                             seqnum: ckpt_trig_seq,
                             rob_idx: trig_rob as i32,
                             gen: gen_save,
+                            prefix_count: (toff.wrapping_add(1)) as u8,
                         });
                         next_ckpt_save_pending[tid] = true;
+                        next_ckpt_forced[tid] = false;
+                        saved_prefix_end = Some(toff.wrapping_add(1));
                         next_ckpt_next_free = if NUM_CKPTS > 1 {
                             let nxt = save_slot.wrapping_add(1);
                             if nxt >= NUM_CKPTS { 1 } else { nxt }
@@ -1289,7 +1349,10 @@ impl<
                 insts_count[tid] = insts_count[tid].wrapping_sub(num_accepted);
             }
             next_rob_ins_d1[tid] = num_accepted;
-            next_interval_counter[tid] = next_interval_counter[tid].wrapping_add(num_accepted);
+            next_interval_counter[tid] = match saved_prefix_end {
+                Some(pe) => num_accepted.saturating_sub(pe),
+                None => next_interval_counter[tid].wrapping_add(num_accepted),
+            };
             if status == RENAME_IDLE {
                 next_status[tid] = RENAME_RUNNING;
             }
@@ -1332,6 +1395,8 @@ impl<
             next_skid_head: skid_head,
             next_skid_count: skid_count,
             next_rob_ins_d1,
+            next_rob_ins_d2,
+            next_rob_ins_d3,
             next_decode_rdy: {
                 let mut ok = true;
                 let mut rt = 0;
@@ -1377,6 +1442,8 @@ impl<
             self.state_skid_head = d.next_skid_head;
             self.state_skid_count = d.next_skid_count;
             self.state_rob_ins_d1 = d.next_rob_ins_d1;
+            self.state_rob_ins_d2 = d.next_rob_ins_d2;
+            self.state_rob_ins_d3 = d.next_rob_ins_d3;
             self.state_decode_rdy = d.next_decode_rdy;
         }
     }

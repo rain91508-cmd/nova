@@ -62,11 +62,13 @@ pub mod pure {
             free_iq_entries: [64; NT],
             free_lq_entries: [32; NT],
             free_sq_entries: [32; NT],
+            free_disp_entries: [16; NT],
             rob_empty: cmt.rob_empty,
         };
         if has_iew {
             r.iew_block = iew.dispatch.iew_block;
             r.iew_unblock = iew.dispatch.iew_unblock;
+            r.free_disp_entries = iew.dispatch.free_disp_entries;
             r.free_iq_entries = iew.iq.free_iq_entries;
         }
         r
@@ -218,7 +220,7 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
     #[state(default = false)]
     state_iew_valid: bool,
     #[state(default = IEWBackwardContrib {
-        dispatch: DispatchBackwardContrib { iew_block: [false; NT], iew_unblock: [false; NT] },
+        dispatch: DispatchBackwardContrib { iew_block: [false; NT], iew_unblock: [false; NT], free_disp_entries: [16; NT] },
         iq: IQBackwardContrib { used_iq: [false; NT], free_iq_entries: [64; NT] },
     })]
     state_iew: IEWBackwardContrib<NT>,

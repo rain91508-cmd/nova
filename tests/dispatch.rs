@@ -212,7 +212,7 @@ impl DepSink {
 
 #[cl_component]
 struct BCSink {
-    #[state(default = DispatchBackwardContrib { iew_block: [false], iew_unblock: [false] })]
+    #[state(default = DispatchBackwardContrib { iew_block: [false], iew_unblock: [false], free_disp_entries: [16] })]
     pub last: DispatchBackwardContrib<1>,
     #[pending]
     pub in_q: PendingBatch<DispatchBackwardContrib<1>, 4>,

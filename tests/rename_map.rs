@@ -297,6 +297,7 @@ fn test_p8_checkpoint_save_restore_cam_and_arch_restore() {
             seqnum: ProbeVal::new(10),
             rob_idx: 4,
             gen: 0,
+            prefix_count: 0,
         });
     });
     h.sim.tick();
@@ -318,6 +319,7 @@ fn test_p8_checkpoint_save_restore_cam_and_arch_restore() {
             seqnum: ProbeVal::new(20),
             rob_idx: 12,
             gen: 0,
+            prefix_count: 0,
         });
     });
     h.sim.tick();
