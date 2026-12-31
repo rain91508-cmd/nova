@@ -1624,18 +1624,18 @@ pub const WIRE_TX_DAT_DEPTH: usize = 32;
 /// node IDs and link capacity (1.5/7.2): node 1, cap 8.
 pub const WIRE_DEFAULT_NODE: u16 = 1;
 pub const WIRE_DEFAULT_CAP: u8 = 8;
-/// Outbound transaction slots (spec 5.2 identity map). Sixteen
+/// Outbound transaction slots (spec 5.2 identity map). 128
 /// live TXREQ transactions bound the adapter; the PL2 MSHR pool
 /// remains the demand-side limiter and issue backpressures on
 /// `NoTxnSlot` rather than dropping a request.
-pub const WIRE_TXN_SLOTS: usize = 16;
+pub const WIRE_TXN_SLOTS: usize = 128;
 /// TXREQ queue storage: one queued flit per live transaction
 /// worst case (issue or retry), secured before issue accepts.
-pub const WIRE_TX_REQ_DEPTH: usize = 16;
+pub const WIRE_TX_REQ_DEPTH: usize = 64;
 /// Completion queue: one exactly-once completion per live
 /// transaction; a slot is retained until its completion pops,
 /// so this queue cannot overflow.
-pub const WIRE_DONE_DEPTH: usize = 16;
+pub const WIRE_DONE_DEPTH: usize = 64;
 /// Default home node until the platform map supplies node IDs
 /// (1.5/7.2).
 pub const WIRE_DEFAULT_HOME: u16 = 0;
