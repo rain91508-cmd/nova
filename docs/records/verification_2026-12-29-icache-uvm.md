@@ -100,7 +100,7 @@ with no timing model; each row names its reason.
 | 1.1 | Fetch is the only request source; translation and memory neighbours own their sides | partial | peer model stands in for neighbours; composed wiring not in block env |
 | 1.2 | ICache owns lines/tags/replacement/miss entries/waiters/TWB/epoch | covered | directed scenarios + DUT state checks (TWB, bank-conflict counter) |
 | 1.3 | No translation, walk, steering, or prediction ownership in ICache | impl-absent | mandated absence; peer model owns translation |
-| 1.4 | Reserved cache_ctrl names only; no implemented maintenance port; flush is the only maintenance path | impl-absent | mandated absence; flush_epoch covers the flush path |
+| 1.4 | Reserved cache_ctrl names only; maintenance is flush plus the `ic_inv` physical invalidation port (spec section 4.8b) | impl-absent | historical class; row text corrected 2026-12-31, `ic_inv` exists with directed and UVM evidence, reclassified partial in the audit record |
 | 2.1 | Parameter defaults; dual form conditional on maxFetchReqPerCycle (banks/TWB/ring) | covered | CFG_SINGLE/CFG_DUAL checks; construction valid forms |
 | 2.2 | CacheSize derived; pow2 refusals NumSets/Assoc/CacheLineWidth; NumMissEntries/MaxWaiters/TWBSize below 1 refused | covered | construction_refusals_and_valid_forms |
 | 2.3 | Size fields are byte counts; derived widths; request size at most FT_SIZE | partial | protocol size asserts covered; Rust field types wider than derived widths, normalization masks |
@@ -185,7 +185,7 @@ with no timing model; each row names its reason.
 | 5.10 | Order path budget; parked path is rare-case cost; common-case latency/throughput unchanged | impl-absent | no timing/FO4 model in block verification |
 | 5.11 | Flows: hit, miss, late translation, fault, coalesce, flush | covered | core + flush_epoch directed flows |
 | 6.1 | No dirty/writeback, permission-in-tag, ASID-in-tag, synonym or duplicate-tag detection, runtime window split | impl-absent | mandated absences; interface/state census |
-| 6.2 | No guard beside ready, eviction notice, snoop, or implemented maintenance port | impl-absent | mandated absences; interface census |
+| 6.2 | No guard beside ready or eviction notice; `ic_inv` snoop invalidation is the implemented maintenance port | impl-absent | historical class; row text corrected 2026-12-31, reclassified partial in the audit record on neighbour and mask legs |
 | 6.3 | No accepted request or mem fetch dropped, no waiter answered twice, no stale fill install; protocol violations assert; no invented handling for unspecified input | covered | exactly-once monitors; F4 intake assertions (invalid mem resp, duplicate translation resp, duplicate outstanding txn) |
 
 ## Bugs fixed in this verification

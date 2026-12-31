@@ -39,6 +39,12 @@
 //! while the link stays `Active` and deactivates here
 //! only on PL2 done; this handshake then guarantees no
 //! new offers plus drain of accepted wire work.
+//! Platform binding (7.2): `ChiSnoopWire` carries bound
+//! `ChiLinkWidths` (production by default); a
+//! `ChiPlatformBinding` installs local/home/cap/widths
+//! atomically while the link is down and idle, and every
+//! wire encode/decode, the TxnID allocator and the issue
+//! target/address checks then use the bound widths.
 //! Address space (spec 0/2.1): REQ/SNP flits carry the
 //! CHI-E.b NS bit (0 Secure, 1 Non-secure); every port
 //! form carries it as `space`, the duplicate-transaction
@@ -58,9 +64,9 @@ use ratchet::ClTrace;
 #[ratchet::cl_pure]
 pub mod pure {
     pub use super::{
-        ChiDatOp, ChiReqOp, ChiRspOp, ChiSnoopWire, DatFlit, EndpointHit, EndpointMap,
-        EndpointRange, FlitError, LinkState, Packer, ReqFlit, RespErr, RspFlit, SnoopOp, SnpFlit,
-        Unpacker, WireDvmReq, WireDvmResp, WireTxnDone, WireTxnReq,
+        ChiDatOp, ChiLinkWidths, ChiPlatformBinding, ChiReqOp, ChiRspOp, ChiSnoopWire, DatFlit,
+        EndpointHit, EndpointMap, EndpointRange, FlitError, LinkState, Packer, ReqFlit, RespErr,
+        RspFlit, SnoopOp, SnpFlit, Unpacker, WireDvmReq, WireDvmResp, WireTxnDone, WireTxnReq,
     };
     use super::{CohState, WireError};
 
@@ -150,6 +156,11 @@ pub use pure::{beat_data_id, decode_resp, encode_resp};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum FlitError {
     BadFlit,
+    /// A DVM snoop under a TxnID width below 10 bits: the
+    /// in-profile DVM payload packing (`fwd_txn[9:0]`, see
+    /// `SnpFlit::dvm`) cannot fit, so encode/decode refuse
+    /// by name rather than truncate the payload.
+    DvmTxnWidthTooNarrow,
     BadEndpointMap,
     UnsupportedNcTarget,
     LinkCreditExhausted,
@@ -160,9 +171,12 @@ pub enum FlitError {
 // Wire form for the six channels of section 5.1 (TXREQ/TXRSP/
 // TXDAT out, RXRSP/RXDAT/RXSNP in; REQ/RSP/DAT/SNP flit kinds).
 // Opcode values, the Resp/RespErr/Size/MemAttr encodings and the
-// Order values are the CHI-E.b encodings. Field widths are the
-// Q3a profile bound in PRODUCTION_PROFILE (NodeID 7, TxnID 10,
-// DBID 10, PA 50, F = 32 data bytes per beat, 2 beats per line).
+// Order values are the CHI-E.b encodings. The production field
+// widths are the Q3a profile bound in PRODUCTION_PROFILE
+// (NodeID 7, TxnID 10, DBID 10, PA 50, F = 32 data bytes per
+// beat, 2 beats per line); `ChiLinkWidths` re-binds the four
+// platform widths (section 7.2) and the plain encode/decode
+// forms delegate to the production binding byte-identically.
 // The packed bit positions are the Nova link profile: fields are
 // packed LSB-first in declaration order into 64-bit words and
 // reserved bits must be zero. Section 7.2 leaves the link
@@ -179,6 +193,182 @@ pub const NODE_ID_BITS: u32 = PRODUCTION_PROFILE.node_id_bits;
 pub const TXN_ID_BITS: u32 = PRODUCTION_PROFILE.txn_id_bits;
 pub const DBID_BITS: u32 = PRODUCTION_PROFILE.dbid_bits;
 pub const PA_BITS: u32 = PRODUCTION_PROFILE.pa_width;
+
+/// Platform-bound CHI link field widths (section 7.2: the
+/// platform binds NodeID/TxnID/DBID/PA widths at fabric
+/// integration). `PRODUCTION` is the Q3a profile binding the
+/// plain encode/decode forms use; a platform binding may
+/// narrow or widen each field within its legal range as long
+/// as every packed flit still fits its fixed word budget
+/// (REQ/SNP two words, RSP one word, DAT header one word).
+/// Binding changes field positions only: no field, opcode or
+/// encoding value changes, and a value that does not fit its
+/// bound width refuses rather than truncates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ChiLinkWidths {
+    pub node_id_bits: u32,
+    pub txn_id_bits: u32,
+    pub dbid_bits: u32,
+    pub pa_bits: u32,
+}
+
+#[ratchet::cl_pure]
+impl ChiLinkWidths {
+    /// The Q3a production profile widths (NodeID 7, TxnID 10,
+    /// DBID 10, PA 50).
+    pub const PRODUCTION: Self = ChiLinkWidths {
+        node_id_bits: NODE_ID_BITS,
+        txn_id_bits: TXN_ID_BITS,
+        dbid_bits: DBID_BITS,
+        pa_bits: PA_BITS,
+    };
+    /// Legal binding: NodeID 1..=11, TxnID 8..=12, DBID
+    /// 8..=12 and PA 32..=52 bits, and every packed flit
+    /// within its word budget (REQ <= 128, RSP <= 64, DAT
+    /// header <= 64, SNP <= 128 bits). Within the legal
+    /// ranges only the REQ budget can overflow (RSP peaks at
+    /// exactly 64, DAT header at 61, SNP at 121); all four
+    /// budgets are checked regardless, so a range change
+    /// cannot silently unbound a flit.
+    pub fn validate(self) -> Result<(), FlitError> {
+        if self.node_id_bits < 1
+            || self.node_id_bits > 11
+            || self.txn_id_bits < 8
+            || self.txn_id_bits > 12
+            || self.dbid_bits < 8
+            || self.dbid_bits > 12
+            || self.pa_bits < 32
+            || self.pa_bits > 52
+            || pure::ChiLinkWidths::req_bits(self) > 128
+            || pure::ChiLinkWidths::rsp_bits(self) > 64
+            || pure::ChiLinkWidths::dat_header_bits(self) > 64
+            || pure::ChiLinkWidths::snp_bits(self) > 128
+        {
+            return Err(FlitError::BadFlit);
+        }
+        Ok(())
+    }
+    /// Packed REQ size: QoS 4 + Tgt/Src/Return NodeID +
+    /// TxnID/ReturnTxnID + Opcode 7 + Addr PA + Size 3 +
+    /// Order 2 + MemAttr 5 + AllowRetry 1 + PCrdType 4 +
+    /// ExpCompAck 1 + Excl 1 + NS 1
+    /// = 29 + 3*NodeID + 2*TxnID + PA.
+    pub fn req_bits(self) -> u32 {
+        29u32
+            .wrapping_add(3u32.wrapping_mul(self.node_id_bits))
+            .wrapping_add(2u32.wrapping_mul(self.txn_id_bits))
+            .wrapping_add(self.pa_bits)
+    }
+    /// Packed RSP size: QoS 4 + Tgt/Src NodeID + TxnID +
+    /// Opcode 5 + Resp 3 + RespErr 2 + DBID + PCrdType 4
+    /// = 18 + 2*NodeID + TxnID + DBID.
+    pub fn rsp_bits(self) -> u32 {
+        18u32
+            .wrapping_add(2u32.wrapping_mul(self.node_id_bits))
+            .wrapping_add(self.txn_id_bits)
+            .wrapping_add(self.dbid_bits)
+    }
+    /// Packed DAT header size (the byte-enable and data
+    /// words are fixed): QoS 4 + Tgt/Src NodeID + TxnID +
+    /// Opcode 4 + Resp 3 + RespErr 2 + DBID + DataID 2
+    /// = 15 + 2*NodeID + TxnID + DBID.
+    pub fn dat_header_bits(self) -> u32 {
+        15u32
+            .wrapping_add(2u32.wrapping_mul(self.node_id_bits))
+            .wrapping_add(self.txn_id_bits)
+            .wrapping_add(self.dbid_bits)
+    }
+    /// Packed SNP size: QoS 4 + Tgt/Src/Fwd NodeID +
+    /// TxnID/FwdTxnID + Opcode 5 + Addr PA + RetToSrc 1 +
+    /// DoNotGoToSD 1 + NS 1
+    /// = 12 + 3*NodeID + 2*TxnID + PA.
+    pub fn snp_bits(self) -> u32 {
+        12u32
+            .wrapping_add(3u32.wrapping_mul(self.node_id_bits))
+            .wrapping_add(2u32.wrapping_mul(self.txn_id_bits))
+            .wrapping_add(self.pa_bits)
+    }
+    fn mask(bits: u32) -> u64 {
+        if bits >= 64 {
+            u64::MAX
+        } else {
+            1u64.wrapping_shl(bits).wrapping_sub(1)
+        }
+    }
+    /// NodeID field mask under this binding.
+    pub fn node_mask(self) -> u64 {
+        pure::ChiLinkWidths::mask(self.node_id_bits)
+    }
+    /// TxnID field mask under this binding.
+    pub fn txn_mask(self) -> u64 {
+        pure::ChiLinkWidths::mask(self.txn_id_bits)
+    }
+    /// DBID field mask under this binding.
+    pub fn dbid_mask(self) -> u64 {
+        pure::ChiLinkWidths::mask(self.dbid_bits)
+    }
+    /// PA field mask under this binding.
+    pub fn pa_mask(self) -> u64 {
+        pure::ChiLinkWidths::mask(self.pa_bits)
+    }
+    /// Whether `node` fits the bound NodeID width.
+    pub fn fits_node(self, node: u16) -> bool {
+        (node as u64) & !pure::ChiLinkWidths::node_mask(self) == 0
+    }
+    /// Whether `txn` fits the bound TxnID width.
+    pub fn fits_txn(self, txn: u16) -> bool {
+        (txn as u64) & !pure::ChiLinkWidths::txn_mask(self) == 0
+    }
+    /// Whether `dbid` fits the bound DBID width.
+    pub fn fits_dbid(self, dbid: u16) -> bool {
+        (dbid as u64) & !pure::ChiLinkWidths::dbid_mask(self) == 0
+    }
+    /// Whether `pa` fits the bound PA width.
+    pub fn fits_pa(self, pa: u64) -> bool {
+        pa & !pure::ChiLinkWidths::pa_mask(self) == 0
+    }
+}
+
+/// One platform binding of this RN-F link (section 7.2):
+/// the local and home node identities, the per-channel link
+/// credit capacity and the bound field widths. `DEFAULT`
+/// is the production binding (local 1, home 0, cap 8,
+/// production widths) the wire adapter powers up with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ChiPlatformBinding {
+    pub local_node: u16,
+    pub home_node: u16,
+    pub cap: u8,
+    pub widths: ChiLinkWidths,
+}
+
+#[ratchet::cl_pure]
+impl ChiPlatformBinding {
+    /// Production binding: local node 1, home node 0,
+    /// credit cap 8, production widths.
+    pub const DEFAULT: Self = ChiPlatformBinding {
+        local_node: 1,
+        home_node: 0,
+        cap: 8,
+        widths: ChiLinkWidths::PRODUCTION,
+    };
+    /// Legal binding: widths legal, both node identities
+    /// fit the bound NodeID width, local and home are
+    /// distinct nodes, and the credit cap is 1..=8.
+    pub fn validate(self) -> Result<(), FlitError> {
+        pure::ChiLinkWidths::validate(self.widths)?;
+        if !pure::ChiLinkWidths::fits_node(self.widths, self.local_node)
+            || !pure::ChiLinkWidths::fits_node(self.widths, self.home_node)
+            || self.local_node == self.home_node
+            || self.cap < 1
+            || self.cap > 8
+        {
+            return Err(FlitError::BadFlit);
+        }
+        Ok(())
+    }
+}
+
 /// CHI Order field values used by this RN-F (6.2): no order for
 /// an independent normal-NC access, Endpoint Order for an
 /// ordered device/IO stream.
@@ -651,7 +841,17 @@ impl ReqFlit {
     pub fn is_lcrd_return(self) -> bool {
         self.opcode == REQ_OP_LCRD_RETURN
     }
+    /// Encode under the production widths; a bound wire
+    /// uses `encode_with` with its platform widths.
     pub fn encode(self) -> Result<[u64; 2], FlitError> {
+        pure::ReqFlit::encode_with(self, ChiLinkWidths::PRODUCTION)
+    }
+    /// Encode under platform-bound `widths` (section 7.2):
+    /// the widths must be legal and every field must fit its
+    /// bound width; a field that does not fit refuses, never
+    /// truncates. Field order is the production order.
+    pub fn encode_with(self, widths: ChiLinkWidths) -> Result<[u64; 2], FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
         if self.size > 6
             || self.order > 0b11
             || (self.opcode != REQ_OP_LCRD_RETURN
@@ -661,13 +861,13 @@ impl ReqFlit {
         }
         let p = pure::Packer::<2>::new();
         let p = pure::Packer::<2>::put_step(p, self.qos as u64, 4)?;
-        let p = pure::Packer::<2>::put_step(p, self.tgt_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<2>::put_step(p, self.src_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<2>::put_step(p, self.txn_id as u64, TXN_ID_BITS)?;
-        let p = pure::Packer::<2>::put_step(p, self.return_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<2>::put_step(p, self.return_txn as u64, TXN_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.tgt_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<2>::put_step(p, self.src_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<2>::put_step(p, self.txn_id as u64, widths.txn_id_bits)?;
+        let p = pure::Packer::<2>::put_step(p, self.return_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<2>::put_step(p, self.return_txn as u64, widths.txn_id_bits)?;
         let p = pure::Packer::<2>::put_step(p, self.opcode as u64, 7)?;
-        let p = pure::Packer::<2>::put_step(p, self.addr, PA_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.addr, widths.pa_bits)?;
         let p = pure::Packer::<2>::put_step(p, self.size as u64, 3)?;
         let p = pure::Packer::<2>::put_step(p, self.order as u64, 2)?;
         let p = pure::Packer::<2>::put_step(p, self.mem_attr as u64, 5)?;
@@ -678,20 +878,29 @@ impl ReqFlit {
         let p = pure::Packer::<2>::put_bool_step(p, self.ns)?;
         Ok(p.words)
     }
+    /// Decode under the production widths; a bound wire
+    /// uses `decode_with` with its platform widths.
     pub fn decode(words: [u64; 2]) -> Result<Self, FlitError> {
+        pure::ReqFlit::decode_with(words, ChiLinkWidths::PRODUCTION)
+    }
+    /// Decode under platform-bound `widths`: the exact
+    /// inverse of `encode_with` under the same widths,
+    /// reserved bits zero as in the production form.
+    pub fn decode_with(words: [u64; 2], widths: ChiLinkWidths) -> Result<Self, FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
         let u = pure::Unpacker::<2>::new(words);
         let (u, qos) = pure::Unpacker::<2>::get_step(u, 4);
-        let (u, tgt_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
-        let (u, src_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
-        let (u, txn_id) = pure::Unpacker::<2>::get_step(u, TXN_ID_BITS);
-        let (u, return_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
-        let (u, return_txn) = pure::Unpacker::<2>::get_step(u, TXN_ID_BITS);
+        let (u, tgt_node) = pure::Unpacker::<2>::get_step(u, widths.node_id_bits);
+        let (u, src_node) = pure::Unpacker::<2>::get_step(u, widths.node_id_bits);
+        let (u, txn_id) = pure::Unpacker::<2>::get_step(u, widths.txn_id_bits);
+        let (u, return_node) = pure::Unpacker::<2>::get_step(u, widths.node_id_bits);
+        let (u, return_txn) = pure::Unpacker::<2>::get_step(u, widths.txn_id_bits);
         let (u, opcode) = pure::Unpacker::<2>::get_step(u, 7);
         let opcode = opcode as u8;
         if opcode != REQ_OP_LCRD_RETURN && pure::ChiReqOp::from_opcode(opcode).is_none() {
             return Err(FlitError::BadFlit);
         }
-        let (u, addr) = pure::Unpacker::<2>::get_step(u, PA_BITS);
+        let (u, addr) = pure::Unpacker::<2>::get_step(u, widths.pa_bits);
         let (u, size) = pure::Unpacker::<2>::get_step(u, 3);
         let (u, order) = pure::Unpacker::<2>::get_step(u, 2);
         let (u, mem_attr) = pure::Unpacker::<2>::get_step(u, 5);
@@ -757,25 +966,44 @@ impl RspFlit {
             pcrd_type: 0,
         }
     }
+    /// Encode under the production widths; a bound wire
+    /// uses `encode_with` with its platform widths.
     pub fn encode(self) -> Result<u64, FlitError> {
+        pure::RspFlit::encode_with(self, ChiLinkWidths::PRODUCTION)
+    }
+    /// Encode under platform-bound `widths` (section 7.2):
+    /// the widths must be legal and every field must fit its
+    /// bound width; a field that does not fit refuses, never
+    /// truncates. Field order is the production order.
+    pub fn encode_with(self, widths: ChiLinkWidths) -> Result<u64, FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
         let p = pure::Packer::<1>::new();
         let p = pure::Packer::<1>::put_step(p, self.qos as u64, 4)?;
-        let p = pure::Packer::<1>::put_step(p, self.tgt_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<1>::put_step(p, self.src_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<1>::put_step(p, self.txn_id as u64, TXN_ID_BITS)?;
+        let p = pure::Packer::<1>::put_step(p, self.tgt_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<1>::put_step(p, self.src_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<1>::put_step(p, self.txn_id as u64, widths.txn_id_bits)?;
         let p = pure::Packer::<1>::put_step(p, pure::ChiRspOp::opcode(self.op) as u64, 5)?;
         let p = pure::Packer::<1>::put_step(p, self.resp as u64, 3)?;
         let p = pure::Packer::<1>::put_step(p, pure::RespErr::code(self.resp_err) as u64, 2)?;
-        let p = pure::Packer::<1>::put_step(p, self.dbid as u64, DBID_BITS)?;
+        let p = pure::Packer::<1>::put_step(p, self.dbid as u64, widths.dbid_bits)?;
         let p = pure::Packer::<1>::put_step(p, self.pcrd_type as u64, 4)?;
         Ok(p.words[0])
     }
+    /// Decode under the production widths; a bound wire
+    /// uses `decode_with` with its platform widths.
     pub fn decode(word: u64) -> Result<Self, FlitError> {
+        pure::RspFlit::decode_with(word, ChiLinkWidths::PRODUCTION)
+    }
+    /// Decode under platform-bound `widths`: the exact
+    /// inverse of `encode_with` under the same widths,
+    /// reserved bits zero as in the production form.
+    pub fn decode_with(word: u64, widths: ChiLinkWidths) -> Result<Self, FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
         let u = pure::Unpacker::<1>::new([word]);
         let (u, qos) = pure::Unpacker::<1>::get_step(u, 4);
-        let (u, tgt_node) = pure::Unpacker::<1>::get_step(u, NODE_ID_BITS);
-        let (u, src_node) = pure::Unpacker::<1>::get_step(u, NODE_ID_BITS);
-        let (u, txn_id) = pure::Unpacker::<1>::get_step(u, TXN_ID_BITS);
+        let (u, tgt_node) = pure::Unpacker::<1>::get_step(u, widths.node_id_bits);
+        let (u, src_node) = pure::Unpacker::<1>::get_step(u, widths.node_id_bits);
+        let (u, txn_id) = pure::Unpacker::<1>::get_step(u, widths.txn_id_bits);
         let (u, opcode) = pure::Unpacker::<1>::get_step(u, 5);
         let op = match pure::ChiRspOp::from_opcode(opcode as u8) {
             Some(op) => op,
@@ -787,7 +1015,7 @@ impl RspFlit {
             Some(e) => e,
             None => return Err(FlitError::BadFlit),
         };
-        let (u, dbid) = pure::Unpacker::<1>::get_step(u, DBID_BITS);
+        let (u, dbid) = pure::Unpacker::<1>::get_step(u, widths.dbid_bits);
         let (u, pcrd_type) = pure::Unpacker::<1>::get_step(u, 4);
         pure::Unpacker::<1>::finish_step(u)?;
         Ok(RspFlit {
@@ -840,16 +1068,26 @@ impl DatFlit {
             data: [0; 4],
         }
     }
+    /// Encode under the production widths; a bound wire
+    /// uses `encode_with` with its platform widths.
     pub fn encode(self) -> Result<[u64; 6], FlitError> {
+        pure::DatFlit::encode_with(self, ChiLinkWidths::PRODUCTION)
+    }
+    /// Encode under platform-bound `widths` (section 7.2):
+    /// the widths must be legal and every field must fit its
+    /// bound width; a field that does not fit refuses, never
+    /// truncates. Field order is the production order.
+    pub fn encode_with(self, widths: ChiLinkWidths) -> Result<[u64; 6], FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
         let p = pure::Packer::<1>::new();
         let p = pure::Packer::<1>::put_step(p, self.qos as u64, 4)?;
-        let p = pure::Packer::<1>::put_step(p, self.tgt_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<1>::put_step(p, self.src_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<1>::put_step(p, self.txn_id as u64, TXN_ID_BITS)?;
+        let p = pure::Packer::<1>::put_step(p, self.tgt_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<1>::put_step(p, self.src_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<1>::put_step(p, self.txn_id as u64, widths.txn_id_bits)?;
         let p = pure::Packer::<1>::put_step(p, pure::ChiDatOp::opcode(self.op) as u64, 4)?;
         let p = pure::Packer::<1>::put_step(p, self.resp as u64, 3)?;
         let p = pure::Packer::<1>::put_step(p, pure::RespErr::code(self.resp_err) as u64, 2)?;
-        let p = pure::Packer::<1>::put_step(p, self.dbid as u64, DBID_BITS)?;
+        let p = pure::Packer::<1>::put_step(p, self.dbid as u64, widths.dbid_bits)?;
         let p = pure::Packer::<1>::put_step(p, self.data_id as u64, 2)?;
         Ok([
             p.words[0],
@@ -860,12 +1098,21 @@ impl DatFlit {
             self.data[3],
         ])
     }
+    /// Decode under the production widths; a bound wire
+    /// uses `decode_with` with its platform widths.
     pub fn decode(words: [u64; 6]) -> Result<Self, FlitError> {
+        pure::DatFlit::decode_with(words, ChiLinkWidths::PRODUCTION)
+    }
+    /// Decode under platform-bound `widths`: the exact
+    /// inverse of `encode_with` under the same widths,
+    /// reserved bits zero as in the production form.
+    pub fn decode_with(words: [u64; 6], widths: ChiLinkWidths) -> Result<Self, FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
         let u = pure::Unpacker::<1>::new([words[0]]);
         let (u, qos) = pure::Unpacker::<1>::get_step(u, 4);
-        let (u, tgt_node) = pure::Unpacker::<1>::get_step(u, NODE_ID_BITS);
-        let (u, src_node) = pure::Unpacker::<1>::get_step(u, NODE_ID_BITS);
-        let (u, txn_id) = pure::Unpacker::<1>::get_step(u, TXN_ID_BITS);
+        let (u, tgt_node) = pure::Unpacker::<1>::get_step(u, widths.node_id_bits);
+        let (u, src_node) = pure::Unpacker::<1>::get_step(u, widths.node_id_bits);
+        let (u, txn_id) = pure::Unpacker::<1>::get_step(u, widths.txn_id_bits);
         let (u, opcode) = pure::Unpacker::<1>::get_step(u, 4);
         let op = match pure::ChiDatOp::from_opcode(opcode as u8) {
             Some(op) => op,
@@ -877,7 +1124,7 @@ impl DatFlit {
             Some(e) => e,
             None => return Err(FlitError::BadFlit),
         };
-        let (u, dbid) = pure::Unpacker::<1>::get_step(u, DBID_BITS);
+        let (u, dbid) = pure::Unpacker::<1>::get_step(u, widths.dbid_bits);
         let (u, data_id) = pure::Unpacker::<1>::get_step(u, 2);
         pure::Unpacker::<1>::finish_step(u)?;
         if words[1] >> 32 != 0 {
@@ -999,32 +1246,54 @@ impl SnpFlit {
             (self.fwd_txn >> 4) as usize,
         ))
     }
+    /// Encode under the production widths; a bound wire
+    /// uses `encode_with` with its platform widths.
     pub fn encode(self) -> Result<[u64; 2], FlitError> {
+        pure::SnpFlit::encode_with(self, ChiLinkWidths::PRODUCTION)
+    }
+    /// Encode under platform-bound `widths` (section 7.2):
+    /// the widths must be legal and every field must fit its
+    /// bound width; a field that does not fit refuses, never
+    /// truncates. Field order is the production order.
+    pub fn encode_with(self, widths: ChiLinkWidths) -> Result<[u64; 2], FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
+        if self.opcode == SNP_OP_DVM && widths.txn_id_bits < 10 {
+            return Err(FlitError::DvmTxnWidthTooNarrow);
+        }
         let p = pure::Packer::<2>::new();
         let p = pure::Packer::<2>::put_step(p, self.qos as u64, 4)?;
-        let p = pure::Packer::<2>::put_step(p, self.tgt_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<2>::put_step(p, self.src_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<2>::put_step(p, self.txn_id as u64, TXN_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.tgt_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<2>::put_step(p, self.src_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<2>::put_step(p, self.txn_id as u64, widths.txn_id_bits)?;
         let p = pure::Packer::<2>::put_step(p, self.opcode as u64, 5)?;
-        let p = pure::Packer::<2>::put_step(p, self.addr, PA_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.addr, widths.pa_bits)?;
         let p = pure::Packer::<2>::put_bool_step(p, self.ret_to_src)?;
-        let p = pure::Packer::<2>::put_step(p, self.fwd_node as u64, NODE_ID_BITS)?;
-        let p = pure::Packer::<2>::put_step(p, self.fwd_txn as u64, TXN_ID_BITS)?;
+        let p = pure::Packer::<2>::put_step(p, self.fwd_node as u64, widths.node_id_bits)?;
+        let p = pure::Packer::<2>::put_step(p, self.fwd_txn as u64, widths.txn_id_bits)?;
         let p = pure::Packer::<2>::put_bool_step(p, self.do_not_go_to_sd)?;
         let p = pure::Packer::<2>::put_bool_step(p, self.ns)?;
         Ok(p.words)
     }
+    /// Decode under the production widths; a bound wire
+    /// uses `decode_with` with its platform widths.
     pub fn decode(words: [u64; 2]) -> Result<Self, FlitError> {
+        pure::SnpFlit::decode_with(words, ChiLinkWidths::PRODUCTION)
+    }
+    /// Decode under platform-bound `widths`: the exact
+    /// inverse of `encode_with` under the same widths,
+    /// reserved bits zero as in the production form.
+    pub fn decode_with(words: [u64; 2], widths: ChiLinkWidths) -> Result<Self, FlitError> {
+        pure::ChiLinkWidths::validate(widths)?;
         let u = pure::Unpacker::<2>::new(words);
         let (u, qos) = pure::Unpacker::<2>::get_step(u, 4);
-        let (u, tgt_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
-        let (u, src_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
-        let (u, txn_id) = pure::Unpacker::<2>::get_step(u, TXN_ID_BITS);
+        let (u, tgt_node) = pure::Unpacker::<2>::get_step(u, widths.node_id_bits);
+        let (u, src_node) = pure::Unpacker::<2>::get_step(u, widths.node_id_bits);
+        let (u, txn_id) = pure::Unpacker::<2>::get_step(u, widths.txn_id_bits);
         let (u, opcode) = pure::Unpacker::<2>::get_step(u, 5);
-        let (u, addr) = pure::Unpacker::<2>::get_step(u, PA_BITS);
+        let (u, addr) = pure::Unpacker::<2>::get_step(u, widths.pa_bits);
         let (u, ret_to_src) = pure::Unpacker::<2>::get_bool_step(u);
-        let (u, fwd_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
-        let (u, fwd_txn) = pure::Unpacker::<2>::get_step(u, TXN_ID_BITS);
+        let (u, fwd_node) = pure::Unpacker::<2>::get_step(u, widths.node_id_bits);
+        let (u, fwd_txn) = pure::Unpacker::<2>::get_step(u, widths.txn_id_bits);
         let (u, do_not_go_to_sd) = pure::Unpacker::<2>::get_bool_step(u);
         let (u, ns) = pure::Unpacker::<2>::get_bool_step(u);
         pure::Unpacker::<2>::finish_step(u)?;
@@ -1036,6 +1305,9 @@ impl SnpFlit {
             && pure::SnoopOp::from_opcode(opcode).is_none()
         {
             return Err(FlitError::BadFlit);
+        }
+        if opcode == SNP_OP_DVM && widths.txn_id_bits < 10 {
+            return Err(FlitError::DvmTxnWidthTooNarrow);
         }
         Ok(SnpFlit {
             ns,
@@ -1182,11 +1454,32 @@ impl<const N: usize> Default for EndpointMap<N> {
 }
 
 impl<const N: usize> EndpointMap<N> {
-    /// Host/TB form of `add_step`.
+    /// Host/TB form of `add_step` (production widths).
     pub fn add(&mut self, range: EndpointRange) -> Result<usize, FlitError> {
-        let (next, r) = self.add_step(range);
+        self.add_with(range, ChiLinkWidths::PRODUCTION)
+    }
+    /// Host/TB form of `add_step_with`.
+    pub fn add_with(
+        &mut self,
+        range: EndpointRange,
+        widths: ChiLinkWidths,
+    ) -> Result<usize, FlitError> {
+        let (next, r) = self.add_step_with(range, widths);
         *self = next;
         r
+    }
+    /// Platform-install form of `add` (production widths).
+    pub fn install(&mut self, range: EndpointRange) -> Result<usize, FlitError> {
+        self.add(range)
+    }
+    /// Platform-install form of `add_with`: the range home
+    /// (and limit) must fit the bound platform `widths`.
+    pub fn install_with(
+        &mut self,
+        range: EndpointRange,
+        widths: ChiLinkWidths,
+    ) -> Result<usize, FlitError> {
+        self.add_with(range, widths)
     }
 }
 
@@ -1216,10 +1509,27 @@ impl<const N: usize> EndpointMap<N> {
     /// one endpoint, so a range cannot split across records
     /// for one source (6.2).
     pub fn add_step(self, range: EndpointRange) -> (Self, Result<usize, FlitError>) {
+        pure::EndpointMap::<N>::add_step_with(self, range, ChiLinkWidths::PRODUCTION)
+    }
+    /// Install one platform range under bound `widths`: as
+    /// `add_step`, and in addition the widths must be legal,
+    /// the home node must fit the bound NodeID width and the
+    /// range limit must fit the bound PA width, so an
+    /// installed range is always addressable on the bound
+    /// link. Under production widths this is exactly the
+    /// pre-binding `add_step` validation.
+    pub fn add_step_with(
+        self,
+        range: EndpointRange,
+        widths: ChiLinkWidths,
+    ) -> (Self, Result<usize, FlitError>) {
+        if let Err(_) = pure::ChiLinkWidths::validate(widths) {
+            return (self, Err(FlitError::BadEndpointMap));
+        }
         if range.space > 1
             || range.base >= range.limit
-            || range.limit > (1u64 << PA_BITS)
-            || range.home_node >= (1u16 << NODE_ID_BITS)
+            || range.limit > (1u64 << widths.pa_bits)
+            || !pure::ChiLinkWidths::fits_node(widths, range.home_node)
             || range.max_width == 0
             || range.max_width > 16
             || (range.max_width & (range.max_width - 1)) != 0
@@ -2141,6 +2451,7 @@ const WIRE_TXN_SLOT_EMPTY: WireTxnSlot = WireTxnSlot {
 pub struct ChiSnoopWire {
     local_node: u16,
     home_node: u16,
+    widths: ChiLinkWidths,
     link_state: LinkState,
     bank: LinkCreditBank,
     slots: [WireSlot; WIRE_SNOOP_SLOTS],
@@ -2206,6 +2517,7 @@ impl ChiSnoopWire {
     pub const DEFAULT: Self = ChiSnoopWire {
         local_node: WIRE_DEFAULT_NODE,
         home_node: WIRE_DEFAULT_HOME,
+        widths: ChiLinkWidths::PRODUCTION,
         link_state: LinkState::Down,
         bank: LinkCreditBank {
             tx: [WIRE_DEFAULT_CAP; 3],
@@ -2387,6 +2699,20 @@ impl ChiSnoopWire {
 
     pub fn home_node(self) -> u16 {
         self.home_node
+    }
+    /// Bound platform widths every wire encode/decode uses.
+    pub fn widths(self) -> ChiLinkWidths {
+        self.widths
+    }
+    /// The installed platform binding: local/home node, the
+    /// configured credit cap and the bound widths.
+    pub fn binding(self) -> ChiPlatformBinding {
+        ChiPlatformBinding {
+            local_node: self.local_node,
+            home_node: self.home_node,
+            cap: self.bank.cap,
+            widths: self.widths,
+        }
     }
     pub fn live_txns(self) -> usize {
         let mut n = 0usize;
@@ -2954,12 +3280,14 @@ impl ChiSnoopWire {
             req.line_addr & 63 == 0 && req.size == 64 && !req.excl
         };
         // An endpoint target is an NC-only platform binding
-        // inside the profile node space; a coherent form or
-        // an out-of-profile node is a malformed shape.
+        // inside the bound node width, and the address inside
+        // the bound PA width; a coherent form carrying an
+        // endpoint target, or either field outside its bound
+        // width, is a malformed shape, never truncated.
         if !shape_ok
             || req.space > 1
-            || req.line_addr >> PA_BITS != 0
-            || (req.tgt_valid && (!nc || req.tgt_node >= (1u16 << NODE_ID_BITS)))
+            || !pure::ChiLinkWidths::fits_pa(w.widths, req.line_addr)
+            || (req.tgt_valid && (!nc || !pure::ChiLinkWidths::fits_node(w.widths, req.tgt_node)))
         {
             return (w, Err(WireError::BadFlit));
         }
@@ -2984,9 +3312,18 @@ impl ChiSnoopWire {
         if w.tx_req_len >= WIRE_TX_REQ_DEPTH {
             return (w, Err(WireError::TxQueueFull));
         }
-        let id_mask: u16 = (1u16 << TXN_ID_BITS) - 1;
+        // Allocate under the bound TxnID width, never a live
+        // identity. The search is bounded by the bound ID
+        // space, so an exhausted identity space backpressures
+        // as `NoTxnSlot` instead of aliasing or spinning.
+        let id_mask = pure::ChiLinkWidths::txn_mask(w.widths) as u16;
         let mut id = w.next_txn_id & id_mask;
+        let mut attempts = 0u32;
         while pure::ChiSnoopWire::owns_txn(w, id) {
+            attempts += 1;
+            if attempts > id_mask as u32 {
+                return (w, Err(WireError::NoTxnSlot));
+            }
             id = id.wrapping_add(1) & id_mask;
         }
         w.next_txn_id = id.wrapping_add(1) & id_mask;
@@ -3081,7 +3418,7 @@ impl ChiSnoopWire {
                     w.txns[idx].retry_queued = false;
                 }
             }
-            match pure::ReqFlit::encode(entry.flit) {
+            match pure::ReqFlit::encode_with(entry.flit, w.widths) {
                 Ok(words) => {
                     w.tx_req_sent += 1;
                     w = pure::ChiSnoopWire::pump_step(w);
@@ -3224,14 +3561,18 @@ impl ChiSnoopWire {
         (pure::ChiSnoopWire::maybe_complete_deactivation_step(w), n)
     }
 
-    /// Platform binding (1.5/7.2): only while the link is down
-    /// and idle, so a rebind cannot strand live identities or
-    /// manufacture credits.
-    pub fn configure_step(
+    /// Platform binding (1.5/7.2): install local/home/cap/
+    /// widths atomically, only while the link is down and
+    /// idle, so a rebind cannot strand live identities or
+    /// manufacture credits. A busy link refuses `LinkBusy`
+    /// and an invalid binding `BadFlit`, both with the
+    /// installed binding and all wire state unchanged. On
+    /// install the credit bank resets to the bound cap, owed
+    /// RX credit returns clear, and the TxnID allocator
+    /// cursor masks into the bound TxnID width.
+    pub fn configure_binding_step(
         self,
-        local_node: u16,
-        home_node: u16,
-        cap: u8,
+        binding: ChiPlatformBinding,
     ) -> (Self, Result<(), WireError>) {
         let mut w = self;
         if w.link_state != LinkState::Down
@@ -3240,27 +3581,50 @@ impl ChiSnoopWire {
             || pure::ChiSnoopWire::live_txns(w) > 0
             || w.tx_req_len > 0
             || w.done_len > 0
+            || w.crit_len > 0
             || w.tx_rsp_len > 0
             || w.tx_dat_len > 0
             || pure::ChiSnoopWire::credit_returns_owed(w) > 0
         {
             return (w, Err(WireError::LinkBusy));
         }
-        if local_node >= (1u16 << NODE_ID_BITS) || home_node >= (1u16 << NODE_ID_BITS) {
+        if pure::ChiPlatformBinding::validate(binding).is_err() {
             return (w, Err(WireError::BadFlit));
         }
-        let cap = cap.clamp(1, WIRE_SNOOP_SLOTS as u8);
-        w.local_node = local_node;
-        w.home_node = home_node;
+        w.local_node = binding.local_node;
+        w.home_node = binding.home_node;
+        w.widths = binding.widths;
         w.bank = LinkCreditBank {
-            tx: [cap; 3],
-            rx: [cap; 3],
-            cap,
+            tx: [binding.cap; 3],
+            rx: [binding.cap; 3],
+            cap: binding.cap,
         };
         w.rx_snp_returns_owed = 0;
         w.rx_rsp_returns_owed = 0;
         w.rx_dat_returns_owed = 0;
+        w.next_txn_id &= pure::ChiLinkWidths::txn_mask(binding.widths) as u16;
         (w, Ok(()))
+    }
+
+    /// Legacy platform binding form: production widths, with
+    /// the historical cap clamp into the snoop-slot bound.
+    /// Delegates to `configure_binding_step`, so the down-
+    /// and-idle rule and the atomic install are one path.
+    pub fn configure_step(
+        self,
+        local_node: u16,
+        home_node: u16,
+        cap: u8,
+    ) -> (Self, Result<(), WireError>) {
+        pure::ChiSnoopWire::configure_binding_step(
+            self,
+            ChiPlatformBinding {
+                local_node,
+                home_node,
+                cap: cap.clamp(1, WIRE_SNOOP_SLOTS as u8),
+                widths: ChiLinkWidths::PRODUCTION,
+            },
+        )
     }
 
     /// Activate only from `Down` (5.1): the credit bank
@@ -3360,7 +3724,7 @@ impl ChiSnoopWire {
                 Err(WireError::LinkDeactivating),
             );
         }
-        let flit = match pure::SnpFlit::decode(words) {
+        let flit = match pure::SnpFlit::decode_with(words, w.widths) {
             Ok(f) => f,
             Err(_) => {
                 w.proto_errors += 1;
@@ -3687,6 +4051,20 @@ impl ChiSnoopWire {
             return (w, Err(WireError::UnknownSnoopResp));
         }
         let slot = w.slots[slot_idx];
+        // The response identities must fit the bound widths:
+        // a target/source/txn outside them refuses counted
+        // (`BadFlit`, slot retained) instead of queueing a
+        // flit the bound encode would drop at pop.
+        if !pure::ChiLinkWidths::fits_node(w.widths, slot.src_node)
+            || !pure::ChiLinkWidths::fits_node(w.widths, w.local_node)
+            || !pure::ChiLinkWidths::fits_txn(w.widths, slot.snoop_txn)
+            || (slot.fwd_valid
+                && (!pure::ChiLinkWidths::fits_node(w.widths, slot.fwd_node)
+                    || !pure::ChiLinkWidths::fits_txn(w.widths, slot.fwd_txn)))
+        {
+            w.proto_errors += 1;
+            return (w, Err(WireError::BadFlit));
+        }
         if slot.do_not_go_to_sd && resp.final_state == CohState::SharedDirty {
             w.sd_suppression_owed += 1;
         }
@@ -3815,6 +4193,14 @@ impl ChiSnoopWire {
             return (w, Err(WireError::UnknownDvmResp));
         }
         let slot = w.dvm_slots[slot_idx];
+        if !pure::ChiLinkWidths::fits_node(w.widths, slot.src_node)
+            || !pure::ChiLinkWidths::fits_node(w.widths, w.local_node)
+            || !pure::ChiLinkWidths::fits_txn(w.widths, slot.snoop_txn)
+        {
+            w.proto_errors += 1;
+            w.dvm_refused += 1;
+            return (w, Err(WireError::BadFlit));
+        }
         if !slot.part0 || !slot.part1 || slot.op != resp.op {
             w.proto_errors += 1;
             w.dvm_refused += 1;
@@ -3864,7 +4250,7 @@ impl ChiSnoopWire {
             let flit = w.tx_rsp[w.tx_rsp_head];
             w.tx_rsp_head = (w.tx_rsp_head + 1) % WIRE_TX_RSP_DEPTH;
             w.tx_rsp_len -= 1;
-            match pure::RspFlit::encode(flit) {
+            match pure::RspFlit::encode_with(flit, w.widths) {
                 Ok(word) => {
                     w.tx_rsp_sent += 1;
                     w = pure::ChiSnoopWire::pump_step(w);
@@ -3900,7 +4286,7 @@ impl ChiSnoopWire {
             let flit = w.tx_dat[w.tx_dat_head];
             w.tx_dat_head = (w.tx_dat_head + 1) % WIRE_TX_DAT_DEPTH;
             w.tx_dat_len -= 1;
-            match pure::DatFlit::encode(flit) {
+            match pure::DatFlit::encode_with(flit, w.widths) {
                 Ok(words) => {
                     w.tx_dat_sent += 1;
                     w = pure::ChiSnoopWire::pump_step(w);
@@ -3946,7 +4332,7 @@ impl ChiSnoopWire {
             return (w, Err(WireError::RxCreditExhausted));
         }
         w.bank.rx[rx_slot] -= 1;
-        let flit = match pure::RspFlit::decode(word) {
+        let flit = match pure::RspFlit::decode_with(word, w.widths) {
             Ok(f) => f,
             Err(_) => {
                 w.proto_errors += 1;
@@ -4210,7 +4596,7 @@ impl ChiSnoopWire {
             return (w, Err(WireError::RxCreditExhausted));
         }
         w.bank.rx[rx_slot] -= 1;
-        let flit = match pure::DatFlit::decode(words) {
+        let flit = match pure::DatFlit::decode_with(words, w.widths) {
             Ok(f) => f,
             Err(_) => {
                 w.proto_errors += 1;
@@ -4356,6 +4742,11 @@ impl ChiSnoopWire {
     }
     pub fn configure(&mut self, local_node: u16, home_node: u16, cap: u8) -> Result<(), WireError> {
         let (w, r) = self.configure_step(local_node, home_node, cap);
+        *self = w;
+        r
+    }
+    pub fn configure_binding(&mut self, binding: ChiPlatformBinding) -> Result<(), WireError> {
+        let (w, r) = self.configure_binding_step(binding);
         *self = w;
         r
     }

@@ -1966,6 +1966,13 @@ pub struct ICacheToFetchResp {
     pub check_status: ICacheCheckStatus,
     /// FE-7: resident physical line reference + generation on hit.
     pub line_ref: ICacheLineRef,
+    /// ICache spec 3.2/4.8b: 4-bit trace start mask for the
+    /// selected window (`traceMaskWidth`); 0 with no live line.
+    pub trace_mask: u8,
+    /// ICache spec 4.8b: separate usability mark for `line_ref`.
+    /// A stalled response held stable across invalidation keeps
+    /// its reference value and clears only this mark.
+    pub line_ref_usable: bool,
 }
 
 pub const ICACHE_TO_FETCH_RESP_EMPTY: ICacheToFetchResp = ICacheToFetchResp {
@@ -1978,6 +1985,8 @@ pub const ICACHE_TO_FETCH_RESP_EMPTY: ICacheToFetchResp = ICacheToFetchResp {
     fault_inst: 0,
     check_status: ICacheCheckStatus::Data,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_mask: 0,
+    line_ref_usable: false,
 };
 
 impl Default for ICacheToFetchResp {
@@ -2029,7 +2038,15 @@ impl Default for ICacheMemResp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ICacheFlushReq {
     pub valid: bool,
-    pub fence: Option<MMUFence>,
+    /// Flattened fence fields (ICache spec 3.5): form 0 is no
+    /// fence, 1 virtual-memory, 2 virtualized, 3 guest. The MMU
+    /// neighbour form is this value minus one. A nonzero form
+    /// stands only with flush form 0. Scope fields name the
+    /// fenced address and identities, or none for all scope.
+    pub fence_form: u8,
+    pub fence_scope_addr: Option<u64>,
+    pub fence_scope_asid: Option<u16>,
+    pub fence_scope_vmid: Option<u16>,
     pub flush_type: u8,
     pub vaddr: u64,
     pub vaddr_end: u64,
@@ -2050,7 +2067,10 @@ pub struct ICacheFlushReq {
 
 pub const ICACHE_FLUSH_REQ_EMPTY: ICacheFlushReq = ICacheFlushReq {
     valid: false,
-    fence: None,
+    fence_form: 0,
+    fence_scope_addr: None,
+    fence_scope_asid: None,
+    fence_scope_vmid: None,
     flush_type: FLUSH_INVALIDATE_ALL,
     vaddr: 0,
     vaddr_end: 0,
@@ -3693,6 +3713,10 @@ pub struct DynInstFetchDecode {
     pub fetch_tick: u64,
     pub inst_size: u8,
     pub from_trace: bool,
+    /// ICache line reference for the window this instruction was
+    /// fetched from (ICache spec 4.8b); empty when the data
+    /// response had no live installation.
+    pub line_ref: ICacheLineRef,
 }
 
 pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
@@ -3729,6 +3753,7 @@ pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
     fetch_tick: 0,
     inst_size: 4,
     from_trace: false,
+    line_ref: ICACHE_LINE_REF_EMPTY,
 };
 
 impl Default for DynInstFetchDecode {
@@ -3798,6 +3823,9 @@ pub struct DynInstDecodeRename {
     pub is_last_uop: bool,
     pub vec_uop: VecLsqUop,
     pub vec_uop_count: u8,
+    pub from_trace: bool,
+    /// Carried from Fetch for trace capture (ICache spec 4.8b).
+    pub line_ref: ICacheLineRef,
 }
 
 pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
@@ -3841,6 +3869,8 @@ pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
     fault_inst: 0,
     fetch_tick: 0,
     inst_size: 4,
+    from_trace: false,
+    line_ref: ICACHE_LINE_REF_EMPTY,
 };
 
 impl Default for DynInstDecodeRename {
@@ -4987,6 +5017,18 @@ pub const ICACHE_LINE_REF_EMPTY: ICacheLineRef = ICacheLineRef {
     valid: false,
     set: 0,
     way: 0,
+    gen: 0,
+};
+
+/// Broadcast trace revocation (ICache spec 4.8b): flush-all and
+/// generation-wrap drain revoke every trace reference with this
+/// one queue entry instead of one entry per resident line.
+/// Consumers treat it as invalidate-all. No resident line ever
+/// carries this identity: set and way are out of range.
+pub const ICACHE_LINE_REF_ALL: ICacheLineRef = ICacheLineRef {
+    valid: true,
+    set: u16::MAX,
+    way: u8::MAX,
     gen: 0,
 };
 

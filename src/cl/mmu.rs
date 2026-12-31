@@ -49,7 +49,7 @@ use crate::cl::types::{
     TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use crate::cl::lsq_v2::types::{self as lsq_types, PmaTable, PMA_TABLE_DEFAULT};
-use crate::cl::params::MAX_THREADS;
+use crate::cl::params::{ITLB_LANES, MAX_THREADS};
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
 pub const PAGE_4K: u8 = 0;
@@ -1457,7 +1457,7 @@ pub struct MMUCL<
     const DTLBPorts: usize = 7,
     const WalkCacheLookupsPerCycle: usize = 1,
     const NT: usize = MAX_THREADS,
-    const LANES: usize = 1,
+    const LANES: usize = ITLB_LANES,
     // Derived set counts, carried as construction-checked
     // values so the PLRU arrays size by set with no dead
     // tail (spec sections 2 and 6). Not configuration

@@ -24,7 +24,7 @@
 //! - True-NOP elimination: drops arch-invisible x0-dest IntALU/Mult/Div ops
 //!   (`dr_valid = false`).
 
-use crate::cl::params::{MAX_THREADS, MAX_WIDTH, NUM_ARCH_INT_REGS};
+use crate::cl::params::{MAX_THREADS, MAX_WIDTH, NUM_ARCH_INT_REGS, TRACE_ENABLE_DEFAULT};
 use crate::cl::types::{
     BranchType, DecodeBackwardCtrl, DecodeBPUCorrectionReq, DecodeDrainSelReq,
     DecodeRenamePopReq, DecodeRenamePopResp, DecodeSquashToFetchReq, DecodeToRenameReq,
@@ -1024,6 +1024,8 @@ pub mod pure {
         d.is_atomic = inst.is_atomic;
         d.is_sc = inst.is_sc;
         d.force_virt = inst.force_virt;
+        d.from_trace = inst.from_trace;
+        d.line_ref = inst.line_ref;
         d
     }
 
@@ -1307,7 +1309,7 @@ pub struct DecodeCL<
     const PB_CAP: usize = 16,
     const DR_CAP: usize = 16,
     const ORD_DECODE_W: usize = W,
-    const TRACE_ENABLE: bool = false,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
 > {
     // Per-thread FSM & stall state.
     #[state(default = [DECODE_IDLE; NT])]

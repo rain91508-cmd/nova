@@ -36,7 +36,10 @@ use crate::cl::bac_v2::BACV2;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::o3_cpu::{O3Cpu, SnoopPortCL};
-use crate::cl::params::CACHE_BLK_SIZE;
+use crate::cl::params::{
+    CACHE_BLK_SIZE, FTQ_ENTRIES, ICACHE_BANK_SETS, ICACHE_NUM_BANKS, ICACHE_RESP_DEPTH,
+    ICACHE_TWB_SIZE, MAX_FETCH_REQ_PER_CYCLE, PAIR_ENABLE_DEFAULT, TRACE_ENABLE_DEFAULT,
+};
 use crate::cl::pl2_chi::ChiReqOp;
 use crate::cl::pl2_flit::{ChiDatOp, ChiRspOp, DatFlit, ReqFlit, RespErr, RspFlit};
 use crate::cl::types::{
@@ -257,14 +260,14 @@ pub struct O3CoreCachehierTb<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
-    const LANES: usize = 1,
-    const IC_TWB: usize = 4,
-    const IC_RESP: usize = 36,
-    const IC_BANKS: usize = 1,
-    const IC_BANK_SETS: usize = 8,
-    const PAIR_ENABLE: bool = false,
-    const FTQ_N: usize = 8,
-    const TRACE_ENABLE: bool = false,
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const IC_TWB: usize = ICACHE_TWB_SIZE,
+    const IC_RESP: usize = ICACHE_RESP_DEPTH,
+    const IC_BANKS: usize = ICACHE_NUM_BANKS,
+    const IC_BANK_SETS: usize = ICACHE_BANK_SETS,
+    const PAIR_ENABLE: bool = PAIR_ENABLE_DEFAULT,
+    const FTQ_N: usize = FTQ_ENTRIES,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
     const ORD_DECODE_W: usize = { crate::cl::params::MAX_WIDTH },
 > {
     pub sim: Sim,

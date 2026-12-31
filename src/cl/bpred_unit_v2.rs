@@ -20,7 +20,7 @@ use crate::cl::btb_v2::{PairedBtbLearnReq, PairedBtbLookupReq, PairedBtbLookupRe
 use crate::cl::pair_predict::{
     PairDescriptor, PairPredictDecision, PairPredictQuery, PairTrainFeedback,
 };
-use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS, PAIR_ENABLE_DEFAULT};
 use crate::cl::ras::{
     RasForwardResp, RasPendingCancelReq, RasPendingEffect, RasPendingFinalizeReq, RasPendingKind,
 };
@@ -89,6 +89,13 @@ pub enum BpuMode {
 }
 
 impl BpuMode {
+    /// True for the decoded-trace modes (T8/T4). Trace needs a
+    /// live ICache authority for check-only and mask-set
+    /// (ICache spec section 4.8b); the bare-metal stub has none.
+    pub fn trace_enable(self) -> bool {
+        matches!(self, Self::L2TageScTrace | Self::L2TageScTrace4)
+    }
+
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "1c-gshare" | "1c" | "gshare" => Ok(Self::OneCycleGshare),
@@ -778,7 +785,7 @@ pub struct BPredUnitV2CL<
     const HIST_DEPTH: usize = 32,
     const NT: usize = MAX_THREADS,
     const GHR_WIDTH: u32 = 20,
-    const PAIR_ENABLE: bool = false,
+    const PAIR_ENABLE: bool = PAIR_ENABLE_DEFAULT,
 > {
     // ANB history buffer arena + per-thread linked-list head/tail/count.
     #[state(default = [ANB_ROW_EMPTY; HIST_DEPTH])]

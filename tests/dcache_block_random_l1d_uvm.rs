@@ -104,7 +104,10 @@ type Dut = L1DCacheCL<NUM_SETS, ASSOC, N_RD, 12, 4, 8>;
 // fixed C3 slot plus arbitration slack.
 const MAX_LOAD_LAT: u64 = 32;
 const MAX_PAIRED_RESP_LAT: u64 = 16;
-const MAX_STORE_LAT: u64 = 8;
+// Store response shares the response budget with reads
+// whose maintenance lookups now serialize (3.8), so its
+// bound matches the maintenance ack bound.
+const MAX_STORE_LAT: u64 = 16;
 const MAX_MAINT_ACK_LAT: u64 = 16;
 const MAX_PHASE_CYCLES: u64 = 1000;
 const MAX_PREFIX_SKEW: usize = 8;
@@ -746,6 +749,15 @@ struct Sched {
     // buffer drains; the synthetic refill generation is then
     // the authoritative newer PL2 state.
     dirty: BTreeSet<u64>,
+    // First cycle a refill may issue after `dirty` clears:
+    // the DUT overlays a drain from the last two cycles
+    // onto a committing fill, so a refill issued as soon
+    // as the Sbuffer empties can publish seed bytes with
+    // the just-drained store bytes overlaid (the relative
+    // timing moves once fills queue for the maintenance
+    // port). Waiting out the overlay window makes the
+    // seed the authoritative published bytes again.
+    dirty_ready_cyc: u64,
     gen_counter: BTreeMap<u64, u8>,
     backpressure: u64,
     refills_issued: u64,
@@ -763,6 +775,7 @@ impl Sched {
             maturing: Vec::new(),
             maint: MaintState::Idle,
             dirty: BTreeSet::new(),
+            dirty_ready_cyc: 0,
             gen_counter: BTreeMap::new(),
             backpressure: 0,
             refills_issued: 0,
@@ -812,6 +825,7 @@ fn run_phase(rig: &mut Rig, chk: &mut Checker, sched: &mut Sched, q: &mut Queues
         chk.process(rig);
         if !sched.dirty.is_empty() && rig.sbuf_empty_in.call(()) {
             sched.dirty.clear();
+            sched.dirty_ready_cyc = rig.cyc + 4;
         }
         // Retire completed flights.
         sched
@@ -832,7 +846,18 @@ fn run_phase(rig: &mut Rig, chk: &mut Checker, sched: &mut Sched, q: &mut Queues
         let mut i = 0;
         while i < sched.maturing.len() {
             let (ready, line, gen) = sched.maturing[i];
-            if ready <= now {
+            // A fill shares the maintenance replica in
+            // arrival order (3.8), so publication is not a
+            // fixed latency under contention: mature when
+            // the line is observed resident, bounded.
+            let published = rig.dut.borrow().peek_line(line).map(|(b, _)| b)
+                == Some(line_seed(line, gen));
+            assert!(
+                published || now <= ready + 16,
+                "refill line {line:#x} not published by {}",
+                ready + 16
+            );
+            if ready <= now && published {
                 chk.model.insert(line, line_seed(line, gen));
                 sched.maturing.remove(i);
             } else {
@@ -881,15 +906,17 @@ fn run_phase(rig: &mut Rig, chk: &mut Checker, sched: &mut Sched, q: &mut Queues
                 }
             }
             MaintState::WaitRefill { desc, ready, gen } => {
-                if ready <= now {
+                // Same maintenance-port queueing as maturing
+                // refills above: wait for observed residency,
+                // bounded, rather than a fixed latency.
+                let peek = rig.dut.borrow().peek_line(desc.line).map(|(b, _)| b);
+                assert!(
+                    peek == Some(line_seed(desc.line, gen)) || now <= ready + 16,
+                    "maint line {:#x} after re-refill: {peek:?}",
+                    desc.line
+                );
+                if ready <= now && peek == Some(line_seed(desc.line, gen)) {
                     chk.model.insert(desc.line, line_seed(desc.line, gen));
-                    let peek = rig.dut.borrow().peek_line(desc.line).map(|(b, _)| b);
-                    assert_eq!(
-                        peek,
-                        Some(line_seed(desc.line, gen)),
-                        "maint line {:#x} after re-refill",
-                        desc.line
-                    );
                     sched.maint_done += 1;
                     sched.maint = MaintState::Idle;
                 }
@@ -957,7 +984,8 @@ fn run_phase(rig: &mut Rig, chk: &mut Checker, sched: &mut Sched, q: &mut Queues
         // Refill: at most one per cycle.
         let mut sel_refill: Option<RefillDesc> = None;
         if let Some(pos) = q.refills.iter().position(|d| {
-            !sched.line_busy_for_write(d.line)
+            issue_cyc >= sched.dirty_ready_cyc
+                && !sched.line_busy_for_write(d.line)
                 && !sched.dirty.contains(&d.line)
                 && !sel_load_lines.contains(&d.line)
                 && sel_paired.map(|p| p.line) != Some(d.line)
@@ -1410,13 +1438,15 @@ fn run_seed(seed: u64, cov: &mut BTreeSet<&'static str>) -> Summary {
         cov.insert("accept_after_reservation");
     }
 
-    // ---- Directed episode: three lanes, three distinct data
-    // banks, presented in one cycle.
+    // ---- Directed episode: two lanes, distinct data banks
+    // and distinct maintenance tag banks (sets 0 and 1),
+    // presented in one cycle. A third lane would share a
+    // maintenance bank and serialize behind one of them
+    // (3.8), so same-cycle completion is a two-lane episode.
     {
         let specs = [
             (0usize, pool_line(0, 0), 0usize),
             (1usize, pool_line(1, 0), 16usize),
-            (2usize, pool_line(2, 1), 32usize),
         ];
         let mut idxs = Vec::new();
         let issue = rig.cyc + 1;
@@ -1787,6 +1817,7 @@ fn run_seed(seed: u64, cov: &mut BTreeSet<&'static str>) -> Summary {
             data_sector_reads: perf1.data_sector_reads - perf0.data_sector_reads,
             data_sector_writes: perf1.data_sector_writes - perf0.data_sector_writes,
             data_bank_deferrals: perf1.data_bank_deferrals - perf0.data_bank_deferrals,
+            maint_deferrals: perf1.maint_deferrals - perf0.maint_deferrals,
             ram_port_conflicts: perf1.ram_port_conflicts - perf0.ram_port_conflicts,
             fill_publications: perf1.fill_publications - perf0.fill_publications,
         },
@@ -1829,8 +1860,8 @@ fn seeded_concurrent_random_contention_fairness() {
             s.perf.data_sector_reads,
             s.perf.fill_publications,
         );
-        // Per-seed shape: burst 54 + directed 4 + random 180.
-        assert_eq!(s.loads, 238, "seed {seed:#x} load count");
+        // Per-seed shape: burst 54 + directed 3 + random 180.
+        assert_eq!(s.loads, 237, "seed {seed:#x} load count");
         assert_eq!(s.paired, 37, "seed {seed:#x} paired count");
         assert_eq!(s.stores, 36, "seed {seed:#x} store count");
         assert_eq!(s.maint, 12, "seed {seed:#x} maint count");

@@ -116,7 +116,10 @@ sink!(
     ICacheFlushReq,
     ICacheFlushReq {
         valid: false,
-        fence: None,
+        fence_form: 0,
+        fence_scope_addr: None,
+        fence_scope_asid: None,
+        fence_scope_vmid: None,
         flush_type: 0,
         vaddr: 0,
         vaddr_end: 0,

@@ -22,8 +22,12 @@ use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ}
 use crate::cl::lsq_v2::psq::PsqAsyncFaultOut;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
+use crate::cl::params::{
+    FTQ_ENTRIES, MAX_FETCH_REQ_PER_CYCLE, PAIR_ENABLE_DEFAULT, TRACE_ENABLE_DEFAULT,
+};
 use crate::cl::types::{
-    FetchToICacheReq, ICacheCheckStatus, ICacheFlushReq, ICacheLineRef, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
+    FetchToICacheReq, ICacheCheckStatus, ICacheFlushReq, ICacheMaskSetReq, ICacheMaskSetResp,
+    ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
     SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
     FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
     ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
@@ -31,6 +35,16 @@ use crate::cl::types::{
 use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, PendingBatch, Sim};
 
 pub const DEFAULT_EXIT_ADDR: u64 = 0x8000_1000;
+
+/// Loud notice for trace mode on the bare-metal stub. The stub
+/// has no ICache authority: check-only always misses and
+/// mask-set fails, so no trace installs and a green run says
+/// nothing about trace (ICache spec section 4.8b). Use the
+/// cachehier testbench for trace validation.
+pub const TRACE_STUB_WARNING: &str = "WARNING: trace mode on the bare-metal stub: \
+    no ICache authority (check-only always misses, mask-set fails), \
+    so no trace installs and this run does not validate trace; \
+    use --tb cachehier for trace validation";
 const PAGE_SIZE: usize = 4096;
 const L1_IC_LATENCY: u64 = 1;
 const L2_IC_LATENCY: u64 = 10;
@@ -138,8 +152,16 @@ impl BareMetalAgentCL {
         self.q_fl.push(r);
     }
 
+    /// No ICache authority in the stub: mask-set fails, so the
+    /// builder cancels installation instead of publishing
+    /// without a mask update (ICache spec 4.8b).
     #[callee]
-    pub fn icache_set_trace_mask(&mut self, _lref: ICacheLineRef) {}
+    pub fn icache_set_trace_mask(
+        &mut self,
+        _req: ICacheMaskSetReq,
+    ) -> ICacheMaskSetResp {
+        ICacheMaskSetResp { valid: true, accepted: false }
+    }
 
     #[callee]
     pub fn translate_req(&mut self, r: TranslateReq) {
@@ -199,7 +221,7 @@ impl BareMetalAgentCL {
         }
         for flush in self.q_fl.drain() {
             self.st_ic_flushes = self.st_ic_flushes.wrapping_add(1);
-            if flush.fence.is_some() {
+            if flush.fence_form != 0 {
                 self.st_mmu_fences = self.st_mmu_fences.wrapping_add(1);
             }
         }
@@ -285,10 +307,10 @@ pub struct O3CoreBareMetalTb<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
-    const LANES: usize = 1,
-    const PAIR_ENABLE: bool = false,
-    const FTQ_N: usize = 8,
-    const TRACE_ENABLE: bool = false,
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const PAIR_ENABLE: bool = PAIR_ENABLE_DEFAULT,
+    const FTQ_N: usize = FTQ_ENTRIES,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
     const ORD_DECODE_W: usize = { crate::cl::params::MAX_WIDTH },
 > {
     pub sim: Sim,
@@ -344,6 +366,9 @@ impl<
     > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>
 {
     pub fn new_configured(cfg: BareMetalConfig) -> Self {
+        if TRACE_ENABLE {
+            eprintln!("{TRACE_STUB_WARNING}");
+        }
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
@@ -360,9 +385,12 @@ impl<
                 &agent,
                 BareMetalAgentCL::icache_flush_ref(),
             );
-            if TRACE_ENABLE {
-                bind(
-                    &mut f.icache_set_trace_mask[0],
+        }
+        if TRACE_ENABLE {
+            if let Some(ref tb) = core.control.trace_builder {
+                let mut tbm = tb.borrow_mut();
+                    bind(
+                    &mut tbm.icache_mask_set[0],
                     &agent,
                     BareMetalAgentCL::icache_set_trace_mask_ref(),
                 );
@@ -1005,7 +1033,10 @@ impl<
                         resp.fault_addr = req.vaddr;
                     } else if translated || self.is_addr_loaded(pa) {
                         if req.check_only {
-                            resp.check_status = ICacheCheckStatus::CheckHit;
+                            // No ICache authority in the stub:
+                            // check-only misses, as mask-set
+                            // fails. Never an always-hit.
+                            resp.check_status = ICacheCheckStatus::CheckMiss;
                             resp.data = Bits::<512>::ZERO;
                         } else {
                             resp.check_status = ICacheCheckStatus::Data;

@@ -15,8 +15,8 @@ use nova::cl::types::{
 };
 use ratchet::{bind, Caller, CompHandle, Sim};
 
-type BacT = BACV2<1>;
-type BpuT = BPredUnitV2CL<16, 1, 10>;
+type BacT = BACV2<1, false, false>;
+type BpuT = BPredUnitV2CL<16, 1, 10, false>;
 type TransportT = WindowTransport<1, 2>;
 type BtbL1T = BTBBankV2<16, 16, 4, 16, FT_SIZE, FT_SIZE_SLOTS, 17, 1>;
 type BtbL2T = BTBBankV2<64, 64, 4, 16, FT_SIZE, FT_SIZE_SLOTS, 17, 1>;
@@ -24,7 +24,7 @@ type GshL1T = GshareV2CL<256, 10, 2, 1, 16, 16, false, 2>;
 type GshL2T = GshareV2CL<256, 10, 2, 1, 16, 32, true, 4>;
 type RasT = RAS<16, 1, 16>;
 type IpredT = SimpleIndirectPredictor<16, 1, 16>;
-type FtqT = FTQ<4, 1>;
+type FtqT = FTQ<4, 1, 1>;
 
 struct MultiCycleRig {
     bac: CompHandle<BacT>,

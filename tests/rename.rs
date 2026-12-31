@@ -10,6 +10,7 @@ use nova::cl::params::{
     SQUASH_WIDTH,
 };
 use nova::cl::rename::{RenameCL, RENAME_RUNNING, RENAME_SQUASHING};
+use nova::cl::trace_builder::{TraceCaptureAcceptBatch, TRACE_CAPTURE_ACCEPT_BATCH_EMPTY};
 use nova::cl::rename_map::RenameMapCL;
 use nova::cl::rob::{ROBCL, ROB_POLICY_DYNAMIC};
 use nova::cl::scoreboard::Scoreboard;
@@ -90,6 +91,38 @@ impl FipSink {
     }
 }
 
+
+#[cl_component]
+struct CaptureSink {
+    #[state(default = [TRACE_CAPTURE_ACCEPT_BATCH_EMPTY; 8])]
+    pub items: [TraceCaptureAcceptBatch; 8],
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    pub q: PendingBatch<TraceCaptureAcceptBatch, 8>,
+}
+impl CaptureSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl CaptureSink {
+    #[callee]
+    pub fn recv(&mut self, msg: TraceCaptureAcceptBatch) {
+        self.q.push(msg);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for m in self.q.drain() {
+            if self.len < 8 {
+                self.items[self.len] = m;
+                self.len += 1;
+            }
+        }
+    }
+}
+
 fn mk_dr_alu(seq: u64, pc: u64, rd: usize, rs1: usize) -> DynInstDecodeRename {
     let mut d = DYN_INST_DR_EMPTY;
     d.seqnum = ProbeVal::new(seq);
@@ -133,6 +166,7 @@ struct Harness {
     rob: CompHandle<RobDUT>,
     iew: CompHandle<IewSink>,
     fip: CompHandle<FipSink>,
+    cap: CompHandle<CaptureSink>,
     dec_in: Caller<DecodeToRenameReq<MAX_WIDTH>, ()>,
     bc_in: Caller<RenameBackwardCtrl<1>, ()>,
     walk_in: Caller<RenameROBSquashWalkResp<SQUASH_WIDTH>, ()>,
@@ -147,13 +181,16 @@ impl Harness {
         let num_phys: [usize; NUM_RENAMEABLE_CLASSES] = [64, 32, 16, 4, 4, 4, 4, 8];
         let num_arch: [usize; NUM_RENAMEABLE_CLASSES] = [32, 16, 8, 2, 2, 2, 2, 1];
 
-        let ren = sim.add_named("rename", RenDUT::construct());
+        let mut ren_comp = RenDUT::construct();
+        ren_comp.enable_trace_capture();
+        let ren = sim.add_named("rename", ren_comp);
         let fl = sim.add_named("fl", FlDUT::construct(num_phys, num_arch));
         let rmap = sim.add_named("rmap", RmapDUT::construct(num_phys, num_arch));
         let sb = sim.add_named("sb", SbDUT::construct_default());
         let rob = sim.add_named("rob", RobDUT::construct(ROB_POLICY_DYNAMIC, 32));
         let iew = sim.add_named("iew", IewSink::construct());
         let fip = sim.add_named("fip", FipSink::construct());
+        let cap = sim.add_named("cap", CaptureSink::construct());
 
         {
             let mut r = ren.borrow_mut();
@@ -174,6 +211,7 @@ impl Harness {
             bind(&mut r.rob_ckpt_restore, &rob, RobDUT::rob_ckpt_restore_ref());
             bind(&mut r.cmt_fip_write, &fip, FipSink::recv_ref());
             bind(&mut r.rename_to_iew, &iew, IewSink::recv_ref());
+            bind(&mut r.trace_capture_accept[0], &cap, CaptureSink::recv_ref());
         }
 
         let mut dec_in = Caller::unbound();
@@ -195,6 +233,7 @@ impl Harness {
             rob,
             iew,
             fip,
+            cap,
             dec_in,
             bc_in,
             walk_in,
@@ -286,4 +325,31 @@ fn test_trap_squash_2phase_walk_fip_write_and_fst_trace() {
     let bytes = std::fs::read(&path).expect("fst readable");
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
+}
+
+
+#[test]
+fn finding1_rename_capture_accept_carries_line_ref() {
+    use nova::cl::types::ICacheLineRef;
+    let mut h = Harness::new(None);
+    let di = h.dec_in.clone();
+    let lref = ICacheLineRef { valid: true, set: 3, way: 0, gen: 9 };
+    let mut dreq = DecodeToRenameReq::<MAX_WIDTH>::default();
+    dreq.size = 1;
+    dreq.valid[0] = true;
+    dreq.insts[0] = mk_dr_alu(1, 0x1000, 1, 0);
+    dreq.insts[0].line_ref = lref;
+    dreq.insts[0].from_trace = true;
+    h.sim.tick_with(|| di.call(dreq));
+    h.sim.tick();
+    assert_eq!(h.cap.borrow().len, 1, "rename must emit one capture batch");
+    let batch = h.cap.borrow().items[0];
+    assert_eq!(batch.count, 1);
+    assert!(batch.items[0].valid);
+    assert_eq!(batch.items[0].orig_pc, 0x1000);
+    assert_eq!(
+        batch.items[0].line_ref, lref,
+        "capture accept must carry the real line_ref, not an empty stamp"
+    );
+    assert!(batch.items[0].from_trace);
 }

@@ -78,10 +78,10 @@ A late kill or invalidation can revoke the use of that return.
 
 | Form | Payload | Acceptance |
 |---|---|---|
-| PA continuation | `(pa_valid, paddr, memory_type)` | Reserved lane at `C1` |
-| Independent PA read | `(lane, tid, order, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
+| PA continuation | `(space, pa_valid, paddr, memory_type)` | Reserved lane at `C1` |
+| Independent PA read | `(lane, space, tid, order, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
 
-The forms share `R` lanes. The DTLB returns the translation to the LSQ.
+The forms share `R` lanes. The field `space` is the address space of the line key. Value 0 is the secure space. Value 1 is the non-secure space. The DTLB returns the translation to the LSQ.
 The LSQ drives the speculative PA read on the lane that accepted the VA prologue.
 L1DCache has no direct DTLB result port.
 
@@ -97,7 +97,7 @@ The LSQ sets `excl` for a noncacheable exclusive read. The system monitor suppli
 
 ### 1.5 LSQ input `lsq_dcache_store_pa_req`
 
-`(tid, order, idx, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl)`
+`(space, tid, order, idx, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl)`
 
 The PSQ supplies stores in program order after the store issue gates permit them.
 The address is physical. The field `barrier` marks a store with release order. The field `order` is the per-hart order position. The field `tid` is the hart identity. The order position identifies an operation across the load and store streams.
@@ -164,7 +164,7 @@ PL2 preserves the byte order in §3.9 across both interfaces.
 
 ### 1.13 CacheCtrl input `cache_ctrl_cmd`
 
-`(op, line_addr, tag)`
+`(space, op, line_addr, tag)`
 
 The command names an aligned physical line. The operation is `INVAL`, `CLEAN` or `FLUSH`.
 The command tag identifies the command until acknowledgment.
@@ -177,7 +177,7 @@ L1DCache returns the command tag once after the local operation in §3.6.
 
 ### 1.15 CacheCtrl output `evict_notify`
 
-`(line_addr, snoop_id)`
+`(space, line_addr, snoop_id)`
 
 CacheCtrl routes each physical departure to the LSQ release path. The event follows §3.7.
 The `snoop_id` field identifies a departure that a snoop caused. A plain departure carries the no-acknowledgment identity.
@@ -199,7 +199,7 @@ The LSQ includes the complement of this bit in `has_stores_to_wb`.
 
 | Port | Payload |
 |---|---|
-| `snoop_inv_req` | `(line_addr, snoop_id, event)` |
+| `snoop_inv_req` | `(space, line_addr, snoop_id, event)` |
 | `snoop_inv_ack` | `(snoop_id, departed)` |
 
 PL2 requests invalidation at the physical line address. PL2 supplies any external data response.

@@ -988,8 +988,11 @@ fn v5_l1d_load_resp_width() {
         });
         h.cyc += 1;
         h.collect();
+        // Same line on all lanes shares one maintenance
+        // bank (3.8): the deferred lanes classify over the
+        // next cycles before their held slots free.
+        h.ticks(3);
     }
-    h.ticks(3);
     assert!(h.load_resp_log.is_empty());
     h.load_resp_sink.borrow_mut().stall = false;
     let t = h.tick();

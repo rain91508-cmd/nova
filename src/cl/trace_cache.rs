@@ -11,7 +11,9 @@
 //!   a source line is invalidated on the transfer edge.
 
 use crate::cl::params::{MAX_THREADS, TRACE_MAX_FTS_TOTAL};
-use crate::cl::types::{FtToken, ICacheLineRef, FT_TOKEN_EMPTY, ICACHE_LINE_REF_EMPTY};
+use crate::cl::types::{
+    FtToken, ICacheLineRef, FT_TOKEN_EMPTY, ICACHE_LINE_REF_ALL, ICACHE_LINE_REF_EMPTY,
+};
 use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
 
 /// Registered directory selection staged for payload read & transfer validation.
@@ -128,7 +130,11 @@ pub struct TraceCacheCL<const NT: usize = MAX_THREADS> {
     #[pending(vis = bypass)]
     pending_validate: Pending<TraceTransferFacts>,
     #[pending(vis = bypass)]
-    pending_inv_line: PendingBatch<ICacheLineRef, 2>,
+    pending_inv_line: PendingBatch<ICacheLineRef, 4>,
+    /// ICache revocation fanout input, separate calling action
+    /// from Fetch (unique call site).
+    #[pending(vis = bypass)]
+    pending_inv_line_ext: PendingBatch<ICacheLineRef, 4>,
     #[pending(vis = bypass)]
     pending_cancel: Pending<usize>,
 }
@@ -171,6 +177,14 @@ impl<const NT: usize> TraceCacheCL<NT> {
         }
     }
 
+    /// ICache trace revocation fanout (ICache spec 4.8b).
+    #[callee(vis = bypass)]
+    pub fn invalidate_line_ext(&mut self, lref: ICacheLineRef) {
+        if lref.valid {
+            self.pending_inv_line_ext.push(lref);
+        }
+    }
+
     /// Cancel staged selection and continuation for `tid` (squash/context change).
     #[callee(vis = bypass)]
     pub fn cancel_thread(&mut self, tid: usize) {
@@ -186,10 +200,16 @@ impl<const NT: usize> TraceCacheCL<NT> {
         }
 
         // 0. Collect same-edge line invalidations (always win over transfer).
-        let mut inv_refs = [ICACHE_LINE_REF_EMPTY; 2];
+        let mut inv_refs = [ICACHE_LINE_REF_EMPTY; 8];
         let mut inv_cnt = 0usize;
         for lr in self.pending_inv_line.drain() {
-            if inv_cnt < 2 {
+            if inv_cnt < 8 {
+                inv_refs[inv_cnt] = lr;
+                inv_cnt = inv_cnt.wrapping_add(1);
+            }
+        }
+        for lr in self.pending_inv_line_ext.drain() {
+            if inv_cnt < 8 {
                 inv_refs[inv_cnt] = lr;
                 inv_cnt = inv_cnt.wrapping_add(1);
             }
@@ -202,6 +222,52 @@ impl<const NT: usize> TraceCacheCL<NT> {
             self.cont_pending[ct] = false;
             self.cont_resume_granule[ct] = 0;
             self.held_reservations[ct] = 0;
+        }
+
+        // 1b. Revocation clears staged selections naming a dead
+        // source line even without a validation this cycle; the
+        // broadcast sentinel clears every staged selection.
+        if inv_cnt > 0 {
+            let mut t = 0usize;
+            while t < NT {
+                if self.staged[t].valid {
+                    let mut hit = false;
+                    let mut k = 0usize;
+                    while k < TRACE_MAX_FTS_TOTAL {
+                        let lr = self.staged[t].line_refs[k];
+                        let mut ii = 0usize;
+                        while ii < inv_cnt {
+                            if lr.valid
+                                && (inv_refs[ii] == ICACHE_LINE_REF_ALL
+                                    || lr == inv_refs[ii])
+                            {
+                                hit = true;
+                            }
+                            ii = ii.wrapping_add(1);
+                        }
+                        k = k.wrapping_add(1);
+                    }
+                    if hit {
+                        self.staged[t] = TRACE_SELECTION_EMPTY;
+                        self.cont_pending[t] = false;
+                        self.cont_resume_granule[t] = 0;
+                        self.held_reservations[t] = 0;
+                        self.last_outcome[t] = TraceTransferOutcome {
+                            valid: true,
+                            transferred_fts: 0,
+                            transferred_insts: 0,
+                            fallback_to_fetch: true,
+                            restart_inside_ft: false,
+                            resume_granule: 0,
+                            suffix_staged: false,
+                            revoked_on_edge: true,
+                            cont_issued: false,
+                        };
+                        probe!(self.perf_edge_revocations += 1);
+                    }
+                }
+                t = t.wrapping_add(1);
+            }
         }
 
         // 2. Stage new directory selection (and issue continuation if internal cut).
@@ -244,7 +310,10 @@ impl<const NT: usize> TraceCacheCL<NT> {
                 }
                 let mut ii = 0usize;
                 while ii < inv_cnt {
-                    if sel.line_refs[fi].valid && sel.line_refs[fi] == inv_refs[ii] {
+                    if sel.line_refs[fi].valid
+                        && (inv_refs[ii] == ICACHE_LINE_REF_ALL
+                            || sel.line_refs[fi] == inv_refs[ii])
+                    {
                         revoked = true;
                     }
                     ii = ii.wrapping_add(1);

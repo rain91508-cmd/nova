@@ -91,15 +91,29 @@
 //! ledger and exposed as probe counters (`state_ram_perf`):
 //! arbitrated data-bank reads claim through the ledger and a
 //! second claim on a bank defers through the existing
-//! arbitration (2.7/3.8); a second operation on a tag bank in
-//! one cycle is counted as a port conflict, never silently
-//! dropped. Classification scans on the maintenance replica
-//! still execute combinationally in their existing phases, so
-//! a cycle with two maintenance lookups on one bank counts a
-//! conflict instead of deferring one lookup: serializing those
-//! scans behind a single maintenance port would move lookup
-//! decisions across cycles and change the C2/C3 schedule, so
-//! that residue is measured, not hidden.
+//! arbitration (2.7/3.8). The maintenance replica is one
+//! serialized port per tag bank (3.8/4.3): commands, snoops,
+//! drains, fills and independent reads that contend for a
+//! bank queue in arrival order in `state_maint_q` and exactly
+//! one lookup claims the bank per cycle; a loser defers whole
+//! in its held slot (exactly once, no partial side effect) and
+//! retries as queue head. A command or snoop waiting for a
+//! prerequisite drain reserves its queue place and yields the
+//! port to that drain; an operation that claims the port but
+//! cannot complete (data-bank loss, notice room) rotates to
+//! the queue tail, and an operation aged to `MaxDeferrals`
+//! losses may bypass a younger queue head once, so no waiter
+//! starves behind an ineligible or repeatedly incomplete
+//! head. Paired lanes read their own replicas and keep the
+//! fixed C2/C3 schedule: a due fast pool lookup reserves its
+//! maintenance bank against every maintenance user, and a
+//! non-fast pool lookup queues on the same port as any other
+//! physical lookup. A fill suppressed by a same-line
+//! INVAL/FLUSH or snoop consumes without a lookup, so
+//! suppression (6.2) survives deferral of the suppressor.
+//! Remaining counted port conflicts are publication tag
+//! writes against a same-cycle read claim and the paired
+//! fast-return form, never a second maintenance lookup.
 //! capture bit is recorded in the lane slot. A captured miss
 //! issues no ordinary C2 demand: at C3 the slot resolves keep
 //! (live uncovered miss) or cancel (local hit, complete Sbuffer
@@ -170,6 +184,12 @@ pub struct L1dRamPerf {
     pub data_sector_reads: u64,
     pub data_sector_writes: u64,
     pub data_bank_deferrals: u64,
+    /// Maintenance-port losses (spec 3.8/4.3): a command,
+    /// snoop, drain, fill, independent read or pool lookup
+    /// deferred whole because its maintenance bank was
+    /// claimed, queued ahead of it, or reserved for a due
+    /// fast pool lookup.
+    pub maint_deferrals: u64,
     pub ram_port_conflicts: u64,
     pub fill_publications: u64,
 }
@@ -182,6 +202,7 @@ pub const L1D_RAM_PERF_ZERO: L1dRamPerf = L1dRamPerf {
     data_sector_reads: 0,
     data_sector_writes: 0,
     data_bank_deferrals: 0,
+    maint_deferrals: 0,
     ram_port_conflicts: 0,
     fill_publications: 0,
 };
@@ -207,6 +228,51 @@ const RAM_LEDGER_EMPTY: RamPortLedger = RamPortLedger {
     microtag: [false; 4],
     data_read: [None; 128],
     data_write: [false; 128],
+};
+
+/// Maintenance-port contender classes (spec 3.8), numbered
+/// in phase order: the order their phases attempt the port
+/// within a cycle. The queue gate uses the phase order only
+/// for work conservation (a head whose phase already passed
+/// without claiming does not idle the port); arrival order
+/// among contenders is the queue order itself.
+pub const MAINT_FILL: u8 = 0;
+pub const MAINT_INDEP: u8 = 1;
+pub const MAINT_STORE: u8 = 2;
+pub const MAINT_CTRL: u8 = 3;
+pub const MAINT_DRAIN: u8 = 4;
+pub const MAINT_SNOOP: u8 = 5;
+pub const MAINT_POOL: u8 = 6;
+/// Contenders queued per maintenance bank. Overflow drops
+/// the queue place, never the operation: the held slot
+/// retries and its deferral count ages it to a bypass.
+pub const L1D_MAINT_Q_DEPTH: usize = 16;
+
+/// One queued maintenance-port contender: class plus the
+/// slot identity within the class (independent lane, Sbuffer
+/// entry, pool entry; zero for the single-slot classes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct MaintQEntry {
+    pub valid: bool,
+    pub class: u8,
+    pub id: u8,
+}
+pub const MAINT_Q_ENTRY_EMPTY: MaintQEntry = MaintQEntry {
+    valid: false,
+    class: 0,
+    id: 0,
+};
+/// One maintenance bank queue: FIFO entries plus live count,
+/// a single state field so pure queue helpers take one
+/// mutable parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct MaintQueue {
+    pub entries: [MaintQEntry; L1D_MAINT_Q_DEPTH],
+    pub count: usize,
+}
+pub const MAINT_Q_EMPTY: MaintQueue = MaintQueue {
+    entries: [MAINT_Q_ENTRY_EMPTY; L1D_MAINT_Q_DEPTH],
+    count: 0,
 };
 pub const L1D_EVICT_STAGE_CAP: usize = 3;
 pub const L1D_EVICT_Q_DEPTH: usize = 4;
@@ -698,6 +764,13 @@ pub struct SnoopSlot {
     /// snoop (spec 1.18 encoding); clear for a downgrade
     /// departure, whose notice carries the plain identity.
     pub event: bool,
+    /// A fill that claimed the maintenance port ahead of
+    /// this snoop replaced the snoop line and staged the
+    /// single departure notice (3.7): the snoop scan then
+    /// finds the line absent, but the removal is still
+    /// this snoop's shared departure, so the ack reports
+    /// `departed` and waits for that notice.
+    pub departed_shared: bool,
 }
 
 pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
@@ -705,6 +778,7 @@ pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
     line_addr: 0,
     snoop_id: 0,
     event: false,
+    departed_shared: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -756,6 +830,10 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     next_held_pl2_load_resp: [Option<L1DPL2LoadResp>; N_RD],
     next_held_pl2_store_resp: Option<L1DPL2StoreResp>,
     next_held_ctrl_cmd: Option<CacheCtrlCmd>,
+    next_maint_q: [MaintQueue; 2],
+    next_maint_defer_store: u8,
+    next_maint_defer_ctrl: u8,
+    next_maint_defer_snoop: u8,
     next_bypass: [BypassEntry; L1D_BYPASS_DEPTH],
     next_relay_snap: [RelaySnapEntry; L1D_RELAY_SNAP_DEPTH],
     next_paired_pipe: [[PairedSlot; L1D_PAIRED_STAGES]; N_RD],
@@ -1160,6 +1238,7 @@ pub mod pure {
             data_sector_reads: a.data_sector_reads.wrapping_add(b.data_sector_reads),
             data_sector_writes: a.data_sector_writes.wrapping_add(b.data_sector_writes),
             data_bank_deferrals: a.data_bank_deferrals.wrapping_add(b.data_bank_deferrals),
+            maint_deferrals: a.maint_deferrals.wrapping_add(b.maint_deferrals),
             ram_port_conflicts: a.ram_port_conflicts.wrapping_add(b.ram_port_conflicts),
             fill_publications: a.fill_publications.wrapping_add(b.fill_publications),
         }
@@ -1183,6 +1262,115 @@ pub mod pure {
         }
         l.tag_maint[bank] = true;
         true
+    }
+    /// True when `(class, id)` already holds a place in the
+    /// bank queue (spec 3.8 arrival order).
+    pub fn maint_q_contains(q: &super::MaintQueue, class: u8, id: u8) -> bool {
+        let mut i = 0usize;
+        while i < q.count && i < super::L1D_MAINT_Q_DEPTH {
+            if q.entries[i].valid && q.entries[i].class == class && q.entries[i].id == id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    /// Queue a contender at the tail (arrival order);
+    /// deduplicated, and a full queue drops the place, never
+    /// the operation (the held slot ages to a bypass).
+    pub fn maint_q_push(q: &mut super::MaintQueue, class: u8, id: u8) {
+        if maint_q_contains(q, class, id) {
+            return;
+        }
+        if q.count < super::L1D_MAINT_Q_DEPTH {
+            q.entries[q.count] = super::MaintQEntry {
+                valid: true,
+                class,
+                id,
+            };
+            q.count += 1;
+        }
+    }
+    /// Re-queue a contender at the head: it claimed the port
+    /// this cycle but lost a downstream grant to a promoted
+    /// contender that progresses this cycle, so it keeps the
+    /// oldest arrival place for the next cycle instead of
+    /// rotating behind every younger contender.
+    pub fn maint_q_push_front(q: &mut super::MaintQueue, class: u8, id: u8) {
+        if maint_q_contains(q, class, id) {
+            return;
+        }
+        if q.count < super::L1D_MAINT_Q_DEPTH {
+            let mut i = q.count;
+            while i > 0 {
+                q.entries[i] = q.entries[i - 1];
+                i -= 1;
+            }
+            q.entries[0] = super::MaintQEntry {
+                valid: true,
+                class,
+                id,
+            };
+            q.count += 1;
+        }
+    }
+    /// Remove a contender (claimed, completed, or yielded).
+    pub fn maint_q_remove(q: &mut super::MaintQueue, class: u8, id: u8) {
+        let mut i = 0usize;
+        while i < q.count && i < super::L1D_MAINT_Q_DEPTH {
+            if q.entries[i].valid && q.entries[i].class == class && q.entries[i].id == id {
+                let mut j = i;
+                while j + 1 < q.count {
+                    q.entries[j] = q.entries[j + 1];
+                    j += 1;
+                }
+                q.count -= 1;
+                q.entries[q.count] = super::MAINT_Q_ENTRY_EMPTY;
+                return;
+            }
+            i += 1;
+        }
+    }
+    /// Maintenance-port gate for one bank (spec 3.8/4.3):
+    /// the contender may claim the bank this cycle when the
+    /// bank is unclaimed and it is the queue head (or the
+    /// queue is empty), when it is the prerequisite drain a
+    /// queued waiter yields to (`bypass_head`), when the
+    /// head's phase already passed this cycle without
+    /// claiming (work conservation; the head keeps its
+    /// place), or when it has aged to `MaxDeferrals` losses
+    /// losses (one bypass). `promoted_bypass_queue` is the
+    /// caller's judgment that bypassing its own queue place
+    /// cannot starve the head: the head is ineligible this
+    /// cycle, a same-class contender whose aging also
+    /// promotes it, or a class whose aging resets on the
+    /// claim. Fill and drain never bypass from inside the
+    /// queue -- their aging bars younger write-bank grants,
+    /// and FIFO order inside the queue breaks the
+    /// fill-versus-drain write-bank cycle).
+    pub fn maint_gate(
+        q: &super::MaintQueue,
+        class: u8,
+        id: u8,
+        promoted: bool,
+        bypass_head: bool,
+        promoted_bypass_queue: bool,
+        bank_claimed: bool,
+    ) -> bool {
+        if bank_claimed {
+            return false;
+        }
+        if q.count == 0 || !q.entries[0].valid {
+            return true;
+        }
+        let head = q.entries[0];
+        if head.class == class && head.id == id {
+            return true;
+        }
+        if bypass_head || head.class < class {
+            return true;
+        }
+        promoted && (!maint_q_contains(q, class, id) || promoted_bypass_queue)
     }
     pub fn claim_microtag(l: &mut super::RamPortLedger, lane: usize) -> bool {
         if lane >= 4 || l.microtag[lane] {
@@ -1863,6 +2051,23 @@ pub struct L1DCacheCL<
     /// promoted and younger fast grants yield its banks.
     #[state(default = 0)]
     state_fill_defer: u8,
+    /// Maintenance-port queues (spec 3.8/4.3), one FIFO per
+    /// tag bank in contender arrival order; only the head
+    /// (or a prerequisite/aged bypass) claims the bank in a
+    /// cycle. Design state, testbench-visible for progress
+    /// checks; the head identity is the arbitration state.
+    #[state(default = [MAINT_Q_EMPTY; 2])]
+    pub state_maint_q: [MaintQueue; 2],
+    /// Maintenance-port losses for the single-slot command
+    /// and snoop contenders (spec 3.8 aging); independent
+    /// reads, drains, fills and pool entries age on their
+    /// existing deferral counters.
+    #[state(default = 0)]
+    state_maint_defer_store: u8,
+    #[state(default = 0)]
+    state_maint_defer_ctrl: u8,
+    #[state(default = 0)]
+    state_maint_defer_snoop: u8,
     /// Data-bank 1RW overlap count (spec 0.2), folded from
     /// the per-cycle delta. Tag-replica publication is not
     /// counted here: the staged-fill slot owns its way from
@@ -2707,6 +2912,7 @@ impl<
                     line_addr: pure::line_addr_of(sr.line_addr),
                     snoop_id: sr.snoop_id,
                     event: sr.event,
+                    departed_shared: false,
                 };
             }
         }
@@ -2782,6 +2988,210 @@ impl<
         let mut indep_deferred_banks = [0usize; 16];
         let mut indep_deferred_count = 0usize;
 
+        // ---- Maintenance port arbitration (spec 3.8/4.3) ----
+        // One serialized lookup per tag bank per cycle among
+        // commands, snoops, drains, fills, independent reads
+        // and non-fast pool lookups, in contender arrival
+        // order. The queue work copies mutate through the
+        // phases and commit through the step delta.
+        let mut work_maint_q = self.state_maint_q;
+        let mut work_maint_defer_store = self.state_maint_defer_store;
+        let mut work_maint_defer_ctrl = self.state_maint_defer_ctrl;
+        let mut work_maint_defer_snoop = self.state_maint_defer_snoop;
+        // A completed or replaced single-slot contender never
+        // inherits the previous occupant's aging.
+        match work_store {
+            Some(st)
+                if st.memory_type == MEM_TYPE_CACHEABLE
+                    && (st.cbo_type == CBO_INVAL
+                        || st.cbo_type == CBO_CLEAN
+                        || st.cbo_type == CBO_FLUSH) => {}
+            _ => work_maint_defer_store = 0,
+        }
+        match work_ctrl {
+            Some(cmd)
+                if cmd.op == CBO_INVAL || cmd.op == CBO_CLEAN || cmd.op == CBO_FLUSH => {}
+            _ => work_maint_defer_ctrl = 0,
+        }
+        if !work_snoop.valid {
+            work_maint_defer_snoop = 0;
+        }
+        // Stale queue places retire before arbitration: the
+        // contender completed, was dropped, or now waits on
+        // the very operation behind it (a snoop-blocked or
+        // INVAL-blocked read/command yields its place to the
+        // snoop/INVAL, exactly as a command waiting for a
+        // drain yields to the drain). It re-queues when it
+        // next contends.
+        {
+            let mut bank = 0usize;
+            while bank < 2 {
+                let mut qi = 0usize;
+                while qi < work_maint_q[bank].count {
+                    let e = work_maint_q[bank].entries[qi];
+                    let live = match e.class {
+                        MAINT_FILL => match if self.pending_refill.valid() {
+                            Some(self.pending_refill.peek())
+                        } else {
+                            None
+                        } {
+                            Some(rf) => {
+                                pure::tag_bank(pure::extract_index(
+                                    pure::line_addr_of(rf.line_addr),
+                                    NUM_SETS,
+                                )) == bank
+                            }
+                            None => false,
+                        },
+                        MAINT_INDEP => {
+                            let lane = e.id as usize;
+                            lane < N_RD
+                                && match work_loads[lane] {
+                                    Some(req) => {
+                                        req.memory_type == MEM_TYPE_CACHEABLE
+                                            && !req.excl
+                                            && pure::tag_bank(pure::extract_index(
+                                                req.paddr, NUM_SETS,
+                                            )) == bank
+                                            && snoop_line
+                                                != Some(pure::line_addr_of(req.paddr))
+                                            && match work_store {
+                                                Some(st) => {
+                                                    !(st.cbo_type == CBO_INVAL
+                                                        && pure::line_addr_of(st.phys_addr)
+                                                            == pure::line_addr_of(req.paddr))
+                                                }
+                                                None => true,
+                                            }
+                                            && match work_ctrl {
+                                                Some(cmd) => {
+                                                    !(cmd.op == CBO_INVAL
+                                                        && pure::line_addr_of(cmd.line_addr)
+                                                            == pure::line_addr_of(req.paddr))
+                                                }
+                                                None => true,
+                                            }
+                                    }
+                                    None => false,
+                                }
+                        }
+                        MAINT_STORE => match work_store {
+                            Some(st) => {
+                                st.memory_type == MEM_TYPE_CACHEABLE
+                                    && (st.cbo_type == CBO_INVAL
+                                        || st.cbo_type == CBO_CLEAN
+                                        || st.cbo_type == CBO_FLUSH)
+                                    && pure::tag_bank(pure::extract_index(
+                                        pure::line_addr_of(st.phys_addr),
+                                        NUM_SETS,
+                                    )) == bank
+                                    && snoop_line != Some(pure::line_addr_of(st.phys_addr))
+                            }
+                            None => false,
+                        },
+                        MAINT_CTRL => match work_ctrl {
+                            Some(cmd) => {
+                                (cmd.op == CBO_INVAL
+                                    || cmd.op == CBO_CLEAN
+                                    || cmd.op == CBO_FLUSH)
+                                    && pure::tag_bank(pure::extract_index(
+                                        pure::line_addr_of(cmd.line_addr),
+                                        NUM_SETS,
+                                    )) == bank
+                                    && snoop_line != Some(pure::line_addr_of(cmd.line_addr))
+                            }
+                            None => false,
+                        },
+                        MAINT_DRAIN => {
+                            let ei = e.id as usize;
+                            ei < NUM_SBUF
+                                && self.state_sbuf[ei].valid
+                                && pure::tag_bank(pure::extract_index(
+                                    self.state_sbuf[ei].line_addr,
+                                    NUM_SETS,
+                                )) == bank
+                        }
+                        MAINT_SNOOP => {
+                            work_snoop.valid
+                                && pure::tag_bank(pure::extract_index(
+                                    work_snoop.line_addr,
+                                    NUM_SETS,
+                                )) == bank
+                        }
+                        MAINT_POOL => {
+                            let pi = e.id as usize;
+                            pi < RESP_DEPTH
+                                && work_paired_pool[pi].valid
+                                && work_paired_pool[pi].state == DEMAND_LOCAL
+                                && pure::tag_bank(pure::extract_index(
+                                    work_paired_pool[pi].paddr,
+                                    NUM_SETS,
+                                )) == bank
+                                && snoop_line
+                                    != Some(pure::line_addr_of(work_paired_pool[pi].paddr))
+                                && match work_store {
+                                    Some(st) => {
+                                        !((st.cbo_type == CBO_INVAL
+                                            || st.cbo_type == CBO_FLUSH)
+                                            && pure::line_addr_of(st.phys_addr)
+                                                == pure::line_addr_of(
+                                                    work_paired_pool[pi].paddr,
+                                                ))
+                                    }
+                                    None => true,
+                                }
+                                && match work_ctrl {
+                                    Some(cmd) => {
+                                        !((cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH)
+                                            && pure::line_addr_of(cmd.line_addr)
+                                                == pure::line_addr_of(
+                                                    work_paired_pool[pi].paddr,
+                                                ))
+                                    }
+                                    None => true,
+                                }
+                        }
+                        _ => false,
+                    };
+                    if live {
+                        qi += 1;
+                    } else {
+                        pure::maint_q_remove(
+                            &mut work_maint_q[bank],
+                            e.class,
+                            e.id,
+                        );
+                    }
+                }
+                bank += 1;
+            }
+        }
+        // Due fast pool lookups reserve their maintenance
+        // bank (spec 4.2 fixed return): every maintenance
+        // user defers behind the reservation, so serialization
+        // never moves a promised C4 presentation. A fast entry
+        // with a registered payload reads no tag RAM and
+        // reserves nothing.
+        let mut fast_pool_maint_resv = [false; 2];
+        {
+            let mut pi = 0usize;
+            while pi < RESP_DEPTH {
+                let dem = work_paired_pool[pi];
+                if dem.valid
+                    && dem.state == DEMAND_LOCAL
+                    && dem.fast
+                    && dem.due_in <= 1
+                    && !(dem.payload_valid
+                        && dem.payload_patch_gen == self.state_patch_gen)
+                {
+                    fast_pool_maint_resv[pure::tag_bank(pure::extract_index(
+                        dem.paddr, NUM_SETS,
+                    ))] = true;
+                }
+                pi += 1;
+            }
+        }
+
         // ---- Phase A (§3.4): Refill staging ----
         // The push is peeked, not consumed, until the bank
         // arbitration after the reservation scan grants its
@@ -2807,57 +3217,23 @@ impl<
         let refill_saved_inval_count = inval_count;
         let mut refill_bank_mask = [false; 128];
 
+        // Maintenance-port deferral of the fill whole: the
+        // push stays pending exactly once, no victim scan or
+        // departure staging happens, and the staged line is
+        // not visible this cycle (a demand for it misses or
+        // repeats its lookup, exactly as under the existing
+        // fill bank deferral). Suppression by a same-line
+        // INVAL/FLUSH or snoop is decided before the gate and
+        // consumes without a lookup, so a deferred suppressor
+        // can never let the fill install behind it (6.2).
+        let mut fill_maint_deferred = false;
         if let Some(rf) = refill_peek {
             // §1.12: the push names one aligned line; mask defensively so a
             // stray offset cannot alias tag/index extraction downstream.
             let rf_la = pure::line_addr_of(rf.line_addr);
             let index = pure::extract_index(rf_la, NUM_SETS);
             let tg = pure::extract_tag(rf_la, idx_bits);
-            // Victim/refresh scan reads the maintenance replica.
-            ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
-            if !pure::claim_tag_maint(&mut ram_ledger, index) {
-                ram_perf.ram_port_conflicts =
-                    ram_perf.ram_port_conflicts.wrapping_add(1);
-            }
-            let mut hit_way: Option<usize> = None;
-            let mut w = 0;
-            while w < ASSOC {
-                if self.state_tag_valid[index][w] && self.maint_tag(index, w) == tg {
-                    if hit_way.is_none() {
-                        hit_way = Some(w);
-                    } else if inval_count < 4 {
-                        // §0.2: at most one valid way per line. A duplicate
-                        // (never produced by this block) is invalidated by
-                        // the refresh instead of surviving beside it.
-                        invals[inval_count] = InvalOp { index, way: w };
-                        inval_count = inval_count.wrapping_add(1);
-                    }
-                }
-                w += 1;
-            }
-            if let Some(mw) = hit_way {
-                refill_victim_way = mw;
-            } else {
-                // §2.2: lowest invalid way first; tree only for a full set.
-                let mut vw = pure::plru_walk(self.state_repl_bits[index], a_lvls, ASSOC);
-                let mut iw = 0;
-                while iw < ASSOC {
-                    if !self.state_tag_valid[index][iw] {
-                        vw = iw;
-                        break;
-                    }
-                    iw += 1;
-                }
-                refill_victim_way = vw;
-                if self.state_tag_valid[index][vw] {
-                    let ev_la =
-                        pure::line_addr_from(self.maint_tag(index, vw), index, idx_bits);
-                    refill_evict_line = Some(ev_la);
-                    evict_push[evict_push_count] = ev_la;
-                    evict_push_count = evict_push_count.wrapping_add(1);
-                }
-            }
-
+            let maint_bank = pure::tag_bank(index);
             // Same-cycle cbo suppression (§6.2 priority 1: INVAL/FLUSH naming staged line wins).
             let st_suppress = match work_store {
                 Some(st) => {
@@ -2876,35 +3252,112 @@ impl<
             // Spec 3.10: the snoop suppresses every older fill
             // that could restore its line.
             let snoop_suppress = snoop_line == Some(rf_la);
-            // §3.4: accept only with capacity for a possible departure.
-            // Reserve room for same-cycle held maintenance departures too;
-            // a suppressed push installs nothing and evicts nothing rather
-            // than wrap the departure queue and lose a notice.
-            let maint_reserve = (if work_store.is_some() { 1 } else { 0 })
-                + (if work_ctrl.is_some() { 1 } else { 0 });
-            let room_suppress = refill_evict_line.is_some()
-                && self
-                    .state_evict_count
-                    .wrapping_add(1)
-                    .wrapping_add(maint_reserve)
-                    > L1D_EVICT_Q_DEPTH;
-            if st_suppress || cmd_suppress || room_suppress || snoop_suppress {
+            if st_suppress || cmd_suppress || snoop_suppress {
                 refill_suppress = true;
-                if refill_evict_line.is_some() {
-                    evict_push_count = 0;
+                pure::maint_q_remove(
+                    &mut work_maint_q[maint_bank],
+                    MAINT_FILL,
+                    0,
+                );
+            } else if fast_pool_maint_resv[maint_bank]
+                || !pure::maint_gate(
+                    &work_maint_q[maint_bank],
+                    MAINT_FILL,
+                    0,
+                    self.state_fill_defer >= L1D_MAX_DEFERRALS,
+                    false,
+                    false,
+                    ram_ledger.tag_maint[maint_bank],
+                )
+            {
+                fill_maint_deferred = true;
+                ram_perf.maint_deferrals = ram_perf.maint_deferrals.wrapping_add(1);
+                pure::maint_q_push(
+                    &mut work_maint_q[maint_bank],
+                    MAINT_FILL,
+                    0,
+                );
+            } else {
+                // Victim/refresh scan reads the maintenance
+                // replica, claiming its bank for the cycle.
+                pure::maint_q_remove(
+                    &mut work_maint_q[maint_bank],
+                    MAINT_FILL,
+                    0,
+                );
+                ram_perf.tag_maint_reads = ram_perf.tag_maint_reads.wrapping_add(1);
+                if !pure::claim_tag_maint(&mut ram_ledger, index) {
+                    ram_perf.ram_port_conflicts =
+                        ram_perf.ram_port_conflicts.wrapping_add(1);
                 }
-            }
-            // Fill write banks under one grant (spec 2.1):
-            // every sector bank of the victim way. Empty
-            // for a suppressed fill.
-            if !refill_suppress {
-                let mut sec = 0usize;
-                while sec < 4 {
-                    let bank = pure::bank_id(index, refill_victim_way, sec, NUM_SETS, ASSOC);
-                    if bank < 128 {
-                        refill_bank_mask[bank] = true;
+                let mut hit_way: Option<usize> = None;
+                let mut w = 0;
+                while w < ASSOC {
+                    if self.state_tag_valid[index][w] && self.maint_tag(index, w) == tg {
+                        if hit_way.is_none() {
+                            hit_way = Some(w);
+                        } else if inval_count < 4 {
+                            // §0.2: at most one valid way per line. A duplicate
+                            // (never produced by this block) is invalidated by
+                            // the refresh instead of surviving beside it.
+                            invals[inval_count] = InvalOp { index, way: w };
+                            inval_count = inval_count.wrapping_add(1);
+                        }
                     }
-                    sec += 1;
+                    w += 1;
+                }
+                if let Some(mw) = hit_way {
+                    refill_victim_way = mw;
+                } else {
+                    // §2.2: lowest invalid way first; tree only for a full set.
+                    let mut vw = pure::plru_walk(self.state_repl_bits[index], a_lvls, ASSOC);
+                    let mut iw = 0;
+                    while iw < ASSOC {
+                        if !self.state_tag_valid[index][iw] {
+                            vw = iw;
+                            break;
+                        }
+                        iw += 1;
+                    }
+                    refill_victim_way = vw;
+                    if self.state_tag_valid[index][vw] {
+                        let ev_la =
+                            pure::line_addr_from(self.maint_tag(index, vw), index, idx_bits);
+                        refill_evict_line = Some(ev_la);
+                        evict_push[evict_push_count] = ev_la;
+                        evict_push_count = evict_push_count.wrapping_add(1);
+                    }
+                }
+                // §3.4: accept only with capacity for a possible departure.
+                // Reserve room for same-cycle held maintenance departures too;
+                // a suppressed push installs nothing and evicts nothing rather
+                // than wrap the departure queue and lose a notice.
+                let maint_reserve = (if work_store.is_some() { 1 } else { 0 })
+                    + (if work_ctrl.is_some() { 1 } else { 0 });
+                let room_suppress = refill_evict_line.is_some()
+                    && self
+                        .state_evict_count
+                        .wrapping_add(1)
+                        .wrapping_add(maint_reserve)
+                        > L1D_EVICT_Q_DEPTH;
+                if room_suppress {
+                    refill_suppress = true;
+                    if refill_evict_line.is_some() {
+                        evict_push_count = refill_saved_evict_count;
+                    }
+                }
+                // Fill write banks under one grant (spec 2.1):
+                // every sector bank of the victim way. Empty
+                // for a suppressed fill.
+                if !refill_suppress {
+                    let mut sec = 0usize;
+                    while sec < 4 {
+                        let bank = pure::bank_id(index, refill_victim_way, sec, NUM_SETS, ASSOC);
+                        if bank < 128 {
+                            refill_bank_mask[bank] = true;
+                        }
+                        sec += 1;
+                    }
                 }
             }
         }
@@ -3482,6 +3935,13 @@ impl<
         // in the reservation scan above.
         if refill_peek.is_none() {
             next_fill_defer = 0;
+        } else if fill_maint_deferred {
+            // The maintenance-port loss counts toward fill
+            // promotion exactly as a bank loss; the queue
+            // place was taken in Phase A.
+            if next_fill_defer < L1D_MAX_DEFERRALS {
+                next_fill_defer += 1;
+            }
         } else {
             let mut refill_bank_conflict = false;
             let mut bank = 0usize;
@@ -3497,6 +3957,24 @@ impl<
                 evict_push_count = refill_saved_evict_count;
                 inval_count = refill_saved_inval_count;
                 fill_deferred_mask = refill_bank_mask;
+                // Claimed the maintenance bank but lost the
+                // write banks to a promoted pool/drain that
+                // progresses this cycle: keep the head place
+                // so the fill retries first next cycle (its
+                // arrival is the oldest; rotating to the tail
+                // would compound one bank loss into a full
+                // queue wait per retry).
+                if let Some(rf) = refill_peek {
+                    let mb = pure::tag_bank(pure::extract_index(
+                        pure::line_addr_of(rf.line_addr),
+                        NUM_SETS,
+                    ));
+                    pure::maint_q_push_front(
+                        &mut work_maint_q[mb],
+                        MAINT_FILL,
+                        0,
+                    );
+                }
                 ram_perf.data_bank_deferrals =
                     ram_perf.data_bank_deferrals.wrapping_add(1);
                 if next_fill_defer < L1D_MAX_DEFERRALS {
@@ -3504,6 +3982,24 @@ impl<
                 }
             } else {
                 refill_opt = self.pending_refill.try_consume();
+                // The fill claimed the maintenance port ahead
+                // of a pending snoop and replaces its line:
+                // the staged notice is the snoop's shared
+                // departure (3.7), upgraded to its identity.
+                if work_snoop.valid && refill_evict_line == snoop_line {
+                    work_snoop.departed_shared = true;
+                    let mut ei = 0usize;
+                    while ei < evict_push_count {
+                        if evict_push[ei] == work_snoop.line_addr {
+                            evict_push_id[ei] = if work_snoop.event {
+                                work_snoop.snoop_id
+                            } else {
+                                RELEASE_ID_NONE
+                            };
+                        }
+                        ei += 1;
+                    }
+                }
                 next_fill_defer = 0;
             }
         }
@@ -3528,11 +4024,43 @@ impl<
         // ---- Phase B.1: Load classification (§3.1) ----
         // Promoted reads (MaxDeferrals losses) classify first so
         // they claim bank/budget ahead of younger independent
-        // reads; the rest follow in slot order.
+        // reads. Among ordinary reads the oldest demand wins
+        // (3.8): classification order is deferral age
+        // descending, equal ages ascending lane. Fixed lane
+        // order would let the low lanes alternate data-bank
+        // wins while the high lane ages a full MaxDeferrals
+        // on every load once maintenance lookups serialize.
+        let mut indep_order = [0usize; N_RD];
+        {
+            let mut oi = 0usize;
+            while oi < N_RD {
+                indep_order[oi] = oi;
+                oi += 1;
+            }
+            let mut a = 1usize;
+            while a < N_RD {
+                let key = indep_order[a];
+                let mut b = a;
+                while b > 0
+                    && (work_held_load_defer[indep_order[b - 1]]
+                        < work_held_load_defer[key]
+                        || (work_held_load_defer[indep_order[b - 1]]
+                            == work_held_load_defer[key]
+                            && indep_order[b - 1] > key))
+                {
+                    indep_order[b] = indep_order[b - 1];
+                    b -= 1;
+                }
+                indep_order[b] = key;
+                a += 1;
+            }
+        }
         let mut pass = 0usize;
         while pass < 2 {
-            let mut li = 0;
-            while li < N_RD {
+            let mut oi = 0usize;
+            while oi < N_RD {
+                let li = indep_order[oi];
+                oi += 1;
                 let promoted_load = work_held_load_defer[li] >= L1D_MAX_DEFERRALS;
                 if (pass == 0) == promoted_load {
                     if let Some(req) = work_loads[li] {
@@ -3609,6 +4137,107 @@ impl<
                                     indep_issue_refill[li] = false;
                                 }
                             }
+                        } else if {
+                            // Maintenance port (3.8/4.3): a
+                            // staged hit reads no tag RAM and
+                            // never queues; every other
+                            // cacheable classification claims
+                            // its bank or defers whole in the
+                            // held lane slot.
+                            let staged = match refill_opt {
+                                Some(rf) => {
+                                    !refill_suppress
+                                        && pure::line_addr_of(rf.line_addr)
+                                            == pure::line_addr_of(req.paddr)
+                                }
+                                None => false,
+                            };
+                            let mb = pure::tag_bank(pure::extract_index(req.paddr, NUM_SETS));
+                            // A promoted read bypasses its queue
+                            // place only past an ineligible head
+                            // (waiting drain, stalled PL2 port,
+                            // prerequisite snoop drain) or a
+                            // same-class/pool head whose own
+                            // aging promotes it; an eligible
+                            // command/snoop/drain head claims
+                            // first, so the read cannot starve it
+                            // by repeatedly claiming and losing
+                            // the data bank.
+                            let head_class = if work_maint_q[mb].count > 0 {
+                                work_maint_q[mb].entries[0].class
+                            } else {
+                                MAINT_FILL
+                            };
+                            let mut head_cam_wait = false;
+                            {
+                                let wait_line = match head_class {
+                                    MAINT_STORE => match work_store {
+                                        Some(st)
+                                            if st.cbo_type == CBO_CLEAN
+                                                || st.cbo_type == CBO_FLUSH =>
+                                        {
+                                            Some(pure::line_addr_of(st.phys_addr))
+                                        }
+                                        _ => None,
+                                    },
+                                    MAINT_CTRL => match work_ctrl {
+                                        Some(cmd)
+                                            if cmd.op == CBO_CLEAN
+                                                || cmd.op == CBO_FLUSH =>
+                                        {
+                                            Some(pure::line_addr_of(cmd.line_addr))
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(wl) = wait_line {
+                                    let mut si = 0usize;
+                                    while si < NUM_SBUF {
+                                        if self.state_sbuf[si].valid
+                                            && self.state_sbuf[si].line_addr == wl
+                                        {
+                                            head_cam_wait = true;
+                                        }
+                                        si += 1;
+                                    }
+                                }
+                            }
+                            let promoted_bypass_queue = match head_class {
+                                MAINT_STORE => {
+                                    head_cam_wait
+                                        || drain_promoted
+                                        || snoop_drain_pending
+                                        || !self.l1d_pl2_store_req.rdy()
+                                }
+                                MAINT_CTRL => head_cam_wait,
+                                MAINT_SNOOP => snoop_drain_pending,
+                                MAINT_DRAIN => !self.l1d_pl2_store_req.rdy(),
+                                _ => true,
+                            };
+                            !staged
+                                && (fast_pool_maint_resv[mb]
+                                    || !pure::maint_gate(
+                                        &work_maint_q[mb],
+                                        MAINT_INDEP,
+                                        li as u8,
+                                        promoted_load,
+                                        false,
+                                        promoted_bypass_queue,
+                                        ram_ledger.tag_maint[mb],
+                                    ))
+                        } {
+                            let mb = pure::tag_bank(pure::extract_index(req.paddr, NUM_SETS));
+                            ram_perf.maint_deferrals =
+                                ram_perf.maint_deferrals.wrapping_add(1);
+                            if work_held_load_defer[li] < L1D_MAX_DEFERRALS {
+                                work_held_load_defer[li] += 1;
+                            }
+                            pure::maint_q_push(
+                                &mut work_maint_q[mb],
+                                MAINT_INDEP,
+                                li as u8,
+                            );
                         } else {
                             let la = pure::line_addr_of(req.paddr);
                             // Lookup: staged refill first (P4), then committed arrays.
@@ -3622,6 +4251,15 @@ impl<
                                 }
                             }
                             let index = pure::extract_index(req.paddr, NUM_SETS);
+                            // Claiming the port (or a staged hit
+                            // that needs no claim) leaves the
+                            // queue; an outcome that cannot
+                            // complete re-queues at the tail.
+                            pure::maint_q_remove(
+                                &mut work_maint_q[pure::tag_bank(index)],
+                                MAINT_INDEP,
+                                li as u8,
+                            );
                             if !hit {
                                 // Physical lookup: maintenance replica.
                                 ram_perf.tag_maint_reads =
@@ -3741,6 +4379,11 @@ impl<
                                     || drain_write_conflict
                                     || (pool_conflict && !promoted_load));
                             if (hit || (fm & span) == span) && bank_defer {
+                                pure::maint_q_push(
+                                    &mut work_maint_q[pure::tag_bank(index)],
+                                    MAINT_INDEP,
+                                    li as u8,
+                                );
                                 ram_perf.data_bank_deferrals =
                                     ram_perf.data_bank_deferrals.wrapping_add(1);
                                 if work_held_load_defer[li] < L1D_MAX_DEFERRALS {
@@ -3833,6 +4476,11 @@ impl<
                                     work_loads[li] = None;
                                     work_held_load_defer[li] = 0;
                                 } else if let Some(aw) = hit_array_way {
+                                    pure::maint_q_push(
+                                        &mut work_maint_q[pure::tag_bank(index)],
+                                        MAINT_INDEP,
+                                        li as u8,
+                                    );
                                     // Response storage full: the read
                                     // retries next cycle; keep a new fast
                                     // grant off its banks meanwhile.
@@ -3884,7 +4532,6 @@ impl<
                         }
                     }
                 }
-                li += 1;
             }
             pass += 1;
         }
@@ -3953,8 +4600,32 @@ impl<
                     }
                     si += 1;
                 }
+                // Maintenance port (3.8/4.3): INVAL/FLUSH claim
+                // the bank or defer whole in the held slot;
+                // CLEAN and a CLEAN/FLUSH waiting for its drain
+                // reserve a queue place without claiming, and
+                // the prerequisite drain yields past them.
+                let mb = pure::tag_bank(pure::extract_index(la, NUM_SETS));
+                let store_port_ready =
+                    !drain_promoted && !snoop_drain_pending && self.l1d_pl2_store_req.rdy();
+                let maint_ready = !fast_pool_maint_resv[mb]
+                    && pure::maint_gate(
+                        &work_maint_q[mb],
+                        MAINT_STORE,
+                        0,
+                        work_maint_defer_store >= L1D_MAX_DEFERRALS,
+                        false,
+                        true,
+                        ram_ledger.tag_maint[mb],
+                    );
                 if st.cbo_type == CBO_INVAL {
-                    if !drain_promoted && !snoop_drain_pending && self.l1d_pl2_store_req.rdy() {
+                    if store_port_ready && maint_ready {
+                        pure::maint_q_remove(
+                            &mut work_maint_q[mb],
+                            MAINT_STORE,
+                            0,
+                        );
+                        work_maint_defer_store = 0;
                         sbuf_drop_idx[0] = cam_hit;
                         // Local invalidation reaction (§3.6).
                         let idx = pure::extract_index(la, NUM_SETS);
@@ -4007,12 +4678,38 @@ impl<
                         });
                         store_beat_used = true;
                         work_store = None;
+                    } else {
+                        pure::maint_q_push(
+                            &mut work_maint_q[mb],
+                            MAINT_STORE,
+                            0,
+                        );
+                        if store_port_ready {
+                            ram_perf.maint_deferrals =
+                                ram_perf.maint_deferrals.wrapping_add(1);
+                            if work_maint_defer_store < L1D_MAX_DEFERRALS {
+                                work_maint_defer_store += 1;
+                            }
+                        }
                     }
                 } else {
                     // CLEAN / FLUSH: drain Sbuffer entry first if present.
                     if let Some(eidx) = cam_hit {
                         sbuf_prio_idx = Some(eidx);
-                    } else if !drain_promoted && !snoop_drain_pending && self.l1d_pl2_store_req.rdy() {
+                        pure::maint_q_push(
+                            &mut work_maint_q[mb],
+                            MAINT_STORE,
+                            0,
+                        );
+                    } else if store_port_ready
+                        && (st.cbo_type == CBO_CLEAN || maint_ready)
+                    {
+                        pure::maint_q_remove(
+                            &mut work_maint_q[mb],
+                            MAINT_STORE,
+                            0,
+                        );
+                        work_maint_defer_store = 0;
                         if st.cbo_type == CBO_FLUSH {
                             let idx = pure::extract_index(la, NUM_SETS);
                             let tg = pure::extract_tag(la, idx_bits);
@@ -4065,6 +4762,19 @@ impl<
                         });
                         store_beat_used = true;
                         work_store = None;
+                    } else {
+                        pure::maint_q_push(
+                            &mut work_maint_q[mb],
+                            MAINT_STORE,
+                            0,
+                        );
+                        if store_port_ready && st.cbo_type == CBO_FLUSH {
+                            ram_perf.maint_deferrals =
+                                ram_perf.maint_deferrals.wrapping_add(1);
+                            if work_maint_defer_store < L1D_MAX_DEFERRALS {
+                                work_maint_defer_store += 1;
+                            }
+                        }
                     }
                 }
             } else {
@@ -4407,7 +5117,39 @@ impl<
                 }
                 si += 1;
             }
-            if cmd.op == CBO_INVAL {
+            // Maintenance port (3.8/4.3), as for the store
+            // trigger: INVAL/FLUSH claim or defer whole in
+            // the held slot (no drop, no ack on a loss);
+            // CLEAN and a drain-waiting CLEAN/FLUSH reserve
+            // a queue place and yield to the prerequisite.
+            let mb = pure::tag_bank(pure::extract_index(la, NUM_SETS));
+            let maint_ready = !fast_pool_maint_resv[mb]
+                && pure::maint_gate(
+                    &work_maint_q[mb],
+                    MAINT_CTRL,
+                    0,
+                    work_maint_defer_ctrl >= L1D_MAX_DEFERRALS,
+                    false,
+                    true,
+                    ram_ledger.tag_maint[mb],
+                );
+            if cmd.op == CBO_INVAL && !maint_ready {
+                pure::maint_q_push(
+                    &mut work_maint_q[mb],
+                    MAINT_CTRL,
+                    0,
+                );
+                ram_perf.maint_deferrals = ram_perf.maint_deferrals.wrapping_add(1);
+                if work_maint_defer_ctrl < L1D_MAX_DEFERRALS {
+                    work_maint_defer_ctrl += 1;
+                }
+            } else if cmd.op == CBO_INVAL {
+                pure::maint_q_remove(
+                    &mut work_maint_q[mb],
+                    MAINT_CTRL,
+                    0,
+                );
+                work_maint_defer_ctrl = 0;
                 if cam_hit.is_some() {
                     sbuf_drop_idx[1] = cam_hit;
                 }
@@ -4448,7 +5190,28 @@ impl<
                 work_ctrl = None;
             } else if let Some(eidx) = cam_hit {
                 sbuf_prio_idx = Some(eidx);
+                pure::maint_q_push(
+                    &mut work_maint_q[mb],
+                    MAINT_CTRL,
+                    0,
+                );
+            } else if cmd.op == CBO_FLUSH && !maint_ready {
+                pure::maint_q_push(
+                    &mut work_maint_q[mb],
+                    MAINT_CTRL,
+                    0,
+                );
+                ram_perf.maint_deferrals = ram_perf.maint_deferrals.wrapping_add(1);
+                if work_maint_defer_ctrl < L1D_MAX_DEFERRALS {
+                    work_maint_defer_ctrl += 1;
+                }
             } else {
+                pure::maint_q_remove(
+                    &mut work_maint_q[mb],
+                    MAINT_CTRL,
+                    0,
+                );
+                work_maint_defer_ctrl = 0;
                 if cmd.op == CBO_FLUSH {
                     let idx = pure::extract_index(la, NUM_SETS);
                     let tg = pure::extract_tag(la, idx_bits);
@@ -4599,6 +5362,9 @@ impl<
         // loss below and marks the entry attempted, so a
         // snoop prerequisite waits for its retry.
         let mut drain_bank_deferred: Option<usize> = None;
+        // Selected drain deferred whole by the maintenance
+        // port (spec 3.8/4.3); same accounting as a bank loss.
+        let mut drain_maint_deferred: Option<usize> = None;
         if any_drainable {
             // §3.9: maintenance prerequisite first, else oldest eligible.
             let mut oldest_eligible = 0usize;
@@ -4642,7 +5408,71 @@ impl<
                 },
             };
             drain_candidate = Some(victim);
-            if !store_beat_used && self.l1d_pl2_store_req.rdy() {
+            // Maintenance port (3.8/4.3): the merge-way scan
+            // claims the bank or the drain defers whole (no
+            // PL2 transfer, payload retained, exactly once).
+            // A prerequisite drain -- for a snoop or for a
+            // CLEAN/FLUSH waiting on it -- bypasses the queue
+            // head it yields to; a pending INVAL naming the
+            // entry serializes ahead of the drain, so its
+            // discard cannot be overtaken by a deferred INVAL.
+            let drain_mb = pure::tag_bank(pure::extract_index(
+                self.state_sbuf[victim].line_addr,
+                NUM_SETS,
+            ));
+            let inval_pending_same = match work_store {
+                Some(st) => {
+                    st.cbo_type == CBO_INVAL
+                        && pure::line_addr_of(st.phys_addr)
+                            == self.state_sbuf[victim].line_addr
+                }
+                None => false,
+            } || match work_ctrl {
+                Some(cmd) => {
+                    cmd.op == CBO_INVAL
+                        && pure::line_addr_of(cmd.line_addr)
+                            == self.state_sbuf[victim].line_addr
+                }
+                None => false,
+            };
+            let drain_head_class = if work_maint_q[drain_mb].count > 0 {
+                work_maint_q[drain_mb].entries[0].class
+            } else {
+                MAINT_FILL
+            };
+            let drain_maint_ready = !fast_pool_maint_resv[drain_mb]
+                && pure::maint_gate(
+                    &work_maint_q[drain_mb],
+                    MAINT_DRAIN,
+                    victim as u8,
+                    self.state_sbuf_defer[victim] >= L1D_MAX_DEFERRALS,
+                    snoop_victim == Some(victim)
+                        || sbuf_prio_idx == Some(victim)
+                        || (promoted_victim == Some(victim)
+                            && drain_head_class == MAINT_DRAIN),
+                    false,
+                    ram_ledger.tag_maint[drain_mb],
+                );
+            if store_beat_used || !self.l1d_pl2_store_req.rdy() {
+                pure::maint_q_push(
+                    &mut work_maint_q[drain_mb],
+                    MAINT_DRAIN,
+                    victim as u8,
+                );
+            } else if (inval_pending_same && snoop_victim.is_none()) || !drain_maint_ready {
+                drain_maint_deferred = Some(victim);
+                ram_perf.maint_deferrals = ram_perf.maint_deferrals.wrapping_add(1);
+                pure::maint_q_push(
+                    &mut work_maint_q[drain_mb],
+                    MAINT_DRAIN,
+                    victim as u8,
+                );
+            } else {
+            pure::maint_q_remove(
+                &mut work_maint_q[drain_mb],
+                MAINT_DRAIN,
+                victim as u8,
+            );
             let e = self.state_sbuf[victim];
             let mut eff_data = e.line_data;
             let mut eff_mask = e.line_mask;
@@ -4709,6 +5539,11 @@ impl<
             }
             if drain_bank_conflict {
                 drain_bank_deferred = Some(victim);
+                pure::maint_q_push(
+                    &mut work_maint_q[drain_mb],
+                    MAINT_DRAIN,
+                    victim as u8,
+                );
                 ram_perf.data_bank_deferrals =
                     ram_perf.data_bank_deferrals.wrapping_add(1);
             } else {
@@ -4798,7 +5633,8 @@ impl<
                 } else if drainable[di]
                     && (store_beat_used
                         || sbuf_drain.is_some()
-                        || drain_bank_deferred == Some(di))
+                        || drain_bank_deferred == Some(di)
+                        || drain_maint_deferred == Some(di))
                 {
                     if self.state_sbuf_defer[di] < L1D_MAX_DEFERRALS {
                         next_sbuf_defer[di] = self.state_sbuf_defer[di] + 1;
@@ -4833,7 +5669,46 @@ impl<
                 Some(ei) => work_sbuf_attempted[ei] && !drain_issued_here,
                 None => false,
             };
-            if !prerequisite_stalled || entry_dropped_here {
+            // Maintenance port (3.8/4.3): waiting for the
+            // prerequisite drain reserves a queue place and
+            // yields the port to that drain; otherwise the
+            // invalidation scan claims the bank or defers
+            // whole in the snoop slot (line still blocked,
+            // no ack queued on a loss).
+            let snoop_mb = pure::tag_bank(pure::extract_index(sla, NUM_SETS));
+            if prerequisite_stalled && !entry_dropped_here {
+                pure::maint_q_push(
+                    &mut work_maint_q[snoop_mb],
+                    MAINT_SNOOP,
+                    0,
+                );
+            } else if fast_pool_maint_resv[snoop_mb]
+                || !pure::maint_gate(
+                    &work_maint_q[snoop_mb],
+                    MAINT_SNOOP,
+                    0,
+                    work_maint_defer_snoop >= L1D_MAX_DEFERRALS,
+                    false,
+                    true,
+                    ram_ledger.tag_maint[snoop_mb],
+                )
+            {
+                pure::maint_q_push(
+                    &mut work_maint_q[snoop_mb],
+                    MAINT_SNOOP,
+                    0,
+                );
+                ram_perf.maint_deferrals = ram_perf.maint_deferrals.wrapping_add(1);
+                if work_maint_defer_snoop < L1D_MAX_DEFERRALS {
+                    work_maint_defer_snoop += 1;
+                }
+            } else {
+                pure::maint_q_remove(
+                    &mut work_maint_q[snoop_mb],
+                    MAINT_SNOOP,
+                    0,
+                );
+                work_maint_defer_snoop = 0;
                 let idx = pure::extract_index(sla, NUM_SETS);
                 let tg = pure::extract_tag(sla, idx_bits);
                 let mut departed_way: Option<usize> = None;
@@ -4900,7 +5775,31 @@ impl<
                     }
                 };
                 if notice_room {
-                    let departed = departed_way.is_some();
+                    let departed =
+                        departed_way.is_some() || work_snoop.departed_shared;
+                    if departed_way.is_none() && work_snoop.departed_shared {
+                        // The shared notice was staged by the
+                        // fill in an earlier cycle: the ack
+                        // waits only for that notice to
+                        // transfer, if it has not already.
+                        let mut pos = 0usize;
+                        while pos < self.state_evict_count {
+                            let at = self
+                                .state_evict_head
+                                .wrapping_add(pos)
+                                % L1D_EVICT_Q_DEPTH;
+                            if self.state_evict_data[at] == sla {
+                                snoop_ack_push_wait = pos
+                                    .wrapping_add(1)
+                                    .wrapping_sub(if evict_pop_here {
+                                        1
+                                    } else {
+                                        0
+                                    });
+                            }
+                            pos += 1;
+                        }
+                    }
                     if let Some(dw) = departed_way {
                         if inval_count < 4 {
                             invals[inval_count] = InvalOp { index: idx, way: dw };
@@ -4943,6 +5842,14 @@ impl<
                         departed,
                     });
                     work_snoop = SNOOP_SLOT_EMPTY;
+                } else {
+                    // Claimed the port but notice room refused
+                    // completion: rotate to the queue tail.
+                    pure::maint_q_push(
+                        &mut work_maint_q[snoop_mb],
+                        MAINT_SNOOP,
+                        0,
+                    );
                 }
             }
         }
@@ -5163,6 +6070,32 @@ impl<
                         // cycle merges only its own rank-1
                         // store.
                         let la = pure::line_addr_of(dem.paddr);
+                        // Maintenance port (3.8/4.3): payload
+                        // registration is a physical lookup and
+                        // queues like any other; a staged hit
+                        // reads no tag RAM. Losing the port
+                        // only moves the lookup to the
+                        // presentation cycle.
+                        let pool_mb =
+                            pure::tag_bank(pure::extract_index(dem.paddr, NUM_SETS));
+                        let pool_staged = match refill_opt {
+                            Some(rf) => {
+                                !refill_suppress
+                                    && pure::line_addr_of(rf.line_addr) == la
+                            }
+                            None => false,
+                        };
+                        let pool_maint_ready = pool_staged
+                            || (!fast_pool_maint_resv[pool_mb]
+                                && pure::maint_gate(
+                                    &work_maint_q[pool_mb],
+                                    MAINT_POOL,
+                                    pi as u8,
+                                    dem.bank_defer >= L1D_MAX_DEFERRALS,
+                                    false,
+                                    true,
+                                    ram_ledger.tag_maint[pool_mb],
+                                ));
                         if dem.payload_valid {
                             if dem.payload_patch_gen != self.state_patch_gen
                                 || self.payload_commit_touch(
@@ -5195,7 +6128,15 @@ impl<
                                 dem.beat_data = b;
                                 dem.payload_cover = c;
                             }
-                        } else if snoop_line != Some(la) && !dem_write_conflict {
+                        } else if snoop_line != Some(la)
+                            && !dem_write_conflict
+                            && pool_maint_ready
+                        {
+                            pure::maint_q_remove(
+                                &mut work_maint_q[pool_mb],
+                                MAINT_POOL,
+                                pi as u8,
+                            );
                             // Payload registration reads the
                             // resident sectors; a granted write
                             // bank defers registration to the
@@ -5264,6 +6205,24 @@ impl<
                                     }
                                     sec += 1;
                                 }
+                            }
+                            if !dem.payload_valid {
+                                pure::maint_q_push(
+                                    &mut work_maint_q[pool_mb],
+                                    MAINT_POOL,
+                                    pi as u8,
+                                );
+                            }
+                        } else if snoop_line != Some(la) && !dem_write_conflict {
+                            pure::maint_q_push(
+                                &mut work_maint_q[pool_mb],
+                                MAINT_POOL,
+                                pi as u8,
+                            );
+                            ram_perf.maint_deferrals =
+                                ram_perf.maint_deferrals.wrapping_add(1);
+                            if dem.bank_defer < L1D_MAX_DEFERRALS {
+                                dem.bank_defer += 1;
                             }
                         }
                     }
@@ -5398,6 +6357,52 @@ impl<
                         cover,
                     );
                 } else {
+                    // Maintenance port (3.8/4.3): a non-fast
+                    // presentation lookup queues like any
+                    // physical lookup and defers whole on a
+                    // loss (status already issued; only the
+                    // echo moves). A fast entry reserved its
+                    // bank against every maintenance user at
+                    // cycle start and presents on schedule; a
+                    // staged hit reads no tag RAM.
+                    let pool_mb = pure::tag_bank(pure::extract_index(dem.paddr, NUM_SETS));
+                    let pool_staged = match refill_opt {
+                        Some(rf) => {
+                            !refill_suppress && pure::line_addr_of(rf.line_addr) == la
+                        }
+                        None => false,
+                    };
+                    if !dem.fast
+                        && !pool_staged
+                        && (fast_pool_maint_resv[pool_mb]
+                            || !pure::maint_gate(
+                                &work_maint_q[pool_mb],
+                                MAINT_POOL,
+                                pi as u8,
+                                dem.bank_defer >= L1D_MAX_DEFERRALS,
+                                false,
+                                true,
+                                ram_ledger.tag_maint[pool_mb],
+                            ))
+                    {
+                        pure::maint_q_push(
+                            &mut work_maint_q[pool_mb],
+                            MAINT_POOL,
+                            pi as u8,
+                        );
+                        ram_perf.maint_deferrals =
+                            ram_perf.maint_deferrals.wrapping_add(1);
+                        if dem.bank_defer < L1D_MAX_DEFERRALS {
+                            dem.bank_defer += 1;
+                        }
+                        work_paired_pool[pi] = dem;
+                        continue;
+                    }
+                    pure::maint_q_remove(
+                        &mut work_maint_q[pool_mb],
+                        MAINT_POOL,
+                        pi as u8,
+                    );
                     let lk = self.lookup_line(
                         dem.paddr,
                         dem.size,
@@ -5498,6 +6503,13 @@ impl<
                         // next cycle unless this cycle's
                         // commits can change it. The loss
                         // counts toward promotion (spec 3.8).
+                        pure::maint_q_push(
+                            &mut work_maint_q[pure::tag_bank(pure::extract_index(
+                                dem.paddr, NUM_SETS,
+                            ))],
+                            MAINT_POOL,
+                            pi as u8,
+                        );
                         dem.fast = false;
                         if dem.bank_defer < L1D_MAX_DEFERRALS {
                             dem.bank_defer += 1;
@@ -7125,6 +8137,10 @@ impl<
             next_held_pl2_load_resp: work_pl2_loads,
             next_held_pl2_store_resp: work_pl2_store,
             next_held_ctrl_cmd: work_ctrl,
+            next_maint_q: work_maint_q,
+            next_maint_defer_store: work_maint_defer_store,
+            next_maint_defer_ctrl: work_maint_defer_ctrl,
+            next_maint_defer_snoop: work_maint_defer_snoop,
             next_bypass: work_bypass,
             next_relay_snap: work_relay_snap,
             next_paired_pipe: work_paired_pipe,
@@ -7398,6 +8414,10 @@ impl<
             self.state_held_pl2_load_resp = d.next_held_pl2_load_resp;
             self.state_held_pl2_store_resp = d.next_held_pl2_store_resp;
             self.state_held_ctrl_cmd = d.next_held_ctrl_cmd;
+            self.state_maint_q = d.next_maint_q;
+            self.state_maint_defer_store = d.next_maint_defer_store;
+            self.state_maint_defer_ctrl = d.next_maint_defer_ctrl;
+            self.state_maint_defer_snoop = d.next_maint_defer_snoop;
             self.state_bypass = d.next_bypass;
             self.state_relay_snap = d.next_relay_snap;
             self.state_paired_pipe = d.next_paired_pipe;

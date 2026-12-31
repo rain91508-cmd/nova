@@ -9,7 +9,7 @@ use nova::cl::types::{
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, Pending, Sim};
 
-type Bac = BACV2<1>;
+type Bac = BACV2<1, false, false>;
 type Queue = FTQ<4, 1>;
 
 #[cl_component]

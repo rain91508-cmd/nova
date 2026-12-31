@@ -479,8 +479,8 @@ fn lanes_above_two_refused() {
 
 #[test]
 fn single_version_unchanged() {
-    // Default construction: LANES=1, NUM_BANKS=1, TWB 4, ring 36.
-    let mut ic = ICacheV2CL::<4, 2, 64, 4, 8, 4, 36>::construct();
+    // Explicit scalar construction: LANES=1, NUM_BANKS=1, TWB 4, ring 36.
+    let mut ic = ICacheV2CL::<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>::construct();
     assert_eq!(ic.twb_free_query(), 4);
     let lanes = FetchReqLanes {
         reqs: [req(1, 0x1000), req(2, 0x1020)],

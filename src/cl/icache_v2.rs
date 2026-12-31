@@ -23,12 +23,16 @@
 //!   The VIPT index lies inside the page offset, so the physical
 //!   line names the same set as every synonym.
 
-use crate::cl::params::{CACHE_BLK_SIZE, FT_SIZE};
+use crate::cl::params::{
+    CACHE_BLK_SIZE, FT_SIZE, ICACHE_BANK_SETS, ICACHE_NUM_BANKS, ICACHE_RESP_DEPTH,
+    ICACHE_TWB_SIZE, MAX_FETCH_REQ_PER_CYCLE, TRACE_MASK_WIDTH,
+};
 use crate::cl::pl2_cache::IcPrefetchPush;
 use crate::cl::types::{
     FetchToICacheReq, ICacheCheckStatus, ICacheFlushAck, ICacheFlushReq, ICacheLineRef,
-    ICacheMemReq, ICacheMemResp, ICacheToFetchResp, IcInvAck, IcInvReq, ITLBReq, ITLBResp,
-    MMUFence, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_LINE_REF_EMPTY, IC_INV_ACK_EMPTY,
+    ICacheMaskSetReq, ICacheMaskSetResp, ICacheMemReq, ICacheMemResp, ICacheToFetchResp,
+    IcInvAck, IcInvReq, ITLBReq, ITLBResp, MMUFence, FETCH_TO_ICACHE_REQ_EMPTY,
+    ICACHE_LINE_REF_ALL, ICACHE_LINE_REF_EMPTY, IC_INV_ACK_EMPTY,
     FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE, FLUSH_INVALIDATE_BY_VA,
     ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
@@ -206,7 +210,13 @@ pub const IC_INV_SLOT_EMPTY: IcInvSlot = IcInvSlot {
 };
 
 pub const IC_INV_ACK_Q_DEPTH: usize = 2;
-pub const IC_REVOKE_Q_DEPTH: usize = 8;
+/// Trace revocation queue depth (ICache spec 4.8b). Sized for
+/// the composed geometry (4 sets x 2 ways = 8 resident lines)
+/// plus same-cycle fill, prefetch, invalidation, and broadcast
+/// entries; `enable_trace_revoke` refuses a geometry whose
+/// resident-line count plus that margin exceeds the depth.
+/// Producers backpressure instead of dropping when it fills.
+pub const IC_REVOKE_Q_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ICacheStepDelta {
@@ -383,6 +393,7 @@ pub mod pure {
     }
     pub fn normalize_flush_req(mut req: ICacheFlushReq) -> ICacheFlushReq {
         req.flush_type &= 0x3;
+        req.fence_form &= 0x3;
         req.tid &= 0xF;
         req.cur_priv &= 0x3;
         req
@@ -414,6 +425,68 @@ pub mod pure {
             && a.hade_h == b.hade_h
             && a.menvcfg_pbmt == b.menvcfg_pbmt
             && a.henvcfg_pbmt == b.henvcfg_pbmt
+    }
+
+    /// Trace start mask bit for a window granule (ICache spec
+    /// 4.8b). The granule is PC[4:1]; fold its four bits by XOR
+    /// into `log2(traceMaskWidth)` bits. At the default width 4
+    /// the index is PC[2:1] XOR PC[4:3]; width 1 selects bit 0.
+    pub fn trace_mask_bit(granule: u8, width: usize) -> u8 {
+        if width <= 1 {
+            return 1;
+        }
+        let k = log2_pow2(width);
+        let mut idx = 0u32;
+        let mut b = 0u32;
+        while b < 4 {
+            if (granule.wrapping_shr(b)) & 1 == 1 {
+                idx ^= 1u32.wrapping_shl(b % k);
+            }
+            b += 1;
+        }
+        1u8.wrapping_shl(idx)
+    }
+
+    /// Next 8-bit line generation on an occupant change (ICache
+    /// spec 4.8b). Generations run 1..=255; 0 names no usable
+    /// reference. With a trace consumer present, 255 advances to
+    /// 0 and generation 1 is reused only after the broadcast
+    /// drain is delivered. Without a consumer no old reference
+    /// exists in the composition and 255 advances to 1.
+    pub fn next_line_gen(cur: u8, drain_on_wrap: bool) -> u8 {
+        if cur == 255 {
+            if drain_on_wrap {
+                0
+            } else {
+                1
+            }
+        } else if cur == 0 {
+            0
+        } else {
+            cur.wrapping_add(1)
+        }
+    }
+
+    /// Mark a delivered response unusable when its reference
+    /// dies at this edge; other fields held stable.
+    pub fn mark_dead(
+        resp: crate::cl::types::ICacheToFetchResp,
+        kill_all: bool,
+        dead_refs: &[Option<crate::cl::types::ICacheLineRef>; 8],
+        dead_count: usize,
+    ) -> crate::cl::types::ICacheToFetchResp {
+        let mut out = resp;
+        if kill_all && out.line_ref.valid {
+            out.line_ref_usable = false;
+        }
+        let mut di = 0usize;
+        while di < dead_count {
+            if out.line_ref.valid && dead_refs[di] == Some(out.line_ref) {
+                out.line_ref_usable = false;
+            }
+            di += 1;
+        }
+        out
     }
 
     pub fn make_itlb_req_fetch(req: FetchToICacheReq) -> ITLBReq {
@@ -473,11 +546,11 @@ pub struct ICacheV2CL<
     const LINE_BYTES: usize = CACHE_BLK_SIZE,
     const NUM_MSHRS: usize = 4,
     const MAX_WAITERS: usize = 8,
-    const TWB_SIZE: usize = 4,
-    const RESP_DEPTH: usize = 36,
-    const LANES: usize = 1,
-    const NUM_BANKS: usize = 1,
-    const BANK_SETS: usize = 8,
+    const TWB_SIZE: usize = ICACHE_TWB_SIZE,
+    const RESP_DEPTH: usize = ICACHE_RESP_DEPTH,
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const NUM_BANKS: usize = ICACHE_NUM_BANKS,
+    const BANK_SETS: usize = ICACHE_BANK_SETS,
 > {
     // Banked VIPT tag/data arrays: [bank][set in bank][way], one
     // FT_SIZE half per entry, tag duplicated across the line's bank
@@ -585,16 +658,26 @@ pub struct ICacheV2CL<
     pending_pf_push: Pending<IcPrefetchPush>,
     #[pending(vis = bypass)]
     pending_ic_inv: Pending<IcInvReq>,
-    /// FE-7: trace-cache line-ref mask registration (marks way as trace-referenced).
+    /// Trace mask-set requests accepted on a live reference
+    /// (ICache spec 4.8b), applied by OR merge at the edge.
     #[pending]
-    pending_trace_mask: PendingBatch<ICacheLineRef, 4>,
-    /// FE-7: queued line_ref revocations emitted on eviction / back-invalidation.
+    pending_trace_mask: PendingBatch<ICacheMaskSetReq, 4>,
+    /// Queued trace revocations, emitted losslessly to every
+    /// fanout consumer (directory, builder, trace cache, Fetch).
     #[state(default = [ICACHE_LINE_REF_EMPTY; IC_REVOKE_Q_DEPTH])]
     state_revoke_q: [ICacheLineRef; IC_REVOKE_Q_DEPTH],
     #[state(default = 0)]
     state_revoke_head: usize,
     #[state(default = 0)]
     pub state_revoke_count: usize,
+    /// A generation wrapped to 0; generation 1 stays unusable
+    /// until the broadcast drain entry is delivered.
+    #[state(default = false)]
+    state_wrap_drain_pending: bool,
+    // Trace revocation enable is structural: the fanout caller
+    // vectors below are empty without a trace consumer and hold
+    // one bound caller each with one. No resettable enable flag
+    // stands, so a reset cycle cannot disable revocation.
 
     // Next-state staging.
     #[pending]
@@ -624,9 +707,18 @@ pub struct ICacheV2CL<
     /// PL2 back-invalidation acknowledgment.
     #[caller]
     pub ic_inv_ack: Caller<IcInvAck, ()>,
-    /// FE-7: optional line_ref revocation port to TraceDirectoryCL (bound when TRACE_ENABLE).
+    /// Optional trace revocation fanout (bound when TRACE_ENABLE):
+    /// directory, builder in-flight work, staged trace transfer,
+    /// and Fetch staged references. The queue head pops only
+    /// when every enabled consumer accepts it.
     #[caller]
     pub trace_revoke_out: Vec<Caller<ICacheLineRef, ()>>,
+    #[caller]
+    pub trace_revoke_builder_out: Vec<Caller<ICacheLineRef, ()>>,
+    #[caller]
+    pub trace_revoke_cache_out: Vec<Caller<ICacheLineRef, ()>>,
+    #[caller]
+    pub trace_revoke_fetch_out: Vec<Caller<ICacheLineRef, ()>>,
 }
 
 impl<
@@ -702,9 +794,21 @@ impl<
         s
     }
 
-    /// Enable the optional FE-7 `trace_revoke_out` caller port before binding.
+    /// Enable the trace revocation fanout ports before binding.
+    /// Enabling them is the composition contract that trace
+    /// references exist: revocations queue losslessly and
+    /// generation wrap drains before reuse. Without them no
+    /// trace consumer exists and no revocation queues.
     pub fn enable_trace_revoke(&mut self) {
+        assert!(
+            IC_REVOKE_Q_DEPTH >= NUM_SETS * ASSOC + 4,
+            "ICacheV2CL: revoke queue depth {IC_REVOKE_Q_DEPTH} below resident lines {} plus margin",
+            NUM_SETS * ASSOC
+        );
         self.trace_revoke_out = vec![Caller::unbound()];
+        self.trace_revoke_builder_out = vec![Caller::unbound()];
+        self.trace_revoke_cache_out = vec![Caller::unbound()];
+        self.trace_revoke_fetch_out = vec![Caller::unbound()];
     }
 }
 
@@ -774,6 +878,86 @@ impl<
         } else {
             RESP_DEPTH - owed
         }
+    }
+
+
+    /// Bank and in-bank set of one window of a line identity.
+    fn window_bank_set(&self, set: usize, window: usize) -> (usize, usize) {
+        let va_equiv = (set as u64)
+            .wrapping_mul(LINE_BYTES as u64)
+            .wrapping_add((window * FT_SIZE) as u64);
+        (
+            pure::bank_index(va_equiv, NUM_BANKS),
+            pure::bank_set(
+                va_equiv,
+                pure::log2_pow2(LINE_BYTES),
+                NUM_SETS,
+                LINE_BYTES,
+                NUM_BANKS,
+            ),
+        )
+    }
+
+    /// A line reference is live only on the resident occupant at
+    /// its generation (ICache spec 4.8b). Generation 0 is the
+    /// wrap-drain state and is never live.
+    fn line_ref_live(&self, lref: ICacheLineRef, window: usize) -> bool {
+        if !lref.valid || lref.gen == 0 {
+            return false;
+        }
+        let set = lref.set as usize;
+        let way = lref.way as usize;
+        if set >= NUM_SETS || way >= ASSOC || window >= LINE_BYTES / FT_SIZE {
+            return false;
+        }
+        let (bank, bset) = self.window_bank_set(set, window);
+        self.state_tag_valid[bank][bset][way]
+            && self.state_line_gen[bank][bset][way] == lref.gen
+    }
+
+    /// Any window mask bit set: the line is trace-referenced and
+    /// its death owes a revocation. Bits clear only on an
+    /// occupant change, never by a trace victim.
+    fn line_mask_any(&self, set: usize, way: usize) -> bool {
+        let mut c = 0usize;
+        while c < LINE_BYTES / FT_SIZE {
+            let (bank, bset) = self.window_bank_set(set, c);
+            if self.state_trace_mask[bank][bset][way] != 0 {
+                return true;
+            }
+            c += 1;
+        }
+        false
+    }
+
+    fn broadcast_queued(&self) -> bool {
+        let mut i = 0usize;
+        while i < self.state_revoke_count {
+            let idx = self.state_revoke_head.wrapping_add(i) % IC_REVOKE_Q_DEPTH;
+            if self.state_revoke_q[idx] == ICACHE_LINE_REF_ALL {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Dead occupant identity and trace-referenced flag for a
+    /// line about to change occupant, if resident.
+    fn dead_line(&self, set: usize, way: usize) -> Option<(ICacheLineRef, bool)> {
+        let (bank, bset) = self.window_bank_set(set, 0);
+        if !self.state_tag_valid[bank][bset][way] {
+            return None;
+        }
+        Some((
+            ICacheLineRef {
+                valid: true,
+                set: set as u16,
+                way: way as u8,
+                gen: self.state_line_gen[bank][bset][way],
+            },
+            self.line_mask_any(set, way),
+        ))
     }
 
     fn twb_find(&self, txn_id: u16) -> Option<TWBEntry> {
@@ -962,6 +1146,14 @@ impl<
         self.pending_itlb_resp2.set(pure::normalize_itlb_resp(resp));
     }
 
+    /// Flush port (ICache spec 3.5/4.7). Ack contract: exactly
+    /// one `flush_ack` per accepted request, after invalidation,
+    /// fence completion, and miss-entry drain. A producer that
+    /// needs completion ordering waits for the ack. The local
+    /// Fetch producer does not wait: flush ownership blocks new
+    /// fetch acceptance and the epoch voids held translations,
+    /// so its ack is a completion notice only. The DVM producer
+    /// waits for the ack as its completion.
     #[callee(rdy = !self.pending_flush_req.valid(), vis = bypass)]
     pub fn flush_req(&mut self, req: ICacheFlushReq) {
         if !req.valid {
@@ -972,6 +1164,22 @@ impl<
             req.flush_type <= FLUSH_INVALIDATE_BY_RANGE,
             "ICacheV2CL: protocol violation, flush form {} undefined",
             req.flush_type
+        );
+        // A fence stands only with flush form 0. A fence on a
+        // by-VA or range flush asserts here. It never drops
+        // silently: a dropped TLB fence leaves stale entries.
+        assert!(
+            req.flush_type == FLUSH_INVALIDATE_ALL || req.fence_form == 0,
+            "ICacheV2CL: protocol violation, fence form {} on flush form {}",
+            req.fence_form,
+            req.flush_type
+        );
+        assert!(
+            req.fence_form != 0
+                || (req.fence_scope_addr.is_none()
+                    && req.fence_scope_asid.is_none()
+                    && req.fence_scope_vmid.is_none()),
+            "ICacheV2CL: protocol violation, fence scope without a fence form"
         );
         self.pending_flush_req.set(req);
     }
@@ -1000,10 +1208,22 @@ impl<
         self.pending_ic_inv.set(req);
     }
 
-    /// FE-7: mark an ICache way as referenced by a resident trace entry if still live at `lref.gen`.
+    /// Trace builder mask-set (ICache spec 4.8b): carries the
+    /// starting line reference, window, and granule. Sets the
+    /// folded mask bit by OR merge only on a live reference;
+    /// failure returns at once and cancels the installation.
+    /// Capacity waits on ready instead of failing.
     #[callee(rdy = self.pending_trace_mask.len() < 4)]
-    pub fn set_trace_mask(&mut self, lref: ICacheLineRef) {
-        self.pending_trace_mask.push(lref);
+    pub fn set_trace_mask(&mut self, req: ICacheMaskSetReq) -> ICacheMaskSetResp {
+        let window = req.window_half as usize;
+        let accepted = req.valid
+            && window < LINE_BYTES / FT_SIZE
+            && req.granule < 16
+            && self.line_ref_live(req.line_ref, window);
+        if accepted {
+            self.pending_trace_mask.push(req);
+        }
+        ICacheMaskSetResp { valid: true, accepted }
     }
 
     /// Unified single-cycle step: `up_process -> up_issue -> up_forward`.
@@ -1030,6 +1250,11 @@ impl<
 
         let mut resp_push = [ICACHE_TO_FETCH_RESP_EMPTY; MAX_RESP_PUSH];
         let mut resp_push_count = 0usize;
+        // Physical line named by each pushed response's line_ref
+        // (u64::MAX: no live ref). A same-cycle flush or
+        // back-invalidation that kills the line clears the ref
+        // before the response forwards (ICache spec 4.8b).
+        let mut resp_ref_pa = [u64::MAX; MAX_RESP_PUSH];
 
         let mut flush_stage = self.state_flush_stage;
         let mut flush_type = self.state_flush_type;
@@ -1065,6 +1290,48 @@ impl<
             None
         };
 
+        // Trace revocation delivery and queue room (ICache spec
+        // 4.8b): the head entry pops only when every fanout
+        // consumer accepts it. Killing events below reserve room
+        // for the revocations they will enqueue at the edge, in
+        // demand-first order; an event without room bypasses
+        // (fill, prefetch) or waits (flush, back-invalidation)
+        // instead of dropping a revocation.
+        let revoke_on = !self.trace_revoke_out.is_empty();
+        let mut trace_revoke_pop = false;
+        if revoke_on && !self.trace_revoke_out.is_empty() && self.state_revoke_count > 0 {
+            let rev_port = 0usize;
+            let head = self.state_revoke_q[self.state_revoke_head];
+            if self.trace_revoke_out[rev_port].rdy()
+                && self.trace_revoke_builder_out[rev_port].rdy()
+                && self.trace_revoke_cache_out[rev_port].rdy()
+                && self.trace_revoke_fetch_out[rev_port].rdy()
+            {
+                self.trace_revoke_out[rev_port].call(head);
+                self.trace_revoke_builder_out[rev_port].call(head);
+                self.trace_revoke_cache_out[rev_port].call(head);
+                self.trace_revoke_fetch_out[rev_port].call(head);
+                trace_revoke_pop = true;
+            }
+        }
+        let mut revoke_room = if revoke_on {
+            IC_REVOKE_Q_DEPTH - self.state_revoke_count
+                + if trace_revoke_pop { 1 } else { 0 }
+        } else {
+            usize::MAX / 4
+        };
+        // One extra slot covers a generation-wrap broadcast from
+        // any killing event this cycle, unless one already queues.
+        let broadcast_reserve = if revoke_on && !self.broadcast_queued() {
+            1usize
+        } else {
+            0usize
+        };
+        let mut broadcast_reserved = false;
+        // Reference a same-cycle fill evicts, for marking a
+        // response delivered this cycle unusable.
+        let mut fill_dead_ref: Option<ICacheLineRef> = None;
+
         // ------------------------------------------------------------
         // (a) Memory response: cache fill / error (Spec §3.6)
         // ------------------------------------------------------------
@@ -1086,6 +1353,107 @@ impl<
                 let m = self.state_mshr[resp.mshr_id];
                 {
                     let stale = m.epoch != self.state_flush_epoch;
+                    // A pending publication for the back-invalidated
+                    // line must not restore it (PL2 spec 2.4);
+                    // waiters still receive their older response.
+                    let inv_suppress = ic_inv_line
+                        == Some(pure::line_base_paddr(m.paddr, LINE_BYTES));
+                    // ICache spec 4.8b: fill-waiter data responses
+                    // carry the installed line reference and the
+                    // selected window mask. The fill installs at
+                    // this cycle's edge into the victim way with
+                    // the next 8-bit generation; a resident line
+                    // keeps its way, generation, and mask. Error,
+                    // stale-epoch, and suppressed fills install
+                    // nothing and stay empty. A fill that would
+                    // evict a trace-referenced victim without
+                    // revocation queue room bypasses installation
+                    // instead of dropping the revocation; waiters
+                    // still receive their data with no reference.
+                    let line_va = m.vaddr & !((LINE_BYTES as u64) - 1);
+                    let bank0 = pure::bank_index(line_va, NUM_BANKS);
+                    let bset0 = pure::bank_set(
+                        line_va,
+                        block_offset_bits,
+                        NUM_SETS,
+                        LINE_BYTES,
+                        NUM_BANKS,
+                    );
+                    let mut resident: Option<(usize, u8)> = None;
+                    let mut rw = 0usize;
+                    while rw < ASSOC {
+                        if self.state_tag_valid[bank0][bset0][rw]
+                            && self.state_tag_ptag[bank0][bset0][rw] == m.ptag
+                        {
+                            resident =
+                                Some((rw, self.state_line_gen[bank0][bset0][rw]));
+                        }
+                        rw += 1;
+                    }
+                    if resident.is_none()
+                        && self.state_tag_valid[bank0][bset0][m.victim]
+                    {
+                        fill_dead_ref = Some(ICacheLineRef {
+                            valid: true,
+                            set: m.index as u16,
+                            way: m.victim as u8,
+                            gen: self.state_line_gen[bank0][bset0][m.victim],
+                        });
+                    }
+                    let mut fill_install = !resp.error && !stale && !inv_suppress;
+                    if fill_install && resident.is_none() && revoke_on {
+                        let victim_referenced =
+                            self.state_tag_valid[bank0][bset0][m.victim]
+                                && self.line_mask_any(m.index, m.victim);
+                        let mut needed = if victim_referenced { 1 } else { 0 };
+                        if self.state_line_gen[bank0][bset0][m.victim] == 255
+                            && !broadcast_reserved
+                        {
+                            needed += broadcast_reserve;
+                        }
+                        if revoke_room < needed {
+                            fill_install = false;
+                        } else {
+                            revoke_room -= needed;
+                            if needed > if victim_referenced { 1 } else { 0 } {
+                                broadcast_reserved = true;
+                            }
+                        }
+                    }
+                    let fill_ref = if !fill_install {
+                        ICACHE_LINE_REF_EMPTY
+                    } else {
+                        match resident {
+                            Some((way, gen)) => {
+                                if gen == 0 {
+                                    ICACHE_LINE_REF_EMPTY
+                                } else {
+                                    ICacheLineRef {
+                                        valid: true,
+                                        set: m.index as u16,
+                                        way: way as u8,
+                                        gen,
+                                    }
+                                }
+                            }
+                            None => {
+                                let ng = pure::next_line_gen(
+                                    self.state_line_gen[bank0][bset0][m.victim],
+                                    revoke_on,
+                                );
+                                if ng == 0 {
+                                    ICACHE_LINE_REF_EMPTY
+                                } else {
+                                    ICacheLineRef {
+                                        valid: true,
+                                        set: m.index as u16,
+                                        way: m.victim as u8,
+                                        gen: ng,
+                                    }
+                                }
+                            }
+                        }
+                    };
                     let mut w = 0usize;
                     while w < m.num_waiters && w < MAX_WAITERS {
                         let wt = m.waiters[w];
@@ -1100,9 +1468,28 @@ impl<
                                 fault_inst: 0,
                                 check_status: ICacheCheckStatus::Fault,
                                 line_ref: ICACHE_LINE_REF_EMPTY,
+                                trace_mask: 0,
+                                line_ref_usable: false,
                             };
                         } else {
                             let win = pure::extract_window(resp.data, wt.vaddr, m.size, LINE_BYTES);
+                            // Selected-window mask: resident mask
+                            // stands; a fresh occupant starts at 0.
+                            let waiter_mask = match resident {
+                                Some((way, _)) if fill_install => {
+                                    let wbank = pure::bank_index(wt.vaddr, NUM_BANKS);
+                                    let wbset = pure::bank_set(
+                                        wt.vaddr,
+                                        block_offset_bits,
+                                        NUM_SETS,
+                                        LINE_BYTES,
+                                        NUM_BANKS,
+                                    );
+                                    self.state_trace_mask[wbank][wbset][way]
+                                        & ((1u8 << TRACE_MASK_WIDTH) - 1)
+                                }
+                                _ => 0,
+                            };
                             resp_push[resp_push_count] = ICacheToFetchResp {
                                 valid: true,
                                 data: win,
@@ -1112,18 +1499,19 @@ impl<
                                 fault_addr2: 0,
                                 fault_inst: 0,
                                 check_status: ICacheCheckStatus::Data,
-                                line_ref: ICACHE_LINE_REF_EMPTY,
+                                line_ref: fill_ref,
+                                trace_mask: waiter_mask,
+                                line_ref_usable: fill_ref.valid,
                             };
+                            if fill_ref.valid {
+                                resp_ref_pa[resp_push_count] =
+                                    pure::line_base_paddr(m.paddr, LINE_BYTES);
+                            }
                         }
                         resp_push_count = resp_push_count.wrapping_add(1);
                         w += 1;
                     }
-                    // A pending publication for the back-invalidated
-                    // line must not restore it (PL2 spec 2.4);
-                    // waiters still receive their older response.
-                    let inv_suppress = ic_inv_line
-                        == Some(pure::line_base_paddr(m.paddr, LINE_BYTES));
-                    if !resp.error && !stale && !inv_suppress {
+                    if fill_install {
                         mshr_fill = Some(MSHRFillOp {
                             mshr_id: resp.mshr_id,
                             data: resp.data,
@@ -1141,10 +1529,23 @@ impl<
         // the page offset, so PA and VA indexes agree).
         // ------------------------------------------------------------
         if let Some(push) = self.pending_pf_push.try_consume() {
+            // Prefetch is speculative: without revocation room
+            // for a referenced victim plus a wrap broadcast, the
+            // push drops instead of dropping a revocation.
+            let pf_needed = if revoke_on {
+                1 + if broadcast_reserved { 0 } else { broadcast_reserve }
+            } else {
+                0
+            };
             if push.epoch == self.state_flush_epoch
                 && self.state_flush_stage == FLUSH_IDLE
                 && ic_inv_line != Some(pure::line_base_paddr(push.line_addr, LINE_BYTES))
+                && revoke_room >= pf_needed
             {
+                revoke_room -= pf_needed;
+                if pf_needed > 1 {
+                    broadcast_reserved = true;
+                }
                 let ptag = pure::extract_ptag(push.line_addr, block_offset_bits, index_bits);
                 let mut data = Bits::<512>::ZERO;
                 let mut wi = 0usize;
@@ -1511,6 +1912,8 @@ impl<
                             fault_inst: t.fault_inst,
                             check_status: ICacheCheckStatus::Fault,
                             line_ref: ICACHE_LINE_REF_EMPTY,
+                            trace_mask: 0,
+                            line_ref_usable: false,
                         };
                         resp_push_count = resp_push_count.wrapping_add(1);
                         twb_remove[remove_count] = Some(entry.txn_id);
@@ -1526,6 +1929,8 @@ impl<
                             fault_inst: 0,
                             check_status: ICacheCheckStatus::Fault,
                             line_ref: ICACHE_LINE_REF_EMPTY,
+                            trace_mask: 0,
+                            line_ref_usable: false,
                         };
                         resp_push_count = resp_push_count.wrapping_add(1);
                         twb_remove[remove_count] = Some(entry.txn_id);
@@ -1799,12 +2204,22 @@ impl<
                 way += 1;
             }
             if let Some(hw) = hit_way {
-                let lref = ICacheLineRef {
-                    valid: true,
-                    set: index as u16,
-                    way: hw as u8,
-                    gen: self.state_line_gen[bank][bset][hw],
+                // Generation 0 is the wrap-drain state: the line
+                // serves data and check hits, but no usable
+                // reference issues until the drain is delivered.
+                let hit_gen = self.state_line_gen[bank][bset][hw];
+                let lref = if hit_gen == 0 {
+                    ICACHE_LINE_REF_EMPTY
+                } else {
+                    ICacheLineRef {
+                        valid: true,
+                        set: index as u16,
+                        way: hw as u8,
+                        gen: hit_gen,
+                    }
                 };
+                let hit_mask = self.state_trace_mask[bank][bset][hw]
+                    & ((1u8 << TRACE_MASK_WIDTH) - 1);
                 if entry.ctx.check_only {
                     // FE-7: check-only hit returns residency & line_ref without reading data array.
                     resp_push[resp_push_count] = ICacheToFetchResp {
@@ -1817,6 +2232,8 @@ impl<
                         fault_inst: 0,
                         check_status: ICacheCheckStatus::CheckHit,
                         line_ref: lref,
+                        trace_mask: hit_mask,
+                        line_ref_usable: lref.valid,
                     };
                 } else {
                     let win = pure::extract_window(
@@ -1835,10 +2252,14 @@ impl<
                         fault_inst: 0,
                         check_status: ICacheCheckStatus::Data,
                         line_ref: lref,
+                        trace_mask: hit_mask,
+                        line_ref_usable: lref.valid,
                     };
                     repl_update[repl_count] = Some((index, hw));
                     repl_count += 1;
                 }
+                resp_ref_pa[resp_push_count] =
+                    pure::line_base_paddr(t_paddr, LINE_BYTES);
                 resp_push_count = resp_push_count.wrapping_add(1);
                 twb_remove[remove_count] = Some(entry.txn_id);
                 remove_count += 1;
@@ -1854,6 +2275,8 @@ impl<
                     fault_inst: 0,
                     check_status: ICacheCheckStatus::CheckMiss,
                     line_ref: ICACHE_LINE_REF_EMPTY,
+                    trace_mask: 0,
+                    line_ref_usable: false,
                 };
                 resp_push_count = resp_push_count.wrapping_add(1);
                 twb_remove[remove_count] = Some(entry.txn_id);
@@ -2020,8 +2443,19 @@ impl<
                 flush_req_sent = true;
             }
         } else if self.state_flush_stage == FLUSH_FENCE_ISSUE {
-            let Some(fence) = self.state_flush_ctx.fence else {
-                panic!("ICache fence issue without a fence payload");
+            // Port form minus one is the MMU neighbour form
+            // (ICache spec 3.5, MMU spec 3 fence table).
+            assert!(
+                self.state_flush_ctx.fence_form != 0,
+                "ICache fence issue without a fence form"
+            );
+            let fence = MMUFence {
+                form: self.state_flush_ctx.fence_form.wrapping_sub(1),
+                scope: crate::cl::types::MMUFenceScope {
+                    addr: self.state_flush_ctx.fence_scope_addr,
+                    asid: self.state_flush_ctx.fence_scope_asid,
+                    vmid: self.state_flush_ctx.fence_scope_vmid,
+                },
             };
             if self.mmu_fence.try_call(fence).is_some() {
                 flush_stage = FLUSH_FENCE_WAIT;
@@ -2033,14 +2467,90 @@ impl<
                 flush_stage = FLUSH_DONE;
             }
         } else if self.state_flush_stage == FLUSH_APPLY {
-            if self.state_flush_type == FLUSH_INVALIDATE_ALL {
+            // Lossless revocation: the apply waits in FLUSH_APPLY
+            // until the queue holds room for every revocation it
+            // enqueues (one broadcast for flush-all, one per
+            // referenced line otherwise, plus a wrap broadcast).
+            let flush_needed = if !revoke_on {
+                0
+            } else if self.state_flush_type == FLUSH_INVALIDATE_ALL {
+                if broadcast_reserved { 0 } else { broadcast_reserve }
+            } else {
+                let mut need = 0usize;
+                let mut wrap_possible = false;
+                let mut set = 0usize;
+                while set < NUM_SETS {
+                    let mut way = 0usize;
+                    while way < ASSOC {
+                        let (bank, bset) = self.window_bank_set(set, 0);
+                        if self.state_tag_valid[bank][bset][way] {
+                            let ptag = self.state_tag_ptag[bank][bset][way];
+                            let killed = if self.state_flush_type
+                                == FLUSH_INVALIDATE_BY_VA
+                            {
+                                set == pure::extract_index(
+                                    self.state_flush_vaddr,
+                                    block_offset_bits,
+                                    NUM_SETS,
+                                ) && ptag == self.state_flush_ptag
+                            } else {
+                                let lo = if self.state_flush_vaddr
+                                    > self.state_flush_page
+                                {
+                                    self.state_flush_vaddr
+                                } else {
+                                    self.state_flush_page
+                                };
+                                let page_end =
+                                    self.state_flush_page.wrapping_add(PAGE_SIZE);
+                                let hi = if self.state_flush_vaddr_end < page_end {
+                                    self.state_flush_vaddr_end
+                                } else {
+                                    page_end
+                                };
+                                let va_line = (self.state_flush_page
+                                    & !(PAGE_SIZE - 1))
+                                    | ((set as u64) << block_offset_bits);
+                                ptag == self.state_flush_ptag
+                                    && va_line < hi
+                                    && va_line.wrapping_add(LINE_BYTES as u64) > lo
+                            };
+                            if killed {
+                                if self.line_mask_any(set, way) {
+                                    need += 1;
+                                }
+                                if self.state_line_gen[bank][bset][way] == 255 {
+                                    wrap_possible = true;
+                                }
+                            }
+                        }
+                        way += 1;
+                    }
+                    set += 1;
+                }
+                if wrap_possible && !broadcast_reserved {
+                    need += broadcast_reserve;
+                }
+                need
+            };
+            if revoke_room < flush_needed {
+                // Wait for revocation room; stage and context hold.
+            } else if self.state_flush_type == FLUSH_INVALIDATE_ALL {
+                revoke_room -= flush_needed;
+                if flush_needed > 0 {
+                    broadcast_reserved = true;
+                }
                 flush_apply_all = true;
-                flush_stage = if self.state_flush_ctx.fence.is_some() {
+                flush_stage = if self.state_flush_ctx.fence_form != 0 {
                     FLUSH_FENCE_ISSUE
                 } else {
                     FLUSH_DONE
                 };
             } else if self.state_flush_type == FLUSH_INVALIDATE_BY_VA {
+                revoke_room -= flush_needed;
+                if flush_needed > 0 {
+                    broadcast_reserved = true;
+                }
                 let index =
                     pure::extract_index(self.state_flush_vaddr, block_offset_bits, NUM_SETS);
                 flush_inv = Some(FlushInvOp {
@@ -2053,6 +2563,10 @@ impl<
                 });
                 flush_stage = FLUSH_DONE;
             } else {
+                revoke_room -= flush_needed;
+                if flush_needed > 0 {
+                    broadcast_reserved = true;
+                }
                 // F14 exact: lines intersecting [vaddr, vaddr_end) in this page.
                 let lo = if self.state_flush_vaddr > self.state_flush_page {
                     self.state_flush_vaddr
@@ -2081,6 +2595,50 @@ impl<
                 } else {
                     flush_stage = FLUSH_DONE;
                 }
+            }
+        }
+
+        // ------------------------------------------------------------
+        // (e2) Same-cycle reference kill: a flush or
+        // back-invalidation applying at this edge revokes the
+        // affected references before use, so a response generated
+        // this cycle for a killed line forwards with an empty
+        // line_ref (ICache spec 4.8b). Flush wins over a
+        // same-cycle fill at the edge.
+        // ------------------------------------------------------------
+        {
+            let mut ri = 0usize;
+            while ri < resp_push_count {
+                if resp_push[ri].line_ref.valid && resp_ref_pa[ri] != u64::MAX {
+                    let pa_line = resp_ref_pa[ri];
+                    let mut kill = flush_apply_all;
+                    if let Some(inv) = flush_inv {
+                        if inv.is_range {
+                            let va_line = (inv.va_lo & !(PAGE_SIZE - 1))
+                                | (pa_line & (PAGE_SIZE - 1));
+                            kill = kill
+                                || ((pa_line & !(PAGE_SIZE - 1)) == inv.pa_page
+                                    && va_line < inv.va_hi
+                                    && va_line.wrapping_add(LINE_BYTES as u64)
+                                        > inv.va_lo);
+                        } else {
+                            let inv_line = inv.pa_page
+                                | (inv.va_lo
+                                    & (PAGE_SIZE - 1)
+                                    & !((LINE_BYTES as u64) - 1));
+                            kill = kill || pa_line == inv_line;
+                        }
+                    }
+                    if let Some(inv_line) = ic_inv_line {
+                        kill = kill || pa_line == inv_line;
+                    }
+                    if kill {
+                        resp_push[ri].line_ref = ICACHE_LINE_REF_EMPTY;
+                        resp_push[ri].trace_mask = 0;
+                        resp_push[ri].line_ref_usable = false;
+                    }
+                }
+                ri += 1;
             }
         }
 
@@ -2121,22 +2679,79 @@ impl<
         // caller is unbound and neither checked nor called.
         let mut resp_pop_count = 0usize;
         let mut resp_forwarded = 0usize;
+        // A response delivered this cycle naming a reference a
+        // same-edge flush, back-invalidation, or fill eviction
+        // kills forwards with the reference marked unusable, the
+        // rest held stable (ICache spec 4.8b). Fresh responses
+        // already lost the reference itself above; ring responses
+        // keep it and lose only usability.
+        let mut dead_refs: [Option<ICacheLineRef>; 8] = [None; 8];
+        let mut dead_count = 0usize;
+        if flush_inv.is_some() || ic_inv_line.is_some() {
+            let mut set = 0usize;
+            while set < NUM_SETS {
+                let mut way = 0usize;
+                while way < ASSOC {
+                    let (bank, bset) = self.window_bank_set(set, 0);
+                    if self.state_tag_valid[bank][bset][way] {
+                        let ptag = self.state_tag_ptag[bank][bset][way];
+                        let pa_line = (ptag << (block_offset_bits + index_bits))
+                            | ((set as u64) << block_offset_bits);
+                        let mut killed = ic_inv_line == Some(pa_line);
+                        if let Some(inv) = flush_inv {
+                            if inv.is_range {
+                                let va_line = (inv.va_lo & !(PAGE_SIZE - 1))
+                                    | (pa_line & (PAGE_SIZE - 1));
+                                killed = killed
+                                    || ((pa_line & !(PAGE_SIZE - 1)) == inv.pa_page
+                                        && va_line < inv.va_hi
+                                        && va_line.wrapping_add(LINE_BYTES as u64)
+                                            > inv.va_lo);
+                            } else {
+                                let inv_line = inv.pa_page
+                                    | (inv.va_lo
+                                        & (PAGE_SIZE - 1)
+                                        & !((LINE_BYTES as u64) - 1));
+                                killed = killed || pa_line == inv_line;
+                            }
+                        }
+                        if killed && dead_count < 8 {
+                            dead_refs[dead_count] = Some(ICacheLineRef {
+                                valid: true,
+                                set: set as u16,
+                                way: way as u8,
+                                gen: self.state_line_gen[bank][bset][way],
+                            });
+                            dead_count += 1;
+                        }
+                    }
+                    way += 1;
+                }
+                set += 1;
+            }
+        }
+        if let Some(dr) = fill_dead_ref {
+            if mshr_fill.is_some() && dead_count < 8 {
+                dead_refs[dead_count] = Some(dr);
+                dead_count += 1;
+            }
+        }
         if self.state_resp_count > 0 {
             if self.icache_to_fetch.rdy() {
                 let idx = self.state_resp_head % RESP_DEPTH;
-                self.icache_to_fetch.call(self.state_resp_q[idx]);
+                self.icache_to_fetch.call(pure::mark_dead(self.state_resp_q[idx], flush_apply_all, &dead_refs, dead_count));
                 resp_pop_count = 1;
                 if LANES == 2 && self.state_resp_count > 1 && self.icache_to_fetch2.rdy() {
                     let idx2 = self.state_resp_head.wrapping_add(1) % RESP_DEPTH;
-                    self.icache_to_fetch2.call(self.state_resp_q[idx2]);
+                    self.icache_to_fetch2.call(pure::mark_dead(self.state_resp_q[idx2], flush_apply_all, &dead_refs, dead_count));
                     resp_pop_count = 2;
                 }
             }
         } else if resp_push_count > 0 && self.icache_to_fetch.rdy() {
-            self.icache_to_fetch.call(resp_push[0]);
+            self.icache_to_fetch.call(pure::mark_dead(resp_push[0], flush_apply_all, &dead_refs, dead_count));
             resp_forwarded = 1;
             if LANES == 2 && resp_push_count > 1 && self.icache_to_fetch2.rdy() {
-                self.icache_to_fetch2.call(resp_push[1]);
+                self.icache_to_fetch2.call(pure::mark_dead(resp_push[1], flush_apply_all, &dead_refs, dead_count));
                 resp_forwarded = 2;
             }
         }
@@ -2162,7 +2777,47 @@ impl<
                 }
                 mi += 1;
             }
-            if !mshr_live {
+            // Lossless revocation: apply and ack wait until the
+            // queue holds room for the line revocation plus a
+            // possible wrap broadcast; the line stays blocked.
+            let ic_needed = if !revoke_on {
+                0
+            } else {
+                let index = pure::extract_index(
+                    work_ic_inv.line_addr,
+                    block_offset_bits,
+                    NUM_SETS,
+                );
+                let ptag = pure::extract_ptag(
+                    work_ic_inv.line_addr,
+                    block_offset_bits,
+                    index_bits,
+                );
+                let (bank, bset) = self.window_bank_set(index, 0);
+                let mut need = 0usize;
+                let mut way = 0usize;
+                while way < ASSOC {
+                    if self.state_tag_valid[bank][bset][way]
+                        && self.state_tag_ptag[bank][bset][way] == ptag
+                    {
+                        if self.line_mask_any(index, way) {
+                            need += 1;
+                        }
+                        if self.state_line_gen[bank][bset][way] == 255
+                            && !broadcast_reserved
+                        {
+                            need += broadcast_reserve;
+                        }
+                    }
+                    way += 1;
+                }
+                need
+            };
+            if !mshr_live && revoke_room >= ic_needed {
+                revoke_room -= ic_needed;
+                if ic_needed > 0 {
+                    broadcast_reserved = true;
+                }
                 ic_inv_apply = Some(work_ic_inv.line_addr);
                 ic_ack_push = Some(IcInvAck {
                     snoop_id: work_ic_inv.snoop_id,
@@ -2176,15 +2831,6 @@ impl<
                 .call(self.state_ic_ack_data[self.state_ic_ack_head]);
             ic_ack_pop = true;
         }
-        let mut trace_revoke_pop = false;
-        if !self.trace_revoke_out.is_empty() && self.state_revoke_count > 0 {
-            let rev_port = 0usize;
-            if self.trace_revoke_out[rev_port].rdy() {
-                self.trace_revoke_out[rev_port].call(self.state_revoke_q[self.state_revoke_head]);
-                trace_revoke_pop = true;
-            }
-        }
-
         self.next_step.set(ICacheStepDelta {
             twb_push,
             twb_translated,
@@ -2246,6 +2892,55 @@ impl<
         let assoc_levels = pure::log2_pow2(ASSOC);
 
         if let Some(d) = self.next_step.try_consume() {
+            // 0. Trace revocation delivery: pop the entry sent to
+            // every fanout consumer this cycle. A delivered
+            // broadcast completes a generation-wrap drain: no old
+            // reference can still be used, so generation 1 becomes
+            // reusable only now (ICache spec 4.8b).
+            if d.trace_revoke_pop && self.state_revoke_count > 0 {
+                let popped = self.state_revoke_q[self.state_revoke_head];
+                self.state_revoke_head =
+                    self.state_revoke_head.wrapping_add(1) % IC_REVOKE_Q_DEPTH;
+                self.state_revoke_count = self.state_revoke_count.wrapping_sub(1);
+                if popped == ICACHE_LINE_REF_ALL
+                    && self.state_wrap_drain_pending
+                    && !self.broadcast_queued()
+                {
+                    self.state_wrap_drain_pending = false;
+                    let mut bank = 0usize;
+                    while bank < NUM_BANKS {
+                        let mut st = 0usize;
+                        while st < BANK_SETS {
+                            let mut w = 0usize;
+                            while w < ASSOC {
+                                if self.state_line_gen[bank][st][w] == 0 {
+                                    self.state_line_gen[bank][st][w] = 1;
+                                }
+                                w += 1;
+                            }
+                            st += 1;
+                        }
+                        bank += 1;
+                    }
+                }
+            }
+            // 0b. Mask-set apply, before occupant changes below:
+            // an accepted set is visible at this edge, and a
+            // same-edge death sees the bit and revokes. OR merge
+            // into the selected window only; a trace victim never
+            // clears a shared bit.
+            for req in self.pending_trace_mask.drain() {
+                let window = req.window_half as usize;
+                if self.line_ref_live(req.line_ref, window) {
+                    let (bank, bset) = self.window_bank_set(
+                        req.line_ref.set as usize,
+                        window,
+                    );
+                    self.state_trace_mask[bank][bset][req.line_ref.way as usize] |=
+                        pure::trace_mask_bit(req.granule, TRACE_MASK_WIDTH);
+                }
+            }
+
             // 1. TWB: pushes, then translated flags, then removes.
             let mut pk = 0;
             while pk < 2 {
@@ -2381,6 +3076,28 @@ impl<
                     w += 1;
                 }
                 if !resident {
+                    if let Some((dead, referenced)) = self.dead_line(m.index, victim) {
+                        if dead.gen != 0 && referenced && !self.trace_revoke_out.is_empty() {
+                            assert!(
+                                self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                "ICacheV2CL: trace revocation queue overflow"
+                            );
+                            let dst = self.state_revoke_head
+                                .wrapping_add(self.state_revoke_count)
+                                % IC_REVOKE_Q_DEPTH;
+                            self.state_revoke_q[dst] = dead;
+                            self.state_revoke_count =
+                                self.state_revoke_count.wrapping_add(1);
+                        }
+                        let mut ri = 0usize;
+                        while ri < self.state_resp_count {
+                            let idx = self.state_resp_head.wrapping_add(ri) % RESP_DEPTH;
+                            if self.state_resp_q[idx].line_ref == dead {
+                                self.state_resp_q[idx].line_ref_usable = false;
+                            }
+                            ri += 1;
+                        }
+                    }
                     let mut c = 0;
                     while c < chunks {
                         let va = line_va.wrapping_add((c * FT_SIZE) as u64);
@@ -2392,27 +3109,28 @@ impl<
                             LINE_BYTES,
                             NUM_BANKS,
                         );
-                        if c == 0
-                            && self.state_tag_valid[bank][bset][victim]
-                            && self.state_trace_mask[bank][bset][victim] != 0
-                            && self.state_revoke_count < IC_REVOKE_Q_DEPTH
-                        {
-                            let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
-                                % IC_REVOKE_Q_DEPTH;
-                            self.state_revoke_q[dst] = ICacheLineRef {
-                                valid: true,
-                                set: m.index as u16,
-                                way: victim as u8,
-                                gen: self.state_line_gen[bank][bset][victim],
-                            };
-                            self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
-                        }
                         self.state_tag_ptag[bank][bset][victim] = m.ptag;
                         self.state_tag_valid[bank][bset][victim] = true;
                         self.state_data[bank][bset][victim] =
                             pure::line_half(fill.data, c);
-                        let ng = self.state_line_gen[bank][bset][victim].wrapping_add(1) & 0xF;
-                        self.state_line_gen[bank][bset][victim] = if ng == 0 { 1 } else { ng };
+                        {
+                            let cur = self.state_line_gen[bank][bset][victim];
+                            if cur == 255 && !self.trace_revoke_out.is_empty() {
+                                self.state_wrap_drain_pending = true;
+                                if !self.trace_revoke_out.is_empty() && !self.broadcast_queued() {
+                                    assert!(
+                                        self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                        "ICacheV2CL: trace revocation queue overflow"
+                                    );
+                                    let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                        % IC_REVOKE_Q_DEPTH;
+                                    self.state_revoke_q[dst] = ICACHE_LINE_REF_ALL;
+                                    self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                                }
+                            }
+                            self.state_line_gen[bank][bset][victim] =
+                                pure::next_line_gen(cur, !self.trace_revoke_out.is_empty());
+                        }
                         self.state_trace_mask[bank][bset][victim] = 0;
                         c += 1;
                     }
@@ -2458,6 +3176,34 @@ impl<
                     Some(w) => w,
                     None => pure::plru_replace(self.state_repl_bits[index], ASSOC, assoc_levels),
                 };
+                // A resident refresh is the same occupant
+                // (ICache spec 4.8c): bytes update, generation
+                // and trace mask stand, no revocation sends.
+                // Only a new occupant revokes the victim.
+                if way_hit.is_none() {
+                if let Some((dead, referenced)) = self.dead_line(index, way) {
+                    if dead.gen != 0 && referenced && !self.trace_revoke_out.is_empty() {
+                        assert!(
+                            self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                            "ICacheV2CL: trace revocation queue overflow"
+                        );
+                        let dst = self.state_revoke_head
+                            .wrapping_add(self.state_revoke_count)
+                            % IC_REVOKE_Q_DEPTH;
+                        self.state_revoke_q[dst] = dead;
+                        self.state_revoke_count =
+                            self.state_revoke_count.wrapping_add(1);
+                    }
+                    let mut ri = 0usize;
+                    while ri < self.state_resp_count {
+                        let idx = self.state_resp_head.wrapping_add(ri) % RESP_DEPTH;
+                        if self.state_resp_q[idx].line_ref == dead {
+                            self.state_resp_q[idx].line_ref_usable = false;
+                        }
+                        ri += 1;
+                    }
+                }
+                }
                 let chunks = LINE_BYTES / FT_SIZE;
                 let mut c = 0;
                 while c < chunks {
@@ -2470,27 +3216,28 @@ impl<
                         LINE_BYTES,
                         NUM_BANKS,
                     );
-                    if c == 0
-                        && self.state_tag_valid[bank][bset][way]
-                        && self.state_trace_mask[bank][bset][way] != 0
-                        && self.state_revoke_count < IC_REVOKE_Q_DEPTH
-                    {
-                        let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
-                            % IC_REVOKE_Q_DEPTH;
-                        self.state_revoke_q[dst] = ICacheLineRef {
-                            valid: true,
-                            set: index as u16,
-                            way: way as u8,
-                            gen: self.state_line_gen[bank][bset][way],
-                        };
-                        self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
-                    }
                     self.state_tag_ptag[bank][bset][way] = ptag;
                     self.state_tag_valid[bank][bset][way] = true;
                     self.state_data[bank][bset][way] = pure::line_half(data, c);
-                    let ng = self.state_line_gen[bank][bset][way].wrapping_add(1) & 0xF;
-                    self.state_line_gen[bank][bset][way] = if ng == 0 { 1 } else { ng };
-                    self.state_trace_mask[bank][bset][way] = 0;
+                    if way_hit.is_none() {
+                        let cur = self.state_line_gen[bank][bset][way];
+                        if cur == 255 && !self.trace_revoke_out.is_empty() {
+                            self.state_wrap_drain_pending = true;
+                            if !self.trace_revoke_out.is_empty() && !self.broadcast_queued() {
+                                assert!(
+                                    self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                    "ICacheV2CL: trace revocation queue overflow"
+                                );
+                                let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                    % IC_REVOKE_Q_DEPTH;
+                                self.state_revoke_q[dst] = ICACHE_LINE_REF_ALL;
+                                self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                            }
+                        }
+                        self.state_line_gen[bank][bset][way] =
+                            pure::next_line_gen(cur, !self.trace_revoke_out.is_empty());
+                        self.state_trace_mask[bank][bset][way] = 0;
+                    }
                     c += 1;
                 }
                 self.state_repl_bits[index] =
@@ -2553,26 +3300,24 @@ impl<
                 self.state_mshr_free_count = self.state_mshr_free_count.wrapping_add(1);
             }
 
-            // 8. Response ring: pops, then unforwarded pushes.
-            let mut popped = 0usize;
-            while popped < d.resp_pop_count && self.state_resp_count > 0 {
-                self.state_resp_q[self.state_resp_head] = ICACHE_TO_FETCH_RESP_EMPTY;
-                self.state_resp_head = self.state_resp_head.wrapping_add(1) % RESP_DEPTH;
-                self.state_resp_count = self.state_resp_count.wrapping_sub(1);
-                popped += 1;
-            }
-            let mut ri = d.resp_forwarded;
-            while ri < d.resp_push_count {
-                let tail = self.state_resp_head.wrapping_add(self.state_resp_count) % RESP_DEPTH;
-                self.state_resp_q[tail] = d.resp_push[ri];
-                self.state_resp_count = self.state_resp_count.wrapping_add(1);
-                ri += 1;
-            }
-            assert!(self.state_resp_count <= RESP_DEPTH);
-
             // 9. Flush application: every bank; invalidation clears
             // both halves of the line pair.
             if d.flush_apply_all {
+                // ICache spec 4.8b: flush revokes every affected
+                // trace reference before use, including builder
+                // in-flight captures that set no mask bit yet:
+                // one broadcast revocation, queue room reserved
+                // in up_step. Stalled references mark unusable.
+                if !self.trace_revoke_out.is_empty() && !self.broadcast_queued() {
+                    assert!(
+                        self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                        "ICacheV2CL: trace revocation queue overflow"
+                    );
+                    let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                        % IC_REVOKE_Q_DEPTH;
+                    self.state_revoke_q[dst] = ICACHE_LINE_REF_ALL;
+                    self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                }
                 let bank_sets = BANK_SETS;
                 let mut bank = 0;
                 while bank < NUM_BANKS {
@@ -2581,8 +3326,24 @@ impl<
                         let mut w = 0;
                         while w < ASSOC {
                             self.state_tag_valid[bank][st][w] = false;
-                            let ng = self.state_line_gen[bank][st][w].wrapping_add(1) & 0xF;
-                            self.state_line_gen[bank][st][w] = if ng == 0 { 1 } else { ng };
+                            {
+                                let cur = self.state_line_gen[bank][st][w];
+                                if cur == 255 && !self.trace_revoke_out.is_empty() {
+                                    self.state_wrap_drain_pending = true;
+                                    if !self.trace_revoke_out.is_empty() && !self.broadcast_queued() {
+                                        assert!(
+                                            self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                            "ICacheV2CL: trace revocation queue overflow"
+                                        );
+                                        let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                            % IC_REVOKE_Q_DEPTH;
+                                        self.state_revoke_q[dst] = ICACHE_LINE_REF_ALL;
+                                        self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                                    }
+                                }
+                                self.state_line_gen[bank][st][w] =
+                                    pure::next_line_gen(cur, !self.trace_revoke_out.is_empty());
+                            }
                             self.state_trace_mask[bank][st][w] = 0;
                             w += 1;
                         }
@@ -2619,9 +3380,49 @@ impl<
                                 if self.state_tag_valid[bank][bset][w]
                                     && self.state_tag_ptag[bank][bset][w] == ptag
                                 {
+                                    if c == 0 {
+                                        if let Some((dead, referenced)) = self.dead_line(pure::extract_index(va, pure::log2_pow2(LINE_BYTES), NUM_SETS), w) {
+                                            if dead.gen != 0 && referenced && !self.trace_revoke_out.is_empty() {
+                                                assert!(
+                                                    self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                                    "ICacheV2CL: trace revocation queue overflow"
+                                                );
+                                                let dst = self.state_revoke_head
+                                                    .wrapping_add(self.state_revoke_count)
+                                                    % IC_REVOKE_Q_DEPTH;
+                                                self.state_revoke_q[dst] = dead;
+                                                self.state_revoke_count =
+                                                    self.state_revoke_count.wrapping_add(1);
+                                            }
+                                            let mut ri = 0usize;
+                                            while ri < self.state_resp_count {
+                                                let idx = self.state_resp_head.wrapping_add(ri) % RESP_DEPTH;
+                                                if self.state_resp_q[idx].line_ref == dead {
+                                                    self.state_resp_q[idx].line_ref_usable = false;
+                                                }
+                                                ri += 1;
+                                            }
+                                        }
+                                    }
                                     self.state_tag_valid[bank][bset][w] = false;
-                                    let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
-                                    self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
+                                    {
+                                        let cur = self.state_line_gen[bank][bset][w];
+                                        if cur == 255 && !self.trace_revoke_out.is_empty() {
+                                            self.state_wrap_drain_pending = true;
+                                            if !self.trace_revoke_out.is_empty() && !self.broadcast_queued() {
+                                                assert!(
+                                                    self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                                    "ICacheV2CL: trace revocation queue overflow"
+                                                );
+                                                let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                                    % IC_REVOKE_Q_DEPTH;
+                                                self.state_revoke_q[dst] = ICACHE_LINE_REF_ALL;
+                                                self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                                            }
+                                        }
+                                        self.state_line_gen[bank][bset][w] =
+                                            pure::next_line_gen(cur, !self.trace_revoke_out.is_empty());
+                                    }
                                     self.state_trace_mask[bank][bset][w] = 0;
                                 }
                                 w += 1;
@@ -2648,9 +3449,49 @@ impl<
                             if self.state_tag_valid[bank][bset][w]
                                 && self.state_tag_ptag[bank][bset][w] == inv.ptag
                             {
+                                if c == 0 {
+                                    if let Some((dead, referenced)) = self.dead_line(inv.index, w) {
+                                        if dead.gen != 0 && referenced && !self.trace_revoke_out.is_empty() {
+                                            assert!(
+                                                self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                                "ICacheV2CL: trace revocation queue overflow"
+                                            );
+                                            let dst = self.state_revoke_head
+                                                .wrapping_add(self.state_revoke_count)
+                                                % IC_REVOKE_Q_DEPTH;
+                                            self.state_revoke_q[dst] = dead;
+                                            self.state_revoke_count =
+                                                self.state_revoke_count.wrapping_add(1);
+                                        }
+                                        let mut ri = 0usize;
+                                        while ri < self.state_resp_count {
+                                            let idx = self.state_resp_head.wrapping_add(ri) % RESP_DEPTH;
+                                            if self.state_resp_q[idx].line_ref == dead {
+                                                self.state_resp_q[idx].line_ref_usable = false;
+                                            }
+                                            ri += 1;
+                                        }
+                                    }
+                                }
                                 self.state_tag_valid[bank][bset][w] = false;
-                                    let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
-                                    self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
+                                    {
+                                        let cur = self.state_line_gen[bank][bset][w];
+                                        if cur == 255 && !self.trace_revoke_out.is_empty() {
+                                            self.state_wrap_drain_pending = true;
+                                            if !self.trace_revoke_out.is_empty() && !self.broadcast_queued() {
+                                                assert!(
+                                                    self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                                    "ICacheV2CL: trace revocation queue overflow"
+                                                );
+                                                let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                                    % IC_REVOKE_Q_DEPTH;
+                                                self.state_revoke_q[dst] = ICACHE_LINE_REF_ALL;
+                                                self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                                            }
+                                        }
+                                        self.state_line_gen[bank][bset][w] =
+                                            pure::next_line_gen(cur, !self.trace_revoke_out.is_empty());
+                                    }
                                     self.state_trace_mask[bank][bset][w] = 0;
                             }
                             w += 1;
@@ -2694,23 +3535,49 @@ impl<
                         if self.state_tag_valid[bank][bset][w]
                             && self.state_tag_ptag[bank][bset][w] == ptag
                         {
-                            if c == 0
-                                && self.state_trace_mask[bank][bset][w] != 0
-                                && self.state_revoke_count < IC_REVOKE_Q_DEPTH
-                            {
-                                let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
-                                    % IC_REVOKE_Q_DEPTH;
-                                self.state_revoke_q[dst] = ICacheLineRef {
-                                    valid: true,
-                                    set: inv_idx as u16,
-                                    way: w as u8,
-                                    gen: self.state_line_gen[bank][bset][w],
-                                };
-                                self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                            if c == 0 {
+                                if let Some((dead, referenced)) = self.dead_line(inv_idx, w) {
+                                    if dead.gen != 0 && referenced && !self.trace_revoke_out.is_empty() {
+                                        assert!(
+                                            self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                            "ICacheV2CL: trace revocation queue overflow"
+                                        );
+                                        let dst = self.state_revoke_head
+                                            .wrapping_add(self.state_revoke_count)
+                                            % IC_REVOKE_Q_DEPTH;
+                                        self.state_revoke_q[dst] = dead;
+                                        self.state_revoke_count =
+                                            self.state_revoke_count.wrapping_add(1);
+                                    }
+                                    let mut ri = 0usize;
+                                    while ri < self.state_resp_count {
+                                        let idx = self.state_resp_head.wrapping_add(ri) % RESP_DEPTH;
+                                        if self.state_resp_q[idx].line_ref == dead {
+                                            self.state_resp_q[idx].line_ref_usable = false;
+                                        }
+                                        ri += 1;
+                                    }
+                                }
                             }
                             self.state_tag_valid[bank][bset][w] = false;
-                            let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
-                            self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
+                            {
+                                let cur = self.state_line_gen[bank][bset][w];
+                                if cur == 255 && !self.trace_revoke_out.is_empty() {
+                                    self.state_wrap_drain_pending = true;
+                                    if !self.trace_revoke_out.is_empty() && !self.broadcast_queued() {
+                                        assert!(
+                                            self.state_revoke_count < IC_REVOKE_Q_DEPTH,
+                                            "ICacheV2CL: trace revocation queue overflow"
+                                        );
+                                        let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                            % IC_REVOKE_Q_DEPTH;
+                                        self.state_revoke_q[dst] = ICACHE_LINE_REF_ALL;
+                                        self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                                    }
+                                }
+                                self.state_line_gen[bank][bset][w] =
+                                    pure::next_line_gen(cur, !self.trace_revoke_out.is_empty());
+                            }
                             self.state_trace_mask[bank][bset][w] = 0;
                         }
                         w += 1;
@@ -2731,6 +3598,43 @@ impl<
                 self.state_ic_ack_count = self.state_ic_ack_count.wrapping_add(1);
             }
 
+            // 9c. Response ring, after occupant changes above so a
+            // pushed response naming a just-killed reference is
+            // marked unusable in the ring: pops, then unforwarded pushes.
+            let mut popped = 0usize;
+            while popped < d.resp_pop_count && self.state_resp_count > 0 {
+                self.state_resp_q[self.state_resp_head] = ICACHE_TO_FETCH_RESP_EMPTY;
+                self.state_resp_head = self.state_resp_head.wrapping_add(1) % RESP_DEPTH;
+                self.state_resp_count = self.state_resp_count.wrapping_sub(1);
+                popped += 1;
+            }
+            let mut ri = d.resp_forwarded;
+            while ri < d.resp_push_count {
+                let tail = self.state_resp_head.wrapping_add(self.state_resp_count) % RESP_DEPTH;
+                self.state_resp_q[tail] = d.resp_push[ri];
+                self.state_resp_count = self.state_resp_count.wrapping_add(1);
+                ri += 1;
+            }
+            assert!(self.state_resp_count <= RESP_DEPTH);
+            // Any ring response whose reference no longer names
+            // the live occupant is unusable, held otherwise
+            // stable (ICache spec 4.8b).
+            {
+                let mut i = 0usize;
+                while i < self.state_resp_count {
+                    let idx = self.state_resp_head.wrapping_add(i) % RESP_DEPTH;
+                    let r = self.state_resp_q[idx];
+                    if r.line_ref_usable
+                        && r.line_ref.valid
+                        && !self.line_ref_live(r.line_ref, 0)
+                    {
+                        self.state_resp_q[idx].line_ref_usable = false;
+                    }
+                    i += 1;
+                }
+            }
+
+
             // 10. Flush FSM + backpressure.
             self.state_flush_stage = d.flush_stage;
             self.state_flush_type = d.flush_type;
@@ -2745,39 +3649,6 @@ impl<
             self.state_flush_epoch = d.flush_epoch;
             self.state_stall_coalesce_full = d.stall_coalesce_full;
 
-            // 11. FE-7: pop sent trace_revoke_out and apply pending_trace_mask registrations.
-            if d.trace_revoke_pop && self.state_revoke_count > 0 {
-                self.state_revoke_head =
-                    self.state_revoke_head.wrapping_add(1) % IC_REVOKE_Q_DEPTH;
-                self.state_revoke_count = self.state_revoke_count.wrapping_sub(1);
-            }
-            let chunks = LINE_BYTES / FT_SIZE;
-            for lref in self.pending_trace_mask.drain() {
-                let s_idx = lref.set as usize;
-                let w_idx = lref.way as usize;
-                if lref.valid && s_idx < NUM_SETS && w_idx < ASSOC {
-                    let mut c = 0usize;
-                    while c < chunks {
-                        let va_equiv = (s_idx as u64)
-                            .wrapping_mul(LINE_BYTES as u64)
-                            .wrapping_add((c.wrapping_mul(FT_SIZE)) as u64);
-                        let bank = pure::bank_index(va_equiv, NUM_BANKS);
-                        let bset = pure::bank_set(
-                            va_equiv,
-                            pure::log2_pow2(LINE_BYTES),
-                            NUM_SETS,
-                            LINE_BYTES,
-                            NUM_BANKS,
-                        );
-                        if self.state_tag_valid[bank][bset][w_idx]
-                            && self.state_line_gen[bank][bset][w_idx] == lref.gen
-                        {
-                            self.state_trace_mask[bank][bset][w_idx] |= 1;
-                        }
-                        c = c.wrapping_add(1);
-                    }
-                }
-            }
         }
     }
 }
@@ -2859,11 +3730,19 @@ pub fn bind_ic_inv_ack_sink<
 //   and pending fill, marks held response references unusable separately while keeping the response
 //   stable, and emits `ic_inv_ack(snoop_id)` once complete.
 // - Generation wrap raises `dir_invalidate_on_wrap` so TraceDirectory drains old references before reuse.
+//
+// Test fixture only (audit finding 2, 2026-12-31): the main
+// ICacheV2CL above is the normative 4.8b implementation. This
+// standalone duplicate stays because the C14 landing retained
+// the Phase 1-5 harnesses as regression fixtures, and four
+// phase fixture files drive its synthetic install / access /
+// revalidate / hold interface, which the main component does
+// not expose. Migrating those fixtures is separate work. Its
+// wrap only signals directory invalidation; it does not drain
+// before reuse, unlike the main component.
 
 use ratchet::{probe, ProbeState};
-use crate::cl::types::{
-    ICacheMaskSetReq, ICacheMaskSetResp, ICacheTraceAccessExt, ICACHE_TRACE_ACCESS_EXT_EMPTY,
-};
+use crate::cl::types::{ICacheTraceAccessExt, ICACHE_TRACE_ACCESS_EXT_EMPTY};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct ICacheMetaLine {

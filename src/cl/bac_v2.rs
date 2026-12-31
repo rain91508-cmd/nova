@@ -13,7 +13,9 @@
 use crate::cl::bpred_unit_v2::transport::{
     FinalizedWindow, Provisional, ProvisionalPair, TerminalTriple, WindowRetry,
 };
-use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::params::{
+    FT_SIZE_SLOTS, MAX_THREADS, PAIR_ENABLE_DEFAULT, TRACE_ENABLE_DEFAULT,
+};
 use crate::cl::ftq::{FTQEarlyGrantResp, FTQEarlyInsertReq};
 use crate::cl::trace_confidence::{TctReadReq, TctReadResp};
 use crate::cl::types::{
@@ -270,8 +272,8 @@ pub mod pure {
 #[cl_component]
 pub struct BACV2<
     const NT: usize = MAX_THREADS,
-    const PAIR_ENABLE: bool = false,
-    const TRACE_ENABLE: bool = false,
+    const PAIR_ENABLE: bool = PAIR_ENABLE_DEFAULT,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
 > {
     l2_enabled: bool,
     l2_in_flight_bound: usize,

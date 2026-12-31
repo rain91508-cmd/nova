@@ -20,7 +20,7 @@ use crate::cl::o3_control::{O3Control, O3ControlBridgeCL};
 use crate::cl::params::{
     FrontendBuildPreset, FrontendTraceConfig, BPU_GHR_WIDTH, COMMIT_WIDTH, CPRED_L1_COUNTERS,
     FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES, MAX_BPU_HISTORY_DEPTH,
-    MAX_FETCH_REQ_PER_CYCLE, MAX_WIDTH,
+    MAX_FETCH_REQ_PER_CYCLE, MAX_WIDTH, PAIR_ENABLE_DEFAULT, TRACE_ENABLE_DEFAULT,
     NUM_ARCH_REGS_PER_CLASS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS, NUM_PHYS_REGS_PER_CLASS,
     SQUASH_WIDTH, WRITE_PORTS_FFLAGS,
 };
@@ -43,9 +43,9 @@ pub struct O3Core<
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
-    const PAIR_ENABLE: bool = false,
+    const PAIR_ENABLE: bool = PAIR_ENABLE_DEFAULT,
     const FTQ_N: usize = FTQ_ENTRIES,
-    const TRACE_ENABLE: bool = false,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
     const ORD_DECODE_W: usize = MAX_WIDTH,
 > {
     pub frontend: FrontendV2<

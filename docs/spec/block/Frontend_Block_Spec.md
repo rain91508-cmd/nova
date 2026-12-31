@@ -74,7 +74,7 @@ space. A child spec owns its local parameters.
 | `RASDepth` | 32 | RAS entries for each thread |
 | `GHRWidth` | 20 | Shared GHR width in bits, parameterizable |
 
-The parity configuration uses one prediction lane. Early mode
+The parity configuration uses one prediction lane. The shipped composed default selects paired prediction and dual Fetch with trace off. The table defaults remain the parity defaults. Early mode
 requires `L2Enable`. Paired mode requires early mode and the TAGE
 engine.
 

@@ -39,7 +39,7 @@ use crate::cl::types::{
     RenameMapCheckpointRestoreReq, RenameMapCheckpointRestoreResp, RenameMapCheckpointSaveReq,
     RenameMapLookupReq, RenameMapLookupResp, RenameMapRenameReq, RenameMapRenameResp,
     RenameMapSetReq, RenameMapSetResp, RenameROBInsertReq, RenameROBInsertResp,
-    TraceCaptureAccept, FT_TOKEN_EMPTY, ICACHE_LINE_REF_EMPTY,
+    TraceCaptureAccept, FT_TOKEN_EMPTY,
     RenameROBSquashWalkResp, RenameScoreboardQueryReq, RenameScoreboardQueryResp,
     RenameScoreboardSetReq, RenameScoreboardUnsetReq, RenameToIEWReq, DYN_INST_DR_EMPTY,
     OPCLASS_COND_BRANCH, OPCLASS_DIRECT_BRANCH, PHYS_REG_ZERO, REG_CLASS_MISC,
@@ -1346,11 +1346,11 @@ impl<
                         tid: tid as u8,
                         is_first_uop: dr.uop_idx == 0,
                         is_last_uop: dr.is_last_uop,
-                        from_trace: false,
+                        from_trace: dr.from_trace,
                         rob_tag: rob_resp.rob_idx[ci] as u16,
                         orig_pc: dr.pc,
                         ft_token: FT_TOKEN_EMPTY,
-                        line_ref: ICACHE_LINE_REF_EMPTY,
+                        line_ref: dr.line_ref,
                         template: pure::build_trace_template(&dr),
                     };
                     trace_cap_batch.count = trace_cap_batch.count.wrapping_add(1);
