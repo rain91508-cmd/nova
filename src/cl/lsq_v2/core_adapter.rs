@@ -2011,7 +2011,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     delta.order_cut_sent[delta.order_cut_sent_cnt] = hidx;
                     delta.order_cut_sent_cnt = delta.order_cut_sent_cnt.wrapping_add(1);
                 }
-                if !s.v2_cmt_sent {
+                if !ve.retired {
                     let ready_for_retire = if s.is_fence_store {
                         ve.barrier_processed
                     } else {

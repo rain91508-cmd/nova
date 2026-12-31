@@ -5509,29 +5509,14 @@ impl<
         }
         if let Some(cs) = self.pending_cmt_stores.try_consume() {
             if cs.tid < NT {
-                let cur = self.state_cmt_heads[cs.tid];
-                let mut merged = cs;
-                merged.rob_heads = cur.rob_heads;
-                merged.rob_head_len = cur.rob_head_len;
-                let mut hi = 0usize;
-                while hi < cs.rob_head_len && hi < cs.rob_heads.len() {
-                    let head = cs.rob_heads[hi];
-                    let mut seen = false;
-                    let mut hj = 0usize;
-                    while hj < merged.rob_head_len {
-                        if merged.rob_heads[hj] == head {
-                            seen = true;
-                        }
-                        hj += 1;
-                    }
-                    if !seen && merged.rob_head_len < merged.rob_heads.len() {
-                        merged.rob_heads[merged.rob_head_len] = head;
-                        merged.rob_head_len += 1;
-                    }
-                    hi += 1;
-                }
-                self.state_cmt_heads[cs.tid] = merged;
-                self.state_cmt_valid[cs.tid] = true;
+                // Latest batch replaces the latch (VSQ 3.2 1b:
+                // one call per cycle carries every retiring
+                // head). Merging batches into the fixed-width
+                // latch drops every head past the width once
+                // it fills; the producer re-presents unretired
+                // heads each cycle, so no head is lost.
+                self.state_cmt_heads[cs.tid] = cs;
+                self.state_cmt_valid[cs.tid] = cs.rob_head_len > 0;
             }
         }
         for (tid, rob_idx) in self.pending_non_spec.drain() {

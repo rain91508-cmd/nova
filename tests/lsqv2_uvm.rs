@@ -6640,6 +6640,31 @@ fn run_cancel_burst_scenario() -> Coverage {
     cov
 }
 
+/// Commit-head latch width (VSQ 3.2 1b): more than
+/// VSQ_RETIRE_HEADS_MAX (8) sequential store commits, each
+/// re-presented until retired. A latch that merges batches
+/// into the fixed-width head set drops every head past the
+/// width and the retire walk stalls forever (vsse32
+/// committed=494). All 12 stores must drain.
+#[test]
+fn lsqv2_uvm_cmt_head_latch_beyond_width() {
+    let mut env = CensusEnv::new();
+    env.service(2);
+    for rob in 10..22u32 {
+        let st = env.insert_store(rob);
+        env.sta_std(rob, st);
+        env.service(6);
+        for _ in 0..20 {
+            env.commit_store(rob);
+            env.service(2);
+        }
+    }
+    env.service(60);
+    assert_eq!(
+        env.sink.borrow().store_pa_cnt, 12,
+        "all 12 stores past the commit-head latch width must retire and drain (VSQ 3.2 1b)"
+    );
+}
 #[test]
 fn lsqv2_uvm_census1_rob_head_c_so_wake() {
     let _cov = census1_scenario_rob_head_c_so_wake();
