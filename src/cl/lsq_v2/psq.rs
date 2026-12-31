@@ -129,6 +129,13 @@ pub struct PsqUopMeta {
     pub ps_ls_elem_latched: u8,
     pub addr_arrived_cnt: u8,
     pub sta_done: bool,
+    /// Zero-participation declared on the W19 release edge
+    /// (PSQ §3.0): the uop forms no cflows, `sta_done` and
+    /// `link_head` stay unset, and the §3.8 settled test
+    /// excludes it from every frontier fold. This latch is
+    /// the declaration record that distinguishes a settled
+    /// zero-participation uop from a pre-STA uop.
+    pub zero_part: bool,
     pub replay_freed: bool,
     pub can_wb: bool,
     pub ordered: bool,
@@ -145,6 +152,7 @@ pub const PSQ_UOP_META_EMPTY: PsqUopMeta = PsqUopMeta {
     ps_ls_elem_latched: 0,
     addr_arrived_cnt: 0,
     sta_done: false,
+    zero_part: false,
     replay_freed: false,
     can_wb: false,
     ordered: false,
@@ -863,7 +871,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             let mi = req.tid * pt + (req.entry_or_vsq % pt);
             let m = self.uop_meta[mi];
             let chain_complete =
-                m.sta_done && m.addr_arrived_cnt >= m.ps_ls_elem_latched;
+                (m.sta_done || m.zero_part) && m.addr_arrived_cnt >= m.ps_ls_elem_latched;
             let mut park_resident = false;
             let mut pi = 0usize;
             while pi < PSQ_SZ {
@@ -1079,7 +1087,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     /// (`addr_arrived_cnt >= ps_ls_elem_latched`). `sta_done` alone
     /// precedes full residency on a multi-cflow uop (PSQ §3.1), so
     /// an STD keyed on it scatters over a partial chain and the
-    /// unarrived cflows never receive data.
+    /// unarrived cflows never receive data. A declared
+    /// zero-participation uop is vacuously complete (0 of 0
+    /// cflows unarrived, PSQ §3.0): its STD scatters over the
+    /// empty chain and never parks. This is not the
+    /// `cflow-resident` fact, whose `sta_done` conjunct stays
+    /// false for a zero-participation uop (§1.2).
     #[callee]
     pub fn is_chain_complete(&self, key: (usize, u64)) -> bool {
         let (tid, vsq_pos) = key;
@@ -1091,19 +1104,26 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         let m = &self.uop_meta[mi];
         m.live
             && m.vsq_pos == vsq_pos
-            && m.sta_done
+            && (m.sta_done || m.zero_part)
             && m.addr_arrived_cnt >= m.ps_ls_elem_latched
     }
 
+    /// Bridge settled query for the core adapter: the STA plan
+    /// needs no (re-)presentation because STA released
+    /// (`sta_done`) or zero-participation was declared (W19,
+    /// PSQ §3.0, which sets neither `sta_done` nor
+    /// `link_head`). Replay suppression keys on this, never
+    /// on `sta_done` alone.
     #[callee]
-    pub fn is_sta_done_ext(&self, key: (usize, u64)) -> bool {
+    pub fn is_sta_settled_ext(&self, key: (usize, u64)) -> bool {
         let (tid, vsq_pos) = key;
         if tid >= NT {
             return false;
         }
         let pt = self.vsq_pt();
         let mi = tid.wrapping_mul(pt).wrapping_add((vsq_pos as usize).wrapping_rem(pt));
-        self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == vsq_pos && self.uop_meta[mi].sta_done
+        let m = &self.uop_meta[mi];
+        m.live && m.vsq_pos == vsq_pos && (m.sta_done || m.zero_part)
     }
 
     #[callee]
@@ -1193,23 +1213,28 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             if m.live {
                 // Drained form (sta_done, empty link list) is
                 // settled: it neither holds a frontier nor
-                // makes the SQ non-empty. A zero-byte barrier
-                // placeholder is outside every frontier
-                // candidate set (PSQ §3.8); its drain-gate
-                // hold fact (barrier_processed) is VSQ state
-                // this scan does not carry.
+                // makes the SQ non-empty. A declared
+                // zero-participation uop is settled by the
+                // §3.8 test (executed, not sta_done, empty
+                // link list; the W19 latch is the declaration
+                // record) and likewise holds no fold. A
+                // zero-byte barrier placeholder is outside
+                // every frontier candidate set (PSQ §3.8); its
+                // drain-gate hold fact (barrier_processed) is
+                // VSQ state this scan does not carry.
                 let drained_form = m.sta_done && m.link_head == PSQ_IDX_NONE;
+                let settled = drained_form || (m.zero_part && m.link_head == PSQ_IDX_NONE);
                 let placeholder = m.barrier && m.ns_ls_elem_resv == 0;
-                if !drained_form && !placeholder {
+                if !settled && !placeholder {
                     any_live = true;
                 }
                 if m.can_wb && m.link_head != PSQ_IDX_NONE {
                     stores_to_wb += 1;
                 }
-                let mut has_unaddr = !m.sta_done;
-                let mut has_undata = !m.sta_done;
-                let has_undrain = m.link_head != PSQ_IDX_NONE || !m.sta_done;
-                let mut has_unvis = !m.sta_done;
+                let mut has_unaddr = !settled && !m.sta_done;
+                let mut has_undata = !settled && !m.sta_done;
+                let has_undrain = !settled && (m.link_head != PSQ_IDX_NONE || !m.sta_done);
+                let mut has_unvis = !settled && !m.sta_done;
                 let mut resident = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
                 let mut raw_complete = resident;
                 let mut cur = m.link_head;
@@ -1242,7 +1267,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     resident = false;
                     raw_complete = false;
                 }
-                if !placeholder && !drained_form {
+                if !placeholder && !settled {
                     // retire_ready (PSQ §3.8): oldest live
                     // store-byte entry not yet resident +
                     // RAW-complete; granted (canWB) entries
@@ -1369,10 +1394,18 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         hops == (m.ps_ls_elem_latched as usize)
     }
 
+    /// Bridge settled form of `raw_check_complete` for the
+    /// core adapter store-response gate: a declared
+    /// zero-participation uop has no address to check, so
+    /// the check is vacuously settled (the §1.2 fact itself
+    /// keeps its `sta_done` conjunct and reads false).
     #[callee]
-    pub fn is_raw_check_complete_ext(&self, req: PsqUopKey) -> bool {
+    pub fn is_raw_settled_ext(&self, req: PsqUopKey) -> bool {
         let mi = self.meta_idx(req.tid, req.vsq_pos);
         let m = self.uop_meta[mi];
+        if m.live && m.vsq_pos == req.vsq_pos && m.zero_part {
+            return true;
+        }
         if !m.live || m.vsq_pos != req.vsq_pos || !m.sta_done {
             return false;
         }
@@ -2063,12 +2096,35 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         for zp in self.pending_zero_part.drain() {
             let mi = zp.tid * pt + ((zp.vsq_pos as usize) % pt);
             if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == zp.vsq_pos {
+                // The release sets neither sta_done nor
+                // link_head (§3.0): the uop has no arrival to
+                // complete and no chain to head. The zero_part
+                // latch records the declaration for the §3.8
+                // settled test.
+                assert!(
+                    !self.uop_meta[mi].sta_done
+                        && self.uop_meta[mi].link_head == PSQ_IDX_NONE,
+                    "PSQ::zero_participation_release on a uop with STA arrival"
+                );
                 let rem = self.uop_meta[mi].ns_ls_elem_resv as usize;
                 self.uop_meta[mi].ns_ls_elem_resv = 0;
                 self.uop_meta[mi].ps_ls_elem_latched = 0;
-                self.uop_meta[mi].sta_done = true;
+                self.uop_meta[mi].zero_part = true;
                 self.free_credits += rem;
                 self.outstanding_credits[zp.tid] -= rem;
+                // A data-only park resident from an STD that
+                // preceded coalesce has no cflow to scatter
+                // to: it frees on the declaration edge.
+                let mut pi = 0usize;
+                while pi < PSQ_SZ {
+                    let pe = self.entries[pi];
+                    if pe.allocated && pe.data_only && pe.tid == zp.tid && pe.vsq_pos == zp.vsq_pos
+                    {
+                        self.entries[pi] = PSQ_ENTRY_EMPTY;
+                        free_mask = lq_support::pure::mask_set(free_mask, pi);
+                    }
+                    pi = pi.wrapping_add(1);
+                }
             }
         }
         for cr in self.pending_cancel_return.drain() {
@@ -2192,6 +2248,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     ps_ls_elem_latched: 0,
                     addr_arrived_cnt: 0,
                     sta_done: false,
+                    zero_part: false,
                     replay_freed: false,
                     can_wb: false,
                     ordered: it.ordered,
@@ -2231,9 +2288,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             if !self.uop_meta[mi].live
                 || self.uop_meta[mi].vsq_pos != wa.vsq_pos
                 || self.uop_meta[mi].replay_freed
+                || self.uop_meta[mi].zero_part
             {
                 free_mask = lq_support::pure::mask_set(free_mask, slot);
-                continue; // Drop write_addr for canceled/replay_freed uop (§3.1)
+                continue; // Drop write_addr for canceled/replay_freed/zero-part uop (§3.1)
             }
             // Check for a pre-STA WD_FORM_PARK entry for this uop (StoreUnit §3.3 #1, B-7).
             let mut park_idx = PSQ_SZ;
@@ -2387,7 +2445,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 // entry supplies each later `write_addr` (step 12
                 // frees it once the chain completes). Scattering
                 // without retaining loses the unarrived cflows' data.
-                let chain_complete = self.uop_meta[mi].sta_done
+                let chain_complete = (self.uop_meta[mi].sta_done || self.uop_meta[mi].zero_part)
                     && self.uop_meta[mi].addr_arrived_cnt
                         >= self.uop_meta[mi].ps_ls_elem_latched;
                 if self.uop_meta[mi].link_head != PSQ_IDX_NONE {

@@ -4933,9 +4933,9 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         bind(&mut b.v2_tlbi_inv, &stub, ParentStubCL::tlbi_inv_ref());
         bind(&mut b.v2_snoop, &stub, ParentStubCL::snoop_ref());
         bind(&mut b.v2_psq_drained, &stub, ParentStubCL::psq_drained_ref());
-        bind(&mut b.v2_psq_sta_done, &stub, ParentStubCL::psq_sta_done_ref());
+        bind(&mut b.v2_psq_sta_settled, &stub, ParentStubCL::psq_sta_done_ref());
         bind(
-            &mut b.v2_psq_raw_complete,
+            &mut b.v2_psq_raw_settled,
             &stub,
             ParentStubCL::psq_raw_complete_ref(),
         );
@@ -6840,7 +6840,8 @@ mod dev2 {
         PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDeferredRawOut, PsqDrainPaReq,
         PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReserveCreditsReq,
         PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
-        PsqWriteDataReq, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK, WD_FORM_RESOLVE,
+        PsqWriteDataReq, PSQ_IDX_NONE, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
+        WD_FORM_RESOLVE,
         WD_FORM_VEC_UOP,
     };
     use nova::cl::lsq_v2::store_unit::{
@@ -6941,12 +6942,14 @@ mod dev2 {
         redirect: Caller<PsqRedirectCleanReq, ()>,
         cancel_ret: Caller<PsqUopKey, ()>,
         w1a: Caller<PsqUopKey, ()>,
+        zero_part: Caller<PsqUopKey, ()>,
         id_resv: ExternalId,
         id_wa: ExternalId,
         id_wd: ExternalId,
         id_redir: ExternalId,
         id_cancel: ExternalId,
         id_w1a: ExternalId,
+        id_zero_part: ExternalId,
     }
 
     impl PsqEnv {
@@ -6969,18 +6972,25 @@ mod dev2 {
             let mut redirect: Caller<PsqRedirectCleanReq, ()> = Caller::unbound();
             let mut cancel_ret: Caller<PsqUopKey, ()> = Caller::unbound();
             let mut w1a: Caller<PsqUopKey, ()> = Caller::unbound();
+            let mut zero_part: Caller<PsqUopKey, ()> = Caller::unbound();
             bind(&mut resv, &psq, PsqSmall::reserve_credits_ref());
             bind(&mut waddr, &psq, PsqSmall::write_addr_ref());
             bind(&mut wdata, &psq, PsqSmall::write_data_ref());
             bind(&mut redirect, &psq, PsqSmall::redirect_clean_ref());
             bind(&mut cancel_ret, &psq, PsqSmall::cancel_return_ref());
             bind(&mut w1a, &psq, PsqSmall::w1a_alloc_clear_ref());
+            bind(
+                &mut zero_part,
+                &psq,
+                PsqSmall::zero_participation_release_ref(),
+            );
             let id_resv = sim.declare_external(&resv);
             let id_wa = sim.declare_external(&waddr);
             let id_wd = sim.declare_external(&wdata);
             let id_redir = sim.declare_external(&redirect);
             let id_cancel = sim.declare_external(&cancel_ret);
             let id_w1a = sim.declare_external(&w1a);
+            let id_zero_part = sim.declare_external(&zero_part);
             sim.elaborate().expect("elaborate dev2 PSQ");
             Self {
                 sim,
@@ -6991,12 +7001,14 @@ mod dev2 {
                 redirect,
                 cancel_ret,
                 w1a,
+                zero_part,
                 id_resv,
                 id_wa,
                 id_wd,
                 id_redir,
                 id_cancel,
                 id_w1a,
+                id_zero_part,
             }
         }
 
@@ -7098,6 +7110,13 @@ mod dev2 {
             })]);
             sim.tick();
             out
+        }
+
+        fn tick_zero_part(&mut self, pos: u64) {
+            let req = PsqUopKey { tid: 0, vsq_pos: pos };
+            let (sim, zero_part, id) = (&mut self.sim, &mut self.zero_part, self.id_zero_part);
+            sim.tick_parts(&mut [(id, &mut || zero_part.call(req))]);
+            sim.tick();
         }
 
         fn entry_slot(&self, pos: u64, data_only: bool) -> Option<usize> {
@@ -7735,5 +7754,114 @@ mod dev2 {
             resps, 1,
             "duplicate load completion settled {resps} times, expected exactly once"
         );
+    }
+
+    #[test]
+    fn dev2_psq_zero_participation_release_sets_neither_sta_done_nor_link_head() {
+        // PSQ §3.0 zero-participation release: whole reservation
+        // returns, psLsElem latches 0, and the release sets
+        // neither sta_done nor link_head. The settled test
+        // (§3.8) still excludes the uop from every frontier
+        // fold, and a data-only park resident from an STD that
+        // preceded coalesce has nowhere to scatter: it frees.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1)]);
+        // STD parks before zero-participation is declared.
+        let nacks = env.tick_wd(&[PsqEnv::wd_req(WD_FORM_PARK, 0, 0, 0x5A)]);
+        assert_eq!(nacks, vec![false], "park STD must accept");
+        assert!(env.entry_slot(0, true).is_some(), "park entry resident");
+
+        env.tick_zero_part(0);
+        {
+            let psq = env.psq.borrow();
+            assert!(
+                !psq.is_sta_done((0, 0)),
+                "zero-participation release set sta_done (PSQ §3.0)"
+            );
+            let meta = psq.uop_meta[0];
+            assert!(meta.live && meta.vsq_pos == 0, "meta stays live");
+            assert_eq!(meta.link_head, PSQ_IDX_NONE, "link_head set");
+            assert_eq!(meta.link_tail, PSQ_IDX_NONE, "link_tail set");
+            assert_eq!(meta.ps_ls_elem_latched, 0, "psLsElem latch");
+            assert_eq!(meta.ns_ls_elem_resv, 0, "reservation returned");
+            // Vacuous chain: no cflow is unarrived, so a later
+            // STD takes the scatter form, never a second park.
+            assert!(psq.is_chain_complete((0, 0)), "zero-cflow chain complete");
+            // Bridge settled queries: replay suppression and
+            // the store-response gate read settled, while the
+            // §1.2 facts keep their sta_done conjunct.
+            assert!(psq.is_sta_settled_ext((0, 0)), "STA settled for replay");
+            assert!(
+                psq.is_raw_settled_ext(PsqUopKey { tid: 0, vsq_pos: 0 }),
+                "RAW vacuously settled"
+            );
+            assert!(
+                !psq.is_raw_check_complete(PsqUopKey { tid: 0, vsq_pos: 0 }),
+                "raw_check_complete fact keeps sta_done conjunct"
+            );
+            // pos1 is still pre-STA and holds the folds; pos0
+            // holds none of them.
+            let fr = psq.frontiers_read((0, 2));
+            assert_eq!(fr.retire_ready_pos, 1, "zero-part holds retire_ready");
+            assert_eq!(fr.psq_cmt_ptr, 1, "zero-part holds psq_cmt_ptr");
+            assert_eq!(fr.stores_to_wb, 0, "zero-part contributes stores_to_wb");
+            assert!(!fr.sq_empty, "pos1 pre-STA keeps SQ non-empty");
+        }
+        assert!(
+            env.entry_slot(0, true).is_none(),
+            "resident park entry leaked past zero-participation release"
+        );
+
+        env.tick_zero_part(1);
+        let psq = env.psq.borrow();
+        assert!(!psq.is_sta_done((0, 1)), "second release set sta_done");
+        let fr = psq.frontiers_read((0, 2));
+        assert!(fr.sq_empty, "both zero-part uops settled: SQ empty");
+        assert_eq!(fr.retire_ready_pos, 2, "retire_ready at tip");
+        assert_eq!(fr.psq_cmt_ptr, 2, "psq_cmt_ptr at tip");
+    }
+
+    #[test]
+    fn dev2_ring_key_sign_of_subtraction_wrap_boundary() {
+        // Block §0: is_before(a, b) is MSB((a - b) mod 2^m),
+        // at VSQIdW = LQIdW = 9 (parity) and ROBIdxW + 2.
+        use nova::cl::lsq_v2::types::pure::{age_key, is_after, is_before};
+        // Wrap: counter 511 is older than counter 512 (key 0).
+        assert_eq!(age_key(512, 9), 0);
+        assert!(is_before(age_key(511, 9), age_key(512, 9), 9));
+        assert!(is_after(age_key(512, 9), age_key(511, 9), 9));
+        assert!(!is_before(age_key(512, 9), age_key(512, 9), 9));
+        // Half-ring point: (0 - 256) mod 512 = 256, MSB set.
+        assert!(
+            is_before(0, 256, 9),
+            "sign-of-subtraction half point at VSQIdW/LQIdW"
+        );
+        assert!(
+            is_before(0, 2048, 12),
+            "sign-of-subtraction half point at ROBIdxW + 2"
+        );
+        // ROB identity is the ROB-published extended key
+        // (rob_gen over rob_idx, ROBIdxW + 2), never a
+        // truncated alloc_no: gen wraps 3 -> 0 at the slot
+        // boundary and order survives the wrap.
+        use nova::cl::lsq_v2::config::ROB_ID_W;
+        use nova::cl::lsq_v2::core_adapter::pure::rob_extended_key;
+        assert_eq!(ROB_ID_W, 12, "ROBIdxW + 2");
+        let older = rob_extended_key(3, 191);
+        let younger = rob_extended_key(0, 0);
+        assert_eq!(older, (3 << 10) | 191);
+        assert_eq!(younger, 0);
+        assert!(is_before(older, younger, ROB_ID_W), "gen wrap order");
+        assert!(is_after(younger, older, ROB_ID_W), "gen wrap order");
+        assert!(
+            !is_before(younger, younger, ROB_ID_W),
+            "equal keys unordered"
+        );
+        // Same slot, next generation is younger, not equal.
+        assert!(is_before(
+            rob_extended_key(1, 5),
+            rob_extended_key(2, 5),
+            ROB_ID_W
+        ));
     }
 }

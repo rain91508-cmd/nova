@@ -503,12 +503,15 @@ pub mod pure {
     }
 
     /// True iff `a` is strictly older than `b` in the `width`-bit ring space.
+    /// Block §0 sign-of-subtraction form, the only permitted
+    /// comparison: `MSB((a - b) mod 2^width) == 1`. Exact while
+    /// live keys span less than `2^(width-1)`; the liveness
+    /// gate (never compare a stale target) is the caller's.
     pub fn is_before(a: u32, b: u32, width: u32) -> bool {
         assert!(width >= 2 && width <= 30, "is_before width out of range");
         let mask = 1u32.wrapping_shl(width).wrapping_sub(1);
         let half = 1u32.wrapping_shl(width - 1);
-        let diff = b.wrapping_sub(a) & mask;
-        diff != 0 && diff < half
+        (a.wrapping_sub(b) & mask) >= half
     }
 
     /// True iff `a` is strictly younger than `b` in the `width`-bit ring space.

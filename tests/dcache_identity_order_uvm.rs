@@ -304,8 +304,8 @@ impl AdapterRig {
             bind(&mut d.v2_insert_store, &stub, StubParentCL::insert_store_ref());
             bind(&mut d.v2_su_sta_free, &stub, StubParentCL::sta_free_ref());
             bind(&mut d.v2_lu_ld_free, &stub, StubParentCL::ld_free_ref());
-            bind(&mut d.v2_psq_sta_done, &stub, StubParentCL::psq_sta_done_ref());
-            bind(&mut d.v2_psq_raw_complete, &stub, StubParentCL::psq_raw_complete_ref());
+            bind(&mut d.v2_psq_sta_settled, &stub, StubParentCL::psq_sta_done_ref());
+            bind(&mut d.v2_psq_raw_settled, &stub, StubParentCL::psq_raw_complete_ref());
             bind(&mut d.v2_psq_drained, &stub, StubParentCL::psq_drained_ref());
             bind(&mut d.v2_vsq_entry_read, &stub, StubParentCL::vsq_entry_read_ref());
             bind(&mut d.csr_vm_read, &stub, StubParentCL::csr_vm_read_ref());

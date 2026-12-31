@@ -15,7 +15,7 @@
 
 use crate::cl::lsq_v2::config::{
     LOAD_INSERT_PORTS, LOAD_PORTS, PARITY_LRQ_SIZE, PARITY_MERGE_BUFFER_SIZE, PARITY_ORB_SIZE,
-    PARITY_PSQ_SIZE, PARITY_RAR_SIZE, PARITY_RAW_SIZE, PARITY_VLQ_SIZE, PARITY_VSQ_SIZE,
+    PARITY_PSQ_SIZE, PARITY_RAR_SIZE, PARITY_RAW_SIZE, PARITY_VLQ_SIZE, PARITY_VSQ_SIZE, ROB_ID_W,
     STORE_INSERT_PORTS,
 };
 use crate::cl::lsq_v2::load_unit::{
@@ -372,6 +372,17 @@ pub mod pure {
         FaultInfo, LSQExecuteRespBundle, TranslateReq, VMContext, LSQ_EXEC_RESP_EMPTY,
         TRANSLATE_REQ_EMPTY,
     };
+
+    /// Extended ROB identity key, `ROBIdxW + 2` end to end
+    /// (Block §0, §2): the ROB-published 2-bit `rob_gen` over
+    /// the `rob_idx` field, the core `RobTag` pack. Every LSQ
+    /// `rob_idx` payload carries this key and every compare
+    /// runs sign-of-subtraction at `ROB_ID_W`; `alloc_no`
+    /// never truncates into the identity.
+    pub fn rob_extended_key(rob_gen: u8, rob_idx: usize) -> u32 {
+        (((rob_gen & 0x3) as u32) << crate::cl::lsq_v2::config::ROB_IDX_W)
+            | ((rob_idx as u32) & ((1u32 << crate::cl::lsq_v2::config::ROB_IDX_W) - 1))
+    }
 
     pub fn build_translate_req(
         tag: usize,
@@ -847,9 +858,9 @@ pub struct LsqV2CoreBridgeCL<
     #[caller]
     pub v2_psq_drained: Caller<(usize, u64), bool>,
     #[caller]
-    pub v2_psq_sta_done: Caller<(usize, u64), bool>,
+    pub v2_psq_sta_settled: Caller<(usize, u64), bool>,
     #[caller]
-    pub v2_psq_raw_complete: Caller<PsqUopKey, bool>,
+    pub v2_psq_raw_settled: Caller<PsqUopKey, bool>,
     #[caller]
     pub v2_lu_ld_free: Caller<(), usize>,
     #[caller]
@@ -1238,7 +1249,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             if sq_active && req.tid == sq_req.tid && req.alloc_no > sq_req.boundary_alloc_no {
                 continue;
             }
-            let v2_rob = (req.alloc_no as u32) & 0xFFFF;
+            let v2_rob = pure::rob_extended_key(req.rob_gen, req.rob_idx);
             let resp = self.v2_insert_store.call(ParentInsertStoreReq {
                 tid: req.tid,
                 seqnum: req.seqnum,
@@ -1274,7 +1285,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
             let mut vu = req.vec_uop;
             vu.dest_vec_reg = req.dest_phys_reg;
-            let v2_rob = (req.alloc_no as u32) & 0xFFFF;
+            let v2_rob = pure::rob_extended_key(req.rob_gen, req.rob_idx);
             // Include only stores strictly older than this load (alloc_no < req.alloc_no),
             // automatically excluding younger same-cycle stores, AMO's own paired store, and aq placeholder.
             let mut sq_snap_pos = if req.tid < NT { self.v2_sq_enq_ptr[req.tid] } else { 0 };
@@ -1379,9 +1390,9 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && !s.v2_sta_sent
                 && !(sq_active && s.tid == sq_req.tid && !s.can_wb && s.alloc_no > sq_req.boundary_alloc_no)
             {
-                if self.v2_psq_sta_done.call((s.tid, s.v2_vsq_pos)) {
-                    // DEV-S5d store replay: STA already done in
-                    // PSQ, so this pending latch is a replay
+                if self.v2_psq_sta_settled.call((s.tid, s.v2_vsq_pos)) {
+                    // DEV-S5d store replay: STA already settled
+                    // in PSQ, so this pending latch is a replay
                     // re-presentation. Mark sent without firing;
                     // a duplicate STA allocates a second PSQ
                     // chain. STD re-presentation (4a) is the
@@ -1424,7 +1435,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                         if !s.fault_info.fault_valid {
                             if !s.v2_sta_sent
                                 || !s.v2_std_sent
-                                || !self.v2_psq_sta_done.call((e.tid, s.v2_vsq_pos))
+                                || !self.v2_psq_sta_settled.call((e.tid, s.v2_vsq_pos))
                             {
                                 blocked = true;
                             }
@@ -1537,13 +1548,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             // fires, so a held vector-store lane retries
             // atomically without a duplicate store-data launch.
             if best_si < SQ_SZ
-                && self.v2_psq_sta_done.call((
+                && self.v2_psq_sta_settled.call((
                     self.sq[best_si].tid,
                     self.sq[best_si].v2_vsq_pos,
                 ))
             {
                 // DEV-S5d store replay, vector arm: STA plan
-                // already done in PSQ; re-present store data
+                // already settled in PSQ (sta_done or declared
+                // zero-participation); re-present store data
                 // only, never a duplicate vector STA plan.
                 if self.v2_exec_store_data.try_call(self.sq[best_si].v2_std_req).is_some() {
                     delta.v2_vec_st_exec_valid = true;
@@ -1560,7 +1572,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
 
-        // 5. Forward non_spec_release (mapped to 16-bit v2_rob_idx) to LsqV2ParentCL.
+        // 5. Forward non_spec_release (mapped to the extended v2_rob_idx key) to LsqV2ParentCL.
         if self.pending_non_spec.valid() {
             let ridx = self.pending_non_spec.peek();
             let mut found = false;
@@ -1904,7 +1916,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && !s.is_fence_store
                 && !s.exec_resp_sent
                 && !self.state_viol_hold[s.tid].valid
-                && self.v2_psq_raw_complete.call(PsqUopKey { tid: s.tid, vsq_pos: s.v2_vsq_pos })
+                && self.v2_psq_raw_settled.call(PsqUopKey { tid: s.tid, vsq_pos: s.v2_vsq_pos })
                 && self.lsq_execute_resp.rdy()
             {
                 self.lsq_execute_resp
@@ -1943,7 +1955,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
         delta.v2_vec_resp_sent = vr_i;
 
-        // Vector store execute responses are gated above on v2_exec_sent + v2_psq_raw_complete (VSQ §3.2).
+        // Vector store execute responses are gated above on v2_exec_sent + v2_psq_raw_settled (VSQ §3.2).
 
         // 9. Forward load commits (scalar + vector) to LsqV2ParentCL.
         if self.pending_cmt_loads.valid() {
@@ -2309,7 +2321,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 force_virt: req.force_virt,
                 sq_snap,
                 is_vec: req.vec_uop.isvec,
-                v2_rob_idx: (req.alloc_no as u32) & 0xFFFF,
+                v2_rob_idx: pure::rob_extended_key(req.rob_gen, req.rob_idx),
                 vec_uop: req.vec_uop,
                 sib_total: req.sib_total,
                 ..CORE_LQ_EMPTY
@@ -2347,7 +2359,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 amo_op: req.amo_op,
                 force_virt: req.force_virt,
                 is_vec: req.vec_uop.isvec,
-                v2_rob_idx: (req.alloc_no as u32) & 0xFFFF,
+                v2_rob_idx: pure::rob_extended_key(req.rob_gen, req.rob_idx),
                 vec_uop: req.vec_uop,
                 ..CORE_SQ_EMPTY
             };
@@ -3133,7 +3145,7 @@ impl<const NT: usize> LsqV2Core<NT> {
             PARITY_MERGE_BUFFER_SIZE,
             CORE_TRACK_CAP,
             NT,
-        >::build(sim, prefix, 16);
+        >::build(sim, prefix, ROB_ID_W);
         let bridge = sim.add_named(
             &format!("{prefix}.core_bridge"),
             LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::construct(),
@@ -3202,14 +3214,14 @@ impl<const NT: usize> LsqV2Core<NT> {
                 PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_uop_globally_drained_ref(),
             );
             bind(
-                &mut b.v2_psq_sta_done,
+                &mut b.v2_psq_sta_settled,
                 &sub.psq,
-                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_sta_done_ext_ref(),
+                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_sta_settled_ext_ref(),
             );
             bind(
-                &mut b.v2_psq_raw_complete,
+                &mut b.v2_psq_raw_settled,
                 &sub.psq,
-                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_raw_check_complete_ext_ref(),
+                PhysicalStoreQueueCL::<PARITY_PSQ_SIZE, PARITY_ORB_SIZE, PARITY_VSQ_SIZE, NT>::is_raw_settled_ext_ref(),
             );
             bind(&mut b.v2_lu_ld_free, &sub.load_unit, LoadUnitCL::<NT>::scalar_ld_free_ref());
             bind(&mut b.v2_su_sta_free, &sub.store_unit, StoreUnitCL::<NT>::scalar_sta_free_ref());

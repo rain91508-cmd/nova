@@ -5101,9 +5101,9 @@ impl<
                 while hi < cur.rob_head_len {
                     let head = cur.rob_heads[hi];
                     let squashed = if sq.include_inst {
-                        head >= sq.boundary_rob_idx
+                        types::pure::is_not_before(head, sq.boundary_rob_idx, self.rob_id_w)
                     } else {
-                        head > sq.boundary_rob_idx
+                        types::pure::is_after(head, sq.boundary_rob_idx, self.rob_id_w)
                     };
                     if !squashed {
                         kept.rob_heads[kept.rob_head_len] = head;
