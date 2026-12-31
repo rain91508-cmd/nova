@@ -69,13 +69,13 @@ pub enum BpuMode {
     OneCycleBimodal,
     L2Gshare,
     L2Bimodal,
-    #[default]
     L2Tage,
     L2TageSc,
     L2TageDual,
     L2TageScDual,
     L2TagePaired,
     L2TageScPaired,
+    #[default]
     L2TageScTrace,
 }
 
@@ -94,7 +94,7 @@ impl BpuMode {
             "l2-tage-sc-paired" | "paired-sc" | "s5" => Ok(Self::L2TageScPaired),
             "l2-tage-sc-trace" | "t8" | "trace" => Ok(Self::L2TageScTrace),
             other => Err(format!(
-                "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, l2-tage, or l2-tage-sc)"
+                "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, l2-tage, l2-tage-sc, l2-tage-dual, l2-tage-sc-dual, l2-tage-paired, l2-tage-sc-paired, or l2-tage-sc-trace)"
             )),
         }
     }
