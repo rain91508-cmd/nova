@@ -1078,3 +1078,76 @@ definitions. The remaining legs split three ways:
 block-driveable evidence depth, neighbour or composed
 evidence, and code-form or permanent-exclusion rulings.
 Census counts above are unchanged by the definitions.
+
+## Fetch legs D1, D3, D4 and trace legs T8, T11 (2026-12-31)
+
+Uncommitted batch on branch `icache-audit-fixes`, on top of
+`146e4df` (`origin/main`). No spec clause is functionally
+wrong. One defect was found and fixed. Row definitions for
+D1, D3, and D4 now stand in the UVM verification record
+beside D8 and T1 to T11; they had no written definitions
+before this batch. T8 and T11 keep their definitions there:
+source reference recheck before publication and transfer
+with revocation before use, and invalidation ack after no
+older copy can become usable with concurrent install or
+transfer losing and no epoch reliance.
+
+Fetch evidence, new test
+`dual_bank_conflict_refused_younger_represents_with_successor`
+in `tests/fetch.rs`. The sink models the ICache bank
+refusal; ICache acceptance itself keeps its block evidence
+in `icache_uvm` and `fe1_slice2`. A taken FT A at window
+`0x1000` and its target B at `0x1080` name bank 0. B's
+fallthrough C at `0x10a0` names bank 1. A and B arrive as
+one pair insert. The first presentation is A+B and accepts
+A only, the oldest feasible prefix (D1, D4). B stays at the
+FTQ cursor. The next cycle presents B+C and both accept:
+retention, re-presentation, and phase recovery with no
+bubble (D3, D4). A is presented exactly once. No resteer
+reaches the predictor, so no prediction replay occurs. The
+cancellation leg of D3 rests on the interface census: no
+Fetch cancellation port can release an accepted ICache
+transaction, and the discarded-transaction Fetch test
+keeps the slot until the late response.
+
+Revocation fanout evidence, new test
+`t8_t11_revocation_fanout_head_pops_only_when_all_accept`
+in `tests/icache_v2.rs`. The harness now binds four
+separate sinks: directory, builder, trace-cache, and
+Fetch. Per-fanout delivery was unobservable with one
+shared sink before this batch. With only the Fetch
+consumer stalled, a physical invalidation of a referenced
+line sends its ack, a check-only request then misses, and
+mask-set on the dead reference fails. No older copy can
+become usable before delivery, which is the T11 ack
+condition, and publication recheck loses (T8). No consumer
+receives a partial delivery and the queue head does not
+pop. On release, each consumer receives the same
+reference exactly once and the queue empties.
+
+Transfer evidence, new test
+`t8_t11_transfer_recheck_dead_ref_and_same_cycle_revoke_win`
+in `tests/trace_cache.rs`. A dead second source reference
+at transfer recheck revokes the whole transfer; no live
+prefix becomes usable. A revocation with no validation
+that cycle clears the staged selection. Red first: a
+selection staged in the same cycle as its revocation
+survived, because `TraceCacheCL` cleared staged selections
+before staging new ones in one commit. A later validation
+with stale live facts could then transfer a dead trace.
+The fix moves the revocation clear after staging in
+`src/cl/trace_cache.rs`, so invalidation wins a concurrent
+staging, as section 4.8b requires. The composed transfer
+path is the Fetch check-only path, not `TraceCacheCL`
+validation, which has no composed producer; composed
+evidence stands in the composed trace section above and
+the Fetch check-hit gate test. This batch does not claim
+composed `TraceCacheCL` transfer.
+
+Rows D1, D3, D4, T8, and T11 close. Census moves to 86
+covered, 23 partial, and 5 implementation-absent of 114.
+Five rows close. No row regresses.
+
+Verification, release profile, exact counts are in the
+batch report. Gates pass. Uncommitted on branch
+`icache-audit-fixes`. No push.

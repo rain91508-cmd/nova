@@ -473,12 +473,17 @@ landing report for the result and for INDEX handling.
 
 The D and T census labels in the audit record had no
 written row table. This section defines them by spec
-paragraph order. Anchors: T4 check miss with no
+paragraph order. Rows D1, D3, and D4 are added
+2026-12-31 with the Fetch-leg batch in the audit record;
+their class at definition was partial. Anchors: T4 check miss with no
 allocation is covered. T5 is mask-set window and
 granule. T7 is the mask read path and exclusion.
 
 | Row | Statement group | Class at definition |
 |---|---|---|
+| D1 | Acceptance is the oldest feasible prefix; distinct `txn_id` values; both lanes belong to the granted thread; no page or context relation gates acceptance | partial |
+| D3 | A refused lane stays with Fetch; Fetch retains and re-presents it; a Fetch cancellation cannot release an accepted transaction | partial |
+| D4 | Two lanes that name one bank conflict and acceptance takes the older lane only; the refused younger request can pair with the next request at re-presentation | partial |
 | D8 | Retries and new work share translation ports with bounded wait; parked retry priority | partial |
 | T1 | Generation and mask parameters; reference fields; one generation across banks; separate mask per window | partial |
 | T2 | Tag verification against current translation; no permission from a reference; capture validity bit | partial |

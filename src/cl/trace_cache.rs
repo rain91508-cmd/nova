@@ -224,9 +224,26 @@ impl<const NT: usize> TraceCacheCL<NT> {
             self.held_reservations[ct] = 0;
         }
 
-        // 1b. Revocation clears staged selections naming a dead
+        // 2. Stage new directory selection (and issue continuation if internal cut).
+        if let Some(sel) = self.pending_select.try_consume() {
+            let st = sel.tid % NT;
+            if Some(st) != cancel_tid {
+                self.staged[st] = sel;
+                self.held_reservations[st] = sel.reserved_rows;
+                if sel.cont_valid {
+                    self.cont_pending[st] = true;
+                    self.cont_resume_granule[st] = sel.cont_resume_granule;
+                    probe!(self.perf_continuations += 1);
+                }
+            }
+        }
+
+        // 2b. Revocation clears staged selections naming a dead
         // source line even without a validation this cycle; the
-        // broadcast sentinel clears every staged selection.
+        // broadcast sentinel clears every staged selection. This
+        // runs after staging: a selection staged in the same
+        // cycle as its revocation loses (ICache spec 4.8b,
+        // invalidation wins over a concurrent install/transfer).
         if inv_cnt > 0 {
             let mut t = 0usize;
             while t < NT {
@@ -267,20 +284,6 @@ impl<const NT: usize> TraceCacheCL<NT> {
                     }
                 }
                 t = t.wrapping_add(1);
-            }
-        }
-
-        // 2. Stage new directory selection (and issue continuation if internal cut).
-        if let Some(sel) = self.pending_select.try_consume() {
-            let st = sel.tid % NT;
-            if Some(st) != cancel_tid {
-                self.staged[st] = sel;
-                self.held_reservations[st] = sel.reserved_rows;
-                if sel.cont_valid {
-                    self.cont_pending[st] = true;
-                    self.cont_resume_granule[st] = sel.cont_resume_granule;
-                    probe!(self.perf_continuations += 1);
-                }
             }
         }
 
