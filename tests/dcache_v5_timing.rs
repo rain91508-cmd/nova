@@ -97,6 +97,7 @@ fn pro(lane: usize, idx: usize, cflow: usize, vaddr: u64, size: u8) -> PairedLoa
     PairedLoadPrologue {
         lane,
         tid: 0,
+        order: 0,
         idx,
         is_frag1: false,
         cflow_hint: cflow,
@@ -129,7 +130,7 @@ struct L1 {
     cont_in: Caller<PairedLoadContinuation, ()>,
     refill_in: Caller<PL2RefillPush, ()>,
     store_in: Caller<StoreToDCacheReq, ()>,
-    load_in: Caller<LoadToDCacheReq, ()>,
+    load_in: [Caller<LoadToDCacheReq, ()>; 3],
     pl2_resp_in: Caller<L1DPL2LoadResp, ()>,
     status_tap: TapReceiver<PairedLoadStatus, ()>,
     resp_tap: TapReceiver<PairedLoadResp, ()>,
@@ -191,12 +192,22 @@ impl L1 {
                 sim.declare_external(&caller);
                 caller
             }};
+            ($req:ty, $callee:ident, $idx:expr) => {{
+                let mut caller = Caller::<$req, ()>::unbound();
+                bind(&mut caller, &dut, L1Dut::$callee($idx));
+                sim.declare_external(&caller);
+                caller
+            }};
         }
         let pro_in = ext!(PairedLoadPrologue, lsq_dcache_paired_prologue_ref);
         let cont_in = ext!(PairedLoadContinuation, lsq_dcache_paired_continuation_ref);
         let refill_in = ext!(PL2RefillPush, pl2_refill_push_ref);
         let store_in = ext!(StoreToDCacheReq, lsq_dcache_store_pa_req_ref);
-        let load_in = ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref);
+        let load_in = [
+            ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref, 0),
+            ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref, 1),
+            ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref, 2),
+        ];
         let pl2_resp_in = ext!(L1DPL2LoadResp, l1d_pl2_load_resp_ref);
         sim.elaborate().expect("elaborate L1D V5 rig");
         L1 {
@@ -637,7 +648,7 @@ fn v5_l1d_independent_latency_and_refusal() {
     let mut h = L1::new();
     h.ticks(2);
     h.refill(0x2000);
-    let c = h.load_in.clone();
+    let c = h.load_in[0].clone();
     let t = h.tick_call(&c, LoadToDCacheReq {
         space: 0,
         paddr: 0x2000, size: 8, idx: 50, memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 50,
@@ -963,10 +974,11 @@ fn v5_l1d_load_resp_width() {
     h.refill(0x2000);
     h.load_resp_sink.borrow_mut().stall = true;
     for base in [60usize, 63] {
-        let c = h.load_in.clone();
+        let cs = [h.load_in[0].clone(), h.load_in[1].clone(), h.load_in[2].clone()];
         h.sim.tick_with(|| {
             for i in 0..3 {
-                c.call(LoadToDCacheReq {
+                cs[i].call(LoadToDCacheReq {
+                    lane: i,
                     space: 0,
                     paddr: 0x2000, size: 8, idx: base + i,
                     memory_type: MEM_TYPE_CACHEABLE, cflow_hint: base + i,
@@ -1051,7 +1063,7 @@ fn v5_l1d_resp_hol_blocking() {
     h.refill(0x2000);
     h.store_resp_sink.borrow_mut().stall = true;
     h.store(0x3000, 8, 0xAA, 80, CBO_NONE);
-    let c = h.load_in.clone();
+    let c = h.load_in[0].clone();
     let t = h.tick_call(&c, LoadToDCacheReq {
         space: 0,
         paddr: 0x2000, size: 8, idx: 81, memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 81,
@@ -1082,8 +1094,8 @@ fn v5_l1d_independent_vs_fast_bank() {
     let p = pro(0, 86, 86, 0x2000, 8);
     let c0 = h.group(&[p], &[cont(&p, 0x2000, MEM_TYPE_CACHEABLE)]); // C0, C1
     h.tick(); // C2 arbitration: fast grant
-    let c = h.load_in.clone();
-    h.tick_call(&c, LoadToDCacheReq { space: 0, // C3: independent same-bank read
+    let c = h.load_in[1].clone();
+    h.tick_call(&c, LoadToDCacheReq { lane: 1, space: 0, // C3: independent same-bank read on unreserved lane 1
         paddr: 0x2000, size: 8, idx: 87, memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 87,
         ..LoadToDCacheReq::default()
     });
@@ -1145,25 +1157,28 @@ fn v5_pl2_return_age() {
 fn v5_l1d_combined_pl2_issue_width() {
     let mut h = L1::new();
     h.ticks(2);
+    // Independent misses first, on lanes 0..3 while unreserved;
+    // a stalled PL2 sink holds them in their lane slots.
+    h.pl2_load_sink.borrow_mut().stall = true;
+    let cs = [h.load_in[0].clone(), h.load_in[1].clone(), h.load_in[2].clone()];
+    h.sim.tick_with(|| {
+        for i in 0..3 {
+            cs[i].call(LoadToDCacheReq {
+                lane: i,
+                space: 0,
+                paddr: 0x7000 + (i as u64) * 0x40, size: 8, idx: 90 + i,
+                memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 90 + i,
+                ..LoadToDCacheReq::default()
+            });
+        }
+    });
+    h.cyc += 1;
+    h.collect();
     let pros: Vec<_> = (0..3).map(|lane| pro(lane, lane, lane, 0x6000, 8)).collect();
     let conts: Vec<_> = pros.iter().map(|p| cont(p, 0x6000, MEM_TYPE_CACHEABLE)).collect();
     h.group(&pros, &conts); // C0, C1; C2 is the next tick
-    let c = h.load_in.clone();
-    let t = {
-        h.sim.tick_with(|| {
-            for i in 0..3 {
-                c.call(LoadToDCacheReq {
-                    space: 0,
-                    paddr: 0x7000 + (i as u64) * 0x40, size: 8, idx: 90 + i,
-                    memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 90 + i,
-                    ..LoadToDCacheReq::default()
-                });
-            }
-        });
-        h.cyc += 1;
-        h.collect();
-        h.cyc
-    };
+    h.pl2_load_sink.borrow_mut().stall = false;
+    let t = h.tick(); // C2: paired demands + held independent demands
     let n = h.pl2_load_log.iter().filter(|(cy, _)| *cy == t).count();
     assert!(n <= 3, "spec 1.8 width R=3/cycle across forms, got {n} in one cycle");
 }

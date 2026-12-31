@@ -735,6 +735,12 @@ pub struct WBFaultEvent {
 pub struct PairedLoadPrologue {
     pub lane: usize,
     pub tid: usize,
+    /// Per-hart order position (spec 1.1): allocated by the
+    /// one LSQ order allocator at joint acceptance, comparable
+    /// across the paired, independent and store streams.
+    /// Positions start at 1; 0 means unordered (testbench
+    /// injection only, never a composed LSQ issue).
+    pub order: u64,
     pub idx: usize,
     pub is_frag1: bool,
     pub cflow_hint: usize,
@@ -2717,8 +2723,12 @@ pub const DCACHE_BEAT_ZERO: [u8; 16] = [0u8; 16];
 /// the load and store streams. Every legacy/independent and
 /// PL2 port form carries the same field names, so no adapter
 /// translates identity between ports; responses echo `tid`.
+/// `lane` names the shared read lane of spec 1.4: the
+/// independent form transfers only on an unreserved lane,
+/// so the callee ready is per lane (family index = `lane`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LoadToDCacheReq {
+    pub lane: usize,
     pub space: u8,
     pub tid: usize,
     pub order: u64,
@@ -2810,6 +2820,9 @@ pub struct Pl2LookupOffer {
     pub lane: usize,
     pub generation: u32,
     pub tid: usize,
+    /// Per-hart order position of the paired demand (PL2
+    /// spec 1.1 fields follow L1DCache spec 1.8).
+    pub order: u64,
     pub phys_addr: u64,
     pub size: u8,
     pub idx: usize,
@@ -2833,6 +2846,9 @@ pub struct Pl2Resolve {
     pub generation: u32,
     pub keep: bool,
     pub tid: usize,
+    /// Per-hart order position repeated from the offer; a
+    /// keep converts the capture to a demand with this order.
+    pub order: u64,
     pub phys_addr: u64,
     pub size: u8,
     pub idx: usize,

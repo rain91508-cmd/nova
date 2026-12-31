@@ -280,7 +280,7 @@ fn simultaneous_lsq_and_pl2_async_faults_both_recorded() {
     // either intake would violate the unique-call-site rule.)
     let mut sim = Sim::new();
     sim.set_sched_seed(42);
-    let bridge = sim.add_named("bridge", O3CpuBridgeCL::construct());
+    let bridge = sim.add_named("bridge", O3CpuBridgeCL::<1, false>::construct());
     let recorder = sim.add_named("recorder", AsyncFaultRecorderCL::construct());
     let sink = sim.add_named("sink", BridgeSinkCL::construct());
     {
@@ -295,7 +295,9 @@ fn simultaneous_lsq_and_pl2_async_faults_both_recorded() {
             BridgeSinkCL::xlate_req_ref(),
         );
         bind(&mut br.l1d_store_pa_req, &sink, BridgeSinkCL::st_req_ref());
-        bind(&mut br.l1d_load_pa_req, &sink, BridgeSinkCL::ld_req_ref());
+        for lane in 0..3 {
+            bind(&mut br.l1d_load_pa_req[lane], &sink, BridgeSinkCL::ld_req_ref());
+        }
         bind(
             &mut br.lsq_translate_result,
             &sink,

@@ -269,8 +269,14 @@ impl Rig {
                 sim.declare_external(&caller);
                 caller
             }};
+            ($req:ty, $callee:ident, $idx:expr) => {{
+                let mut caller = Caller::<$req, ()>::unbound();
+                bind(&mut caller, &dut, Dut::$callee($idx));
+                sim.declare_external(&caller);
+                caller
+            }};
         }
-        let load_in = ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref);
+        let load_in = ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref, 0);
         let store_in = ext!(StoreToDCacheReq, lsq_dcache_store_pa_req_ref);
         let refill_in = ext!(PL2RefillPush, pl2_refill_push_ref);
         let ctrl_in = ext!(CacheCtrlCmd, cache_ctrl_cmd_ref);
@@ -832,7 +838,7 @@ fn paired_and_independent_load_resp_share_width_r() {
     h.tick_call(
         &pro,
         PairedLoadPrologue {
-            lane: 0, tid: 0, idx: 19, is_frag1: false, cflow_hint: 19,
+            lane: 0, tid: 0, order: 0, idx: 19, is_frag1: false, cflow_hint: 19,
             vaddr: 0x2000, size: 8, use_bank_map: false,
             bank_map: [Default::default(); 16],
         },
@@ -858,7 +864,7 @@ fn paired_and_independent_load_resp_share_width_r() {
     h.tick_call(
         &pro,
         PairedLoadPrologue {
-            lane: 0, tid: 0, idx: 20, is_frag1: false, cflow_hint: 20,
+            lane: 0, tid: 0, order: 0, idx: 20, is_frag1: false, cflow_hint: 20,
             vaddr: 0x2000, size: 8, use_bank_map: false,
             bank_map: [Default::default(); 16],
         },

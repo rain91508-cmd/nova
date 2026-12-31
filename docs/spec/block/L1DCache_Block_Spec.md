@@ -51,9 +51,12 @@ The value `R` denotes `DcacheReadPorts`. A byte at offset zero occupies the leas
 
 ### 1.1 LSQ input `lsq_dcache_va_probe_req`
 
-`R × (tid, idx, is_frag1, cflow_hint, vaddr, size, use_bank_map, bank_map)`
+`R × (tid, order, idx, is_frag1, cflow_hint, vaddr, size, use_bank_map, bank_map)`
 
 The VA prologue starts one speculative load. The LSQ presents the same address and identity to the fast DTLB.
+The field `tid` is the hart identity. The field `order` is the per-hart order position.
+One LSQ allocator assigns the order position. The position is comparable across the paired, independent and store streams.
+Positions start at 1. The value 0 means unordered.
 The LSQ permits speculative access before it offers the prologue.
 
 The DTLB receives the translation context and access class from the LSQ.
@@ -76,7 +79,7 @@ A late kill or invalidation can revoke the use of that return.
 | Form | Payload | Acceptance |
 |---|---|---|
 | PA continuation | `(pa_valid, paddr, memory_type)` | Reserved lane at `C1` |
-| Independent PA read | `(tid, order, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
+| Independent PA read | `(lane, tid, order, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
 
 The forms share `R` lanes. The DTLB returns the translation to the LSQ.
 The LSQ drives the speculative PA read on the lane that accepted the VA prologue.
@@ -87,6 +90,8 @@ L1DCache combines the forwarded PA and type with the metadata from §1.1. A vali
 No separate PA probe or probe cancellation port exists. The LSQ sends no second PA read for the same cacheable attempt.
 
 An independent PA read has no prologue or status slot. It serves a resolved retry or an authorized uncached, exclusive or ordered access.
+The field `lane` names one of the `R` shared lanes. A lane is reserved from prologue acceptance through its status slot.
+The ready signal of a reserved lane is low. A refusal creates no state or response. The sender keeps the payload stable and presents it again.
 The LSQ defers device and exclusive operations until the order rules permit access.
 The LSQ sets `excl` for a noncacheable exclusive read. The system monitor supplies the exclusive verdict.
 
@@ -123,6 +128,7 @@ A store response does not certify that all prior writes reached PL2.
 `R × (tid, order, idx, is_frag1, cflow_hint, phys_addr, size, use_bank_map, bank_map, memory_type, excl, want_refill)`
 
 The ordinary port carries the physical demand and its original byte selection.
+For a paired load, the demand carries the `order` of the §1.1 prologue.
 For a paired load, L1DCache offers the eligible PA read to PL2 under PL2 §1.1.
 The offer uses the LSQ payload on the same edge. PL2 refusal cannot stall the PA read.
 The field `want_refill` is one only for the cacheable miss in §3.1.

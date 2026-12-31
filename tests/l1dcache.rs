@@ -304,7 +304,7 @@ impl Harness {
         let mut ctrl_cmd = Caller::unbound();
         let mut sbuf_empty = Caller::unbound();
 
-        bind(&mut load_in, &dut, DUT::lsq_dcache_load_pa_req_ref());
+        bind(&mut load_in, &dut, DUT::lsq_dcache_load_pa_req_ref(0));
         bind(&mut store_in, &dut, DUT::lsq_dcache_store_pa_req_ref());
         bind(&mut pl2_load_resp, &dut, DUT::l1d_pl2_load_resp_ref());
         bind(&mut pl2_store_resp, &dut, DUT::l1d_pl2_store_resp_ref());
@@ -618,7 +618,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
 
     // 1. Issue bank-mapped load that misses L1D -> forwarded to PL2 with bank_map & excl.
     h.sim.tick_with(|| {
-        ld.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
+        ld.call(LoadToDCacheReq { lane: 0, space: 0,tid: 0, order: 0,
             paddr: 0x6000,
             size: 16,
             idx: 7,
@@ -693,7 +693,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     // 4. Same span as an ordinary cacheable miss: §3.5 overlay applies,
     // so the Sbuffer-fresh byte replaces bank 1 (offset 17) -> 0xEE.
     h.sim.tick_with(|| {
-        ld.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
+        ld.call(LoadToDCacheReq { lane: 0, space: 0,tid: 0, order: 0,
             paddr: 0x6000,
             size: 16,
             idx: 8,

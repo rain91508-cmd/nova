@@ -409,6 +409,10 @@ pub struct PsqDrainPaReq {
     pub memory_type: u8,
     pub excl: bool,
     pub barrier: bool,
+    /// Per-hart order position, stamped by the Parent (the
+    /// one order allocator) at emission to the core bridge;
+    /// 0 in the PSQ latch before that stamp.
+    pub order: u64,
 }
 
 pub const PSQ_DRAIN_PA_REQ_EMPTY: PsqDrainPaReq = PsqDrainPaReq {
@@ -424,6 +428,7 @@ pub const PSQ_DRAIN_PA_REQ_EMPTY: PsqDrainPaReq = PsqDrainPaReq {
     memory_type: MEM_TYPE_CACHEABLE,
     excl: false,
     barrier: false,
+    order: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -1906,6 +1911,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 memory_type: e.memory_type,
                                 excl: nc_sc_ready,
                                 barrier: self.uop_meta[best_mi].barrier,
+                                order: 0,
                             };
                         }
 

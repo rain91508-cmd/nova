@@ -159,6 +159,7 @@ fn pro(lane: usize, cflow: usize, addr: u64) -> PairedLoadPrologue {
     PairedLoadPrologue {
         lane,
         tid: 0,
+        order: 0,
         idx: cflow,
         is_frag1: false,
         cflow_hint: cflow,
@@ -307,11 +308,17 @@ impl Rig {
                 sim.declare_external(&caller);
                 caller
             }};
+            ($req:ty, $dut:expr, $ty:ty, $callee:ident, $idx:expr) => {{
+                let mut caller = Caller::<$req, ()>::unbound();
+                bind(&mut caller, $dut, <$ty>::$callee($idx));
+                sim.declare_external(&caller);
+                caller
+            }};
         }
         let pro_in = ext!(PairedLoadPrologue, &l1d, L1T, lsq_dcache_paired_prologue_ref);
         let cont_in = ext!(PairedLoadContinuation, &l1d, L1T, lsq_dcache_paired_continuation_ref);
         let store_in = ext!(StoreToDCacheReq, &l1d, L1T, lsq_dcache_store_pa_req_ref);
-        let load_in = ext!(LoadToDCacheReq, &l1d, L1T, lsq_dcache_load_pa_req_ref);
+        let load_in = ext!(LoadToDCacheReq, &l1d, L1T, lsq_dcache_load_pa_req_ref, 0);
         let l1_ctrl_in = ext!(CacheCtrlCmd, &l1d, L1T, cache_ctrl_cmd_ref);
         let pl2_ctrl_in = ext!(CacheCtrlCmd, &pl2, P2T, cache_ctrl_cmd_ref);
         let mem_resp_in = ext!(PL2MemResp, &pl2, P2T, pl2_mem_resp_ref);
@@ -784,6 +791,7 @@ fn spec_capture_refusal_falls_back_to_ordinary_c2() {
             lane: 0,
             generation,
             tid: 0,
+            order: 0,
             phys_addr: B,
             size: 8,
             idx: 50,
@@ -819,6 +827,7 @@ fn spec_capture_refusal_falls_back_to_ordinary_c2() {
                     generation,
                     keep: false,
                     tid: 0,
+                    order: 0,
                     phys_addr: B,
                     size: 8,
                     idx: 50,

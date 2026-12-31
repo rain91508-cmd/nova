@@ -815,7 +815,7 @@ impl Hier {
                 caller
             }};
         }
-        let load_in = ext!(LoadToDCacheReq, &l1d, L1dT::lsq_dcache_load_pa_req_ref());
+        let load_in = ext!(LoadToDCacheReq, &l1d, L1dT::lsq_dcache_load_pa_req_ref(0));
         let store_in = ext!(StoreToDCacheReq, &l1d, L1dT::lsq_dcache_store_pa_req_ref());
         let fetch_in = ext!(FetchReqLanes, usize, &icache, IcT::icache_from_fetch_ref());
         let ctrl_in = ext!(CacheCtrlCmd, &cache_ctrl, CcT::cache_ctrl_cmd_ref());
@@ -918,7 +918,7 @@ impl Hier {
     fn load(&mut self, addr: u64, idx: usize) -> LoadDCacheResp {
         let caller = self.load_in.clone();
         self.tick_with(|| {
-            caller.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
+            caller.call(LoadToDCacheReq { lane: 0, space: 0,tid: 0, order: 0,
                 paddr: addr,
                 size: 8,
                 idx,
@@ -1158,7 +1158,7 @@ fn backinv_revokes_older_fill_and_blocks_new_copy() {
     // Demand miss in flight (PL2 MSHR, RAM response held).
     let caller = h.load_in.clone();
     h.tick_with(|| {
-        caller.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
+        caller.call(LoadToDCacheReq { lane: 0, space: 0,tid: 0, order: 0,
             paddr: 0x1000,
             size: 8,
             idx: 5,

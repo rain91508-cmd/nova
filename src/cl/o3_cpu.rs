@@ -101,7 +101,7 @@ use ratchet::{
 
 pub const BRIDGE_Q: usize = 16;
 
-const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq { space: 0,tid: 0, order: 0,
+const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq { lane: 0, space: 0,tid: 0, order: 0,
     paddr: 0,
     size: 0,
     idx: 0,
@@ -429,8 +429,11 @@ pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRA
     pub mmu_translate_req: Caller<TranslateReq, ()>,
     #[caller]
     pub l1d_store_pa_req: Caller<StoreToDCacheReq, ()>,
+    /// Independent PA read, one caller per shared read
+    /// lane (L1DCache spec 1.4): ready is per lane, low
+    /// while the lane holds a live paired reservation.
     #[caller]
-    pub l1d_load_pa_req: Caller<LoadToDCacheReq, ()>,
+    pub l1d_load_pa_req: [Caller<LoadToDCacheReq, ()>; DCACHE_READ_PORTS],
     #[caller]
     pub lsq_translate_result: Caller<TranslateResult, ()>,
     #[caller]
@@ -760,12 +763,23 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
             self.l1d_store_pa_req.call(self.st_st_req[idx]);
             pops.st_req = pops.st_req.wrapping_add(1);
         }
-        while pops.st_req == self.st_st_req_count
-            && pops.ld_req < self.st_ld_req_count
-            && self.l1d_load_pa_req.rdy()
-        {
+        // Independent PA reads drain in FIFO order on the
+        // lane each request names (spec 1.4); a head request
+        // whose lane is reserved by a live paired prologue
+        // holds the queue until the reservation ends, so
+        // order across lanes is preserved and no request
+        // drops on refusal.
+        while pops.st_req == self.st_st_req_count && pops.ld_req < self.st_ld_req_count {
             let idx = self.st_ld_req_head.wrapping_add(pops.ld_req) % BRIDGE_Q;
-            self.l1d_load_pa_req.call(self.st_ld_req[idx]);
+            let req = self.st_ld_req[idx];
+            assert!(
+                req.lane < DCACHE_READ_PORTS,
+                "bridge: independent load lane out of range"
+            );
+            if !self.l1d_load_pa_req[req.lane].rdy() {
+                break;
+            }
+            self.l1d_load_pa_req[req.lane].call(req);
             pops.ld_req = pops.ld_req.wrapping_add(1);
         }
         while pops.dtrans < self.st_dtrans_count && self.lsq_translate_result.rdy() {
@@ -4035,11 +4049,13 @@ impl<
                 &l1d,
                 L1dT::lsq_dcache_store_pa_req_ref(),
             );
-            bind(
-                &mut br.l1d_load_pa_req,
-                &l1d,
-                L1dT::lsq_dcache_load_pa_req_ref(),
-            );
+            for lane in 0..DCACHE_READ_PORTS {
+                bind(
+                    &mut br.l1d_load_pa_req[lane],
+                    &l1d,
+                    L1dT::lsq_dcache_load_pa_req_ref(lane),
+                );
+            }
             bind(
                 &mut br.lsq_translate_result,
                 &core.iew.lsq,

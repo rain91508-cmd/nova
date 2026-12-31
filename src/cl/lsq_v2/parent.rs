@@ -936,6 +936,35 @@ pub struct LsqV2ParentCL<
     #[next]
     paired_acct_next: Next<PairedAccounting>,
 
+    /// The one per-hart order allocator (PL2 spec 1.2/6.2):
+    /// the Parent stamps every paired prologue, independent
+    /// PA read and store drain at emission, so positions are
+    /// comparable across the three streams. Positions start
+    /// at 1; 0 means unordered. The core bridge tracks the
+    /// stamped positions, owns fence-cut issue and the
+    /// independent/store successor hold, and snapshots the
+    /// cut through `order_cut`; the Parent holds paired
+    /// successors while a cut is live.
+    #[state(default = [1; NT])]
+    pub order_next: [u64; NT],
+    #[next]
+    order_next_next: Next<[u64; NT]>,
+    #[state(default = [false; NT])]
+    pub order_live: [bool; NT],
+    #[state(default = [0; NT])]
+    pub order_live_id: [usize; NT],
+    /// Cut-live set from the bridge `order_cut` call this
+    /// cycle. Bypass visibility orders the bridge once
+    /// before this once, so a paired candidate in the cut
+    /// cycle is already a held successor and every stamp of
+    /// the cycle is after the cut.
+    #[pending(vis = bypass)]
+    pending_order_live_set: PendingBatch<(usize, u64), NT>,
+    /// Cut release forwarded by the bridge after
+    /// `order_done`; same bypass ordering as the set.
+    #[pending(vis = bypass)]
+    pending_order_release: PendingBatch<(usize, usize), NT>,
+
     /// Lanes with a PSQ forward query issued last cycle whose
     /// registered response is read and delivered this cycle.
     #[state(default = [false; LOAD_PORTS])]
@@ -2014,8 +2043,50 @@ impl<
 
     // ---- ONCE: fire staged external outputs & forward child-to-child routes ----
 
+    /// Fence order-cut snapshot (PL2 spec 6.3), called by
+    /// the core bridge in its once when the fence placeholder
+    /// is processed: returns the last allocated position for
+    /// `tid` (every predecessor stamp through the previous
+    /// cycle, paired included) and marks the cut live so
+    /// paired successors are refused from this cycle until
+    /// the bridge forwards the `order_done` release.
+    #[callee(vis = bypass)]
+    pub fn order_cut(&mut self, tid: usize) -> u64 {
+        assert!(tid < NT, "LsqV2Parent order_cut tid out of range");
+        if self.order_live[tid] {
+            return self.order_live_id[tid] as u64;
+        }
+        let cut = self.order_next[tid].wrapping_sub(1);
+        self.pending_order_live_set.push((tid, cut));
+        cut
+    }
+
+    /// Fence order-cut release forwarded by the bridge after
+    /// PL2 `order_done` for `(tid, id)`.
+    #[callee(vis = bypass)]
+    pub fn order_release(&mut self, rel: (usize, usize)) {
+        self.pending_order_release.push(rel);
+    }
+
     #[once]
     pub fn up_route(&mut self) {
+        // Order allocator working copy; committed via Next
+        // at the end of this route pass. The effective live
+        // set folds this cycle's bridge cut/release edges.
+        let mut ord_next = self.order_next;
+        let mut ord_live = self.order_live;
+        let mut ord_live_id = self.order_live_id;
+        for (tid, id) in self.pending_order_release.iter() {
+            if *tid < NT && ord_live[*tid] && ord_live_id[*tid] == *id {
+                ord_live[*tid] = false;
+            }
+        }
+        for (tid, cut) in self.pending_order_live_set.iter() {
+            if *tid < NT {
+                ord_live[*tid] = true;
+                ord_live_id[*tid] = *cut as usize;
+            }
+        }
         // Paired accounting working copy; committed via Next at
         // the end of this route pass.
         let mut acct = self.paired_acct;
@@ -2290,7 +2361,13 @@ impl<
         let mut any_lp = false;
         while lp < LOAD_PORTS {
             if self.staged_load_pa[lp].valid {
-                let _ = self.ext_dcache_load_pa.try_call(self.staged_load_pa[lp]);
+                let mut req = self.staged_load_pa[lp];
+                req.lane = lp;
+                if req.tid < NT && self.ext_dcache_load_pa.rdy() {
+                    req.order = ord_next[req.tid];
+                    ord_next[req.tid] = ord_next[req.tid].wrapping_add(1);
+                }
+                let _ = self.ext_dcache_load_pa.try_call(req);
                 any_lp = true;
             }
             lp += 1;
@@ -2301,16 +2378,21 @@ impl<
         }
 
         if self.staged_store_pa.valid {
-            if self
-                .ext_dcache_store_pa
-                .try_call(self.staged_store_pa)
-                .is_some()
-            {
+            let mut req = self.staged_store_pa;
+            if req.tid < NT && self.ext_dcache_store_pa.rdy() {
+                req.order = ord_next[req.tid];
+                ord_next[req.tid] = ord_next[req.tid].wrapping_add(1);
+            }
+            if self.ext_dcache_store_pa.try_call(req).is_some() {
                 self.staged_store_pa_next.set(PSQ_DRAIN_PA_REQ_EMPTY);
             }
         }
-        let drain_pa = self.c_psq_drain_pa.call(());
+        let mut drain_pa = self.c_psq_drain_pa.call(());
         if drain_pa.valid {
+            if drain_pa.tid < NT && self.ext_dcache_store_pa.rdy() {
+                drain_pa.order = ord_next[drain_pa.tid];
+                ord_next[drain_pa.tid] = ord_next[drain_pa.tid].wrapping_add(1);
+            }
             let _ = self.ext_dcache_store_pa.try_call(drain_pa);
         }
         if self.staged_vec_resp.valid {
@@ -2584,7 +2666,7 @@ impl<
             if wr.valid {
                 let _ = self.c_lu_raw_resp.try_call((lane, wr));
             }
-            let pa_req = self.c_lu_pa_out.call(lane);
+            let mut pa_req = self.c_lu_pa_out.call(lane);
             if pa_req.valid {
                 // Independent PA read (legacy, NC paired, or
                 // reissue): echo issued on acceptance when the
@@ -2597,6 +2679,10 @@ impl<
                 } else {
                     pa_req.cflow_hint
                 };
+                if pa_req.tid < NT && self.ext_dcache_load_pa.rdy() {
+                    pa_req.order = ord_next[pa_req.tid];
+                    ord_next[pa_req.tid] = ord_next[pa_req.tid].wrapping_add(1);
+                }
                 if self.ext_dcache_load_pa.try_call(pa_req).is_some() && pa_req.lrq_allocated {
                     self.acct_dc_issued(&mut acct, pa_req.tid, pa_lrq_idx);
                     let idx = self.acct_find_txn(&acct, pa_req.tid, pa_lrq_idx);
@@ -3020,6 +3106,7 @@ impl<
         // Joint router: one generation_alloc batch for ready
         // candidates (deadline-bound, first) plus staged/current
         // replay generation (retried if refused).
+        let mut cand_order = [0u64; LOAD_PORTS];
         let mut gen_items = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
         let mut gen_is_candidate = [false; MAX_FLOW_NUM];
         let mut gen_lane = [0usize; MAX_FLOW_NUM];
@@ -3037,11 +3124,32 @@ impl<
         while cl < LOAD_PORTS {
             let cand = candidates[cl];
             if cand.valid {
-                if self.ext_paired_prologue.rdy()
+                // Stamp from the one order allocator before
+                // the LRQ key reservation, only when joint
+                // acceptance can fire. While a fence order
+                // cut is live for the hart, refuse the
+                // candidate (legacy translate below): its
+                // independent PA read is stamped after the
+                // cut and held at the bridge drain until
+                // `order_done`, so no paired successor issues
+                // ahead of the cut. A stamp whose joint issue
+                // then refuses burns one position; the gap
+                // carries no obligation.
+                let alloc_order = if self.ext_paired_prologue.rdy()
                     && self.ext_direct_dtlb_req.rdy()
                     && free_txns > 0
                     && gen_len < MAX_FLOW_NUM
+                    && cand.tid < NT
+                    && !ord_live[cand.tid]
                 {
+                    let o = ord_next[cand.tid];
+                    ord_next[cand.tid] = o.wrapping_add(1);
+                    o
+                } else {
+                    0
+                };
+                if alloc_order != 0 {
+                    cand_order[cl] = alloc_order;
                     gen_items[gen_len] = LrqGenItem {
                         valid: true,
                         tid: cand.tid,
@@ -3124,6 +3232,7 @@ impl<
                                 .try_call(PairedLoadPrologue {
                                     lane: cand.lane,
                                     tid: cand.tid,
+                                    order: cand_order[gen_lane[gi]],
                                     idx: cand.idx,
                                     is_frag1: cand.is_frag1,
                                     cflow_hint: lrq_idx,
@@ -4704,6 +4813,7 @@ impl<
             ci += 1;
         }
         self.paired_acct_next.set(acct);
+        self.order_next_next.set(ord_next);
         self.next_dtlb_delta.set(dtlb_delta);
 
         // Silence unused helper callers reserved for full core wiring.
@@ -4736,6 +4846,20 @@ impl<
 
     #[commit]
     pub fn commit_state(&mut self) {
+        // Fence order-cut live set/release edges from the
+        // bridge (the once pass already folded them into its
+        // effective live set for this cycle).
+        for (tid, id) in self.pending_order_release.drain() {
+            if tid < NT && self.order_live[tid] && self.order_live_id[tid] == id {
+                self.order_live[tid] = false;
+            }
+        }
+        for (tid, cut) in self.pending_order_live_set.drain() {
+            if tid < NT {
+                self.order_live[tid] = true;
+                self.order_live_id[tid] = cut as usize;
+            }
+        }
         let vlq_pt = VLQ_SZ / NT;
         let vsq_pt = VSQ_SZ / NT;
 

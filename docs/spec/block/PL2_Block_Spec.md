@@ -66,9 +66,9 @@ The identity of a speculative PL2 lookup also includes its lane and acceptance e
 
 | Port | Direction | Width | Fields and transfer |
 |---|---|---|---|
-| `pl2_lookup` | in | R | C1 offer, load key, PA, byte selection, attributes |
+| `pl2_lookup` | in | R | C1 offer, load key, `order`, PA, byte selection, attributes |
 | `pl2_lookup_taken` | out | R | C1 fixed capture bit per offer |
-| `pl2_resolve` | in | R | C3 fixed slot per capture, key, keep, demand fields |
+| `pl2_resolve` | in | R | C3 fixed slot per capture, key, keep, `order`, demand fields |
 | `l1d_pl2_load_req` | in | R | Ordinary confirmed or independent PA transfer |
 | `pl2_return_hint` | out | R | Optional pulse, key, expected result edge |
 | `l1d_pl2_load_resp` | out | R | L1DCache §1.9, one result per accepted demand |

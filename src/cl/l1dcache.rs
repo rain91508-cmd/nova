@@ -207,6 +207,9 @@ pub struct PairedSlot {
     /// at C2); the slot then owes only its C3 status.
     pub pooled: bool,
     pub tid: usize,
+    /// Per-hart order position from the prologue (spec 1.1),
+    /// carried to the PL2 demand (spec 1.8).
+    pub order: u64,
     pub idx: usize,
     pub is_frag1: bool,
     pub cflow_hint: usize,
@@ -290,6 +293,7 @@ pub const PAIRED_SLOT_EMPTY: PairedSlot = PairedSlot {
     reserved: false,
     pooled: false,
     tid: 0,
+    order: 0,
     idx: 0,
     is_frag1: false,
     cflow_hint: 0,
@@ -339,6 +343,8 @@ pub struct PairedDemand {
     pub state: u8,
     pub lane: usize,
     pub tid: usize,
+    /// Per-hart order position from the prologue (spec 1.1).
+    pub order: u64,
     pub idx: usize,
     pub is_frag1: bool,
     pub cflow_hint: usize,
@@ -409,6 +415,7 @@ pub const PAIRED_DEMAND_EMPTY: PairedDemand = PairedDemand {
     state: DEMAND_LOCAL,
     lane: 0,
     tid: 0,
+    order: 0,
     idx: 0,
     is_frag1: false,
     cflow_hint: 0,
@@ -1629,7 +1636,7 @@ pub struct L1DCacheCL<
 
     // Layer-1 intake pending buffers (`vis = bypass` -> visible in `up_process`).
     #[pending(vis = bypass)]
-    pending_load_req: PendingBatch<LoadToDCacheReq, N_RD>,
+    pending_load_req: [PendingBatch<LoadToDCacheReq, 1>; N_RD],
     #[pending(vis = bypass)]
     pending_store_req: Pending<StoreToDCacheReq>,
     #[pending(vis = bypass)]
@@ -1828,18 +1835,6 @@ impl<
         const NUM_SBUF: usize,
     > L1DCacheCL<NUM_SETS, ASSOC, N_RD, RESP_DEPTH, NUM_SBUF>
 {
-    fn held_load_free_slots(&self) -> usize {
-        let mut free = 0usize;
-        let mut i = 0;
-        while i < N_RD {
-            if self.state_held_load[i].is_none() {
-                free = free.wrapping_add(1);
-            }
-            i += 1;
-        }
-        free
-    }
-
     /// Free held slots for PL2 load responses (spec 1.10
     /// intake width R): intake refuses beyond held capacity,
     /// so an accepted response is never dropped.
@@ -2119,11 +2114,48 @@ impl<
         true
     }
 
-    #[callee(rdy = self.pending_load_req.len() < self.held_load_free_slots() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
-    pub fn lsq_dcache_load_pa_req(&mut self, mut msg: LoadToDCacheReq) {
+    /// Spec 1.4 lane reservation: a lane is reserved from
+    /// the prologue acceptance edge through its C3 status
+    /// slot, the last pipeline stage. Same-cycle
+    /// presentation of both forms on one lane is the LSQ
+    /// joint-acceptance obligation (spec 3.3); the guard
+    /// cannot peek a pending prologue payload. The demand
+    /// reservation of spec 2.5 is pool state, not lane
+    /// state, and does not reserve the lane after C3; the
+    /// shared R response budget still applies at emission.
+    fn indep_lane_reserved(&self, lane: usize) -> bool {
+        if lane >= N_RD {
+            return true;
+        }
+        let mut st = 0;
+        while st < L1D_PAIRED_STAGES {
+            if self.state_paired_pipe[lane][st].valid {
+                return true;
+            }
+            st += 1;
+        }
+        false
+    }
+
+    // Spec 1.4 independent PA read ready, per lane: the
+    // lane is unreserved (no live paired slot), its held
+    // slot is free and the response FIFO has room. The
+    // held slot is partitioned by lane, so one lane holds
+    // at most one independent demand and per-lane ready
+    // needs no shared-resource arbitration. Ready low is
+    // the refusal; it creates no state or response
+    // (spec 0.3).
+    #[callee(family, rdy = lane < N_RD && !self.indep_lane_reserved(lane) && self.pending_load_req[lane].is_empty() && self.state_held_load[lane].is_none() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
+    pub fn lsq_dcache_load_pa_req(&mut self, lane: usize, mut msg: LoadToDCacheReq) {
+        assert!(
+            msg.lane == lane,
+            "L1D: independent PA read lane field {} does not name its port lane {}",
+            msg.lane,
+            lane
+        );
         assert!(msg.space <= 1, "L1D: CHI space above NS width");
         msg.paddr = pure::key_addr(msg.space, msg.paddr);
-        self.pending_load_req.push(msg);
+        self.pending_load_req[lane].push(msg);
     }
 
     #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_store_fifo_count + 1 < L1D_STORE_RESP_DEPTH && self.evict_room(2), vis = bypass)]
@@ -2279,17 +2311,19 @@ impl<
         let mut sbuf_prio_idx: Option<usize> = None;
         let mut store_beat_used = false;
 
-        // Merge Layer-1 intake into working slots (held + new).
+        // Merge Layer-1 intake into working slots (held +
+        // new); the held slot index is the lane (spec 1.4).
         let mut work_loads = self.state_held_load;
-        for req in self.pending_load_req.drain() {
-            let mut i = 0;
-            while i < N_RD {
-                if work_loads[i].is_none() {
-                    work_loads[i] = Some(req);
-                    break;
-                }
-                i += 1;
+        let mut intake_lane = 0;
+        while intake_lane < N_RD {
+            for req in self.pending_load_req[intake_lane].drain() {
+                assert!(
+                    work_loads[intake_lane].is_none(),
+                    "L1D: independent intake into occupied held lane slot"
+                );
+                work_loads[intake_lane] = Some(req);
             }
+            intake_lane += 1;
         }
         let mut work_store = match self.state_held_store {
             Some(s) => Some(s),
@@ -4089,7 +4123,7 @@ impl<
                         continue;
                     }
                     if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
-                        self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(dem.paddr), tid: dem.tid, order: 0,
+                        self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(dem.paddr), tid: dem.tid, order: dem.order,
                             phys_addr: pure::key_pa(dem.paddr),
                             size: dem.size,
                             idx: dem.idx,
@@ -4462,7 +4496,7 @@ impl<
                     // Local retry found a miss: one PL2 demand with
                     // refill wanted (3.1). A fast promise revoked
                     // by a late invalidation lands here (1.3).
-                    self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(dem.paddr), tid: dem.tid, order: 0,
+                    self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(dem.paddr), tid: dem.tid, order: dem.order,
                         phys_addr: pure::key_pa(dem.paddr),
                         size: dem.size,
                         idx: dem.idx,
@@ -4587,6 +4621,7 @@ impl<
                             generation: slot.spec_generation,
                             keep,
                             tid: slot.tid,
+                            order: slot.order,
                             phys_addr: pure::key_pa(slot.paddr),
                             size: slot.size,
                             idx: slot.idx,
@@ -4745,6 +4780,7 @@ impl<
                             },
                             lane,
                             tid: slot.tid,
+                            order: slot.order,
                             idx: slot.idx,
                             is_frag1: slot.is_frag1,
                             cflow_hint: slot.cflow_hint,
@@ -4923,7 +4959,7 @@ impl<
                     }
                     if slot.miss && !slot.hazard_retry && !slot.pooled && !slot.spec_captured {
                         if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
-                            self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(slot.paddr), tid: slot.tid, order: 0,
+                            self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(slot.paddr), tid: slot.tid, order: slot.order,
                                 phys_addr: pure::key_pa(slot.paddr),
                                 size: slot.size,
                                 idx: slot.idx,
@@ -4960,6 +4996,7 @@ impl<
                                 state: DEMAND_WAIT_PL2,
                                 lane,
                                 tid: slot.tid,
+                                order: slot.order,
                                 idx: slot.idx,
                                 is_frag1: slot.is_frag1,
                                 cflow_hint: slot.cflow_hint,
@@ -5259,6 +5296,7 @@ impl<
                                         lane,
                                         generation,
                                         tid: slot.tid,
+                                        order: slot.order,
                                         phys_addr: pure::key_pa(c.paddr),
                                         size: slot.size,
                                         idx: slot.idx,
@@ -5383,6 +5421,7 @@ impl<
                     reserved: true,
                     pooled: false,
                     tid: pro.tid,
+                    order: pro.order,
                     idx: pro.idx,
                     is_frag1: pro.is_frag1,
                     cflow_hint: pro.cflow_hint,

@@ -476,6 +476,15 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
             let agent = Agent { name: $name, ext, caller, seqr: seqr.clone() };
             (seqr, Box::new(agent) as Box<dyn Component>, tap)
         }};
+        ($name:literal, $req:ty, $callee:ident, $idx:expr) => {{
+            let mut caller = Caller::<$req, ()>::unbound();
+            bind(&mut caller, &dut, Dut::$callee($idx));
+            let ext = sim.declare_external(&caller);
+            let seqr = Sequencer::<$req, ()>::new($name);
+            let tap = sim.tap(&caller, $name);
+            let agent = Agent { name: $name, ext, caller, seqr: seqr.clone() };
+            (seqr, Box::new(agent) as Box<dyn Component>, tap)
+        }};
     }
     let (prologue_seqr, a1, tap_pro) =
         agent!("prologue_driver", PairedLoadPrologue, lsq_dcache_paired_prologue_ref);
@@ -485,7 +494,7 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
     let (store_seqr, a4, _t4) = agent!("store_driver", StoreToDCacheReq, lsq_dcache_store_pa_req_ref);
     let (ctrl_seqr, a5, _t5) = agent!("ctrl_driver", CacheCtrlCmd, cache_ctrl_cmd_ref);
     let (pl2_resp_seqr, a6, _t6) = agent!("pl2_resp_driver", L1DPL2LoadResp, l1d_pl2_load_resp_ref);
-    let (load_seqr, a7, _t7) = agent!("load_driver", LoadToDCacheReq, lsq_dcache_load_pa_req_ref);
+    let (load_seqr, a7, _t7) = agent!("load_driver", LoadToDCacheReq, lsq_dcache_load_pa_req_ref, 0);
     taps.prologue = Some(tap_pro);
     taps.cont = Some(tap_cont);
     sim.elaborate().expect("elaborate paired L1D UVM env");
@@ -577,6 +586,7 @@ fn prologue(lane: usize, tid: usize, idx: usize, cflow: usize, vaddr: u64, size:
     PairedLoadPrologue {
         lane,
         tid,
+        order: 0,
         idx,
         is_frag1: false,
         cflow_hint: cflow,

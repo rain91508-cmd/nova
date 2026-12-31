@@ -495,6 +495,7 @@ fn clean_withdraw_invalidate_exactly_once_and_resume() {
         lane: 0,
         generation: 1,
         tid: 0,
+        order: 0,
         phys_addr: 0x1000,
         size: 8,
         idx: 0,

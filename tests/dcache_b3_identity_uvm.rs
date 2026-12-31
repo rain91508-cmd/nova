@@ -537,7 +537,7 @@ impl L1dRig {
         let mut store_in = Caller::unbound();
         let mut pl2_load_resp = Caller::unbound();
         let mut pl2_store_resp = Caller::unbound();
-        bind(&mut load_in, &dut, L1d::lsq_dcache_load_pa_req_ref());
+        bind(&mut load_in, &dut, L1d::lsq_dcache_load_pa_req_ref(0));
         bind(&mut store_in, &dut, L1d::lsq_dcache_store_pa_req_ref());
         bind(&mut pl2_load_resp, &dut, L1d::l1d_pl2_load_resp_ref());
         bind(&mut pl2_store_resp, &dut, L1d::l1d_pl2_store_resp_ref());

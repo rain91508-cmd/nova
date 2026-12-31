@@ -119,6 +119,7 @@ fn pro(lane: usize, idx: usize, cflow: usize, vaddr: u64, size: u8) -> PairedLoa
     PairedLoadPrologue {
         lane,
         tid: 0,
+        order: 0,
         idx,
         is_frag1: false,
         cflow_hint: cflow,
@@ -260,12 +261,18 @@ impl L1 {
                 sim.declare_external(&caller);
                 caller
             }};
+            ($req:ty, $callee:ident, $idx:expr) => {{
+                let mut caller = Caller::<$req, ()>::unbound();
+                bind(&mut caller, &dut, L1Dut::$callee($idx));
+                sim.declare_external(&caller);
+                caller
+            }};
         }
         let pro_in = ext!(PairedLoadPrologue, lsq_dcache_paired_prologue_ref);
         let cont_in = ext!(PairedLoadContinuation, lsq_dcache_paired_continuation_ref);
         let refill_in = ext!(PL2RefillPush, pl2_refill_push_ref);
         let store_in = ext!(StoreToDCacheReq, lsq_dcache_store_pa_req_ref);
-        let load_in = ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref);
+        let load_in = ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref, 0);
         let pl2_resp_in = ext!(L1DPL2LoadResp, l1d_pl2_load_resp_ref);
         let ctrl_in = ext!(CacheCtrlCmd, cache_ctrl_cmd_ref);
         let snoop_in = ext!(SnoopInvReq, snoop_inv_req_ref);
@@ -512,7 +519,7 @@ impl L1 {
         let c = self.load_in.clone();
         self.tick_call(
             &c,
-            LoadToDCacheReq { space: 0,tid: 0, order: 0,
+            LoadToDCacheReq { lane: 0, space: 0,tid: 0, order: 0,
                 paddr: addr,
                 size,
                 idx,
@@ -788,6 +795,7 @@ fn relay_bank_map_beat_overlay() {
     let p = PairedLoadPrologue {
         lane: 0,
         tid: 0,
+        order: 0,
         idx: 5,
         is_frag1: false,
         cflow_hint: 5,

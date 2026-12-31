@@ -487,6 +487,7 @@ impl Pl2Responder {
 // ---------------------------------------------------------------- legacy PA converter + MMU responder
 const PA_REQ_EMPTY: LoadPaReq = LoadPaReq {
     valid: false,
+    lane: 0,
     paddr: 0,
     size: 0,
     bank_map: [BANK_BYTE_EMPTY; 16],
@@ -496,6 +497,7 @@ const PA_REQ_EMPTY: LoadPaReq = LoadPaReq {
     cflow_hint: 0,
     excl: false,
     tid: 0,
+    order: 0,
     lrq_allocated: false,
 };
 const DC_RESP_EMPTY: LoadDCacheResp = LoadDCacheResp {tid: 0,
@@ -513,7 +515,7 @@ const DC_RESP_EMPTY: LoadDCacheResp = LoadDCacheResp {tid: 0,
 struct LegacyConverter {
     #[state(default = 0)]
     pub pa_len: usize,
-    #[state(default = [LoadPaReq { valid: false, paddr: 0, size: 0, bank_map: [BANK_BYTE_EMPTY; 16], idx: 0, is_frag1: false, memory_type: 0, cflow_hint: 0, excl: false, tid: 0, lrq_allocated: false }; 16])]
+    #[state(default = [LoadPaReq { valid: false, lane: 0, paddr: 0, size: 0, bank_map: [BANK_BYTE_EMPTY; 16], idx: 0, is_frag1: false, memory_type: 0, cflow_hint: 0, excl: false, tid: 0, order: 0, lrq_allocated: false }; 16])]
     pub pa_log: [LoadPaReq; 16],
     #[pending]
     pending_pa: PendingBatch<LoadPaReq, 8>,
@@ -528,7 +530,7 @@ struct LegacyConverter {
     #[state(default = 0)]
     resp_q_len: usize,
     #[caller]
-    pub out_load: Caller<LoadToDCacheReq, ()>,
+    pub out_load: [Caller<LoadToDCacheReq, ()>; 3],
     #[caller]
     pub out_resp: Caller<LoadPaResp, ()>,
 }
@@ -562,7 +564,8 @@ impl LegacyConverter {
                 };
                 i += 1;
             }
-            let _ = self.out_load.try_call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
+            assert!(req.lane < 3, "converter: independent load lane out of range");
+            let _ = self.out_load[req.lane].try_call(LoadToDCacheReq { lane: req.lane, space: 0,tid: req.tid, order: 0,
                 paddr: req.paddr,
                 size: req.size,
                 idx: req.idx,
@@ -944,11 +947,13 @@ impl Harness {
             &dut,
             Dut::l1d_pl2_load_resp_ref(),
         );
-        bind(
-            &mut converter.borrow_mut().out_load,
-            &dut,
-            Dut::lsq_dcache_load_pa_req_ref(),
-        );
+        for lane in 0..3 {
+            bind(
+                &mut converter.borrow_mut().out_load[lane],
+                &dut,
+                Dut::lsq_dcache_load_pa_req_ref(lane),
+            );
+        }
         bind(
             &mut converter.borrow_mut().out_resp,
             &sub.parent,

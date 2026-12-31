@@ -4866,6 +4866,12 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         pub fn vsq_read(&mut self, _r: VsqEntryRef) -> VsqEntry {
             VSQ_ENTRY_EMPTY
         }
+        #[callee(vis = bypass)]
+        pub fn order_cut(&mut self, _tid: usize) -> u64 {
+            0
+        }
+        #[callee(vis = bypass)]
+        pub fn order_release(&mut self, _rel: (usize, usize)) {}
         #[commit]
         pub fn commit_logs(&mut self) {
             for _ in self.p_sta.drain() {
@@ -4936,6 +4942,8 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         bind(&mut b.v2_lu_ld_free, &stub, ParentStubCL::ld_free_ref());
         bind(&mut b.v2_su_sta_free, &stub, ParentStubCL::sta_free_ref());
         bind(&mut b.v2_vsq_entry_read, &stub, ParentStubCL::vsq_read_ref());
+        bind(&mut b.v2_order_cut, &stub, ParentStubCL::order_cut_ref());
+        bind(&mut b.v2_order_release, &stub, ParentStubCL::order_release_ref());
     }
     macro_rules! ext {
         ($req:ty, $ret:ty, $callee:ident) => {{

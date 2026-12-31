@@ -115,7 +115,13 @@
 //!   the L1D port (spec 1.2); the scheduler selects the oldest
 //!   ready slot per hart with fair rotation across harts, and
 //!   order cuts compare (tid, order), with accept sequence only
-//!   as the cross-hart tiebreak / unordered fallback.
+//!   as the cross-hart tiebreak / unordered fallback. The live
+//!   order-cut table holds `NUM_ORDER` cuts (default 16, so
+//!   more than four harts hold concurrent cuts); acceptance is
+//!   backpressured while it is full, and a duplicate live
+//!   `(tid, id)` cut is held in the intake register until the
+//!   original completes -- never a second live entry and never
+//!   a silent drop.
 //! - A5 freshness (semi-auto ruling, spec/correctness stands, H22/H23):
 //!   refill pushes recompute the freshest line at send and load
 //!   responses recompute at response (resident/WB/fill/drain-waiter/
@@ -1290,6 +1296,9 @@ pub struct SpecCapture {
     pub generation: u32,
     pub accept_cycle: u64,
     pub tid: usize,
+    /// Per-hart order position from the offer (spec 1.1);
+    /// the resolve repeats it and a keep demands with it.
+    pub order: u64,
     pub phys_addr: u64,
     pub size: u8,
     pub idx: usize,
@@ -1311,6 +1320,7 @@ pub const SPEC_CAPTURE_EMPTY: SpecCapture = SpecCapture {
     generation: 0,
     accept_cycle: 0,
     tid: 0,
+    order: 0,
     phys_addr: 0,
     size: 0,
     idx: 0,
@@ -1460,6 +1470,8 @@ pub const EP_ENTRY_EMPTY: EpEntry = EpEntry {
 };
 
 /// Live order cut (§6.3) with PL2 accept-sequence watermarks.
+/// At most one live entry per `(tid, id)`; the table capacity
+/// is the `NUM_ORDER` parameter of `PL2CacheCL`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct OrderEntry {
     pub valid: bool,
@@ -1696,6 +1708,7 @@ struct PL2StepDelta<
     const NUM_BANKS: usize,
     const NUM_SUBBANKS: usize,
     const TAG_ROWS: usize,
+    const NUM_ORDER: usize,
 > {
     arr_install: Option<ArrInstallOp>,
     arr_merge: Option<ArrMergeOp>,
@@ -1753,7 +1766,7 @@ struct PL2StepDelta<
     next_ad: [AdEntry; 2],
     next_pf_fb: [PfFbEntry; 8],
     next_nc_ep: [EpEntry; 8],
-    next_order: [OrderEntry; 4],
+    next_order: [OrderEntry; NUM_ORDER],
     next_nc_seq: u64,
     next_write_seq: u64,
     next_async_wb: Option<AsyncFault>,
@@ -2621,6 +2634,11 @@ pub struct PL2CacheCL<
     const SETS_PER_BANK: usize = 256,
     const NUM_SUBBANKS: usize = 2,
     const TAG_ROWS: usize = 128,
+    // Live order-cut table capacity (§6.3): one cut per hart
+    // in the composed form, so the default covers sixteen
+    // concurrent harts/cuts; a full table backpressures
+    // `order_req` instead of dropping a cut.
+    const NUM_ORDER: usize = 16,
 > {
     // Tag / metadata / data storage, organized by the spec
     // 2.1 physical mapping. Tag and per-way metadata live in
@@ -2743,8 +2761,8 @@ pub struct PL2CacheCL<
     pub state_endpoint_map: EndpointMap<16>,
     #[state(default = 0)]
     pub state_endpoint_cfg_refused: u64,
-    #[state(default = [ORDER_ENTRY_EMPTY; 4])]
-    pub state_order: [OrderEntry; 4],
+    #[state(default = [ORDER_ENTRY_EMPTY; NUM_ORDER])]
+    pub state_order: [OrderEntry; NUM_ORDER],
     #[state(default = 1)]
     pub state_nc_seq: u64,
     #[state(default = 1)]
@@ -3005,6 +3023,7 @@ pub struct PL2CacheCL<
                 NUM_BANKS,
                 NUM_SUBBANKS,
                 TAG_ROWS,
+                NUM_ORDER,
             >,
         >,
 
@@ -3132,6 +3151,7 @@ impl<
     const SETS_PER_BANK: usize,
     const NUM_SUBBANKS: usize,
     const TAG_ROWS: usize,
+    const NUM_ORDER: usize,
     >
     PL2CacheCL<
         NUM_SETS,
@@ -3149,6 +3169,7 @@ impl<
         SETS_PER_BANK,
         NUM_SUBBANKS,
         TAG_ROWS,
+        NUM_ORDER,
     >
 {
     pub fn construct() -> Self {
@@ -3179,7 +3200,7 @@ impl<
         );
         assert!(ASSOC.is_power_of_two(), "PL2: ASSOC must be pow2");
         assert!(L2_LAT >= L1_HIT_LAT, "I7: L2_LAT >= L1_HIT_LAT");
-        assert!(NUM_MSHRS >= 2 && NUM_WB >= 2 && NUM_NC >= 2 && PUSH_DEPTH >= 2);
+        assert!(NUM_MSHRS >= 2 && NUM_WB >= 2 && NUM_NC >= 2 && PUSH_DEPTH >= 2 && NUM_ORDER >= 1);
         assert!(
             MAX_W >= 1 && RESP_SLOTS >= 1 && N_RD >= 1,
             "PL2: shared and protected capacities must be nonzero (spec 7.2)"
@@ -3525,6 +3546,7 @@ impl<
     const SETS_PER_BANK: usize,
     const NUM_SUBBANKS: usize,
     const TAG_ROWS: usize,
+    const NUM_ORDER: usize,
     >
     PL2CacheCL<
         NUM_SETS,
@@ -3542,6 +3564,7 @@ impl<
         SETS_PER_BANK,
         NUM_SUBBANKS,
         TAG_ROWS,
+        NUM_ORDER,
     >
 {
     fn snoop_free_slots(&self) -> usize {
@@ -4049,7 +4072,7 @@ impl<
     fn order_count(&self) -> usize {
         let mut n = 0usize;
         let mut i = 0;
-        while i < 4 {
+        while i < NUM_ORDER {
             if self.state_order[i].valid {
                 n = n.wrapping_add(1);
             }
@@ -4759,7 +4782,17 @@ impl<
         self.pending_dpf_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_order_req.valid() && self.order_count() < 4 && self.state_ws_phase == WS_IDLE, vis = bypass)]
+    /// Order-cut intake (§6.3): ready only while the intake
+    /// register is empty and a table slot is free, so an
+    /// accepted cut always has a guaranteed slot (the pending
+    /// register is the only other producer and completion only
+    /// frees slots). A duplicate live `(tid, id)` cannot be
+    /// refused here -- ready is state-only and cannot see the
+    /// request identity -- so it is accepted into the intake
+    /// register and held there (ready low) until the original
+    /// completes; it never becomes a second live entry and is
+    /// never silently dropped.
+    #[callee(rdy = !self.pending_order_req.valid() && self.order_count() < NUM_ORDER && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn order_req(&mut self, req: OrderReq) {
         self.pending_order_req.set(req);
     }
@@ -6108,7 +6141,10 @@ impl<
                     while d < PL2_SPEC_CAP_DEPTH {
                         let cap = spec_caps[res.lane][d];
                         if cap.valid && cap.generation == res.generation {
-                            if res.keep {
+                            // The resolve repeats the offer order;
+                            // a mismatch is not this capture's
+                            // demand and cancels like a cancel.
+                            if res.keep && cap.order == res.order {
                                 // A late result checks identity and
                                 // current state before any effect:
                                 // a hit way replaced or invalidated
@@ -6155,7 +6191,7 @@ impl<
                                     tid: res.tid,
                                     base_cycle,
                                     pred_correct,
-                                    req: L1DPL2LoadReq { space: pure::key_space(res.phys_addr), tid: res.tid, order: 0,
+                                    req: L1DPL2LoadReq { space: pure::key_space(res.phys_addr), tid: res.tid, order: res.order,
                                         phys_addr: res.phys_addr,
                                         size: res.size,
                                         idx: res.idx,
@@ -6187,6 +6223,7 @@ impl<
                                 generation: offer.generation,
                                 accept_cycle: cyc,
                                 tid: offer.tid,
+                                order: offer.order,
                                 phys_addr: offer.phys_addr,
                                 size: offer.size,
                                 idx: offer.idx,
@@ -8628,23 +8665,45 @@ impl<
                 ai += 1;
             }
         }
-        if let Some(req) = self.pending_order_req.try_consume() {
-            let mut oi = 0;
-            while oi < 4 {
-                if !orders[oi].valid {
-                    orders[oi] = OrderEntry {
-                        valid: true,
-                        tid: req.tid,
-                        cut: req.cut,
-                        pred: req.pred,
-                        succ: req.succ,
-                        id: req.id,
-                        nc_cut_seq: next_nc_seq,
-                        write_cut: next_write_seq,
-                    };
+        // Order intake: consume only when a slot is free and
+        // no live entry carries the same `(tid, id)`. The
+        // ready gate already guarantees a slot at acceptance;
+        // the free-slot check here keeps a full table from
+        // ever silently losing an accepted cut, and the
+        // identity check keeps a duplicate from becoming a
+        // second live entry. Either way the request stays in
+        // the intake register (ready stays low) and installs
+        // on a later cycle, with watermarks taken at install.
+        if self.pending_order_req.valid() {
+            let req = self.pending_order_req.peek();
+            let mut dup = false;
+            let mut di = 0;
+            while di < NUM_ORDER {
+                if orders[di].valid && orders[di].tid == req.tid && orders[di].id == req.id {
+                    dup = true;
                     break;
                 }
-                oi += 1;
+                di += 1;
+            }
+            if !dup {
+                let mut oi = 0;
+                while oi < NUM_ORDER {
+                    if !orders[oi].valid {
+                        orders[oi] = OrderEntry {
+                            valid: true,
+                            tid: req.tid,
+                            cut: req.cut,
+                            pred: req.pred,
+                            succ: req.succ,
+                            id: req.id,
+                            nc_cut_seq: next_nc_seq,
+                            write_cut: next_write_seq,
+                        };
+                        let _ = self.pending_order_req.try_consume();
+                        break;
+                    }
+                    oi += 1;
+                }
             }
         }
 
@@ -10799,7 +10858,7 @@ impl<
             if cand.valid && !cand.issued && !cand.done {
                 let mut blocked = false;
                 let mut oi = 0;
-                while oi < 4 {
+                while oi < NUM_ORDER {
                     let ord = orders[oi];
                     let successor = cand.tid == ord.tid
                         && if cand.order != 0 && ord.cut != 0 {
@@ -12186,7 +12245,7 @@ impl<
         // in the selected classes has drained. An empty predecessor
         // set completes immediately; unrelated classes proceed.
         let mut oi = 0;
-        while oi < 4 {
+        while oi < NUM_ORDER {
             if orders[oi].valid {
                 let ord = orders[oi];
                 let mut complete = true;
@@ -13048,7 +13107,7 @@ impl<
                 i += 1;
             }
             let mut i = 0;
-            while i < 4 {
+            while i < NUM_ORDER {
                 if orders[i].valid {
                     ws_quiescent = false;
                 }
@@ -14164,6 +14223,7 @@ pub fn bind_pl2_perm_dvm_sink<
     const SETS_PER_BANK: usize,
     const NUM_SUBBANKS: usize,
     const TAG_ROWS: usize,
+    const NUM_ORDER: usize,
 >(
     dut: &ratchet::CompHandle<
         PL2CacheCL<
@@ -14182,6 +14242,7 @@ pub fn bind_pl2_perm_dvm_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
@@ -14233,6 +14294,7 @@ pub fn bind_pl2_perm_dvm_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >::perm_upgrade_grant_ref(),
     );
     ratchet::bind(
@@ -14254,6 +14316,7 @@ pub fn bind_pl2_perm_dvm_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >::dvm_tlbi_complete_ref(),
     );
     ratchet::bind(
@@ -14275,6 +14338,7 @@ pub fn bind_pl2_perm_dvm_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >::dvm_ic_flush_ack_ref(),
     );
 }
@@ -14310,6 +14374,7 @@ pub fn bind_pl2_dvm_tlbi<
     const SETS_PER_BANK: usize,
     const NUM_SUBBANKS: usize,
     const TAG_ROWS: usize,
+    const NUM_ORDER: usize,
     const NT: usize,
 >(
     dut: &ratchet::CompHandle<
@@ -14329,6 +14394,7 @@ pub fn bind_pl2_dvm_tlbi<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >,
     >,
     tlbi: &ratchet::CompHandle<crate::cl::tlbi_controller::TlbiControllerCL<NT>>,
@@ -14364,6 +14430,7 @@ pub fn bind_pl2_dvm_tlbi<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >::dvm_tlbi_complete_ref(),
     );
 }
@@ -14390,6 +14457,7 @@ pub fn bind_pl2_service_sink<
     const SETS_PER_BANK: usize,
     const NUM_SUBBANKS: usize,
     const TAG_ROWS: usize,
+    const NUM_ORDER: usize,
 >(
     dut: &ratchet::CompHandle<
         PL2CacheCL<
@@ -14408,6 +14476,7 @@ pub fn bind_pl2_service_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
@@ -14520,6 +14589,7 @@ pub fn bind_pl2_service_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >::snoop_inv_ack_ref(),
     );
     ratchet::bind(
@@ -14541,6 +14611,7 @@ pub fn bind_pl2_service_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >::ic_inv_ack_ref(),
     );
     ratchet::bind(
@@ -14562,6 +14633,7 @@ pub fn bind_pl2_service_sink<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >::release_ack_ref(),
     );
 }
@@ -14589,6 +14661,7 @@ pub fn bind_pl2_service_sink_residual<
     const SETS_PER_BANK: usize,
     const NUM_SUBBANKS: usize,
     const TAG_ROWS: usize,
+    const NUM_ORDER: usize,
 >(
     dut: &ratchet::CompHandle<
         PL2CacheCL<
@@ -14607,6 +14680,7 @@ pub fn bind_pl2_service_sink_residual<
             SETS_PER_BANK,
             NUM_SUBBANKS,
             TAG_ROWS,
+            NUM_ORDER,
         >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,

@@ -877,7 +877,7 @@ impl Hier {
                 caller
             }};
         }
-        let load_in = ext!(LoadToDCacheReq, &l1d, L1dT::lsq_dcache_load_pa_req_ref());
+        let load_in = ext!(LoadToDCacheReq, &l1d, L1dT::lsq_dcache_load_pa_req_ref(0));
         let store_in = ext!(StoreToDCacheReq, &l1d, L1dT::lsq_dcache_store_pa_req_ref());
         let ctrl_in = ext!(CacheCtrlCmd, &cache_ctrl, CcT::cache_ctrl_cmd_ref());
         let ext_in = ext!(ExtSnoopReq, &pl2, Pl2T::ext_snoop_req_ref());
@@ -927,6 +927,7 @@ impl Hier {
         let caller = self.load_in.clone();
         self.tick_with(|| {
             caller.call(LoadToDCacheReq {
+                lane: 0,
                 space,
                 tid: 0,
                 order: 0,

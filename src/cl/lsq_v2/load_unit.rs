@@ -195,6 +195,10 @@ pub const VEC_EXEC_LOAD_EMPTY: VecExecLoadReq = VecExecLoadReq {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LoadPaReq {
     pub valid: bool,
+    /// LoadUnit pipeline lane that issued this pass; the
+    /// independent PA read names this lane at L1DCache
+    /// (spec 1.4). Vector passes issue on lane 0 only.
+    pub lane: usize,
     pub paddr: u64,
     pub size: u8,
     pub bank_map: [BankByteEntry; VLENB],
@@ -204,6 +208,10 @@ pub struct LoadPaReq {
     pub cflow_hint: usize, // lrq_entry_id
     pub excl: bool,
     pub tid: usize,
+    /// Per-hart order position, stamped by the Parent (the
+    /// one order allocator) at emission to the core bridge;
+    /// 0 in the LoadUnit latch before that stamp.
+    pub order: u64,
     /// `cflow_hint` is a live LRQ slot (paired or reissue pass),
     /// so Parent may record dcache echo issued/landed on it.
     pub lrq_allocated: bool,
@@ -211,6 +219,7 @@ pub struct LoadPaReq {
 
 pub const LOAD_PA_REQ_EMPTY: LoadPaReq = LoadPaReq {
     valid: false,
+    lane: 0,
     paddr: 0,
     size: 0,
     bank_map: [BANK_BYTE_EMPTY; VLENB],
@@ -220,6 +229,7 @@ pub const LOAD_PA_REQ_EMPTY: LoadPaReq = LoadPaReq {
     cflow_hint: 0,
     excl: false,
     tid: 0,
+    order: 0,
     lrq_allocated: false,
 };
 
@@ -1187,7 +1197,9 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn read_pa_req_out(&self, lane: usize) -> LoadPaReq {
         assert!(lane < LOAD_PORTS, "LoadUnit::read_pa_req_out lane OOB");
-        self.pa_req_out[lane]
+        let mut req = self.pa_req_out[lane];
+        req.lane = lane;
+        req
     }
 
     /// Build a W3 `RarQueryItem` for lane `lane`'s s2 latch (called by Parent router).
@@ -2043,6 +2055,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             p.queried_s2 = true;
                         } else if !p.fault.fault_valid && !p.replay_valid {
                             let hint = if p.from_lrq {
+                                assert!(
+                                    p.lrq_entry_id < (1usize << 12),
+                                    "LoadUnit: LRQ entry id aliases the reissue hint tag bit"
+                                );
                                 self.lrq_pass_gen = self.lrq_pass_gen.wrapping_add(1);
                                 LRQ_HINT_BIT
                                     | ((self.lrq_pass_gen as usize) << 16)
@@ -2053,6 +2069,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             p.dcache_hint = hint;
                             self.pa_req_out[l2] = LoadPaReq {
                                 valid: true,
+                                lane: l2,
                                 paddr: p.line_paddr,
                                 size: p.uop.size,
                                 bank_map: p.bank_map,
@@ -2062,6 +2079,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 cflow_hint: hint,
                                 excl: is_nc_lr,
                                 tid: p.uop.tid,
+                                order: 0,
                                 lrq_allocated: p.lrq_allocated,
                             };
                             p.dcache_sent = true;
