@@ -43,7 +43,7 @@ use crate::cl::ras::RAS;
 use crate::cl::tage_v2::{TageScUnitCL, TageV2CL, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH};
 use crate::cl::trace_buffer::TraceBufferCL;
 use crate::cl::trace_builder::TraceBuilderCL;
-use crate::cl::trace_cache::TraceCacheCL;
+use crate::cl::trace_cache::{LiveTraceCacheCL, TraceCacheCL};
 use crate::cl::trace_confidence::TraceConfidenceCL;
 use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::types::{
@@ -349,6 +349,7 @@ pub struct FrontendV2<
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
     const PAIR_ENABLE: bool = false,
+    const TRACE_ENABLE: bool = false,
 > {
     pub bridge: CompHandle<FrontendBridgeCL<NT, LANES>>,
     pub bac: CompHandle<BACV2<NT, PAIR_ENABLE>>,
@@ -362,7 +363,8 @@ pub struct FrontendV2<
     pub ras: CompHandle<RAS<RAS_DEPTH, NT, HIST_DEPTH>>,
     pub ipred: CompHandle<SimpleIndirectPredictor<IPRED_SETS, IPRED_ASSOC, NT, HIST_DEPTH>>,
     pub ftq: CompHandle<FTQ<FTQ_N, NT, LANES>>,
-    pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>>,
+    pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>>,
+    pub live_trace: Option<CompHandle<LiveTraceCacheCL<32, 4>>>,
     pub decode: CompHandle<DecodeCL<NT, W, PB_CAP, DR_CAP>>,
     pub trace_cfg: FrontendTraceConfig,
     pub paired_fe: Option<PairedFrontendExt<NT>>,
@@ -433,6 +435,7 @@ impl<
         const L2_CPRED: u8,
         const LANES: usize,
         const PAIR_ENABLE: bool,
+        const TRACE_ENABLE: bool,
     >
     FrontendV2<
         NT,
@@ -451,6 +454,7 @@ impl<
         L2_CPRED,
         LANES,
         PAIR_ENABLE,
+        TRACE_ENABLE,
     >
 {
     pub const fn default_bpred_config(ipred_enabled: bool) -> BPredConfig {
@@ -536,7 +540,8 @@ impl<
             const FQ: usize,
             const PDB: usize,
             const L: usize,
-        > = FetchCL<N, WW, FQ, PDB, L>;
+            const TE: bool,
+        > = FetchCL<N, WW, FQ, PDB, L, TE>;
         type DecodeT<const N: usize, const WW: usize, const PB: usize, const DR: usize> =
             DecodeCL<N, WW, PB, DR>;
         type BridgeT<const N: usize, const L: usize> = FrontendBridgeCL<N, L>;
@@ -614,8 +619,13 @@ impl<
         let ftq = sim.add_named(&format!("{prefix}_ftq"), FtqT::<FTQ_N, NT, LANES>::construct());
         let fetch = sim.add_named(
             &format!("{prefix}_fetch"),
-            FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::construct(),
+            FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::construct(),
         );
+        let live_trace = if TRACE_ENABLE {
+            Some(sim.add_named(&format!("{prefix}_live_trace"), LiveTraceCacheCL::<32, 4>::construct()))
+        } else {
+            None
+        };
         let decode = sim.add_named(
             &format!("{prefix}_decode"),
             DecodeT::<NT, W, PB_CAP, DR_CAP>::construct_default(),
@@ -624,11 +634,11 @@ impl<
         // 1. Bridge -> Fetch, Decode, BAC.
         {
             let mut br = bridge.borrow_mut();
-            bind(&mut br.call_fetch_bc, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::backward_ctrl_ref());
+            bind(&mut br.call_fetch_bc, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::backward_ctrl_ref());
             bind(&mut br.call_decode_bc, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::backward_ctrl_ref());
             bind(&mut br.call_bac_bc, &bac, BacT::<NT, PAIR_ENABLE>::tick_req_ref());
-            bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::icache_resp_ref());
-            bind(&mut br.call_fetch_icache2, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::icache_resp2_ref());
+            bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::icache_resp_ref());
+            bind(&mut br.call_fetch_icache2, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::icache_resp2_ref());
         }
 
         // 2. BAC <-> BTB (or paired clear), BPU, WindowTransport (if L2), FTQ.
@@ -831,15 +841,20 @@ impl<
             bind(&mut f.ftq_peek_valid, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_valid_ref());
             bind(&mut f.ftq_peek_advance, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_advance_count_ref());
             bind(&mut f.ftq_peek_reset, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_reset_ref());
+            if let Some(ref lt) = live_trace {
+                bind(&mut f.trace_lookup[0], lt, LiveTraceCacheCL::<32, 4>::lookup_ref());
+                bind(&mut f.trace_install[0], lt, LiveTraceCacheCL::<32, 4>::install_ref());
+                bind(&mut f.trace_flush[0], lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
+            }
         }
 
         // 5. Decode <-> Fetch & Bridge.
         {
             let mut d = decode.borrow_mut();
-            bind(&mut d.decode_squash_to_fetch, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_squash_to_fetch_ref());
+            bind(&mut d.decode_squash_to_fetch, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::decode_squash_to_fetch_ref());
             bind(&mut d.decode_bpu_correction, &bridge, BridgeT::<NT, LANES>::decode_bpu_correction_ref());
-            bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_drain_sel_ref());
-            bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::get_fd_tid_not_empty_ref());
+            bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::decode_drain_sel_ref());
+            bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::get_fd_tid_not_empty_ref());
         }
 
         let paired_fe = if preset == FrontendBuildPreset::P {
@@ -862,6 +877,7 @@ impl<
             ipred,
             ftq,
             fetch,
+            live_trace,
             decode,
             trace_cfg,
             paired_fe,

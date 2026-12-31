@@ -382,3 +382,181 @@ impl<const NT: usize> TraceCacheCL<NT> {
         }
     }
 }
+
+
+// ---- Cutover 6 (T8): Live Window Trace Cache + TCT Confidence Gating ----
+
+pub const LIVE_TCT_ENTRIES: usize = 512;
+pub const LIVE_TCT_THRESHOLD: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LiveTraceLookupReq {
+    pub vaddr: u64,
+    pub ctx_sig: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LiveTraceLookupResp {
+    pub hit: bool,
+    pub data: ratchet::Bits<512>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LiveTraceInstallReq {
+    pub vaddr: u64,
+    pub ctx_sig: u64,
+    pub data: ratchet::Bits<512>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LiveTraceEntry {
+    pub valid: bool,
+    pub vaddr: u64,
+    pub ctx_sig: u64,
+    pub data: ratchet::Bits<512>,
+}
+
+pub const LIVE_TRACE_ENTRY_EMPTY: LiveTraceEntry = LiveTraceEntry {
+    valid: false,
+    vaddr: 0,
+    ctx_sig: 0,
+    data: ratchet::Bits::<512>::ZERO,
+};
+
+#[cl_component]
+pub struct LiveTraceCacheCL<const SETS: usize = 32, const WAYS: usize = 4> {
+    #[state(default = [[LIVE_TRACE_ENTRY_EMPTY; WAYS]; SETS])]
+    pub entries: [[LiveTraceEntry; WAYS]; SETS],
+    #[state(default = [0; SETS])]
+    pub rr_way: [u8; SETS],
+    #[state(default = [0; LIVE_TCT_ENTRIES])]
+    pub tct_cnt: [u8; LIVE_TCT_ENTRIES],
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_installs: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_flushes: ProbeState<u64>,
+
+    #[pending]
+    pending_installs: ratchet::PendingBatch<LiveTraceInstallReq, 2>,
+    #[pending]
+    pending_flush: ratchet::Pending<()>,
+    #[pending]
+    pending_inv_flush: ratchet::Pending<()>,
+}
+
+impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
+    pub fn construct() -> Self {
+        assert!(SETS > 0 && SETS.is_power_of_two());
+        assert!(WAYS > 0);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
+    fn set_of(&self, vaddr: u64) -> usize {
+        ((vaddr.wrapping_shr(5)) as usize) & (SETS - 1)
+    }
+
+    fn tct_idx(&self, vaddr: u64) -> usize {
+        let h = vaddr.wrapping_shr(5) ^ vaddr.wrapping_shr(14);
+        (h as usize) & (LIVE_TCT_ENTRIES - 1)
+    }
+
+    #[callee]
+    pub fn lookup(&self, req: LiveTraceLookupReq) -> LiveTraceLookupResp {
+        let tidx = self.tct_idx(req.vaddr);
+        if self.tct_cnt[tidx] < LIVE_TCT_THRESHOLD {
+            return LiveTraceLookupResp {
+                hit: false,
+                data: ratchet::Bits::<512>::ZERO,
+            };
+        }
+        let set = self.set_of(req.vaddr);
+        let mut w = 0usize;
+        while w < WAYS {
+            let e = self.entries[set][w];
+            if e.valid && e.vaddr == req.vaddr && e.ctx_sig == req.ctx_sig {
+                return LiveTraceLookupResp {
+                    hit: true,
+                    data: e.data,
+                };
+            }
+            w = w.wrapping_add(1);
+        }
+        LiveTraceLookupResp {
+            hit: false,
+            data: ratchet::Bits::<512>::ZERO,
+        }
+    }
+
+    #[callee(rdy = self.pending_installs.len() < 2)]
+    pub fn install(&mut self, req: LiveTraceInstallReq) {
+        self.pending_installs.push(req);
+    }
+
+    #[callee]
+    pub fn flush_all(&mut self) {
+        self.pending_flush.set(());
+    }
+
+    #[callee]
+    pub fn flush_inv(&mut self) {
+        self.pending_inv_flush.set(());
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        let fl_local = self.pending_flush.try_consume().is_some();
+        let fl_inv = self.pending_inv_flush.try_consume().is_some();
+        if fl_local || fl_inv {
+            let mut s = 0usize;
+            while s < SETS {
+                let mut w = 0usize;
+                while w < WAYS {
+                    self.entries[s][w].valid = false;
+                    w = w.wrapping_add(1);
+                }
+                s = s.wrapping_add(1);
+            }
+            self.pending_installs.clear();
+            probe!(self.perf_flushes += 1);
+            return;
+        }
+        for req in self.pending_installs.drain() {
+            let tidx = self.tct_idx(req.vaddr);
+            if self.tct_cnt[tidx] < 15 {
+                self.tct_cnt[tidx] = self.tct_cnt[tidx].wrapping_add(1);
+            }
+            if self.tct_cnt[tidx] < LIVE_TCT_THRESHOLD {
+                continue;
+            }
+            let set = self.set_of(req.vaddr);
+            let mut found = WAYS;
+            let mut w = 0usize;
+            while w < WAYS {
+                let e = self.entries[set][w];
+                if e.valid && e.vaddr == req.vaddr && e.ctx_sig == req.ctx_sig {
+                    found = w;
+                    break;
+                }
+                w = w.wrapping_add(1);
+            }
+            let way = if found < WAYS {
+                found
+            } else {
+                let v = self.rr_way[set] as usize;
+                self.rr_way[set] = ((v.wrapping_add(1)) % WAYS) as u8;
+                v
+            };
+            self.entries[set][way] = LiveTraceEntry {
+                valid: true,
+                vaddr: req.vaddr,
+                ctx_sig: req.ctx_sig,
+                data: req.data,
+            };
+            probe!(self.perf_installs += 1);
+        }
+    }
+}

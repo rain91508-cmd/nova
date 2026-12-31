@@ -20,6 +20,7 @@
 //!   assigning monotonically increasing global `seqnum` (starting at 1).
 
 use crate::cl::ftq::{FTQConfirmedHeadView, FTQPresentation, FTQTokenPresentation, PopHeadCountReq};
+use crate::cl::trace_cache::{LiveTraceInstallReq, LiveTraceLookupReq, LiveTraceLookupResp};
 use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::params::{
     CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_FETCH_REQ_PER_CYCLE,
@@ -53,6 +54,7 @@ const WINDOW_GRANULES: usize = FT_SIZE / 2; // 16 granules of 2 bytes
 pub struct PdbEntry {
     pub state: u8,
     pub vaddr: u64,
+    pub vctx_sig: u64,
     pub next: usize,
     pub data: Bits<512>,
     pub fault: u16,
@@ -66,6 +68,7 @@ pub struct PdbEntry {
 pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     state: PDB_FREE,
     vaddr: 0,
+    vctx_sig: 0,
     next: 0,
     data: Bits::<512>::ZERO,
     fault: 0,
@@ -361,6 +364,22 @@ pub mod pure {
         (shifted.to_u64() & 0xFFFF) as u16
     }
 
+    pub fn vm_ctx_sig(vctx: &VMContext) -> u64 {
+        let flags: u64 = (vctx.cur_priv as u64)
+            | ((vctx.mprv as u64) << 4)
+            | ((vctx.mpp as u64) << 5)
+            | ((vctx.sum as u64) << 8)
+            | ((vctx.mxr as u64) << 9)
+            | ((vctx.v as u64) << 10)
+            | ((vctx.force_virt as u64) << 11)
+            | ((vctx.size as u64) << 12);
+        let mut h = flags ^ vctx.satp.rotate_left(7);
+        h ^= vctx.vsatp.rotate_left(17);
+        h ^= vctx.hgatp.rotate_left(29);
+        h ^= vctx.tcsr_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h
+    }
+
     pub fn build_icache_req(
         vaddr: u64,
         tid: usize,
@@ -470,6 +489,7 @@ pub struct FetchCL<
     const FQ_CAP: usize = FETCH_QUEUE_DEPTH,
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const TRACE_ENABLE: bool = false,
 > {
     // Global state.
     #[state(default = ProbeVal::new(1))]
@@ -585,6 +605,12 @@ pub struct FetchCL<
     pub csr_read: Caller<(usize, u32), u64>,
     #[caller]
     pub csr_vm_read: Caller<usize, VMContext>,
+    #[caller]
+    pub trace_lookup: Vec<Caller<LiveTraceLookupReq, LiveTraceLookupResp>>,
+    #[caller]
+    pub trace_install: Vec<Caller<LiveTraceInstallReq, ()>>,
+    #[caller]
+    pub trace_flush: Vec<Caller<(), ()>>,
 }
 
 impl<
@@ -593,7 +619,8 @@ impl<
         const FQ_CAP: usize,
         const PDB_CAP: usize,
         const LANES: usize,
-    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>
+        const TRACE_ENABLE: bool,
+    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>
 {
     // Free and live entries use the same next link. PDB_CAP ends the free list.
     const RESET_PDB: [PdbEntry; PDB_CAP] = {
@@ -614,7 +641,13 @@ impl<
             LANES == 1 || LANES == 2,
             "Fetch maxFetchReqPerCycle ({LANES}) must be 1 or 2"
         );
-        Self::cl_new()
+        let mut f = Self::cl_new();
+        if TRACE_ENABLE {
+            f.trace_lookup = vec![Caller::unbound()];
+            f.trace_install = vec![Caller::unbound()];
+            f.trace_flush = vec![Caller::unbound()];
+        }
+        f
     }
 }
 
@@ -625,7 +658,8 @@ impl<
         const FQ_CAP: usize,
         const PDB_CAP: usize,
         const LANES: usize,
-    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>
+        const TRACE_ENABLE: bool,
+    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>
 {
     #[callee(vis = bypass)]
     pub fn icache_resp(&mut self, resp: ICacheToFetchResp) {
@@ -719,6 +753,12 @@ impl<
                 let ci = bc.commit_info[t];
                 if ci.squash {
                     squashed_tid[t] = true;
+                }
+                if ci.icache_flush && TRACE_ENABLE {
+                    let tc_port = 0usize;
+                    if self.trace_flush[tc_port].rdy() {
+                        self.trace_flush[tc_port].call(());
+                    }
                 }
                 if ci.icache_flush && !held_fl_valid {
                     let mut fl = ICACHE_FLUSH_REQ_EMPTY;
@@ -839,6 +879,16 @@ impl<
             }
             let slot = index % PDB_CAP;
             if pdb[rtid][slot].state == PDB_ALLOCATED {
+                if TRACE_ENABLE && resp.fault == 0 {
+                    let tc_port = 0usize;
+                    if self.trace_install[tc_port].rdy() {
+                        self.trace_install[tc_port].call(LiveTraceInstallReq {
+                        vaddr: pdb[rtid][slot].vaddr,
+                        ctx_sig: pdb[rtid][slot].vctx_sig,
+                        data: resp.data,
+                        });
+                    }
+                }
                 pdb[rtid][slot].state = PDB_DATA_VALID;
                 pdb[rtid][slot].data = resp.data;
                 pdb[rtid][slot].fault = resp.fault;
@@ -1264,12 +1314,15 @@ impl<
             } else {
                 VM_CONTEXT_M_BARE
             };
+            let ctx_sig = if TRACE_ENABLE { pure::vm_ctx_sig(&vctx) } else { 0 };
             let mut lanes = FetchReqLanes {
                 reqs: [FETCH_TO_ICACHE_REQ_EMPTY; 2],
-                count: candidate,
+                count: 0,
             };
             let mut stamps = [FETCH_TARGET_STAMP_EMPTY; 2];
             let mut vaddrs = [0u64; 2];
+            let mut trace_hit = [false; 2];
+            let mut trace_data = [Bits::<512>::ZERO; 2];
             let mut li = 0;
             while li < candidate {
                 let entry = presentation.fts[li].expect("presented FT");
@@ -1278,19 +1331,43 @@ impl<
                 let txn_id = tid.wrapping_mul(PDB_CAP).wrapping_add(free_slots[li]) as u16;
                 stamps[li] = stamp;
                 vaddrs[li] = vaddr;
-                lanes.reqs[li] = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
+                if TRACE_ENABLE {
+                    let tc_port = 0usize;
+                    let tr = self.trace_lookup[tc_port].call(LiveTraceLookupReq { vaddr, ctx_sig });
+                    if tr.hit {
+                        trace_hit[li] = true;
+                        trace_data[li] = tr.data;
+                        li += 1;
+                        continue;
+                    }
+                }
+                lanes.reqs[lanes.count] = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
+                lanes.count += 1;
                 li += 1;
             }
-            // Acceptance prefix: cache-ready path returns the accepted
-            // count; the not-ready path takes all candidates into the
-            // pending slots.
-            let port_ready = self.icache_req.rdy();
-            let accepted = if port_ready {
+            // Acceptance prefix: trace-hit lanes bypass ICache completely;
+            // missing lanes go to icache_req (or held_ics if port not ready).
+            let port_ready = lanes.count == 0 || self.icache_req.rdy();
+            let ic_accepted = if lanes.count == 0 {
+                0
+            } else if port_ready {
                 let n = self.icache_req.call(lanes);
-                if n > candidate { candidate } else { n }
+                if n > lanes.count { lanes.count } else { n }
             } else {
-                candidate
+                lanes.count
             };
+            let mut accepted = 0usize;
+            let mut ic_seen = 0usize;
+            while accepted < candidate {
+                if trace_hit[accepted] {
+                    accepted += 1;
+                } else if ic_seen < ic_accepted {
+                    ic_seen += 1;
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
             if accepted == 0 {
                 continue;
             }
@@ -1301,10 +1378,11 @@ impl<
                 let slot = free_slots[li];
                 pdb_free_head[tid] = pdb[tid][slot].next;
                 pdb[tid][slot] = PdbEntry {
-                    state: PDB_ALLOCATED,
+                    state: if trace_hit[li] { PDB_DATA_VALID } else { PDB_ALLOCATED },
                     next: 0,
                     vaddr: vaddrs[li],
-                    data: Bits::<512>::ZERO,
+                    vctx_sig: ctx_sig,
+                    data: if trace_hit[li] { trace_data[li] } else { Bits::<512>::ZERO },
                     fault: 0,
                     fault_addr: 0,
                     fault_addr2: 0,
@@ -1322,10 +1400,10 @@ impl<
                 perf_allocs = perf_allocs.wrapping_add(1);
                 li += 1;
             }
-            if !port_ready {
+            if !port_ready && lanes.count > 0 {
                 // Port was not ready at grant: stand in pending slots.
                 held_ics = lanes.reqs;
-                held_ic_count = accepted;
+                held_ic_count = lanes.count;
             }
         }
 
