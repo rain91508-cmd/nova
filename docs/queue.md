@@ -148,7 +148,7 @@ These items extend L1D-1 and L1D-2. A5 and A6 are ruled. Rows below carry exact 
 
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|
-| PL2-1 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | PA and result timing | Block C1 offer/C3 resolve evidence landed; core-composed offer/resolve tap, absolute C9/C10-C11 edges, neighbour hint/keep-cancel tables and vector lead (deviation series-2) remain |
+| PL2-1 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | PA and result timing | Block C1 offer/C3 resolve and absolute C9 predicted / C10 verified edge pin landed (landing_2026-12-31-dcache-absolute-c9-c11-pin.md); core-composed offer/resolve tap, neighbour hint/keep-cancel tables and vector lead (deviation series-2) remain |
 | PL2-2 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Inclusive peers | ICache memory/prefetch-push naming reconciled 2026-12-31; CacheCtrl spec absent, LSQ release producer text stale (deviation series-2), composed concurrent random for snoop progress remain; block random landed |
 | PL2-3 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Walks and prefetch | MMU refused A/D and D-bit contract text present; MMU-PL2 seam acceptance and I/D prefetcher engine (platform-sourced today) remain; pl2_service_uvm prefetch promotion timeout fixed (landing_2026-12-31-dcache-prefetch-promotion-fix.md) |
 | PL2-4 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Uncached ordering | Order positions tid>=4, paired demand and PMA classification closed; LSQ neighbour order-allocator text; async-fault IRQ handler clear and hart attribution (platform) |

@@ -637,28 +637,49 @@ fn spec_keep_pl2_hit_predictor_and_hint() {
     // Three L1-miss / PL2-hit keeps: verified, verified (trains
     // to Threshold), predicted. Predictor trains only on the
     // verified demand hits.
+    // Absolute edge pin (PL2 spec 4.1): C0 is the accepted
+    // prologue edge, the offer routes at C1, keep resolves at
+    // C3, a correct prediction routes the cluster result at
+    // C7 and delivers to the LSQ at C9, and the verified path
+    // routes at C8 and delivers at C10 (inside the C10-C11
+    // verified target). The rig L2_LAT of 6 is the C1-to-C7
+    // route span; the registered relay plus L1D overlay and
+    // delivery account for the final two edges.
     let mut resp_delta = Vec::new();
+    let mut pl2_delta = Vec::new();
+    let mut c0s = Vec::new();
     for i in 0..3 {
         h.l1_inval(A);
         let cflow = 10 + i;
         let c0 = h.paired(0, cflow, A);
+        c0s.push(c0);
+        let offer = h.offer_log.last().unwrap();
+        assert_eq!(offer.0, c0 + 1, "offer routes at C1 (4.1)");
+        assert_eq!(offer.1.cflow_hint, cflow);
         let (cs, st) = h.wait_status(cflow);
-        assert_eq!(cs, c0 + 3);
+        assert_eq!(cs, c0 + 3, "status at C3 (4.1)");
         assert!(!st.hit, "L1 miss");
-        assert!(h.resolve_log.last().unwrap().1.keep);
+        let resolve = h.resolve_log.last().unwrap();
+        assert_eq!(resolve.0, c0 + 3, "keep resolves at C3 (4.1)");
+        assert!(resolve.1.keep);
         let (cr, r) = h.wait_resp(cflow);
         assert_eq!(r.data, extract(&line_seed(A), 0, 8));
         resp_delta.push(cr - c0);
+        let pl2_resp = h
+            .pl2_resp_log
+            .iter()
+            .rev()
+            .find(|(_, x)| x.cflow_hint == cflow)
+            .expect("one PL2 cluster result per keep");
+        pl2_delta.push(pl2_resp.0 - c0);
         h.ticks(4);
     }
-    assert_eq!(resp_delta[0], resp_delta[1], "verified keeps share latency");
-    assert_eq!(
-        resp_delta[2] + 1,
-        resp_delta[0],
-        "correct prediction returns one cycle before the verified path (4.1)"
-    );
+    assert_eq!(pl2_delta, vec![8, 8, 7], "verified route C8, predicted route C7 (4.1)");
+    assert_eq!(resp_delta, vec![10, 10, 9], "verified delivery C10, predicted delivery C9 (4.1)");
     assert_eq!(h.hint_log.len(), 1, "hint only for the verified predicted hit (4.2)");
-    let hint = h.hint_log[0].1;
+    let (hint_cycle, hint) = h.hint_log[0];
+    assert_eq!(hint_cycle, c0s[2] + 3, "hint issues at the C3 keep edge (4.2)");
+    assert_eq!(hint.expected_edge, c0s[2] + 9, "hint names the C9 LSQ delivery edge (4.2)");
     assert_eq!(hint.cflow_hint, 12);
     assert_eq!(hint.lane, 0);
     assert!(h.ordinary_log.is_empty(), "all three demands were keeps");
