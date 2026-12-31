@@ -192,8 +192,9 @@ impl Mem {
 /// One reference walk outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefOut {
-    /// paddr, perm (R=1,W=2,X=4)
-    Ok(u64, u8),
+    /// paddr, perm (R=1,W=2,X=4), memory_type under the
+    /// default all-cacheable PMA table (leaf PBMT alone)
+    Ok(u64, u8, u8),
     /// fault code
     Fault(u64),
 }
@@ -239,8 +240,10 @@ fn ref_walk(
     for level in (0..=2u32).rev() {
         let idx = (vaddr >> (12 + 9 * level)) & 0x1FF;
         let raw = *mem.ptes.get(&(table + idx * 8)).unwrap_or(&0);
-        // Reserved field, napot bit, PBMT: nonzero faults (4.8).
-        if raw & 0xFFC0_0000_0000_0000 != 0 {
+        // Reserved field and napot bit fault; Svpbmt leaf
+        // PBMT 1/2 stand, reserved 3 faults (4.8).
+        let pbmt = raw >> 61 & 0x3;
+        if raw & 0x9FC0_0000_0000_0000 != 0 || pbmt == 3 {
             return RefOut::Fault(page_code(is_i, cmd));
         }
         let rwx = raw & (PTE_R | PTE_W | PTE_X);
@@ -248,8 +251,9 @@ fn ref_walk(
             return RefOut::Fault(page_code(is_i, cmd));
         }
         if rwx == 0 {
-            // Pointer entry; D/A/U set or bottom level faults.
-            if raw & (PTE_D | PTE_A | PTE_U) != 0 || level == 0 {
+            // Pointer entry; D/A/U or PBMT set, or bottom
+            // level, faults.
+            if raw & (PTE_D | PTE_A | PTE_U) != 0 || pbmt != 0 || level == 0 {
                 return RefOut::Fault(page_code(is_i, cmd));
             }
             table = ((raw >> 10) & 0xFFF_FFFF_FFFF) << 12;
@@ -291,7 +295,12 @@ fn ref_walk(
         }
         let mask = (1u64 << shift) - 1;
         let paddr = (ppn << 12 & !mask) | (vaddr & mask);
-        return RefOut::Ok(paddr, perm);
+        let mem_type = match pbmt {
+            1 => 1, // memoryPbmtNc
+            2 => 2, // memoryPbmtIo
+            _ => 0, // cacheable under the default table
+        };
+        return RefOut::Ok(paddr, perm, mem_type);
     }
     unreachable!()
 }
@@ -304,7 +313,7 @@ fn ref_d(mem: &Mem, req: &TranslateReq) -> RefOut {
     };
     let mode = req.satp >> 60 & 0xF;
     if (eff == 3 && req.cur_priv == 3) || mode == 0 {
-        return RefOut::Ok(req.vaddr, 0x7); // identity (4.1)
+        return RefOut::Ok(req.vaddr, 0x7, 0); // identity (4.1)
     }
     ref_walk(
         mem,
@@ -321,7 +330,7 @@ fn ref_d(mem: &Mem, req: &TranslateReq) -> RefOut {
 fn ref_i(mem: &Mem, req: &ITLBReq) -> RefOut {
     let mode = req.satp >> 60 & 0xF;
     if req.cur_priv == 3 || mode == 0 {
-        return RefOut::Ok(req.vaddr, 0x7);
+        return RefOut::Ok(req.vaddr, 0x7, 0);
     }
     ref_walk(
         mem,
@@ -345,7 +354,8 @@ const OP_BINS: &[&str] = &[
     "fence_asid_scope", "fence_global_survives", "fence_epoch_kill", "fence_identity_during",
     "fence_held_rewalk", "delegation_a_fault", "delegation_d_split", "cas_retry",
     "cas_exhausted", "cas_write_fault", "pl2_read_fault", "reserved_fault", "napot_fault",
-    "pbmt_fault", "wor_fault", "misaligned_superpage", "invalid_leaf", "pointer_fault",
+    "pbmt_nc_accept", "pbmt_io_accept", "pbmt_reserved_fault",
+    "pbmt_pointer_fault", "wor_fault", "misaligned_superpage", "invalid_leaf", "pointer_fault",
     "ad_port_not_ready", "resp_backpressure", "missq_full_hold", "hit_behind_miss",
     "seven_lane_batch", "bank_conflict_retry", "l2_rate_limit", "completion_serialize",
     "grant_oldest_first", "evict_plru", "overlap_evict", "fetch_walk_hit", "fetch_fault",
@@ -954,9 +964,9 @@ fn fence(form: u8, addr: Option<u64>, asid: Option<u16>, vmid: Option<u16>) -> M
 fn issue_d(ctx: &Ctx, h: &Handles, req: TranslateReq) -> Rc<Cell<bool>> {
     let sh = &h.shared;
     let out = ref_d(&sh.mem.borrow(), &req);
-    let (paddr, code) = match out {
-        RefOut::Ok(pa, _) => (pa, 0),
-        RefOut::Fault(c) => (0, c),
+    let (paddr, code, mem_type) = match out {
+        RefOut::Ok(pa, _, mt) => (pa, 0, mt),
+        RefOut::Fault(c) => (0, c, 0),
     };
     let eff = if req.cur_priv == 3 && req.mprv && req.mpp != 3 { req.mpp } else { req.cur_priv };
     let identity = (eff == 3 && req.cur_priv == 3) || (req.satp >> 60 & 0xF) == 0;
@@ -977,7 +987,7 @@ fn issue_d(ctx: &Ctx, h: &Handles, req: TranslateReq) -> Rc<Cell<bool>> {
     sh.d_board.borrow_mut().write_expected(
         ctx,
         req.tag,
-        (paddr, code, if code == 0 { 0 } else { req.vaddr }, req.epoch, req.tlb_hint, 0, 0),
+        (paddr, code, if code == 0 { 0 } else { req.vaddr }, req.epoch, req.tlb_hint, 0, mem_type),
     );
     send_async(ctx, h.d_seqr.clone(), req)
 }
@@ -1034,7 +1044,7 @@ fn issue_i(ctx: &Ctx, h: &Handles, req: ITLBReq) -> Rc<Cell<bool>> {
     let sh = &h.shared;
     let out = ref_i(&sh.mem.borrow(), &req);
     let (paddr, perm, code) = match out {
-        RefOut::Ok(pa, perm) => (pa, perm, 0u16),
+        RefOut::Ok(pa, perm, _) => (pa, perm, 0u16),
         RefOut::Fault(c) => (0, 0, c as u16),
     };
     let identity = req.cur_priv == 3 || (req.satp >> 60 & 0xF) == 0;
@@ -1410,12 +1420,11 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             tag
         };
         // Leaf encoding faults (4.8), each on a fresh page.
-        let cases: [(u64, u64, &str); 6] = [
+        let cases: [(u64, u64, &str); 5] = [
             (30, 0, "invalid_leaf"),
             (31, PTE_V | PTE_W | PTE_A | PTE_D, "wor_fault"),
             (32, PTE_V | PTE_R | PTE_A | PTE_D | (1 << 59), "reserved_fault"),
             (33, PTE_V | PTE_R | PTE_A | PTE_D | PTE_N, "napot_fault"),
-            (34, PTE_V | PTE_R | PTE_A | PTE_D | (1 << 61), "pbmt_fault"),
             (35, PTE_V | PTE_U, "pointer_fault"),
         ];
         for (page, flags, label) in cases {
@@ -1428,6 +1437,41 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             do_d(&ctx, &h, d_req(next(), page << 12, MMU_CMD_LD)).await;
             check(&ctx, pl2_count(&h) > before, format!("{label} fills nothing"));
         }
+        // Svpbmt (4.8): leaf PBMT 1 (NC) and 2 (IO) stand
+        // and classify under the default table; reserved 3
+        // faults and fills nothing; a nonzero pointer PBMT
+        // faults. Fresh pages keep each walk uncached; the
+        // pointer case fences first so the root pointer
+        // re-reads, and restores the root after.
+        sh.mem.borrow_mut().set_leaf(34, PTE_V | PTE_R | PTE_A | PTE_D | (1 << 61));
+        let resp = do_d(&ctx, &h, d_req(next(), 34 << 12, MMU_CMD_LD)).await;
+        check(&ctx, resp.fault.fault_code == 0, "pbmt NC leaf stands".into());
+        check(&ctx, resp.memory_type == 1, "pbmt NC classifies memoryPbmtNc".into());
+        sh.op("pbmt_nc_accept");
+        sh.mem.borrow_mut().set_leaf(36, PTE_V | PTE_R | PTE_A | PTE_D | (2 << 61));
+        let resp = do_d(&ctx, &h, d_req(next(), 36 << 12, MMU_CMD_LD)).await;
+        check(&ctx, resp.fault.fault_code == 0, "pbmt IO leaf stands".into());
+        check(&ctx, resp.memory_type == 2, "pbmt IO classifies memoryPbmtIo".into());
+        sh.op("pbmt_io_accept");
+        sh.mem.borrow_mut().set_leaf(37, PTE_V | PTE_R | PTE_A | PTE_D | (3 << 61));
+        let resp = do_d(&ctx, &h, d_req(next(), 37 << 12, MMU_CMD_LD)).await;
+        check(&ctx, resp.fault.fault_code == 13, "pbmt reserved leaf faults".into());
+        sh.op("pbmt_reserved_fault");
+        let before = pl2_count(&h);
+        do_d(&ctx, &h, d_req(next(), 37 << 12, MMU_CMD_LD)).await;
+        check(&ctx, pl2_count(&h) > before, "pbmt reserved fills nothing".into());
+        do_fence(&ctx, &h, fence(MMU_FENCE_SFENCE_VMA, None, None, None)).await;
+        sh.mem.borrow_mut().ptes.insert(0x1_0000, pte(0x11, PTE_V) | (1 << 61));
+        let resp = do_d(&ctx, &h, d_req(next(), 38 << 12, MMU_CMD_LD)).await;
+        check(&ctx, resp.fault.fault_code == 13, "pbmt pointer faults".into());
+        sh.op("pbmt_pointer_fault");
+        sh.mem.borrow_mut().ptes.insert(0x1_0000, pte(0x11, PTE_V));
+        do_fence(&ctx, &h, fence(MMU_FENCE_SFENCE_VMA, None, None, None)).await;
+        // A fetch leaf PBMT stands and drops: the instruction
+        // response carries no memory type (4.8).
+        sh.mem.borrow_mut().set_leaf(39, PTE_V | PTE_R | PTE_X | PTE_A | PTE_D | (1 << 61));
+        let resp = do_i(&ctx, &h, i_req(90, 39 << 12)).await;
+        check(&ctx, resp.fault == 0, "fetch pbmt NC leaf stands".into());
         // Misaligned 2M leaf.
         sh.mem.borrow_mut().ptes.insert(
             0x1_1000 + 16,

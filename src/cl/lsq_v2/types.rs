@@ -84,6 +84,25 @@ impl PmaTable {
         let mut t = Self::empty();
         let mut i = 0;
         while i < src.len() {
+            // Construction refusals (Block section 2.5): an
+            // empty range covers nothing and names no region;
+            // base + size past the address space wraps the
+            // match test. The full-space form base 0, size 0
+            // is the one legal zero size. Overlap stays legal:
+            // the last match wins. No alignment rule stands
+            // in the spec, so none refuses here.
+            let r = src[i];
+            assert!(
+                r.size != 0 || r.base == 0,
+                "PmaTable: empty PMA region, size 0 at base {:#x}",
+                r.base
+            );
+            assert!(
+                r.base.checked_add(r.size).is_some(),
+                "PmaTable: PMA region base {:#x} + size {:#x} overflows",
+                r.base,
+                r.size
+            );
             t.regions[i] = src[i];
             t.regions[i].valid = true;
             i += 1;
@@ -92,6 +111,10 @@ impl PmaTable {
         t
     }
 }
+
+/// Default table as a constant: Ratchet state defaults
+/// take value construction, not a call.
+pub const PMA_TABLE_DEFAULT: PmaTable = PmaTable::default_all_cacheable();
 
 /// Data TLB translation command class (Block §3.1, MMU spec section 3.1).
 pub const CMD_LD: u8 = 0;

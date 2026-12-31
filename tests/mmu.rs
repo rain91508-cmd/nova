@@ -277,8 +277,10 @@ fn test_mmu_sv39_reserved_pte_bits_59_60_fault() {
     assert_eq!(sv39_parse_pte(valid_nleaf, 2, 0x1000, true, false, 1).0, 0); // WALK_TABLE
     assert_eq!(sv39_parse_pte(valid_leaf, 0, 0x1000, true, false, 1).0, 1);  // WALK_LEAF
 
-    // Every reserved/PBMT/N upper bit [63:54] (including bits 59 and 60) must fault on both
-    // non-leaf and leaf PTEs.
+    // Every reserved/N upper bit [63:54] except PBMT [62:61]
+    // (including bits 59 and 60) must fault on both non-leaf
+    // and leaf PTEs. A nonzero PBMT faults on a non-leaf PTE
+    // (MMU spec section 4.8).
     for bit in 54u32..=63u32 {
         let mask = 1u64 << bit;
         assert_eq!(
@@ -286,10 +288,64 @@ fn test_mmu_sv39_reserved_pte_bits_59_60_fault() {
             2, // WALK_FAULT
             "non-leaf PTE with bit {bit} set must fault"
         );
+        if bit == 61 || bit == 62 {
+            continue; // Svpbmt leaf values, checked below.
+        }
         assert_eq!(
             sv39_parse_pte(valid_leaf | mask, 0, 0x1000, true, false, 1).0,
             2, // WALK_FAULT
             "leaf PTE with bit {bit} set must fault"
         );
+    }
+
+    // Svpbmt (section 4.8): leaf PBMT 1 (NC) and 2 (IO)
+    // stand and return the value, on the data side and the
+    // fetch side alike; reserved 3 faults on leaf and
+    // non-leaf entries.
+    for (pbmt, is_dside) in [(1u64, true), (2, true), (1, false), (2, false)] {
+        let parsed = sv39_parse_pte(
+            valid_leaf | (pbmt << 61),
+            0,
+            0x1000,
+            is_dside,
+            false,
+            1,
+        );
+        assert_eq!(parsed.0, 1, "leaf PBMT {pbmt} stands"); // WALK_LEAF
+        assert_eq!(parsed.5, pbmt as u8, "leaf PBMT {pbmt} returns");
+    }
+    assert_eq!(
+        sv39_parse_pte(valid_leaf | (3 << 61), 0, 0x1000, true, false, 1).0,
+        2, // WALK_FAULT
+        "leaf PBMT 3 is reserved and faults"
+    );
+    assert_eq!(
+        sv39_parse_pte(valid_nleaf | (3 << 61), 2, 0x1000, true, false, 1).0,
+        2, // WALK_FAULT
+        "non-leaf PBMT 3 is reserved and faults"
+    );
+}
+
+#[test]
+fn test_mmu_svpbmt_two_stage_fold_selects_vs() {
+    use nova::cl::mmu::{pure::combine_and_ad, WALK_STATE_EMPTY};
+
+    // Spec section 4.9: a nonzero virtual-supervisor PBMT
+    // overrides the guest value; zero takes the guest value.
+    // NC against IO must never form the reserved value 3.
+    for vs in 0u8..=2 {
+        for g in 0u8..=2 {
+            let mut w = WALK_STATE_EMPTY;
+            w.vs_pbmt = vs;
+            w.g_pbmt = g;
+            w.vs_a = true;
+            w.vs_d = true;
+            w.g_a = true;
+            w.g_d = true;
+            combine_and_ad(&mut w);
+            let expected = if vs != 0 { vs } else { g };
+            assert_eq!(w.leaf_pbmt, expected, "vs {vs} guest {g}");
+            assert_eq!(w.park_kind, 1, "vs {vs} guest {g} parks success");
+        }
     }
 }

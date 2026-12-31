@@ -46,6 +46,7 @@ use crate::cl::types::{
     ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
     TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
+use crate::cl::lsq_v2::types::{self as lsq_types, PmaTable, PMA_TABLE_DEFAULT};
 use crate::cl::params::MAX_THREADS;
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
 
@@ -441,7 +442,7 @@ pub mod pure {
     use crate::cl::types::{
         FaultInfo, ITLBReq, ITLBResp, MMUFenceScope, TranslateReq, TranslateResult, FAULT_NONE,
         ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_PERM_FULL, ITLB_PERM_R, ITLB_PERM_W,
-        ITLB_PERM_X, MEM_TYPE_CACHEABLE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_LD, MMU_CMD_ST,
+        ITLB_PERM_X, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_LD, MMU_CMD_ST,
         MMU_FENCE_SFENCE_VMA, TRANSLATE_RESULT_EMPTY,
     };
 
@@ -459,14 +460,6 @@ pub mod pure {
 
     pub fn ad_hit_ok(a: bool, d: bool, is_store: bool) -> bool {
         a && (d || !is_store)
-    }
-
-    pub fn classify_pbmt(pbmt: u8) -> u8 {
-        if pbmt <= 2 {
-            pbmt
-        } else {
-            MEM_TYPE_CACHEABLE
-        }
     }
 
     pub fn d_eff_priv(req: &TranslateReq) -> u8 {
@@ -814,12 +807,15 @@ pub mod pure {
         let ptshift = (level as u32).wrapping_mul(9);
         let ppn = pte.wrapping_shr(10) & 0x0FFF_FFFF_FFFF;
 
-        if (pte & (PTE_RSVD | PTE_N | PTE_PBMT)) != 0 {
+        // Svpbmt (spec section 4.8): leaf PBMT 1 (NC) and 2
+        // (IO) stand; 3 is reserved and faults on any entry;
+        // a nonzero PBMT on a pointer entry faults below.
+        if (pte & (PTE_RSVD | PTE_N)) != 0 || (pte & PTE_PBMT) == PTE_PBMT {
             return (WALK_FAULT, 0, 0, false, PAGE_4K, 0, false);
         }
         let rwx = pte & (PTE_R | PTE_W | PTE_X);
         if (pte & PTE_V) != 0 && rwx == 0 {
-            if (pte & (PTE_D | PTE_A | PTE_U)) != 0 || level == 0 {
+            if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT)) != 0 || level == 0 {
                 return (WALK_FAULT, 0, 0, false, PAGE_4K, 0, false);
             }
             return (
@@ -1064,7 +1060,13 @@ pub mod pure {
         w.leaf_user = w.vs_user && w.g_user;
         w.leaf_global = w.vs_global && w.g_global;
         w.leaf_size = w.vs_size.min(w.g_size);
-        w.leaf_pbmt = w.vs_pbmt | w.g_pbmt;
+        // Svpbmt fold (spec section 4.9): a nonzero
+        // virtual-supervisor value overrides the guest value;
+        // a zero virtual-supervisor value takes the guest
+        // value. The fold is a select, never a bitwise OR:
+        // NC in one stage and IO in the other must not form
+        // the reserved value 3.
+        w.leaf_pbmt = if w.vs_pbmt != 0 { w.vs_pbmt } else { w.g_pbmt };
         w.leaf_a = w.vs_a && w.g_a;
         w.leaf_d = w.vs_d && w.g_d;
         let is_store = !w.is_i && is_store_class(w.dreq.cmd);
@@ -1454,6 +1456,13 @@ pub struct MMUCL<
     pub state_fence_gen: u64,
     #[state(default = false)]
     pub pma_check_en: bool,
+    /// PMA region table for `memory_type` classification
+    /// (LSQ Block sections 2.5 and 5.2). Construction-time
+    /// state like `pma_check_en`: the testbench injects the
+    /// table; the default covers all physical memory as
+    /// cacheable Memory. The step delta does not carry it.
+    #[state(default = PMA_TABLE_DEFAULT)]
+    pub pma_regions: PmaTable,
     #[state(default = false)]
     pub state_fence_active: bool,
     #[state(default = MMU_FENCE_SFENCE_VMA)]
@@ -2098,6 +2107,11 @@ impl<
                     resp = pure::d_fault(&req, pure::access_fault_code(false, req.cmd), 0, 0);
                 } else {
                     resp = pure::d_identity(&req);
+                    // No PTE on the identity path: classify
+                    // with pbmt = PMA(00); the table alone
+                    // decides (LSQ Block section 5.2).
+                    resp.memory_type =
+                        lsq_types::pure::classify_mem_type(&self.pma_regions, req.vaddr, 0);
                 }
                 resp_ident = true;
                 outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
@@ -2135,7 +2149,8 @@ impl<
                             resp.tag = req.tag;
                             resp.paddr = pa;
                             resp.l1_hit = true;
-                            resp.memory_type = pure::classify_pbmt(e.pbmt);
+                            resp.memory_type =
+                                lsq_types::pure::classify_mem_type(&self.pma_regions, pa, e.pbmt);
                             resp.epoch = req.epoch;
                             resp.tlb_hint = req.tlb_hint;
                             micro_update = lp;
@@ -2195,7 +2210,11 @@ impl<
                                     resp.tag = req.tag;
                                     resp.paddr = pa;
                                     resp.l1_hit = true;
-                                    resp.memory_type = pure::classify_pbmt(e.pbmt);
+                                    resp.memory_type = lsq_types::pure::classify_mem_type(
+                                        &self.pma_regions,
+                                        pa,
+                                        e.pbmt,
+                                    );
                                     resp.epoch = req.epoch;
                                     resp.tlb_hint = req.tlb_hint;
                                     touch_set = set;
@@ -3146,7 +3165,11 @@ impl<
                                 r.tag = w.dreq.tag;
                                 r.paddr = w.leaf_paddr;
                                 r.l1_hit = false;
-                                r.memory_type = pure::classify_pbmt(w.leaf_pbmt);
+                                r.memory_type = lsq_types::pure::classify_mem_type(
+                                    &self.pma_regions,
+                                    w.leaf_paddr,
+                                    w.leaf_pbmt,
+                                );
                                 r.epoch = w.dreq.epoch;
                                 r.tlb_hint = w.dreq.tlb_hint;
                                 r
@@ -3376,7 +3399,11 @@ impl<
                                             r.tag = qm.dreq.tag;
                                             r.paddr = pa;
                                             r.l1_hit = false;
-                                            r.memory_type = pure::classify_pbmt(w.leaf_pbmt);
+                                            r.memory_type = lsq_types::pure::classify_mem_type(
+                                                &self.pma_regions,
+                                                pa,
+                                                w.leaf_pbmt,
+                                            );
                                             r.epoch = qm.dreq.epoch;
                                             r.tlb_hint = qm.dreq.tlb_hint;
                                             r
@@ -3576,7 +3603,8 @@ impl<
                             r.tag = req.tag;
                             r.paddr = pa;
                             r.l1_hit = false;
-                            r.memory_type = pure::classify_pbmt(hit.pbmt);
+                            r.memory_type =
+                                lsq_types::pure::classify_mem_type(&self.pma_regions, pa, hit.pbmt);
                             r.epoch = req.epoch;
                             r.tlb_hint = req.tlb_hint;
                             r
@@ -3665,7 +3693,11 @@ impl<
                                     r.tag = wreq.tag;
                                     r.paddr = wpa;
                                     r.l1_hit = false;
-                                    r.memory_type = pure::classify_pbmt(hit.pbmt);
+                                    r.memory_type = lsq_types::pure::classify_mem_type(
+                                        &self.pma_regions,
+                                        wpa,
+                                        hit.pbmt,
+                                    );
                                     r.epoch = wreq.epoch;
                                     r.tlb_hint = wreq.tlb_hint;
                                     r
