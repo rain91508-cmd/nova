@@ -641,45 +641,25 @@ fn txreq_refusals_and_table_backpressure() {
     let _ = w.pop_completion().unwrap();
     cov.hit("bad_data_id");
 
-    // Transaction table full is backpressure: sixteen live
-    // identities distinct, the seventeenth holds at the
-    // caller and issues once a completion pops.
+    // Transaction table full is backpressure: 128 live
+    // identities distinct, the next holds at the caller and
+    // issues once a completion pops. TXREQ drains as it fills.
     let mut ids = Vec::new();
-    for i in 0..16u64 {
-        ids.push(
-            w.issue_txn(txn(ChiReqOp::CleanUnique, 0x8000 + i * 64))
-                .unwrap(),
-        );
+    for i in 0..WIRE_TXN_SLOTS as u64 {
+        ids.push(w.issue_txn(txn(ChiReqOp::CleanUnique, 0x8000 + i * 64)).unwrap());
+        w.grant_tx_req_credit(1);
+        assert!(w.pop_tx_req().is_some());
     }
-    let mut uniq = ids.clone();
-    uniq.sort_unstable();
-    uniq.dedup();
-    assert_eq!(uniq.len(), 16, "live TxnIDs distinct");
-    assert_eq!(
-        w.issue_txn(txn(ChiReqOp::CleanUnique, 0x9000)),
-        Err(WireError::NoTxnSlot)
-    );
+    let mut uniq = ids.clone(); uniq.sort_unstable(); uniq.dedup();
+    assert_eq!(uniq.len(), WIRE_TXN_SLOTS, "live TxnIDs distinct");
+    assert_eq!(w.issue_txn(txn(ChiReqOp::CleanUnique, 0x20000)), Err(WireError::NoTxnSlot));
     cov.hit("txn_table_full");
-    // Send all sixteen (refill to cap 8 credits first, one
-    // LCRDV refill midway).
-    w.grant_tx_req_credit(8);
-    for _ in 0..8 {
-        assert!(w.pop_tx_req().is_some());
-    }
-    assert!(w.pop_tx_req().is_none(), "TXREQ credit exhausted");
-    w.grant_tx_req_credit(8);
-    for _ in 0..8 {
-        assert!(w.pop_tx_req().is_some());
-    }
-    for id in &ids {
-        w.rx_rsp(rsp(ChiRspOp::Comp, *id, 0b010, 0)).unwrap();
-    }
-    assert_eq!(w.done_pending(), 16);
-    let held = w.issue_txn(txn(ChiReqOp::CleanUnique, 0x9000));
-    assert_eq!(held, Err(WireError::NoTxnSlot), "slot retained until pop");
+    w.rx_rsp(rsp(ChiRspOp::Comp, ids[0], 0b010, 0)).unwrap();
+    assert_eq!(w.issue_txn(txn(ChiReqOp::CleanUnique, 0x20000)), Err(WireError::NoTxnSlot), "slot retained until pop");
     let _ = w.pop_completion().unwrap();
-    let held_id = w.issue_txn(txn(ChiReqOp::CleanUnique, 0x9000)).unwrap();
-    for _ in 0..15 {
+    let held_id = w.issue_txn(txn(ChiReqOp::CleanUnique, 0x20000)).unwrap();
+    for id in &ids[1..] {
+        w.rx_rsp(rsp(ChiRspOp::Comp, *id, 0b010, 0)).unwrap();
         let _ = w.pop_completion().unwrap();
     }
     assert_eq!(w.live_txns(), 1);

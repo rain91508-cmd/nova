@@ -3244,8 +3244,8 @@ pub struct O3Cpu<
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>>,
     pub mmu: CompHandle<MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, NT, LANES>>,
     pub l1d:
-        CompHandle<L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>>,
-    pub pl2: CompHandle<PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32, 2, 4, 4, 2, 2>>,
+        CompHandle<L1DCacheCL<64, 8, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>>,
+    pub pl2: CompHandle<PL2CacheCL<2048, 8, 128, 8, 8, 16, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 64, 2, 4, 256, 2, 128>>,
     pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
     pub bridge: CompHandle<O3CpuBridgeCL<LANES, TRACE_ENABLE>>,
     /// Composed paired-load direct DTLB lane (ADR-0005/0010):
@@ -3319,8 +3319,8 @@ impl<
             ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, TWB, RD, L, B, BS>;
         type MmuT<const N: usize, const L: usize> =
             MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, N, L>;
-        type L1dT = L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
-        type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32, 2, 4, 4, 2, 2>;
+        type L1dT = L1DCacheCL<64, 8, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
+        type Pl2T = PL2CacheCL<2048, 8, 128, 8, 8, 16, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 64, 2, 4, 256, 2, 128>;
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
         type BrT<const L: usize, const TE: bool> = O3CpuBridgeCL<L, TE>;
 
