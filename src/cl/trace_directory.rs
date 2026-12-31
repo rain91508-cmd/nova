@@ -467,6 +467,9 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
     /// Dual arbitrary-start tag lookup over `BANKS` tag banks (lane 0 wins bank conflict).
     #[callee(vis = bypass)]
     pub fn lookup_dual(&mut self, req: TraceDualLookupReq) -> TraceDualLookupResp {
+        if req.lanes[0].valid || req.lanes[1].valid {
+            probe!(self.perf_lookups += 1);
+        }
         let mut resp = TraceDualLookupResp {
             lanes: [TRACE_LOOKUP_LANE_RESP_EMPTY; 2],
         };

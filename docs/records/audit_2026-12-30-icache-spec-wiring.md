@@ -818,3 +818,336 @@ and stated honestly: 62 covered, 47 partial, and
 as 3 mandated absence, 1 neighbour absence, and
 1 timing-unverified. No absent row is missing hardware.
 Absent does not mean unimplemented feature.
+
+## Composed dual+trace cachehier evidence (2026-12-31)
+
+New test tests/composed_trace_cachehier.rs runs one hot-loop
+program on the cachehier testbench. The form is dual lanes,
+paired prediction, trace on, 4 banks, TWB 8, ring 40, FTQ 16.
+The program runs 800 iterations in two phases. A fence.i separates the phases. A sum check sets the exit code.
+The trace-off dual baseline runs the same program.
+
+First run found a defect. Capture and publish worked:
+208 published, 208 directory installs. Trace service never
+engaged: 0 check-only requests, 0 check hits, cycles equal
+to baseline. Two causes, both spec deviations outside ICache:
+
+1. Fetch gated directory lookup on TCT preference and sent
+   negative TCT feedback on each directory miss. Cold misses
+   trained 28 confidence entries from 2 to 1. Lookup then
+   stayed off. BACv2 section 6.2b: preference gates only the
+   ownership switch of an eligible start, and a miss or
+   refusal is not a negative update. Fetch section 4.4a
+   starts the lookup beside the window access. Fix: lookup
+   is ungated, a miss sends no feedback, and entry on a hit
+   uses the section 6.2b decision with retry trial. The
+   scalar-override rule needs Decode prefix facts and stays
+   unimplemented in Fetch.
+2. Builder install carried an empty translation context.
+   Lookup carried the current privilege and roots. Identity
+   never matched. TraceCache spec: identity includes the
+   translation context, and the builder records context.
+   Fix: context rides Fetch to Decode to Rename to capture
+   to install, beside the line reference.
+
+A dead directory lookup probe also gained its increment.
+Red first: the composed test failed on 0 check-only
+requests before the fix and passes after it.
+
+Evidence after the fix, trace on: exit 0, 7217 committed,
+6647 cycles. Directory lookups 1940, installs 208,
+invalidations 4. Published 208, empty-reference cancels 0,
+mask cancels 0. Check-only sent 1629, check hits 1618,
+check misses 0, revokes 0. The fence phase invalidates and
+re-publishes; service resumes. Baseline trace off: exit 0,
+7217 committed, 6647 cycles. Cycles are equal: check-only
+service has the same latency path in this model, so this
+run proves correctness and engagement, not a cycle gain.
+TCT feedback is per check hit (1616 applied, 2 dropped),
+not the section 6.2b threshold observation. That residue
+stays open for the TCT owner.
+
+Row mapping, 15 neighbour-owned partials: row 1.1 composed
+wiring closes. Rows 0.4, D1, D3, D4 gain composed fence and
+dual-lane evidence and stay partial on owner legs. Rows
+3.1b, 4.2a to 4.2d, 4.7a, 4.7b, 4.7f, 4.7g, 4.9 stay
+partial: this run is M-mode bare translation and does not
+exercise privilege, paging, guest fence, or identity
+translation. Census moves to 63 covered, 46 partial, and
+5 implementation-absent of 114.
+
+## Composed Sv39 paging cachehier evidence (2026-12-31)
+
+New test tests/composed_paging_cachehier.rs runs one program
+on the cachehier testbench. The form is dual lanes, paired
+prediction, trace on, 4 banks, TWB 8, ring 40, FTQ 16.
+M-mode boot writes satp for an Sv39 root with ASID 1. Boot
+then drops to S-mode with mret. S-mode executes through the
+ICache under translation. No code change was necessary. No
+defect was found. The first hang was a test defect: MPRV
+stayed set for the M-mode exit store, and the store faulted
+as a user access. The program now records that fault as
+evidence and clears MPRV before data access.
+
+Evidence, exit 0, 7774 committed, 13857 cycles. Phase
+bitmap 0x7FF: all 11 phases pass. Trace under paging:
+published 228, directory installs 228, directory lookups
+4825, invalidations 26. Check-only sent 1652, check hits
+1631, check misses 0, revokes 0. The hot loop runs 800
+iterations in S-mode with fence.i between the halves. The
+sum check passes. Trace identity matches under the S-mode
+translation context.
+
+Privilege and context: M-mode fetch continues with satp
+set and MPRV set with MPP as user. A data load in that
+state faults with cause 13. Fetch uses actual privilege.
+MPRV applies to data only. In S-mode, a user page with
+execute permission faults on fetch. A supervisor page
+executes. An ASID switch to a second root changes the alt
+page target. The global page gives the same target under
+both ASIDs. A return to ASID 1 gives the first target.
+
+Translation: a 2 MiB megapage leaf serves two stubs at
+offset 0 and offset 0x8000. The offset splice is native.
+Fetch faults: a no-execute leaf, an unmapped page, and a
+user page each trap to the S handler with cause 12. The
+handler records scause and stval, sets sepc to the resume
+address in sscratch, and returns with sret. Four faults
+in total. The fourth fault is the permission phase below.
+The composed fault cause is 12 from the neighbour walk.
+The block access fault cause 1 leg stays with its block
+evidence.
+
+Fence scope and sweep: a PTE remap with no fence gives the
+stale target. A scoped sfence.vma by address and ASID
+exposes the new target. A remap with an other-ASID
+sfence.vma keeps the stale target. An sfence.vma with no
+scope exposes the new target. An address-only sfence.vma
+exposes a remapped global page. Execute permission
+removal: the alt page executes, the PTE loses execute
+permission, a scoped sfence.vma runs, and fetch faults
+with cause 12 and stval at the alt address. Permission
+restoration and a scoped fence make the page execute
+again. No stale permission survives the fence. The global
+retention observation is not asserted: an address and
+ASID fence exposed the remapped global target in this
+run, by sweep or by eviction. The architecture permits
+either result.
+
+Fence.i in S-mode: a store changes a resident stub word.
+A call before fence.i gives the old marker. A call after
+fence.i gives the new marker. Identity: an S-mode stub at
+a virtual address equal to its physical address clears
+satp, fetches with a bare root, restores satp, and
+returns. Paging works after the excursion. M-mode boot
+is also identity fetch with satp set.
+
+Guest forms are not reachable in the composed form.
+misa reads 0x800000000034112f. The H bit is clear.
+hfence.vvma and hfence.gvma in M-mode trap with cause 2,
+illegal instruction. The handler records the cause and
+skips each instruction. sfence.vma in M-mode executes.
+Guest translation and the guest fence need the H
+extension in the composed configuration. That is a
+configuration fact, not an ICache defect. The MMU
+two-stage mechanism keeps its MMU census evidence.
+
+Reset: a second test runs the same program, then resets.
+Before reset: ITLB 3 valid, DTLB 1 valid, ICache tags 16
+valid, flush epoch 58. After reset: ITLB 0, DTLB 0, L2
+TLB 0, ICache tags 0, replacement bits 0, epoch 0. The
+neighbour TLB reset is observable composed.
+
+Row mapping, neighbour rows from the composed trace
+section. Rows 0.4, 3.1b, 4.2a, 4.2b, 4.7b, and 4.9 close.
+Row 0.4: fresh permission and fence sweep are composed;
+tag contents keep the state census. Row 3.1b: context,
+actual privilege, and MPRV are composed. Row 4.2a: the
+neighbour TLB and walk run composed. Row 4.2b: response
+permission, fault, and megapage splice are composed.
+Row 4.7b: scope selectivity and sweep are composed; ack
+waits fence in block evidence; walk drain is MMU-internal
+with MMU fence evidence. Row 4.9: reset of tags,
+replacement, and neighbour TLBs is composed; miss entry
+and park slot legs keep block evidence.
+
+Rows 4.2c, 4.2d, 4.7a, 4.7f, 4.7g, D1, D3, and D4 stay
+partial. Row 4.2c: context names the address space
+composed; a multi-hit is a neighbour violation and is
+not composed. Row 4.2d: walk fault to Fetch is composed;
+context latch at acceptance and no TLB fill on walk fault
+keep block and MMU evidence. Row 4.7a: fence form 1 is
+composed; virtualized and guest forms need H. Row 4.7f:
+the guest fence is not reachable composed, per misa
+above. Row 4.7g: identity fetch is composed; a flush by
+virtual address with a zero root has no composed
+producer. Rows D1, D3, and D4 gain dual-lane paging,
+fault, and fence evidence and stay partial on Fetch
+retention and phase legs.
+
+Census moves to 69 covered, 40 partial, and 5
+implementation-absent of 114. Six rows close. No row
+regresses.
+
+Verification, release profile: composed_paging_cachehier
+2, composed_trace_cachehier 1, icache_uvm 37, fetch 14,
+frontend_defaults 4, mmu 4, itlb 10, mmu_uvm 16. Total 88
+passed, 0 failed. Gates pass. Uncommitted on branch
+icache-audit-fixes. No push.
+
+## Verification-depth legs batch (2026-12-31)
+
+Rebased onto origin/main preserving the paging evidence
+commit as 23d9be6. Uncommitted batch on top. No production
+code change. No defect found. No spec clause is functionally
+wrong.
+
+New exact-cycle test exact_cycle_timing_legs in
+tests/icache_uvm.rs uses the Mini bare-Sim harness. Each
+Mini method is one tick. Tick counting is the cycle
+assertion. Combined-input ticks drive same-cycle
+coincidences deterministically. State reads in Mini lag
+the delta commit by one tick. Output timing is the
+assertion. State assertions read one tick later.
+
+Legs driven: hit latency one cycle with translation issue
+in the accept cycle and no accept-cycle response (5.1,
+4.1a). Fault answer responds in the answer cycle with no
+miss allocation and replacement and tag state unchanged
+(4.1a). Late translation responds in the answer cycle
+with no serial cycle (5.3). A same-cycle translation
+response resolves a just-accepted request in the accept
+cycle (5.8). A miss allocates in the answer cycle, the
+memory fetch issues exactly one cycle after allocation,
+silence holds during memory latency, and the fill
+response lands in the memory-response cycle (5.2 ICache
+leg, 5.8). The stored victim way is read before the fill
+and the fill installs in that way (4.4e). A TWB slot
+frees at the resolution edge: answering one held request
+and presenting a fifth in the same cycle refuses the
+fifth, and the next cycle accepts it. Held entries record
+the accept epoch (4.3a). Flush work starts the cycle
+after acceptance: form 0 invalidation and ack cycles are
+exact, and form 1 flush translation issues in accept+1
+(4.7j, 5.3 flush leg). A fill in the flush-done state
+answers the waiter and acknowledges in that same cycle,
+and the stale fill installs nothing (5.8, 5.9). A
+same-tick fill and flush acceptance answers the waiter
+that cycle, and flush invalidation wins at the edge with
+exact ack timing (5.9). A check-only request against a
+pending miss returns check miss in its answer cycle,
+joins no miss entry, allocates none, and the fill answers
+only the data waiter (section 4.8b). A translation answer
+in the fill cycle for its line skips the freed miss
+entry, parks, and hits next cycle with no second memory
+fetch (5.6, 5.7).
+
+Rows closing: 4.1a, 4.3a, 4.4e, 4.7j, 5.1, 5.3, 5.6,
+5.7, 5.8, 5.9, 1.4, and 6.2. The internal legs close on
+structural evidence stated here: a pure set read and a
+refill tag or replacement read leave no observable trace,
+the TWB entry field census captures no cache state, the
+phase order is the literal up_step phase sequence with
+commit applying fill before flush invalidation, and
+rows 1.4 and 6.2 rest on the directed, UVM, and composed
+ic_inv evidence plus the interface census. No stimulus
+can prove those legs. Keeping them partial would state a
+verification gap that does not exist.
+
+Rows staying partial from this batch, with reasons:
+4.4f, the FO4 order-path budget has no timing model and
+stays unverified-by-model, as row 5.10 states. 5.2, the
+walk-latency leg is neighbour-owned; the ICache leg is
+exact above. D8 and T1, T2, T3, T6, T8, T9, T10, and
+T11 stay partial on Fetch-owned, neighbour, and
+bridge-alias legs that block evidence does not define;
+the trace mechanism legs gain the check-only pending-miss
+evidence above. No row regresses.
+
+Census moves to 81 covered, 28 partial, and 5
+implementation-absent of 114. Twelve rows close.
+
+Verification, release profile: icache_uvm 38 passed,
+0 failed, including the new exact-cycle test. Gates and
+targeted counts are in the batch report. Uncommitted on
+branch icache-audit-fixes. No push.
+
+Row definitions for D8 and T1 to T11 now stand in the
+UVM verification record, section 4.8a and 4.8b row
+definitions. The remaining legs split three ways:
+block-driveable evidence depth, neighbour or composed
+evidence, and code-form or permanent-exclusion rulings.
+Census counts above are unchanged by the definitions.
+
+## Fetch legs D1, D3, D4 and trace legs T8, T11 (2026-12-31)
+
+Uncommitted batch on branch `icache-audit-fixes`, on top of
+`146e4df` (`origin/main`). No spec clause is functionally
+wrong. One defect was found and fixed. Row definitions for
+D1, D3, and D4 now stand in the UVM verification record
+beside D8 and T1 to T11; they had no written definitions
+before this batch. T8 and T11 keep their definitions there:
+source reference recheck before publication and transfer
+with revocation before use, and invalidation ack after no
+older copy can become usable with concurrent install or
+transfer losing and no epoch reliance.
+
+Fetch evidence, new test
+`dual_bank_conflict_refused_younger_represents_with_successor`
+in `tests/fetch.rs`. The sink models the ICache bank
+refusal; ICache acceptance itself keeps its block evidence
+in `icache_uvm` and `fe1_slice2`. A taken FT A at window
+`0x1000` and its target B at `0x1080` name bank 0. B's
+fallthrough C at `0x10a0` names bank 1. A and B arrive as
+one pair insert. The first presentation is A+B and accepts
+A only, the oldest feasible prefix (D1, D4). B stays at the
+FTQ cursor. The next cycle presents B+C and both accept:
+retention, re-presentation, and phase recovery with no
+bubble (D3, D4). A is presented exactly once. No resteer
+reaches the predictor, so no prediction replay occurs. The
+cancellation leg of D3 rests on the interface census: no
+Fetch cancellation port can release an accepted ICache
+transaction, and the discarded-transaction Fetch test
+keeps the slot until the late response.
+
+Revocation fanout evidence, new test
+`t8_t11_revocation_fanout_head_pops_only_when_all_accept`
+in `tests/icache_v2.rs`. The harness now binds four
+separate sinks: directory, builder, trace-cache, and
+Fetch. Per-fanout delivery was unobservable with one
+shared sink before this batch. With only the Fetch
+consumer stalled, a physical invalidation of a referenced
+line sends its ack, a check-only request then misses, and
+mask-set on the dead reference fails. No older copy can
+become usable before delivery, which is the T11 ack
+condition, and publication recheck loses (T8). No consumer
+receives a partial delivery and the queue head does not
+pop. On release, each consumer receives the same
+reference exactly once and the queue empties.
+
+Transfer evidence, new test
+`t8_t11_transfer_recheck_dead_ref_and_same_cycle_revoke_win`
+in `tests/trace_cache.rs`. A dead second source reference
+at transfer recheck revokes the whole transfer; no live
+prefix becomes usable. A revocation with no validation
+that cycle clears the staged selection. Red first: a
+selection staged in the same cycle as its revocation
+survived, because `TraceCacheCL` cleared staged selections
+before staging new ones in one commit. A later validation
+with stale live facts could then transfer a dead trace.
+The fix moves the revocation clear after staging in
+`src/cl/trace_cache.rs`, so invalidation wins a concurrent
+staging, as section 4.8b requires. The composed transfer
+path is the Fetch check-only path, not `TraceCacheCL`
+validation, which has no composed producer; composed
+evidence stands in the composed trace section above and
+the Fetch check-hit gate test. This batch does not claim
+composed `TraceCacheCL` transfer.
+
+Rows D1, D3, D4, T8, and T11 close. Census moves to 86
+covered, 23 partial, and 5 implementation-absent of 114.
+Five rows close. No row regresses.
+
+Verification, release profile, exact counts are in the
+batch report. Gates pass. Uncommitted on branch
+`icache-audit-fixes`. No push.

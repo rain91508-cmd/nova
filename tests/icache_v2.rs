@@ -239,7 +239,12 @@ struct Harness {
     flush_sink: CompHandle<FlushAckSink>,
     itlb_sink: CompHandle<ITLBReqSink>,
     fence_receiver: CompHandle<FenceReceiver>,
+    /// Directory fanout sink; also the historical alias.
     revoke_sink: CompHandle<RevokeSink>,
+    revoke_builder_sink: CompHandle<RevokeSink>,
+    revoke_cache_sink: CompHandle<RevokeSink>,
+    revoke_fetch_sink: CompHandle<RevokeSink>,
+    ic_ack_sink: CompHandle<IcInvAckSinkCL>,
     fetch_in: Caller<FetchReqLanes, usize>,
     mask_in: Caller<ICacheMaskSetReq, ICacheMaskSetResp>,
     ic_inv_in: Caller<IcInvReq, ()>,
@@ -264,7 +269,11 @@ impl Harness {
         let mut ic_comp = ICacheV2CL::<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>::construct();
         ic_comp.enable_trace_revoke();
         let dut = sim.add_named("icache_v2", ic_comp);
-        let revoke_sink = sim.add_named("revoke_sink", RevokeSink::construct());
+        let revoke_sink = sim.add_named("revoke_dir_sink", RevokeSink::construct());
+        let revoke_builder_sink =
+            sim.add_named("revoke_builder_sink", RevokeSink::construct());
+        let revoke_cache_sink = sim.add_named("revoke_cache_sink", RevokeSink::construct());
+        let revoke_fetch_sink = sim.add_named("revoke_fetch_sink", RevokeSink::construct());
         let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
         bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
         let fetch_sink = sim.add_named("fetch_sink", FetchRespSink::construct());
@@ -283,9 +292,21 @@ impl Harness {
             bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
             bind(&mut d.itlb_req2, &itlb_sink, ITLBReqSink::recv_ref());
             bind(&mut d.trace_revoke_out[0], &revoke_sink, RevokeSink::recv_ref());
-            bind(&mut d.trace_revoke_builder_out[0], &revoke_sink, RevokeSink::recv_ref());
-            bind(&mut d.trace_revoke_cache_out[0], &revoke_sink, RevokeSink::recv_ref());
-            bind(&mut d.trace_revoke_fetch_out[0], &revoke_sink, RevokeSink::recv_ref());
+            bind(
+                &mut d.trace_revoke_builder_out[0],
+                &revoke_builder_sink,
+                RevokeSink::recv_ref(),
+            );
+            bind(
+                &mut d.trace_revoke_cache_out[0],
+                &revoke_cache_sink,
+                RevokeSink::recv_ref(),
+            );
+            bind(
+                &mut d.trace_revoke_fetch_out[0],
+                &revoke_fetch_sink,
+                RevokeSink::recv_ref(),
+            );
         }
 
         type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>;
@@ -321,6 +342,10 @@ impl Harness {
             itlb_sink,
             fence_receiver,
             revoke_sink,
+            revoke_builder_sink,
+            revoke_cache_sink,
+            revoke_fetch_sink,
+            ic_ack_sink,
             fetch_in,
             mask_in,
             ic_inv_in,
@@ -334,6 +359,13 @@ impl Harness {
             itlb_cursor: 0,
             held_itlb_reqs: Vec::new(),
         }
+    }
+
+    fn set_revoke_accept(&mut self, accept: bool) {
+        self.revoke_sink.borrow_mut().accept = accept;
+        self.revoke_builder_sink.borrow_mut().accept = accept;
+        self.revoke_cache_sink.borrow_mut().accept = accept;
+        self.revoke_fetch_sink.borrow_mut().accept = accept;
     }
 
     fn map_va(&mut self, va: u64, pa: u64, fault: u16, perm: u8) {
@@ -1518,7 +1550,7 @@ fn finding2_generation_8bit_wrap_drains_before_reuse() {
 
     // Hold revocation delivery: the wrap must not reuse gen 1
     // until the broadcast drain is delivered.
-    h.revoke_sink.borrow_mut().accept = false;
+    h.set_revoke_accept(false);
     h.ic_inv(0x2000, 7);
     h.run(4);
     assert_eq!(h.dut.borrow().state_revoke_count, 2, "per-line revoke plus wrap broadcast queued");
@@ -1543,7 +1575,7 @@ fn finding2_generation_8bit_wrap_drains_before_reuse() {
 
     // Release the drain: broadcast reaches every fanout consumer,
     // then generation 1 is reused for the resident occupant.
-    h.revoke_sink.borrow_mut().accept = true;
+    h.set_revoke_accept(true);
     h.run(4);
     assert_eq!(h.dut.borrow().state_revoke_count, 0);
     assert!(
@@ -1563,7 +1595,7 @@ fn finding2_lossless_revoke_queue_backpressure_and_flush() {
     // Hold every revocation consumer. Fill the revoke queue with
     // 16 per-line revocations (depth 16): each round installs a
     // referenced line and back-invalidates it.
-    h.revoke_sink.borrow_mut().accept = false;
+    h.set_revoke_accept(false);
     for i in 0..16u8 {
         h.preload_line(0x2000, 0x2000, line, 0);
         {
@@ -1608,18 +1640,26 @@ fn finding2_lossless_revoke_queue_backpressure_and_flush() {
 
     // Release consumers: queue drains in order, the held
     // invalidation then applies and its revocation follows.
-    h.revoke_sink.borrow_mut().accept = true;
+    h.set_revoke_accept(true);
     h.run(24);
     assert_eq!(h.dut.borrow().state_revoke_count, 0);
     assert!(
         !h.dut.borrow().state_tag_valid[0][bset0][0],
         "held ic_inv applies after the queue drains"
     );
-    let delivered = h.revoke_sink.borrow().all();
-    // Four fanout consumers per revocation, 17 revocations.
-    assert_eq!(delivered.len(), 17 * 4, "every revocation reaches every consumer");
-    assert_eq!(delivered[0].gen, 1);
-    assert_eq!(delivered[16 * 4].gen, 40, "revocations stay in order");
+    // Each of the four fanout consumers receives all 17
+    // revocations, in order, exactly once.
+    for sink in [
+        &h.revoke_sink,
+        &h.revoke_builder_sink,
+        &h.revoke_cache_sink,
+        &h.revoke_fetch_sink,
+    ] {
+        let delivered = sink.borrow().all();
+        assert_eq!(delivered.len(), 17, "every revocation reaches every consumer");
+        assert_eq!(delivered[0].gen, 1);
+        assert_eq!(delivered[16].gen, 40, "revocations stay in order");
+    }
 }
 
 #[test]
@@ -1837,4 +1877,73 @@ fn finding7_revoke_enable_survives_reset() {
         h.revoke_sink.borrow().all().contains(&r0.line_ref),
         "revocation still delivers after a reset cycle"
     );
+}
+
+// ICache spec 4.8b rows T8/T11: revocation delivery is
+// per-fanout lossless. With the Fetch consumer stalled, no
+// consumer receives a partial delivery and the queue head does
+// not pop; the invalidation still wins immediately (ack sent,
+// check-only misses, mask-set on the dead reference fails), so
+// no older copy can become usable before delivery. On release,
+// directory, builder, trace-cache, and Fetch each receive the
+// same reference exactly once and the queue empties.
+#[test]
+fn t8_t11_revocation_fanout_head_pops_only_when_all_accept() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    h.preload_line(0x2000, 0x2000, line, 0);
+    let r0 = h.check_hit(20, 0x2000);
+    assert!(r0.line_ref.valid && r0.line_ref_usable);
+    assert!(h.set_mask(r0.line_ref, 0, 0));
+
+    // Stall only the Fetch fanout consumer.
+    h.revoke_fetch_sink.borrow_mut().accept = false;
+    h.ic_inv(0x2000, 7);
+    h.run(4);
+
+    // Invalidation wins before delivery: ack is out, the line
+    // is gone, and the dead reference authorizes nothing.
+    assert_eq!(h.ic_ack_sink.borrow().state_count, 1, "ic_inv ack sent");
+    let r1 = h.check_hit(21, 0x2000);
+    assert_eq!(
+        r1.check_status,
+        ICacheCheckStatus::CheckMiss,
+        "no older copy usable after invalidation, delivery or not"
+    );
+    assert!(
+        !h.set_mask(r0.line_ref, 0, 1),
+        "mask-set recheck rejects the dead reference (publication loses)"
+    );
+
+    // No partial delivery; head retained.
+    assert_eq!(h.dut.borrow().state_revoke_count, 1, "head does not pop");
+    for sink in [
+        &h.revoke_sink,
+        &h.revoke_builder_sink,
+        &h.revoke_cache_sink,
+        &h.revoke_fetch_sink,
+    ] {
+        assert_eq!(
+            sink.borrow().all().len(),
+            0,
+            "no fanout consumer receives before all accept"
+        );
+    }
+
+    // Release: every consumer receives the same reference once.
+    h.revoke_fetch_sink.borrow_mut().accept = true;
+    h.run(4);
+    assert_eq!(h.dut.borrow().state_revoke_count, 0, "queue empties");
+    for sink in [
+        &h.revoke_sink,
+        &h.revoke_builder_sink,
+        &h.revoke_cache_sink,
+        &h.revoke_fetch_sink,
+    ] {
+        assert_eq!(
+            sink.borrow().all(),
+            vec![r0.line_ref],
+            "each fanout consumer receives the revocation exactly once"
+        );
+    }
 }

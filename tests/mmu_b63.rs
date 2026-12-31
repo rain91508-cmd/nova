@@ -12,13 +12,15 @@ use nova::cl::lsq_v2::parent::{
 };
 use nova::cl::lsq_v2::psq::{PsqAsyncFaultOut, PsqDrainPaReq, PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY};
 use nova::cl::lsq_v2::types::{DtlbTranslateReq, DtlbTranslateResult, CFLOW_BEAT_EMPTY, DTLB_TRANSLATE_REQ_EMPTY};
+use nova::cl::direct_dtlb_lane::{DirectDtlbLaneCL, DIRECT_LANE_SLOTS, DIRECT_RESERVED_LANES};
 use nova::cl::mmu::MMUCL;
 use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
-    TranslateReq, TranslateResult, FAULT_NONE, ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_PERM_FULL,
-    ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MEM_TYPE_CACHEABLE, MMU_CMD_LD, MMU_CMD_ST,
-    MMU_FENCE_SFENCE_VMA, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
+    DirectDtlbReq, DirectDtlbResp, TranslateReq, TranslateResult, VMContext, FAULT_NONE,
+    ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_PERM_FULL, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY,
+    MEM_TYPE_CACHEABLE, MMU_CMD_LD, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA, TRANSLATE_REQ_EMPTY,
+    TRANSLATE_RESULT_EMPTY, VM_CONTEXT_M_BARE,
 };
 use ratchet::ProbeVal;
 use ratchet::{bind, cl_component, cl_impl, Caller, Pending, PendingBatch, Sim};
@@ -285,9 +287,15 @@ fn direct_lane_backpressure_no_drop() {
     h.d_resp.borrow_mut().ready = false;
     let mut next_tag = 20usize;
     let mut accepted = 0usize;
-    for _ in 0..80 {
+    // Section 4.16: a full response queue lowers ready, so
+    // acceptance stalls at the queue depth while the sink
+    // stalls; the requester re-presents after the drain.
+    for cycle in 0..200 {
         if accepted >= 14 {
             break;
+        }
+        if cycle == 40 {
+            h.d_resp.borrow_mut().ready = true;
         }
         let di = h.d_in.clone();
         let mut got = 0usize;
@@ -305,7 +313,6 @@ fn direct_lane_backpressure_no_drop() {
         h.tick();
     }
     assert_eq!(accepted, 14, "all requests eventually accepted");
-    h.d_resp.borrow_mut().ready = true;
     h.wait_d(15);
     let mut tags: Vec<usize> = (1..15).map(|i| h.d_item(i).tag).collect();
     tags.sort_unstable();
@@ -531,8 +538,9 @@ fn parent_direct_lane_backpressure_tracker_and_fanout() {
     let id_wd = sim.declare_external(&walk_done);
     sim.elaborate().expect("elaborate LsqV2Minimal");
 
-    // Data TLB side not ready: the lane request queues in the
-    // parent and is not presented; nothing drops.
+    // Data TLB side not ready: the dedicated lane holds in
+    // s0 and is not presented; no parent queue, nothing drops
+    // (DEV2-S5).
     sink.borrow_mut().mmu_ready = false;
     let mut ld_idx = 0u32;
     let mut ld_pos = 0u64;
@@ -573,9 +581,9 @@ fn parent_direct_lane_backpressure_tracker_and_fanout() {
     assert_eq!(sink.borrow().mmu_cnt, 0, "not presented while not ready");
     let mut done = true;
     sim.tick_parts(&mut [(id_wd, &mut || done = walk_done.call(0))]);
-    assert!(!done, "tracker holds the outstanding lane request");
+    assert!(done, "unpresented lane request is not yet tracked");
 
-    // Ready: the queued request presents exactly once.
+    // Ready: the held lane request presents exactly once.
     sink.borrow_mut().mmu_ready = true;
     for _ in 0..10 {
         if sink.borrow().mmu_cnt > 0 {
@@ -897,5 +905,238 @@ fn standalone_itlb_superpage_dedup_and_duplicate_coalesce() {
         h.mem.borrow().read_count - reads_before,
         3,
         "duplicate miss coalesced into one walk"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Spec-alignment slice class (i) item 4, 2026-12-31: paired
+// retry presentation cap (MMU spec section 3.8). Three of the
+// seven data lanes are reserved for paired presentation; work
+// that a fence epoch-kills re-presents under the new kill
+// generation inside that reservation, never across all lanes.
+// ---------------------------------------------------------------------
+
+#[cl_component]
+struct LaneCtxSource {
+    #[state(default = VM_CONTEXT_M_BARE)]
+    pub ctx: VMContext,
+}
+impl LaneCtxSource {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl LaneCtxSource {
+    #[callee]
+    pub fn read_vm_context(&self, _tid: usize) -> VMContext {
+        self.ctx
+    }
+    #[callee]
+    pub fn epoch_read(&self, _tid: usize) -> u64 {
+        0
+    }
+}
+
+#[cl_component]
+struct LaneCountSink {
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    q: PendingBatch<TranslateReq, 16>,
+}
+impl LaneCountSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl LaneCountSink {
+    #[callee]
+    pub fn recv(&mut self, msg: TranslateReq) {
+        self.q.push(msg);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.len += 1;
+        }
+    }
+}
+
+#[cl_component]
+struct LaneRespSink {
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    q: PendingBatch<DirectDtlbResp, 16>,
+}
+impl LaneRespSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl LaneRespSink {
+    #[callee]
+    pub fn recv(&mut self, msg: DirectDtlbResp) {
+        self.q.push(msg);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.len += 1;
+        }
+    }
+}
+
+#[cl_component]
+struct LaneFenceSink {
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    q: PendingBatch<MMUFence, 4>,
+}
+impl LaneFenceSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl LaneFenceSink {
+    #[callee]
+    pub fn recv(&mut self, msg: MMUFence) {
+        self.q.push(msg);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.len += 1;
+        }
+    }
+}
+
+#[cl_component]
+struct LaneTidSink {
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    q: PendingBatch<usize, 4>,
+}
+impl LaneTidSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl LaneTidSink {
+    #[callee]
+    pub fn recv(&mut self, msg: usize) {
+        self.q.push(msg);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.q.drain() {
+            self.len += 1;
+        }
+    }
+}
+
+#[test]
+fn paired_retry_representation_capped_at_reserved_lanes() {
+    let mut sim = Sim::new();
+    let lane = sim.add_named("direct_lane", DirectDtlbLaneCL::<1>::construct());
+    let ctx = sim.add_named("ctx", LaneCtxSource::construct());
+    let mmu_sink = sim.add_named("mmu_sink", LaneCountSink::construct());
+    let resp_sink = sim.add_named("resp_sink", LaneRespSink::construct());
+    let legacy_sink = sim.add_named("legacy_sink", DRespSink::construct());
+    let fence_sink = sim.add_named("fence_sink", LaneFenceSink::construct());
+    let tlbi_sink = sim.add_named("tlbi_sink", LaneTidSink::construct());
+    // Translated context: fence epoch-kill applies, so each
+    // presented slot re-presents after the fence notice.
+    ctx.borrow_mut().ctx = VMContext {
+        cur_priv: 1,
+        satp: (8u64 << 60) | 0x10,
+        hade_m: true,
+        ..VM_CONTEXT_M_BARE
+    };
+    {
+        let mut l = lane.borrow_mut();
+        bind(&mut l.csr_vm_read, &ctx, LaneCtxSource::read_vm_context_ref());
+        bind(&mut l.epoch_read, &ctx, LaneCtxSource::epoch_read_ref());
+        bind(&mut l.mmu_translate_req, &mmu_sink, LaneCountSink::recv_ref());
+        bind(&mut l.parent_direct_resp, &resp_sink, LaneRespSink::recv_ref());
+        bind(&mut l.legacy_result_out, &legacy_sink, DRespSink::recv_ref());
+        bind(&mut l.mmu_fence_out, &fence_sink, LaneFenceSink::recv_ref());
+        bind(&mut l.mmu_tlbi_out, &tlbi_sink, LaneTidSink::recv_ref());
+    }
+    let mut direct_in: Caller<DirectDtlbReq, ()> = Caller::unbound();
+    let mut fence_in: Caller<MMUFence, ()> = Caller::unbound();
+    bind(&mut direct_in, &lane, DirectDtlbLaneCL::<1>::direct_req_in_ref());
+    bind(&mut fence_in, &lane, DirectDtlbLaneCL::<1>::fence_in_ref());
+    sim.declare_external(&direct_in);
+    sim.declare_external(&fence_in);
+    sim.elaborate().expect("elaborate direct lane");
+
+    // Fill each tracker slot: three acceptances in one cycle,
+    // four cycles, no result ever answers.
+    let mut cflow = 0usize;
+    while cflow < DIRECT_LANE_SLOTS {
+        let di = direct_in.clone();
+        let base = cflow;
+        sim.tick_with(|| {
+            for lane_i in 0..DIRECT_RESERVED_LANES {
+                let req = DirectDtlbReq {
+                    lane: lane_i,
+                    tid: 0,
+                    idx: base + lane_i,
+                    is_frag1: false,
+                    cflow_hint: base + lane_i,
+                    vaddr: 0x1000 + ((base + lane_i) as u64) * 0x1000,
+                    size: 8,
+                    force_virt: false,
+                    load_execute: false,
+                };
+                assert!(di.try_call(req).is_some(), "direct req refused");
+            }
+        });
+        cflow += DIRECT_RESERVED_LANES;
+    }
+    sim.tick();
+    assert_eq!(
+        mmu_sink.borrow().len,
+        DIRECT_LANE_SLOTS,
+        "each slot presented once"
+    );
+    // Fence notice: each live slot epoch-kills and must
+    // re-present, at most the reserved lane count in one cycle.
+    let fi = fence_in.clone();
+    sim.tick_with(|| {
+        fi.call(MMUFence {
+            form: MMU_FENCE_SFENCE_VMA,
+            scope: MMUFenceScope {
+                addr: None,
+                asid: None,
+                vmid: None,
+            },
+        })
+    });
+    let mut represented = 0usize;
+    for _ in 0..DIRECT_LANE_SLOTS {
+        let before = mmu_sink.borrow().len;
+        sim.tick();
+        let delta = mmu_sink.borrow().len - before;
+        assert!(
+            delta <= DIRECT_RESERVED_LANES,
+            "retry presentation {delta} exceeds the reserved lanes"
+        );
+        represented += delta;
+        if represented >= DIRECT_LANE_SLOTS {
+            break;
+        }
+    }
+    assert_eq!(
+        represented, DIRECT_LANE_SLOTS,
+        "each killed slot re-presents exactly once"
     );
 }

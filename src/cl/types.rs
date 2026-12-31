@@ -182,6 +182,24 @@ pub struct VMContext {
     pub mpp: u8,
     pub sum: bool,
     pub mxr: bool,
+    /// vsstatus.SUM: the virtual-supervisor stage
+    /// supervisor user-access control (MMU spec 4.10).
+    /// `sum` is mstatus.SUM, the first-stage control.
+    pub vs_sum: bool,
+    /// vsstatus.MXR: with mstatus.MXR in `mxr`, the
+    /// virtual-supervisor stage make-executable-readable
+    /// control is the OR of the two (MMU spec 4.10).
+    pub vs_mxr: bool,
+    /// hstatus.SPVP (bit 8): the effective privilege of a
+    /// force-virtualized access is virtual-supervisor
+    /// when set and virtual-user when clear (MMU spec
+    /// section 4.1).
+    pub spvp: bool,
+    /// mstatus.MPV (bit 39): with the modified-privilege
+    /// control set in machine privilege, an ordinary
+    /// access is virtualized at the modified privilege
+    /// (MMU spec section 4.1).
+    pub mpv: bool,
     pub v: bool,
     pub force_virt: bool,
     pub satp: u64,
@@ -205,6 +223,10 @@ pub const VM_CONTEXT_M_BARE: VMContext = VMContext {
     mpp: 0,
     sum: false,
     mxr: false,
+    vs_sum: false,
+    vs_mxr: false,
+    spvp: false,
+    mpv: false,
     v: false,
     force_virt: false,
     satp: 0,
@@ -830,6 +852,7 @@ pub struct DirectDtlbReq {
     pub vaddr: u64,
     pub size: u8,
     pub force_virt: bool,
+    pub load_execute: bool,
 }
 
 /// Direct DTLB result to the LSQ only (ADR-0010). On the fast
@@ -2485,6 +2508,7 @@ pub struct RenameInstRecord {
     pub is_acquire: bool,
     pub is_release: bool,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub is_floating: bool,
     pub is_control: bool,
     pub pred_pc: u64,
@@ -2531,6 +2555,7 @@ pub const RENAME_INST_RECORD_EMPTY: RenameInstRecord = RenameInstRecord {
     is_acquire: false,
     is_release: false,
     force_virt: false,
+    load_execute: false,
     is_floating: false,
     is_control: false,
     pred_pc: 0,
@@ -2600,6 +2625,7 @@ pub struct LSQInsertLoadReq {
     pub strictly_ordered: bool,
     pub sq_idx: Option<usize>,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub vec_uop: VecLsqUop,
     pub sib_total: u8,
     pub cluster_id: usize,
@@ -2625,6 +2651,7 @@ pub const LSQ_INSERT_LOAD_REQ_EMPTY: LSQInsertLoadReq = LSQInsertLoadReq {
     strictly_ordered: false,
     sq_idx: None,
     force_virt: false,
+    load_execute: false,
     vec_uop: VEC_LSQ_UOP_EMPTY,
     sib_total: 1,
     cluster_id: 0,
@@ -3702,6 +3729,7 @@ pub struct DynInstFetchDecode {
     pub is_atomic: bool,
     pub is_sc: bool,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub can_issue: bool,
     pub pred_taken: bool,
     pub is_branch: bool,
@@ -3721,6 +3749,7 @@ pub struct DynInstFetchDecode {
     /// fetched from (ICache spec 4.8b); empty when the data
     /// response had no live installation.
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
 }
 
 pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
@@ -3742,6 +3771,7 @@ pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
     is_atomic: false,
     is_sc: false,
     force_virt: false,
+    load_execute: false,
     can_issue: false,
     pred_taken: false,
     is_branch: false,
@@ -3758,6 +3788,7 @@ pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
     inst_size: 4,
     from_trace: false,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: TRACE_CTX_EMPTY,
 };
 
 impl Default for DynInstFetchDecode {
@@ -3803,6 +3834,7 @@ pub struct DynInstDecodeRename {
     pub is_store: bool,
     pub is_atomic: bool,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub serialize_before: bool,
     pub serialize_after: bool,
     pub is_barrier: bool,
@@ -3830,6 +3862,7 @@ pub struct DynInstDecodeRename {
     pub from_trace: bool,
     /// Carried from Fetch for trace capture (ICache spec 4.8b).
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
 }
 
 pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
@@ -3853,6 +3886,7 @@ pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
     is_store: false,
     is_atomic: false,
     force_virt: false,
+    load_execute: false,
     serialize_before: false,
     serialize_after: false,
     is_barrier: false,
@@ -3875,6 +3909,7 @@ pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
     inst_size: 4,
     from_trace: false,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: TRACE_CTX_EMPTY,
 };
 
 impl Default for DynInstDecodeRename {
@@ -4045,6 +4080,7 @@ pub const MMU_CMD_LD: u8 = 0;
 pub const MMU_CMD_ST: u8 = 1;
 pub const MMU_CMD_ATOM_W: u8 = 2;
 pub const MMU_CMD_CBO_M: u8 = 3;
+pub const MMU_CMD_LD_X: u8 = 4;
 
 pub const MMU_FENCE_SFENCE_VMA: u8 = 0;
 pub const MMU_FENCE_HFENCE_VVMA: u8 = 1;
@@ -4065,6 +4101,10 @@ pub struct TranslateReq {
     pub mpp: u8,
     pub sum: bool,
     pub mxr: bool,
+    pub vs_sum: bool,
+    pub vs_mxr: bool,
+    pub spvp: bool,
+    pub mpv: bool,
     pub v: bool,
     pub satp: u64,
     pub vsatp: u64,
@@ -4089,6 +4129,10 @@ pub const TRANSLATE_REQ_EMPTY: TranslateReq = TranslateReq {
     mpp: 0,
     sum: false,
     mxr: false,
+    vs_sum: false,
+    vs_mxr: false,
+    spvp: false,
+    mpv: false,
     v: false,
     satp: 0,
     vsatp: 0,
@@ -5149,6 +5193,27 @@ pub const TCT_FEEDBACK_BUNDLE_EMPTY: TctFeedbackBundle = TctFeedbackBundle {
     clear_retry: false,
 };
 
+/// Translation context identity for trace capture/publication
+/// (TraceCache spec: identity includes translation context).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TraceCtx {
+    pub priv_mode: u8,
+    pub virt: bool,
+    pub satp: u64,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub perm_bits: u8,
+}
+
+pub const TRACE_CTX_EMPTY: TraceCtx = TraceCtx {
+    priv_mode: 0,
+    virt: false,
+    satp: 0,
+    vsatp: 0,
+    hgatp: 0,
+    perm_bits: 0,
+};
+
 /// ICache check-only / data response classification (ICache §4.8b).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub enum ICacheCheckStatus {
@@ -5381,6 +5446,7 @@ pub struct TraceCaptureAccept {
     pub orig_pc: u64,
     pub ft_token: FtToken,
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
     pub template: TraceTemplate,
 }
 
@@ -5394,6 +5460,7 @@ pub const TRACE_CAPTURE_ACCEPT_EMPTY: TraceCaptureAccept = TraceCaptureAccept {
     orig_pc: 0,
     ft_token: FT_TOKEN_EMPTY,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: TRACE_CTX_EMPTY,
     template: TRACE_TEMPLATE_EMPTY,
 };
 

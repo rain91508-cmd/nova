@@ -13,7 +13,7 @@
 //!   `L2ReqPerCycle` (1..=7, default 2) before the walker pool.
 //! - Identity fast path (Bare / M-mode with D-side MPRV regime, F5 fetch
 //!   exclusion), hit-time permission & Q3-A A/D checks.
-//! - Multi-walker Sv39 walker pool with work-conserving RR I/D miss
+//! - Multi-walker Sv39 / Sv39x4 walker pool with work-conserving RR I/D miss
 //!   queues, duplicate-miss coalescing, parked completions, held
 //!   requests and page table responses under backpressure (no silent
 //!   drop), Svadu leaf-only A/D CAS (`mmu_pl2_ad_write` /
@@ -24,10 +24,17 @@
 //! - Two-stage walk (B59): a virtualized request walks the
 //!   virtual-supervisor tables; each guest table address and the
 //!   guest leaf address translate through a nested guest walk
-//!   (implicit fetch/store checks, Q30(a) fault taxonomy with tail
+//!   (implicit fetch/store checks, fault taxonomy with tail
 //!   fields), permissions and A/D fold into one combined entry.
-//!   The entry keeps the virtual-supervisor permission bits, so a
-//!   hit, L2, or waiter fault names its denying stage.
+//!   The guest stage is Sv39x4: a 41-bit guest address, an
+//!   11-bit root index, a 16 KiB aligned root table, and a
+//!   canonical check on each guest address. The combined
+//!   entry carries no guest address field. The entry keeps
+//!   the virtual-supervisor permission bits, so a denial
+//!   names its stage: a virtual-supervisor denial faults in
+//!   place, and a guest denial on a hit, L2 answer, or
+//!   waiter answer is a miss that re-walks, so the walk
+//!   re-derives the guest address tail (spec section 4.11).
 //!   The walk cache holds pointer entries in one array per stage
 //!   (first / virtual-supervisor / guest) and pointer level,
 //!   consulted before each table read at a shared lookup rate;
@@ -44,8 +51,8 @@
 #![allow(non_upper_case_globals)]
 use crate::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
-    TranslateReq, TranslateResult, ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_REQ_EMPTY,
-    ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
+    TranslateReq, TranslateResult, ITLB_FAULT_NONE, ITLB_REQ_EMPTY,
+    ITLB_RESP_EMPTY, MMU_CMD_LD_X, MMU_FENCE_SFENCE_VMA,
     TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use crate::cl::lsq_v2::types::{self as lsq_types, PmaTable, PMA_TABLE_DEFAULT};
@@ -164,6 +171,11 @@ pub struct WalkCacheEntry {
     pub next_ppn: u64,
     pub asid: u16,
     pub vmid: u16,
+    /// Global bit of the pointer entry (spec sections 4.2,
+    /// 4.7): a global pointer makes each leaf under it
+    /// global, and the cached pointer carries that bit so a
+    /// hit accumulates it with no table read.
+    pub global: bool,
 }
 
 pub const WALK_CACHE_ENTRY_EMPTY: WalkCacheEntry = WalkCacheEntry {
@@ -174,6 +186,7 @@ pub const WALK_CACHE_ENTRY_EMPTY: WalkCacheEntry = WalkCacheEntry {
     next_ppn: 0,
     asid: 0,
     vmid: 0,
+    global: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -199,7 +212,6 @@ pub struct WalkState {
     pub leaf_user: bool,
     pub leaf_a: bool,
     pub leaf_d: bool,
-    pub ad_retries: u8,
     pub ad_pending: bool,
     pub park_kind: u8,
     pub park_code: u16,
@@ -286,7 +298,6 @@ pub const WALK_STATE_EMPTY: WalkState = WalkState {
     leaf_user: false,
     leaf_a: false,
     leaf_d: false,
-    ad_retries: 0,
     ad_pending: false,
     park_kind: 0,
     park_code: 0,
@@ -454,7 +465,7 @@ pub mod pure {
     use crate::cl::types::{
         FaultInfo, ITLBReq, ITLBResp, MMUFenceScope, TranslateReq, TranslateResult, FAULT_NONE,
         ITLB_FAULT_INSTR_PAGE_FAULT, ITLB_FAULT_NONE, ITLB_PERM_FULL, ITLB_PERM_R, ITLB_PERM_W,
-        ITLB_PERM_X, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_LD, MMU_CMD_ST,
+        ITLB_PERM_X, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_LD, MMU_CMD_LD_X, MMU_CMD_ST,
         MMU_FENCE_SFENCE_VMA, TRANSLATE_RESULT_EMPTY,
     };
 
@@ -470,20 +481,102 @@ pub mod pure {
         combined || vmid != 0
     }
 
-    pub fn ad_hit_ok(a: bool, d: bool, is_store: bool) -> bool {
-        a && (d || !is_store)
+    /// Dirty-bit need by command: a store or atomic write
+    /// needs the dirty bit. Cache block maintenance
+    /// neither checks nor sets it (spec section 4.10), and
+    /// a load or fetch never needs it.
+    pub fn needs_dirty(cmd: u8) -> bool {
+        cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W
     }
 
+    pub fn ad_hit_ok(a: bool, d: bool, need_d: bool) -> bool {
+        a && (d || !need_d)
+    }
+
+    /// Supervisor user-access control of the stage that
+    /// checks the user bit on a data access: vsstatus.SUM
+    /// in a two-stage regime, mstatus.SUM in the first
+    /// stage (spec section 4.10). The guest stage checks
+    /// at user privilege and takes no SUM control.
+    pub fn d_stage_sum(req: &TranslateReq, two_stage: bool) -> bool {
+        if two_stage {
+            // A bare virtual-supervisor root skips its
+            // stage (spec section 4.9): no SUM control
+            // gates the guest user page, whose user bit
+            // the guest stage itself checks.
+            (req.vsatp.wrapping_shr(60) & 0xF) == 0 || req.vs_sum
+        } else {
+            req.sum
+        }
+    }
+
+    /// Virtual-supervisor make-executable-readable control:
+    /// mstatus.MXR or vsstatus.MXR. The guest stage and
+    /// the first stage take mstatus.MXR alone, in `mxr`.
+    pub fn d_vs_mxr(req: &TranslateReq) -> bool {
+        req.mxr || req.vs_mxr
+    }
+
+    /// Effective data privilege (spec section 4.1): a
+    /// force-virtualized access takes virtual-supervisor
+    /// privilege with SPVP set and virtual-user privilege
+    /// with SPVP clear, whatever privilege presents it and
+    /// whatever the modified-privilege controls say. Each
+    /// other access in machine privilege with the
+    /// modified-privilege control set takes the
+    /// modified-privilege value, machine included.
+    /// Effective machine privilege identity-translates.
     pub fn d_eff_priv(req: &TranslateReq) -> u8 {
-        if req.cur_priv == 3 && req.mprv && req.mpp != 3 {
+        if req.force_virt {
+            if req.spvp {
+                1
+            } else {
+                0
+            }
+        } else if req.cur_priv == 3 && req.mprv {
             req.mpp
         } else {
             req.cur_priv
         }
     }
 
+    /// Virtualized regime (spec section 4.1): virtualization
+    /// mode, a force-virtualized access, or a modified
+    /// access with MPV set at a modified privilege below
+    /// machine. MPV at a machine modified privilege is
+    /// ignored and the access identity-translates.
+    pub fn d_forced(req: &TranslateReq) -> bool {
+        req.v
+            || req.force_virt
+            || (req.cur_priv == 3 && req.mprv && req.mpv && req.mpp != 3)
+    }
+
+    /// Two-stage regime: a virtualized request with an
+    /// operative guest root (spec section 4.1). Two bare
+    /// roots identity-translate.
+    pub fn d_two_stage(req: &TranslateReq) -> bool {
+        d_forced(req)
+            && (((req.vsatp.wrapping_shr(60) & 0xF) == 8)
+                || ((req.hgatp.wrapping_shr(60) & 0xF) == 8))
+    }
+
+    /// Effective fetch privilege for the folded check: a
+    /// bare virtual-supervisor root skips its stage
+    /// (spec section 4.9), so the guest user bit checks
+    /// at user privilege and no supervisor user-page
+    /// denial stands.
+    pub fn i_eff_priv(req: &ITLBReq, two_stage: bool) -> u8 {
+        if two_stage && (req.vsatp.wrapping_shr(60) & 0xF) == 0 {
+            0
+        } else {
+            req.cur_priv
+        }
+    }
+
     /// Root mode legality (spec section 4.1): 0 is bare, 8 is
-    /// Sv39, each other mode is a protocol violation.
+    /// Sv39 in a first-stage or virtual-supervisor root and
+    /// Sv39x4 in a guest root, each other mode is a protocol
+    /// violation.
     pub fn root_mode_ok(root: u64) -> bool {
         let mode = root.wrapping_shr(60) & 0xF;
         mode == 0 || mode == 8
@@ -552,12 +645,36 @@ pub mod pure {
         }
     }
 
+    /// A guest-only denial of a combined entry: the virtual-
+    /// supervisor stage grants the access and the folded
+    /// permission refuses it, so the guest stage denies. The
+    /// entry carries no guest address, so this denial is a
+    /// miss and re-walks (spec sections 4.3, 4.11); the walk
+    /// re-derives the guest address for the fault tail. A
+    /// bare guest stage folds full guest permission into the
+    /// entry, so it never denies here.
+    pub fn d_guest_denied(
+        two_stage: bool,
+        vs_perm: u8,
+        user: bool,
+        eff_priv: u8,
+        sum: bool,
+        mxr: bool,
+        cmd: u8,
+    ) -> bool {
+        two_stage && d_perm_ok(vs_perm, user, eff_priv, sum, mxr, cmd)
+    }
+
+    pub fn i_guest_denied(two_stage: bool, vs_perm: u8, user: bool, cur_priv: u8) -> bool {
+        two_stage && i_perm_ok(vs_perm, user, cur_priv)
+    }
+
     pub fn is_sv39_canonical(vaddr: u64) -> bool {
         let sign_ext = (((vaddr as i64) << 25) >> 25) as u64;
         sign_ext == vaddr
     }
 
-    pub fn pma_allows(pa: u64, size: u64, is_fetch: bool, is_store: bool) -> bool {
+    pub fn pma_allows(pa: u64, size: u64, is_fetch: bool, need_write: bool) -> bool {
         let len = if size == 0 { 1 } else { size };
         let end = pa.wrapping_add(len);
         if end < pa {
@@ -569,10 +686,19 @@ pub mod pure {
         if !is_fetch && pa >= 0x0200_0000 && end <= 0x1200_0000 {
             return true;
         }
-        if !is_fetch && !is_store && pa >= 0x1000 && end <= 0x2000 {
+        if !is_fetch && !need_write && pa >= 0x1000 && end <= 0x2000 {
             return true;
         }
         false
+    }
+
+    /// Platform access check for a data command (spec
+    /// sections 3.1, 4.11): load-execute takes the fetch
+    /// leg, because the physical attributes must grant
+    /// execute and read; each other command takes the
+    /// write leg only where it needs the dirty bit.
+    pub fn d_pma_allows(pa: u64, size: u64, cmd: u8) -> bool {
+        pma_allows(pa, size, cmd == MMU_CMD_LD_X, needs_dirty(cmd))
     }
 
     pub fn d_perm_ok(perm: u8, user: bool, eff_priv: u8, sum: bool, mxr: bool, cmd: u8) -> bool {
@@ -583,7 +709,21 @@ pub mod pure {
         } else if eff_priv == 0 {
             return false;
         }
-        if cmd == MMU_CMD_CBO_M || cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W {
+        if cmd == MMU_CMD_LD_X {
+            // Load-execute: execute permission takes the
+            // place of read permission in each stage; the
+            // make-executable-readable control admits
+            // nothing here (spec section 4.10).
+            (perm & ITLB_PERM_X) != 0
+        } else if cmd == MMU_CMD_CBO_M {
+            // Cache block maintenance stands where a load
+            // or a store stands: read permission (the
+            // make-executable-readable leg included) or
+            // write permission (spec section 4.10).
+            (perm & ITLB_PERM_R) != 0
+                || (mxr && (perm & ITLB_PERM_X) != 0)
+                || (perm & ITLB_PERM_W) != 0
+        } else if cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W {
             (perm & ITLB_PERM_W) != 0
         } else {
             (perm & ITLB_PERM_R) != 0 || (mxr && (perm & ITLB_PERM_X) != 0)
@@ -714,12 +854,27 @@ pub mod pure {
     /// here; machine privilege identity-translates before any probe.
     pub fn d_allow_ok(allow: u16, eff_priv: u8, sum: bool, mxr: bool, cmd: u8) -> bool {
         let priv_ = if eff_priv == 0 { 0u16 } else { 1u16 };
-        let bit = if is_store_class(cmd) {
-            8 + priv_ * 2 + sum as u16
+        let load_bit = priv_ * 4 + (sum as u16) * 2 + mxr as u16;
+        let store_bit = 8 + priv_ * 2 + sum as u16;
+        if cmd == MMU_CMD_LD_X {
+            // Load-execute reuses the fetch allow bits: at
+            // user privilege the form is the fetch form,
+            // and at supervisor privilege the SUM control
+            // adds the user execute page the user fetch
+            // bit names. Two mux selects, one AND, one
+            // OR, no extra allow state (spec section 4.3).
+            (allow >> (12 + priv_)) & 1 != 0
+                || (priv_ == 1 && sum && (allow >> 12) & 1 != 0)
+        } else if cmd == MMU_CMD_CBO_M {
+            // The load leg or the store leg admits cache
+            // block maintenance: two mux selects and one
+            // OR, no extra allow state (spec section 4.3).
+            (allow >> load_bit) & 1 != 0 || (allow >> store_bit) & 1 != 0
+        } else if is_store_class(cmd) {
+            (allow >> store_bit) & 1 != 0
         } else {
-            priv_ * 4 + (sum as u16) * 2 + mxr as u16
-        };
-        (allow >> bit) & 1 != 0
+            (allow >> load_bit) & 1 != 0
+        }
     }
 
     pub fn i_allow_ok(allow: u16, cur_priv: u8) -> bool {
@@ -876,7 +1031,7 @@ pub mod pure {
                 WALK_TABLE,
                 ppn.wrapping_shl(12),
                 0,
-                false,
+                (pte & PTE_G) != 0,
                 PAGE_4K,
                 0,
                 false,
@@ -932,8 +1087,35 @@ pub mod pure {
         (WALK_LEAF, paddr, perm, global, size, pbmt, user)
     }
 
+    /// Store fault class: store, atomic write, and cache
+    /// block maintenance answer the store codes (spec
+    /// section 4.11). Permission and dirty-bit need name
+    /// their own predicates; this class names codes only.
     pub fn is_store_class(cmd: u8) -> bool {
         cmd == MMU_CMD_ST || cmd == MMU_CMD_ATOM_W || cmd == MMU_CMD_CBO_M
+    }
+
+    /// Permission class equality for waiter fault sharing
+    /// (spec section 4.5): load, store or atomic write,
+    /// and cache block maintenance check different bits,
+    /// so a primary permission fault answers a waiter of
+    /// its own class only; load-execute is its own class
+    /// too. Another class re-queues and
+    /// walks to its own outcome.
+    pub fn same_perm_class(a: u8, b: u8) -> bool {
+        let class_a = match a {
+            MMU_CMD_ST | MMU_CMD_ATOM_W => 1u8,
+            MMU_CMD_CBO_M => 2,
+            MMU_CMD_LD_X => 3,
+            _ => 0,
+        };
+        let class_b = match b {
+            MMU_CMD_ST | MMU_CMD_ATOM_W => 1u8,
+            MMU_CMD_CBO_M => 2,
+            MMU_CMD_LD_X => 3,
+            _ => 0,
+        };
+        class_a == class_b
     }
 
     pub fn fill_vmid(hgatp: u64, two_stage: bool) -> u16 {
@@ -956,6 +1138,12 @@ pub mod pure {
             && a.force_virt == b.force_virt
             && a.menvcfg_pbmt == b.menvcfg_pbmt
             && a.henvcfg_pbmt == b.henvcfg_pbmt
+            && a.sum == b.sum
+            && a.mxr == b.mxr
+            && a.vs_sum == b.vs_sum
+            && a.vs_mxr == b.vs_mxr
+            && a.spvp == b.spvp
+            && a.mpv == b.mpv
     }
 
     pub fn same_miss_key_i(a: &ITLBReq, b: &ITLBReq) -> bool {
@@ -1009,7 +1197,7 @@ pub mod pure {
     pub fn fault_class_code(class: u8, is_i: bool, cmd: u8) -> u16 {
         match class {
             1 => guest_fault_code(is_i, cmd),
-            2 => access_fault_code(is_i, cmd),
+            2 | 3 => access_fault_code(is_i, cmd),
             _ => page_fault_code(is_i, cmd),
         }
     }
@@ -1028,7 +1216,8 @@ pub mod pure {
     /// Walk cache identity match. A first-stage pointer matches its
     /// address-space identity; a virtual-supervisor pointer matches
     /// both identities; a guest pointer matches the virtual-machine
-    /// identity. Stages never alias.
+    /// identity. A global pointer matches each identity of its
+    /// stage (spec section 4.2). Stages never alias.
     pub fn wc_matches(
         e: &WalkCacheEntry,
         stage: u8,
@@ -1041,9 +1230,33 @@ pub mod pure {
             return false;
         }
         match stage {
-            0 => e.asid == asid,
-            1 => e.asid == asid && e.vmid == vmid,
-            _ => e.vmid == vmid,
+            0 => e.global || e.asid == asid,
+            1 => (e.global || e.asid == asid) && e.vmid == vmid,
+            _ => e.global || e.vmid == vmid,
+        }
+    }
+
+    /// Walk cache fill scope overlap: two pointers of one
+    /// stage, level, and prefix whose identity scopes
+    /// intersect must not stand together, or one lookup
+    /// matches both. The fill evicts each intersecting
+    /// pointer first, as the array fills do (section 4.12).
+    pub fn wc_scope_overlap(
+        e: &WalkCacheEntry,
+        stage: u8,
+        level: u8,
+        prefix: u64,
+        asid: u16,
+        vmid: u16,
+        global: bool,
+    ) -> bool {
+        if !e.valid || e.stage != stage || e.level != level || e.prefix != prefix {
+            return false;
+        }
+        match stage {
+            0 => global || e.global || e.asid == asid,
+            1 => e.vmid == vmid && (global || e.global || e.asid == asid),
+            _ => global || e.global || e.vmid == vmid,
         }
     }
 
@@ -1108,32 +1321,71 @@ pub mod pure {
         pbmt != 0 && (!menvcfg_pbmt || (two_stage && !henvcfg_pbmt))
     }
     /// Park a fault with its taxonomy class and tail fields.
+    /// Class 0 is page, 1 is guest page, 2 is access in the
+    /// original class, 3 is access in a fixed implicit class
+    /// (the code stands in `park_code`). A zero second
+    /// address carries a zero instruction value: an implicit
+    /// denial at a guest address below 4 writes no
+    /// pseudoinstruction (spec section 4.11).
     pub fn park_fault(w: &mut WalkState, class: u8, addr2: u64, inst: u64) {
         w.park_kind = 2;
         w.park_class = class;
-        w.park_fault_access = class == 2;
+        w.park_fault_access = class >= 2;
         w.park_code = fault_class_code(class, w.is_i, walk_cmd(w));
         w.park_addr2 = addr2;
-        w.park_inst = inst;
+        w.park_inst = if addr2 == 0 { 0 } else { inst };
+    }
+    /// Park a guest page fault for guest address `gpa`: the
+    /// second address is the guest address shifted right
+    /// two, and an implicit purpose names its
+    /// pseudoinstruction, a fetch read or an update store
+    /// (spec section 4.11). The final purpose writes zero.
+    pub fn park_guest_fault(w: &mut WalkState, gpa: u64, implicit: u8) {
+        let inst = match implicit {
+            1 => 0x3000,
+            2 => 0x3020,
+            _ => 0,
+        };
+        park_fault(w, 1, gpa.wrapping_shr(2), inst);
+    }
+    /// Park an access fault of an implicit access: the code
+    /// follows the implicit class, a load for a table fetch
+    /// and a store for an update, never the original class
+    /// (spec section 4.11). The tail fields are zero. Each
+    /// waiter answers this same code.
+    pub fn park_implicit_access(w: &mut WalkState, is_store: bool) {
+        park_fault(w, 3, 0, 0);
+        w.park_code = if is_store { 7 } else { 5 };
     }
     /// Start a guest-stage translation of `gpa` for `implicit`
-    /// purpose (0 final, 1 table fetch, 2 A/D store).
+    /// purpose (0 final, 1 table fetch, 2 A/D store). The
+    /// guest stage is Sv39x4 (spec sections 4.1, 4.9): the
+    /// guest address is 41 bits, and a guest address with a
+    /// bit at or above bit 41 is a guest page fault here,
+    /// before any table read or cached row can alias it into
+    /// the low range. The root table is 16 KiB aligned, so
+    /// the low two root page-number bits name no offset and
+    /// clear from the base.
     pub fn start_guest(w: &mut WalkState, implicit: u8, gpa: u64) {
         w.stage = 2;
         w.implicit = implicit;
         w.gpa = gpa;
+        w.g_global = false;
         w.level = 2;
-        w.ptbase = (w.hgatp & 0x0FFF_FFFF_FFFF).wrapping_shl(12);
+        w.ptbase = ((w.hgatp & 0x0FFF_FFFF_FFFF) & !0x3u64).wrapping_shl(12);
         w.l2g_done = false;
         w.wc_done = false;
         w.timer = 2;
+        if gpa.wrapping_shr(41) != 0 {
+            park_guest_fault(w, gpa, implicit);
+        }
     }
     fn start_vs_cas(w: &mut WalkState, paddr: u64) {
         let mut mask = 0u64;
         if !w.vs_a {
             mask |= PTE_A;
         }
-        if !w.is_i && is_store_class(w.dreq.cmd) && !w.vs_d {
+        if !w.is_i && needs_dirty(w.dreq.cmd) && !w.vs_d {
             mask |= PTE_D;
         }
         w.leaf_pte = w.vs_leaf_pte;
@@ -1142,7 +1394,6 @@ pub mod pure {
         w.ad_mask = mask;
         w.ad_stage = 1;
         w.ad_next = 0;
-        w.ad_retries = 0;
         w.ad_pending = true;
     }
     /// Fold both stage leaves into the combined entry fields and
@@ -1155,7 +1406,13 @@ pub mod pure {
     pub fn combine_and_ad(w: &mut WalkState) {
         w.leaf_perm = w.vs_perm & w.g_perm;
         w.leaf_user = w.vs_user && w.g_user;
-        w.leaf_global = w.vs_global && w.g_global;
+        // Global fold (spec sections 4.2, 4.9): the entry
+        // global bit governs address-space matching, so the
+        // virtual-supervisor stage alone names it. The
+        // virtual-machine identity binds a combined entry in
+        // each case, so the guest global bit folds no entry
+        // bit; a bare virtual-supervisor stage is global.
+        w.leaf_global = w.vs_global;
         w.leaf_size = w.vs_size.min(w.g_size);
         // Svpbmt fold (spec section 4.9): a nonzero
         // virtual-supervisor value overrides the guest value;
@@ -1166,19 +1423,31 @@ pub mod pure {
         w.leaf_pbmt = if w.vs_pbmt != 0 { w.vs_pbmt } else { w.g_pbmt };
         w.leaf_a = w.vs_a && w.g_a;
         w.leaf_d = w.vs_d && w.g_d;
-        let is_store = !w.is_i && is_store_class(w.dreq.cmd);
+        let is_store = !w.is_i && needs_dirty(w.dreq.cmd);
         let need_a = !w.leaf_a;
         let need_d = is_store && !w.leaf_d;
         let vs_short = (need_a && !w.vs_a) || (need_d && !w.vs_d);
         let g_short = (need_a && !w.g_a) || (need_d && !w.g_d);
         let g_bare = (w.hgatp.wrapping_shr(60) & 0xF) == 0;
         if need_a && ((!w.vs_a && !walk_hade_h(w)) || (!w.g_a && !walk_hade_m(w))) {
-            park_fault(w, if !w.vs_a { 0 } else { 1 }, 0, 0);
+            if !w.vs_a {
+                park_fault(w, 0, 0, 0);
+            } else {
+                // Guest shortage on the final guest address:
+                // the tail names that address (section 4.11).
+                let gpa = w.gpa;
+                park_guest_fault(w, gpa, 0);
+            }
             return;
         }
         if need_d && ((!w.vs_d && !walk_hade_h(w)) || (!w.g_d && !walk_hade_m(w))) {
             w.park_fill = true;
-            park_fault(w, if !w.vs_d { 0 } else { 1 }, 0, 0);
+            if !w.vs_d {
+                park_fault(w, 0, 0, 0);
+            } else {
+                let gpa = w.gpa;
+                park_guest_fault(w, gpa, 0);
+            }
             return;
         }
         if g_short && !g_bare {
@@ -1195,7 +1464,6 @@ pub mod pure {
             w.ad_mask = mask;
             w.ad_stage = 2;
             w.ad_next = if vs_short { 2 } else { 0 };
-            w.ad_retries = 0;
             w.ad_pending = true;
             return;
         }
@@ -1224,6 +1492,13 @@ pub mod pure {
             _ => {
                 if w.is_i {
                     w.g_perm & ITLB_PERM_X != 0
+                } else if cmd == MMU_CMD_LD_X {
+                    w.g_perm & ITLB_PERM_X != 0
+                } else if cmd == MMU_CMD_CBO_M {
+                    // Guest stage, mstatus.MXR leg only.
+                    w.g_perm & ITLB_PERM_R != 0
+                        || (w.dreq.mxr && w.g_perm & ITLB_PERM_X != 0)
+                        || w.g_perm & ITLB_PERM_W != 0
                 } else if is_store_class(cmd) {
                     w.g_perm & ITLB_PERM_W != 0
                 } else {
@@ -1239,18 +1514,18 @@ pub mod pure {
         let cmd = walk_cmd(w);
         let perm_ok = guest_perm_ok(w);
         if !perm_ok {
-            match w.implicit {
-                1 => park_fault(w, 1, w.gpa.wrapping_shr(2), 0x3000),
-                2 => park_fault(w, 1, w.vs_leaf_pte_gpa.wrapping_shr(2), 0x3020),
-                _ => park_fault(w, 1, 0, 0),
-            }
+            // Each purpose names its guest address in the
+            // tail: the final address, the table address, or
+            // the leaf entry address, each in `w.gpa`.
+            let (gpa, implicit) = (w.gpa, w.implicit);
+            park_guest_fault(w, gpa, implicit);
             return true;
         }
         if w.implicit == 0 {
             w.leaf_paddr = w.aux_paddr;
             if from_l2 {
                 // A delegated A/D update needs the leaf entry.
-                let is_store = !w.is_i && is_store_class(cmd);
+                let is_store = !w.is_i && needs_dirty(cmd);
                 let need_a = !(w.vs_a && w.g_a);
                 let need_d = is_store && !(w.vs_d && w.g_d);
                 let g_short = (need_a && !w.g_a) || (need_d && !w.g_d);
@@ -1266,11 +1541,8 @@ pub mod pure {
         let need_d = w.implicit == 2 && !w.g_d;
         if need_a || need_d {
             if !walk_hade_m(w) {
-                if w.implicit == 1 {
-                    park_fault(w, 1, w.gpa.wrapping_shr(2), 0x3000);
-                } else {
-                    park_fault(w, 1, w.vs_leaf_pte_gpa.wrapping_shr(2), 0x3020);
-                }
+                let (gpa, implicit) = (w.gpa, w.implicit);
+                park_guest_fault(w, gpa, implicit);
                 return true;
             }
             if from_l2 {
@@ -1289,7 +1561,6 @@ pub mod pure {
             w.ad_mask = mask;
             w.ad_stage = 2;
             w.ad_next = if w.implicit == 1 { 1 } else { 4 };
-            w.ad_retries = 0;
             w.ad_pending = true;
             return true;
         }
@@ -1315,8 +1586,8 @@ pub mod pure {
                 w.vs_perm,
                 w.vs_user,
                 d_eff_priv(&w.dreq),
-                w.dreq.sum,
-                w.dreq.mxr,
+                w.dreq.vs_sum,
+                d_vs_mxr(&w.dreq),
                 cmd,
             )
         };
@@ -1374,6 +1645,9 @@ pub mod pure {
     /// at the virtual-supervisor tables, or at the guest tables
     /// when the virtual-supervisor root is bare.
     pub fn grant_root(w: &mut WalkState) {
+        w.leaf_global = false;
+        w.vs_global = false;
+        w.g_global = false;
         if !w.two_stage {
             w.stage = 0;
             let root = if w.is_i { w.ireq.satp } else { w.dreq.satp };
@@ -1399,6 +1673,16 @@ pub mod pure {
         }
     }
 
+    /// Fence scope test for one entry (spec sections 3.5,
+    /// 4.13). `kind` is 0 single-stage, 1 combined, 2
+    /// guest-stage; `lo..hi` is the entry range in its tag
+    /// space, guest virtual for a combined entry and guest
+    /// physical for a guest-stage entry. A guest fence
+    /// address scope names a guest physical address, which a
+    /// combined entry does not carry, so the address scope
+    /// over-invalidates combined entries: it does not narrow
+    /// their kill. The virtual-machine scope still applies.
+    /// A guest-stage entry tests the address exactly.
     pub fn fence_in_scope(
         form: u8,
         scope: &MMUFenceScope,
@@ -1407,21 +1691,22 @@ pub mod pure {
         asid: u16,
         lo: u64,
         hi: u64,
-        combined: bool,
+        kind: u8,
     ) -> bool {
         if form == 3 {
             // External invalidation kills each entry (section 4.14).
             return true;
         }
         if form == MMU_FENCE_SFENCE_VMA {
-            if combined {
+            if kind != 0 {
                 return false;
             }
-        } else if !combined {
+        } else if kind == 0 {
             return false;
         }
         if let Some(addr) = scope.addr {
-            if !(lo <= addr && addr <= hi) {
+            let widened = form == 2 && kind == 1;
+            if !widened && !(lo <= addr && addr <= hi) {
                 return false;
             }
         }
@@ -1868,23 +2153,37 @@ impl<
     /// Data lanes: up to `DTLBPorts` requests present in one cycle
     /// (spec sections 3.1/4.3). Held lanes keep their slots, so a
     /// full hold queue backpressures new presentation.
+    /// Acceptance needs a response credit and miss queue
+    /// space: a full response queue or a full miss queue
+    /// lowers the ready level and the requester re-presents
+    /// (spec section 4.16). The ready level names the queue
+    /// state at presentation, so a seven-lane hit burst
+    /// still accepts in one cycle (section 4.3); work
+    /// accepted past the queue space holds in the hold
+    /// queue and never drops (section 4.16).
     #[callee(
-        rdy = self.pending_dreq.len() + self.state_d_hold_count < DTLBPorts,
+        rdy = self.pending_dreq.len() + self.state_d_hold_count < DTLBPorts
+            && self.state_d_resp_count < RespQueueDepth
+            && self.state_missq_d_count < MissQueueDepth,
         vis = bypass
     )]
     pub fn translate_req(&mut self, req: TranslateReq) {
-        // Producer contract (spec section 3.1): a translated request
-        // presents a canonical virtual address.
-        let forced = req.v || req.force_virt;
+        // A non-canonical address is no protocol violation:
+        // intake page-faults it in the access class (spec
+        // sections 3.1, 4.1). The root-mode assert below
+        // scopes to operative roots only.
+        let forced = pure::d_forced(&req);
         // Protocol assert (spec section 4.1): the operative root
-        // mode is bare or Sv39. A root that does not name this
+        // mode is bare or Sv39, a virtual-supervisor root mode
+        // is bare or Sv39, and a guest root mode is bare or
+        // Sv39x4. A root that does not name this
         // regime carries no requirement: machine privilege
         // identity-translates with satp inoperative, and the guest
         // roots are inoperative outside a virtualized request.
         if forced {
             assert!(
                 pure::root_mode_ok(req.vsatp) && pure::root_mode_ok(req.hgatp),
-                "MMU translate_req guest root mode is not bare or Sv39"
+                "MMU translate_req guest roots mode is not bare or Sv39/Sv39x4"
             );
         } else if pure::d_eff_priv(&req) != 3 {
             assert!(
@@ -1892,15 +2191,6 @@ impl<
                 "MMU translate_req satp mode is not bare or Sv39"
             );
         }
-        let vs_active =
-            ((req.vsatp.wrapping_shr(60) & 0xF) == 8) || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
-        let bare = pure::d_eff_priv(&req) == 3 && req.cur_priv == 3;
-        let translated =
-            (forced && vs_active) || (!forced && !bare && (req.satp.wrapping_shr(60) & 0xF) == 8);
-        assert!(
-            !translated || pure::is_sv39_canonical(req.vaddr),
-            "MMU translate_req non-canonical vaddr"
-        );
         // Stamp the registered generation only: reading the fence
         // pending slot here would close a combinational cycle
         // through the fence producer. A translated request in the
@@ -1923,7 +2213,7 @@ impl<
         if forced {
             assert!(
                 pure::root_mode_ok(req.vsatp) && pure::root_mode_ok(req.hgatp),
-                "MMU itlb_req guest root mode is not bare or Sv39"
+                "MMU itlb_req guest roots mode is not bare or Sv39/Sv39x4"
             );
         } else if req.cur_priv != 3 {
             assert!(
@@ -1931,14 +2221,6 @@ impl<
                 "MMU itlb_req satp mode is not bare or Sv39"
             );
         }
-        let vs_active =
-            ((req.vsatp.wrapping_shr(60) & 0xF) == 8) || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
-        let translated = (forced && vs_active)
-            || (!forced && req.cur_priv != 3 && (req.satp.wrapping_shr(60) & 0xF) == 8);
-        assert!(
-            !translated || pure::is_sv39_canonical(req.vaddr),
-            "MMU itlb_req non-canonical vaddr"
-        );
         let tlbi_gen = if req.tid < NT {
             self.state_tlbi_gen[req.tid]
         } else {
@@ -1950,14 +2232,14 @@ impl<
 
     /// Slice 3 second instruction request lane. Ready only in the
     /// dual-request form; LANES=1 keeps exactly one instruction port.
-    /// Same protocol asserts and generation stamps as lane 0.
+    /// Same operative-root assert and generation stamps as lane 0.
     #[callee(rdy = LANES == 2 && !self.pending_ireq2.valid(), vis = bypass)]
     pub fn itlb_req2(&mut self, req: ITLBReq) {
         let forced = req.v || req.force_virt;
         if forced {
             assert!(
                 pure::root_mode_ok(req.vsatp) && pure::root_mode_ok(req.hgatp),
-                "MMU itlb_req2 guest root mode is not bare or Sv39"
+                "MMU itlb_req2 guest roots mode is not bare or Sv39/Sv39x4"
             );
         } else if req.cur_priv != 3 {
             assert!(
@@ -1965,14 +2247,6 @@ impl<
                 "MMU itlb_req2 satp mode is not bare or Sv39"
             );
         }
-        let vs_active =
-            ((req.vsatp.wrapping_shr(60) & 0xF) == 8) || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
-        let translated = (forced && vs_active)
-            || (!forced && req.cur_priv != 3 && (req.satp.wrapping_shr(60) & 0xF) == 8);
-        assert!(
-            !translated || pure::is_sv39_canonical(req.vaddr),
-            "MMU itlb_req2 non-canonical vaddr"
-        );
         let tlbi_gen = if req.tid < NT {
             self.state_tlbi_gen[req.tid]
         } else {
@@ -1999,12 +2273,24 @@ impl<
         self.pending_tlbi_notice.push(tid);
     }
 
-    #[callee(vis = bypass)]
+    /// Page table responses hold and never drop (spec
+    /// section 3.4): a full hold queue lowers the ready
+    /// level and the neighbour holds the response, with no
+    /// overflow assert as backpressure (section 4.16).
+    #[callee(
+        rdy = self.pending_pl2_resps.len() < NumWalkers
+            && self.state_pl2_hold_count + self.pending_pl2_resps.len() < RespQueueDepth,
+        vis = bypass
+    )]
     pub fn mmu_pl2_resp(&mut self, resp: MMUPL2Resp) {
         self.pending_pl2_resps.push(resp);
     }
 
-    #[callee(vis = bypass)]
+    #[callee(
+        rdy = self.pending_ad_resps.len() < NumWalkers
+            && self.state_ad_hold_count + self.pending_ad_resps.len() < RespQueueDepth,
+        vis = bypass
+    )]
     pub fn mmu_pl2_ad_resp(&mut self, resp: MMUADResp) {
         self.pending_ad_resps.push(resp);
     }
@@ -2215,7 +2501,7 @@ impl<
             let lane = src_lane[si] as usize;
             si += 1;
             let satp_mode = req.satp.wrapping_shr(60) & 0xF;
-            let forced = req.v || req.force_virt;
+            let forced = pure::d_forced(&req);
             let vs_active = ((req.vsatp.wrapping_shr(60) & 0xF) == 8)
                 || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
             let two_stage = forced && vs_active;
@@ -2223,9 +2509,29 @@ impl<
                 (if two_stage { req.vsatp } else { req.satp }.wrapping_shr(44) & 0xFFFF) as u16;
             let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
             let eff_priv = pure::d_eff_priv(&req);
-            let bare = eff_priv == 3 && req.cur_priv == 3;
+            let bare = eff_priv == 3;
             let identity = (forced && !two_stage) || (!forced && (bare || satp_mode == 0));
-            let is_store = pure::is_store_class(req.cmd);
+            // Non-canonical first-stage address (section
+            // 4.1): the operative first or virtual-
+            // supervisor stage faults it at intake. A bare
+            // virtual-supervisor stage presents a guest
+            // physical address instead; the guest stage
+            // canonical check owns that form. Identity
+            // takes the address as physical.
+            let first_stage = (forced && (req.vsatp.wrapping_shr(60) & 0xF) == 8)
+                || (!forced && satp_mode == 8);
+            let noncanon =
+                !identity && first_stage && !pure::is_sv39_canonical(req.vaddr);
+            let is_store = pure::needs_dirty(req.cmd);
+            // Stage controls (section 4.10): the folded
+            // entry checks with the stage SUM and mstatus
+            // MXR; the denying-stage test checks the
+            // virtual-supervisor stage with its own SUM
+            // and the MXR OR. A folded denial with the
+            // virtual-supervisor stage granting re-walks,
+            // so the fold never grants past either stage.
+            let sum_eff = pure::d_stage_sum(&req, two_stage);
+            let vs_mxr = pure::d_vs_mxr(&req);
 
             // Outcome: 0 hold, 1 epoch-kill, 2 response, 3 miss.
             let mut outcome = 0u8;
@@ -2247,9 +2553,16 @@ impl<
                 } else {
                     0
                 };
+            } else if noncanon {
+                resp = pure::d_fault(&req, pure::page_fault_code(false, req.cmd), 0, 0);
+                outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
             } else if identity {
-                let is_st = req.cmd == MMU_CMD_ST || req.cmd == MMU_CMD_ATOM_W;
-                if self.pma_check_en && !pure::pma_allows(req.vaddr, req.size as u64, false, is_st)
+                // The platform check takes the write leg
+                // only where the command needs it: cache
+                // block maintenance stands on the read leg
+                // (sections 3.1, 4.11).
+                if self.pma_check_en
+                    && !pure::d_pma_allows(req.vaddr, req.size as u64, req.cmd)
                 {
                     resp = pure::d_fault(&req, pure::access_fault_code(false, req.cmd), 0, 0);
                 } else {
@@ -2285,13 +2598,23 @@ impl<
                         // and the walk faults or stands per
                         // stage (spec section 4.8).
                         need_walk = true;
-                    } else if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
+                    } else if !pure::d_allow_ok(e.allow, eff_priv, sum_eff, req.mxr, req.cmd)
+                        && pure::d_guest_denied(
+                            two_stage, e.vs_perm, e.user, eff_priv, sum_eff, vs_mxr, req.cmd,
+                        )
+                    {
+                        // Guest denial: the entry carries no
+                        // guest address, so the hit is a miss
+                        // and the walk re-derives the tail
+                        // (spec sections 4.3, 4.11).
+                        need_walk = true;
+                    } else if !pure::d_allow_ok(e.allow, eff_priv, sum_eff, req.mxr, req.cmd) {
                         // Fault source is the last-page entry:
                         // l1_hit is source-accurate (spec 3.2).
                         resp = pure::d_fault(
                             &req,
                             pure::d_deny_code(
-                                two_stage, e.vs_perm, e.user, eff_priv, req.sum, req.mxr,
+                                two_stage, e.vs_perm, e.user, eff_priv, sum_eff, vs_mxr,
                                 req.cmd,
                             ),
                             0,
@@ -2304,7 +2627,7 @@ impl<
                     } else {
                         let pa = pure::l1_hit_paddr(&e, req.vaddr);
                         if self.pma_check_en
-                            && !pure::pma_allows(pa, req.size as u64, false, is_store)
+                            && !pure::d_pma_allows(pa, req.size as u64, req.cmd)
                         {
                             resp =
                                 pure::d_fault(&req, pure::access_fault_code(false, req.cmd), 0, 0);
@@ -2364,7 +2687,20 @@ impl<
                             } else if !pure::d_allow_ok(
                                 e.allow,
                                 eff_priv,
-                                req.sum,
+                                sum_eff,
+                                req.mxr,
+                                req.cmd,
+                            ) && pure::d_guest_denied(
+                                two_stage, e.vs_perm, e.user, eff_priv, sum_eff, vs_mxr,
+                                req.cmd,
+                            ) {
+                                // Guest denial is a miss and
+                                // re-walks (sections 4.3, 4.11).
+                                need_walk = true;
+                            } else if !pure::d_allow_ok(
+                                e.allow,
+                                eff_priv,
+                                sum_eff,
                                 req.mxr,
                                 req.cmd,
                             ) {
@@ -2373,7 +2709,7 @@ impl<
                                 resp = pure::d_fault(
                                     &req,
                                     pure::d_deny_code(
-                                        two_stage, e.vs_perm, e.user, eff_priv, req.sum, req.mxr,
+                                        two_stage, e.vs_perm, e.user, eff_priv, sum_eff, vs_mxr,
                                         req.cmd,
                                     ),
                                     0,
@@ -2386,7 +2722,7 @@ impl<
                             } else {
                                 let pa = pure::l1_hit_paddr(&e, req.vaddr);
                                 if self.pma_check_en
-                                    && !pure::pma_allows(pa, req.size as u64, false, is_store)
+                                    && !pure::d_pma_allows(pa, req.size as u64, req.cmd)
                                 {
                                     resp = pure::d_fault(
                                         &req,
@@ -2458,7 +2794,10 @@ impl<
             }
 
             if outcome == 0 {
-                assert!(next_hold_cnt < DTLBPorts, "MMU D hold queue overflow");
+                // The ready level bounds held plus presented
+                // lanes at DTLBPorts, so the hold queue takes
+                // each held lane with no overflow assert as
+                // backpressure (spec section 4.16).
                 next_hold_req[next_hold_cnt] = req;
                 next_hold_gen[next_hold_cnt] = d_gen;
                 next_hold_tlbi_gen[next_hold_cnt] = d_tlbi_gen;
@@ -2549,6 +2888,10 @@ impl<
             let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
             let identity =
                 (forced && !two_stage) || (!forced && (req.cur_priv == 3 || satp_mode == 0));
+            let first_stage = (forced && (req.vsatp.wrapping_shr(60) & 0xF) == 8)
+                || (!forced && satp_mode == 8);
+            let noncanon =
+                !identity && first_stage && !pure::is_sv39_canonical(req.vaddr);
 
             let mut outcome = 0u8;
             let mut resp = ITLB_RESP_EMPTY;
@@ -2568,6 +2911,9 @@ impl<
                 } else {
                     0
                 };
+            } else if noncanon {
+                resp = pure::i_fault(&req, pure::page_fault_code(true, 0), 0, 0);
+                outcome = if i_cnt < RespQueueDepth { 2 } else { 0 };
             } else if identity {
                 if self.pma_check_en && !pure::pma_allows(req.vaddr, 4, true, false) {
                     resp = pure::i_fault(&req, 1, 0, 0);
@@ -2621,10 +2967,16 @@ impl<
                         req.henvcfg_pbmt,
                     ) {
                         need_walk = true;
-                    } else if !pure::i_allow_ok(e.allow, req.cur_priv) {
+                    } else if !pure::i_allow_ok(e.allow, pure::i_eff_priv(&req, two_stage))
+                        && pure::i_guest_denied(two_stage, e.vs_perm, e.user, pure::i_eff_priv(&req, two_stage))
+                    {
+                        // Guest denial is a miss and re-walks
+                        // (spec sections 4.3, 4.11).
+                        need_walk = true;
+                    } else if !pure::i_allow_ok(e.allow, pure::i_eff_priv(&req, two_stage)) {
                         resp = pure::i_fault(
                             &req,
-                            pure::i_deny_code(two_stage, e.vs_perm, e.user, req.cur_priv),
+                            pure::i_deny_code(two_stage, e.vs_perm, e.user, pure::i_eff_priv(&req, two_stage)),
                             0,
                             0,
                         );
@@ -2746,13 +3098,14 @@ impl<
 
         // 3. Page table responses: claimable responses apply, the
         // rest hold. Excess batch entries hold in the same queue.
+        // The response ready levels bound held plus presented
+        // responses at RespQueueDepth, so each excess batch
+        // entry holds with no overflow assert (section 4.16).
         for r in self.pending_ad_resps.drain() {
-            assert!(ad_hold_cnt < RespQueueDepth, "MMU AD response hold overflow");
             ad_hold[ad_hold_cnt] = r;
             ad_hold_cnt += 1;
         }
         for r in self.pending_pl2_resps.drain() {
-            assert!(pl2_hold_cnt < RespQueueDepth, "MMU PL2 response hold overflow");
             pl2_hold[pl2_hold_cnt] = r;
             pl2_hold_cnt += 1;
         }
@@ -2775,8 +3128,15 @@ impl<
             ad_hold_cnt -= 1;
             walkers[wi].wait_ad = false;
             if adr.fault != 0 {
-                // Table write fault carries the access code (4.11).
-                pure::park_fault(&mut walkers[wi], 2, 0, 0);
+                // Table write fault carries the access code
+                // (4.11). The virtual-supervisor leaf update
+                // is an implicit store, so its write fault
+                // takes the store class.
+                if walkers[wi].ad_stage == 1 && walkers[wi].two_stage {
+                    pure::park_implicit_access(&mut walkers[wi], true);
+                } else {
+                    pure::park_fault(&mut walkers[wi], 2, 0, 0);
+                }
             } else if adr.success {
                 walkers[wi].leaf_pte = walkers[wi].leaf_new_pte;
                 let new_pte = walkers[wi].leaf_new_pte;
@@ -2802,20 +3162,11 @@ impl<
                     pure::ad_success_next(&mut walkers[wi]);
                 }
             } else {
-                walkers[wi].ad_retries = walkers[wi].ad_retries.wrapping_add(1);
-                if walkers[wi].ad_retries > 4 {
-                    // Fifth mismatch faults (section 4.10), in the
-                    // taxonomy class of the stage that owns the leaf.
-                    let class = if walkers[wi].ad_stage == 2 { 1 } else { 0 };
-                    let (addr2, inst) = if walkers[wi].ad_stage == 1 && walkers[wi].two_stage {
-                        (walkers[wi].vs_leaf_pte_gpa.wrapping_shr(2), 0x3020)
-                    } else {
-                        (0, 0)
-                    };
-                    pure::park_fault(&mut walkers[wi], class, addr2, inst);
-                } else {
-                    walkers[wi].ad_reread = true;
-                }
+                // A mismatch re-reads and retries with no
+                // bound: contention invents no fault (spec
+                // section 4.10). The walker stays occupied
+                // until the swap lands or the leaf changes.
+                walkers[wi].ad_reread = true;
             }
         }
 
@@ -2836,8 +3187,19 @@ impl<
             pl2_hold_cnt -= 1;
             walkers[wi].wait_resp = false;
             if pr.fault != 0 {
-                // Table read fault carries the access code (4.11).
-                pure::park_fault(&mut walkers[wi], 2, 0, 0);
+                // Table read fault carries the access code
+                // (4.11), in the original class. A read for
+                // an implicit guest translation takes the
+                // implicit class instead: load for a table
+                // fetch, store for an update.
+                let w = walkers[wi];
+                if w.stage == 2 && w.implicit == 1 {
+                    pure::park_implicit_access(&mut walkers[wi], false);
+                } else if w.stage == 2 && w.implicit == 2 {
+                    pure::park_implicit_access(&mut walkers[wi], true);
+                } else {
+                    pure::park_fault(&mut walkers[wi], 2, 0, 0);
+                }
                 continue;
             }
             let w = walkers[wi];
@@ -2851,8 +3213,74 @@ impl<
                 // faults in that stage taxonomy and no
                 // second swap runs (spec section 4.8).
                 if (pr.data & PTE_PBMT) != 0 && !pure::stage_pbmte(&w, w.ad_stage) {
-                    let class = if w.ad_stage == 2 { 1 } else { 0 };
-                    pure::park_fault(&mut walkers[wi], class, 0, 0);
+                    if w.ad_stage == 2 {
+                        pure::park_guest_fault(&mut walkers[wi], w.gpa, w.implicit);
+                    } else {
+                        pure::park_fault(&mut walkers[wi], 0, 0, 0);
+                    }
+                    continue;
+                }
+                // A re-read leaf changed past the accessed
+                // and dirty bits is a new leaf: permission,
+                // page number, and size from the stale leaf
+                // must not fill or answer. The walk starts
+                // again and checks the current tables, so
+                // the leaf check of section 4.10 runs on the
+                // re-read value. Restarts take no bound, as
+                // the swap retries take none. A change in
+                // the accessed and dirty bits alone retries
+                // the swap in place, as below.
+                if (pr.data ^ w.leaf_pte) & !(PTE_A | PTE_D) != 0 {
+                    if w.ad_stage == 2 {
+                        // The guest-stage row filled from the
+                        // stale leaf must not answer the new
+                        // walk: evict the covering row in its
+                        // set.
+                        let set = (w.gpa.wrapping_shr(21) as usize) & (L2Sets - 1);
+                        let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
+                        let mut wy = 0;
+                        while wy < L2Ways {
+                            if l2_valid[set][wy] && l2_kind[set][wy] == 2 {
+                                let e = TLBEntry {
+                                    valid: true,
+                                    vtag: l2_base[set][wy],
+                                    ppn: l2_ppn[set][wy],
+                                    size: l2_size[set][wy],
+                                    asid: l2_asid[set][wy],
+                                    vmid: l2_vmid[set][wy],
+                                    perm: l2_perm[set][wy],
+                                    vs_perm: l2_vs_perm[set][wy],
+                                    a: l2_a[set][wy],
+                                    d: l2_d[set][wy],
+                                    global: l2_global[set][wy],
+                                    user: l2_user[set][wy],
+                                    pbmt: l2_pbmt[set][wy],
+                                    combined: true,
+                                    kind: 2,
+                                    allow: l2_allow[set][wy],
+                                };
+                                if pure::entry_matches(&e, w.gpa, 0, vmid) {
+                                    l2_valid[set][wy] = false;
+                                }
+                            }
+                            wy += 1;
+                        }
+                    }
+                    let mut nw = WALK_STATE_EMPTY;
+                    nw.active = true;
+                    nw.is_i = w.is_i;
+                    nw.dreq = w.dreq;
+                    nw.ireq = w.ireq;
+                    nw.gen = w.gen;
+                    nw.tlbi_gen = w.tlbi_gen;
+                    nw.two_stage = w.two_stage;
+                    nw.vsatp = w.vsatp;
+                    nw.hgatp = w.hgatp;
+                    nw.lane = w.lane;
+                    nw.level = 2;
+                    nw.timer = 2;
+                    pure::grant_root(&mut nw);
+                    walkers[wi] = nw;
                     continue;
                 }
                 let mask = w.ad_mask;
@@ -2897,7 +3325,7 @@ impl<
                 2 => (w.gpa, false, 0u8),
                 _ => (
                     vaddr,
-                    if w.is_i { false } else { w.dreq.sum },
+                    if w.is_i { false } else if w.stage == 1 { w.dreq.vs_sum } else { w.dreq.sum },
                     if w.is_i {
                         w.ireq.cur_priv
                     } else {
@@ -2913,19 +3341,10 @@ impl<
                 // Encoding fault in the stage taxonomy (4.11): a
                 // virtual-supervisor failure is a page fault with
                 // clear tail fields; a guest failure is a guest
-                // page fault, tail fields filled for an implicit
-                // fetch or store denial.
+                // page fault with the guest address tail, and
+                // the pseudoinstruction of an implicit purpose.
                 match w.stage {
-                    2 => match w.implicit {
-                        1 => pure::park_fault(&mut walkers[wi], 1, w.gpa.wrapping_shr(2), 0x3000),
-                        2 => pure::park_fault(
-                            &mut walkers[wi],
-                            1,
-                            w.vs_leaf_pte_gpa.wrapping_shr(2),
-                            0x3020,
-                        ),
-                        _ => pure::park_fault(&mut walkers[wi], 1, 0, 0),
-                    },
+                    2 => pure::park_guest_fault(&mut walkers[wi], w.gpa, w.implicit),
                     _ => pure::park_fault(&mut walkers[wi], 0, 0, 0),
                 }
             } else if kind == WALK_TABLE {
@@ -2949,11 +3368,36 @@ impl<
                 } else {
                     (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16
                 };
+                // A global bit on the pointer makes each leaf
+                // under it global: the stage accumulation
+                // takes it here, and the cached pointer
+                // carries it for a later hit (sections 4.2,
+                // 4.7).
+                match stage {
+                    0 => walkers[wi].leaf_global |= global,
+                    1 => walkers[wi].vs_global |= global,
+                    _ => walkers[wi].g_global |= global,
+                }
                 let arr = pure::wc_array(stage, level);
+                let mut si = 0;
+                while si < WalkCacheEntriesPerLevel {
+                    if pure::wc_scope_overlap(
+                        &wc[arr][si],
+                        stage,
+                        level,
+                        prefix,
+                        asid,
+                        vmid,
+                        global,
+                    ) {
+                        wc[arr][si].valid = false;
+                    }
+                    si += 1;
+                }
                 let mut slot = usize::MAX;
                 let mut si = 0;
                 while si < WalkCacheEntriesPerLevel {
-                    if pure::wc_matches(&wc[arr][si], stage, level, prefix, asid, vmid) {
+                    if !wc[arr][si].valid {
                         slot = si;
                         break;
                     }
@@ -2971,6 +3415,7 @@ impl<
                     next_ppn: addr.wrapping_shr(12),
                     asid,
                     vmid,
+                    global,
                 };
                 if stage == 1 {
                     walkers[wi].vs_table_gpa = addr;
@@ -2996,7 +3441,7 @@ impl<
                 walkers[wi].vs_leaf_gpa = addr;
                 walkers[wi].vs_perm = perm;
                 walkers[wi].vs_user = user;
-                walkers[wi].vs_global = global;
+                walkers[wi].vs_global |= global;
                 walkers[wi].vs_size = size;
                 walkers[wi].vs_pbmt = pbmt;
                 walkers[wi].vs_a = (pr.data & PTE_A) != 0;
@@ -3013,7 +3458,7 @@ impl<
                 walkers[wi].g_leaf_pte_paddr = w.leaf_pte_paddr;
                 walkers[wi].g_perm = perm;
                 walkers[wi].g_user = user;
-                walkers[wi].g_global = global;
+                walkers[wi].g_global |= global;
                 walkers[wi].g_size = size;
                 walkers[wi].g_pbmt = pbmt;
                 walkers[wi].g_a = (pr.data & PTE_A) != 0;
@@ -3101,7 +3546,7 @@ impl<
                 } else {
                     pure::d_perm_ok(perm, user, priv_m, sum_, w.dreq.mxr, cmd)
                 };
-                let is_store = !w.is_i && pure::is_store_class(cmd);
+                let is_store = !w.is_i && pure::needs_dirty(cmd);
                 let a_bit = (pr.data & PTE_A) != 0;
                 let d_bit = (pr.data & PTE_D) != 0;
                 let need_a = !a_bit;
@@ -3110,7 +3555,7 @@ impl<
                 walkers[wi].leaf_pte = pr.data;
                 walkers[wi].leaf_paddr = addr;
                 walkers[wi].leaf_perm = perm;
-                walkers[wi].leaf_global = global;
+                walkers[wi].leaf_global |= global;
                 walkers[wi].leaf_size = size;
                 walkers[wi].leaf_pbmt = pbmt;
                 walkers[wi].leaf_user = user;
@@ -3133,7 +3578,6 @@ impl<
                     walkers[wi].ad_mask = mask;
                     walkers[wi].ad_stage = 0;
                     walkers[wi].ad_next = 0;
-                    walkers[wi].ad_retries = 0;
                     walkers[wi].ad_pending = true;
                 } else {
                     walkers[wi].park_kind = 1;
@@ -3184,24 +3628,23 @@ impl<
                                         w.leaf_perm,
                                         w.leaf_user,
                                         pure::d_eff_priv(&qm.dreq),
-                                        qm.dreq.sum,
+                                        pure::d_stage_sum(&qm.dreq, w.two_stage),
                                         qm.dreq.mxr,
                                         qm.dreq.cmd,
                                     );
                                     let ad_ok = pure::ad_hit_ok(
                                         w.leaf_a,
                                         w.leaf_d,
-                                        pure::is_store_class(qm.dreq.cmd),
+                                        pure::needs_dirty(qm.dreq.cmd),
                                     );
                                     if !perm_ok || ad_ok {
                                         need += 1;
                                     }
                                 } else if w.park_fault_access
-                                    || pure::is_store_class(qm.dreq.cmd)
-                                        == pure::is_store_class(w.dreq.cmd)
+                                    || pure::same_perm_class(qm.dreq.cmd, w.dreq.cmd)
                                 {
                                     need += 1;
-                                    if w.park_fill && !pure::is_store_class(qm.dreq.cmd) {
+                                    if w.park_fill && !pure::needs_dirty(qm.dreq.cmd) {
                                         any_fill_waiter = true;
                                     }
                                 } else if w.park_fill {
@@ -3371,11 +3814,10 @@ impl<
                             let resp = if w.park_kind == 2 {
                                 pure::d_fault(&w.dreq, w.park_code, w.park_addr2, w.park_inst)
                             } else if self.pma_check_en
-                                && !pure::pma_allows(
+                                && !pure::d_pma_allows(
                                     w.leaf_paddr,
                                     w.dreq.size as u64,
-                                    false,
-                                    pure::is_store_class(w.dreq.cmd),
+                                    w.dreq.cmd,
                                 )
                             {
                                 pure::d_fault(
@@ -3412,8 +3854,8 @@ impl<
                             || pure::pma_allows(
                                 w.leaf_paddr,
                                 if w.is_i { 4 } else { w.dreq.size as u64 },
-                                w.is_i,
-                                !w.is_i && pure::is_store_class(w.dreq.cmd),
+                                w.is_i || w.dreq.cmd == MMU_CMD_LD_X,
+                                !w.is_i && pure::needs_dirty(w.dreq.cmd),
                             );
                         if pma_ok {
                             let lp = LastPageEntry {
@@ -3466,7 +3908,7 @@ impl<
                                     mq_i[a].gen = eff_gen;
                                     qi += 1;
                                 } else if w.park_kind == 1
-                                    && pure::i_perm_ok(w.leaf_perm, w.leaf_user, qm.ireq.cur_priv)
+                                    && pure::i_perm_ok(w.leaf_perm, w.leaf_user, pure::i_eff_priv(&qm.ireq, w.two_stage))
                                     && w.leaf_a
                                     && i_cnt < RespQueueDepth
                                 {
@@ -3505,7 +3947,14 @@ impl<
                                     && w.park_fault_access
                                     && i_cnt < RespQueueDepth
                                 {
-                                    let code = pure::access_fault_code(true, 0);
+                                    // An implicit access fault
+                                    // answers each waiter with
+                                    // its fixed code (4.11).
+                                    let code = if w.park_class == 3 {
+                                        w.park_code
+                                    } else {
+                                        pure::access_fault_code(true, 0)
+                                    };
                                     i_resp_q[i_resp_tail] = pure::i_fault(&qm.ireq, code, 0, 0);
                                     i_resp_gen[i_resp_tail] = qm.gen;
                                     i_resp_ident[i_resp_tail] = false;
@@ -3544,14 +3993,14 @@ impl<
                                     w.leaf_perm,
                                     w.leaf_user,
                                     pure::d_eff_priv(&qm.dreq),
-                                    qm.dreq.sum,
+                                    pure::d_stage_sum(&qm.dreq, w.two_stage),
                                     qm.dreq.mxr,
                                     qm.dreq.cmd,
                                 );
                                 let ad_ok = pure::ad_hit_ok(
                                     w.leaf_a,
                                     w.leaf_d,
-                                    pure::is_store_class(qm.dreq.cmd),
+                                    pure::needs_dirty(qm.dreq.cmd),
                                 );
                                 // Answer kind: 0 re-queue, 1 success,
                                 // 2 fault, 3 remove (killed).
@@ -3563,23 +4012,22 @@ impl<
                                 if waiter_killed {
                                     answer = 3;
                                 } else if w.park_kind == 1 {
-                                    if !perm_ok {
-                                        answer = 2;
-                                        code = pure::d_deny_code(
+                                    if !perm_ok
+                                        && pure::d_guest_denied(
                                             w.two_stage,
                                             w.vs_perm,
                                             w.vs_user,
                                             pure::d_eff_priv(&qm.dreq),
-                                            qm.dreq.sum,
-                                            qm.dreq.mxr,
+                                            pure::d_stage_sum(&qm.dreq, w.two_stage),
+                                            pure::d_vs_mxr(&qm.dreq),
                                             qm.dreq.cmd,
-                                        );
-                                    } else if ad_ok {
-                                        answer = 1;
-                                    }
-                                } else if w.park_fill && !pure::is_store_class(qm.dreq.cmd) {
-                                    if perm_ok && w.leaf_a {
-                                        answer = 1;
+                                        )
+                                    {
+                                        // Guest-denied waiter: a
+                                        // miss, re-queued to walk
+                                        // and re-derive the tail
+                                        // (sections 4.5, 4.11).
+                                        answer = 0;
                                     } else if !perm_ok {
                                         answer = 2;
                                         code = pure::d_deny_code(
@@ -3587,16 +4035,56 @@ impl<
                                             w.vs_perm,
                                             w.vs_user,
                                             pure::d_eff_priv(&qm.dreq),
-                                            qm.dreq.sum,
-                                            qm.dreq.mxr,
+                                            pure::d_stage_sum(&qm.dreq, w.two_stage),
+                                            pure::d_vs_mxr(&qm.dreq),
+                                            qm.dreq.cmd,
+                                        );
+                                    } else if ad_ok {
+                                        answer = 1;
+                                    }
+                                } else if w.park_fill && !pure::needs_dirty(qm.dreq.cmd) {
+                                    if perm_ok && w.leaf_a {
+                                        answer = 1;
+                                    } else if !perm_ok
+                                        && pure::d_guest_denied(
+                                            w.two_stage,
+                                            w.vs_perm,
+                                            w.vs_user,
+                                            pure::d_eff_priv(&qm.dreq),
+                                            pure::d_stage_sum(&qm.dreq, w.two_stage),
+                                            pure::d_vs_mxr(&qm.dreq),
+                                            qm.dreq.cmd,
+                                        )
+                                    {
+                                        answer = 0;
+                                    } else if !perm_ok {
+                                        answer = 2;
+                                        code = pure::d_deny_code(
+                                            w.two_stage,
+                                            w.vs_perm,
+                                            w.vs_user,
+                                            pure::d_eff_priv(&qm.dreq),
+                                            pure::d_stage_sum(&qm.dreq, w.two_stage),
+                                            pure::d_vs_mxr(&qm.dreq),
                                             qm.dreq.cmd,
                                         );
                                     }
                                 } else if w.park_fault_access {
                                     answer = 2;
-                                    code = pure::access_fault_code(false, qm.dreq.cmd);
-                                } else if pure::is_store_class(qm.dreq.cmd)
-                                    == pure::is_store_class(w.dreq.cmd)
+                                    code = if w.park_class == 3 {
+                                        w.park_code
+                                    } else {
+                                        pure::access_fault_code(false, qm.dreq.cmd)
+                                    };
+                                } else if w.park_class == 1 {
+                                    // Guest fault waiter: the
+                                    // tail names the primary
+                                    // guest address, not this
+                                    // waiter address offset, so
+                                    // the waiter re-queues and
+                                    // its walk re-derives it.
+                                    answer = 0;
+                                } else if pure::same_perm_class(qm.dreq.cmd, w.dreq.cmd)
                                 {
                                     answer = 2;
                                     code = pure::fault_class_code(w.park_class, false, qm.dreq.cmd);
@@ -3614,11 +4102,10 @@ impl<
                                     if answer == 1 {
                                         let pa = pure::l1_hit_paddr(&entry, qm.dreq.vaddr);
                                         let resp = if self.pma_check_en
-                                            && !pure::pma_allows(
+                                            && !pure::d_pma_allows(
                                                 pa,
                                                 qm.dreq.size as u64,
-                                                false,
-                                                pure::is_store_class(qm.dreq.cmd),
+                                                qm.dreq.cmd,
                                             ) {
                                             pure::d_fault(
                                                 &qm.dreq,
@@ -3647,12 +4134,12 @@ impl<
                                         d_resp_tail = d_resp_tail.wrapping_add(1) % RespQueueDepth;
                                         d_cnt = d_cnt.wrapping_add(1);
                                     } else if answer == 2 {
-                                        d_resp_q[d_resp_tail] = pure::d_fault(
-                                            &qm.dreq,
-                                            code,
-                                            w.park_addr2,
-                                            w.park_inst,
-                                        );
+                                        // Only a page or access
+                                        // answer reaches here, and
+                                        // its tail is zero; a guest
+                                        // waiter re-queued above.
+                                        d_resp_q[d_resp_tail] =
+                                            pure::d_fault(&qm.dreq, code, 0, 0);
                                         d_resp_gen[d_resp_tail] = qm.gen;
                                         d_resp_ident[d_resp_tail] = false;
                                         d_resp_tid[d_resp_tail] = qm.dreq.tid;
@@ -3724,9 +4211,7 @@ impl<
                             continue;
                         }
                         let req = qm.dreq;
-                        let two_stage = (req.v || req.force_virt)
-                            && (((req.vsatp.wrapping_shr(60) & 0xF) == 8)
-                                || ((req.hgatp.wrapping_shr(60) & 0xF) == 8));
+                        let two_stage = pure::d_two_stage(&req);
                         let asid = (if two_stage { req.vsatp } else { req.satp }.wrapping_shr(44)
                             & 0xFFFF) as u16;
                         let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
@@ -3783,17 +4268,29 @@ impl<
                         }
                         let eff_priv = pure::d_eff_priv(&req);
                         let perm_ok =
-                            pure::d_allow_ok(hit.allow, eff_priv, req.sum, req.mxr, req.cmd);
-                        let ad_ok = pure::ad_hit_ok(hit.a, hit.d, pure::is_store_class(req.cmd));
+                            pure::d_allow_ok(hit.allow, eff_priv, pure::d_stage_sum(&req, two_stage), req.mxr, req.cmd);
+                        let ad_ok = pure::ad_hit_ok(hit.a, hit.d, pure::needs_dirty(req.cmd));
                         if pure::pbmt_hit_refused(
                             hit.pbmt,
                             two_stage,
                             req.menvcfg_pbmt,
                             req.henvcfg_pbmt,
                         ) || (perm_ok && !ad_ok)
+                            || (!perm_ok
+                                && pure::d_guest_denied(
+                                    two_stage,
+                                    hit.vs_perm,
+                                    hit.user,
+                                    eff_priv,
+                                    pure::d_stage_sum(&req, two_stage),
+                                    pure::d_vs_mxr(&req),
+                                    req.cmd,
+                                ))
                         {
-                            // Gate refused since the fill, or
-                            // deficient A/D: go to the walk.
+                            // Gate refused since the fill,
+                            // deficient A/D, or a guest denial
+                            // with no guest address in the row:
+                            // go to the walk (sections 4.6, 4.11).
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
                             let a = mq_d_head.wrapping_add(qi) % MissQueueDepth;
@@ -3826,20 +4323,15 @@ impl<
                         // Primary answer from the refilled entry.
                         let pa = pure::l1_hit_paddr(&hit, req.vaddr);
                         let pma_ok = !self.pma_check_en
-                            || pure::pma_allows(
-                                pa,
-                                req.size as u64,
-                                false,
-                                pure::is_store_class(req.cmd),
-                            );
+                            || pure::d_pma_allows(pa, req.size as u64, req.cmd);
                         let resp = if !success {
                             let code = pure::d_deny_code(
                                 two_stage,
                                 hit.vs_perm,
                                 hit.user,
                                 eff_priv,
-                                req.sum,
-                                req.mxr,
+                                pure::d_stage_sum(&req, two_stage),
+                                pure::d_vs_mxr(&req),
                                 req.cmd,
                             );
                             pure::d_fault(&req, code, 0, 0)
@@ -3888,15 +4380,29 @@ impl<
                             let w_perm = pure::d_allow_ok(
                                 hit.allow,
                                 pure::d_eff_priv(&wreq),
-                                wreq.sum,
+                                pure::d_stage_sum(&wreq, two_stage),
                                 wreq.mxr,
                                 wreq.cmd,
                             );
                             let w_ad =
-                                pure::ad_hit_ok(hit.a, hit.d, pure::is_store_class(wreq.cmd));
+                                pure::ad_hit_ok(hit.a, hit.d, pure::needs_dirty(wreq.cmd));
                             // 0 requeue-probe, 1 success, 2 fault, 3 requeue-walk
                             let mut answer: u8;
-                            if !w_perm {
+                            if !w_perm
+                                && pure::d_guest_denied(
+                                    two_stage,
+                                    hit.vs_perm,
+                                    hit.user,
+                                    pure::d_eff_priv(&wreq),
+                                    pure::d_stage_sum(&wreq, two_stage),
+                                    pure::d_vs_mxr(&wreq),
+                                    wreq.cmd,
+                                )
+                            {
+                                // Guest-denied waiter re-queues
+                                // to the walk (sections 4.5, 4.11).
+                                answer = 3;
+                            } else if !w_perm {
                                 answer = 2;
                             } else if !w_ad {
                                 answer = 3;
@@ -3920,17 +4426,16 @@ impl<
                                         hit.vs_perm,
                                         hit.user,
                                         pure::d_eff_priv(&wreq),
-                                        wreq.sum,
-                                        wreq.mxr,
+                                        pure::d_stage_sum(&wreq, two_stage),
+                                        pure::d_vs_mxr(&wreq),
                                         wreq.cmd,
                                     );
                                     pure::d_fault(&wreq, code, 0, 0)
                                 } else if self.pma_check_en
-                                    && !pure::pma_allows(
+                                    && !pure::d_pma_allows(
                                         wpa,
                                         wreq.size as u64,
-                                        false,
-                                        pure::is_store_class(wreq.cmd),
+                                        wreq.cmd,
                                     )
                                 {
                                     pure::d_fault(
@@ -4059,13 +4564,20 @@ impl<
                             qi += 1;
                             continue;
                         }
-                        let perm_ok = pure::i_allow_ok(hit.allow, req.cur_priv);
+                        let perm_ok = pure::i_allow_ok(hit.allow, pure::i_eff_priv(&req, two_stage));
                         if pure::pbmt_hit_refused(
                             hit.pbmt,
                             two_stage,
                             req.menvcfg_pbmt,
                             req.henvcfg_pbmt,
                         ) || (perm_ok && !hit.a)
+                            || (!perm_ok
+                                && pure::i_guest_denied(
+                                    two_stage,
+                                    hit.vs_perm,
+                                    hit.user,
+                                    pure::i_eff_priv(&req, two_stage),
+                                ))
                         {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
@@ -4101,7 +4613,7 @@ impl<
                         let resp = if !success {
                             pure::i_fault(
                                 &req,
-                                pure::i_deny_code(two_stage, hit.vs_perm, hit.user, req.cur_priv),
+                                pure::i_deny_code(two_stage, hit.vs_perm, hit.user, pure::i_eff_priv(&req, two_stage)),
                                 0,
                                 0,
                             )
@@ -4147,8 +4659,17 @@ impl<
                                 continue;
                             }
                             let wreq = wqm.ireq;
-                            let w_perm = pure::i_allow_ok(hit.allow, wreq.cur_priv);
-                            let mut answer = if !w_perm {
+                            let w_perm = pure::i_allow_ok(hit.allow, pure::i_eff_priv(&wreq, two_stage));
+                            let mut answer = if !w_perm
+                                && pure::i_guest_denied(
+                                    two_stage,
+                                    hit.vs_perm,
+                                    hit.user,
+                                    pure::i_eff_priv(&wreq, two_stage),
+                                )
+                            {
+                                3u8
+                            } else if !w_perm {
                                 2u8
                             } else if !hit.a {
                                 3u8
@@ -4173,7 +4694,7 @@ impl<
                                             two_stage,
                                             hit.vs_perm,
                                             hit.user,
-                                            wreq.cur_priv,
+                                            pure::i_eff_priv(&wreq, two_stage),
                                         ),
                                         0,
                                         0,
@@ -4301,6 +4822,7 @@ impl<
                             let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
+                            let mut hit_global = false;
                             let mut hit_count = 0usize;
                             let mut si = 0;
                             while si < WalkCacheEntriesPerLevel {
@@ -4308,6 +4830,7 @@ impl<
                                 {
                                     hit = true;
                                     hit_ppn = wc[arr][si].next_ppn;
+                                    hit_global = wc[arr][si].global;
                                     hit_count += 1;
                                 }
                                 si += 1;
@@ -4317,6 +4840,7 @@ impl<
                                 "MMU walk cache multi-hit (spec section 0)"
                             );
                             if hit {
+                                walkers[wi].vs_global |= hit_global;
                                 walkers[wi].vs_table_gpa = hit_ppn.wrapping_shl(12);
                                 walkers[wi].vs_level = w.vs_level.saturating_sub(1);
                                 walkers[wi].timer = 2;
@@ -4380,7 +4904,7 @@ impl<
                                 l2_plru[set] = pure::plru_touch(L2Ways, l2_plru[set], hit_way);
                                 walkers[wi].g_perm = hit.perm;
                                 walkers[wi].g_user = hit.user;
-                                walkers[wi].g_global = hit.global;
+                                walkers[wi].g_global |= hit.global;
                                 walkers[wi].g_size = hit.size;
                                 walkers[wi].g_pbmt = hit.pbmt;
                                 walkers[wi].g_a = hit.a;
@@ -4414,6 +4938,7 @@ impl<
                             };
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
+                            let mut hit_global = false;
                             let mut hit_count = 0usize;
                             let mut si = 0;
                             while si < WalkCacheEntriesPerLevel {
@@ -4427,6 +4952,7 @@ impl<
                                 ) {
                                     hit = true;
                                     hit_ppn = wc[arr][si].next_ppn;
+                                    hit_global = wc[arr][si].global;
                                     hit_count += 1;
                                 }
                                 si += 1;
@@ -4436,6 +4962,11 @@ impl<
                                 "MMU walk cache multi-hit (spec section 0)"
                             );
                             if hit {
+                                if w.stage == 2 {
+                                    walkers[wi].g_global |= hit_global;
+                                } else {
+                                    walkers[wi].leaf_global |= hit_global;
+                                }
                                 walkers[wi].ptbase = hit_ppn.wrapping_shl(12);
                                 walkers[wi].level = w.level.saturating_sub(1);
                                 walkers[wi].timer = 2;
@@ -4454,7 +4985,15 @@ impl<
                             _ => vaddr,
                         };
                         let shift = 12u32.wrapping_add((w.level as u32).wrapping_mul(9));
-                        let idx = addr.wrapping_shr(shift) & 0x1FF;
+                        // The guest root index is 11 bits
+                        // (Sv39x4, section 4.9); each other
+                        // level index is 9 bits.
+                        let idx_mask = if w.stage == 2 && w.level == 2 {
+                            0x7FF
+                        } else {
+                            0x1FF
+                        };
+                        let idx = addr.wrapping_shr(shift) & idx_mask;
                         let pte_pa = w.ptbase.wrapping_add(idx.wrapping_mul(8));
                         self.mmu_pl2_req.call(MMUPL2Req {
                             space: 0,
@@ -4492,9 +5031,7 @@ impl<
                                 nw.tlbi_gen = qm.tlbi_gen;
                                 nw.level = 2;
                                 nw.timer = 2;
-                                nw.two_stage = (qm.dreq.v || qm.dreq.force_virt)
-                                    && (((qm.dreq.vsatp.wrapping_shr(60) & 0xF) == 8)
-                                        || ((qm.dreq.hgatp.wrapping_shr(60) & 0xF) == 8));
+                                nw.two_stage = pure::d_two_stage(&qm.dreq);
                                 nw.vsatp = qm.dreq.vsatp;
                                 nw.hgatp = qm.dreq.hgatp;
                                 nw.lane = qm.lane;
@@ -4755,10 +5292,10 @@ impl<
                 while qi < d_hold_cnt {
                     let req = d_hold_req[qi];
                     let satp_mode = req.satp.wrapping_shr(60) & 0xF;
-                    let forced = req.v || req.force_virt;
+                    let forced = pure::d_forced(&req);
                     let vs_active = ((req.vsatp.wrapping_shr(60) & 0xF) == 8)
                         || ((req.hgatp.wrapping_shr(60) & 0xF) == 8);
-                    let bare = pure::d_eff_priv(&req) == 3 && req.cur_priv == 3;
+                    let bare = pure::d_eff_priv(&req) == 3;
                     let identity = (forced && !vs_active) || (!forced && (bare || satp_mode == 0));
                     if identity || d_hold_gen[qi] >= next_fence_gen {
                         d_hold_req[kept] = req;
@@ -4841,7 +5378,7 @@ impl<
                                 e.asid,
                                 lo,
                                 hi,
-                                pure::is_combined(e.combined, e.vmid),
+                                e.kind,
                             ) {
                                 dtlb[next_fence_idx] = TLB_ENTRY_EMPTY;
                             }
@@ -4867,7 +5404,7 @@ impl<
                                 e.asid,
                                 lo,
                                 hi,
-                                pure::is_combined(e.combined, e.vmid),
+                                e.kind,
                             ) {
                                 itlb[next_fence_idx] = TLB_ENTRY_EMPTY;
                             }
@@ -4912,7 +5449,7 @@ impl<
                                     e.asid,
                                     lo,
                                     hi,
-                                    e.combined,
+                                    e.kind,
                                 ) {
                                     l2_valid[s][wy] = false;
                                 }
@@ -4959,14 +5496,20 @@ impl<
                             }
                             if in_scope {
                                 if let Some(fa) = sweep_scope.asid {
-                                    if e.stage == 2 || e.asid != fa {
+                                    // A global pointer dies to an
+                                    // all-identity fence only
+                                    // (section 4.13).
+                                    if e.stage == 2 || e.global || e.asid != fa {
                                         in_scope = false;
                                     }
                                 }
                             }
                             if in_scope {
                                 if let Some(fv) = sweep_scope.vmid {
-                                    if e.stage == 0 || e.vmid != fv {
+                                    if e.stage == 0
+                                        || (e.stage == 2 && e.global)
+                                        || e.vmid != fv
+                                    {
                                         in_scope = false;
                                     }
                                 }

@@ -849,6 +849,7 @@ impl<
             if let Some(ref tc) = tct {
                 bind(&mut f.tct_feedback[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::push_feedback_ref());
                 bind(&mut f.tct_retry_inc[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::record_retry_opportunity_ref());
+                bind(&mut f.tct_decide[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::decide_entry_ref());
             }
         }
 

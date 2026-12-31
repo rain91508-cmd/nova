@@ -21,7 +21,7 @@
 
 use crate::cl::ftq::{FTQConfirmedHeadView, FTQPresentation, FTQTokenPresentation, PopHeadCountReq};
 use crate::cl::trace_directory::{TraceContextId, TraceDualLookupReq, TraceDualLookupResp, TraceLookupLaneReq, TRACE_DUAL_LOOKUP_REQ_EMPTY};
-use crate::cl::trace_confidence::TctRetryIncReq;
+use crate::cl::trace_confidence::{TctRetryIncReq, TctSwitchDecision};
 use crate::cl::types::TctFeedbackBundle;
 use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::params::{
@@ -31,7 +31,7 @@ use crate::cl::params::{
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
     FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, FtToken,
-    ICacheCheckStatus, ICacheFlushReq, ICacheLineRef, ICacheToFetchResp, TctHintBundle, TermKind,
+    ICacheCheckStatus, ICacheFlushReq, ICacheLineRef, ICacheToFetchResp, TctHintBundle, TermKind, TraceCtx,
     VMContext, DYN_INST_FD_EMPTY, FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY,
     FLUSH_INVALIDATE_ALL, FT_TOKEN_EMPTY, ICACHE_FLUSH_REQ_EMPTY, ICACHE_LINE_REF_ALL,
     ICACHE_LINE_REF_EMPTY,
@@ -106,6 +106,7 @@ pub struct AssembleStage {
     pub stamp: FetchTargetStamp,
     pub from_trace: bool,
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
 }
 
 pub const ASSEMBLE_STAGE_EMPTY: AssembleStage = AssembleStage {
@@ -119,6 +120,7 @@ pub const ASSEMBLE_STAGE_EMPTY: AssembleStage = AssembleStage {
     stamp: FETCH_TARGET_STAMP_EMPTY,
     from_trace: false,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: crate::cl::types::TRACE_CTX_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -668,6 +670,8 @@ pub struct FetchCL<
     pub tct_feedback: Vec<Caller<TctFeedbackBundle, ()>>,
     #[caller]
     pub tct_retry_inc: Vec<Caller<TctRetryIncReq, ()>>,
+    #[caller]
+    pub tct_decide: Vec<Caller<(usize, bool, u16, bool, usize), TctSwitchDecision>>,
 }
 
 impl<
@@ -708,6 +712,7 @@ impl<
             f.trace_cache_cancel = vec![Caller::unbound()];
             f.tct_feedback = vec![Caller::unbound()];
             f.tct_retry_inc = vec![Caller::unbound()];
+            f.tct_decide = vec![Caller::unbound()];
         }
         f
     }
@@ -1296,6 +1301,7 @@ impl<
                             inst.is_return = c.is_return;
                             inst.from_trace = cur.from_trace;
                             inst.line_ref = cur.line_ref;
+                            inst.trace_ctx = cur.trace_ctx;
                             inst.is_uncond = inst.is_branch
                                 && c.branch_type != crate::cl::types::BranchType::DirectCond;
                             if c.addend.is_some() {
@@ -1597,7 +1603,7 @@ impl<
                     let hint = presentation.hints[li];
                     tct_hints[li] = hint;
                     let overridden_hint = !hint.valid && hint.token.valid;
-                    if !overridden_hint && (!hint.valid || hint.prefer_trace) {
+                    if !overridden_hint {
                         let tctx = TraceContextId {
                             priv_mode: vctx.cur_priv,
                             virt: vctx.v,
@@ -1627,33 +1633,44 @@ impl<
                                     .call((tr.entry_idx as usize, stamp.start_pc));
                                 trace_lref[li] = tr.line_ref0;
                             } else {
-                                // C12 (Fetch §4.4a): cold entry into trace mode keeps check_only=false
-                                // on the entering request and enables check_only for subsequent hits.
-                                lane_trace_enter[li] = true;
+                                // BACv2 6.2b: eligibility needs an available
+                                // prefix (this hit); preference gates only
+                                // the ownership switch, with retry trial.
+                                // C12: cold entry keeps check_only=false.
+                                let permit = if self.tct_decide[tc_port].rdy() {
+                                    let d = self.tct_decide[tc_port].call((
+                                        tid,
+                                        hint.valid,
+                                        hint.index,
+                                        hint.prefer_trace,
+                                        0,
+                                    ));
+                                    if d.advance_retry && self.tct_retry_inc[tc_port].rdy() {
+                                        self.tct_retry_inc[tc_port].call(TctRetryIncReq {
+                                            valid: true,
+                                            tid,
+                                            index: hint.index,
+                                        });
+                                    }
+                                    d.permit_trace
+                                } else {
+                                    true
+                                };
+                                if permit {
+                                    lane_trace_enter[li] = true;
+                                } else {
+                                    lane_trace_exit[li] = true;
+                                }
                             }
                         } else {
+                            // A lookup miss is neither a refusal nor a
+                            // negative update (BACv2 6.2b); cold misses
+                            // must not train confidence down before
+                            // first publish.
                             lane_trace_exit[li] = true;
-                            if hint.valid && self.tct_feedback[tc_port].rdy() {
-                                self.tct_feedback[tc_port].call(TctFeedbackBundle {
-                                    valid: true,
-                                    tid: tid as u8,
-                                    index: hint.index,
-                                    reward: false,
-                                    clear_retry: false,
-                                });
-                            }
                         }
-                    } else if overridden_hint {
-                        lane_trace_exit[li] = true;
                     } else {
                         lane_trace_exit[li] = true;
-                        if self.tct_retry_inc[tc_port].rdy() {
-                            self.tct_retry_inc[tc_port].call(TctRetryIncReq {
-                                valid: true,
-                                tid,
-                                index: hint.index,
-                            });
-                        }
                     }
                 }
                 lanes.reqs[lanes.count] = req;
@@ -1830,6 +1847,14 @@ impl<
                         stamp: ent.stamp,
                         from_trace: ent.from_trace,
                         line_ref: ent.trace_line_ref,
+                        trace_ctx: TraceCtx {
+                            priv_mode: ent.vctx.cur_priv,
+                            virt: ent.vctx.v,
+                            satp: ent.vctx.satp,
+                            vsatp: ent.vctx.vsatp,
+                            hgatp: ent.vctx.hgatp,
+                            perm_bits: 0,
+                        },
                     };
                     pdb[tid][slot] = pure::free_pdb_entry(pdb_free_head[tid]);
                     pdb_free_head[tid] = slot;

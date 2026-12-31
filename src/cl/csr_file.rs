@@ -591,7 +591,8 @@ pub mod pure {
             state.mcounteren = value & crate::isa::gen::isa_config::MCOUNTEREN_WRITABLE_BITS;
             mark_present(state, 7)
         } else if csr_num == 0x30A {
-            state.menvcfg = value;
+            // Svadu not claimed: ADUE (bit 61) reads clear.
+            state.menvcfg = value & !(1u64 << 61);
             mark_present(state, 8)
         } else if csr_num == 0x310 {
             state.mstatush = value;
@@ -642,7 +643,13 @@ pub mod pure {
             state.stval = value;
             mark_present(state, 23)
         } else if csr_num == 0x180 {
-            state.satp = value;
+            // Sv39-only claim: bare (0) and Sv39/Sv39x4 (8)
+            // are the legal modes; a write with another
+            // mode leaves the register unchanged.
+            let mode = (value >> 60) & 0xF;
+            if mode == 0 || mode == 8 {
+                state.satp = value;
+            }
             mark_present(state, 24)
         } else if csr_num == 0x200 {
             state.vsstatus = value;
@@ -660,13 +667,19 @@ pub mod pure {
             state.vstval = value;
             mark_present(state, 29)
         } else if csr_num == 0x280 {
-            state.vsatp = value;
+            // Sv39-only claim: bare (0) and Sv39/Sv39x4 (8)
+            // are the legal modes; a write with another
+            // mode leaves the register unchanged.
+            let mode = (value >> 60) & 0xF;
+            if mode == 0 || mode == 8 {
+                state.vsatp = value;
+            }
             mark_present(state, 30)
         } else if csr_num == 0x600 {
             state.hstatus = value;
             mark_present(state, 31)
         } else if csr_num == 0x60A {
-            state.henvcfg = value;
+            state.henvcfg = value & !(1u64 << 61);
             mark_present(state, 32)
         } else if csr_num == 0x643 {
             state.htval = value;
@@ -675,7 +688,13 @@ pub mod pure {
             state.htinst = value;
             mark_present(state, 34)
         } else if csr_num == 0x680 {
-            state.hgatp = value;
+            // Sv39-only claim: bare (0) and Sv39/Sv39x4 (8)
+            // are the legal modes; a write with another
+            // mode leaves the register unchanged.
+            let mode = (value >> 60) & 0xF;
+            if mode == 0 || mode == 8 {
+                state.hgatp = value;
+            }
             mark_present(state, 35)
         } else if csr_num == 0x3A0 {
             state.pmpcfg0 = value;
@@ -979,15 +998,30 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
             mpp: ((mst >> 11) & 0x3) as u8,
             sum: ((mst >> 18) & 1) != 0,
             mxr: ((mst >> 19) & 1) != 0,
+            // Virtual-supervisor stage controls ride raw
+            // from vsstatus; the MMU selects by stage and
+            // folds the MXR OR (MMU spec section 4.10).
+            vs_sum: ((st.vsstatus >> 18) & 1) != 0,
+            vs_mxr: ((st.vsstatus >> 19) & 1) != 0,
+            // Raw privilege controls ride the context; the
+            // MMU folds them by access class (MMU spec
+            // section 4.1): hstatus.SPVP names the
+            // force-virtualized effective privilege and
+            // mstatus.MPV virtualizes a modified access.
+            spvp: ((st.hstatus >> 8) & 1) != 0,
+            mpv: ((mst >> 39) & 1) != 0,
             v: (st.hstatus & 1) != 0,
             force_virt: false,
             satp: st.satp,
             vsatp: st.vsatp,
             hgatp: st.hgatp,
-            // Svadu is not implemented in this config, so menvcfg.HADE (bit 61)
-            // does not exist: the walk updates A/D bits itself, matching Sail.
+            // Svadu is not claimed in this config, so the
+            // ADUE bits do not exist in either environment
+            // configuration register: the walk updates A/D
+            // bits itself in each stage, matching the
+            // golden model (MMU spec section 4.10).
             hade_m: true,
-            hade_h: ((st.henvcfg >> 61) & 1) != 0,
+            hade_h: true,
             // PBMTE is bit 62 of each environment
             // configuration register (MMU spec 4.8). The
             // raw stored bits ride the context; the MMU
