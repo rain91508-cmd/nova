@@ -202,7 +202,7 @@ index is zero. A flags-only uop has normal kind none. Retain independent
 allocated_new qualifiers. Keep both mappings together in the narrow payload;
 do not require a sparse fflags mapping queue. Segment and expanded vector
 uops retain one ordinary destination each; the index-chunk expansion
-envelope is an explicit deferred LSQ question (LSQ-10). No assumption that
+envelope streams under LSQ-10 ruling a (2026-12-31): up to 64 chunks, dispatch backpressure, capacities unchanged. No assumption that
 sibling physical destinations are consecutive.
 
 The committed RenameMap supplies old mappings to retirement; no old physical
@@ -400,7 +400,7 @@ Homes/dependents:
 Dispatch, LSQv2 Block/Parent/MergeBuffer/VSQ/VLQ, CSRFile and co-sim.
 [ROB-1](../queue.md) and revised
 [phase 5E](../plans/2026-12-30-paired-frontend-trace-implementation.md)
-remain open; FE-9 checkpoint/trace integration is already landed. LSQ-10 records the deferred vector expansion question; LSQ-11
+remain open; FE-9 checkpoint/trace integration is already landed. LSQ-10 ruled streaming expansion 2026-12-31; LSQ-11
 tracks existing vector trap/FOF/alias conformance. Address both before
 claiming complete vector coverage.
 
