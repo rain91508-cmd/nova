@@ -258,9 +258,14 @@ pub struct O3CoreCachehierTb<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
+    const LANES: usize = 1,
+    const IC_TWB: usize = 4,
+    const IC_RESP: usize = 36,
+    const IC_BANKS: usize = 1,
+    const IC_BANK_SETS: usize = 8,
 > {
     pub sim: Sim,
-    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
+    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS>,
     pub mem_agent: CompHandle<CacheHierMemAgentCL>,
     pub cfg: CacheHierConfig,
 
@@ -320,8 +325,17 @@ impl O3CoreCachehierTb {
     }
 }
 
-impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_CPRED: u8>
-    O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+impl<
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+        const LANES: usize,
+        const IC_TWB: usize,
+        const IC_RESP: usize,
+        const IC_BANKS: usize,
+        const IC_BANK_SETS: usize,
+    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS>
 {
     pub fn new_configured(mut cfg: CacheHierConfig) -> Self {
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
@@ -332,7 +346,7 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED> =
+        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS> =
             O3Cpu::build(&mut sim, "tb_cpu", cfg.trap_latency, cfg.ipred_enabled);
         cpu.mmu.borrow_mut().pma_check_en = cfg.pma_check;
         let mem_agent = sim.add_named("tb_mem_agent", CacheHierMemAgentCL::construct());

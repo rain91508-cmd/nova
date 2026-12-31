@@ -72,6 +72,8 @@ pub enum BpuMode {
     #[default]
     L2Tage,
     L2TageSc,
+    L2TageDual,
+    L2TageScDual,
 }
 
 impl BpuMode {
@@ -83,6 +85,8 @@ impl BpuMode {
             "l2-bimodal" => Ok(Self::L2Bimodal),
             "l2-tage" | "tage" | "e4" => Ok(Self::L2Tage),
             "l2-tage-sc" | "tage-sc" | "e5" => Ok(Self::L2TageSc),
+            "l2-tage-dual" | "d" => Ok(Self::L2TageDual),
+            "l2-tage-sc-dual" | "e5-dual" => Ok(Self::L2TageScDual),
             other => Err(format!(
                 "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, l2-tage, or l2-tage-sc)"
             )),
@@ -97,6 +101,8 @@ impl BpuMode {
             Self::L2Bimodal => "l2-bimodal",
             Self::L2Tage => "l2-tage",
             Self::L2TageSc => "l2-tage-sc",
+            Self::L2TageDual => "l2-tage-dual",
+            Self::L2TageScDual => "l2-tage-sc-dual",
         }
     }
 }

@@ -102,7 +102,7 @@ pub mod pure {
 }
 
 #[cl_component]
-pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS> {
+pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS, const LANES: usize = MAX_FETCH_REQ_PER_CYCLE> {
     #[probe(state, layer = "perf", default = 0)]
     pub state_cycle_count: ProbeState<u64>,
     #[state(default = false)]
@@ -136,7 +136,7 @@ pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS> {
     pub call_fetch_icache2: Caller<ICacheToFetchResp, ()>,
 }
 
-impl<const NT: usize> FrontendBridgeCL<NT> {
+impl<const NT: usize, const LANES: usize> FrontendBridgeCL<NT, LANES> {
     pub fn construct() -> Self {
         assert!(NT >= 1);
         Self::cl_new()
@@ -144,7 +144,7 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
 }
 
 #[cl_impl]
-impl<const NT: usize> FrontendBridgeCL<NT> {
+impl<const NT: usize, const LANES: usize> FrontendBridgeCL<NT, LANES> {
     #[callee(rdy = !self.pending_bc.valid(), vis = bypass)]
     pub fn backward_ctrl(&mut self, req: FrontendBackwardCtrl<NT>) {
         self.pending_bc.set(req);
@@ -156,7 +156,7 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
     }
 
     #[callee(
-        rdy = MAX_FETCH_REQ_PER_CYCLE == 2 && !self.pending_icache_resp2.valid(),
+        rdy = LANES == 2 && !self.pending_icache_resp2.valid(),
         vis = bypass
     )]
     pub fn icache_resp2(&mut self, resp: ICacheToFetchResp) {
@@ -349,7 +349,7 @@ pub struct FrontendV2<
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
 > {
-    pub bridge: CompHandle<FrontendBridgeCL<NT>>,
+    pub bridge: CompHandle<FrontendBridgeCL<NT, LANES>>,
     pub bac: CompHandle<BACV2<NT>>,
     pub bpu: CompHandle<BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>>,
     pub btb: CompHandle<BtbL1T>,
@@ -536,9 +536,9 @@ impl<
         > = FetchCL<N, WW, FQ, PDB, L>;
         type DecodeT<const N: usize, const WW: usize, const PB: usize, const DR: usize> =
             DecodeCL<N, WW, PB, DR>;
-        type BridgeT<const N: usize> = FrontendBridgeCL<N>;
+        type BridgeT<const N: usize, const L: usize> = FrontendBridgeCL<N, L>;
 
-        let bridge = sim.add_named(&format!("{prefix}_bridge"), BridgeT::<NT>::construct());
+        let bridge = sim.add_named(&format!("{prefix}_bridge"), BridgeT::<NT, LANES>::construct());
         let bac = sim.add_named(
             &format!("{prefix}_bac"),
             if L2_ENABLE {
@@ -810,7 +810,7 @@ impl<
         {
             let mut d = decode.borrow_mut();
             bind(&mut d.decode_squash_to_fetch, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_squash_to_fetch_ref());
-            bind(&mut d.decode_bpu_correction, &bridge, BridgeT::<NT>::decode_bpu_correction_ref());
+            bind(&mut d.decode_bpu_correction, &bridge, BridgeT::<NT, LANES>::decode_bpu_correction_ref());
             bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_drain_sel_ref());
             bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::get_fd_tid_not_empty_ref());
         }

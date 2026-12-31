@@ -20,7 +20,8 @@ use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ}
 use crate::cl::o3_control::{O3Control, O3ControlBridgeCL};
 use crate::cl::params::{
     FrontendBuildPreset, FrontendTraceConfig, BPU_GHR_WIDTH, COMMIT_WIDTH, CPRED_L1_COUNTERS,
-    FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES, MAX_BPU_HISTORY_DEPTH, MAX_WIDTH,
+    FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES, MAX_BPU_HISTORY_DEPTH,
+    MAX_FETCH_REQ_PER_CYCLE, MAX_WIDTH,
     NUM_ARCH_REGS_PER_CLASS, NUM_PHYS_FFLAGS_REGS, NUM_PHYS_INT_REGS, NUM_PHYS_REGS_PER_CLASS,
     SQUASH_WIDTH, WRITE_PORTS_FFLAGS,
 };
@@ -40,6 +41,7 @@ pub struct O3Core<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
 > {
     pub frontend: FrontendV2<
         NT,
@@ -56,6 +58,7 @@ pub struct O3Core<
         LATENCY,
         L1_CPRED,
         L2_CPRED,
+        LANES,
     >,
     pub control: O3Control<NT, ROB_SZ, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>,
     pub iew: IEW<NT, LQ_SZ, SQ_SZ>,
@@ -73,7 +76,8 @@ impl<
         const LATENCY: usize,
         const L1_CPRED: u8,
         const L2_CPRED: u8,
-    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+        const LANES: usize,
+    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type FeT<
@@ -82,6 +86,7 @@ impl<
             const LAT: usize,
             const C1: u8,
             const C2: u8,
+            const L: usize,
         > = FrontendV2<
             N,
             MAX_WIDTH,
@@ -97,12 +102,13 @@ impl<
             LAT,
             C1,
             C2,
+            L,
         >;
         Self::build_with_config(
             sim,
             prefix,
             trap_latency,
-            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::default_bpred_config(ipred_enabled),
+            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>::default_bpred_config(ipred_enabled),
         )
     }
 
@@ -136,6 +142,7 @@ impl<
             const LAT: usize,
             const C1: u8,
             const C2: u8,
+            const L: usize,
         > = FrontendV2<
             N,
             MAX_WIDTH,
@@ -151,6 +158,7 @@ impl<
             LAT,
             C1,
             C2,
+            L,
         >;
         type CtrlT<const N: usize, const R: usize> = O3Control<N, R, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>;
         type IewT<const N: usize, const L: usize, const S: usize> = IEW<N, L, S>;
@@ -161,7 +169,7 @@ impl<
         let num_phys = NUM_PHYS_REGS_PER_CLASS;
         let num_arch = NUM_ARCH_REGS_PER_CLASS;
 
-        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::build_with_preset(
+        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>::build_with_preset(
             sim,
             &format!("{prefix}_fe"),
             bpred_cfg,
@@ -242,7 +250,7 @@ impl<
             bind(
                 &mut cb.call_fe_bc,
                 &frontend.bridge,
-                FrontendBridgeCL::<NT>::backward_ctrl_ref(),
+                FrontendBridgeCL::<NT, LANES>::backward_ctrl_ref(),
             );
             bind(
                 &mut cb.call_iew_squash,
