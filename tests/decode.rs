@@ -448,4 +448,23 @@ fn finding1_decode_carries_line_ref_and_from_trace_to_rename() {
     let inst = h.ren.borrow().items[0].insts[0];
     assert_eq!(inst.line_ref, lref, "decode must carry the fetch line_ref to rename");
     assert!(inst.from_trace, "decode must carry from_trace to rename");
+#[test]
+fn test_hlvx_load_execute_classification() {
+    use nova::cl::decode::pure::{convert_to_dr, extract_force_virt, extract_load_execute};
+    // HLVX.HU and HLVX.WU carry the execute marker; the
+    // HLV and HSV forms of the same sizes do not.
+    assert!(extract_load_execute(0x6430_4573), "HLVX.HU");
+    assert!(extract_load_execute(0x6832_c573), "HLVX.WU");
+    assert!(!extract_load_execute(0x6412_c573), "HLV.HU");
+    assert!(!extract_load_execute(0x6612_c073), "HSV.H");
+    assert!(!extract_load_execute(0x6a12_c073), "HSV.W");
+    for mach in [0x6430_4573u32, 0x6832_c573, 0x6412_c573, 0x6612_c073] {
+        assert!(extract_force_virt(mach), "force-virtualized {mach:#x}");
+    }
+    // The class rides the decode-to-rename record.
+    let mut inst = DYN_INST_FD_EMPTY;
+    inst.load_execute = true;
+    inst.force_virt = true;
+    let dr = convert_to_dr(&inst);
+    assert!(dr.load_execute && dr.force_virt);
 }

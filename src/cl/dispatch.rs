@@ -593,6 +593,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             is_acquire: rec.is_acquire,
                             sq_idx: load_sq_idx,
                             force_virt: rec.force_virt,
+                            load_execute: rec.load_execute,
                             vec_uop: {
                                 let mut vu = rec.vec_uop;
                                 vu.dest_vec_reg = dest_phys;

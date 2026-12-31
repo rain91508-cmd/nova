@@ -1094,6 +1094,7 @@ fn paired_retry_representation_capped_at_reserved_lanes() {
                     vaddr: 0x1000 + ((base + lane_i) as u64) * 0x1000,
                     size: 8,
                     force_virt: false,
+                    load_execute: false,
                 };
                 assert!(di.try_call(req).is_some(), "direct req refused");
             }

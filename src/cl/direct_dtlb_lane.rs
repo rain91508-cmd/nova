@@ -55,7 +55,7 @@
 use crate::cl::types::{
     DirectDtlbReq, DirectDtlbResp, MMUFence, TranslateReq, TranslateResult, VMContext,
     DIRECT_DTLB_FAST_MISS, DIRECT_DTLB_FAULT, DIRECT_DTLB_HIT, FAULT_NONE,
-    MMU_CMD_LD, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
+    MMU_CMD_LD, MMU_CMD_LD_X, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
 
@@ -90,6 +90,10 @@ pub struct DirectDtlbContext {
     pub mpp: u8,
     pub sum: bool,
     pub mxr: bool,
+    pub vs_sum: bool,
+    pub vs_mxr: bool,
+    pub spvp: bool,
+    pub mpv: bool,
     pub v: bool,
     pub satp: u64,
     pub vsatp: u64,
@@ -126,6 +130,7 @@ const LANE_SLOT_EMPTY: LaneSlot = LaneSlot {
         vaddr: 0,
         size: 0,
         force_virt: false,
+        load_execute: false,
     },
     generation: 0,
     fast_missed: false,
@@ -205,7 +210,7 @@ impl<const N: usize> DirectDtlbLane<N> {
             tag: Self::tag(slot, generation),
             vaddr: req.vaddr,
             tid: req.tid,
-            cmd: MMU_CMD_LD,
+            cmd: if req.load_execute { MMU_CMD_LD_X } else { MMU_CMD_LD },
             epoch: ctx.epoch,
             tlb_hint: req.cflow_hint as u64,
             force_virt: req.force_virt,
@@ -215,6 +220,10 @@ impl<const N: usize> DirectDtlbLane<N> {
             mpp: ctx.mpp,
             sum: ctx.sum,
             mxr: ctx.mxr,
+            vs_sum: ctx.vs_sum,
+            vs_mxr: ctx.vs_mxr,
+            spvp: ctx.spvp,
+            mpv: ctx.mpv,
             v: ctx.v,
             satp: ctx.satp,
             vsatp: ctx.vsatp,
@@ -346,6 +355,7 @@ const DIRECT_SLOT_EMPTY: DirectSlot = DirectSlot {
         vaddr: 0,
         size: 0,
         force_virt: false,
+        load_execute: false,
     },
     treq: TRANSLATE_REQ_EMPTY,
     generation: 0,
@@ -666,7 +676,7 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
                 tag: DIRECT_TAG_BIT | (((generation & 0xFFFF) as usize) << 8) | (slot & 0xFF),
                 vaddr: req.vaddr,
                 tid: req.tid,
-                cmd: MMU_CMD_LD,
+                cmd: if req.load_execute { MMU_CMD_LD_X } else { MMU_CMD_LD },
                 epoch,
                 tlb_hint: req.cflow_hint as u64,
                 force_virt: req.force_virt,
@@ -676,6 +686,10 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
                 mpp: vctx.mpp,
                 sum: vctx.sum,
                 mxr: vctx.mxr,
+                vs_sum: vctx.vs_sum,
+                vs_mxr: vctx.vs_mxr,
+                spvp: vctx.spvp,
+                mpv: vctx.mpv,
                 v: vctx.v,
                 satp: vctx.satp,
                 vsatp: vctx.vsatp,
@@ -744,14 +758,10 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
                 }
                 let treq = slots[slot].treq;
                 let satp_mode = treq.satp.wrapping_shr(60) & 0xF;
-                let forced = treq.v || treq.force_virt;
+                let forced = crate::cl::mmu::pure::d_forced(&treq);
                 let vs_active = ((treq.vsatp.wrapping_shr(60) & 0xF) == 8)
                     || ((treq.hgatp.wrapping_shr(60) & 0xF) == 8);
-                let eff_priv = if treq.cur_priv == 3 && treq.mprv {
-                    treq.mpp
-                } else {
-                    treq.cur_priv
-                };
+                let eff_priv = crate::cl::mmu::pure::d_eff_priv(&treq);
                 let bare = eff_priv == 3;
                 let identity =
                     (forced && !vs_active) || (!forced && (bare || satp_mode == 0));
@@ -797,14 +807,10 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
             if inflight[li].valid {
                 let treq = inflight[li].treq;
                 let satp_mode = treq.satp.wrapping_shr(60) & 0xF;
-                let forced = treq.v || treq.force_virt;
+                let forced = crate::cl::mmu::pure::d_forced(&treq);
                 let vs_active = ((treq.vsatp.wrapping_shr(60) & 0xF) == 8)
                     || ((treq.hgatp.wrapping_shr(60) & 0xF) == 8);
-                let eff_priv = if treq.cur_priv == 3 && treq.mprv {
-                    treq.mpp
-                } else {
-                    treq.cur_priv
-                };
+                let eff_priv = crate::cl::mmu::pure::d_eff_priv(&treq);
                 let bare = eff_priv == 3;
                 let identity =
                     (forced && !vs_active) || (!forced && (bare || satp_mode == 0));

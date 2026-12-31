@@ -574,13 +574,17 @@ fn instr_hgatp_mode_10_asserts() {
     h.send_i(req);
 }
 
-/// The data-port canonical-address assert is covered in the
-/// S1 tests; this is the instruction-port twin.
+/// A non-canonical instruction address page-faults at
+/// intake; the data-port twin stands in the S1 tests.
 #[test]
-#[should_panic(expected = "non-canonical vaddr")]
-fn instr_noncanonical_va_asserts() {
+fn instr_noncanonical_va_page_faults() {
     let mut h = default_geo::Harness::new();
     h.send_i(i_req(1, 0x0080_0000_0000));
+    h.ticks(4);
+    let sink = h.i_resp.borrow();
+    assert_eq!(sink.len, 1, "one fault response");
+    assert_eq!(sink.items[0].fault, 12);
+    assert_eq!(h.pl2_len(), 0, "intake fault reads no table");
 }
 
 // Standalone form presentation asserts. The harness binds

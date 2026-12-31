@@ -23,7 +23,7 @@ use crate::cl::lsq_v2::raw::{RawRegItem, RawResp, RAW_ALLOC_NONE, RAW_REG_ITEM_E
 use crate::cl::lsq_v2::types::{
     self, BankByteEntry, CflowBeat, DtlbTranslateReq, DtlbTranslateResult,
     ASYNC_FAULT_DEVICE_LOAD, ASYNC_FAULT_NC_LR_UNSUPPORTED, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
-    CMD_ATOM_W, CMD_LD, DTLB_TRANSLATE_RESULT_EMPTY, VIOL_RAR_FLUSH_AFTER,
+    CMD_ATOM_W, CMD_LD, CMD_LD_X, DTLB_TRANSLATE_RESULT_EMPTY, VIOL_RAR_FLUSH_AFTER,
 };
 use crate::cl::types::{
     DcacheBankByte, FaultInfo, PairedLoadResp, PairedLoadStatus, DCACHE_BANK_MAP_EMPTY, FAULT_NONE,
@@ -95,6 +95,7 @@ pub struct ScalarExecLoadReq {
     pub strictly_ordered: bool,
     pub aq_class: bool,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub ss_dep_valid: bool,
     pub ss_dep_sq_idx: u32,
     pub ss_dep_strict: bool,
@@ -120,6 +121,7 @@ pub const SCALAR_EXEC_LOAD_EMPTY: ScalarExecLoadReq = ScalarExecLoadReq {
     strictly_ordered: false,
     aq_class: false,
     force_virt: false,
+    load_execute: false,
     ss_dep_valid: false,
     ss_dep_sq_idx: 0,
     ss_dep_strict: false,
@@ -1297,7 +1299,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 tag,
                 vaddr: p.vaddr,
                 tid: p.uop.tid,
-                cmd: if p.uop.is_amo_half { CMD_ATOM_W } else { CMD_LD },
+                cmd: if p.uop.is_amo_half {
+                    CMD_ATOM_W
+                } else if p.uop.load_execute {
+                    CMD_LD_X
+                } else {
+                    CMD_LD
+                },
                 tlb_hint: (if p.from_lrq { LRQ_HINT_BIT | p.lrq_entry_id } else { p.lrq_entry_id }) as u32,
                 force_virt: p.uop.force_virt,
                 is_sq: false,
@@ -2533,6 +2541,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             is_amo_half: false,
                             strictly_ordered: sc.strictly_ordered,
                             force_virt: sc.force_virt,
+                            load_execute: sc.load_execute,
                             is_frag1: true,
                             block_ref_is_strict: sc.ss_dep_strict,
                         },
@@ -2570,6 +2579,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         is_amo_half: sc.is_amo_half,
                         strictly_ordered: sc.strictly_ordered,
                         force_virt: sc.force_virt,
+                            load_execute: sc.load_execute,
                         is_frag1: false,
                         block_ref_is_strict: sc.ss_dep_strict,
                     },

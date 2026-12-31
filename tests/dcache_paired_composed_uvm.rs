@@ -448,6 +448,7 @@ fn dreq(lane: usize, tid: usize, cflow: usize, vaddr: u64) -> DirectDtlbReq {
         vaddr,
         size: 8,
         force_virt: false,
+        load_execute: false,
     }
 }
 

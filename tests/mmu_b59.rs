@@ -6,7 +6,8 @@ use nova::cl::mmu::MMUCL;
 use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
-    TranslateReq, TranslateResult, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MMU_CMD_LD, MMU_CMD_ST,
+    TranslateReq, TranslateResult, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MMU_CMD_LD, MMU_CMD_LD_X,
+    MMU_CMD_ST,
     TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
@@ -1433,4 +1434,303 @@ fn pointer_global_accumulates_single_stage() {
     assert_eq!(r.paddr, 0x8000_2000);
     assert!(r.l1_hit, "pointer-global entry hits under another ASID");
     assert_eq!(h.reads(), reads, "no re-walk under another ASID");
+}
+
+#[test]
+fn sum_and_mxr_sources_are_per_stage() {
+    // Virtual-supervisor SUM is vsstatus.SUM; mstatus.SUM
+    // in `sum` names no guest-stage control. A user page
+    // in the virtual-supervisor stage faults for a guest
+    // supervisor load while vs_sum is clear, whatever sum
+    // holds, and stands when vs_sum sets.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, RWUAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.sum = true;
+    q.vs_sum = false;
+    h.send_d(q);
+    assert_eq!(h.wait_d(1).fault.fault_code, 13, "mstatus SUM admits no VS user page");
+    let mut q = d_req(2, 0x1000, MMU_CMD_LD);
+    q.sum = false;
+    q.vs_sum = true;
+    h.send_d(q);
+    assert_eq!(h.wait_d(2).paddr, 0x4000_0000, "vsstatus SUM admits");
+    // Hit form under the same controls.
+    let mut q = d_req(3, 0x1000, MMU_CMD_LD);
+    q.vs_sum = true;
+    h.send_d(q);
+    let r = h.wait_d(3);
+    assert!(r.l1_hit && !r.fault.fault_valid, "combined hit takes vs_sum");
+    let mut q = d_req(4, 0x1000, MMU_CMD_LD);
+    q.sum = true;
+    q.vs_sum = false;
+    h.send_d(q);
+    assert_eq!(h.wait_d(4).fault.fault_code, 13, "hit denial names VS stage");
+
+    // Virtual-supervisor MXR is mstatus.MXR or vsstatus.MXR;
+    // guest MXR is mstatus.MXR alone. VS execute-only with
+    // vs_mxr set and mxr clear stands.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_X | PTE_U | PTE_A, 0);
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.mxr = false;
+    q.vs_mxr = true;
+    h.send_d(q);
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000, "vsstatus MXR admits VS X-only");
+    // Guest execute-only with vs_mxr set and mxr clear
+    // faults in the guest stage: vs_mxr grants no guest leg.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.mxr = false;
+    q.vs_mxr = true;
+    h.send_d(q);
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 21, "vs_mxr grants no guest X-only leg");
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
+    // mstatus MXR alone admits both stages (the OR leg).
+    let mut q = d_req(2, 0x1000, MMU_CMD_LD);
+    q.mxr = true;
+    q.vs_mxr = false;
+    h.send_d(q);
+    assert_eq!(h.wait_d(2).paddr, 0x4000_0000, "mstatus MXR admits guest leg");
+}
+
+#[test]
+fn cbo_two_stage_read_leg_and_no_dirty() {
+    // CBO in two stages: read permission in each stage
+    // admits, dirty clear in each stage neither faults
+    // nor updates.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A, 0);
+    h.send_d(d_req(1, 0x1000, 3));
+    let r = h.wait_d(1);
+    assert!(!r.fault.fault_valid, "CBO read legs admit, fault {:#x}", r.fault.fault_code);
+    assert_eq!(r.paddr, 0x4000_0000);
+    // Guest stage with neither R nor W denies as guest
+    // store-class fault.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.send_d(d_req(1, 0x1000, 3));
+    assert_eq!(h.wait_d(1).fault.fault_code, 23, "guest CBO denial");
+}
+
+#[test]
+fn noncanonical_guest_va_page_faults() {
+    // The virtual-supervisor stage faults a non-canonical
+    // guest virtual address with the page code and a clear
+    // tail; no guest tail stands for a VS-stage failure.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(d_req(1, 0x0080_0000_0000, MMU_CMD_LD));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 13);
+    assert_eq!(r.fault.fault_addr2, 0);
+    assert_eq!(h.reads(), 0, "intake fault reads no table");
+}
+
+/// Force-virtualized request from HS privilege (HLV, HLVX,
+/// HSV): the effective privilege is virtual-supervisor
+/// with SPVP set and virtual-user with SPVP clear (spec
+/// section 4.1), never the presenting privilege.
+fn hlv_req(tag: usize, vaddr: u64, cmd: u8, spvp: bool) -> TranslateReq {
+    let mut r = d_req(tag, vaddr, cmd);
+    r.v = false;
+    r.force_virt = true;
+    r.cur_priv = 1;
+    r.spvp = spvp;
+    r
+}
+
+#[test]
+fn hlv_hsv_spvp_effective_privilege() {
+    // Supervisor guest page (no user bit): SPVP clear is a
+    // virtual-user access and page-faults; SPVP set grants.
+    // The filled entry then faults the SPVP-clear form on
+    // the hit path with the same page code.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD, false));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 13, "SPVP-clear HLV on supervisor page");
+    assert_eq!(r.fault.fault_addr2, 0);
+    h.send_d(hlv_req(2, 0x1000, MMU_CMD_LD, true));
+    assert_eq!(h.wait_d(2).paddr, 0x4000_0000, "SPVP-set HLV grants");
+    h.send_d(hlv_req(3, 0x1000, MMU_CMD_LD, false));
+    let r = h.wait_d(3);
+    assert_eq!(r.fault.fault_code, 13, "SPVP-clear HLV hit faults");
+    assert!(r.l1_hit);
+    // HSV is the store class at the same effective privilege.
+    h.send_d(hlv_req(4, 0x1000, MMU_CMD_ST, false));
+    assert_eq!(h.wait_d(4).fault.fault_code, 15, "SPVP-clear HSV");
+    h.send_d(hlv_req(5, 0x1000, MMU_CMD_ST, true));
+    assert_eq!(h.wait_d(5).paddr, 0x4000_0000, "SPVP-set HSV grants");
+
+    // User guest page: SPVP clear grants; SPVP set needs
+    // the virtual-supervisor SUM control.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, RWUAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD, false));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000, "SPVP-clear HLV on user page");
+    h.send_d(hlv_req(2, 0x1000, MMU_CMD_LD, true));
+    assert_eq!(h.wait_d(2).fault.fault_code, 13, "SPVP-set HLV needs vs SUM");
+    let mut q = hlv_req(3, 0x1000, MMU_CMD_LD, true);
+    q.vs_sum = true;
+    h.send_d(q);
+    assert_eq!(h.wait_d(3).paddr, 0x4000_0000, "vs SUM admits SPVP-set HLV");
+
+    // A bare virtual-supervisor root skips its stage, so
+    // no SUM control gates the guest user page: the
+    // SPVP-set form grants on the walk and on the hit.
+    let mut h = Harness::new();
+    h.install_g_leaf(0x1000, 0x4000_0000, RWUAD, 0);
+    let mut q = hlv_req(1, 0x1000, MMU_CMD_LD, true);
+    q.vsatp = 0;
+    h.send_d(q);
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000, "bare VS stage HLV walk");
+    let mut q = hlv_req(2, 0x1000, MMU_CMD_LD, true);
+    q.vsatp = 0;
+    h.send_d(q);
+    let r = h.wait_d(2);
+    assert_eq!(r.paddr, 0x4000_0000, "bare VS stage HLV hit grants");
+    assert!(r.l1_hit);
+}
+
+#[test]
+fn hlvx_execute_permission_each_stage() {
+    // Execute-only guest page in both stages: the
+    // load-execute class grants, the load class faults.
+    // The accessed bit updates; the dirty bit does not.
+    let mut h = Harness::new();
+    let leaf_gpa = h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_U, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD_X, false));
+    let r = h.wait_d(1);
+    assert_eq!(r.paddr, 0x4000_0000, "HLVX execute-only grants, fault {:#x}", r.fault.fault_code);
+    let leaf_hpa = h.vs_page_hpa[&(leaf_gpa & !0xFFF)] + (leaf_gpa & 0xFFF);
+    let leaf = h.mem[&leaf_hpa];
+    assert!(leaf & PTE_A != 0, "HLVX sets accessed");
+    assert!(leaf & PTE_D == 0, "HLVX sets no dirty");
+    h.send_d(hlv_req(2, 0x1000, MMU_CMD_LD, false));
+    assert_eq!(h.wait_d(2).fault.fault_code, 13, "HLV needs read on execute-only page");
+
+    // Read without execute in the virtual-supervisor
+    // stage: load page fault, clear tail. The
+    // make-executable-readable controls do not admit it.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_U | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD | PTE_X, 0);
+    let mut q = hlv_req(1, 0x1000, MMU_CMD_LD_X, false);
+    q.mxr = true;
+    q.vs_mxr = true;
+    h.send_d(q);
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 13, "HLVX needs VS execute");
+    assert_eq!(r.fault.fault_addr2, 0);
+
+    // Execute in the virtual-supervisor stage, read only
+    // in the guest stage: guest load page fault with the
+    // guest tail, on the walk and again from the entry a
+    // granted load filled (guest denial re-walks).
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_X | PTE_U | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD, false));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000, "HLV grants and fills");
+    h.send_d(hlv_req(2, 0x1000, MMU_CMD_LD_X, false));
+    let r = h.wait_d(2);
+    assert_eq!(r.fault.fault_code, 21, "HLVX needs guest execute");
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
+    assert_eq!(r.fault.fault_inst, 0);
+
+    // SPVP-set HLVX on a user execute page takes the
+    // virtual-supervisor SUM control like a load.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD_X, true));
+    assert_eq!(h.wait_d(1).fault.fault_code, 13, "SPVP-set HLVX needs vs SUM");
+    let mut q = hlv_req(2, 0x1000, MMU_CMD_LD_X, true);
+    q.vs_sum = true;
+    h.send_d(q);
+    assert_eq!(h.wait_d(2).paddr, 0x4000_0000, "vs SUM admits SPVP-set HLVX");
+    let mut q = hlv_req(3, 0x1000, MMU_CMD_LD_X, true);
+    q.vs_sum = true;
+    h.send_d(q);
+    let r = h.wait_d(3);
+    assert_eq!(r.paddr, 0x4000_0000, "HLVX hit grants with vs SUM");
+    assert!(r.l1_hit);
+}
+
+#[test]
+fn mpv_modified_access_virtualized() {
+    // Machine privilege, modified privilege set, MPV set:
+    // an ordinary access walks the guest roots at the
+    // modified privilege and never the first-stage root.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    let mpv_req = |tag: usize, cmd: u8, mpp: u8| {
+        let mut r = d_req(tag, 0x1000, cmd);
+        r.v = false;
+        r.cur_priv = 3;
+        r.mprv = true;
+        r.mpv = true;
+        r.mpp = mpp;
+        r
+    };
+    h.send_d(mpv_req(1, MMU_CMD_LD, 1));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000, "MPV at VS grants supervisor page");
+    h.send_d(mpv_req(2, MMU_CMD_LD, 0));
+    assert_eq!(h.wait_d(2).fault.fault_code, 13, "MPV at VU faults supervisor page");
+    // MPV with a machine modified privilege is ignored:
+    // the access identity-translates.
+    h.send_d(mpv_req(3, MMU_CMD_LD, 3));
+    assert_eq!(h.wait_d(3).paddr, 0x1000, "MPV ignored at machine MPP");
+    // MPV clear keeps the first-stage regime: the
+    // single-stage tables answer, not the guest tables.
+    h.install_single_leaf(0x1000, 0x8000_0000, VS_RWAD);
+    let mut q = mpv_req(4, MMU_CMD_LD, 1);
+    q.mpv = false;
+    h.send_d(q);
+    assert_eq!(h.wait_d(4).paddr, 0x8000_0000, "MPV clear walks first stage");
+
+    // A guest-stage denial under MPV is a guest fault in
+    // the access class with the guest tail.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A | PTE_D, 0);
+    h.send_d(mpv_req(1, MMU_CMD_ST, 1));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 23, "MPV store guest denial");
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
+}
+
+/// Bare virtual-supervisor root, fetch form (spec
+/// section 4.10): the skipped stage names no privilege,
+/// so a guest user execute page grants at virtual-user
+/// privilege on the walk and on the combined-entry hit.
+#[test]
+fn bare_vs_stage_fetch_guest_user_page() {
+    let mut h = Harness::new();
+    h.install_g_leaf(0x1000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    let mut q = i_req(1, 0x1234);
+    q.vsatp = 0;
+    h.send_i(q);
+    let r = h.wait_i(1);
+    assert_eq!(r.fault, 0, "bare VS fetch walk grants");
+    assert_eq!(r.paddr, 0x4000_0234);
+    q.txn_id = 2;
+    h.send_i(q);
+    let r = h.wait_i(2);
+    assert_eq!(r.fault, 0, "bare VS fetch hit grants");
+    assert_eq!(r.paddr, 0x4000_0234);
 }

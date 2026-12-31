@@ -837,3 +837,107 @@ fn test_pbmte_bits_ride_vm_context() {
         assert!(ctx.henvcfg_pbmt, "henvcfg bit stands raw");
     });
 }
+
+/// Sv39-only claim: a root write with an unsupported mode
+/// (Sv48 mode 9, Sv57 mode 10) leaves the register
+/// unchanged, so no presented context carries a mode the
+/// MMU refuses. Bare and Sv39 writes stand.
+#[test]
+fn test_root_mode_warl_legalization() {
+    let mut dut = make_csr();
+    let sv39 = (8u64 << 60) | 0x10;
+    dut.cycle(|io| io.write.call((0, 0x180, sv39)));
+    dut.cycle(|io| {
+        assert_eq!(io.read.call((0, 0x180)), sv39, "Sv39 satp stands");
+        io.write.call((0, 0x180, (9u64 << 60) | 0x20));
+    });
+    dut.cycle(|io| {
+        assert_eq!(io.read.call((0, 0x180)), sv39, "Sv48 satp write leaves satp");
+        io.write.call((0, 0x280, (8u64 << 60) | 0x30));
+    });
+    dut.cycle(|io| io.write.call((0, 0x280, (9u64 << 60) | 0x40)));
+    dut.cycle(|io| io.write.call((0, 0x680, (8u64 << 60) | 0x50)));
+    dut.cycle(|io| {
+        assert_eq!(io.read.call((0, 0x280)), (8u64 << 60) | 0x30, "Sv48 vsatp leaves vsatp");
+        io.write.call((0, 0x680, (10u64 << 60) | 0x60));
+    });
+    dut.cycle(|io| {
+        assert_eq!(io.read.call((0, 0x680)), (8u64 << 60) | 0x50, "Sv57 hgatp leaves hgatp");
+        let ctx = io.read_vm_context.call(0);
+        assert_eq!(ctx.satp, sv39);
+        io.write.call((0, 0x180, 0));
+    });
+    dut.cycle(|io| assert_eq!(io.read.call((0, 0x180)), 0, "bare satp stands"));
+}
+
+/// Svadu is not claimed: both delegation fields present
+/// set (the walk updates A/D itself in each stage), and
+/// the ADUE bits read clear whatever software writes.
+#[test]
+fn test_svadu_not_claimed_delegation_hardwired() {
+    let mut dut = make_csr();
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(ctx.hade_m && ctx.hade_h, "reset delegation presents set");
+        io.write.call((0, 0x60A, 1u64 << 61));
+    });
+    dut.cycle(|io| {
+        assert_eq!(io.read.call((0, 0x60A)) & (1u64 << 61), 0, "henvcfg ADUE reads clear");
+        io.write.call((0, 0x30A, 1u64 << 61));
+    });
+    dut.cycle(|io| {
+        assert_eq!(io.read.call((0, 0x30A)) & (1u64 << 61), 0, "menvcfg ADUE reads clear");
+        let ctx = io.read_vm_context.call(0);
+        assert!(ctx.hade_m && ctx.hade_h, "delegation stands set");
+    });
+}
+
+/// Stage controls ride the context: vsstatus SUM/MXR
+/// present in vs_sum/vs_mxr, mstatus SUM/MXR in sum/mxr.
+#[test]
+fn test_stage_controls_ride_vm_context() {
+    let mut dut = make_csr();
+    dut.cycle(|io| io.write.call((0, 0x200, (1u64 << 18) | (1u64 << 19))));
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(ctx.vs_sum && ctx.vs_mxr, "vsstatus controls present");
+        assert!(!ctx.sum && !ctx.mxr, "mstatus controls clear");
+    });
+}
+
+/// SPVP carriage and MPV legalization (MMU spec
+/// section 4.1): reset clears both controls in the
+/// presented context; an hstatus write of bit 8 presents
+/// set on the next context read. The mstatus MPV bit
+/// (bit 39) legalizes clear while the hypervisor
+/// extension is unsupported in the ISA configuration, so
+/// the presented field stands clear after a write; the
+/// context field itself is wired and the MMU checks it
+/// (tests/mmu_b59.rs).
+#[test]
+fn test_spvp_rides_vm_context_mpv_legalized_clear() {
+    let mut dut = make_csr();
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(!ctx.spvp, "reset hstatus.SPVP clear");
+        assert!(!ctx.mpv, "reset mstatus.MPV clear");
+        io.write.call((0, 0x600, 1u64 << 8));
+    });
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(ctx.spvp, "hstatus bit 8 presents set");
+        assert!(!ctx.mpv, "mstatus.MPV still clear");
+        io.write.call((0, 0x300, 1u64 << 39));
+    });
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(ctx.spvp, "hstatus bit 8 stands");
+        assert!(!ctx.mpv, "MPV legalizes clear, H unsupported");
+        io.write.call((0, 0x600, 0));
+    });
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(!ctx.spvp, "cleared hstatus presents clear");
+        assert!(!ctx.mpv, "mstatus.MPV stands clear");
+    });
+}

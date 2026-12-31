@@ -217,3 +217,31 @@ uncommitted with this record. Each class (ii) item
 past the GPA cluster stands as written, and no census
 row changes in this slice, because no clause group is
 re-audited.
+
+## Disposition update, 2026-12-31: class (ii) batch
+
+Class (ii) items 3, 4, 6, 8, 9, 10, and 11 are closed
+in the uncommitted class (ii) batch slice on the GPA
+cluster head. Each disposition is semi-auto-ruled with
+its deciding rule in
+`landing_2026-12-31-mmu-class-ii-batch.md`. Item 5
+(HLVX and HLV/HSV effective privilege) stops as hard
+residue: a new command and privilege contract with a
+neighbour-owned producer, priced options in the landing
+record, awaiting a human ruling. With items 1, 2, and
+7 closed by the GPA cluster, item 5 is the one class
+(ii) item still open. No census row changes in this
+slice, because no clause group is re-audited.
+
+## Disposition update, 2026-12-31: item ii.5
+
+Item 5 is closed in the uncommitted HLVX/SPVP/MPV
+carriage slice on the class (ii) batch. The human
+ruling of 2026-12-31 chose option (a), implement the
+carriage, over option (b), an MMU-side contract only,
+and option (c), a claimed exclusion with a trap at
+decode; (b) and (c) do not land. The design, hardware
+price, judgment calls, and evidence stand in
+`landing_2026-12-31-mmu-hlvx-spvp-mpv.md`. No class
+(ii) item stands open. No census row changes in this
+slice, because no clause group is re-audited.

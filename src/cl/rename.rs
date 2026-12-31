@@ -386,6 +386,7 @@ pub mod pure {
         rec.is_acquire = is_acq;
         rec.is_release = is_rel;
         rec.force_virt = dr.force_virt;
+        rec.load_execute = dr.load_execute;
         rec.is_floating = is_floating_op(dr.op_class);
         rec.is_control = dr.is_branch || dr.is_uncond || dr.is_return;
         rec.pred_pc = dr.pred_pc;
