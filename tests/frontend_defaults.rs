@@ -25,7 +25,10 @@ fn same_type<T>(_: Option<T>, _: Option<T>) {}
 
 #[test]
 fn params_consts_are_coherent() {
-    assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE == 2);
+    // Shipped composed default: paired dual fetch, trace off.
+    assert_eq!(MAX_FETCH_REQ_PER_CYCLE, 2);
+    assert!(PAIR_ENABLE_DEFAULT);
+    assert!(!TRACE_ENABLE_DEFAULT);
     assert_eq!(DUAL_FETCH_DEFAULT, MAX_FETCH_REQ_PER_CYCLE == 2);
     assert_eq!(ITLB_LANES, MAX_FETCH_REQ_PER_CYCLE);
     // Frontend spec section 2: maxFTPerCycle is 2 if pairEnable,

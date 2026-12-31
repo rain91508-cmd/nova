@@ -23,13 +23,13 @@ pub const FTQ_ENTRIES: usize = 8;
 /// follows `PAIR_ENABLE_DEFAULT`, not `MAX_FETCH_REQ_PER_CYCLE`.
 pub const MAX_FT_PER_CYCLE: usize = if PAIR_ENABLE_DEFAULT { 2 } else { 1 };
 /// Frontend spec section 2 `maxFetchReqPerCycle`: 1 (scalar
-/// composed default) or 2 (dual). This is the composed-default
+/// or 2 (dual, shipped composed default). This is the composed-default
 /// knob: flipping it drives fetch/ITLB lanes, ICache banks,
 /// TWB, and response ring together through the conditional
 /// constants below and the top-level generic defaults that read
 /// them. Named `nova_run` modes pin their own geometry and do
 /// not follow this knob.
-pub const MAX_FETCH_REQ_PER_CYCLE: usize = 1;
+pub const MAX_FETCH_REQ_PER_CYCLE: usize = 2;
 const _: () = assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE == 2);
 /// ICache conditional defaults (ICache spec section 2): dual-request
 /// form banks 4 / TWB 8 / response ring 40; single form 1 / 4 / 36.
@@ -291,12 +291,13 @@ pub const LRSC_RESERVATION_SET_SIZE_EXP: usize = 6;
 
 /// Composed-default enables (Frontend spec section 2: early,
 /// pair, and dual fetch are independent enables). The shipped
-/// composed default is scalar: pair and trace off, and dual
-/// fetch follows the `MAX_FETCH_REQ_PER_CYCLE` knob above.
+/// composed default is paired dual fetch: pair on, trace off,
+/// and dual fetch follows the knob above. Scalar parity
+/// remains available through explicit generics.
 /// `nova_run` named modes are a separate, explicit selection;
 /// its default mode is paired dual trace (T8).
 pub const EARLY_FTQ_DEFAULT: bool = false;
-pub const PAIR_ENABLE_DEFAULT: bool = false;
+pub const PAIR_ENABLE_DEFAULT: bool = true;
 pub const DUAL_FETCH_DEFAULT: bool = MAX_FETCH_REQ_PER_CYCLE == 2;
 pub const TRACE_ENABLE_DEFAULT: bool = false;
 

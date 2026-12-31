@@ -233,7 +233,7 @@ fn mk_fetch(txn_id: u16, vaddr: u64, size: usize) -> FetchToICacheReq {
 
 struct Harness {
     sim: Sim,
-    dut: CompHandle<ICacheV2CL<4, 2, 64, 4, 8, 4, 36>>,
+    dut: CompHandle<ICacheV2CL<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>>,
     fetch_sink: CompHandle<FetchRespSink>,
     mem_sink: CompHandle<MemReqSink>,
     flush_sink: CompHandle<FlushAckSink>,
@@ -261,7 +261,7 @@ impl Harness {
         if let Some(s) = seed {
             sim.set_sched_seed(s);
         }
-        let mut ic_comp = ICacheV2CL::<4, 2, 64, 4, 8, 4, 36>::construct();
+        let mut ic_comp = ICacheV2CL::<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>::construct();
         ic_comp.enable_trace_revoke();
         let dut = sim.add_named("icache_v2", ic_comp);
         let revoke_sink = sim.add_named("revoke_sink", RevokeSink::construct());
@@ -288,7 +288,7 @@ impl Harness {
             bind(&mut d.trace_revoke_fetch_out[0], &revoke_sink, RevokeSink::recv_ref());
         }
 
-        type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
+        type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>;
         let mut fetch_in = Caller::unbound();
         let mut mem_in = Caller::unbound();
         let mut itlb_in = Caller::unbound();
@@ -1062,7 +1062,7 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     use nova::cl::trace_directory::{TraceDirectoryCL, TraceDirInstallReq, TRACE_DIR_INSTALL_REQ_EMPTY};
     use nova::cl::types::IcInvReq;
 
-    type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
+    type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>;
     let mut sim = Sim::new();
     let mut ic_comp = IC::construct();
     ic_comp.enable_trace_revoke();
@@ -1238,7 +1238,7 @@ fn finding1_fill_waiter_resp_carries_installed_line_ref() {
 fn finding1_flush_va_range_all_revoke_trace_ref_and_refill_gen_differs() {
     use nova::cl::trace_directory::{TraceDirectoryCL, TraceDirInstallReq, TRACE_DIR_INSTALL_REQ_EMPTY};
 
-    type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
+    type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>;
     let mut sim = Sim::new();
     let mut ic_comp = IC::construct();
     ic_comp.enable_trace_revoke();
