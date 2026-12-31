@@ -1045,3 +1045,156 @@ fn test_fetch_adr0051_32bit_branch_matches_last2byte_term_slot() {
     assert_eq!(inst.pred_pc, 0x8000_10b8);
     assert!(h.resteer_sink.borrow().last.is_none());
 }
+
+#[cl_component]
+struct LineRefSink {}
+impl LineRefSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl LineRefSink {
+    #[callee]
+    pub fn recv(&mut self, _lref: nova::cl::types::ICacheLineRef) {}
+    #[commit]
+    pub fn commit(&mut self) {}
+}
+
+#[test]
+fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
+    use nova::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL};
+    use nova::cl::trace_confidence::TraceConfidenceCL;
+    use nova::cl::types::{ICacheCheckStatus, ICacheLineRef};
+
+    type TraceFetchDUT = FetchCL<1, 4, 16, 4, 1, true>;
+    let mut sim = Sim::new();
+    let ftq = sim.add_named("ftq", FtqDUT::<1>::construct());
+    let dut = sim.add_named("fetch", TraceFetchDUT::construct());
+    let lt = sim.add_named("lt", LiveTraceCacheCL::<32, 4>::construct());
+    let dt = sim.add_named("dt", DecodedTraceCacheCL::<64, 4>::construct());
+    let tct = sim.add_named("tct", TraceConfidenceCL::<512, 1, 2, 16, 4>::construct(true));
+    let dec_sink = sim.add_named("dec", DecodeSink::<1>::construct());
+    let ic_sink = sim.add_named("ic", ICacheReqSink::construct());
+    let fl_sink = sim.add_named("fl", FlushSink::construct());
+    let resteer_sink = sim.add_named("resteer", ResteerSink::cl_new());
+    let csr_mock = sim.add_named("csr", CsrStub::construct());
+    let mask_sink = sim.add_named("mask_sink", LineRefSink::construct());
+
+    {
+        let mut f = dut.borrow_mut();
+        bind(&mut f.fetch_to_decode, &dec_sink, DecodeSink::<1>::recv_ref());
+        bind(&mut f.bac_resteer, &resteer_sink, ResteerSink::recv_ref());
+        bind(&mut f.icache_req, &ic_sink, ICacheReqSink::recv_ref());
+        bind(&mut f.icache_flush, &fl_sink, FlushSink::recv_ref());
+        bind(&mut f.ftq_pop_head, &ftq, FtqDUT::<1>::pop_head_count_ref());
+        bind(&mut f.ftq_peek_peek, &ftq, FtqDUT::<1>::ftq_peek_peek_ref());
+        bind(&mut f.ftq_peek_pair, &ftq, FtqDUT::<1>::ftq_peek_pair_ref());
+        bind(&mut f.ftq_peek_pair_tokens, &ftq, FtqDUT::<1>::ftq_peek_pair_tokens_ref());
+        bind(&mut f.ftq_peek_confirmed_head, &ftq, FtqDUT::<1>::peek_confirmed_head_committed_ref());
+        bind(&mut f.ftq_removed_tokens, &ftq, FtqDUT::<1>::get_removed_tokens_ref());
+        bind(&mut f.ftq_peek_valid, &ftq, FtqDUT::<1>::ftq_peek_valid_ref());
+        bind(&mut f.ftq_peek_advance, &ftq, FtqDUT::<1>::ftq_peek_advance_count_ref());
+        bind(&mut f.ftq_peek_reset, &ftq, FtqDUT::<1>::ftq_peek_reset_ref());
+        bind(&mut f.csr_read, &csr_mock, CsrStub::read_ref());
+        bind(&mut f.csr_vm_read, &csr_mock, CsrStub::vm_read_ref());
+        bind(&mut f.trace_lookup[0], &lt, LiveTraceCacheCL::<32, 4>::lookup_ref());
+        bind(&mut f.trace_install[0], &lt, LiveTraceCacheCL::<32, 4>::install_ref());
+        bind(&mut f.trace_revoke[0], &lt, LiveTraceCacheCL::<32, 4>::revoke_line_ref_ref());
+        bind(&mut f.trace_flush[0], &lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
+        bind(&mut f.decoded_trace_flush[0], &dt, DecodedTraceCacheCL::<64, 4>::flush_all_ref());
+        bind(&mut f.tct_feedback[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::push_feedback_ref());
+        bind(&mut f.tct_retry_inc[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::record_retry_opportunity_ref());
+        bind(&mut f.icache_set_trace_mask[0], &mask_sink, LineRefSink::recv_ref());
+    }
+
+    let mut ftq_in: Caller<FTQInsertReq, ()> = Caller::unbound();
+    let mut ic_resp_in: Caller<ICacheToFetchResp, ()> = Caller::unbound();
+    let mut drain_in: Caller<DecodeDrainSelReq, ()> = Caller::unbound();
+    bind(&mut ftq_in, &ftq, FtqDUT::<1>::bac_to_ftq_ref());
+    bind(&mut ic_resp_in, &dut, TraceFetchDUT::icache_resp_ref());
+    bind(&mut drain_in, &dut, TraceFetchDUT::decode_drain_sel_ref());
+    sim.declare_external(&ftq_in);
+    sim.declare_external(&ic_resp_in);
+    sim.declare_external(&drain_in);
+    sim.elaborate().expect("elaborate");
+
+    // Pre-populate LiveTraceCacheCL at 0x1000 with a 32-bit ADDI x1, x0, 1 (0x0010_0093) and line_ref.
+    let lref = ICacheLineRef { valid: true, set: 0, way: 1, gen: 2 };
+    let win_data = pack_hws(&[(0, 0x0093), (1, 0x0010)]);
+    let ctx_sig = nova::cl::fetch::pure::vm_ctx_sig(&VM_CONTEXT_M_BARE);
+    let lt_set = ((0x1000u64 >> 5) as usize) & 31;
+    lt.borrow_mut().entries[lt_set][0] = nova::cl::trace_cache::LiveTraceEntry {
+        valid: true,
+        vaddr: 0x1000,
+        ctx_sig,
+        data: win_data,
+        line_ref: lref,
+    };
+
+    // 1. Insert FT at 0x1000: FetchCL must issue check_only == true.
+    let ft_req = FTQInsertReq {
+        tid: 0,
+        bb_idx: Some(1),
+        start_pc: 0x1000,
+        end_pc: 0x1004,
+        pred_target: 0x1004,
+        pred_target_valid: false,
+        is_branch: false,
+        term_kind: TermKind::NoTerminal,
+        term_slot: Some(1),
+        window_base: 0x1000,
+        slots_valid: 0b11,
+    };
+    sim.tick_with(|| ftq_in.call(ft_req));
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(ic_sink.borrow().len, 1);
+    let req0 = ic_sink.borrow().items[0];
+    assert!(req0.check_only, "FetchCL must issue check_only=true on LiveTraceCacheCL hit");
+
+    // Reply with CheckHit + matching line_ref and zero data -> staged trace data is promoted!
+    let mut r_hit = ICACHE_TO_FETCH_RESP_EMPTY;
+    r_hit.valid = true;
+    r_hit.txn_id = req0.txn_id;
+    r_hit.check_status = ICacheCheckStatus::CheckHit;
+    r_hit.line_ref = lref;
+    r_hit.data = Bits::<512>::ZERO;
+    sim.tick_with(|| ic_resp_in.call(r_hit));
+    for _ in 0..4 {
+        sim.tick();
+    }
+    sim.tick_with(|| drain_in.call(DecodeDrainSelReq { tid_sel: 0, tid_sel_valid: true }));
+    sim.tick();
+    assert_eq!(dec_sink.borrow().len, 1);
+    assert_eq!(dec_sink.borrow().items[0].insts[0].static_opcode, 0x0010_0093);
+
+    // 2. Insert a second FT at 0x1000, reply CheckMiss -> must revoke line_ref and reissue check_only == false.
+    sim.tick_with(|| ftq_in.call(ft_req));
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(ic_sink.borrow().len, 2);
+    let req1 = ic_sink.borrow().items[1];
+    assert!(req1.check_only, "second trace hit must issue check_only=true");
+
+    let mut r_miss = ICACHE_TO_FETCH_RESP_EMPTY;
+    r_miss.valid = true;
+    r_miss.txn_id = req1.txn_id;
+    r_miss.check_status = ICacheCheckStatus::CheckMiss;
+    sim.tick_with(|| ic_resp_in.call(r_miss));
+    for _ in 0..3 {
+        sim.tick();
+    }
+
+    // Verify LiveTraceCacheCL entry was revoked AND FetchCL reissued an ordinary data request.
+    assert!(
+        !lt.borrow().entries[lt_set][0].valid,
+        "CheckMiss must revoke stale line_ref in LiveTraceCacheCL"
+    );
+    assert_eq!(ic_sink.borrow().len, 3, "CheckMiss must trigger ordinary data reissue");
+    let req2 = ic_sink.borrow().items[2];
+    assert!(!req2.check_only, "reissued data request must have check_only=false");
+    assert_eq!(req2.txn_id, req1.txn_id, "reissued data request must reuse the PDB slot txn_id");
+}

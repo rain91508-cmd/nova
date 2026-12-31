@@ -947,3 +947,126 @@ fn fe7_check_only_miss_no_mshr_and_check_hit_line_ref_gen() {
     assert!(resp_h.line_ref.valid);
     assert_eq!(resp_h.data, Bits::<512>::ZERO, "check-only hit must not return data array contents");
 }
+
+#[test]
+fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
+    use nova::cl::trace_cache::{LiveTraceCacheCL, LiveTraceEntry};
+    use nova::cl::types::IcInvReq;
+
+    type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
+    let mut sim = Sim::new();
+    let mut ic_comp = IC::construct();
+    ic_comp.enable_trace_revoke();
+    let dut = sim.add_named("icache", ic_comp);
+    let fetch_sink = sim.add_named("fetch_sink", FetchRespSink::construct());
+    let mem_sink = sim.add_named("mem_sink", MemReqSink::construct());
+    let flush_sink = sim.add_named("flush_sink", FlushAckSink::construct());
+    let itlb_sink = sim.add_named("itlb_sink", ITLBReqSink::construct());
+    let fence_receiver = sim.add_named("fence_rx", FenceReceiver::cl_new());
+    let lt = sim.add_named("lt", LiveTraceCacheCL::<32, 4>::construct());
+    let inv_ack = sim.add_named("inv_ack", IcInvAckSinkCL::construct());
+    bind_ic_inv_ack_sink(&dut, &inv_ack);
+    {
+        let mut d = dut.borrow_mut();
+        bind(&mut d.icache_to_fetch, &fetch_sink, FetchRespSink::recv_ref());
+        bind(&mut d.icache_to_fetch2, &fetch_sink, FetchRespSink::recv_ref());
+        bind(&mut d.mem_req, &mem_sink, MemReqSink::recv_ref());
+        bind(&mut d.flush_ack, &flush_sink, FlushAckSink::recv_ref());
+        bind(&mut d.mmu_fence, &fence_receiver, FenceReceiver::fence_ref());
+        bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
+        bind(&mut d.itlb_req2, &itlb_sink, ITLBReqSink::recv_ref());
+        bind(
+            &mut d.trace_revoke_out[0],
+            &lt,
+            LiveTraceCacheCL::<32, 4>::revoke_line_ref_ic_ref(),
+        );
+    }
+
+    let mut fetch_in: Caller<FetchReqLanes, usize> = Caller::unbound();
+    let mut itlb_in: Caller<ITLBResp, ()> = Caller::unbound();
+    let mut call_set_mask: Caller<nova::cl::types::ICacheLineRef, ()> = Caller::unbound();
+    let mut call_ic_inv: Caller<IcInvReq, ()> = Caller::unbound();
+    bind(&mut fetch_in, &dut, IC::icache_from_fetch_ref());
+    bind(&mut itlb_in, &dut, IC::itlb_resp_ref());
+    bind(&mut call_set_mask, &dut, IC::set_trace_mask_ref());
+    bind(&mut call_ic_inv, &dut, IC::ic_inv_req_ref());
+    sim.declare_external(&fetch_in);
+    sim.declare_external(&itlb_in);
+    sim.declare_external(&call_set_mask);
+    sim.declare_external(&call_ic_inv);
+    sim.elaborate().expect("elaborate FE-7 ICache + LiveTraceCacheCL");
+
+    // Preload line at 0x2000 into way 0 (both halves for 64B line, 1 bank).
+    let line = distinct_line();
+    let index = ic_pure::extract_index(0x2000, 6, 4);
+    let ptag = ic_pure::extract_ptag(0x2000, 6, 2);
+    {
+        let mut d = dut.borrow_mut();
+        for c in 0..2 {
+            let va = 0x2000u64 + (c * 32) as u64;
+            let bset = ic_pure::bank_set(va, 6, 4, 64, 1);
+            d.state_tag_valid[0][bset][0] = true;
+            d.state_tag_ptag[0][bset][0] = ptag;
+            d.state_data[0][bset][0] = ic_pure::line_half(line, c);
+        }
+        let _ = index;
+    }
+
+    // Issue check_only hit to obtain live line_ref.
+    let mut r_hit = mk_fetch(20, 0x2000, 32);
+    r_hit.check_only = true;
+    let lanes = FetchReqLanes { reqs: [r_hit, FETCH_TO_ICACHE_REQ_EMPTY], count: 1 };
+    sim.tick_with(|| {
+        let _ = fetch_in.call(lanes);
+    });
+    sim.tick_with(|| {
+        itlb_in.call(ITLBResp {
+            valid: true,
+            txn_id: 20,
+            paddr: 0x2000,
+            perm: ITLB_PERM_FULL,
+            fault: 0,
+            fault_addr: 0,
+            fault_addr2: 0,
+            fault_inst: 0,
+        });
+    });
+    for _ in 0..3 {
+        sim.tick();
+    }
+    let resp_h = fetch_sink.borrow().items[0];
+    assert_eq!(resp_h.txn_id, 20);
+    assert_eq!(resp_h.check_status, ICacheCheckStatus::CheckHit);
+    assert!(resp_h.line_ref.valid);
+    let lref = resp_h.line_ref;
+
+    // Seed matching entry in LiveTraceCacheCL and register trace_mask in ICache.
+    let lt_set = ((0x2000u64 >> 5) as usize) & 31;
+    lt.borrow_mut().entries[lt_set][0] = LiveTraceEntry {
+        valid: true,
+        vaddr: 0x2000,
+        ctx_sig: 0,
+        data: line,
+        line_ref: lref,
+    };
+    sim.tick_with(|| {
+        call_set_mask.call(lref);
+    });
+    sim.tick();
+    assert!(lt.borrow().entries[lt_set][0].valid);
+
+    // Back-invalidate physical line 0x2000 -> ICache bumps gen and emits trace_revoke_out -> revokes lt entry.
+    sim.tick_with(|| {
+        call_ic_inv.call(IcInvReq {
+            line_addr: 0x2000,
+            snoop_id: 7,
+        });
+    });
+    for _ in 0..4 {
+        sim.tick();
+    }
+    assert!(
+        !lt.borrow().entries[lt_set][0].valid,
+        "back-invalidation must revoke matching line_ref entry in LiveTraceCacheCL"
+    );
+}

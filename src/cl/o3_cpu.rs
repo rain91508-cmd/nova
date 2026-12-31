@@ -3324,7 +3324,11 @@ impl<
                 trap_latency,
                 ipred_enabled,
             );
-        let icache = sim.add_named(&format!("{prefix}_icache"), IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::construct());
+        let mut ic_comp = IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::construct();
+        if TRACE_ENABLE {
+            ic_comp.enable_trace_revoke();
+        }
+        let icache = sim.add_named(&format!("{prefix}_icache"), ic_comp);
         let mmu = sim.add_named(&format!("{prefix}_mmu"), MmuT::<NT, LANES>::construct());
         let l1d = sim.add_named(&format!("{prefix}_l1d"), L1dT::construct());
         let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct_demand_wire());
@@ -3399,6 +3403,13 @@ impl<
         {
             let mut f = core.frontend.fetch.borrow_mut();
             bind(&mut f.icache_req, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::icache_from_fetch_ref());
+            if core.frontend.live_trace.is_some() {
+                bind(
+                    &mut f.icache_set_trace_mask[0],
+                    &icache,
+                    IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::set_trace_mask_ref(),
+                );
+            }
             // Fetch fence.i flush merges with DVM ICache flush
             // in the participant adapter (origin-tracked ack).
             bind(
@@ -3434,6 +3445,13 @@ impl<
                 &bridge,
                 BrT::<LANES, TRACE_ENABLE>::ic_inv_ack_in_ref(),
             );
+            if let Some(ref lt) = core.frontend.live_trace {
+                bind(
+                    &mut ic.trace_revoke_out[0],
+                    lt,
+                    LiveTraceCacheCL::<32, 4>::revoke_line_ref_ic_ref(),
+                );
+            }
         }
 
         // 2. Commit & LSQ -> MMUCL (forward requests); responses via Bridge.

@@ -826,6 +826,7 @@ impl<
             if let Some(ref lt) = live_trace {
                 bind(&mut f.trace_lookup[0], lt, LiveTraceCacheCL::<32, 4>::lookup_ref());
                 bind(&mut f.trace_install[0], lt, LiveTraceCacheCL::<32, 4>::install_ref());
+                bind(&mut f.trace_revoke[0], lt, LiveTraceCacheCL::<32, 4>::revoke_line_ref_ref());
                 bind(&mut f.trace_flush[0], lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
             }
             if let Some(ref dt) = decoded_trace {

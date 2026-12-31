@@ -33,7 +33,7 @@ use crate::cl::types::{
     ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
 };
-use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, Bits, Caller, ClTrace, Pending, PendingBatch};
 
 pub const FLUSH_TXN_ID: u16 = 0xFFFF;
 
@@ -206,6 +206,7 @@ pub const IC_INV_SLOT_EMPTY: IcInvSlot = IcInvSlot {
 };
 
 pub const IC_INV_ACK_Q_DEPTH: usize = 2;
+pub const IC_REVOKE_Q_DEPTH: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct ICacheStepDelta {
@@ -251,6 +252,7 @@ struct ICacheStepDelta {
     ic_inv_apply: Option<u64>,
     ic_ack_pop: bool,
     ic_ack_push: Option<IcInvAck>,
+    trace_revoke_pop: bool,
 }
 
 #[ratchet::cl_pure]
@@ -577,6 +579,16 @@ pub struct ICacheV2CL<
     pending_pf_push: Pending<IcPrefetchPush>,
     #[pending(vis = bypass)]
     pending_ic_inv: Pending<IcInvReq>,
+    /// FE-7: trace-cache line-ref mask registration (marks way as trace-referenced).
+    #[pending]
+    pending_trace_mask: PendingBatch<ICacheLineRef, 4>,
+    /// FE-7: queued line_ref revocations emitted on eviction / back-invalidation.
+    #[state(default = [ICACHE_LINE_REF_EMPTY; IC_REVOKE_Q_DEPTH])]
+    state_revoke_q: [ICacheLineRef; IC_REVOKE_Q_DEPTH],
+    #[state(default = 0)]
+    state_revoke_head: usize,
+    #[state(default = 0)]
+    pub state_revoke_count: usize,
 
     // Next-state staging.
     #[pending]
@@ -606,6 +618,9 @@ pub struct ICacheV2CL<
     /// PL2 back-invalidation acknowledgment.
     #[caller]
     pub ic_inv_ack: Caller<IcInvAck, ()>,
+    /// FE-7: optional line_ref revocation port to LiveTraceCacheCL (bound when TRACE_ENABLE).
+    #[caller]
+    pub trace_revoke_out: Vec<Caller<ICacheLineRef, ()>>,
 }
 
 impl<
@@ -679,6 +694,11 @@ impl<
         s.state_mshr_free_count = NUM_MSHRS;
         s.boot = false;
         s
+    }
+
+    /// Enable the optional FE-7 `trace_revoke_out` caller port before binding.
+    pub fn enable_trace_revoke(&mut self) {
+        self.trace_revoke_out = vec![Caller::unbound()];
     }
 }
 
@@ -972,6 +992,12 @@ impl<
     #[callee(rdy = !self.pending_ic_inv.valid() && !self.state_ic_inv.valid && self.state_ic_ack_count < IC_INV_ACK_Q_DEPTH, vis = bypass)]
     pub fn ic_inv_req(&mut self, req: IcInvReq) {
         self.pending_ic_inv.set(req);
+    }
+
+    /// FE-7: mark an ICache way as referenced by a resident trace entry if still live at `lref.gen`.
+    #[callee(rdy = self.pending_trace_mask.len() < 4)]
+    pub fn set_trace_mask(&mut self, lref: ICacheLineRef) {
+        self.pending_trace_mask.push(lref);
     }
 
     /// Unified single-cycle step: `up_process -> up_issue -> up_forward`.
@@ -2143,6 +2169,14 @@ impl<
                 .call(self.state_ic_ack_data[self.state_ic_ack_head]);
             ic_ack_pop = true;
         }
+        let mut trace_revoke_pop = false;
+        if !self.trace_revoke_out.is_empty() && self.state_revoke_count > 0 {
+            let rev_port = 0usize;
+            if self.trace_revoke_out[rev_port].rdy() {
+                self.trace_revoke_out[rev_port].call(self.state_revoke_q[self.state_revoke_head]);
+                trace_revoke_pop = true;
+            }
+        }
 
         self.next_step.set(ICacheStepDelta {
             twb_push,
@@ -2185,6 +2219,7 @@ impl<
             ic_inv_apply,
             ic_ack_pop,
             ic_ack_push,
+            trace_revoke_pop,
         });
     }
 
@@ -2350,6 +2385,21 @@ impl<
                             LINE_BYTES,
                             NUM_BANKS,
                         );
+                        if c == 0
+                            && self.state_tag_valid[bank][bset][victim]
+                            && self.state_trace_mask[bank][bset][victim] != 0
+                            && self.state_revoke_count < IC_REVOKE_Q_DEPTH
+                        {
+                            let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                % IC_REVOKE_Q_DEPTH;
+                            self.state_revoke_q[dst] = ICacheLineRef {
+                                valid: true,
+                                set: m.index as u16,
+                                way: victim as u8,
+                                gen: self.state_line_gen[bank][bset][victim],
+                            };
+                            self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                        }
                         self.state_tag_ptag[bank][bset][victim] = m.ptag;
                         self.state_tag_valid[bank][bset][victim] = true;
                         self.state_data[bank][bset][victim] =
@@ -2413,6 +2463,21 @@ impl<
                         LINE_BYTES,
                         NUM_BANKS,
                     );
+                    if c == 0
+                        && self.state_tag_valid[bank][bset][way]
+                        && self.state_trace_mask[bank][bset][way] != 0
+                        && self.state_revoke_count < IC_REVOKE_Q_DEPTH
+                    {
+                        let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                            % IC_REVOKE_Q_DEPTH;
+                        self.state_revoke_q[dst] = ICacheLineRef {
+                            valid: true,
+                            set: index as u16,
+                            way: way as u8,
+                            gen: self.state_line_gen[bank][bset][way],
+                        };
+                        self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                    }
                     self.state_tag_ptag[bank][bset][way] = ptag;
                     self.state_tag_valid[bank][bset][way] = true;
                     self.state_data[bank][bset][way] = pure::line_half(data, c);
@@ -2595,6 +2660,11 @@ impl<
                 // Bank/set index bits lie inside the page offset,
                 // so the physical line address names the same
                 // bank pair a virtual address would.
+                let inv_idx = pure::extract_index(
+                    line_addr,
+                    pure::log2_pow2(LINE_BYTES),
+                    NUM_SETS,
+                );
                 let ptag = pure::extract_ptag(
                     line_addr,
                     pure::log2_pow2(LINE_BYTES),
@@ -2617,10 +2687,24 @@ impl<
                         if self.state_tag_valid[bank][bset][w]
                             && self.state_tag_ptag[bank][bset][w] == ptag
                         {
+                            if c == 0
+                                && self.state_trace_mask[bank][bset][w] != 0
+                                && self.state_revoke_count < IC_REVOKE_Q_DEPTH
+                            {
+                                let dst = self.state_revoke_head.wrapping_add(self.state_revoke_count)
+                                    % IC_REVOKE_Q_DEPTH;
+                                self.state_revoke_q[dst] = ICacheLineRef {
+                                    valid: true,
+                                    set: inv_idx as u16,
+                                    way: w as u8,
+                                    gen: self.state_line_gen[bank][bset][w],
+                                };
+                                self.state_revoke_count = self.state_revoke_count.wrapping_add(1);
+                            }
                             self.state_tag_valid[bank][bset][w] = false;
-                                    let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
-                                    self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
-                                    self.state_trace_mask[bank][bset][w] = 0;
+                            let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
+                            self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
+                            self.state_trace_mask[bank][bset][w] = 0;
                         }
                         w += 1;
                     }
@@ -2653,6 +2737,40 @@ impl<
             self.state_flush_req_sent = d.flush_req_sent;
             self.state_flush_epoch = d.flush_epoch;
             self.state_stall_coalesce_full = d.stall_coalesce_full;
+
+            // 11. FE-7: pop sent trace_revoke_out and apply pending_trace_mask registrations.
+            if d.trace_revoke_pop && self.state_revoke_count > 0 {
+                self.state_revoke_head =
+                    self.state_revoke_head.wrapping_add(1) % IC_REVOKE_Q_DEPTH;
+                self.state_revoke_count = self.state_revoke_count.wrapping_sub(1);
+            }
+            let chunks = LINE_BYTES / FT_SIZE;
+            for lref in self.pending_trace_mask.drain() {
+                let s_idx = lref.set as usize;
+                let w_idx = lref.way as usize;
+                if lref.valid && s_idx < NUM_SETS && w_idx < ASSOC {
+                    let mut c = 0usize;
+                    while c < chunks {
+                        let va_equiv = (s_idx as u64)
+                            .wrapping_mul(LINE_BYTES as u64)
+                            .wrapping_add((c.wrapping_mul(FT_SIZE)) as u64);
+                        let bank = pure::bank_index(va_equiv, NUM_BANKS);
+                        let bset = pure::bank_set(
+                            va_equiv,
+                            pure::log2_pow2(LINE_BYTES),
+                            NUM_SETS,
+                            LINE_BYTES,
+                            NUM_BANKS,
+                        );
+                        if self.state_tag_valid[bank][bset][w_idx]
+                            && self.state_line_gen[bank][bset][w_idx] == lref.gen
+                        {
+                            self.state_trace_mask[bank][bset][w_idx] |= 1;
+                        }
+                        c = c.wrapping_add(1);
+                    }
+                }
+            }
         }
     }
 }
@@ -2735,7 +2853,7 @@ pub fn bind_ic_inv_ack_sink<
 //   stable, and emits `ic_inv_ack(snoop_id)` once complete.
 // - Generation wrap raises `dir_invalidate_on_wrap` so TraceDirectory drains old references before reuse.
 
-use ratchet::{probe, PendingBatch, ProbeState};
+use ratchet::{probe, ProbeState};
 use crate::cl::types::{
     ICacheMaskSetReq, ICacheMaskSetResp, ICacheTraceAccessExt, ICACHE_TRACE_ACCESS_EXT_EMPTY,
 };

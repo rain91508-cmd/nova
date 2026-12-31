@@ -399,6 +399,7 @@ pub struct LiveTraceLookupReq {
 pub struct LiveTraceLookupResp {
     pub hit: bool,
     pub data: ratchet::Bits<512>,
+    pub line_ref: ICacheLineRef,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -406,6 +407,7 @@ pub struct LiveTraceInstallReq {
     pub vaddr: u64,
     pub ctx_sig: u64,
     pub data: ratchet::Bits<512>,
+    pub line_ref: ICacheLineRef,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -414,6 +416,7 @@ pub struct LiveTraceEntry {
     pub vaddr: u64,
     pub ctx_sig: u64,
     pub data: ratchet::Bits<512>,
+    pub line_ref: ICacheLineRef,
 }
 
 pub const LIVE_TRACE_ENTRY_EMPTY: LiveTraceEntry = LiveTraceEntry {
@@ -421,6 +424,7 @@ pub const LIVE_TRACE_ENTRY_EMPTY: LiveTraceEntry = LiveTraceEntry {
     vaddr: 0,
     ctx_sig: 0,
     data: ratchet::Bits::<512>::ZERO,
+    line_ref: ICACHE_LINE_REF_EMPTY,
 };
 
 #[cl_component]
@@ -436,9 +440,15 @@ pub struct LiveTraceCacheCL<const SETS: usize = 32, const WAYS: usize = 4> {
     pub perf_installs: ProbeState<u64>,
     #[probe(state, layer = "perf", default = 0)]
     pub perf_flushes: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_revokes: ProbeState<u64>,
 
     #[pending]
-    pending_installs: ratchet::PendingBatch<LiveTraceInstallReq, 2>,
+    pending_installs: ratchet::PendingBatch<LiveTraceInstallReq, 4>,
+    #[pending]
+    pending_revokes: ratchet::PendingBatch<ICacheLineRef, 4>,
+    #[pending]
+    pending_revokes_ic: ratchet::PendingBatch<ICacheLineRef, 4>,
     #[pending]
     pending_flush: ratchet::Pending<()>,
     #[pending]
@@ -474,6 +484,7 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
                 return LiveTraceLookupResp {
                     hit: true,
                     data: e.data,
+                    line_ref: e.line_ref,
                 };
             }
             w = w.wrapping_add(1);
@@ -481,12 +492,23 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
         LiveTraceLookupResp {
             hit: false,
             data: ratchet::Bits::<512>::ZERO,
+            line_ref: ICACHE_LINE_REF_EMPTY,
         }
     }
 
-    #[callee(rdy = self.pending_installs.len() < 2)]
+    #[callee(rdy = self.pending_installs.len() < 4)]
     pub fn install(&mut self, req: LiveTraceInstallReq) {
         self.pending_installs.push(req);
+    }
+
+    #[callee(rdy = self.pending_revokes.len() < 4)]
+    pub fn revoke_line_ref(&mut self, lref: ICacheLineRef) {
+        self.pending_revokes.push(lref);
+    }
+
+    #[callee(rdy = self.pending_revokes_ic.len() < 4)]
+    pub fn revoke_line_ref_ic(&mut self, lref: ICacheLineRef) {
+        self.pending_revokes_ic.push(lref);
     }
 
     #[callee]
@@ -514,10 +536,64 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
                 s = s.wrapping_add(1);
             }
             self.pending_installs.clear();
+            self.pending_revokes.clear();
+            self.pending_revokes_ic.clear();
             probe!(self.perf_flushes += 1);
             return;
         }
+        let mut revoked = [ICACHE_LINE_REF_EMPTY; 8];
+        let mut rev_n = 0usize;
+        for lref in self.pending_revokes.drain() {
+            if !lref.valid {
+                continue;
+            }
+            if rev_n < 8 {
+                revoked[rev_n] = lref;
+                rev_n = rev_n.wrapping_add(1);
+            }
+        }
+        for lref in self.pending_revokes_ic.drain() {
+            if !lref.valid {
+                continue;
+            }
+            if rev_n < 8 {
+                revoked[rev_n] = lref;
+                rev_n = rev_n.wrapping_add(1);
+            }
+        }
+        let mut ri_apply = 0usize;
+        while ri_apply < rev_n {
+            let lref = revoked[ri_apply];
+            let mut s = 0usize;
+            while s < SETS {
+                let mut w = 0usize;
+                while w < WAYS {
+                    let e = self.entries[s][w];
+                    if e.valid && e.line_ref.valid && e.line_ref == lref {
+                        self.entries[s][w].valid = false;
+                        probe!(self.perf_revokes += 1);
+                    }
+                    w = w.wrapping_add(1);
+                }
+                s = s.wrapping_add(1);
+            }
+            ri_apply = ri_apply.wrapping_add(1);
+        }
         for req in self.pending_installs.drain() {
+            let mut killed = false;
+            if req.line_ref.valid {
+                let mut ri = 0usize;
+                while ri < rev_n {
+                    if revoked[ri] == req.line_ref {
+                        killed = true;
+                        break;
+                    }
+                    ri = ri.wrapping_add(1);
+                }
+            }
+            if killed {
+                continue;
+            }
             let tidx = self.tct_idx(req.vaddr);
             if self.tct_cnt[tidx] < 15 {
                 self.tct_cnt[tidx] = self.tct_cnt[tidx].wrapping_add(1);
@@ -548,6 +624,7 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
                 vaddr: req.vaddr,
                 ctx_sig: req.ctx_sig,
                 data: req.data,
+                line_ref: req.line_ref,
             };
             probe!(self.perf_installs += 1);
         }

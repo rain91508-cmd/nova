@@ -23,7 +23,7 @@ use crate::cl::lsq_v2::psq::PsqAsyncFaultOut;
 use crate::cl::bpred_unit_v2::CPRED_GSHARE;
 use crate::cl::o3_core::O3Core;
 use crate::cl::types::{
-    FetchToICacheReq, ICacheFlushReq, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
+    FetchToICacheReq, ICacheCheckStatus, ICacheFlushReq, ICacheLineRef, ICacheToFetchResp, LoadDCacheResp, LoadToDCacheReq,
     SQStoreCompleteReq, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, TranslateReq, TranslateResult, WBFaultEvent,
     FaultInfo, FAULT_NONE, MMU_CMD_ATOM_W, MMU_CMD_CBO_M, MMU_CMD_ST, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE,
     ICACHE_TO_FETCH_RESP_EMPTY, MEM_TYPE_CACHEABLE, REG_CLASS_INT, TRANSLATE_REQ_EMPTY,
@@ -137,6 +137,9 @@ impl BareMetalAgentCL {
     pub fn icache_flush(&mut self, r: ICacheFlushReq) {
         self.q_fl.push(r);
     }
+
+    #[callee]
+    pub fn icache_set_trace_mask(&mut self, _lref: ICacheLineRef) {}
 
     #[callee]
     pub fn translate_req(&mut self, r: TranslateReq) {
@@ -357,6 +360,13 @@ impl<
                 &agent,
                 BareMetalAgentCL::icache_flush_ref(),
             );
+            if TRACE_ENABLE {
+                bind(
+                    &mut f.icache_set_trace_mask[0],
+                    &agent,
+                    BareMetalAgentCL::icache_set_trace_mask_ref(),
+                );
+            }
         }
         bind(
             &mut core.iew.lsq.borrow_mut().translate_req,
@@ -987,7 +997,13 @@ impl<
                         resp.fault = 1; // Instruction access fault
                         resp.fault_addr = req.vaddr;
                     } else if translated || self.is_addr_loaded(pa) {
-                        resp.data = self.mem_read_bits512(Self::norm_addr(pa), req_size);
+                        if req.check_only {
+                            resp.check_status = ICacheCheckStatus::CheckHit;
+                            resp.data = Bits::<512>::ZERO;
+                        } else {
+                            resp.check_status = ICacheCheckStatus::Data;
+                            resp.data = self.mem_read_bits512(Self::norm_addr(pa), req_size);
+                        }
                         resp.fault = ICACHE_FAULT_NONE;
                     } else {
                         resp.fault = ICACHE_FAULT_INSTR_PAGE_FAULT;

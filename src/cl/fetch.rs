@@ -30,10 +30,11 @@ use crate::cl::params::{
 };
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
-    FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, FtToken, ICacheFlushReq,
-    ICacheToFetchResp, TermKind, VMContext, DYN_INST_FD_EMPTY, FETCH_TARGET_STAMP_EMPTY,
-    FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL, FT_TOKEN_EMPTY, ICACHE_FLUSH_REQ_EMPTY,
-    VM_CONTEXT_M_BARE,
+    FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, FtToken,
+    ICacheCheckStatus, ICacheFlushReq, ICacheLineRef, ICacheToFetchResp, TctHintBundle, TermKind,
+    VMContext, DYN_INST_FD_EMPTY, FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY,
+    FLUSH_INVALIDATE_ALL, FT_TOKEN_EMPTY, ICACHE_FLUSH_REQ_EMPTY, ICACHE_LINE_REF_EMPTY,
+    TCT_HINT_BUNDLE_EMPTY, VM_CONTEXT_M_BARE,
 };
 use ratchet::{
     cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal,
@@ -49,6 +50,7 @@ pub const PDB_FREE: u8 = 0;
 pub const PDB_ALLOCATED: u8 = 1;
 pub const PDB_DATA_VALID: u8 = 2;
 pub const PDB_DISCARDED: u8 = 3;
+pub const PDB_REISSUE_DATA: u8 = 4;
 
 const WINDOW_GRANULES: usize = FT_SIZE / 2; // 16 granules of 2 bytes
 
@@ -57,6 +59,7 @@ pub struct PdbEntry {
     pub state: u8,
     pub vaddr: u64,
     pub vctx_sig: u64,
+    pub vctx: VMContext,
     pub next: usize,
     pub data: Bits<512>,
     pub fault: u16,
@@ -65,12 +68,16 @@ pub struct PdbEntry {
     pub fault_inst: u64,
     pub stamp: FetchTargetStamp,
     pub token: FtToken,
+    pub trace_hit: bool,
+    pub trace_line_ref: ICacheLineRef,
+    pub tct_hint: TctHintBundle,
 }
 
 pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     state: PDB_FREE,
     vaddr: 0,
     vctx_sig: 0,
+    vctx: VM_CONTEXT_M_BARE,
     next: 0,
     data: Bits::<512>::ZERO,
     fault: 0,
@@ -79,6 +86,9 @@ pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     fault_inst: 0,
     stamp: FETCH_TARGET_STAMP_EMPTY,
     token: FT_TOKEN_EMPTY,
+    trace_hit: false,
+    trace_line_ref: ICACHE_LINE_REF_EMPTY,
+    tct_hint: TCT_HINT_BUNDLE_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -143,6 +153,10 @@ struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize
     perf_ab_fills: u64,
     perf_straddle_emitted: u64,
     perf_fault_seal_cycles: u64,
+    perf_check_only_sent: u64,
+    perf_check_hits: u64,
+    perf_check_misses: u64,
+    perf_line_ref_revokes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -557,6 +571,14 @@ pub struct FetchCL<
     pub state_perf_straddle_emitted: ProbeState<u64>,
     #[probe(state, layer = "perf", default = 0)]
     pub state_perf_fault_seal_cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_check_only_sent: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_check_hits: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_check_misses: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub state_perf_line_ref_revokes: ProbeState<u64>,
 
     // Layer-1 pending inputs.
     #[pending(vis = bypass)]
@@ -612,6 +634,8 @@ pub struct FetchCL<
     #[caller]
     pub trace_install: Vec<Caller<LiveTraceInstallReq, ()>>,
     #[caller]
+    pub trace_revoke: Vec<Caller<ICacheLineRef, ()>>,
+    #[caller]
     pub trace_flush: Vec<Caller<(), ()>>,
     #[caller]
     pub decoded_trace_flush: Vec<Caller<(), ()>>,
@@ -619,6 +643,9 @@ pub struct FetchCL<
     pub tct_feedback: Vec<Caller<TctFeedbackBundle, ()>>,
     #[caller]
     pub tct_retry_inc: Vec<Caller<TctRetryIncReq, ()>>,
+    /// FE-7: optional port to register trace-referenced line_refs in ICacheV2CL (enabled in O3Cpu).
+    #[caller]
+    pub icache_set_trace_mask: Vec<Caller<ICacheLineRef, ()>>,
 }
 
 impl<
@@ -653,10 +680,12 @@ impl<
         if TRACE_ENABLE {
             f.trace_lookup = vec![Caller::unbound()];
             f.trace_install = vec![Caller::unbound()];
+            f.trace_revoke = vec![Caller::unbound()];
             f.trace_flush = vec![Caller::unbound()];
             f.decoded_trace_flush = vec![Caller::unbound()];
             f.tct_feedback = vec![Caller::unbound()];
             f.tct_retry_inc = vec![Caller::unbound()];
+            f.icache_set_trace_mask = vec![Caller::unbound()];
         }
         f
     }
@@ -748,6 +777,10 @@ impl<
         let mut perf_fills = 0u64; // probe delta (commit folds via probe!)
         let mut perf_straddles = 0u64; // probe delta (commit folds via probe!)
         let mut perf_fault_seal_cycles = 0u64; // probe delta (commit folds via probe!)
+        let mut perf_check_only_sent = 0u64;
+        let mut perf_check_hits = 0u64;
+        let mut perf_check_misses = 0u64;
+        let mut perf_line_ref_revokes = 0u64;
 
         let mut squashed_tid = [false; NT];
         let mut resteered_tid = [false; NT];
@@ -893,24 +926,101 @@ impl<
             }
             let slot = index % PDB_CAP;
             if pdb[rtid][slot].state == PDB_ALLOCATED {
-                if TRACE_ENABLE && resp.fault == 0 {
+                if resp.fault != 0 || resp.check_status == ICacheCheckStatus::Fault {
+                    pdb[rtid][slot].state = PDB_DATA_VALID;
+                    pdb[rtid][slot].trace_hit = false;
+                    pdb[rtid][slot].data = resp.data;
+                    pdb[rtid][slot].fault = resp.fault;
+                    pdb[rtid][slot].fault_addr = resp.fault_addr;
+                    pdb[rtid][slot].fault_addr2 = resp.fault_addr2;
+                    pdb[rtid][slot].fault_inst = resp.fault_inst;
+                } else if TRACE_ENABLE && pdb[rtid][slot].trace_hit && resp.check_status == ICacheCheckStatus::CheckHit {
                     let tc_port = 0usize;
-                    if self.trace_install[tc_port].rdy() {
-                        self.trace_install[tc_port].call(LiveTraceInstallReq {
-                        vaddr: pdb[rtid][slot].vaddr,
-                        ctx_sig: pdb[rtid][slot].vctx_sig,
-                        data: resp.data,
+                    let staged_lref = pdb[rtid][slot].trace_line_ref;
+                    let lref_ok = !staged_lref.valid || !resp.line_ref.valid || staged_lref == resp.line_ref;
+                    let hint = pdb[rtid][slot].tct_hint;
+                    if lref_ok {
+                        perf_check_hits = perf_check_hits.wrapping_add(1);
+                        if hint.valid && self.tct_feedback[tc_port].rdy() {
+                            self.tct_feedback[tc_port].call(TctFeedbackBundle {
+                                valid: true,
+                                tid: rtid as u8,
+                                index: hint.index,
+                                reward: true,
+                                clear_retry: true,
+                            });
+                        }
+                        pdb[rtid][slot].state = PDB_DATA_VALID;
+                        pdb[rtid][slot].trace_hit = false;
+                        pdb[rtid][slot].fault = 0;
+                        if slot == pdb_head[rtid] && status[rtid] == FETCH_STATUS_RUNNING {
+                            status[rtid] = FETCH_STATUS_ICACHE_ACCESS_COMPLETE;
+                        }
+                    } else {
+                        perf_line_ref_revokes = perf_line_ref_revokes.wrapping_add(1);
+                        if self.trace_revoke[tc_port].rdy() {
+                            self.trace_revoke[tc_port].call(staged_lref);
+                        }
+                        if hint.valid && self.tct_feedback[tc_port].rdy() {
+                            self.tct_feedback[tc_port].call(TctFeedbackBundle {
+                                valid: true,
+                                tid: rtid as u8,
+                                index: hint.index,
+                                reward: false,
+                                clear_retry: false,
+                            });
+                        }
+                        pdb[rtid][slot].state = PDB_REISSUE_DATA;
+                        pdb[rtid][slot].trace_hit = false;
+                    }
+                } else if TRACE_ENABLE && resp.check_status == ICacheCheckStatus::CheckMiss {
+                    let tc_port = 0usize;
+                    perf_check_misses = perf_check_misses.wrapping_add(1);
+                    let staged_lref = pdb[rtid][slot].trace_line_ref;
+                    if staged_lref.valid && self.trace_revoke[tc_port].rdy() {
+                        self.trace_revoke[tc_port].call(staged_lref);
+                        perf_line_ref_revokes = perf_line_ref_revokes.wrapping_add(1);
+                    }
+                    let hint = pdb[rtid][slot].tct_hint;
+                    if hint.valid && self.tct_feedback[tc_port].rdy() {
+                        self.tct_feedback[tc_port].call(TctFeedbackBundle {
+                            valid: true,
+                            tid: rtid as u8,
+                            index: hint.index,
+                            reward: false,
+                            clear_retry: false,
                         });
                     }
-                }
-                pdb[rtid][slot].state = PDB_DATA_VALID;
-                pdb[rtid][slot].data = resp.data;
-                pdb[rtid][slot].fault = resp.fault;
-                pdb[rtid][slot].fault_addr = resp.fault_addr;
-                pdb[rtid][slot].fault_addr2 = resp.fault_addr2;
-                pdb[rtid][slot].fault_inst = resp.fault_inst;
-                if slot == pdb_head[rtid] && resp.fault == 0 && status[rtid] == FETCH_STATUS_RUNNING {
-                    status[rtid] = FETCH_STATUS_ICACHE_ACCESS_COMPLETE;
+                    pdb[rtid][slot].state = PDB_REISSUE_DATA;
+                    pdb[rtid][slot].trace_hit = false;
+                } else {
+                    if TRACE_ENABLE {
+                        let tc_port = 0usize;
+                        if self.trace_install[tc_port].rdy() {
+                            self.trace_install[tc_port].call(LiveTraceInstallReq {
+                                vaddr: pdb[rtid][slot].vaddr,
+                                ctx_sig: pdb[rtid][slot].vctx_sig,
+                                data: resp.data,
+                                line_ref: resp.line_ref,
+                            });
+                        }
+                        if resp.line_ref.valid && !self.icache_set_trace_mask.is_empty() {
+                            let mask_port = 0usize;
+                            if self.icache_set_trace_mask[mask_port].rdy() {
+                                self.icache_set_trace_mask[mask_port].call(resp.line_ref);
+                            }
+                        }
+                    }
+                    pdb[rtid][slot].state = PDB_DATA_VALID;
+                    pdb[rtid][slot].trace_hit = false;
+                    pdb[rtid][slot].data = resp.data;
+                    pdb[rtid][slot].fault = 0;
+                    pdb[rtid][slot].fault_addr = resp.fault_addr;
+                    pdb[rtid][slot].fault_addr2 = resp.fault_addr2;
+                    pdb[rtid][slot].fault_inst = resp.fault_inst;
+                    if slot == pdb_head[rtid] && status[rtid] == FETCH_STATUS_RUNNING {
+                        status[rtid] = FETCH_STATUS_ICACHE_ACCESS_COMPLETE;
+                    }
                 }
             } else if pdb[rtid][slot].state == PDB_DISCARDED {
                 pdb[rtid][slot] = pure::free_pdb_entry(pdb_free_head[rtid]);
@@ -1271,6 +1381,48 @@ impl<
         // ready, accepted FTs stand in the per-lane pending slots instead
         // and re-present unchanged until accepted.
         let mut request_granted = false;
+        if TRACE_ENABLE && held_ic_count == 0 && self.icache_req.rdy() {
+            let mut rti = 0usize;
+            while rti < NT && !request_granted {
+                let rtid = rr_ptr.wrapping_add(rti) % NT;
+                rti = rti.wrapping_add(1);
+                if squashed_tid[rtid] || resteered_tid[rtid] || cleared_tid[rtid] {
+                    continue;
+                }
+                let mut re_lanes = FetchReqLanes {
+                    reqs: [FETCH_TO_ICACHE_REQ_EMPTY; 2],
+                    count: 0,
+                };
+                let mut re_slots = [PDB_CAP; 2];
+                let mut cur = pdb_head[rtid];
+                let mut left = pdb_count[rtid];
+                while left > 0 && re_lanes.count < LANES {
+                    if pdb[rtid][cur].state == PDB_REISSUE_DATA {
+                        let txn_id = rtid.wrapping_mul(PDB_CAP).wrapping_add(cur) as u16;
+                        re_lanes.reqs[re_lanes.count] =
+                            pure::build_icache_req(pdb[rtid][cur].vaddr, rtid, txn_id, &pdb[rtid][cur].vctx);
+                        re_slots[re_lanes.count] = cur;
+                        re_lanes.count = re_lanes.count.wrapping_add(1);
+                    }
+                    cur = pdb[rtid][cur].next;
+                    left = left.wrapping_sub(1);
+                }
+                if re_lanes.count > 0 {
+                    let n = self.icache_req.call(re_lanes);
+                    let accepted = if n > re_lanes.count { re_lanes.count } else { n };
+                    let mut ri = 0usize;
+                    while ri < accepted {
+                        let rslot = re_slots[ri];
+                        pdb[rtid][rslot].state = PDB_ALLOCATED;
+                        pdb[rtid][rslot].trace_hit = false;
+                        ri = ri.wrapping_add(1);
+                    }
+                    if accepted > 0 {
+                        request_granted = true;
+                    }
+                }
+            }
+        }
         let mut ti = 0;
         while ti < NT {
             let tid = rr_ptr.wrapping_add(ti) % NT;
@@ -1337,6 +1489,8 @@ impl<
             let mut vaddrs = [0u64; 2];
             let mut trace_hit = [false; 2];
             let mut trace_data = [Bits::<512>::ZERO; 2];
+            let mut trace_lref = [ICACHE_LINE_REF_EMPTY; 2];
+            let mut tct_hints = [TCT_HINT_BUNDLE_EMPTY; 2];
             let mut li = 0;
             while li < candidate {
                 let entry = presentation.fts[li].expect("presented FT");
@@ -1345,25 +1499,19 @@ impl<
                 let txn_id = tid.wrapping_mul(PDB_CAP).wrapping_add(free_slots[li]) as u16;
                 stamps[li] = stamp;
                 vaddrs[li] = vaddr;
+                let mut req = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
                 if TRACE_ENABLE {
                     let tc_port = 0usize;
                     let hint = presentation.hints[li];
+                    tct_hints[li] = hint;
                     if !hint.valid || hint.prefer_trace {
                         let tr = self.trace_lookup[tc_port].call(LiveTraceLookupReq { vaddr, ctx_sig });
                         if tr.hit {
-                            if hint.valid && self.tct_feedback[tc_port].rdy() {
-                                self.tct_feedback[tc_port].call(TctFeedbackBundle {
-                                    valid: true,
-                                    tid: tid as u8,
-                                    index: hint.index,
-                                    reward: true,
-                                    clear_retry: true,
-                                });
-                            }
+                            // FE-7: issue access-only check_only probe to ICacheV2CL (no data read, no MSHR alloc).
+                            req.check_only = true;
                             trace_hit[li] = true;
                             trace_data[li] = tr.data;
-                            li += 1;
-                            continue;
+                            trace_lref[li] = tr.line_ref;
                         } else if hint.valid && self.tct_feedback[tc_port].rdy() {
                             self.tct_feedback[tc_port].call(TctFeedbackBundle {
                                 valid: true,
@@ -1381,14 +1529,13 @@ impl<
                         });
                     }
                 }
-                lanes.reqs[lanes.count] = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
+                lanes.reqs[lanes.count] = req;
                 lanes.count += 1;
                 li += 1;
             }
-            // Acceptance prefix: trace-hit lanes bypass ICache completely;
-            // missing lanes go to icache_req (or held_ics if port not ready).
+            // Acceptance prefix: all candidate lanes (normal or check_only) go through icache_req.
             let port_ready = lanes.count == 0 || self.icache_req.rdy();
-            let ic_accepted = if lanes.count == 0 {
+            let accepted = if lanes.count == 0 {
                 0
             } else if port_ready {
                 let n = self.icache_req.call(lanes);
@@ -1396,18 +1543,6 @@ impl<
             } else {
                 lanes.count
             };
-            let mut accepted = 0usize;
-            let mut ic_seen = 0usize;
-            while accepted < candidate {
-                if trace_hit[accepted] {
-                    accepted += 1;
-                } else if ic_seen < ic_accepted {
-                    ic_seen += 1;
-                    accepted += 1;
-                } else {
-                    break;
-                }
-            }
             if accepted == 0 {
                 continue;
             }
@@ -1415,13 +1550,17 @@ impl<
             self.ftq_peek_advance.call((tid, accepted));
             let mut li = 0;
             while li < accepted {
+                if trace_hit[li] {
+                    perf_check_only_sent = perf_check_only_sent.wrapping_add(1);
+                }
                 let slot = free_slots[li];
                 pdb_free_head[tid] = pdb[tid][slot].next;
                 pdb[tid][slot] = PdbEntry {
-                    state: if trace_hit[li] { PDB_DATA_VALID } else { PDB_ALLOCATED },
+                    state: PDB_ALLOCATED,
                     next: 0,
                     vaddr: vaddrs[li],
                     vctx_sig: ctx_sig,
+                    vctx,
                     data: if trace_hit[li] { trace_data[li] } else { Bits::<512>::ZERO },
                     fault: 0,
                     fault_addr: 0,
@@ -1429,6 +1568,9 @@ impl<
                     fault_inst: 0,
                     stamp: stamps[li],
                     token: presentation.tokens[li],
+                    trace_hit: trace_hit[li],
+                    trace_line_ref: trace_lref[li],
+                    tct_hint: tct_hints[li],
                 };
                 if pdb_count[tid] == 0 {
                     pdb_head[tid] = slot;
@@ -1672,6 +1814,10 @@ impl<
             perf_ab_fills: perf_fills,
             perf_straddle_emitted: perf_straddles,
             perf_fault_seal_cycles,
+            perf_check_only_sent,
+            perf_check_hits,
+            perf_check_misses,
+            perf_line_ref_revokes,
         });
     }
 
@@ -1706,6 +1852,10 @@ impl<
             probe!(self.state_perf_ab_fills += d.perf_ab_fills);
             probe!(self.state_perf_straddle_emitted += d.perf_straddle_emitted);
             probe!(self.state_perf_fault_seal_cycles += d.perf_fault_seal_cycles);
+            probe!(self.state_perf_check_only_sent += d.perf_check_only_sent);
+            probe!(self.state_perf_check_hits += d.perf_check_hits);
+            probe!(self.state_perf_check_misses += d.perf_check_misses);
+            probe!(self.state_perf_line_ref_revokes += d.perf_line_ref_revokes);
         }
     }
 }
