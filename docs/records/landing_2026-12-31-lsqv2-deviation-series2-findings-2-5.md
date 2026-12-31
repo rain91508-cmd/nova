@@ -162,3 +162,21 @@ inlined at each site instead of shared helpers.
   free-list bypass.
 - Whole-uop delivery marks every delivered bit; the
   per-cflow bits then only gate the STA-s1 route.
+
+## Duplicate completion settlement (VLQ panic follow-on)
+
+vse32 cachehier past the paired-echo freeze panicked at
+VLQ mark_committed outside the live window: pos 896,
+deq=enq=898, entry already committed and dequeued.
+Root: duplicate generation of one load uop; two passes
+of the same lq_pos complete, and Parent settled both,
+re-responding and re-marking. Spec VLQ §3.2 makes the
+duplicate mark a hard raise; settlement is exactly-once
+per uop (DEV2-S3 loss-path class). Fix: Parent s3
+liveness requires the pending record not completed and
+not settled earlier in the same pass (same-cycle lane
+duplicate); duplicate MergeBuffer create is dropped the
+same way. Red UVM
+dev2_duplicate_load_completion_settles_exactly_once
+panicked at the VLQ assert pre-fix; lsqv2_uvm 71/71
+post-fix.

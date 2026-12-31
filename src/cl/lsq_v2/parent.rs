@@ -2644,6 +2644,14 @@ impl<
         let mut raw_rev_items = [RAW_REVOKE_ITEM_EMPTY; LOAD_PORTS];
         let mut raw_rev_len = 0usize;
         let mut rar_viol_out = PARENT_VIOLATION_EMPTY;
+        // Exactly-once completion settlement per load uop
+        // (VLQ §3.2 duplicate mark is a hard raise): a
+        // duplicate generation pass of an already-completed
+        // lq_pos must not re-respond or re-mark. Cross-cycle
+        // duplicates read rec.completed; same-cycle lane
+        // duplicates read this pass-local set.
+        let mut settled_this_pass = [(0usize, 0u64); LOAD_PORTS];
+        let mut settled_len = 0usize;
         let mut lane = 0;
         while lane < LOAD_PORTS {
             candidates[lane] = self.c_lu_paired_candidate.call(lane);
@@ -2703,8 +2711,21 @@ impl<
                     let mut pj = 0usize;
                     while pj < VLQ_SZ {
                         let rec = self.state_pending_lq[pj];
-                        if rec.valid && rec.tid == s3.tid && rec.lq_pos == s3.lq_pos {
-                            s3_live = true;
+                        if rec.valid
+                            && rec.tid == s3.tid
+                            && rec.lq_pos == s3.lq_pos
+                            && !rec.completed
+                        {
+                            let mut dup = false;
+                            let mut d = 0usize;
+                            while d < settled_len {
+                                if settled_this_pass[d] == (s3.tid, s3.lq_pos) {
+                                    dup = true;
+                                    break;
+                                }
+                                d += 1;
+                            }
+                            s3_live = !dup;
                             break;
                         }
                         pj = pj.wrapping_add(1);
@@ -2857,6 +2878,10 @@ impl<
                             marks,
                         });
                         self.next_completed_lq.push((s3.tid, s3.lq_pos));
+                        if settled_len < LOAD_PORTS {
+                            settled_this_pass[settled_len] = (s3.tid, s3.lq_pos);
+                            settled_len += 1;
+                        }
                     } else if s3.fault.fault_valid {
                         let _ = self.c_mb_fault.try_call(MbCflowFaultItem {
                             valid: true,
@@ -5384,7 +5409,11 @@ impl<
                 let mut pj = 0usize;
                 while pj < VLQ_SZ {
                     let rec = self.state_pending_lq[pj];
-                    if rec.valid && rec.tid == mc.tid && rec.lq_pos == mc.lq_pos {
+                    if rec.valid
+                        && rec.tid == mc.tid
+                        && rec.lq_pos == mc.lq_pos
+                        && !rec.completed
+                    {
                         live = true;
                         self.state_pending_lq[pj].completed = true;
                         break;

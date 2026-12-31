@@ -7712,4 +7712,28 @@ mod dev2 {
         }
         assert!(younger_done, "younger paired echo lost");
     }
+
+    #[test]
+    fn dev2_duplicate_load_completion_settles_exactly_once() {
+        // Duplicate generation of one load uop (vse32 VLQ
+        // panic root): two passes of the same lq_pos complete.
+        // Completion settlement is exactly-once per uop
+        // (VLQ §3.2 duplicate mark is a hard raise), so the
+        // second completion must not re-mark or re-respond.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let ins = env.insert_load(7, false);
+        env.exec_load(7, ins, false, None);
+        env.exec_load(7, ins, false, None);
+        env.service(160);
+        let sb = env.sink.borrow();
+        let resps = (0..sb.scalar_cnt)
+            .filter(|&i| sb.scalar_resps[i].valid && sb.scalar_resps[i].rob_idx == 7)
+            .count();
+        assert_eq!(
+            resps, 1,
+            "duplicate load completion settled {resps} times, expected exactly once"
+        );
+    }
 }
