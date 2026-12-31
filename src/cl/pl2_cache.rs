@@ -52,10 +52,11 @@
 //!   response instead of wedging the store channel.
 //! - Waiter merging (spec 2.3/3.3/3.10/7.2): one transaction
 //!   entry per key (the MSHR table is the flattened per-bank
-//!   pool; SELECT is `ST_ALLOCATED`, ACTIVE `ST_MEM_ISSUED`,
-//!   SETTLE `ST_FILL_DONE`/`ST_PUSH_PENDING`, FREE an invalid
-//!   entry). Compatible same-line demand merges as waiters on
-//!   the live entry in SELECT/ACTIVE -- load/IC/MMU/A-D reads
+//!   pool; the local phase of spec 3.10 is a stored per-entry
+//!   field, `MSHREntry::phase`, distinct from the fill-data
+//!   substate `state`). Compatible same-line demand merges as
+//!   waiters on the live entry in SELECT/READY/ACTIVE --
+//!   load/IC/MMU/A-D reads
 //!   and hint promotion on a load acquisition, drains and
 //!   ordered stores on a store acquisition -- preserving each
 //!   waiter's source, identity, order, selection and
@@ -394,16 +395,29 @@ pub const ST_MEM_ISSUED: u8 = 1;
 pub const ST_FILL_DONE: u8 = 2;
 pub const ST_PUSH_PENDING: u8 = 3;
 
-/// Transaction local phases (spec 3.10), scheduler-visible
-/// form (`pure::txn_phase`): FREE/SELECT/ACTIVE/SETTLE/
-/// RETIRE are distinguished by the entry state; READY is
-/// collapsed into SELECT (the reservation probe and the
-/// issue grant are one cycle, so no stored ready bit
-/// exists) and REPLAY is collapsed into a re-SELECT of the
-/// same entry (waiter identities are preserved in place;
-/// no separate replay state clears CHI obligations).
-/// Making READY/REPLAY stored states needs a transaction
-/// engine change, not a scheduler change.
+/// Transaction local phases (spec 3.10), stored per entry
+/// in `MSHREntry::phase` and read by the scheduler (issue,
+/// install, retirement, hazard and service-wait decisions).
+/// FREE: invalid entry. SELECT: allocated, merging waiters
+/// and securing resources (also the protected re-SELECT of
+/// a replayed entry securing its way again). READY: section
+/// 3.3 permits issue -- unique key, no writeback blocker,
+/// a reservable way -- but the send has not been granted;
+/// a lost precondition returns it to SELECT. ACTIVE: sent,
+/// recording beats/permissions/retry. SETTLE: fill landed
+/// (or no-fetch overwrite allocated), install/bypass/fault
+/// decision pending. REPLAY: settle lost its reservation
+/// with work unresolved; waiter identities are preserved,
+/// the old CHI identity is cleared, and the entry re-enters
+/// SELECT with protected priority. RETIRE: settled,
+/// discharging waiter/push obligations before FREE.
+/// Transitions may complete within one cycle when the
+/// grants align (an uncontested allocation runs
+/// FREE->SELECT->READY->ACTIVE in its issue cycle, a
+/// settled entry with no remaining obligation runs
+/// SETTLE->RETIRE->FREE), so storing the phase adds no
+/// common-case deferral; a phase is stored across cycles
+/// exactly when its exit grant is withheld.
 pub const TXN_PHASE_FREE: u8 = 0;
 pub const TXN_PHASE_SELECT: u8 = 1;
 pub const TXN_PHASE_READY: u8 = 2;
@@ -1071,7 +1085,19 @@ pub const PL2_WAITER_EMPTY: PL2Waiter = PL2Waiter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct MSHREntry<const MAX_W: usize = 8> {
     pub valid: bool,
+    /// Fill-data substate (`ST_*`): allocated, issued, fill
+    /// landed, push pending. Data-availability checks read
+    /// this; local-phase scheduling reads `phase`.
     pub state: u8,
+    /// Stored local phase (spec 3.10, `TXN_PHASE_*`).
+    pub phase: u8,
+    /// Protected-replay priority (spec 3.4/3.10): set when
+    /// SETTLE enters REPLAY, retained through the protected
+    /// re-SELECT and SETTLE retry, cleared at RETIRE. The
+    /// install scheduler picks a protected entry ahead of
+    /// an ordinary settling entry, and ordinary allocation
+    /// cannot revoke its reservation.
+    pub protected: bool,
     pub line_addr: u64,
     pub index: usize,
     pub tag: u64,
@@ -1792,6 +1818,9 @@ struct PL2StepDelta<
     resv_revoke_count: usize,
     resv_wrap_drain_count: usize,
     victim_dirty_again_count: usize,
+    txn_ready_count: usize,
+    txn_replay_count: usize,
+    txn_replay_select_count: usize,
     next_wb: [WbEntry; NUM_WB],
     next_nc: [NcSlot; NUM_NC],
     next_push: [PushEntry; PUSH_DEPTH],
@@ -1907,6 +1936,8 @@ pub mod pure {
         MSHREntry {
             valid: false,
             state: ST_ALLOCATED,
+            phase: super::TXN_PHASE_FREE,
+            protected: false,
             line_addr: 0,
             index: 0,
             tag: 0,
@@ -2515,24 +2546,16 @@ pub mod pure {
         )
     }
 
-    /// Transaction local phase (spec 3.10) of one entry, in
-    /// scheduler-visible form: an unallocated entry is
-    /// FREE, an allocated entry awaiting issue is SELECT
-    /// (READY collapsed, see `TXN_PHASE_READY`), an issued
-    /// entry is ACTIVE, a fill-complete entry is SETTLE,
-    /// and a settled entry discharging push/waiter
-    /// obligations is RETIRE. REPLAY has no stored form.
-    pub fn txn_phase(valid: bool, state: u8) -> u8 {
-        if !valid {
-            super::TXN_PHASE_FREE
-        } else if state == super::ST_ALLOCATED {
-            super::TXN_PHASE_SELECT
-        } else if state == super::ST_MEM_ISSUED {
-            super::TXN_PHASE_ACTIVE
-        } else if state == super::ST_FILL_DONE {
-            super::TXN_PHASE_SETTLE
+    /// Stored transaction local phase (spec 3.10) of one
+    /// entry: the phase field itself for a live entry,
+    /// FREE for an unallocated one. The phase is never
+    /// derived from the fill-data substate; READY and
+    /// REPLAY are stored phases in their own right.
+    pub fn txn_phase(valid: bool, phase: u8) -> u8 {
+        if valid {
+            phase
         } else {
-            super::TXN_PHASE_RETIRE
+            super::TXN_PHASE_FREE
         }
     }
 
@@ -2933,9 +2956,21 @@ pub struct PL2CacheCL<
     pub state_resv_wrap_drain_count: ProbeState<u64>,
     #[probe(state, layer = "debug", default = 0)]
     pub state_victim_dirty_again_count: ProbeState<u64>,
+    /// Stored-phase transition accounting (debug probes):
+    /// SELECT->READY promotions (including the same-cycle
+    /// promotion of an uncontested issue), SETTLE->REPLAY
+    /// entries on a lost reservation, and REPLAY->SELECT
+    /// protected re-selections. The design does not read
+    /// the probe state.
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_txn_ready_count: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_txn_replay_count: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_txn_replay_select_count: ProbeState<u64>,
 
     // Miss / writeback / uncached / refill-push / response-token tables.
-    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fill_state: CohState::Invalid, fill_state_valid: false, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, crit_mask: 0, crit_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0, resv: RESERVED_WAY_EMPTY, victim: VICTIM_SNAPSHOT_EMPTY }; NUM_MSHRS])]
+    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, phase: TXN_PHASE_FREE, protected: false, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fill_state: CohState::Invalid, fill_state_valid: false, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, crit_mask: 0, crit_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0, resv: RESERVED_WAY_EMPTY, victim: VICTIM_SNAPSHOT_EMPTY }; NUM_MSHRS])]
     pub state_mshr: [MSHREntry<MAX_W>; NUM_MSHRS],
     #[state(default = [WB_ENTRY_EMPTY; NUM_WB])]
     pub state_wb_buf: [WbEntry; NUM_WB],
@@ -4180,6 +4215,7 @@ impl<
                                 && !mshrs[t.owner].pf_promoted
                                 && mshrs[t.owner].state != ST_FILL_DONE
                                 && mshrs[t.owner].state != ST_PUSH_PENDING
+                                && !mshrs[t.owner].protected
                                 && !excluded[bw]
                                 && (existing.is_none() || existing == Some(bw))
                             {
@@ -4370,7 +4406,7 @@ impl<
             let mut k = 0;
             while k < mshrs.len() {
                 let m = &mshrs[k];
-                if m.valid && m.line_addr == la && pure::txn_phase(true, m.state) == TXN_PHASE_SETTLE && m.fault == 0 {
+                if m.valid && m.line_addr == la && (m.phase == TXN_PHASE_SETTLE || m.phase == TXN_PHASE_REPLAY || (m.phase == TXN_PHASE_SELECT && m.protected)) && m.fault == 0 {
                     data = m.fill_data;
                     cover = u64::MAX;
                     break;
@@ -5404,6 +5440,9 @@ impl<
         let mut resv_revoke_count = 0usize;
         let mut resv_wrap_drain_count = 0usize;
         let mut victim_dirty_again_count = 0usize;
+        let mut txn_ready_count = 0usize;
+        let mut txn_replay_count = 0usize;
+        let mut txn_replay_select_count = 0usize;
         let mut wbs = self.state_wb_buf;
         let mut ncs = self.state_nc_slot;
         let mut push_q = self.state_push_q;
@@ -5658,7 +5697,7 @@ impl<
                 let mut k = 0;
                 while k < NUM_MSHRS {
                     if mshrs[k].valid
-                        && mshrs[k].state == ST_MEM_ISSUED
+                        && mshrs[k].phase == TXN_PHASE_ACTIVE
                         && mshrs[k].access_class == CLS_LOAD
                         && mshrs[k].mem_id == crit.owner_id
                         && crit.space == pure::key_space(mshrs[k].line_addr)
@@ -6134,8 +6173,7 @@ impl<
                 while mk2 < NUM_MSHRS {
                     if mshrs[mk2].valid
                         && mshrs[mk2].line_addr == la2
-                        && pure::txn_phase(true, mshrs[mk2].state)
-                            < TXN_PHASE_RETIRE
+                        && mshrs[mk2].phase < TXN_PHASE_RETIRE
                     {
                         hazard = true;
                     }
@@ -6369,7 +6407,8 @@ impl<
                 while mk3 < NUM_MSHRS {
                     if !tried_fill[mk3]
                         && mshrs[mk3].valid
-                        && mshrs[mk3].state == ST_FILL_DONE
+                        && (mshrs[mk3].phase == TXN_PHASE_SETTLE
+                            || mshrs[mk3].phase == TXN_PHASE_REPLAY)
                         && cyc.wrapping_sub(mshrs[mk3].fill_done_cycle) as usize
                             >= PL2_AGE_LIMIT
                     {
@@ -6643,8 +6682,8 @@ impl<
                                 if mshrs[mk].valid
                                     && mshrs[mk].line_addr
                                         == pure::line_addr_of(sv.paddr)
-                                    && pure::txn_phase(true, mshrs[mk].state)
-                                        < TXN_PHASE_SETTLE
+                                    && mshrs[mk].phase < TXN_PHASE_SETTLE
+                                    && mshrs[mk].state < ST_FILL_DONE
                                 {
                                     waiting = true;
                                     break;
@@ -7763,8 +7802,9 @@ impl<
                     while k < NUM_MSHRS {
                         if mshrs[k].valid && mshrs[k].line_addr == la {
                             if mshrs[k].access_class == CLS_STORE
-                                && (mshrs[k].state == ST_ALLOCATED
-                                    || mshrs[k].state == ST_MEM_ISSUED)
+                                && (mshrs[k].phase == TXN_PHASE_SELECT
+                                    || mshrs[k].phase == TXN_PHASE_READY
+                                    || mshrs[k].phase == TXN_PHASE_ACTIVE)
                             {
                                 // Replay of a waiter owner: no
                                 // second waiter (spec 2.3).
@@ -7874,10 +7914,16 @@ impl<
                                 // (MakeUnique, spec 5.1): the
                                 // entry issues below and the
                                 // returned state installs.
+                                // FREE->SELECT->SETTLE in the
+                                // allocation cycle: no fetch
+                                // is issued, the install
+                                // decision is already pending.
                                 e.state = ST_FILL_DONE;
+                                e.phase = TXN_PHASE_SETTLE;
                                 e.fill_done_cycle = cyc;
                             } else {
                                 e.state = ST_ALLOCATED;
+                                e.phase = TXN_PHASE_SELECT;
                             }
                             mshrs[fk] = e;
                             attached = true;
@@ -9060,8 +9106,9 @@ impl<
                         while k < NUM_MSHRS {
                             if mshrs[k].valid && mshrs[k].line_addr == la {
                                 if mshrs[k].access_class == CLS_LOAD
-                                    && (mshrs[k].state == ST_ALLOCATED
-                                        || mshrs[k].state == ST_MEM_ISSUED)
+                                    && (mshrs[k].phase == TXN_PHASE_SELECT
+                                        || mshrs[k].phase == TXN_PHASE_READY
+                                        || mshrs[k].phase == TXN_PHASE_ACTIVE)
                                 {
                                     // Replay of a waiter owner: no
                                     // second waiter (spec 2.3);
@@ -9147,6 +9194,7 @@ impl<
                                 let mut e = pure::mshr_entry_empty::<MAX_W>();
                                 e.valid = true;
                                 e.state = ST_ALLOCATED;
+                                e.phase = TXN_PHASE_SELECT;
                                 e.line_addr = la;
                                 e.index = index;
                                 e.tag = tg;
@@ -9809,7 +9857,7 @@ impl<
             let mut k = 0;
             while k < NUM_MSHRS {
                 if mshrs[k].valid
-                    && mshrs[k].state == ST_MEM_ISSUED
+                    && mshrs[k].phase == TXN_PHASE_ACTIVE
                     && mshrs[k].mem_id == resp.id
                     && match resp_op {
                         None => true,
@@ -9835,6 +9883,12 @@ impl<
                         mshrs[k].push_needed = false;
                         mshrs[k].push_done = true;
                         mshrs[k].state = ST_PUSH_PENDING;
+                        // ACTIVE->SETTLE on the terminal
+                        // failure, then SETTLE->RETIRE in
+                        // the same cycle: the fault is
+                        // decided, waiter discharge remains.
+                        mshrs[k].phase = TXN_PHASE_RETIRE;
+                        mshrs[k].protected = false;
                         mshrs[k].fill_done_cycle = cyc;
                         if mshrs[k].access_class == CLS_STORE {
                             set_drain_err = true;
@@ -9856,6 +9910,7 @@ impl<
                             mshrs[k].fill_state_valid = true;
                         }
                         mshrs[k].state = ST_FILL_DONE;
+                        mshrs[k].phase = TXN_PHASE_SETTLE;
                         mshrs[k].fill_done_cycle = cyc;
                         install_mshr_idx = Some(k);
                     }
@@ -10191,13 +10246,44 @@ impl<
         if let Some(aged_mk) = aged_install_granted {
             install_mshr_idx = Some(aged_mk);
         }
+        // Protected replay (spec 3.4/2.2 rank 2) picks ahead
+        // of an arrival-triggered or ordinary settling entry:
+        // the oldest REPLAY entry re-enters SELECT below and
+        // secures its way before younger settle work installs.
+        // An aged granted fill already holds its RAM claims
+        // and keeps the slot; the replay entry stays REPLAY
+        // that cycle.
+        if aged_install_granted.is_none() {
+            let mut k = 0;
+            let mut prot: Option<usize> = None;
+            while k < NUM_MSHRS {
+                if mshrs[k].valid && mshrs[k].phase == TXN_PHASE_REPLAY {
+                    let better = match prot {
+                        None => true,
+                        Some(b) => {
+                            mshrs[k].fill_done_cycle < mshrs[b].fill_done_cycle
+                        }
+                    };
+                    if better {
+                        prot = Some(k);
+                    }
+                }
+                k += 1;
+            }
+            if prot.is_some() {
+                install_mshr_idx = prot;
+            }
+        }
         // If no arrival triggered install, pick the oldest
-        // ST_FILL_DONE MSHR (age within the class, spec 2.2),
+        // settling MSHR (age within the class, spec 2.2),
         // not the lowest slot.
         if install_mshr_idx.is_none() {
             let mut k = 0;
             while k < NUM_MSHRS {
-                if mshrs[k].valid && mshrs[k].state == ST_FILL_DONE {
+                if mshrs[k].valid
+                    && (mshrs[k].phase == TXN_PHASE_SETTLE
+                        || mshrs[k].phase == TXN_PHASE_REPLAY)
+                {
                     let better = match install_mshr_idx {
                         None => true,
                         Some(b) => {
@@ -10213,6 +10299,19 @@ impl<
         }
 
         if let Some(mk) = install_mshr_idx {
+            if mshrs[mk].phase == TXN_PHASE_REPLAY {
+                // REPLAY->SELECT with protected priority: the
+                // entry secures a way and repeats section 3.3
+                // below. The returned line already sits in
+                // the guaranteed fill sink (spec 3.4), so the
+                // protected SELECT secures the reservation
+                // and reaches the install decision in this
+                // cycle without a reissue; waiter identities
+                // and their result credits are untouched.
+                mshrs[mk].phase = TXN_PHASE_SELECT;
+                txn_replay_select_count =
+                    txn_replay_select_count.wrapping_add(1);
+            }
             // Reserved-way install grant (spec 3.3/3.4):
             // the check and the first destructive write
             // share this exclusive grant for the way. An
@@ -10775,6 +10874,10 @@ impl<
                 );
                 mshrs[mk].fill_data = merged;
                 mshrs[mk].state = ST_PUSH_PENDING;
+                // SETTLE->RETIRE: installation is decided;
+                // waiter/push discharge remains.
+                mshrs[mk].phase = TXN_PHASE_RETIRE;
+                mshrs[mk].protected = false;
                 // Installation publishes the new key only
                 // with the complete returned line in the
                 // install commit; the old key loses
@@ -10829,6 +10932,30 @@ impl<
                         }
                     }
                 }
+            } else if resv_defer {
+                // SETTLE lost its reservation with the install
+                // (and any waiter/push obligation) unresolved:
+                // enter REPLAY. Waiter identities, order and
+                // result credits are preserved exactly; the
+                // old CHI identity and critical-beat obligation
+                // are cleared so no late beat or retry can
+                // redirect a response to this entry, and the
+                // entry re-enters SELECT with protected
+                // priority at the next install grant. The
+                // reservation reference itself is retained: it
+                // is a live generation reference until
+                // reacquisition or retirement (spec 3.3).
+                mshrs[mk].phase = TXN_PHASE_REPLAY;
+                mshrs[mk].protected = true;
+                mshrs[mk].mem_id = 0;
+                mshrs[mk].crit_mask = 0;
+                txn_replay_count = txn_replay_count.wrapping_add(1);
+            } else {
+                // Reservation intact; a presence, snoop, RAM
+                // or victim-copyback conflict defers the
+                // decision. The entry remains SETTLE (a
+                // protected entry keeps its priority).
+                mshrs[mk].phase = TXN_PHASE_SETTLE;
             }
         }
 
@@ -10973,8 +11100,8 @@ impl<
                                     if mshrs[mk].valid
                                         && mshrs[mk].line_addr
                                             == pure::line_addr_of(sv.paddr)
-                                        && pure::txn_phase(true, mshrs[mk].state)
-                                            < TXN_PHASE_SETTLE
+                                        && mshrs[mk].phase < TXN_PHASE_SETTLE
+                                        && mshrs[mk].state < ST_FILL_DONE
                                     {
                                         merged_wait = true;
                                         break;
@@ -11481,7 +11608,7 @@ impl<
                         }
                         match mshr_same {
                             Some(mk) => {
-                                if mshrs[mk].fault != 0 && mshrs[mk].state >= ST_PUSH_PENDING {
+                                if mshrs[mk].fault != 0 && mshrs[mk].phase == TXN_PHASE_RETIRE {
                                     ads[ah].done = true;
                                     ads[ah].fault = 1;
                                 } else if mshrs[mk].pf_kind != 0 {
@@ -11523,6 +11650,7 @@ impl<
                                             let mut e = pure::mshr_entry_empty::<MAX_W>();
                                             e.valid = true;
                                             e.state = ST_ALLOCATED;
+                                            e.phase = TXN_PHASE_SELECT;
                                             e.line_addr = la;
                                             e.index = pure::extract_index(la, NUM_SETS);
                                             e.tag = pure::extract_tag(la, idx_bits);
@@ -11782,7 +11910,7 @@ impl<
                         }
                         match mshr_same {
                             Some(mk) => {
-                                if mshrs[mk].fault != 0 && mshrs[mk].state >= ST_PUSH_PENDING {
+                                if mshrs[mk].fault != 0 && mshrs[mk].phase == TXN_PHASE_RETIRE {
                                     if is_pf {
                                         // Suppress the speculative
                                         // fill on error (§3.7).
@@ -11884,6 +12012,7 @@ impl<
                                             let mut e = pure::mshr_entry_empty::<MAX_W>();
                                             e.valid = true;
                                             e.state = ST_ALLOCATED;
+                                            e.phase = TXN_PHASE_SELECT;
                                             e.line_addr = la;
                                             e.index = index;
                                             e.tag = tg;
@@ -11920,7 +12049,7 @@ impl<
                     let mut mk = 0;
                     while mk < NUM_MSHRS {
                         if mshrs[mk].valid
-                            && mshrs[mk].state == ST_MEM_ISSUED
+                            && mshrs[mk].phase == TXN_PHASE_ACTIVE
                             && mshrs[mk].line_addr == wbs[wi].line_addr
                         {
                             busy = true;
@@ -11936,18 +12065,76 @@ impl<
             wi += 1;
         }
 
+        // READY revalidation (spec 3.10): a stored READY
+        // entry whose section 3.3 precondition was lost
+        // while its send was withheld -- a same-line
+        // writeback appeared, a duplicate entry exists, or
+        // no way is reservable any more (an ordinary
+        // allocation took the way; a hint cannot revoke a
+        // demand reservation) -- returns to SELECT before
+        // arbitration. The probe is silent: selection below
+        // accounts the wrap drain exactly as before.
+        {
+            let mut ri = 0;
+            while ri < NUM_MSHRS {
+                if mshrs[ri].valid && mshrs[ri].phase == TXN_PHASE_READY {
+                    let la = mshrs[ri].line_addr;
+                    let mut same = 0usize;
+                    let mut mk = 0;
+                    while mk < NUM_MSHRS {
+                        if mshrs[mk].valid && mshrs[mk].line_addr == la {
+                            same = same.wrapping_add(1);
+                        }
+                        mk += 1;
+                    }
+                    let mut wb_blk = false;
+                    let mut wj = 0;
+                    while wj < NUM_WB {
+                        if wbs[wj].valid && wbs[wj].line_addr == la {
+                            wb_blk = true;
+                            break;
+                        }
+                        wj += 1;
+                    }
+                    let mut permitted = same <= 1 && !wb_blk;
+                    if permitted {
+                        let probe = self.try_acquire_resv(
+                            &mut resvs,
+                            &mut mshrs,
+                            &wbs,
+                            ri,
+                            idx_bits,
+                            a_lvls,
+                            true,
+                            None,
+                            true,
+                        );
+                        permitted = probe == 1 || probe == 2;
+                    }
+                    if !permitted {
+                        mshrs[ri].phase = TXN_PHASE_SELECT;
+                    }
+                }
+                ri += 1;
+            }
+        }
+
         // Demand/service fills issue before hint fills (spec 2.2
         // rank 3 vs rank 5); a hint never delays a demand
         // acquisition, and a promoted hint issues at demand rank
-        // (3.3: promotion before the next arbitration).
+        // (3.3: promotion before the next arbitration). The
+        // candidate set is the stored SELECT/READY entries
+        // with no fill landed; a protected SELECT securing
+        // its install way never reissues.
         let mut fill_first: Option<usize> = None;
         let mut fill_pass = 0usize;
         while fill_pass < 2 && fill_first.is_none() {
             let mut fi = 0;
             while fi < NUM_MSHRS {
                 if mshrs[fi].valid
-                    && pure::txn_phase(true, mshrs[fi].state)
-                        == TXN_PHASE_SELECT
+                    && (mshrs[fi].phase == TXN_PHASE_SELECT
+                        || mshrs[fi].phase == TXN_PHASE_READY)
+                    && mshrs[fi].state == ST_ALLOCATED
                     && fill_first.is_none()
                     && ((fill_pass == 0
                         && (mshrs[fi].pf_kind == 0 || mshrs[fi].pf_promoted))
@@ -12009,6 +12196,19 @@ impl<
                 fi += 1;
             }
             fill_pass += 1;
+        }
+        // SELECT->READY: the selected entry is the one
+        // section 3.3 permits to issue this cycle. If the
+        // send grant below is withheld (memport arbitration,
+        // sink backpressure, no free identity) READY is the
+        // stored phase; if the send completes the entry runs
+        // SELECT->READY->ACTIVE within this cycle and no
+        // deferral is added to the uncontested path.
+        if let Some(fs) = fill_first {
+            if mshrs[fs].phase == TXN_PHASE_SELECT {
+                mshrs[fs].phase = TXN_PHASE_READY;
+                txn_ready_count = txn_ready_count.wrapping_add(1);
+            }
         }
 
         // §6.2 scheduler: oldest ready NC slot per hart, with
@@ -12172,7 +12372,7 @@ impl<
                 let mut mk = 0;
                 while mk < NUM_MSHRS {
                     if mshrs[mk].valid
-                        && mshrs[mk].state == ST_MEM_ISSUED
+                        && mshrs[mk].phase == TXN_PHASE_ACTIVE
                         && mshrs[mk].mem_id == cand
                     {
                         in_use = true;
@@ -12278,6 +12478,10 @@ impl<
                                 resv_wrap_drain_count.wrapping_add(1);
                         }
                         fill_acquired = false;
+                        // The grant-time acquisition failed:
+                        // READY lost its precondition and
+                        // returns to SELECT without a send.
+                        mshrs[fs].phase = TXN_PHASE_SELECT;
                     }
                 }
             }
@@ -12434,6 +12638,7 @@ impl<
                             });
                         }
                         mshrs[fs].state = ST_MEM_ISSUED;
+                        mshrs[fs].phase = TXN_PHASE_ACTIVE;
                         mshrs[fs].mem_id = mid;
                     }
                 } else if let Some(ns) = nc_first {
@@ -13230,7 +13435,7 @@ impl<
         {
             let mut mk3 = 0;
             while mk3 < NUM_MSHRS {
-                if mshrs[mk3].valid && mshrs[mk3].state >= ST_FILL_DONE {
+                if mshrs[mk3].valid && mshrs[mk3].phase == TXN_PHASE_RETIRE {
                     let mut all_done = mshrs[mk3].state >= ST_PUSH_PENDING;
                     let mut rwi = 0;
                     while rwi < mshrs[mk3].num_waiters && rwi < MAX_W {
@@ -13258,6 +13463,9 @@ impl<
                         // safety net so no owner outlives its
                         // transaction entry.
                         self.release_resv(&mut resvs, &mut mshrs, mk3);
+                        // RETIRE->FREE: every waiter, push,
+                        // reservation and protocol obligation
+                        // is discharged; the slot is reusable.
                         mshrs[mk3] = pure::mshr_entry_empty::<MAX_W>();
                     }
                 }
@@ -14816,6 +15024,9 @@ impl<
             resv_revoke_count,
             resv_wrap_drain_count,
             victim_dirty_again_count,
+            txn_ready_count,
+            txn_replay_count,
+            txn_replay_select_count,
             next_wb: wbs,
             next_nc: ncs,
             next_push: push_q,
@@ -15078,6 +15289,17 @@ impl<
             }
             if d.victim_dirty_again_count > 0 {
                 probe!(self.state_victim_dirty_again_count += d.victim_dirty_again_count as u64);
+            }
+            if d.txn_ready_count > 0 {
+                probe!(self.state_txn_ready_count += d.txn_ready_count as u64);
+            }
+            if d.txn_replay_count > 0 {
+                probe!(self.state_txn_replay_count += d.txn_replay_count as u64);
+            }
+            if d.txn_replay_select_count > 0 {
+                probe!(
+                    self.state_txn_replay_select_count += d.txn_replay_select_count as u64
+                );
             }
             self.state_wb_buf = d.next_wb;
             self.state_nc_slot = d.next_nc;

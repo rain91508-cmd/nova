@@ -18,8 +18,8 @@
 use nova::cl::pl2_cache::{
     bind_pl2_service_sink, pure, ExtSnoopResp, PL2CacheCL, PL2ServiceSinkCL, PrefetchFeedback,
     PrefetchReq, PF_ATTR_CACHEABLE, PF_DEST_PL2, PF_EV_DROPPED, PF_EV_LATE, TXN_PHASE_ACTIVE,
-    TXN_PHASE_FREE, TXN_PHASE_RETIRE, TXN_PHASE_SELECT, TXN_PHASE_SETTLE, ST_ALLOCATED,
-    ST_FILL_DONE, ST_MEM_ISSUED, ST_PUSH_PENDING,
+    TXN_PHASE_FREE, TXN_PHASE_READY, TXN_PHASE_REPLAY, TXN_PHASE_RETIRE, TXN_PHASE_SELECT,
+    TXN_PHASE_SETTLE,
 };
 use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, ICacheMemResp, L1DPL2LoadReq, L1DPL2LoadResp,
@@ -429,12 +429,17 @@ fn predictor_index_mapping_directed() {
     assert_eq!(pure::subbank_of(i, 4, 8, 4), 3);
     assert!(i < 4 * 8 * 4 * 2);
     cov.hit("pred_large_geometry");
-    // Scheduler-visible transaction phases (3.10).
-    assert_eq!(pure::txn_phase(false, ST_ALLOCATED), TXN_PHASE_FREE);
-    assert_eq!(pure::txn_phase(true, ST_ALLOCATED), TXN_PHASE_SELECT);
-    assert_eq!(pure::txn_phase(true, ST_MEM_ISSUED), TXN_PHASE_ACTIVE);
-    assert_eq!(pure::txn_phase(true, ST_FILL_DONE), TXN_PHASE_SETTLE);
-    assert_eq!(pure::txn_phase(true, ST_PUSH_PENDING), TXN_PHASE_RETIRE);
+    // Stored transaction phases (3.10): the phase field is
+    // read as stored, never derived from the fill substate;
+    // READY and REPLAY are distinct stored phases and an
+    // unallocated entry reads FREE whatever it last held.
+    assert_eq!(pure::txn_phase(false, TXN_PHASE_RETIRE), TXN_PHASE_FREE);
+    assert_eq!(pure::txn_phase(true, TXN_PHASE_SELECT), TXN_PHASE_SELECT);
+    assert_eq!(pure::txn_phase(true, TXN_PHASE_READY), TXN_PHASE_READY);
+    assert_eq!(pure::txn_phase(true, TXN_PHASE_ACTIVE), TXN_PHASE_ACTIVE);
+    assert_eq!(pure::txn_phase(true, TXN_PHASE_SETTLE), TXN_PHASE_SETTLE);
+    assert_eq!(pure::txn_phase(true, TXN_PHASE_REPLAY), TXN_PHASE_REPLAY);
+    assert_eq!(pure::txn_phase(true, TXN_PHASE_RETIRE), TXN_PHASE_RETIRE);
     cov.hit("txn_phases");
     cov.close(&[
         "pred_spec_slices",
