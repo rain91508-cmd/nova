@@ -264,9 +264,10 @@ pub struct O3CoreCachehierTb<
     const IC_BANKS: usize = 1,
     const IC_BANK_SETS: usize = 8,
     const PAIR_ENABLE: bool = false,
+    const FTQ_N: usize = 8,
 > {
     pub sim: Sim,
-    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE>,
+    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N>,
     pub mem_agent: CompHandle<CacheHierMemAgentCL>,
     pub cfg: CacheHierConfig,
 
@@ -337,7 +338,8 @@ impl<
         const IC_BANKS: usize,
         const IC_BANK_SETS: usize,
         const PAIR_ENABLE: bool,
-    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE>
+        const FTQ_N: usize,
+    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N>
 {
     pub fn new_configured(mut cfg: CacheHierConfig) -> Self {
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
@@ -348,7 +350,7 @@ impl<
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE> =
+        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N> =
             O3Cpu::build(&mut sim, "tb_cpu", cfg.trap_latency, cfg.ipred_enabled);
         cpu.mmu.borrow_mut().pma_check_en = cfg.pma_check;
         let mem_agent = sim.add_named("tb_mem_agent", CacheHierMemAgentCL::construct());

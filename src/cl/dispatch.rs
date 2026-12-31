@@ -58,6 +58,21 @@ pub mod pure {
         INST_SNAPSHOT_EMPTY, IQ_DISPATCH_REQ_EMPTY,
     };
 
+    /// FE-10 per-cluster per-cycle insert cap (Int 6, FP 4, Branch 3, Vector 4, Mem 6).
+    pub fn cluster_insert_cap(cluster_id: usize) -> usize {
+        if cluster_id == CLUSTER_INT {
+            crate::cl::params::INT_INSERT_WIDTH
+        } else if cluster_id == CLUSTER_FLOAT {
+            crate::cl::params::FP_INSERT_WIDTH
+        } else if cluster_id == CLUSTER_BRANCH {
+            crate::cl::params::BRANCH_INSERT_WIDTH
+        } else if cluster_id == CLUSTER_VECTOR {
+            crate::cl::params::VECTOR_INSERT_WIDTH
+        } else {
+            crate::cl::params::MEM_INSERT_WIDTH
+        }
+    }
+
     pub fn cluster_for_category(cat: InstCategory) -> usize {
         match cat {
             InstCategory::Branch
@@ -383,6 +398,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
 
         // 4. Phase A: round-robin collect dispatchable instructions + LSQ inserts.
         let mut batch_cluster_slots = [0usize; NUM_CLUSTERS];
+        let mut batch_cluster_inserts = [0usize; NUM_CLUSTERS];
         let mut pops = [0usize; NT];
         let mut dispatched_count = 0usize;
         let start_tid = self.state_rr_tid;
@@ -433,7 +449,9 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                         1usize
                     };
                     let avail = target_free.saturating_sub(batch_cluster_slots[cid]);
-                    let iq_blocked = avail < slot_cost || !self.iq_dispatch[cid].rdy();
+                    let iq_blocked = avail < slot_cost
+                        || batch_cluster_inserts[cid] >= pure::cluster_insert_cap(cid)
+                        || !self.iq_dispatch[cid].rdy();
 
                     if load_blocked || store_blocked || iq_blocked {
                         if cur_fsm == FSM_RUNNING {
@@ -446,6 +464,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     }
 
                     batch_cluster_slots[cid] = batch_cluster_slots[cid].wrapping_add(slot_cost);
+                    batch_cluster_inserts[cid] = batch_cluster_inserts[cid].wrapping_add(1);
                     if need_mb {
                         batch_vec_loads = batch_vec_loads.wrapping_add(1);
                     }

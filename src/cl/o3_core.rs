@@ -43,11 +43,12 @@ pub struct O3Core<
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
     const PAIR_ENABLE: bool = false,
+    const FTQ_N: usize = FTQ_ENTRIES,
 > {
     pub frontend: FrontendV2<
         NT,
         MAX_WIDTH,
-        FTQ_ENTRIES,
+        FTQ_N,
         FETCH_QUEUE_DEPTH,
         FETCH_PDB_ENTRIES,
         16,
@@ -80,7 +81,8 @@ impl<
         const L2_CPRED: u8,
         const LANES: usize,
         const PAIR_ENABLE: bool,
-    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>
+        const FTQ_N: usize,
+    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type FeT<
@@ -91,10 +93,11 @@ impl<
             const C2: u8,
             const L: usize,
             const P: bool,
+            const F: usize,
         > = FrontendV2<
             N,
             MAX_WIDTH,
-            FTQ_ENTRIES,
+            F,
             FETCH_QUEUE_DEPTH,
             FETCH_PDB_ENTRIES,
             16,
@@ -113,7 +116,7 @@ impl<
             sim,
             prefix,
             trap_latency,
-            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>::default_bpred_config(ipred_enabled),
+            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N>::default_bpred_config(ipred_enabled),
         )
     }
 
@@ -149,10 +152,11 @@ impl<
             const C2: u8,
             const L: usize,
             const P: bool,
+            const F: usize,
         > = FrontendV2<
             N,
             MAX_WIDTH,
-            FTQ_ENTRIES,
+            F,
             FETCH_QUEUE_DEPTH,
             FETCH_PDB_ENTRIES,
             16,
@@ -176,7 +180,7 @@ impl<
         let num_phys = NUM_PHYS_REGS_PER_CLASS;
         let num_arch = NUM_ARCH_REGS_PER_CLASS;
 
-        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>::build_with_preset(
+        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N>::build_with_preset(
             sim,
             &format!("{prefix}_fe"),
             bpred_cfg,

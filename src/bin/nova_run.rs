@@ -120,6 +120,7 @@ fn run_standalone_bare_metal<
     const L2_CPRED: u8,
     const LANES: usize,
     const PAIR_ENABLE: bool,
+    const FTQ_N: usize,
 >(
     elf: &std::path::Path,
     tb_cfg: BareMetalConfig,
@@ -127,7 +128,7 @@ fn run_standalone_bare_metal<
     fst_range: &Option<String>,
     bpu_label: &str,
 ) -> u8 {
-    let mut tb = O3CoreBareMetalTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>::new_configured(tb_cfg);
+    let mut tb = O3CoreBareMetalTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N>::new_configured(tb_cfg);
     if let Err(e) = tb.load_elf(elf) {
         eprintln!("ERROR: failed to load ELF: {e}");
         return 2;
@@ -184,6 +185,7 @@ fn run_standalone_cachehier<
     const IC_BANKS: usize,
     const IC_BANK_SETS: usize,
     const PAIR_ENABLE: bool,
+    const FTQ_N: usize,
 >(
     elf: &std::path::Path,
     ch_cfg: CacheHierConfig,
@@ -191,7 +193,7 @@ fn run_standalone_cachehier<
     fst_range: &Option<String>,
     bpu_label: &str,
 ) -> u8 {
-    let mut tb = O3CoreCachehierTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE>::new_configured(ch_cfg);
+    let mut tb = O3CoreCachehierTb::<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N>::new_configured(ch_cfg);
     if let Err(e) = tb.load_elf(elf) {
         eprintln!("ERROR: failed to load ELF: {e}");
         return 2;
@@ -427,29 +429,29 @@ fn main() -> ExitCode {
                 }
             } else if use_cachehier {
                 match bpu_mode {
-                    BpuMode::OneCycleGshare => run_standalone_cachehier::<false, 2, CPRED_GSHARE, CPRED_GSHARE, 1, 4, 36, 1, 8, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::OneCycleBimodal => run_standalone_cachehier::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, 4, 36, 1, 8, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2Gshare => run_standalone_cachehier::<true, 2, CPRED_GSHARE, CPRED_GSHARE, 1, 4, 36, 1, 8, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2Bimodal => run_standalone_cachehier::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, 4, 36, 1, 8, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2Tage => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE, 1, 4, 36, 1, 8, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageSc => run_standalone_cachehier::<true, 5, CPRED_GSHARE, CPRED_TAGE, 1, 4, 36, 1, 8, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageDual => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageScDual => run_standalone_cachehier::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, false>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TagePaired => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageScPaired => run_standalone_cachehier::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::OneCycleGshare => run_standalone_cachehier::<false, 2, CPRED_GSHARE, CPRED_GSHARE, 1, 4, 36, 1, 8, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::OneCycleBimodal => run_standalone_cachehier::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, 4, 36, 1, 8, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Gshare => run_standalone_cachehier::<true, 2, CPRED_GSHARE, CPRED_GSHARE, 1, 4, 36, 1, 8, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Bimodal => run_standalone_cachehier::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, 4, 36, 1, 8, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Tage => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE, 1, 4, 36, 1, 8, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageSc => run_standalone_cachehier::<true, 5, CPRED_GSHARE, CPRED_TAGE, 1, 4, 36, 1, 8, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageDual => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageScDual => run_standalone_cachehier::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, false, 8>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TagePaired => run_standalone_cachehier::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageScPaired => run_standalone_cachehier::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16>(&elf, ch_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                 }
             } else {
                 match bpu_mode {
-                    BpuMode::OneCycleGshare => run_standalone_bare_metal::<false, 2, CPRED_GSHARE, CPRED_GSHARE, 1, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::OneCycleBimodal => run_standalone_bare_metal::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2Gshare => run_standalone_bare_metal::<true, 2, CPRED_GSHARE, CPRED_GSHARE, 1, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2Bimodal => run_standalone_bare_metal::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2Tage => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE, 1, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageSc => run_standalone_bare_metal::<true, 5, CPRED_GSHARE, CPRED_TAGE, 1, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageDual => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageScDual => run_standalone_bare_metal::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, false>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TagePaired => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, true>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
-                    BpuMode::L2TageScPaired => run_standalone_bare_metal::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::OneCycleGshare => run_standalone_bare_metal::<false, 2, CPRED_GSHARE, CPRED_GSHARE, 1, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::OneCycleBimodal => run_standalone_bare_metal::<false, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Gshare => run_standalone_bare_metal::<true, 2, CPRED_GSHARE, CPRED_GSHARE, 1, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Bimodal => run_standalone_bare_metal::<true, 2, CPRED_BIMODAL, CPRED_BIMODAL, 1, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2Tage => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE, 1, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageSc => run_standalone_bare_metal::<true, 5, CPRED_GSHARE, CPRED_TAGE, 1, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageDual => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageScDual => run_standalone_bare_metal::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, false, 8>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TagePaired => run_standalone_bare_metal::<true, 4, CPRED_GSHARE, CPRED_TAGE, 2, true, 16>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
+                    BpuMode::L2TageScPaired => run_standalone_bare_metal::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true, 16>(&elf, tb_cfg, &fst_path, &fst_range, bpu_mode.as_str()),
                 }
             }
         })
