@@ -330,14 +330,22 @@ owns the read composition. MMU states the requirement only.
 | 2 | Guest fence |
 
 The producer presents the true form. The producer presents the true
-scope. MMU applies the form as presented. MMU applies the scope as
-presented. No scope widens to all-scope. One exception stands. The
-producer presents no virtual-machine identity for a virtualized
-fence. The producer snapshot carries no guest root. The scope field
-for that identity is none. The sweep of a virtualized fence widens
-across each virtual-machine identity. The address scope still
-applies. The address-space scope still applies. No other scope
-widens.
+scope. The form depends on virtualization. A virtual-memory fence
+instruction in virtualized mode presents the virtualized form. The
+same instruction outside virtualized mode presents the
+virtual-memory form. MMU applies the form as presented. MMU applies
+the scope as presented. No scope widens to all-scope. Two
+exceptions stand. The producer presents no virtual-machine
+identity for a virtualized fence. The producer snapshot carries no
+guest root. The scope field for that identity is none. The sweep
+of a virtualized fence widens across each virtual-machine
+identity. The address scope still applies. The address-space scope
+still applies. A guest fence address scope names a guest physical
+address. A combined entry carries no guest physical address. The
+sweep of a guest fence over-invalidates each combined entry in
+virtual-machine scope. The address scope does not narrow that
+kill. A guest-stage entry tests the address scope exactly. No
+other scope widens.
 
 A guest fence has a producer. A virtualized fence has a producer.
 
@@ -433,15 +441,28 @@ through the adapter before the MMU. Work that a fence or
 an invalidation epoch-kills re-presents under the new kill
 generation, paired and legacy alike. Identity work does
 not re-present. Its answers continue, per section 4.13.
+New paired presentation and paired re-presentation
+together take at most the three reserved lanes in one
+cycle. Excess re-presentation waits for a later cycle.
+No re-presentation takes a legacy lane.
 
 ## 4. Mechanisms
 
 ### 4.1 Regime and identity
 
 The latched context names the regime. A root mode of 0 is bare.
-A root mode of 8 is Sv39. Each other root mode is a protocol
-violation. An assertion fails the run on that mode. No other
-mode identity-translates.
+A first-stage root mode of 8 is Sv39. A virtual-supervisor root
+mode of 8 is Sv39. A guest root mode of 8 is Sv39x4. Each other
+root mode is a protocol violation. An assertion fails the run on
+that mode. No other mode identity-translates.
+
+The guest stage translates a 41-bit guest physical address. The
+guest root index is 11 bits. Each other guest level index is 9
+bits. The guest root table is 16 KiB and 16 KiB aligned. The low
+two guest root page-number bits name no offset. A guest physical
+address with a bit at or above bit 41 is not canonical. That
+address makes a guest page fault. No table read runs for that
+address. No cached entry answers that address.
 
 A bare first-stage root identity-translates. A machine-mode
 fetch identity-translates. A data access in machine privilege
@@ -478,7 +499,10 @@ permission.
 
 A combined entry carries the virtual-supervisor permission bits
 too. Three bits stand in each entry. The fault path reads the
-bits. The success path reads no extra bits.
+bits. The success path reads no extra bits. A combined entry
+carries no guest physical address. No guest address field stands
+in a combined entry. A guest-stage entry tags the guest physical
+address range.
 
 Each entry carries accessed and dirty bits. Each entry carries a
 combined bit.
@@ -527,9 +551,14 @@ hit latency. No walk starts. No refill occurs. A matching entry can lack
 the accessed bit.
 
 A combined entry fault answers in the denying stage taxonomy. A
-virtual-supervisor denial answers the page code. A guest denial
-answers the guest code. A denial by both stages answers the page
-code. The walk checks that stage first.
+virtual-supervisor denial answers the page code in the hit
+latency. A denial by both stages answers the page code in the
+hit latency. The walk checks that stage first. A guest denial
+alone is a miss. No fault answers from the entry. The request
+goes to the miss path and walks again. The walk re-derives the
+guest physical address. The walk answers the guest code with
+the tail fields of section 4.11. The entry stands through that
+walk. A later granted access hits the entry again.
 
 A store match can lack the dirty bit. Each such match is a miss. The
 request goes to the miss path. The entry is not answered. The entry is
@@ -559,8 +588,9 @@ A same-range access compares one entry. The compare checks the range.
 The compare checks the context tags. The compare selects the allow bit.
 A hit answers in the accept cycle.
 
-A clear allow bit faults in the accept cycle. A deficient accessed or
-dirty bit is a miss.
+A clear allow bit faults in the accept cycle. One case is a
+miss. A guest denial alone on a combined entry is a miss under
+section 4.3. A deficient accessed or dirty bit is a miss.
 
 A success answer updates the lane entry. A fault answer updates no
 entry. An identity answer updates no entry. A fence invalidates each
@@ -591,7 +621,12 @@ Fan-out answers each waiter that the primary outcome covers.
 Permission and the accessed and dirty bits cover the waiter
 class for a success answer. A permission denial answers the
 waiter with a fault. Each fault carries its own class. An
-access fault outcome answers each waiter.
+access fault outcome answers each waiter. One case re-queues.
+A guest denial alone re-queues that waiter as a normal miss.
+That waiter walks again. The walk re-derives the guest physical
+address for the tail fields. A guest fault outcome re-queues
+each waiter the same way. The primary tail names the primary
+guest address. No waiter copies that tail.
 
 A waiter that the primary outcome cannot cover re-queues as
 a normal miss. That waiter probes and walks again. A full
@@ -622,7 +657,9 @@ contention. No request is lost on contention.
 An L2 hit refills the requesting L1 array. The refill keeps
 the native size. The answer comes from the refilled entry.
 Permission check follows §4.3. Accessed and dirty check
-follows §4.3. A deficient bit goes to the walk.
+follows §4.3. A deficient bit goes to the walk. A guest denial
+alone goes to the walk. No refill stands for that denial. The
+walk answers the guest code with the tail fields.
 
 A 1G leaf never enters the L2 TLB. The walk fills the L1
 array with the native 1G entry. The L2 TLB takes the
@@ -650,6 +687,10 @@ The key names the stage. The key names the level. The key
 names the address prefix. The key names the identity tags. A
 first-stage pointer and a guest pointer never alias. A
 virtual-supervisor pointer and a guest pointer never alias.
+Each entry holds the global bit of its pointer entry. A
+global pointer matches each identity of its stage. A hit
+gives that bit to the walk. The fill evicts each pointer
+with an intersecting identity scope.
 
 A walker consults the cache before each table read. A hit supplies the
 next table base. That table read is skipped. The walk descends one
@@ -740,6 +781,11 @@ access without the control. A supervisor page faults for user
 access. The check runs at the leaf. The check runs before
 any update.
 
+A global bit on a pointer entry makes each leaf under it
+global. The walk holds the bit from each level of its
+stage. The leaf entry holds the sum of those bits and its
+own global bit.
+
 ### 4.9 Two-stage walk
 
 A virtualized request walks the virtual-supervisor tables. The
@@ -749,14 +795,24 @@ guest table.
 
 Each guest table address is a guest physical address. A nested
 guest walk translates that address. The nested walk roots at
-the guest root. The nested walk consults the walk cache. The
-nested walk consults the L2 TLB. The table read uses the host
-physical address.
+the guest root. The guest stage is Sv39x4 under section 4.1.
+Each guest address takes the canonical check of section 4.1.
+The check covers the final guest address. The check covers each
+implicit table address. The check covers the implicit update
+address. The nested walk consults the walk cache. The nested
+walk consults the L2 TLB. The table read uses the host physical
+address.
 
 The guest leaf gives a guest physical address. A final guest walk
 translates that address. The effective permission is the intersection of
 both stages. The accessed bit is the intersection of both leaves. The
 dirty bit is the intersection of both leaves.
+
+The combined global bit is the virtual-supervisor global
+bit. That bit governs address-space matching, per section
+4.2. The virtual-machine identity binds a combined entry
+in each case. The guest global bit folds no entry bit. A
+bare virtual-supervisor stage folds a global bit.
 
 Each stage leaf checks its own gate. The
 virtual-supervisor leaf takes both enable bits. The guest
@@ -831,8 +887,17 @@ The wait state sets with a swap in flight only. A not-ready memory port
 retries the issue. No wait state stands without a swap. A swap mismatch
 re-reads the leaf. The walker retries the update.
 
-At most four retries run. A fifth mismatch faults. A write fault answers
-at once. A write fault never enters the retry loop.
+A re-read leaf with a change past the accessed and dirty
+bits is a new leaf. The stale leaf fills no entry. The
+stale leaf answers no request. The walk starts again. The
+new walk checks the current leaf. A guest-stage row from
+the stale leaf dies before that walk. A change in the
+accessed and dirty bits alone retries the swap in place.
+
+At most four retries run. A fifth mismatch faults. At most
+four walk restarts run. A fifth material mismatch faults.
+A write fault answers at once. A write fault never enters
+the retry loop.
 
 An accessed update can be speculative. A dirty update is
 exact. A dirty update is never speculative. The store-class
@@ -862,23 +927,33 @@ clear valid field.
 The fault address is the request address. A two-stage fault
 address is the guest virtual address. A table read fault
 carries the access code. The code follows the original access
-class. A table write fault carries the access code.
+class. A table write fault carries the access code. One case
+differs. An access fault of an implicit access takes the
+implicit class. A table fetch denial of access answers the load
+access code. An update store denial of access answers the store
+access code. The tail fields are zero on each access fault.
 
 A virtual-supervisor stage failure clears the tail fields. The
-second address is zero. The instruction value is zero. A final
-guest stage failure clears the tail fields. A single-stage
-fault clears the tail fields. A hit fault clears the tail
-fields.
+second address is zero. The instruction value is zero. A
+single-stage fault clears the tail fields. A hit fault clears
+the tail fields. A final guest stage failure fills the second
+address. The second address is the guest physical address
+shifted right two. The instruction value is zero.
 
 An implicit fetch denial fills the tail fields. The second
 address is the table guest address shifted right two. The
 instruction value is `0x3000`. An implicit store denial fills
 the tail fields. The second address is the leaf guest address
-shifted right two. The instruction value is `0x3020`.
+shifted right two. The instruction value is `0x3020`. A zero
+second address carries a zero instruction value. No
+pseudoinstruction stands with a zero second address.
 
 A hit fault, an L2 fault, and a waiter fault follow the same
 rule. The denying stage names the code. A denial by both stages
-answers the page code.
+answers the page code. A guest denial alone answers from a new
+walk under sections 4.3, 4.5, and 4.6. That answer carries the
+guest tail fields. No answer copies a tail from a primary
+request to a waiter.
 
 No fill follows a fault. No pointer caches on a fault. The
 requester takes the fault at its normal point. The walker
@@ -952,7 +1027,11 @@ last-page entry.
 An address scope kills each covering entry. A larger covering entry
 dies. An identity scope kills each matching entry. A global entry dies
 to an all-identity fence only. An all-scope fence kills each entry in
-stage scope.
+stage scope. A guest fence address scope names a guest physical
+address. That scope over-invalidates each combined entry in
+virtual-machine scope under section 3.5. That scope kills each
+covering guest-stage entry exactly. That scope kills each covering
+guest pointer exactly.
 
 A combined entry dies to a virtualized fence. A combined entry dies to a
 guest fence. A single-stage entry dies to a virtual-memory fence.
@@ -1046,7 +1125,10 @@ Acceptance needs a response credit. Acceptance needs miss
 queue space on a miss. A full response queue lowers the ready
 level. A full miss queue lowers the ready level. The
 requester holds the request. The requester re-presents the
-request.
+request. The ready level names the queue state at
+presentation. A hit burst on each lane accepts in one
+cycle, per section 4.3. Work accepted past the queue
+space holds under the rule below.
 
 An accepted request holds under backpressure. No accepted
 request drops on a full ring. No accepted request drops on a
@@ -1145,8 +1227,11 @@ identity entry is cached. No 1G entry stands in the L2 TLB.
 No pointer entry answers a translation. No multi-hit priority
 rule exists.
 
-No false sync exists. No scope widens to all-scope. The one
-widening is the virtualized fence identity scope of section 3.5.
+No false sync exists. No scope widens to all-scope. Two
+widenings stand in section 3.5. The first widening is the
+virtualized fence identity scope. The second widening is the
+guest fence address scope over combined entries. No guest
+physical address field stands in a combined entry.
 No guest request walks the first-stage tables. No store sets the dirty
 bit before the leaf check. A protocol violation fails an
 assertion.

@@ -22,6 +22,7 @@ const PTE_R: u64 = 0x02;
 const PTE_W: u64 = 0x04;
 const PTE_X: u64 = 0x08;
 const PTE_U: u64 = 0x10;
+const PTE_G: u64 = 0x20;
 const PTE_A: u64 = 0x40;
 const PTE_D: u64 = 0x80;
 const RWUAD: u64 = PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
@@ -114,6 +115,7 @@ struct Harness {
     next_g_table: u64,
     pl2_answered: usize,
     ad_answered: usize,
+    pl2_fault_addrs: Vec<u64>,
 }
 
 impl Harness {
@@ -169,6 +171,7 @@ impl Harness {
             next_g_table: G_ROOT_HPA + 0x1_0000,
             pl2_answered: 0,
             ad_answered: 0,
+            pl2_fault_addrs: Vec::new(),
         };
         // VS root table page itself is guest memory.
         h.alloc_vs_page(VS_ROOT_GPA);
@@ -198,10 +201,14 @@ impl Harness {
     /// Install a G-stage leaf mapping `gpa` to `hpa` at `level`
     /// (0 = 4K, 1 = 2M, 2 = 1G). Returns the leaf PTE HPA.
     fn install_g_leaf(&mut self, gpa: u64, hpa: u64, flags: u64, level: u8) -> u64 {
+        let g_idx = |addr: u64, lvl: u8| -> u64 {
+            let mask = if lvl == 2 { 0x7FF } else { 0x1FF };
+            (addr >> (12 + 9 * lvl as u64)) & mask
+        };
         let mut table = G_ROOT_HPA;
         let mut lvl = 2u8;
         while lvl > level {
-            let slot = table + idx(gpa, lvl) * 8;
+            let slot = table + g_idx(gpa, lvl) * 8;
             let cur = *self.mem.get(&slot).unwrap_or(&0);
             if cur & PTE_V != 0 && cur & (PTE_R | PTE_W | PTE_X) == 0 {
                 table = (cur >> 10) << 12;
@@ -213,7 +220,7 @@ impl Harness {
             }
             lvl -= 1;
         }
-        let slot = table + idx(gpa, level) * 8;
+        let slot = table + g_idx(gpa, level) * 8;
         self.mem.insert(slot, pte(hpa >> 12, flags));
         slot
     }
@@ -260,7 +267,11 @@ impl Harness {
                 pl2_resps.push(MMUPL2Resp {
                     id: r.id,
                     data: *self.mem.get(&r.paddr).unwrap_or(&0),
-                    fault: 0,
+                    fault: if self.pl2_fault_addrs.contains(&r.paddr) {
+                        1
+                    } else {
+                        0
+                    },
                 });
                 self.pl2_answered += 1;
             }
@@ -316,6 +327,19 @@ impl Harness {
                     addr: None,
                     asid: None,
                     vmid: None,
+                },
+            })
+        });
+    }
+    fn send_fence_scope(&mut self, form: u8, addr: Option<u64>, vmid: Option<u16>) {
+        let fi = self.fence_in.clone();
+        self.sim.tick_with(|| {
+            fi.call(MMUFence {
+                form,
+                scope: MMUFenceScope {
+                    addr,
+                    asid: None,
+                    vmid,
                 },
             })
         });
@@ -477,7 +501,7 @@ fn permission_fold_and_fault_taxonomy() {
     h.send_d(d_req(1, 0x1000, MMU_CMD_ST));
     let r = h.wait_d(1);
     assert_eq!(r.fault.fault_code, 23);
-    assert_eq!(r.fault.fault_addr2, 0);
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
     assert_eq!(r.fault.fault_inst, 0);
     // Load still succeeds through the fold.
     h.send_d(d_req(2, 0x1000, MMU_CMD_LD));
@@ -491,7 +515,8 @@ fn permission_fold_and_fault_taxonomy() {
     h.send_i(i_req(1, 0x1000));
     let r = h.wait_i(1);
     assert_eq!(r.fault, 20);
-    assert_eq!(r.fault_addr2, 0);
+    assert_eq!(r.fault_addr2, 0x40_0000 >> 2);
+    assert_eq!(r.fault_inst, 0);
 }
 
 #[test]
@@ -900,8 +925,13 @@ fn combined_hit_taxonomy_by_denying_stage() {
     h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A | PTE_D, 0);
     h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
     assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    let reads = h.reads();
     h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
-    assert_eq!(h.wait_d(2).fault.fault_code, 23, "guest-deny store hit");
+    let r = h.wait_d(2);
+    assert_eq!(r.fault.fault_code, 23, "guest-deny store hit");
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
+    assert!(!r.l1_hit, "guest-deny hit re-walks");
+    assert!(h.reads() > reads, "guest-deny hit walks");
 
     // Store hit: both stages read-only. The walk checks the
     // virtual-supervisor leaf first: 15.
@@ -937,7 +967,10 @@ fn combined_hit_taxonomy_by_denying_stage() {
     h.send_d(q);
     assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
     h.send_d(d_req(2, 0x1000, MMU_CMD_LD));
-    assert_eq!(h.wait_d(2).fault.fault_code, 21, "guest-deny load hit");
+    let r = h.wait_d(2);
+    assert_eq!(r.fault.fault_code, 21, "guest-deny load hit");
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
+    assert!(!r.l1_hit, "guest-deny hit re-walks");
 
     // Fetch hit: user page in both stages. A supervisor
     // fetch denies in the virtual-supervisor stage: 12.
@@ -978,8 +1011,12 @@ fn combined_l2_taxonomy_by_denying_stage() {
     h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A, 0);
     h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
     assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    let reads = h.reads();
     h.send_i(i_req(1, 0x1000));
-    assert_eq!(h.wait_i(1).fault, 20, "guest-deny fetch L2");
+    let r = h.wait_i(1);
+    assert_eq!(r.fault, 20, "guest-deny fetch L2");
+    assert_eq!(r.fault_addr2, 0x40_0000 >> 2);
+    assert!(h.reads() > reads, "guest-deny L2 answer re-walks");
 
     // Both leaves lack execute: 12.
     let mut h = Harness::new();
@@ -999,8 +1036,10 @@ fn combined_l2_taxonomy_by_denying_stage() {
     assert_eq!(h.wait_i(1).paddr, 0x4000_0000);
     let reads = h.reads();
     h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
-    assert_eq!(h.wait_d(1).fault.fault_code, 21, "guest-deny load L2");
-    assert_eq!(h.reads(), reads, "L2 fault walks nothing");
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 21, "guest-deny load L2");
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
+    assert!(h.reads() > reads, "guest-deny L2 answer re-walks");
 
     // Virtual-supervisor leaf execute-only, guest readable:
     // 13.
@@ -1041,6 +1080,11 @@ fn combined_waiter_taxonomy_by_denying_stage() {
         assert_eq!(d_by_tag(&h, 1).paddr, 0x4000_0000, "{name} primary");
         let r = d_by_tag(&h, 2);
         assert_eq!(r.fault.fault_code, code, "{name}");
+        assert_eq!(
+            r.fault.fault_addr2,
+            if code == 23 { 0x40_0000 >> 2 } else { 0 },
+            "{name} tail"
+        );
         assert!(!r.l1_hit, "{name} answers from the walk");
     }
 }
@@ -1086,8 +1130,18 @@ fn combined_l2_waiter_taxonomy_by_denying_stage() {
         h.wait_d(3);
         assert_eq!(d_by_tag(&h, 10).paddr, 0x8000_2000, "{name} bank holder");
         assert_eq!(d_by_tag(&h, 1).paddr, 0x4000_0000, "{name} primary");
-        assert_eq!(d_by_tag(&h, 2).fault.fault_code, code, "{name}");
-        assert_eq!(h.reads(), reads + 3, "{name}: only the bank holder walks");
+        let r = d_by_tag(&h, 2);
+        assert_eq!(r.fault.fault_code, code, "{name}");
+        assert_eq!(
+            r.fault.fault_addr2,
+            if code == 23 { 0x40_0000 >> 2 } else { 0 },
+            "{name} tail"
+        );
+        if code == 23 {
+            assert!(h.reads() > reads + 3, "{name}: guest waiter re-walks");
+        } else {
+            assert_eq!(h.reads(), reads + 3, "{name}: only the bank holder walks");
+        }
     }
 }
 
@@ -1110,6 +1164,7 @@ fn guest_denial_fills_no_guest_row() {
     h.send_d(d_req(1, 0x1000, MMU_CMD_ST));
     let r = h.wait_d(1);
     assert_eq!(r.fault.fault_code, 23, "guest store denial");
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
     // The same request faults the same way before any
     // page-table change.
     h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
@@ -1126,4 +1181,256 @@ fn guest_denial_fills_no_guest_row() {
         r.fault.fault_code
     );
     assert_eq!(r.paddr, 0x4000_0000);
+}
+
+// ---- GPA cluster (audit items ii.1, ii.2, ii.7; ruled C) ----
+// No GPA field stands in a combined entry. A guest denial on a
+// hit, L2 answer, or waiter answer is a miss and re-walks, so
+// the walk re-derives the guest address tail. A guest fence
+// address scope over-invalidates combined entries.
+
+#[test]
+fn gpa_sv39x4_root_index_canonical_and_root_alignment() {
+    // Root index bit 9: a GPA at 2^39 names its own root slot,
+    // never the low alias at the same 9-bit index.
+    let mut h = Harness::new();
+    let high_gpa = (1u64 << 39) + 0x40_0000;
+    h.install_vs_leaf(0x1000, high_gpa, VS_RWAD, 0);
+    h.install_g_leaf(high_gpa, 0x4000_0000, RWUAD, 0);
+    h.install_g_leaf(0x40_0000, 0x5000_0000, RWUAD, 0);
+    h.send_d(d_req(1, 0x1234, MMU_CMD_LD));
+    let r = h.wait_d(1);
+    assert_eq!(r.paddr, 0x4000_0234, "fault {:#x}", r.fault.fault_code);
+
+    // A GPA at 2^41 is not canonical: guest page fault with
+    // the tail, never the low alias translation.
+    let mut h = Harness::new();
+    let bad_gpa = (1u64 << 41) + 0x40_0000;
+    h.install_vs_leaf(0x1000, bad_gpa, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x5000_0000, RWUAD, 0);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 21, "non-canonical GPA faults guest");
+    assert_eq!(r.fault.fault_addr2, bad_gpa >> 2);
+    assert_eq!(r.fault.fault_inst, 0);
+
+    // A non-canonical implicit table address faults the same
+    // way, with the implicit fetch pseudoinstruction.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    let bad_root_gpa = (1u64 << 41) + VS_ROOT_GPA;
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.vsatp = (8u64 << 60) | (3u64 << 44) | (bad_root_gpa >> 12);
+    h.send_d(q);
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 21, "non-canonical table GPA");
+    assert_eq!(r.fault.fault_addr2, bad_root_gpa >> 2);
+    assert_eq!(r.fault.fault_inst, 0x3000);
+
+    // The guest root table is 16 KiB aligned: low root PPN
+    // bits name no table offset.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.hgatp = hgatp(5) | 1;
+    h.send_d(q);
+    let r = h.wait_d(1);
+    assert_eq!(r.paddr, 0x4000_0000, "fault {:#x}", r.fault.fault_code);
+}
+
+#[test]
+fn guest_hit_denial_rewalks_with_htval() {
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(
+        0x40_0000,
+        0x4000_0000,
+        PTE_V | PTE_R | PTE_U | PTE_A | PTE_D,
+        0,
+    );
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    h.send_d(d_req(2, 0x1000, MMU_CMD_LD));
+    assert!(h.wait_d(2).l1_hit, "combined hit stands");
+    let reads = h.reads();
+    h.send_d(d_req(3, 0x1000, MMU_CMD_ST));
+    let r = h.wait_d(3);
+    assert_eq!(r.fault.fault_code, 23);
+    assert_eq!(r.fault.fault_addr2, 0x40_0000 >> 2);
+    assert_eq!(r.fault.fault_inst, 0);
+    assert!(!r.l1_hit, "guest-deny hit answers from the walk");
+    assert!(h.reads() > reads, "guest-deny hit re-walks");
+    // The entry stands: a load hits again with no fence.
+    h.send_d(d_req(4, 0x1000, MMU_CMD_LD));
+    let r = h.wait_d(4);
+    assert_eq!(r.paddr, 0x4000_0000);
+    assert!(r.l1_hit, "entry stands through the re-walk fault");
+}
+
+#[test]
+fn gvma_addr_scope_kills_combined() {
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    let g_slot = h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    // Remap the guest page, then fence by its guest address.
+    // The combined entry is guest-virtual tagged, so the
+    // address scope over-invalidates it.
+    h.mem.insert(g_slot, pte(0x5000_0000 >> 12, RWUAD));
+    h.send_fence_scope(2, Some(0x40_0000), Some(5));
+    h.wait_fence_done();
+    let reads = h.reads();
+    h.send_d(d_req(2, 0x1000, MMU_CMD_LD));
+    let r = h.wait_d(2);
+    assert_eq!(r.paddr, 0x5000_0000, "stale combined entry survived gvma");
+    assert!(h.reads() > reads, "gvma killed the combined entry");
+    // An unrelated guest address scope over-invalidates the
+    // combined entry too: the widening is the ruled form.
+    // The mapping stands, so the re-walk answers the same
+    // address; the guest-stage row tests the scope exactly
+    // and can stand.
+    h.send_fence_scope(2, Some(0x80_0000), Some(5));
+    h.wait_fence_done();
+    let reads = h.reads();
+    h.send_d(d_req(3, 0x1000, MMU_CMD_LD));
+    let r = h.wait_d(3);
+    assert_eq!(r.paddr, 0x5000_0000, "gvma widening re-walk");
+    assert!(!r.l1_hit, "combined entry died to the widening");
+    assert!(h.reads() > reads, "gvma widening walks");
+    // A different VMID scope leaves the entry standing.
+    h.mem.insert(g_slot, pte(0x7000_0000 >> 12, RWUAD));
+    h.send_fence_scope(2, Some(0x40_0000), Some(6));
+    h.wait_fence_done();
+    h.send_d(d_req(4, 0x1000, MMU_CMD_LD));
+    let r = h.wait_d(4);
+    assert_eq!(r.paddr, 0x5000_0000, "VMID scope still applies");
+    assert!(r.l1_hit);
+}
+
+#[test]
+fn implicit_denial_tail_and_access_class() {
+    // Implicit fetch denial at guest address zero: the tail
+    // address is zero, so the instruction value is zero too.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.install_g_leaf(0, 0x6000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.vsatp = (8u64 << 60) | (3u64 << 44);
+    h.send_d(q);
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 21);
+    assert_eq!(r.fault.fault_addr2, 0);
+    assert_eq!(r.fault.fault_inst, 0, "zero tail address, zero inst");
+
+    // An access fault on the guest table read of an implicit
+    // fetch takes the implicit load class, not the fetch
+    // class of the original access.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.pl2_fault_addrs.push(G_ROOT_HPA);
+    h.send_i(i_req(1, 0x1000));
+    let r = h.wait_i(1);
+    assert_eq!(r.fault, 5, "implicit load access fault class");
+    assert_eq!(r.fault_addr2, 0);
+    assert_eq!(r.fault_inst, 0);
+}
+
+// ---------------------------------------------------------------------
+// Spec-alignment slice class (i) item 6, 2026-12-31: the global
+// fold. Section 4.2: a global entry matches each address-space
+// identity; a combined entry matches its own virtual-machine
+// identity only. The combined global bit therefore names the
+// virtual-supervisor stage alone, and a global bit on a pointer
+// entry makes each leaf under it global.
+// ---------------------------------------------------------------------
+
+#[test]
+fn combined_global_from_vs_leaf() {
+    // VS leaf global, guest leaf not global: the combined
+    // entry matches each VS address-space identity under the
+    // same virtual-machine identity.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD | PTE_G, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(d_req(1, 0x1234, MMU_CMD_LD));
+    let r = h.wait_d(1);
+    assert_eq!(r.paddr, 0x4000_0234, "fault {:#x}", r.fault.fault_code);
+    let reads = h.reads();
+    let mut q = d_req(2, 0x1234, MMU_CMD_LD);
+    q.vsatp = vsatp(4);
+    h.send_d(q);
+    let r = h.wait_d(2);
+    assert_eq!(r.paddr, 0x4000_0234);
+    assert!(r.l1_hit, "VS-global combined entry hits under another ASID");
+    assert_eq!(h.reads(), reads, "no re-walk under another ASID");
+    // The virtual-machine identity still binds the entry.
+    let mut q = d_req(3, 0x1234, MMU_CMD_LD);
+    q.hgatp = hgatp(6);
+    h.send_d(q);
+    let r = h.wait_d(3);
+    assert_eq!(r.paddr, 0x4000_0234);
+    assert!(h.reads() > reads, "VMID change must re-walk");
+}
+
+#[test]
+fn combined_global_from_vs_pointer() {
+    // A global bit on the VS root pointer makes the leaf
+    // under it global, with no global bit on either leaf.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    let root_hpa = h.vs_page_hpa[&VS_ROOT_GPA];
+    let slot = root_hpa + idx(0x1000, 2) * 8;
+    let cur = h.mem[&slot];
+    h.mem.insert(slot, cur | PTE_G);
+    h.send_d(d_req(1, 0x1234, MMU_CMD_LD));
+    let r = h.wait_d(1);
+    assert_eq!(r.paddr, 0x4000_0234, "fault {:#x}", r.fault.fault_code);
+    let reads = h.reads();
+    let mut q = d_req(2, 0x1234, MMU_CMD_LD);
+    q.vsatp = vsatp(4);
+    h.send_d(q);
+    let r = h.wait_d(2);
+    assert!(r.l1_hit, "VS pointer global reaches the combined entry");
+    assert_eq!(h.reads(), reads);
+}
+
+#[test]
+fn pointer_global_accumulates_single_stage() {
+    // A global bit on the first-stage root pointer makes
+    // each leaf under it global. The second page walks
+    // through the walk cache, so the cached pointer carries
+    // the global bit too (section 4.7).
+    let mut h = Harness::new();
+    let flags = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+    h.install_single_leaf(0x1000, 0x8000_1000, flags);
+    h.install_single_leaf(0x2000, 0x8000_2000, flags);
+    h.mem.insert(0x1_0000 + idx(0x1000, 2) * 8, pte(0x110, PTE_V | PTE_G));
+    let single = |tag: usize, vaddr: u64, asid: u64| {
+        let mut r = TRANSLATE_REQ_EMPTY;
+        r.tag = tag;
+        r.vaddr = vaddr;
+        r.cmd = MMU_CMD_LD;
+        r.cur_priv = 1;
+        r.satp = (8u64 << 60) | (asid << 44) | 0x10;
+        r.hade_m = true;
+        r
+    };
+    h.send_d(single(1, 0x1000, 1));
+    let r = h.wait_d(1);
+    assert_eq!(r.paddr, 0x8000_1000, "fault {:#x}", r.fault.fault_code);
+    h.send_d(single(2, 0x2000, 1));
+    let r = h.wait_d(2);
+    assert_eq!(r.paddr, 0x8000_2000, "fault {:#x}", r.fault.fault_code);
+    let reads = h.reads();
+    h.send_d(single(3, 0x2000, 2));
+    let r = h.wait_d(3);
+    assert_eq!(r.paddr, 0x8000_2000);
+    assert!(r.l1_hit, "pointer-global entry hits under another ASID");
+    assert_eq!(h.reads(), reads, "no re-walk under another ASID");
 }

@@ -2128,7 +2128,7 @@ fn spec_config_must_reject_respq_below_ports_plus_one() {
 }
 #[test]
 fn spec_root_mode_other_must_assert() {
-    // Spec 4.1: root mode 0 is bare, 8 is Sv39, each other mode is
+    // Spec 4.1: root mode 0 is bare, 8 is Sv39 (Sv39x4 guest), each other mode is
     // a protocol violation and an assertion fails the run. No
     // other mode identity-translates.
     let (mut sim, _dut, d_resp, pl2_req, d_in, pl2_resp_in) = mini_env!(Dut);

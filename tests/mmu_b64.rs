@@ -497,7 +497,8 @@ refusal!(refuse_standalone_sets_mismatch, "ITLBSets", ITLBCL<16, 8, 16, 4, 2>);
 
 // ---------------------------------------------------------------------
 // Root mode protocol asserts, spec section 4.1: mode 0 is
-// bare, mode 8 is Sv39, each other mode asserts at
+// bare, mode 8 is Sv39 (Sv39x4 in a guest root), each other
+// mode asserts at
 // presentation and never identity-translates. Mode 9 is
 // Sv48; mode 10 is Sv57. Both refuse on each root and port.
 // ---------------------------------------------------------------------
@@ -521,7 +522,7 @@ fn data_satp_mode_10_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn data_vsatp_mode_9_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = d_req(1, 0x1000, MMU_CMD_LD);
@@ -532,7 +533,7 @@ fn data_vsatp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn data_hgatp_mode_10_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = d_req(1, 0x1000, MMU_CMD_LD);
@@ -552,7 +553,7 @@ fn instr_satp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn instr_vsatp_mode_9_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = i_req(1, 0x1000);
@@ -563,7 +564,7 @@ fn instr_vsatp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn instr_hgatp_mode_10_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = i_req(1, 0x1000);

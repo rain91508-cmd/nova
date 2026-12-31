@@ -727,6 +727,10 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
         // epoch-kills the latter and answers nobody, so the
         // lane re-presents under the new generation; identity
         // answers continue across the epoch and never retry.
+        // New and retry presentation together stay inside the
+        // reserved lanes in one cycle (MMU spec section 3.8):
+        // a killed tracker re-presents over later cycles, in
+        // slot order, and never takes a legacy lane.
         let mut slot = 0usize;
         while slot < DIRECT_LANE_SLOTS {
             if slots[slot].valid {
@@ -743,12 +747,12 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
                 let forced = treq.v || treq.force_virt;
                 let vs_active = ((treq.vsatp.wrapping_shr(60) & 0xF) == 8)
                     || ((treq.hgatp.wrapping_shr(60) & 0xF) == 8);
-                let eff_priv = if treq.cur_priv == 3 && treq.mprv && treq.mpp != 3 {
+                let eff_priv = if treq.cur_priv == 3 && treq.mprv {
                     treq.mpp
                 } else {
                     treq.cur_priv
                 };
-                let bare = eff_priv == 3 && treq.cur_priv == 3;
+                let bare = eff_priv == 3;
                 let identity =
                     (forced && !vs_active) || (!forced && (bare || satp_mode == 0));
                 let killed = slots[slot].presented
@@ -757,6 +761,7 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
                         || slots[slot].tlbi_epoch
                             < self.state_tlbi_kill_epoch[slots[slot].req.tid]);
                 if !is_new
+                    && presented_count < DIRECT_RESERVED_LANES
                     && (!slots[slot].presented || killed)
                     && self.mmu_translate_req.try_call(treq).is_some()
                 {
@@ -795,12 +800,12 @@ impl<const NT: usize> DirectDtlbLaneCL<NT> {
                 let forced = treq.v || treq.force_virt;
                 let vs_active = ((treq.vsatp.wrapping_shr(60) & 0xF) == 8)
                     || ((treq.hgatp.wrapping_shr(60) & 0xF) == 8);
-                let eff_priv = if treq.cur_priv == 3 && treq.mprv && treq.mpp != 3 {
+                let eff_priv = if treq.cur_priv == 3 && treq.mprv {
                     treq.mpp
                 } else {
                     treq.cur_priv
                 };
-                let bare = eff_priv == 3 && treq.cur_priv == 3;
+                let bare = eff_priv == 3;
                 let identity =
                     (forced && !vs_active) || (!forced && (bare || satp_mode == 0));
                 let tlbi_epoch = if treq.tid < NT {
