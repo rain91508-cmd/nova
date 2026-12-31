@@ -19,12 +19,12 @@ use crate::cl::params::{
     TRACE_MAX_FTS_TOTAL,
 };
 use crate::cl::trace_buffer::{PayloadInstallReq, PAYLOAD_INSTALL_REQ_EMPTY};
-use crate::cl::trace_directory::{TraceDirInstallReq, TRACE_DIR_INSTALL_REQ_EMPTY};
+use crate::cl::trace_directory::{TraceContextId, TraceDirInstallReq, TRACE_DIR_INSTALL_REQ_EMPTY};
 use crate::cl::types::{
     ICacheLineRef, ICacheMaskSetReq, ICacheMaskSetResp, TraceCaptureAccept,
-    TraceCaptureRetire, TraceTemplate, ICACHE_LINE_REF_ALL, ICACHE_LINE_REF_EMPTY,
+    TraceCaptureRetire, TraceCtx, TraceTemplate, ICACHE_LINE_REF_ALL, ICACHE_LINE_REF_EMPTY,
     ICACHE_MASK_SET_REQ_EMPTY, TRACE_CAPTURE_ACCEPT_EMPTY, TRACE_CAPTURE_RETIRE_EMPTY,
-    ROB_TAG_NONE, TRACE_TEMPLATE_EMPTY,
+    ROB_TAG_NONE, TRACE_CTX_EMPTY, TRACE_TEMPLATE_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState};
 
@@ -42,6 +42,7 @@ pub struct CaptureSlot {
     pub closed_by_last_uop: bool,
     pub retired_ok: bool,
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
     pub template: TraceTemplate,
     pub ref_count: u8,
 }
@@ -56,6 +57,7 @@ pub const CAPTURE_SLOT_EMPTY: CaptureSlot = CaptureSlot {
     closed_by_last_uop: false,
     retired_ok: false,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: TRACE_CTX_EMPTY,
     template: TRACE_TEMPLATE_EMPTY,
     ref_count: 0,
 };
@@ -622,6 +624,14 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
                                 let mut dir_req = TRACE_DIR_INSTALL_REQ_EMPTY;
                                 dir_req.start_pc = c.start_pc;
                                 dir_req.tid = mt as u8;
+                                dir_req.ctx = TraceContextId {
+                                    priv_mode: s0.trace_ctx.priv_mode,
+                                    virt: s0.trace_ctx.virt,
+                                    satp: s0.trace_ctx.satp,
+                                    vsatp: s0.trace_ctx.vsatp,
+                                    hgatp: s0.trace_ctx.hgatp,
+                                    perm_bits: s0.trace_ctx.perm_bits,
+                                };
                                 dir_req.bank0_count = b0_n as u8;
                                 dir_req.bank1_count = b1_n as u8;
                                 dir_req.full_scalar_bank0 = b0_n == RENAME_WIDTH;
@@ -918,6 +928,7 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
                         closed_by_last_uop: acc.is_last_uop,
                         retired_ok: false,
                         line_ref: acc.line_ref,
+                        trace_ctx: acc.trace_ctx,
                         template: acc.template,
                         ref_count: refs,
                     };
@@ -1102,6 +1113,17 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
                             let mut dir_req = TRACE_DIR_INSTALL_REQ_EMPTY;
                             dir_req.start_pc = c.start_pc;
                             dir_req.tid = tid as u8;
+                            {
+                                let s0 = self.capture[tid][c.start_idx as usize];
+                                dir_req.ctx = TraceContextId {
+                                    priv_mode: s0.trace_ctx.priv_mode,
+                                    virt: s0.trace_ctx.virt,
+                                    satp: s0.trace_ctx.satp,
+                                    vsatp: s0.trace_ctx.vsatp,
+                                    hgatp: s0.trace_ctx.hgatp,
+                                    perm_bits: s0.trace_ctx.perm_bits,
+                                };
+                            }
                             dir_req.bank0_count = b0_n as u8;
                             dir_req.bank1_count = b1_n as u8;
                             dir_req.full_scalar_bank0 = b0_n == RENAME_WIDTH;

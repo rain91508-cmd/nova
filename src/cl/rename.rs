@@ -1351,6 +1351,7 @@ impl<
                         orig_pc: dr.pc,
                         ft_token: FT_TOKEN_EMPTY,
                         line_ref: dr.line_ref,
+                        trace_ctx: dr.trace_ctx,
                         template: pure::build_trace_template(&dr),
                     };
                     trace_cap_batch.count = trace_cap_batch.count.wrapping_add(1);

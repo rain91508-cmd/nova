@@ -255,7 +255,7 @@ fn run_two_pass_workload(
                 bld.borrow_mut().capture_accept(TraceCaptureAccept {
                     valid: true, tid: 0, is_first_uop: true, is_last_uop: true,
                     from_trace: false, rob_tag: rob_tag_pack(base_rob_gen, (base_rob_head + i) % 32),
-                    orig_pc: pc, ft_token: tok, line_ref: lref, template: bank0[i],
+                    orig_pc: pc, ft_token: tok, line_ref: lref, trace_ctx: Default::default(), template: bank0[i],
                 });
             }
             bld.borrow_mut().seal_candidate(0, 0);

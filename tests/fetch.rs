@@ -1094,6 +1094,7 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         bind(&mut f.trace_cache_cancel[0], &tcache, TraceCacheCL::<1>::cancel_thread_ref());
         bind(&mut f.tct_feedback[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::push_feedback_ref());
         bind(&mut f.tct_retry_inc[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::record_retry_opportunity_ref());
+        bind(&mut f.tct_decide[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::decide_entry_ref());
     }
 
     let mut ftq_in: Caller<FTQInsertReq, ()> = Caller::unbound();

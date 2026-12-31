@@ -3717,6 +3717,7 @@ pub struct DynInstFetchDecode {
     /// fetched from (ICache spec 4.8b); empty when the data
     /// response had no live installation.
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
 }
 
 pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
@@ -3754,6 +3755,7 @@ pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
     inst_size: 4,
     from_trace: false,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: TRACE_CTX_EMPTY,
 };
 
 impl Default for DynInstFetchDecode {
@@ -3826,6 +3828,7 @@ pub struct DynInstDecodeRename {
     pub from_trace: bool,
     /// Carried from Fetch for trace capture (ICache spec 4.8b).
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
 }
 
 pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
@@ -3871,6 +3874,7 @@ pub const DYN_INST_DR_EMPTY: DynInstDecodeRename = DynInstDecodeRename {
     inst_size: 4,
     from_trace: false,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: TRACE_CTX_EMPTY,
 };
 
 impl Default for DynInstDecodeRename {
@@ -5145,6 +5149,27 @@ pub const TCT_FEEDBACK_BUNDLE_EMPTY: TctFeedbackBundle = TctFeedbackBundle {
     clear_retry: false,
 };
 
+/// Translation context identity for trace capture/publication
+/// (TraceCache spec: identity includes translation context).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TraceCtx {
+    pub priv_mode: u8,
+    pub virt: bool,
+    pub satp: u64,
+    pub vsatp: u64,
+    pub hgatp: u64,
+    pub perm_bits: u8,
+}
+
+pub const TRACE_CTX_EMPTY: TraceCtx = TraceCtx {
+    priv_mode: 0,
+    virt: false,
+    satp: 0,
+    vsatp: 0,
+    hgatp: 0,
+    perm_bits: 0,
+};
+
 /// ICache check-only / data response classification (ICache §4.8b).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub enum ICacheCheckStatus {
@@ -5377,6 +5402,7 @@ pub struct TraceCaptureAccept {
     pub orig_pc: u64,
     pub ft_token: FtToken,
     pub line_ref: ICacheLineRef,
+    pub trace_ctx: TraceCtx,
     pub template: TraceTemplate,
 }
 
@@ -5390,6 +5416,7 @@ pub const TRACE_CAPTURE_ACCEPT_EMPTY: TraceCaptureAccept = TraceCaptureAccept {
     orig_pc: 0,
     ft_token: FT_TOKEN_EMPTY,
     line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_ctx: TRACE_CTX_EMPTY,
     template: TRACE_TEMPLATE_EMPTY,
 };
 

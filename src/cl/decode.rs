@@ -1026,6 +1026,7 @@ pub mod pure {
         d.force_virt = inst.force_virt;
         d.from_trace = inst.from_trace;
         d.line_ref = inst.line_ref;
+        d.trace_ctx = inst.trace_ctx;
         d
     }
 

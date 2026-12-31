@@ -818,3 +818,60 @@ and stated honestly: 62 covered, 47 partial, and
 as 3 mandated absence, 1 neighbour absence, and
 1 timing-unverified. No absent row is missing hardware.
 Absent does not mean unimplemented feature.
+
+## Composed dual+trace cachehier evidence (2026-12-31)
+
+New test tests/composed_trace_cachehier.rs runs one hot-loop
+program on the cachehier testbench. The form is dual lanes,
+paired prediction, trace on, 4 banks, TWB 8, ring 40, FTQ 16.
+The program runs 800 iterations in two phases. A fence.i separates the phases. A sum check sets the exit code.
+The trace-off dual baseline runs the same program.
+
+First run found a defect. Capture and publish worked:
+208 published, 208 directory installs. Trace service never
+engaged: 0 check-only requests, 0 check hits, cycles equal
+to baseline. Two causes, both spec deviations outside ICache:
+
+1. Fetch gated directory lookup on TCT preference and sent
+   negative TCT feedback on each directory miss. Cold misses
+   trained 28 confidence entries from 2 to 1. Lookup then
+   stayed off. BACv2 section 6.2b: preference gates only the
+   ownership switch of an eligible start, and a miss or
+   refusal is not a negative update. Fetch section 4.4a
+   starts the lookup beside the window access. Fix: lookup
+   is ungated, a miss sends no feedback, and entry on a hit
+   uses the section 6.2b decision with retry trial. The
+   scalar-override rule needs Decode prefix facts and stays
+   unimplemented in Fetch.
+2. Builder install carried an empty translation context.
+   Lookup carried the current privilege and roots. Identity
+   never matched. TraceCache spec: identity includes the
+   translation context, and the builder records context.
+   Fix: context rides Fetch to Decode to Rename to capture
+   to install, beside the line reference.
+
+A dead directory lookup probe also gained its increment.
+Red first: the composed test failed on 0 check-only
+requests before the fix and passes after it.
+
+Evidence after the fix, trace on: exit 0, 7217 committed,
+6647 cycles. Directory lookups 1940, installs 208,
+invalidations 4. Published 208, empty-reference cancels 0,
+mask cancels 0. Check-only sent 1629, check hits 1618,
+check misses 0, revokes 0. The fence phase invalidates and
+re-publishes; service resumes. Baseline trace off: exit 0,
+7217 committed, 6647 cycles. Cycles are equal: check-only
+service has the same latency path in this model, so this
+run proves correctness and engagement, not a cycle gain.
+TCT feedback is per check hit (1616 applied, 2 dropped),
+not the section 6.2b threshold observation. That residue
+stays open for the TCT owner.
+
+Row mapping, 15 neighbour-owned partials: row 1.1 composed
+wiring closes. Rows 0.4, D1, D3, D4 gain composed fence and
+dual-lane evidence and stay partial on owner legs. Rows
+3.1b, 4.2a to 4.2d, 4.7a, 4.7b, 4.7f, 4.7g, 4.9 stay
+partial: this run is M-mode bare translation and does not
+exercise privilege, paging, guest fence, or identity
+translation. Census moves to 63 covered, 46 partial, and
+5 implementation-absent of 114.
