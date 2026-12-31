@@ -850,3 +850,241 @@ fn pbmte_combined_hit_vs_source() {
     let r = h.wait_d(4);
     assert!(r.l1_hit, "entry stands through the faults");
 }
+
+// ---- Combined-entry fault taxonomy by denying stage ----
+// A combined hit, L2 answer, or waiter answer faults in the
+// taxonomy of the stage that denies the access. The walk
+// checks the virtual-supervisor leaf first, so a denial by
+// both stages answers the virtual-supervisor code.
+
+fn send_d2(h: &mut Harness, a: TranslateReq, b: TranslateReq) {
+    let di = h.d_in.clone();
+    h.sim.tick_with(|| {
+        di.call(a);
+        di.call(b);
+    });
+}
+
+fn d_by_tag(h: &Harness, tag: usize) -> TranslateResult {
+    let sink = h.d_resp.borrow();
+    for i in 0..sink.len {
+        if sink.items[i].tag == tag {
+            return sink.items[i];
+        }
+    }
+    panic!("no D response for tag {tag}");
+}
+
+#[test]
+fn combined_hit_taxonomy_by_denying_stage() {
+    // Store hit: virtual-supervisor read-only, guest
+    // read-write. The denial is virtual-supervisor: 15.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_A | PTE_D, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    let reads = h.reads();
+    h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
+    let r = h.wait_d(2);
+    assert_eq!(r.fault.fault_code, 15, "VS-deny store hit");
+    assert!(r.l1_hit);
+    assert_eq!(h.reads(), reads, "hit fault walks nothing");
+
+    // Store hit: virtual-supervisor read-write, guest
+    // read-only. The denial is guest: 23.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A | PTE_D, 0);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
+    assert_eq!(h.wait_d(2).fault.fault_code, 23, "guest-deny store hit");
+
+    // Store hit: both stages read-only. The walk checks the
+    // virtual-supervisor leaf first: 15.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_A | PTE_D, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A | PTE_D, 0);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
+    assert_eq!(h.wait_d(2).fault.fault_code, 15, "both-deny store hit");
+
+    // Load hit after an MXR fill: virtual-supervisor
+    // execute-only, guest read-execute. MXR clear denies in
+    // the virtual-supervisor stage: 13.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_X | PTE_U | PTE_A, 0);
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.mxr = true;
+    h.send_d(q);
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    h.send_d(d_req(2, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(2).fault.fault_code, 13, "VS-deny load hit");
+
+    // Load hit after an MXR fill: virtual-supervisor
+    // read-execute, guest execute-only. MXR clear denies in
+    // the guest stage: 21.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    let mut q = d_req(1, 0x1000, MMU_CMD_LD);
+    q.mxr = true;
+    h.send_d(q);
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    h.send_d(d_req(2, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(2).fault.fault_code, 21, "guest-deny load hit");
+
+    // Fetch hit: user page in both stages. A supervisor
+    // fetch denies in the virtual-supervisor stage: 12.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    let mut q = i_req(1, 0x1000);
+    q.cur_priv = 0;
+    h.send_i(q);
+    assert_eq!(h.wait_i(1).paddr, 0x4000_0000);
+    h.send_i(i_req(2, 0x1000));
+    assert_eq!(h.wait_i(2).fault, 12, "VS-deny fetch hit");
+}
+
+#[test]
+fn combined_l2_taxonomy_by_denying_stage() {
+    // Fetch probes the L2 row a data fill wrote. The
+    // virtual-supervisor leaf lacks execute; the guest leaf
+    // holds it: 12, with no table reads.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_A | PTE_D, 0);
+    h.install_g_leaf(
+        0x40_0000,
+        0x4000_0000,
+        PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D,
+        0,
+    );
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    let reads = h.reads();
+    h.send_i(i_req(1, 0x1000));
+    assert_eq!(h.wait_i(1).fault, 12, "VS-deny fetch L2");
+    assert_eq!(h.reads(), reads, "L2 fault walks nothing");
+
+    // Guest leaf lacks execute: 20.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A, 0);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    h.send_i(i_req(1, 0x1000));
+    assert_eq!(h.wait_i(1).fault, 20, "guest-deny fetch L2");
+
+    // Both leaves lack execute: 12.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_U | PTE_A, 0);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).paddr, 0x4000_0000);
+    h.send_i(i_req(1, 0x1000));
+    assert_eq!(h.wait_i(1).fault, 12, "both-deny fetch L2");
+
+    // Load probes the L2 row a fetch fill wrote. The guest
+    // leaf is execute-only and MXR is clear: 21.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.send_i(i_req(1, 0x1000));
+    assert_eq!(h.wait_i(1).paddr, 0x4000_0000);
+    let reads = h.reads();
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).fault.fault_code, 21, "guest-deny load L2");
+    assert_eq!(h.reads(), reads, "L2 fault walks nothing");
+
+    // Virtual-supervisor leaf execute-only, guest readable:
+    // 13.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, PTE_V | PTE_R | PTE_X | PTE_U | PTE_A, 0);
+    h.send_i(i_req(1, 0x1000));
+    assert_eq!(h.wait_i(1).paddr, 0x4000_0000);
+    h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+    assert_eq!(h.wait_d(1).fault.fault_code, 13, "VS-deny load L2");
+}
+
+#[test]
+fn combined_waiter_taxonomy_by_denying_stage() {
+    // A store waiter joins the load walk. The waiter faults
+    // in the taxonomy of its denying stage.
+    for (vs_flags, g_flags, code, name) in [
+        (PTE_V | PTE_R | PTE_A | PTE_D, RWUAD, 15, "VS-deny waiter"),
+        (
+            VS_RWAD,
+            PTE_V | PTE_R | PTE_U | PTE_A | PTE_D,
+            23,
+            "guest-deny waiter",
+        ),
+        (
+            PTE_V | PTE_R | PTE_A | PTE_D,
+            PTE_V | PTE_R | PTE_U | PTE_A | PTE_D,
+            15,
+            "both-deny waiter",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.install_vs_leaf(0x1000, 0x40_0000, vs_flags, 0);
+        h.install_g_leaf(0x40_0000, 0x4000_0000, g_flags, 0);
+        h.send_d(d_req(1, 0x1000, MMU_CMD_LD));
+        h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
+        h.wait_d(2);
+        assert_eq!(d_by_tag(&h, 1).paddr, 0x4000_0000, "{name} primary");
+        let r = d_by_tag(&h, 2);
+        assert_eq!(r.fault.fault_code, code, "{name}");
+        assert!(!r.l1_hit, "{name} answers from the walk");
+    }
+}
+
+#[test]
+fn combined_l2_waiter_taxonomy_by_denying_stage() {
+    // A fetch fill writes the L2 row. A single-stage miss in
+    // the same L2 bank probes first and holds the bank, so
+    // the combined load queues; a store waiter joins it.
+    // The L2 fan-out faults the waiter by denying stage.
+    for (vs_flags, g_flags, code, name) in [
+        (
+            PTE_V | PTE_R | PTE_X | PTE_A | PTE_D,
+            PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D,
+            15,
+            "VS-deny L2 waiter",
+        ),
+        (
+            PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D,
+            PTE_V | PTE_R | PTE_X | PTE_U | PTE_A | PTE_D,
+            23,
+            "guest-deny L2 waiter",
+        ),
+        (
+            PTE_V | PTE_R | PTE_X | PTE_A | PTE_D,
+            PTE_V | PTE_R | PTE_X | PTE_U | PTE_A | PTE_D,
+            15,
+            "both-deny L2 waiter",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.install_vs_leaf(0x1000, 0x40_0000, vs_flags, 0);
+        h.install_g_leaf(0x40_0000, 0x4000_0000, g_flags, 0);
+        h.install_single_leaf(0x2000, 0x8000_2000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
+        h.send_i(i_req(1, 0x1000));
+        assert_eq!(h.wait_i(1).paddr, 0x4000_0000, "{name} fill");
+        let reads = h.reads();
+        let mut other = d_req(10, 0x2000, MMU_CMD_LD);
+        other.v = false;
+        other.satp = (8u64 << 60) | (1u64 << 44) | 0x10;
+        send_d2(&mut h, other, d_req(1, 0x1000, MMU_CMD_LD));
+        h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
+        h.wait_d(3);
+        assert_eq!(d_by_tag(&h, 10).paddr, 0x8000_2000, "{name} bank holder");
+        assert_eq!(d_by_tag(&h, 1).paddr, 0x4000_0000, "{name} primary");
+        assert_eq!(d_by_tag(&h, 2).fault.fault_code, code, "{name}");
+        assert_eq!(h.reads(), reads + 3, "{name}: only the bank holder walks");
+    }
+}

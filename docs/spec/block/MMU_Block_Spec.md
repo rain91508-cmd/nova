@@ -370,6 +370,10 @@ virtual-machine identity. Each entry carries a global bit. Each entry
 carries a user bit. Each entry carries read, write, and execute
 permission.
 
+A combined entry carries the virtual-supervisor permission bits
+too. Three bits stand in each entry. The fault path reads the
+bits. The success path reads no extra bits.
+
 Each entry carries accessed and dirty bits. Each entry carries a
 combined bit.
 
@@ -415,6 +419,11 @@ The hit path is one mux. The hit path has no permission tree.
 A matching entry with a clear allow bit faults. The fault answers in the
 hit latency. No walk starts. No refill occurs. A matching entry can lack
 the accessed bit.
+
+A combined entry fault answers in the denying stage taxonomy. A
+virtual-supervisor denial answers the page code. A guest denial
+answers the guest code. A denial by both stages answers the page
+code. The walk checks that stage first.
 
 A store match can lack the dirty bit. Each such match is a miss. The
 request goes to the miss path. The entry is not answered. The entry is
@@ -558,7 +567,9 @@ read depends on the prior pointer.
 
 A table entry must be valid. A reserved combination faults. A
 write-without-read leaf faults. A misaligned superpage leaf faults. A
-nonzero reserved field faults.
+nonzero reserved field faults. The reserved field is bits 60 to
+54. Each form checks the full field. The standalone form checks
+the same field.
 
 A nonzero napot bit faults.
 
@@ -734,6 +745,10 @@ address is the table guest address shifted right two. The
 instruction value is `0x3000`. An implicit store denial fills
 the tail fields. The second address is the leaf guest address
 shifted right two. The instruction value is `0x3020`.
+
+A hit fault, an L2 fault, and a waiter fault follow the same
+rule. The denying stage names the code. A denial by both stages
+answers the page code.
 
 No fill follows a fault. No pointer caches on a fault. The
 requester takes the fault at its normal point. The walker
