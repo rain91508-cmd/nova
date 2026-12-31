@@ -175,6 +175,7 @@ pub struct AmoOldValueReq {
     pub sq_phys_idx: u32,
     pub vsq_pos: u64,
     pub ps_idx: usize,
+    pub alloc_gen: u8,
     pub line_off: usize,
     pub old_data: u64,
     pub rs2_data: u64,
@@ -190,6 +191,7 @@ pub struct AmoResOut {
     pub vsq_id: u32,
     pub vsq_pos: u64,
     pub ps_idx: usize,
+    pub alloc_gen: u8,
     pub line_off: usize,
     pub size: u8,
     pub value: u64,
@@ -201,6 +203,7 @@ pub const AMO_RES_OUT_EMPTY: AmoResOut = AmoResOut {
     vsq_id: 0,
     vsq_pos: 0,
     ps_idx: 0,
+    alloc_gen: 0,
     line_off: 0,
     size: 0,
     value: 0,
@@ -246,7 +249,28 @@ pub struct VstdRecord {
     pub uop_id: UopId,
     pub vsq_pos: u64,
     pub vs_value: [u8; VLENB],
+    /// Set-only per occupancy (StoreUnit section 3.5 #3):
+    /// bit per cflow delivered to the PSQ, whole-uop park /
+    /// vec-uop delivery sets every bit.
     pub delivered_mask: u16,
+    /// Cflow bits that must deliver before the record frees;
+    /// latched at last-cflow STA departure.
+    pub expected_mask: u16,
+    pub sta_done: bool,
+}
+
+/// Parent delivery notification for the vstd record: sets
+/// `mask` bits in `delivered_mask` for the named occupancy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VstdDeliveredReq {
+    pub tid: usize,
+    pub vsq_id: u32,
+    pub uop_idx: u8,
+    pub vsq_pos: u64,
+    pub mask: u16,
+    /// Whole-uop delivery on a complete chain: STA already
+    /// landed, so the free gate may close on this mark.
+    pub sta_done: bool,
 }
 
 pub const VSTD_RECORD_EMPTY: VstdRecord = VstdRecord {
@@ -259,6 +283,8 @@ pub const VSTD_RECORD_EMPTY: VstdRecord = VstdRecord {
     vsq_pos: 0,
     vs_value: [0; VLENB],
     delivered_mask: 0,
+    expected_mask: 0,
+    sta_done: false,
 };
 
 /// STA pipeline latch for one lane (s0 -> s1).
@@ -276,6 +302,8 @@ pub struct StaPassLatch {
     pub ps_ls_elem: u8,
     pub is_release_call: bool,
     pub is_last_cflow: bool,
+    /// Vector cflow index within the uop (delivered_mask bit).
+    pub cflow_idx: u8,
     pub vaddr: u64,
     pub line_paddr: u64,
     pub memory_type: u8,
@@ -310,6 +338,7 @@ pub const STA_PASS_LATCH_EMPTY: StaPassLatch = StaPassLatch {
     ps_ls_elem: 0,
     is_release_call: false,
     is_last_cflow: false,
+    cflow_idx: 0,
     vaddr: 0,
     line_paddr: 0,
     memory_type: MEM_TYPE_CACHEABLE,
@@ -527,6 +556,8 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     #[state(default = 0)]
     pub amo_res_ps_idx: usize,
     #[state(default = 0)]
+    pub amo_res_alloc_gen: u8,
+    #[state(default = 0)]
     pub amo_res_line_off: usize,
     #[state(default = 0)]
     pub amo_res_size: u8,
@@ -554,6 +585,8 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     pending_tlb_sent: PendingBatch<(usize, u32), STA_LANES>,
     #[pending]
     pending_tlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
+    #[pending]
+    pending_vstd_delivered: PendingBatch<VstdDeliveredReq, 4>,
 
     pub rob_id_w: u32,
     pub rsv_set_exp: u32,
@@ -713,6 +746,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
             vsq_id: self.amo_res_vsq_id,
             vsq_pos: self.amo_res_vsq_pos,
             ps_idx: self.amo_res_ps_idx,
+            alloc_gen: self.amo_res_alloc_gen,
             line_off: self.amo_res_line_off,
             size: self.amo_res_size,
             value: self.amo_res_value,
@@ -720,8 +754,11 @@ impl<const NT: usize> StoreUnitCL<NT> {
     }
 
     #[callee]
-    pub fn read_vstd_for_uop(&self, key: (usize, u32, u8)) -> (bool, [u8; VLENB]) {
-        let (tid, vsq_id, uop_idx) = key;
+    pub fn read_vstd_for_uop(
+        &self,
+        key: (usize, u32, u8, u64),
+    ) -> (bool, [u8; VLENB], u16) {
+        let (tid, vsq_id, uop_idx, vsq_pos) = key;
         let mut i = 0usize;
         while i < VSTD_CAP {
             let r = self.vstd[i];
@@ -729,12 +766,23 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 && r.tid == tid
                 && r.uop_id.entry_id == vsq_id
                 && r.uop_id.uop_idx == uop_idx
+                && r.vsq_pos == vsq_pos
             {
-                return (true, r.vs_value);
+                return (true, r.vs_value, r.delivered_mask);
             }
             i = i.wrapping_add(1);
         }
-        (false, [0u8; VLENB])
+        (false, [0u8; VLENB], 0)
+    }
+
+    #[callee]
+    pub fn mark_vstd_delivered(&mut self, req: VstdDeliveredReq) {
+        assert!(req.tid < NT, "StoreUnit::mark_vstd_delivered tid out of range");
+        assert!(
+            !self.pending_vstd_delivered.is_full(),
+            "StoreUnit::mark_vstd_delivered batch overflow: delivery edge would be lost"
+        );
+        self.pending_vstd_delivered.push(req);
     }
 
     #[commit]
@@ -864,10 +912,35 @@ impl<const NT: usize> StoreUnitCL<NT> {
             self.amo_res_vsq_id = ao.sq_phys_idx;
             self.amo_res_vsq_pos = ao.vsq_pos;
             self.amo_res_ps_idx = ao.ps_idx;
+            self.amo_res_alloc_gen = ao.alloc_gen;
             self.amo_res_line_off = ao.line_off;
             self.amo_res_size = ao.size;
             self.amo_res_value =
                 pure::compute_amo_rmw(ao.amo_op, ao.old_data, ao.rs2_data, ao.size);
+        }
+
+        // 2a. VStd delivery marks: set-only per occupancy,
+        // incarnation-checked (StoreUnit section 3.5 #3).
+        for dm in self.pending_vstd_delivered.drain() {
+            let mut vi = 0usize;
+            while vi < VSTD_CAP {
+                let r = self.vstd[vi];
+                if r.valid
+                    && r.tid == dm.tid
+                    && r.uop_id.entry_id == dm.vsq_id
+                    && r.uop_id.uop_idx == dm.uop_idx
+                    && r.vsq_pos == dm.vsq_pos
+                {
+                    self.vstd[vi].delivered_mask |= dm.mask;
+                    if dm.sta_done {
+                        self.vstd[vi].sta_done = true;
+                        if self.vstd[vi].expected_mask == 0 {
+                            self.vstd[vi].expected_mask = 0xFFFF;
+                        }
+                    }
+                }
+                vi = vi.wrapping_add(1);
+            }
         }
 
         // 2b. Latch TLB-sent acknowledgements & drain incoming store-side DTLB results.
@@ -886,13 +959,21 @@ impl<const NT: usize> StoreUnitCL<NT> {
             }
         }
 
-        // 3. Advance STA s0 -> s1 (reclaim VStd record after final vector cflow leaves sta_s1, §3.5 #2).
+        // 3. Advance STA s0 -> s1 (latch VStd sta_done/expected
+        // after final vector cflow leaves sta_s1; the record
+        // frees only when delivered_mask completes, §3.5 #3).
         //    Non-faulting STA passes wait in sta_s0 until their DTLB translation result lands.
         let mut hold_s0 = [false; STA_LANES];
         let mut l = 0;
         while l < STA_LANES {
             let prev = self.sta_s1[l];
             if prev.valid && prev.is_vec && prev.is_last_cflow {
+                let n = prev.cflow_idx as u32 + 1;
+                let expected: u16 = if n >= 16 {
+                    0xFFFF
+                } else {
+                    ((1u32 << n) - 1) as u16
+                };
                 let mut vi = 0usize;
                 while vi < VSTD_CAP {
                     let r = self.vstd[vi];
@@ -900,8 +981,10 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         && r.tid == prev.tid
                         && r.uop_id.entry_id == prev.vsq_id
                         && r.uop_id.uop_idx == prev.uop_idx
+                        && r.vsq_pos == prev.vsq_pos
                     {
-                        self.vstd[vi] = VSTD_RECORD_EMPTY;
+                        self.vstd[vi].sta_done = true;
+                        self.vstd[vi].expected_mask = expected;
                     }
                     vi = vi.wrapping_add(1);
                 }
@@ -1036,6 +1119,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 ps_ls_elem: self.vec_plan.count as u8,
                 is_release_call: is_first,
                 is_last_cflow: is_last,
+                cflow_idx: self.vec_cursor as u8,
                 vaddr: cf.line_vaddr,
                 line_paddr: 0,
                 memory_type: MEM_TYPE_CACHEABLE,
@@ -1110,6 +1194,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         ps_ls_elem: 1,
                         is_release_call: true,
                         is_last_cflow: true,
+                        cflow_idx: 0,
                         vaddr: sr.vaddr,
                         line_paddr: 0,
                         memory_type: MEM_TYPE_CACHEABLE,
@@ -1159,6 +1244,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         ps_ls_elem: 2,
                         is_release_call: true,
                         is_last_cflow: false,
+                        cflow_idx: 0,
                         vaddr: sr.vaddr,
                         line_paddr: 0,
                         memory_type: MEM_TYPE_CACHEABLE,
@@ -1192,6 +1278,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         ps_ls_elem: 2,
                         is_release_call: false,
                         is_last_cflow: true,
+                        cflow_idx: 0,
                         vaddr: hi_vaddr,
                         line_paddr: 0,
                         memory_type: MEM_TYPE_CACHEABLE,
@@ -1227,6 +1314,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         ps_ls_elem: 1,
                         is_release_call: true,
                         is_last_cflow: true,
+                        cflow_idx: 0,
                         vaddr: sr.vaddr,
                         line_paddr: 0,
                         memory_type: MEM_TYPE_CACHEABLE,
@@ -1308,6 +1396,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     i += 1;
                 }
                 assert!(free_i < VSTD_CAP, "StoreUnit: VStd table overflow");
+                let old = self.vstd[free_i];
+                let same_occupancy = old.valid && old.vsq_pos == sd.vsq_pos;
                 self.vstd[free_i] = VstdRecord {
                     valid: true,
                     tid: sd.tid,
@@ -1317,7 +1407,19 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     },
                     vsq_pos: sd.vsq_pos,
                     vs_value: sd.vec_value,
-                    delivered_mask: 0,
+                    // Set-only per occupancy: a re-triggered STD
+                    // never resets delivered bits (section 3.5 #3).
+                    delivered_mask: if same_occupancy {
+                        old.delivered_mask
+                    } else {
+                        0
+                    },
+                    expected_mask: if same_occupancy {
+                        old.expected_mask
+                    } else {
+                        0
+                    },
+                    sta_done: same_occupancy && old.sta_done,
                 };
             } else if sd.is_cross_line {
                 if cross_line_accepted {
@@ -1390,6 +1492,23 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     self.vec_cursor = 0;
                 }
             }
+        }
+
+        // VStd free: STA done and every expected cflow
+        // delivered (StoreUnit section 3.5 #3). A record whose
+        // delivery never completes stays resident and visible,
+        // never silently reclaimed at STA departure.
+        let mut vi = 0usize;
+        while vi < VSTD_CAP {
+            let r = self.vstd[vi];
+            if r.valid
+                && r.sta_done
+                && r.expected_mask != 0
+                && (r.delivered_mask & r.expected_mask) == r.expected_mask
+            {
+                self.vstd[vi] = VSTD_RECORD_EMPTY;
+            }
+            vi = vi.wrapping_add(1);
         }
 
         let _ = MEM_TYPE_CACHEABLE;

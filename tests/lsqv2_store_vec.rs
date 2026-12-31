@@ -760,6 +760,8 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
                 form: WD_FORM_CFLOW,
                 entry_or_vsq: ps0 as usize,
                 vsq_id: 0,
+                vsq_pos: 0,
+                alloc_gen: 1,
                 byte_lanes: 0x0F,
                 data: sdata,
                 sc_outcome: 0,

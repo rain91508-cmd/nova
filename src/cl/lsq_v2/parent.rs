@@ -59,8 +59,8 @@ use crate::cl::lsq_v2::store_set::{
 };
 use crate::cl::lsq_v2::store_unit::{
     AmoOldValueReq, AmoResOut, ExecStoreDataReq, ScPollReq, ScPollResp, ScalarExecStoreAddrReq,
-    SetReservationReq, StaPassLatch, StoreSquashReq, StoreUnitCL, VecExecStoreReq, ZeroPartEvent,
-    STA_LANES, VEC_EXEC_STORE_EMPTY,
+    SetReservationReq, StaPassLatch, StoreSquashReq, StoreUnitCL, VecExecStoreReq,
+    VstdDeliveredReq, ZeroPartEvent, STA_LANES, VEC_EXEC_STORE_EMPTY,
 };
 use crate::cl::lsq_v2::types::{
     self, DtlbTranslateReq, DtlbTranslateResult, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP,
@@ -1436,7 +1436,9 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_su_zero_part: Caller<(), ZeroPartEvent>,
     #[caller]
-    pub c_su_vstd: Caller<(usize, u32, u8), (bool, [u8; VLENB])>,
+    pub c_su_vstd: Caller<(usize, u32, u8, u64), (bool, [u8; VLENB], u16)>,
+    #[caller]
+    pub c_su_vstd_delivered: Caller<VstdDeliveredReq, ()>,
     #[caller]
     pub c_su_s0_tlb: Caller<(usize, usize), (bool, DtlbTranslateReq)>,
     #[caller]
@@ -2895,6 +2897,7 @@ impl<
                                     sq_phys_idx: vq.vsq_id,
                                     vsq_pos: vq.pos,
                                     ps_idx: pi.ps_idx,
+                                    alloc_gen: pi.alloc_gen,
                                     line_off: (pi.line_paddr & 0x3F) as usize,
                                     old_data: s3.scalar_data,
                                     rs2_data: pi.rs2_data,
@@ -3833,17 +3836,42 @@ impl<
                 let chain_complete =
                     self.c_psq_is_chain_complete.call((std.tid, std.vsq_pos));
                 let form = if chain_complete { WD_FORM_VEC_UOP } else { WD_FORM_PARK };
-                let nacked = self.c_psq_wdata.call(PsqWriteDataReq {
-                    tid: std.tid,
-                    form,
-                    entry_or_vsq: std.vsq_pos as usize,
-                    vsq_id: std.vsq_id,
-                    byte_lanes: 0xFFFF,
-                    data: std.vec_value,
-                    sc_outcome: 0,
-                    amo_is_capture: false,
-                    cbo_zero: false,
-                });
+                // Once-per-occupancy (StoreUnit section 3.5 #3):
+                // a re-triggered STD whose whole value already
+                // delivered skips the PSQ write entirely.
+                let (_has_vstd, _vs_val, delivered_mask) = self
+                    .c_su_vstd
+                    .call((std.tid, std.vsq_id, std.uop_idx, std.vsq_pos));
+                let nacked = if delivered_mask == 0xFFFF {
+                    false
+                } else {
+                    let n = self.c_psq_wdata.call(PsqWriteDataReq {
+                        tid: std.tid,
+                        form,
+                        entry_or_vsq: std.vsq_pos as usize,
+                        vsq_id: std.vsq_id,
+                        vsq_pos: std.vsq_pos,
+                        alloc_gen: 0,
+                        byte_lanes: 0xFFFF,
+                        data: std.vec_value,
+                        sc_outcome: 0,
+                        amo_is_capture: false,
+                        cbo_zero: false,
+                    });
+                    if !n {
+                        // Accepted park/scatter is the delivery;
+                        // a Nacked park sets nothing (section 3.5 #4).
+                        let _ = self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
+                            tid: std.tid,
+                            vsq_id: std.vsq_id,
+                            uop_idx: std.uop_idx,
+                            vsq_pos: std.vsq_pos,
+                            mask: 0xFFFF,
+                            sta_done: chain_complete,
+                        });
+                    }
+                    n
+                };
                 if nacked && form == WD_FORM_PARK && !replay_search_fired {
                     let rsr = self.c_psq_replay_search.call(PsqReplaySearchReq {
                         tid: std.tid,
@@ -3888,6 +3916,8 @@ impl<
                     form,
                     entry_or_vsq: std.vsq_pos as usize,
                     vsq_id: std.vsq_id,
+                    vsq_pos: std.vsq_pos,
+                    alloc_gen: 0,
                     byte_lanes: 0x00FF,
                     data: sc_bytes,
                     sc_outcome: 0,
@@ -3953,6 +3983,8 @@ impl<
                 form: WD_FORM_CFLOW,
                 entry_or_vsq: amo_r.ps_idx,
                 vsq_id: amo_r.vsq_id,
+                vsq_pos: amo_r.vsq_pos,
+                alloc_gen: amo_r.alloc_gen,
                 byte_lanes: blanes,
                 data: beat,
                 sc_outcome: 0,
@@ -3991,6 +4023,8 @@ impl<
                             form: WD_FORM_RESOLVE,
                             entry_or_vsq: pi.ps_idx,
                             vsq_id: sc.vsq_id,
+                            vsq_pos: sc.pos,
+                            alloc_gen: pi.alloc_gen,
                             byte_lanes: 0,
                             data: [0; VLENB],
                             sc_outcome: ev.sc_outcome,
@@ -4195,8 +4229,11 @@ impl<
                         }
                     }
                 } else if st.is_vec && wr.ok {
-                    let (has_vstd, vs_val) = self.c_su_vstd.call((st.tid, st.vsq_id, st.uop_idx));
-                    if has_vstd {
+                    let (has_vstd, vs_val, delivered_mask) = self
+                        .c_su_vstd
+                        .call((st.tid, st.vsq_id, st.uop_idx, st.vsq_pos));
+                    let cflow_bit: u16 = 1u16.wrapping_shl(st.cflow_idx as u32);
+                    if has_vstd && (delivered_mask & cflow_bit) == 0 {
                         let mut beat_data = [0u8; VLENB];
                         let mut blanes = 0u16;
                         let mut b = 0usize;
@@ -4213,11 +4250,21 @@ impl<
                             form: WD_FORM_CFLOW,
                             entry_or_vsq: wr.ps_idx as usize,
                             vsq_id: st.vsq_id,
+                            vsq_pos: st.vsq_pos,
+                            alloc_gen: wr.alloc_gen,
                             byte_lanes: blanes,
                             data: beat_data,
                             sc_outcome: 0,
                             amo_is_capture: false,
                             cbo_zero: false,
+                        });
+                        let _ = self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
+                            tid: st.tid,
+                            vsq_id: st.vsq_id,
+                            uop_idx: st.uop_idx,
+                            vsq_pos: st.vsq_pos,
+                            mask: cflow_bit,
+                            sta_done: false,
                         });
                     }
                     if st.is_last_cflow {
@@ -6324,6 +6371,11 @@ impl<
                 &mut p.c_su_vstd,
                 &store_unit,
                 StoreUnitCL::<NT>::read_vstd_for_uop_ref(),
+            );
+            bind(
+                &mut p.c_su_vstd_delivered,
+                &store_unit,
+                StoreUnitCL::<NT>::mark_vstd_delivered_ref(),
             );
             bind(
                 &mut p.c_su_amo,

@@ -413,6 +413,7 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
                 sq_phys_idx: 4,
                 vsq_pos: 4,
                 ps_idx: 0,
+                alloc_gen: 0,
                 line_off: 0,
                 old_data: 100,
                 rs2_data: 23,

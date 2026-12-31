@@ -6811,3 +6811,905 @@ fn run_top_line_cross_scenario() -> Coverage {
 fn lsqv2_uvm_pyo3ci_top_line_cross_wrap() {
     let _cov = run_top_line_cross_scenario();
 }
+
+// ============================================================================
+// DEV2 scope (deviation series 2, findings (2) and (5) plus vse
+// delivered_mask): block-seam UVM-style directed scenarios with
+// spec-derived expectations.
+// - PSQ section 3.1 FreeList preview/confirm: the confirm
+//   removes exactly the previewed ids, so the returned
+//   `ps_idx` is the committed slot even when a same-cycle
+//   redirect drops an earlier previewed write_addr (the
+//   dropped reservation frees).
+// - PSQ section 3.2 early-form Nack: park allocations count
+//   against the free list at preview; overcommit Nacks, never
+//   silently drops parked data.
+// - PSQ section 3.2 / StoreUnit section 3.5 #3 incarnation: a
+//   write_data naming a recycled slot / recycled vsq_id from a
+//   dead incarnation drops; meta writers key on vsq_pos.
+// - VSQ section 1.2 staged outputs: an unsent staged canWB
+//   batch or redirect_clean is never overwritten by the next
+//   producer batch (Root1 pacing extended, plan DEV2-S3).
+// - StoreUnit section 3.5 #3: `delivered` is set-only per
+//   occupancy; the vstd record frees only when delivery is
+//   complete, not at last-cflow STA departure alone.
+// ============================================================================
+mod dev2 {
+    use nova::cl::lsq_v2::config::{MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
+    use nova::cl::lsq_v2::psq::{
+        PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDeferredRawOut, PsqDrainPaReq,
+        PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReserveCreditsReq,
+        PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
+        PsqWriteDataReq, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK, WD_FORM_RESOLVE,
+        WD_FORM_VEC_UOP,
+    };
+    use nova::cl::lsq_v2::store_unit::{
+        ExecStoreDataReq, StoreUnitCL, VecExecStoreReq, VstdDeliveredReq,
+        EXEC_STORE_DATA_EMPTY, VEC_EXEC_STORE_EMPTY,
+    };
+    use nova::cl::lsq_v2::types::{
+        BankByteEntry, DtlbTranslateReq, DtlbTranslateResult, BANK_BYTE_EMPTY,
+        DTLB_TRANSLATE_RESULT_EMPTY, VEC_MODE_UNIT_STRIDE,
+    };
+    use nova::cl::lsq_v2::vsq::{
+        VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp,
+        VsqFreeNotifyReq, VsqRedirectCleanReq, VsqRetireWalkReq, VsqSetCanWbReq,
+        VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY,
+    };
+    use nova::cl::lsq_v2::load_unit::{
+        LoadUnitCL, PairedAccepted, PairedDirectOutcome, ScalarExecLoadReq,
+        SCALAR_EXEC_LOAD_EMPTY,
+    };
+    use nova::cl::types::{
+        CBO_NONE, DIRECT_DTLB_HIT, FAULT_NONE, MEM_TYPE_CACHEABLE, PairedLoadResp,
+    };
+    use ratchet::{
+        bind, cl_component, cl_impl, Caller, CompHandle, ExternalId, Pending, PendingBatch,
+        ProbeVal, Sim,
+    };
+
+    type PsqSmall = PhysicalStoreQueueCL<4, 2, 8, 1>;
+    type VsqSmall = VirtualStoreQueueCL<8, 1>;
+
+    #[cl_component]
+    pub struct Dev2PsqSinkCL {
+        #[state(default = 0)]
+        pub cnt: usize,
+        #[pending]
+        p_drain: PendingBatch<PsqDrainPaReq, 4>,
+        #[pending]
+        p_drained: PendingBatch<PsqUopDrainedOut<1>, 4>,
+        #[pending]
+        p_reissue: PendingBatch<PsqReissueTlbOut, 4>,
+        #[pending]
+        p_def: PendingBatch<PsqDeferredRawOut, 4>,
+        #[pending]
+        p_afault: PendingBatch<PsqAsyncFaultOut, 4>,
+        #[pending]
+        p_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
+    }
+    impl Dev2PsqSinkCL {
+        pub fn construct() -> Self {
+            Self::cl_new()
+        }
+    }
+    #[cl_impl]
+    impl Dev2PsqSinkCL {
+        #[callee]
+        pub fn recv_drain(&mut self, r: PsqDrainPaReq) {
+            self.p_drain.push(r);
+        }
+        #[callee]
+        pub fn recv_drained(&mut self, r: PsqUopDrainedOut<1>) {
+            self.p_drained.push(r);
+        }
+        #[callee]
+        pub fn recv_reissue(&mut self, r: PsqReissueTlbOut) {
+            self.p_reissue.push(r);
+        }
+        #[callee]
+        pub fn recv_def(&mut self, r: PsqDeferredRawOut) {
+            self.p_def.push(r);
+        }
+        #[callee]
+        pub fn recv_afault(&mut self, r: PsqAsyncFaultOut) {
+            self.p_afault.push(r);
+        }
+        #[callee]
+        pub fn recv_ncsc(&mut self, r: PsqNcScVerdictOut) {
+            self.p_ncsc.push(r);
+        }
+        #[commit]
+        pub fn commit_logs(&mut self) {
+            for _ in self.p_drain.drain() {
+                self.cnt += 1;
+            }
+            for _ in self.p_drained.drain() {}
+            for _ in self.p_reissue.drain() {}
+            for _ in self.p_def.drain() {}
+            for _ in self.p_afault.drain() {}
+            for _ in self.p_ncsc.drain() {}
+        }
+    }
+
+    struct PsqEnv {
+        sim: Sim,
+        psq: CompHandle<PsqSmall>,
+        resv: Caller<PsqReserveCreditsReq, ()>,
+        waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp>,
+        wdata: Caller<PsqWriteDataReq, bool>,
+        redirect: Caller<PsqRedirectCleanReq, ()>,
+        cancel_ret: Caller<PsqUopKey, ()>,
+        w1a: Caller<PsqUopKey, ()>,
+        id_resv: ExternalId,
+        id_wa: ExternalId,
+        id_wd: ExternalId,
+        id_redir: ExternalId,
+        id_cancel: ExternalId,
+        id_w1a: ExternalId,
+    }
+
+    impl PsqEnv {
+        fn new() -> Self {
+            let mut sim = Sim::new();
+            let psq = sim.add_named("dev2_psq", PsqSmall::construct(5));
+            let sink = sim.add_named("dev2_psq_sink", Dev2PsqSinkCL::construct());
+            {
+                let mut p = psq.borrow_mut();
+                bind(&mut p.out_drain_pa, &sink, Dev2PsqSinkCL::recv_drain_ref());
+                bind(&mut p.out_uop_drained, &sink, Dev2PsqSinkCL::recv_drained_ref());
+                bind(&mut p.out_reissue_tlb, &sink, Dev2PsqSinkCL::recv_reissue_ref());
+                bind(&mut p.out_deferred_raw, &sink, Dev2PsqSinkCL::recv_def_ref());
+                bind(&mut p.out_async_fault, &sink, Dev2PsqSinkCL::recv_afault_ref());
+                bind(&mut p.out_nc_sc_verdict, &sink, Dev2PsqSinkCL::recv_ncsc_ref());
+            }
+            let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+            let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+            let mut wdata: Caller<PsqWriteDataReq, bool> = Caller::unbound();
+            let mut redirect: Caller<PsqRedirectCleanReq, ()> = Caller::unbound();
+            let mut cancel_ret: Caller<PsqUopKey, ()> = Caller::unbound();
+            let mut w1a: Caller<PsqUopKey, ()> = Caller::unbound();
+            bind(&mut resv, &psq, PsqSmall::reserve_credits_ref());
+            bind(&mut waddr, &psq, PsqSmall::write_addr_ref());
+            bind(&mut wdata, &psq, PsqSmall::write_data_ref());
+            bind(&mut redirect, &psq, PsqSmall::redirect_clean_ref());
+            bind(&mut cancel_ret, &psq, PsqSmall::cancel_return_ref());
+            bind(&mut w1a, &psq, PsqSmall::w1a_alloc_clear_ref());
+            let id_resv = sim.declare_external(&resv);
+            let id_wa = sim.declare_external(&waddr);
+            let id_wd = sim.declare_external(&wdata);
+            let id_redir = sim.declare_external(&redirect);
+            let id_cancel = sim.declare_external(&cancel_ret);
+            let id_w1a = sim.declare_external(&w1a);
+            sim.elaborate().expect("elaborate dev2 PSQ");
+            Self {
+                sim,
+                psq,
+                resv,
+                waddr,
+                wdata,
+                redirect,
+                cancel_ret,
+                w1a,
+                id_resv,
+                id_wa,
+                id_wd,
+                id_redir,
+                id_cancel,
+                id_w1a,
+            }
+        }
+
+        fn reserve(&mut self, items: &[(u32, u64)]) {
+            let mut arr = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+            for (i, (id, pos)) in items.iter().enumerate() {
+                arr[i] = PsqReserveItem {
+                    vsq_id: *id,
+                    vsq_pos: *pos,
+                    ns_ls_elem: 1,
+                    ordered: false,
+                    barrier: false,
+                };
+            }
+            let req = PsqReserveCreditsReq {
+                tid: 0,
+                len: items.len(),
+                items: arr,
+            };
+            let (sim, resv, id) = (&mut self.sim, &mut self.resv, self.id_resv);
+            sim.tick_parts(&mut [(id, &mut || resv.call(req))]);
+            sim.tick();
+        }
+
+        fn wa_req(id: u32, pos: u64) -> PsqWriteAddrReq {
+            let mut bm = [BANK_BYTE_EMPTY; VLENB];
+            let mut b2r = [0u8; VLENB];
+            for b in 0..VLENB {
+                b2r[b] = b as u8;
+                if b < 4 {
+                    bm[b] = BankByteEntry {
+                        present: true,
+                        bankaddr: 0,
+                    };
+                }
+            }
+            PsqWriteAddrReq {
+                tid: 0,
+                vsq_id: id,
+                vsq_pos: pos,
+                ns_ls_elem: 1,
+                ps_ls_elem: 1,
+                is_release_call: true,
+                vaddr: 0x1000 + pos * 0x40,
+                line_paddr: 0x8000_1000 + pos * 0x40,
+                bank_map: bm,
+                bank_to_reg: b2r,
+                elem_set: [0; MAX_FLOW_NUM],
+                size: 4,
+                memory_type: MEM_TYPE_CACHEABLE,
+                has_exception: false,
+                nack: false,
+                cbo_class: CBO_NONE,
+                is_sc: false,
+                is_atom_w: false,
+                force_virt: false,
+                priv_mode: 3,
+            }
+        }
+
+        fn tick_wa(&mut self, reqs: &[PsqWriteAddrReq]) -> Vec<PsqWriteAddrResp> {
+            let mut out = Vec::new();
+            let (sim, waddr, id) = (&mut self.sim, &mut self.waddr, self.id_wa);
+            sim.tick_parts(&mut [(id, &mut || {
+                for r in reqs {
+                    out.push(waddr.call(*r));
+                }
+            })]);
+            sim.tick();
+            out
+        }
+
+        fn wd_req(form: u8, entry_or_vsq: usize, vsq_id: u32, byte: u8) -> PsqWriteDataReq {
+            PsqWriteDataReq {
+                tid: 0,
+                form,
+                entry_or_vsq,
+                vsq_id,
+                // Park/vec-uop key on entry_or_vsq; cflow/resolve
+                // tests present the dead owner pos (= vsq_id in
+                // these scenarios) and its first-alloc generation.
+                vsq_pos: vsq_id as u64,
+                alloc_gen: 1,
+                byte_lanes: 0x000F,
+                data: [byte; VLENB],
+                sc_outcome: 0,
+                amo_is_capture: false,
+                cbo_zero: false,
+            }
+        }
+
+        fn tick_wd(&mut self, reqs: &[PsqWriteDataReq]) -> Vec<bool> {
+            let mut out = Vec::new();
+            let (sim, wdata, id) = (&mut self.sim, &mut self.wdata, self.id_wd);
+            sim.tick_parts(&mut [(id, &mut || {
+                for r in reqs {
+                    out.push(wdata.call(*r));
+                }
+            })]);
+            sim.tick();
+            out
+        }
+
+        fn entry_slot(&self, pos: u64, data_only: bool) -> Option<usize> {
+            self.psq
+                .borrow()
+                .entries
+                .iter()
+                .position(|e| e.allocated && e.data_only == data_only && e.vsq_pos == pos)
+        }
+    }
+
+    #[test]
+    fn dev2_psq_returned_ps_idx_is_committed_slot_after_redirect_drop() {
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1)]);
+        // Same cycle: preview pos1, preview pos0, redirect drops
+        // pos1 at commit. Confirm removes exactly the previewed
+        // ids (PSQ section 3.1), so pos0 lands in its returned slot.
+        let mut resps = Vec::new();
+        let (sim, waddr, redirect, id_wa, id_redir) = (
+            &mut env.sim,
+            &mut env.waddr,
+            &mut env.redirect,
+            env.id_wa,
+            env.id_redir,
+        );
+        sim.tick_parts(&mut [
+            (id_wa, &mut || {
+                resps.push(waddr.call(PsqEnv::wa_req(1, 1)));
+                resps.push(waddr.call(PsqEnv::wa_req(0, 0)));
+            }),
+            (id_redir, &mut || {
+                redirect.call(PsqRedirectCleanReq {
+                    tid: 0,
+                    vsq_snap_pos: 1,
+                })
+            }),
+        ]);
+        env.sim.tick();
+        assert!(resps[0].ok && resps[1].ok, "both previews accepted: {resps:?}");
+                assert_eq!(env.entry_slot(1, false), None, "redirected uop allocates nothing");
+        assert_eq!(
+            env.entry_slot(0, false),
+            Some(resps[1].ps_idx as usize),
+            "returned ps_idx must be the committed slot"
+        );
+    }
+
+    #[test]
+    fn dev2_psq_park_overcommit_nacks_never_silent_loss() {
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1), (2, 2), (3, 3)]);
+        // PSQ_SZ=4. Three parks + one write_addr fill the free
+        // list; a fifth allocation in the same cycle must see
+        // the empty list at preview (PSQ section 3.2 Nack form),
+        // and every accepted park must be resident after commit.
+        let mut nacks = Vec::new();
+        let mut resps = Vec::new();
+        let (sim, waddr, wdata, id_wa, id_wd) = (
+            &mut env.sim,
+            &mut env.waddr,
+            &mut env.wdata,
+            env.id_wa,
+            env.id_wd,
+        );
+        sim.tick_parts(&mut [
+            (id_wd, &mut || {
+                nacks.push(wdata.call(PsqEnv::wd_req(WD_FORM_PARK, 0, 0, 0xA0)));
+                nacks.push(wdata.call(PsqEnv::wd_req(WD_FORM_PARK, 1, 1, 0xA1)));
+                nacks.push(wdata.call(PsqEnv::wd_req(WD_FORM_PARK, 2, 2, 0xA2)));
+            }),
+            (id_wa, &mut || {
+                resps.push(waddr.call(PsqEnv::wa_req(3, 3)));
+                resps.push(waddr.call(PsqEnv::wa_req(0, 0)));
+            }),
+        ]);
+        env.sim.tick();
+        // Five allocations, four slots: exactly one preview
+        // rejection (part order decides which), and every
+        // accepted allocation is resident after commit.
+        let rejected = nacks.iter().filter(|n| **n).count()
+            + resps.iter().filter(|r| !r.ok).count();
+        assert_eq!(
+            rejected, 1,
+            "overcommit must reject exactly one at preview: nacks={nacks:?} resps={resps:?}"
+        );
+        for r in resps.iter().filter(|r| !r.ok) {
+            assert!(r.free_list_empty, "rejection reports free-list-empty: {r:?}");
+        }
+        for (i, (pos, byte)) in [(0u64, 0xA0u8), (1, 0xA1), (2, 0xA2)].iter().enumerate() {
+            if !nacks[i] {
+                // Resident as a park entry, or scattered into
+                // the chain when write_addr completed it first:
+                // either way the accepted data landed.
+                let slot = env
+                    .entry_slot(*pos, true)
+                    .or_else(|| env.entry_slot(*pos, false))
+                    .unwrap_or_else(|| panic!("accepted park pos{pos} silently lost"));
+                assert_eq!(env.psq.borrow().entries[slot].data[0], *byte);
+            }
+        }
+        for (i, pos) in [3u64, 0].iter().enumerate() {
+            if resps[i].ok {
+                assert_eq!(
+                    env.entry_slot(*pos, false),
+                    Some(resps[i].ps_idx as usize),
+                    "returned ps_idx must be the committed slot"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dev2_psq_stale_write_data_drops_on_recycled_slot() {
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1), (2, 2), (3, 3)]);
+        let r = env.tick_wa(&[
+            PsqEnv::wa_req(0, 0),
+            PsqEnv::wa_req(1, 1),
+            PsqEnv::wa_req(2, 2),
+        ]);
+        assert!(r.iter().all(|x| x.ok));
+        let r = env.tick_wa(&[PsqEnv::wa_req(3, 3)]);
+        assert!(r[0].ok);
+        let slot0 = env.entry_slot(0, false).expect("pos0 resident");
+        // Free pos0 and recycle its slot for pos4.
+        let (sim, cancel, id) = (&mut env.sim, &mut env.cancel_ret, env.id_cancel);
+        sim.tick_parts(&mut [(id, &mut || {
+            cancel.call(PsqUopKey { tid: 0, vsq_pos: 0 })
+        })]);
+        env.sim.tick();
+        env.sim.tick();
+        env.reserve(&[(4, 4)]);
+        let r = env.tick_wa(&[PsqEnv::wa_req(4, 4)]);
+        assert!(r[0].ok);
+        assert_eq!(
+            env.entry_slot(4, false),
+            Some(slot0),
+            "test premise: slot recycled to pos4"
+        );
+        // Stale cflow + resolve writes from the dead incarnation
+        // (old vsq_id) must drop, never overwrite the occupant.
+        let stale = PsqEnv::wd_req(WD_FORM_CFLOW, slot0, 0, 0xEE);
+        let mut resolve = PsqEnv::wd_req(WD_FORM_RESOLVE, slot0, 0, 0);
+        resolve.sc_outcome = 2;
+        env.tick_wd(&[stale, resolve]);
+        let e = env.psq.borrow().entries[slot0];
+        assert_eq!(e.vsq_pos, 4);
+        assert_ne!(e.data[0], 0xEE, "stale cflow write overwrote recycled slot");
+        assert!(!e.data_valid, "stale resolve write completed recycled slot");
+    }
+
+    #[test]
+    fn dev2_psq_vec_uop_and_meta_writers_key_on_vsq_pos() {
+        let mut env = PsqEnv::new();
+        env.reserve(&[(5, 0)]);
+        assert!(env.tick_wa(&[PsqEnv::wa_req(5, 0)])[0].ok);
+        let (sim, cancel, id) = (&mut env.sim, &mut env.cancel_ret, env.id_cancel);
+        sim.tick_parts(&mut [(id, &mut || {
+            cancel.call(PsqUopKey { tid: 0, vsq_pos: 0 })
+        })]);
+        env.sim.tick();
+        // Recycled vsq_id 5 at pos8 (same meta slot, pt=8).
+        env.reserve(&[(5, 8)]);
+        assert!(env.tick_wa(&[PsqEnv::wa_req(5, 8)])[0].ok);
+        env.tick_wd(&[PsqEnv::wd_req(WD_FORM_VEC_UOP, 8, 5, 0x22)]);
+        let slot = env.entry_slot(8, false).expect("pos8 resident");
+        assert_eq!(env.psq.borrow().entries[slot].data[0], 0x22);
+        // Stale vec-uop write keyed to dead pos0, same vsq_id.
+        env.tick_wd(&[PsqEnv::wd_req(WD_FORM_VEC_UOP, 0, 5, 0xEE)]);
+        assert_eq!(
+            env.psq.borrow().entries[slot].data[0],
+            0x22,
+            "stale vec-uop write aliased recycled vsq_id"
+        );
+        // w1a_alloc_clear for a different incarnation of the
+        // same meta slot must not clear the live meta.
+        env.reserve(&[(1, 1)]);
+        let (sim, w1a, id) = (&mut env.sim, &mut env.w1a, env.id_w1a);
+        sim.tick_parts(&mut [(id, &mut || {
+            w1a.call(PsqUopKey { tid: 0, vsq_pos: 9 })
+        })]);
+        let r = env.tick_wa(&[PsqEnv::wa_req(1, 1)]);
+        assert!(r[0].ok, "stale w1a clear killed live meta: {r:?}");
+    }
+
+    // ---- VSQ staged-output pacing (finding (5)) ----
+
+    #[cl_component]
+    pub struct Dev2VsqSinkCL {
+        #[state(default = false)]
+        pub ready: bool,
+        #[state(default = [VsqSetCanWbReq {
+            tid: 0,
+            len: 0,
+            vsq_ids: [0; 16],
+            positions: [0; 16],
+        }; 8])]
+        pub can_wb_log: [VsqSetCanWbReq; 8],
+        #[state(default = 0)]
+        pub can_wb_cnt: usize,
+        #[state(default = [VsqRedirectCleanReq {
+            valid: false,
+            tid: 0,
+            boundary_rob_idx: 0,
+            vsq_snap: 0,
+            include: false,
+        }; 8])]
+        pub redir_log: [VsqRedirectCleanReq; 8],
+        #[state(default = 0)]
+        pub redir_cnt: usize,
+        #[pending]
+        p_can_wb: PendingBatch<VsqSetCanWbReq, 4>,
+        #[pending]
+        p_redir: PendingBatch<VsqRedirectCleanReq, 4>,
+        #[pending]
+        p_free: PendingBatch<VsqFreeNotifyReq, 4>,
+        #[pending]
+        p_ready: Pending<bool>,
+    }
+    impl Dev2VsqSinkCL {
+        pub fn construct() -> Self {
+            Self::cl_new()
+        }
+    }
+    #[cl_impl]
+    impl Dev2VsqSinkCL {
+        #[callee(rdy = self.ready)]
+        pub fn recv_can_wb(&mut self, r: VsqSetCanWbReq) {
+            self.p_can_wb.push(r);
+        }
+        #[callee(rdy = self.ready)]
+        pub fn recv_redirect(&mut self, r: VsqRedirectCleanReq) {
+            self.p_redir.push(r);
+        }
+        #[callee]
+        pub fn recv_free(&mut self, r: VsqFreeNotifyReq) {
+            self.p_free.push(r);
+        }
+        #[callee]
+        pub fn set_ready(&mut self, v: bool) {
+            self.p_ready.set(v);
+        }
+        #[commit]
+        pub fn commit_logs(&mut self) {
+            if let Some(v) = self.p_ready.try_consume() {
+                self.ready = v;
+            }
+            for r in self.p_can_wb.drain() {
+                if self.can_wb_cnt < 8 {
+                    self.can_wb_log[self.can_wb_cnt] = r;
+                    self.can_wb_cnt += 1;
+                }
+            }
+            for r in self.p_redir.drain() {
+                if self.redir_cnt < 8 {
+                    self.redir_log[self.redir_cnt] = r;
+                    self.redir_cnt += 1;
+                }
+            }
+            for _ in self.p_free.drain() {}
+        }
+    }
+
+    #[test]
+    fn dev2_vsq_staged_can_wb_redirect_not_overwritten_unsent() {
+        let mut sim = Sim::new();
+        let vsq = sim.add_named("dev2_vsq", VsqSmall::construct());
+        let sink = sim.add_named("dev2_vsq_sink", Dev2VsqSinkCL::construct());
+        {
+            let mut v = vsq.borrow_mut();
+            bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
+            bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
+            bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
+        }
+        let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
+        let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
+        let mut retire: Caller<VsqRetireWalkReq, ()> = Caller::unbound();
+        let mut cancel: Caller<VsqCancelAfterReq, ()> = Caller::unbound();
+        let mut ready: Caller<bool, ()> = Caller::unbound();
+        bind(&mut enq, &vsq, VsqSmall::enq_alloc_ref());
+        bind(&mut exec, &vsq, VsqSmall::set_executed_ref());
+        bind(&mut retire, &vsq, VsqSmall::retire_walk_ref());
+        bind(&mut cancel, &vsq, VsqSmall::cancel_after_ref());
+        bind(&mut ready, &sink, Dev2VsqSinkCL::set_ready_ref());
+        let id_enq = sim.declare_external(&enq);
+        let id_exec = sim.declare_external(&exec);
+        let id_retire = sim.declare_external(&retire);
+        let id_cancel = sim.declare_external(&cancel);
+        let id_ready = sim.declare_external(&ready);
+        sim.elaborate().expect("elaborate dev2 VSQ");
+
+        // Enqueue 4 stores rob 10..13, mark executed.
+        let mut items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+        for i in 0..4 {
+            items[i].tid = 0;
+            items[i].rob_idx = 10 + i as u32;
+            items[i].ns_ls_elem = 1;
+        }
+        let mut resp = None;
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            resp = Some(enq.call(VsqEnqAllocReq {
+                tid: 0,
+                len: 4,
+                items,
+            }));
+        })]);
+        assert!(resp.expect("enq resp").accepted);
+        let mut exec_items = [VSQ_EXEC_ITEM_EMPTY; 5];
+        for i in 0..4 {
+            exec_items[i].tid = 0;
+            exec_items[i].pos = i as u64;
+        }
+        sim.tick_parts(&mut [(id_exec, &mut || {
+            exec.call(VsqSetExecutedReq {
+                tid: 0,
+                len: 4,
+                items: exec_items,
+            })
+        })]);
+
+        // Sink not ready: first canWB batch stages unsent, the
+        // second producer batch must not overwrite it.
+        let walk = |head: u32| VsqRetireWalkReq {
+            tid: 0,
+            youngest_seqnum: ProbeVal::new(0),
+            retire_pos: 0,
+            rob_head_len: 1,
+            rob_heads: [head, 0, 0, 0, 0, 0, 0, 0],
+            retire_ready_pos: 4,
+            resp_frontier_pos: 4,
+        };
+        sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk(10)))]);
+        sim.tick();
+        sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk(11)))]);
+        sim.tick();
+        // Same for redirect_clean: two cancels while unsent.
+        sim.tick_parts(&mut [(id_cancel, &mut || {
+            cancel.call(VsqCancelAfterReq {
+                tid: 0,
+                boundary_rob_idx: 13,
+                vsq_snap: 3,
+                include: true,
+            })
+        })]);
+        sim.tick();
+        sim.tick_parts(&mut [(id_cancel, &mut || {
+            cancel.call(VsqCancelAfterReq {
+                tid: 0,
+                boundary_rob_idx: 12,
+                vsq_snap: 2,
+                include: true,
+            })
+        })]);
+        sim.tick();
+        assert_eq!(sink.borrow().can_wb_cnt, 0, "sink was not ready");
+        assert_eq!(sink.borrow().redir_cnt, 0, "sink was not ready");
+
+        sim.tick_parts(&mut [(id_ready, &mut || ready.call(true))]);
+        for _ in 0..6 {
+            sim.tick();
+        }
+        let s = sink.borrow();
+        let mut positions: Vec<u64> = Vec::new();
+        for i in 0..s.can_wb_cnt {
+            for k in 0..s.can_wb_log[i].len {
+                positions.push(s.can_wb_log[i].positions[k]);
+            }
+        }
+        assert!(
+            positions.contains(&0) && positions.contains(&1),
+            "unsent canWB batch overwritten, delivered positions {positions:?}"
+        );
+        let snaps: Vec<u64> = (0..s.redir_cnt).map(|i| s.redir_log[i].vsq_snap).collect();
+        assert_eq!(
+            snaps,
+            vec![3, 2],
+            "unsent redirect_clean overwritten, delivered snaps {snaps:?}"
+        );
+    }
+
+    // ---- vse delivered_mask (StoreUnit section 3.5 #3) ----
+
+    #[test]
+    fn dev2_vstd_record_freed_only_when_delivery_complete() {
+        let mut sim = Sim::new();
+        let su = sim.add_named("dev2_su", StoreUnitCL::<1>::construct(6, 6));
+        let mut std_c: Caller<ExecStoreDataReq, ()> = Caller::unbound();
+        let mut sta_c: Caller<VecExecStoreReq, ()> = Caller::unbound();
+        let mut peek_c: Caller<(usize, usize), (bool, DtlbTranslateReq)> = Caller::unbound();
+        let mut sent_c: Caller<(usize, u32), ()> = Caller::unbound();
+        let mut res_c: Caller<DtlbTranslateResult, ()> = Caller::unbound();
+        let mut mark_c: Caller<VstdDeliveredReq, ()> = Caller::unbound();
+        bind(&mut std_c, &su, StoreUnitCL::<1>::execute_store_data_ref());
+        bind(&mut sta_c, &su, StoreUnitCL::<1>::execute_vec_store_ref());
+        bind(&mut peek_c, &su, StoreUnitCL::<1>::peek_s0_translate_req_ref());
+        bind(&mut sent_c, &su, StoreUnitCL::<1>::mark_s0_tlb_sent_ref());
+        bind(&mut res_c, &su, StoreUnitCL::<1>::deliver_tlb_result_ref());
+        bind(&mut mark_c, &su, StoreUnitCL::<1>::mark_vstd_delivered_ref());
+        let id_std = sim.declare_external(&std_c);
+        let id_sta = sim.declare_external(&sta_c);
+        let id_peek = sim.declare_external(&peek_c);
+        let id_sent = sim.declare_external(&sent_c);
+        let id_res = sim.declare_external(&res_c);
+        let id_mark = sim.declare_external(&mark_c);
+        sim.elaborate().expect("elaborate dev2 StoreUnit");
+
+        // STD first: vstd record allocated, nothing delivered yet
+        // at the StoreUnit seam (Parent routes the park).
+        sim.tick_parts(&mut [(id_std, &mut || {
+            let mut req = EXEC_STORE_DATA_EMPTY;
+            req.valid = true;
+            req.is_vec = true;
+            req.tid = 0;
+            req.vsq_id = 0;
+            req.vsq_pos = 0;
+            req.uop_idx = 0;
+            req.vec_value = [0xAB; VLENB];
+            std_c.call(req);
+        })]);
+        sim.tick();
+        assert_eq!(su.borrow().vstd.iter().filter(|r| r.valid).count(), 1);
+
+        // STA: vse32-shaped unit-stride, vl=8, two cflows.
+        sim.tick_parts(&mut [(id_sta, &mut || {
+            sta_c.call(VecExecStoreReq {
+                valid: true,
+                tid: 0,
+                rob_idx: 1,
+                uop_idx: 0,
+                vsq_id: 0,
+                vsq_pos: 0,
+                base_vaddr: 0x1038,
+                vec_mode: VEC_MODE_UNIT_STRIDE,
+                sew: 32,
+                eew: 32,
+                vl: 8,
+                ns_ls_elem: 2,
+                vma_mask: 0xFF,
+                ..VEC_EXEC_STORE_EMPTY
+            })
+        })]);
+        // Pump DTLB: peek lane 2, mark sent, deliver result.
+        for _ in 0..16 {
+            let mut peeked: Option<DtlbTranslateReq> = None;
+            sim.tick_parts(&mut [(id_peek, &mut || {
+                let (valid, req) = peek_c.call((2, 6));
+                if valid {
+                    peeked = Some(req);
+                }
+            })]);
+            if let Some(req) = peeked {
+                sim.tick_parts(&mut [(id_sent, &mut || sent_c.call((2, 7)))]);
+                let mut res = DTLB_TRANSLATE_RESULT_EMPTY;
+                res.paddr = 0x8000_0000 | req.vaddr;
+                res.tlb_hint = 7;
+                res.is_sq = true;
+                sim.tick_parts(&mut [(id_res, &mut || res_c.call(res))]);
+            }
+        }
+        for _ in 0..4 {
+            sim.tick();
+        }
+        // STA fully departed, but no delivery was marked: the
+        // record must survive (mask incomplete), otherwise a
+        // later per-cflow delivery reads a freed record.
+        let su_b = su.borrow();
+        let live: Vec<_> = su_b.vstd.iter().filter(|r| r.valid).collect();
+        assert_eq!(
+            live.len(),
+            1,
+            "vstd freed at STA departure with delivered_mask incomplete"
+        );
+        assert_eq!(live[0].delivered_mask, 0);
+        drop(live);
+        drop(su_b);
+        // Delivery completes: mask full + STA done frees it.
+        sim.tick_parts(&mut [(id_mark, &mut || {
+            mark_c.call(VstdDeliveredReq {
+                tid: 0,
+                vsq_id: 0,
+                uop_idx: 0,
+                vsq_pos: 0,
+                mask: 0xFFFF,
+                sta_done: true,
+            })
+        })]);
+        sim.tick();
+        assert_eq!(
+            su.borrow().vstd.iter().filter(|r| r.valid).count(),
+            0,
+            "vstd not freed after delivery complete"
+        );
+    }
+
+    // ---- Paired echo skid (vse32 freeze root) ----
+
+    #[test]
+    fn dev2_paired_echo_younger_does_not_destroy_older_same_lane() {
+        // Two paired passes in flight on lane 0: the older at s3,
+        // the younger behind it. Both data echoes land in one
+        // batch before s3 consumes the older echo. ADR-0005
+        // paired echo is exactly-once per key, so the younger
+        // echo must not destroy the older one: the older pass
+        // completes with its own data, then the younger pass
+        // completes from its buffered echo without redelivery.
+        let mut sim = Sim::new();
+        let lu = sim.add_named("dev2_lu", LoadUnitCL::<1>::construct(7));
+        let mut ex: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
+        let mut acc: Caller<PairedAccepted, ()> = Caller::unbound();
+        let mut outc: Caller<PairedDirectOutcome, ()> = Caller::unbound();
+        let mut resp: Caller<PairedLoadResp, ()> = Caller::unbound();
+        bind(&mut ex, &lu, LoadUnitCL::<1>::execute_load_ref());
+        bind(&mut acc, &lu, LoadUnitCL::<1>::deliver_paired_accepted_ref());
+        bind(
+            &mut outc,
+            &lu,
+            LoadUnitCL::<1>::deliver_direct_dtlb_outcome_ref(),
+        );
+        bind(&mut resp, &lu, LoadUnitCL::<1>::deliver_paired_resp_ref());
+        let id_ex = sim.declare_external(&ex);
+        let id_acc = sim.declare_external(&acc);
+        let id_outc = sim.declare_external(&outc);
+        let id_resp = sim.declare_external(&resp);
+        sim.elaborate().expect("elaborate dev2 LoadUnit");
+
+        let load = |rob: u32, lq: u32, vaddr: u64| ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: rob,
+            lq_idx: lq,
+            lq_pos: lq as u64,
+            vaddr,
+            size: 8,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        };
+        let accepted = |lq: u32, lrq: usize| PairedAccepted {
+            lane: 0,
+            tid: 0,
+            lq_idx: lq,
+            lrq_idx: lrq,
+        };
+        let outcome = |lrq: usize, paddr: u64| PairedDirectOutcome {
+            lane: 0,
+            tid: 0,
+            cflow_hint: lrq,
+            outcome: DIRECT_DTLB_HIT,
+            paddr,
+            memory_type: MEM_TYPE_CACHEABLE,
+            fault: FAULT_NONE,
+            demand: true,
+            squashed: false,
+        };
+        let echo = |lrq: usize, lq: usize, data: u64| PairedLoadResp {
+            lane: 0,
+            tid: 0,
+            idx: lq,
+            is_frag1: false,
+            cflow_hint: lrq,
+            data,
+            beat_data: [0; VLENB],
+            fault: 0,
+            exok: false,
+            retry: false,
+        };
+
+        // Older load enters s0 lane 0.
+        sim.tick_parts(&mut [(id_ex, &mut || ex.call(load(1, 1, 0x1000)))]);
+        sim.tick();
+        // Older paired-accepted + demand outcome: s0->s1.
+        sim.tick_parts(&mut [
+            (id_acc, &mut || acc.call(accepted(1, 11))),
+            (id_outc, &mut || outc.call(outcome(11, 0x8000_1000))),
+        ]);
+        sim.tick();
+        // Younger load issues into the freed s0 of the same
+        // lane; older s1->s2.
+        sim.tick_parts(&mut [(id_ex, &mut || ex.call(load(2, 2, 0x1008)))]);
+        sim.tick();
+        // Younger paired-accepted + demand outcome: younger
+        // s0->s1, older s2->s3.
+        sim.tick_parts(&mut [
+            (id_acc, &mut || acc.call(accepted(2, 12))),
+            (id_outc, &mut || outc.call(outcome(12, 0x8000_1008))),
+        ]);
+        sim.tick();
+        // Both echoes land before s3 consumes the older one.
+        sim.tick_parts(&mut [(id_resp, &mut || {
+            resp.call(echo(11, 1, 0xAAAA_AAAA_AAAA_AAAA));
+            resp.call(echo(12, 2, 0xBBBB_BBBB_BBBB_BBBB));
+        })]);
+        sim.tick();
+        let o = lu.borrow().s3_out[0];
+        assert!(
+            o.completed && o.lq_idx == 1 && o.scalar_data == 0xAAAA_AAAA_AAAA_AAAA,
+            "older paired echo destroyed by younger echo on same lane:              completed={} parked={} lq_idx={} data={:#x}",
+            o.completed, o.parked, o.lq_idx, o.scalar_data
+        );
+        // Younger pass reaches s3 and completes from its own
+        // buffered echo, with no redelivery.
+        let mut younger_done = false;
+        for _ in 0..6 {
+            sim.tick();
+            for o in lu.borrow().s3_out {
+                if o.completed
+                    && o.lq_idx == 2
+                    && o.scalar_data == 0xBBBB_BBBB_BBBB_BBBB
+                {
+                    younger_done = true;
+                }
+            }
+        }
+        assert!(younger_done, "younger paired echo lost");
+    }
+}

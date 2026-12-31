@@ -413,6 +413,17 @@ pub struct VirtualStoreQueueCL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     staged_redirect: VsqRedirectCleanReq,
     #[next]
     staged_redirect_next: Next<VsqRedirectCleanReq>,
+    // Skid queues behind the staged emit slots (DEV2 (5)):
+    // a producer batch never overwrites an unsent staged
+    // batch; it skids here and refills the slot on drain.
+    #[state(default = [VSQ_SET_CAN_WB_EMPTY; 4])]
+    skid_can_wb: [VsqSetCanWbReq; 4],
+    #[state(default = 0)]
+    skid_can_wb_len: usize,
+    #[state(default = [VSQ_REDIRECT_CLEAN_EMPTY; 4])]
+    skid_redirect: [VsqRedirectCleanReq; 4],
+    #[state(default = 0)]
+    skid_redirect_len: usize,
     #[state(default = VSQ_FREE_NOTIFY_EMPTY)]
     staged_free_notify: VsqFreeNotifyReq,
     #[next]
@@ -820,6 +831,26 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
 
     #[commit]
     pub fn commit_state(&mut self) {
+        // Refill emit slots drained by up_emit from the skids,
+        // oldest first, before this cycle's producers stage.
+        if self.staged_can_wb.len == 0 && self.skid_can_wb_len > 0 {
+            self.staged_can_wb = self.skid_can_wb[0];
+            let mut i = 1;
+            while i < self.skid_can_wb_len {
+                self.skid_can_wb[i - 1] = self.skid_can_wb[i];
+                i += 1;
+            }
+            self.skid_can_wb_len -= 1;
+        }
+        if !self.staged_redirect.valid && self.skid_redirect_len > 0 {
+            self.staged_redirect = self.skid_redirect[0];
+            let mut i = 1;
+            while i < self.skid_redirect_len {
+                self.skid_redirect[i - 1] = self.skid_redirect[i];
+                i += 1;
+            }
+            self.skid_redirect_len -= 1;
+        }
         let pt = self.pt();
         let w = self.vsq_id_w();
 
@@ -935,13 +966,26 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     p += 1;
                 }
             }
-            self.staged_redirect = VsqRedirectCleanReq {
-                valid: true,
-                tid,
-                boundary_rob_idx: c.boundary_rob_idx,
-                vsq_snap: c.vsq_snap,
-                include: c.include,
-            };
+            // Stage, never overwrite an unsent redirect (DEV2 (5)).
+            {
+                let req = VsqRedirectCleanReq {
+                    valid: true,
+                    tid,
+                    boundary_rob_idx: c.boundary_rob_idx,
+                    vsq_snap: c.vsq_snap,
+                    include: c.include,
+                };
+                if !self.staged_redirect.valid && self.skid_redirect_len == 0 {
+                    self.staged_redirect = req;
+                } else {
+                    assert!(
+                        self.skid_redirect_len < 4,
+                        "VSQ::redirect_clean skid overflow: redirect would be lost"
+                    );
+                    self.skid_redirect[self.skid_redirect_len] = req;
+                    self.skid_redirect_len += 1;
+                }
+            }
         }
 
         // Step 2: Marked-entry skip (runs every pass without needing a commit event, VSQ §4.1)
@@ -990,6 +1034,24 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         if let Some(rw) = self.pending_retire.try_consume() {
             let tid = rw.tid;
             self.last_resp_frontier[tid] = rw.resp_frontier_pos;
+            if can_wb_batch.len > 0 && can_wb_batch.tid != tid {
+                {
+                    // Stage, never overwrite an unsent batch (DEV2 (5)).
+                    if can_wb_batch.len > 0 {
+                        if self.staged_can_wb.len == 0 && self.skid_can_wb_len == 0 {
+                            self.staged_can_wb = can_wb_batch;
+                        } else {
+                            assert!(
+                                self.skid_can_wb_len < 4,
+                                "VSQ::set_can_wb skid overflow: canWB batch would be lost"
+                            );
+                            self.skid_can_wb[self.skid_can_wb_len] = can_wb_batch;
+                            self.skid_can_wb_len += 1;
+                        }
+                    }
+                }
+                can_wb_batch = VSQ_SET_CAN_WB_EMPTY;
+            }
             can_wb_batch.tid = tid;
             let mut retired_cnt = 0usize;
             while self.retire_ptr[tid] < self.enq_ptr[tid] {
@@ -1002,6 +1064,12 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 }
                 assert!(e.allocated, "VSQ::retire_walk met unallocated hole at head");
                 assert!(!e.retired, "VSQ::retire_walk met already-retired entry at head");
+                // Batch full: stop the walk here; the entry
+                // retires next pass. Marking it canWB while
+                // dropping its position would lose the edge.
+                if can_wb_batch.len >= VSQ_CAN_WB_MAX {
+                    break;
+                }
 
                 // Check if entry's rob_idx is in this cycle's retiring heads.
                 let mut in_heads = false;
@@ -1058,9 +1126,21 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
             );
         }
 
-        if can_wb_batch.len > 0 {
-            self.staged_can_wb = can_wb_batch;
-        }
+        {
+                    // Stage, never overwrite an unsent batch (DEV2 (5)).
+                    if can_wb_batch.len > 0 {
+                        if self.staged_can_wb.len == 0 && self.skid_can_wb_len == 0 {
+                            self.staged_can_wb = can_wb_batch;
+                        } else {
+                            assert!(
+                                self.skid_can_wb_len < 4,
+                                "VSQ::set_can_wb skid overflow: canWB batch would be lost"
+                            );
+                            self.skid_can_wb[self.skid_can_wb_len] = can_wb_batch;
+                            self.skid_can_wb_len += 1;
+                        }
+                    }
+                }
 
         // Step 2a: Separate FREE/DEALLOC step (VSQ §3.2 #1a).
         let mut free_notify = VSQ_FREE_NOTIFY_EMPTY;

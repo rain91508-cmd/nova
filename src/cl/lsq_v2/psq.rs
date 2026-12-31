@@ -271,15 +271,23 @@ pub struct PsqWriteAddrResp {
     pub ok: bool,
     pub ps_idx: u32,
     pub free_list_empty: bool,
+    /// Allocation generation the reserved slot takes at commit;
+    /// per-cflow/resolve `write_data` presents it back so a
+    /// stale write onto a recycled slot drops (DEV2 (2)).
+    pub alloc_gen: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PsqWriteDataReq {
     pub tid: usize,
     pub form: u8,
-    /// `ps_idx` for `WD_FORM_CFLOW`/`WD_FORM_RESOLVE`; `vsq_pos` for `WD_FORM_PARK`.
+    /// `ps_idx` for `WD_FORM_CFLOW`/`WD_FORM_RESOLVE`; `vsq_pos` for `WD_FORM_PARK`/`WD_FORM_VEC_UOP`.
     pub entry_or_vsq: usize,
     pub vsq_id: u32,
+    /// Owner incarnation: cflow/resolve writes land only on an
+    /// entry whose `vsq_pos` and `alloc_gen` both match.
+    pub vsq_pos: u64,
+    pub alloc_gen: u8,
     pub byte_lanes: u16,
     pub data: [u8; VLENB],
     pub sc_outcome: u8,
@@ -363,6 +371,11 @@ pub struct PsqRedirectCleanReq {
     pub tid: usize,
     pub vsq_snap_pos: u64,
 }
+
+pub const PSQ_REDIRECT_CLEAN_EMPTY: PsqRedirectCleanReq = PsqRedirectCleanReq {
+    tid: 0,
+    vsq_snap_pos: 0,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PsqUopKey {
@@ -517,6 +530,7 @@ pub struct PsqFrontiers {
 pub struct PsqUopEntryInfo {
     pub valid: bool,
     pub ps_idx: usize,
+    pub alloc_gen: u8,
     pub addr_valid: bool,
     pub data_arrived: bool,
     pub line_paddr: u64,
@@ -530,6 +544,7 @@ pub struct PsqUopEntryInfo {
 pub const PSQ_UOP_ENTRY_INFO_EMPTY: PsqUopEntryInfo = PsqUopEntryInfo {
     valid: false,
     ps_idx: 0,
+    alloc_gen: 0,
     addr_valid: false,
     data_arrived: false,
     line_paddr: 0,
@@ -647,15 +662,15 @@ pub struct PhysicalStoreQueueCL<
     #[pending]
     pending_reserve: PendingBatch<PsqReserveCreditsReq, 2>,
     #[pending(vis = bypass)]
-    pending_waddr: PendingBatch<PsqWriteAddrReq, PSQ_STA_PORTS>,
+    pending_waddr: PendingBatch<(PsqWriteAddrReq, usize), PSQ_STA_PORTS>,
     #[pending]
-    pending_wdata: PendingBatch<PsqWriteDataReq, PSQ_STD_PORTS>,
+    pending_wdata: PendingBatch<(PsqWriteDataReq, usize), PSQ_STD_PORTS>,
     #[pending]
     pending_fwd: Pending<PsqForwardQueryReq>,
     #[pending]
-    pending_can_wb: Pending<PsqSetCanWbReq>,
+    pending_can_wb: PendingBatch<PsqSetCanWbReq, 4>,
     #[pending]
-    pending_redirect: Pending<PsqRedirectCleanReq>,
+    pending_redirect: PendingBatch<PsqRedirectCleanReq, 4>,
     #[pending]
     // Width matches the VSQ free-notify burst
     // (VSQ_FREE_NOTIFY_MAX = 16): Parent order 8c fires one
@@ -798,22 +813,39 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 ok: false,
                 ps_idx: PSQ_IDX_NONE,
                 free_list_empty: false,
+                alloc_gen: 0,
             };
         }
-        let prior = self.pending_waddr.len();
+        // Reserve-on-preview (PSQ section 3.1 preview/confirm,
+        // DEV2 (2)): park reservations count beside write_addr
+        // previews, the returned ps_idx is the slot commit
+        // allocates, and a dropped reservation frees its slot
+        // at commit instead of shifting later allocations.
+        let prior = {
+            let mut n = self.pending_waddr.len();
+            for (_, slot) in self.pending_wdata.iter() {
+                if *slot < PSQ_SZ {
+                    n += 1;
+                }
+            }
+            n
+        };
         if !lq_support::pure::fl_can_allocate(&self.free_list, 0, prior, false, MAX_FLOW_NUM) {
             return PsqWriteAddrResp {
                 ok: false,
                 ps_idx: PSQ_IDX_NONE,
                 free_list_empty: true,
+                alloc_gen: 0,
             };
         }
         let slot = lq_support::pure::fl_allocate_slot(&self.free_list, 0, prior);
-        self.pending_waddr.push(req);
+        let alloc_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & 0x7;
+        self.pending_waddr.push((req, slot));
         PsqWriteAddrResp {
             ok: true,
             ps_idx: slot as u32,
             free_list_empty: false,
+            alloc_gen,
         }
     }
 
@@ -821,13 +853,59 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     #[callee]
     pub fn write_data(&mut self, req: PsqWriteDataReq) -> bool {
         assert!(req.tid < NT, "PSQ::write_data tid out of range");
+        let mut reserved = PSQ_SZ;
         if req.form == WD_FORM_PARK {
-            let prior = self.pending_waddr.len();
-            if !lq_support::pure::fl_can_allocate(&self.free_list, 0, prior, false, MAX_FLOW_NUM) {
-                return true; // Nacked early park (§3.2)
+            // Reserve a park slot at preview only when commit
+            // will need one: live owner, chain not complete,
+            // no park entry resident yet. Overcommit Nacks
+            // here (PSQ section 3.2), never silently at commit.
+            let pt = self.vsq_pt();
+            let mi = req.tid * pt + (req.entry_or_vsq % pt);
+            let m = self.uop_meta[mi];
+            let chain_complete =
+                m.sta_done && m.addr_arrived_cnt >= m.ps_ls_elem_latched;
+            let mut park_resident = false;
+            let mut pi = 0usize;
+            while pi < PSQ_SZ {
+                let pe = self.entries[pi];
+                if pe.allocated
+                    && pe.data_only
+                    && pe.tid == req.tid
+                    && pe.vsq_pos == req.entry_or_vsq as u64
+                {
+                    park_resident = true;
+                    break;
+                }
+                pi += 1;
+            }
+            if m.live
+                && m.vsq_pos == req.entry_or_vsq as u64
+                && !m.replay_freed
+                && !chain_complete
+                && !park_resident
+            {
+                let prior = {
+            let mut n = self.pending_waddr.len();
+            for (_, slot) in self.pending_wdata.iter() {
+                if *slot < PSQ_SZ {
+                    n += 1;
+                }
+            }
+            n
+        };
+                if !lq_support::pure::fl_can_allocate(
+                    &self.free_list,
+                    0,
+                    prior,
+                    false,
+                    MAX_FLOW_NUM,
+                ) {
+                    return true; // Nacked early park (PSQ section 3.2)
+                }
+                reserved = lq_support::pure::fl_allocate_slot(&self.free_list, 0, prior);
             }
         }
-        self.pending_wdata.push(req);
+        self.pending_wdata.push((req, reserved));
         false
     }
 
@@ -871,13 +949,21 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     #[callee]
     pub fn set_can_wb(&mut self, req: PsqSetCanWbReq) {
         assert!(req.tid < NT, "PSQ::set_can_wb tid out of range");
-        self.pending_can_wb.set(req);
+        assert!(
+            !self.pending_can_wb.is_full(),
+            "PSQ::set_can_wb batch overflow: canWB edge would be lost"
+        );
+        self.pending_can_wb.push(req);
     }
 
     #[callee]
     pub fn redirect_clean(&mut self, req: PsqRedirectCleanReq) {
         assert!(req.tid < NT, "PSQ::redirect_clean tid out of range");
-        self.pending_redirect.set(req);
+        assert!(
+            !self.pending_redirect.is_full(),
+            "PSQ::redirect_clean batch overflow: redirect would be lost"
+        );
+        self.pending_redirect.push(req);
     }
 
     #[callee]
@@ -964,6 +1050,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         PsqUopEntryInfo {
             valid: true,
             ps_idx,
+            alloc_gen: e.alloc_gen,
             addr_valid: e.addr_valid,
             data_arrived: e.data_arrived,
             line_paddr: e.line_paddr,
@@ -1432,12 +1519,26 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         // 1. W1a allocation clear listener (born-clean before promotion, PSQ §1.1).
         for wk in self.pending_w1a_clear.drain() {
             let mi = wk.tid * pt + ((wk.vsq_pos as usize) % pt);
-            self.uop_meta[mi] = PSQ_UOP_META_EMPTY;
+            // Incarnation check: a clear for a dead occupant of
+            // this meta slot never clears the live meta.
+            if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == wk.vsq_pos {
+                self.uop_meta[mi] = PSQ_UOP_META_EMPTY;
+            }
         }
 
         // 2. redirect_clean mark & frontier re-base (PSQ §3.7).
-        let redir_opt = self.pending_redirect.try_consume();
-        if let Some(rc) = redir_opt {
+        // Batched: every redirect presented this cycle applies;
+        // the list also gates step-12 write_addr drops.
+        let mut redirs = [PSQ_REDIRECT_CLEAN_EMPTY; 4];
+        let mut redir_len = 0usize;
+        for rc in self.pending_redirect.drain() {
+            redirs[redir_len] = rc;
+            redir_len += 1;
+        }
+        let mut redir_i = 0usize;
+        while redir_i < redir_len {
+            let rc = redirs[redir_i];
+            redir_i += 1;
             // Re-base reservation pointer by I19 min-rule.
             if rc.vsq_snap_pos < self.psq_resv_ptr[rc.tid] {
                 self.psq_resv_ptr[rc.tid] = rc.vsq_snap_pos;
@@ -1817,8 +1918,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 7. set_can_wb ingress (PSQ §3.4).
-        if let Some(cw) = self.pending_can_wb.try_consume() {
+        // 7. set_can_wb ingress (PSQ §3.4). Batched: a second
+        // batch in the same cycle never overwrites the first.
+        for cw in self.pending_can_wb.drain() {
             let mut k = 0;
             while k < cw.len {
                 let mi = cw.tid * pt + ((cw.positions[k] as usize) % pt);
@@ -2078,6 +2180,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 self.free_credits -= take;
                 self.outstanding_credits[rc.tid] += take;
                 let mi = rc.tid * pt + ((it.vsq_pos as usize) % pt);
+                assert!(
+                    !self.uop_meta[mi].live || self.uop_meta[mi].vsq_pos == it.vsq_pos,
+                    "PSQ::reserve_credits meta slot live for a different incarnation"
+                );
                 self.uop_meta[mi] = PsqUopMeta {
                     live: true,
                     vsq_id: it.vsq_id,
@@ -2102,17 +2208,31 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
         // 12. write_addr STA allocation + STA credit release + settle_record push (§3.1).
         let mut sta_pipe_idx = 0usize;
-        for wa in self.pending_waddr.drain() {
-            if let Some(rc) = redir_opt {
+        for (wa, slot) in self.pending_waddr.drain() {
+            // Confirm counts every preview reservation; a
+            // dropped write frees its reserved slot through
+            // free_mask (rare case, one-cycle return) instead
+            // of shifting the slots preview already returned.
+            alloc_confirmed += 1;
+            let mut redirected = false;
+            let mut r_i = 0usize;
+            while r_i < redir_len {
+                let rc = redirs[r_i];
                 if wa.tid == rc.tid && wa.vsq_pos >= rc.vsq_snap_pos {
-                    continue; // Drop write_addr for same-cycle redirected uop
+                    redirected = true;
                 }
+                r_i += 1;
+            }
+            if redirected {
+                free_mask = lq_support::pure::mask_set(free_mask, slot);
+                continue; // Drop write_addr for same-cycle redirected uop
             }
             let mi = wa.tid * pt + ((wa.vsq_pos as usize) % pt);
             if !self.uop_meta[mi].live
                 || self.uop_meta[mi].vsq_pos != wa.vsq_pos
                 || self.uop_meta[mi].replay_freed
             {
+                free_mask = lq_support::pure::mask_set(free_mask, slot);
                 continue; // Drop write_addr for canceled/replay_freed uop (§3.1)
             }
             // Check for a pre-STA WD_FORM_PARK entry for this uop (StoreUnit §3.3 #1, B-7).
@@ -2152,8 +2272,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 init_data_valid = true;
             }
 
-            let slot = lq_support::pure::fl_allocate_slot(&self.free_list, 0, alloc_confirmed);
-            alloc_confirmed += 1;
             let new_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & 0x7;
             let bp = if wa.cbo_class != CBO_NONE {
                 u64::MAX
@@ -2247,11 +2365,20 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         }
 
         // 13. write_data (cflow / resolve / park forms, PSQ §3.2).
-        for wd in self.pending_wdata.drain() {
+        for (wd, reserved) in self.pending_wdata.drain() {
+            if reserved < PSQ_SZ {
+                alloc_confirmed += 1;
+            }
             if wd.form == WD_FORM_PARK {
                 let mi = wd.tid.wrapping_mul(pt).wrapping_add(wd.entry_or_vsq.wrapping_rem(pt));
                 let vsq_pos_u64 = wd.entry_or_vsq as u64;
-                if !self.uop_meta[mi].live || self.uop_meta[mi].vsq_pos != vsq_pos_u64 {
+                if !self.uop_meta[mi].live
+                    || self.uop_meta[mi].vsq_pos != vsq_pos_u64
+                    || self.uop_meta[mi].replay_freed
+                {
+                    if reserved < PSQ_SZ {
+                        free_mask = lq_support::pure::mask_set(free_mask, reserved);
+                    }
                     continue;
                 }
                 // Park-first (StoreUnit §3.3 #1 / §3.5 #2, PSQ §3.2):
@@ -2268,7 +2395,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     let mut hops = 0usize;
                     while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
                         let eid = cur as usize;
-                        if eid < PSQ_SZ && self.entries[eid].allocated && !self.entries[eid].cancel_marked {
+                        if eid < PSQ_SZ
+                            && self.entries[eid].allocated
+                            && !self.entries[eid].cancel_marked
+                            && self.entries[eid].tid == wd.tid
+                            && self.entries[eid].vsq_pos == vsq_pos_u64
+                        {
                             let mut b = 0usize;
                             while b < VLENB {
                                 if self.entries[eid].bank_map[b].present {
@@ -2292,7 +2424,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         hops = hops.wrapping_add(1);
                     }
                 }
-                if !chain_complete {
+                if chain_complete {
+                    if reserved < PSQ_SZ {
+                        free_mask = lq_support::pure::mask_set(free_mask, reserved);
+                    }
+                } else {
                     // Null/partial chain: update existing park slot or allocate if free.
                     let mut existing = PSQ_SZ;
                     let mut pi = 0usize;
@@ -2307,9 +2443,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     if existing < PSQ_SZ {
                         self.entries[existing].data = wd.data;
                         self.entries[existing].data_arrived = true;
-                    } else if lq_support::pure::fl_can_allocate(&self.free_list, 0, alloc_confirmed, false, 1) {
-                        let slot = lq_support::pure::fl_allocate_slot(&self.free_list, 0, alloc_confirmed);
-                        alloc_confirmed += 1;
+                        if reserved < PSQ_SZ {
+                            free_mask = lq_support::pure::mask_set(free_mask, reserved);
+                        }
+                    } else {
+                        // The slot was reserved at preview; an
+                        // accepted park is never dropped here.
+                        assert!(
+                            reserved < PSQ_SZ,
+                            "PSQ::write_data park accepted without a reserved slot"
+                        );
+                        let slot = reserved;
                         self.entries[slot] = PsqEntry {
                             allocated: true,
                             data_only: true,
@@ -2324,12 +2468,20 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
             } else if wd.form == WD_FORM_VEC_UOP {
                 let mi = wd.tid.wrapping_mul(pt).wrapping_add(wd.entry_or_vsq.wrapping_rem(pt));
-                if self.uop_meta[mi].live && self.uop_meta[mi].vsq_id == wd.vsq_id {
+                if self.uop_meta[mi].live
+                    && self.uop_meta[mi].vsq_pos == wd.entry_or_vsq as u64
+                    && !self.uop_meta[mi].replay_freed
+                {
                     let mut cur = self.uop_meta[mi].link_head;
                     let mut hops = 0usize;
                     while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
                         let eid = cur as usize;
-                        if eid < PSQ_SZ && self.entries[eid].allocated && !self.entries[eid].cancel_marked {
+                        if eid < PSQ_SZ
+                            && self.entries[eid].allocated
+                            && !self.entries[eid].cancel_marked
+                            && self.entries[eid].tid == wd.tid
+                            && self.entries[eid].vsq_pos == wd.entry_or_vsq as u64
+                        {
                             let mut b = 0usize;
                             while b < VLENB {
                                 if self.entries[eid].bank_map[b].present {
@@ -2355,8 +2507,14 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
             } else if wd.form == WD_FORM_RESOLVE {
                 let eid = wd.entry_or_vsq;
-                if eid >= PSQ_SZ || !self.entries[eid].allocated {
-                    continue;
+                if eid >= PSQ_SZ
+                    || !self.entries[eid].allocated
+                    || self.entries[eid].data_only
+                    || self.entries[eid].tid != wd.tid
+                    || self.entries[eid].vsq_pos != wd.vsq_pos
+                    || self.entries[eid].alloc_gen != wd.alloc_gen
+                {
+                    continue; // Stale incarnation drops, never resolves a recycled slot.
                 }
                 if !self.entries[eid].cancel_marked {
                     self.entries[eid].sc_state = wd.sc_outcome;
@@ -2365,8 +2523,14 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             } else {
                 // WD_FORM_CFLOW
                 let eid = wd.entry_or_vsq;
-                if eid >= PSQ_SZ || !self.entries[eid].allocated {
-                    continue;
+                if eid >= PSQ_SZ
+                    || !self.entries[eid].allocated
+                    || self.entries[eid].data_only
+                    || self.entries[eid].tid != wd.tid
+                    || self.entries[eid].vsq_pos != wd.vsq_pos
+                    || self.entries[eid].alloc_gen != wd.alloc_gen
+                {
+                    continue; // Stale incarnation drops, never overwrites a recycled slot.
                 }
                 if !self.entries[eid].cancel_marked {
                     if wd.cbo_zero {

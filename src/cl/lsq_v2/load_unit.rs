@@ -465,9 +465,10 @@ pub struct PairedDirectOutcome {
     pub squashed: bool,
 }
 
-/// One buffered paired data echo per lane, held until the s3
-/// latch with the same key consumes it (or a later pass on the
-/// lane supersedes a PSQ-won echo).
+/// One buffered paired data echo in a lane skid slot, held
+/// until the s3 latch with the same key consumes it. Echoes
+/// are exactly-once per key (ADR-0005): a younger echo on the
+/// lane never overwrites an older unconsumed one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PairedRespBuf {
     pub valid: bool,
@@ -477,6 +478,16 @@ pub struct PairedRespBuf {
     pub fault: u16,
     pub retry: bool,
 }
+
+/// Per-lane paired-echo skid depth. Distinct paired passes
+/// on one lane are bounded by the pipeline latches s0..s3
+/// (hold_park mirrors the parked s3 pass); depth 8 is twice
+/// that, covering a duplicate generation of the same key
+/// (an LRQ reissue re-pairs while the prior generation echo
+/// is still buffered) with margin. Overflow asserts: the
+/// Parent delivery seam is fire-and-forget with no ready
+/// path back, so backpressure would need a Parent change.
+pub const PAIRED_ECHO_SKID_DEPTH: usize = 8;
 
 pub const PAIRED_RESP_BUF_EMPTY: PairedRespBuf = PairedRespBuf {
     valid: false,
@@ -941,8 +952,13 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pub s3_out: [LoadLaneS3Out; LOAD_PORTS],
     #[state(default = [LOAD_PA_REQ_EMPTY; LOAD_PORTS])]
     pub pa_req_out: [LoadPaReq; LOAD_PORTS],
-    #[state(default = [PAIRED_RESP_BUF_EMPTY; LOAD_PORTS])]
-    pub paired_resp_buf: [PairedRespBuf; LOAD_PORTS],
+    // Per-lane paired-echo skid queues, oldest first in
+    // [0..paired_resp_len[lane]); s3 searches by key and
+    // clears only the consumed slot.
+    #[state(default = [[PAIRED_RESP_BUF_EMPTY; PAIRED_ECHO_SKID_DEPTH]; LOAD_PORTS])]
+    pub paired_resp_buf: [[PairedRespBuf; PAIRED_ECHO_SKID_DEPTH]; LOAD_PORTS],
+    #[state(default = [0; LOAD_PORTS])]
+    pub paired_resp_len: [usize; LOAD_PORTS],
 
     // Layer-1 buffered inputs from Parent / siblings.
     #[pending]
@@ -1433,13 +1449,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
         // outcome on whichever stage holds the pass, buffer echo.
         for a in self.pending_paired_accepted.drain() {
             if a.lane < LOAD_PORTS {
-                // A stale PSQ-won echo from the previous pass on
-                // this lane is superseded by the new key.
-                if self.paired_resp_buf[a.lane].valid
-                    && self.paired_resp_buf[a.lane].cflow_hint != a.lrq_idx
-                {
-                    self.paired_resp_buf[a.lane] = PAIRED_RESP_BUF_EMPTY;
-                }
+                // No echo clear on accept: a buffered echo for
+                // an older pass on this lane is still owed to
+                // that pass at s3. Parent suppresses echoes
+                // landing after the s3 fate, and every s3 fate
+                // clears its own matched slot, so no stale echo
+                // accumulates in the skid.
                 let p = self.s0_l[a.lane];
                 if p.valid && p.uop.tid == a.tid && p.uop.lq_idx == a.lq_idx && !p.paired_sent {
                     self.s0_l[a.lane].paired_sent = true;
@@ -1542,7 +1557,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
         for resp in self.pending_paired_resp.drain() {
             if resp.lane < LOAD_PORTS {
-                self.paired_resp_buf[resp.lane] = PairedRespBuf {
+                assert!(
+                    self.paired_resp_len[resp.lane] < PAIRED_ECHO_SKID_DEPTH,
+                    "LoadUnit::paired echo skid overflow: echo would be lost"
+                );
+                let slot = self.paired_resp_len[resp.lane];
+                self.paired_resp_buf[resp.lane][slot] = PairedRespBuf {
                     valid: true,
                     cflow_hint: resp.cflow_hint,
                     data: resp.data,
@@ -1550,6 +1570,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     fault: resp.fault,
                     retry: resp.retry,
                 };
+                self.paired_resp_len[resp.lane] = slot + 1;
             }
         }
 
@@ -1640,9 +1661,25 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     ..LOAD_LANE_S3_OUT_EMPTY
                 };
 
-                let paired_buf = self.paired_resp_buf[lane];
-                let matched_paired =
-                    paired_buf.valid && p.paired_sent && paired_buf.cflow_hint == p.lrq_entry_id;
+                // Search the lane skid by key, oldest first;
+                // a younger echo buffered ahead of this pass
+                // reaching s3 does not hide the older one.
+                let mut paired_buf = PAIRED_RESP_BUF_EMPTY;
+                let mut paired_slot = PAIRED_ECHO_SKID_DEPTH;
+                if p.paired_sent {
+                    let mut ei = 0usize;
+                    while ei < self.paired_resp_len[lane] {
+                        let e = self.paired_resp_buf[lane][ei];
+                        if e.valid && e.cflow_hint == p.lrq_entry_id {
+                            paired_buf = e;
+                            paired_slot = ei;
+                            break;
+                        }
+                        ei += 1;
+                    }
+                }
+                let matched_paired = paired_slot < PAIRED_ECHO_SKID_DEPTH;
+                let mut consume_paired = false;
                 // Row 1: Redirect kill filter (including a
                 // same-edge squash latched at C1).
                 if p.paired_squashed || self.is_killed(redir, p.uop.tid, p.uop.rob_idx) {
@@ -1654,7 +1691,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         out.raw_revoke_id = own_raw_id;
                     }
                     if matched_paired {
-                        self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                        consume_paired = true;
                     }
                     self.s3_parked[lane] = false;
                     self.s3_out[lane] = out;
@@ -1667,7 +1704,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         out.raw_revoke_id = own_raw_id;
                     }
                     if matched_paired {
-                        self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                        consume_paired = true;
                     }
                     if p.split_pair {
                         let mut si = 0usize;
@@ -1771,7 +1808,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         out.replay_cause = rep_c;
                         out.replay_block_ref = rep_ref;
                         if matched_paired {
-                            self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                            consume_paired = true;
                         }
                         if out.rar_revoke_id == RAR_ALLOC_NONE {
                             out.rar_revoke_id = own_rar_id;
@@ -1816,7 +1853,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             if out.raw_revoke_id == RAW_ALLOC_NONE {
                                 out.raw_revoke_id = own_raw_id;
                             }
-                            self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                            consume_paired = true;
                             self.s3_parked[lane] = false;
                             self.s3_out[lane] = out;
                         } else if matched_paired && paired_buf.fault != 0 && !fwd_hit {
@@ -1834,7 +1871,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             if out.raw_revoke_id == RAW_ALLOC_NONE {
                                 out.raw_revoke_id = own_raw_id;
                             }
-                            self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                            consume_paired = true;
                             self.s3_parked[lane] = false;
                             self.s3_out[lane] = out;
                         } else if fwd_hit || matched_dc.valid || matched_paired {
@@ -1846,7 +1883,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             out.completed = true;
                             // No RAW/RAR revoke on completion: entries live until visibility-frontier release (post-completion STA detection).
                             if matched_paired {
-                                self.paired_resp_buf[lane] = PAIRED_RESP_BUF_EMPTY;
+                                consume_paired = true;
                             }
                             let beat_data = if fwd_hit {
                                 fwd_r[lane].data
@@ -2013,6 +2050,18 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             self.s3_out[lane] = out;
                         }
                     }
+                }
+                if consume_paired {
+                    // Clear only the consumed slot, keeping
+                    // younger echoes queued behind it.
+                    let mut ci = paired_slot;
+                    while ci + 1 < self.paired_resp_len[lane] {
+                        self.paired_resp_buf[lane][ci] = self.paired_resp_buf[lane][ci + 1];
+                        ci += 1;
+                    }
+                    self.paired_resp_len[lane] -= 1;
+                    let tail = self.paired_resp_len[lane];
+                    self.paired_resp_buf[lane][tail] = PAIRED_RESP_BUF_EMPTY;
                 }
             }
             lane += 1;
