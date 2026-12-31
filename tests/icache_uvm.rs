@@ -1089,7 +1089,7 @@ impl<Dut: 'static> Component for Env<Dut> {
     }
     fn check(&mut self, ctx: &Ctx) {
         let sh = &self.handles.shared;
-        sh.resp_board.borrow().check(ctx);
+        sh.resp_board.borrow_mut().check(ctx);
         sh.mem_board.borrow().check(ctx);
         sh.itlb_board.borrow().check(ctx);
         sh.ack_board.borrow().check(ctx);
@@ -1661,31 +1661,18 @@ fn expect_fault<Dut>(
     );
 }
 
-/// Send one item and await driver acceptance. The pinned
-/// ratchet-verify rev has no `Ctx::send_one`, so this uses the
-/// one-item sub-sequence workaround from the L1D/PL2 environments.
+/// Send one item and await driver acceptance (`Ctx::send_one`).
+/// Acceptance is combinational in the presenting cycle; return
+/// after the tick that applies it, so DUT state checks after a
+/// present observe the accepted item.
 async fn send_item<Req: Clone + 'static, Rsp: Clone + 'static>(
     ctx: &Ctx,
     seqr: &Sequencer<Req, Rsp>,
     req: Req,
 ) -> Rsp {
-    let done = Rc::new(RefCell::new(None));
-    let d2 = done.clone();
-    ctx.start_sequence(
-        "item",
-        seq_fn(move |mut s: SeqCtx<Req, Rsp>| async move {
-            let id = s.finish_item(req);
-            let rsp = s.get_response(id).await;
-            *d2.borrow_mut() = Some(rsp);
-        }),
-        seqr.clone(),
-    );
-    loop {
-        if let Some(rsp) = done.borrow().clone() {
-            return rsp;
-        }
-        ctx.next_cycle().await;
-    }
+    let rsp = ctx.send_one(seqr, req).await;
+    ctx.next_cycle().await;
+    rsp
 }
 fn send_item_reactive<Req: Clone + 'static, Rsp: Clone + 'static>(
     ctx: &Ctx,

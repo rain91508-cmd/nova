@@ -787,6 +787,21 @@ fn snoop_decision_table_spot_checks() {
     let (fin, resp, ..) =
         snoop_decision(SnoopOp::Clean, SharedClean, true, true, false, false, false, false);
     assert_eq!((fin, resp), (SharedClean, SnoopRespKind::NoData));
+    // PreferUnique policy (5.3): grant permits Unique, but
+    // L1 presence forces the Shared action; idle takes
+    // Unique, absent takes the Unique-action form.
+    let (fin, resp, ..) =
+        snoop_decision(SnoopOp::PreferUnique, UniqueDirty, false, false, true, false, true, false);
+    assert_eq!((fin, resp), (Invalid, SnoopRespKind::DataToSrc));
+    let (fin, ..) =
+        snoop_decision(SnoopOp::PreferUnique, UniqueDirty, false, true, true, false, true, false);
+    assert_eq!(fin, SharedDirty);
+    let (fin, ..) =
+        snoop_decision(SnoopOp::PreferUnique, UniqueClean, true, false, true, false, true, false);
+    assert_eq!(fin, SharedClean);
+    let (fin, resp, _, _, _, ev) =
+        snoop_decision(SnoopOp::PreferUnique, Invalid, false, false, true, false, true, false);
+    assert_eq!((fin, resp, ev), (Invalid, SnoopRespKind::NoData, true));
     // Race actions (5.4).
     assert_eq!(
         snoop_race_action(LiveOp::UnresolvedLookup),

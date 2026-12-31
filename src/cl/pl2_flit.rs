@@ -16,13 +16,29 @@
 //! RXRSP/RXDAT transaction intake (Comp/DBID/receipt/separate
 //! response and CompData beats) under the same credit and
 //! link-state rules (spec 5.1-5.2).
-//! Residue (named): wiring the endpoint map into the
-//! `PL2CacheCL` NC scheduler (its `pure::endpoint_key` seam
-//! keeps the fallback behaviour this map reproduces); DVM
-//! flit routing to the
-//! `ExtDvmReq` seam (no DVM payload packing or SnpDVMOpResp
-//! form in this profile, refused counted); link deactivation
-//! handshake beyond refusing while busy.
+//! All four named adapter residues are landed: DVM flits
+//! route to the `ExtDvmReq` seam under the in-profile
+//! payload packing below and complete as SnpResp Resp=I
+//! (no SnpDVMOpResp opcode exists in CHI); SnpPreferUnique
+//! (incl. Fwd) presents `prefer_unique_grant` true and PL2
+//! decides Shared/Unique at its decision point; the link
+//! deactivation handshake (5.1/6.4) is the `LinkState`
+//! machine below -- a deactivate request stops new offers
+//! (new snoops and DVM parts refused `LinkDeactivating`)
+//! and drains accepted work, live DVM identities included,
+//! to `Down`; and the endpoint map below is wired into
+//! the `PL2CacheCL` NC scheduler (acceptance classifies
+//! each NC span against it, an unmapped span keeps the
+//! exact `pure::endpoint_key` fallback, a mapped span
+//! carries its home node and width cap into issue;
+//! configuring the map is PL2-side state, independent of
+//! link state, refused counted only while NC work is
+//! live). Warm-shutdown ordering against PL2 dirty
+//! clean/withdraw stays the platform/PL2 maintenance
+//! sequence; the wire handshake only guarantees no new
+//! offers plus drain, and does not fake a PL2 flush.
+//! Residue (named): none in this adapter; the remaining
+//! B3 residue lives outside it (see the landing record).
 
 pub use crate::cl::pl2_chi::{ChiReqOp, SnoopOp};
 use crate::cl::pl2_chi::{CohState, SnoopReq, TxChannel, PRODUCTION_PROFILE};
@@ -34,8 +50,9 @@ use ratchet::ClTrace;
 #[ratchet::cl_pure]
 pub mod pure {
     pub use super::{
-        ChiDatOp, ChiReqOp, ChiRspOp, ChiSnoopWire, DatFlit, Packer, ReqFlit, RespErr, RspFlit,
-        SnoopOp, SnpFlit, Unpacker, WireTxnDone, WireTxnReq,
+        ChiDatOp, ChiReqOp, ChiRspOp, ChiSnoopWire, DatFlit, EndpointHit, EndpointMap,
+        EndpointRange, FlitError, LinkState, Packer, ReqFlit, RespErr, RspFlit, SnoopOp, SnpFlit,
+        Unpacker, WireDvmReq, WireDvmResp, WireTxnDone, WireTxnReq,
     };
     use super::{CohState, WireError};
 
@@ -63,6 +80,10 @@ pub mod pure {
             WireError::DuplicateResp => 19,
             WireError::ProtocolError => 20,
             WireError::WrongSource => 21,
+            WireError::DuplicateDvm => 22,
+            WireError::NoDvmSlot => 23,
+            WireError::UnknownDvmResp => 24,
+            WireError::LinkDeactivating => 25,
         }
     }
 
@@ -118,7 +139,7 @@ pub use pure::{beat_data_id, decode_resp, encode_resp};
 /// Refusals from the encoding and endpoint-map layer. A refused
 /// flit or NC target is a protocol/fault outcome, never a
 /// truncated transfer or a widened access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum FlitError {
     BadFlit,
     BadEndpointMap,
@@ -163,10 +184,18 @@ pub const MEM_ATTR_DEVICE: u8 = 1 << 2;
 pub const MEM_ATTR_EWA: u8 = 1 << 3;
 pub const MEM_ATTR_SNP_ATTR: u8 = 1 << 4;
 /// Snoop opcode with no SnoopOp form in this control plane:
-/// link-credit return and the DVM snoop (routed by begin_dvm).
+/// link-credit return and the DVM snoop (routed by the
+/// `ChiSnoopWire` DVM path, spec 5.3).
 pub const REQ_OP_LCRD_RETURN: u8 = 0x00;
 pub const SNP_OP_LCRD_RETURN: u8 = 0x00;
 pub const SNP_OP_DVM: u8 = 0x0D;
+/// Highest DVM operation code in the payload packing below
+/// (mirrors `pl2_cache::DVM_OP_SYNC`; this module does not
+/// import the cache).
+pub const DVM_OP_MAX: u8 = 4;
+/// Thread-id width in the DVM payload packing: `tid` rides
+/// `fwd_txn[9:4]`, so an encode with `tid >= 64` refuses.
+pub const DVM_TID_BITS: u32 = 6;
 
 #[ratchet::cl_pure]
 impl ChiReqOp {
@@ -891,6 +920,68 @@ impl SnpFlit {
             do_not_go_to_sd: false,
         }
     }
+    /// Build a DVM snoop flit (spec 5.3). The Nova link
+    /// profile packs the DVM payload into the SNP fields the
+    /// operation does not otherwise use: `addr` is the
+    /// operation address (VA or PA, profile PA width, no
+    /// alignment rule), `fwd_txn[2:0]` is the operation,
+    /// `fwd_txn[3]` the part (0 or 1) and `fwd_txn[9:4]` the
+    /// thread id; `fwd_node`, `ret_to_src` and
+    /// `do_not_go_to_sd` are reserved zero. Field positions
+    /// re-bind at fabric integration like every packed
+    /// position in this profile. An operation above
+    /// `DVM_OP_MAX`, a part above 1 or a `tid` that does not
+    /// fit `DVM_TID_BITS` refuses, never truncates.
+    pub fn dvm(
+        qos: u8,
+        tgt_node: u16,
+        src_node: u16,
+        txn_id: u16,
+        op: u8,
+        part: u8,
+        tid: usize,
+        addr: u64,
+    ) -> Result<Self, FlitError> {
+        if op > DVM_OP_MAX || part > 1 || tid >= (1usize << DVM_TID_BITS) {
+            return Err(FlitError::BadFlit);
+        }
+        Ok(SnpFlit {
+            qos,
+            tgt_node,
+            src_node,
+            txn_id,
+            opcode: SNP_OP_DVM,
+            addr,
+            ret_to_src: false,
+            fwd_node: 0,
+            fwd_txn: (op as u16) | ((part as u16) << 3) | ((tid as u16) << 4),
+            do_not_go_to_sd: false,
+        })
+    }
+    /// Decode the DVM payload `(op, part, tid)` under the
+    /// packing above. `None` for a non-DVM flit, a nonzero
+    /// reserved field or an operation above `DVM_OP_MAX`:
+    /// each is a protocol refusal at intake, never a widened
+    /// or truncated operation.
+    pub fn dvm_payload(self) -> Option<(u8, u8, usize)> {
+        if self.opcode != SNP_OP_DVM
+            || self.fwd_node != 0
+            || self.ret_to_src
+            || self.do_not_go_to_sd
+            || self.fwd_txn >> 10 != 0
+        {
+            return None;
+        }
+        let op = (self.fwd_txn & 0x7) as u8;
+        if op > DVM_OP_MAX {
+            return None;
+        }
+        Some((
+            op,
+            ((self.fwd_txn >> 3) & 0x1) as u8,
+            (self.fwd_txn >> 4) as usize,
+        ))
+    }
     pub fn encode(self) -> Result<[u64; 2], FlitError> {
         let p = pure::Packer::<2>::new();
         let p = pure::Packer::<2>::put_step(p, self.qos as u64, 4)?;
@@ -994,7 +1085,7 @@ impl SnpFlit {
 
 /// One platform endpoint range: `[base, limit)` in one address
 /// space, homed at `home_node`, ordered in `order_domain`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct EndpointRange {
     pub base: u64,
     pub limit: u64,
@@ -1011,7 +1102,7 @@ pub struct EndpointRange {
 }
 
 /// Result of classifying one NC transfer against the map.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct EndpointHit {
     /// Covering range index, or `None` on the fallback seam.
     pub range: Option<usize>,
@@ -1028,8 +1119,14 @@ pub struct EndpointHit {
     pub device: bool,
     pub snoopable: bool,
     pub excl_supported: bool,
+    /// Widest single transfer the endpoint permits, bytes
+    /// (the slot-payload bound on the fallback seam). A
+    /// partitionable normal-NC span wider than this issues
+    /// as exact chunks no wider than the cap (6.1).
+    pub max_width: u8,
 }
 
+#[ratchet::cl_pure]
 impl EndpointHit {
     /// Same endpoint record: same domain and same ordering
     /// source. Ordered streams serialize on this relation (6.2).
@@ -1052,7 +1149,7 @@ pub fn strong_io_cross_endpoint_blocks(
     !same_endpoint && strong(older_memory_type) && strong(younger_memory_type)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct EndpointMap<const N: usize = 16> {
     ranges: [Option<EndpointRange>; N],
 }
@@ -1064,11 +1161,32 @@ impl<const N: usize> Default for EndpointMap<N> {
 }
 
 impl<const N: usize> EndpointMap<N> {
+    /// Host/TB form of `add_step`.
+    pub fn add(&mut self, range: EndpointRange) -> Result<usize, FlitError> {
+        let (next, r) = self.add_step(range);
+        *self = next;
+        r
+    }
+}
+
+#[ratchet::cl_pure]
+impl<const N: usize> EndpointMap<N> {
+    /// Empty map: every NC span classifies on the fallback
+    /// seam, exactly the pre-map behaviour.
+    pub const EMPTY: Self = EndpointMap { ranges: [None; N] };
     pub fn new() -> Self {
         EndpointMap { ranges: [None; N] }
     }
     pub fn range_count(&self) -> usize {
-        self.ranges.iter().filter(|r| r.is_some()).count()
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < N {
+            if self.ranges[i].is_some() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
     }
     /// Install one platform range. Rejects an empty or wrapping
     /// range, a home node outside the profile, a width outside
@@ -1076,28 +1194,34 @@ impl<const N: usize> EndpointMap<N> {
     /// live range in the same address space: one address names
     /// one endpoint, so a range cannot split across records
     /// for one source (6.2).
-    pub fn add(&mut self, range: EndpointRange) -> Result<usize, FlitError> {
+    pub fn add_step(self, range: EndpointRange) -> (Self, Result<usize, FlitError>) {
         if range.base >= range.limit
             || range.limit > (1u64 << PA_BITS)
             || range.home_node >= (1u16 << NODE_ID_BITS)
             || range.max_width == 0
             || range.max_width > 16
-            || !range.max_width.is_power_of_two()
+            || (range.max_width & (range.max_width - 1)) != 0
         {
-            return Err(FlitError::BadEndpointMap);
+            return (self, Err(FlitError::BadEndpointMap));
         }
-        for live in self.ranges.iter().flatten() {
-            if live.space == range.space && range.base < live.limit && live.base < range.limit {
-                return Err(FlitError::BadEndpointMap);
+        let mut slot = N;
+        let mut i = 0usize;
+        while i < N {
+            if let Some(live) = self.ranges[i] {
+                if live.space == range.space && range.base < live.limit && live.base < range.limit {
+                    return (self, Err(FlitError::BadEndpointMap));
+                }
+            } else if slot == N {
+                slot = i;
             }
+            i += 1;
         }
-        let slot = self
-            .ranges
-            .iter()
-            .position(|r| r.is_none())
-            .ok_or(FlitError::BadEndpointMap)?;
-        self.ranges[slot] = Some(range);
-        Ok(slot)
+        if slot == N {
+            return (self, Err(FlitError::BadEndpointMap));
+        }
+        let mut next = self;
+        next.ranges[slot] = Some(range);
+        (next, Ok(slot))
     }
     /// Classify one NC transfer. Faults before any side effect
     /// (`UnsupportedNcTarget`) on a cacheable or invalid memory
@@ -1114,29 +1238,96 @@ impl<const N: usize> EndpointMap<N> {
         excl: bool,
         hart: usize,
     ) -> Result<EndpointHit, FlitError> {
+        pure::EndpointMap::<N>::classify(self, space, pa, size, memory_type, excl, hart, false)
+    }
+    /// Classify one logical NC span at acceptance (6.1/6.2).
+    /// A partitionable span (normal NC, not exclusive, on a
+    /// path that partitions) may exceed the endpoint width:
+    /// issue chunks it at `max_width` within the one range.
+    /// A device or exclusive span is one exact transfer, so
+    /// a span wider than the endpoint permits faults. Every
+    /// other rule is `lookup`'s: the whole span stays inside
+    /// one range (a span crossing a limit, or entering a
+    /// range from outside it, would split across endpoints
+    /// and faults before any side effect), a snoopable range
+    /// refuses the non-snoopable route, and an exclusive the
+    /// endpoint does not support faults -- distinct from a
+    /// monitor verdict of unsupported/lost (6.3), which only
+    /// a supported exclusive can return.
+    pub fn lookup_span(
+        &self,
+        space: u8,
+        pa: u64,
+        size: usize,
+        memory_type: u8,
+        excl: bool,
+        hart: usize,
+        partitionable: bool,
+    ) -> Result<EndpointHit, FlitError> {
+        pure::EndpointMap::<N>::classify(
+            self,
+            space,
+            pa,
+            size,
+            memory_type,
+            excl,
+            hart,
+            partitionable,
+        )
+    }
+    fn classify(
+        &self,
+        space: u8,
+        pa: u64,
+        size: usize,
+        memory_type: u8,
+        excl: bool,
+        hart: usize,
+        partitionable: bool,
+    ) -> Result<EndpointHit, FlitError> {
         let device = match memory_type {
             0b001 => false,
             0b010 | 0b101 | 0b111 => true,
             _ => return Err(FlitError::UnsupportedNcTarget),
         };
-        if size == 0 || size > 16 || pa >= (1u64 << PA_BITS) {
+        // One exact transfer is bounded by the slot payload;
+        // a partitionable logical span by one cache line.
+        let size_cap = if partitionable { 64 } else { 16 };
+        if size == 0 || size > size_cap || pa >= (1u64 << PA_BITS) {
             return Err(FlitError::UnsupportedNcTarget);
         }
-        let end = pa
-            .checked_add(size as u64)
-            .ok_or(FlitError::UnsupportedNcTarget)?;
+        if pa > u64::MAX - size as u64 {
+            return Err(FlitError::UnsupportedNcTarget);
+        }
+        let end = pa + size as u64;
         let hart_key = (hart as u64) & 0xFF;
-        for (i, live) in self.ranges.iter().enumerate() {
-            let Some(range) = live else { continue };
-            if range.space != space || pa < range.base || pa >= range.limit {
+        let mut i = 0usize;
+        while i < N {
+            let Some(range) = self.ranges[i] else {
+                i += 1;
+                continue;
+            };
+            if range.space != space {
+                i += 1;
+                continue;
+            }
+            if pa < range.base || pa >= range.limit {
+                // A span entering a range from outside it
+                // splits across endpoints (and into a
+                // snoopable alias where the range is
+                // snoopable): fault, never partition across.
+                if pa < range.limit && range.base < end {
+                    return Err(FlitError::UnsupportedNcTarget);
+                }
+                i += 1;
                 continue;
             }
             // The whole span must stay inside the one range;
-            // the bridge partitions a logical transfer before
-            // this lookup, never across endpoints (6.1).
+            // partitioning happens within it, never across
+            // endpoints (6.1).
             if end > range.limit
                 || range.snoopable
-                || size > range.max_width as usize
+                || (!partitionable && size > range.max_width as usize)
                 || (excl && !range.excl_supported)
             {
                 return Err(FlitError::UnsupportedNcTarget);
@@ -1155,6 +1346,7 @@ impl<const N: usize> EndpointMap<N> {
                 device,
                 snoopable: false,
                 excl_supported: range.excl_supported,
+                max_width: range.max_width,
             });
         }
         // Fallback seam: normal NC by page so independent ranges
@@ -1175,6 +1367,7 @@ impl<const N: usize> EndpointMap<N> {
             device,
             snoopable: false,
             excl_supported: true,
+            max_width: 16,
         })
     }
 }
@@ -1292,10 +1485,16 @@ impl LinkCreditBank {
 //   have secured queue storage -- capacity for every required
 //   destination is secured before the data source is
 //   relinquished (5.3). A refused flit (bad encoding, wrong
-//   target, duplicate identity, DVM) frees its slot at once,
-//   so its credit returns immediately; an arrival with no
-//   granted credit is a peer protocol error and returns
-//   nothing.
+//   target, duplicate identity, malformed or unjoinable DVM
+//   part) frees its slot at once, so its credit returns
+//   immediately; an arrival with no granted credit is a peer
+//   protocol error and returns nothing. A DVM identity
+//   returns the first part's credit on acceptance (the
+//   identity slot is the secured storage, so even a
+//   one-credit link can carry both parts) and holds the
+//   joining part's credit until the completion secures
+//   TXRSP storage and frees the identity, returning it
+//   exactly once per identity.
 // - TX flits consume one credit of their channel at send;
 //   exhaustion is backpressure (the flit stays queued, never
 //   dropped). The peer replenishes TXRSP/TXDAT credits with
@@ -1310,10 +1509,35 @@ impl LinkCreditBank {
 //   flit is consumed into transaction-slot state or refused;
 //   the slot is the sink secured before capacity returns
 //   (3.4). A down link and a credit overrun consume none.
-// - Traffic is accepted only while the link is up (5.1);
-//   deactivation is refused while snoops, transactions or TX
-//   flits are live (the full deactivation handshake is
-//   residue).
+// - Link state (5.1/6.4): `Down -> Active -> Deactivating
+//   -> Down`. Traffic is accepted only in its applicable
+//   state. A deactivate request in `Active` enters
+//   `Deactivating` (never an immediate refusal): new TXREQ
+//   issue and new RXSNP acceptance stop (refused counted as
+//   backpressure / protocol refusal), while accepted work
+//   drains -- queued TX flits send, live-transaction
+//   RXRSP/RXDAT responses and LCrdReturns are accepted,
+//   already-accepted snoop completions encode, completions
+//   pop. RXRSP/RXDAT forms other than LCrdReturn all name a
+//   live transaction slot, so none can create a new
+//   obligation during the drain by construction. When live
+//   snoops, live transactions, all TX queues and the done
+//   queue are empty and owed RX credit returns are flushed,
+//   the link transitions to `Down` and counts one completed
+//   deactivation. Deactivate in `Down` is idempotent;
+//   deactivate in `Deactivating` is already-in-progress
+//   (`LinkBusy`, counted, no duplicate). Activate is legal
+//   only from `Down` and resets the credit bank to the
+//   configured cap with owed returns cleared: `Down` is
+//   reachable only drained (or initial/configured idle), so
+//   no live identity can be stranded by construction.
+//   Configure stays `Down` + idle only. Channel independence
+//   is preserved through the drain: each TX queue sends
+//   under its own credit pool, so a stalled channel never
+//   blocks another channel's drain. Warm-shutdown ordering
+//   versus PL2 dirty clean/withdraw is the platform/PL2
+//   maintenance sequence (6.4); this handshake guarantees
+//   only no new offers plus drain of accepted work.
 //
 // Outbound transactions (5.1/5.2): `issue_txn` allocates a
 // unique TxnID and slot and queues the TXREQ flit for the
@@ -1344,13 +1568,37 @@ impl LinkCreditBank {
 // encodes. A second live snoop with the same wire identity is
 // a protocol error; the original is retained.
 //
+// DVM (5.3): both parts of a DVM snoop route to the PL2
+// `ExtDvmReq` seam (mirrored here as `WireDvmReq`) with no
+// tag lookup in the adapter; the participant starts only
+// after both parts arrive, in the DUT. The adapter tracks
+// up to `WIRE_DVM_SLOTS` live DVM identities by
+// (src_node, txn_id): the two parts must agree on operation,
+// thread and address, a duplicate part or a mismatched
+// second part refuses counted with its credit returned and
+// the original retained, and a fifth concurrent identity
+// refuses the same way. `dvm_id` allocates from the snoop
+// identity space (never the release sentinel, unique among
+// live snoops and DVM operations), so the two seams can
+// never alias. Completion is one TXRSP SnpResp with Resp=I
+// to the source (CHI has no SnpDVMOpResp opcode), queued
+// all-or-nothing against TXRSP storage: queue-full retains
+// the identity for retry, an unknown, duplicate, incomplete
+// or operation-mismatched completion refuses counted and
+// retains any live identity.
+//
 // Forward variants: the DUT seam carries no forward target,
 // so the adapter presents `ret_to_src || fwd` to the DUT --
 // the snoop decision's data obligation is identical either
 // way -- and owns the destination choice at encode time.
-// `prefer_unique_grant` is presented false (SnoopOp::Shared action,
-// always legal); the exclusive-sequence grant decision is
-// residue. `do_not_go_to_sd` is forwarded on the seam
+// SnpPreferUnique (incl. the forward variant) presents
+// `prefer_unique_grant` true: the Unique action is
+// permitted/preferred by the requester. PL2 makes the final
+// Shared/Unique choice at its decision point from L1
+// presence and held-write/upgrade activity, protecting
+// active local use; the wire counts the encoded outcome
+// form (final Invalid = Unique action, retained Shared =
+// Shared action). `do_not_go_to_sd` is forwarded on the seam
 // request and the DUT performs the suppression (retained
 // SharedClean, dirty data transfers); the counter below
 // now counts a DUT final state that violates it.
@@ -1361,6 +1609,10 @@ impl LinkCreditBank {
 /// DUT snoop slots the RXSNP credit grant is bounded by (5.3,
 /// 7.2: eight slots).
 pub const WIRE_SNOOP_SLOTS: usize = 8;
+/// Live DVM identities the adapter tracks (5.3; mirrors the
+/// four PL2 DVM slots, so a fifth concurrent DVM refuses at
+/// the wire instead of queueing past the DUT bound).
+pub const WIRE_DVM_SLOTS: usize = 4;
 /// TX queue storage secured before a snoop slot frees (5.3).
 /// Sized for every live snoop's worst case (1 RSP + 2 DAT)
 /// with headroom for CompAck-class RSP traffic.
@@ -1386,6 +1638,19 @@ pub const WIRE_DONE_DEPTH: usize = 16;
 /// (1.5/7.2).
 pub const WIRE_DEFAULT_HOME: u16 = 0;
 
+/// CHI link state (5.1): `Down` accepts no traffic,
+/// `Active` accepts all applicable traffic, `Deactivating`
+/// accepts only drain traffic for already-accepted work
+/// (queued TX sends, live-transaction responses, accepted
+/// snoop completions, credit returns) until it reaches
+/// `Down`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub enum LinkState {
+    Down,
+    Active,
+    Deactivating,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub enum WireError {
     BadFlit,
@@ -1395,6 +1660,8 @@ pub enum WireError {
     DuplicateSnoop,
     NoSnoopSlot,
     RxCreditExhausted,
+    // Retained for error-log code stability (code 8): DVM
+    // routes since the 5.3 flit slice, so no path emits it.
     UnsupportedDvm,
     UnexpectedLcrdReturn,
     UnexpectedRxRsp,
@@ -1409,9 +1676,51 @@ pub enum WireError {
     DuplicateResp,
     ProtocolError,
     WrongSource,
+    DuplicateDvm,
+    NoDvmSlot,
+    UnknownDvmResp,
+    LinkDeactivating,
 }
 
+/// One part of a DVM snoop presented to the PL2 DVM seam
+/// (spec 5.3; mirrors `pl2_cache::ExtDvmReq`). Both parts
+/// carry the same `dvm_id`/`op`/`tid`/`addr`; the DUT joins
+/// them before the selected participant starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct WireDvmReq {
+    pub dvm_id: u16,
+    pub op: u8,
+    pub part: u8,
+    pub tid: usize,
+    pub addr: u64,
+}
+
+pub const WIRE_DVM_REQ_EMPTY: WireDvmReq = WireDvmReq {
+    dvm_id: 0,
+    op: 0,
+    part: 0,
+    tid: 0,
+    addr: 0,
+};
+
+/// DVM completion presented back for TX encode (mirrors
+/// `pl2_cache::ExtDvmResp`): the participant has finished,
+/// so the adapter queues the SnpResp Resp=I completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct WireDvmResp {
+    pub dvm_id: u16,
+    pub op: u8,
+}
+
+pub const WIRE_DVM_RESP_EMPTY: WireDvmResp = WireDvmResp { dvm_id: 0, op: 0 };
+
 /// Decoded RXSNP presented to the PL2 external-snoop seam.
+/// A DVM part sets `dvm_valid` and carries its payload in
+/// `dvm` (with `snoop_id == dvm.dvm_id` and
+/// `line_addr == dvm.addr`); `op` then holds the inert
+/// `SnoopOp::Query` placeholder and the snoop control fields
+/// are false, so the caller routes on `dvm_valid` first and
+/// the snoop path is otherwise unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WireSnoopReq {
     pub line_addr: u64,
@@ -1420,6 +1729,8 @@ pub struct WireSnoopReq {
     pub ret_to_src: bool,
     pub prefer_unique_grant: bool,
     pub do_not_go_to_sd: bool,
+    pub dvm_valid: bool,
+    pub dvm: WireDvmReq,
 }
 
 /// DUT completion presented back for TX encode. `final_state`
@@ -1450,7 +1761,11 @@ pub struct WireSnoopResp {
 /// echoed in the completion); `owner_id`/`owner_valid` is
 /// the PL2 demand identity (MSHR/writeback/NC mem-id)
 /// echoed in the completion for exactly-once correlation.
-/// Both zero/false marks generic issue.
+/// Both zero/false marks generic issue. `tgt_node`/
+/// `tgt_valid` names the platform endpoint home of a mapped
+/// NC transfer (6.1): the TXREQ target and return node, and
+/// the expected completion source; clear routes to the
+/// configured default home. Coherent forms never set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WireTxnReq {
     pub op: ChiReqOp,
@@ -1465,6 +1780,8 @@ pub struct WireTxnReq {
     pub order: u8,
     pub mem_attr: u8,
     pub excl: bool,
+    pub tgt_node: u16,
+    pub tgt_valid: bool,
 }
 
 /// Exactly-once outbound completion (5.2): returned state and
@@ -1503,6 +1820,8 @@ pub const WIRE_TXN_REQ_EMPTY: WireTxnReq = WireTxnReq {
     order: CHI_ORDER_NONE,
     mem_attr: 0,
     excl: false,
+    tgt_node: 0,
+    tgt_valid: false,
 };
 
 pub const WIRE_TXN_DONE_EMPTY: WireTxnDone = WireTxnDone {
@@ -1576,6 +1895,35 @@ const WIRE_SLOT_EMPTY: WireSlot = WireSlot {
     do_not_go_to_sd: false,
 };
 
+/// One live DVM identity (5.3): wire identity, allocated
+/// `dvm_id`, the payload both parts must agree on, and which
+/// parts have arrived. Retained until the completion encodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct WireDvmSlot {
+    valid: bool,
+    dvm_id: u16,
+    src_node: u16,
+    snoop_txn: u16,
+    qos: u8,
+    op: u8,
+    tid: usize,
+    addr: u64,
+    part0: bool,
+    part1: bool,
+}
+const WIRE_DVM_SLOT_EMPTY: WireDvmSlot = WireDvmSlot {
+    valid: false,
+    dvm_id: 0,
+    src_node: 0,
+    snoop_txn: 0,
+    qos: 0,
+    op: 0,
+    tid: 0,
+    addr: 0,
+    part0: false,
+    part1: false,
+};
+
 const REQ_FLIT_EMPTY: ReqFlit = ReqFlit {
     qos: 0,
     tgt_node: 0,
@@ -1631,6 +1979,8 @@ struct WireTxnSlot {
     order: u8,
     mem_attr: u8,
     excl: bool,
+    tgt_node: u16,
+    tgt_valid: bool,
     qos: u8,
     exp_comp_ack: bool,
     issued: bool,
@@ -1675,6 +2025,8 @@ const WIRE_TXN_SLOT_EMPTY: WireTxnSlot = WireTxnSlot {
     order: CHI_ORDER_NONE,
     mem_attr: 0,
     excl: false,
+    tgt_node: 0,
+    tgt_valid: false,
     qos: 0,
     exp_comp_ack: false,
     issued: false,
@@ -1712,9 +2064,10 @@ const WIRE_TXN_SLOT_EMPTY: WireTxnSlot = WireTxnSlot {
 pub struct ChiSnoopWire {
     local_node: u16,
     home_node: u16,
-    link_up: bool,
+    link_state: LinkState,
     bank: LinkCreditBank,
     slots: [WireSlot; WIRE_SNOOP_SLOTS],
+    dvm_slots: [WireDvmSlot; WIRE_DVM_SLOTS],
     next_id: u16,
     txns: [WireTxnSlot; WIRE_TXN_SLOTS],
     next_txn_id: u16,
@@ -1737,9 +2090,17 @@ pub struct ChiSnoopWire {
     pub rx_snp_accepted: u64,
     pub tx_rsp_sent: u64,
     pub tx_dat_sent: u64,
+    /// DVM refusals: malformed, duplicate, mismatched or
+    /// over-bound parts and unknown/mismatched completions.
     pub dvm_refused: u64,
+    pub dvm_accepted: u64,
+    pub dvm_completed: u64,
     pub data_suppressed: u64,
     pub sd_suppression_owed: u64,
+    /// SnpPreferUnique encoded outcome forms (final Invalid
+    /// vs retained Shared; PL2 holds the exact action count).
+    pub prefer_unique_unique_action: u64,
+    pub prefer_unique_shared_action: u64,
     pub tx_req_issued: u64,
     pub tx_req_sent: u64,
     pub rx_rsp_accepted: u64,
@@ -1748,6 +2109,12 @@ pub struct ChiSnoopWire {
     pub retries_queued: u64,
     pub pcrd_returns_queued: u64,
     pub comp_acks_queued: u64,
+    pub link_activations: u64,
+    pub link_deactivate_requests: u64,
+    pub link_deactivations_completed: u64,
+    pub link_activate_refused: u64,
+    pub link_deactivate_refused: u64,
+    pub deactivating_refused: u64,
 }
 
 #[ratchet::cl_pure]
@@ -1755,13 +2122,14 @@ impl ChiSnoopWire {
     pub const DEFAULT: Self = ChiSnoopWire {
         local_node: WIRE_DEFAULT_NODE,
         home_node: WIRE_DEFAULT_HOME,
-        link_up: false,
+        link_state: LinkState::Down,
         bank: LinkCreditBank {
             tx: [WIRE_DEFAULT_CAP; 3],
             rx: [WIRE_DEFAULT_CAP; 3],
             cap: WIRE_DEFAULT_CAP,
         },
         slots: [WIRE_SLOT_EMPTY; WIRE_SNOOP_SLOTS],
+        dvm_slots: [WIRE_DVM_SLOT_EMPTY; WIRE_DVM_SLOTS],
         next_id: 1,
         txns: [WIRE_TXN_SLOT_EMPTY; WIRE_TXN_SLOTS],
         next_txn_id: 0,
@@ -1785,8 +2153,12 @@ impl ChiSnoopWire {
         tx_rsp_sent: 0,
         tx_dat_sent: 0,
         dvm_refused: 0,
+        dvm_accepted: 0,
+        dvm_completed: 0,
         data_suppressed: 0,
         sd_suppression_owed: 0,
+        prefer_unique_unique_action: 0,
+        prefer_unique_shared_action: 0,
         tx_req_issued: 0,
         tx_req_sent: 0,
         rx_rsp_accepted: 0,
@@ -1795,10 +2167,58 @@ impl ChiSnoopWire {
         retries_queued: 0,
         pcrd_returns_queued: 0,
         comp_acks_queued: 0,
+        link_activations: 0,
+        link_deactivate_requests: 0,
+        link_deactivations_completed: 0,
+        link_activate_refused: 0,
+        link_deactivate_refused: 0,
+        deactivating_refused: 0,
     };
 
+    /// True while the link is not `Down` (`Active` or still
+    /// draining in `Deactivating`); use `link_state` to tell
+    /// accepting from draining.
     pub fn link_up(self) -> bool {
-        self.link_up
+        self.link_state != LinkState::Down
+    }
+    pub fn link_state(self) -> LinkState {
+        self.link_state
+    }
+    /// Owed RX credit-return pulses not yet flushed to the
+    /// platform, all channels; deactivation completes only
+    /// once this reaches zero.
+    pub fn credit_returns_owed(self) -> u8 {
+        self.rx_snp_returns_owed
+            .saturating_add(self.rx_rsp_returns_owed)
+            .saturating_add(self.rx_dat_returns_owed)
+    }
+
+    /// Drain predicate for deactivation completion (5.1/6.4):
+    /// no live snoop, DVM or transaction identity, no queued TX
+    /// or done work, no owed credit return.
+    fn deactivation_drained(self) -> bool {
+        pure::ChiSnoopWire::live_snoops(self) == 0
+            && pure::ChiSnoopWire::live_dvms(self) == 0
+            && pure::ChiSnoopWire::live_txns(self) == 0
+            && self.tx_req_len == 0
+            && self.tx_rsp_len == 0
+            && self.tx_dat_len == 0
+            && self.done_len == 0
+            && self.rx_snp_returns_owed == 0
+            && self.rx_rsp_returns_owed == 0
+            && self.rx_dat_returns_owed == 0
+    }
+
+    /// `Deactivating -> Down` once drained; counts the one
+    /// completed deactivation. Called after every step that
+    /// can drain accepted work or flush owed credit returns.
+    fn maybe_complete_deactivation_step(self) -> Self {
+        let mut w = self;
+        if w.link_state == LinkState::Deactivating && pure::ChiSnoopWire::deactivation_drained(w) {
+            w.link_state = LinkState::Down;
+            w.link_deactivations_completed += 1;
+        }
+        w
     }
     pub fn local_node(self) -> u16 {
         self.local_node
@@ -1818,6 +2238,27 @@ impl ChiSnoopWire {
         let mut i = 0usize;
         while i < WIRE_SNOOP_SLOTS {
             if self.slots[i].valid && self.slots[i].snoop_id == snoop_id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    pub fn live_dvms(self) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < WIRE_DVM_SLOTS {
+            if self.dvm_slots[i].valid {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+    pub fn owns_dvm(self, dvm_id: u16) -> bool {
+        let mut i = 0usize;
+        while i < WIRE_DVM_SLOTS {
+            if self.dvm_slots[i].valid && self.dvm_slots[i].dvm_id == dvm_id {
                 return true;
             }
             i += 1;
@@ -1957,12 +2398,19 @@ impl ChiSnoopWire {
         if nc {
             mem_attr = slot.mem_attr;
         }
+        // A mapped NC transfer homes at its endpoint node;
+        // every other form at the configured default home.
+        let home = if slot.tgt_valid {
+            slot.tgt_node
+        } else {
+            self.home_node
+        };
         ReqFlit {
             qos: slot.qos,
-            tgt_node: self.home_node,
+            tgt_node: home,
             src_node: self.local_node,
             txn_id: slot.txn_id,
-            return_node: self.home_node,
+            return_node: home,
             return_txn: slot.txn_id,
             opcode: pure::ChiReqOp::opcode(slot.op),
             addr: slot.line_addr,
@@ -2269,13 +2717,18 @@ impl ChiSnoopWire {
             if w.txns[i].valid && w.txns[i].pcrd_return_pending && w.tx_req_len < WIRE_TX_REQ_DEPTH
             {
                 let slot = w.txns[i];
+                let home = if slot.tgt_valid {
+                    slot.tgt_node
+                } else {
+                    w.home_node
+                };
                 let entry = TxReqEntry {
                     flit: ReqFlit {
                         qos: slot.qos,
-                        tgt_node: w.home_node,
+                        tgt_node: home,
                         src_node: w.local_node,
                         txn_id: slot.txn_id,
-                        return_node: w.home_node,
+                        return_node: home,
                         return_txn: slot.txn_id,
                         opcode: pure::ChiReqOp::opcode(ChiReqOp::PCrdReturn),
                         addr: slot.line_addr,
@@ -2317,8 +2770,14 @@ impl ChiSnoopWire {
         if !pure::ChiSnoopWire::op_supported(req.op) {
             return (w, Err(WireError::UnsupportedOp));
         }
-        if !w.link_up {
+        if w.link_state == LinkState::Down {
             return (w, Err(WireError::LinkDown));
+        }
+        if w.link_state == LinkState::Deactivating {
+            // Warm shutdown (6.4): no new offers; the caller
+            // holds the request as backpressure, counted.
+            w.deactivating_refused += 1;
+            return (w, Err(WireError::LinkDeactivating));
         }
         let nc = pure::ChiSnoopWire::op_is_nc(req.op);
         let shape_ok = if nc {
@@ -2333,7 +2792,13 @@ impl ChiSnoopWire {
         } else {
             req.line_addr & 63 == 0 && req.size == 64 && !req.excl
         };
-        if !shape_ok || req.line_addr >> PA_BITS != 0 {
+        // An endpoint target is an NC-only platform binding
+        // inside the profile node space; a coherent form or
+        // an out-of-profile node is a malformed shape.
+        if !shape_ok
+            || req.line_addr >> PA_BITS != 0
+            || (req.tgt_valid && (!nc || req.tgt_node >= (1u16 << NODE_ID_BITS)))
+        {
             return (w, Err(WireError::BadFlit));
         }
         w = pure::ChiSnoopWire::pump_step(w);
@@ -2372,6 +2837,8 @@ impl ChiSnoopWire {
             order: req.order,
             mem_attr: req.mem_attr,
             excl: req.excl,
+            tgt_node: req.tgt_node,
+            tgt_valid: req.tgt_valid,
             qos: req.qos,
             exp_comp_ack: req.exp_comp_ack,
             issued: false,
@@ -2389,7 +2856,11 @@ impl ChiSnoopWire {
             dbid_src: 0,
             ack_dbid_valid: false,
             ack_dbid: 0,
-            comp_src: w.home_node,
+            comp_src: if req.tgt_valid {
+                req.tgt_node
+            } else {
+                w.home_node
+            },
             receipt: false,
             retry_ack: false,
             pcrd_type_valid: false,
@@ -2415,16 +2886,21 @@ impl ChiSnoopWire {
         (w, Ok(id))
     }
 
-    /// Send one queued TXREQ flit if the link is up and a
-    /// TXREQ credit is available; otherwise hold it queued.
-    /// Sending marks the transaction issued (responses are
-    /// protocol errors before this point).
+    /// Send one queued TXREQ flit if the link is not down
+    /// (queued issue/retry/PCrdReturn drains through
+    /// `Deactivating`) and a TXREQ credit is available;
+    /// otherwise hold it queued. Sending marks the
+    /// transaction issued (responses are protocol errors
+    /// before this point).
     pub fn pop_tx_req_step(self) -> (Self, Option<[u64; 2]>) {
         let mut w = pure::ChiSnoopWire::pump_step(self);
-        while w.link_up && w.tx_req_len > 0 {
+        while w.link_state != LinkState::Down && w.tx_req_len > 0 {
             let slot = TxChannel::Req as usize;
             if w.bank.tx[slot] == 0 {
-                return (w, None);
+                return (
+                    pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                    None,
+                );
             }
             w.bank.tx[slot] -= 1;
             let entry = w.tx_req[w.tx_req_head];
@@ -2442,12 +2918,18 @@ impl ChiSnoopWire {
                 Ok(words) => {
                     w.tx_req_sent += 1;
                     w = pure::ChiSnoopWire::pump_step(w);
-                    return (w, Some(words));
+                    return (
+                        pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                        Some(words),
+                    );
                 }
                 Err(_) => w.proto_errors += 1,
             }
         }
-        (w, None)
+        (
+            pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+            None,
+        )
     }
 
     /// Peer TXREQ credit return (LCRDV pulse count; there is
@@ -2482,20 +2964,23 @@ impl ChiSnoopWire {
             w.txns[idx].done_popped = true;
             w = pure::ChiSnoopWire::maybe_free_step(w, idx);
         }
-        (w, Some(done))
+        (
+            pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+            Some(done),
+        )
     }
 
     pub fn take_rx_rsp_credit_returns_step(self) -> (Self, u8) {
         let mut w = self;
         let n = w.rx_rsp_returns_owed;
         w.rx_rsp_returns_owed = 0;
-        (w, n)
+        (pure::ChiSnoopWire::maybe_complete_deactivation_step(w), n)
     }
     pub fn take_rx_dat_credit_returns_step(self) -> (Self, u8) {
         let mut w = self;
         let n = w.rx_dat_returns_owed;
         w.rx_dat_returns_owed = 0;
-        (w, n)
+        (pure::ChiSnoopWire::maybe_complete_deactivation_step(w), n)
     }
 
     /// Platform binding (1.5/7.2): only while the link is down
@@ -2508,13 +2993,15 @@ impl ChiSnoopWire {
         cap: u8,
     ) -> (Self, Result<(), WireError>) {
         let mut w = self;
-        if w.link_up
+        if w.link_state != LinkState::Down
             || pure::ChiSnoopWire::live_snoops(w) > 0
+            || pure::ChiSnoopWire::live_dvms(w) > 0
             || pure::ChiSnoopWire::live_txns(w) > 0
             || w.tx_req_len > 0
             || w.done_len > 0
             || w.tx_rsp_len > 0
             || w.tx_dat_len > 0
+            || pure::ChiSnoopWire::credit_returns_owed(w) > 0
         {
             return (w, Err(WireError::LinkBusy));
         }
@@ -2535,24 +3022,60 @@ impl ChiSnoopWire {
         (w, Ok(()))
     }
 
-    pub fn activate_step(self) -> Self {
+    /// Activate only from `Down` (5.1): the credit bank
+    /// resets to the configured cap and owed returns clear.
+    /// `Down` is reachable only drained (deactivation
+    /// completion) or initial/configured idle, so no live
+    /// snoop/transaction identity or queued flit can be
+    /// stranded by the reset. Activation in `Active` or
+    /// `Deactivating` is refused counted (`LinkBusy`) with
+    /// state and credits untouched.
+    pub fn activate_step(self) -> (Self, Result<(), WireError>) {
         let mut w = self;
-        w.link_up = true;
-        w
-    }
-    pub fn deactivate_step(self) -> (Self, Result<(), WireError>) {
-        let mut w = self;
-        if pure::ChiSnoopWire::live_snoops(w) > 0
-            || pure::ChiSnoopWire::live_txns(w) > 0
-            || w.tx_req_len > 0
-            || w.done_len > 0
-            || w.tx_rsp_len > 0
-            || w.tx_dat_len > 0
-        {
+        if w.link_state != LinkState::Down {
+            w.link_activate_refused += 1;
             return (w, Err(WireError::LinkBusy));
         }
-        w.link_up = false;
+        let cap = w.bank.cap;
+        w.bank = LinkCreditBank {
+            tx: [cap; 3],
+            rx: [cap; 3],
+            cap,
+        };
+        w.rx_snp_returns_owed = 0;
+        w.rx_rsp_returns_owed = 0;
+        w.rx_dat_returns_owed = 0;
+        w.link_state = LinkState::Active;
+        w.link_activations += 1;
         (w, Ok(()))
+    }
+
+    /// Deactivate request (5.1/6.4): in `Active` this enters
+    /// `Deactivating` and returns `Ok` for the accepted
+    /// request -- new offers stop, accepted work drains, and
+    /// completion is the transition to `Down` (observe
+    /// `link_state` / `link_deactivations_completed`), which
+    /// is immediate when already drained. In `Down` it is
+    /// idempotent `Ok` with no completion counted; in
+    /// `Deactivating` it is already-in-progress (`LinkBusy`,
+    /// counted, no duplicate request).
+    pub fn deactivate_step(self) -> (Self, Result<(), WireError>) {
+        let mut w = self;
+        match w.link_state {
+            LinkState::Down => (w, Ok(())),
+            LinkState::Deactivating => {
+                w.link_deactivate_refused += 1;
+                (w, Err(WireError::LinkBusy))
+            }
+            LinkState::Active => {
+                w.link_state = LinkState::Deactivating;
+                w.link_deactivate_requests += 1;
+                (
+                    pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                    Ok(()),
+                )
+            }
+        }
     }
 
     /// Drain owed RXSNP credit-return pulses (the platform
@@ -2562,16 +3085,23 @@ impl ChiSnoopWire {
         let mut w = self;
         let n = w.rx_snp_returns_owed;
         w.rx_snp_returns_owed = 0;
-        (w, n)
+        (pure::ChiSnoopWire::maybe_complete_deactivation_step(w), n)
     }
 
     /// RXSNP intake: decode one flit, allocate identity and
-    /// slot, present the DUT seam request. Every refusal
-    /// returns the arrival credit except a credit overrun and
-    /// a down link, which consumed none.
+    /// slot, present the DUT seam request (a DVM part sets
+    /// `dvm_valid` on the result). Every refusal returns the
+    /// arrival credit except a credit overrun and a down
+    /// link, which consumed none. In `Deactivating` a new
+    /// snoop or DVM part would create a new obligation, so
+    /// it is refused counted (`LinkDeactivating`) with the
+    /// arrival credit returned like every other refusal;
+    /// service for already-accepted snoops and DVM identities
+    /// continues through `on_snoop_resp_step` /
+    /// `on_dvm_resp_step` and drains to `Down`.
     pub fn rx_snp_step(self, words: [u64; 2]) -> (Self, Result<WireSnoopReq, WireError>) {
         let mut w = self;
-        if !w.link_up {
+        if w.link_state == LinkState::Down {
             w.proto_errors += 1;
             return (w, Err(WireError::LinkDown));
         }
@@ -2581,6 +3111,14 @@ impl ChiSnoopWire {
             return (w, Err(WireError::RxCreditExhausted));
         }
         w.bank.rx[rx_slot] -= 1;
+        if w.link_state == LinkState::Deactivating {
+            w.proto_errors += 1;
+            w.deactivating_refused += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+                Err(WireError::LinkDeactivating),
+            );
+        }
         let flit = match pure::SnpFlit::decode(words) {
             Ok(f) => f,
             Err(_) => {
@@ -2598,20 +3136,18 @@ impl ChiSnoopWire {
                 Err(WireError::UnexpectedLcrdReturn),
             );
         }
-        if flit.opcode == SNP_OP_DVM {
-            w.dvm_refused += 1;
-            w.proto_errors += 1;
-            return (
-                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
-                Err(WireError::UnsupportedDvm),
-            );
-        }
         if flit.tgt_node != w.local_node {
             w.proto_errors += 1;
+            if flit.opcode == SNP_OP_DVM {
+                w.dvm_refused += 1;
+            }
             return (
                 pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
                 Err(WireError::WrongTarget),
             );
+        }
+        if flit.opcode == SNP_OP_DVM {
+            return pure::ChiSnoopWire::rx_dvm_step(w, flit);
         }
         if flit.addr & 63 != 0 {
             w.proto_errors += 1;
@@ -2644,6 +3180,22 @@ impl ChiSnoopWire {
             }
             i += 1;
         }
+        // The wire identity space is shared: a snoop reusing
+        // a live DVM identity is the same protocol error.
+        let mut i = 0usize;
+        while i < WIRE_DVM_SLOTS {
+            if w.dvm_slots[i].valid
+                && w.dvm_slots[i].src_node == flit.src_node
+                && w.dvm_slots[i].snoop_txn == flit.txn_id
+            {
+                w.proto_errors += 1;
+                return (
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+                    Err(WireError::DuplicateSnoop),
+                );
+            }
+            i += 1;
+        }
         let mut slot_idx = WIRE_SNOOP_SLOTS;
         let mut i = 0usize;
         while i < WIRE_SNOOP_SLOTS {
@@ -2660,13 +3212,14 @@ impl ChiSnoopWire {
             );
         }
         // Allocate the DUT identity: never the 0xFFFF release
-        // sentinel, unique among live snoops.
+        // sentinel, unique among live snoops and DVM
+        // operations (one shared identity space).
         let mut id = w.next_id;
         loop {
             if id == 0xFFFF {
                 id = 1;
             }
-            if !pure::ChiSnoopWire::owns_snoop(w, id) {
+            if !pure::ChiSnoopWire::owns_snoop(w, id) && !pure::ChiSnoopWire::owns_dvm(w, id) {
                 break;
             }
             id = id.wrapping_add(1);
@@ -2696,8 +3249,174 @@ impl ChiSnoopWire {
                 // return-to-source and forward; destination
                 // is chosen at encode.
                 ret_to_src: flit.ret_to_src || fwd,
-                prefer_unique_grant: false,
+                // Unique action permitted/preferred; PL2
+                // decides Shared vs Unique (5.3 policy).
+                prefer_unique_grant: op == SnoopOp::PreferUnique,
                 do_not_go_to_sd: flit.do_not_go_to_sd,
+                dvm_valid: false,
+                dvm: WIRE_DVM_REQ_EMPTY,
+            }),
+        )
+    }
+
+    /// DVM part intake (5.3), entered from `rx_snp_step` with
+    /// the arrival credit already consumed and the target
+    /// checked: validate the payload packing, join a live
+    /// identity or allocate one of the `WIRE_DVM_SLOTS`, and
+    /// present the part on the DVM seam. Every refusal is
+    /// counted, returns the arrival credit and retains any
+    /// live identity. The first part of a new identity
+    /// returns its credit on acceptance (identity storage
+    /// secured); the joining part holds its credit until
+    /// the completion frees the identity.
+    fn rx_dvm_step(self, flit: SnpFlit) -> (Self, Result<WireSnoopReq, WireError>) {
+        let mut w = self;
+        let (op, part, tid) = match pure::SnpFlit::dvm_payload(flit) {
+            Some(v) => v,
+            None => {
+                w.proto_errors += 1;
+                w.dvm_refused += 1;
+                return (
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+                    Err(WireError::BadFlit),
+                );
+            }
+        };
+        // Join a live identity: both parts must agree on
+        // operation, thread and address, and a part may
+        // arrive only once.
+        let mut i = 0usize;
+        while i < WIRE_DVM_SLOTS {
+            if w.dvm_slots[i].valid
+                && w.dvm_slots[i].src_node == flit.src_node
+                && w.dvm_slots[i].snoop_txn == flit.txn_id
+            {
+                if w.dvm_slots[i].op != op
+                    || w.dvm_slots[i].tid != tid
+                    || w.dvm_slots[i].addr != flit.addr
+                {
+                    w.proto_errors += 1;
+                    w.dvm_refused += 1;
+                    return (
+                        pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+                        Err(WireError::BadFlit),
+                    );
+                }
+                if (part == 0 && w.dvm_slots[i].part0) || (part == 1 && w.dvm_slots[i].part1) {
+                    w.proto_errors += 1;
+                    w.dvm_refused += 1;
+                    return (
+                        pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+                        Err(WireError::DuplicateDvm),
+                    );
+                }
+                if part == 0 {
+                    w.dvm_slots[i].part0 = true;
+                } else {
+                    w.dvm_slots[i].part1 = true;
+                }
+                let dvm_id = w.dvm_slots[i].dvm_id;
+                w.rx_snp_accepted += 1;
+                w.dvm_accepted += 1;
+                return (
+                    w,
+                    Ok(WireSnoopReq {
+                        line_addr: flit.addr,
+                        snoop_id: dvm_id,
+                        op: SnoopOp::Query,
+                        ret_to_src: false,
+                        prefer_unique_grant: false,
+                        do_not_go_to_sd: false,
+                        dvm_valid: true,
+                        dvm: WireDvmReq {
+                            dvm_id,
+                            op,
+                            part,
+                            tid,
+                            addr: flit.addr,
+                        },
+                    }),
+                );
+            }
+            i += 1;
+        }
+        // A new identity may not reuse a live snoop identity.
+        let mut i = 0usize;
+        while i < WIRE_SNOOP_SLOTS {
+            if w.slots[i].valid
+                && w.slots[i].src_node == flit.src_node
+                && w.slots[i].snoop_txn == flit.txn_id
+            {
+                w.proto_errors += 1;
+                w.dvm_refused += 1;
+                return (
+                    pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+                    Err(WireError::DuplicateDvm),
+                );
+            }
+            i += 1;
+        }
+        let mut slot_idx = WIRE_DVM_SLOTS;
+        let mut i = 0usize;
+        while i < WIRE_DVM_SLOTS {
+            if !w.dvm_slots[i].valid && slot_idx == WIRE_DVM_SLOTS {
+                slot_idx = i;
+            }
+            i += 1;
+        }
+        if slot_idx == WIRE_DVM_SLOTS {
+            w.proto_errors += 1;
+            w.dvm_refused += 1;
+            return (
+                pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+                Err(WireError::NoDvmSlot),
+            );
+        }
+        // Allocate from the shared identity space: never the
+        // 0xFFFF release sentinel, unique among live snoops
+        // and DVM operations.
+        let mut id = w.next_id;
+        loop {
+            if id == 0xFFFF {
+                id = 1;
+            }
+            if !pure::ChiSnoopWire::owns_snoop(w, id) && !pure::ChiSnoopWire::owns_dvm(w, id) {
+                break;
+            }
+            id = id.wrapping_add(1);
+        }
+        w.next_id = id.wrapping_add(1);
+        w.dvm_slots[slot_idx] = WireDvmSlot {
+            valid: true,
+            dvm_id: id,
+            src_node: flit.src_node,
+            snoop_txn: flit.txn_id,
+            qos: flit.qos,
+            op,
+            tid,
+            addr: flit.addr,
+            part0: part == 0,
+            part1: part == 1,
+        };
+        w.rx_snp_accepted += 1;
+        w.dvm_accepted += 1;
+        (
+            pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+            Ok(WireSnoopReq {
+                line_addr: flit.addr,
+                snoop_id: id,
+                op: SnoopOp::Query,
+                ret_to_src: false,
+                prefer_unique_grant: false,
+                do_not_go_to_sd: false,
+                dvm_valid: true,
+                dvm: WireDvmReq {
+                    dvm_id: id,
+                    op,
+                    part,
+                    tid,
+                    addr: flit.addr,
+                },
             }),
         )
     }
@@ -2745,6 +3464,13 @@ impl ChiSnoopWire {
         }
         if suppress {
             w.data_suppressed += 1;
+        }
+        if slot.op == SnoopOp::PreferUnique {
+            if resp.final_state == CohState::Invalid {
+                w.prefer_unique_unique_action += 1;
+            } else {
+                w.prefer_unique_shared_action += 1;
+            }
         }
         let resp_code = pure::encode_resp(resp.final_state, resp.dirty_transfer && send_data);
         if send_data {
@@ -2817,14 +3543,78 @@ impl ChiSnoopWire {
         )
     }
 
+    /// DVM completion encode (5.3): queue one TXRSP SnpResp
+    /// with Resp=I to the source (CHI has no SnpDVMOpResp
+    /// opcode), free the identity and return the held
+    /// joining-part credit, exactly once. `TxQueueFull`
+    /// retains the
+    /// identity so the caller retries the same completion;
+    /// an unknown or duplicate identity, a completion before
+    /// both parts arrived, or an operation mismatch refuses
+    /// counted and retains any live identity.
+    pub fn on_dvm_resp_step(self, resp: WireDvmResp) -> (Self, Result<(), WireError>) {
+        let mut w = self;
+        let mut slot_idx = WIRE_DVM_SLOTS;
+        let mut i = 0usize;
+        while i < WIRE_DVM_SLOTS {
+            if w.dvm_slots[i].valid
+                && w.dvm_slots[i].dvm_id == resp.dvm_id
+                && slot_idx == WIRE_DVM_SLOTS
+            {
+                slot_idx = i;
+            }
+            i += 1;
+        }
+        if slot_idx == WIRE_DVM_SLOTS {
+            w.proto_errors += 1;
+            w.dvm_refused += 1;
+            return (w, Err(WireError::UnknownDvmResp));
+        }
+        let slot = w.dvm_slots[slot_idx];
+        if !slot.part0 || !slot.part1 || slot.op != resp.op {
+            w.proto_errors += 1;
+            w.dvm_refused += 1;
+            return (w, Err(WireError::ProtocolError));
+        }
+        if w.tx_rsp_len + 1 > WIRE_TX_RSP_DEPTH {
+            return (w, Err(WireError::TxQueueFull));
+        }
+        let tail = (w.tx_rsp_head + w.tx_rsp_len) % WIRE_TX_RSP_DEPTH;
+        w.tx_rsp[tail] = RspFlit {
+            qos: slot.qos,
+            tgt_node: slot.src_node,
+            src_node: w.local_node,
+            txn_id: slot.snoop_txn,
+            op: ChiRspOp::SnpResp,
+            resp: pure::encode_resp(CohState::Invalid, false),
+            resp_err: RespErr::Ok,
+            dbid: 0,
+            pcrd_type: 0,
+        };
+        w.tx_rsp_len += 1;
+        w.dvm_slots[slot_idx] = WIRE_DVM_SLOT_EMPTY;
+        w.dvm_completed += 1;
+        (
+            pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
+            Ok(()),
+        )
+    }
+
     /// Send one queued TXRSP flit if the link is up and a
     /// TXRSP credit is available; otherwise hold it queued.
+    /// Send one queued TXRSP flit if the link is not down
+    /// (snoop responses and CompAcks drain through
+    /// `Deactivating` on this channel's own credit pool) and
+    /// a TXRSP credit is available; otherwise hold it queued.
     pub fn pop_tx_rsp_step(self) -> (Self, Option<u64>) {
         let mut w = self;
-        while w.link_up && w.tx_rsp_len > 0 {
+        while w.link_state != LinkState::Down && w.tx_rsp_len > 0 {
             let slot = TxChannel::Rsp as usize;
             if w.bank.tx[slot] == 0 {
-                return (w, None);
+                return (
+                    pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                    None,
+                );
             }
             w.bank.tx[slot] -= 1;
             let flit = w.tx_rsp[w.tx_rsp_head];
@@ -2834,22 +3624,33 @@ impl ChiSnoopWire {
                 Ok(word) => {
                     w.tx_rsp_sent += 1;
                     w = pure::ChiSnoopWire::pump_step(w);
-                    return (w, Some(word));
+                    return (
+                        pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                        Some(word),
+                    );
                 }
                 Err(_) => w.proto_errors += 1,
             }
         }
-        (w, None)
+        (
+            pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+            None,
+        )
     }
 
     /// Send one queued TXDAT beat under the same rule on the
-    /// independent TXDAT credit pool.
+    /// independent TXDAT credit pool: a stalled TXDAT pool
+    /// holds data beats through `Deactivating` without
+    /// blocking TXREQ/TXRSP drain (5.1 channel independence).
     pub fn pop_tx_dat_step(self) -> (Self, Option<[u64; 6]>) {
         let mut w = self;
-        while w.link_up && w.tx_dat_len > 0 {
+        while w.link_state != LinkState::Down && w.tx_dat_len > 0 {
             let slot = TxChannel::Dat as usize;
             if w.bank.tx[slot] == 0 {
-                return (w, None);
+                return (
+                    pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                    None,
+                );
             }
             w.bank.tx[slot] -= 1;
             let flit = w.tx_dat[w.tx_dat_head];
@@ -2859,12 +3660,18 @@ impl ChiSnoopWire {
                 Ok(words) => {
                     w.tx_dat_sent += 1;
                     w = pure::ChiSnoopWire::pump_step(w);
-                    return (w, Some(words));
+                    return (
+                        pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                        Some(words),
+                    );
                 }
                 Err(_) => w.proto_errors += 1,
             }
         }
-        (w, None)
+        (
+            pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+            None,
+        )
     }
 
     /// RXRSP intake (5.1/5.2): LCrdReturn replenishes one
@@ -2877,10 +3684,15 @@ impl ChiSnoopWire {
     /// returns it once the flit is consumed into slot state
     /// or refused; a down link and a credit overrun consume
     /// none. Refusals are counted, never silently dropped,
-    /// and retain the live transaction.
+    /// and retain the live transaction. In `Deactivating`
+    /// intake continues unchanged: LCrdReturn replenishes
+    /// the TXRSP credit the drain needs, and every other
+    /// form names a live transaction, so accepting it
+    /// discharges accepted work and cannot create a new
+    /// obligation.
     pub fn rx_rsp_step(self, word: u64) -> (Self, Result<(), WireError>) {
         let mut w = self;
-        if !w.link_up {
+        if w.link_state == LinkState::Down {
             w.proto_errors += 1;
             return (w, Err(WireError::LinkDown));
         }
@@ -2946,13 +3758,20 @@ impl ChiSnoopWire {
             );
         }
         // Completion, receipt-source and protocol-credit forms
-        // come from the home; DBID forms may come from the
-        // subordinate that owns the write buffer.
+        // come from the home (the endpoint node of a mapped
+        // NC transfer, else the configured default); DBID
+        // forms may come from the subordinate that owns the
+        // write buffer.
+        let home = if slot.tgt_valid {
+            slot.tgt_node
+        } else {
+            w.home_node
+        };
         if (flit.op == ChiRspOp::Comp
             || flit.op == ChiRspOp::RespSepData
             || flit.op == ChiRspOp::RetryAck
             || flit.op == ChiRspOp::PCrdGrant)
-            && flit.src_node != w.home_node
+            && flit.src_node != home
         {
             w.proto_errors += 1;
             return (
@@ -3130,10 +3949,13 @@ impl ChiSnoopWire {
     /// data owing the home completion. The slot is the sink
     /// secured before the RX credit returns. Duplicate beats,
     /// unknown identities and state-inconsistent beats are
-    /// refused counted with the transaction retained.
+    /// refused counted with the transaction retained. In
+    /// `Deactivating` intake continues unchanged for the
+    /// same reason as RXRSP: LCrdReturn feeds TXDAT drain
+    /// and data beats name a live transaction.
     pub fn rx_dat_step(self, words: [u64; 6]) -> (Self, Result<(), WireError>) {
         let mut w = self;
-        if !w.link_up {
+        if w.link_state == LinkState::Down {
             w.proto_errors += 1;
             return (w, Err(WireError::LinkDown));
         }
@@ -3291,8 +4113,10 @@ impl ChiSnoopWire {
         *self = w;
         r
     }
-    pub fn activate(&mut self) {
-        *self = self.activate_step();
+    pub fn activate(&mut self) -> Result<(), WireError> {
+        let (w, r) = self.activate_step();
+        *self = w;
+        r
     }
     pub fn deactivate(&mut self) -> Result<(), WireError> {
         let (w, r) = self.deactivate_step();
@@ -3311,6 +4135,11 @@ impl ChiSnoopWire {
     }
     pub fn on_snoop_resp(&mut self, resp: WireSnoopResp) -> Result<(), WireError> {
         let (w, r) = self.on_snoop_resp_step(resp);
+        *self = w;
+        r
+    }
+    pub fn on_dvm_resp(&mut self, resp: WireDvmResp) -> Result<(), WireError> {
+        let (w, r) = self.on_dvm_resp_step(resp);
         *self = w;
         r
     }

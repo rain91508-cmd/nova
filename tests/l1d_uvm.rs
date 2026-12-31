@@ -518,9 +518,9 @@ impl Component for Env {
     }
     fn check(&mut self, ctx: &Ctx) {
         let sh = &self.handles.shared;
-        sh.load_board.borrow().check(ctx);
-        sh.store_board.borrow().check(ctx);
-        sh.probe_board.borrow().check(ctx);
+        sh.load_board.borrow_mut().check(ctx);
+        sh.store_board.borrow_mut().check(ctx);
+        sh.probe_board.borrow_mut().check(ctx);
         if sh.require_closure.get() {
             let unhit = sh.coverage.borrow().unhit();
             if !unhit.is_empty() {
@@ -693,34 +693,21 @@ async fn wait_until(ctx: &Ctx, label: &str, timeout: u64, mut pred: impl FnMut()
     false
 }
 
-/// Framework gap workaround: ratchet-verify has no async
-/// send-one-item-and-wait-acceptance helper across sequencers, so a
-/// virtual sequence spawns a one-item sub-sequence per item and polls
-/// its completion flag (see test plan record, framework gaps).
-fn send_async<Req: Clone + 'static>(
-    ctx: &Ctx,
-    seqr: Sequencer<Req, ()>,
-    req: Req,
-) -> Rc<Cell<bool>> {
+/// Send one item across sequencers and await driver acceptance
+/// (`Ctx::send_one`); `send_async` reports acceptance via a flag
+/// for concurrent lanes.
+fn send_async<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Req) -> Rc<Cell<bool>> {
     let done = Rc::new(Cell::new(false));
     let done2 = done.clone();
-    ctx.start_sequence(
-        "item",
-        seq_fn(move |mut s: SeqCtx<Req, ()>| async move {
-            let id = s.finish_item(req);
-            s.get_response(id).await;
-            done2.set(true);
-        }),
-        seqr,
-    );
+    let sctx = ctx.clone();
+    ctx.spawn("send_one", async move {
+        sctx.send_one(&seqr, req).await;
+        done2.set(true);
+    });
     done
 }
-
 async fn send<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Req) {
-    let done = send_async(ctx, seqr, req);
-    while !done.get() {
-        ctx.next_cycle().await;
-    }
+    ctx.send_one(&seqr, req).await;
 }
 
 fn line_seed(line: u64) -> CacheLineBytes {

@@ -45,10 +45,20 @@
 //!   adapter seam above the internal snoop intake below.
 //! - I6 uncached order (spec §6, ADR-0008): NC slots carry accept
 //!   sequence, byte span, endpoint record (8) and CHI order/device
-//!   defaults; independent normal-NC endpoints overlap, device/IO
-//!   streams serialize per endpoint (single conservative domain until
-//!   the platform map supplies ranges), byte-overlap and strong-IO
-//!   predecessors gate issue, and `order_req` cuts complete only after
+//!   defaults; acceptance classifies the span against the platform
+//!   endpoint map (`state_endpoint_map`, configured only while no
+//!   NC slot/record/intake is live, refused counted otherwise):
+//!   a mapped span takes the range order domain (plus ordering
+//!   source), home node, width cap and forced-order flag, an
+//!   unmapped span keeps the exact fallback seam (normal NC by
+//!   4 KiB page, device/IO one conservative domain per class),
+//!   and an unsupported target/shape (snoopable range, span
+//!   crossing a range limit, device/exclusive wider than the
+//!   endpoint, exclusive unsupported) faults in the slot before
+//!   any issue, exactly once. Independent normal-NC endpoints
+//!   overlap, device/IO streams serialize per endpoint,
+//!   byte-overlap and strong-IO predecessors gate issue, and
+//!   `order_req` cuts complete only after
 //!   predecessor NC/cacheable obligations drain. Hart/order position
 //!   is not on the legacy L1D port: accept sequence is the PL2-local
 //!   proxy, the LSQ seam must supply the comparable position.
@@ -80,8 +90,10 @@
 //!   replacement victim and ahead of FLUSH/INVAL maintenance.
 //!   The external snoop intake/response is the internal seam
 //!   the CHI RN-F adapter drives; decisions reuse
-//!   `pl2_chi::snoop_decision`. CHI flit/link integration remains
-//!   the adapter residue.
+//!   `pl2_chi::snoop_decision`. CHI flit/link integration is
+//!   the RN-F adapter in `pl2_flit` (RXSNP/TXREQ/TXRSP/TXDAT,
+//!   DVM flits, PreferUnique grant, link deactivation drain,
+//!   NC endpoint map), composed through `SnoopPortCL`.
 //! - Shared-state permission (spec 5.1/5.3, 3.4): one shared bit
 //!   per line beside valid/dirty gives the stable I/SC/UC/SD/UD
 //!   state. A snoop final state is retained (a downgrade to
@@ -102,9 +114,12 @@
 //!   (ReadClean, ReadUnique for a store-merge acquisition),
 //!   victim/maintenance copyback (WriteBackFull, or
 //!   WriteCleanFull for a retained CLEAN) and exact-size NC
-//!   (ReadNoSnp/WriteNoSnp, normal-NC spans partitioned into
-//!   aligned power-of-two transfers, device/exclusive spans
-//!   one exact transfer or a pre-issue fault) issue on
+//!   (ReadNoSnp/WriteNoSnp to the mapped endpoint home
+//!   node where the platform map supplies one, the default
+//!   home otherwise; normal-NC spans partitioned into
+//!   aligned power-of-two transfers no wider than the
+//!   endpoint cap, device/exclusive spans one exact
+//!   transfer or a pre-issue fault) issue on
 //!   `chi_txn_req` with the mem-id as owner identity; the
 //!   exactly-one `chi_txn_done` completion installs the fill
 //!   with the returned Resp permission, releases the
@@ -131,10 +146,11 @@
 //!   the participants are real: `DvmParticipantCL` merges
 //!   each DVM source with its local source and routes
 //!   completions by origin, so the shared-port ambiguity
-//!   does not arise there. DVM flit routing remains residue
-//!   (no DVM payload packing in the SnpFlit profile and no
-//!   SnpDVMOpResp form in `ChiRspOp` yet); the wire refuses
-//!   DVM flits counted, never silently.
+//!   does not arise there. DVM flits route through the wire
+//!   adapter under its in-profile payload packing and
+//!   complete as SnpResp Resp=I (no SnpDVMOpResp opcode
+//!   exists in CHI); malformed parts refuse counted, never
+//!   silently.
 //! - Speculative demand (spec 1.1/3.1/3.2/4.1/4.2): a C1 offer
 //!   captures into a per-lane slot (two deep, so a fresh group per
 //!   cycle never waits on the C3 resolution of an older offer on
@@ -174,7 +190,9 @@
 
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LAT};
 use crate::cl::pl2_chi::{ChiReqOp, CohState, SnoopOp, SnoopRespKind};
-use crate::cl::pl2_flit::{RespErr, WireTxnDone, WireTxnReq, MEM_ATTR_DEVICE, PA_BITS};
+use crate::cl::pl2_flit::{
+    EndpointMap, EndpointRange, RespErr, WireTxnDone, WireTxnReq, MEM_ATTR_DEVICE, PA_BITS,
+};
 use crate::cl::types::{
     BTBFlushReq, CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, ICacheFlushAck,
     ICacheFlushReq, ICacheMemReq, ICacheMemResp, IcInvAck, IcInvReq, L1DPL2LoadReq, L1DPL2LoadResp,
@@ -303,10 +321,15 @@ pub struct AsyncFault {
 /// release event and the response; it must differ from
 /// `RELEASE_ID_NONE` and from every live snoop identity.
 /// `prefer_unique_grant` is the adapter's SnpPreferUnique
-/// exclusive-sequence outcome: true takes the Unique
-/// (invalidate) action, false the Shared (downgrade) action;
-/// presenting false is always a legal Shared action, so an
-/// adapter without exclusive-sequence state may do so.
+/// permission: true means the Unique (invalidate) action is
+/// permitted/preferred by the requester, false forces the
+/// Shared (downgrade) action and is always legal. PL2 makes
+/// the final choice at the snoop decision point: even with
+/// grant=true it takes the Shared action when an L1D/ICache
+/// copy is present or a held write/permission upgrade is
+/// live for the line, protecting active local use (incl. an
+/// exclusive sequence whose line is L1-resident; reservation
+/// state itself lives in the LSQ and is not consulted).
 /// `do_not_go_to_sd` is the CHI DoNotGoToSD field: a
 /// Shared-action outcome must not retain SharedDirty (the
 /// dirty obligation transfers with the data and the retained
@@ -754,6 +777,13 @@ pub struct NcSlot {
     pub span_hi: u64,
     pub chi_order: u8,
     pub chi_device: bool,
+    /// Platform endpoint binding from acceptance
+    /// classification (§6.1): mapped home node for wire
+    /// issue and the per-transfer width cap (0 = fallback
+    /// seam, uncapped beyond the existing partition form).
+    pub home_node: u16,
+    pub home_valid: bool,
+    pub max_width: u8,
     pub beat_data: [u8; 16],
     /// Wire sub-transfer sequencing (spec 6.1): a normal-NC
     /// exact span partitions into power-of-two CHI transfers
@@ -796,6 +826,9 @@ pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
     span_hi: 0,
     chi_order: CHI_ORDER_NONE,
     chi_device: false,
+    home_node: 0,
+    home_valid: false,
+    max_width: 0,
     beat_data: DCACHE_BEAT_ZERO,
     sub_off: 0,
     cur_addr: 0,
@@ -983,9 +1016,12 @@ pub const PF_FB_EMPTY: PfFbEntry = PfFbEntry {
     event: 0,
 };
 
-/// Endpoint record (§6.2/§7.2: 8 records). Key derivation is the
-/// platform-map seam: normal NC keys by page, device/IO classes use
-/// one conservative domain until the map supplies ranges.
+/// Endpoint record (§6.2/§7.2: 8 records), keyed by the
+/// acceptance classification: a mapped range order domain
+/// plus ordering source, or the fallback seam key (normal
+/// NC by page, device/IO one conservative domain per
+/// class) for an unmapped span. A live record is never
+/// displaced: a new endpoint waits for a free record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct EpEntry {
     pub valid: bool,
@@ -1214,6 +1250,8 @@ struct PL2StepDelta<
     next_rr_ptr: usize,
     set_wb_err: bool,
     set_drain_err: bool,
+    prefer_unique_unique_count: usize,
+    prefer_unique_shared_count: usize,
     next_held_loads: [Option<L1DPL2LoadReq>; N_RD],
     next_held_store: Option<L1DPL2StoreReq>,
     next_held_ctrl: Option<CacheCtrlCmd>,
@@ -1235,12 +1273,15 @@ struct PL2StepDelta<
     next_ret_load: [Option<usize>; RESP_SLOTS],
     next_ret_store: [Option<usize>; RESP_SLOTS],
     next_ret_ack: [Option<usize>; RESP_SLOTS],
+    next_endpoint_map: EndpointMap<16>,
+    next_endpoint_cfg_refused: u64,
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
     use super::{MSHREntry, CLS_LOAD, PL2_WAITER_EMPTY, PUSH_ENQ_NONE, ST_ALLOCATED};
     use crate::cl::params::CACHE_BLK_SIZE;
+    pub use crate::cl::pl2_flit::EndpointMap;
     use crate::cl::types::{CacheLineBytes, DcacheBankByte, CACHE_LINE_ZERO, DCACHE_BEAT_ZERO};
 
     pub fn mshr_entry_empty<const MAX_W: usize>() -> MSHREntry<MAX_W> {
@@ -1410,10 +1451,12 @@ pub mod pure {
     pub fn mem_type_strong_io(mt: u8) -> bool {
         mt == 2 || mt == 7
     }
-    /// Endpoint key (platform-map seam): normal NC by 4 KiB page so
-    /// independent ranges overlap; device/IO one conservative domain
-    /// (key 0 with class tag) until the map supplies ranges. The
-    /// class tag keeps NC pages distinct from the device domain.
+    /// Fallback endpoint key for a span no platform range
+    /// covers: normal NC by 4 KiB page so independent ranges
+    /// overlap; device/IO one conservative domain per class.
+    /// The class tag keeps NC pages distinct from the device
+    /// domains. A mapped span keys by its range order domain
+    /// instead (bit 63 set, never aliasing this seam).
     pub fn endpoint_key(paddr: u64, mt: u8) -> u64 {
         if mt == 1 {
             (paddr.wrapping_shr(12)).wrapping_shl(3) | 1
@@ -1649,6 +1692,18 @@ pub struct PL2CacheCL<
     pub state_pf_fb: [PfFbEntry; 8],
     #[state(default = [EP_ENTRY_EMPTY; 8])]
     pub state_nc_ep: [EpEntry; 8],
+    /// Platform NC endpoint map (§§1.5/6.1): config state,
+    /// empty at reset so every NC span takes the exact
+    /// fallback seam. Ranges install only while no NC
+    /// slot, endpoint record or NC intake is live; a
+    /// refused configure (live NC, invalid or overlapping
+    /// range, map full) is counted and leaves the map
+    /// unchanged, so a new range can never displace a live
+    /// ordering obligation (§6.2).
+    #[state(default = EndpointMap::EMPTY)]
+    pub state_endpoint_map: EndpointMap<16>,
+    #[state(default = 0)]
+    pub state_endpoint_cfg_refused: u64,
     #[state(default = [ORDER_ENTRY_EMPTY; 4])]
     pub state_order: [OrderEntry; 4],
     #[state(default = 1)]
@@ -1670,6 +1725,13 @@ pub struct PL2CacheCL<
     pub state_wb_err_sticky: ProbeState<bool>,
     #[probe(state, layer = "debug", default = false)]
     pub state_drain_err_sticky: ProbeState<bool>,
+    /// SnpPreferUnique final-action outcomes (spec 5.3 policy:
+    /// Unique only with grant, no L1 presence, no held
+    /// write/upgrade; otherwise Shared).
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_prefer_unique_unique_action: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_prefer_unique_shared_action: ProbeState<u64>,
     #[state(default = 0)]
     pub state_cycle: u64,
 
@@ -1758,6 +1820,8 @@ pub struct PL2CacheCL<
     pending_perm_grant: Pending<PermUpgradeGrant>,
     #[pending(vis = bypass)]
     pending_perm_update: Pending<PermUpdate>,
+    #[pending(vis = bypass)]
+    pending_endpoint_cfg: Pending<EndpointRange>,
     #[pending(vis = bypass)]
     pending_spec_offer: PendingBatch<Pl2LookupOffer, N_RD>,
     #[pending(vis = bypass)]
@@ -2676,6 +2740,69 @@ impl<
         false
     }
 
+    /// Acceptance classification of one NC span against the
+    /// platform endpoint map (§§6.1/6.2), returning
+    /// `(endpoint_key, chi_order, home_node, home_valid,
+    /// max_width, fault)`. The PL2 NC intake carries no
+    /// address-space identity and no hart identity (private
+    /// L2, one ordering source), so classification uses
+    /// space 0 and hart 0; the key still folds the ordering
+    /// source in, so a future multi-source intake only
+    /// changes the hart argument. An unmapped span keeps
+    /// the exact fallback seam key/order with no home and
+    /// no width cap. A mapped span takes the range domain,
+    /// home and cap. An unsupported target/shape faults:
+    /// the caller completes the slot with an error before
+    /// any issue, the existing unsupported-NC form (slot
+    /// consumed, exactly one fault response). On the legacy
+    /// port there is no partition form, so a mapped span
+    /// wider than the endpoint cap faults there instead of
+    /// issuing one over-wide transfer; a scattered beat
+    /// sequences exact bytes and is exempt. The wire path
+    /// partitions a normal-NC span at the cap.
+    fn classify_nc(
+        &self,
+        pa: u64,
+        span_size: usize,
+        memory_type: u8,
+        excl: bool,
+        seq_beat: bool,
+    ) -> (u64, u8, u16, bool, u8, bool) {
+        let fallback_key = pure::endpoint_key(pa, memory_type);
+        let fallback_order = pure::chi_order_of(memory_type);
+        if span_size == 0 {
+            return (fallback_key, fallback_order, 0, false, 0, false);
+        }
+        let partitionable = memory_type == MT_NORMAL_NC && !excl;
+        match pure::EndpointMap::<16>::lookup_span(
+            &self.state_endpoint_map,
+            0,
+            pa,
+            span_size,
+            memory_type,
+            excl,
+            0,
+            partitionable,
+        ) {
+            Ok(hit) => match hit.home_node {
+                Some(home) => {
+                    let over_wide_legacy =
+                        !self.chi_demand_wire && !seq_beat && span_size > hit.max_width as usize;
+                    (
+                        hit.endpoint_key,
+                        hit.chi_order,
+                        home,
+                        true,
+                        hit.max_width,
+                        over_wide_legacy,
+                    )
+                }
+                None => (fallback_key, fallback_order, 0, false, 0, false),
+            },
+            Err(_) => (fallback_key, fallback_order, 0, false, 0, true),
+        }
+    }
+
     fn line_to_bits(&self, line: &CacheLineBytes) -> Bits<512> {
         let mut out = Bits::<512>::ZERO;
         let mut w = 0usize;
@@ -2806,6 +2933,17 @@ impl<
     #[callee(rdy = !self.pending_perm_update.valid(), vis = bypass)]
     pub fn perm_update_req(&mut self, upd: PermUpdate) {
         self.pending_perm_update.set(upd);
+    }
+
+    /// Platform endpoint-map configure (§§1.5/6.1): install
+    /// one endpoint range. Accepted into the cycle batch;
+    /// `up_process` installs it only while no NC slot,
+    /// endpoint record or NC intake is live, else refuses
+    /// counted with the map unchanged. The composed CPU
+    /// drives this from `SnoopPortCL::endpoint_cfg_in`.
+    #[callee(rdy = !self.pending_endpoint_cfg.valid(), vis = bypass)]
+    pub fn endpoint_cfg_in(&mut self, range: EndpointRange) {
+        self.pending_endpoint_cfg.set(range);
     }
 
     /// Spec 1.1 `pl2_lookup` C1 offer; returns the fixed capture
@@ -2952,6 +3090,8 @@ impl<
         let mut pred_train_count = 0usize;
         let mut set_wb_err = false;
         let mut set_drain_err = false;
+        let mut prefer_unique_unique_count = 0usize;
+        let mut prefer_unique_shared_count = 0usize;
 
         // Track push-suppression lines this cycle (P8).
         let mut suppressed_lines = [0u64; 2];
@@ -2977,6 +3117,66 @@ impl<
             Some(c) => Some(c),
             None => self.pending_ctrl_cmd.try_consume(),
         };
+        // Platform endpoint-map configure (§§1.5/6.1): a
+        // range installs only while no NC slot, endpoint
+        // record or NC intake is live, so it can never
+        // displace or reclassify a live ordering obligation
+        // (§6.2). A same-cycle NC intake also refuses: it
+        // classifies against the pre-configure map this
+        // cycle. Refusal is counted, map unchanged; an
+        // invalid/overlapping range or a full map refuses
+        // the same way (`EndpointMap::add` validation).
+        let mut endpoint_map = self.state_endpoint_map;
+        let mut endpoint_cfg_refused = self.state_endpoint_cfg_refused;
+        if let Some(range) = self.pending_endpoint_cfg.try_consume() {
+            let mut nc_live = false;
+            let mut ci = 0;
+            while ci < NUM_NC {
+                if ncs[ci].valid {
+                    nc_live = true;
+                }
+                ci += 1;
+            }
+            let mut ei = 0;
+            while ei < 8 {
+                if nc_eps[ei].valid {
+                    nc_live = true;
+                }
+                ei += 1;
+            }
+            let mut li = 0;
+            while li < N_RD {
+                if let Some(r) = work_loads[li] {
+                    if r.memory_type != MEM_TYPE_CACHEABLE {
+                        nc_live = true;
+                    }
+                }
+                li += 1;
+            }
+            if let Some(st) = work_store {
+                if st.memory_type != MEM_TYPE_CACHEABLE {
+                    nc_live = true;
+                }
+            }
+            let mut ki = 0;
+            while ki < PL2_KEEP_DEPTH {
+                if keeps[ki].valid && keeps[ki].req.memory_type != MEM_TYPE_CACHEABLE {
+                    nc_live = true;
+                }
+                ki += 1;
+            }
+            if nc_live {
+                endpoint_cfg_refused = endpoint_cfg_refused.wrapping_add(1);
+            } else {
+                // `add_step` leaves the map unchanged on
+                // refusal.
+                let (next_map, added) = pure::EndpointMap::<16>::add_step(endpoint_map, range);
+                endpoint_map = next_map;
+                if added.is_err() {
+                    endpoint_cfg_refused = endpoint_cfg_refused.wrapping_add(1);
+                }
+            }
+        }
         // Demand completion intake: exactly one source is
         // live by elaboration config. The CHI completion
         // maps onto the same mem-id correlation as the
@@ -4322,7 +4522,45 @@ impl<
                     nc_done = true;
                     nc_fault = true;
                 }
-                let ep_key = pure::endpoint_key(st.phys_addr, st.memory_type);
+                // Endpoint classification (§§6.1/6.2) over the
+                // exact logical span: a bank-map beat spans its
+                // present bytes, a scalar/CBO.ZERO its size. An
+                // unsupported target/shape joins the existing
+                // fault form (slot completes with an error, no
+                // issue); an already-decided shape keeps the
+                // fallback key.
+                let (cls_addr, cls_size) = if st.use_bank_map && st.cbo_type == CBO_NONE {
+                    let lo = ((beat_info >> 8) & 0xFF) as usize;
+                    let hi = ((beat_info >> 16) & 0xFF) as usize;
+                    if beat_count == 0 {
+                        (st.phys_addr, 0)
+                    } else {
+                        (
+                            pure::line_addr_of(st.phys_addr).wrapping_add(lo as u64),
+                            hi.wrapping_sub(lo).wrapping_add(1),
+                        )
+                    }
+                } else {
+                    (st.phys_addr, st.size as usize)
+                };
+                let (ep_key, ep_order, ep_home, ep_home_valid, ep_max_width, ep_fault) = if nc_done
+                {
+                    (
+                        pure::endpoint_key(st.phys_addr, st.memory_type),
+                        pure::chi_order_of(st.memory_type),
+                        0,
+                        false,
+                        0,
+                        false,
+                    )
+                } else {
+                    self.classify_nc(cls_addr, cls_size, st.memory_type, st.excl, nc_seq)
+                };
+                if ep_fault {
+                    nc_done = true;
+                    nc_fault = true;
+                    nc_seq = false;
+                }
                 let mut free_ni: Option<usize> = None;
                 let mut ni = 0;
                 while ni < NUM_NC {
@@ -4370,8 +4608,11 @@ impl<
                             endpoint: ep_key,
                             span_lo,
                             span_hi,
-                            chi_order: pure::chi_order_of(st.memory_type),
+                            chi_order: ep_order,
                             chi_device: pure::mem_type_device(st.memory_type),
+                            home_node: ep_home,
+                            home_valid: ep_home_valid,
+                            max_width: ep_max_width,
                             beat_data: st.beat_data,
                             sub_off: 0,
                             cur_addr: 0,
@@ -4484,7 +4725,43 @@ impl<
                         nc_done = true;
                         nc_fault = true;
                     }
-                    let ep_key = pure::endpoint_key(req.phys_addr, req.memory_type);
+                    // Endpoint classification (§§6.1/6.2) over
+                    // the exact logical span, as the store
+                    // intake: unsupported target/shape joins
+                    // the existing fault form (slot completes
+                    // with an error, no issue).
+                    let (cls_addr, cls_size) = if req.use_bank_map {
+                        let lo = ((beat_info >> 8) & 0xFF) as usize;
+                        let hi = ((beat_info >> 16) & 0xFF) as usize;
+                        if beat_count == 0 {
+                            (req.phys_addr, 0)
+                        } else {
+                            (
+                                pure::line_addr_of(req.phys_addr).wrapping_add(lo as u64),
+                                hi.wrapping_sub(lo).wrapping_add(1),
+                            )
+                        }
+                    } else {
+                        (req.phys_addr, req.size as usize)
+                    };
+                    let (ep_key, ep_order, ep_home, ep_home_valid, ep_max_width, ep_fault) =
+                        if nc_done {
+                            (
+                                pure::endpoint_key(req.phys_addr, req.memory_type),
+                                pure::chi_order_of(req.memory_type),
+                                0,
+                                false,
+                                0,
+                                false,
+                            )
+                        } else {
+                            self.classify_nc(cls_addr, cls_size, req.memory_type, req.excl, nc_seq)
+                        };
+                    if ep_fault {
+                        nc_done = true;
+                        nc_fault = true;
+                        nc_seq = false;
+                    }
                     let mut ni = 0;
                     while ni < NUM_NC {
                         if !ncs[ni].valid && self.ep_claim(&mut nc_eps, ep_key) {
@@ -4523,8 +4800,11 @@ impl<
                                 } else {
                                     req.phys_addr.wrapping_add(req.size as u64)
                                 },
-                                chi_order: pure::chi_order_of(req.memory_type),
+                                chi_order: ep_order,
                                 chi_device: pure::mem_type_device(req.memory_type),
+                                home_node: ep_home,
+                                home_valid: ep_home_valid,
+                                max_width: ep_max_width,
                                 beat_data: DCACHE_BEAT_ZERO,
                                 sub_off: 0,
                                 cur_addr: 0,
@@ -6907,6 +7187,8 @@ impl<
                                 order: CHI_ORDER_NONE,
                                 mem_attr: 0,
                                 excl: false,
+                                tgt_node: 0,
+                                tgt_valid: false,
                             });
                         } else {
                             self.pl2_mem_req.call(PL2MemReq {
@@ -6987,6 +7269,8 @@ impl<
                                 order: CHI_ORDER_NONE,
                                 mem_attr: 0,
                                 excl: false,
+                                tgt_node: 0,
+                                tgt_valid: false,
                             });
                         } else {
                             self.pl2_mem_req.call(PL2MemReq {
@@ -7079,7 +7363,11 @@ impl<
                         }
                         while chunk > 1
                             && (wire_addr as usize % chunk != 0
-                                || (wire_addr & 63) as usize + chunk > CACHE_BLK_SIZE)
+                                || (wire_addr & 63) as usize + chunk > CACHE_BLK_SIZE
+                                // Endpoint width cap (6.1): a
+                                // mapped normal-NC span partitions
+                                // within its range at max_width.
+                                || (nc.max_width != 0 && chunk > nc.max_width as usize))
                         {
                             chunk /= 2;
                         }
@@ -7124,6 +7412,10 @@ impl<
                             // slot LR/SC flag reaches the
                             // system monitor.
                             excl: nc.excl,
+                            // Mapped endpoint home (6.1);
+                            // clear routes to the default home.
+                            tgt_node: nc.home_node,
+                            tgt_valid: nc.home_valid,
                         });
                     } else {
                         self.pl2_mem_req.call(PL2MemReq {
@@ -8024,6 +8316,58 @@ impl<
                             }
                             None => (CohState::Invalid, false, false),
                         };
+                        // SnpPreferUnique final action (5.3):
+                        // grant=true permits the Unique action,
+                        // but a live held write (retained store
+                        // intake), PTE A/D CAS, or permission
+                        // upgrade for the line clears it here;
+                        // L1 presence is gated inside
+                        // snoop_decision. Either protection
+                        // takes the Shared action, so active
+                        // local use (incl. an exclusive
+                        // sequence on an L1-resident line) is
+                        // not invalidated under it.
+                        let mut prefer_unique_grant = snoops[sidx].prefer_unique_grant;
+                        if snoops[sidx].op == SnoopOp::PreferUnique && prefer_unique_grant {
+                            let mut held = false;
+                            let mut ui = 0;
+                            while ui < PL2_PERM_UPG_SLOTS {
+                                if perm_upgs[ui].valid && perm_upgs[ui].line_addr == la {
+                                    held = true;
+                                }
+                                ui += 1;
+                            }
+                            let mut ai = 0;
+                            while ai < 2 {
+                                if ads[ai].valid
+                                    && !ads[ai].done
+                                    && pure::line_addr_of(ads[ai].paddr) == la
+                                {
+                                    held = true;
+                                }
+                                ai += 1;
+                            }
+                            if let Some(st) = work_store {
+                                if st.memory_type == MEM_TYPE_CACHEABLE
+                                    && (st.cbo_type == CBO_NONE || st.cbo_type == CBO_ZERO)
+                                    && pure::line_addr_of(st.phys_addr) == la
+                                {
+                                    held = true;
+                                }
+                            }
+                            if held {
+                                prefer_unique_grant = false;
+                            }
+                        }
+                        if snoops[sidx].op == SnoopOp::PreferUnique {
+                            if prefer_unique_grant && !pres_i && !pres_d {
+                                prefer_unique_unique_count =
+                                    prefer_unique_unique_count.wrapping_add(1);
+                            } else {
+                                prefer_unique_shared_count =
+                                    prefer_unique_shared_count.wrapping_add(1);
+                            }
+                        }
                         let (fin, resp, dirty_transfer, backinv_i, backinv_d, event) =
                             crate::cl::pl2_chi::pure::snoop_decision(
                                 snoops[sidx].op,
@@ -8032,7 +8376,7 @@ impl<
                                 pres_d,
                                 snoops[sidx].ret_to_src,
                                 false,
-                                snoops[sidx].prefer_unique_grant,
+                                prefer_unique_grant,
                                 snoops[sidx].do_not_go_to_sd,
                             );
                         snoops[sidx].backinv_i = backinv_i;
@@ -8389,6 +8733,8 @@ impl<
             next_rr_ptr,
             set_wb_err,
             set_drain_err,
+            prefer_unique_unique_count,
+            prefer_unique_shared_count,
             next_held_loads: work_loads,
             next_held_store: work_store,
             next_held_ctrl: work_ctrl,
@@ -8410,6 +8756,8 @@ impl<
             next_ret_load: ret_load,
             next_ret_store: ret_store,
             next_ret_ack: ret_ack,
+            next_endpoint_map: endpoint_map,
+            next_endpoint_cfg_refused: endpoint_cfg_refused,
         });
     }
 
@@ -8558,6 +8906,18 @@ impl<
             if d.set_drain_err {
                 probe!(self.state_drain_err_sticky = true);
             }
+            if d.prefer_unique_unique_count > 0 {
+                probe!(
+                    self.state_prefer_unique_unique_action +=
+                        d.prefer_unique_unique_count as u64
+                );
+            }
+            if d.prefer_unique_shared_count > 0 {
+                probe!(
+                    self.state_prefer_unique_shared_action +=
+                        d.prefer_unique_shared_count as u64
+                );
+            }
             self.state_dvm = d.next_dvm;
             self.state_dvm_hold = d.next_dvm_hold;
             self.state_perm_upg = d.next_perm_upg;
@@ -8582,6 +8942,8 @@ impl<
             self.state_ret_load = d.next_ret_load;
             self.state_ret_store = d.next_ret_store;
             self.state_ret_ack = d.next_ret_ack;
+            self.state_endpoint_map = d.next_endpoint_map;
+            self.state_endpoint_cfg_refused = d.next_endpoint_cfg_refused;
         }
         self.state_cycle = self.state_cycle.wrapping_add(1);
     }

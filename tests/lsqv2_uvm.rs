@@ -1172,7 +1172,7 @@ impl Component for Env {
         });
     }
     fn check(&mut self, ctx: &Ctx) {
-        self.handles.shared.drain_board.borrow().check(ctx);
+        self.handles.shared.drain_board.borrow_mut().check(ctx);
     }
     fn report(&mut self, ctx: &Ctx) {
         for line in self.handles.shared.coverage.borrow().report_lines() {

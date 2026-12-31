@@ -861,7 +861,11 @@ fn prefer_unique_shared_and_unique_actions() {
     assert_eq!(r.final_state, CohState::SharedClean);
     assert!(r.dirty_transfer);
 
-    // Unique action: invalidate with data.
+    // Unique action: invalidate with data. L1 presence is
+    // not held in this harness (loads take no refill push,
+    // drains merge PL2-side), so grant=true takes the Unique
+    // action under the 5.3 presence policy; the L1-present
+    // Shared outcome is covered in dcache_prefer_unique_uvm.
     h.drain_byte(0x1002, 0xC3);
     let req = h.wait_req_count(0x1000, 2);
     h.grant(req, CohState::UniqueClean);

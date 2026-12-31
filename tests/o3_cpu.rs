@@ -15,11 +15,12 @@
 use nova::cl::bac_v2::BACV2;
 use nova::cl::icache_v2::ICacheV2CL;
 use nova::cl::mmu::MMUCL;
-use nova::cl::o3_cpu::{DvmParticipantCL, O3Cpu};
+use nova::cl::o3_cpu::{DvmParticipantCL, O3Cpu, SnoopPortCL};
 use nova::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L2_HIT_LAT};
 use nova::cl::pl2_cache::{
-    ExtDvmReq, PL2CacheCL, DVM_OP_BP_INV, DVM_OP_IC_INV_PHYS, DVM_OP_SYNC, DVM_OP_TLBI,
+    PL2CacheCL, DVM_OP_BP_INV, DVM_OP_IC_INV_PHYS, DVM_OP_SYNC, DVM_OP_TLBI,
 };
+use nova::cl::pl2_flit::SnpFlit;
 use nova::cl::types::REG_CLASS_INT;
 use nova::tb::chi_home::{bind_chi_home, ChiHomeMemCL};
 use ratchet::{bind, Caller, Sim};
@@ -245,8 +246,12 @@ fn test_o3_cpu_composed_dvm_participants() {
                 DvmParticipantCL::<1>::local_tlbi_req_in_ref(),
             );
             sim.declare_external(&tlbi_req);
-            let mut dvm_req: Caller<ExtDvmReq, ()> = Caller::unbound();
-            bind(&mut dvm_req, &cpu.pl2, Pl2T::ext_dvm_req_ref());
+            // DVM parts enter on the wire: the snoop port is
+            // the sole ext_dvm_req calling action in the
+            // composed CPU. The home responder configures
+            // local node 1, home node 0.
+            let mut dvm_req: Caller<[u64; 2], ()> = Caller::unbound();
+            bind(&mut dvm_req, &cpu.snoop_port, SnoopPortCL::rx_snp_in_ref());
             sim.declare_external(&dvm_req);
             sim.elaborate().expect("elaborate O3Cpu for DVM test");
 
@@ -256,17 +261,13 @@ fn test_o3_cpu_composed_dvm_participants() {
             }
             assert!(cpu.core.control.commit.borrow().state_committed_inst_count[0] >= 4);
 
-            let dvm_part = |sim: &mut Sim, id: u16, op: u8, part: u8| {
+            let dvm_part = |sim: &mut Sim, txn: u16, op: u8, part: u8| {
                 let c = dvm_req.clone();
-                sim.tick_with(|| {
-                    c.call(ExtDvmReq {
-                        dvm_id: id,
-                        op,
-                        part,
-                        tid: 0,
-                        addr: 0x1000,
-                    })
-                });
+                let words = SnpFlit::dvm(0, 1, 0, txn, op, part, 0, 0x1000)
+                    .unwrap()
+                    .encode()
+                    .unwrap();
+                sim.tick_with(|| c.call(words));
             };
             let wait_resp = |sim: &mut Sim, n: u64| {
                 for _ in 0..600 {
@@ -288,7 +289,8 @@ fn test_o3_cpu_composed_dvm_participants() {
             wait_resp(&mut sim, 1);
             {
                 let dp = cpu.dvm_participant.borrow();
-                assert_eq!(dp.state_last_dvm_id, 10);
+                assert_ne!(dp.state_last_dvm_id, 0);
+                assert_ne!(dp.state_last_dvm_id, 0xFFFF);
                 assert_eq!(dp.state_last_dvm_op, DVM_OP_TLBI);
                 assert_eq!(dp.state_tlbi_dvm_done, 1);
                 assert_eq!(dp.state_tlbi_local_done, 0);

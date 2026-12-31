@@ -32,13 +32,7 @@
 //! L1D/ICache back-invalidation and release-event path; the
 //! directory below remains the standalone reference model.
 //!
-//! Residue (named, not silently dropped): NC ReadNoSnp/
-//! WriteNoSnp wire issue and the PL2 miss/writeback reroute
-//! from the legacy memory port onto TXREQ (the wire adapter
-//! in pl2_flit issues the modelled full-line forms and
-//! consumes RXRSP/RXDAT transaction intake; the tracker
-//! below remains the standalone obligation reference);
-//! DVM flit routing; sector-RAM
+//! Residue (named, not silently dropped): sector-RAM
 //! datapath, waiter merging, reserved-way generations and
 //! copyback/refill data buffers (2.3, 3.3-3.4 data side); exact
 //! CHI-E.b snoopee response encodings (decisions here are
@@ -1253,8 +1247,13 @@ pub struct SnoopReq {
     pub ret_to_src: bool,
     /// Forward target (node, txn) for forward variants.
     pub fwd: Option<(u16, u16)>,
-    /// SnpPreferUnique exclusive-sequence outcome, decided by
-    /// the adapter from CHI state; true = Unique action.
+    /// SnpPreferUnique: true means the Unique action is
+    /// permitted/preferred by the requester; PL2 still makes
+    /// the final Shared/Unique choice at the decision point
+    /// from L1 presence and live local write activity (an
+    /// active local copy, incl. an exclusive sequence whose
+    /// line is L1-resident, takes the Shared action). False
+    /// forces the Shared action and is always legal.
     pub prefer_unique_grant: bool,
     /// CHI DoNotGoToSD: a Shared-action outcome must not
     /// retain SharedDirty; dirty responsibility transfers
@@ -1447,7 +1446,16 @@ pub mod pure {
                 let fin = if valid { CohState::SharedClean } else { CohState::Invalid };
                 (fin, data_resp(dirty, valid, has_fwd), dirty, false, pres_d && dirty, false)
             }
-            SnoopOp::PreferUnique if !prefer_unique_grant => snoop_decision(
+            // SnpPreferUnique policy (5.3): the Unique action
+            // is taken only when permitted (`prefer_unique_grant`)
+            // and no L1 copy is present; presence means active
+            // local use (incl. an exclusive sequence on an
+            // L1-resident line), protected by the Shared
+            // action. Callers additionally clear the grant for
+            // a live held write/permission upgrade. An absent
+            // line takes the Unique-action form (Invalid, no
+            // data, release event).
+            SnoopOp::PreferUnique if !prefer_unique_grant || pres_i || pres_d => snoop_decision(
                 SnoopOp::Shared,
                 state,
                 pres_i,
@@ -2128,6 +2136,9 @@ pub struct Pl2Chi<
     seq: u64,
     pub cas_restarts: u64,
     pub cas_snoops_deferred: u64,
+    /// SnpPreferUnique final-action outcomes (5.3 policy).
+    pub prefer_unique_unique_action: u64,
+    pub prefer_unique_shared_action: u64,
     /// Exactly-once counters for scoreboard/ADR evidence.
     pub release_events_issued: u64,
     pub snoops_completed: u64,
@@ -2172,6 +2183,8 @@ impl<
             seq: 0,
             cas_restarts: 0,
             cas_snoops_deferred: 0,
+            prefer_unique_unique_action: 0,
+            prefer_unique_shared_action: 0,
             release_events_issued: 0,
             snoops_completed: 0,
             dvms_completed: 0,
@@ -2229,6 +2242,21 @@ impl<
         let state = entry.map(|e| e.state).unwrap_or(CohState::Invalid);
         let pres_i = entry.map(|e| e.pres_i).unwrap_or(false);
         let pres_d = entry.map(|e| e.pres_d).unwrap_or(false);
+        // A live acquiring CAS is held-write activity: it
+        // clears the PreferUnique grant so the Shared action
+        // protects it (presence is gated in snoop_decision).
+        let prefer_unique_grant = req.prefer_unique_grant
+            && !self
+                .cas
+                .iter()
+                .any(|c| c.valid && c.key == req.key && c.state == PteCasState::Acquiring);
+        if req.op == SnoopOp::PreferUnique {
+            if prefer_unique_grant && !pres_i && !pres_d {
+                self.prefer_unique_unique_action += 1;
+            } else {
+                self.prefer_unique_shared_action += 1;
+            }
+        }
         let (final_state, resp, dirty_transfer, bi, bd, event) = snoop_decision(
             req.op,
             state,
@@ -2236,7 +2264,7 @@ impl<
             pres_d,
             req.ret_to_src,
             req.fwd.is_some(),
-            req.prefer_unique_grant,
+            prefer_unique_grant,
             req.do_not_go_to_sd,
         );
         // Block the line + start back-invalidation when resident
