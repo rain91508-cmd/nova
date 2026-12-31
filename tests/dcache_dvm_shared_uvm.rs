@@ -73,7 +73,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {
+    L1DPL2LoadResp {tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -90,7 +90,7 @@ sink!(
 sink!(
     StoreRespSink,
     L1DPL2StoreResp,
-    L1DPL2StoreResp {
+    L1DPL2StoreResp {tid: 0,
         idx: 0,
         is_frag1: false,
         fault: 0,
@@ -447,7 +447,7 @@ impl Hier {
         self.next_idx += 1;
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {
+            c.call(L1DPL2LoadReq {tid: 0, order: 0,
                 phys_addr: line,
                 size: 8,
                 idx,

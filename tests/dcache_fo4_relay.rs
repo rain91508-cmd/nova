@@ -469,7 +469,7 @@ impl L1 {
         let c = self.pl2_resp_in.clone();
         self.tick_call(
             &c,
-            L1DPL2LoadResp {
+            L1DPL2LoadResp {tid: 0,
                 idx,
                 is_frag1: false,
                 data,
@@ -515,7 +515,7 @@ impl L1 {
         let c = self.load_in.clone();
         self.tick_call(
             &c,
-            LoadToDCacheReq {
+            LoadToDCacheReq {tid: 0, order: 0,
                 paddr: addr,
                 size,
                 idx,
@@ -589,7 +589,7 @@ fn relay_absorb_same_cycle_rank1() {
             memory_type: MEM_TYPE_CACHEABLE,
             ..StoreToDCacheReq::default()
         });
-        rc.call(L1DPL2LoadResp {
+        rc.call(L1DPL2LoadResp {tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,
@@ -676,7 +676,7 @@ fn relay_drop_inval_clears_overlay() {
             line_addr: 0x2000,
             tag: 7,
         });
-        rc.call(L1DPL2LoadResp {
+        rc.call(L1DPL2LoadResp {tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,
@@ -804,7 +804,7 @@ fn relay_bank_map_beat_overlay() {
     let rc = h.pl2_resp_in.clone();
     h.tick_call(
         &rc,
-        L1DPL2LoadResp {
+        L1DPL2LoadResp {tid: 0,
             idx: 5,
             is_frag1: false,
             data: PL2,
@@ -839,7 +839,7 @@ fn relay_fault_no_overlay() {
     let rc = h.pl2_resp_in.clone();
     h.tick_call(
         &rc,
-        L1DPL2LoadResp {
+        L1DPL2LoadResp {tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,
@@ -973,7 +973,7 @@ fn relay_snoop_retry_recaptures() {
             line_addr: 0x2000,
             snoop_id: 9,
         });
-        rc.call(L1DPL2LoadResp {
+        rc.call(L1DPL2LoadResp {tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,

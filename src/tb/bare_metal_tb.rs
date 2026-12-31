@@ -36,7 +36,7 @@ const L1_IC_LATENCY: u64 = 1;
 const L2_IC_LATENCY: u64 = 10;
 const MEM_IC_LATENCY: u64 = 40;
 
-const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {
+const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {tid: 0, order: 0,
     paddr: 0,
     size: 0,
     idx: 0,
@@ -48,7 +48,7 @@ const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {
     excl: false,
 };
 
-const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {
+const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {tid: 0, order: 0,
     phys_addr: 0,
     size: 0,
     data: 0,
@@ -1013,7 +1013,7 @@ impl<
                 (self.mem_read(pa, req.size as usize), DCACHE_BEAT_ZERO)
             };
             self.ld_resp_q.push_back((
-                LoadDCacheResp {
+                LoadDCacheResp {tid: 0,
                     idx: req.idx,
                     is_frag1: req.is_frag1,
                     data,

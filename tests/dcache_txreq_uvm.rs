@@ -1274,3 +1274,84 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
         .expect("spawn");
     handle.join().expect("thread panicked");
 }
+
+/// Completion bypass (B3 PermUpdate integration): a
+/// returned-state report held by a full PL2 absent-line
+/// join buffer occupies the update stash; demand and grant
+/// completions queued behind further reports must still
+/// drain (a demand install frees a join entry), same-line
+/// order against the held report is preserved, and every
+/// completion delivers exactly once.
+#[test]
+fn txreq_completion_bypass_held_report() {
+    let mut cov = Cov(BTreeSet::new());
+    let mut w = up(8);
+    // A/B: generic reports (update class). C: owner demand.
+    // D: permission grant. G: owner demand for A's line,
+    // issued after A pops (hazard serialization).
+    let (id_a, _) = issue_pop(&mut w, txn(ChiReqOp::CleanUnique, 0x1000));
+    let (id_b, _) = issue_pop(&mut w, txn(ChiReqOp::CleanUnique, 0x2000));
+    let mut c_req = txn(ChiReqOp::CleanUnique, 0x3000);
+    c_req.owner_valid = true;
+    c_req.owner_id = 7;
+    let (id_c, _) = issue_pop(&mut w, c_req);
+    let mut d_req = txn(ChiReqOp::CleanUnique, 0x4000);
+    d_req.upgrade_id = 0x77;
+    let (id_d, _) = issue_pop(&mut w, d_req);
+    for id in [id_a, id_b, id_c, id_d] {
+        w.rx_rsp(rsp(ChiRspOp::Comp, id, 0b001, 0)).unwrap();
+    }
+    assert_eq!(w.done_pending(), 4);
+    // A drains into the update stash and is held there.
+    let a = w
+        .take_completion(true, true, true, [false; 3], [0; 3])
+        .expect("A drains first");
+    assert_eq!(a.line_addr, 0x1000);
+    cov.hit("held_report_stashed");
+    let mut g_req = txn(ChiReqOp::CleanUnique, 0x1000);
+    g_req.owner_valid = true;
+    g_req.owner_id = 9;
+    let (id_g, _) = issue_pop(&mut w, g_req);
+    w.rx_rsp(rsp(ChiRspOp::Comp, id_g, 0b010, 0)).unwrap();
+    assert_eq!(w.done_pending(), 4, "B, C, D, G queued");
+    // Update stash held by A: C (demand) and D (grant)
+    // bypass B; G must not overtake the held A report.
+    let held = [false, true, false];
+    let held_line = [0, 0x1000, 0];
+    let c = w
+        .take_completion(true, false, true, held, held_line)
+        .expect("demand bypasses held report queue");
+    assert_eq!((c.line_addr, c.owner_id), (0x3000, 7));
+    cov.hit("demand_bypass");
+    let d = w
+        .take_completion(true, false, true, held, held_line)
+        .expect("grant bypasses held report queue");
+    assert_eq!((d.line_addr, d.upgrade_id), (0x4000, 0x77));
+    cov.hit("grant_bypass");
+    assert!(
+        w.take_completion(true, false, true, held, held_line)
+            .is_none(),
+        "B waits for the update stash, G for same-line order"
+    );
+    assert_eq!(w.done_pending(), 2);
+    cov.hit("same_line_order_held");
+    // Stash frees: B then G, exactly once, queue empty.
+    let b = w
+        .take_completion(true, true, true, [false; 3], [0; 3])
+        .expect("B drains after stash frees");
+    assert_eq!(b.line_addr, 0x2000);
+    let g = w
+        .take_completion(true, true, true, [false; 3], [0; 3])
+        .expect("G drains after B");
+    assert_eq!((g.line_addr, g.owner_id), (0x1000, 9));
+    assert!(w.pop_completion().is_none(), "exactly once");
+    assert_eq!(w.live_txns(), 0);
+    cov.hit("bypass_exactly_once");
+    cov.close(&[
+        "held_report_stashed",
+        "demand_bypass",
+        "grant_bypass",
+        "same_line_order_held",
+        "bypass_exactly_once",
+    ]);
+}

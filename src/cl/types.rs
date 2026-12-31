@@ -2631,8 +2631,16 @@ pub const DCACHE_BANK_BYTE_EMPTY: DcacheBankByte = DcacheBankByte {
 pub const DCACHE_BANK_MAP_EMPTY: [DcacheBankByte; 16] = [DCACHE_BANK_BYTE_EMPTY; 16];
 pub const DCACHE_BEAT_ZERO: [u8; 16] = [0u8; 16];
 
+/// Identity/order seam (L1DCache spec 0.3/1.4/1.5, PL2 spec
+/// 1.2/6.2): `tid` is the hart identity and `order` the
+/// per-hart order position identifying an operation across
+/// the load and store streams. Every legacy/independent and
+/// PL2 port form carries the same field names, so no adapter
+/// translates identity between ports; responses echo `tid`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LoadToDCacheReq {
+    pub tid: usize,
+    pub order: u64,
     pub paddr: u64,
     pub size: u8,
     pub idx: usize,
@@ -2646,6 +2654,8 @@ pub struct LoadToDCacheReq {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct StoreToDCacheReq {
+    pub tid: usize,
+    pub order: u64,
     pub phys_addr: u64,
     pub size: u8,
     pub data: u64,
@@ -2662,6 +2672,7 @@ pub struct StoreToDCacheReq {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LoadDCacheResp {
+    pub tid: usize,
     pub idx: usize,
     pub is_frag1: bool,
     pub data: u64,
@@ -2673,6 +2684,7 @@ pub struct LoadDCacheResp {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct StoreDCacheResp {
+    pub tid: usize,
     pub idx: usize,
     pub is_frag1: bool,
     pub fault: u16,
@@ -2681,6 +2693,8 @@ pub struct StoreDCacheResp {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2LoadReq {
+    pub tid: usize,
+    pub order: u64,
     pub phys_addr: u64,
     pub size: u8,
     pub idx: usize,
@@ -2755,6 +2769,7 @@ pub struct Pl2ReturnHint {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2LoadResp {
+    pub tid: usize,
     pub idx: usize,
     pub is_frag1: bool,
     pub data: u64,
@@ -2776,6 +2791,9 @@ pub struct L1DPL2LoadResp {
 /// a drain write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2StoreReq {
+    pub tid: usize,
+    pub order: u64,
+    pub barrier: bool,
     pub phys_addr: u64,
     pub size: u8,
     pub data: u64,
@@ -2791,7 +2809,7 @@ pub struct L1DPL2StoreReq {
     pub excl: bool,
 }
 
-pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {
+pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
     phys_addr: 0,
     size: 0,
     data: 0,
@@ -2819,6 +2837,7 @@ impl Default for L1DPL2StoreReq {
 /// store response (spec 1.7, 3.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2StoreResp {
+    pub tid: usize,
     pub idx: usize,
     pub is_frag1: bool,
     pub fault: u16,

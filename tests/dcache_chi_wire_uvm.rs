@@ -780,14 +780,22 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             assert_eq!(pulses, pulses_before + 1, "refusal returns credit");
             assert_eq!(snp_rsps(&ram).len(), 1, "no spurious TXRSP");
 
-            // Deactivate idle, then a snoop is refused LinkDown
-            // with no credit pulse.
+            // Deactivate: warm shutdown (spec 6.4) stops
+            // offers, drains, cleans and withdraws PL2/L1
+            // copies while the link stays up, then the wire
+            // deactivates. Bounded wait for link down, then
+            // a snoop is refused LinkDown with no credit
+            // pulse.
             let l = link_in.clone();
             sim.tick_with(|| l.call(false));
-            for _ in 0..10 {
+            for _ in 0..2000 {
+                if !cpu.snoop_port.borrow().state_wire.link_up() {
+                    break;
+                }
                 sim.tick();
             }
             assert!(!cpu.snoop_port.borrow().state_wire.link_up());
+            assert_eq!(cpu.snoop_port.borrow().state_ws_done_count, 1);
             let errors_before = cpu.snoop_port.borrow().state_wire_error_count;
             let pulses_before: u64 = ram.borrow().credit_snp_pulses;
             let s = snp_in.clone();

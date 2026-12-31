@@ -212,7 +212,7 @@ fn xreg(h: &Harness, arch: usize) -> u64 {
 fn poke_undrained(h: &Harness, line_addr: u64, data: CacheLineBytes, mask: u64) {
     let mut l1d = h.cpu.l1d.borrow_mut();
     for i in 0..15usize {
-        l1d.state_sbuf[i] = SbufEntry {
+        l1d.state_sbuf[i] = SbufEntry {tid: 0, order: 0,
             valid: true,
             line_addr: 0x3_0000 + (i as u64) * 64,
             line_data: CACHE_LINE_ZERO,
@@ -221,7 +221,7 @@ fn poke_undrained(h: &Harness, line_addr: u64, data: CacheLineBytes, mask: u64) 
             stamp: (i + 1) as u64,
         };
     }
-    l1d.state_sbuf[15] = SbufEntry {
+    l1d.state_sbuf[15] = SbufEntry {tid: 0, order: 0,
         valid: true,
         line_addr,
         line_data: data,

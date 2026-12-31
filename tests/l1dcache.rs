@@ -18,7 +18,7 @@ type DUT = L1DCacheCL<4, 2, 2, 8, 4>;
 
 #[cl_component]
 struct LoadRespSink {
-    #[state(default = [LoadDCacheResp { idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, beat_data: DCACHE_BEAT_ZERO, exok: false }; 16])]
+    #[state(default = [LoadDCacheResp {tid: 0,  idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, beat_data: DCACHE_BEAT_ZERO, exok: false }; 16])]
     pub items: [LoadDCacheResp; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -49,7 +49,7 @@ impl LoadRespSink {
 
 #[cl_component]
 struct StoreRespSink {
-    #[state(default = [StoreDCacheResp { idx: 0, is_frag1: false, fault: 0, exok: false }; 16])]
+    #[state(default = [StoreDCacheResp {tid: 0,  idx: 0, is_frag1: false, fault: 0, exok: false }; 16])]
     pub items: [StoreDCacheResp; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -111,7 +111,7 @@ impl ProbeRespSink {
 
 #[cl_component]
 struct PL2LoadSink {
-    #[state(default = [L1DPL2LoadReq { phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false }; 16])]
+    #[state(default = [L1DPL2LoadReq {tid: 0, order: 0,  phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false }; 16])]
     pub items: [L1DPL2LoadReq; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -515,7 +515,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
 
     // PL2 load-miss response relay overlays buffered bytes on echoed span (0x2002..0x2006)!
     h.sim.tick_with(|| {
-        pr.call(L1DPL2LoadResp {
+        pr.call(L1DPL2LoadResp {tid: 0,
             idx: 7,
             is_frag1: false,
             data: 0x1122_3344, // bytes at +2,+3,+4,+5 -> +4,+5 overlaid by 0xDD, 0xCC!
@@ -668,7 +668,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
 
     // 1. Issue bank-mapped load that misses L1D -> forwarded to PL2 with bank_map & excl.
     h.sim.tick_with(|| {
-        ld.call(LoadToDCacheReq {
+        ld.call(LoadToDCacheReq {tid: 0, order: 0,
             paddr: 0x6000,
             size: 16,
             idx: 7,
@@ -690,7 +690,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     // 2. Stall PL2 store drain and absorb a store to byte offset 17 (0x6011) into Sbuffer.
     h.pl2_store.borrow_mut().stall = true;
     h.sim.tick_with(|| {
-        st.call(StoreToDCacheReq {
+        st.call(StoreToDCacheReq {tid: 0, order: 0,
             phys_addr: 0x6011,
             size: 1,
             data: 0xEE,
@@ -714,7 +714,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     pl2_beat[1] = 0x22;
     pl2_beat[2] = 0x33;
     h.sim.tick_with(|| {
-        pr.call(L1DPL2LoadResp {
+        pr.call(L1DPL2LoadResp {tid: 0,
             idx: 7,
             is_frag1: false,
             data: 0,
@@ -743,7 +743,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     // 4. Same span as an ordinary cacheable miss: §3.5 overlay applies,
     // so the Sbuffer-fresh byte replaces bank 1 (offset 17) -> 0xEE.
     h.sim.tick_with(|| {
-        ld.call(LoadToDCacheReq {
+        ld.call(LoadToDCacheReq {tid: 0, order: 0,
             paddr: 0x6000,
             size: 16,
             idx: 8,
@@ -759,7 +759,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     assert_eq!(h.pl2_load.borrow().len, 2);
     assert!(h.pl2_load.borrow().items[1].want_refill);
     h.sim.tick_with(|| {
-        pr.call(L1DPL2LoadResp {
+        pr.call(L1DPL2LoadResp {tid: 0,
             idx: 8,
             is_frag1: false,
             data: 0,
@@ -978,7 +978,7 @@ fn test_s4_exclusive_bypasses_local_hit_and_absorb() {
     assert!(!h.pl2_store.borrow().items[0].excl);
     assert_eq!(h.store_resp.borrow().len, 1);
     h.sim.tick_with(|| {
-        ps.call(L1DPL2StoreResp {
+        ps.call(L1DPL2StoreResp {tid: 0,
             idx: 3,
             is_frag1: false,
             fault: 0,

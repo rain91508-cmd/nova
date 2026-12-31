@@ -3674,7 +3674,9 @@ fn lsqv2_uvm_dev_s5c_coverage_closure() {
 /// cycles are tap-observed on the bridge-to-Parent exec
 /// callers, so the interval check measures the adapter launch
 /// itself, not LSQ-entry skid consumption (DEV-S5c seam).
-use nova::cl::lsq_v2::core_adapter::{LsqV2Core, LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
+use nova::cl::lsq_v2::core_adapter::{
+    LsqV2Core, LsqV2CoreBridgeCL, OrderCutSinkCL, CORE_LQ_SZ, CORE_SQ_SZ,
+};
 use nova::cl::params::MAX_DEST_REGS;
 use nova::cl::types::{
     FUEarlyCompleteMsg, IEWCommitLsqSquash, LSQExecStoreReq,
@@ -4033,7 +4035,7 @@ impl AdapterEnv {
                 self.dc_ld_resp.0,
                 Box::new(move || {
                     for &(idx, _) in &dc_ld {
-                        caller.call(LoadDCacheResp {
+                        caller.call(LoadDCacheResp {tid: 0,
                             idx,
                             is_frag1: false,
                             data: 0x5A5A,
@@ -4647,6 +4649,17 @@ fn s5d_scenario_store_replay_no_duplicate_sta() -> Coverage {
     let bridge = sim.add_named("bridge", Bridge::construct());
     let sink = sim.add_named("bridge_sink", BridgeSinkCL::construct());
     let stub = sim.add_named("parent_stub", ParentStubCL::construct());
+    let order_sink = sim.add_named("order_sink", OrderCutSinkCL::construct());
+    bind(
+        &mut bridge.borrow_mut().order_req,
+        &order_sink,
+        OrderCutSinkCL::order_req_in_ref(),
+    );
+    bind(
+        &mut order_sink.borrow_mut().order_done_out,
+        &bridge,
+        Bridge::order_done_in_ref(),
+    );
     {
         let mut b = bridge.borrow_mut();
         bind(&mut b.csr_vm_read, &sink, BridgeSinkCL::csr_vm_read_ref());

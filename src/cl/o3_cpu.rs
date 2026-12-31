@@ -97,7 +97,7 @@ use ratchet::{
 
 pub const BRIDGE_Q: usize = 16;
 
-const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {
+const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {tid: 0, order: 0,
     paddr: 0,
     size: 0,
     idx: 0,
@@ -109,7 +109,7 @@ const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {
     excl: false,
 };
 
-const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {
+const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {tid: 0, order: 0,
     phys_addr: 0,
     size: 0,
     data: 0,
@@ -198,7 +198,7 @@ pub struct O3CpuBridgeCL {
     #[state(default = 0)]
     st_dtrans_count: usize,
 
-    #[state(default = [LoadDCacheResp {
+    #[state(default = [LoadDCacheResp {tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -220,7 +220,7 @@ pub struct O3CpuBridgeCL {
     #[state(default = 0)]
     st_st_comp_count: usize,
 
-    #[state(default = [L1DPL2LoadResp {
+    #[state(default = [L1DPL2LoadResp {tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -239,7 +239,7 @@ pub struct O3CpuBridgeCL {
     #[state(default = 0)]
     st_pl2_ld_count: usize,
 
-    #[state(default = [L1DPL2StoreResp {
+    #[state(default = [L1DPL2StoreResp {tid: 0,
         idx: 0,
         is_frag1: false,
         fault: 0,
@@ -1460,9 +1460,13 @@ const EXT_DVM_RESP_EMPTY: ExtDvmResp = ExtDvmResp { dvm_id: 0, op: 0 };
 /// issue intake carries the modelled allocate/copyback forms
 /// whose completion routes the returned state to PL2 on
 /// `perm_update_out` and retains the assembled fill for
-/// observation. The demand intake carries PL2 fill/copyback/
-/// NC requests by owner mem-id; their exactly-once completion
-/// returns on `demand_txn_done_out` for MSHR-correlated fill
+/// observation; PL2 joins a report for an absent line
+/// and backpressures this port when its join buffer is
+/// full; the held report never drops, and demand/grant
+/// completions bypass it in the drain (same-line order
+/// preserved) so an install can free a join entry. The
+/// demand intake carries PL2 fill/copyback/NC requests by owner mem-id; their
+/// exactly-once completion returns on `demand_txn_done_out` for MSHR-correlated fill
 /// installation, writeback release and NC assembly. DVM
 /// snoop parts (5.3) decode into a bounded adapter queue and
 /// forward one per cycle to the PL2 `ext_dvm_req` seam while
@@ -1475,17 +1479,29 @@ const EXT_DVM_RESP_EMPTY: ExtDvmResp = ExtDvmResp { dvm_id: 0, op: 0 };
 /// them only while no NC work is live (refused counted
 /// there); this is PL2-side state, independent of link
 /// state. Link deactivation (5.1/6.4) is requested with
-/// `chi_link_cmd_in(false)`: the adapter enters
-/// `Deactivating`, new issue holds in its stash as
-/// backpressure and new RXSNP is refused counted, accepted
-/// work drains per channel, and completion is the
-/// transition to `Down`, observed on `state_link_state` /
+/// `chi_link_cmd_in(false)` and sequenced as a warm
+/// shutdown: while the link is `Active` the port first
+/// requests PL2 quiescence on `warm_shutdown_req_out`
+/// (PL2 stops new offers, drains accepted work, cleans
+/// dirty state and withdraws private copies) and keeps
+/// the link `Active`, so copyback issue and snoop/DVM
+/// service continue; generic platform issue holds in its
+/// stash meanwhile, PL2 permission/demand issue drains.
+/// Only the exactly-once `warm_shutdown_done_in` from PL2
+/// deactivates the wire: the adapter enters
+/// `Deactivating`, new issue holds and new RXSNP is
+/// refused counted, accepted work drains per channel, and
+/// completion is the transition to `Down`, observed on
+/// `state_link_state` /
 /// `state_link_deactivations_completed` and emitted on
-/// `link_state_out` at each state change. Warm-shutdown
-/// ordering versus PL2 dirty clean/withdraw is the
-/// platform/PL2 maintenance sequence; this port guarantees
-/// only no new offers plus drain, and held stashes issue
-/// after re-activation unless the platform withdraws them.
+/// `link_state_out` at each state change. A duplicate
+/// deactivate or an activate during the shutdown is
+/// refused counted (`LinkBusy`), never a second sequence;
+/// deactivate in `Down` stays idempotent and deactivate
+/// in `Deactivating` already-in-progress. Activation from
+/// `Down` also resumes PL2 offers on
+/// `warm_shutdown_resume_out`; held stashes issue after
+/// re-activation unless the platform withdraws them.
 /// A request stash holds while the link is down or the
 /// adapter backpressures; nothing is dropped. The legacy
 /// internal seam (`ext_snoop_req_in`) stays for block-level
@@ -1501,6 +1517,12 @@ struct SnoopPortDelta {
     pop_rx_rsp: bool,
     pop_rx_dat: bool,
     pop_link_cmd: bool,
+    pop_ws_done: bool,
+    ws_pending: bool,
+    ws_req_hold: bool,
+    ws_resume_hold: bool,
+    ws_done_count: u64,
+    ws_refused_count: u64,
     pop_config: bool,
     pop_endpoint_cfg: bool,
     pop_perm_req: bool,
@@ -1619,6 +1641,19 @@ pub struct SnoopPortCL {
     pub state_link_state: LinkState,
     #[state(default = 0)]
     pub state_link_deactivations_completed: u64,
+    /// Warm shutdown in progress (spec 6.4): PL2 quiescence
+    /// requested, link still `Active` for copyback/snoop
+    /// service, wire deactivation owed on PL2 done.
+    #[state(default = false)]
+    pub state_ws_pending: bool,
+    #[state(default = false)]
+    st_ws_req_hold: bool,
+    #[state(default = false)]
+    st_ws_resume_hold: bool,
+    #[state(default = 0)]
+    pub state_ws_done_count: u64,
+    #[state(default = 0)]
+    pub state_ws_refused_count: u64,
     #[state(default = false)]
     st_link_state_out_valid: bool,
     #[state(default = LinkState::Down)]
@@ -1669,6 +1704,12 @@ pub struct SnoopPortCL {
     pending_rx_dat: Pending<[u64; 6]>,
     #[pending(vis = bypass)]
     pending_link_cmd: Pending<bool>,
+    // Registered (not bypass): PL2 done deactivates the
+    // wire the next cycle; a bypass pending here would
+    // close a combinational cycle with the bypass
+    // warm-shutdown request into PL2.
+    #[pending(vis = pipe)]
+    pending_ws_done: Pending<bool>,
     #[pending(vis = bypass)]
     pending_config: Pending<(u16, u16, u8)>,
     #[pending(vis = bypass)]
@@ -1731,7 +1772,9 @@ pub struct SnoopPortCL {
     /// CleanUnique/MakeUnique completion grant into PL2.
     #[caller]
     pub perm_upgrade_grant_out: Caller<PermUpgradeGrant, ()>,
-    /// Returned fill/grant state report into PL2.
+    /// Returned fill/grant state report into PL2; held
+    /// while PL2 backpressures a full absent-line join
+    /// buffer, never dropped.
     #[caller]
     pub perm_update_out: Caller<PermUpdate, ()>,
     /// Demand completion into PL2, echoing the owner mem-id
@@ -1751,6 +1794,14 @@ pub struct SnoopPortCL {
     /// live, refused counted there.
     #[caller]
     pub endpoint_cfg_out: Caller<EndpointRange, ()>,
+    /// Warm-shutdown request into PL2 (spec 6.4), held
+    /// until PL2 accepts it (its sequencer is idle).
+    #[caller]
+    pub warm_shutdown_req_out: Caller<(), ()>,
+    /// PL2 offer resume on link re-activation (spec 6.4),
+    /// held until PL2 accepts it.
+    #[caller]
+    pub warm_shutdown_resume_out: Caller<(), ()>,
 }
 
 impl SnoopPortCL {
@@ -1819,13 +1870,24 @@ impl SnoopPortCL {
     pub fn tx_req_credit_in(&mut self, pulses: u8) {
         self.pending_tx_req_credit.set(pulses);
     }
-    /// Link activation (`true`, legal only from `Down`) /
-    /// deactivation request (`false`: enters `Deactivating`
-    /// and drains accepted work to `Down`; idempotent in
-    /// `Down`, already-in-progress in `Deactivating`).
+    /// Link activation (`true`, legal only from `Down`,
+    /// also resumes PL2 offers) / deactivation request
+    /// (`false`: warm shutdown -- PL2 quiescence first
+    /// while the link stays `Active`, then `Deactivating`
+    /// drains accepted wire work to `Down`; idempotent in
+    /// `Down`, already-in-progress in `Deactivating` or
+    /// during the shutdown).
     #[callee(rdy = !self.pending_link_cmd.valid())]
     pub fn chi_link_cmd_in(&mut self, up: bool) {
         self.pending_link_cmd.set(up);
+    }
+    /// PL2 warm-shutdown completion (spec 6.4): exactly one
+    /// per accepted shutdown request; deactivates the wire.
+    /// An unsolicited completion is refused counted and
+    /// deactivates nothing.
+    #[callee(rdy = !self.pending_ws_done.valid())]
+    pub fn warm_shutdown_done_in(&mut self, _done: ()) {
+        self.pending_ws_done.set(true);
     }
     #[callee(rdy = !self.pending_rx_snp.valid())]
     pub fn rx_snp_in(&mut self, words: [u64; 2]) {
@@ -1849,6 +1911,12 @@ impl SnoopPortCL {
             pop_rx_rsp: false,
             pop_rx_dat: false,
             pop_link_cmd: false,
+            pop_ws_done: false,
+            ws_pending: self.state_ws_pending,
+            ws_req_hold: self.st_ws_req_hold,
+            ws_resume_hold: self.st_ws_resume_hold,
+            ws_done_count: self.state_ws_done_count,
+            ws_refused_count: self.state_ws_refused_count,
             pop_config: false,
             pop_endpoint_cfg: false,
             pop_perm_req: false,
@@ -1912,15 +1980,56 @@ impl SnoopPortCL {
             self.endpoint_cfg_out.call(self.pending_endpoint_cfg.peek());
             delta.pop_endpoint_cfg = true;
         }
-        if self.pending_link_cmd.valid() {
-            if self.pending_link_cmd.peek() {
-                let (w, r) = pure::ChiSnoopWire::activate_step(wire);
+        // Warm-shutdown sequencing (spec 6.4): a deactivate
+        // command in `Active` requests PL2 quiescence first
+        // and keeps the link up for copyback/snoop service;
+        // only PL2 done deactivates the wire. Duplicate
+        // deactivate / activate during the shutdown refuse
+        // counted, never a second sequence.
+        if self.pending_ws_done.valid() {
+            if delta.ws_pending {
+                let (w, r) = pure::ChiSnoopWire::deactivate_step(wire);
                 wire = w;
                 if let Err(e) = r {
                     delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
                     delta.last_wire_error = pure::wire_error_code(e);
                 }
+                delta.ws_pending = false;
+                delta.ws_done_count = delta.ws_done_count.wrapping_add(1);
             } else {
+                delta.ws_refused_count = delta.ws_refused_count.wrapping_add(1);
+            }
+            delta.pop_ws_done = true;
+        }
+        if self.pending_link_cmd.valid() {
+            if self.pending_link_cmd.peek() {
+                if delta.ws_pending {
+                    delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                    delta.last_wire_error = pure::wire_error_code(WireError::LinkBusy);
+                    delta.ws_refused_count = delta.ws_refused_count.wrapping_add(1);
+                } else {
+                    let (w, r) = pure::ChiSnoopWire::activate_step(wire);
+                    wire = w;
+                    match r {
+                        Ok(()) => delta.ws_resume_hold = true,
+                        Err(e) => {
+                            delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                            delta.last_wire_error = pure::wire_error_code(e);
+                        }
+                    }
+                }
+            } else if pure::ChiSnoopWire::link_state(wire) == LinkState::Active {
+                if delta.ws_pending {
+                    delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
+                    delta.last_wire_error = pure::wire_error_code(WireError::LinkBusy);
+                    delta.ws_refused_count = delta.ws_refused_count.wrapping_add(1);
+                } else {
+                    delta.ws_pending = true;
+                    delta.ws_req_hold = true;
+                }
+            } else {
+                // `Down` idempotent / `Deactivating`
+                // already-in-progress, counted in the wire.
                 let (w, r) = pure::ChiSnoopWire::deactivate_step(wire);
                 wire = w;
                 if let Err(e) = r {
@@ -1929,6 +2038,14 @@ impl SnoopPortCL {
                 }
             }
             delta.pop_link_cmd = true;
+        }
+        if delta.ws_req_hold && self.warm_shutdown_req_out.rdy() {
+            self.warm_shutdown_req_out.call(());
+            delta.ws_req_hold = false;
+        }
+        if delta.ws_resume_hold && self.warm_shutdown_resume_out.rdy() {
+            self.warm_shutdown_resume_out.call(());
+            delta.ws_resume_hold = false;
         }
         if self.pending_tx_req_credit.valid() {
             wire = pure::ChiSnoopWire::grant_tx_req_credit_step(
@@ -2200,7 +2317,7 @@ impl SnoopPortCL {
                     }
                 }
             }
-        } else if delta.txn_req_valid && link_active {
+        } else if delta.txn_req_valid && link_active && !delta.ws_pending {
             // Generic issue carries no identity: its
             // completion is a state report, never a grant or
             // a demand completion.
@@ -2224,11 +2341,27 @@ impl SnoopPortCL {
                 }
             }
         }
-        // Exactly-once completion drain, one per cycle while
-        // every routing stash is free; otherwise the
-        // completion holds in the adapter queue.
-        if !delta.grant_valid && !delta.update_valid && !delta.done_valid {
-            let (w, done) = pure::ChiSnoopWire::pop_completion_step(wire);
+        // Exactly-once completion drain, one per cycle: the
+        // oldest completion whose routing stash is free
+        // (bypass), so a returned-state report held by a
+        // full PL2 absent-line join buffer does not stall
+        // the demand/grant completions behind it whose
+        // install frees a join entry. Same-line order is
+        // preserved against held stashes and earlier queued
+        // completions; the rest hold in the adapter queue.
+        {
+            let (w, done) = pure::ChiSnoopWire::take_completion_step(
+                wire,
+                !delta.grant_valid,
+                !delta.update_valid,
+                !delta.done_valid,
+                [delta.grant_valid, delta.update_valid, delta.done_valid],
+                [
+                    delta.grant.line_addr,
+                    delta.update.line_addr,
+                    delta.done.line_addr,
+                ],
+            );
             wire = w;
             if let Some(done) = done {
                 delta.txn_done_count = delta.txn_done_count.wrapping_add(1);
@@ -2400,6 +2533,14 @@ impl SnoopPortCL {
             if delta.pop_link_cmd {
                 let _ = self.pending_link_cmd.try_consume();
             }
+            if delta.pop_ws_done {
+                let _ = self.pending_ws_done.try_consume();
+            }
+            self.state_ws_pending = delta.ws_pending;
+            self.st_ws_req_hold = delta.ws_req_hold;
+            self.st_ws_resume_hold = delta.ws_resume_hold;
+            self.state_ws_done_count = delta.ws_done_count;
+            self.state_ws_refused_count = delta.ws_refused_count;
             if delta.pop_config {
                 let _ = self.pending_config.try_consume();
             }
@@ -2551,8 +2692,18 @@ pub struct ChiWireSinkCL {
     pub state_link_state: LinkState,
     #[state(default = 0)]
     pub state_link_deactivation_count: u64,
+    /// Warm-shutdown requests/resumes sunk standalone (the
+    /// composed CPU binds them to PL2 instead).
+    #[state(default = 0)]
+    pub state_ws_req_count: u64,
+    #[state(default = 0)]
+    pub state_ws_resume_count: u64,
     #[pending]
     q_req: PendingBatch<[u64; 2], 4>,
+    #[pending]
+    q_ws_req: PendingBatch<(), 4>,
+    #[pending]
+    q_ws_resume: PendingBatch<(), 4>,
     #[pending]
     q_rsp: PendingBatch<u64, 4>,
     #[pending]
@@ -2601,6 +2752,14 @@ impl ChiWireSinkCL {
     pub fn link_state_in(&mut self, state: LinkState) {
         self.q_link_state.push(state);
     }
+    #[callee]
+    pub fn warm_shutdown_req_in(&mut self, _req: ()) {
+        self.q_ws_req.push(());
+    }
+    #[callee]
+    pub fn warm_shutdown_resume_in(&mut self, _req: ()) {
+        self.q_ws_resume.push(());
+    }
     #[commit]
     pub fn commit(&mut self) {
         for words in self.q_req.drain() {
@@ -2623,6 +2782,12 @@ impl ChiWireSinkCL {
         }
         for pulses in self.q_credit_dat.drain() {
             self.state_credit_pulses_dat = self.state_credit_pulses_dat.wrapping_add(pulses as u64);
+        }
+        for _ in self.q_ws_req.drain() {
+            self.state_ws_req_count = self.state_ws_req_count.wrapping_add(1);
+        }
+        for _ in self.q_ws_resume.drain() {
+            self.state_ws_resume_count = self.state_ws_resume_count.wrapping_add(1);
         }
         for state in self.q_link_state.drain() {
             self.state_link_state = state;
@@ -3054,7 +3219,8 @@ pub struct O3Cpu<
     pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
     pub bridge: CompHandle<O3CpuBridgeCL>,
     /// PL2 residual service boundary sink: order-cut completion
-    /// is counted here until the LSQ order port is wired.
+    /// routes to the LSQ (rebound in build); only the return
+    /// hint stays counted here.
     /// ICache/MMU service responses route to their owners via the
     /// bridge; the ICache prefetch push installs in the ICache.
     pub pl2_service_sink: CompHandle<PL2ServiceSinkCL>,
@@ -3273,6 +3439,26 @@ impl<
             &mut core.iew.lsq.borrow_mut().dcache_store_pa_req,
             &bridge,
             O3CpuBridgeCL::lsq_store_pa_req_in_ref(),
+        );
+        // Fence order cut (PL2 spec 6.3): LSQ issues the cut,
+        // PL2 completion returns to the LSQ, which holds
+        // successors until it arrives. This rebinds
+        // `order_done` from the residual service sink (last
+        // bind wins); the sink count stays zero composed.
+        bind(
+            &mut core.iew.lsq.borrow_mut().order_req,
+            &pl2,
+            Pl2T::order_req_ref(),
+        );
+        bind(
+            &mut pl2.borrow_mut().order_done,
+            &core.iew.lsq,
+            LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::order_done_in_ref(),
+        );
+        bind(
+            &mut core.iew.lsq_v2.order_cut_sink.borrow_mut().order_done_out,
+            &pl2_service_sink,
+            PL2ServiceSinkCL::order_done_in_ref(),
         );
         {
             let mut d = l1d.borrow_mut();
@@ -3585,6 +3771,26 @@ impl<
             &mut pl2.borrow_mut().chi_txn_req,
             &snoop_port,
             SnoopPortCL::demand_txn_req_in_ref(),
+        );
+        // Warm-shutdown sequencing (PL2 spec 6.4): the port
+        // requests PL2 quiescence on deactivate while the
+        // link stays Active, PL2 done deactivates the wire,
+        // and activation resumes PL2 offers. The done caller
+        // rebinds the residual service sink (last bind wins).
+        bind(
+            &mut snoop_port.borrow_mut().warm_shutdown_req_out,
+            &pl2,
+            Pl2T::warm_shutdown_req_ref(),
+        );
+        bind(
+            &mut snoop_port.borrow_mut().warm_shutdown_resume_out,
+            &pl2,
+            Pl2T::warm_shutdown_resume_ref(),
+        );
+        bind(
+            &mut pl2.borrow_mut().warm_shutdown_done,
+            &snoop_port,
+            SnoopPortCL::warm_shutdown_done_in_ref(),
         );
         // Platform prefetcher source into PL2; IPF epoch stamping
         // reads the ICache flush epoch at forward time.

@@ -1,3 +1,9 @@
+---
+kind: audit
+date: 2026-12-30
+topic: compact-banked-rob
+---
+
 # Nova compact banked ROB — independent design audit
 
 ## Executive verdict — **Needs revision**
