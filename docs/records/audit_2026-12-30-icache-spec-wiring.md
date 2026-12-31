@@ -789,3 +789,32 @@ Total 161 passed, 0 failed. `nova_run` builds.
 `cargo check --all-targets` shows only the pre-existing
 `phase0_config_contracts` failure at the base. Gates pass:
 record gate, generated lint, STE100 0 errors.
+
+## Residue disposition (2026-12-31)
+
+Standing rule applied: align implementation with spec unless
+a clause is functionally wrong. No residue clause is
+functionally wrong, and no residue row is a functional
+deviation, so no code changes. All 52 residue rows
+(47 partial, 5 implementation-absent of 114) disposition
+below. Uncommitted on branch `icache-audit-fixes`, on top
+of `b8fc1ab`. No push.
+
+| Class | Rows | Count | Disposition |
+|---|---|---|---|
+| Mandated absence | 0.5, 1.3, 6.1 | 3 | Spec forbids the mechanism: no dirty lines, writeback, or eviction notice; no translation, walk, steering, or prediction ownership; no permission or ASID in tag, synonym or duplicate-tag detection, or runtime window split. Absence is conformance. Adding hardware violates spec. |
+| Neighbour absence | 3.4b | 1 | Single page walk is MMU-owned. ICache environment uses a peer model. Verify in the MMU census, not here. |
+| Timing unverified | 5.10 | 1 | Order path budget and rare-case parked cost have no FO4 or timing model in block verification. Stated unverified-by-model. No functional claim rests on it. |
+| Neighbour-owned partial | 0.4, 1.1, 3.1b, 4.2a to 4.2d, 4.7a, 4.7b, 4.7f, 4.7g, 4.9, D1, D3, D4 | 15 | ICache leg verified. Closure needs composed or neighbour evidence from the owning block: fence sweep, composed wiring, privilege and TLB semantics, guest fence, identity translation, Fetch retention and phase recovery. Routed to owners. No ICache code owed. |
+| Verification-depth partial | 4.1a, 4.3a, 4.4e, 4.4f, 4.7j, 5.1, 5.2, 5.3, 5.6, 5.7, 5.8, 5.9, 1.4, 6.2, D8, T1, T2, T3, T6, T8, T9, T10, T11 | 23 | Mechanism conforms. Residue is internal phase, exact-cycle, and neighbour evidence depth, plus the bridge-alias claim this record does not make. Rows 1.4 and 6.2: `ic_inv` exists with directed and UVM evidence; stale row text in the UVM verification record is corrected, historical class and counts there stand. |
+| Mask-exclusion deferred | T5, T7 | 2 | Mask-set window and granule and the response mask read path landed in finding 2. No Fetch complete-mask exclusion consumer exists. Spec section 4.8b line 755 constrains exclusion only: only a complete current mask can exclude a start, and a set bit never proves a hit. No clause mandates exclusion, so the constraint is vacuously satisfied. Deferred as an optional optimization that saves check-only traffic only. |
+| Derived-width form | 2.3, 2.4, 3.1c, 3.3b, 3.4d | 5 | Rust field types are wider than spec derived widths. Normalization masks make values functionally aligned. Literal width fields defer to SV emission, where widths materialize. |
+| Mandated-absence legs | 2.6, 4.4c | 2 | No synonym detection and no duplicate-tag detection inside partial rows. Absence is conformance, as above. |
+
+Count check: 3 + 1 + 1 absent, and 15 + 23 + 2 + 5 + 2
+partial. Total residue 52. Census counts are unchanged
+and stated honestly: 62 covered, 47 partial, and
+5 implementation-absent of 114. The absent label splits
+as 3 mandated absence, 1 neighbour absence, and
+1 timing-unverified. No absent row is missing hardware.
+Absent does not mean unimplemented feature.
