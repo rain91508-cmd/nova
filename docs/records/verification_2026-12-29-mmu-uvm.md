@@ -80,11 +80,17 @@ section 2 parameter census with one refusal test per class,
 and walk-cache victim eviction observed by table-read
 count. The partial rows that remain are section 0, 3.6,
 4.14, and 4.15.
+After the census-partials slice (2026-12-31,
+`landing_2026-12-31-mmu-census-partials.md`) the census
+stands at 27 covered, 2 partial, and 0 unmatched. The
+section 0 and 4.15 rows cite `tests/mmu_census.rs`. The
+partial rows that remain are 3.6 and 4.14, both fetch
+restart PC, owned by the frontend.
 Closure over the defined coverage bins is not spec closure.
 
 | Clause | Check | Status |
 |---|---|---|
-| 0 invariants | exactly-once monitor, epoch kill, latched context, fault fills nothing | partial: multi-hit assert not triggered |
+| 0 invariants | exactly-once monitor, epoch kill, latched context, fault fills nothing | covered: multi-hit assert at each array lookup, fill enumeration and overlap orders in `tests/mmu_census.rs` (2026-12-31) |
 | 1 scope | direct lane tests, parent queue test, standalone tests | covered: S5, `tests/mmu_b63.rs`, `tests/itlb.rs` |
 | 2 parameters | config refusal probes, default smoke, walk-cache refusal probes | covered: S6 census and refusal tests, `tests/mmu_b64.rs` |
 | 3.1 data request | echo fields, canonical assert in S1 tests, cmd classes | covered |
@@ -108,7 +114,7 @@ Closure over the defined coverage bins is not spec closure.
 | 4.12 fill and replacement | overlap evict, PLRU victim, one completion | covered: S6 walk-cache victim eviction by read count, `tests/mmu_b64.rs` |
 | 4.13 fence | scopes, epoch kill, held re-walk, sweep, combined entry | covered |
 | 4.14 external invalidation | sync conditions, stale sync, queued request, sweep, epoch kill | partial: fetch resume after squash unproven, restart PC unsourced |
-| 4.15 standalone form | regime and privilege before hit, superpage dedup, duplicate coalesce, hit behind walk | partial: virtualized identity residue; execute permission returns in perm |
+| 4.15 standalone form | regime and privilege before hit, superpage dedup, duplicate coalesce, hit behind walk | covered: single-stage only, virtualized presentation asserts, execute bit returns in perm walk and hit, `tests/mmu_census.rs` (2026-12-31) |
 | 4.16 backpressure | response stall, miss queue full, A/D not ready | covered |
 | 4.17 reset | initial state, mid-traffic reset, no response | covered |
 | 5 timing and flows | hit latency 1 cycle, 7 answers, retry, rate | covered: FO4 is structural, not measured |

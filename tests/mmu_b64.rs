@@ -607,7 +607,10 @@ fn standalone_satp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+// Section 4.15: the standalone form is single-stage only, so
+// the virtualized presentation asserts before any guest
+// root mode check in this form.
+#[should_panic(expected = "virtualized presentation")]
 fn standalone_vsatp_mode_9_asserts() {
     let mut h = StandaloneHarness::new();
     let mut req = i_req(1, 0x1000);
@@ -618,7 +621,10 @@ fn standalone_vsatp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+// Section 4.15: the standalone form is single-stage only, so
+// the virtualized presentation asserts before any guest
+// root mode check in this form.
+#[should_panic(expected = "virtualized presentation")]
 fn standalone_hgatp_mode_10_asserts() {
     let mut h = StandaloneHarness::new();
     let mut req = i_req(1, 0x1000);

@@ -850,7 +850,16 @@ bit gates a nonzero leaf value. The entry holds the value. A
 hit with a clear presented enable is a miss. The walk then
 faults.
 
+The standalone form is single-stage only. A virtualized request
+never presents to this form. That presentation is a protocol
+violation. An assertion fails the run on that presentation. No
+identity answer stands for a virtualized request in this form.
+The integrated form owns two-stage translation.
+
 The entry stores the page size. The entry stores the allow bits.
+The response permission bits carry the execute bit. A leaf
+without the execute bit fills and answers. The instruction
+cache checks the execute bit in the response.
 
 A superpage fill keeps the native size. The fill dedups
 overlap under §4.12. A duplicate miss coalesces under §4.5.

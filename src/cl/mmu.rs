@@ -2230,6 +2230,7 @@ impl<
                         let base = set * DTLBWays;
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
+                        let mut hit_count = 0usize;
                         let mut w = 0;
                         while w < DTLBWays {
                             if dtlb[base + w].kind == two_stage as u8
@@ -2237,10 +2238,13 @@ impl<
                             {
                                 hit_found = true;
                                 hit_way = w;
-                                break;
+                                hit_count += 1;
                             }
                             w += 1;
                         }
+                        // Section 0: a multi-hit is a protocol
+                        // violation; no priority rule decides it.
+                        assert!(hit_count <= 1, "MMU DTLB multi-hit (spec section 0)");
                         if !hit_found {
                             need_walk = true;
                         } else {
@@ -2483,6 +2487,7 @@ impl<
                     let i_sets = ITLBEntries / ITLBWays;
                     let set = pure::set_index(req.vaddr, i_sets);
                     let base = set * ITLBWays;
+                    let mut hit_count = 0usize;
                     let mut w = 0;
                     while w < ITLBWays {
                         if itlb[base + w].kind == two_stage as u8
@@ -2492,10 +2497,11 @@ impl<
                             have_match = true;
                             touch_set = set;
                             touch_way = w;
-                            break;
+                            hit_count += 1;
                         }
                         w += 1;
                     }
+                    assert!(hit_count <= 1, "MMU ITLB multi-hit (spec section 0)");
                 }
                 let mut need_walk = !have_match;
                 if have_match {
@@ -3597,6 +3603,7 @@ impl<
                         let mut hit = TLB_ENTRY_EMPTY;
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
+                        let mut hit_count = 0usize;
                         let mut wy = 0;
                         while wy < L2Ways {
                             if l2_valid[set][wy] {
@@ -3623,11 +3630,12 @@ impl<
                                     hit = e;
                                     hit_way = wy;
                                     hit_found = true;
-                                    break;
+                                    hit_count += 1;
                                 }
                             }
                             wy += 1;
                         }
+                        assert!(hit_count <= 1, "MMU L2 TLB multi-hit (spec section 0)");
                         if !hit_found {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
@@ -3864,6 +3872,7 @@ impl<
                         let mut hit = TLB_ENTRY_EMPTY;
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
+                        let mut hit_count = 0usize;
                         let mut wy = 0;
                         while wy < L2Ways {
                             if l2_valid[set][wy] {
@@ -3890,11 +3899,12 @@ impl<
                                     hit = e;
                                     hit_way = wy;
                                     hit_found = true;
-                                    break;
+                                    hit_count += 1;
                                 }
                             }
                             wy += 1;
                         }
+                        assert!(hit_count <= 1, "MMU L2 TLB multi-hit (spec section 0)");
                         if !hit_found {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
@@ -4147,16 +4157,21 @@ impl<
                             let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
+                            let mut hit_count = 0usize;
                             let mut si = 0;
                             while si < WalkCacheEntriesPerLevel {
                                 if pure::wc_matches(&wc[arr][si], 1, w.vs_level, prefix, asid, vmid)
                                 {
                                     hit = true;
                                     hit_ppn = wc[arr][si].next_ppn;
-                                    break;
+                                    hit_count += 1;
                                 }
                                 si += 1;
                             }
+                            assert!(
+                                hit_count <= 1,
+                                "MMU walk cache multi-hit (spec section 0)"
+                            );
                             if hit {
                                 walkers[wi].vs_table_gpa = hit_ppn.wrapping_shl(12);
                                 walkers[wi].vs_level = w.vs_level.saturating_sub(1);
@@ -4180,6 +4195,7 @@ impl<
                             let mut hit = TLB_ENTRY_EMPTY;
                             let mut hit_way = 0usize;
                             let mut hit_found = false;
+                            let mut hit_count = 0usize;
                             let mut wy = 0;
                             while wy < L2Ways {
                                 if l2_valid[set][wy] && l2_kind[set][wy] == 2 {
@@ -4204,11 +4220,15 @@ impl<
                                         hit = e;
                                         hit_way = wy;
                                         hit_found = true;
-                                        break;
+                                        hit_count += 1;
                                     }
                                 }
                                 wy += 1;
                             }
+                            assert!(
+                                hit_count <= 1,
+                                "MMU L2 guest-stage multi-hit (spec section 0)"
+                            );
                             if hit_found
                                 && !(hit.pbmt != 0 && !pure::walk_menvcfg_pbmt(&w))
                             {
@@ -4249,6 +4269,7 @@ impl<
                             };
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
+                            let mut hit_count = 0usize;
                             let mut si = 0;
                             while si < WalkCacheEntriesPerLevel {
                                 if pure::wc_matches(
@@ -4261,10 +4282,14 @@ impl<
                                 ) {
                                     hit = true;
                                     hit_ppn = wc[arr][si].next_ppn;
-                                    break;
+                                    hit_count += 1;
                                 }
                                 si += 1;
                             }
+                            assert!(
+                                hit_count <= 1,
+                                "MMU walk cache multi-hit (spec section 0)"
+                            );
                             if hit {
                                 walkers[wi].ptbase = hit_ppn.wrapping_shl(12);
                                 walkers[wi].level = w.level.saturating_sub(1);

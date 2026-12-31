@@ -22,10 +22,12 @@
 //! - Victim choice is tree pseudo-LRU in the set. No timestamp
 //!   array exists.
 //!
-//! Residue: a virtualized request (`v` or `force_virt`)
-//! identity-translates in this form. Two-stage translation is
-//! owned by the integrated MMU form; the two forms never serve
-//! one requester at one time.
+//! This form is single-stage only (spec section 4.15): the
+//! walk is a first-stage walk, and a virtualized presentation
+//! (`v` or `force_virt`) is a protocol violation that asserts
+//! at presentation. Two-stage translation is owned by the
+//! integrated MMU form; the two forms never serve one
+//! requester at one time.
 
 // Const generic names are the spec section 2 parameter
 // names, not upper-case globals. The allowance is scoped
@@ -498,35 +500,41 @@ impl<
     /// allow bits before the hit answers.
     fn lookup(&self, vaddr: u64, asid: u16) -> Option<(usize, ITLBEntry)> {
         let set = self.set_of(vaddr);
+        let mut found = None;
+        let mut hit_count = 0usize;
         let mut way = 0;
         while way < ITLBWays {
             let e = self.state_entries[set * ITLBWays + way];
             if pure::entry_matches(e, vaddr, asid) {
-                return Some((way, e));
+                found = Some((way, e));
+                hit_count += 1;
             }
             way += 1;
         }
-        None
+        // MMU spec section 0: a multi-hit is a protocol
+        // violation; no priority rule decides it.
+        assert!(hit_count <= 1, "ITLBCL multi-hit (MMU spec section 0)");
+        found
     }
 
     #[callee(rdy = !self.pending_req.valid(), vis = bypass)]
     pub fn itlb_req(&mut self, req: ITLBReq) {
-        // Protocol asserts (MMU spec section 4.1): fetch
-        // privilege is user, supervisor, or machine, and the
-        // operative root mode is bare or Sv39. A machine-mode
-        // fetch identity-translates with satp inoperative, and
-        // the guest roots bind a virtualized request only.
+        // Protocol asserts (MMU spec sections 4.1 and 4.15):
+        // fetch privilege is user, supervisor, or machine, and
+        // the operative root mode is bare or Sv39. A
+        // machine-mode fetch identity-translates with satp
+        // inoperative. This form is single-stage only: its
+        // walk is a first-stage walk, so a virtualized
+        // presentation is a protocol violation, never an
+        // identity translation. The integrated form owns
+        // two-stage translation.
         assert!(req.cur_priv != 2, "ITLBCL itlb_req privilege is not fetch privilege");
-        let vsatp_mode = (req.vsatp >> 60) & 0xF;
-        let hgatp_mode = (req.hgatp >> 60) & 0xF;
+        assert!(
+            !req.v && !req.force_virt,
+            "ITLBCL itlb_req virtualized presentation to the single-stage standalone form (MMU spec section 4.15)"
+        );
         let satp_mode = (req.satp >> 60) & 0xF;
-        if req.v || req.force_virt {
-            assert!(
-                (vsatp_mode == 0 || vsatp_mode == 8)
-                    && (hgatp_mode == 0 || hgatp_mode == 8),
-                "ITLBCL itlb_req guest root mode is not bare or Sv39"
-            );
-        } else if req.cur_priv != 3 {
+        if req.cur_priv != 3 {
             assert!(
                 satp_mode == 0 || satp_mode == 8,
                 "ITLBCL itlb_req satp mode is not bare or Sv39"
@@ -564,7 +572,7 @@ impl<
         if self.pending_req.valid() {
             let req = self.pending_req.peek();
             let satp_mode = (req.satp >> 60) & 0xF;
-            let identity = req.v || req.force_virt || req.cur_priv == 3 || satp_mode == 0;
+            let identity = req.cur_priv == 3 || satp_mode == 0;
             if identity {
                 if resp_used < RespQueueDepth {
                     resp_req = pure::identity_resp(req);
