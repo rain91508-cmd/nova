@@ -109,7 +109,8 @@ and 4.14.
 
 Fix slices on the same base, uncommitted. Ranked gaps
 1, 2, and 5 are closed. Defects 3 and 4 are fixed.
-Ranked gaps 3, 4, and 6 stand as written.
+Ranked gap 3 is closed below. Ranked gaps 4 and 6 stand
+as written.
 
 1. Combined hit fault taxonomy: fixed. The combined
    entry and the L2 row carry the virtual-supervisor
@@ -137,3 +138,11 @@ Ranked gaps 3, 4, and 6 stand as written.
 The census grouping above stands as the audit-time
 grouping. This slice re-audits no clause group, so no
 census row changes here.
+
+5. Paired direct lane wiring: closed 2026-12-31 by user
+   ruling. The audit base predated the composed enable
+   609388b. The direct lane adapter is bound composed,
+   reserves three of seven data lanes, and fires. The
+   contract now stands at MMU spec section 3.8. The LSQ
+   stale producer text is corrected. L1D-1 residue is
+   spec conformance and echo/wakeup tables only.

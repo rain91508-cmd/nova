@@ -328,6 +328,58 @@ request handshake. The memory port has a response handshake.
 | `itlb_mem_resp_data` | Page table entry value |
 | `itlb_mem_resp_fault` | Read fault cause, or 0 |
 
+### 3.8 Paired load direct lane
+
+The paired load path presents translation requests on the
+data request port of section 3.1 through a direct lane
+adapter. The adapter merges the paired direct stream with
+the legacy queue stream in front of the data TLB. The
+adapter is outside the MMU. The MMU sees one merged stream
+on the section 3.1 port and answers on the section 3.2
+port. No paired port exists on the MMU.
+
+Three of the seven data lanes are reserved for paired load
+presentation. Legacy presentation is capped at four lanes
+in flight. Paired requests present first. The reservation
+is fixed. A paired request never takes a legacy lane. A
+legacy request never takes a reserved lane.
+
+The paired tag space is disjoint from the legacy tag
+space. One tag bit names the paired space. The remaining
+tag bits carry a slot identity and a generation. The MMU
+echoes the tag unchanged, per section 3.1. The adapter
+demultiplexes each response by the tag bit. A store or
+vector response never demultiplexes as a paired outcome.
+A stale or duplicate paired response drops at the adapter
+and counts. No paired response delivers twice.
+
+Acceptance is joint. The cache prologue leg and the direct
+translation leg accept together or not at all. A full
+paired tracker refuses the request at presentation. The
+refusal creates no translation obligation and no cache
+obligation. A refused scalar load keeps the legacy
+translation path. The fallback is the ordinary section 3.1
+presentation.
+
+The adapter samples context in the acceptance cycle. The
+context fields of section 3.1 come from the control and
+status register file. The epoch field comes from the queue
+squash epoch. Both sources are the sources legacy
+translation uses. The adapter fabricates no context field.
+
+A data TLB hit answer drives the paired physical-address
+continuation in the answer cycle. A slot with no answer at
+its deadline emits one fast-miss notice with no physical
+address. The late final answer then delivers once, with no
+continuation. A fault answer delivers as a fault. No
+continuation follows a fault.
+
+Fence notices and external invalidation notices route
+through the adapter before the MMU. Work that a fence or
+an invalidation epoch-kills re-presents under the new kill
+generation, paired and legacy alike. Identity work does
+not re-present. Its answers continue, per section 4.13.
+
 ## 4. Mechanisms
 
 ### 4.1 Regime and identity
