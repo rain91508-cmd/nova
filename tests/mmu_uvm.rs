@@ -53,7 +53,7 @@ use ratchet_verify::prelude::*;
 // (4 sets), L2 8 sets x 8 ways / 2 banks / 2 probes per cycle,
 // 2 walkers, miss queue 8, response queue 16, 7 data lanes.
 // Small sets make eviction, bank conflict and L2 refill reachable.
-type Dut = MMUCL<16, 8, 64, 8, 8, 2, 8, 16, 4, 4, 2, 2, 2, 7>;
+type Dut = MMUCL<16, 8, 64, 8, 8, 2, 8, 16, 4, 4, 2, 2, 2, 7, 1, 1, 1, 4, 4>;
 // Spec section 2 default geometry, for the smoke test.
 type DefaultDut = MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
 

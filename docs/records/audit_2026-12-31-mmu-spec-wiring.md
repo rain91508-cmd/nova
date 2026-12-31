@@ -110,7 +110,8 @@ and 4.14.
 Fix slices on the same base, uncommitted. Ranked gaps
 1, 2, and 5 are closed. Defects 3 and 4 are fixed.
 Ranked gap 3 is closed below. Ranked gap 4 is closed
-below. Ranked gap 6 stands as written.
+below. Ranked gap 6 is closed below except one hard
+residue item.
 
 1. Combined hit fault taxonomy: fixed. The combined
    entry and the L2 row carry the virtual-supervisor
@@ -165,3 +166,22 @@ census row changes here.
    map stays a fixed predicate. No derivation from the
    table stands in this slice. Record:
    landing_2026-12-31-mmu-pma-platform-injection.md.
+
+7. Ranked gap 6, spec amendments: closed 2026-12-31.
+   Six items closed in semi-auto form. One item closed
+   by human ruling. Fan-out requeue with
+   primary-only accessed and dirty need, geometry refusal
+   bounds, fixed widths, phase order with same-cycle
+   visibility, and the standalone carve-outs now stand in
+   the spec as implemented and tested. The dead PLRU tail
+   is fixed in code: replacement state sizes by set, with
+   the derived set count checked at construction. The
+   `hfence.vvma` VMID omission closed by human ruling
+   on 2026-12-31: option (a), spec states the widening.
+   The producer carries no guest root, so the sweep
+   widens across VMIDs and the drain waits for any
+   walker. Producer carriage and a fence port change do
+   not land. The L2 probe side order
+   and hold-queue overflow partials stand outside gap 6
+   and do not change. Record:
+   landing_2026-12-31-mmu-audit-gap6.md.

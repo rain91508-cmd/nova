@@ -21,7 +21,8 @@ use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 // ITLBEntries, WalkCacheEntriesPerLevel, L2Sets, L2Ways,
 // NumWalkers, MissQueueDepth, RespQueueDepth, DTLBWays,
 // DTLBBanks, ITLBWays, L2Banks, L2ReqPerCycle, DTLBPorts,
-// WalkCacheLookupsPerCycle, NT. Trailing parameters keep
+// WalkCacheLookupsPerCycle, NT, LANES, DTLBSets,
+// ITLBSets (the derived set counts). Trailing parameters keep
 // their defaults where omitted.
 
 const SATP_ASID1: u64 = (8u64 << 60) | (1u64 << 44) | 0x10;
@@ -275,13 +276,13 @@ macro_rules! harness_mod {
 // Default geometry is the spec section 2 default set, taken
 // from the type defaults with no explicit parameter.
 harness_mod!(default_geo, MMUCL);
-harness_mod!(small_geo, MMUCL<8, 4, 8, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7>);
+harness_mod!(small_geo, MMUCL<8, 4, 8, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7, 1, 1, 1, 2, 1>);
 harness_mod!(walkers1, MMUCL<64, 16, 32, 256, 8, 1, 8, 16, 4, 8, 4, 2, 2, 7>);
 harness_mod!(walkers8, MMUCL<64, 16, 32, 256, 8, 8, 8, 16, 4, 8, 4, 2, 2, 7>);
 harness_mod!(l2_req1, MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 1, 7>);
 harness_mod!(l2_req7, MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 8, 7, 7>);
-harness_mod!(wc1, MMUCL<8, 4, 1, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7>);
-harness_mod!(wc2, MMUCL<8, 4, 2, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7>);
+harness_mod!(wc1, MMUCL<8, 4, 1, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7, 1, 1, 1, 2, 1>);
+harness_mod!(wc2, MMUCL<8, 4, 2, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7, 1, 1, 1, 2, 1>);
 
 fn d_req(tag: usize, vaddr: u64, cmd: u8) -> TranslateReq {
     let mut r = TRANSLATE_REQ_EMPTY;
@@ -466,6 +467,19 @@ refusal!(refuse_walk_cache_zero, "WalkCacheEntriesPerLevel", MMUCL<64, 16, 0, 25
 refusal!(refuse_walk_cache_over_victim_width, "WalkCacheEntriesPerLevel", MMUCL<64, 16, 257, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>);
 refusal!(refuse_walk_cache_lookups_zero, "WalkCacheLookupsPerCycle", MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 0>);
 refusal!(refuse_nt_zero, "NT", MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, 0>);
+// PLRU state is one byte for each set, with no dead tail
+// sized by entries (spec sections 2 and 6): the default
+// geometry has 64/4 data sets and 16/4 instruction sets.
+#[test]
+fn plru_state_is_sized_by_sets() {
+    let dut = MMUCL::<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>::construct();
+    assert_eq!(dut.state_dtlb_plru.len(), 16);
+    assert_eq!(dut.state_itlb_plru.len(), 4);
+    assert_eq!(dut.state_l2_plru.len(), 256);
+    let sa = ITLBCL::<16, 8, 16, 4>::construct();
+    assert_eq!(sa.state_plru.len(), 4);
+}
+
 // Standalone form: ITLBEntries, MissQueueDepth,
 // RespQueueDepth, ITLBWays.
 refusal!(refuse_standalone_ways_3, "ITLBWays", ITLBCL<16, 8, 16, 3>);
@@ -475,6 +489,11 @@ refusal!(refuse_standalone_sets_not_power_of_two, "set count", ITLBCL<24, 8, 16,
 refusal!(refuse_standalone_missq_zero, "MissQueueDepth", ITLBCL<16, 0, 16, 4>);
 refusal!(refuse_standalone_respq_one, "RespQueueDepth", ITLBCL<16, 8, 1, 4>);
 refusal!(refuse_tlbi_nt_zero, "NT", TlbiControllerCL<0>);
+// Derived set counts: a value that differs from entries /
+// ways refuses, so the PLRU arrays never carry a dead tail.
+refusal!(refuse_dtlb_sets_mismatch, "DTLBSets", MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, 1, 1, 8, 4>);
+refusal!(refuse_itlb_sets_mismatch, "ITLBSets", MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, 1, 1, 16, 2>);
+refusal!(refuse_standalone_sets_mismatch, "ITLBSets", ITLBCL<16, 8, 16, 4, 2>);
 
 // ---------------------------------------------------------------------
 // Root mode protocol asserts, spec section 4.1: mode 0 is

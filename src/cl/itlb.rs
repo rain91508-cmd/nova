@@ -391,6 +391,12 @@ pub struct ITLBCL<
     const MissQueueDepth: usize = 8,
     const RespQueueDepth: usize = 16,
     const ITLBWays: usize = 4,
+    // Derived set count, carried as a construction-checked
+    // value so the PLRU array sizes by set with no dead
+    // tail (MMU spec sections 2 and 6). Not a configuration
+    // input: construction refuses a value that differs
+    // from entries / ways.
+    const ITLBSets: usize = 4,
 > {
     // Set-associative entries: index is set * ITLBWays + way.
     // MissQueueDepth is the walk queue; one serialized walker
@@ -399,8 +405,8 @@ pub struct ITLBCL<
     #[state(default = [ITLB_ENTRY_EMPTY; ITLBEntries])]
     pub state_entries: [ITLBEntry; ITLBEntries],
     // Tree pseudo-LRU bits, one byte for each set.
-    #[state(default = [0; ITLBEntries])]
-    pub state_plru: [u8; ITLBEntries],
+    #[state(default = [0; ITLBSets])]
+    pub state_plru: [u8; ITLBSets],
 
     // Serialized Sv39 walk engine state.
     #[state(default = WALK_STATE_EMPTY)]
@@ -453,7 +459,8 @@ impl<
         const MissQueueDepth: usize,
         const RespQueueDepth: usize,
         const ITLBWays: usize,
-    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays>
+        const ITLBSets: usize,
+    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays, ITLBSets>
 {
     pub fn construct() -> Self {
         // Spec section 2 refusals for the standalone form. One
@@ -477,6 +484,10 @@ impl<
             RespQueueDepth >= 2,
             "RespQueueDepth >= 2 (one instruction lane + 1)"
         );
+        assert!(
+            ITLBSets == ITLBEntries / ITLBWays,
+            "ITLBSets is the derived set count ITLBEntries / ITLBWays"
+        );
                 Self::cl_new()
     }
 }
@@ -487,7 +498,8 @@ impl<
         const MissQueueDepth: usize,
         const RespQueueDepth: usize,
         const ITLBWays: usize,
-    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays>
+        const ITLBSets: usize,
+    > ITLBCL<ITLBEntries, MissQueueDepth, RespQueueDepth, ITLBWays, ITLBSets>
 {
     fn sets(&self) -> usize {
         ITLBEntries / ITLBWays

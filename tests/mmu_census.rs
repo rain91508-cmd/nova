@@ -23,7 +23,7 @@ use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 use std::collections::HashMap;
 
 // DTLB 16, ITLB 8, walk cache 8 per array, L2 16x4, 2 walkers.
-type DUT = MMUCL<16, 8, 8, 16, 4, 2, 8, 16, 4, 4, 2, 2, 2, 7>;
+type DUT = MMUCL<16, 8, 8, 16, 4, 2, 8, 16, 4, 4, 2, 2, 2, 7, 1, 1, 1, 4, 4>;
 
 const VS_ROOT_GPA: u64 = 0x10_0000;
 const G_ROOT_HPA: u64 = 0x20_0000;
@@ -715,7 +715,7 @@ fn census_l1_fill_never_creates_a_multi_hit() {
     for a in &pool {
         for b in &pool {
             let mut entries = [TLB_ENTRY_EMPTY; 16];
-            let mut plru = [0u8; 16];
+            let mut plru = [0u8; 4];
             plru = pure::l1_fill(&mut entries, &plru, ways, a);
             plru = pure::l1_fill(&mut entries, &plru, ways, b);
             check(&entries);

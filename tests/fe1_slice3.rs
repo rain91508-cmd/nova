@@ -69,8 +69,8 @@ sink!(FenceSink, MMUFence, MMUFence { form: 0, scope: MMUFenceScope { addr: None
 
 type DualIc = ICacheV2CL<4, 2, 64, 4, 8, 8, 40, 2, 4, 2>;
 type SingleIc = ICacheV2CL<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>;
-type DualMmu = MMUCL<8, 16, 8, 8, 4, 4, 8, 16, 2, 2, 4, 1, 2, 7, 1, 1, 2>;
-type SingleMmu = MMUCL<8, 16, 8, 8, 4, 4, 8, 16, 2, 2, 4, 1, 2, 7, 1, 1, 1>;
+type DualMmu = MMUCL<8, 16, 8, 8, 4, 4, 8, 16, 2, 2, 4, 1, 2, 7, 1, 1, 2, 4, 4>;
+type SingleMmu = MMUCL<8, 16, 8, 8, 4, 4, 8, 16, 2, 2, 4, 1, 2, 7, 1, 1, 1, 4, 4>;
 
 fn req(txn: u16, vaddr: u64) -> FetchToICacheReq {
     let mut r = FETCH_TO_ICACHE_REQ_EMPTY;

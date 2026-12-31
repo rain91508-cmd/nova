@@ -371,11 +371,13 @@ struct MMUStepDelta<
     const RespQueueDepth: usize,
     const DTLBPorts: usize,
     const NT: usize,
+    const DTLBSets: usize,
+    const ITLBSets: usize,
 > {
     dtlb: [TLBEntry; DTLBEntries],
-    dtlb_plru: [u8; DTLBEntries],
+    dtlb_plru: [u8; DTLBSets],
     itlb: [TLBEntry; ITLBEntries],
-    itlb_plru: [u8; ITLBEntries],
+    itlb_plru: [u8; ITLBSets],
     last_d: [LastPageEntry; DTLBPorts],
     last_i: LastPageEntry,
     wc: [[WalkCacheEntry; WalkCacheEntriesPerLevel]; 6],
@@ -808,14 +810,16 @@ pub mod pure {
     /// set; a large-page fill writes one copy in each set. Overlap
     /// eviction precedes the write in each set. Returns nothing;
     /// the caller invalidates covered last-page entries.
-    pub fn l1_fill<const N: usize>(
+    pub fn l1_fill<const N: usize, const S: usize>(
         entries: &mut [TLBEntry; N],
-        plru: &[u8; N],
+        plru: &[u8; S],
         ways: usize,
         entry: &TLBEntry,
-    ) -> [u8; N] {
+    ) -> [u8; S] {
+        // One PLRU byte for each set: S is the derived set
+        // count N / ways, checked at construction.
         let mut next_plru = *plru;
-        let sets = N / ways;
+        let sets = S;
         let home = (entry.vtag as usize) & (sets - 1);
         let mut s = 0;
         while s < sets {
@@ -1454,17 +1458,24 @@ pub struct MMUCL<
     const WalkCacheLookupsPerCycle: usize = 1,
     const NT: usize = MAX_THREADS,
     const LANES: usize = 1,
+    // Derived set counts, carried as construction-checked
+    // values so the PLRU arrays size by set with no dead
+    // tail (spec sections 2 and 6). Not configuration
+    // inputs: construction refuses a value that differs
+    // from entries / ways.
+    const DTLBSets: usize = 16,
+    const ITLBSets: usize = 4,
 > {
     #[state(default = [TLB_ENTRY_EMPTY; DTLBEntries])]
     pub state_dtlb: [TLBEntry; DTLBEntries],
     /// Tree-PLRU bits per DTLB set (indexed by set).
-    #[state(default = [0; DTLBEntries])]
-    pub state_dtlb_plru: [u8; DTLBEntries],
+    #[state(default = [0; DTLBSets])]
+    pub state_dtlb_plru: [u8; DTLBSets],
 
     #[state(default = [TLB_ENTRY_EMPTY; ITLBEntries])]
     pub state_itlb: [TLBEntry; ITLBEntries],
-    #[state(default = [0; ITLBEntries])]
-    pub state_itlb_plru: [u8; ITLBEntries],
+    #[state(default = [0; ITLBSets])]
+    pub state_itlb_plru: [u8; ITLBSets],
 
     /// Last-page micro-TLB, one entry per data lane (section 4.4).
     #[state(default = [LAST_PAGE_EMPTY; DTLBPorts])]
@@ -1662,6 +1673,8 @@ pub struct MMUCL<
             RespQueueDepth,
             DTLBPorts,
             NT,
+            DTLBSets,
+            ITLBSets,
         >,
     >,
 
@@ -1699,6 +1712,8 @@ impl<
         const WalkCacheLookupsPerCycle: usize,
         const NT: usize,
         const LANES: usize,
+        const DTLBSets: usize,
+        const ITLBSets: usize,
     >
     MMUCL<
         DTLBEntries,
@@ -1718,6 +1733,8 @@ impl<
         WalkCacheLookupsPerCycle,
         NT,
         LANES,
+        DTLBSets,
+        ITLBSets,
     >
 {
     pub fn construct() -> Self {
@@ -1792,6 +1809,14 @@ impl<
         );
         assert!(NT >= 1, "MMU NT >= 1");
         assert!(LANES == 1 || LANES == 2, "MMUCL: LANES ({LANES}) must be 1 or 2 (maxFetchReqPerCycle)");
+        assert!(
+            DTLBSets == DTLBEntries / DTLBWays,
+            "DTLBSets is the derived data set count DTLBEntries / DTLBWays"
+        );
+        assert!(
+            ITLBSets == ITLBEntries / ITLBWays,
+            "ITLBSets is the derived instruction set count ITLBEntries / ITLBWays"
+        );
         Self::cl_new()
     }
 }
@@ -1815,6 +1840,8 @@ impl<
         const WalkCacheLookupsPerCycle: usize,
         const NT: usize,
         const LANES: usize,
+        const DTLBSets: usize,
+        const ITLBSets: usize,
     >
     MMUCL<
         DTLBEntries,
@@ -1834,6 +1861,8 @@ impl<
         WalkCacheLookupsPerCycle,
         NT,
         LANES,
+        DTLBSets,
+        ITLBSets,
     >
 {
     /// Data lanes: up to `DTLBPorts` requests present in one cycle

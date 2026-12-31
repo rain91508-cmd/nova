@@ -74,9 +74,8 @@ forms never serve one requester at one time.
 ## 2. Parameters and Configuration
 
 Each default is the parity default. A shared parameter stands
-at its home spec. This table references that home. Widths are
-derived from value ranges. No width is a separate configuration
-input.
+at its home spec. This table references that home. No width is
+a configuration input. Each width below the table is fixed.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -95,29 +94,42 @@ input.
 | `MissQueueDepth` | 8 | Miss queue entries on one side |
 | `RespQueueDepth` | 16 | Response queue entries on one side |
 | `DTLBPorts` | 7 | Data request lanes in one cycle |
-| `AddrWidth` | 64 | Address width |
-| `PageOffsetWidth` | 12 | Page offset bits |
-| `ASIDWidth` | 16 | Address-space identity width |
-| `VMIDWidth` | 14 | Virtual-machine identity width |
-| `FaultWidth` | 16 | Fault cause width |
+
+The address width `AddrWidth` is 64 bits. The page offset is
+12 bits. The address-space identity is 16 bits. The
+virtual-machine identity is 14 bits. The fault cause is 16
+bits. No parameter changes a width. A different width is a
+different block.
 
 `L2ReqPerCycle` is in the range 1 to 7. `NumWalkers` is in the
-range 1 to 8. Construction refuses a value outside its range.
-`WalkCacheEntriesPerLevel` is at least 1. `WalkCacheLookupsPerCycle`
-is at least 1. Construction refuses a smaller value.
+range 1 to 8. `DTLBPorts` is in the range 1 to 16.
+Construction refuses a value outside its range.
+`WalkCacheEntriesPerLevel` is in the range 1 to 256. The
+victim index is one byte. `WalkCacheLookupsPerCycle` is at
+least 1. Construction refuses a value outside its range.
 
 The data TLB set count is `DTLBEntries / DTLBWays`. The
 instruction TLB set count is `ITLBEntries / ITLBWays`. Each
-entry count is a multiple of its way count. Each way count is
-2, 4, or 8. Construction refuses each other geometry.
+entry count is a multiple of its way count. Each entry count
+is at least its way count. Each way count is 2, 4, or 8. Each
+set count is a power of two. `L2Sets` is a power of two. The
+set index is a mask of the address bits. Construction refuses
+each other geometry.
 
 `DTLBBanks` is a power of two. `L2Banks` is a power of two.
-No bank count exceeds its set count. Construction refuses each
-other bank count.
+No bank count exceeds its set count. No bank count exceeds
+64. The bank mask is one 64-bit word. Construction refuses
+each other bank count.
 
 `MissQueueDepth` is at least `NumWalkers`.
 `RespQueueDepth` is at least `DTLBPorts + 1`. Construction
 refuses a smaller depth.
+
+The set count is a derived value. No set count is a
+configuration input. Construction checks the derived value
+against the entry count and the way count. Replacement state
+holds one entry for each set. No replacement state stands
+past the last set.
 
 No dead parameter exists. No parameter names unused state.
 Every structure in this spec has a read path. No write-only
@@ -319,7 +331,13 @@ owns the read composition. MMU states the requirement only.
 
 The producer presents the true form. The producer presents the true
 scope. MMU applies the form as presented. MMU applies the scope as
-presented. No scope widens to all-scope.
+presented. No scope widens to all-scope. One exception stands. The
+producer presents no virtual-machine identity for a virtualized
+fence. The producer snapshot carries no guest root. The scope field
+for that identity is none. The sweep of a virtualized fence widens
+across each virtual-machine identity. The address scope still
+applies. The address-space scope still applies. No other scope
+widens.
 
 A guest fence has a producer. A virtualized fence has a producer.
 
@@ -358,6 +376,11 @@ request handshake. The memory port has a response handshake.
 | `itlb_mem_resp_ready` | The form accepts the response |
 | `itlb_mem_resp_data` | Page table entry value |
 | `itlb_mem_resp_fault` | Read fault cause, or 0 |
+
+The standalone form has no fence port. The form has no
+accessed-bit update port. The memory port reads only. The
+carve-outs of section 4.15 name each difference from the
+integrated form.
 
 ### 3.8 Paired load direct lane
 
@@ -561,10 +584,21 @@ A newer generation walks separately. The duplicate occupies no walker.
 
 Each waiter keeps its own identity fields. Each waiter keeps its own
 virtual address. Each waiter keeps its own access class. The fill occurs
-once. Each answer recomposes its own offset.
+once. Each answer recomposes its own offset. No answer copies
+the walker offset.
 
-No answer copies the walker offset. A fault answers each waiter. Each
-fault carries its own class.
+Fan-out answers each waiter that the primary outcome covers.
+Permission and the accessed and dirty bits cover the waiter
+class for a success answer. A permission denial answers the
+waiter with a fault. Each fault carries its own class. An
+access fault outcome answers each waiter.
+
+A waiter that the primary outcome cannot cover re-queues as
+a normal miss. That waiter probes and walks again. A full
+response queue also re-queues the waiter. The re-queued
+waiter keeps its identity fields. No waiter is answered
+twice. No waiter is lost. An epoch-killed waiter is removed
+under section 4.13.
 
 The miss path runs below hit bandwidth. Coalescing narrows
 the miss stream. The L2 TLB request rate bounds the stream.
@@ -594,6 +628,10 @@ A 1G leaf never enters the L2 TLB. The walk fills the L1
 array with the native 1G entry. The L2 TLB takes the
 containing 2M unit only. The unit derives from the same leaf.
 Later units enter on demand. No eager splinter exists.
+
+A waiter on an L2 outcome follows section 4.5. A deficient
+accessed or dirty bit re-queues that waiter to the walk. The
+waiter does not probe the L2 TLB again for that outcome.
 
 An L2 miss goes to the walker pool. The L2 TLB is not probed
 again for that request. A fill lands before a new probe. The
@@ -757,10 +795,15 @@ A store to a read-only page faults. The fault precedes the
 dirty update. No dirty bit sets on that fault. No success
 answer follows that fault. No entry fills on that fault.
 
-The command union names the update need. The union covers the
-walker request. The union covers each waiter. The accessed
-bit must set for each access. The dirty bit must set for a
-store-class access. A clear required bit needs an update.
+The primary command names the update need. No waiter command
+adds to the need. The accessed bit must set for the primary
+access. The dirty bit must set for a store-class primary
+access. A clear required bit needs an update.
+
+A store-class waiter behind a load primary can need the
+dirty bit. That waiter re-queues under section 4.5. The next
+walk names the dirty need as its primary need. The outcome
+is the same. One extra walk can result.
 
 Delegation gates the update. Machine delegation gates the
 first stage. Machine delegation gates the guest stage.
@@ -768,12 +811,16 @@ Hypervisor delegation gates the virtual-supervisor stage. A
 clear delegation faults on a clear bit. The split release
 below names that fault.
 
-An accessed shortage faults each requester. Each fault carries its own
-class. No entry fills. A dirty shortage faults store-class requesters
-only. Load and fetch requesters release normally.
+An accessed shortage faults the primary requester. A waiter
+in the primary class faults with its own class. A waiter in
+the other class re-queues. No entry fills. A dirty shortage
+faults a store-class primary requester. A load waiter
+releases normally when the accessed bit covers that waiter.
 
-The entry fills with the dirty bit clear. A pure store-class shortage
-faults each requester. No entry fills in that case.
+The entry fills with the dirty bit clear only when a load
+waiter releases from that fill. A pure store-class shortage
+faults each store-class requester. No entry fills in that
+case.
 
 The update is one leaf compare and swap. The compare value is
 the value read. The new value sets the required bits. The
@@ -876,9 +923,10 @@ victim is pseudo-LRU in its set. The walk cache victim is precomputed.
 
 Walker completions park one result per walker. One completion
 fills in one cycle. One completion fans out in one cycle.
-Excess completions wait in their walkers. No completion
-drops on a full response queue. The parked result holds
-until delivery space exists.
+Excess completions wait in their walkers. A completion
+delivers when one response slot is free. A waiter with no
+response slot re-queues under section 4.5. No completion
+drops.
 
 ### 4.13 Fence
 
@@ -887,9 +935,12 @@ gates each hit answer. Acceptance gates each miss grant.
 Identity answers continue. The gate holds until the sweep
 ends. No hit answers during a fence.
 
-The fence drains in-scope walks. An out-of-scope walk
-continues. The fence cancels no walk. A fill in the drain
-dies at the sweep. The sweep follows the drain.
+The fence drain waits for each walker. The drain waits for a walk
+of any scope. The fence cancels no walk. A fill in the drain
+dies at the sweep. The sweep follows the drain. A virtualized
+fence sweep kills each in-scope entry of each
+virtual-machine identity, under section 3.5. The address scope
+still applies. The address-space scope still applies.
 
 The sweep is a multi-cycle state machine. The sweep visits each
 structure in turn. The sweep kills each in-scope entry. The structures
@@ -978,6 +1029,17 @@ No head-of-line block stands behind one pending slot.
 
 Responses hold under backpressure. No response drops.
 
+Four carve-outs stand for this form. First, a non-canonical
+address answers a fetch page fault. That address is no
+protocol violation in this form. The integrated form asserts
+on that address under section 3.1. Second, a clear accessed
+bit faults the walk. This form has no update port. Software
+sets the accessed bit, or the access faults. Third, this
+form holds no last-page entry. Each hit probes the array.
+Fourth, this form has no fence port. An entry dies by
+overlap eviction or by replacement only. A composition that
+needs a fence uses the integrated form.
+
 ### 4.16 Backpressure
 
 Acceptance needs a response credit. Acceptance needs miss
@@ -1022,6 +1084,7 @@ latency.
 
 The same-page path is about 4 to 6 FO4. The banked hit path is about 8
 to 12 FO4. Each path fits the high tier. No path defers a merge point.
+The FO4 values are targets only.
 Throughput is seven data hits in one cycle.
 
 Throughput is one instruction hit in one cycle. Bank contention retries
@@ -1035,26 +1098,31 @@ At most `NumWalkers` walks run at one time. One completion fills in one
 cycle.
 
 A fence gates hits for its duration. The drain length is the
-longest in-scope walk. The sweep adds its visit cycles. An
+longest walk of any scope. The sweep adds its visit cycles. An
 external invalidation adds the squash latency. Sync waits for
 the queue conditions. No bound is stated for either latency.
 
-The phase order is fixed each cycle. Response send runs first.
-Acceptance and lookup run second. L2 TLB probe runs third. Walker grant
-and table issue run fourth.
+The phase order is fixed each cycle. Response send runs
+first. Data acceptance and lookup run second. Instruction
+acceptance and lookup run third. Table response and leaf
+check run fourth. Fill and fan-out run fifth.
 
-Table response and leaf check run fifth. Fill and fan-out run sixth.
-Fence and barrier work run seventh.
+The accessed and dirty update issue runs sixth. The L2 TLB
+probe runs seventh. Walker grant and table issue run eighth.
+Fence and barrier work run ninth.
 
-Each phase reads start-of-cycle state. Each phase writes next
-state only. State changes at the cycle edge. A phase sees no
-same-cycle state change. Response send carries a same-cycle
-hit answer. That send is the one exception.
+A later phase sees each earlier phase write of the same
+cycle. State changes at the cycle edge. Response send reads
+the queue only. A hit answer of this cycle sends in a later
+cycle. Acceptance and lookup see no fill of the same cycle.
+That request misses and queues. The L2 TLB probe sees a fill
+of the same cycle. A fill lands before a new probe.
 
 A hit flow probes one set and answers. A last-page flow
 compares one entry and answers. An L2 flow refills and
-answers. A walk flow reads tables and fills. A coalesced flow
-answers each waiter from one fill.
+answers. A walk flow reads tables and fills. A coalesced
+flow answers each covered waiter from one fill. A waiter
+that the fill cannot cover re-queues under section 4.5.
 
 A fault flow answers with code and address. A fence flow
 gates, drains, sweeps, and completes. An invalidation flow
@@ -1077,7 +1145,8 @@ identity entry is cached. No 1G entry stands in the L2 TLB.
 No pointer entry answers a translation. No multi-hit priority
 rule exists.
 
-No false sync exists. No scope widens to all-scope. No guest
-request walks the first-stage tables. No store sets the dirty
+No false sync exists. No scope widens to all-scope. The one
+widening is the virtualized fence identity scope of section 3.5.
+No guest request walks the first-stage tables. No store sets the dirty
 bit before the leaf check. A protocol violation fails an
 assertion.
