@@ -1671,6 +1671,54 @@ fn hlvx_execute_permission_each_stage() {
 }
 
 #[test]
+fn hlvx_pma_fetch_leg_check_on() {
+    // Section 4.11: load-execute takes the fetch leg of
+    // the platform access check and faults with code 5
+    // outside main memory. The guest leaf below grants
+    // execute in each stage and lands in the device
+    // range, which a plain load may read: the load
+    // stands, the load-execute faults on the walk, and
+    // the same fault answers from the entry the load
+    // filled. Main memory grants the load-execute.
+    let mut h = Harness::new();
+    h.dut.borrow_mut().pma_check_en = true;
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_R | PTE_X | PTE_U | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x1000_0000, PTE_V | PTE_R | PTE_X | PTE_U | PTE_A, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD, false));
+    let r = h.wait_d(1);
+    assert_eq!(r.paddr, 0x1000_0000, "HLV reads the device range, fault {:#x} addr2 {:#x}", r.fault.fault_code, r.fault.fault_addr2);
+    h.send_d(hlv_req(2, 0x1000, MMU_CMD_LD_X, false));
+    let r = h.wait_d(2);
+    assert_eq!(r.fault.fault_code, 5, "HLVX fetch leg faults outside main memory");
+    assert_eq!(r.fault.fault_addr, 0x1000);
+    assert_eq!(r.fault.fault_addr2, 0, "access fault tail is zero");
+    assert_eq!(r.fault.fault_inst, 0);
+
+    // Walk form with no prior fill: the fault is the
+    // walk answer, not a hit answer.
+    let mut h = Harness::new();
+    h.dut.borrow_mut().pma_check_en = true;
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x1000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD_X, false));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 5, "HLVX walk fetch leg faults");
+    assert!(!r.l1_hit, "walk fault source");
+
+    // Main memory: the fetch leg grants, walk and hit.
+    let mut h = Harness::new();
+    h.dut.borrow_mut().pma_check_en = true;
+    h.install_vs_leaf(0x1000, 0x40_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.install_g_leaf(0x40_0000, 0x8000_0000, PTE_V | PTE_X | PTE_U | PTE_A, 0);
+    h.send_d(hlv_req(1, 0x1000, MMU_CMD_LD_X, false));
+    assert_eq!(h.wait_d(1).paddr, 0x8000_0000, "HLVX in main memory grants");
+    h.send_d(hlv_req(2, 0x1000, MMU_CMD_LD_X, false));
+    let r = h.wait_d(2);
+    assert_eq!(r.paddr, 0x8000_0000, "HLVX hit in main memory grants");
+    assert!(r.l1_hit);
+}
+
+#[test]
 fn mpv_modified_access_virtualized() {
     // Machine privilege, modified privilege set, MPV set:
     // an ordinary access walks the guest roots at the

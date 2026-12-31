@@ -11,9 +11,11 @@ supersedes: []
 Base: local stack head b0e337c on branch mmu-s1-b62
 (class (i) alignment and GPA cluster e7f6d97, class
 (ii) batch and HLVX/SPVP/MPV carriage b0e337c),
-unpushed. Read-only recount; this record and INDEX
-are the only changes, uncommitted. No fix, no commit,
-no push. The main tree is untouched.
+unpushed, committed as e7f91b3. The cleanup slice on
+that head closes groups 29 and 38, uncommitted; its
+landing record is
+`landing_2026-12-31-mmu-cleanup-partials.md`. No push.
+The main tree is untouched.
 
 Method: prior counts and landing claims are not
 trusted. Each group is re-verified from the spec
@@ -28,7 +30,7 @@ with the prior 29/11/0.
 
 ## Verdict
 
-31 covered, 9 partial, 0 absent of 40 clause groups.
+33 covered, 7 partial, 0 absent of 40 clause groups.
 Every mechanism in the spec exists. Class (i) items
 1 to 6 and class (ii) items ii.1 to ii.11 verify
 closed at the MMU boundary: Sv39x4 guest stage with
@@ -45,8 +47,8 @@ cache block platform check, modified machine
 privilege identity, re-read leaf revalidation,
 paired retry cap, hold-queue ready discipline, and
 the global fold with pointer global accumulation.
-The 9 partials are neighbour, testbench, paperwork,
-or verification residues. No MMU datapath mechanism
+The 7 partials are neighbour, testbench, or
+verification residues. No MMU datapath mechanism
 is missing.
 
 ## Wiring verdict
@@ -84,7 +86,7 @@ design; no MMU clause claims that form.
   defaults keep them off in other forms:
   MAX_FETCH_REQ_PER_CYCLE 1
   (src/cl/params.rs:23), PAIR_ENABLE_DEFAULT false
-  (src/cl/params.rs:279), O3Cpu LANES and
+  (src/cl/params.rs:275), O3Cpu LANES and
   PAIR_ENABLE defaults (src/cl/o3_cpu.rs:3293).
   Frontend enable for a production form that does
   not select the dual paired mode is still owed.
@@ -159,11 +161,11 @@ the table.
 | 22 | 4.7 walk cache | C | mmu.rs:1221 match, 4840 probe; shared arrays mmu.rs:1731; tests/mmu_b59.rs:618, mmu_b64.rs:406 |
 | 23 | 4.8 page walk, PTE encoding, reserved, PBMT values | C | mmu.rs:1001 parse; PL2 bind o3_cpu.rs:3563; tests/mmu.rs:270, mmu_pma.rs:516, 530, itlb.rs:557 |
 | 24 | 4.8 PBMTE gates, hit refusal re-walk | C | mmu.rs:1302, 1315; csr_file.rs:1030, fetch.rs:426 carriage; tests/mmu_b59.rs:750, 781, 810, 833, 863, mmu_pma.rs:546, 591, 613 |
-| 25 | 4.9 two-stage walk, implicit and final, folds | C | mmu.rs:1369, 1406, 1487; nested walk in composed form; tests/mmu_b59.rs:430, 464, 524, 675, 1722 |
+| 25 | 4.9 two-stage walk, implicit and final, folds | C | mmu.rs:1369, 1406, 1487; nested walk in composed form; tests/mmu_b59.rs:430, 464, 524, 675, 1770 |
 | 26 | 4.10 leaf permission per command and stage, SUM, MXR, CBO | C | mmu.rs:704, 501, 516 stage controls; store_unit.rs:666 CBO producer; tests/mmu_b59.rs:1440, 1503, mmu_b62.rs:337, 355, 414 |
 | 27 | 4.10 A/D delegation, update, CAS re-read, no bound | C | mmu.rs:1383, 1580, 1615; PL2 CAS o3_cpu.rs:3564; tests/mmu_b59.rs:560, mmu_b62.rs:559, 578, 866, 883, 893 |
 | 28 | 4.11 fault codes, tail fields, implicit class | C | mmu.rs:585, 595, 605, 1343, 1356; response ports mmu.rs:771, 786; tests/mmu_b59.rs:481, 524, 1274, 1315 |
-| 29 | 4.11 and 2 platform access check classes | P | mmu.rs:677, 700 check legs; sail-cosim.rs:2740 enable; tests/mmu_b62.rs:785 identity CBO only |
+| 29 | 4.11 and 2 platform access check classes | C | mmu.rs:677, 700 check legs; sail-cosim.rs:2740 enable; tests/mmu_b62.rs:785 identity CBO, tests/mmu_b59.rs:1674 load-execute fetch leg check on |
 | 30 | 4.12 fill, overlap eviction, replacement, completion park | C | mmu.rs:968, 1185, 915 victim; fill in composed form; tests/mmu_census.rs:680, mmu_b61.rs:542, 569, mmu_b62.rs:687, 705 |
 | 31 | 4.13 fence gate, drain, sweep, epoch kill | C | mmu.rs:1686, 2260; direct-lane routing o3_cpu.rs:3730; tests/mmu_b62.rs:427, 459, 741, mmu_b59.rs:709, mmu_b64.rs:353 |
 | 32 | 4.14 external invalidation barrier and sync | P | controller binds o3_cpu.rs:4145, sweep done o3_cpu.rs:4188; tests/mmu_b60.rs:359, 393, 414, 429, 460, 633, 667, 689, 710 |
@@ -172,9 +174,9 @@ the table.
 | 35 | 4.17 reset, construction values restored | P | mmu.rs:1865, 1875 state defaults; cachehier sim_reset cachehier_tb.rs:712; tests/mmu_uvm.rs:2030 reset mid-traffic |
 | 36 | 5 timing, latency, throughput, phase order | C | up_send mmu.rs:2302, up_mmu mmu.rs:2351 phase order; tests/mmu_b61.rs:350, mmu_uvm.rs:1574 directed timing |
 | 37 | 5 FO4 targets | P | spec section 5 states targets only; no synthesis evidence in tree; no direct test exists |
-| 38 | 6 prohibitions, no dead parameter, no write-only state | P | params.rs:32, 152 dead constants; no DTLBProbe in src; tests/mmu_b64.rs:474 PLRU sizing |
+| 38 | 6 prohibitions, no dead parameter, no write-only state | C | dead params.rs constants removed; DTLBPorts 7 mmu.rs:1742, LANES from MAX_FETCH_REQ_PER_CYCLE params.rs:23; no DTLBProbe in src; tests/mmu_b64.rs:474 PLRU sizing |
 | 39 | Composed wiring and enable defaults | C | o3_cpu.rs:3301, 3395, 3509, 3552, 3709 binds; default cachehier dual paired nova_run.rs:447; tests/dcache_paired_composed_uvm.rs, mmu_pma.rs:673 |
-| 40 | HLVX, SPVP, MPV carriage and legality | P | decode.rs:231, 247, csr_file.rs:1011, 1012, mmu.rs:529; direct lane direct_dtlb_lane.rs:213; tests/mmu_b59.rs:1552, 1608, 1674, decode 4 pass |
+| 40 | HLVX, SPVP, MPV carriage and legality | P | decode.rs:231, 247, csr_file.rs:1011, 1012, mmu.rs:529; direct lane direct_dtlb_lane.rs:213; tests/mmu_b59.rs:1552, 1608, 1722, decode 4 pass |
 
 ## Partial residues
 
@@ -197,14 +199,6 @@ the table.
   no in-core producer drives the local entry; the
   external DVM path completes for real. Owner:
   platform. Class: neighbour.
-- Group 29, platform access check. Residue: the
-  load-execute fetch leg of section 4.11
-  (src/cl/mmu.rs:700) has no direct boundary test
-  with the check on; identity cache block
-  maintenance is directed (tests/mmu_b62.rs:785),
-  load-execute is directed only with the check
-  off (tests/mmu_b59.rs:1608). Owner: MMU.
-  Class: verification-only.
 - Group 32, external invalidation barrier.
   Residue: fetch restart PC is unsourced in the
   composed core, so resume after the squash is
@@ -230,17 +224,11 @@ the table.
 - Group 37, FO4 targets. Residue: figures are
   targets with no synthesis evidence. Owner: MMU.
   Class: verification-only.
-- Group 38, prohibitions. Residue: dead constants
-  ITLB_LANES (src/cl/params.rs:32) and
-  DTLB_PORTS 5 (src/cl/params.rs:152, against the
-  7-lane form) stand unused against sections 2
-  and 6. Owner: MMU and platform parameters.
-  Class: paperwork.
 - Group 40, HLV carriage. Residue: mpv legalizes
   clear while the hypervisor extension is
   unsupported, so no composed access presents it
   set; the MMU check and directed test stand
-  (tests/mmu_b59.rs:1674). The legality trap for
+  (tests/mmu_b59.rs:1722). The legality trap for
   the hypervisor load and store forms (virtual
   instruction in virtualization mode, illegal
   instruction at user privilege with the HU
@@ -279,21 +267,20 @@ the table.
 
 ## Evidence run
 
-Targeted suites only, this recount, all pass:
+Targeted suites only, all pass: the recount run
 mmu 4, mmu_b59 34, mmu_b60 13, mmu_b61 17,
 mmu_b62 24, mmu_b63 8, mmu_b64 60, mmu_census 9,
 mmu_pma 18, mmu_uvm 16, itlb 10 (213 total);
 csr_file 62, decode 4, dcache_paired_composed_uvm
-2, dcache_spec_pte_cas_mmu_lane 6. No full suite
-ran; the full suite stands with CI. Gates and the
-exact uncommitted file list stand in the recount
-report.
+2, dcache_spec_pte_cas_mmu_lane 6. The cleanup
+slice re-ran mmu_b59 35, mmu_uvm 16, itlb 10.
+No full suite ran; the full suite stands with CI.
 
 ## Disposition
 
-No code or spec change in this recount. The nine
-partials are the queue: two MMU-owned
-verification and paperwork items (groups 29, 37,
-38 in part), the rest neighbour-owned. The next
-MMU mechanism work has no open clause; the
+The cleanup slice closed the two MMU-owned
+partials that needed no neighbour (groups 29 and
+38). The seven partials are the queue: group 37
+is MMU-owned verification, the rest neighbour-owned.
+The next MMU mechanism work has no open clause; the
 neighbour residues name their owners above.

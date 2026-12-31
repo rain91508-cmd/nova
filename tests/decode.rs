@@ -448,6 +448,8 @@ fn finding1_decode_carries_line_ref_and_from_trace_to_rename() {
     let inst = h.ren.borrow().items[0].insts[0];
     assert_eq!(inst.line_ref, lref, "decode must carry the fetch line_ref to rename");
     assert!(inst.from_trace, "decode must carry from_trace to rename");
+}
+
 #[test]
 fn test_hlvx_load_execute_classification() {
     use nova::cl::decode::pure::{convert_to_dr, extract_force_virt, extract_load_execute};
