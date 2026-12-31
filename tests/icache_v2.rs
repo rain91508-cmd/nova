@@ -7,7 +7,7 @@ use nova::cl::icache_v2::{
     FLUSH_TXN_ID,
 };
 use nova::cl::types::{
-    FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
+    FetchToICacheReq, ICacheCheckStatus, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
     ICacheToFetchResp, ITLBReq, ITLBResp, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
     FLUSH_INVALIDATE_BY_RANGE, FLUSH_INVALIDATE_BY_VA, ICACHE_FAULT_INSTR_ACCESS,
     ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE, ICACHE_FLUSH_ACK_EMPTY,
@@ -920,4 +920,30 @@ fn f17_parked_priority_and_skid() {
     assert_eq!(resps[0].txn_id, 9, "parked resolves before new response");
     let r2 = h.await_resp(2);
     assert_eq!(r2.fault, ICACHE_FAULT_NONE);
+}
+
+#[test]
+fn fe7_check_only_miss_no_mshr_and_check_hit_line_ref_gen() {
+    let mut h = Harness::new(None);
+    h.map_va(0x2000, 0x2000, 0, ITLB_PERM_FULL);
+
+    // 1. Check-only miss: returns CheckMiss immediately without allocating MSHR or issuing mem req.
+    let mut r_miss = mk_fetch(10, 0x2000, 32);
+    r_miss.check_only = true;
+    h.inject_fetch(r_miss);
+    let resp_m = h.await_resp(10);
+    assert_eq!(resp_m.check_status, ICacheCheckStatus::CheckMiss);
+    assert!(!resp_m.line_ref.valid);
+    assert_eq!(h.mem_sink.borrow().len, 0, "check-only miss must not allocate MSHR");
+
+    // 2. Preload line, then check-only hit returns CheckHit + valid line_ref without reading data.
+    let line = distinct_line();
+    h.preload_line(0x2000, 0x2000, line, 0);
+    let mut r_hit = mk_fetch(11, 0x2000, 32);
+    r_hit.check_only = true;
+    h.inject_fetch(r_hit);
+    let resp_h = h.await_resp(11);
+    assert_eq!(resp_h.check_status, ICacheCheckStatus::CheckHit);
+    assert!(resp_h.line_ref.valid);
+    assert_eq!(resp_h.data, Bits::<512>::ZERO, "check-only hit must not return data array contents");
 }

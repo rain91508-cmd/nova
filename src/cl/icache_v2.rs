@@ -26,9 +26,9 @@
 use crate::cl::params::{CACHE_BLK_SIZE, FT_SIZE};
 use crate::cl::pl2_cache::IcPrefetchPush;
 use crate::cl::types::{
-    FetchToICacheReq, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
-    ICacheToFetchResp, IcInvAck, IcInvReq, ITLBReq, ITLBResp, MMUFence,
-    FETCH_TO_ICACHE_REQ_EMPTY, IC_INV_ACK_EMPTY,
+    FetchToICacheReq, ICacheCheckStatus, ICacheFlushAck, ICacheFlushReq, ICacheLineRef,
+    ICacheMemReq, ICacheMemResp, ICacheToFetchResp, IcInvAck, IcInvReq, ITLBReq, ITLBResp,
+    MMUFence, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_LINE_REF_EMPTY, IC_INV_ACK_EMPTY,
     FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE, FLUSH_INVALIDATE_BY_VA,
     ICACHE_FAULT_INSTR_ACCESS, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, ITLB_FAULT_NONE, ITLB_PERM_X,
@@ -481,6 +481,10 @@ pub struct ICacheV2CL<
     pub state_tag_valid: [[[bool; ASSOC]; BANK_SETS]; NUM_BANKS],
     #[state(default = [[[Bits::<512>::ZERO; ASSOC]; BANK_SETS]; NUM_BANKS])]
     pub state_data: [[[Bits<512>; ASSOC]; BANK_SETS]; NUM_BANKS],
+    #[state(default = [[[1u8; ASSOC]; BANK_SETS]; NUM_BANKS])]
+    pub state_line_gen: [[[u8; ASSOC]; BANK_SETS]; NUM_BANKS],
+    #[state(default = [[[0u8; ASSOC]; BANK_SETS]; NUM_BANKS])]
+    pub state_trace_mask: [[[u8; ASSOC]; BANK_SETS]; NUM_BANKS],
     #[state(default = [0; NUM_SETS])]
     pub state_repl_bits: [u32; NUM_SETS],
 
@@ -1062,6 +1066,8 @@ impl<
                                 fault_addr: wt.vaddr,
                                 fault_addr2: 0,
                                 fault_inst: 0,
+                                check_status: ICacheCheckStatus::Fault,
+                                line_ref: ICACHE_LINE_REF_EMPTY,
                             };
                         } else {
                             let win = pure::extract_window(resp.data, wt.vaddr, m.size, LINE_BYTES);
@@ -1073,6 +1079,8 @@ impl<
                                 fault_addr: 0,
                                 fault_addr2: 0,
                                 fault_inst: 0,
+                                check_status: ICacheCheckStatus::Data,
+                                line_ref: ICACHE_LINE_REF_EMPTY,
                             };
                         }
                         resp_push_count = resp_push_count.wrapping_add(1);
@@ -1469,6 +1477,8 @@ impl<
                             },
                             fault_addr2: t.fault_addr2,
                             fault_inst: t.fault_inst,
+                            check_status: ICacheCheckStatus::Fault,
+                            line_ref: ICACHE_LINE_REF_EMPTY,
                         };
                         resp_push_count = resp_push_count.wrapping_add(1);
                         twb_remove[remove_count] = Some(entry.txn_id);
@@ -1482,6 +1492,8 @@ impl<
                             fault_addr: entry.vaddr,
                             fault_addr2: 0,
                             fault_inst: 0,
+                            check_status: ICacheCheckStatus::Fault,
+                            line_ref: ICACHE_LINE_REF_EMPTY,
                         };
                         resp_push_count = resp_push_count.wrapping_add(1);
                         twb_remove[remove_count] = Some(entry.txn_id);
@@ -1755,24 +1767,63 @@ impl<
                 way += 1;
             }
             if let Some(hw) = hit_way {
-                let win = pure::extract_window(
-                    self.state_data[bank][bset][hw],
-                    entry.vaddr,
-                    entry.size,
-                    FT_SIZE,
-                );
+                let lref = ICacheLineRef {
+                    valid: true,
+                    set: index as u16,
+                    way: hw as u8,
+                    gen: self.state_line_gen[bank][bset][hw],
+                };
+                if entry.ctx.check_only {
+                    // FE-7: check-only hit returns residency & line_ref without reading data array.
+                    resp_push[resp_push_count] = ICacheToFetchResp {
+                        valid: true,
+                        data: Bits::<512>::ZERO,
+                        txn_id: entry.txn_id,
+                        fault: ICACHE_FAULT_NONE,
+                        fault_addr: 0,
+                        fault_addr2: 0,
+                        fault_inst: 0,
+                        check_status: ICacheCheckStatus::CheckHit,
+                        line_ref: lref,
+                    };
+                } else {
+                    let win = pure::extract_window(
+                        self.state_data[bank][bset][hw],
+                        entry.vaddr,
+                        entry.size,
+                        FT_SIZE,
+                    );
+                    resp_push[resp_push_count] = ICacheToFetchResp {
+                        valid: true,
+                        data: win,
+                        txn_id: entry.txn_id,
+                        fault: ICACHE_FAULT_NONE,
+                        fault_addr: 0,
+                        fault_addr2: 0,
+                        fault_inst: 0,
+                        check_status: ICacheCheckStatus::Data,
+                        line_ref: lref,
+                    };
+                    repl_update[repl_count] = Some((index, hw));
+                    repl_count += 1;
+                }
+                resp_push_count = resp_push_count.wrapping_add(1);
+                twb_remove[remove_count] = Some(entry.txn_id);
+                remove_count += 1;
+            } else if entry.ctx.check_only {
+                // FE-7: check-only miss returns CheckMiss immediately without allocating an MSHR.
                 resp_push[resp_push_count] = ICacheToFetchResp {
                     valid: true,
-                    data: win,
+                    data: Bits::<512>::ZERO,
                     txn_id: entry.txn_id,
                     fault: ICACHE_FAULT_NONE,
                     fault_addr: 0,
                     fault_addr2: 0,
                     fault_inst: 0,
+                    check_status: ICacheCheckStatus::CheckMiss,
+                    line_ref: ICACHE_LINE_REF_EMPTY,
                 };
                 resp_push_count = resp_push_count.wrapping_add(1);
-                repl_update[repl_count] = Some((index, hw));
-                repl_count += 1;
                 twb_remove[remove_count] = Some(entry.txn_id);
                 remove_count += 1;
             } else {
@@ -2303,6 +2354,9 @@ impl<
                         self.state_tag_valid[bank][bset][victim] = true;
                         self.state_data[bank][bset][victim] =
                             pure::line_half(fill.data, c);
+                        let ng = self.state_line_gen[bank][bset][victim].wrapping_add(1) & 0xF;
+                        self.state_line_gen[bank][bset][victim] = if ng == 0 { 1 } else { ng };
+                        self.state_trace_mask[bank][bset][victim] = 0;
                         c += 1;
                     }
                     self.state_repl_bits[m.index] =
@@ -2362,6 +2416,9 @@ impl<
                     self.state_tag_ptag[bank][bset][way] = ptag;
                     self.state_tag_valid[bank][bset][way] = true;
                     self.state_data[bank][bset][way] = pure::line_half(data, c);
+                    let ng = self.state_line_gen[bank][bset][way].wrapping_add(1) & 0xF;
+                    self.state_line_gen[bank][bset][way] = if ng == 0 { 1 } else { ng };
+                    self.state_trace_mask[bank][bset][way] = 0;
                     c += 1;
                 }
                 self.state_repl_bits[index] =
@@ -2452,6 +2509,9 @@ impl<
                         let mut w = 0;
                         while w < ASSOC {
                             self.state_tag_valid[bank][st][w] = false;
+                            let ng = self.state_line_gen[bank][st][w].wrapping_add(1) & 0xF;
+                            self.state_line_gen[bank][st][w] = if ng == 0 { 1 } else { ng };
+                            self.state_trace_mask[bank][st][w] = 0;
                             w += 1;
                         }
                         st += 1;
@@ -2488,6 +2548,9 @@ impl<
                                     && self.state_tag_ptag[bank][bset][w] == ptag
                                 {
                                     self.state_tag_valid[bank][bset][w] = false;
+                                    let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
+                                    self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
+                                    self.state_trace_mask[bank][bset][w] = 0;
                                 }
                                 w += 1;
                             }
@@ -2514,6 +2577,9 @@ impl<
                                 && self.state_tag_ptag[bank][bset][w] == inv.ptag
                             {
                                 self.state_tag_valid[bank][bset][w] = false;
+                                    let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
+                                    self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
+                                    self.state_trace_mask[bank][bset][w] = 0;
                             }
                             w += 1;
                         }
@@ -2552,6 +2618,9 @@ impl<
                             && self.state_tag_ptag[bank][bset][w] == ptag
                         {
                             self.state_tag_valid[bank][bset][w] = false;
+                                    let ng = self.state_line_gen[bank][bset][w].wrapping_add(1) & 0xF;
+                                    self.state_line_gen[bank][bset][w] = if ng == 0 { 1 } else { ng };
+                                    self.state_trace_mask[bank][bset][w] = 0;
                         }
                         w += 1;
                     }
@@ -2668,8 +2737,7 @@ pub fn bind_ic_inv_ack_sink<
 
 use ratchet::{probe, PendingBatch, ProbeState};
 use crate::cl::types::{
-    ICacheCheckStatus, ICacheLineRef, ICacheMaskSetReq, ICacheMaskSetResp, ICacheTraceAccessExt,
-    ICACHE_LINE_REF_EMPTY, ICACHE_TRACE_ACCESS_EXT_EMPTY,
+    ICacheMaskSetReq, ICacheMaskSetResp, ICacheTraceAccessExt, ICACHE_TRACE_ACCESS_EXT_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]

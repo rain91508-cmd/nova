@@ -15,10 +15,11 @@ use crate::cl::bpred_unit_v2::transport::{
 };
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::ftq::{FTQEarlyGrantResp, FTQEarlyInsertReq};
+use crate::cl::trace_confidence::{TctReadReq, TctReadResp};
 use crate::cl::types::{
     BACBackwardCtrlBus, BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp,
     BPUUpdateReq, BTBFlushReq, BranchResolve, BranchTrainWork, BranchType, FTQInsertReq,
-    FetchResteerReq, FtConfirmBundle, FtOverrideBundle, FtRetryBundle, FtToken, TermKind,
+    FetchResteerReq, FtConfirmBundle, FtOverrideBundle, FtRetryBundle, FtToken, TctHintBundle, TermKind,
     BAC_STATUS_FTQ_FULL, BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING,
     FT_TOKEN_EMPTY, SQUASH_TYPE_BULK, SQUASH_TYPE_CORRECTIVE, TCT_HINT_BUNDLE_EMPTY,
 };
@@ -396,6 +397,8 @@ pub struct BACV2<
     pub ftq_is_ready: Caller<usize, bool>,
     #[caller]
     pub ftq_bb_idx_covering: Caller<(usize, u64), Option<usize>>,
+    #[caller]
+    pub tct_read: Vec<Caller<TctReadReq, TctReadResp>>,
 }
 
 impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<NT, PAIR_ENABLE, TRACE_ENABLE> {
@@ -432,6 +435,9 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
             bac.ftq_confirm_ft = vec![Caller::unbound()];
             bac.ftq_override_ft = vec![Caller::unbound()];
             bac.ftq_retry_ft = vec![Caller::unbound()];
+            if TRACE_ENABLE {
+                bac.tct_read = vec![Caller::unbound()];
+            }
         }
         bac
     }
@@ -1063,10 +1069,35 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
                         suppress_start: false,
                     };
                     let prov_b = pure::provisional_insert(win_b, pair.b_prediction);
+                    let hints = if TRACE_ENABLE && self.tct_read[l2_port].rdy() {
+                        let r = self.tct_read[l2_port].call(TctReadReq {
+                            tid,
+                            a_valid: true,
+                            a_start_pc: window.start_pc,
+                            b_valid: true,
+                            b_start_pc: pair.b_start_pc,
+                        });
+                        [
+                            TctHintBundle {
+                                valid: r.a_hint_valid,
+                                token: FT_TOKEN_EMPTY,
+                                index: r.a_index,
+                                prefer_trace: r.a_prefer_trace,
+                            },
+                            TctHintBundle {
+                                valid: r.b_hint_valid,
+                                token: FT_TOKEN_EMPTY,
+                                index: r.b_index,
+                                prefer_trace: r.b_prefer_trace,
+                            },
+                        ]
+                    } else {
+                        [TCT_HINT_BUNDLE_EMPTY; 2]
+                    };
                     let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
                         tid,
                         fts: [prov_a, prov_b],
-                        hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                        hints,
                         count: 2,
                     });
                     assert!(grant.granted_count == 2, "BAC paired early FTQ insert refused");
@@ -1078,10 +1109,30 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
                         Some(grant.tokens[1]),
                     ));
                 } else {
+                    let hints = if TRACE_ENABLE && self.tct_read[l2_port].rdy() {
+                        let r = self.tct_read[l2_port].call(TctReadReq {
+                            tid,
+                            a_valid: true,
+                            a_start_pc: window.start_pc,
+                            b_valid: false,
+                            b_start_pc: 0,
+                        });
+                        [
+                            TctHintBundle {
+                                valid: r.a_hint_valid,
+                                token: FT_TOKEN_EMPTY,
+                                index: r.a_index,
+                                prefer_trace: r.a_prefer_trace,
+                            },
+                            TCT_HINT_BUNDLE_EMPTY,
+                        ]
+                    } else {
+                        [TCT_HINT_BUNDLE_EMPTY; 2]
+                    };
                     let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
                         tid,
                         fts: [prov_a, pure::empty_ftq_insert()],
-                        hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                        hints,
                         count: 1,
                     });
                     assert!(grant.granted_count == 1, "BAC early FTQ insert refused despite capacity");
@@ -1100,10 +1151,30 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
             };
             assert!(tid == window.tid && provisional.window_base == window.window_base);
             let prov_req = pure::provisional_insert(window, provisional.prediction);
+            let hints = if TRACE_ENABLE && self.tct_read[l2_port].rdy() {
+                let r = self.tct_read[l2_port].call(TctReadReq {
+                    tid,
+                    a_valid: true,
+                    a_start_pc: window.start_pc,
+                    b_valid: false,
+                    b_start_pc: 0,
+                });
+                [
+                    TctHintBundle {
+                        valid: r.a_hint_valid,
+                        token: FT_TOKEN_EMPTY,
+                        index: r.a_index,
+                        prefer_trace: r.a_prefer_trace,
+                    },
+                    TCT_HINT_BUNDLE_EMPTY,
+                ]
+            } else {
+                [TCT_HINT_BUNDLE_EMPTY; 2]
+            };
             let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
                 tid,
                 fts: [prov_req, pure::empty_ftq_insert()],
-                hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                hints,
                 count: 1,
             });
             assert!(grant.granted_count == 1, "BAC early FTQ insert refused despite capacity");

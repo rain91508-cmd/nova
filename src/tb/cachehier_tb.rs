@@ -405,7 +405,7 @@ impl<
         bind(
             &mut call_set_pc,
             &cpu.core.frontend.bac,
-            BACV2::<1, PAIR_ENABLE>::set_pc_ref(),
+            BACV2::<1, PAIR_ENABLE, TRACE_ENABLE>::set_pc_ref(),
         );
         bind(
             &mut call_cache_ctrl_cmd,

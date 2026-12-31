@@ -466,13 +466,6 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
 
     #[callee]
     pub fn lookup(&self, req: LiveTraceLookupReq) -> LiveTraceLookupResp {
-        let tidx = self.tct_idx(req.vaddr);
-        if self.tct_cnt[tidx] < LIVE_TCT_THRESHOLD {
-            return LiveTraceLookupResp {
-                hit: false,
-                data: ratchet::Bits::<512>::ZERO,
-            };
-        }
         let set = self.set_of(req.vaddr);
         let mut w = 0usize;
         while w < WAYS {

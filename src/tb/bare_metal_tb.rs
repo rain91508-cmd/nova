@@ -390,7 +390,7 @@ impl<
         let mut call_dcache_load_resp: Caller<LoadDCacheResp, ()> = Caller::unbound();
         let mut call_sq_store_complete: Caller<SQStoreCompleteReq, ()> = Caller::unbound();
 
-        bind(&mut call_set_pc, &core.frontend.bac, BACV2::<1, PAIR_ENABLE>::set_pc_ref());
+        bind(&mut call_set_pc, &core.frontend.bac, BACV2::<1, PAIR_ENABLE, TRACE_ENABLE>::set_pc_ref());
         bind(
             &mut call_icache_resp,
             &core.frontend.bridge,

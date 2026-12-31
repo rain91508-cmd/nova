@@ -1864,6 +1864,8 @@ pub struct FetchToICacheReq {
     pub hade_m: bool,
     pub hade_h: bool,
     pub size: usize,
+    /// FE-7: access-only tag/residency check (no data array read, no MSHR alloc).
+    pub check_only: bool,
 }
 
 pub const FETCH_TO_ICACHE_REQ_EMPTY: FetchToICacheReq = FetchToICacheReq {
@@ -1882,6 +1884,7 @@ pub const FETCH_TO_ICACHE_REQ_EMPTY: FetchToICacheReq = FetchToICacheReq {
     hade_m: false,
     hade_h: false,
     size: FT_SIZE,
+    check_only: false,
 };
 
 impl Default for FetchToICacheReq {
@@ -1899,6 +1902,10 @@ pub struct ICacheToFetchResp {
     pub fault_addr: u64,
     pub fault_addr2: u64,
     pub fault_inst: u64,
+    /// FE-7: Data / CheckHit / CheckMiss / Fault status.
+    pub check_status: ICacheCheckStatus,
+    /// FE-7: resident physical line reference + generation on hit.
+    pub line_ref: ICacheLineRef,
 }
 
 pub const ICACHE_TO_FETCH_RESP_EMPTY: ICacheToFetchResp = ICacheToFetchResp {
@@ -1909,6 +1916,8 @@ pub const ICACHE_TO_FETCH_RESP_EMPTY: ICacheToFetchResp = ICacheToFetchResp {
     fault_addr: 0,
     fault_addr2: 0,
     fault_inst: 0,
+    check_status: ICacheCheckStatus::Data,
+    line_ref: ICACHE_LINE_REF_EMPTY,
 };
 
 impl Default for ICacheToFetchResp {

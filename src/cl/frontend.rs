@@ -40,6 +40,7 @@ use crate::cl::params::{
 use crate::cl::ras::RAS;
 use crate::cl::tage_v2::{TageV2CL, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH};
 use crate::cl::trace_cache::LiveTraceCacheCL;
+use crate::cl::trace_confidence::TraceConfidenceCL;
 use crate::cl::types::{
     BACBackwardCtrlBus, BranchType, DecodeBPUCorrectionReq, DecodeBackwardCtrl, FetchBackwardCtrl,
     FrontendBackwardCtrl, ICacheToFetchResp,
@@ -346,7 +347,7 @@ pub struct FrontendV2<
     const TRACE_ENABLE: bool = false,
 > {
     pub bridge: CompHandle<FrontendBridgeCL<NT, LANES>>,
-    pub bac: CompHandle<BACV2<NT, PAIR_ENABLE>>,
+    pub bac: CompHandle<BACV2<NT, PAIR_ENABLE, TRACE_ENABLE>>,
     pub bpu: CompHandle<BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>>,
     pub btb: CompHandle<BtbL1T>,
     pub l1_cpred: L1CPredHandle<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>,
@@ -361,6 +362,7 @@ pub struct FrontendV2<
     pub ftq: CompHandle<FTQ<FTQ_N, NT, LANES>>,
     pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>>,
     pub live_trace: Option<CompHandle<LiveTraceCacheCL<32, 4>>>,
+    pub tct: Option<CompHandle<TraceConfidenceCL<512, NT, 2, 16, 4>>>,
     pub decode: CompHandle<DecodeCL<NT, W, PB_CAP, DR_CAP>>,
     pub trace_cfg: FrontendTraceConfig,
 }
@@ -474,7 +476,7 @@ impl<
             "cfg.cpred_l2_type must match L2_CPRED"
         );
 
-        type BacT<const N: usize, const P: bool> = BACV2<N, P>;
+        type BacT<const N: usize, const P: bool, const T: bool> = BACV2<N, P, T>;
         type BpuT<const H: usize, const N: usize, const G: u32, const P: bool> = BPredUnitV2CL<H, N, G, P>;
         type TransportT<const N: usize, const L: usize> = WindowTransport<N, L>;
         type RasT<const H: usize, const N: usize> = RAS<RAS_DEPTH, N, H>;
@@ -497,9 +499,9 @@ impl<
         let bac = sim.add_named(
             &format!("{prefix}_bac"),
             if L2_ENABLE {
-                BacT::<NT, PAIR_ENABLE>::construct_multi_cycle_with_latency(LATENCY)
+                BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::construct_multi_cycle_with_latency(LATENCY)
             } else {
-                BacT::<NT, PAIR_ENABLE>::construct()
+                BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::construct()
             },
         );
         let bpu = sim.add_named(
@@ -581,10 +583,12 @@ impl<
             &format!("{prefix}_fetch"),
             FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::construct(),
         );
-        let live_trace = if TRACE_ENABLE {
-            Some(sim.add_named(&format!("{prefix}_live_trace"), LiveTraceCacheCL::<32, 4>::construct()))
+        let (live_trace, tct) = if TRACE_ENABLE {
+            let lt = sim.add_named(&format!("{prefix}_live_trace"), LiveTraceCacheCL::<32, 4>::construct());
+            let tc = sim.add_named(&format!("{prefix}_tct"), TraceConfidenceCL::<512, NT, 2, 16, 4>::construct(true));
+            (Some(lt), Some(tc))
         } else {
-            None
+            (None, None)
         };
         let decode = sim.add_named(
             &format!("{prefix}_decode"),
@@ -596,7 +600,7 @@ impl<
             let mut br = bridge.borrow_mut();
             bind(&mut br.call_fetch_bc, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::backward_ctrl_ref());
             bind(&mut br.call_decode_bc, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::backward_ctrl_ref());
-            bind(&mut br.call_bac_bc, &bac, BacT::<NT, PAIR_ENABLE>::tick_req_ref());
+            bind(&mut br.call_bac_bc, &bac, BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::tick_req_ref());
             bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::icache_resp_ref());
             bind(&mut br.call_fetch_icache2, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::icache_resp2_ref());
         }
@@ -625,6 +629,9 @@ impl<
                 bind(&mut b.ftq_confirm_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::confirm_ft_ref());
                 bind(&mut b.ftq_override_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::override_ft_ref());
                 bind(&mut b.ftq_retry_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::retry_ft_ref());
+                if let Some(ref tc) = tct {
+                    bind(&mut b.tct_read[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::read_hints_ref());
+                }
             }
             bind(&mut b.bpu_update, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::update_ref());
             bind(&mut b.bpu_squash, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::squash_ref());
@@ -647,8 +654,8 @@ impl<
         // 3. BPU <-> BAC, L1/L2 BTB, L1/L2 CPred, RAS, IPred, WindowTransport.
         {
             let mut p = bpu.borrow_mut();
-            bind(&mut p.predict_resp, &bac, BacT::<NT, PAIR_ENABLE>::predict_resp_in_ref());
-            bind(&mut p.squash_resp, &bac, BacT::<NT, PAIR_ENABLE>::squash_resp_in_ref());
+            bind(&mut p.predict_resp, &bac, BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::predict_resp_in_ref());
+            bind(&mut p.squash_resp, &bac, BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::squash_resp_in_ref());
             bind(&mut p.btb_window_req, &btb, BtbL1T::fixed_window_req_ref());
             bind(&mut p.btb_update, &btb, BtbL1T::update_req_ref());
             bind(&mut p.btb_flush, &btb, BtbL1T::flush_req_ref());
@@ -711,7 +718,7 @@ impl<
             if L2_ENABLE {
                 let tr = transport.as_ref().unwrap();
                 let bl2 = btb_l2.as_ref().unwrap();
-                bind(&mut p.predict_provisional[0], &bac, BacT::<NT, PAIR_ENABLE>::predict_provisional_in_ref());
+                bind(&mut p.predict_provisional[0], &bac, BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::predict_provisional_in_ref());
                 bind(&mut p.l2_transport_accept[0], tr, TransportT::<NT, LATENCY>::accept_ref());
                 bind(&mut p.l2_transport_due[0], tr, TransportT::<NT, LATENCY>::due_head_ref());
                 bind(&mut p.l2_transport_can_finalize[0], tr, TransportT::<NT, LATENCY>::can_finalize_ref());
@@ -728,7 +735,7 @@ impl<
                 bind(&mut p.ras_cancel_pending[0], &ras, RasT::<HIST_DEPTH, NT>::cancel_pending_from_ref());
                 bind(&mut p.ipred_peek_lookup[0], &ipred, IpredT::<NT, HIST_DEPTH>::peek_lookup_ref());
                 if PAIR_ENABLE {
-                    bind(&mut p.predict_provisional_pair[0], &bac, BacT::<NT, PAIR_ENABLE>::predict_provisional_pair_in_ref());
+                    bind(&mut p.predict_provisional_pair[0], &bac, BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::predict_provisional_pair_in_ref());
                     bind(&mut p.l2_transport_accept_pair[0], tr, TransportT::<NT, LATENCY>::accept_pair_ref());
                     bind(&mut p.l2_transport_due_b[0], tr, TransportT::<NT, LATENCY>::due_head_b_ref());
                     bind(&mut p.l2_transport_finalize_pair[0], tr, TransportT::<NT, LATENCY>::finalize_pair_ref());
@@ -794,7 +801,7 @@ impl<
         // 4. Fetch <-> FTQ & Decode.
         {
             let mut f = fetch.borrow_mut();
-            bind(&mut f.bac_resteer, &bac, BacT::<NT, PAIR_ENABLE>::fetch_resteer_ref());
+            bind(&mut f.bac_resteer, &bac, BacT::<NT, PAIR_ENABLE, TRACE_ENABLE>::fetch_resteer_ref());
             bind(&mut f.fetch_to_decode, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::fetch_from_ref());
             bind(&mut f.ftq_pop_head, &ftq, FtqT::<FTQ_N, NT, LANES>::pop_head_count_ref());
             bind(&mut f.ftq_peek_peek, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_peek_ref());
@@ -809,6 +816,10 @@ impl<
                 bind(&mut f.trace_lookup[0], lt, LiveTraceCacheCL::<32, 4>::lookup_ref());
                 bind(&mut f.trace_install[0], lt, LiveTraceCacheCL::<32, 4>::install_ref());
                 bind(&mut f.trace_flush[0], lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
+            }
+            if let Some(ref tc) = tct {
+                bind(&mut f.tct_feedback[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::push_feedback_ref());
+                bind(&mut f.tct_retry_inc[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::record_retry_opportunity_ref());
             }
         }
 
@@ -838,6 +849,7 @@ impl<
             ftq,
             fetch,
             live_trace,
+            tct,
             decode,
             trace_cfg,
         }

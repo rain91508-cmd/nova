@@ -21,6 +21,8 @@
 
 use crate::cl::ftq::{FTQConfirmedHeadView, FTQPresentation, FTQTokenPresentation, PopHeadCountReq};
 use crate::cl::trace_cache::{LiveTraceInstallReq, LiveTraceLookupReq, LiveTraceLookupResp};
+use crate::cl::trace_confidence::TctRetryIncReq;
+use crate::cl::types::TctFeedbackBundle;
 use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::params::{
     CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_FETCH_REQ_PER_CYCLE,
@@ -611,6 +613,10 @@ pub struct FetchCL<
     pub trace_install: Vec<Caller<LiveTraceInstallReq, ()>>,
     #[caller]
     pub trace_flush: Vec<Caller<(), ()>>,
+    #[caller]
+    pub tct_feedback: Vec<Caller<TctFeedbackBundle, ()>>,
+    #[caller]
+    pub tct_retry_inc: Vec<Caller<TctRetryIncReq, ()>>,
 }
 
 impl<
@@ -646,6 +652,8 @@ impl<
             f.trace_lookup = vec![Caller::unbound()];
             f.trace_install = vec![Caller::unbound()];
             f.trace_flush = vec![Caller::unbound()];
+            f.tct_feedback = vec![Caller::unbound()];
+            f.tct_retry_inc = vec![Caller::unbound()];
         }
         f
     }
@@ -1333,12 +1341,38 @@ impl<
                 vaddrs[li] = vaddr;
                 if TRACE_ENABLE {
                     let tc_port = 0usize;
-                    let tr = self.trace_lookup[tc_port].call(LiveTraceLookupReq { vaddr, ctx_sig });
-                    if tr.hit {
-                        trace_hit[li] = true;
-                        trace_data[li] = tr.data;
-                        li += 1;
-                        continue;
+                    let hint = presentation.hints[li];
+                    if !hint.valid || hint.prefer_trace {
+                        let tr = self.trace_lookup[tc_port].call(LiveTraceLookupReq { vaddr, ctx_sig });
+                        if tr.hit {
+                            if hint.valid && self.tct_feedback[tc_port].rdy() {
+                                self.tct_feedback[tc_port].call(TctFeedbackBundle {
+                                    valid: true,
+                                    tid: tid as u8,
+                                    index: hint.index,
+                                    reward: true,
+                                    clear_retry: true,
+                                });
+                            }
+                            trace_hit[li] = true;
+                            trace_data[li] = tr.data;
+                            li += 1;
+                            continue;
+                        } else if hint.valid && self.tct_feedback[tc_port].rdy() {
+                            self.tct_feedback[tc_port].call(TctFeedbackBundle {
+                                valid: true,
+                                tid: tid as u8,
+                                index: hint.index,
+                                reward: false,
+                                clear_retry: false,
+                            });
+                        }
+                    } else if self.tct_retry_inc[tc_port].rdy() {
+                        self.tct_retry_inc[tc_port].call(TctRetryIncReq {
+                            valid: true,
+                            tid,
+                            index: hint.index,
+                        });
                     }
                 }
                 lanes.reqs[lanes.count] = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
