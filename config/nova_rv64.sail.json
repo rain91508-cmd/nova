@@ -382,14 +382,14 @@
       "hgatp_modes": {
         "Sv32x4": false,
         "Sv39x4": true,
-        "Sv48x4": true,
-        "Sv57x4": true
+        "Sv48x4": false,
+        "Sv57x4": false
       },
       "vsatp_modes": {
         "Sv32": false,
         "Sv39": true,
-        "Sv48": true,
-        "Sv57": true
+        "Sv48": false,
+        "Sv57": false
       }
     },
     "Sha": {
@@ -698,7 +698,7 @@
       "supported": true
     },
     "Sv48": {
-      "supported": true
+      "supported": false
     },
     "Sv57": {
       "supported": false

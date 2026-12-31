@@ -266,6 +266,7 @@ fn direct_req(lane: usize, vaddr: u64) -> DirectDtlbReq {
         vaddr,
         size: 8,
         force_virt: false,
+        load_execute: false,
     }
 }
 

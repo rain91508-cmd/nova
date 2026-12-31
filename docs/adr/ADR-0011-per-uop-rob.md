@@ -45,10 +45,11 @@ The spec adopts one ROB entry per uop.
 - ROB capacity and commit bandwidth divide by uop count for
   vector instructions. No dest-register widening in the ROB
   entry; each entry holds one uop's dest.
-- Code slice owed in the implementation: fault-record range
-  identity replacing `pc` matching, anchor-bit deletion.
-  Until that slice lands, DEV-02's `pc` matching remains the
-  implementation form of a now-specified identity.
+- VectorLSQ now joins sibling fault state by range identity using the
+  sibling-0 ROB slot and uop ordinal, including same-cycle acceptance.
+  Verify generation, wrap and delayed-consumer ownership under ADR-0014.
+  DEV-02's former PC-based matching is not the functional contract.
+  Verify the RAR anchor-bit removal and all squash consumers before qualification.
 
 ## Homes
 - LSQv2 Block §0, §2, §3.1, §3.2, §3.5, §6.6; Parent §0,

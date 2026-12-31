@@ -53,6 +53,7 @@ pub struct LrqUopInfo {
     pub is_amo_half: bool,
     pub strictly_ordered: bool,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub is_frag1: bool,
     pub block_ref_is_strict: bool,
 }
@@ -74,6 +75,7 @@ pub const LRQ_UOP_INFO_EMPTY: LrqUopInfo = LrqUopInfo {
     is_amo_half: false,
     strictly_ordered: false,
     force_virt: false,
+    load_execute: false,
     is_frag1: false,
     block_ref_is_strict: false,
 };

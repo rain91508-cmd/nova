@@ -111,9 +111,19 @@
 //! physical lookup. A fill suppressed by a same-line
 //! INVAL/FLUSH or snoop consumes without a lookup, so
 //! suppression (6.2) survives deferral of the suppressor.
-//! Remaining counted port conflicts are publication tag
-//! writes against a same-cycle read claim and the paired
-//! fast-return form, never a second maintenance lookup.
+//! Publication is split for 1RW arbitration (0.2): the
+//! scan cycle writes the lane replicas and data sectors,
+//! and the next cycle writes the maintenance replica and
+//! sets the shared valid bit last (2.8). The maintenance
+//! write claims its bank at cycle start, so every
+//! maintenance lookup defers behind it; it defers only
+//! behind a due fast pool lookup with no registered
+//! payload, whose promised presentation keeps the bank.
+//! A required tag update blocks a new prologue while the
+//! maintenance publication is pending (3.8). A lane whose
+//! prologue reads the publication bank in the scan cycle
+//! keeps its read: that lane replica write defers to the
+//! maintenance-write cycle, beside the maintenance write.
 //! capture bit is recorded in the lane slot. A captured miss
 //! issues no ordinary C2 demand: at C3 the slot resolves keep
 //! (live uncovered miss) or cancel (local hit, complete Sbuffer
@@ -165,6 +175,33 @@ pub const STAGED_FILL_EMPTY: StagedFillSlot = StagedFillSlot {
     way: 0,
     written_sectors: 0,
     suppressed: false,
+};
+
+/// Pending maintenance-replica publication (spec 0.2/2.8):
+/// the scan cycle wrote the lane replicas and data sectors
+/// and cleared the old valid bit on a replacement; this
+/// slot carries the line and way to the next cycle, whose
+/// maintenance tag write sets the shared valid bit last.
+/// The fill slot stays occupied through publication, so no
+/// second fill scans while this slot is valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct MaintPubSlot {
+    pub valid: bool,
+    pub line_addr: u64,
+    pub way: usize,
+    /// Lane replicas whose write deferred from the scan
+    /// cycle because that lane read the publication bank.
+    pub lane_mask: u8,
+    /// Fast-presentation losses; at `L1D_MAX_DEFERRALS`
+    /// the write wins the bank (spec 3.8 aging).
+    pub defer: u8,
+}
+pub const MAINT_PUB_EMPTY: MaintPubSlot = MaintPubSlot {
+    valid: false,
+    line_addr: 0,
+    way: 0,
+    lane_mask: 0,
+    defer: 0,
 };
 
 /// Per-cycle RAM port activity (spec 2.1/2.7), accumulated in
@@ -812,6 +849,14 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     touch_count: usize,
     touches: [TouchOp; L1D_TOUCH_CAP],
     refill_commit: Option<StagedFillSlot>,
+    /// Maintenance-replica publication completing this
+    /// cycle (spec 0.2/2.8), and the slot carried to the
+    /// next cycle (a deferred completion or a new fill).
+    maint_pub_write: Option<MaintPubSlot>,
+    next_maint_pub: MaintPubSlot,
+    /// Lane replica writes deferred from this cycle's fill
+    /// publication to the maintenance-write cycle.
+    refill_lane_defer: u8,
     ram_perf: L1dRamPerf,
     /// Data-bank 1RW overlaps this cycle (spec 0.2): a write
     /// bank (refill commit or Sbuffer drain merge) that a
@@ -1406,21 +1451,6 @@ pub mod pure {
         }
         l.data_write[bank] = true;
         true
-    }
-    /// Tag write against a read already claimed on the same
-    /// replica bank this cycle (fill publication at the edge
-    /// against a C0/maintenance read of the old row).
-    pub fn tag_write_conflicts(
-        l: &super::RamPortLedger,
-        lane: Option<usize>,
-        set: usize,
-    ) -> bool {
-        let bank = set & 1;
-        match lane {
-            Some(lane) if lane < 4 => l.tag_lane[lane][bank],
-            Some(_) => true,
-            None => l.tag_maint[bank],
-        }
     }
 
     /// Selected-byte overlay cover for a lookup: bit per scalar
@@ -2051,6 +2081,10 @@ pub struct L1DCacheCL<
     /// promoted and younger fast grants yield its banks.
     #[state(default = 0)]
     state_fill_defer: u8,
+    /// Pending maintenance-replica publication (spec
+    /// 0.2/2.8); see `MaintPubSlot`.
+    #[state(default = MAINT_PUB_EMPTY)]
+    pub state_maint_pub: MaintPubSlot,
     /// Maintenance-port queues (spec 3.8/4.3), one FIFO per
     /// tag bank in contender arrival order; only the head
     /// (or a prerequisite/aged bypass) claims the bank in a
@@ -2747,6 +2781,7 @@ impl<
     #[callee(rdy = self.pending_paired_prologue.len() < N_RD
         && self.paired_reservations().wrapping_add(self.pending_paired_prologue.len()) < RESP_DEPTH
         && !self.pending_refill.valid()
+        && !self.state_maint_pub.valid
         && !self.pending_ctrl_cmd.valid()
         && self.state_held_ctrl_cmd.is_none(), vis = bypass)]
     pub fn lsq_dcache_paired_prologue(&mut self, msg: PairedLoadPrologue) {
@@ -3192,6 +3227,46 @@ impl<
             }
         }
 
+        // ---- Maintenance publication arbitration (0.2/2.8) ----
+        // A pending maintenance-replica write claims its tag
+        // bank at cycle start: every maintenance lookup this
+        // cycle defers behind it through its gate. The write
+        // itself defers only behind a due fast pool lookup
+        // with no registered payload (promised presentation);
+        // the bank stays claimed while it waits, so no lookup
+        // reads the stale replica row or acknowledges an
+        // invalidation ahead of the publication.
+        let mut maint_pub_write: Option<MaintPubSlot> = None;
+        let mut next_maint_pub = MAINT_PUB_EMPTY;
+        let mut maint_pub_resv = [false; 2];
+        let mut refill_lane_defer = 0u8;
+        if self.state_maint_pub.valid {
+            let pub_bank = pure::tag_bank(pure::extract_index(
+                self.state_maint_pub.line_addr,
+                NUM_SETS,
+            ));
+            maint_pub_resv[pub_bank] = true;
+            if fast_pool_maint_resv[pub_bank]
+                && self.state_maint_pub.defer < L1D_MAX_DEFERRALS
+            {
+                next_maint_pub = self.state_maint_pub;
+                next_maint_pub.defer += 1;
+                ram_perf.maint_deferrals =
+                    ram_perf.maint_deferrals.wrapping_add(1);
+            } else {
+                let _ = pure::claim_tag_maint(
+                    &mut ram_ledger,
+                    pure::extract_index(self.state_maint_pub.line_addr, NUM_SETS),
+                );
+                maint_pub_write = Some(self.state_maint_pub);
+                ram_perf.tag_replica_writes = ram_perf
+                    .tag_replica_writes
+                    .wrapping_add(1 + self.state_maint_pub.lane_mask.count_ones() as u64);
+                ram_perf.fill_publications =
+                    ram_perf.fill_publications.wrapping_add(1);
+            }
+        }
+
         // ---- Phase A (§3.4): Refill staging ----
         // The push is peeked, not consumed, until the bank
         // arbitration after the reservation scan grants its
@@ -3259,7 +3334,8 @@ impl<
                     MAINT_FILL,
                     0,
                 );
-            } else if fast_pool_maint_resv[maint_bank]
+            } else if self.state_maint_pub.valid
+                || fast_pool_maint_resv[maint_bank]
                 || !pure::maint_gate(
                     &work_maint_q[maint_bank],
                     MAINT_FILL,
@@ -3868,7 +3944,8 @@ impl<
                                 && (reserved_fast_mask[bank]
                                     || reserved_pool_mask[bank]
                                     || (!payload_registered
-                                        && dem.bank_defer < L1D_MAX_DEFERRALS
+                                        && (dem.bank_defer < L1D_MAX_DEFERRALS
+                                            || fill_promoted)
                                         && (refill_bank_mask[bank]
                                             || drain_bank_mask[bank])))
                             {
@@ -3930,9 +4007,14 @@ impl<
         // counts toward promotion, which bars younger fast
         // grants from these banks; prologue acceptance is
         // already blocked while the push is pending, so the
-        // entries ahead of the fill are finite. Every other
-        // read grant was allocated against the fill banks
-        // in the reservation scan above.
+        // entries ahead of the fill are finite. A promoted
+        // fill wins its write banks outright: the scan
+        // withholds pool grants from them, and the drain
+        // merge defers whole in Phase B2. Without this, a
+        // promoted drain and the fill each claim the
+        // maintenance bank against the other's progress.
+        // Every other read grant was allocated against the
+        // fill banks in the reservation scan above.
         if refill_peek.is_none() {
             next_fill_defer = 0;
         } else if fill_maint_deferred {
@@ -3944,14 +4026,16 @@ impl<
             }
         } else {
             let mut refill_bank_conflict = false;
-            let mut bank = 0usize;
-            while bank < 128 {
-                if refill_bank_mask[bank]
-                    && (pool_fast_mask[bank] || promoted_drain_mask[bank])
-                {
-                    refill_bank_conflict = true;
+            if !fill_promoted {
+                let mut bank = 0usize;
+                while bank < 128 {
+                    if refill_bank_mask[bank]
+                        && (pool_fast_mask[bank] || promoted_drain_mask[bank])
+                    {
+                        refill_bank_conflict = true;
+                    }
+                    bank += 1;
                 }
-                bank += 1;
             }
             if refill_bank_conflict {
                 evict_push_count = refill_saved_evict_count;
@@ -4157,16 +4241,32 @@ impl<
                             // place only past an ineligible head
                             // (waiting drain, stalled PL2 port,
                             // prerequisite snoop drain) or a
-                            // same-class/pool head whose own
-                            // aging promotes it; an eligible
+                            // same-class head whose own aging
+                            // has not promoted it yet (the head
+                            // ages on each bypass loss, then
+                            // claims first); an eligible
                             // command/snoop/drain head claims
                             // first, so the read cannot starve it
                             // by repeatedly claiming and losing
-                            // the data bank.
+                            // the data bank. A promoted
+                            // same-class head must claim before
+                            // a younger promoted read: otherwise
+                            // the younger read, classified
+                            // first by lane order, claims the
+                            // bank every cycle, loses the data
+                            // bank to a promoted drain, and its
+                            // queue place never moves, starving
+                            // the head, the drain and a queued
+                            // fill behind it.
                             let head_class = if work_maint_q[mb].count > 0 {
                                 work_maint_q[mb].entries[0].class
                             } else {
                                 MAINT_FILL
+                            };
+                            let head_id = if work_maint_q[mb].count > 0 {
+                                work_maint_q[mb].entries[0].id as usize
+                            } else {
+                                0
                             };
                             let mut head_cam_wait = false;
                             {
@@ -4213,6 +4313,11 @@ impl<
                                 MAINT_CTRL => head_cam_wait,
                                 MAINT_SNOOP => snoop_drain_pending,
                                 MAINT_DRAIN => !self.l1d_pl2_store_req.rdy(),
+                                MAINT_INDEP => {
+                                    head_id >= N_RD
+                                        || work_held_load_defer[head_id]
+                                            < L1D_MAX_DEFERRALS
+                                }
                                 _ => true,
                             };
                             !staged
@@ -4224,7 +4329,7 @@ impl<
                                         promoted_load,
                                         false,
                                         promoted_bypass_queue,
-                                        ram_ledger.tag_maint[mb],
+                                        ram_ledger.tag_maint[mb] || maint_pub_resv[mb],
                                     ))
                         } {
                             let mb = pure::tag_bank(pure::extract_index(req.paddr, NUM_SETS));
@@ -4616,7 +4721,7 @@ impl<
                         work_maint_defer_store >= L1D_MAX_DEFERRALS,
                         false,
                         true,
-                        ram_ledger.tag_maint[mb],
+                        ram_ledger.tag_maint[mb] || maint_pub_resv[mb],
                     );
                 if st.cbo_type == CBO_INVAL {
                     if store_port_ready && maint_ready {
@@ -5131,7 +5236,7 @@ impl<
                     work_maint_defer_ctrl >= L1D_MAX_DEFERRALS,
                     false,
                     true,
-                    ram_ledger.tag_maint[mb],
+                    ram_ledger.tag_maint[mb] || maint_pub_resv[mb],
                 );
             if cmd.op == CBO_INVAL && !maint_ready {
                 pure::maint_q_push(
@@ -5294,25 +5399,37 @@ impl<
         };
 
         if let Some(slot) = refill_commit {
-            // Publication claims: tag write to every replica and
-            // one data write per written sector (spec 2.1/3.4).
+            // Publication claims, scan cycle: tag write to
+            // every lane replica and one data write per
+            // written sector (spec 2.1/3.4). The maintenance
+            // replica write arbitrates next cycle (0.2): the
+            // victim scan already read that bank this cycle.
+            // A lane reading the publication bank this cycle
+            // defers its replica write (below).
             let index = pure::extract_index(slot.line_addr, NUM_SETS);
-            ram_perf.fill_publications = ram_perf.fill_publications.wrapping_add(1);
-            ram_perf.tag_replica_writes = ram_perf
-                .tag_replica_writes
-                .wrapping_add((N_RD + 1) as u64);
-            if pure::tag_write_conflicts(&ram_ledger, None, index) {
-                ram_perf.ram_port_conflicts =
-                    ram_perf.ram_port_conflicts.wrapping_add(1);
-            }
-            let mut lane = 0usize;
-            while lane < N_RD {
-                if pure::tag_write_conflicts(&ram_ledger, Some(lane), index) {
-                    ram_perf.ram_port_conflicts =
-                        ram_perf.ram_port_conflicts.wrapping_add(1);
+            // A lane prologue accepted this cycle on the
+            // publication bank keeps its tag read; that lane
+            // replica write defers to the maintenance-write
+            // cycle (0.2). Later prologues block at intake
+            // while the tag update is in flight (3.8).
+            for pro in self.pending_paired_prologue.as_slice() {
+                if pro.lane < N_RD
+                    && pure::tag_bank(pure::extract_index(pro.vaddr, NUM_SETS))
+                        == pure::tag_bank(index)
+                {
+                    refill_lane_defer |= 1u8.wrapping_shl(pro.lane as u32);
                 }
-                lane += 1;
             }
+            ram_perf.tag_replica_writes = ram_perf.tag_replica_writes.wrapping_add(
+                (N_RD - refill_lane_defer.count_ones() as usize) as u64,
+            );
+            next_maint_pub = MaintPubSlot {
+                valid: true,
+                line_addr: slot.line_addr,
+                way: slot.way,
+                lane_mask: refill_lane_defer,
+                defer: 0,
+            };
             let mut sec = 0usize;
             while sec < L1D_SECTORS_PER_LINE {
                 if (slot.written_sectors >> sec) & 1 != 0 {
@@ -5451,7 +5568,7 @@ impl<
                         || (promoted_victim == Some(victim)
                             && drain_head_class == MAINT_DRAIN),
                     false,
-                    ram_ledger.tag_maint[drain_mb],
+                    ram_ledger.tag_maint[drain_mb] || maint_pub_resv[drain_mb],
                 );
             if store_beat_used || !self.l1d_pl2_store_req.rdy() {
                 pure::maint_q_push(
@@ -5690,7 +5807,7 @@ impl<
                     work_maint_defer_snoop >= L1D_MAX_DEFERRALS,
                     false,
                     true,
-                    ram_ledger.tag_maint[snoop_mb],
+                    ram_ledger.tag_maint[snoop_mb] || maint_pub_resv[snoop_mb],
                 )
             {
                 pure::maint_q_push(
@@ -6094,7 +6211,7 @@ impl<
                                     dem.bank_defer >= L1D_MAX_DEFERRALS,
                                     false,
                                     true,
-                                    ram_ledger.tag_maint[pool_mb],
+                                    ram_ledger.tag_maint[pool_mb] || maint_pub_resv[pool_mb],
                                 ));
                         if dem.payload_valid {
                             if dem.payload_patch_gen != self.state_patch_gen
@@ -6372,18 +6489,19 @@ impl<
                         }
                         None => false,
                     };
-                    if !dem.fast
-                        && !pool_staged
-                        && (fast_pool_maint_resv[pool_mb]
-                            || !pure::maint_gate(
+                    if !pool_staged
+                        && ((dem.fast && maint_pub_write.is_some() && maint_pub_resv[pool_mb])
+                            || (!dem.fast
+                                && (fast_pool_maint_resv[pool_mb]
+                                    || !pure::maint_gate(
                                 &work_maint_q[pool_mb],
                                 MAINT_POOL,
                                 pi as u8,
                                 dem.bank_defer >= L1D_MAX_DEFERRALS,
                                 false,
                                 true,
-                                ram_ledger.tag_maint[pool_mb],
-                            ))
+                                ram_ledger.tag_maint[pool_mb] || maint_pub_resv[pool_mb],
+                                ))))
                     {
                         pure::maint_q_push(
                             &mut work_maint_q[pool_mb],
@@ -7553,8 +7671,10 @@ impl<
                 let set = pure::extract_index(pro.vaddr, NUM_SETS);
                 // C0 reads this lane's tag replica bank and its
                 // microtag replica (spec 2.1/2.9); one prologue
-                // per lane per cycle is asserted above, so the
-                // claim is granted by construction.
+                // per lane per cycle is asserted above. A fill
+                // publication on the same bank defers this
+                // lane's replica write, so the read claim is
+                // granted by construction (0.2).
                 ram_perf.tag_lane_reads = ram_perf.tag_lane_reads.wrapping_add(1);
                 if !pure::claim_tag_lane(&mut ram_ledger, pro.lane, set) {
                     ram_perf.ram_port_conflicts =
@@ -8127,6 +8247,9 @@ impl<
             touch_count,
             touches,
             refill_commit,
+            maint_pub_write,
+            next_maint_pub,
+            refill_lane_defer,
             ram_perf,
             data_1rw_violation_count,
             next_held_load: work_loads,
@@ -8357,13 +8480,35 @@ impl<
                 ti += 1;
             }
 
-            // 6. Staged-fill publication (spec 2.3/2.8/3.4): a
-            // replacement clears the old valid bit before the
-            // first overwrite; the tag writes every replica and
-            // each written sector writes its data bank; the
-            // shared valid bit is set last, only when all
-            // sectors are written. A lookup therefore never
-            // combines a tag of one line with data of another.
+            // 6. Staged-fill publication (spec 0.2/2.3/2.8/3.4),
+            // split across two cycles for 1RW arbitration: a
+            // pending maintenance publication writes the
+            // maintenance replica and sets the shared valid
+            // bit last; a new fill writes the lane replicas
+            // and data sectors, clearing the old valid bit
+            // before the first overwrite on a replacement.
+            // A lookup therefore never combines a tag of one
+            // line with data of another.
+            if let Some(pub_slot) = d.maint_pub_write {
+                let index = pure::extract_index(pub_slot.line_addr, NUM_SETS);
+                let tg = pure::extract_tag(pub_slot.line_addr, idx_bits);
+                let bank = pure::tag_bank(index);
+                let row = pure::tag_row(index);
+                self.state_tag_maint[bank][row][pub_slot.way] = tg;
+                let mut lane = 0usize;
+                while lane < N_RD {
+                    if (pub_slot.lane_mask >> lane) & 1 != 0 {
+                        self.state_tag_lane[lane][bank][row][pub_slot.way] = tg;
+                    }
+                    lane += 1;
+                }
+                self.state_tag_valid[index][pub_slot.way] = true;
+                self.state_repl_bits[index] = pure::plru_touch_bits(
+                    self.state_repl_bits[index],
+                    pub_slot.way,
+                    a_lvls,
+                );
+            }
             if let Some(slot) = d.refill_commit {
                 if slot.valid && !slot.suppressed {
                     let index = pure::extract_index(slot.line_addr, NUM_SETS);
@@ -8378,10 +8523,11 @@ impl<
                         self.state_tag_valid[index][way] = false;
                         self.state_microtag_valid[index][way] = false;
                     }
-                    self.state_tag_maint[bank][row][way] = tg;
                     let mut lane = 0usize;
                     while lane < N_RD {
-                        self.state_tag_lane[lane][bank][row][way] = tg;
+                        if (d.refill_lane_defer >> lane) & 1 == 0 {
+                            self.state_tag_lane[lane][bank][row][way] = tg;
+                        }
                         lane += 1;
                     }
                     let mut sec = 0usize;
@@ -8398,10 +8544,14 @@ impl<
                         }
                         sec += 1;
                     }
-                    self.state_tag_valid[index][way] =
-                        slot.written_sectors == L1D_SECTOR_MASK_ALL;
-                    self.state_repl_bits[index] =
-                        pure::plru_touch_bits(self.state_repl_bits[index], way, a_lvls);
+                    // The shared valid bit sets next cycle
+                    // with the maintenance replica write
+                    // (2.8), only for a complete sector mask;
+                    // a refresh keeps its valid bit, whose
+                    // maintenance tag already names the line.
+                    if slot.written_sectors != L1D_SECTOR_MASK_ALL {
+                        self.state_tag_valid[index][way] = false;
+                    }
                 }
             }
             probe!(
@@ -8409,6 +8559,7 @@ impl<
             );
 
             // 7. Held requests.
+            self.state_maint_pub = d.next_maint_pub;
             self.state_held_load = d.next_held_load;
             self.state_held_store = d.next_held_store;
             self.state_held_pl2_load_resp = d.next_held_pl2_load_resp;

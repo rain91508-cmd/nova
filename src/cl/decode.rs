@@ -228,6 +228,22 @@ pub mod pure {
         (false, false, false, false)
     }
 
+    /// Load-execute form (HLVX.HU, HLVX.WU): the
+    /// hypervisor load encoding with the size field of a
+    /// halfword or word load and the execute marker in
+    /// the second source field. The store form of the
+    /// same size carries the odd function field instead.
+    pub fn extract_load_execute(mach: u32) -> bool {
+        if (mach & 0x3) != 0x3 {
+            return false;
+        }
+        let opcode = mach & 0x7F;
+        let funct3 = mach.wrapping_shr(12) & 0x7;
+        let funct7 = mach.wrapping_shr(25) & 0x7F;
+        let marker = mach.wrapping_shr(20) & 0x1F;
+        opcode == 0x73 && funct3 == 0x4 && (funct7 == 0x32 || funct7 == 0x34) && marker == 0x3
+    }
+
     pub fn extract_force_virt(mach: u32) -> bool {
         if (mach & 0x3) != 0x3 {
             return false;
@@ -859,6 +875,7 @@ pub mod pure {
         inst.is_atomic = is_atomic;
         inst.is_sc = is_sc;
         inst.force_virt = extract_force_virt(mach);
+        inst.load_execute = extract_load_execute(mach);
 
         // serialize_after: CSR ops, fence.i, sfence.vma, vsetvl.
         let is_fence_i = !is_rvc && opcode == 0x0F && funct3 == 0x1;
@@ -947,6 +964,7 @@ pub mod pure {
             inst.is_atomic = false;
             inst.is_sc = false;
             inst.force_virt = false;
+            inst.load_execute = false;
         }
 
         (inst, Some(flags))
@@ -1026,6 +1044,8 @@ pub mod pure {
         d.force_virt = inst.force_virt;
         d.from_trace = inst.from_trace;
         d.line_ref = inst.line_ref;
+        d.trace_ctx = inst.trace_ctx;
+        d.load_execute = inst.load_execute;
         d
     }
 

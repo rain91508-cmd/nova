@@ -43,7 +43,7 @@ use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
     ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUFence, MMUFenceScope, MMUPL2Req, MMUPL2Resp,
     TranslateReq, TranslateResult, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MMU_CMD_ATOM_W, MMU_CMD_CBO_M,
-    MMU_CMD_LD, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
+    MMU_CMD_LD, MMU_CMD_LD_X, MMU_CMD_ST, MMU_FENCE_SFENCE_VMA,
     TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, ExternalId, PendingBatch, Sim, TapReceiver};
@@ -205,7 +205,7 @@ enum RefOut {
 fn page_code(is_i: bool, cmd: u8) -> u64 {
     if is_i {
         12
-    } else if cmd == MMU_CMD_LD {
+    } else if cmd == MMU_CMD_LD || cmd == MMU_CMD_LD_X {
         13
     } else {
         15
@@ -215,7 +215,7 @@ fn page_code(is_i: bool, cmd: u8) -> u64 {
 fn access_code(is_i: bool, cmd: u8) -> u64 {
     if is_i {
         1
-    } else if cmd == MMU_CMD_LD {
+    } else if cmd == MMU_CMD_LD || cmd == MMU_CMD_LD_X {
         5
     } else {
         7
@@ -239,7 +239,13 @@ fn ref_walk(
     hade: bool,
     menvcfg_pbmt: bool,
 ) -> RefOut {
-    let store_class = cmd != MMU_CMD_LD;
+    let store_class = cmd != MMU_CMD_LD && cmd != MMU_CMD_LD_X;
+    // Cache block maintenance: load-or-store permission,
+    // no dirty-bit need (spec section 4.10). Load-execute
+    // needs execute permission and no dirty bit.
+    let cbo = cmd == MMU_CMD_CBO_M;
+    let ld_x = cmd == MMU_CMD_LD_X;
+    let need_d = store_class && !cbo;
     let mut table = root_ppn << 12;
     for level in (0..=2u32).rev() {
         let idx = (vaddr >> (12 + 9 * level)) & 0x1FF;
@@ -284,6 +290,10 @@ fn ref_walk(
         let perm = ((raw >> 1) & 0x7) as u8;
         let perm_ok = if is_i {
             perm & 0x4 != 0
+        } else if ld_x {
+            perm & 0x4 != 0
+        } else if cbo {
+            perm & 0x1 != 0 || (mxr && perm & 0x4 != 0) || perm & 0x2 != 0
         } else if store_class {
             perm & 0x2 != 0
         } else {
@@ -295,7 +305,7 @@ fn ref_walk(
         // A/D delegation (4.10): clear delegation faults on a
         // clear required bit; the split release for a dirty-only
         // shortage is a coalescing outcome, directed-tested.
-        if !hade && (raw & PTE_A == 0 || (store_class && raw & PTE_D == 0)) {
+        if !hade && (raw & PTE_A == 0 || (need_d && raw & PTE_D == 0)) {
             return RefOut::Fault(page_code(is_i, cmd));
         }
         let mask = (1u64 << shift) - 1;
@@ -938,6 +948,7 @@ fn cmd_label(cmd: u8) -> &'static str {
         MMU_CMD_ST => "st",
         MMU_CMD_ATOM_W => "atom",
         MMU_CMD_CBO_M => "cbo",
+        MMU_CMD_LD_X => "ldx",
         _ => "ld",
     }
 }
@@ -1530,7 +1541,7 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         .await;
         sh.op("delegation_d_split");
 
-        // CAS mismatch retries, bounded at initial + 4 (4.10).
+        // CAS mismatch retries take no bound (4.10).
         sh.mem.borrow_mut().set_leaf(42, PTE_V | PTE_R | PTE_W);
         sh.mem.borrow_mut().ad_mismatch_left = 2;
         let ad_before = sh.ad_log.len();
@@ -1539,12 +1550,12 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, sh.ad_log.len() - ad_before == 3, "initial CAS + 2 retries".into());
         sh.op("cas_retry");
         sh.mem.borrow_mut().set_leaf(43, PTE_V | PTE_R | PTE_W);
-        sh.mem.borrow_mut().ad_mismatch_left = 100;
+        sh.mem.borrow_mut().ad_mismatch_left = 6;
         let ad_before = sh.ad_log.len();
         let r = d_req(next(), 43 << 12, MMU_CMD_ST);
-        let resp = do_d_expect(&ctx, &h, r, 15).await;
-        check(&ctx, resp.fault.fault_code == 15, "fifth CAS mismatch faults".into());
-        check(&ctx, sh.ad_log.len() - ad_before == 5, "initial CAS + four retries".into());
+        let resp = do_d(&ctx, &h, r).await;
+        check(&ctx, !resp.fault.fault_valid, "sixth CAS mismatch still succeeds".into());
+        check(&ctx, sh.ad_log.len() - ad_before == 7, "initial CAS + six retries".into());
         sh.mem.borrow_mut().ad_mismatch_left = 0;
         sh.op("cas_exhausted");
         // A/D write fault answers at once, access code, no retry.
@@ -2128,7 +2139,7 @@ fn spec_config_must_reject_respq_below_ports_plus_one() {
 }
 #[test]
 fn spec_root_mode_other_must_assert() {
-    // Spec 4.1: root mode 0 is bare, 8 is Sv39, each other mode is
+    // Spec 4.1: root mode 0 is bare, 8 is Sv39 (Sv39x4 guest), each other mode is
     // a protocol violation and an assertion fails the run. No
     // other mode identity-translates.
     let (mut sim, _dut, d_resp, pl2_req, d_in, pl2_resp_in) = mini_env!(Dut);

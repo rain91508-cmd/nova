@@ -468,3 +468,39 @@ landing report for the result and for INDEX handling.
 - Composed dual enable under FE-1; neighbour-owned legs (walk,
   fence drain/sweep, large-page splice, TLB reset) verified only
   through the peer model here.
+
+## Section 4.8a and 4.8b row definitions (2026-12-31)
+
+The D and T census labels in the audit record had no
+written row table. This section defines them by spec
+paragraph order. Rows D1, D3, and D4 are added
+2026-12-31 with the Fetch-leg batch in the audit record;
+their class at definition was partial. Anchors: T4 check miss with no
+allocation is covered. T5 is mask-set window and
+granule. T7 is the mask read path and exclusion.
+
+| Row | Statement group | Class at definition |
+|---|---|---|
+| D1 | Acceptance is the oldest feasible prefix; distinct `txn_id` values; both lanes belong to the granted thread; no page or context relation gates acceptance | partial |
+| D3 | A refused lane stays with Fetch; Fetch retains and re-presents it; a Fetch cancellation cannot release an accepted transaction | partial |
+| D4 | Two lanes that name one bank conflict and acceptance takes the older lane only; the refused younger request can pair with the next request at re-presentation | partial |
+| D8 | Retries and new work share translation ports with bounded wait; parked retry priority | partial |
+| T1 | Generation and mask parameters; reference fields; one generation across banks; separate mask per window | partial |
+| T2 | Tag verification against current translation; no permission from a reference; capture validity bit | partial |
+| T3 | Check-only ordinary translation, permission, and bank rules; fault fields; hit returns reference and mask | partial |
+| T6 | Mask OR merge; victim never clears a shared bit; mask-set wait or failure cancels installation | partial |
+| T8 | Source reference recheck before publication and transfer; replacement, flush, and invalidation revoke before use | partial |
+| T9 | Occupant change clears masks and advances generation; generation reuse prevention and wrap drain; synchronization cancels transient work | partial |
+| T10 | Physical invalidation blocks new copies, revokes aliases and pending fills, and marks stalled responses unusable | partial |
+| T11 | Invalidation ack after no older copy can become usable; concurrent install or transfer loses; no epoch reliance | partial |
+
+Remaining legs are named in the audit record batch
+section. Several legs cannot close in the block
+environment: non-default mask width is code form, the
+bridge alias and transfer legs are neighbour evidence,
+concurrent mask-set has one composed producer, and
+per-fanout revocation delivery is unobservable with one
+shared sink. Those legs need neighbour or composed
+evidence, a form change, or a permanent-exclusion
+ruling. The verification-depth label alone understates
+that split.

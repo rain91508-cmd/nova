@@ -5,7 +5,7 @@
 //! seed invariance, reset, and FST trace.
 
 use nova::cl::fetch::{FetchCL, FETCH_STATUS_SQUASHING};
-use nova::cl::ftq::FTQ;
+use nova::cl::ftq::{FTQPairInsertReq, FTQ};
 use nova::cl::icache_v2::FetchReqLanes;
 use nova::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, FTQInsertReq, FetchBackwardCtrl, FetchResteerReq, FetchToDecodeReq,
@@ -55,8 +55,23 @@ struct ICacheReqSink {
     pub items: [FetchToICacheReq; 16],
     #[state(default = 0)]
     pub len: usize,
+    /// Presented bundles, one entry per presentation cycle:
+    /// [cycle, presented count, accepted count, lane0, lane1].
+    #[state(default = [[0u64; 5]; 16])]
+    pub bundles: [[u64; 5]; 16],
+    #[state(default = 0)]
+    pub cycle: u64,
+    #[state(default = 0)]
+    pub bundle_len: usize,
+    /// Model the ICache dual bank-conflict refusal (ICache spec
+    /// 4.8a): two lanes naming one bank accept the older only.
+    /// Bank index is the window chunk index modulo 4.
+    #[state(default = false)]
+    pub refuse_bank_conflict: bool,
     #[pending]
     pub q: PendingBatch<FetchToICacheReq, 8>,
+    #[pending]
+    pub bundle_q: PendingBatch<[u64; 5], 8>,
 }
 impl ICacheReqSink {
     fn construct() -> Self {
@@ -72,7 +87,24 @@ impl ICacheReqSink {
             self.q.push(msg.reqs[i]);
             i += 1;
         }
-        msg.count
+        let accepted = if self.refuse_bank_conflict
+            && msg.count == 2
+            && (msg.reqs[0].vaddr / 32) % 4 == (msg.reqs[1].vaddr / 32) % 4
+        {
+            1
+        } else {
+            msg.count
+        };
+        let lane1 = if msg.count > 1 { msg.reqs[1].vaddr } else { 0 };
+        self.bundle_q
+            .push([
+                self.cycle,
+                msg.count as u64,
+                accepted as u64,
+                msg.reqs[0].vaddr,
+                lane1,
+            ]);
+        accepted
     }
     #[commit]
     pub fn commit(&mut self) {
@@ -82,6 +114,13 @@ impl ICacheReqSink {
                 self.len += 1;
             }
         }
+        for b in self.bundle_q.drain() {
+            if self.bundle_len < 16 {
+                self.bundles[self.bundle_len] = b;
+                self.bundle_len += 1;
+            }
+        }
+        self.cycle += 1;
     }
 }
 
@@ -176,6 +215,7 @@ struct Harness<const NT: usize> {
     ic_sink: CompHandle<ICacheReqSink>,
     fl_sink: CompHandle<FlushSink>,
     ftq_in: Caller<FTQInsertReq, ()>,
+    ftq_pair_in: Caller<FTQPairInsertReq, ()>,
     ftq_squash_in: Caller<usize, ()>,
     ic_resp_in: Caller<ICacheToFetchResp, ()>,
     bc_in: Caller<FetchBackwardCtrl<NT>, ()>,
@@ -217,6 +257,7 @@ impl<const NT: usize> Harness<NT> {
         }
 
         let mut ftq_in = Caller::unbound();
+        let mut ftq_pair_in = Caller::unbound();
         let mut ftq_squash_in = Caller::unbound();
         let mut ic_resp_in = Caller::unbound();
         let mut bc_in = Caller::unbound();
@@ -224,6 +265,7 @@ impl<const NT: usize> Harness<NT> {
         let mut drain_in = Caller::unbound();
 
         bind(&mut ftq_in, &ftq, FtqDUT::<NT>::bac_to_ftq_ref());
+        bind(&mut ftq_pair_in, &ftq, FtqDUT::<NT>::bac_to_ftq_pair_ref());
         bind(&mut ftq_squash_in, &ftq, FtqDUT::<NT>::squash_ref());
         bind(&mut ic_resp_in, &dut, FetchDUT::<NT>::icache_resp_ref());
         bind(&mut bc_in, &dut, FetchDUT::<NT>::backward_ctrl_ref());
@@ -231,6 +273,7 @@ impl<const NT: usize> Harness<NT> {
         bind(&mut drain_in, &dut, FetchDUT::<NT>::decode_drain_sel_ref());
 
         sim.declare_external(&ftq_in);
+        sim.declare_external(&ftq_pair_in);
         sim.declare_external(&ftq_squash_in);
         sim.declare_external(&ic_resp_in);
         sim.declare_external(&bc_in);
@@ -246,6 +289,7 @@ impl<const NT: usize> Harness<NT> {
             ic_sink,
             fl_sink,
             ftq_in,
+            ftq_pair_in,
             ftq_squash_in,
             ic_resp_in,
             bc_in,
@@ -1094,6 +1138,7 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         bind(&mut f.trace_cache_cancel[0], &tcache, TraceCacheCL::<1>::cancel_thread_ref());
         bind(&mut f.tct_feedback[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::push_feedback_ref());
         bind(&mut f.tct_retry_inc[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::record_retry_opportunity_ref());
+        bind(&mut f.tct_decide[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::decide_entry_ref());
     }
 
     let mut ftq_in: Caller<FTQInsertReq, ()> = Caller::unbound();
@@ -1369,4 +1414,72 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     );
     assert_eq!(ic_sink.borrow().len, 10, "invalid-ref check hit must reissue as data");
     assert!(!ic_sink.borrow().items[9].check_only);
+}
+
+// ICache spec 4.8a dual bank conflict, Fetch leg (audit rows
+// D1/D3/D4): the older lane accepts, the refused younger FT stays
+// at the FTQ cursor, and the next cycle re-presents it paired
+// with its successor (phase recovery). The older FT is never
+// re-presented and no prediction replay (resteer) occurs. The
+// sink models the ICache refusal; the ICache bank-conflict
+// acceptance itself has block evidence in icache_uvm/fe1_slice2.
+#[test]
+fn dual_bank_conflict_refused_younger_represents_with_successor() {
+    let mut h = Harness::<1>::new(None);
+    h.ic_sink.borrow_mut().refuse_bank_conflict = true;
+    let fi = h.ftq_in.clone();
+    let fpi = h.ftq_pair_in.clone();
+    // A [0x1000,0x1020) taken to B [0x1080,0x10a0); C is B's
+    // fallthrough [0x10a0,0x10c0). Window chunks: A 128%4=0,
+    // B 132%4=0 (same bank as A), C 133%4=1 (distinct from B).
+    // A+B arrive as one BAC pair insert, as in composition.
+    let mk = |bb: usize, start: u64, end: u64, target: u64| FTQInsertReq {
+        tid: 0,
+        bb_idx: Some(bb),
+        start_pc: start,
+        end_pc: end,
+        pred_target: target,
+        pred_target_valid: target != 0,
+        is_branch: target != 0,
+        term_kind: if target != 0 {
+            TermKind::Taken
+        } else {
+            TermKind::NoTerminal
+        },
+        term_slot: None,
+        window_base: start,
+        slots_valid: 0,
+    };
+    let pair = FTQPairInsertReq {
+        tid: 0,
+        fts: [mk(1, 0x1000, 0x1020, 0x1080), mk(2, 0x1080, 0x10a0, 0)],
+        count: 2,
+    };
+    h.sim.tick_with(|| fpi.call(pair));
+    let c = mk(3, 0x10a0, 0x10c0, 0);
+    h.sim.tick_with(|| fi.call(c));
+    for _ in 0..6 {
+        h.sim.tick();
+    }
+    let sink = h.ic_sink.borrow();
+    let bundles = &sink.bundles[..sink.bundle_len];
+    assert_eq!(bundles.len(), 2);
+    assert_eq!(&bundles[0][1..], &[2, 1, 0x1000, 0x1080]);
+    assert_eq!(&bundles[1][1..], &[2, 2, 0x1080, 0x10a0]);
+    assert_eq!(
+        bundles[1][0],
+        bundles[0][0] + 1,
+        "B+C re-presents in the cycle after the refusal, no bubble"
+    );
+    // A is presented exactly once; B twice (refused, then
+    // accepted); C once. No duplicate older request.
+    let presented: Vec<u64> = sink.items[..sink.len].iter().map(|r| r.vaddr).collect();
+    assert_eq!(presented, vec![0x1000, 0x1080, 0x1080, 0x10a0]);
+    drop(sink);
+    // No prediction replay: Fetch never resteers the predictor
+    // for a bank-conflict refusal.
+    assert!(
+        h.resteer_sink.borrow().last.is_none(),
+        "bank-conflict refusal must not replay prediction"
+    );
 }

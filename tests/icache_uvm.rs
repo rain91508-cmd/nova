@@ -5258,6 +5258,54 @@ impl<Dut> Mini<Dut> {
         self.sim.tick_with(|| c.call(r));
         self.drain();
     }
+
+
+    fn present_try(&mut self, lanes: FetchReqLanes) -> usize {
+        let f = self.fetch_in.clone();
+        let acc = Rc::new(Cell::new(usize::MAX));
+        let a2 = acc.clone();
+        self.sim.tick_with(|| a2.set(f.try_call(lanes).unwrap_or(0)));
+        self.drain();
+        acc.get()
+    }
+    /// One tick driving fetch presentation and a translation
+    /// response together (spec 5.8 just-accepted exception, and
+    /// the 4.3a TWB slot-reuse edge in the other order).
+    fn present_and_answer(&mut self, lanes: FetchReqLanes, resp: ITLBResp) -> usize {
+        let f = self.fetch_in.clone();
+        let c = self.itlb_in.clone();
+        let acc = Rc::new(Cell::new(usize::MAX));
+        let a2 = acc.clone();
+        self.sim.tick_with(|| {
+            a2.set(f.try_call(lanes).unwrap_or(0));
+            c.call(resp);
+        });
+        self.drain();
+        acc.get()
+    }
+    fn answer_and_present(&mut self, resp: ITLBResp, lanes: FetchReqLanes) -> usize {
+        let f = self.fetch_in.clone();
+        let c = self.itlb_in.clone();
+        let acc = Rc::new(Cell::new(usize::MAX));
+        let a2 = acc.clone();
+        self.sim.tick_with(|| {
+            c.call(resp);
+            a2.set(f.try_call(lanes).unwrap_or(0));
+        });
+        self.drain();
+        acc.get()
+    }
+    /// One tick driving a fill response and a flush together
+    /// (spec 5.9 flush wins over a same-cycle fill).
+    fn mem_and_flush(&mut self, mshr_id: usize, data: Bits<512>, r: ICacheFlushReq) {
+        let c = self.mem_in.clone();
+        let f = self.flush_in.clone();
+        self.sim.tick_with(|| {
+            c.call(ICacheMemResp { valid: true, data, mshr_id, error: false });
+            f.call(r);
+        });
+        self.drain();
+    }
     /// Fill one identity-mapped line through a miss.
     fn fill_line(&mut self, txn: u16, va: u64) {
         assert_eq!(self.present(FetchReqLanes::single(req(txn, va, 32))), 1);
@@ -5282,6 +5330,218 @@ fn mini_single() -> Mini<Single> {
 }
 fn mini_dual() -> Mini<Dual> {
     mini::<4, 2, 64, 4, 8, 8, 40, 2, 4, 2>()
+}
+
+
+/// Exact-cycle timing legs (spec 4.1a, 4.3a, 4.4e, 4.7j, 5.1,
+/// 5.2, 5.3, 5.6, 5.7, 5.8, 5.9): each Mini method is one tick,
+/// so tick counting is the cycle assertion. Internal read
+/// absence (4.1a set read, 4.4e refill read) and the 4.4f/5.10
+/// FO4 budget have no observable leg; the record states those
+/// structural/unverified-by-model.
+#[test]
+fn exact_cycle_timing_legs() {
+    // 5.1/4.1a: cycle 0 accept + translation issue, no response;
+    // cycle 1 nominal answer, hit response same cycle.
+    let mut m = mini_single();
+    m.fill_line(1, 0x1000);
+    let (nr, ni) = (m.resps.len(), m.itlbs.len());
+    assert_eq!(m.present(FetchReqLanes::single(req(2, 0x1000, 32))), 1);
+    assert_eq!(m.itlbs.len(), ni + 1, "5.1 translation issues in accept cycle");
+    assert_eq!(m.resps.len(), nr, "5.1 no response in accept cycle");
+    m.answer_itlb(itlb_resp(2, 0x1000, ITLB_PERM_FULL, 0, 0));
+    assert_eq!(m.resps.len(), nr + 1, "5.1 hit latency one cycle");
+    assert_eq!(m.resps[nr].txn_id, 2);
+    // 4.1a fault leg: fault answer responds same cycle, no mem
+    // fetch, replacement/tag state bit-identical (no set-read
+    // side effect is observable).
+    let repl = m.dut.borrow().state_repl_bits;
+    let valid = m.dut.borrow().state_tag_valid;
+    let nm = m.mems.len();
+    assert_eq!(m.present(FetchReqLanes::single(req(3, 0x1000, 32))), 1);
+    m.answer_itlb(itlb_resp(3, 0x1000, 0, 12, 0x1000));
+    assert_eq!(m.resps.last().unwrap().fault, 12, "4.1a fault same cycle");
+    assert_eq!(m.mems.len(), nm, "4.1a fault allocates no miss");
+    assert_eq!(m.dut.borrow().state_repl_bits, repl, "4.1a repl untouched");
+    assert_eq!(m.dut.borrow().state_tag_valid, valid, "4.1a tags untouched");
+    // 5.3: late translation hides; response in the answer cycle
+    // even when the answer is many cycles after acceptance.
+    assert_eq!(m.present(FetchReqLanes::single(req(4, 0x1000, 32))), 1);
+    for _ in 0..4 { m.tick(); }
+    let nr = m.resps.len();
+    m.answer_itlb(itlb_resp(4, 0x1000, ITLB_PERM_FULL, 0, 0));
+    assert_eq!(m.resps.len(), nr + 1, "5.3 no serial translation cycle");
+
+    // 5.8(i): same-cycle translation response resolves a
+    // just-accepted request in the accept cycle itself.
+    let mut m = mini_single();
+    m.fill_line(1, 0x1000);
+    let nr = m.resps.len();
+    let acc = m.present_and_answer(
+        FetchReqLanes::single(req(2, 0x1000, 32)),
+        itlb_resp(2, 0x1000, ITLB_PERM_FULL, 0, 0),
+    );
+    assert_eq!(acc, 1);
+    assert_eq!(m.resps.len(), nr + 1, "5.8 just-accepted resolves same cycle");
+    assert!(m.dut.borrow().state_twb.iter().all(|e| !e.valid), "5.8 TWB empty after");
+
+    // 5.2/4.4e: miss allocates in the answer cycle, memory fetch
+    // issues exactly one cycle after allocation, victim is stored
+    // at allocation, fill response in the memory-response cycle.
+    let mut m = mini_single();
+    assert_eq!(m.present(FetchReqLanes::single(req(1, 0x2000, 32))), 1);
+    m.answer_itlb(itlb_resp(1, 0x2000, ITLB_PERM_FULL, 0, 0));
+        m.tick();
+    assert_eq!(m.mems.len(), 1, "5.2 mem fetch allocation+1");
+    let mid = m.mems[0].mshr_id;
+    // State reads lag the delta commit by one tick in Mini; the
+    // stored victim is read here, before any fill can move it.
+    let victim = m.dut.borrow().state_mshr[mid].victim;
+    assert!(m.dut.borrow().state_mshr[mid].valid, "4.4e entry allocated");
+    for _ in 0..3 { m.tick(); }
+    assert!(m.resps.is_empty(), "5.2 silence while memory latency runs");
+    m.answer_mem(mid, line_data(0x2000), false);
+    assert_eq!(m.resps.len(), 1, "5.8 fill response in mem-response cycle");
+    m.tick();
+    {
+        let d = m.dut.borrow();
+        let mut found = false;
+        for bank in d.state_tag_valid.iter() {
+            for set in bank.iter() {
+                if set[victim] { found = true; }
+            }
+        }
+        assert!(found, "4.4e fill installs in stored victim way {victim}");
+    }
+
+    // 4.3a: TWB slot frees at the resolution edge; no same-cycle
+    // reuse. Four held translations fill TWB=4; answering one and
+    // presenting a fifth in the same cycle refuses the fifth;
+    // the next cycle accepts it.
+    let mut m = mini_single();
+    m.fill_line(1, 0x1000);
+    for t in 2..=5u16 {
+        assert_eq!(m.present(FetchReqLanes::single(req(t, 0x1000, 32))), 1, "held {t}");
+    }
+    assert_eq!(m.present_try(FetchReqLanes::single(req(6, 0x1000, 32))), 0, "TWB full refuses");
+    let epoch = m.dut.borrow().state_flush_epoch;
+    assert!(m.dut.borrow().state_twb.iter().filter(|e| e.valid)
+        .all(|e| e.epoch == epoch), "4.3a TWB records accept epoch");
+    let acc = m.answer_and_present(
+        itlb_resp(2, 0x1000, ITLB_PERM_FULL, 0, 0),
+        FetchReqLanes::single(req(6, 0x1000, 32)),
+    );
+    assert_eq!(acc, 0, "4.3a no same-cycle TWB slot reuse");
+    assert_eq!(m.present(FetchReqLanes::single(req(6, 0x1000, 32))), 1,
+        "4.3a slot reusable next cycle");
+
+    // 4.7j/5.3 flush leg: work starts the cycle after acceptance.
+    // Form 0: line still valid after the accept tick, invalid
+    // after the next, ack one tick later.
+    let mut m = mini_single();
+    m.fill_line(1, 0x1000);
+    let any_valid = |m: &Mini<Single>| m.dut.borrow().state_tag_valid.iter()
+        .any(|b| b.iter().any(|s| s.iter().any(|v| *v)));
+    assert!(any_valid(&m));
+    m.flush(flush_req(FLUSH_INVALIDATE_ALL, 0, 0));
+    assert!(any_valid(&m), "4.7j no invalidation in flush accept cycle");
+    assert_eq!(m.acks, 0);
+    m.tick();
+    assert_eq!(m.acks, 0, "4.7j apply cycle accept+1, ack not yet");
+    m.tick();
+    assert_eq!(m.acks, 1, "4.7j ack exact cycle accept+2");
+    assert!(!any_valid(&m), "4.7j invalidation applied (state read lags one tick)");
+    // Form 1: flush translation issues in accept+1, not accept.
+    let mut m = mini_single();
+    m.fill_line(1, 0x1000);
+    let ni = m.itlbs.len();
+    m.flush(flush_req(FLUSH_INVALIDATE_BY_VA, 0x1000, 0));
+    assert_eq!(m.itlbs.len(), ni, "4.7j form1 no translation in accept cycle");
+    m.tick();
+    assert_eq!(m.itlbs.len(), ni + 1, "4.7j form1 translation accept+1");
+    assert_eq!(m.itlbs[ni].txn_id, FLUSH_TXN_ID);
+
+    // 5.8(iii)+5.9: miss outstanding, flush applies, ack withheld
+    // on drain; fill in the DONE state answers the waiter and
+    // acks in that same cycle; the line is not resident after
+    // (flush wins, stale fill installs nothing).
+    let mut m = mini_single();
+    assert_eq!(m.present(FetchReqLanes::single(req(1, 0x2000, 32))), 1);
+    m.answer_itlb(itlb_resp(1, 0x2000, ITLB_PERM_FULL, 0, 0));
+    m.tick();
+    let mid = m.mems[0].mshr_id;
+    m.flush(flush_req(FLUSH_INVALIDATE_ALL, 0, 0));
+    m.tick();
+    assert_eq!(m.acks, 0, "ack withheld while miss drains");
+    m.answer_mem(mid, line_data(0x2000), false);
+    assert_eq!(m.resps.len(), 1, "5.9 waiter answered in fill cycle");
+    assert_eq!(m.acks, 1, "5.8 ack counts same-cycle miss free");
+    assert!(!any_valid(&m), "5.9 stale fill installs nothing");
+
+    // 5.9 same-tick fill+flush acceptance: waiter answered that
+    // cycle, resident line survives the accept cycle, flush
+    // invalidation applies the next cycle and wins at the edge.
+    let mut m = mini_single();
+    m.fill_line(1, 0x1000);
+    assert_eq!(m.present(FetchReqLanes::single(req(2, 0x2000, 32))), 1);
+    m.answer_itlb(itlb_resp(2, 0x2000, ITLB_PERM_FULL, 0, 0));
+    m.tick();
+    let mid = m.mems.last().unwrap().mshr_id;
+    let nr = m.resps.len();
+    m.mem_and_flush(mid, line_data(0x2000), flush_req(FLUSH_INVALIDATE_ALL, 0, 0));
+    assert_eq!(m.resps.len(), nr + 1, "5.9 fill answers in coincidence cycle");
+    assert!(any_valid(&m), "5.9 flush work not in accept cycle");
+    m.tick();
+    assert_eq!(m.acks, 0, "5.9 apply cycle, ack not yet");
+    m.tick();
+    assert_eq!(m.acks, 1, "5.9 ack exact cycle");
+    assert!(!any_valid(&m), "5.9 flush wins over same-cycle fill at edge");
+
+    // 4.8b: check-only against a pending miss returns check miss
+    // in its answer cycle, joins no miss entry, allocates none;
+    // the fill later answers only the data waiter.
+    let mut m = mini_single();
+    assert_eq!(m.present(FetchReqLanes::single(req(1, 0x2000, 32))), 1);
+    m.answer_itlb(itlb_resp(1, 0x2000, ITLB_PERM_FULL, 0, 0));
+    m.tick();
+    assert_eq!(m.mems.len(), 1);
+    let mid = m.mems[0].mshr_id;
+    assert_eq!(m.present(FetchReqLanes::single(check_req(2, 0x2000))), 1);
+    m.answer_itlb(itlb_resp(2, 0x2000, ITLB_PERM_FULL, 0, 0));
+    assert_eq!(m.resps.len(), 1, "check-only answers in answer cycle");
+    assert_eq!(m.resps[0].check_status, ICacheCheckStatus::CheckMiss);
+    assert_eq!(m.mems.len(), 1, "check-only allocates/joins no miss");
+    m.answer_mem(mid, line_data(0x2000), false);
+    assert_eq!(m.resps.len(), 2, "fill answers data waiter only");
+    assert_eq!(m.resps[1].txn_id, 1);
+
+    // 5.6/5.7 fill-before-lookup coincidence: a request whose
+    // translation answer lands in the fill cycle for its line
+    // skips the freed miss entry, parks, and hits next cycle
+    // with no second memory fetch (no same-cycle visibility of
+    // the installed line).
+    let mut m = mini_single();
+    assert_eq!(m.present(FetchReqLanes::single(req(1, 0x2000, 32))), 1);
+    m.answer_itlb(itlb_resp(1, 0x2000, ITLB_PERM_FULL, 0, 0));
+    m.tick();
+    let mid = m.mems[0].mshr_id;
+    assert_eq!(m.present(FetchReqLanes::single(req(2, 0x2020, 32))), 1);
+    // Same tick: fill response + translation answer for txn2.
+    {
+        let c = m.mem_in.clone();
+        let i = m.itlb_in.clone();
+        m.sim.tick_with(|| {
+            c.call(ICacheMemResp { valid: true, data: line_data(0x2000), mshr_id: mid, error: false });
+            i.call(itlb_resp(2, 0x2020, ITLB_PERM_FULL, 0, 0));
+        });
+        m.drain();
+    }
+    assert_eq!(m.resps.len(), 1, "5.7 only fill waiter answers in fill cycle");
+    assert_eq!(m.resps[0].txn_id, 1);
+    m.tick();
+    assert_eq!(m.resps.len(), 2, "5.6 parked retry hits next cycle");
+    assert_eq!(m.resps[1].txn_id, 2);
+    assert_eq!(m.mems.len(), 1, "5.6 no duplicate miss allocation");
 }
 
 /// F6: per-lane response ready. Lane-1 sink stalled: lane 0

@@ -386,6 +386,7 @@ pub mod pure {
         rec.is_acquire = is_acq;
         rec.is_release = is_rel;
         rec.force_virt = dr.force_virt;
+        rec.load_execute = dr.load_execute;
         rec.is_floating = is_floating_op(dr.op_class);
         rec.is_control = dr.is_branch || dr.is_uncond || dr.is_return;
         rec.pred_pc = dr.pred_pc;
@@ -1351,6 +1352,7 @@ impl<
                         orig_pc: dr.pc,
                         ft_token: FT_TOKEN_EMPTY,
                         line_ref: dr.line_ref,
+                        trace_ctx: dr.trace_ctx,
                         template: pure::build_trace_template(&dr),
                     };
                     trace_cap_batch.count = trace_cap_batch.count.wrapping_add(1);

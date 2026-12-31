@@ -84,6 +84,7 @@ fn phase3c_cold_build_publish_hit_partial_reuse_and_physical_invalidation_race()
             orig_pc: 0x1000 + (i as u64) * 4,
             ft_token: tok0,
             line_ref: lref,
+            trace_ctx: Default::default(),
             template: bank0[i as usize],
         });
     }

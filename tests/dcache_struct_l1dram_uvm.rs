@@ -621,9 +621,9 @@ fn staged_fill_precedence_and_suppression_gating() {
     h.ticks(2);
     let p1 = h.perf();
     assert_eq!(p1.fill_publications - p0.fill_publications, 1);
-    assert!(
-        p1.ram_port_conflicts > p0.ram_port_conflicts,
-        "fill write against same-cycle read claims is counted, not silent"
+    assert_eq!(
+        p1.ram_port_conflicts, p0.ram_port_conflicts,
+        "publication arbitrates every replica bank: no counted conflict"
     );
     assert_eq!(h.maint_way(line), Some(way), "refresh keeps the way");
     assert_eq!(
@@ -726,4 +726,152 @@ fn microtag_replicas_train_together() {
     assert_eq!(d.state_microtag[2][set][way], fp);
     cov.insert("microtag_storage_independent");
     assert_eq!(cov.len(), 2);
+}
+
+/// Tag-publication 1RW arbitration (0.2/2.8/3.8): the scan
+/// cycle writes lane replicas and data, the next cycle writes
+/// the maintenance replica and sets valid last. Maintenance
+/// lookups defer behind the write claim, a prologue accepted
+/// in the scan cycle on the publication bank keeps its tag
+/// read (that lane replica write defers), and no port
+/// conflict is counted.
+#[test]
+fn tag_publication_1rw_arbitration() {
+    let mut cov = BTreeSet::new();
+    let mut h = Rig::new();
+    h.ticks(2);
+    let resident = 0x2080u64; // set 2, bank 0
+    h.refill_gen(resident, 0);
+    assert!(h.maint_way(resident).is_some());
+
+    // Split publication: after the scan cycle the line is not
+    // yet valid through the maintenance replica; one cycle
+    // later publication completes with zero conflicts.
+    let line = 0x2000u64; // set 0, bank 0
+    let p0 = h.perf();
+    let rc = h.refill_in.clone();
+    h.sim.tick_with(|| {
+        rc.call(PL2RefillPush {
+            space: 0,
+            line_addr: line,
+            line_data: line_seed(line, 0),
+        });
+    });
+    h.cyc += 1;
+    h.collect();
+    assert!(
+        h.maint_way(line).is_none(),
+        "valid bit waits for the maintenance replica write"
+    );
+    assert_eq!(h.perf().fill_publications, p0.fill_publications);
+    // An independent read of the publishing line in the
+    // maintenance-write cycle defers behind the write claim,
+    // then hits the published line.
+    h.load(0, line, 40, 8);
+    let (_, resp) = h.wait_load_resp(40);
+    assert_eq!(resp.data, word(line, 0, 0), "deferred lookup hits");
+    h.ticks(2);
+    assert!(h.maint_way(line).is_some(), "publication completes");
+    assert_eq!(h.perf().fill_publications - p0.fill_publications, 1);
+    assert_eq!(
+        h.perf().ram_port_conflicts, p0.ram_port_conflicts,
+        "no counted tag-port conflict"
+    );
+    cov.insert("split_publication_maint_deferral");
+
+    // Prologue accepted before the refill push in the scan
+    // cycle, same tag bank, different resident line: the
+    // lane tag read wins, its replica write defers, and the
+    // resident hit status and data are unchanged.
+    let fill = 0x2040u64; // set 1, bank 1
+    let other = 0x20c0u64; // set 3, bank 1
+    h.refill_gen(other, 0);
+    assert!(h.maint_way(other).is_some());
+    let p0 = h.perf();
+    let pro = PairedLoadPrologue {
+        lane: 0,
+        tid: 1,
+        order: 0,
+        idx: 41,
+        is_frag1: false,
+        cflow_hint: 41,
+        vaddr: other,
+        size: 8,
+        use_bank_map: false,
+        bank_map: Default::default(),
+    };
+    let pc = h.prologue_in.clone();
+    let rc = h.refill_in.clone();
+    h.sim.tick_with(|| {
+        pc.call(pro);
+        rc.call(PL2RefillPush {
+            space: 0,
+            line_addr: fill,
+            line_data: line_seed(fill, 0),
+        });
+    });
+    h.cyc += 1;
+    h.collect();
+    let cont = PairedLoadContinuation {
+        space: 0,
+        lane: 0,
+        tid: 1,
+        cflow_hint: 41,
+        pa_valid: true,
+        paddr: other,
+        memory_type: MEM_TYPE_CACHEABLE,
+    };
+    let cc = h.cont_in.clone();
+    h.sim.tick_with(|| cc.call(cont));
+    h.cyc += 1;
+    h.collect();
+    let (_, presp) = h.wait_paired_resp(41);
+    assert_eq!(presp.data, word(other, 0, 0), "resident hit data");
+    assert!(
+        h.status_log
+            .iter()
+            .any(|(_, st)| st.cflow_hint == 41 && st.hit),
+        "resident line status hits in its C3 slot"
+    );
+    h.ticks(3);
+    assert!(h.maint_way(fill).is_some(), "fill publishes");
+    assert_eq!(
+        h.perf().ram_port_conflicts, p0.ram_port_conflicts,
+        "prologue port loss arbitrates, never conflicts"
+    );
+    cov.insert("prologue_scan_cycle_lane_write_deferral");
+
+    // CacheCtrl INVAL naming the publishing line in the
+    // maintenance-write cycle defers behind the write claim
+    // and removes the line after publication; it never
+    // acknowledges ahead of the publication.
+    let victim = 0x2100u64; // set 4, bank 0
+    let rc = h.refill_in.clone();
+    h.sim.tick_with(|| {
+        rc.call(PL2RefillPush {
+            space: 0,
+            line_addr: victim,
+            line_data: line_seed(victim, 0),
+        });
+    });
+    h.cyc += 1;
+    h.collect();
+    let cc = h.ctrl_in.clone();
+    h.sim.tick_with(|| {
+        cc.call(CacheCtrlCmd {
+            space: 0,
+            op: CBO_INVAL,
+            line_addr: victim,
+            tag: 0x42,
+        });
+    });
+    h.cyc += 1;
+    h.collect();
+    h.ticks(6);
+    assert!(
+        h.maint_way(victim).is_none(),
+        "deferred INVAL removes the published line"
+    );
+    cov.insert("ctrl_inval_defers_behind_publication");
+    assert_eq!(cov.len(), 3);
 }

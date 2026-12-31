@@ -36,6 +36,7 @@ fn accept_uop(
         orig_pc: pc,
         ft_token: FT_TOKEN_EMPTY,
         line_ref: lref,
+        trace_ctx: Default::default(),
         template: TraceTemplate { inst: 0x0010_0093, is_32bit: true, ..TRACE_TEMPLATE_EMPTY },
     }
 }
@@ -181,6 +182,7 @@ fn c13a_live_batched_capture_auto_seal_and_retire_publish() {
         orig_pc: 0x8000_1000,
         ft_token: FT_TOKEN_EMPTY,
         line_ref: line_ref(1, 0, 2),
+        trace_ctx: Default::default(),
         template: TRACE_TEMPLATE_EMPTY,
     };
     acc_batch.items[1] = TraceCaptureAccept {
@@ -193,6 +195,7 @@ fn c13a_live_batched_capture_auto_seal_and_retire_publish() {
         orig_pc: 0x8000_1004,
         ft_token: FT_TOKEN_EMPTY,
         line_ref: line_ref(1, 0, 2),
+        trace_ctx: Default::default(),
         template: tpl_branch,
     };
     acc_batch.count = 2;
@@ -273,6 +276,7 @@ fn c13b_live_builder_publishes_into_directory_and_buffer() {
         orig_pc: 0x8000_2000,
         ft_token: FT_TOKEN_EMPTY,
         line_ref: line_ref(3, 1, 4),
+        trace_ctx: Default::default(),
         from_trace: false,
         is_first_uop: true,
         is_last_uop: true,
@@ -285,6 +289,7 @@ fn c13b_live_builder_publishes_into_directory_and_buffer() {
         orig_pc: 0x8000_2004,
         ft_token: FT_TOKEN_EMPTY,
         line_ref: line_ref(3, 1, 4),
+        trace_ctx: Default::default(),
         from_trace: false,
         is_first_uop: true,
         is_last_uop: true,

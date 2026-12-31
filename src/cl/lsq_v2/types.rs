@@ -192,6 +192,7 @@ pub const CMD_LD: u8 = 0;
 pub const CMD_ST: u8 = 1;
 pub const CMD_ATOM_W: u8 = 2;
 pub const CMD_CBO_M: u8 = 3;
+pub const CMD_LD_X: u8 = 4;
 
 /// Violation kinds on `violation_signal` (Block §3.2, Parent §0).
 pub const VIOL_RAW_NUKE: u8 = 0;

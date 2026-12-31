@@ -4,7 +4,7 @@ The composed O3 core must not use the unbounded 64-bit `seqnum` counter
 as a functional ordering, arbitration, ABA-disambiguation, or wakeup-gating
 tag. All functional ordering decisions across ROB, IEW, Commit, IQ,
 Scoreboard, WriteBack, and LSQv2 are replaced with bounded,
-hardware-realizable tags (`RobTag`, per-slot `lq_gen`, and 10-bit packed
+hardware-realizable tags (`RobTag`, per-slot `lq_gen`, and 12-bit packed
 IQ `producer_tag`). `seqnum` is explicitly retained strictly as
 non-functional debug, FST tracing, Sail cosimulation, and checker
 metadata (for example, `debug_assert!` or testbench cross-checks verifying
@@ -57,7 +57,7 @@ the boundary is recorded), and a real trade-off among genuine alternatives.
    `resp.cflow_hint == lq_gen[resp.idx] as usize`, replacing
    `e.seqnum as usize` without needing a 64-bit tag in the cache pipeline.
 
-3. **IQ 10-bit packed producer ROB tag (`producer_tag: u16`).**
+3. **IQ 12-bit packed producer ROB tag (`producer_tag: u16`).** Current packing uses two generation bits and ten index bits; logical widths for the compact experiment follow ADR-0014's partition configuration.
    `pack_rob_tag(rob_gen, rob_idx) = ((rob_gen & 3) << 10) | (rob_idx & 0x3FF)`
    (`ROB_TAG_NONE = 0xFFFF`). Stored in `Scoreboard` alongside `producer_id`,
    in `DispatchCL`'s intra-batch dependency shadow, and in `IntIQEntry` /

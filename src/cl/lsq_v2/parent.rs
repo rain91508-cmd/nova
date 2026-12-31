@@ -154,6 +154,7 @@ pub struct ParentInsertLoadReq {
     pub is_acquire: bool,
     pub strictly_ordered: bool,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub dest_phys_reg: usize,
     pub cluster_id: usize,
     pub iq_local_id: usize,
@@ -364,6 +365,7 @@ pub struct PendingLqRecord {
     pub fs_owner: bool,
     pub amo_std_done: bool,
     pub force_virt: bool,
+    pub load_execute: bool,
     pub cluster_id: usize,
     pub iq_local_id: usize,
     pub executed: bool,
@@ -391,6 +393,7 @@ pub const PENDING_LQ_EMPTY: PendingLqRecord = PendingLqRecord {
     fs_owner: false,
     amo_std_done: false,
     force_virt: false,
+    load_execute: false,
     cluster_id: 0,
     iq_local_id: 0,
     executed: false,
@@ -3509,6 +3512,7 @@ impl<
                                         vaddr: cand.vaddr,
                                         size: cand.size,
                                         force_virt: cand.force_virt,
+                                        load_execute: cand.uop.load_execute,
                                     })
                                     .is_some();
                             if dir_ok {
@@ -5856,6 +5860,7 @@ impl<
                     && il.vec_uop.uop_idx.wrapping_add(1) == il.sib_total,
                 amo_std_done: false,
                 force_virt: il.force_virt,
+                load_execute: il.load_execute,
                 cluster_id: il.cluster_id,
                 iq_local_id: il.iq_local_id,
                 executed: false,

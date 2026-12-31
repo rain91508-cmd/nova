@@ -497,7 +497,8 @@ refusal!(refuse_standalone_sets_mismatch, "ITLBSets", ITLBCL<16, 8, 16, 4, 2>);
 
 // ---------------------------------------------------------------------
 // Root mode protocol asserts, spec section 4.1: mode 0 is
-// bare, mode 8 is Sv39, each other mode asserts at
+// bare, mode 8 is Sv39 (Sv39x4 in a guest root), each other
+// mode asserts at
 // presentation and never identity-translates. Mode 9 is
 // Sv48; mode 10 is Sv57. Both refuse on each root and port.
 // ---------------------------------------------------------------------
@@ -521,7 +522,7 @@ fn data_satp_mode_10_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn data_vsatp_mode_9_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = d_req(1, 0x1000, MMU_CMD_LD);
@@ -532,7 +533,7 @@ fn data_vsatp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn data_hgatp_mode_10_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = d_req(1, 0x1000, MMU_CMD_LD);
@@ -552,7 +553,7 @@ fn instr_satp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn instr_vsatp_mode_9_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = i_req(1, 0x1000);
@@ -563,7 +564,7 @@ fn instr_vsatp_mode_9_asserts() {
 }
 
 #[test]
-#[should_panic(expected = "guest root mode is not bare or Sv39")]
+#[should_panic(expected = "guest roots mode is not bare or Sv39/Sv39x4")]
 fn instr_hgatp_mode_10_asserts() {
     let mut h = default_geo::Harness::new();
     let mut req = i_req(1, 0x1000);
@@ -573,13 +574,17 @@ fn instr_hgatp_mode_10_asserts() {
     h.send_i(req);
 }
 
-/// The data-port canonical-address assert is covered in the
-/// S1 tests; this is the instruction-port twin.
+/// A non-canonical instruction address page-faults at
+/// intake; the data-port twin stands in the S1 tests.
 #[test]
-#[should_panic(expected = "non-canonical vaddr")]
-fn instr_noncanonical_va_asserts() {
+fn instr_noncanonical_va_page_faults() {
     let mut h = default_geo::Harness::new();
     h.send_i(i_req(1, 0x0080_0000_0000));
+    h.ticks(4);
+    let sink = h.i_resp.borrow();
+    assert_eq!(sink.len, 1, "one fault response");
+    assert_eq!(sink.items[0].fault, 12);
+    assert_eq!(h.pl2_len(), 0, "intake fault reads no table");
 }
 
 // Standalone form presentation asserts. The harness binds

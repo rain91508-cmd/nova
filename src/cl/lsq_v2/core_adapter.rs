@@ -89,6 +89,7 @@ pub struct CoreLqEntry {
     amo_sq_idx: usize,
     has_amo_sq: bool,
     force_virt: bool,
+    load_execute: bool,
     sq_snap: u64,
 
     // Core/LSQv2 protocol mapping state
@@ -134,6 +135,7 @@ const CORE_LQ_EMPTY: CoreLqEntry = CoreLqEntry {
     amo_sq_idx: 0,
     has_amo_sq: false,
     force_virt: false,
+    load_execute: false,
     sq_snap: 0,
     exec_received: false,
     is_vec: false,
@@ -410,6 +412,10 @@ pub mod pure {
         r.mpp = vctx.mpp;
         r.sum = vctx.sum;
         r.mxr = vctx.mxr;
+        r.vs_sum = vctx.vs_sum;
+        r.vs_mxr = vctx.vs_mxr;
+        r.spvp = vctx.spvp;
+        r.mpv = vctx.mpv;
         r.v = vctx.v;
         r.satp = vctx.satp;
         r.vsatp = vctx.vsatp;
@@ -1371,6 +1377,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 is_acquire: req.is_acquire,
                 strictly_ordered: req.strictly_ordered,
                 force_virt: req.force_virt,
+                load_execute: req.load_execute,
                 dest_phys_reg: req.dest_phys_reg,
                 cluster_id: req.cluster_id,
                 iq_local_id: req.iq_local_id,
@@ -2444,6 +2451,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 amo_sq_idx: req.sq_idx.unwrap_or(0),
                 has_amo_sq: req.sq_idx.is_some(),
                 force_virt: req.force_virt,
+                load_execute: req.load_execute,
                 sq_snap,
                 is_vec: req.vec_uop.isvec,
                 v2_rob_idx: pure::rob_extended_key(req.rob_gen, req.rob_idx),
@@ -2795,6 +2803,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 req.strictly_ordered = e.strictly_ordered;
                 req.aq_class = e.is_acquire || e.is_atomic;
                 req.force_virt = e.force_virt;
+                req.load_execute = e.load_execute;
                 req.cluster_id = el.cluster_id;
                 req.iq_local_id = el.iq_local_id;
                 self.lq[idx].v2_sc_exec_req = req;

@@ -794,11 +794,13 @@ impl L1H {
 }
 
 /// L1D fill deferral + data-bank 1RW (spec 0.2/3.8): a
-/// refill installs the cycle it is accepted (deferral
-/// bound zero after acceptance), and an independent hit
-/// read naming a data bank the fill writes defers one
-/// cycle instead of sharing the RAM, then returns the
-/// resident bytes. Zero counted overlaps throughout.
+/// refill publishes the cycle after acceptance (split
+/// publication: scan/data/lane writes, then the
+/// maintenance tag write sets valid last), and an
+/// independent hit read on the same maintenance bank
+/// defers both publication cycles instead of sharing
+/// the 1RW tag RAM, then returns the resident bytes.
+/// Zero counted overlaps throughout.
 ///
 /// Geometry: set 0 way 0 sector 0 is bank
 /// {group=0, slice=0}=0. A refill into set 8 (0x200)
@@ -825,8 +827,10 @@ fn l1d_fill_write_bank_defers_independent_read() {
     }
     let base = base.expect("baseline hit");
     h.ticks(3);
-    // Same-cycle refill (set 8) + hit read (set 0): the
-    // read defers exactly the fill-write cycle.
+    // Same-cycle refill (set 8) + hit read (set 0): both
+    // sets share maintenance bank 0, so the read defers
+    // the scan cycle and the maintenance-publication
+    // cycle.
     let rf = h.refill_in.clone();
     let lc = h.load_in.clone();
     h.sim.tick_with(|| {
@@ -860,9 +864,9 @@ fn l1d_fill_write_bank_defers_independent_read() {
     }
     let waited = waited.expect("deferred read completes");
     println!("l1d hit latency baseline {base}, under fill write {waited}");
-    assert_eq!(waited, base + 1, "read defers the fill-write cycle only");
+    assert_eq!(waited, base + 2, "read defers both publication cycles");
     cov.hit("fill_write_defers_read");
-    // The fill installed that same cycle: a load of the
+    // The fill published by then: a load of the
     // filled line hits at baseline latency with no refill.
     h.ticks(3);
     let t3 = h.load(0x0200, 3);
