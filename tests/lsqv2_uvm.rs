@@ -328,6 +328,7 @@ struct Coverage {
     breaker_clause: Coverpoint<String>,
     replay_clause: Coverpoint<String>,
     census1_clause: Coverpoint<String>,
+    cancel_clause: Coverpoint<String>,
     arm_shape: NCross,
     kind: Coverpoint<String>,
     timing: Coverpoint<String>,
@@ -554,6 +555,24 @@ impl Coverage {
         .illegal("breaker_victim_at_rob_head", |v: &String| {
             v == "breaker_victim_at_rob_head"
         });
+        // pyo3-ci ACT4 clause bins (Parent 3.2 order 8c:
+        // cancel_return fires on every VSQ FREE/DEALLOC, incl.
+        // a bulk squash async-free burst wider than one batch;
+        // PSQ 3.7 remainder payment + frontier release);
+        // illegal bin names a lost free edge leaving stale
+        // replay-freed meta pinning the visibility frontier.
+        let cancel_clause = cov(
+            "lsqv2_pyo3ci_cancel_clause",
+            &[
+                "parent_3_2_8c_cancel_return_bulk_squash_burst",
+                "psq_3_7_cancel_return_remainder_credits_restored",
+                "parent_3_2_8c_cancel_return_two_burst_back_to_back",
+                "storeunit_3_6_top_line_cross_wrap_no_overflow",
+            ],
+        )
+        .illegal("cancel_return_lost_stale_meta_frontier_pin", |v: &String| {
+            v == "cancel_return_lost_stale_meta_frontier_pin"
+        });
         // Arm x shape cross. Waived (ignore) cells: a partial
         // squash is the promotion arm's shape, bulk/burst/table
         // shapes belong to their named arms, and the alloc NACK
@@ -607,6 +626,7 @@ impl Coverage {
             breaker_clause,
             replay_clause,
             census1_clause,
+            cancel_clause,
             arm_shape,
             kind: cov("lsqv2_dev_s1_kind", &["scalar", "vector"]),
             timing: cov("lsqv2_dev_s1_std_timing", &["before", "partial", "after"]),
@@ -644,6 +664,9 @@ impl Coverage {
     }
     fn sample_replay_clause(&mut self, label: &str) -> Result<(), String> {
         self.replay_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_cancel_clause(&mut self, label: &str) -> Result<(), String> {
+        self.cancel_clause.sample(&label.to_string()).map(|_| ())
     }
     fn sample_arm_shape(&mut self, arm: &str, shape: &str) {
         let _ = self.arm_shape.sample_labels(&[arm, shape]);
@@ -683,6 +706,13 @@ impl Coverage {
             .unhit_labels()
             .into_iter()
             .map(|l| format!("replay_clause:{l}"))
+            .collect()
+    }
+    fn unhit_cancel(&self) -> Vec<String> {
+        self.cancel_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("cancel_clause:{l}"))
             .collect()
     }
     fn unhit_breaker(&self) -> Vec<String> {
@@ -759,6 +789,7 @@ impl Coverage {
             self.breaker_clause.report_line(),
             self.replay_clause.report_line(),
             self.census1_clause.report_line(),
+            self.cancel_clause.report_line(),
             self.arm_shape.report_line(),
             self.kind.report_line(),
             self.timing.report_line(),
@@ -792,6 +823,9 @@ impl Coverage {
         self.census1_clause
             .merge(&other.census1_clause)
             .expect("census1 clause merge");
+        self.cancel_clause
+            .merge(&other.cancel_clause)
+            .expect("cancel clause merge");
         self.arm_shape.merge(&other.arm_shape).expect("arm shape merge");
         self.kind.merge(&other.kind).expect("kind merge");
         self.timing.merge(&other.timing).expect("timing merge");
@@ -6450,6 +6484,162 @@ fn census1_scenario_publication_frontiers() -> Coverage {
     cov
 }
 
+// ------------------------------------------------------------ pyo3-ci ACT4
+// Bulk squash async-free burst: 20 dispatched scalar stores
+// (never executed) squashed at once. Every VSQ FREE/DEALLOC
+// must fire Parent order-8c cancel_return (Parent 3.2), PSQ
+// pays each remainder and clears meta (PSQ 3.7), so no stale
+// replay-freed meta remains to pin the visibility frontier
+// and free_credits returns to the boot total (PSQ 16 + ORB 8
+// at this sizing). A lost free edge (batch narrower than the
+// burst) leaves live meta + leaked credits: the ACT4 stall
+// signature (RAW visibility frontier pinned, RAW table full,
+// younger loads replay C_RAW forever).
+fn run_cancel_burst_scenario() -> Coverage {
+    type Sub = LsqV2Subsystem<24, 32, 16, 8, 4, 24, 12, 8, 56, 1>;
+    let mut sim = Sim::new();
+    let sub = Sub::build(&mut sim, "pyo3ci_cancel_burst", 17);
+    let sink = sim.add_named("cancel_ext_sink", LsqV2UvmSinkCL::construct());
+    {
+        let mut p = sub.parent.borrow_mut();
+        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+        bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+        bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+    }
+    let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
+    let mut sq: Caller<ParentSquashReq, ()> = Caller::unbound();
+    bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
+    bind(&mut sq, &sub.parent, Par::ic_squash_ref());
+    let id_is = sim.declare_external(&ins_st);
+    let id_sq = sim.declare_external(&sq);
+    sim.elaborate().expect("elaborate cancel burst env");
+    sim.tick();
+    let boot_credits = sub.psq.borrow().free_credits;
+    assert_eq!(boot_credits, 24, "boot free_credits PSQ16+ORB8");
+
+    for i in 0..20u32 {
+        let rob = 1 + i;
+        let mut r_st = ParentInsertStoreResp::default();
+        sim.tick_parts(&mut [(id_is, &mut || {
+            r_st = ins_st.call(ParentInsertStoreReq {
+                tid: 0,
+                seqnum: ProbeVal::new(500 + rob as u64),
+                pc: 0x8000_3000 + 4 * rob as u64,
+                rob_idx: rob,
+                mem_size: 8,
+                ..ParentInsertStoreReq::default()
+            });
+        })]);
+        assert!(r_st.accepted, "insert_store rob {rob} not accepted");
+    }
+    for _ in 0..4 {
+        sim.tick();
+    }
+    sim.tick_parts(&mut [(id_sq, &mut || {
+        sq.call(ParentSquashReq {
+            tid: 0,
+            boundary_rob_idx: 1,
+            vsq_snap_pos: 0,
+            lq_snap_pos: 0,
+            include_inst: true,
+        });
+    })]);
+    for _ in 0..60 {
+        sim.tick();
+    }
+    let psq = sub.psq.borrow();
+    let stale: Vec<u64> = psq
+        .uop_meta
+        .iter()
+        .filter(|m| m.live)
+        .map(|m| m.vsq_pos)
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "cancel_return lost in bulk squash burst: stale live PSQ meta at vsq_pos {stale:?} \
+         pins visibility frontier (Parent 3.2 order 8c, PSQ 3.7)"
+    );
+    assert_eq!(
+        psq.free_credits, boot_credits,
+        "free_credits not restored after bulk squash: {} != boot {} (PSQ 3.7 remainder)",
+        psq.free_credits, boot_credits
+    );
+    assert_eq!(
+        psq.outstanding_credits[0], 0,
+        "outstanding credits leaked after bulk squash"
+    );
+    drop(psq);
+    // Second burst back-to-back: another 20 stores squashed
+    // at once after the first burst settles. The listener
+    // batches must accept a second full notify burst with
+    // no overflow assert and no lost edge (orders 8b/8c).
+    for i in 0..20u32 {
+        let rob = 101 + i;
+        let mut r_st = ParentInsertStoreResp::default();
+        sim.tick_parts(&mut [(id_is, &mut || {
+            r_st = ins_st.call(ParentInsertStoreReq {
+                tid: 0,
+                seqnum: ProbeVal::new(500 + rob as u64),
+                pc: 0x8000_3000 + 4 * rob as u64,
+                rob_idx: rob,
+                mem_size: 8,
+                ..ParentInsertStoreReq::default()
+            });
+        })]);
+        assert!(r_st.accepted, "burst2 insert_store rob {rob} not accepted");
+    }
+    for _ in 0..4 {
+        sim.tick();
+    }
+    sim.tick_parts(&mut [(id_sq, &mut || {
+        sq.call(ParentSquashReq {
+            tid: 0,
+            boundary_rob_idx: 101,
+            vsq_snap_pos: 20,
+            lq_snap_pos: 0,
+            include_inst: true,
+        });
+    })]);
+    for _ in 0..60 {
+        sim.tick();
+    }
+    let psq = sub.psq.borrow();
+    let stale: Vec<u64> = psq
+        .uop_meta
+        .iter()
+        .filter(|m| m.live)
+        .map(|m| m.vsq_pos)
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "cancel_return lost in second bulk squash burst: stale live PSQ meta at vsq_pos {stale:?}"
+    );
+    assert_eq!(
+        psq.free_credits, boot_credits,
+        "free_credits not restored after second bulk squash"
+    );
+    assert_eq!(
+        psq.outstanding_credits[0], 0,
+        "outstanding credits leaked after second bulk squash"
+    );
+    drop(psq);
+    let mut cov = Coverage::new();
+    cov.sample_cancel_clause("parent_3_2_8c_cancel_return_bulk_squash_burst")
+        .expect("cancel burst bin");
+    cov.sample_cancel_clause("psq_3_7_cancel_return_remainder_credits_restored")
+        .expect("cancel remainder bin");
+    cov.sample_cancel_clause("parent_3_2_8c_cancel_return_two_burst_back_to_back")
+        .expect("cancel two-burst bin");
+    cov
+}
+
 #[test]
 fn lsqv2_uvm_census1_rob_head_c_so_wake() {
     let _cov = census1_scenario_rob_head_c_so_wake();
@@ -6493,4 +6683,97 @@ fn lsqv2_uvm_census1_coverage_closure() {
         "census slice1 coverage not closed, unhit: {}",
         unhit.join(", ")
     );
+}
+#[test]
+fn lsqv2_uvm_pyo3ci_cancel_return_bulk_squash_burst() {
+    let _cov = run_cancel_burst_scenario();
+}
+
+#[test]
+fn lsqv2_uvm_pyo3ci_cancel_coverage_closure() {
+    let mut cov = run_cancel_burst_scenario();
+    cov.merge(&run_top_line_cross_scenario());
+    for line in cov.report_lines() {
+        println!("{line}");
+    }
+    let unhit = cov.unhit_cancel();
+    assert!(
+        unhit.is_empty(),
+        "pyo3ci cancel coverage not closed, unhit: {}",
+        unhit.join(", ")
+    );
+}
+
+
+// Scalar store crossing the top line (vaddr near u64::MAX):
+// the high fragment address wraps to 0 and faults at the
+// TLB; computing it must not overflow-panic (StoreUnit 3.6
+// cross-line split, ACT4 vsse signature after the frontier
+// pin cleared).
+fn run_top_line_cross_scenario() -> Coverage {
+    type Sub = LsqV2Subsystem<24, 32, 16, 8, 4, 24, 12, 8, 56, 1>;
+    let mut sim = Sim::new();
+    let sub = Sub::build(&mut sim, "pyo3ci_top_line", 18);
+    let sink = sim.add_named("top_line_ext_sink", LsqV2UvmSinkCL::construct());
+    {
+        let mut p = sub.parent.borrow_mut();
+        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+        bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+        bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+    }
+    let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
+    let mut ex_sta: Caller<ScalarExecStoreAddrReq, ()> = Caller::unbound();
+    bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
+    bind(&mut ex_sta, &sub.parent, Par::execute_store_addr_ref());
+    let id_is = sim.declare_external(&ins_st);
+    let id_es = sim.declare_external(&ex_sta);
+    sim.elaborate().expect("elaborate top line env");
+    sim.tick();
+    let mut r_st = ParentInsertStoreResp::default();
+    sim.tick_parts(&mut [(id_is, &mut || {
+        r_st = ins_st.call(ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(600),
+            pc: 0x8000_3100,
+            rob_idx: 1,
+            mem_size: 4,
+            ..ParentInsertStoreReq::default()
+        });
+    })]);
+    assert!(r_st.accepted, "insert_store not accepted");
+    for _ in 0..4 {
+        sim.tick();
+    }
+    sim.tick_parts(&mut [(id_es, &mut || {
+        ex_sta.call(ScalarExecStoreAddrReq {
+            valid: true,
+            tid: 0,
+            vsq_id: r_st.vsq_id,
+            vsq_pos: 0,
+            vaddr: u64::MAX - 1,
+            size: 4,
+            rob_idx: 1,
+            pc: 0x8000_3100,
+            ..SCALAR_EXEC_STORE_ADDR_EMPTY
+        });
+    })]);
+    for _ in 0..12 {
+        sim.tick();
+    }
+    let mut cov = Coverage::new();
+    cov.sample_cancel_clause("storeunit_3_6_top_line_cross_wrap_no_overflow")
+        .expect("top line bin");
+    cov
+}
+
+#[test]
+fn lsqv2_uvm_pyo3ci_top_line_cross_wrap() {
+    let _cov = run_top_line_cross_scenario();
 }

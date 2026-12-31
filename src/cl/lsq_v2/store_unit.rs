@@ -1139,7 +1139,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 } else if crosses {
                     let (bm_lo, lo_bytes) =
                         load_unit::pure::build_scalar_line_bank_map(sr.vaddr, sr.size);
-                    let hi_vaddr = (sr.vaddr & !0x3F) + 64;
+                    let hi_vaddr = (sr.vaddr & !0x3F).wrapping_add(64); // top-line cross wraps; TLB faults the hi fragment
                     let hi_bytes = (sr.size as usize) - lo_bytes;
                     let (bm_hi, _) =
                         load_unit::pure::build_scalar_line_bank_map(hi_vaddr, hi_bytes as u8);

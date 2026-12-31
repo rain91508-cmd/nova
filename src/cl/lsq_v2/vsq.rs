@@ -1064,6 +1064,9 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
 
         // Step 2a: Separate FREE/DEALLOC step (VSQ §3.2 #1a).
         let mut free_notify = VSQ_FREE_NOTIFY_EMPTY;
+        // An unsent staged notify (downstream batch full)
+        // holds dealloc: overwriting it would lose free edges.
+        let notify_blocked = self.staged_free_notify.len > 0;
         let mut tid_d = 0;
         while tid_d < NT {
             let mut dealloc_cnt = 0usize;
@@ -1089,6 +1092,15 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     e.drained_armed && !e.resp_pending && !e.sc_verdict_pending
                 };
                 if !can_free {
+                    break;
+                }
+                // Lossless free edge: dealloc advances only
+                // when the notify batch has room, so every
+                // FREE/DEALLOC fires its listeners (Parent
+                // order 8b/8c) even in a bulk squash burst
+                // wider than one batch; the remainder frees
+                // next pass.
+                if notify_blocked || free_notify.len >= VSQ_FREE_NOTIFY_MAX {
                     break;
                 }
                 self.entries[idx].allocated = false;
