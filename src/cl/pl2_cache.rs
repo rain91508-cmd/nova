@@ -2,6 +2,19 @@
 //! `pl2_cache_cl.py` (`PL2_Block_Spec.md`, ADR 0044 / ADR 0045).
 //!
 //! Architecture & invariants:
+//! - Organization (spec 2.1/7.1): `NUM_CLUSTERS` x `NUM_BANKS`
+//!   banks, `SETS_PER_BANK` sets per bank, `NUM_SUBBANKS` tag
+//!   subbanks of `TAG_ROWS` rows. Tag/metadata RAMs are
+//!   [cluster][bank][subbank][tag row][way]; data is one RAM
+//!   per way and 16 B sector, [cluster][bank][set][way]
+//!   [sector]. The flat set index keeps its legacy value
+//!   (`cluster + C * (bank + K * set)`), so tags, MSHR/delta
+//!   indices and timing are unchanged. Mapped/scalar hit
+//!   capture and masked merge enable only the selected
+//!   sectors; full-line reads/writes (install, refill push,
+//!   victim/maintenance/warm-shutdown capture) enable every
+//!   sector. Enables are counted in the debug probe counters
+//!   `state_sector_rd_en` / `state_sector_wr_en`.
 //! - Sole owner of D-side miss tracking (MSHRs), dirty state (`state_dirty`),
 //!   writeback buffer (`state_wb_buf`), NC/IO one-shot slots (`state_nc_slot`),
 //!   and L1D refill-push upsert queue (`state_push_q`).
@@ -27,6 +40,34 @@
 //!   MSHR; a hit is accepted only with a reserved response token; and a
 //!   zero-mask cacheable scalar/`CBO.ZERO` store completes with a store
 //!   response instead of wedging the store channel.
+//! - Waiter merging (spec 2.3/3.3/3.10/7.2): one transaction
+//!   entry per key (the MSHR table is the flattened per-bank
+//!   pool; SELECT is `ST_ALLOCATED`, ACTIVE `ST_MEM_ISSUED`,
+//!   SETTLE `ST_FILL_DONE`/`ST_PUSH_PENDING`, FREE an invalid
+//!   entry). Compatible same-line demand merges as waiters on
+//!   the live entry in SELECT/ACTIVE -- load/IC/MMU/A-D reads
+//!   and hint promotion on a load acquisition, drains and
+//!   ordered stores on a store acquisition -- preserving each
+//!   waiter's source, identity, order, selection and
+//!   destination, answered exactly once (`resp_issued` is the
+//!   result credit). Incompatible demand (a stronger-permission
+//!   store against a load acquisition, a load against a store
+//!   acquisition, any demand against a settling entry, an
+//!   ordered device operation) never joins and never allocates
+//!   a second same-line entry: it is retained in its held
+//!   input / service record and rechecked until the entry
+//!   settles, then merges or hits. The waiter list grows only
+//!   below `MAX_W`; a full list retains the confirmed input
+//!   (backpressure, no drop, no second entry), and an exact
+//!   replay of a request that already owns a waiter adds no
+//!   second waiter. Entry allocation is reserve-admitted
+//!   (`pure::alloc_admitted`): demand cannot consume
+//!   `WriteReserve`, writes cannot consume `DemandReserve`,
+//!   hints use only the shared remainder; merging into a live
+//!   entry needs no allocation and is never reserve-gated. A
+//!   confirmed demand (load, drain, ordered store, IC/MMU, A/D)
+//!   promotes a hint acquisition before the next fill
+//!   arbitration, which then issues it at demand rank.
 //! - Exclusive verdict (§6.3): `excl` is set only for an authorized NC
 //!   LR/SC and is forwarded on the memory port in exclusive form; the
 //!   system reservation monitor's verdict returns in `PL2MemResp.exok`,
@@ -201,6 +242,42 @@
 //!   requests shutdown on a deactivate command while the
 //!   link stays Active and deactivates the wire only on
 //!   done, so copyback and snoop service keep the link.
+//! - Reserved-way generations (spec 2.3/3.3/3.4): an
+//!   allocating acquisition acquires a reserved way
+//!   (bank, row, way, owner transaction entry, 8-bit
+//!   generation) in the issue grant, before the read
+//!   leaves PL2; a full-overwrite acquisition with no
+//!   external read acquires at its install grant. Victim
+//!   choice excludes reserved ways (invalid unreserved
+//!   first, then clean without L1 copies, tree tie-break);
+//!   a demand with no eligible way revokes an unpromoted
+//!   prefetch reservation, otherwise the fill waits. The
+//!   reservation snapshots the victim key, permission,
+//!   presence and dirty generation (a per-way counter
+//!   bumped by every dirtying merge/install). Install
+//!   rechecks owner, generation, victim key, permission,
+//!   dirty state/generation and L1 acknowledgments under
+//!   the same exclusive grant as the destructive write:
+//!   a stale generation or a victim dirtied again rejects
+//!   the install, refreshes/reacquires the reservation
+//!   with a new generation and retries next cycle; a
+//!   victim cleaned or invalidated meanwhile installs
+//!   over the now-safe way. The old key loses visibility
+//!   and the new key becomes valid in the single install
+//!   commit, which carries only the complete returned
+//!   line, so no partial sector set is ever visible. A
+//!   generation candidate that would alias a live
+//!   reference (a stale MSHR reference or a victim
+//!   copyback record for the same way) is not issued:
+//!   acquisition waits for that reference to drain
+//!   (wrap drain) or takes another eligible way. A
+//!   victim/copyback record owns its snapshot and dirty
+//!   generation before issue, with location, permission,
+//!   release phase and copyback identity; a retained
+//!   clean clears dirty only for its matching snapshot
+//!   generation, so bytes dirtied after the snapshot
+//!   keep their obligation and need another clean or
+//!   copyback before removal.
 //! - FO4 stage split (spec 4.1/4.2, High tier 8-10, usable
 //!   5-8): a hit registers tag/way at accept, captures and
 //!   resolves transient/store overlay at accept+1, selects
@@ -217,6 +294,30 @@
 //!   same-cycle maintenance clear of the hit way captures
 //!   data at accept (rare bypass); install/ctrl-maintenance
 //!   against a pending tag stage defers one cycle (rare).
+//! - Cluster/bank schedule (spec 2.1/2.2/4.1/4.2/5.3/7): a
+//!   per-cycle grant ledger arbitrates every array access by
+//!   target cluster/bank/tag subbank. Each tag subbank grants
+//!   at most one operation (same-line requests coalesce into
+//!   that one operation, so a same-line fast cohort keeps its
+//!   accept+L2_LAT edge); bank data RAMs conflict by way and
+//!   sector; a write needs the write-capable service port of
+//!   its own cluster (2 service ports/cluster, 1 write-capable)
+//!   and a request uses only its target cluster. Rank order is
+//!   snoop (1) > aged compulsory (2, AgeLimit losses) >
+//!   confirmed demand/drain/maintenance/instruction/MMU/fill
+//!   (3) > speculative retry then lookup (4) > prefetch and
+//!   predictor update (5), rotating among equal-rank sources.
+//!   The snoop scheduler checks the shared tag subbank,
+//!   transaction entries, victim records and local writes in
+//!   parallel before its decision grant. Return selection is
+//!   two-level: each cluster selects up to R local load
+//!   results, the shared output admits up to R across the two
+//!   clusters and the uncached engine by ready age with
+//!   rotating source priority. Uncontested timing is
+//!   unchanged; only a genuine subbank/way-sector/port
+//!   conflict defers the losing operation, and a hit data
+//!   stage deferral is absorbed by the L2_LAT slack before
+//!   the ready edge moves.
 //! - Memory-port arbitration (§3.10): WB priority when `wb_occ >= NUM_WB / 2`,
 //!   else 3-way RR over WB / FILL / NCIO; I5 (1 outstanding req per line) and
 //!   I6 (WB-before-FILL per line).
@@ -240,6 +341,17 @@ use ratchet::{
     cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState,
 };
 
+/// Sector geometry (spec 2.1/7.1): line `B = 64`, sector
+/// `S = 16`, four sectors per line. Each bank holds one data
+/// RAM per way and sector; the data row is the set within the
+/// bank. A mapped access enables each selected sector once; a
+/// full-line access selects every sector of one way.
+pub const PL2_SECTOR_BYTES: usize = 16;
+pub const PL2_NUM_SECTORS: usize = 4;
+pub const PL2_SECTOR_MASK_ALL: u64 = 0b1111;
+pub type Pl2SectorBytes = [u8; PL2_SECTOR_BYTES];
+pub const PL2_SECTOR_ZERO: Pl2SectorBytes = [0u8; PL2_SECTOR_BYTES];
+
 pub const ST_ALLOCATED: u8 = 0;
 pub const ST_MEM_ISSUED: u8 = 1;
 pub const ST_FILL_DONE: u8 = 2;
@@ -247,6 +359,93 @@ pub const ST_PUSH_PENDING: u8 = 3;
 
 pub const CLS_LOAD: u8 = 0;
 pub const CLS_STORE: u8 = 1;
+
+/// Transaction-entry allocation classes for reserve admission
+/// (spec 2.3/7.2, `pure::alloc_admitted`).
+pub const ALLOC_DEMAND: u8 = 0;
+pub const ALLOC_WRITE: u8 = 1;
+pub const ALLOC_PREFETCH: u8 = 2;
+
+/// Spec bank count (spec 7.1: clusters x banks per
+/// cluster = 2 x 4). A reserved way names its bank as
+/// `cluster * NUM_BANKS + bank` and its row as the set
+/// within the bank, slicing the flat index with the
+/// sector mapping (`pure::cluster_of`/`bank_of`/
+/// `set_in_bank_of`); the geometry's bank count is
+/// `NUM_CLUSTERS * NUM_BANKS`, of which this is the
+/// spec-geometry value.
+pub const PL2_BANKS: usize = 8;
+
+/// Victim release phases (spec 2.3 victim record): the
+/// snapshot is captured, L1 copies are withdrawing, the
+/// copyback has issued, or the way is released.
+pub const VICTIM_RELEASE_NONE: u8 = 0;
+pub const VICTIM_RELEASE_CAPTURED: u8 = 1;
+pub const VICTIM_RELEASE_WITHDRAWING: u8 = 2;
+pub const VICTIM_RELEASE_COPYBACK: u8 = 3;
+pub const VICTIM_RELEASE_DONE: u8 = 4;
+
+/// Reserved way (spec 2.3): bank, row, way, owner
+/// transaction entry and generation. One record per
+/// physical way (`state_resv`, whose generation field
+/// retains the last issued generation after release so
+/// the next acquire advances it) and one reference per
+/// MSHR. A reference is live while its MSHR holds it,
+/// including after revocation, until it reacquires or
+/// retires; acquisition never reuses a generation value
+/// a live reference to the same way still names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ReservedWay {
+    pub valid: bool,
+    pub bank: usize,
+    pub row: usize,
+    pub way: usize,
+    pub owner: usize,
+    pub generation: u8,
+}
+
+pub const RESERVED_WAY_EMPTY: ReservedWay = ReservedWay {
+    valid: false,
+    bank: 0,
+    row: 0,
+    way: 0,
+    owner: 0,
+    generation: 0,
+};
+
+/// Victim snapshot taken when a way is reserved
+/// (spec 2.3/3.3): old key, dirty generation, location,
+/// permission, L1 presence and release phase. Install
+/// rechecks every field against the resident way; a
+/// mismatch that makes the way unsafe rejects the
+/// install and refreshes this snapshot under a new
+/// reservation generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct VictimSnapshot {
+    pub valid: bool,
+    pub line_addr: u64,
+    pub dirty: bool,
+    pub dirty_generation: u8,
+    pub index: usize,
+    pub way: usize,
+    pub permission: CohState,
+    pub pres_i: bool,
+    pub pres_d: bool,
+    pub release_phase: u8,
+}
+
+pub const VICTIM_SNAPSHOT_EMPTY: VictimSnapshot = VictimSnapshot {
+    valid: false,
+    line_addr: 0,
+    dirty: false,
+    dirty_generation: 0,
+    index: 0,
+    way: 0,
+    permission: CohState::Invalid,
+    pres_i: false,
+    pres_d: false,
+    release_phase: VICTIM_RELEASE_NONE,
+};
 
 // Spec §6.1 three-bit memory types (LSQ encoding; 3/4/6 are invalid
 // and fault before issue).
@@ -613,6 +812,24 @@ pub const PL2_SHARED_OPS: usize = 4 + PL2_SNOOP_SLOTS;
 /// Snoop slots (spec 7.2: eight slots, one issue per cycle).
 pub const PL2_SNOOP_SLOTS: usize = 8;
 
+/// Cluster/bank geometry (spec 2.1/7.1 defaults): C clusters,
+/// K banks per cluster, U tag subbanks per bank, 16-byte
+/// sectors. The flattened set index carries cluster in bit 0,
+/// bank in bits 2:1 and the tag-subbank bit in bit 3, so the
+/// tag RAM identity is the low four index bits at any
+/// geometry with at least C*K*U sets (smaller test geometries
+/// fold to fewer RAMs, never to a false parallel grant).
+pub const PL2_CLUSTERS: usize = 2;
+pub const PL2_BANKS_PER_CLUSTER: usize = 4;
+pub const PL2_TAG_SUBBANKS_PER_BANK: usize = 2;
+/// Service ports per cluster and the write-capable subset
+/// (spec 7.2); a service request uses only its own cluster.
+pub const PL2_SERVICE_PORTS_PER_CLUSTER: usize = 2;
+pub const PL2_WRITE_PORTS_PER_CLUSTER: usize = 1;
+/// Eligible losses before compulsory work enters rank 2
+/// (spec 2.2/7.2 AgeLimit).
+pub const PL2_AGE_LIMIT: usize = 8;
+
 /// Warm-shutdown sequencer phases (spec 6.4).
 pub const WS_IDLE: u8 = 0;
 pub const WS_DRAIN: u8 = 1;
@@ -707,6 +924,14 @@ const TOK_STAGE_CAPTURED: u8 = 3;
 
 const PUSH_ENQ_NONE: u64 = 1u64 << 62;
 
+/// One waiter record (spec 2.3): source (`is_load` plus `tid`;
+/// service sources retain their own record and merge by waiting
+/// on the entry), request identity (`idx`/`is_frag1`/
+/// `cflow_hint`), `order`, selection (`phys_addr`/`size`/
+/// `bank_map`, or `drain_mask`/`line_data` for a store waiter),
+/// destination (`want_refill` push, `resp_needed` store result)
+/// and result credit (`resp_issued`, set only on the accepted
+/// response transfer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2Waiter {
     pub tid: usize,
@@ -785,6 +1010,15 @@ pub struct MSHREntry<const MAX_W: usize = 8> {
     pub pf_promoted: bool,
     /// Cacheable-write sequence for order cuts (§6.3); 0 = none/old.
     pub wseq: u64,
+    /// Reserved-way reference (spec 3.3): acquired in the
+    /// issue grant before the allocating read leaves PL2
+    /// (at the install grant for a no-fetch overwrite).
+    /// `valid` stays set after revocation so the stale
+    /// reference remains a live generation reference
+    /// until reacquisition or retirement.
+    pub resv: ReservedWay,
+    /// Victim snapshot captured with the reservation.
+    pub victim: VictimSnapshot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -800,6 +1034,24 @@ pub struct WbEntry {
     /// obligation retained on error, spec 3.9/5.1); a victim
     /// or FLUSH/INVAL removal is `WriteBackFull`.
     pub retain: bool,
+    /// Victim record identity (spec 2.3): the dirty
+    /// generation of the snapshot this copyback owns
+    /// (captured before issue), its location and
+    /// permission, the release phase, a copyback identity
+    /// allocated at capture (the wire identity is
+    /// `mem_id`, assigned at issue), and the reservation
+    /// generation whose victim it is, when captured from
+    /// a reserved way. A retained clean discharges the
+    /// dirty obligation only while the resident dirty
+    /// generation still matches `dirty_generation`.
+    pub dirty_generation: u8,
+    pub loc_index: usize,
+    pub loc_way: usize,
+    pub permission: CohState,
+    pub release_phase: u8,
+    pub copyback_id: u64,
+    pub resv_generation: u8,
+    pub resv_valid: bool,
 }
 
 pub const WB_ENTRY_EMPTY: WbEntry = WbEntry {
@@ -810,6 +1062,14 @@ pub const WB_ENTRY_EMPTY: WbEntry = WbEntry {
     issued: false,
     wseq: 0,
     retain: false,
+    dirty_generation: 0,
+    loc_index: 0,
+    loc_way: 0,
+    permission: CohState::Invalid,
+    release_phase: VICTIM_RELEASE_NONE,
+    copyback_id: 0,
+    resv_generation: 0,
+    resv_valid: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -1039,8 +1299,11 @@ pub struct SvcEntry {
     pub fault: u16,
     pub data: CacheLineBytes,
     pub accept_cycle: u64,
-    /// Prefetch merged into an in-flight demand acquisition (§3.7).
-    pub merged_demand: bool,
+    /// Merged into a live acquisition as a waiter (§§2.3/3.7):
+    /// for a hint behind demand this is the late sample; for
+    /// ICache/MMU it only marks the retained waiter. A merged
+    /// waiter holds no service port until the fill lands.
+    pub merged_waiting: bool,
 }
 pub const SVC_ENTRY_EMPTY: SvcEntry = SvcEntry {
     valid: false,
@@ -1056,7 +1319,7 @@ pub const SVC_ENTRY_EMPTY: SvcEntry = SvcEntry {
     fault: 0,
     data: CACHE_LINE_ZERO,
     accept_cycle: 0,
-    merged_demand: false,
+    merged_waiting: false,
 };
 
 /// One PTE A/D CAS entry (§3.6, queue depth 2, one shared engine).
@@ -1295,8 +1558,51 @@ struct SetWay {
     way: usize,
 }
 
+/// Per-cycle array grant ledger (spec 2.2): one operation per
+/// tag subbank RAM and per bank data RAM (way+sector) per
+/// cycle. Requests for the same line coalesce into the one
+/// granted operation (tag compare / sector read broadcast,
+/// with at most one writer); a different line naming the
+/// same RAM loses and retries next cycle. Service-port
+/// counts are per cluster; only the write-capable subset
+/// admits a write. The ledger is tick-local arbitration
+/// state, rebuilt every cycle in rank order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+struct SchedLedger {
+    tag_valid: [bool; 16],
+    tag_line: [u64; 16],
+    tag_write: [bool; 16],
+    pred_claimed: [bool; 16],
+    // Data RAM identity: ((cluster*K + bank)*16 + way)*4 + sector.
+    data_valid: [bool; 512],
+    data_line: [u64; 512],
+    data_write: [bool; 512],
+    svc_ports: [usize; PL2_CLUSTERS],
+    svc_write_ports: [usize; PL2_CLUSTERS],
+    tag_conflicts: usize,
+    data_conflicts: usize,
+    svc_deferrals: usize,
+}
+
+const SCHED_LEDGER_EMPTY: SchedLedger = SchedLedger {
+    tag_valid: [false; 16],
+    tag_line: [0; 16],
+    tag_write: [false; 16],
+    pred_claimed: [false; 16],
+    data_valid: [false; 512],
+    data_line: [0; 512],
+    data_write: [false; 512],
+    svc_ports: [0; PL2_CLUSTERS],
+    svc_write_ports: [0; PL2_CLUSTERS],
+    tag_conflicts: 0,
+    data_conflicts: 0,
+    svc_deferrals: 0,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct PL2StepDelta<
+    const NUM_SETS: usize,
+    const ASSOC: usize,
     const NUM_MSHRS: usize,
     const MAX_W: usize,
     const NUM_WB: usize,
@@ -1304,6 +1610,10 @@ struct PL2StepDelta<
     const PUSH_DEPTH: usize,
     const N_RD: usize,
     const RESP_SLOTS: usize,
+    const NUM_CLUSTERS: usize,
+    const NUM_BANKS: usize,
+    const NUM_SUBBANKS: usize,
+    const TAG_ROWS: usize,
 > {
     arr_install: Option<ArrInstallOp>,
     arr_merge: Option<ArrMergeOp>,
@@ -1336,6 +1646,13 @@ struct PL2StepDelta<
     pred_train_count: usize,
     pred_trains: [SetWay; 4],
     next_mshr: [MSHREntry<MAX_W>; NUM_MSHRS],
+    next_resv: [[[[[ReservedWay; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    next_copyback_seq: u64,
+    resv_acquire_count: usize,
+    resv_stale_reject_count: usize,
+    resv_revoke_count: usize,
+    resv_wrap_drain_count: usize,
+    victim_dirty_again_count: usize,
     next_wb: [WbEntry; NUM_WB],
     next_nc: [NcSlot; NUM_NC],
     next_push: [PushEntry; PUSH_DEPTH],
@@ -1372,6 +1689,17 @@ struct PL2StepDelta<
     next_tok_seq: u64,
     next_ret_rr_load: usize,
     next_ret_rr_store: usize,
+    next_sched_rr_lane: usize,
+    next_sched_rr_spec: usize,
+    next_sched_rr_svc: usize,
+    next_sched_load_losses: [u8; N_RD],
+    next_sched_ctrl_losses: u8,
+    sched_tag_conflict_count: usize,
+    sched_data_conflict_count: usize,
+    sched_svc_deferral_count: usize,
+    sched_ret_cluster0_count: usize,
+    sched_ret_cluster1_count: usize,
+    sched_ret_nc_count: usize,
     next_endpoint_map: EndpointMap<16>,
     next_endpoint_cfg_refused: u64,
     next_ws_phase: u8,
@@ -1387,11 +1715,20 @@ struct PL2StepDelta<
     next_ws_withdraw_count: u64,
     next_ws_invalidate_count: u64,
     next_ws_pass_count: u64,
+    /// Data-RAM sector read enables granted this cycle, per
+    /// sector (spec 2.1); commit folds them into the probe
+    /// counters. Freshness-overlay reads of the resident
+    /// array are not granted RAM operations and do not count.
+    sector_rd_en: [u64; PL2_NUM_SECTORS],
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{MSHREntry, CLS_LOAD, PL2_WAITER_EMPTY, PUSH_ENQ_NONE, ST_ALLOCATED};
+    use super::{
+        MSHREntry, PL2Waiter, Pl2SectorBytes, ALLOC_PREFETCH, ALLOC_WRITE, CLS_LOAD,
+        PL2_NUM_SECTORS, PL2_SECTOR_BYTES, PL2_SECTOR_ZERO, PL2_WAITER_EMPTY,
+        PUSH_ENQ_NONE, RESERVED_WAY_EMPTY, ST_ALLOCATED, VICTIM_SNAPSHOT_EMPTY,
+    };
     use crate::cl::params::CACHE_BLK_SIZE;
     pub use crate::cl::pl2_flit::EndpointMap;
     use crate::cl::types::{CacheLineBytes, DcacheBankByte, CACHE_LINE_ZERO, DCACHE_BEAT_ZERO};
@@ -1419,7 +1756,110 @@ pub mod pure {
             pf_src: 0,
             pf_promoted: false,
             wseq: 0,
+            resv: RESERVED_WAY_EMPTY,
+            victim: VICTIM_SNAPSHOT_EMPTY,
         }
+    }
+
+    /// Entries protected for each of demand and writes (spec
+    /// 2.3/7.2: `DemandReserve = WriteReserve = 2` of `M = 16`
+    /// per bank, shared remainder 12). The flattened pool keeps
+    /// the ratio at any size (128 -> 16 each, shared 96; the
+    /// composed 8 -> 1 each, shared 6), with nonzero protected
+    /// and shared capacities whenever the pool can hold them.
+    pub fn reserve_each(num_mshrs: usize) -> usize {
+        if num_mshrs < 3 {
+            0
+        } else {
+            let r = num_mshrs.wrapping_div(8);
+            let r = if r < 1 { 1 } else { r };
+            let cap = num_mshrs.wrapping_sub(1).wrapping_div(2);
+            if r > cap {
+                cap
+            } else {
+                r
+            }
+        }
+    }
+
+    /// Reserve admission for a new transaction entry (spec 2.3):
+    /// demand allocation must leave `WriteReserve` entries
+    /// reachable by writes (free entries plus resident writes),
+    /// write allocation likewise for `DemandReserve`, and a
+    /// hint allocates only in the shared remainder (free entries
+    /// beyond both reserves). A refused demand/write is
+    /// retained by its caller and rechecked; a refused hint
+    /// drops. Merging into a live entry never allocates.
+    pub fn alloc_admitted(
+        class: u8,
+        free: usize,
+        demand_occ: usize,
+        write_occ: usize,
+        num_mshrs: usize,
+    ) -> bool {
+        let each = reserve_each(num_mshrs);
+        if class == ALLOC_PREFETCH {
+            free > each.wrapping_mul(2)
+        } else if class == ALLOC_WRITE {
+            free > 0 && free.wrapping_add(demand_occ) > each
+        } else {
+            free > 0 && free.wrapping_add(write_occ) > each
+        }
+    }
+
+    /// Exact replay of a load waiter (spec 2.3: a request that
+    /// already owns a waiter needs no second waiter): same
+    /// source, identity, order and selection. Destination
+    /// (`want_refill`) merges into the live entry instead.
+    pub fn waiter_replay_load(a: &PL2Waiter, b: &PL2Waiter) -> bool {
+        if !a.is_load
+            || !b.is_load
+            || a.tid != b.tid
+            || a.order != b.order
+            || a.idx != b.idx
+            || a.is_frag1 != b.is_frag1
+            || a.phys_addr != b.phys_addr
+            || a.size != b.size
+            || a.use_bank_map != b.use_bank_map
+        {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < 16 {
+            if a.bank_map[i].present != b.bank_map[i].present
+                || a.bank_map[i].bankaddr != b.bank_map[i].bankaddr
+            {
+                return false;
+            }
+            i = i.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Exact replay of a store waiter: same source, identity,
+    /// order, mask, payload and response obligation. A split
+    /// drain with a different mask/payload is a distinct waiter.
+    pub fn waiter_replay_store(a: &PL2Waiter, b: &PL2Waiter) -> bool {
+        if a.is_load
+            || b.is_load
+            || a.tid != b.tid
+            || a.order != b.order
+            || a.barrier != b.barrier
+            || a.idx != b.idx
+            || a.is_frag1 != b.is_frag1
+            || a.drain_mask != b.drain_mask
+            || a.resp_needed != b.resp_needed
+        {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < CACHE_BLK_SIZE {
+            if a.line_data[i] != b.line_data[i] {
+                return false;
+            }
+            i = i.wrapping_add(1);
+        }
+        true
     }
 
     pub fn line_addr_of(addr: u64) -> u64 {
@@ -1442,6 +1882,197 @@ pub mod pure {
 
     pub fn line_addr_from(tag: u64, index: usize, index_bits: u32) -> u64 {
         tag.wrapping_shl(6u32.wrapping_add(index_bits)) | (index as u64).wrapping_shl(6)
+    }
+
+
+    /// Physical mapping (spec 2.1). The flat set index is
+    /// `L mod NumSets` for line number `L = PA / B`; its low
+    /// bits slice into cluster, bank and set-within-bank:
+    /// `index = cluster + C * (bank + K * set)`, so the tag
+    /// (`floor(L / NumSets)`) and every flat-index consumer
+    /// (MSHR, delta ops, warm-shutdown scan) keep their exact
+    /// legacy values. All geometry factors are powers of two.
+    pub fn cluster_of(index: usize, num_clusters: usize) -> usize {
+        index & num_clusters.wrapping_sub(1)
+    }
+
+    pub fn bank_of(index: usize, num_clusters: usize, num_banks: usize) -> usize {
+        index.wrapping_shr(num_clusters.trailing_zeros()) & num_banks.wrapping_sub(1)
+    }
+
+    pub fn set_in_bank_of(index: usize, num_clusters: usize, num_banks: usize) -> usize {
+        let shift = num_clusters
+            .trailing_zeros()
+            .wrapping_add(num_banks.trailing_zeros());
+        index.wrapping_shr(shift)
+    }
+
+    /// Tag subbank (spec 2.1): `set_within_bank mod U`.
+    pub fn subbank_of(
+        index: usize,
+        num_clusters: usize,
+        num_banks: usize,
+        num_subbanks: usize,
+    ) -> usize {
+        set_in_bank_of(index, num_clusters, num_banks) & num_subbanks.wrapping_sub(1)
+    }
+
+    /// Tag row within its subbank (spec 2.1):
+    /// `floor(set_within_bank / U)`; the row holds all ways.
+    pub fn tag_row_of(
+        index: usize,
+        num_clusters: usize,
+        num_banks: usize,
+        num_subbanks: usize,
+    ) -> usize {
+        set_in_bank_of(index, num_clusters, num_banks)
+            .wrapping_shr(num_subbanks.trailing_zeros())
+    }
+
+    /// Inverse of the cluster/bank/set slice: the flat index.
+    pub fn flat_index(
+        cluster: usize,
+        bank: usize,
+        set: usize,
+        num_clusters: usize,
+        num_banks: usize,
+    ) -> usize {
+        cluster.wrapping_add(
+            num_clusters.wrapping_mul(bank.wrapping_add(num_banks.wrapping_mul(set))),
+        )
+    }
+
+    /// Sector containing a line byte offset (spec 2.1 bits 5:4
+    /// at the default geometry).
+    pub fn sector_of_offset(offset: usize) -> usize {
+        offset.wrapping_shr(4)
+    }
+
+    /// Sectors selected by a 64-bit byte mask: one enable bit
+    /// per sector holding at least one masked byte.
+    pub fn sector_mask_of_byte_mask(mask: u64) -> u64 {
+        let mut out = 0u64;
+        let mut s = 0usize;
+        while s < PL2_NUM_SECTORS {
+            let lo = s.wrapping_mul(PL2_SECTOR_BYTES);
+            let sector_bytes = mask.wrapping_shr(lo as u32) & 0xFFFF;
+            if sector_bytes != 0 {
+                out |= 1u64.wrapping_shl(s as u32);
+            }
+            s += 1;
+        }
+        out
+    }
+
+    /// Sectors selected by a scalar byte span.
+    pub fn sector_mask_of_span(offset: usize, size: usize) -> u64 {
+        sector_mask_of_byte_mask(span_mask(offset, size))
+    }
+
+    /// Sectors selected by a mapped (bank-map) beat: every
+    /// present byte's sector, each enabled once.
+    pub fn sector_mask_of_bank_map(bm: &[DcacheBankByte; 16]) -> u64 {
+        let mut out = 0u64;
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                let off = n.wrapping_add(16usize.wrapping_mul(bm[n].bankaddr as usize));
+                if off < CACHE_BLK_SIZE {
+                    out |= 1u64.wrapping_shl(sector_of_offset(off) as u32);
+                }
+            }
+            n += 1;
+        }
+        out
+    }
+
+    /// Sectors a load token selects: the scalar span plus, for
+    /// a mapped access, every present bank-map byte.
+    pub fn sector_mask_of_load(
+        offset: usize,
+        size: usize,
+        use_bank_map: bool,
+        bm: &[DcacheBankByte; 16],
+    ) -> u64 {
+        let mut out = sector_mask_of_span(offset, size);
+        if use_bank_map {
+            out |= sector_mask_of_bank_map(bm);
+        }
+        out
+    }
+
+    /// Read the selected sector RAMs of one way into a line;
+    /// unselected sectors read as zero and their RAMs are not
+    /// enabled. `PL2_SECTOR_MASK_ALL` is the full-line read.
+    pub fn assemble_sectors(
+        sectors: &[Pl2SectorBytes; PL2_NUM_SECTORS],
+        sector_mask: u64,
+    ) -> CacheLineBytes {
+        let mut out = CACHE_LINE_ZERO;
+        let mut s = 0usize;
+        while s < PL2_NUM_SECTORS {
+            if (sector_mask.wrapping_shr(s as u32) & 1) != 0 {
+                let mut i = 0usize;
+                while i < PL2_SECTOR_BYTES {
+                    out[s.wrapping_mul(PL2_SECTOR_BYTES).wrapping_add(i)] = sectors[s][i];
+                    i += 1;
+                }
+            }
+            s += 1;
+        }
+        out
+    }
+
+    /// Split a full line into its sectors (full-line write:
+    /// every sector RAM of the way is enabled).
+    pub fn split_sectors(line: &CacheLineBytes) -> [Pl2SectorBytes; PL2_NUM_SECTORS] {
+        let mut out = [PL2_SECTOR_ZERO; PL2_NUM_SECTORS];
+        let mut s = 0usize;
+        while s < PL2_NUM_SECTORS {
+            let mut i = 0usize;
+            while i < PL2_SECTOR_BYTES {
+                out[s][i] = line[s.wrapping_mul(PL2_SECTOR_BYTES).wrapping_add(i)];
+                i += 1;
+            }
+            s += 1;
+        }
+        out
+    }
+
+    /// One sector of a masked merge: masked bytes take the
+    /// overlay value, the rest keep the resident sector. Only
+    /// called for sectors the byte mask selects.
+    pub fn merge_sector(
+        sector: &Pl2SectorBytes,
+        sector_idx: usize,
+        mask: u64,
+        over: &CacheLineBytes,
+    ) -> Pl2SectorBytes {
+        let mut out = *sector;
+        let mut i = 0usize;
+        while i < PL2_SECTOR_BYTES {
+            let off = sector_idx.wrapping_mul(PL2_SECTOR_BYTES).wrapping_add(i);
+            if (mask.wrapping_shr(off as u32) & 1) != 0 {
+                out[i] = over[off];
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Fold one cycle of sector enables into the probe
+    /// counters (stateful-probe update RHS).
+    pub fn sector_en_merged(
+        cur: [u64; PL2_NUM_SECTORS],
+        delta: [u64; PL2_NUM_SECTORS],
+    ) -> [u64; PL2_NUM_SECTORS] {
+        let mut out = cur;
+        let mut s = 0usize;
+        while s < PL2_NUM_SECTORS {
+            out[s] = out[s].wrapping_add(delta[s]);
+            s += 1;
+        }
+        out
     }
 
     pub fn extract_bytes(line: &CacheLineBytes, offset: usize, size: usize) -> u64 {
@@ -1662,6 +2293,99 @@ pub mod pure {
         }
     }
 
+    /// Stable coherence state from the shared/dirty bits
+    /// (spec 5.1): SC/SD versus UC/UD for a valid way.
+    pub fn coh_state_of(shared: bool, dirty: bool) -> super::CohState {
+        match (shared, dirty) {
+            (true, true) => super::CohState::SharedDirty,
+            (true, false) => super::CohState::SharedClean,
+            (false, true) => super::CohState::UniqueDirty,
+            (false, false) => super::CohState::UniqueClean,
+        }
+    }
+
+    /// Cluster of a set index (spec 2.1: PA bit 6, index
+    /// bit 0), slicing with the sector mapping at the spec
+    /// geometry (`PL2_CLUSTERS` x `PL2_BANKS_PER_CLUSTER` x
+    /// `PL2_TAG_SUBBANKS_PER_BANK`); the ledger index bits
+    /// are the sector cluster/bank/subbank fields.
+    pub fn sched_cluster(index: usize) -> usize {
+        cluster_of(index, super::PL2_CLUSTERS)
+    }
+    /// Bank within the cluster (spec 2.1: PA bits 8:7).
+    pub fn sched_bank(index: usize) -> usize {
+        bank_of(index, super::PL2_CLUSTERS, super::PL2_BANKS_PER_CLUSTER)
+    }
+    /// Tag subbank RAM identity (spec 2.1/2.2): the sector
+    /// cluster, bank and subbank fields packed low-to-high
+    /// (the low four index bits at the spec geometry);
+    /// higher index bits are the tag row inside that RAM.
+    /// Geometries with fewer than 16 sets fold to the RAMs
+    /// that exist.
+    pub fn sched_tag_ram(index: usize, num_sets: usize) -> usize {
+        if num_sets < 16 {
+            return index & num_sets.wrapping_sub(1);
+        }
+        let sub = subbank_of(
+            index,
+            super::PL2_CLUSTERS,
+            super::PL2_BANKS_PER_CLUSTER,
+            super::PL2_TAG_SUBBANKS_PER_BANK,
+        );
+        sched_cluster(index)
+            .wrapping_add(super::PL2_CLUSTERS.wrapping_mul(sched_bank(index)))
+            .wrapping_add(
+                super::PL2_CLUSTERS
+                    .wrapping_mul(super::PL2_BANKS_PER_CLUSTER)
+                    .wrapping_mul(sub),
+            )
+    }
+    /// Sector mask (16-byte sectors, spec 2.1) of a byte mask.
+    pub fn sched_sector_mask(mask: u64) -> usize {
+        let mut out = 0usize;
+        let mut sec = 0usize;
+        while sec < 4 {
+            if mask.wrapping_shr(sec.wrapping_mul(16) as u32) & 0xFFFF != 0 {
+                out |= 1usize.wrapping_shl(sec as u32);
+            }
+            sec += 1;
+        }
+        out
+    }
+    /// Sector mask of a scalar span at `offset` of `size` bytes.
+    pub fn sched_span_sectors(offset: usize, size: usize) -> usize {
+        if size == 0 {
+            return 0;
+        }
+        sched_sector_mask(span_mask(offset, size))
+    }
+    /// Sector mask of a bank-mapped beat: the sectors its
+    /// present lanes name.
+    pub fn sched_beat_sectors(bm: &[DcacheBankByte; 16]) -> usize {
+        let mut out = 0usize;
+        let mut n = 0usize;
+        while n < 16 {
+            if bm[n].present {
+                out |= 1usize.wrapping_shl((bm[n].bankaddr & 3) as u32);
+            }
+            n += 1;
+        }
+        out
+    }
+    /// Bank data RAM identity (spec 2.1): one RAM per bank,
+    /// way and sector; the set within the bank is its row, so
+    /// different rows of one RAM still conflict.
+    pub fn sched_data_ram(index: usize, way: usize, sector: usize) -> usize {
+        let bank_id = sched_cluster(index)
+            .wrapping_mul(super::PL2_BANKS_PER_CLUSTER)
+            .wrapping_add(sched_bank(index));
+        bank_id
+            .wrapping_mul(16)
+            .wrapping_add(way & 15)
+            .wrapping_mul(4)
+            .wrapping_add(sector & 3)
+    }
+
     /// Victim rank (3.3, mirrors pl2_chi::victim_rank): invalid,
     /// clean without L1 copies, dirty without L1 copies, clean
     /// with copies, dirty with copies.
@@ -1679,10 +2403,14 @@ pub mod pure {
         }
     }
 
-    /// Section 3.3 victim choice by presence rank; the tree
-    /// pseudo-LRU choice breaks ties inside the best group
-    /// present. (Way reservation is target structure: selection
-    /// here is at install, so no way is reserved.)
+    /// Section 3.3 victim choice by presence rank over
+    /// unreserved ways only: an invalid unreserved way
+    /// first, then a clean way without L1 copies, then
+    /// the other ways without L1 copies, then the rest;
+    /// the tree pseudo-LRU choice breaks ties inside the
+    /// best eligible group present. `None` when every way
+    /// is reserved: the acquisition waits or revokes a
+    /// lower-priority prefetch reservation (3.3).
     pub fn victim_way(
         bits: u32,
         levels: usize,
@@ -1691,18 +2419,24 @@ pub mod pure {
         dirty: &[bool],
         pres_i: &[bool],
         pres_d: &[bool],
-    ) -> usize {
-        let mut best_rank = 4usize;
+        reserved: &[bool],
+    ) -> Option<usize> {
+        let mut best_rank = 5usize;
         let mut w = 0;
         while w < assoc {
-            let rank = victim_rank(valid[w], dirty[w], pres_i[w] || pres_d[w]);
-            if rank < best_rank {
-                best_rank = rank;
+            if !reserved[w] {
+                let rank = victim_rank(valid[w], dirty[w], pres_i[w] || pres_d[w]);
+                if rank < best_rank {
+                    best_rank = rank;
+                }
             }
             w += 1;
         }
+        if best_rank == 5 {
+            return None;
+        }
         // Tree walk: at each node prefer the pseudo-LRU child subtree
-        // when it contains a best-group way, else take the other.
+        // when it contains an eligible best-group way, else take the other.
         let mut node = 0usize;
         let mut d = 0;
         while d < levels {
@@ -1715,17 +2449,19 @@ pub mod pure {
             let mut pref_any = false;
             let mut i = base;
             while i < base.wrapping_add(span) && i < assoc {
-                let rank = victim_rank(valid[i], dirty[i], pres_i[i] || pres_d[i]);
-                if rank == best_rank {
-                    pref_any = true;
-                    break;
+                if !reserved[i] {
+                    let rank = victim_rank(valid[i], dirty[i], pres_i[i] || pres_d[i]);
+                    if rank == best_rank {
+                        pref_any = true;
+                        break;
+                    }
                 }
                 i += 1;
             }
             node = if pref_any { pref } else { other };
             d += 1;
         }
-        node.wrapping_sub(assoc.wrapping_sub(1))
+        Some(node.wrapping_sub(assoc.wrapping_sub(1)))
     }
 }
 
@@ -1741,52 +2477,112 @@ pub struct PL2CacheCL<
     const N_RD: usize = DCACHE_READ_PORTS,
     const L2_LAT: usize = L2_HIT_LAT,
     const RESP_SLOTS: usize = 64,
+    // Cluster/bank organization (spec 2.1/7.1): clusters `C`,
+    // banks per cluster `K`, sets per bank `D`, tag subbanks
+    // per bank `U`, tag rows per subbank `D / U`. Defaults are
+    // the spec 1 MiB geometry; `NUM_SETS = C * K * D` and
+    // `SETS_PER_BANK = U * TAG_ROWS` are refused otherwise in
+    // `construct` (derived array dimensions cannot be spelled
+    // in const generics, so they are explicit parameters,
+    // as in ICacheV2CL bank geometry).
+    const NUM_CLUSTERS: usize = 2,
+    const NUM_BANKS: usize = 4,
+    const SETS_PER_BANK: usize = 256,
+    const NUM_SUBBANKS: usize = 2,
+    const TAG_ROWS: usize = 128,
 > {
-    // Tag / data / dirty arrays + tree-PLRU.
-    #[state(default = [[false; ASSOC]; NUM_SETS])]
-    pub state_valid: [[bool; ASSOC]; NUM_SETS],
-    #[state(default = [[0; ASSOC]; NUM_SETS])]
-    pub state_tag: [[u64; ASSOC]; NUM_SETS],
-    #[state(default = [[CACHE_LINE_ZERO; ASSOC]; NUM_SETS])]
-    pub state_data: [[CacheLineBytes; ASSOC]; NUM_SETS],
-    #[state(default = [[false; ASSOC]; NUM_SETS])]
-    pub state_dirty: [[bool; ASSOC]; NUM_SETS],
+    // Tag / metadata / data storage, organized by the spec
+    // 2.1 physical mapping. Tag and per-way metadata live in
+    // tag-subbank RAMs indexed
+    // [cluster][bank][subbank][tag row][way] (the row holds
+    // all ways); data lives in one RAM per way and sector
+    // indexed [cluster][bank][set in bank][way][sector],
+    // the data row being the set within the bank. Flat set
+    // indices elsewhere slice into these coordinates with
+    // the `pure::*_of` mapping helpers, so tags and flat
+    // indices keep their legacy values exactly.
+    #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_valid: [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    #[state(default = [[[[[0; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_tag: [[[[[u64; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    #[state(default = [[[[[PL2_SECTOR_ZERO; PL2_NUM_SECTORS]; ASSOC]; SETS_PER_BANK]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_data:
+        [[[[[Pl2SectorBytes; PL2_NUM_SECTORS]; ASSOC]; SETS_PER_BANK]; NUM_BANKS]; NUM_CLUSTERS],
+    #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_dirty: [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
     /// Shared permission bit (spec 5.1): with valid/dirty this
     /// is the stable SC/SD vs UC/UD distinction. Only a Unique
     /// copy permits local modification.
-    #[state(default = [[false; ASSOC]; NUM_SETS])]
-    pub state_shared: [[bool; ASSOC]; NUM_SETS],
-    #[state(default = [0; NUM_SETS])]
-    pub state_repl_bits: [u32; NUM_SETS],
+    #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_shared: [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    #[state(default = [[[[0; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_repl_bits: [[[[u32; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
     /// Write sequence that last dirtied each way (§6.3 order cuts).
-    #[state(default = [[0; ASSOC]; NUM_SETS])]
-    pub state_line_wseq: [[u64; ASSOC]; NUM_SETS],
+    #[state(default = [[[[[0; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_line_wseq: [[[[[u64; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
     /// Installed-prefetch provenance (§3.7): source + unused until
     /// first demand use or replacement.
-    #[state(default = [[false; ASSOC]; NUM_SETS])]
-    pub state_pf_tag_valid: [[bool; ASSOC]; NUM_SETS],
-    #[state(default = [[0; ASSOC]; NUM_SETS])]
-    pub state_pf_tag_src: [[usize; ASSOC]; NUM_SETS],
-    #[state(default = [[false; ASSOC]; NUM_SETS])]
-    pub state_pf_tag_ipf: [[bool; ASSOC]; NUM_SETS],
+    #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_pf_tag_valid:
+        [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    #[state(default = [[[[[0; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_pf_tag_src: [[[[[usize; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_pf_tag_ipf: [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
     // Inclusive presence bits (2.4): 2 bits/line, 32 Kibit at the
     // production geometry. D is set before a refill push can be
     // accepted, I before an ICache fill/prefetch response can be
     // accepted; each clears only on back-invalidation ack or
     // proof of absence. A silent L1 replacement leaves the bit
     // set (conservative false positive).
-    #[state(default = [[false; ASSOC]; NUM_SETS])]
-    pub state_pres_i: [[bool; ASSOC]; NUM_SETS],
-    #[state(default = [[false; ASSOC]; NUM_SETS])]
-    pub state_pres_d: [[bool; ASSOC]; NUM_SETS],
-    // Way predictor (3.2): packed 6-bit entries, one per set
-    // (16 subbanks x 128 rows flattened), index folds the line
-    // number by XOR (pl2_chi::fold_index).
-    #[state(default = [0; NUM_SETS])]
-    pub state_pred: [u8; NUM_SETS],
+    #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_pres_i: [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    #[state(default = [[[[[false; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_pres_d: [[[[[bool; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    // Way predictor (3.2): packed 6-bit entries, one RAM per
+    // tag subbank [cluster][bank][subbank][row]. The index
+    // still folds the line number by XOR into the flat
+    // NUM_SETS width (pl2_chi::fold_index) and slices into
+    // subbank coordinates, so aliasing is unchanged; folding
+    // into the per-subbank row width is a later slice.
+    #[state(default = [[[[0; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_pred: [[[[u8; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    /// Reserved-way table (spec 2.3/3.3): one record per
+    /// physical way; `valid` marks a live reservation,
+    /// `generation` retains the last issued generation
+    /// after release. Separate metadata beside the tag
+    /// row in the same cluster/bank/subbank/row
+    /// coordinates, as the spec organization states.
+    #[state(default = [[[[[RESERVED_WAY_EMPTY; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_resv: [[[[[ReservedWay; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    /// Per-way dirty generation: bumped by every dirtying
+    /// merge and dirty install, so a victim/clean snapshot
+    /// names exactly the dirty bytes it owns and a later
+    /// write is a different obligation (spec 3.3).
+    #[state(default = [[[[[0; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS])]
+    pub state_dirty_gen: [[[[[u8; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+    /// Copyback identity allocator (spec 2.3 victim
+    /// record), allocated at snapshot capture.
+    #[state(default = 1)]
+    pub state_copyback_seq: u64,
+    /// Reserved-way discipline accounting (debug probes):
+    /// acquisitions, stale-generation install rejects,
+    /// prefetch reservation revocations, acquisition
+    /// attempts held by the generation wrap drain, and
+    /// victims dirtied again after reservation.
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_resv_acquire_count: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_resv_stale_reject_count: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_resv_revoke_count: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_resv_wrap_drain_count: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_victim_dirty_again_count: ProbeState<u64>,
 
     // Miss / writeback / uncached / refill-push / response-token tables.
-    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fill_state: CohState::Invalid, fill_state_valid: false, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0 }; NUM_MSHRS])]
+    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fill_state: CohState::Invalid, fill_state_valid: false, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0, resv: RESERVED_WAY_EMPTY, victim: VICTIM_SNAPSHOT_EMPTY }; NUM_MSHRS])]
     pub state_mshr: [MSHREntry<MAX_W>; NUM_MSHRS],
     #[state(default = [WB_ENTRY_EMPTY; NUM_WB])]
     pub state_wb_buf: [WbEntry; NUM_WB],
@@ -1849,6 +2645,16 @@ pub struct PL2CacheCL<
     pub state_prefer_unique_unique_action: ProbeState<u64>,
     #[probe(state, layer = "debug", default = 0)]
     pub state_prefer_unique_shared_action: ProbeState<u64>,
+    /// Data-RAM sector enables (spec 2.1), per sector: read
+    /// enables granted to hit capture and full-line captures
+    /// (victim/maintenance/warm-shutdown), write enables at
+    /// install (full line) and masked merge (selected
+    /// sectors only). Debug observability for the sector
+    /// organization; design logic never reads them.
+    #[probe(state, layer = "debug", default = [0; PL2_NUM_SECTORS])]
+    pub state_sector_rd_en: ProbeState<[u64; PL2_NUM_SECTORS]>,
+    #[probe(state, layer = "debug", default = [0; PL2_NUM_SECTORS])]
+    pub state_sector_wr_en: ProbeState<[u64; PL2_NUM_SECTORS]>,
     #[state(default = 0)]
     pub state_cycle: u64,
     // Warm-shutdown sequencer (spec 6.4): phase, scan set
@@ -1960,6 +2766,37 @@ pub struct PL2CacheCL<
     pub state_ret_rr_load: usize,
     #[state(default = 0)]
     pub state_ret_rr_store: usize,
+    /// Rotating equal-rank source cursors (spec 2.2): fast
+    /// load lanes, speculative lanes and service classes each
+    /// start arbitration after the last granted source.
+    #[state(default = 0)]
+    pub state_sched_rr_lane: usize,
+    #[state(default = 0)]
+    pub state_sched_rr_spec: usize,
+    #[state(default = 0)]
+    pub state_sched_rr_svc: usize,
+    /// Eligible grant losses per held fast lane / maintenance
+    /// command (spec 2.2): at AgeLimit the work enters rank 2
+    /// and claims before ordinary rank-3 work.
+    #[state(default = [0; N_RD])]
+    pub state_sched_load_losses: [u8; N_RD],
+    #[state(default = 0)]
+    pub state_sched_ctrl_losses: u8,
+    /// Scheduler accounting (spec 2.2/4.2): losing tag/data
+    /// grants, service-port deferrals, and load returns
+    /// selected per cluster / from the uncached engine.
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_sched_tag_conflicts: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_sched_data_conflicts: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_sched_svc_deferrals: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_sched_ret_cluster0: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_sched_ret_cluster1: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_sched_ret_nc: ProbeState<u64>,
 
     // Layer-1 pending buffers (`vis = bypass`).
     #[pending(vis = bypass)]
@@ -2016,7 +2853,23 @@ pub struct PL2CacheCL<
     // Staged commit delta.
     #[pending]
     next_step:
-        Pending<PL2StepDelta<NUM_MSHRS, MAX_W, NUM_WB, NUM_NC, PUSH_DEPTH, N_RD, RESP_SLOTS>>,
+        Pending<
+            PL2StepDelta<
+                NUM_SETS,
+                ASSOC,
+                NUM_MSHRS,
+                MAX_W,
+                NUM_WB,
+                NUM_NC,
+                PUSH_DEPTH,
+                N_RD,
+                RESP_SLOTS,
+                NUM_CLUSTERS,
+                NUM_BANKS,
+                NUM_SUBBANKS,
+                TAG_ROWS,
+            >,
+        >,
 
     // Caller outputs.
     #[caller]
@@ -2135,6 +2988,11 @@ impl<
         const N_RD: usize,
         const L2_LAT: usize,
         const RESP_SLOTS: usize,
+    const NUM_CLUSTERS: usize,
+    const NUM_BANKS: usize,
+    const SETS_PER_BANK: usize,
+    const NUM_SUBBANKS: usize,
+    const TAG_ROWS: usize,
     >
     PL2CacheCL<
         NUM_SETS,
@@ -2147,10 +3005,39 @@ impl<
         N_RD,
         L2_LAT,
         RESP_SLOTS,
+        NUM_CLUSTERS,
+        NUM_BANKS,
+        SETS_PER_BANK,
+        NUM_SUBBANKS,
+        TAG_ROWS,
     >
 {
     pub fn construct() -> Self {
         assert!(NUM_SETS.is_power_of_two(), "PL2: NUM_SETS must be pow2");
+        // Cluster/bank geometry (spec 2.1/7.1): factors are
+        // powers of two and quotients integral; an
+        // inconsistent geometry is refused, never silently
+        // remapped.
+        assert!(
+            NUM_CLUSTERS.is_power_of_two()
+                && NUM_BANKS.is_power_of_two()
+                && SETS_PER_BANK.is_power_of_two()
+                && NUM_SUBBANKS.is_power_of_two()
+                && TAG_ROWS.is_power_of_two(),
+            "PL2: cluster/bank geometry factors must be pow2"
+        );
+        assert!(
+            NUM_SETS == NUM_CLUSTERS * NUM_BANKS * SETS_PER_BANK,
+            "PL2: NUM_SETS ({NUM_SETS}) must equal NUM_CLUSTERS*NUM_BANKS*SETS_PER_BANK"
+        );
+        assert!(
+            SETS_PER_BANK == NUM_SUBBANKS * TAG_ROWS,
+            "PL2: SETS_PER_BANK ({SETS_PER_BANK}) must equal NUM_SUBBANKS*TAG_ROWS"
+        );
+        assert!(
+            PL2_NUM_SECTORS * PL2_SECTOR_BYTES == CACHE_BLK_SIZE,
+            "PL2: sectors must tile the line"
+        );
         assert!(ASSOC.is_power_of_two(), "PL2: ASSOC must be pow2");
         assert!(L2_LAT >= L1_HIT_LAT, "I7: L2_LAT >= L1_HIT_LAT");
         assert!(NUM_MSHRS >= 2 && NUM_WB >= 2 && NUM_NC >= 2 && PUSH_DEPTH >= 2);
@@ -2205,8 +3092,8 @@ impl<
 
         // 2. Resident PL2 data arrays (newer than any earlier eviction).
         for w in 0..ASSOC {
-            if self.state_valid[index][w] && self.state_tag[index][w] == tag {
-                data = self.state_data[index][w];
+            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tag {
+                data = pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][w], PL2_SECTOR_MASK_ALL);
                 cover = u64::MAX;
                 break;
             }
@@ -2276,8 +3163,8 @@ impl<
         let index = ((la >> 6) as usize) & (NUM_SETS - 1);
         let tag = la >> (6 + self.index_bits);
         for w in 0..ASSOC {
-            if self.state_valid[index][w] && self.state_tag[index][w] == tag {
-                return match (self.state_shared[index][w], self.state_dirty[index][w]) {
+            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tag {
+                return match (self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w], self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w]) {
                     (true, true) => CohState::SharedDirty,
                     (true, false) => CohState::SharedClean,
                     (false, true) => CohState::UniqueDirty,
@@ -2286,6 +3173,81 @@ impl<
             }
         }
         CohState::Invalid
+    }
+
+    /// Host/TB peek of one resident way by flat set index,
+    /// slicing into cluster/bank/subbank/tag-row coordinates
+    /// (spec 2.1). Read-only.
+    pub fn peek_way_valid(&self, index: usize, way: usize) -> bool {
+        self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)]
+            [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
+    }
+
+    pub fn peek_way_tag(&self, index: usize, way: usize) -> u64 {
+        self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)]
+            [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
+    }
+
+    pub fn peek_way_dirty(&self, index: usize, way: usize) -> bool {
+        self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)]
+            [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
+    }
+
+    pub fn peek_way_pres_d(&self, index: usize, way: usize) -> bool {
+        self.state_pres_d[pure::cluster_of(index, NUM_CLUSTERS)]
+            [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
+    }
+
+    pub fn peek_way_pres_i(&self, index: usize, way: usize) -> bool {
+        self.state_pres_i[pure::cluster_of(index, NUM_CLUSTERS)]
+            [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
+    }
+
+    /// Full-line peek: assembles every sector of the way.
+    pub fn peek_way_line(&self, index: usize, way: usize) -> CacheLineBytes {
+        pure::assemble_sectors(
+            &self.state_data[pure::cluster_of(index, NUM_CLUSTERS)]
+                [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+                [pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][way],
+            PL2_SECTOR_MASK_ALL,
+        )
+    }
+
+    /// Host/TB peek of the reserved-way record of one way
+    /// by flat set index, in cluster/bank/subbank/tag-row
+    /// coordinates beside the tag row. Read-only.
+    pub fn peek_way_resv(&self, index: usize, way: usize) -> ReservedWay {
+        self.state_resv[pure::cluster_of(index, NUM_CLUSTERS)]
+            [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
+    }
+
+    /// Host/TB peek of one way's dirty generation by flat
+    /// set index. Read-only.
+    pub fn peek_way_dirty_gen(&self, index: usize, way: usize) -> u8 {
+        self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)]
+            [pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way]
+    }
+
+    /// Predictor entry by flat folded row (see `state_pred`).
+    pub fn peek_pred_row(&self, row: usize) -> u8 {
+        self.state_pred[pure::cluster_of(row, NUM_CLUSTERS)]
+            [pure::bank_of(row, NUM_CLUSTERS, NUM_BANKS)]
+            [pure::subbank_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
+            [pure::tag_row_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]
     }
 
     /// Host/TB coherent 8-byte update for Svadu A/D CAS writes (`mmu_pl2_ad_write`):
@@ -2304,10 +3266,20 @@ impl<
             }
         }
         for w in 0..ASSOC {
-            if self.state_valid[index][w] && self.state_tag[index][w] == tag {
-                self.state_data[index][w][off..off + 8].copy_from_slice(&bytes);
-                self.state_dirty[index][w] = true;
-                self.state_shared[index][w] = false;
+            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tag {
+                let sector = pure::sector_of_offset(off);
+                self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][w][sector]
+                    [off - sector * PL2_SECTOR_BYTES..off - sector * PL2_SECTOR_BYTES + 8]
+                    .copy_from_slice(&bytes);
+                self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] = true;
+                self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] = false;
+                let gen = self.next_dirty_gen(
+                    index,
+                    w,
+                    &self.state_wb_buf,
+                    &self.state_mshr,
+                );
+                self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] = gen;
             }
         }
         for m in &mut self.state_mshr {
@@ -2393,6 +3365,11 @@ impl<
         const N_RD: usize,
         const L2_LAT: usize,
         const RESP_SLOTS: usize,
+    const NUM_CLUSTERS: usize,
+    const NUM_BANKS: usize,
+    const SETS_PER_BANK: usize,
+    const NUM_SUBBANKS: usize,
+    const TAG_ROWS: usize,
     >
     PL2CacheCL<
         NUM_SETS,
@@ -2405,6 +3382,11 @@ impl<
         N_RD,
         L2_LAT,
         RESP_SLOTS,
+        NUM_CLUSTERS,
+        NUM_BANKS,
+        SETS_PER_BANK,
+        NUM_SUBBANKS,
+        TAG_ROWS,
     >
 {
     fn snoop_free_slots(&self) -> usize {
@@ -2526,6 +3508,344 @@ impl<
         false
     }
 
+    /// Reserved-way coordinates of a flat index: bank is
+    /// `cluster * NUM_BANKS + bank` and row is the set
+    /// within the bank, slicing the index with the sector
+    /// mapping so the record names the same physical
+    /// bank/row the tag and data RAMs use.
+    fn resv_bank_row(&self, index: usize) -> (usize, usize) {
+        let bank = pure::cluster_of(index, NUM_CLUSTERS)
+            .wrapping_mul(NUM_BANKS)
+            .wrapping_add(pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS));
+        (bank, pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS))
+    }
+
+    fn resv_index(&self, bank: usize, row: usize) -> usize {
+        pure::flat_index(
+            bank.wrapping_div(NUM_BANKS),
+            bank.wrapping_rem(NUM_BANKS),
+            row,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+        )
+    }
+
+    /// Victim snapshot of a resident way at reservation
+    /// or refresh time (spec 2.3): old key, dirty
+    /// generation, location, permission and presence.
+    fn victim_snapshot(&self, index: usize, way: usize, idx_bits: u32) -> VictimSnapshot {
+        if !self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way] {
+            return VictimSnapshot {
+                index,
+                way,
+                ..VICTIM_SNAPSHOT_EMPTY
+            };
+        }
+        VictimSnapshot {
+            valid: true,
+            line_addr: pure::line_addr_from(self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way], index, idx_bits),
+            dirty: self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way],
+            dirty_generation: self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way],
+            index,
+            way,
+            permission: pure::coh_state_of(
+                self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way],
+                self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way],
+            ),
+            pres_i: self.state_pres_i[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way],
+            pres_d: self.state_pres_d[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way],
+            release_phase: VICTIM_RELEASE_CAPTURED,
+        }
+    }
+
+    /// The MSHR reference still names the table record:
+    /// owner and generation both match (spec 3.3 install
+    /// recheck). A revoked or replaced reservation fails.
+    fn resv_matches(
+        &self,
+        resvs: &[[[[[ReservedWay; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+        mshrs: &[MSHREntry<MAX_W>; NUM_MSHRS],
+        mk: usize,
+    ) -> bool {
+        let r = mshrs[mk].resv;
+        if !r.valid || r.way >= ASSOC {
+            return false;
+        }
+        let index = self.resv_index(r.bank, r.row);
+        if index >= NUM_SETS {
+            return false;
+        }
+        let t = resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][r.way];
+        t.valid && t.owner == mk && t.generation == r.generation && t.bank == r.bank
+            && t.row == r.row && t.way == r.way
+    }
+
+    /// A generation candidate aliases a live reference to
+    /// the same way: a stale MSHR reference (revoked, not
+    /// yet reacquired or retired) or a victim copyback
+    /// record captured under that generation. Acquisition
+    /// must drain that reference before reuse at wrap
+    /// (spec 3.3); it never issues the aliasing value.
+    fn resv_gen_alias(
+        &self,
+        mshrs: &[MSHREntry<MAX_W>; NUM_MSHRS],
+        wbs: &[WbEntry; NUM_WB],
+        index: usize,
+        way: usize,
+        candidate: u8,
+        exclude_owner: usize,
+    ) -> bool {
+        let mut j = 0;
+        while j < NUM_MSHRS {
+            if j != exclude_owner && mshrs[j].valid && mshrs[j].resv.valid {
+                let r = mshrs[j].resv;
+                if r.way == way
+                    && r.generation == candidate
+                    && self.resv_index(r.bank, r.row) == index
+                {
+                    return true;
+                }
+            }
+            j += 1;
+        }
+        let mut wi = 0;
+        while wi < NUM_WB {
+            if wbs[wi].valid
+                && wbs[wi].resv_valid
+                && wbs[wi].loc_index == index
+                && wbs[wi].loc_way == way
+                && wbs[wi].resv_generation == candidate
+            {
+                return true;
+            }
+            wi += 1;
+        }
+        false
+    }
+
+    /// Next dirty generation for a way: advance by one,
+    /// skipping any value a live reference still holds
+    /// (a retained-clean copyback snapshot or an MSHR
+    /// victim snapshot for this location), so a wrapped
+    /// generation never aliases the snapshot it must be
+    /// distinguished from (spec 2.3/3.3).
+    fn next_dirty_gen(
+        &self,
+        index: usize,
+        way: usize,
+        wbs: &[WbEntry],
+        mshrs: &[MSHREntry<MAX_W>],
+    ) -> u8 {
+        let mut cand = self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way].wrapping_add(1);
+        loop {
+            let mut alias = false;
+            let mut i = 0;
+            while i < wbs.len() {
+                if wbs[i].valid
+                    && wbs[i].retain
+                    && wbs[i].loc_index == index
+                    && wbs[i].loc_way == way
+                    && wbs[i].dirty_generation == cand
+                {
+                    alias = true;
+                }
+                i += 1;
+            }
+            let mut k = 0;
+            while k < mshrs.len() {
+                if mshrs[k].valid
+                    && mshrs[k].victim.valid
+                    && mshrs[k].victim.index == index
+                    && mshrs[k].victim.way == way
+                    && mshrs[k].victim.dirty_generation == cand
+                {
+                    alias = true;
+                }
+                k += 1;
+            }
+            if !alias {
+                return cand;
+            }
+            cand = cand.wrapping_add(1);
+        }
+    }
+
+    /// Acquire a reserved way for MSHR `mk` (spec 3.3).
+    /// Returns 0 = wait (no eligible way), 1 = acquired
+    /// (or already held), 2 = acquired by revoking an
+    /// unpromoted prefetch reservation, 3 = held by the
+    /// generation wrap drain. With `dry_run` nothing
+    /// mutates: issue selection probes reservability and
+    /// the issue grant itself acquires before the read
+    /// leaves PL2, so a fill that loses memport
+    /// arbitration holds no reservation meanwhile.
+    /// Victim choice is section 3.3 ranking over
+    /// unreserved ways; a resident copy of the new key
+    /// reserves its own way. For two selections of the
+    /// same way only the winning grant changes the owner:
+    /// this is the single grant point, and a reserved way
+    /// is never selected again except by revocation.
+    fn try_acquire_resv(
+        &self,
+        resvs: &mut [[[[[ReservedWay; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+        mshrs: &mut [MSHREntry<MAX_W>; NUM_MSHRS],
+        wbs: &[WbEntry; NUM_WB],
+        mk: usize,
+        idx_bits: u32,
+        a_lvls: usize,
+        dry_run: bool,
+        exclude_way: Option<usize>,
+        allow_revoke: bool,
+    ) -> u8 {
+        if self.resv_matches(resvs, mshrs, mk) {
+            return 1;
+        }
+        let index = mshrs[mk].index;
+        let tag = mshrs[mk].tag;
+        let mut existing: Option<usize> = None;
+        let mut w = 0;
+        while w < ASSOC {
+            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tag {
+                existing = Some(w);
+                break;
+            }
+            w += 1;
+        }
+        let demand = allow_revoke && (mshrs[mk].pf_kind == 0 || mshrs[mk].pf_promoted);
+        let mut excluded = [false; ASSOC];
+        if let Some(ew) = exclude_way {
+            if ew < ASSOC {
+                excluded[ew] = true;
+            }
+        }
+        let mut revoked = false;
+        let mut wrap_blocked = false;
+        loop {
+            // Candidate way: the resident way, else the
+            // best-ranked unreserved, unexcluded way.
+            let mut way_opt: Option<usize> = None;
+            if let Some(ew) = existing {
+                if !excluded[ew] && !resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][ew].valid {
+                    way_opt = Some(ew);
+                }
+            } else {
+                let mut blocked = [false; ASSOC];
+                let mut bw = 0;
+                while bw < ASSOC {
+                    blocked[bw] = excluded[bw] || resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][bw].valid;
+                    bw += 1;
+                }
+                way_opt = pure::victim_way(
+                    self.state_repl_bits[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                    a_lvls,
+                    ASSOC,
+                    &self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                    &self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                    &self.state_pres_i[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                    &self.state_pres_d[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                    &blocked,
+                );
+            }
+            let way = match way_opt {
+                Some(way) => way,
+                None => {
+                    // No eligible way: a demand revokes an
+                    // unpromoted prefetch reservation whose
+                    // fill has not yet returned (a returned
+                    // fill installs first, so revocation
+                    // cannot starve it)
+                    // (best-ranked such way); the revoked
+                    // acquisition keeps its stale reference
+                    // and reacquires at install. Otherwise
+                    // the fill waits (3.3).
+                    if demand && !revoked {
+                        let mut blocked = [true; ASSOC];
+                        let mut bw = 0;
+                        while bw < ASSOC {
+                            let t = resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][bw];
+                            if t.valid
+                                && t.owner < NUM_MSHRS
+                                && mshrs[t.owner].valid
+                                && mshrs[t.owner].pf_kind != 0
+                                && !mshrs[t.owner].pf_promoted
+                                && mshrs[t.owner].state != ST_FILL_DONE
+                                && mshrs[t.owner].state != ST_PUSH_PENDING
+                                && !excluded[bw]
+                                && (existing.is_none() || existing == Some(bw))
+                            {
+                                blocked[bw] = false;
+                            }
+                            bw += 1;
+                        }
+                        if let Some(rw) = pure::victim_way(
+                            self.state_repl_bits[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                            a_lvls,
+                            ASSOC,
+                            &self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                            &self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                            &self.state_pres_i[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                            &self.state_pres_d[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)],
+                            &blocked,
+                        ) {
+                            if dry_run {
+                                return 2;
+                            }
+                            resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw].valid = false;
+                            revoked = true;
+                            continue;
+                        }
+                    }
+                    return if wrap_blocked { 3 } else { 0 };
+                }
+            };
+            let candidate = resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way].generation.wrapping_add(1);
+            if self.resv_gen_alias(mshrs, wbs, index, way, candidate, mk) {
+                // Wrap drain: another eligible way may
+                // still serve; this way waits for the
+                // live reference to retire.
+                wrap_blocked = true;
+                excluded[way] = true;
+                if existing.is_some() {
+                    return 3;
+                }
+                continue;
+            }
+            if dry_run {
+                return if revoked { 2 } else { 1 };
+            }
+            let (bank, row) = self.resv_bank_row(index);
+            let rec = ReservedWay {
+                valid: true,
+                bank,
+                row,
+                way,
+                owner: mk,
+                generation: candidate,
+            };
+            resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way] = rec;
+            mshrs[mk].resv = rec;
+            mshrs[mk].victim = self.victim_snapshot(index, way, idx_bits);
+            return if revoked { 2 } else { 1 };
+        }
+    }
+
+    /// Release the reservation at install, fault or
+    /// retirement. The table generation retains the last
+    /// issued value; the MSHR reference closes.
+    fn release_resv(
+        &self,
+        resvs: &mut [[[[[ReservedWay; ASSOC]; TAG_ROWS]; NUM_SUBBANKS]; NUM_BANKS]; NUM_CLUSTERS],
+        mshrs: &mut [MSHREntry<MAX_W>; NUM_MSHRS],
+        mk: usize,
+    ) {
+        if self.resv_matches(resvs, mshrs, mk) {
+            let r = mshrs[mk].resv;
+            let index = self.resv_index(r.bank, r.row);
+            resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][r.way].valid = false;
+        }
+        mshrs[mk].resv.valid = false;
+    }
+
     fn free_load_slots(&self) -> usize {
         let mut free = 0usize;
         let mut i = 0;
@@ -2615,8 +3935,8 @@ impl<
         }
         let mut w = 0;
         while w < ASSOC {
-            if self.state_valid[index][w] && self.state_tag[index][w] == tg {
-                data = self.state_data[index][w];
+            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
+                data = pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][w], PL2_SECTOR_MASK_ALL);
                 cover = u64::MAX;
                 break;
             }
@@ -2647,8 +3967,8 @@ impl<
                 let mut w2 = 0;
                 while w2 < ASSOC {
                     if w2 == mg.way
-                        && self.state_valid[index][w2]
-                        && self.state_tag[index][w2] == tg
+                        && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w2]
+                        && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w2] == tg
                     {
                         data = pure::merge_masked(&data, mg.mask, &mg.data);
                         cover |= mg.mask;
@@ -2840,6 +4160,101 @@ impl<
         }
     }
 
+    /// Tag-subbank grant check (spec 2.2): the RAM is free, or
+    /// already granted to the same line (coalesced operation)
+    /// with no second writer.
+    fn sched_tag_peek(&self, led: &SchedLedger, index: usize, line: u64, write: bool) -> bool {
+        let ram = pure::sched_tag_ram(index, NUM_SETS);
+        !led.tag_valid[ram]
+            || (led.tag_line[ram] == line && !(write && led.tag_write[ram]))
+    }
+
+    /// Claim the tag-subbank grant; a loss is counted and the
+    /// caller retries the operation next cycle.
+    fn sched_tag_claim(
+        &self,
+        led: &mut SchedLedger,
+        index: usize,
+        line: u64,
+        write: bool,
+    ) -> bool {
+        if !self.sched_tag_peek(led, index, line, write) {
+            led.tag_conflicts = led.tag_conflicts.wrapping_add(1);
+            return false;
+        }
+        let ram = pure::sched_tag_ram(index, NUM_SETS);
+        led.tag_valid[ram] = true;
+        led.tag_line[ram] = line;
+        led.tag_write[ram] = led.tag_write[ram] || write;
+        true
+    }
+
+    /// Bank data grant check by way and sector (spec 2.2):
+    /// every named sector RAM is free or already granted to
+    /// the same line with no second writer.
+    fn sched_data_peek(
+        &self,
+        led: &SchedLedger,
+        index: usize,
+        way: usize,
+        sectors: usize,
+        line: u64,
+        write: bool,
+    ) -> bool {
+        let mut sec = 0usize;
+        while sec < 4 {
+            if sectors.wrapping_shr(sec as u32) & 1 != 0 {
+                let ram = pure::sched_data_ram(index, way, sec);
+                if led.data_valid[ram]
+                    && (led.data_line[ram] != line || (write && led.data_write[ram]))
+                {
+                    return false;
+                }
+            }
+            sec += 1;
+        }
+        true
+    }
+
+    /// Claim the bank data grant for `sectors` of `way`.
+    fn sched_data_claim(
+        &self,
+        led: &mut SchedLedger,
+        index: usize,
+        way: usize,
+        sectors: usize,
+        line: u64,
+        write: bool,
+    ) -> bool {
+        if !self.sched_data_peek(led, index, way, sectors, line, write) {
+            led.data_conflicts = led.data_conflicts.wrapping_add(1);
+            return false;
+        }
+        let mut sec = 0usize;
+        while sec < 4 {
+            if sectors.wrapping_shr(sec as u32) & 1 != 0 {
+                let ram = pure::sched_data_ram(index, way, sec);
+                led.data_valid[ram] = true;
+                led.data_line[ram] = line;
+                led.data_write[ram] = led.data_write[ram] || write;
+            }
+            sec += 1;
+        }
+        true
+    }
+
+    /// Resident way of a line in the committed arrays, if any.
+    fn sched_resident_way(&self, index: usize, tag: u64) -> Option<usize> {
+        let mut w = 0;
+        while w < ASSOC {
+            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tag {
+                return Some(w);
+            }
+            w += 1;
+        }
+        None
+    }
+
     /// Advance due hit-pipeline stages (spec 4.1 C5-C6):
     /// TAG captures the resident line by registered way and
     /// resolves the transient/store overlay; CAPTURED (rare
@@ -2852,27 +4267,109 @@ impl<
         &self,
         toks: &mut [RespToken],
         push_q: &mut [PushEntry],
+        led: &mut SchedLedger,
         cyc: u64,
         force_ready: bool,
+        sector_rd_en: &mut [u64; PL2_NUM_SECTORS],
     ) {
-        let mut ti = 0;
-        while ti < toks.len() {
+        // Age order (ready edge, allocation sequence) decides
+        // contested bank data grants (spec 2.2/4.2); same-line
+        // captures coalesce into the one sector read.
+        let mut done_scan = [false; 64];
+        let mut scanned = 0usize;
+        while scanned < toks.len() && scanned < 64 {
+            let mut ti_opt: Option<usize> = None;
+            let mut ci = 0usize;
+            while ci < toks.len() && ci < 64 {
+                if !done_scan[ci] && toks[ci].valid && toks[ci].kind == TOK_LOAD {
+                    let better = match ti_opt {
+                        None => true,
+                        Some(b) => {
+                            toks[ci].ready_cycle < toks[b].ready_cycle
+                                || (toks[ci].ready_cycle == toks[b].ready_cycle
+                                    && toks[ci].seq < toks[b].seq)
+                        }
+                    };
+                    if better {
+                        ti_opt = Some(ci);
+                    }
+                }
+                ci += 1;
+            }
+            let ti = match ti_opt {
+                Some(v) => v,
+                None => break,
+            };
+            done_scan[ti] = true;
+            scanned += 1;
             while toks[ti].valid
                 && toks[ti].kind == TOK_LOAD
                 && toks[ti].stage != TOK_STAGE_DONE
                 && (toks[ti].stage_due <= cyc || (force_ready && toks[ti].ready_cycle <= cyc))
             {
                 let t = toks[ti];
+                if t.stage == TOK_STAGE_TAG {
+                    // Bank data grant by way and sector (spec
+                    // 2.2): the selected sectors, or the whole
+                    // line when a refill push rides the hit. A
+                    // loss defers the data stage one cycle; the
+                    // L2_LAT slack absorbs it before the ready
+                    // edge, and only a sustained conflict past
+                    // the ready edge slips the return.
+                    let la0 = pure::line_addr_of(t.phys_addr);
+                    let sectors = if t.push_slot.is_some() {
+                        0xFusize
+                    } else if t.use_bank_map {
+                        pure::sched_beat_sectors(&t.bank_map)
+                    } else {
+                        pure::sched_span_sectors(
+                            pure::byte_offset(t.phys_addr),
+                            t.size as usize,
+                        )
+                    };
+                    if sectors != 0
+                        && !self.sched_data_claim(
+                            led, t.hit_index, t.hit_way, sectors, la0, false,
+                        )
+                    {
+                        toks[ti].stage_due = cyc.wrapping_add(1);
+                        break;
+                    }
+                }
                 if t.stage == TOK_STAGE_TAG || t.stage == TOK_STAGE_CAPTURED {
                     let la = pure::line_addr_of(t.phys_addr);
                     let mut line = t.stage_line;
                     if t.stage == TOK_STAGE_TAG
                         && t.hit_way < ASSOC
-                        && self.state_valid[t.hit_index][t.hit_way]
-                        && self.state_tag[t.hit_index][t.hit_way]
+                        && self.state_valid[pure::cluster_of(t.hit_index, NUM_CLUSTERS)][pure::bank_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][t.hit_way]
+                        && self.state_tag[pure::cluster_of(t.hit_index, NUM_CLUSTERS)][pure::bank_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][t.hit_way]
                             == pure::extract_tag(la, self.index_bits)
                     {
-                        line = self.state_data[t.hit_index][t.hit_way];
+                        // Sector enables (spec 2.1): a refill
+                        // push is a full-line read (every
+                        // sector); otherwise only the sectors
+                        // the scalar/mapped access selects.
+                        let sector_mask = if t.push_slot.is_some() {
+                            PL2_SECTOR_MASK_ALL
+                        } else {
+                            pure::sector_mask_of_load(
+                                pure::byte_offset(t.phys_addr),
+                                t.size as usize,
+                                t.use_bank_map,
+                                &t.bank_map,
+                            )
+                        };
+                        let mut se = 0usize;
+                        while se < PL2_NUM_SECTORS {
+                            if (sector_mask.wrapping_shr(se as u32) & 1) != 0 {
+                                sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
+                            }
+                            se += 1;
+                        }
+                        line = pure::assemble_sectors(
+                            &self.state_data[pure::cluster_of(t.hit_index, NUM_CLUSTERS)][pure::bank_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(t.hit_index, NUM_CLUSTERS, NUM_BANKS)][t.hit_way],
+                            sector_mask,
+                        );
                     }
                     line = pure::merge_masked(&line, t.merge_mask, &t.merge_data);
                     toks[ti].stage_line = line;
@@ -2903,7 +4400,6 @@ impl<
                     toks[ti].stage = TOK_STAGE_DONE;
                 }
             }
-            ti += 1;
         }
     }
 
@@ -3310,6 +4806,13 @@ impl<
         // Working copies of small control tables (mutated across the 5 phases,
         // committed atomically in #[commit]).
         let mut mshrs = self.state_mshr;
+        let mut resvs = self.state_resv;
+        let mut next_copyback_seq = self.state_copyback_seq;
+        let mut resv_acquire_count = 0usize;
+        let mut resv_stale_reject_count = 0usize;
+        let mut resv_revoke_count = 0usize;
+        let mut resv_wrap_drain_count = 0usize;
+        let mut victim_dirty_again_count = 0usize;
         let mut wbs = self.state_wb_buf;
         let mut ncs = self.state_nc_slot;
         let mut push_q = self.state_push_q;
@@ -3328,10 +4831,33 @@ impl<
         let mut tok_seq = self.state_tok_seq;
         let mut ret_rr_load = self.state_ret_rr_load;
         let mut ret_rr_store = self.state_ret_rr_store;
+        // Cluster/bank grant ledger for this cycle (spec 2.2),
+        // claimed in rank order by every phase below.
+        let mut sched = SCHED_LEDGER_EMPTY;
+        let mut sched_rr_lane = self.state_sched_rr_lane;
+        let mut sched_rr_spec = self.state_sched_rr_spec;
+        let mut sched_rr_svc = self.state_sched_rr_svc;
+        let mut sched_load_losses = self.state_sched_load_losses;
+        let mut sched_ctrl_losses = self.state_sched_ctrl_losses;
+        let mut sched_ret_cluster0_count = 0usize;
+        let mut sched_ret_cluster1_count = 0usize;
+        let mut sched_ret_nc_count = 0usize;
         // Hit stages due this cycle advance before intake, so
         // a same-cycle merge/install/snoop decision patches
         // the captured line instead of racing the data read.
-        self.hit_stage_advance(&mut toks, &mut push_q, cyc, false);
+        // Data-RAM sector read enables granted this cycle
+        // (spec 2.1), folded into probe counters at commit.
+        // Their bank data grants claim first: an older pipeline
+        // stage is not displaced by younger intake work.
+        let mut sector_rd_en = [0u64; PL2_NUM_SECTORS];
+        self.hit_stage_advance(
+            &mut toks,
+            &mut push_q,
+            &mut sched,
+            cyc,
+            false,
+            &mut sector_rd_en,
+        );
         let mut next_nc_seq = self.state_nc_seq;
         let mut next_write_seq = self.state_write_seq;
         let mut async_wb = self.state_async_wb;
@@ -3526,7 +5052,7 @@ impl<
                     let mut res_way: Option<usize> = None;
                     let mut w = 0;
                     while w < ASSOC {
-                        if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                        if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                             res_way = Some(w);
                             break;
                         }
@@ -3630,7 +5156,7 @@ impl<
                 let tg = pure::extract_tag(la, idx_bits);
                 let mut w = 0;
                 while w < ASSOC {
-                    if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                    if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                         if shared_op_count < PL2_SHARED_OPS {
                             shared_ops[shared_op_count] = SharedOp {
                                 index,
@@ -3680,7 +5206,7 @@ impl<
                 let mut res_way: Option<usize> = None;
                 let mut w = 0;
                 while w < ASSOC {
-                    if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                    if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                         res_way = Some(w);
                         break;
                     }
@@ -3893,6 +5419,205 @@ impl<
             };
         }
 
+        // Rank-1 snoop grant (spec 2.2/5.3): the scheduler
+        // checks the shared tag subbank, transaction entries,
+        // victim records and local writes in parallel. A snoop
+        // whose same-line hazards have cleared claims its tag
+        // subbank before every lower rank; a hazard-blocked
+        // snoop claims nothing, so older compulsory work keeps
+        // progressing between snoop bursts. Snoops claim in
+        // acceptance order; a loser defers its decision.
+        let mut snoop_granted = [false; PL2_SNOOP_SLOTS];
+        {
+            let mut claimed_snoop = [false; PL2_SNOOP_SLOTS];
+            let mut round = 0usize;
+            while round < PL2_SNOOP_SLOTS {
+                let mut pick: Option<usize> = None;
+                let mut si2 = 0usize;
+                while si2 < PL2_SNOOP_SLOTS {
+                    if !claimed_snoop[si2]
+                        && snoops[si2].valid
+                        && snoops[si2].kind == SNOOP_KIND_EXT
+                        && snoops[si2].stage == SNOOP_STAGE_WAIT_ORDER
+                    {
+                        let better = match pick {
+                            None => true,
+                            Some(b) => snoops[si2].seq < snoops[b].seq,
+                        };
+                        if better {
+                            pick = Some(si2);
+                        }
+                    }
+                    si2 += 1;
+                }
+                let sidx2 = match pick {
+                    Some(v) => v,
+                    None => break,
+                };
+                claimed_snoop[sidx2] = true;
+                round += 1;
+                let la2 = snoops[sidx2].line_addr;
+                let mut hazard = false;
+                let mut oi2 = 0usize;
+                while oi2 < PL2_SNOOP_SLOTS {
+                    if oi2 != sidx2
+                        && snoops[oi2].valid
+                        && snoops[oi2].line_addr == la2
+                        && snoops[oi2].seq < snoops[sidx2].seq
+                    {
+                        hazard = true;
+                    }
+                    oi2 += 1;
+                }
+                let mut mk2 = 0usize;
+                while mk2 < NUM_MSHRS {
+                    if mshrs[mk2].valid
+                        && mshrs[mk2].line_addr == la2
+                        && mshrs[mk2].state < ST_PUSH_PENDING
+                    {
+                        hazard = true;
+                    }
+                    mk2 += 1;
+                }
+                let mut wk2 = 0usize;
+                while wk2 < NUM_WB {
+                    if wbs[wk2].valid && wbs[wk2].line_addr == la2 {
+                        hazard = true;
+                    }
+                    wk2 += 1;
+                }
+                // Local writes: a held unpermissioned write is
+                // excluded from the snoop order point (5.4) and
+                // does not block the grant; a merged write is
+                // already in the resident copy.
+                if !hazard {
+                    let index2 = pure::extract_index(la2, NUM_SETS);
+                    snoop_granted[sidx2] =
+                        self.sched_tag_claim(&mut sched, index2, la2, false);
+                }
+            }
+        }
+        // Prerequisite work on a subbank (a held drain that
+        // must merge, a live permission upgrade that must
+        // retire) keeps its grant path: an aged claim must
+        // not block the very work its own progress waits for.
+        let mut prereq_ram = [false; 16];
+        if let Some(st0) = work_store {
+            if st0.memory_type == MEM_TYPE_CACHEABLE {
+                let ram = pure::sched_tag_ram(
+                    pure::extract_index(st0.phys_addr, NUM_SETS), NUM_SETS,
+                );
+                prereq_ram[ram] = true;
+            }
+        }
+        {
+            let mut ui = 0usize;
+            while ui < PL2_PERM_UPG_SLOTS {
+                if perm_upgs[ui].valid {
+                    let ram = pure::sched_tag_ram(
+                        pure::extract_index(perm_upgs[ui].line_addr, NUM_SETS),
+                        NUM_SETS,
+                    );
+                    prereq_ram[ram] = true;
+                }
+                ui += 1;
+            }
+        }
+        // Aged maintenance (rank 2 after AgeLimit losses)
+        // claims its tag subbank and data sectors before
+        // ordinary rank-3 intake, so a contested subbank
+        // cannot starve it (spec 2.2).
+        let mut ctrl_sched_granted = false;
+        if sched_ctrl_losses as usize >= PL2_AGE_LIMIT {
+            if let Some(cmd0) = work_ctrl {
+                let la0 = pure::line_addr_of(cmd0.line_addr);
+                let index0 = pure::extract_index(la0, NUM_SETS);
+                if !self.snoop_blocked(&snoops, la0)
+                    && !prereq_ram[pure::sched_tag_ram(index0, NUM_SETS)]
+                {
+                    let tg0 = pure::extract_tag(la0, idx_bits);
+                    let way0 = self.sched_resident_way(index0, tg0);
+                    let data_ok = match way0 {
+                        Some(wy) => self.sched_data_peek(
+                            &sched, index0, wy, 0xF, la0, true,
+                        ),
+                        None => true,
+                    };
+                    if data_ok
+                        && self.sched_tag_claim(&mut sched, index0, la0, true)
+                    {
+                        if let Some(wy) = way0 {
+                            let _ = self.sched_data_claim(
+                                &mut sched, index0, wy, 0xF, la0, true,
+                            );
+                        }
+                        ctrl_sched_granted = true;
+                    }
+                }
+            }
+        }
+
+        let mut aged_install_granted: Option<usize> = None;
+        let mut aged_ad_granted = [false; 2];
+        // Aged fill/service work (rank 2) likewise claims its
+        // tag subbank before ordinary intake: a fill waiting
+        // AgeLimit cycles to install, or an instruction/MMU/
+        // A-D request waiting AgeLimit cycles for a service
+        // grant, cannot be starved by a demand stream naming
+        // the same subbank every cycle (spec 2.2).
+        {
+            let mut mk3 = 0usize;
+            while mk3 < NUM_MSHRS {
+                if mshrs[mk3].valid
+                    && mshrs[mk3].state == ST_FILL_DONE
+                    && cyc.wrapping_sub(mshrs[mk3].fill_done_cycle) as usize
+                        >= PL2_AGE_LIMIT
+                {
+                    if !prereq_ram[pure::sched_tag_ram(mshrs[mk3].index, NUM_SETS)]
+                        && self.sched_tag_claim(
+                            &mut sched, mshrs[mk3].index, mshrs[mk3].line_addr, true,
+                        )
+                    {
+                        aged_install_granted = Some(mk3);
+                    }
+                    break;
+                }
+                mk3 += 1;
+            }
+            let mut svi = 0usize;
+            while svi < 32 {
+                if svcs[svi].valid
+                    && !svcs[svi].done
+                    && (svcs[svi].kind == SVC_IC || svcs[svi].kind == SVC_MMU_RD)
+                    && cyc.wrapping_sub(svcs[svi].accept_cycle) as usize
+                        >= PL2_AGE_LIMIT
+                {
+                    let la = pure::line_addr_of(svcs[svi].paddr);
+                    let index = pure::extract_index(la, NUM_SETS);
+                    if !prereq_ram[pure::sched_tag_ram(index, NUM_SETS)] {
+                        let _ = self.sched_tag_claim(&mut sched, index, la, false);
+                    }
+                }
+                svi += 1;
+            }
+            let mut adi = 0usize;
+            while adi < 2 {
+                if ads[adi].valid
+                    && !ads[adi].done
+                    && cyc.wrapping_sub(ads[adi].accept_cycle) as usize
+                        >= PL2_AGE_LIMIT
+                {
+                    let la = pure::line_addr_of(ads[adi].paddr);
+                    let index = pure::extract_index(la, NUM_SETS);
+                    if !prereq_ram[pure::sched_tag_ram(index, NUM_SETS)] {
+                        aged_ad_granted[adi] =
+                            self.sched_tag_claim(&mut sched, index, la, true);
+                    }
+                }
+                adi += 1;
+            }
+        }
+
         // =================================================================
         // PHASE 0: SPECULATIVE LOOKUP (spec 1.1/3.1/3.2)
         // =================================================================
@@ -3905,17 +5630,19 @@ impl<
         // the line (external, victim or maintenance withdrawal)
         // revokes the provisional match (spec 5.4).
         {
-            // Rank-3 same-set work this cycle (confirmed demand,
-            // drain, maintenance) blocks a rank-4 speculative
-            // grant at the contested tag subbank (spec 2.2,
-            // flattened to the set in this structure).
-            let mut rank3_sets = [0usize; 24];
+            // Rank-3 work this cycle (confirmed demand, drain,
+            // maintenance, instruction, MMU) blocks a rank-4
+            // speculative grant at the contested tag subbank
+            // (spec 2.2: one operation per subbank RAM, so a
+            // different row of the same RAM still conflicts).
+            // Prefetch and predictor update (rank 5) never block.
+            let mut rank3_sets = [0usize; 40];
             let mut rank3_count = 0usize;
             let mut li0 = 0;
             while li0 < N_RD {
                 if let Some(r) = work_loads[li0] {
-                    if r.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 24 {
-                        rank3_sets[rank3_count] = pure::extract_index(r.phys_addr, NUM_SETS);
+                    if r.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 40 {
+                        rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(r.phys_addr, NUM_SETS), NUM_SETS);
                         rank3_count += 1;
                     }
                 }
@@ -3923,23 +5650,50 @@ impl<
             }
             let mut ki0 = 0;
             while ki0 < PL2_KEEP_DEPTH {
-                if keeps[ki0].valid && rank3_count < 24 {
-                    rank3_sets[rank3_count] =
-                        pure::extract_index(keeps[ki0].req.phys_addr, NUM_SETS);
+                if keeps[ki0].valid && rank3_count < 40 {
+                    rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(keeps[ki0].req.phys_addr, NUM_SETS), NUM_SETS);
                     rank3_count += 1;
                 }
                 ki0 += 1;
             }
             if let Some(st) = work_store {
-                if st.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 24 {
-                    rank3_sets[rank3_count] = pure::extract_index(st.phys_addr, NUM_SETS);
+                if st.memory_type == MEM_TYPE_CACHEABLE && rank3_count < 40 {
+                    rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(st.phys_addr, NUM_SETS), NUM_SETS);
                     rank3_count += 1;
                 }
             }
             if let Some(cmd) = work_ctrl {
-                if rank3_count < 24 {
-                    rank3_sets[rank3_count] = pure::extract_index(cmd.line_addr, NUM_SETS);
+                if rank3_count < 40 {
+                    rank3_sets[rank3_count] = pure::sched_tag_ram(pure::extract_index(cmd.line_addr, NUM_SETS), NUM_SETS);
                     rank3_count += 1;
+                }
+            }
+            {
+                let mut svi = 0usize;
+                while svi < 32 {
+                    if svcs[svi].valid
+                        && !svcs[svi].done
+                        && (svcs[svi].kind == SVC_IC || svcs[svi].kind == SVC_MMU_RD)
+                        && rank3_count < 40
+                    {
+                        rank3_sets[rank3_count] = pure::sched_tag_ram(
+                            pure::extract_index(svcs[svi].paddr, NUM_SETS),
+                            NUM_SETS,
+                        );
+                        rank3_count += 1;
+                    }
+                    svi += 1;
+                }
+                let mut adi = 0usize;
+                while adi < 2 {
+                    if ads[adi].valid && !ads[adi].done && rank3_count < 40 {
+                        rank3_sets[rank3_count] = pure::sched_tag_ram(
+                            pure::extract_index(ads[adi].paddr, NUM_SETS),
+                            NUM_SETS,
+                        );
+                        rank3_count += 1;
+                    }
+                    adi += 1;
                 }
             }
             // Revoke provisional matches for invalidated lines.
@@ -3996,12 +5750,15 @@ impl<
             // arbitrated for the C3 read) before new speculative
             // lookups within rank 4 (spec 2.2/3.1). Prefetch and
             // predictor update (rank 5) never block a grant.
-            let mut claimed_sets = [0usize; 8];
-            let mut claimed_count = 0usize;
             let mut pass = 0;
             while pass < 2 {
-                let mut l = 0;
-                while l < N_RD {
+                let spec_start = sched_rr_spec;
+                let mut lane_step = 0usize;
+                while lane_step < N_RD {
+                    // Rotating priority among equal-rank lanes
+                    // (spec 2.2): start after the last winner.
+                    let l = (spec_start + lane_step) % N_RD;
+                    lane_step += 1;
                     let mut d = 0;
                     while d < PL2_SPEC_CAP_DEPTH {
                         let cap = spec_caps[l][d];
@@ -4015,20 +5772,21 @@ impl<
                                     && cap.accept_cycle.wrapping_add(1) == cyc));
                         if due {
                             let index = pure::extract_index(cap.phys_addr, NUM_SETS);
+                            let ram = pure::sched_tag_ram(index, NUM_SETS);
                             let mut blocked = false;
                             let mut ci = 0;
                             while ci < rank3_count {
-                                if rank3_sets[ci] == index {
+                                if rank3_sets[ci] == ram {
                                     blocked = true;
                                 }
                                 ci += 1;
                             }
-                            let mut ci = 0;
-                            while ci < claimed_count {
-                                if claimed_sets[ci] == index {
-                                    blocked = true;
-                                }
-                                ci += 1;
+                            // One operation per tag subbank: a
+                            // rank-1 snoop claim or an earlier
+                            // speculative grant on this RAM (any
+                            // row, any line) blocks the grant.
+                            if sched.tag_valid[ram] {
+                                blocked = true;
                             }
                             if blocked {
                                 spec_caps[l][d].grant = if pass == 0 {
@@ -4037,16 +5795,20 @@ impl<
                                     SPEC_GRANT_FAILED
                                 };
                             } else {
-                                if claimed_count < 8 {
-                                    claimed_sets[claimed_count] = index;
-                                    claimed_count += 1;
-                                }
+                                let la_g = pure::line_addr_of(cap.phys_addr);
+                                let _ = self.sched_tag_claim(
+                                    &mut sched, index, la_g, false,
+                                );
+                                // Predictor read rides the grant;
+                                // training loses to it (rank 5).
+                                sched.pred_claimed[ram] = true;
+                                sched_rr_spec = (l + 1) % N_RD;
                                 let la = pure::line_addr_of(cap.phys_addr);
                                 let tg = pure::extract_tag(la, idx_bits);
                                 let mut hit_way: Option<usize> = None;
                                 let mut w = 0;
                                 while w < ASSOC {
-                                    if self.state_valid[index][w] && self.state_tag[index][w] == tg
+                                    if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg
                                     {
                                         hit_way = Some(w);
                                         break;
@@ -4054,7 +5816,7 @@ impl<
                                     w += 1;
                                 }
                                 let row = pure::pred_row(la, NUM_SETS);
-                                let pred = pure::pred_predict_packed(self.state_pred[row]);
+                                let pred = pure::pred_predict_packed(self.state_pred[pure::cluster_of(row, NUM_CLUSTERS)][pure::bank_of(row, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(row, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)]);
                                 spec_caps[l][d].grant = if pass == 0 {
                                     SPEC_GRANT_RETRY_GRANTED
                                 } else {
@@ -4078,7 +5840,6 @@ impl<
                         }
                         d += 1;
                     }
-                    l += 1;
                 }
                 pass += 1;
             }
@@ -4103,8 +5864,8 @@ impl<
                                         idx_bits,
                                     );
                                     if cap.hit_way >= ASSOC
-                                        || !self.state_valid[index][cap.hit_way]
-                                        || self.state_tag[index][cap.hit_way] != tg
+                                        || !self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][cap.hit_way]
+                                        || self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][cap.hit_way] != tg
                                     {
                                         live = false;
                                     }
@@ -4219,9 +5980,9 @@ impl<
                     let tg0 = pure::extract_tag(la0, idx_bits);
                     let mut w0 = 0;
                     while w0 < ASSOC {
-                        if self.state_valid[index0][w0] && self.state_tag[index0][w0] == tg0 {
-                            let pi = self.state_pres_i[index0][w0];
-                            let pd = self.state_pres_d[index0][w0];
+                        if self.state_valid[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0] && self.state_tag[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0] == tg0 {
+                            let pi = self.state_pres_i[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0];
+                            let pd = self.state_pres_d[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0];
                             if pi || pd {
                                 self.alloc_internal_snoop(
                                     &mut snoops,
@@ -4240,6 +6001,59 @@ impl<
                 }
             }
         }
+        // Store array grant (spec 2.2): a cacheable store is a
+        // write and needs its tag subbank plus the way/sector
+        // data RAMs it will merge or capture. A rank-1 snoop
+        // claim or an older hit data stage on the same RAM
+        // holds the store one cycle; the drain still reaches
+        // protected storage before any snoop acknowledgment
+        // for its own line, whose claim it shares.
+        let mut store_sched_index = 0usize;
+        let mut store_sched_line = 0u64;
+        let mut store_sched_way: Option<usize> = None;
+        let mut store_sched_sectors = 0usize;
+        let mut store_sched_hold = false;
+        let mut store_sched_cacheable = false;
+        if let Some(st0) = work_store {
+            if st0.memory_type == MEM_TYPE_CACHEABLE {
+                store_sched_cacheable = true;
+                store_sched_line = pure::line_addr_of(st0.phys_addr);
+                store_sched_index = pure::extract_index(store_sched_line, NUM_SETS);
+                let tg0 = pure::extract_tag(store_sched_line, idx_bits);
+                store_sched_way = self.sched_resident_way(store_sched_index, tg0);
+                store_sched_sectors = if st0.line_mask != 0 {
+                    pure::sched_sector_mask(st0.line_mask)
+                } else if st0.cbo_type == CBO_CLEAN
+                    || st0.cbo_type == CBO_FLUSH
+                    || st0.cbo_type == CBO_INVAL
+                {
+                    0xF
+                } else {
+                    pure::sched_span_sectors(
+                        pure::byte_offset(st0.phys_addr),
+                        st0.size as usize,
+                    )
+                };
+                let tag_ok = self.sched_tag_peek(
+                    &sched, store_sched_index, store_sched_line, true,
+                );
+                let data_ok = match store_sched_way {
+                    Some(wy) => self.sched_data_peek(
+                        &sched,
+                        store_sched_index,
+                        wy,
+                        store_sched_sectors,
+                        store_sched_line,
+                        true,
+                    ),
+                    None => true,
+                };
+                store_sched_hold = !(tag_ok && data_ok);
+                if store_sched_hold {
+                    sched.tag_conflicts = sched.tag_conflicts.wrapping_add(1);
+                }
+            }
+        }
         let store_snoop_hold = match work_store {
             Some(st0) => {
                 st0.memory_type == MEM_TYPE_CACHEABLE
@@ -4248,7 +6062,11 @@ impl<
             }
             None => false,
         };
-        if let Some(st_in) = if store_snoop_hold { None } else { work_store } {
+        if let Some(st_in) = if store_snoop_hold || store_sched_hold {
+            None
+        } else {
+            work_store
+        } {
             // Zero-mask cacheable ordered store (scalar NONE / CBO.ZERO):
             // rewrite to the masked form the drain path already applies,
             // plus a store response. A zero-size store completes with no
@@ -4344,7 +6162,7 @@ impl<
                 let mut hit_way: Option<usize> = None;
                 let mut w = 0;
                 while w < ASSOC {
-                    if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                    if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                         hit_way = Some(w);
                         break;
                     }
@@ -4379,8 +6197,8 @@ impl<
                 let mut shared_hit = false;
                 let mut dirty_hit = false;
                 if let Some(hw) = hit_way {
-                    shared_hit = self.state_shared[index][hw];
-                    dirty_hit = self.state_dirty[index][hw];
+                    shared_hit = self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw];
+                    dirty_hit = self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw];
                     let mut soi = 0;
                     while soi < shared_op_count {
                         let op = shared_ops[soi];
@@ -4489,11 +6307,11 @@ impl<
                             &mut mshrs,
                             &mut svcs,
                         );
-                        if self.state_pf_tag_valid[index][hw] && pf_tag_clear_count < 4 {
+                        if self.state_pf_tag_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw] && pf_tag_clear_count < 4 {
                             self.pf_fb_enqueue(
                                 &mut pf_fb,
-                                self.state_pf_tag_ipf[index][hw],
-                                self.state_pf_tag_src[index][hw],
+                                self.state_pf_tag_ipf[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw],
+                                self.state_pf_tag_src[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw],
                                 PF_EV_USEFUL,
                             );
                             pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: hw };
@@ -4599,7 +6417,19 @@ impl<
                                 && (mshrs[k].state == ST_ALLOCATED
                                     || mshrs[k].state == ST_MEM_ISSUED)
                             {
-                                if mshrs[k].num_waiters < MAX_W {
+                                // Replay of a waiter owner: no
+                                // second waiter (spec 2.3).
+                                let mut replay = false;
+                                let mut wi = 0;
+                                while wi < mshrs[k].num_waiters && wi < MAX_W {
+                                    if pure::waiter_replay_store(&mshrs[k].waiters[wi], &dw) {
+                                        replay = true;
+                                    }
+                                    wi += 1;
+                                }
+                                if replay {
+                                    attached = true;
+                                } else if mshrs[k].num_waiters < MAX_W {
                                     let nw = mshrs[k].num_waiters;
                                     mshrs[k].waiters[nw] = dw;
                                     mshrs[k].num_waiters = nw.wrapping_add(1);
@@ -4613,8 +6443,19 @@ impl<
                                     late_conflict = true;
                                 }
                             } else {
+                                // Incompatible (stronger
+                                // permission or settling entry):
+                                // retain the held store and
+                                // recheck; never a second
+                                // same-line entry (spec 3.3).
                                 late_conflict = true;
                                 if mshrs[k].access_class == CLS_LOAD {
+                                    if mshrs[k].pf_kind != 0 {
+                                        // Confirmed demand promotes
+                                        // the hint before the next
+                                        // fill arbitration (3.3).
+                                        mshrs[k].pf_promoted = true;
+                                    }
                                     // Suppress stale pre-store refill push from the older load MSHR
                                     // so it cannot overwrite the drained store bytes in L1D.
                                     mshrs[k].push_needed = false;
@@ -4633,14 +6474,35 @@ impl<
                         k += 1;
                     }
                     if !attached && !late_conflict {
+                        // Write-reserve admission (spec 2.3):
+                        // a write never consumes DemandReserve;
+                        // refused, the held store rechecks.
                         let mut free_k: Option<usize> = None;
+                        let mut free_n = 0usize;
+                        let mut demand_occ = 0usize;
+                        let mut write_occ = 0usize;
                         let mut j = 0;
                         while j < NUM_MSHRS {
                             if !mshrs[j].valid {
-                                free_k = Some(j);
-                                break;
+                                free_n = free_n.wrapping_add(1);
+                                if free_k.is_none() {
+                                    free_k = Some(j);
+                                }
+                            } else if mshrs[j].access_class == CLS_STORE {
+                                write_occ = write_occ.wrapping_add(1);
+                            } else if mshrs[j].pf_kind == 0 || mshrs[j].pf_promoted {
+                                demand_occ = demand_occ.wrapping_add(1);
                             }
                             j += 1;
+                        }
+                        if !pure::alloc_admitted(
+                            ALLOC_WRITE,
+                            free_n,
+                            demand_occ,
+                            write_occ,
+                            NUM_MSHRS,
+                        ) {
+                            free_k = None;
                         }
                         if let Some(fk) = free_k {
                             let mut e = pure::mshr_entry_empty::<MAX_W>();
@@ -4741,7 +6603,7 @@ impl<
                     let mut way_opt: Option<usize> = None;
                     let mut w = 0;
                     while w < ASSOC {
-                        if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                        if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                             way_opt = Some(w);
                             break;
                         }
@@ -4757,7 +6619,7 @@ impl<
                     // writeback completion like CLEAN/FLUSH.
                     let need_wb = match way_opt {
                         Some(wy) => {
-                            self.state_dirty[index][wy] && (is_clean || is_flush || is_inval)
+                            self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] && (is_clean || is_flush || is_inval)
                         }
                         None => false,
                     };
@@ -4849,11 +6711,11 @@ impl<
                         }
                         if is_inval || is_flush {
                             if let Some(wy) = way_opt {
-                                if self.state_pf_tag_valid[index][wy] && pf_tag_clear_count < 4 {
+                                if self.state_pf_tag_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] && pf_tag_clear_count < 4 {
                                     self.pf_fb_enqueue(
                                         &mut pf_fb,
-                                        self.state_pf_tag_ipf[index][wy],
-                                        self.state_pf_tag_src[index][wy],
+                                        self.state_pf_tag_ipf[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                        self.state_pf_tag_src[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                                         PF_EV_UNUSED,
                                     );
                                     pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: wy };
@@ -4862,15 +6724,35 @@ impl<
                             }
                         }
                         if let (Some(wy), Some(ws)) = (way_opt, wb_slot) {
+                            // The clean/copyback owns this
+                            // snapshot and its dirty generation
+                            // before issue (spec 3.3).
+                            let mut se = 0usize;
+                            while se < PL2_NUM_SECTORS {
+                                sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
+                                se += 1;
+                            }
                             wbs[ws] = WbEntry {
                                 valid: true,
                                 line_addr: la,
-                                line_data: self.state_data[index][wy],
+                                line_data: pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][wy], PL2_SECTOR_MASK_ALL),
                                 mem_id: 0,
                                 issued: false,
-                                wseq: self.state_line_wseq[index][wy],
+                                wseq: self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                                 retain: is_clean,
+                                dirty_generation: self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                loc_index: index,
+                                loc_way: wy,
+                                permission: pure::coh_state_of(
+                                    self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                    self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                ),
+                                release_phase: VICTIM_RELEASE_CAPTURED,
+                                copyback_id: next_copyback_seq,
+                                resv_generation: 0,
+                                resv_valid: false,
                             };
+                            next_copyback_seq = next_copyback_seq.wrapping_add(1);
                             if dirty_clear_count < 4 {
                                 dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
                                 dirty_clear_count = dirty_clear_count.wrapping_add(1);
@@ -5117,10 +6999,141 @@ impl<
             }
         }
 
+        // Record the store grant only when the store actually
+        // used the arrays this cycle (consumed or merged); a
+        // store held for permission or a snoop claims nothing,
+        // so it cannot starve its subbank while it waits.
+        if !store_sched_hold
+            && store_sched_cacheable
+            && (work_store.is_none() || arr_merge.is_some())
+        {
+            // Drain is a service class (spec 2.2): it occupies
+            // one service port of its own cluster, and the
+            // write-capable subset, for this cycle.
+            let cluster = pure::sched_cluster(store_sched_index);
+            sched.svc_ports[cluster] = sched.svc_ports[cluster].wrapping_add(1);
+            sched.svc_write_ports[cluster] =
+                sched.svc_write_ports[cluster].wrapping_add(1);
+            let _ = self.sched_tag_claim(
+                &mut sched, store_sched_index, store_sched_line, true,
+            );
+            if let Some(wy) = store_sched_way {
+                let _ = self.sched_data_claim(
+                    &mut sched,
+                    store_sched_index,
+                    wy,
+                    store_sched_sectors,
+                    store_sched_line,
+                    true,
+                );
+            }
+        }
+
         // 1b. Load channel (N_RD ordinary slots, then confirmed
         // keeps from speculative captures in the same datapath;
         // a keep the intake cannot accept stays held, exactly
         // once, under its reserved capacity).
+        // Fast-lane tag grant arbitration (spec 2.2): every
+        // lane reaches every cluster, a request uses only its
+        // target cluster, and each tag subbank grants one
+        // operation. Aged lanes/keeps (AgeLimit losses) claim
+        // first at rank 2, then lanes in rotating order, then
+        // keeps by offer age. Same-line requests coalesce
+        // into the one grant; a different line on the same
+        // subbank RAM stays held and retries next cycle. NC
+        // requests bypass the arrays and need no grant.
+        let mut load_grant = [false; 64];
+        {
+            let mut attempted = [false; 64];
+            let lane_start = sched_rr_lane;
+            let mut pass = 0usize;
+            while pass < 4 {
+                let mut step = 0usize;
+                while step < N_RD + PL2_KEEP_DEPTH {
+                    // Candidate slot for this pass/step.
+                    let cand: Option<usize> = if pass == 0 || pass == 2 {
+                        if step < N_RD {
+                            Some((lane_start + step) % N_RD)
+                        } else {
+                            None
+                        }
+                    } else if step < PL2_KEEP_DEPTH {
+                        // Keeps in offer-age order.
+                        let mut pick: Option<usize> = None;
+                        let mut kk = 0usize;
+                        while kk < PL2_KEEP_DEPTH {
+                            if keeps[kk].valid && !attempted[N_RD + kk] {
+                                let better = match pick {
+                                    None => true,
+                                    Some(b) => {
+                                        keeps[kk].base_cycle < keeps[b - N_RD].base_cycle
+                                    }
+                                };
+                                if better {
+                                    pick = Some(N_RD + kk);
+                                }
+                            }
+                            kk += 1;
+                        }
+                        pick
+                    } else {
+                        None
+                    };
+                    step += 1;
+                    let slot = match cand {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    if attempted[slot] {
+                        continue;
+                    }
+                    let (addr, aged) = if slot < N_RD {
+                        match work_loads[slot] {
+                            Some(r) if r.memory_type == MEM_TYPE_CACHEABLE => (
+                                r.phys_addr,
+                                sched_load_losses[slot] as usize >= PL2_AGE_LIMIT,
+                            ),
+                            _ => continue,
+                        }
+                    } else {
+                        let k = keeps[slot - N_RD];
+                        if !k.valid {
+                            continue;
+                        }
+                        (
+                            k.req.phys_addr,
+                            cyc.wrapping_sub(k.base_cycle) as usize >= PL2_AGE_LIMIT,
+                        )
+                    };
+                    if (pass == 0 || pass == 1) && !aged {
+                        continue;
+                    }
+                    if pass >= 2 && aged && attempted[slot] {
+                        continue;
+                    }
+                    attempted[slot] = true;
+                    let la = pure::line_addr_of(addr);
+                    let index = pure::extract_index(la, NUM_SETS);
+                    if self.sched_tag_claim(&mut sched, index, la, false) {
+                        load_grant[slot] = true;
+                        if slot >= N_RD {
+                            // Confirmed retry is a service
+                            // class: one port of its cluster.
+                            let cluster = pure::sched_cluster(index);
+                            sched.svc_ports[cluster] =
+                                sched.svc_ports[cluster].wrapping_add(1);
+                        }
+                        if slot < N_RD {
+                            sched_rr_lane = (slot + 1) % N_RD;
+                        }
+                    } else if slot < N_RD && sched_load_losses[slot] < 255 {
+                        sched_load_losses[slot] =
+                            sched_load_losses[slot].wrapping_add(1);
+                    }
+                }
+                pass += 1;
+            }
+        }
         let mut li = 0;
         while li < N_RD + PL2_KEEP_DEPTH {
             let keep_info = if li >= N_RD && keeps[li - N_RD].valid {
@@ -5313,7 +7326,8 @@ impl<
                         }
                         ni += 1;
                     }
-                } else if !self.snoop_blocked(&snoops, pure::line_addr_of(req.phys_addr))
+                } else if load_grant[li]
+                    && !self.snoop_blocked(&snoops, pure::line_addr_of(req.phys_addr))
                     && !maint_pending_for_line
                 {
                     let la = pure::line_addr_of(req.phys_addr);
@@ -5328,7 +7342,7 @@ impl<
                     let mut hit_way: Option<usize> = None;
                     let mut w = 0;
                     while w < ASSOC {
-                        if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                        if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                             hit_way = Some(w);
                             break;
                         }
@@ -5400,7 +7414,31 @@ impl<
                                 }
                             }
                             let captured_line = if bypass_capture {
-                                self.state_data[index][hw]
+                                // Sector enables as in the TAG
+                                // data stage: full line for a
+                                // push, selected sectors else.
+                                let sector_mask = if push_slot.is_some() {
+                                    PL2_SECTOR_MASK_ALL
+                                } else {
+                                    pure::sector_mask_of_load(
+                                        pure::byte_offset(req.phys_addr),
+                                        req.size as usize,
+                                        req.use_bank_map,
+                                        &req.bank_map,
+                                    )
+                                };
+                                let mut se = 0usize;
+                                while se < PL2_NUM_SECTORS {
+                                    if (sector_mask.wrapping_shr(se as u32) & 1) != 0 {
+                                        sector_rd_en[se] =
+                                            sector_rd_en[se].wrapping_add(1);
+                                    }
+                                    se += 1;
+                                }
+                                pure::assemble_sectors(
+                                    &self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][hw],
+                                    sector_mask,
+                                )
                             } else {
                                 CACHE_LINE_ZERO
                             };
@@ -5471,11 +7509,11 @@ impl<
                                     });
                                 }
                             }
-                            if self.state_pf_tag_valid[index][hw] && pf_tag_clear_count < 4 {
+                            if self.state_pf_tag_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw] && pf_tag_clear_count < 4 {
                                 self.pf_fb_enqueue(
                                     &mut pf_fb,
-                                    self.state_pf_tag_ipf[index][hw],
-                                    self.state_pf_tag_src[index][hw],
+                                    self.state_pf_tag_ipf[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw],
+                                    self.state_pf_tag_src[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][hw],
                                     PF_EV_USEFUL,
                                 );
                                 pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: hw };
@@ -5484,7 +7522,17 @@ impl<
                             // Verified demand hit trains the way
                             // predictor (3.2); a refill push sets D
                             // presence before L1 can accept (2.4).
-                            if pred_train_count < 4 {
+                            // Predictor update is rank 5: it
+                            // loses to a predictor read or an
+                            // earlier update on the same
+                            // subbank, with no functional effect
+                            // (spec 2.2/3.2).
+                            if pred_train_count < 4
+                                && !sched.pred_claimed
+                                    [pure::sched_tag_ram(index, NUM_SETS)]
+                            {
+                                sched.pred_claimed
+                                    [pure::sched_tag_ram(index, NUM_SETS)] = true;
                                 pred_trains[pred_train_count] = SetWay {
                                     index: pure::pred_row(la, NUM_SETS),
                                     way: hw,
@@ -5587,7 +7635,26 @@ impl<
                                     && (mshrs[k].state == ST_ALLOCATED
                                         || mshrs[k].state == ST_MEM_ISSUED)
                                 {
-                                    if mshrs[k].num_waiters < MAX_W {
+                                    // Replay of a waiter owner: no
+                                    // second waiter (spec 2.3);
+                                    // its destination still merges.
+                                    let mut replay = false;
+                                    let mut wi = 0;
+                                    while wi < mshrs[k].num_waiters && wi < MAX_W {
+                                        if pure::waiter_replay_load(&mshrs[k].waiters[wi], &lw) {
+                                            replay = true;
+                                        }
+                                        wi += 1;
+                                    }
+                                    if replay {
+                                        if req.want_refill {
+                                            mshrs[k].push_needed = true;
+                                        }
+                                        if mshrs[k].pf_kind != 0 {
+                                            mshrs[k].pf_promoted = true;
+                                        }
+                                        attached = true;
+                                    } else if mshrs[k].num_waiters < MAX_W {
                                         let nw = mshrs[k].num_waiters;
                                         mshrs[k].waiters[nw] = lw;
                                         mshrs[k].num_waiters = nw.wrapping_add(1);
@@ -5606,6 +7673,10 @@ impl<
                                         late_conflict = true;
                                     }
                                 } else {
+                                    // Incompatible (store
+                                    // acquisition or settling
+                                    // entry): retain the held
+                                    // load and recheck (3.3).
                                     late_conflict = true;
                                 }
                                 break;
@@ -5613,14 +7684,36 @@ impl<
                             k += 1;
                         }
                         if !attached && !late_conflict {
+                            // Demand-reserve admission (2.3):
+                            // demand never consumes
+                            // WriteReserve; refused, the held
+                            // load/keep rechecks.
                             let mut free_k: Option<usize> = None;
+                            let mut free_n = 0usize;
+                            let mut demand_occ = 0usize;
+                            let mut write_occ = 0usize;
                             let mut j = 0;
                             while j < NUM_MSHRS {
                                 if !mshrs[j].valid {
-                                    free_k = Some(j);
-                                    break;
+                                    free_n = free_n.wrapping_add(1);
+                                    if free_k.is_none() {
+                                        free_k = Some(j);
+                                    }
+                                } else if mshrs[j].access_class == CLS_STORE {
+                                    write_occ = write_occ.wrapping_add(1);
+                                } else if mshrs[j].pf_kind == 0 || mshrs[j].pf_promoted {
+                                    demand_occ = demand_occ.wrapping_add(1);
                                 }
                                 j += 1;
+                            }
+                            if !pure::alloc_admitted(
+                                ALLOC_DEMAND,
+                                free_n,
+                                demand_occ,
+                                write_occ,
+                                NUM_MSHRS,
+                            ) {
+                                free_k = None;
                             }
                             if let Some(fk) = free_k {
                                 let mut e = pure::mshr_entry_empty::<MAX_W>();
@@ -5650,6 +7743,20 @@ impl<
             li += 1;
         }
 
+        {
+            let mut li2 = 0usize;
+            while li2 < N_RD {
+                let reset = match work_loads[li2] {
+                    None => true,
+                    Some(r) => r.memory_type != MEM_TYPE_CACHEABLE,
+                };
+                if reset {
+                    sched_load_losses[li2] = 0;
+                }
+                li2 += 1;
+            }
+        }
+
         // 1c. CacheCtrl maintenance command (dual trigger §3.7).
         // FLUSH/INVAL withdraws L1 copies first (spec 3.8); any
         // maintenance for a snoop key holds behind the snoop.
@@ -5661,9 +7768,9 @@ impl<
                     let tg0 = pure::extract_tag(la0, idx_bits);
                     let mut w0 = 0;
                     while w0 < ASSOC {
-                        if self.state_valid[index0][w0] && self.state_tag[index0][w0] == tg0 {
-                            let pi = self.state_pres_i[index0][w0];
-                            let pd = self.state_pres_d[index0][w0];
+                        if self.state_valid[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0] && self.state_tag[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0] == tg0 {
+                            let pi = self.state_pres_i[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0];
+                            let pd = self.state_pres_d[pure::cluster_of(index0, NUM_CLUSTERS)][pure::bank_of(index0, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index0, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w0];
                             if pi || pd {
                                 self.alloc_internal_snoop(
                                     &mut snoops,
@@ -5709,7 +7816,38 @@ impl<
             }
             _ => false,
         };
-        let ctrl_snoop_hold = ctrl_snoop_hold || ctrl_tag_hold;
+        // Maintenance array grant (spec 2.2): rank 3, or the
+        // rank-2 aged claim taken before intake. A loss holds
+        // the command and ages it toward AgeLimit.
+        let mut ctrl_sched_index = 0usize;
+        let mut ctrl_sched_line = 0u64;
+        let mut ctrl_sched_way: Option<usize> = None;
+        let mut ctrl_sched_hold = false;
+        let mut ctrl_sched_present = false;
+        if let Some(cmd0) = work_ctrl {
+            ctrl_sched_present = true;
+            ctrl_sched_line = pure::line_addr_of(cmd0.line_addr);
+            ctrl_sched_index = pure::extract_index(ctrl_sched_line, NUM_SETS);
+            let tg0 = pure::extract_tag(ctrl_sched_line, idx_bits);
+            ctrl_sched_way = self.sched_resident_way(ctrl_sched_index, tg0);
+            if !ctrl_sched_granted {
+                let tag_ok = self.sched_tag_peek(
+                    &sched, ctrl_sched_index, ctrl_sched_line, true,
+                );
+                let data_ok = match ctrl_sched_way {
+                    Some(wy) => self.sched_data_peek(
+                        &sched, ctrl_sched_index, wy, 0xF, ctrl_sched_line, true,
+                    ),
+                    None => true,
+                };
+                ctrl_sched_hold = !(tag_ok && data_ok);
+                if ctrl_sched_hold && sched_ctrl_losses < 255 {
+                    sched_ctrl_losses = sched_ctrl_losses.wrapping_add(1);
+                    sched.tag_conflicts = sched.tag_conflicts.wrapping_add(1);
+                }
+            }
+        }
+        let ctrl_snoop_hold = ctrl_snoop_hold || ctrl_tag_hold || ctrl_sched_hold;
         if let Some(cmd) = if ctrl_snoop_hold { None } else { work_ctrl } {
             let la = pure::line_addr_of(cmd.line_addr);
             let index = pure::extract_index(la, NUM_SETS);
@@ -5717,7 +7855,7 @@ impl<
             let mut way_opt: Option<usize> = None;
             let mut w = 0;
             while w < ASSOC {
-                if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                     way_opt = Some(w);
                     break;
                 }
@@ -5727,11 +7865,18 @@ impl<
             let is_flush = cmd.op == CBO_FLUSH;
             let is_clean = cmd.op == CBO_CLEAN;
             let mut dirty_now = match way_opt {
-                Some(wy) => self.state_dirty[index][wy],
+                Some(wy) => self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                 None => false,
             };
             let mut line_now = match way_opt {
-                Some(wy) => self.state_data[index][wy],
+                Some(wy) => {
+                    let mut se = 0usize;
+                    while se < PL2_NUM_SECTORS {
+                        sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
+                        se += 1;
+                    }
+                    pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][wy], PL2_SECTOR_MASK_ALL)
+                }
                 None => CACHE_LINE_ZERO,
             };
             if let (Some(wy), Some(m)) = (way_opt, arr_merge) {
@@ -5853,11 +7998,11 @@ impl<
                 }
                 if is_inval || is_flush {
                     if let Some(wy) = way_opt {
-                        if self.state_pf_tag_valid[index][wy] && pf_tag_clear_count < 4 {
+                        if self.state_pf_tag_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] && pf_tag_clear_count < 4 {
                             self.pf_fb_enqueue(
                                 &mut pf_fb,
-                                self.state_pf_tag_ipf[index][wy],
-                                self.state_pf_tag_src[index][wy],
+                                self.state_pf_tag_ipf[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                self.state_pf_tag_src[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                                 PF_EV_UNUSED,
                             );
                             pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: wy };
@@ -5872,9 +8017,21 @@ impl<
                         line_data: line_now,
                         mem_id: 0,
                         issued: false,
-                        wseq: self.state_line_wseq[index][wy],
+                        wseq: self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                         retain: is_clean,
+                        dirty_generation: self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                        loc_index: index,
+                        loc_way: wy,
+                        permission: pure::coh_state_of(
+                            self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                            self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                        ),
+                        release_phase: VICTIM_RELEASE_CAPTURED,
+                        copyback_id: next_copyback_seq,
+                        resv_generation: 0,
+                        resv_valid: false,
                     };
+                    next_copyback_seq = next_copyback_seq.wrapping_add(1);
                     if dirty_clear_count < 4 {
                         dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
                         dirty_clear_count = dirty_clear_count.wrapping_add(1);
@@ -5938,6 +8095,26 @@ impl<
             si += 1;
         }
 
+        if work_ctrl.is_none() && ctrl_sched_present {
+            // Maintenance is a service class (spec 2.2): one
+            // write-capable port of its own cluster.
+            let cluster = pure::sched_cluster(ctrl_sched_index);
+            sched.svc_ports[cluster] = sched.svc_ports[cluster].wrapping_add(1);
+            sched.svc_write_ports[cluster] =
+                sched.svc_write_ports[cluster].wrapping_add(1);
+            if !ctrl_sched_granted {
+                let _ = self.sched_tag_claim(
+                    &mut sched, ctrl_sched_index, ctrl_sched_line, true,
+                );
+                if let Some(wy) = ctrl_sched_way {
+                    let _ = self.sched_data_claim(
+                        &mut sched, ctrl_sched_index, wy, 0xF, ctrl_sched_line, true,
+                    );
+                }
+            }
+            sched_ctrl_losses = 0;
+        }
+
         // 1d. Service / A/D / order intake (§§1.2-1.4). Admission was
         // gated at the callee by per-class queue depth; shapes that
         // cannot issue complete as fault/feedback entries here so
@@ -5964,7 +8141,7 @@ impl<
                             fault: if bad { 1 } else { 0 },
                             data: CACHE_LINE_ZERO,
                             accept_cycle: cyc,
-                            merged_demand: false,
+                            merged_waiting: false,
                         };
                         break;
                     }
@@ -5992,7 +8169,7 @@ impl<
                         fault: if bad { 1 } else { 0 },
                         data: CACHE_LINE_ZERO,
                         accept_cycle: cyc,
-                        merged_demand: false,
+                        merged_waiting: false,
                     };
                     break;
                 }
@@ -6046,7 +8223,7 @@ impl<
                                     fault: 0,
                                     data: CACHE_LINE_ZERO,
                                     accept_cycle: cyc,
-                                    merged_demand: false,
+                                    merged_waiting: false,
                                 };
                                 break;
                             }
@@ -6124,6 +8301,9 @@ impl<
                     // install nothing (5.1).
                     let fill_error = resp.error || resp_state == Some(CohState::Invalid);
                     if fill_error {
+                        // No installation: the reserved way
+                        // releases with the fault settlement.
+                        self.release_resv(&mut resvs, &mut mshrs, k);
                         mshrs[k].fault = 1;
                         mshrs[k].push_needed = false;
                         mshrs[k].push_done = true;
@@ -6213,12 +8393,33 @@ impl<
                             let r_tag = pure::extract_tag(wb_la, idx_bits);
                             let mut rw = 0;
                             while rw < ASSOC {
-                                if self.state_valid[r_index][rw]
-                                    && self.state_tag[r_index][rw] == r_tag
+                                if self.state_valid[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw]
+                                    && self.state_tag[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw] == r_tag
                                     && shared_op_count < PL2_SHARED_OPS
                                 {
+                                    // A successful clean clears
+                                    // only the obligation for its
+                                    // matching snapshot (3.3): a
+                                    // write after the snapshot
+                                    // bumped the dirty generation,
+                                    // so its bytes keep their dirty
+                                    // obligation (and permission)
+                                    // and need another clean or
+                                    // copyback before removal. A
+                                    // same-tick merge orders after
+                                    // this delta in commit and
+                                    // re-dirties the way itself.
+                                    if self.state_dirty_gen[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw]
+                                        != wbs[wk].dirty_generation
+                                        || wbs[wk].loc_index != r_index
+                                        || wbs[wk].loc_way != rw
+                                    {
+                                        victim_dirty_again_count =
+                                            victim_dirty_again_count.wrapping_add(1);
+                                        break;
+                                    }
                                     let (sh, di) = if wb_error {
-                                        (self.state_shared[r_index][rw], true)
+                                        (self.state_shared[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw], true)
                                     } else {
                                         match resp_state {
                                             Some(CohState::SharedClean) => (true, false),
@@ -6428,38 +8629,214 @@ impl<
         }
 
         if let Some(mk) = install_mshr_idx {
-            let m = mshrs[mk];
-            let index = m.index;
+            // Reserved-way install grant (spec 3.3/3.4):
+            // the check and the first destructive write
+            // share this exclusive grant for the way. An
+            // acquisition that never left PL2 (full-line
+            // overwrite) acquires here; a stale reference
+            // (revoked prefetch) reacquires and retries
+            // next cycle, as does a victim dirtied again
+            // or with changed permission after reservation.
+            let mut resv_defer = false;
+            if !self.resv_matches(&resvs, &mshrs, mk) {
+                let stale = mshrs[mk].resv.valid;
+                let acq = self.try_acquire_resv(
+                    &mut resvs,
+                    &mut mshrs,
+                    &wbs,
+                    mk,
+                    idx_bits,
+                    a_lvls,
+                    false,
+                    None,
+                    true,
+                );
+                if acq == 1 || acq == 2 {
+                    resv_acquire_count = resv_acquire_count.wrapping_add(1);
+                    if acq == 2 {
+                        resv_revoke_count = resv_revoke_count.wrapping_add(1);
+                    }
+                    if stale {
+                        resv_stale_reject_count =
+                            resv_stale_reject_count.wrapping_add(1);
+                        resv_defer = true;
+                    }
+                } else {
+                    if stale {
+                        resv_stale_reject_count =
+                            resv_stale_reject_count.wrapping_add(1);
+                    }
+                    if acq == 3 {
+                        resv_wrap_drain_count = resv_wrap_drain_count.wrapping_add(1);
+                    }
+                    resv_defer = true;
+                }
+            }
+            let m0 = mshrs[mk];
+            let index = m0.index;
             let mut existing: Option<usize> = None;
             let mut w = 0;
             while w < ASSOC {
-                if self.state_valid[index][w] && self.state_tag[index][w] == m.tag {
+                if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == m0.tag {
                     existing = Some(w);
                     break;
                 }
                 w += 1;
             }
+            // Install recheck (3.3): owner and generation
+            // matched above; now victim key, permission,
+            // dirty state/generation and (below) L1
+            // acknowledgments. A victim cleaned or
+            // invalidated meanwhile is safe to install
+            // over; a different valid key, a victim
+            // dirtied again, or a permission change
+            // defeats the check and repeats section 3.3
+            // under a new generation next cycle. A
+            // matching invalidation or victim write is
+            // exactly what these mismatches record.
+            if !resv_defer && self.resv_matches(&resvs, &mshrs, mk) {
+                let way = mshrs[mk].resv.way;
+                let snap = mshrs[mk].victim;
+                let cur_valid = self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way];
+                let cur_la = if cur_valid {
+                    pure::line_addr_from(self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way], index, idx_bits)
+                } else {
+                    0
+                };
+                if snap.valid && cur_valid && cur_la != snap.line_addr {
+                    resv_stale_reject_count = resv_stale_reject_count.wrapping_add(1);
+                    resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way].valid = false;
+                    let acq = self.try_acquire_resv(
+                        &mut resvs,
+                        &mut mshrs,
+                        &wbs,
+                        mk,
+                        idx_bits,
+                        a_lvls,
+                        false,
+                        None,
+                        true,
+                    );
+                    if acq == 1 || acq == 2 {
+                        resv_acquire_count = resv_acquire_count.wrapping_add(1);
+                        if acq == 2 {
+                            resv_revoke_count = resv_revoke_count.wrapping_add(1);
+                        }
+                    } else if acq == 3 {
+                        resv_wrap_drain_count = resv_wrap_drain_count.wrapping_add(1);
+                    }
+                    resv_defer = true;
+                } else if snap.valid && cur_valid {
+                    let cur_dirty = self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way];
+                    let dirty_again = cur_dirty
+                        && (self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way] != snap.dirty_generation
+                            || !snap.dirty);
+                    let cur_perm = pure::coh_state_of(
+                        self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way],
+                        cur_dirty,
+                    );
+                    // A completed clean (dirty cleared, same
+                    // key) is the safe direction and
+                    // installs without a retry; every other
+                    // permission change rechecks.
+                    let perm_changed = cur_perm != snap.permission
+                        && !(snap.dirty && !cur_dirty);
+                    if dirty_again || perm_changed {
+                        if dirty_again {
+                            victim_dirty_again_count =
+                                victim_dirty_again_count.wrapping_add(1);
+                        }
+                        resv_stale_reject_count =
+                            resv_stale_reject_count.wrapping_add(1);
+                        // Seek another way first (3.4):
+                        // the dirtied/changed victim keeps
+                        // its way when an unreserved way
+                        // can take the install. With no
+                        // other way, secure the copyback
+                        // under a refreshed reservation
+                        // (new generation + fresh snapshot;
+                        // on wrap-alias the reservation
+                        // releases and reacquisition
+                        // drains) and repeat.
+                        resvs[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][way].valid = false;
+                        let acq = self.try_acquire_resv(
+                            &mut resvs,
+                            &mut mshrs,
+                            &wbs,
+                            mk,
+                            idx_bits,
+                            a_lvls,
+                            false,
+                            Some(way),
+                            false,
+                        );
+                        if acq == 1 || acq == 2 {
+                            resv_acquire_count =
+                                resv_acquire_count.wrapping_add(1);
+                        } else {
+                            if acq == 3 {
+                                resv_wrap_drain_count =
+                                    resv_wrap_drain_count.wrapping_add(1);
+                            }
+                            let acq2 = self.try_acquire_resv(
+                                &mut resvs,
+                                &mut mshrs,
+                                &wbs,
+                                mk,
+                                idx_bits,
+                                a_lvls,
+                                false,
+                                None,
+                                false,
+                            );
+                            if acq2 == 1 || acq2 == 2 {
+                                resv_acquire_count =
+                                    resv_acquire_count.wrapping_add(1);
+                            } else if acq2 == 3 {
+                                resv_wrap_drain_count =
+                                    resv_wrap_drain_count.wrapping_add(1);
+                            }
+                        }
+                        resv_defer = true;
+                    } else {
+                        mshrs[mk].victim =
+                            self.victim_snapshot(index, way, idx_bits);
+                    }
+                } else {
+                    // Victim invalid (or was invalid at
+                    // reservation): refresh and install.
+                    mshrs[mk].victim = self.victim_snapshot(index, way, idx_bits);
+                }
+            }
+            let m = mshrs[mk];
+            let reserved_way = if m.resv.valid {
+                Some(m.resv.way)
+            } else {
+                None
+            };
+            // The reserved way is the install way. A copy
+            // of the new key resident in another way (a
+            // refresh that landed meanwhile) installs
+            // there and releases the reservation instead
+            // of evicting its victim.
             let victim = match existing {
-                Some(ew) => ew,
-                // §3.3: invalid way first, then clean, tree tie-break.
-                None => pure::victim_way(
-                    self.state_repl_bits[index],
-                    a_lvls,
-                    ASSOC,
-                    &self.state_valid[index],
-                    &self.state_dirty[index],
-                    &self.state_pres_i[index],
-                    &self.state_pres_d[index],
-                ),
+                Some(ew) if reserved_way != Some(ew) => ew,
+                _ => match reserved_way {
+                    Some(rw) => rw,
+                    None => match existing {
+                        Some(ew) => ew,
+                        None => 0,
+                    },
+                },
             };
             // Defer if same-tick merge/clear targets the victim way.
-            let mut conflict = self.snoop_install_blocked(&snoops, m.line_addr);
+            let mut conflict = resv_defer || self.snoop_install_blocked(&snoops, m.line_addr);
             // A victim under a live CleanUnique upgrade is
             // not reused until the grant retires and the held
             // write merges or reacquires (spec 3.8/5.1: each
             // key serializes upgrades with replacement).
-            if existing.is_none() && self.state_valid[index][victim] {
-                let v_la = pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
+            if existing.is_none() && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim] {
+                let v_la = pure::line_addr_from(self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim], index, idx_bits);
                 let mut ui = 0;
                 while ui < PL2_PERM_UPG_SLOTS {
                     if perm_upgs[ui].valid && perm_upgs[ui].line_addr == v_la {
@@ -6469,12 +8846,15 @@ impl<
                 }
             }
             // Inclusive replacement (spec 2.4/5.4): a victim with
-            // L1 presence is withdrawn before its way is reused.
-            if existing.is_none()
-                && self.state_valid[index][victim]
-                && (self.state_pres_i[index][victim] || self.state_pres_d[index][victim])
+            // L1 presence is withdrawn before its way is reused;
+            // installation waits for the L1 acknowledgments
+            // (presence clears only on ack).
+            if !resv_defer
+                && existing.is_none()
+                && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim]
+                && (self.state_pres_i[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim] || self.state_pres_d[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim])
             {
-                let v_la = pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
+                let v_la = pure::line_addr_from(self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim], index, idx_bits);
                 if !self.snoop_blocked(&snoops, v_la) {
                     self.alloc_internal_snoop(
                         &mut snoops,
@@ -6482,10 +8862,11 @@ impl<
                         &mut next_snoop_seq,
                         SNOOP_KIND_VICTIM,
                         v_la,
-                        self.state_pres_i[index][victim],
-                        self.state_pres_d[index][victim],
+                        self.state_pres_i[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
+                        self.state_pres_d[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
                     );
                 }
+                mshrs[mk].victim.release_phase = VICTIM_RELEASE_WITHDRAWING;
                 conflict = true;
             }
             if let Some(mg) = arr_merge {
@@ -6518,6 +8899,20 @@ impl<
                 }
                 ci += 1;
             }
+            // Fill write grant (spec 2.2): installation writes
+            // the tag row and every sector of the victim way.
+            // A contested subbank or way/sector defers the
+            // install one cycle; waiter data already returned
+            // from the fill buffer is unaffected.
+            if (aged_install_granted != Some(mk)
+                && !self.sched_tag_peek(&sched, index, m.line_addr, true))
+                || !self.sched_data_peek(
+                    &sched, index, victim, 0xF, m.line_addr, true,
+                )
+            {
+                conflict = true;
+                sched.tag_conflicts = sched.tag_conflicts.wrapping_add(1);
+            }
             let mut di = 0;
             while di < dirty_clear_count {
                 if dirty_clears[di].index == index && dirty_clears[di].way == victim {
@@ -6525,9 +8920,41 @@ impl<
                 }
                 di += 1;
             }
+            // A same-tick permission/dirty delta or L1
+            // presence set on the victim way is not yet in
+            // the resident state the recheck above read:
+            // defer one cycle so the recheck sees it (a
+            // matching invalidation or victim write defeats
+            // the stale check, spec 3.3; presence created
+            // this tick must withdraw before reuse, 2.4).
+            // The commit tag-check would otherwise drop the
+            // delta against the new key.
+            let mut soi = 0;
+            while soi < shared_op_count {
+                if shared_ops[soi].index == index && shared_ops[soi].way == victim {
+                    conflict = true;
+                }
+                soi += 1;
+            }
+            if existing.is_none() {
+                let mut psi = 0;
+                while psi < pres_d_set_count {
+                    if pres_d_sets[psi].index == index && pres_d_sets[psi].way == victim {
+                        conflict = true;
+                    }
+                    psi += 1;
+                }
+                let mut pii = 0;
+                while pii < pres_i_set_count {
+                    if pres_i_sets[pii].index == index && pres_i_sets[pii].way == victim {
+                        conflict = true;
+                    }
+                    pii += 1;
+                }
+            }
             let victim_dirty = existing.is_none()
-                && self.state_valid[index][victim]
-                && self.state_dirty[index][victim];
+                && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim]
+                && self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim];
             let mut wb_slot: Option<usize> = None;
             if victim_dirty {
                 let mut wi = 0;
@@ -6540,35 +8967,73 @@ impl<
                 }
             }
             if !conflict && (!victim_dirty || wb_slot.is_some()) {
+                let _ = self.sched_tag_claim(&mut sched, index, m.line_addr, true);
+                let _ = self.sched_data_claim(
+                    &mut sched, index, victim, 0xF, m.line_addr, true,
+                );
                 if let Some(ws) = wb_slot {
-                    let v_la = pure::line_addr_from(self.state_tag[index][victim], index, idx_bits);
+                    // The victim copyback owns the coherent
+                    // snapshot and its dirty generation
+                    // before issue (3.3); it may issue in
+                    // parallel with later work, and the
+                    // dirty obligation transfers to this
+                    // record at the install commit. A direct
+                    // sector write never overwrites a live
+                    // victim: this capture precedes the
+                    // destructive install write in the same
+                    // exclusive grant.
+                    let mut se = 0usize;
+                    while se < PL2_NUM_SECTORS {
+                        sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
+                        se += 1;
+                    }
+                    let v_la = pure::line_addr_from(self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim], index, idx_bits);
                     wbs[ws] = WbEntry {
                         valid: true,
                         line_addr: v_la,
-                        line_data: self.state_data[index][victim],
+                        line_data: pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][victim], PL2_SECTOR_MASK_ALL),
                         mem_id: 0,
                         issued: false,
-                        wseq: self.state_line_wseq[index][victim],
+                        wseq: self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
                         retain: false,
+                        dirty_generation: self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
+                        loc_index: index,
+                        loc_way: victim,
+                        permission: pure::coh_state_of(
+                            self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
+                            self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
+                        ),
+                        release_phase: VICTIM_RELEASE_CAPTURED,
+                        copyback_id: next_copyback_seq,
+                        resv_generation: m.resv.generation,
+                        resv_valid: m.resv.valid,
                     };
+                    next_copyback_seq = next_copyback_seq.wrapping_add(1);
                 }
                 if existing.is_none()
-                    && self.state_valid[index][victim]
-                    && self.state_pf_tag_valid[index][victim]
+                    && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim]
+                    && self.state_pf_tag_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim]
                     && pf_tag_clear_count < 4
                 {
                     // §3.7 replacement before use reports unused.
                     self.pf_fb_enqueue(
                         &mut pf_fb,
-                        self.state_pf_tag_ipf[index][victim],
-                        self.state_pf_tag_src[index][victim],
+                        self.state_pf_tag_ipf[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
+                        self.state_pf_tag_src[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
                         PF_EV_UNUSED,
                     );
                     pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: victim };
                     pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
                 }
                 let mut merged = match existing {
-                    Some(ew) => self.state_data[index][ew],
+                    Some(ew) => {
+                        let mut se = 0usize;
+                        while se < PL2_NUM_SECTORS {
+                            sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
+                            se += 1;
+                        }
+                        pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][ew], PL2_SECTOR_MASK_ALL)
+                    }
                     None => m.fill_data,
                 };
                 if m.access_class == CLS_STORE {
@@ -6632,7 +9097,7 @@ impl<
                     || returned_dirty
                     || joined_dirty
                     || match existing {
-                        Some(ew) => self.state_dirty[index][ew],
+                        Some(ew) => self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][ew],
                         None => false,
                     };
                 arr_install = Some(ArrInstallOp {
@@ -6653,7 +9118,7 @@ impl<
                     } else {
                         m.access_class != CLS_STORE
                             && match existing {
-                                Some(ew) => self.state_shared[index][ew],
+                                Some(ew) => self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][ew],
                                 None => false,
                             }
                     },
@@ -6679,6 +9144,18 @@ impl<
                 );
                 mshrs[mk].fill_data = merged;
                 mshrs[mk].state = ST_PUSH_PENDING;
+                // Installation publishes the new key only
+                // with the complete returned line in the
+                // install commit; the old key loses
+                // visibility in that same commit, before
+                // any byte of the new line is visible.
+                // The reservation releases with it.
+                mshrs[mk].victim.release_phase = if wb_slot.is_some() {
+                    VICTIM_RELEASE_COPYBACK
+                } else {
+                    VICTIM_RELEASE_DONE
+                };
+                self.release_resv(&mut resvs, &mut mshrs, mk);
                 if m.push_needed && !self.snoop_blocked(&snoops, m.line_addr) {
                     let mut ps: Option<usize> = None;
                     let mut pk = 0;
@@ -6775,7 +9252,7 @@ impl<
                     let r_tag = pure::extract_tag(la, idx_bits);
                     let mut rw = 0;
                     while rw < ASSOC {
-                        if self.state_valid[r_index][rw] && self.state_tag[r_index][rw] == r_tag {
+                        if self.state_valid[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw] && self.state_tag[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw] == r_tag {
                             if pres_d_set_count < 4 {
                                 pres_d_sets[pres_d_set_count] = SetWay {
                                     index: r_index,
@@ -6814,7 +9291,195 @@ impl<
             }
             ai += 1;
         }
-        if let Some(ah) = ad_head {
+        // Service-port arbitration (spec 2.2/7.2): each
+        // service port reaches only its own cluster; a cluster
+        // admits PL2_SERVICE_PORTS_PER_CLUSTER operations per
+        // cycle and a write needs its one write-capable port.
+        // Rank: aged instruction/MMU/A-D (2) > instruction/
+        // MMU/A-D (3) > prefetch (5); age within rank, then
+        // rotating source class. A candidate also needs its
+        // tag-subbank grant and, when resident, its way/sector
+        // data grant. Independent grants proceed together: a
+        // blocked candidate does not stop a grantable one.
+        let mut ad_allowed = false;
+        let mut svc_allowed = [false; 32];
+        {
+            // Candidate ids: 0 = A/D head, 1..=32 = svc slot+1.
+            let mut attempted_svc = [false; 33];
+            let mut round = 0usize;
+            while round < 33 {
+                round += 1;
+                let mut pick: Option<usize> = None;
+                let mut pick_rank = 99usize;
+                let mut pick_age = u64::MAX;
+                let mut pick_class = 99usize;
+                let mut cand = 0usize;
+                while cand < 33 {
+                    if !attempted_svc[cand] {
+                        let info: Option<(u8, u64)> = if cand == 0 {
+                            match ad_head {
+                                Some(ah) => Some((0u8, ads[ah].accept_cycle)),
+                                None => None,
+                            }
+                        } else {
+                            let sv = svcs[cand - 1];
+                            // A service record merged into a
+                            // live acquisition is a waiter, not
+                            // a new array operation: it holds
+                            // no service port while the fill is
+                            // outstanding, so lower-rank service
+                            // in its cluster is not starved by
+                            // re-arbitration. It arbitrates
+                            // again for its capture grant once
+                            // the fill lands (or the entry
+                            // retires without installing).
+                            let mut merged_wait = false;
+                            if sv.valid && sv.merged_waiting {
+                                let mut mk = 0;
+                                while mk < NUM_MSHRS {
+                                    if mshrs[mk].valid
+                                        && mshrs[mk].line_addr
+                                            == pure::line_addr_of(sv.paddr)
+                                        && mshrs[mk].state < ST_FILL_DONE
+                                    {
+                                        merged_wait = true;
+                                        break;
+                                    }
+                                    mk += 1;
+                                }
+                            }
+                            if sv.valid
+                                && !sv.done
+                                && !merged_wait
+                                && !self.snoop_blocked(
+                                    &snoops,
+                                    pure::line_addr_of(sv.paddr),
+                                )
+                            {
+                                let class = match sv.kind {
+                                    SVC_IC => 1u8,
+                                    SVC_MMU_RD => 2u8,
+                                    SVC_IPF => 3u8,
+                                    _ => 4u8,
+                                };
+                                Some((class, sv.accept_cycle))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((class, accept)) = info {
+                            let is_pf = class >= 3;
+                            let aged = !is_pf
+                                && cyc.wrapping_sub(accept) as usize >= PL2_AGE_LIMIT;
+                            let rank = if aged {
+                                2usize
+                            } else if is_pf {
+                                5usize
+                            } else {
+                                3usize
+                            };
+                            let rot = (class as usize + 5 - sched_rr_svc % 5) % 5;
+                            let better = pick.is_none()
+                                || rank < pick_rank
+                                || (rank == pick_rank && accept < pick_age)
+                                || (rank == pick_rank
+                                    && accept == pick_age
+                                    && rot < pick_class);
+                            if better {
+                                pick = Some(cand);
+                                pick_rank = rank;
+                                pick_age = accept;
+                                pick_class = rot;
+                            }
+                        }
+                    }
+                    cand += 1;
+                }
+                let cand = match pick {
+                    Some(v) => v,
+                    None => break,
+                };
+                attempted_svc[cand] = true;
+                let (addr, class, write) = if cand == 0 {
+                    let ah = ad_head.expect("ad candidate");
+                    (ads[ah].paddr, 0usize, true)
+                } else {
+                    let sv = svcs[cand - 1];
+                    let class = match sv.kind {
+                        SVC_IC => 1usize,
+                        SVC_MMU_RD => 2usize,
+                        SVC_IPF => 3usize,
+                        _ => 4usize,
+                    };
+                    (sv.paddr, class, false)
+                };
+                let la = pure::line_addr_of(addr);
+                let index = pure::extract_index(la, NUM_SETS);
+                let cluster = pure::sched_cluster(index);
+                let tg = pure::extract_tag(la, idx_bits);
+                let res_way = self.sched_resident_way(index, tg);
+                // Data sectors the operation reads/writes when
+                // resident: A/D one PTE word, MMU one word,
+                // instruction/prefetch-to-L1 the whole line,
+                // prefetch-to-PL2 tag/control only (3.7).
+                let sectors = if cand == 0 {
+                    pure::sched_span_sectors(pure::byte_offset(addr), 8)
+                } else if svcs[cand - 1].kind == SVC_MMU_RD {
+                    pure::sched_span_sectors(pure::byte_offset(addr), 8)
+                } else if (svcs[cand - 1].kind == SVC_IPF
+                    || svcs[cand - 1].kind == SVC_DPF)
+                    && svcs[cand - 1].dest == PF_DEST_PL2
+                {
+                    0
+                } else {
+                    0xF
+                };
+                let port_ok = sched.svc_ports[cluster]
+                    < PL2_SERVICE_PORTS_PER_CLUSTER
+                    && (!write
+                        || sched.svc_write_ports[cluster]
+                            < PL2_WRITE_PORTS_PER_CLUSTER);
+                // An aged A-D request already holds its
+                // rank-2 tag grant; its own write claim is
+                // not a conflict with itself.
+                let aged_ad = cand == 0
+                    && match ad_head {
+                        Some(ah) => aged_ad_granted[ah],
+                        None => false,
+                    };
+                let tag_ok = aged_ad
+                    || self.sched_tag_peek(&sched, index, la, write);
+                let data_ok = match res_way {
+                    Some(wy) => self.sched_data_peek(
+                        &sched, index, wy, sectors, la, write,
+                    ),
+                    None => true,
+                };
+                if port_ok && tag_ok && data_ok {
+                    sched.svc_ports[cluster] += 1;
+                    if write {
+                        sched.svc_write_ports[cluster] += 1;
+                    }
+                    if !aged_ad {
+                        let _ = self.sched_tag_claim(&mut sched, index, la, write);
+                    }
+                    if let Some(wy) = res_way {
+                        let _ = self.sched_data_claim(
+                            &mut sched, index, wy, sectors, la, write,
+                        );
+                    }
+                    if cand == 0 {
+                        ad_allowed = true;
+                    } else {
+                        svc_allowed[cand - 1] = true;
+                    }
+                    sched_rr_svc = (class + 1) % 5;
+                } else {
+                    sched.svc_deferrals = sched.svc_deferrals.wrapping_add(1);
+                }
+            }
+        }
+        if let Some(ah) = if ad_allowed { ad_head } else { None } {
             let ad = ads[ah];
             let la = pure::line_addr_of(ad.paddr);
             let off = pure::byte_offset(ad.paddr);
@@ -6834,8 +9499,8 @@ impl<
                     let index = pure::extract_index(la, NUM_SETS);
                     let tg = pure::extract_tag(la, idx_bits);
                     if mg.index == index
-                        && self.state_valid[index][mg.way]
-                        && self.state_tag[index][mg.way] == tg
+                        && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][mg.way]
+                        && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][mg.way] == tg
                     {
                         held_conflict = true;
                     }
@@ -6866,9 +9531,9 @@ impl<
                             let mut resident_shared = false;
                             let mut w = 0;
                             while w < ASSOC {
-                                if self.state_valid[index][w]
-                                    && self.state_tag[index][w] == tg
-                                    && self.state_shared[index][w]
+                                if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w]
+                                    && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg
+                                    && self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w]
                                 {
                                     resident_shared = true;
                                 }
@@ -6891,9 +9556,9 @@ impl<
                     let tg = pure::extract_tag(la, idx_bits);
                     let mut w = 0;
                     while w < ASSOC {
-                        if self.state_valid[index][w] && self.state_tag[index][w] == tg {
-                            let mut shared = self.state_shared[index][w];
-                            let mut dirty = self.state_dirty[index][w];
+                        if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
+                            let mut shared = self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w];
+                            let mut dirty = self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w];
                             let mut soi = 0;
                             while soi < shared_op_count {
                                 let op = shared_ops[soi];
@@ -7007,7 +9672,7 @@ impl<
                             let mut res_way: Option<usize> = None;
                             let mut w = 0;
                             while w < ASSOC {
-                                if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                                if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                                     res_way = Some(w);
                                     break;
                                 }
@@ -7154,23 +9819,54 @@ impl<
                                 if mshrs[mk].fault != 0 && mshrs[mk].state >= ST_PUSH_PENDING {
                                     ads[ah].done = true;
                                     ads[ah].fault = 1;
+                                } else if mshrs[mk].pf_kind != 0 {
+                                    // Walker demand promotes the
+                                    // hint acquisition (3.3); the
+                                    // retained A/D record is its
+                                    // waiter, no second entry.
+                                    mshrs[mk].pf_promoted = true;
                                 }
                             }
                             None => {
+                                // Demand-reserve admission
+                                // (2.3); refused, the A/D
+                                // record is retained.
+                                let mut free_n = 0usize;
+                                let mut demand_occ = 0usize;
+                                let mut write_occ = 0usize;
                                 let mut fj = 0;
                                 while fj < NUM_MSHRS {
                                     if !mshrs[fj].valid {
-                                        let mut e = pure::mshr_entry_empty::<MAX_W>();
-                                        e.valid = true;
-                                        e.state = ST_ALLOCATED;
-                                        e.line_addr = la;
-                                        e.index = pure::extract_index(la, NUM_SETS);
-                                        e.tag = pure::extract_tag(la, idx_bits);
-                                        e.access_class = CLS_LOAD;
-                                        mshrs[fj] = e;
-                                        break;
+                                        free_n = free_n.wrapping_add(1);
+                                    } else if mshrs[fj].access_class == CLS_STORE {
+                                        write_occ = write_occ.wrapping_add(1);
+                                    } else if mshrs[fj].pf_kind == 0 || mshrs[fj].pf_promoted {
+                                        demand_occ = demand_occ.wrapping_add(1);
                                     }
                                     fj += 1;
+                                }
+                                if pure::alloc_admitted(
+                                    ALLOC_DEMAND,
+                                    free_n,
+                                    demand_occ,
+                                    write_occ,
+                                    NUM_MSHRS,
+                                ) {
+                                    let mut fj2 = 0;
+                                    while fj2 < NUM_MSHRS {
+                                        if !mshrs[fj2].valid {
+                                            let mut e = pure::mshr_entry_empty::<MAX_W>();
+                                            e.valid = true;
+                                            e.state = ST_ALLOCATED;
+                                            e.line_addr = la;
+                                            e.index = pure::extract_index(la, NUM_SETS);
+                                            e.tag = pure::extract_tag(la, idx_bits);
+                                            e.access_class = CLS_LOAD;
+                                            mshrs[fj2] = e;
+                                            break;
+                                        }
+                                        fj2 += 1;
+                                    }
                                 }
                             }
                         }
@@ -7180,12 +9876,15 @@ impl<
         }
 
         // Service progress: capture fresh, merge with a live
-        // acquisition, or allocate one (hints only outside the
-        // demand/write reserve, §2.3: DemandReserve+WriteReserve=4).
+        // acquisition (the retained service record is the
+        // waiter), or allocate one under reserve admission
+        // (spec 2.3: hints only in the shared remainder, demand
+        // never in WriteReserve).
         let mut si = 0;
         while si < 32 {
             if svcs[si].valid
                 && !svcs[si].done
+                && svc_allowed[si]
                 && !self.snoop_blocked(&snoops, pure::line_addr_of(svcs[si].paddr))
             {
                 let sv = svcs[si];
@@ -7220,7 +9919,7 @@ impl<
                     let mut res_way: Option<usize> = None;
                     let mut w = 0;
                     while w < ASSOC {
-                        if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                        if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                             res_way = Some(w);
                             break;
                         }
@@ -7251,7 +9950,7 @@ impl<
                                 }
                                 mk += 1;
                             }
-                            if promoted || sv.merged_demand {
+                            if promoted || sv.merged_waiting {
                                 self.pf_fb_enqueue(
                                     &mut pf_fb,
                                     sv.kind == SVC_IPF,
@@ -7261,7 +9960,7 @@ impl<
                                 svcs[si] = SVC_ENTRY_EMPTY;
                             } else if sv.dest == PF_DEST_PL2 {
                                 if let Some(rw) = res_way {
-                                    if self.state_pf_tag_valid[index][rw] {
+                                    if self.state_pf_tag_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw] {
                                         self.pf_fb_enqueue(
                                             &mut pf_fb,
                                             sv.kind == SVC_IPF,
@@ -7358,11 +10057,11 @@ impl<
                             }
                         } else {
                             if let Some(rw) = res_way {
-                                if self.state_pf_tag_valid[index][rw] && pf_tag_clear_count < 4 {
+                                if self.state_pf_tag_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw] && pf_tag_clear_count < 4 {
                                     self.pf_fb_enqueue(
                                         &mut pf_fb,
-                                        self.state_pf_tag_ipf[index][rw],
-                                        self.state_pf_tag_src[index][rw],
+                                        self.state_pf_tag_ipf[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw],
+                                        self.state_pf_tag_src[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw],
                                         PF_EV_USEFUL,
                                     );
                                     pf_tag_clears[pf_tag_clear_count] = SetWay { index, way: rw };
@@ -7431,28 +10130,50 @@ impl<
                                         svcs[si].fault = 1;
                                         svcs[si].data = CACHE_LINE_ZERO;
                                     }
-                                } else if is_pf
-                                    && mshrs[mk].pf_kind == 0
-                                    && mshrs[mk].access_class == CLS_LOAD
-                                {
-                                    svcs[si].merged_demand = true;
-                                } else if !is_pf && mshrs[mk].pf_kind != 0 {
-                                    // ICache/MMU demand promotes the hint.
-                                    mshrs[mk].pf_promoted = true;
+                                } else if is_pf && mshrs[mk].pf_kind == 0 {
+                                    // Hint behind a demand or
+                                    // store acquisition: merged,
+                                    // late sample (3.7).
+                                    svcs[si].merged_waiting = true;
+                                } else if !is_pf {
+                                    // ICache/MMU merged into the
+                                    // live acquisition (promoting
+                                    // it when it is a hint): the
+                                    // retained record is the
+                                    // waiter and needs no further
+                                    // service grant until the fill
+                                    // lands.
+                                    if mshrs[mk].pf_kind != 0 {
+                                        mshrs[mk].pf_promoted = true;
+                                    }
+                                    svcs[si].merged_waiting = true;
                                 }
                             }
                             None => {
                                 let mut free_n = 0usize;
+                                let mut demand_occ = 0usize;
+                                let mut write_occ = 0usize;
                                 let mut fj = 0;
                                 while fj < NUM_MSHRS {
                                     if !mshrs[fj].valid {
                                         free_n = free_n.wrapping_add(1);
+                                    } else if mshrs[fj].access_class == CLS_STORE {
+                                        write_occ = write_occ.wrapping_add(1);
+                                    } else if mshrs[fj].pf_kind == 0 || mshrs[fj].pf_promoted {
+                                        demand_occ = demand_occ.wrapping_add(1);
                                     }
                                     fj += 1;
                                 }
-                                if is_pf && free_n <= 4 {
+                                let admitted = pure::alloc_admitted(
+                                    if is_pf { ALLOC_PREFETCH } else { ALLOC_DEMAND },
+                                    free_n,
+                                    demand_occ,
+                                    write_occ,
+                                    NUM_MSHRS,
+                                );
+                                if is_pf && !admitted {
                                     // Hints use only the shared
-                                    // remainder (§2.3).
+                                    // remainder (spec 2.3).
                                     self.pf_fb_enqueue(
                                         &mut pf_fb,
                                         sv.kind == SVC_IPF,
@@ -7460,7 +10181,7 @@ impl<
                                         PF_EV_DROPPED,
                                     );
                                     svcs[si] = SVC_ENTRY_EMPTY;
-                                } else if free_n > 0 {
+                                } else if admitted {
                                     let mut fj2 = 0;
                                     while fj2 < NUM_MSHRS {
                                         if !mshrs[fj2].valid {
@@ -7519,8 +10240,10 @@ impl<
             wi += 1;
         }
 
-        // Demand/service fills issue before hint fills (§2.2 rank 3
-        // vs rank 5); a hint never delays a demand acquisition.
+        // Demand/service fills issue before hint fills (spec 2.2
+        // rank 3 vs rank 5); a hint never delays a demand
+        // acquisition, and a promoted hint issues at demand rank
+        // (3.3: promotion before the next arbitration).
         let mut fill_first: Option<usize> = None;
         let mut fill_pass = 0usize;
         while fill_pass < 2 && fill_first.is_none() {
@@ -7529,8 +10252,11 @@ impl<
                 if mshrs[fi].valid
                     && mshrs[fi].state == ST_ALLOCATED
                     && fill_first.is_none()
-                    && ((fill_pass == 0 && mshrs[fi].pf_kind == 0)
-                        || (fill_pass == 1 && mshrs[fi].pf_kind != 0))
+                    && ((fill_pass == 0
+                        && (mshrs[fi].pf_kind == 0 || mshrs[fi].pf_promoted))
+                        || (fill_pass == 1
+                            && mshrs[fi].pf_kind != 0
+                            && !mshrs[fi].pf_promoted))
                 {
                     let la = mshrs[fi].line_addr;
                     // I5: wait if another MSHR already tracks this line.
@@ -7553,7 +10279,34 @@ impl<
                         wj += 1;
                     }
                     if same <= 1 && !wb_blk {
-                        fill_first = Some(fi);
+                        // Before an allocating read leaves
+                        // PL2 it acquires a reserved way
+                        // (3.3): selection probes
+                        // reservability without mutating, so
+                        // a fill with no eligible way (or
+                        // held by the generation wrap drain)
+                        // waits while other sets proceed; a
+                        // demand that can revoke an
+                        // unpromoted prefetch reservation is
+                        // reservable. The issue grant below
+                        // performs the acquisition.
+                        let probe = self.try_acquire_resv(
+                            &mut resvs,
+                            &mut mshrs,
+                            &wbs,
+                            fi,
+                            idx_bits,
+                            a_lvls,
+                            true,
+                            None,
+                            true,
+                        );
+                        if probe == 1 || probe == 2 {
+                            fill_first = Some(fi);
+                        } else if probe == 3 {
+                            resv_wrap_drain_count =
+                                resv_wrap_drain_count.wrapping_add(1);
+                        }
                     }
                 }
                 fi += 1;
@@ -7796,7 +10549,42 @@ impl<
                     }
                 }
             }
-            if !nc_wire_fault && issue_ready && free_id.is_some() {
+            // Issue grant acquisition (3.3): the reserved
+            // way is acquired in this grant, before the
+            // allocating read leaves PL2 on either port.
+            // Selection probed reservability, so failure
+            // here is only a same-tick state change; the
+            // fill then waits without consuming an ID or
+            // the arbitration turn.
+            let mut fill_acquired = true;
+            if cls == 1 && !nc_wire_fault && issue_ready && free_id.is_some() {
+                if let Some(fs) = fill_first {
+                    let acq = self.try_acquire_resv(
+                        &mut resvs,
+                        &mut mshrs,
+                        &wbs,
+                        fs,
+                        idx_bits,
+                        a_lvls,
+                        false,
+                        None,
+                        true,
+                    );
+                    if acq == 1 || acq == 2 {
+                        resv_acquire_count = resv_acquire_count.wrapping_add(1);
+                        if acq == 2 {
+                            resv_revoke_count = resv_revoke_count.wrapping_add(1);
+                        }
+                    } else {
+                        if acq == 3 {
+                            resv_wrap_drain_count =
+                                resv_wrap_drain_count.wrapping_add(1);
+                        }
+                        fill_acquired = false;
+                    }
+                }
+            }
+            if fill_acquired && !nc_wire_fault && issue_ready && free_id.is_some() {
                 let mid = match free_id {
                     Some(v) => v,
                     None => 0,
@@ -7848,6 +10636,7 @@ impl<
                         }
                         wbs[ws].issued = true;
                         wbs[ws].mem_id = mid;
+                        wbs[ws].release_phase = VICTIM_RELEASE_COPYBACK;
                     }
                 } else if cls == 1 {
                     if let Some(fs) = fill_first {
@@ -8147,10 +10936,13 @@ impl<
         let ack_budget = 1usize;
 
         // 5a. Unified return arbitration (spec 4.2, F12).
-        // The shared load output (budget R) and store output
-        // (budget 1) each select across three sources --
-        // response tokens, NC slots and MSHR waiters -- by
-        // ready age: token `ready_cycle`, NC `ready_cycle`
+        // Two-level selection: each cluster selects up to R
+        // local load results (its oldest ready hit token or
+        // MSHR waiter), the uncached engine presents its
+        // oldest ready result, and the shared output admits
+        // up to R across cluster 0, cluster 1 and NC by ready
+        // age with rotating source priority (`ret_rr_load`).
+        // Ready age is token `ready_cycle`, NC `ready_cycle`
         // (done cycle), MSHR waiter ready edge
         // max(accept+L2_LAT, fill_done+1) for loads and
         // fill_done+1 for ordered-store waiters. Equal ages
@@ -8161,28 +10953,59 @@ impl<
         // order apply. A not-ready or gated token head does
         // not block NC/MSHR returns, and budgets stay
         // per-channel so a stalled channel never blocks
-        // another. Hit data arrives from the byte-select
+        // another; MSHR returns additionally spend their
+        // own cluster's return budget (spec 2.2). Hit data arrives from the byte-select
         // stage register, patch-maintained; the only
         // emission-cycle overlay is a held store that has
         // not merged yet.
-        self.hit_stage_advance(&mut toks, &mut push_q, cyc, true);
+        self.hit_stage_advance(
+            &mut toks,
+            &mut push_q,
+            &mut sched,
+            cyc,
+            true,
+            &mut sector_rd_en,
+        );
+        let mut cluster_budget = [N_RD; PL2_CLUSTERS];
         while load_budget > 0 && self.l1d_pl2_load_resp.rdy() {
-            // Candidate per source: (ready_cycle, class, a, b)
-            // a/b = token slot / NC slot / (MSHR, waiter).
+            // Candidate per source: (ready_cycle, kind, a, b)
+            // source 0/1 = cluster, 2 = NC; kind 0 = token
+            // (a = slot, b = queue position), 1 = NC slot,
+            // 2 = MSHR waiter (a = MSHR, b = waiter).
             let mut cand: [(u64, usize, usize, usize); 3] =
-                [(u64::MAX, 0, 0, 0), (u64::MAX, 1, 0, 0), (u64::MAX, 2, 0, 0)];
-            if let Some(tk) = ret_load[0] {
-                let t = toks[tk];
-                if t.valid && cyc >= t.ready_cycle && (t.gate_wb.is_none() || t.gate_ok) {
-                    cand[0] = (t.ready_cycle, 0, tk, 0);
+                [(u64::MAX, 0, 0, 0), (u64::MAX, 0, 0, 0), (u64::MAX, 1, 0, 0)];
+            {
+                let mut pos = 0usize;
+                while pos < RESP_SLOTS {
+                    match ret_load[pos] {
+                        None => break,
+                        Some(tk) => {
+                            let t = toks[tk];
+                            if t.valid
+                                && t.stage == TOK_STAGE_DONE
+                                && cyc >= t.ready_cycle
+                                && (t.gate_wb.is_none() || t.gate_ok)
+                            {
+                                let cluster = pure::sched_cluster(
+                                    pure::extract_index(t.phys_addr, NUM_SETS),
+                                );
+                                if cluster_budget[cluster] > 0
+                                    && t.ready_cycle < cand[cluster].0
+                                {
+                                    cand[cluster] = (t.ready_cycle, 0, tk, pos);
+                                }
+                            }
+                        }
+                    }
+                    pos += 1;
                 }
             }
             {
                 let mut nk = 0;
                 while nk < NUM_NC {
                     let nc = ncs[nk];
-                    if nc.valid && nc.done && nc.is_load && nc.ready_cycle < cand[1].0 {
-                        cand[1] = (nc.ready_cycle, 1, nk, 0);
+                    if nc.valid && nc.done && nc.is_load && nc.ready_cycle < cand[2].0 {
+                        cand[2] = (nc.ready_cycle, 1, nk, 0);
                     }
                     nk += 1;
                 }
@@ -8191,18 +11014,27 @@ impl<
                 let mut mk = 0;
                 while mk < NUM_MSHRS {
                     if mshrs[mk].valid && mshrs[mk].state >= ST_FILL_DONE {
-                        let mut wi = 0;
-                        while wi < mshrs[mk].num_waiters && wi < MAX_W {
-                            let wt = mshrs[mk].waiters[wi];
-                            if wt.drain_mask == 0 && !wt.resp_issued {
-                                let floor1 = wt.accept_cycle.wrapping_add(l2_lat_u64);
-                                let floor2 = mshrs[mk].fill_done_cycle.wrapping_add(1);
-                                let ready = if floor1 > floor2 { floor1 } else { floor2 };
-                                if cyc >= ready && ready < cand[2].0 {
-                                    cand[2] = (ready, 2, mk, wi);
+                        let cluster = pure::sched_cluster(mshrs[mk].index);
+                        if cluster_budget[cluster] > 0 {
+                            let mut wi = 0;
+                            while wi < mshrs[mk].num_waiters && wi < MAX_W {
+                                let wt = mshrs[mk].waiters[wi];
+                                if wt.is_load && !wt.resp_issued {
+                                    let floor1 =
+                                        wt.accept_cycle.wrapping_add(l2_lat_u64);
+                                    let floor2 =
+                                        mshrs[mk].fill_done_cycle.wrapping_add(1);
+                                    let ready = if floor1 > floor2 {
+                                        floor1
+                                    } else {
+                                        floor2
+                                    };
+                                    if cyc >= ready && ready < cand[cluster].0 {
+                                        cand[cluster] = (ready, 2, mk, wi);
+                                    }
                                 }
+                                wi += 1;
                             }
-                            wi += 1;
                         }
                     }
                     mk += 1;
@@ -8233,8 +11065,9 @@ impl<
                 Some(w) => w,
                 None => break,
             };
-            if win == 0 {
-                let tk = cand[0].2;
+            let win_kind = cand[win].1;
+            if win_kind == 0 {
+                let tk = cand[win].2;
                 let t = toks[tk];
                 let mut resp_data = t.data;
                 let mut resp_beat = t.beat_data;
@@ -8297,9 +11130,9 @@ impl<
                     exok: t.exok,
                 });
                 toks[tk] = RESP_TOKEN_EMPTY;
-                self.ret_remove(&mut ret_load, 0);
-            } else if win == 1 {
-                let nk = cand[1].2;
+                self.ret_remove(&mut ret_load, cand[win].3);
+            } else if win_kind == 1 {
+                let nk = cand[win].2;
                 let nc = ncs[nk];
                 let fault = if nc.resp_error { 1u16 } else { 0u16 };
                 self.l1d_pl2_load_resp.call(L1DPL2LoadResp {tid: nc.tid,
@@ -8317,8 +11150,8 @@ impl<
                 });
                 ncs[nk] = NC_SLOT_EMPTY;
             } else {
-                let mk = cand[2].2;
-                let wi = cand[2].3;
+                let mk = cand[win].2;
+                let wi = cand[win].3;
                 let wt = mshrs[mk].waiters[wi];
                 // Fresh-at-response: a drain that landed after
                 // the fill is in the waiter response, not the
@@ -8362,6 +11195,18 @@ impl<
                     exok: false,
                 });
                 mshrs[mk].waiters[wi].resp_issued = true;
+            }
+            if win < PL2_CLUSTERS {
+                cluster_budget[win] = cluster_budget[win].wrapping_sub(1);
+                if win == 0 {
+                    sched_ret_cluster0_count =
+                        sched_ret_cluster0_count.wrapping_add(1);
+                } else {
+                    sched_ret_cluster1_count =
+                        sched_ret_cluster1_count.wrapping_add(1);
+                }
+            } else {
+                sched_ret_nc_count = sched_ret_nc_count.wrapping_add(1);
             }
             ret_rr_load = (win + 1) % 3;
             load_budget = load_budget.wrapping_sub(1);
@@ -8515,7 +11360,7 @@ impl<
                     let mut all_done = mshrs[mk3].state >= ST_PUSH_PENDING;
                     let mut rwi = 0;
                     while rwi < mshrs[mk3].num_waiters && rwi < MAX_W {
-                        if mshrs[mk3].waiters[rwi].drain_mask != 0 {
+                        if !mshrs[mk3].waiters[rwi].is_load {
                             if mshrs[mk3].state < ST_PUSH_PENDING {
                                 all_done = false;
                                 break;
@@ -8534,6 +11379,11 @@ impl<
                     }
                     let push_ok = !mshrs[mk3].push_needed || mshrs[mk3].push_done;
                     if all_done && push_ok {
+                        // Settlement released the reservation
+                        // at install/fault; release again as a
+                        // safety net so no owner outlives its
+                        // transaction entry.
+                        self.release_resv(&mut resvs, &mut mshrs, mk3);
                         mshrs[mk3] = pure::mshr_entry_empty::<MAX_W>();
                     }
                 }
@@ -8590,7 +11440,7 @@ impl<
                         let tg_i = pure::extract_tag(la_i, idx_bits);
                         let mut wi = 0;
                         while wi < ASSOC {
-                            if self.state_valid[index_i][wi] && self.state_tag[index_i][wi] == tg_i
+                            if self.state_valid[pure::cluster_of(index_i, NUM_CLUSTERS)][pure::bank_of(index_i, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wi] && self.state_tag[pure::cluster_of(index_i, NUM_CLUSTERS)][pure::bank_of(index_i, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wi] == tg_i
                             {
                                 if pres_i_set_count < 4 {
                                     pres_i_sets[pres_i_set_count] = SetWay {
@@ -8698,7 +11548,7 @@ impl<
                         let tg_i = pure::extract_tag(la_i, idx_bits);
                         let mut wi = 0;
                         while wi < ASSOC {
-                            if self.state_valid[index_i][wi] && self.state_tag[index_i][wi] == tg_i
+                            if self.state_valid[pure::cluster_of(index_i, NUM_CLUSTERS)][pure::bank_of(index_i, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wi] && self.state_tag[pure::cluster_of(index_i, NUM_CLUSTERS)][pure::bank_of(index_i, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index_i, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wi] == tg_i
                             {
                                 if pres_i_set_count < 4 {
                                     pres_i_sets[pres_i_set_count] = SetWay {
@@ -8938,6 +11788,7 @@ impl<
                 // first; new copies are already blocked.
                 if snoops[sidx].kind == SNOOP_KIND_EXT
                     && snoops[sidx].stage == SNOOP_STAGE_WAIT_ORDER
+                    && snoop_granted[sidx]
                 {
                     let mut hazard = false;
                     let mut oi = 0;
@@ -8989,7 +11840,7 @@ impl<
                         let mut res_way: Option<usize> = None;
                         let mut w = 0;
                         while w < ASSOC {
-                            if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                                 res_way = Some(w);
                                 break;
                             }
@@ -9024,12 +11875,12 @@ impl<
                                 let mut dirty = if inst_here {
                                     arr_install.expect("install").dirty
                                 } else {
-                                    self.state_dirty[index][wy]
+                                    self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
                                 };
                                 let mut shared = if inst_here {
                                     arr_install.expect("install").shared
                                 } else {
-                                    self.state_shared[index][wy]
+                                    self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
                                 };
                                 if merge_here {
                                     dirty = true;
@@ -9056,12 +11907,12 @@ impl<
                                     if inst_here {
                                         false
                                     } else {
-                                        self.state_pres_i[index][wy]
+                                        self.state_pres_i[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
                                     },
                                     if inst_here {
                                         false
                                     } else {
-                                        self.state_pres_d[index][wy]
+                                        self.state_pres_d[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
                                     },
                                 )
                             }
@@ -9228,14 +12079,29 @@ impl<
                         snoops[sidx].sent_i = true;
                         ic_inv_budget = ic_inv_budget.wrapping_sub(1);
                     }
-                    if snoops[sidx].ack_i && snoops[sidx].ack_d {
+                    // Snoop data capture needs the way/sector
+                    // data grant (spec 2.2/5.3); a loss retries
+                    // next cycle with acknowledgments latched.
+                    let snoop_data_ok = if snoops[sidx].ack_i && snoops[sidx].ack_d {
+                        let index_d = pure::extract_index(la, NUM_SETS);
+                        let tg_d = pure::extract_tag(la, idx_bits);
+                        match self.sched_resident_way(index_d, tg_d) {
+                            Some(wy) => self.sched_data_claim(
+                                &mut sched, index_d, wy, 0xF, la, false,
+                            ),
+                            None => true,
+                        }
+                    } else {
+                        false
+                    };
+                    if snoops[sidx].ack_i && snoops[sidx].ack_d && snoop_data_ok {
                         // Presence clears only on acknowledgment.
                         let index = pure::extract_index(la, NUM_SETS);
                         let tg = pure::extract_tag(la, idx_bits);
                         let mut res_way: Option<usize> = None;
                         let mut w = 0;
                         while w < ASSOC {
-                            if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                            if self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] && self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] == tg {
                                 res_way = Some(w);
                                 break;
                             }
@@ -9607,7 +12473,7 @@ impl<
                 let mut ws_way: Option<usize> = None;
                 let mut w = 0;
                 while w < ASSOC {
-                    if self.state_valid[ws_set][w] {
+                    if self.state_valid[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][w] {
                         let mut staged_clear = false;
                         let mut vi = 0;
                         while vi < valid_clear_count {
@@ -9628,7 +12494,7 @@ impl<
                     }
                     Some(wy) => {
                         ws_pass_found = true;
-                        let la = pure::line_addr_from(self.state_tag[ws_set][wy], ws_set, idx_bits);
+                        let la = pure::line_addr_from(self.state_tag[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy], ws_set, idx_bits);
                         // A staged array/permission/presence
                         // delta for this way, or live same-line
                         // snoop/writeback/MSHR work, serializes
@@ -9713,7 +12579,7 @@ impl<
                             mi += 1;
                         }
                         if !ws_wait {
-                            if self.state_dirty[ws_set][wy] {
+                            if self.state_dirty[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] {
                                 // Clean dirty retained first
                                 // (WriteCleanFull): the copy and
                                 // its L1 presence survive until
@@ -9734,15 +12600,34 @@ impl<
                                 }
                                 if let Some(ws) = wb_slot {
                                     if dirty_clear_count < 4 {
+                                        let mut se = 0usize;
+                                        while se < PL2_NUM_SECTORS {
+                                            sector_rd_en[se] =
+                                                sector_rd_en[se].wrapping_add(1);
+                                            se += 1;
+                                        }
                                         wbs[ws] = WbEntry {
                                             valid: true,
                                             line_addr: la,
-                                            line_data: self.state_data[ws_set][wy],
+                                            line_data: pure::assemble_sectors(&self.state_data[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][wy], PL2_SECTOR_MASK_ALL),
                                             mem_id: 0,
                                             issued: false,
-                                            wseq: self.state_line_wseq[ws_set][wy],
+                                            wseq: self.state_line_wseq[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                                             retain: true,
+                                            dirty_generation: self.state_dirty_gen[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                            loc_index: ws_set,
+                                            loc_way: wy,
+                                            permission: pure::coh_state_of(
+                                                self.state_shared[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                                self.state_dirty[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                            ),
+                                            release_phase: VICTIM_RELEASE_CAPTURED,
+                                            copyback_id: next_copyback_seq,
+                                            resv_generation: 0,
+                                            resv_valid: false,
                                         };
+                                        next_copyback_seq =
+                                            next_copyback_seq.wrapping_add(1);
                                         dirty_clears[dirty_clear_count] = SetWay {
                                             index: ws_set,
                                             way: wy,
@@ -9751,7 +12636,7 @@ impl<
                                         ws_clean_count = ws_clean_count.wrapping_add(1);
                                     }
                                 }
-                            } else if self.state_pres_i[ws_set][wy] || self.state_pres_d[ws_set][wy]
+                            } else if self.state_pres_i[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] || self.state_pres_d[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
                             {
                                 // Withdraw private L1 copies
                                 // through the internal
@@ -9763,8 +12648,8 @@ impl<
                                     &mut next_snoop_seq,
                                     SNOOP_KIND_MAINT,
                                     la,
-                                    self.state_pres_i[ws_set][wy],
-                                    self.state_pres_d[ws_set][wy],
+                                    self.state_pres_i[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                    self.state_pres_d[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                                 ) {
                                     ws_withdraw_count = ws_withdraw_count.wrapping_add(1);
                                 }
@@ -9782,11 +12667,11 @@ impl<
                                     way: wy,
                                 };
                                 dirty_clear_count = dirty_clear_count.wrapping_add(1);
-                                if self.state_pf_tag_valid[ws_set][wy] && pf_tag_clear_count < 4 {
+                                if self.state_pf_tag_valid[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] && pf_tag_clear_count < 4 {
                                     self.pf_fb_enqueue(
                                         &mut pf_fb,
-                                        self.state_pf_tag_ipf[ws_set][wy],
-                                        self.state_pf_tag_src[ws_set][wy],
+                                        self.state_pf_tag_ipf[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                        self.state_pf_tag_src[pure::cluster_of(ws_set, NUM_CLUSTERS)][pure::bank_of(ws_set, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(ws_set, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
                                         PF_EV_UNUSED,
                                     );
                                     pf_tag_clears[pf_tag_clear_count] = SetWay {
@@ -9857,6 +12742,13 @@ impl<
             pred_train_count,
             pred_trains,
             next_mshr: mshrs,
+            next_resv: resvs,
+            next_copyback_seq,
+            resv_acquire_count,
+            resv_stale_reject_count,
+            resv_revoke_count,
+            resv_wrap_drain_count,
+            victim_dirty_again_count,
             next_wb: wbs,
             next_nc: ncs,
             next_push: push_q,
@@ -9893,6 +12785,17 @@ impl<
             next_tok_seq: tok_seq,
             next_ret_rr_load: ret_rr_load,
             next_ret_rr_store: ret_rr_store,
+            next_sched_rr_lane: sched_rr_lane,
+            next_sched_rr_spec: sched_rr_spec,
+            next_sched_rr_svc: sched_rr_svc,
+            next_sched_load_losses: sched_load_losses,
+            next_sched_ctrl_losses: sched_ctrl_losses,
+            sched_tag_conflict_count: sched.tag_conflicts,
+            sched_data_conflict_count: sched.data_conflicts,
+            sched_svc_deferral_count: sched.svc_deferrals,
+            sched_ret_cluster0_count,
+            sched_ret_cluster1_count,
+            sched_ret_nc_count,
             next_endpoint_map: endpoint_map,
             next_endpoint_cfg_refused: endpoint_cfg_refused,
             next_ws_phase: ws_phase,
@@ -9908,28 +12811,50 @@ impl<
             next_ws_withdraw_count: ws_withdraw_count,
             next_ws_invalidate_count: ws_invalidate_count,
             next_ws_pass_count: ws_pass_count,
+            sector_rd_en,
         });
     }
 
     #[commit]
     pub fn commit(&mut self) {
         let a_lvls = self.assoc_levels;
+        let mut sector_wr_en = [0u64; PL2_NUM_SECTORS];
         if let Some(d) = self.next_step.try_consume() {
             // 1. Array install first, then intake merges, PLRU touches, dirty/valid clears.
             if let Some(inst) = d.arr_install {
-                self.state_valid[inst.index][inst.way] = true;
-                self.state_tag[inst.index][inst.way] = inst.tag;
-                self.state_data[inst.index][inst.way] = inst.data;
-                self.state_dirty[inst.index][inst.way] = inst.dirty;
-                self.state_shared[inst.index][inst.way] = inst.shared;
-                self.state_line_wseq[inst.index][inst.way] = if inst.dirty { inst.wseq } else { 0 };
+                self.state_valid[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = true;
+                self.state_tag[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = inst.tag;
+                // Full-line install: every sector RAM of
+                // the way is write-enabled (spec 2.1).
+                let inst_sectors = pure::split_sectors(&inst.data);
+                let mut si = 0usize;
+                while si < PL2_NUM_SECTORS {
+                    self.state_data[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][inst.way][si] = inst_sectors[si];
+                    sector_wr_en[si] = sector_wr_en[si].wrapping_add(1);
+                    si += 1;
+                }
+                self.state_dirty[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = inst.dirty;
+                if inst.dirty {
+                    // The installed dirty bytes are a new
+                    // dirty generation for the way, distinct
+                    // from any victim snapshot taken from it.
+                    let gen = self.next_dirty_gen(
+                        inst.index,
+                        inst.way,
+                        &d.next_wb,
+                        &d.next_mshr,
+                    );
+                    self.state_dirty_gen[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = gen;
+                }
+                self.state_shared[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = inst.shared;
+                self.state_line_wseq[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = if inst.dirty { inst.wseq } else { 0 };
                 // Presence belongs to the resident key: a new key
                 // starts with no L1 copies; the push set below
                 // re-marks D presence in the same commit.
-                self.state_pres_i[inst.index][inst.way] = false;
-                self.state_pres_d[inst.index][inst.way] = false;
-                self.state_repl_bits[inst.index] =
-                    pure::plru_touch_bits(self.state_repl_bits[inst.index], inst.way, a_lvls);
+                self.state_pres_i[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = false;
+                self.state_pres_d[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][inst.way] = false;
+                self.state_repl_bits[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)] =
+                    pure::plru_touch_bits(self.state_repl_bits[pure::cluster_of(inst.index, NUM_CLUSTERS)][pure::bank_of(inst.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(inst.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)], inst.way, a_lvls);
             }
             // Grant/update permission deltas, then the merge
             // they may release, then snoop final-state deltas
@@ -9940,14 +12865,14 @@ impl<
                 while soi < d.shared_op_count {
                     let op = d.shared_ops[soi];
                     if op.after_merge == (pass == 1)
-                        && self.state_valid[op.index][op.way]
-                        && self.state_tag[op.index][op.way] == op.tag
+                        && self.state_valid[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way]
+                        && self.state_tag[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] == op.tag
                     {
-                        self.state_shared[op.index][op.way] = op.shared;
+                        self.state_shared[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] = op.shared;
                         if op.apply_dirty {
-                            self.state_dirty[op.index][op.way] = op.dirty;
+                            self.state_dirty[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] = op.dirty;
                             if !op.dirty {
-                                self.state_line_wseq[op.index][op.way] = 0;
+                                self.state_line_wseq[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] = 0;
                             }
                         }
                     }
@@ -9955,14 +12880,37 @@ impl<
                 }
                 if pass == 0 {
                     if let Some(mg) = d.arr_merge {
-                        self.state_data[mg.index][mg.way] = pure::merge_masked(
-                            &self.state_data[mg.index][mg.way],
-                            mg.mask,
-                            &mg.data,
+                        // Masked merge: only sectors holding a
+                        // masked byte are write-enabled; the
+                        // other sector RAMs are untouched.
+                        let mg_sector_mask = pure::sector_mask_of_byte_mask(mg.mask);
+                        let mut si = 0usize;
+                        while si < PL2_NUM_SECTORS {
+                            if (mg_sector_mask.wrapping_shr(si as u32) & 1) != 0 {
+                                self.state_data[pure::cluster_of(mg.index, NUM_CLUSTERS)][pure::bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][mg.way][si] = pure::merge_sector(
+                                    &self.state_data[pure::cluster_of(mg.index, NUM_CLUSTERS)][pure::bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][mg.way][si],
+                                    si,
+                                    mg.mask,
+                                    &mg.data,
+                                );
+                                sector_wr_en[si] = sector_wr_en[si].wrapping_add(1);
+                            }
+                            si += 1;
+                        }
+                        self.state_dirty[pure::cluster_of(mg.index, NUM_CLUSTERS)][pure::bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][mg.way] = true;
+                        // Every dirtying merge is a new dirty
+                        // generation: a clean/victim snapshot
+                        // taken before it owns only the older
+                        // bytes (spec 3.3).
+                        let gen = self.next_dirty_gen(
+                            mg.index,
+                            mg.way,
+                            &d.next_wb,
+                            &d.next_mshr,
                         );
-                        self.state_dirty[mg.index][mg.way] = true;
-                        self.state_shared[mg.index][mg.way] = false;
-                        self.state_line_wseq[mg.index][mg.way] = mg.wseq;
+                        self.state_dirty_gen[pure::cluster_of(mg.index, NUM_CLUSTERS)][pure::bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][mg.way] = gen;
+                        self.state_shared[pure::cluster_of(mg.index, NUM_CLUSTERS)][pure::bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][mg.way] = false;
+                        self.state_line_wseq[pure::cluster_of(mg.index, NUM_CLUSTERS)][pure::bank_of(mg.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(mg.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][mg.way] = mg.wseq;
                     }
                 }
                 pass += 1;
@@ -9970,66 +12918,66 @@ impl<
             let mut ti = 0;
             while ti < d.touch_count {
                 let sw = d.touches[ti];
-                self.state_repl_bits[sw.index] =
-                    pure::plru_touch_bits(self.state_repl_bits[sw.index], sw.way, a_lvls);
+                self.state_repl_bits[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)] =
+                    pure::plru_touch_bits(self.state_repl_bits[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)], sw.way, a_lvls);
                 ti += 1;
             }
             let mut di = 0;
             while di < d.dirty_clear_count {
                 let sw = d.dirty_clears[di];
-                self.state_dirty[sw.index][sw.way] = false;
-                self.state_line_wseq[sw.index][sw.way] = 0;
+                self.state_dirty[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
+                self.state_line_wseq[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = 0;
                 di += 1;
             }
             let mut vi = 0;
             while vi < d.valid_clear_count {
                 let sw = d.valid_clears[vi];
-                self.state_valid[sw.index][sw.way] = false;
-                self.state_shared[sw.index][sw.way] = false;
-                self.state_line_wseq[sw.index][sw.way] = 0;
-                self.state_pf_tag_valid[sw.index][sw.way] = false;
-                self.state_pres_i[sw.index][sw.way] = false;
-                self.state_pres_d[sw.index][sw.way] = false;
+                self.state_valid[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
+                self.state_shared[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
+                self.state_line_wseq[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = 0;
+                self.state_pf_tag_valid[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
+                self.state_pres_i[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
+                self.state_pres_d[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
                 vi += 1;
             }
             let mut pci = 0;
             while pci < d.pf_tag_clear_count {
                 let sw = d.pf_tag_clears[pci];
-                self.state_pf_tag_valid[sw.index][sw.way] = false;
+                self.state_pf_tag_valid[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
                 pci += 1;
             }
             let mut psi = 0;
             while psi < d.pf_tag_set_count {
                 let op = d.pf_tag_sets[psi];
-                if self.state_valid[op.index][op.way] {
-                    self.state_pf_tag_valid[op.index][op.way] = true;
-                    self.state_pf_tag_src[op.index][op.way] = op.src;
-                    self.state_pf_tag_ipf[op.index][op.way] = op.is_ipf;
+                if self.state_valid[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] {
+                    self.state_pf_tag_valid[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] = true;
+                    self.state_pf_tag_src[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] = op.src;
+                    self.state_pf_tag_ipf[pure::cluster_of(op.index, NUM_CLUSTERS)][pure::bank_of(op.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(op.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][op.way] = op.is_ipf;
                 }
                 psi += 1;
             }
             let mut pdi = 0;
             while pdi < d.pres_d_clear_count {
                 let sw = d.pres_d_clears[pdi];
-                self.state_pres_d[sw.index][sw.way] = false;
+                self.state_pres_d[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
                 pdi += 1;
             }
             let mut pii = 0;
             while pii < d.pres_i_clear_count {
                 let sw = d.pres_i_clears[pii];
-                self.state_pres_i[sw.index][sw.way] = false;
+                self.state_pres_i[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = false;
                 pii += 1;
             }
             let mut pi = 0;
             while pi < d.pres_d_set_count {
                 let sw = d.pres_d_sets[pi];
-                self.state_pres_d[sw.index][sw.way] = true;
+                self.state_pres_d[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = true;
                 pi += 1;
             }
             let mut pji = 0;
             while pji < d.pres_i_set_count {
                 let sw = d.pres_i_sets[pji];
-                self.state_pres_i[sw.index][sw.way] = true;
+                self.state_pres_i[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][sw.way] = true;
                 pji += 1;
             }
             let mut qi = 0;
@@ -10037,13 +12985,30 @@ impl<
                 let sw = d.pred_trains[qi];
                 // Predictor row folds the line number by XOR
                 // (3.2); `sw.index` carries that row.
-                self.state_pred[sw.index] =
-                    pure::pred_train_packed(self.state_pred[sw.index], sw.way);
+                self.state_pred[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)] =
+                    pure::pred_train_packed(self.state_pred[pure::cluster_of(sw.index, NUM_CLUSTERS)][pure::bank_of(sw.index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(sw.index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)], sw.way);
                 qi += 1;
             }
 
             // 2. Control tables & cursors.
             self.state_mshr = d.next_mshr;
+            self.state_resv = d.next_resv;
+            self.state_copyback_seq = d.next_copyback_seq;
+            if d.resv_acquire_count > 0 {
+                probe!(self.state_resv_acquire_count += d.resv_acquire_count as u64);
+            }
+            if d.resv_stale_reject_count > 0 {
+                probe!(self.state_resv_stale_reject_count += d.resv_stale_reject_count as u64);
+            }
+            if d.resv_revoke_count > 0 {
+                probe!(self.state_resv_revoke_count += d.resv_revoke_count as u64);
+            }
+            if d.resv_wrap_drain_count > 0 {
+                probe!(self.state_resv_wrap_drain_count += d.resv_wrap_drain_count as u64);
+            }
+            if d.victim_dirty_again_count > 0 {
+                probe!(self.state_victim_dirty_again_count += d.victim_dirty_again_count as u64);
+            }
             self.state_wb_buf = d.next_wb;
             self.state_nc_slot = d.next_nc;
             self.state_push_q = d.next_push;
@@ -10106,6 +13071,39 @@ impl<
             self.state_tok_seq = d.next_tok_seq;
             self.state_ret_rr_load = d.next_ret_rr_load;
             self.state_ret_rr_store = d.next_ret_rr_store;
+            self.state_sched_rr_lane = d.next_sched_rr_lane;
+            self.state_sched_rr_spec = d.next_sched_rr_spec;
+            self.state_sched_rr_svc = d.next_sched_rr_svc;
+            self.state_sched_load_losses = d.next_sched_load_losses;
+            self.state_sched_ctrl_losses = d.next_sched_ctrl_losses;
+            if d.sched_tag_conflict_count > 0 {
+                probe!(
+                    self.state_sched_tag_conflicts += d.sched_tag_conflict_count as u64
+                );
+            }
+            if d.sched_data_conflict_count > 0 {
+                probe!(
+                    self.state_sched_data_conflicts += d.sched_data_conflict_count as u64
+                );
+            }
+            if d.sched_svc_deferral_count > 0 {
+                probe!(
+                    self.state_sched_svc_deferrals += d.sched_svc_deferral_count as u64
+                );
+            }
+            if d.sched_ret_cluster0_count > 0 {
+                probe!(
+                    self.state_sched_ret_cluster0 += d.sched_ret_cluster0_count as u64
+                );
+            }
+            if d.sched_ret_cluster1_count > 0 {
+                probe!(
+                    self.state_sched_ret_cluster1 += d.sched_ret_cluster1_count as u64
+                );
+            }
+            if d.sched_ret_nc_count > 0 {
+                probe!(self.state_sched_ret_nc += d.sched_ret_nc_count as u64);
+            }
             self.state_endpoint_map = d.next_endpoint_map;
             self.state_endpoint_cfg_refused = d.next_endpoint_cfg_refused;
             self.state_ws_phase = d.next_ws_phase;
@@ -10121,7 +13119,15 @@ impl<
             self.state_ws_withdraw_count = d.next_ws_withdraw_count;
             self.state_ws_invalidate_count = d.next_ws_invalidate_count;
             self.state_ws_pass_count = d.next_ws_pass_count;
+            probe!(
+                self.state_sector_rd_en =
+                    pure::sector_en_merged(self.state_sector_rd_en, d.sector_rd_en)
+            );
         }
+        probe!(
+            self.state_sector_wr_en =
+                pure::sector_en_merged(self.state_sector_wr_en, sector_wr_en)
+        );
         self.state_cycle = self.state_cycle.wrapping_add(1);
     }
 }
@@ -10511,6 +13517,11 @@ pub fn bind_pl2_perm_dvm_sink<
     const N_RD: usize,
     const L2_LAT: usize,
     const RESP_SLOTS: usize,
+    const NUM_CLUSTERS: usize,
+    const NUM_BANKS: usize,
+    const SETS_PER_BANK: usize,
+    const NUM_SUBBANKS: usize,
+    const TAG_ROWS: usize,
 >(
     dut: &ratchet::CompHandle<
         PL2CacheCL<
@@ -10524,6 +13535,11 @@ pub fn bind_pl2_perm_dvm_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
@@ -10570,6 +13586,11 @@ pub fn bind_pl2_perm_dvm_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >::perm_upgrade_grant_ref(),
     );
     ratchet::bind(
@@ -10586,6 +13607,11 @@ pub fn bind_pl2_perm_dvm_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >::dvm_tlbi_complete_ref(),
     );
     ratchet::bind(
@@ -10602,6 +13628,11 @@ pub fn bind_pl2_perm_dvm_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >::dvm_ic_flush_ack_ref(),
     );
 }
@@ -10632,6 +13663,11 @@ pub fn bind_pl2_dvm_tlbi<
     const N_RD: usize,
     const L2_LAT: usize,
     const RESP_SLOTS: usize,
+    const NUM_CLUSTERS: usize,
+    const NUM_BANKS: usize,
+    const SETS_PER_BANK: usize,
+    const NUM_SUBBANKS: usize,
+    const TAG_ROWS: usize,
     const NT: usize,
 >(
     dut: &ratchet::CompHandle<
@@ -10646,6 +13682,11 @@ pub fn bind_pl2_dvm_tlbi<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >,
     >,
     tlbi: &ratchet::CompHandle<crate::cl::tlbi_controller::TlbiControllerCL<NT>>,
@@ -10676,6 +13717,11 @@ pub fn bind_pl2_dvm_tlbi<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >::dvm_tlbi_complete_ref(),
     );
 }
@@ -10697,6 +13743,11 @@ pub fn bind_pl2_service_sink<
     const N_RD: usize,
     const L2_LAT: usize,
     const RESP_SLOTS: usize,
+    const NUM_CLUSTERS: usize,
+    const NUM_BANKS: usize,
+    const SETS_PER_BANK: usize,
+    const NUM_SUBBANKS: usize,
+    const TAG_ROWS: usize,
 >(
     dut: &ratchet::CompHandle<
         PL2CacheCL<
@@ -10710,6 +13761,11 @@ pub fn bind_pl2_service_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,
@@ -10817,6 +13873,11 @@ pub fn bind_pl2_service_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >::snoop_inv_ack_ref(),
     );
     ratchet::bind(
@@ -10833,6 +13894,11 @@ pub fn bind_pl2_service_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >::ic_inv_ack_ref(),
     );
     ratchet::bind(
@@ -10849,6 +13915,11 @@ pub fn bind_pl2_service_sink<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >::release_ack_ref(),
     );
 }
@@ -10871,6 +13942,11 @@ pub fn bind_pl2_service_sink_residual<
     const N_RD: usize,
     const L2_LAT: usize,
     const RESP_SLOTS: usize,
+    const NUM_CLUSTERS: usize,
+    const NUM_BANKS: usize,
+    const SETS_PER_BANK: usize,
+    const NUM_SUBBANKS: usize,
+    const TAG_ROWS: usize,
 >(
     dut: &ratchet::CompHandle<
         PL2CacheCL<
@@ -10884,6 +13960,11 @@ pub fn bind_pl2_service_sink_residual<
             N_RD,
             L2_LAT,
             RESP_SLOTS,
+            NUM_CLUSTERS,
+            NUM_BANKS,
+            SETS_PER_BANK,
+            NUM_SUBBANKS,
+            TAG_ROWS,
         >,
     >,
     sink: &ratchet::CompHandle<PL2ServiceSinkCL>,

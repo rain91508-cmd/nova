@@ -41,7 +41,7 @@ struct Harness {
 }
 
 fn harness(ram_init: ChiHomeMemCL) -> Harness {
-    type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
+    type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32, 2, 4, 4, 2, 2>;
     let mut sim = Sim::new();
     sim.set_sched_seed(42);
     let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);

@@ -676,7 +676,7 @@ fn v5_l1d_independent_latency_and_refusal() {
 
 // ================================================================ PL2 rig
 // 64 sets x 2 ways, 16 MSHRs, N_RD=3 (spec R), L2_LAT=4.
-type P2Dut = PL2CacheCL<64, 2, 16, 4, 4, 4, 8, 3, 4, 32>;
+type P2Dut = PL2CacheCL<64, 2, 16, 4, 4, 4, 8, 3, 4, 32, 2, 4, 8, 2, 4>;
 const P2_LAT: u64 = 4;
 
 struct P2 {

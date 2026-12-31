@@ -56,7 +56,7 @@ use ratchet_verify::prelude::*;
 // 4-deep push queue, 2 read ports, L2_LAT=4, 16 response tokens:
 // small geometry so waiter/token/MSHR corners are reachable (same
 // geometry as tests/pl2_cache.rs).
-type Dut = PL2CacheCL<4, 2, 4, 4, 4, 2, 4, 2, 4, 16>;
+type Dut = PL2CacheCL<4, 2, 4, 4, 4, 2, 4, 2, 4, 16, 2, 2, 1, 1, 1>;
 
 macro_rules! sink {
     ($name:ident, $msg:ty) => {
@@ -2781,8 +2781,15 @@ fn default_geometry_smoke() {
             // Type defaults: 2048 x 8 x 64 = 1 MiB (spec 7.1).
             // Pin the default set/way counts, not just smoke it.
             let dut: PL2CacheCL = PL2CacheCL::construct();
-            assert_eq!(dut.state_valid.len(), 2048, "default NUM_SETS");
-            assert_eq!(dut.state_valid[0].len(), 8, "default ASSOC");
+            // Spec 2.1/7.1 organization: C=2, K=4, U=2,
+            // D/U=128 tag rows, W=8; C*K*D = 2048 sets.
+            assert_eq!(dut.state_valid.len(), 2, "default clusters C");
+            assert_eq!(dut.state_valid[0].len(), 4, "default banks K");
+            assert_eq!(dut.state_valid[0][0].len(), 2, "default subbanks U");
+            assert_eq!(dut.state_valid[0][0][0].len(), 128, "default tag rows D/U");
+            assert_eq!(dut.state_valid[0][0][0][0].len(), 8, "default ASSOC");
+            assert_eq!(dut.state_data[0][0].len(), 256, "default sets per bank D");
+            assert_eq!(dut.state_data[0][0][0][0].len(), 4, "default sectors");
             assert_eq!(dut.index_bits, 11, "default index bits");
             drop(dut);
             let mut d = direct_sim!(PL2CacheCL);
@@ -2802,18 +2809,18 @@ fn config_rejects_non_pow2_sets() {
 #[test]
 #[should_panic(expected = "ASSOC must be pow2")]
 fn config_rejects_non_pow2_assoc() {
-    let _ = PL2CacheCL::<4, 3, 4, 4, 4, 2, 4, 2, 4, 16>::construct();
+    let _ = PL2CacheCL::<4, 3, 4, 4, 4, 2, 4, 2, 4, 16, 2, 2, 1, 1, 1>::construct();
 }
 #[test]
 #[should_panic]
 fn config_rejects_single_mshr() {
-    let _ = PL2CacheCL::<4, 2, 1, 4, 4, 2, 4, 2, 4, 16>::construct();
+    let _ = PL2CacheCL::<4, 2, 1, 4, 4, 2, 4, 2, 4, 16, 2, 2, 1, 1, 1>::construct();
 }
 #[test]
 #[should_panic(expected = "L2_LAT")]
 fn config_rejects_latency_below_l1() {
     // L1_HIT_LAT=3; L2_LAT=2 violates the latency floor.
-    let _ = PL2CacheCL::<4, 2, 4, 4, 4, 2, 4, 2, 2, 16>::construct();
+    let _ = PL2CacheCL::<4, 2, 4, 4, 4, 2, 4, 2, 2, 16, 2, 2, 1, 1, 1>::construct();
 }
 
 /// Spec 7.2: a configuration requires nonzero shared and protected
@@ -2823,17 +2830,17 @@ fn config_rejects_latency_below_l1() {
 fn spec_zero_capacity_config_must_be_rejected() {
     let mut accepted = Vec::new();
     if std::panic::catch_unwind(|| {
-        let _ = PL2CacheCL::<4, 2, 4, 0, 4, 2, 4, 2, 4, 16>::construct();
+        let _ = PL2CacheCL::<4, 2, 4, 0, 4, 2, 4, 2, 4, 16, 2, 2, 1, 1, 1>::construct();
     }).is_ok() {
         accepted.push("MAX_W=0");
     }
     if std::panic::catch_unwind(|| {
-        let _ = PL2CacheCL::<4, 2, 4, 4, 4, 2, 4, 2, 4, 0>::construct();
+        let _ = PL2CacheCL::<4, 2, 4, 4, 4, 2, 4, 2, 4, 0, 2, 2, 1, 1, 1>::construct();
     }).is_ok() {
         accepted.push("RESP_SLOTS=0");
     }
     if std::panic::catch_unwind(|| {
-        let _ = PL2CacheCL::<4, 2, 4, 4, 4, 2, 4, 0, 4, 16>::construct();
+        let _ = PL2CacheCL::<4, 2, 4, 4, 4, 2, 4, 0, 4, 16, 2, 2, 1, 1, 1>::construct();
     }).is_ok() {
         accepted.push("N_RD=0");
     }

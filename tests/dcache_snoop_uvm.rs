@@ -518,7 +518,7 @@ relay!(
 );
 
 type L1dT = L1DCacheCL<4, 2, 2, 8, 4>;
-type Pl2T = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 10, 32>;
+type Pl2T = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 10, 32, 2, 4, 1, 1, 1>;
 type IcT = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
 type CcT = CacheCtrlCL<8, 64>;
 
@@ -1604,7 +1604,7 @@ fn composed_cpu_snoop_departs_and_core_continues() {
     let handle = std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
-            type Pl2T2 = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
+            type Pl2T2 = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32, 2, 4, 4, 2, 2>;
             let mut sim = Sim::new();
             sim.set_sched_seed(42);
             let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "cpu", 1, false);

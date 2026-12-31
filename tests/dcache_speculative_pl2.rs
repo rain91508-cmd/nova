@@ -182,7 +182,7 @@ fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
 
 // L1D 16 sets x 2 ways R=3 pool 12; PL2 32 sets x 4 ways, L2_LAT 6.
 type L1T = L1DCacheCL<16, 2, 3, 12, 4>;
-type P2T = PL2CacheCL<32, 4, 16, 8, 4, 4, 8, 3, 6, 32>;
+type P2T = PL2CacheCL<32, 4, 16, 8, 4, 4, 8, 3, 6, 32, 2, 4, 4, 2, 2>;
 
 #[derive(Default, Clone, Copy)]
 struct Cov {
@@ -516,19 +516,19 @@ impl Rig {
         self.ticks(4);
     }
     fn pred_snapshot(&self) -> Vec<u8> {
-        self.pl2.borrow().state_pred.to_vec()
+        (0..32).map(|r| self.pl2.borrow().peek_pred_row(r)).collect()
     }
     fn presence_d(&self, line: u64) -> bool {
         let p = self.pl2.borrow();
         let index = ((line >> 6) & 31) as usize;
         let tag = line >> 11;
-        (0..4).any(|w| p.state_valid[index][w] && p.state_tag[index][w] == tag && p.state_pres_d[index][w])
+        (0..4).any(|w| p.peek_way_valid(index, w) && p.peek_way_tag(index, w) == tag && p.peek_way_pres_d(index, w))
     }
     fn resident(&self, line: u64) -> bool {
         let p = self.pl2.borrow();
         let index = ((line >> 6) & 31) as usize;
         let tag = line >> 11;
-        (0..4).any(|w| p.state_valid[index][w] && p.state_tag[index][w] == tag)
+        (0..4).any(|w| p.peek_way_valid(index, w) && p.peek_way_tag(index, w) == tag)
     }
 }
 

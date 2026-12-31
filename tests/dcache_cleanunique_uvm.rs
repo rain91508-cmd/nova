@@ -28,7 +28,7 @@ use nova::cl::types::{
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, PendingBatch, Sim};
 
-type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32>;
+type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32, 2, 4, 1, 1, 1>;
 
 macro_rules! sink {
     ($name:ident, $ty:ty, $empty:expr) => {
@@ -351,8 +351,8 @@ impl Hier {
         let index = ((addr >> 6) as usize) & 7;
         let tag = addr >> 9;
         for w in 0..2 {
-            if d.state_valid[index][w] && d.state_tag[index][w] == tag {
-                return d.state_data[index][w][(addr & 63) as usize];
+            if d.peek_way_valid(index, w) && d.peek_way_tag(index, w) == tag {
+                return d.peek_way_line(index, w)[(addr & 63) as usize];
             }
         }
         panic!("not resident {addr:#x}");

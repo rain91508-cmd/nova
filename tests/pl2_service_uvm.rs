@@ -39,7 +39,7 @@ use ratchet_verify::prelude::*;
 
 // 4 sets x 2 ways (evictions reachable), 16 MSHRs (hint reserve
 // reachable), 16 NC slots (endpoint table reachable), L2_LAT=4.
-type Dut = PL2CacheCL<4, 2, 16, 4, 4, 16, 4, 2, 4, 32>;
+type Dut = PL2CacheCL<4, 2, 16, 4, 4, 16, 4, 2, 4, 32, 2, 2, 1, 1, 1>;
 
 // ---------------------------------------------------------------- coverage
 const OP_BINS: &[&str] = &[
@@ -796,7 +796,11 @@ fn scenario_prefetch_reserve_protects_demand() -> Coverage {
     reqs.extend(h.mem_reqs());
     h.ticks(6);
     reqs.extend(h.mem_reqs());
-    assert_eq!(reqs.len(), 12);
+    // All 12 misses share set 0 (step 0x100, 4 sets): only
+    // ASSOC=2 allocating reads hold a reserved way and leave
+    // PL2 (spec 3.3); the rest wait in their MSHRs, which is
+    // what occupies the reserve.
+    assert_eq!(reqs.len(), 2);
     h.dpf(pf_req(0x8000, PF_DEST_PL2, 31, 0));
     h.ticks(6);
     let r: Vec<_> = h.dpf_fb.drain().into_iter().map(|e| e.args).collect();
@@ -804,17 +808,28 @@ fn scenario_prefetch_reserve_protects_demand() -> Coverage {
     assert_eq!((r[0].source_id, r[0].event), (31, PF_EV_DROPPED));
     assert!(h.mem_req.is_empty(), "dropped hint must not fetch");
     cov.op("pf_reserve_dropped");
-    // Demand still allocates in the reserve.
-    h.load(load_req(0x8100, 4, 99, MEM_TYPE_CACHEABLE));
+    // Demand still allocates in the reserve (set 1, whose
+    // ways are unreserved).
+    h.load(load_req(0x8140, 4, 99, MEM_TYPE_CACHEABLE));
     let req = h.wait_mem_req();
-    assert_eq!(req.paddr, 0x8100);
+    assert_eq!(req.paddr, 0x8140);
     reqs.push(req);
-    for q in reqs {
-        h.mem_respond(q, line_seed(q.paddr), false);
+    // Service fills as reserved ways free up: each install
+    // releases its way to the next waiting same-set fill.
+    let mut resps = 0;
+    for _ in 0..200 {
+        for q in reqs.drain(..) {
+            h.mem_respond(q, line_seed(q.paddr), false);
+            h.ticks(2);
+        }
         h.ticks(2);
+        reqs.extend(h.mem_reqs());
+        resps += h.load_resps().len();
+        if resps == 13 {
+            break;
+        }
     }
-    h.ticks(20);
-    assert_eq!(h.load_resps().len(), 13);
+    assert_eq!(resps, 13);
     cov
 }
 
@@ -1155,8 +1170,16 @@ fn scenario_production_geometry_defaults() -> Coverage {
         .stack_size(512 << 20)
         .spawn(|| {
             let dut: PL2CacheCL = PL2CacheCL::construct();
-            assert_eq!(dut.state_valid.len(), 2048);
-            assert_eq!(dut.state_valid[0].len(), 8);
+            // Spec 2.1/7.1 organization: C=2 clusters, K=4
+            // banks, U=2 tag subbanks, D/U=128 tag rows,
+            // W=8 ways; C*K*D = 2048 sets, 1 MiB.
+            assert_eq!(dut.state_valid.len(), 2);
+            assert_eq!(dut.state_valid[0].len(), 4);
+            assert_eq!(dut.state_valid[0][0].len(), 2);
+            assert_eq!(dut.state_valid[0][0][0].len(), 128);
+            assert_eq!(dut.state_valid[0][0][0][0].len(), 8);
+            assert_eq!(dut.state_data[0][0].len(), 256);
+            assert_eq!(dut.state_data[0][0][0][0].len(), 4);
             assert_eq!(dut.state_mshr.len(), 128);
             assert_eq!(dut.state_nc_slot.len(), 16);
             assert_eq!(dut.state_wb_buf.len(), 8);

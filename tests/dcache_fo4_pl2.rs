@@ -74,7 +74,7 @@ fn extract(line: &CacheLineBytes, off: usize, size: usize) -> u64 {
 // 64 sets x 2 ways, 16 MSHRs, N_RD=3 (spec R), L2_LAT=4: the
 // shortest ordinary window in use, so the stage split has the
 // least slack (tag T, data/resolve T+1, select T+2, route T+4).
-type Dut = PL2CacheCL<64, 2, 16, 4, 4, 4, 8, 3, 4, 32>;
+type Dut = PL2CacheCL<64, 2, 16, 4, 4, 4, 8, 3, 4, 32, 2, 4, 8, 2, 4>;
 const LAT: u64 = 4;
 
 struct H {

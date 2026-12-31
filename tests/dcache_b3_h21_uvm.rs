@@ -368,7 +368,7 @@ fn h21_duplicate_held_leg_raises() {
 // ================================================================ PL2 rig
 // 64 sets x 2 ways, 16 MSHRs, N_RD=3, L2_LAT=4, 4 token slots
 // (small slot count so cursor wrap is reachable).
-type P2Dut = PL2CacheCL<64, 2, 16, 4, 4, 4, 8, 3, 4, 4>;
+type P2Dut = PL2CacheCL<64, 2, 16, 4, 4, 4, 8, 3, 4, 4, 2, 4, 8, 2, 4>;
 
 struct P2 {
     sim: Sim,

@@ -251,7 +251,7 @@ fn wire_nc_exact_forms_and_refusals() {
 // Standalone PL2 in demand-wire mode, fake adapter
 // ------------------------------------------------------------------
 
-type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32>;
+type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32, 2, 4, 1, 1, 1>;
 
 macro_rules! sink {
     ($name:ident, $ty:ty, $empty:expr) => {

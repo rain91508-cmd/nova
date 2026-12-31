@@ -48,7 +48,7 @@ impl Cov {
     }
 }
 
-type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32>;
+type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32, 2, 4, 1, 1, 1>;
 
 macro_rules! sink {
     ($name:ident, $ty:ty, $empty:expr) => {
@@ -300,7 +300,7 @@ impl Rig {
         let mut n = 0;
         for set in 0..8 {
             for way in 0..2 {
-                if d.state_valid[set][way] {
+                if d.peek_way_valid(set, way) {
                     n += 1;
                 }
             }
@@ -309,7 +309,7 @@ impl Rig {
     }
     fn any_presence(&self) -> bool {
         let d = self.dut.borrow();
-        (0..8).any(|set| (0..2).any(|way| d.state_pres_d[set][way] || d.state_pres_i[set][way]))
+        (0..8).any(|set| (0..2).any(|way| d.peek_way_pres_d(set, way) || d.peek_way_pres_i(set, way)))
     }
     fn wait_req(&mut self, n: usize) -> WireTxnReq {
         for _ in 0..600 {
@@ -906,10 +906,10 @@ fn composed_cpu_warm_shutdown_then_link_deactivation() {
                 let mut presence = 0;
                 for set in 0..32 {
                     for way in 0..4 {
-                        if pl2.state_valid[set][way] {
+                        if pl2.peek_way_valid(set, way) {
                             valid += 1;
                         }
-                        if pl2.state_pres_d[set][way] || pl2.state_pres_i[set][way] {
+                        if pl2.peek_way_pres_d(set, way) || pl2.peek_way_pres_i(set, way) {
                             presence += 1;
                         }
                     }
