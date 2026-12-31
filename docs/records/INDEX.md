@@ -209,6 +209,10 @@ Do not edit; frontmatter is the source.
 
 - 2026-12-31 landing [landing_2026-12-31-mmu-combined-taxonomy.md](landing_2026-12-31-mmu-combined-taxonomy.md); blocks: MMU, ITLB
 
+## mmu-guest-row-dual-fence-gate
+
+- 2026-12-31 landing [landing_2026-12-31-mmu-guest-row-dual-fence-gate.md](landing_2026-12-31-mmu-guest-row-dual-fence-gate.md); blocks: MMU
+
 ## mmu-spec-wiring
 
 - 2026-12-31 audit [audit_2026-12-31-mmu-spec-wiring.md](audit_2026-12-31-mmu-spec-wiring.md); blocks: MMU
@@ -605,6 +609,7 @@ Do not edit; frontmatter is the source.
 - 2026-12-31 [landing_2026-12-31-lsqv2-root1-free-notify-pacing.md](landing_2026-12-31-lsqv2-root1-free-notify-pacing.md)
 - 2026-12-31 [landing_2026-12-31-mmu-census-partials.md](landing_2026-12-31-mmu-census-partials.md)
 - 2026-12-31 [landing_2026-12-31-mmu-combined-taxonomy.md](landing_2026-12-31-mmu-combined-taxonomy.md)
+- 2026-12-31 [landing_2026-12-31-mmu-guest-row-dual-fence-gate.md](landing_2026-12-31-mmu-guest-row-dual-fence-gate.md)
 - 2026-12-31 [landing_2026-12-31-mmu-pbmte-gating.md](landing_2026-12-31-mmu-pbmte-gating.md)
 - 2026-12-31 [landing_2026-12-31-paired-frontend-trace-c12-tct-checkonly.md](landing_2026-12-31-paired-frontend-trace-c12-tct-checkonly.md)
 - 2026-12-31 [landing_2026-12-31-paired-vipt-composed-enable.md](landing_2026-12-31-paired-vipt-composed-enable.md)

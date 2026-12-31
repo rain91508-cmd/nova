@@ -1088,3 +1088,40 @@ fn combined_l2_waiter_taxonomy_by_denying_stage() {
         assert_eq!(h.reads(), reads + 3, "{name}: only the bank holder walks");
     }
 }
+
+#[test]
+fn guest_denial_fills_no_guest_row() {
+    // Spec section 4.9: the faulting translation fills
+    // nothing. A guest leaf that denies the final access
+    // must leave no guest-stage L2 row: after the leaf in
+    // memory grants write, a fence-free re-request re-walks
+    // and succeeds. A filled row would answer the stale
+    // denial with no fence to kill it.
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    let g_slot = h.install_g_leaf(
+        0x40_0000,
+        0x4000_0000,
+        PTE_V | PTE_R | PTE_U | PTE_A | PTE_D,
+        0,
+    );
+    h.send_d(d_req(1, 0x1000, MMU_CMD_ST));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 23, "guest store denial");
+    // The same request faults the same way before any
+    // page-table change.
+    h.send_d(d_req(2, 0x1000, MMU_CMD_ST));
+    let r = h.wait_d(2);
+    assert_eq!(r.fault.fault_code, 23, "repeat guest store denial");
+    // Grant write in memory. No fence: only a stale filled
+    // row can still deny.
+    h.mem.insert(g_slot, pte(0x4000_0000 >> 12, RWUAD));
+    h.send_d(d_req(3, 0x1000, MMU_CMD_ST));
+    let r = h.wait_d(3);
+    assert!(
+        !r.fault.fault_valid,
+        "denied guest leaf filled a row: fault {:#x}",
+        r.fault.fault_code
+    );
+    assert_eq!(r.paddr, 0x4000_0000);
+}
