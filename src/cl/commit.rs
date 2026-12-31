@@ -31,7 +31,7 @@ use crate::cl::types::{
     BranchResolve, CommitFreeListReq, CommitOutputBus, CommitRenameMapReq, CommitRenameMapResp, IEWToCommitReq,
     LQCommitLoadsReq, MMUFence, PhysRegId, ROBFindReq, ROBFindResp, ROBReadHeadReq,
     ROBReadHeadResp, ROBRetireReq, ROBRetireResp, ROBSquashReq, ROBSquashResp,
-    RenameCommitFIPWriteReq, RenameCommitFIPWriteResp, SQCommitStoresReq, TrapUpdateSet,
+    RenameCommitFIPWriteReq, RenameCommitFIPWriteResp, SQCommitStoresReq, TraceCaptureRetire, TrapUpdateSet,
     COMMIT_STATUS_ROB_SQUASHING, COMMIT_STATUS_RUNNING, COMMIT_STATUS_SQUASH_AFTER_PENDING,
     COMMIT_STATUS_TRAP_PENDING, FIP_WRITE_WIDTH, PHYS_REG_ZERO,
     RMAP_COMMIT_WIDTH, TRAP_UPDATE_EMPTY,
@@ -40,6 +40,7 @@ use ratchet::{
     cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal,
 };
 
+use crate::cl::trace_builder::{TraceCaptureRetireBatch, TRACE_CAPTURE_RETIRE_BATCH_EMPTY};
 use crate::cl::csr_file::{MISCREG_PRV_KEY, TRAP_IDX_MSTATUS, TRAP_IDX_VCSR, TRAP_IDX_VL, TRAP_IDX_VTYPE};
 
 const CSR_MSTATUS: u32 = 0x300;
@@ -500,6 +501,12 @@ pub struct CommitCL<
     /// TLBI squash-done report to the controller, by thread.
     #[caller]
     pub tlbi_squash_done: Caller<usize, ()>,
+    /// C13a (FE-9, ADR-0011): optional retirement observation port to `TraceBuilderCL`.
+    #[caller]
+    pub trace_capture_retire: Vec<Caller<TraceCaptureRetireBatch, ()>>,
+    /// C13a (FE-9): optional thread squash port to `TraceBuilderCL`.
+    #[caller]
+    pub trace_capture_squash: Vec<Caller<usize, ()>>,
 
     pub trap_latency: usize,
 }
@@ -508,6 +515,12 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
     pub fn construct(trap_latency: usize) -> Self {
         assert!(CMT_W >= 1 && NT >= 1 && FIP_DEPTH >= FIP_WRITE_WIDTH);
         Self::cl_new(trap_latency)
+    }
+
+    /// Enable optional C13a `trace_capture_retire` and `trace_capture_squash` caller ports before `sim.add_named`.
+    pub fn enable_trace_capture(&mut self) {
+        self.trace_capture_retire = vec![Caller::unbound()];
+        self.trace_capture_squash = vec![Caller::unbound()];
     }
 }
 
@@ -592,6 +605,7 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
         let mut perf_lr = 0u64; // probe delta (commit folds via probe!)
         let mut perf_st = 0u64; // probe delta (commit folds via probe!)
         let mut perf_sc = 0u64; // probe delta (commit folds via probe!)
+        let mut trace_ret_batch = TRACE_CAPTURE_RETIRE_BATCH_EMPTY;
 
         // 0. Enqueue any Rename FIP write into the per-thread ring buffer.
         if let Some(fw) = self.pending_fip_write.try_consume() {
@@ -1183,6 +1197,19 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
                                     perf_sc = perf_sc.wrapping_add(1);
                                 }
                             }
+                            if !self.trace_capture_retire.is_empty() && trace_ret_batch.count < 8 {
+                                trace_ret_batch.items[trace_ret_batch.count] = TraceCaptureRetire {
+                                    valid: true,
+                                    tid: tid as u8,
+                                    rob_tag: inst.rob_idx as u16,
+                                    is_last_uop: inst.is_last_uop,
+                                    success: true,
+                                    fault: false,
+                                    branch_taken: false,
+                                    actual_target: inst.pc.wrapping_add(inst.inst_size as u64),
+                                };
+                                trace_ret_batch.count = trace_ret_batch.count.wrapping_add(1);
+                            }
                             last_inst = inst;
                             retire_cnt = retire_cnt.wrapping_add(1);
                             if inst.serialize_after {
@@ -1395,6 +1422,29 @@ impl<const CMT_W: usize, const NT: usize, const FIP_DEPTH: usize> CommitCL<CMT_W
 
         if self.commit_out.rdy() {
             self.commit_out.call(out);
+        }
+        if !self.trace_capture_retire.is_empty() && trace_ret_batch.count > 0 {
+            let ret_port = 0usize;
+            if self.trace_capture_retire[ret_port].rdy() {
+                self.trace_capture_retire[ret_port].call(trace_ret_batch);
+            }
+        }
+        if !self.trace_capture_squash.is_empty() {
+            let mut sq_tid_opt: Option<usize> = None;
+            let mut st = 0usize;
+            while st < NT {
+                if out.fetch_squash[st] || out.bac_commit[st].squash {
+                    sq_tid_opt = Some(st);
+                    break;
+                }
+                st = st.wrapping_add(1);
+            }
+            if let Some(sq_t) = sq_tid_opt {
+                let sq_port = 0usize;
+                if self.trace_capture_squash[sq_port].rdy() {
+                    self.trace_capture_squash[sq_port].call(sq_t);
+                }
+            }
         }
 
         self.next_step.set(CommitStepDelta {

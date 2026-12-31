@@ -197,13 +197,13 @@ impl<
             bpred_cfg,
             preset,
         );
-        let control = CtrlT::<NT, ROB_SZ>::build_with_preset(
+        let control = CtrlT::<NT, ROB_SZ>::build_with_trace_enable(
             sim,
             &format!("{prefix}_ctrl"),
             trap_latency,
             num_phys,
             num_arch,
-            preset,
+            TRACE_ENABLE || trace_cfg.trace_enable,
         );
         let iew = IewT::<NT, LQ_SZ, SQ_SZ>::build(sim, &format!("{prefix}_iew"));
 

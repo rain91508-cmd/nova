@@ -152,3 +152,84 @@ fn trace_builder_rob_identity_overlap_dual_seal_vector_split_mask_fail_and_inv_r
     assert_eq!(bld.borrow().cap_count[0], 32);
     assert_eq!(bld.borrow().perf_overflow_drops.get(), 4);
 }
+
+#[test]
+fn c13a_live_batched_capture_auto_seal_and_retire_publish() {
+    use nova::cl::trace_builder::{
+        TRACE_CAPTURE_ACCEPT_BATCH_EMPTY,
+        TRACE_CAPTURE_RETIRE_BATCH_EMPTY,
+    };
+    use nova::cl::types::{TraceCaptureAccept, TraceCaptureRetire, TraceTemplate, FT_TOKEN_EMPTY, TRACE_TEMPLATE_EMPTY};
+
+    let mut sim = Sim::new();
+    let bld = sim.add_named("tb_live", TraceBuilderCL::<32, 1>::construct_live());
+    sim.elaborate().expect("elaborate live TraceBuilderCL");
+
+    let mut tpl_branch = TRACE_TEMPLATE_EMPTY;
+    tpl_branch.inst = 0x0000_8067;
+    tpl_branch.controls = 0x1; // control boundary triggers auto-seal
+
+    let mut acc_batch = TRACE_CAPTURE_ACCEPT_BATCH_EMPTY;
+    acc_batch.items[0] = TraceCaptureAccept {
+        valid: true,
+        tid: 0,
+        is_first_uop: true,
+        is_last_uop: true,
+        from_trace: false,
+        rob_tag: 10,
+        orig_pc: 0x8000_1000,
+        ft_token: FT_TOKEN_EMPTY,
+        line_ref: line_ref(1, 0, 2),
+        template: TRACE_TEMPLATE_EMPTY,
+    };
+    acc_batch.items[1] = TraceCaptureAccept {
+        valid: true,
+        tid: 0,
+        is_first_uop: true,
+        is_last_uop: true,
+        from_trace: false,
+        rob_tag: 11,
+        orig_pc: 0x8000_1004,
+        ft_token: FT_TOKEN_EMPTY,
+        line_ref: line_ref(1, 0, 2),
+        template: tpl_branch,
+    };
+    acc_batch.count = 2;
+
+    bld.borrow_mut().capture_accept_batch(acc_batch);
+    sim.tick();
+    assert_eq!(bld.borrow().cap_count[0], 2);
+    assert!(!bld.borrow().last_published[0].valid);
+
+    let mut ret_batch = TRACE_CAPTURE_RETIRE_BATCH_EMPTY;
+    ret_batch.items[0] = TraceCaptureRetire {
+        valid: true,
+        tid: 0,
+        rob_tag: 10,
+        is_last_uop: true,
+        success: true,
+        fault: false,
+        branch_taken: false,
+        actual_target: 0x8000_1004,
+    };
+    ret_batch.items[1] = TraceCaptureRetire {
+        valid: true,
+        tid: 0,
+        rob_tag: 11,
+        is_last_uop: true,
+        success: true,
+        fault: false,
+        branch_taken: true,
+        actual_target: 0x8000_2000,
+    };
+    ret_batch.count = 2;
+
+    bld.borrow_mut().observe_retire_batch(ret_batch);
+    sim.tick();
+    let pub_ev = bld.borrow().last_published[0];
+    assert!(pub_ev.valid, "live TraceBuilderCL must auto-publish sealed candidate on retirement");
+    assert_eq!(pub_ev.start_pc, 0x8000_1000);
+    assert_eq!(pub_ev.inst_count, 2);
+    assert_eq!(bld.borrow().perf_published.get(), 1);
+    let _ = TraceTemplate::default();
+}

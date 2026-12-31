@@ -24,6 +24,7 @@ use crate::cl::rename::RenameCL;
 use crate::cl::tlbi_controller::TidSinkCL;
 use crate::cl::rename_map::RenameMapCL;
 use crate::cl::rob::{ROBCL, ROB_POLICY_DYNAMIC};
+use crate::cl::trace_builder::TraceBuilderCL;
 use crate::cl::types::{
     BACCommitInfo, BranchType, CommitOutputBus, DispatchBackwardContrib, FrontendBackwardCtrl,
     IEWBackwardContrib, IEWSquashReq, IQBackwardContrib, LsqBackwardContrib,
@@ -376,6 +377,7 @@ pub struct O3Control<
     pub rename_map: CompHandle<RenameMapCL<NT, NUM_CKPT, 32, ROB_SZ>>,
     pub free_list: CompHandle<FreeList<MAX_PHYS, ALLOC_WIDTH>>,
     pub tlbi_sink: CompHandle<TidSinkCL>,
+    pub trace_builder: Option<CompHandle<TraceBuilderCL<32, NT>>>,
 }
 
 impl<
@@ -409,7 +411,26 @@ impl<
         trap_latency: usize,
         num_phys_regs: [usize; NUM_RENAMEABLE_CLASSES],
         num_arch_regs: [usize; NUM_RENAMEABLE_CLASSES],
-        _preset: FrontendBuildPreset,
+        preset: FrontendBuildPreset,
+    ) -> Self {
+        let trace_enable = crate::cl::params::FrontendTraceConfig::preset(preset).trace_enable;
+        Self::build_with_trace_enable(
+            sim,
+            prefix,
+            trap_latency,
+            num_phys_regs,
+            num_arch_regs,
+            trace_enable,
+        )
+    }
+
+    pub fn build_with_trace_enable(
+        sim: &mut Sim,
+        prefix: &str,
+        trap_latency: usize,
+        num_phys_regs: [usize; NUM_RENAMEABLE_CLASSES],
+        num_arch_regs: [usize; NUM_RENAMEABLE_CLASSES],
+        trace_enable: bool,
     ) -> Self {
         type BridgeT<const N: usize> = O3ControlBridgeCL<N>;
         type RenT<const N: usize, const CK: usize, const R: usize> = RenameCL<N, 16, CK, R>;
@@ -420,11 +441,22 @@ impl<
         type FlT<const P: usize> = FreeList<P, ALLOC_WIDTH>;
 
         let bridge = sim.add_named(&format!("{prefix}_bridge"), BridgeT::<NT>::construct());
-        let rename = sim.add_named(&format!("{prefix}_rename"), RenT::<NT, NUM_CKPT, ROB_SZ>::construct());
-        let commit = sim.add_named(
-            &format!("{prefix}_commit"),
-            CmtT::<CMT_W, NT>::construct(trap_latency),
-        );
+        let mut ren_comp = RenT::<NT, NUM_CKPT, ROB_SZ>::construct();
+        let mut cmt_comp = CmtT::<CMT_W, NT>::construct(trap_latency);
+        if trace_enable {
+            ren_comp.enable_trace_capture();
+            cmt_comp.enable_trace_capture();
+        }
+        let rename = sim.add_named(&format!("{prefix}_rename"), ren_comp);
+        let commit = sim.add_named(&format!("{prefix}_commit"), cmt_comp);
+        let trace_builder = if trace_enable {
+            Some(sim.add_named(
+                &format!("{prefix}_trace_builder"),
+                TraceBuilderCL::<32, NT>::construct_live(),
+            ))
+        } else {
+            None
+        };
         let rob = sim.add_named(
             &format!("{prefix}_rob"),
             RobT::<ROB_SZ, NT, CMT_W, NUM_CKPT>::construct(ROB_POLICY_DYNAMIC, ROB_SZ / 2),
@@ -458,6 +490,13 @@ impl<
             bind(&mut r.rmap_ckpt_free_mask, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::ckpt_free_mask_ref());
             bind(&mut r.rmap_ckpt_restore, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::checkpoint_restore_ref());
             bind(&mut r.rmap_arch_restore, &rename_map, RmapT::<NT, NUM_CKPT, ROB_SZ>::arch_map_restore_ref());
+            if let Some(ref tb) = trace_builder {
+                bind(
+                    &mut r.trace_capture_accept[0],
+                    tb,
+                    TraceBuilderCL::<32, NT>::capture_accept_batch_ref(),
+                );
+            }
         }
 
         // 2. Commit <-> ROB, RenameMap, FreeList, Bridge.
@@ -473,6 +512,18 @@ impl<
             // Default sink; the composed core rebinds to the
             // TLBI controller (last bind wins).
             bind(&mut c.tlbi_squash_done, &tlbi_sink, TidSinkCL::recv_ref());
+            if let Some(ref tb) = trace_builder {
+                bind(
+                    &mut c.trace_capture_retire[0],
+                    tb,
+                    TraceBuilderCL::<32, NT>::observe_retire_batch_ref(),
+                );
+                bind(
+                    &mut c.trace_capture_squash[0],
+                    tb,
+                    TraceBuilderCL::<32, NT>::squash_thread_ref(),
+                );
+            }
         }
 
         // 3. Bridge <-> Rename & ROB squash walk.
@@ -499,6 +550,7 @@ impl<
             rename_map,
             free_list,
             tlbi_sink,
+            trace_builder,
         }
     }
 }

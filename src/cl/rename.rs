@@ -27,6 +27,7 @@
 //!   * Phase 3 (`phase == 1`): squashed phys-reg reclaim via `cmt_fip_write`
 //!     (FIP backpressure stalls walk) + `sb_set` for misc dests.
 
+use crate::cl::trace_builder::{TraceCaptureAcceptBatch, TRACE_CAPTURE_ACCEPT_BATCH_EMPTY};
 use crate::cl::params::{
     ALLOC_WIDTH, MAX_CHECKPOINTS, MAX_DEST_REGS, MAX_SRC_REGS, MAX_THREADS, MAX_WIDTH,
     ROB_SIZE, SQUASH_CHECKPOINT_INTERVAL, SQUASH_WIDTH,
@@ -38,6 +39,7 @@ use crate::cl::types::{
     RenameMapCheckpointRestoreReq, RenameMapCheckpointRestoreResp, RenameMapCheckpointSaveReq,
     RenameMapLookupReq, RenameMapLookupResp, RenameMapRenameReq, RenameMapRenameResp,
     RenameMapSetReq, RenameMapSetResp, RenameROBInsertReq, RenameROBInsertResp,
+    TraceCaptureAccept, FT_TOKEN_EMPTY, ICACHE_LINE_REF_EMPTY,
     RenameROBSquashWalkResp, RenameScoreboardQueryReq, RenameScoreboardQueryResp,
     RenameScoreboardSetReq, RenameScoreboardUnsetReq, RenameToIEWReq, DYN_INST_DR_EMPTY,
     OPCLASS_COND_BRANCH, OPCLASS_DIRECT_BRANCH, PHYS_REG_ZERO, REG_CLASS_MISC,
@@ -89,6 +91,7 @@ struct RenameStepDelta<const NT: usize, const Q_CAP: usize> {
 #[ratchet::cl_pure]
 pub mod pure {
     use crate::cl::params::{MAX_DEST_REGS, MAX_SRC_REGS, MAX_WIDTH, SQUASH_WIDTH};
+    use crate::cl::types::{TraceOperand, TraceTemplate, TRACE_TEMPLATE_EMPTY};
     use crate::cl::types::{
         DynInstDecodeRename, InstCategory, PhysRegId, ROBInsertInst, RenameInstRecord,
         RenameMapLookupResp, RenameMapRenameResp, RenameROBInsertReq, RenameScoreboardQueryReq,
@@ -312,6 +315,41 @@ pub mod pure {
         r
     }
 
+    /// Build a static `TraceTemplate` from an accepted `DynInstDecodeRename` (C13a).
+    pub fn build_trace_template(dr: &DynInstDecodeRename) -> TraceTemplate {
+        let mut tpl = TRACE_TEMPLATE_EMPTY;
+        tpl.inst = dr.static_opcode;
+        tpl.op_class = dr.op_class;
+        tpl.is_32bit = dr.inst_size == 4;
+        tpl.src_count = dr.num_srcs as u8;
+        tpl.dest_count = dr.num_dests as u8;
+        let mut si = 0usize;
+        while si < dr.num_srcs && si < MAX_SRC_REGS {
+            tpl.srcs[si] = TraceOperand {
+                class: dr.flat_src_reg[si].reg_class as u8,
+                index: dr.flat_src_reg[si].index as u8,
+            };
+            si = si.wrapping_add(1);
+        }
+        let mut di = 0usize;
+        while di < dr.num_dests && di < MAX_DEST_REGS {
+            tpl.dests[di] = TraceOperand {
+                class: dr.flat_dest_reg[di].reg_class as u8,
+                index: dr.flat_dest_reg[di].index as u8,
+            };
+            di = di.wrapping_add(1);
+        }
+        let mut ctrl = 0u16;
+        if dr.is_branch || dr.is_call || dr.is_return || dr.is_uncond {
+            ctrl |= 0x1;
+        }
+        if dr.serialize_before || dr.serialize_after || dr.is_barrier {
+            ctrl |= 0x2;
+        }
+        tpl.controls = ctrl;
+        tpl
+    }
+
     pub fn build_rename_record(
         dr: &DynInstDecodeRename,
         inst_idx: usize,
@@ -530,6 +568,9 @@ pub struct RenameCL<
     pub cmt_fip_write: Caller<RenameCommitFIPWriteReq, RenameCommitFIPWriteResp>,
     #[caller]
     pub rename_to_iew: Caller<RenameToIEWReq, ()>,
+    /// C13a (FE-8/FE-9): optional accepted-uop capture port to `TraceBuilderCL` (enabled when TRACE_ENABLE).
+    #[caller]
+    pub trace_capture_accept: Vec<Caller<TraceCaptureAcceptBatch, ()>>,
 }
 
 impl<
@@ -543,6 +584,11 @@ impl<
     pub fn construct() -> Self {
         assert!(NT >= 1 && Q_CAP >= MAX_WIDTH && NUM_CKPTS >= 1 && CKPT_INTERVAL >= 1);
         Self::cl_new()
+    }
+
+    /// Enable optional C13a `trace_capture_accept` caller port before `sim.add_named`.
+    pub fn enable_trace_capture(&mut self) {
+        self.trace_capture_accept = vec![Caller::unbound()];
     }
 }
 
@@ -760,6 +806,7 @@ impl<
         };
 
         let mut to_iew_idx = 0usize;
+        let mut trace_cap_batch = TRACE_CAPTURE_ACCEPT_BATCH_EMPTY;
         let mut ti = 0;
         while ti < NT && to_iew_idx < MAX_WIDTH {
             let tid = next_rr_ptr.wrapping_add(ti) % NT;
@@ -1290,6 +1337,26 @@ impl<
             iew_req.size = num_accepted;
             self.rename_to_iew.call(iew_req);
             to_iew_idx = to_iew_idx.wrapping_add(num_accepted);
+            if !self.trace_capture_accept.is_empty() {
+                let mut ci = 0usize;
+                while ci < num_accepted && trace_cap_batch.count < 8 {
+                    let dr = collected[ci];
+                    trace_cap_batch.items[trace_cap_batch.count] = TraceCaptureAccept {
+                        valid: true,
+                        tid: tid as u8,
+                        is_first_uop: dr.uop_idx == 0,
+                        is_last_uop: dr.is_last_uop,
+                        from_trace: false,
+                        rob_tag: rob_resp.rob_idx[ci] as u16,
+                        orig_pc: dr.pc,
+                        ft_token: FT_TOKEN_EMPTY,
+                        line_ref: ICACHE_LINE_REF_EMPTY,
+                        template: pure::build_trace_template(&dr),
+                    };
+                    trace_cap_batch.count = trace_cap_batch.count.wrapping_add(1);
+                    ci = ci.wrapping_add(1);
+                }
+            }
 
             // ADR-0005 / ADR-0012: checkpoint save ONLY after both ROB insert & IEW dispatch succeed.
             let mut saved_prefix_end: Option<usize> = None;
@@ -1366,6 +1433,13 @@ impl<
 
         if NT > 1 {
             next_rr_ptr = self.state_rr_ptr.wrapping_add(1) % NT;
+        }
+
+        if !self.trace_capture_accept.is_empty() && trace_cap_batch.count > 0 {
+            let cap_port = 0usize;
+            if self.trace_capture_accept[cap_port].rdy() {
+                self.trace_capture_accept[cap_port].call(trace_cap_batch);
+            }
         }
 
         self.next_step.set(RenameStepDelta {

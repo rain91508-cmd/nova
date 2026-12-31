@@ -438,5 +438,6 @@ fn phase4a_4b_4d_4g_o3core_top_level_preset_matrix_elaboration() {
         FrontendBuildPreset::T8,
     );
     assert!(core_t8.frontend.live_trace.is_some());
+    assert!(core_t8.control.trace_builder.is_some(), "T8 O3Core must wire live TraceBuilderCL");
     assert_eq!(core_t8.trace_cfg, FrontendTraceConfig::preset(FrontendBuildPreset::T8));
 }

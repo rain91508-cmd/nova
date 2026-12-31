@@ -17,6 +17,7 @@
 use crate::cl::params::{MAX_THREADS, TRACE_CAPTURE_SIZE};
 use crate::cl::types::{
     ICacheLineRef, TraceCaptureAccept, TraceCaptureRetire, TraceTemplate, ICACHE_LINE_REF_EMPTY,
+    TRACE_CAPTURE_ACCEPT_EMPTY, TRACE_CAPTURE_RETIRE_EMPTY,
     ROB_TAG_NONE, TRACE_TEMPLATE_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
@@ -78,6 +79,30 @@ pub const BUILD_CANDIDATE_EMPTY: BuildCandidate = BuildCandidate {
 };
 
 /// Published trace summary emitted on successful installation.
+/// Batched accepted-Rename micro-ops for live `RenameCL -> TraceBuilderCL` capture (C13a).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TraceCaptureAcceptBatch {
+    pub items: [TraceCaptureAccept; 8],
+    pub count: usize,
+}
+
+pub const TRACE_CAPTURE_ACCEPT_BATCH_EMPTY: TraceCaptureAcceptBatch = TraceCaptureAcceptBatch {
+    items: [TRACE_CAPTURE_ACCEPT_EMPTY; 8],
+    count: 0,
+};
+
+/// Batched Commit retirement observations for live `CommitCL -> TraceBuilderCL` (C13a, ADR-0011).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TraceCaptureRetireBatch {
+    pub items: [TraceCaptureRetire; 8],
+    pub count: usize,
+}
+
+pub const TRACE_CAPTURE_RETIRE_BATCH_EMPTY: TraceCaptureRetireBatch = TraceCaptureRetireBatch {
+    items: [TRACE_CAPTURE_RETIRE_EMPTY; 8],
+    count: 0,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PublishedTraceEvent {
     pub valid: bool,
@@ -120,6 +145,11 @@ pub struct TraceBuilderCL<
     #[probe(state, layer = "perf", default = 0)]
     pub perf_inv_cancels: ProbeState<u64>,
 
+    /// When true (live `O3Core` via `construct_live()`), automatically seals
+    /// primary candidates at control/length boundaries and publishes on retirement.
+    #[state(default = false)]
+    pub live_auto_publish: bool,
+
     #[pending(vis = bypass)]
     pending_accept: PendingBatch<TraceCaptureAccept, 8>,
     #[pending(vis = bypass)]
@@ -141,6 +171,13 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
         assert!(CAP_SIZE >= 16 && NT >= 1 && NT.is_power_of_two());
         Self::cl_new()
     }
+
+    /// Construct for live `O3Core` wiring with automatic candidate sealing and publication.
+    pub fn construct_live() -> Self {
+        let mut s = Self::construct();
+        s.live_auto_publish = true;
+        s
+    }
 }
 
 #[cl_impl]
@@ -153,11 +190,37 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
         }
     }
 
+    /// Batched Rename acceptance capture for live `O3Core` (C13a; never stalls Rename).
+    #[callee(vis = bypass)]
+    pub fn capture_accept_batch(&mut self, batch: TraceCaptureAcceptBatch) {
+        let lim = if batch.count > 8 { 8 } else { batch.count };
+        let mut bi = 0usize;
+        while bi < lim {
+            if batch.items[bi].valid && self.pending_accept.len() < 8 {
+                self.pending_accept.push(batch.items[bi]);
+            }
+            bi = bi.wrapping_add(1);
+        }
+    }
+
     /// Observe micro-op retirement from Commit (never stalls Commit).
     #[callee(vis = bypass)]
     pub fn observe_retire(&mut self, ret: TraceCaptureRetire) {
         if ret.valid {
             self.pending_retire.push(ret);
+        }
+    }
+
+    /// Batched Commit retirement observation for live `O3Core` (C13a, ADR-0011; never stalls Commit).
+    #[callee(vis = bypass)]
+    pub fn observe_retire_batch(&mut self, batch: TraceCaptureRetireBatch) {
+        let lim = if batch.count > 8 { 8 } else { batch.count };
+        let mut bi = 0usize;
+        while bi < lim {
+            if batch.items[bi].valid && self.pending_retire.len() < 8 {
+                self.pending_retire.push(batch.items[bi]);
+            }
+            bi = bi.wrapping_add(1);
         }
     }
 
@@ -412,6 +475,11 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
                         }
                         self.cands[at][ci].len = self.cands[at][ci].len.wrapping_add(1);
                         refs = refs.wrapping_add(1);
+                        if self.live_auto_publish
+                            && (self.cands[at][ci].len >= 16 || (acc.template.controls & 0x3) != 0)
+                        {
+                            self.cands[at][ci].sealed = true;
+                        }
                     }
                     ci = ci.wrapping_add(1);
                 }
@@ -538,8 +606,39 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
                         k = k.wrapping_add(1);
                     }
                     if all_ok {
-                        self.cands[tid][ci].ready_to_publish = true;
-                        self.cands[tid][ci].awaiting_mask_ack = true;
+                        if self.live_auto_publish {
+                            let s0 = self.capture[tid][c.start_idx as usize];
+                            self.last_published[tid] = PublishedTraceEvent {
+                                valid: true,
+                                start_pc: c.start_pc,
+                                inst_count: c.len,
+                                line_ref0: s0.line_ref,
+                            };
+                            probe!(self.perf_published += 1);
+                            let mut rk = 0usize;
+                            while rk < (c.len as usize) {
+                                let ridx = ((c.start_idx as usize).wrapping_add(rk)) % CAP_SIZE;
+                                if self.capture[tid][ridx].valid && self.capture[tid][ridx].ref_count > 0 {
+                                    self.capture[tid][ridx].ref_count =
+                                        self.capture[tid][ridx].ref_count.wrapping_sub(1);
+                                    if self.capture[tid][ridx].ref_count == 0 {
+                                        self.capture[tid][ridx] = CAPTURE_SLOT_EMPTY;
+                                    }
+                                }
+                                rk = rk.wrapping_add(1);
+                            }
+                            self.cands[tid][ci] = BUILD_CANDIDATE_EMPTY;
+                            while self.cap_count[tid] > 0
+                                && !self.capture[tid][self.cap_head[tid]].valid
+                            {
+                                self.cap_head[tid] =
+                                    (self.cap_head[tid].wrapping_add(1)) % CAP_SIZE;
+                                self.cap_count[tid] = self.cap_count[tid].wrapping_sub(1);
+                            }
+                        } else {
+                            self.cands[tid][ci].ready_to_publish = true;
+                            self.cands[tid][ci].awaiting_mask_ack = true;
+                        }
                     }
                 }
                 ci = ci.wrapping_add(1);
