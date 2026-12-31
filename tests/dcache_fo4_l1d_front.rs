@@ -14,7 +14,7 @@ use nova::cl::types::{
     CacheCtrlAck, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq,
     LoadDCacheResp, LoadToDCacheReq, PL2RefillPush, PairedLoadContinuation,
     PairedLoadPrologue, PairedLoadResp, PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq,
-    VAProbeResp, CACHE_LINE_ZERO, CBO_NONE, DCACHE_BANK_MAP_EMPTY, MEM_TYPE_CACHEABLE,
+    CACHE_LINE_ZERO, CBO_NONE, DCACHE_BANK_MAP_EMPTY, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, TapReceiver};
 
@@ -52,7 +52,6 @@ macro_rules! sink {
 }
 sink!(LoadRespSink, LoadDCacheResp);
 sink!(StoreRespSink, StoreDCacheResp);
-sink!(ProbeRespSink, VAProbeResp);
 sink!(Pl2LoadSink, L1DPL2LoadReq);
 sink!(Pl2StoreSink, L1DPL2StoreReq);
 sink!(AckSink, CacheCtrlAck);
@@ -140,7 +139,6 @@ impl L1 {
         bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
         let s_load = sim.add_named("s_load", LoadRespSink::construct());
         let s_store = sim.add_named("s_store", StoreRespSink::construct());
-        let s_probe = sim.add_named("s_probe", ProbeRespSink::construct());
         let s_pl2l = sim.add_named("s_pl2l", Pl2LoadSink::construct());
         let s_pl2s = sim.add_named("s_pl2s", Pl2StoreSink::construct());
         let s_ack = sim.add_named("s_ack", AckSink::construct());
@@ -152,7 +150,6 @@ impl L1 {
             let mut d = dut.borrow_mut();
             bind(&mut d.lsq_dcache_load_resp, &s_load, LoadRespSink::recv_ref());
             bind(&mut d.lsq_dcache_store_resp, &s_store, StoreRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_va_probe_resp, &s_probe, ProbeRespSink::recv_ref());
             bind(&mut d.l1d_pl2_load_req, &s_pl2l, Pl2LoadSink::recv_ref());
             bind(&mut d.l1d_pl2_store_req, &s_pl2s, Pl2StoreSink::recv_ref());
             bind(&mut d.cache_ctrl_ack, &s_ack, AckSink::recv_ref());

@@ -19,11 +19,12 @@ use nova::cl::pl2_cache::{
 };
 use nova::cl::pl2_chi::SnoopOp;
 use nova::cl::types::{
+    RELEASE_ID_NONE,
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, FetchToICacheReq, ICacheFlushAck,
     ICacheToFetchResp, ITLBReq, ITLBResp, IcInvAck, IcInvReq, L1DPL2StoreReq, LoadDCacheResp,
     LoadToDCacheReq, MMUADResp, MMUFence, MMUPL2Resp, PL2MemReq, PL2MemResp, PL2RefillPush,
     PairedLoadResp, PairedLoadStatus, ReleaseAck, ReleaseEvent, SnoopInvAck, SnoopInvReq,
-    StoreDCacheResp, StoreToDCacheReq, VAProbeResp, CACHE_LINE_ZERO, CBO_FLUSH, CBO_NONE,
+    StoreDCacheResp, StoreToDCacheReq, CACHE_LINE_ZERO, CBO_FLUSH, CBO_NONE,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FETCH_TO_ICACHE_REQ_EMPTY, ICACHE_MEM_RESP_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, IC_INV_ACK_EMPTY, IC_INV_REQ_EMPTY, ITLB_PERM_FULL,
     L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE, PL2_MEM_RESP_EMPTY, PL2_REFILL_PUSH_EMPTY,
@@ -86,7 +87,8 @@ sink!(
         fault: 0,
         cflow_hint: 0,
         beat_data: DCACHE_BEAT_ZERO,
-        exok: false
+        exok: false,
+        retry: false,
     }
 );
 sink!(
@@ -97,15 +99,6 @@ sink!(
         is_frag1: false,
         fault: 0,
         exok: false
-    }
-);
-sink!(
-    ProbeRespSink,
-    VAProbeResp,
-    VAProbeResp {
-        tag: 0,
-        hit: false,
-        data: 0
     }
 );
 sink!(
@@ -138,7 +131,7 @@ sink!(
         retry: false
     }
 );
-sink!(EvictSink, EvictNotify, EvictNotify { line_addr: 0 });
+sink!(EvictSink, EvictNotify, EvictNotify { line_addr: 0, snoop_id: RELEASE_ID_NONE });
 sink!(CtrlAckSink, CacheCtrlAck, CacheCtrlAck { tag: 0 });
 sink!(FetchRespSink, ICacheToFetchResp, ICACHE_TO_FETCH_RESP_EMPTY);
 sink!(
@@ -328,7 +321,7 @@ impl ReleaseSinkCL {
     #[callee(rdy = !self.stall && !self.pending_ack.valid() && self.ack_hold.is_none())]
     pub fn recv(&mut self, ev: ReleaseEvent) {
         self.q.push(ev);
-        if ev.snoop_id != nova::cl::types::RELEASE_ID_NONE {
+        if ev.snoop_id != RELEASE_ID_NONE {
             self.pending_ack.set(ReleaseAck {
                 snoop_id: ev.snoop_id,
             });
@@ -583,7 +576,6 @@ impl Hier {
         let ram = sim.add_named("ram", ram_init);
         let load_resp = sim.add_named("load_resp", LoadRespSink::construct());
         let store_resp = sim.add_named("store_resp", StoreRespSink::construct());
-        let probe_resp = sim.add_named("probe_resp", ProbeRespSink::construct());
         let paired_status = sim.add_named("paired_status", PairedStatusSink::construct());
         let paired_resp = sim.add_named("paired_resp", PairedRespSink::construct());
         let _evict = sim.add_named("evict", EvictSink::construct());
@@ -662,11 +654,6 @@ impl Hier {
                 &mut d.lsq_dcache_store_resp,
                 &store_resp,
                 StoreRespSink::recv_ref(),
-            );
-            bind(
-                &mut d.lsq_dcache_va_probe_resp,
-                &probe_resp,
-                ProbeRespSink::recv_ref(),
             );
             bind(
                 &mut d.lsq_dcache_paired_status,
@@ -1372,7 +1359,6 @@ impl L1Rig {
         let dut = sim.add_named("l1d", L1dT::construct());
         let load_resp = sim.add_named("load_resp", LoadRespSink::construct());
         let store_resp = sim.add_named("store_resp", StoreRespSink::construct());
-        let probe_resp = sim.add_named("probe_resp", ProbeRespSink::construct());
         let paired_status = sim.add_named("paired_status", PairedStatusSink::construct());
         let paired_resp = sim.add_named("paired_resp", PairedRespSink::construct());
         let evict = sim.add_named("evict", EvictSink::construct());
@@ -1396,11 +1382,6 @@ impl L1Rig {
                 &mut d.lsq_dcache_store_resp,
                 &store_resp,
                 StoreRespSink::recv_ref(),
-            );
-            bind(
-                &mut d.lsq_dcache_va_probe_resp,
-                &probe_resp,
-                ProbeRespSink::recv_ref(),
             );
             bind(
                 &mut d.lsq_dcache_paired_status,
@@ -1510,6 +1491,7 @@ impl L1Rig {
             caller.call(SnoopInvReq {
                 line_addr: line,
                 snoop_id: id,
+                event: true,
             })
         });
     }

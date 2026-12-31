@@ -1,13 +1,14 @@
 //! Block-level tests for L1DCacheCL (VIPT, buffered write-through Sbuffer,
-//! push-only PL2 refills, two-phase VA probe + ADR 0059 cancel leg, dual-
-//! trigger CBO maintenance, and freshest-view overlays).
+//! push-only PL2 refills, paired VA/PA load path, independent PA read,
+//! dual-trigger CBO maintenance, and freshest-view overlays).
 
 use nova::cl::l1dcache::{bind_l1d_snoop_ack_sink, L1DCacheCL, SnoopAckSinkCL, SpecLookupSinkCL};
 use nova::cl::params::CACHE_BLK_SIZE;
 use nova::cl::types::{
+    RELEASE_ID_NONE,
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
     L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
-    PairedLoadResp, PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp,
+    PairedLoadResp, PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO,
     CACHE_LINE_ZERO, CBO_FLUSH, CBO_INVAL, CBO_NONE, L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE,
     MEM_TYPE_NC,
 };
@@ -18,7 +19,7 @@ type DUT = L1DCacheCL<4, 2, 2, 8, 4>;
 
 #[cl_component]
 struct LoadRespSink {
-    #[state(default = [LoadDCacheResp {tid: 0,  idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, beat_data: DCACHE_BEAT_ZERO, exok: false }; 16])]
+    #[state(default = [LoadDCacheResp {tid: 0,  idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, beat_data: DCACHE_BEAT_ZERO, exok: false, retry: false }; 16])]
     pub items: [LoadDCacheResp; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -65,37 +66,6 @@ impl StoreRespSink {
 impl StoreRespSink {
     #[callee]
     pub fn recv(&mut self, msg: StoreDCacheResp) {
-        self.q.push(msg);
-    }
-    #[commit]
-    pub fn commit(&mut self) {
-        for m in self.q.drain() {
-            if self.len < 16 {
-                self.items[self.len] = m;
-                self.len += 1;
-            }
-        }
-    }
-}
-
-#[cl_component]
-struct ProbeRespSink {
-    #[state(default = [VAProbeResp { tag: 0, hit: false, data: 0 }; 16])]
-    pub items: [VAProbeResp; 16],
-    #[state(default = 0)]
-    pub len: usize,
-    #[pending]
-    pub q: PendingBatch<VAProbeResp, 16>,
-}
-impl ProbeRespSink {
-    fn construct() -> Self {
-        Self::cl_new()
-    }
-}
-#[cl_impl]
-impl ProbeRespSink {
-    #[callee]
-    pub fn recv(&mut self, msg: VAProbeResp) {
         self.q.push(msg);
     }
     #[commit]
@@ -206,7 +176,7 @@ impl AckSink {
 
 #[cl_component]
 struct EvictSink {
-    #[state(default = [EvictNotify { line_addr: 0 }; 16])]
+    #[state(default = [EvictNotify { line_addr: 0, snoop_id: RELEASE_ID_NONE }; 16])]
     pub items: [EvictNotify; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -280,16 +250,12 @@ struct Harness {
     dut: CompHandle<DUT>,
     load_resp: CompHandle<LoadRespSink>,
     store_resp: CompHandle<StoreRespSink>,
-    probe_resp: CompHandle<ProbeRespSink>,
     pl2_load: CompHandle<PL2LoadSink>,
     pl2_store: CompHandle<PL2StoreSink>,
     ack: CompHandle<AckSink>,
     evict: CompHandle<EvictSink>,
     load_in: Caller<LoadToDCacheReq, ()>,
     store_in: Caller<StoreToDCacheReq, ()>,
-    probe_req: Caller<VAProbeReq, ()>,
-    probe_pa: Caller<VAProbePA, ()>,
-    probe_cancel: Caller<VAProbeCancel, ()>,
     pl2_load_resp: Caller<L1DPL2LoadResp, ()>,
     pl2_store_resp: Caller<L1DPL2StoreResp, ()>,
     refill_in: Caller<PL2RefillPush, ()>,
@@ -308,7 +274,6 @@ impl Harness {
         bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
         let load_resp = sim.add_named("load_resp", LoadRespSink::construct());
         let store_resp = sim.add_named("store_resp", StoreRespSink::construct());
-        let probe_resp = sim.add_named("probe_resp", ProbeRespSink::construct());
         let pl2_load = sim.add_named("pl2_load", PL2LoadSink::construct());
         let pl2_store = sim.add_named("pl2_store", PL2StoreSink::construct());
         let ack = sim.add_named("ack", AckSink::construct());
@@ -321,7 +286,6 @@ impl Harness {
             let mut d = dut.borrow_mut();
             bind(&mut d.lsq_dcache_load_resp, &load_resp, LoadRespSink::recv_ref());
             bind(&mut d.lsq_dcache_store_resp, &store_resp, StoreRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp, ProbeRespSink::recv_ref());
             bind(&mut d.l1d_pl2_load_req, &pl2_load, PL2LoadSink::recv_ref());
             bind(&mut d.l1d_pl2_store_req, &pl2_store, PL2StoreSink::recv_ref());
             bind(&mut d.cache_ctrl_ack, &ack, AckSink::recv_ref());
@@ -334,9 +298,6 @@ impl Harness {
 
         let mut load_in = Caller::unbound();
         let mut store_in = Caller::unbound();
-        let mut probe_req = Caller::unbound();
-        let mut probe_pa = Caller::unbound();
-        let mut probe_cancel = Caller::unbound();
         let mut pl2_load_resp = Caller::unbound();
         let mut pl2_store_resp = Caller::unbound();
         let mut refill_in = Caller::unbound();
@@ -345,9 +306,6 @@ impl Harness {
 
         bind(&mut load_in, &dut, DUT::lsq_dcache_load_pa_req_ref());
         bind(&mut store_in, &dut, DUT::lsq_dcache_store_pa_req_ref());
-        bind(&mut probe_req, &dut, DUT::lsq_dcache_va_probe_req_ref());
-        bind(&mut probe_pa, &dut, DUT::lsq_dcache_va_probe_pa_ref());
-        bind(&mut probe_cancel, &dut, DUT::lsq_dcache_va_probe_cancel_ref());
         bind(&mut pl2_load_resp, &dut, DUT::l1d_pl2_load_resp_ref());
         bind(&mut pl2_store_resp, &dut, DUT::l1d_pl2_store_resp_ref());
         bind(&mut refill_in, &dut, DUT::pl2_refill_push_ref());
@@ -356,9 +314,6 @@ impl Harness {
 
         sim.declare_external(&load_in);
         sim.declare_external(&store_in);
-        sim.declare_external(&probe_req);
-        sim.declare_external(&probe_pa);
-        sim.declare_external(&probe_cancel);
         sim.declare_external(&pl2_load_resp);
         sim.declare_external(&pl2_store_resp);
         sim.declare_external(&refill_in);
@@ -371,16 +326,12 @@ impl Harness {
             dut,
             load_resp,
             store_resp,
-            probe_resp,
             pl2_load,
             pl2_store,
             ack,
             evict,
             load_in,
             store_in,
-            probe_req,
-            probe_pa,
-            probe_cancel,
             pl2_load_resp,
             pl2_store_resp,
             refill_in,
@@ -561,12 +512,10 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
 }
 
 #[test]
-fn test_vipt_va_probe_cancel_cbo_maintenance_and_fst_trace() {
+fn test_cbo_maintenance_and_fst_trace() {
     let mut h = Harness::new(Some(42));
     let rf = h.refill_in.clone();
-    let pq = h.probe_req.clone();
-    let pp = h.probe_pa.clone();
-    let pc = h.probe_cancel.clone();
+    let li = h.load_in.clone();
     let cc = h.ctrl_cmd.clone();
 
     // Load 0x4000 via refill push.
@@ -578,36 +527,24 @@ fn test_vipt_va_probe_cancel_cbo_maintenance_and_fst_trace() {
     });
     h.sim.tick();
 
-    // Two-phase VA probe hit (tag 1) + ADR 0059 VA probe cancel (tag 2).
+    // Independent PA read hits the resident line (spec 1.4
+    // second form; no separate probe port exists).
     h.sim.tick_with(|| {
-        pq.call(VAProbeReq {
-            tag: 1,
-            vaddr: 0x4000,
-            memory_type: 0,
-        });
-        pq.call(VAProbeReq {
-            tag: 2,
-            vaddr: 0x4040,
-            memory_type: 0,
-        });
-    });
-    h.sim.tick();
-    h.sim.tick_with(|| {
-        pp.call(VAProbePA {
-            tag: 1,
+        li.call(LoadToDCacheReq {
             paddr: 0x4000,
+            size: 8,
+            idx: 1,
+            is_frag1: false,
             memory_type: MEM_TYPE_CACHEABLE,
-        });
-        pc.call(VAProbeCancel { tag: 2 });
+            cflow_hint: 1,
+            ..LoadToDCacheReq::default()
+        })
     });
     h.sim.tick();
     h.sim.tick();
-    h.sim.tick();
-    assert_eq!(h.probe_resp.borrow().len, 2);
-    assert!(h.probe_resp.borrow().items[0].hit);
-    assert_eq!(h.probe_resp.borrow().items[0].tag, 1);
-    assert!(!h.probe_resp.borrow().items[1].hit);
-    assert_eq!(h.probe_resp.borrow().items[1].tag, 2);
+    assert_eq!(h.load_resp.borrow().len, 1);
+    assert_eq!(h.load_resp.borrow().items[0].idx, 1);
+    assert!(!h.load_resp.borrow().items[0].retry);
 
     // CacheCtrl INVAL on 0x4000 -> invalidates line, emits evict_notify + cache_ctrl_ack!
     h.sim.tick_with(|| {

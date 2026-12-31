@@ -1,16 +1,12 @@
-//! UVM-style verification for DCache B3 slice 4:
-//! H21 legacy probe-leg retention and F12 rotating
-//! tie-break / unified return age.
+//! UVM-style verification for DCache B3 slice 4, F12 part:
+//! rotating tie-break / unified return age.
 //!
-//! H21: the current L1DCache spec (1.1/1.3/1.4) has no
-//! separate PA-probe or probe-cancellation port, but the
-//! legacy trio stays live until LSQ cutover, so the fix is
-//! held-leg retention, not removal: an accepted PA/cancel
-//! leg whose response cannot enter the response FIFO is
-//! held with its track entry live and retries oldest-first
-//! until the response queues (exactly once). An unmatched
-//! or duplicate leg is a protocol error, never a silent
-//! drop.
+//! The H21 legacy probe-leg retention tests that shared this
+//! file retired with the legacy probe trio: the spec 1.1/1.3
+//! paired prologue/status is the only probe form and spec 1.4
+//! has no separate PA-probe or cancellation port, so there is
+//! no held leg left to retain. The file name keeps the slice
+//! identity; the F12 evidence below is unchanged.
 //!
 //! F12: PL2 response-token allocation rotates (first free
 //! at/after a cursor, advancing past the allocation);
@@ -22,14 +18,11 @@
 //! Coverage bins are sampled per scenario and asserted
 //! closed at the end of each test.
 
-use nova::cl::l1dcache::{bind_l1d_snoop_ack_sink, L1DCacheCL, SnoopAckSinkCL, SpecLookupSinkCL};
 use nova::cl::pl2_cache::{bind_pl2_service_sink, PL2CacheCL, PL2ServiceSinkCL};
 use nova::cl::types::{
-    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
-    L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq, PL2MemReq, PL2MemResp,
-    PL2RefillPush, PairedLoadResp, PairedLoadStatus, StoreDCacheResp,
-    VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp, CACHE_LINE_ZERO, CBO_NONE,
-    MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
+    CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, L1DPL2LoadReq, L1DPL2LoadResp,
+    L1DPL2StoreReq, L1DPL2StoreResp, PL2MemReq, PL2MemResp, PL2RefillPush, CACHE_LINE_ZERO,
+    CBO_NONE, MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim, TapReceiver};
 use std::collections::BTreeSet;
@@ -65,15 +58,7 @@ macro_rules! sink {
         }
     };
 }
-sink!(LoadRespSink, LoadDCacheResp);
-sink!(StoreRespSink, StoreDCacheResp);
-sink!(ProbeRespSink, VAProbeResp);
-sink!(Pl2LoadSink, L1DPL2LoadReq);
-sink!(Pl2StoreSink, L1DPL2StoreReq);
 sink!(AckSink, CacheCtrlAck);
-sink!(EvictSink, EvictNotify);
-sink!(StatusSink, PairedLoadStatus);
-sink!(PairedRespSink, PairedLoadResp);
 sink!(Pl2LoadRespSink, L1DPL2LoadResp);
 sink!(Pl2StoreRespSink, L1DPL2StoreResp);
 sink!(PushSink, PL2RefillPush);
@@ -85,284 +70,6 @@ fn line_seed(line: u64) -> CacheLineBytes {
         b[i] = ((line >> 6) as u8).wrapping_mul(37).wrapping_add(i as u8);
     }
     b
-}
-fn extract(line: &CacheLineBytes, off: usize, size: usize) -> u64 {
-    let mut out = 0u64;
-    for i in 0..size.min(8) {
-        if off + i < 64 {
-            out |= (line[off + i] as u64) << (i * 8);
-        }
-    }
-    out
-}
-
-// ================================================================ L1D rig
-// 4 sets x 2 ways, R=2, response FIFO 8, Sbuffer 4.
-type L1Dut = L1DCacheCL<4, 2, 2, 8, 4>;
-
-struct L1 {
-    sim: Sim,
-    dut: CompHandle<L1Dut>,
-    load_in: Caller<LoadToDCacheReq, ()>,
-    refill_in: Caller<PL2RefillPush, ()>,
-    probe_req: Caller<VAProbeReq, ()>,
-    probe_pa: Caller<VAProbePA, ()>,
-    probe_cancel: Caller<VAProbeCancel, ()>,
-    load_resp_tap: TapReceiver<LoadDCacheResp, ()>,
-    probe_resp_tap: TapReceiver<VAProbeResp, ()>,
-    load_resp_log: Vec<LoadDCacheResp>,
-    probe_resp_log: Vec<VAProbeResp>,
-    load_resp_sink: CompHandle<LoadRespSink>,
-}
-
-impl L1 {
-    fn new() -> Self {
-        let mut sim = Sim::new();
-        let dut = sim.add_named("l1d", L1Dut::construct());
-        let snoop_ack_sink = sim.add_named("snoop_ack_sink", SnoopAckSinkCL::construct());
-        bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
-        let s_load = sim.add_named("s_load", LoadRespSink::construct());
-        let s_store = sim.add_named("s_store", StoreRespSink::construct());
-        let s_probe = sim.add_named("s_probe", ProbeRespSink::construct());
-        let s_pl2l = sim.add_named("s_pl2l", Pl2LoadSink::construct());
-        let s_pl2s = sim.add_named("s_pl2s", Pl2StoreSink::construct());
-        let s_ack = sim.add_named("s_ack", AckSink::construct());
-        let s_evict = sim.add_named("s_evict", EvictSink::construct());
-        let s_status = sim.add_named("s_status", StatusSink::construct());
-        let s_presp = sim.add_named("s_presp", PairedRespSink::construct());
-        let spec_sink = sim.add_named("spec_sink", SpecLookupSinkCL::construct());
-        {
-            let mut d = dut.borrow_mut();
-            bind(&mut d.lsq_dcache_load_resp, &s_load, LoadRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_store_resp, &s_store, StoreRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_va_probe_resp, &s_probe, ProbeRespSink::recv_ref());
-            bind(&mut d.l1d_pl2_load_req, &s_pl2l, Pl2LoadSink::recv_ref());
-            bind(&mut d.l1d_pl2_store_req, &s_pl2s, Pl2StoreSink::recv_ref());
-            bind(&mut d.cache_ctrl_ack, &s_ack, AckSink::recv_ref());
-            bind(&mut d.evict_notify, &s_evict, EvictSink::recv_ref());
-            bind(&mut d.lsq_dcache_paired_status, &s_status, StatusSink::recv_ref());
-            bind(&mut d.lsq_dcache_paired_load_resp, &s_presp, PairedRespSink::recv_ref());
-            bind(&mut d.pl2_lookup, &spec_sink, SpecLookupSinkCL::pl2_lookup_in_ref());
-            bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
-        }
-        let load_resp_tap = sim.tap(&dut.borrow().lsq_dcache_load_resp.clone(), "lresp");
-        let probe_resp_tap = sim.tap(&dut.borrow().lsq_dcache_va_probe_resp.clone(), "presp");
-        macro_rules! ext {
-            ($req:ty, $callee:ident) => {{
-                let mut caller = Caller::<$req, ()>::unbound();
-                bind(&mut caller, &dut, L1Dut::$callee());
-                sim.declare_external(&caller);
-                caller
-            }};
-        }
-        let load_in = ext!(LoadToDCacheReq, lsq_dcache_load_pa_req_ref);
-        let refill_in = ext!(PL2RefillPush, pl2_refill_push_ref);
-        let probe_req = ext!(VAProbeReq, lsq_dcache_va_probe_req_ref);
-        let probe_pa = ext!(VAProbePA, lsq_dcache_va_probe_pa_ref);
-        let probe_cancel = ext!(VAProbeCancel, lsq_dcache_va_probe_cancel_ref);
-        sim.elaborate().expect("elaborate L1D H21 rig");
-        L1 {
-            sim,
-            dut,
-            load_in,
-            refill_in,
-            probe_req,
-            probe_pa,
-            probe_cancel,
-            load_resp_tap,
-            probe_resp_tap,
-            load_resp_log: Vec::new(),
-            probe_resp_log: Vec::new(),
-            load_resp_sink: s_load,
-        }
-    }
-    fn collect(&mut self) {
-        for ev in self.load_resp_tap.drain() {
-            self.load_resp_log.push(ev.args);
-        }
-        for ev in self.probe_resp_tap.drain() {
-            self.probe_resp_log.push(ev.args);
-        }
-    }
-    fn tick(&mut self) {
-        self.sim.tick();
-        self.collect();
-    }
-    fn ticks(&mut self, n: usize) {
-        for _ in 0..n {
-            self.tick();
-        }
-    }
-    fn tick_call<T: Copy>(&mut self, caller: &Caller<T, ()>, msg: T) {
-        let c = caller.clone();
-        self.sim.tick_with(|| c.call(msg));
-        self.collect();
-    }
-    fn refill(&mut self, line: u64) {
-        let c = self.refill_in.clone();
-        self.tick_call(&c, PL2RefillPush { line_addr: line, line_data: line_seed(line) });
-        self.ticks(2);
-    }
-    /// Fill the 8-entry response FIFO with load-hit responses
-    /// held by a stalled load-response sink.
-    fn fill_fifo(&mut self, base_idx: usize) {
-        self.load_resp_sink.borrow_mut().stall = true;
-        for i in 0..8 {
-            let c = self.load_in.clone();
-            self.tick_call(&c, LoadToDCacheReq {tid: 0, order: 0,
-                paddr: 0x2000,
-                size: 8,
-                idx: base_idx + i,
-                is_frag1: false,
-                memory_type: MEM_TYPE_CACHEABLE,
-                cflow_hint: base_idx + i,
-                ..LoadToDCacheReq::default()
-            });
-        }
-        self.ticks(2);
-        assert_eq!(
-            self.dut.borrow().state_fifo_count, 8,
-            "response FIFO full before probe leg"
-        );
-    }
-    fn probe_req(&mut self, tag: usize, vaddr: u64) {
-        let c = self.probe_req.clone();
-        self.tick_call(&c, VAProbeReq { tag, vaddr, memory_type: 0 });
-    }
-    fn probe_pa(&mut self, tag: usize, paddr: u64) {
-        let c = self.probe_pa.clone();
-        self.tick_call(&c, VAProbePA { tag, paddr, memory_type: MEM_TYPE_CACHEABLE });
-    }
-    fn probe_cancel(&mut self, tag: usize) {
-        let c = self.probe_cancel.clone();
-        self.tick_call(&c, VAProbeCancel { tag });
-    }
-    fn wait_probe_resp(&mut self, tag: usize) -> VAProbeResp {
-        for _ in 0..50 {
-            if let Some(r) = self.probe_resp_log.iter().find(|r| r.tag == tag) {
-                return *r;
-            }
-            self.tick();
-        }
-        panic!("timeout probe resp tag {tag}");
-    }
-}
-
-/// H21: PA leg accepted while the response FIFO is full is
-/// held (track live, no response), then delivered exactly
-/// once when room frees; the tag is reusable afterwards.
-#[test]
-fn h21_pa_leg_held_until_fifo_room() {
-    let mut cov = BTreeSet::new();
-    let mut h = L1::new();
-    h.ticks(2);
-    h.refill(0x2000);
-    h.fill_fifo(100);
-    h.probe_req(7, 0x2000);
-    assert!(h.probe_pa.rdy(), "leg intake not gated on FIFO count (H21)");
-    h.probe_pa(7, 0x2000);
-    h.ticks(3);
-    assert!(h.probe_resp_log.is_empty(), "no probe resp while FIFO full");
-    {
-        let d = h.dut.borrow();
-        assert!(d.state_held_probe_leg[0].valid && d.state_held_probe_leg[0].tag == 7,
-            "PA leg held");
-        assert!(d.state_probe_track.iter().any(|e| e.valid && e.tag == 7),
-            "track entry live while leg held");
-    }
-    cov.insert("pa_leg_held");
-    h.load_resp_sink.borrow_mut().stall = false;
-    let r = h.wait_probe_resp(7);
-    assert!(r.hit, "held PA leg resolves hit at retry");
-    assert_eq!(r.data, extract(&line_seed(0x2000), 0, 8));
-    h.ticks(4);
-    assert_eq!(h.probe_resp_log.iter().filter(|x| x.tag == 7).count(), 1,
-        "exactly one response per accepted leg");
-    {
-        let d = h.dut.borrow();
-        assert!(!d.state_held_probe_leg[0].valid, "held queue drained");
-        assert!(!d.state_probe_track.iter().any(|e| e.valid && e.tag == 7),
-            "track freed after response queued");
-    }
-    cov.insert("pa_leg_exactly_once");
-    // Tag reuse after the response: a fresh probe with the
-    // same tag completes normally (no leaked track entry).
-    h.probe_req(7, 0x2000);
-    h.probe_cancel(7);
-    for _ in 0..50 {
-        if h.probe_resp_log.iter().filter(|x| x.tag == 7).count() >= 2 {
-            break;
-        }
-        h.tick();
-    }
-    let r = *h.probe_resp_log.iter().filter(|x| x.tag == 7).nth(1)
-        .expect("second probe resp after tag reuse");
-    assert!(!r.hit && r.data == 0, "cancel resp after tag reuse");
-    cov.insert("tag_reuse_after_held");
-    assert_eq!(cov.len(), 3);
-}
-
-/// H21: cancel leg held the same way; two held legs retry
-/// in arrival order and a full held queue backpressures
-/// further leg intake.
-#[test]
-fn h21_cancel_leg_held_and_order() {
-    let mut cov = BTreeSet::new();
-    let mut h = L1::new();
-    h.ticks(2);
-    h.refill(0x2000);
-    h.fill_fifo(200);
-    h.probe_req(11, 0x2000);
-    h.probe_req(12, 0x2000);
-    h.probe_cancel(11);
-    h.probe_pa(12, 0x2000);
-    h.ticks(2);
-    assert!(h.probe_resp_log.is_empty());
-    {
-        let d = h.dut.borrow();
-        assert!(d.state_held_probe_leg[0].valid && d.state_held_probe_leg[0].tag == 11
-            && d.state_held_probe_leg[0].cancel, "cancel leg held first");
-        assert!(d.state_held_probe_leg[1].valid && d.state_held_probe_leg[1].tag == 12,
-            "PA leg held second");
-    }
-    cov.insert("cancel_leg_held");
-    assert!(!h.probe_pa.rdy() && !h.probe_cancel.rdy(),
-        "full held-leg queue backpressures leg intake");
-    cov.insert("held_queue_ready_full");
-    h.load_resp_sink.borrow_mut().stall = false;
-    h.wait_probe_resp(11);
-    h.wait_probe_resp(12);
-    h.ticks(3);
-    let tags: Vec<usize> = h.probe_resp_log.iter().map(|r| r.tag).collect();
-    assert_eq!(tags, vec![11, 12], "held legs deliver in arrival order");
-    assert!(!h.probe_resp_log[0].hit, "cancel resp is a miss form");
-    assert!(h.probe_resp_log[1].hit, "PA resp hit");
-    cov.insert("held_order");
-    assert_eq!(cov.len(), 3);
-}
-
-/// H21: an unmatched leg raises instead of being dropped.
-#[test]
-#[should_panic(expected = "unmatched tag")]
-fn h21_unmatched_leg_raises() {
-    let mut h = L1::new();
-    h.ticks(2);
-    h.probe_pa(99, 0x2000);
-}
-
-/// H21: a second leg for a tag whose leg is already held
-/// raises as a duplicate.
-#[test]
-#[should_panic(expected = "duplicate legacy probe leg")]
-fn h21_duplicate_held_leg_raises() {
-    let mut h = L1::new();
-    h.ticks(2);
-    h.refill(0x2000);
-    h.fill_fifo(300);
-    h.probe_req(21, 0x2000);
-    h.probe_pa(21, 0x2000);
-    h.ticks(2);
-    h.probe_cancel(21);
 }
 
 // ================================================================ PL2 rig

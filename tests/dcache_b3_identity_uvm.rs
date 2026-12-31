@@ -15,9 +15,10 @@ use nova::cl::pl2_cache::{
     ORDER_CLASS_CACHEABLE, ORDER_CLASS_IO, ORDER_CLASS_NC,
 };
 use nova::cl::types::{
+    RELEASE_ID_NONE,
     CacheCtrlAck, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp,
     LoadDCacheResp, LoadToDCacheReq, PL2MemReq, PL2MemResp, PL2RefillPush, PairedLoadResp,
-    PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, VAProbeResp, CACHE_LINE_ZERO, CBO_NONE,
+    PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq, CACHE_LINE_ZERO, CBO_NONE,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, L1D_PL2_STORE_REQ_EMPTY, MEM_TYPE_CACHEABLE,
     MEM_TYPE_IO, MEM_TYPE_NC, PL2_MEM_REQ_EMPTY, PL2_REFILL_PUSH_EMPTY,
 };
@@ -126,7 +127,8 @@ sink!(
         fault: 0,
         cflow_hint: 0,
         beat_data: DCACHE_BEAT_ZERO,
-        exok: false
+        exok: false,
+        retry: false,
     }
 );
 sink!(
@@ -138,15 +140,6 @@ sink!(
         is_frag1: false,
         fault: 0,
         exok: false
-    }
-);
-sink!(
-    ProbeRespSink,
-    VAProbeResp,
-    VAProbeResp {
-        tag: 0,
-        hit: false,
-        data: 0
     }
 );
 sink!(
@@ -168,7 +161,7 @@ sink!(
     }
 );
 sink!(Pl2StoreReqSink, L1DPL2StoreReq, L1D_PL2_STORE_REQ_EMPTY);
-sink!(EvictSink, EvictNotify, EvictNotify { line_addr: 0 });
+sink!(EvictSink, EvictNotify, EvictNotify { line_addr: 0, snoop_id: RELEASE_ID_NONE });
 sink!(
     PairedStatusSink,
     PairedLoadStatus,
@@ -500,7 +493,6 @@ impl L1dRig {
         bind_l1d_snoop_ack_sink(&dut, &snoop_ack);
         let load_resp = sim.add_named("load_resp", LsqLoadRespSink::construct());
         let store_resp = sim.add_named("store_resp", LsqStoreRespSink::construct());
-        let probe_resp = sim.add_named("probe_resp", ProbeRespSink::construct());
         let pl2_load = sim.add_named("pl2_load", Pl2LoadReqSink::construct());
         let pl2_store = sim.add_named("pl2_store", Pl2StoreReqSink::construct());
         let ack = sim.add_named("ack", CtrlAckSink::construct());
@@ -515,11 +507,6 @@ impl L1dRig {
                 &mut d.lsq_dcache_store_resp,
                 &store_resp,
                 LsqStoreRespSink::recv_ref(),
-            );
-            bind(
-                &mut d.lsq_dcache_va_probe_resp,
-                &probe_resp,
-                ProbeRespSink::recv_ref(),
             );
             bind(&mut d.l1d_pl2_load_req, &pl2_load, Pl2LoadReqSink::recv_ref());
             bind(&mut d.l1d_pl2_store_req, &pl2_store, Pl2StoreReqSink::recv_ref());

@@ -717,42 +717,15 @@ pub struct WBFaultEvent {
     pub fault_type: u64,
 }
 
-// ---- VIPT speculative L1 D-Cache probe structs (lsq_dcache_ifc.py) ----
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
-pub struct VAProbeReq {
-    pub tag: usize,
-    pub vaddr: u64,
-    pub memory_type: u8,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
-pub struct VAProbePA {
-    pub tag: usize,
-    pub paddr: u64,
-    pub memory_type: u8,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
-pub struct VAProbeCancel {
-    pub tag: usize,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
-pub struct VAProbeResp {
-    pub tag: usize,
-    pub hit: bool,
-    pub data: u64,
-}
-
 // ---- Paired VA/PA load structs (L1DCache spec 1.1/1.3/1.4/1.6,
 // ADR-0005-l1d-paired-load; slice I2) ----
 //
 // The spec ports are `R` lanes wide; `lane` is the CL encoding of
 // the port index. The load key is `(tid, cflow_hint)` (spec 0.3);
-// `idx`/`is_frag1` route the result. These types are additive: the
-// legacy probe trio and independent PA read above stay in place for
-// the composed path until the LSQ/DTLB cutover (Q1/Q2 rulings).
+// `idx`/`is_frag1` route the result. The paired form is the
+// spec 1.1/1.3 prologue/status pair; the independent PA read
+// (spec 1.4 second form) rides `LoadToDCacheReq` below. No
+// separate PA-probe or probe-cancellation type exists (1.4).
 
 /// Spec 1.1 VA prologue: starts one speculative load on `lane` at
 /// C0. Joint acceptance (DTLB grant, tag RAM, continuation and
@@ -1391,26 +1364,48 @@ pub struct CacheCtrlAck {
 
 pub const CACHE_CTRL_ACK_EMPTY: CacheCtrlAck = CacheCtrlAck { tag: 0 };
 
+/// L1DCache -> CacheCtrl departure notice (L1DCache spec
+/// 1.15/3.7). The spec payload is the physical line address;
+/// `snoop_id` is the CL encoding guard that routes the LSQ
+/// acceptance acknowledgment back to PL2 when the departure
+/// is a snoop removal (spec 3.10: PL2 completes only after
+/// the LSQ accepts the event, and the departure notice is
+/// that event for a resident line). Plain departures
+/// (replacement, invalidation, flush) carry `RELEASE_ID_NONE`
+/// and owe no acknowledgment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct EvictNotify {
     pub line_addr: u64,
+    pub snoop_id: u16,
 }
 
-pub const EVICT_NOTIFY_EMPTY: EvictNotify = EvictNotify { line_addr: 0 };
+pub const EVICT_NOTIFY_EMPTY: EvictNotify = EvictNotify {
+    line_addr: 0,
+    snoop_id: RELEASE_ID_NONE,
+};
 
 /// PL2 -> L1DCache snoop invalidation request (L1DCache spec
 /// 1.18, PL2 spec 1.2): physical line and snoop identity. PL2
 /// supplies any external data response; the acknowledgment
-/// carries no line data.
+/// carries no line data. `event` is the CL encoding of the
+/// release-event obligation: set when PL2 waits for the LSQ
+/// acceptance acknowledgment of the departure event (an
+/// external invalidation event, or a victim/maintenance
+/// withdrawal). A downgrade that removes the D copy without
+/// an external invalidation event clears it, and the
+/// departure notice then carries `RELEASE_ID_NONE` so no
+/// acknowledgment is owed for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct SnoopInvReq {
     pub line_addr: u64,
     pub snoop_id: u16,
+    pub event: bool,
 }
 
 pub const SNOOP_INV_REQ_EMPTY: SnoopInvReq = SnoopInvReq {
     line_addr: 0,
     snoop_id: 0,
+    event: false,
 };
 
 /// L1DCache -> PL2 snoop acknowledgment (L1DCache spec 1.18):
@@ -2730,6 +2725,12 @@ pub struct LoadDCacheResp {
     pub cflow_hint: usize,
     pub beat_data: [u8; 16],
     pub exok: bool,
+    /// Spec 1.6 retry: no usable data; the LSQ reissues a live
+    /// retry after this echo returns. The independent PA path
+    /// retries a snoop-blocked demand locally (spec 3.10), so
+    /// its echo always clears this field; the paired form
+    /// carries its own retry in `PairedLoadResp`.
+    pub retry: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]

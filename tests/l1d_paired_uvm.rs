@@ -31,7 +31,7 @@ use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq,
     L1DPL2LoadResp, L1DPL2StoreReq, LoadDCacheResp, LoadToDCacheReq, PL2RefillPush,
     PairedLoadContinuation, PairedLoadPrologue, PairedLoadResp, PairedLoadStatus, StoreDCacheResp,
-    StoreToDCacheReq, VAProbeResp, CACHE_LINE_ZERO, CBO_INVAL, CBO_NONE, DCACHE_BANK_MAP_EMPTY,
+    StoreToDCacheReq, CACHE_LINE_ZERO, CBO_INVAL, CBO_NONE, DCACHE_BANK_MAP_EMPTY,
     DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, ExternalId, PendingBatch, Sim, TapReceiver};
@@ -76,7 +76,6 @@ macro_rules! sink {
 }
 sink!(LoadRespSink, LoadDCacheResp);
 sink!(StoreRespSink, StoreDCacheResp);
-sink!(ProbeRespSink, VAProbeResp);
 sink!(Pl2LoadSink, L1DPL2LoadReq);
 sink!(Pl2StoreSink, L1DPL2StoreReq);
 sink!(AckSink, CacheCtrlAck);
@@ -439,7 +438,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
     bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
     let load_resp_sink = sim.add_named("load_resp_sink", LoadRespSink::construct());
     let store_resp_sink = sim.add_named("store_resp_sink", StoreRespSink::construct());
-    let probe_resp_sink = sim.add_named("probe_resp_sink", ProbeRespSink::construct());
     let pl2_load_sink = sim.add_named("pl2_load_sink", Pl2LoadSink::construct());
     let pl2_store_sink = sim.add_named("pl2_store_sink", Pl2StoreSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
@@ -451,7 +449,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
         let mut d = dut.borrow_mut();
         bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
         bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
-        bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());
         bind(&mut d.l1d_pl2_load_req, &pl2_load_sink, Pl2LoadSink::recv_ref());
         bind(&mut d.l1d_pl2_store_req, &pl2_store_sink, Pl2StoreSink::recv_ref());
         bind(&mut d.cache_ctrl_ack, &ack_sink, AckSink::recv_ref());
@@ -1379,7 +1376,6 @@ fn paired_default_geometry_fast_hit() {
     bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
     let s1 = sim.add_named("s1", LoadRespSink::construct());
     let s2 = sim.add_named("s2", StoreRespSink::construct());
-    let s3 = sim.add_named("s3", ProbeRespSink::construct());
     let s4 = sim.add_named("s4", Pl2LoadSink::construct());
     let s5 = sim.add_named("s5", Pl2StoreSink::construct());
     let s6 = sim.add_named("s6", AckSink::construct());
@@ -1391,7 +1387,6 @@ fn paired_default_geometry_fast_hit() {
         let mut d = dut.borrow_mut();
         bind(&mut d.lsq_dcache_load_resp, &s1, LoadRespSink::recv_ref());
         bind(&mut d.lsq_dcache_store_resp, &s2, StoreRespSink::recv_ref());
-        bind(&mut d.lsq_dcache_va_probe_resp, &s3, ProbeRespSink::recv_ref());
         bind(&mut d.l1d_pl2_load_req, &s4, Pl2LoadSink::recv_ref());
         bind(&mut d.l1d_pl2_store_req, &s5, Pl2StoreSink::recv_ref());
         bind(&mut d.cache_ctrl_ack, &s6, AckSink::recv_ref());

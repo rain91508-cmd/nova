@@ -7,14 +7,14 @@
 //! scoreboards, reference model, functional coverage, constrained-
 //! random sequences, seed regression with coverage merge).
 //!
-//! Scope is the legacy interface actually present in the DUT
-//! (independent PA load/store, VA-probe trio, PL2 load/store, refill
-//! push, CacheCtrl, evict notify). The paired VA/PA load path and the
-//! PL2 snoop port of the target spec are not in this DUT; the test
-//! plan record maps those clauses as unmatched (queue L1D-1/L1D-2).
-//! Tests named `spec_*` assert the spec text where the legacy DUT is
-//! expected to diverge; they are kept red as defect evidence and are
-//! reconciled in `docs/records/verification_2026-12-29-l1d-pl2-uvm.md`.
+//! Scope is the independent PA load/store form (spec 1.4 second
+//! form, 1.5-1.7), PL2 load/store, refill push, CacheCtrl and
+//! evict notify. No separate PA-probe or probe-cancellation port
+//! exists (spec 1.4): the paired prologue/status form is covered
+//! by `tests/l1d_paired_uvm.rs` (including status `hit` excluding
+//! Sbuffer coverage) and the snoop port by
+//! `tests/dcache_snoop_uvm.rs` / `tests/dcache_snoop_evict_uvm.rs`.
+//! Tests named `spec_*` assert the spec text directly.
 //!
 //! V1/V2/V3 gap closure (plan 2026-12-29): coverage is monitor-observed
 //! where the legacy ports allow it -- demand class axes are classified
@@ -22,7 +22,7 @@
 //! response monitor correlated on (access, idx, is_frag1), and outcome
 //! transition bins sample the observed response stream. The `op`
 //! coverpoint remains stimulus-labeled for mechanisms with no output
-//! signature (e.g. held alloc); spec-probe bins sample only after the
+//! signature (e.g. held alloc); spec bins sample only after the
 //! observed response has been checked against the spec text. Class
 //! axes are orthogonal (memclass x excl x bankmap). The ordered
 //! store beat carries beat_data/bank_map/use_bank_map/excl and the
@@ -40,8 +40,7 @@ use nova::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, EvictNotify, L1DPL2LoadReq,
     L1DPL2LoadResp, L1DPL2StoreReq, L1DPL2StoreResp, LoadDCacheResp, LoadToDCacheReq,
     PL2RefillPush, PairedLoadResp, PairedLoadStatus, StoreDCacheResp, StoreToDCacheReq,
-    VAProbeCancel, VAProbePA, VAProbeReq,
-    VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
+    CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, CBO_NONE, CBO_ZERO,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
     MEM_TYPE_IO, MEM_TYPE_NC,
 };
@@ -87,7 +86,6 @@ macro_rules! sink {
 }
 sink!(LoadRespSink, LoadDCacheResp, LoadDCacheResp::default());
 sink!(StoreRespSink, StoreDCacheResp, StoreDCacheResp::default());
-sink!(ProbeRespSink, VAProbeResp, VAProbeResp::default());
 sink!(Pl2LoadSink, L1DPL2LoadReq, L1DPL2LoadReq::default());
 sink!(Pl2StoreSink, L1DPL2StoreReq, L1DPL2StoreReq::default());
 sink!(AckSink, CacheCtrlAck, CacheCtrlAck::default());
@@ -101,11 +99,11 @@ const OP_BINS: &[&str] = &[
     "load_excl", "load_bankmap", "store_absorb", "store_merge", "store_barrier",
     "store_bankmap", "store_nc", "store_excl", "store_zero", "refill", "refill_evict",
     "refill_suppressed", "cbo_inval", "cbo_clean", "cbo_flush", "ctrl_ack", "dual_inval",
-    "probe_hit", "probe_miss", "probe_cancel", "fault_relay", "drain", "drain_maint_prio",
+    "fault_relay", "drain", "drain_maint_prio",
     "full_sbuf_merge", "held_alloc", "ordered_reject_merge", "peek_line",
-    // Spec-probe behaviors (V1): sampled after the observed response is
+    // Spec behaviors (V1): sampled after the observed response is
     // checked, in the spec_* / barrier scenarios below.
-    "spec_nc_relay_no_overlay", "spec_partial_zero", "spec_probe_excl_sbuf",
+    "spec_nc_relay_no_overlay", "spec_partial_zero",
     "spec_barrier_order", "spec_ordered_store_fields",
 ];
 
@@ -277,11 +275,9 @@ type StoreVal = (u16, bool); // fault, exok
 struct Shared {
     load_board: RefCell<TaggedScoreboard<LoadKey, LoadVal>>,
     store_board: RefCell<TaggedScoreboard<LoadKey, StoreVal>>,
-    probe_board: RefCell<TaggedScoreboard<usize, (bool, u64)>>,
     coverage: RefCell<Coverage>,
     load_resp: RefCell<Vec<LoadDCacheResp>>,
     store_resp: RefCell<Vec<StoreDCacheResp>>,
-    probe_resp: RefCell<Vec<VAProbeResp>>,
     pl2_load_req: RefCell<Vec<L1DPL2LoadReq>>,
     pl2_store_req: RefCell<Vec<L1DPL2StoreReq>>,
     ack: RefCell<Vec<CacheCtrlAck>>,
@@ -299,11 +295,9 @@ impl Shared {
         Rc::new(Shared {
             load_board: RefCell::new(TaggedScoreboard::new("l1d_load_resp")),
             store_board: RefCell::new(TaggedScoreboard::new("l1d_store_resp")),
-            probe_board: RefCell::new(TaggedScoreboard::new("l1d_probe_resp")),
             coverage: RefCell::new(Coverage::new()),
             load_resp: RefCell::new(Vec::new()),
             store_resp: RefCell::new(Vec::new()),
-            probe_resp: RefCell::new(Vec::new()),
             pl2_load_req: RefCell::new(Vec::new()),
             pl2_store_req: RefCell::new(Vec::new()),
             ack: RefCell::new(Vec::new()),
@@ -360,9 +354,6 @@ struct Handles {
     shared: Rc<Shared>,
     load_seqr: Sequencer<LoadToDCacheReq, ()>,
     store_seqr: Sequencer<StoreToDCacheReq, ()>,
-    probe_req_seqr: Sequencer<VAProbeReq, ()>,
-    probe_pa_seqr: Sequencer<VAProbePA, ()>,
-    probe_cancel_seqr: Sequencer<VAProbeCancel, ()>,
     pl2_load_resp_seqr: Sequencer<L1DPL2LoadResp, ()>,
     pl2_store_resp_seqr: Sequencer<L1DPL2StoreResp, ()>,
     refill_seqr: Sequencer<PL2RefillPush, ()>,
@@ -370,7 +361,6 @@ struct Handles {
     pl2_store_sink: CompHandle<Pl2StoreSink>,
     load_resp_sink: CompHandle<LoadRespSink>,
     store_resp_sink: CompHandle<StoreRespSink>,
-    probe_resp_sink: CompHandle<ProbeRespSink>,
     pl2_load_sink: CompHandle<Pl2LoadSink>,
     ack_sink: CompHandle<AckSink>,
     evict_sink: CompHandle<EvictSink>,
@@ -406,7 +396,6 @@ struct Taps {
     store_req: Option<TapReceiver<StoreToDCacheReq, ()>>,
     load_resp: Option<TapReceiver<LoadDCacheResp, ()>>,
     store_resp: Option<TapReceiver<StoreDCacheResp, ()>>,
-    probe_resp: Option<TapReceiver<VAProbeResp, ()>>,
     pl2_load_req: Option<TapReceiver<L1DPL2LoadReq, ()>>,
     pl2_store_req: Option<TapReceiver<L1DPL2StoreReq, ()>>,
     ack: Option<TapReceiver<CacheCtrlAck, ()>>,
@@ -473,10 +462,6 @@ impl Component for Env {
             sh.store_board.borrow_mut().write_actual(c, (m.idx, m.is_frag1), (m.fault, m.exok));
             sh.store_resp.borrow_mut().push(*m);
         });
-        monitor!(self.taps.probe_resp, "mon_probe_resp", VAProbeResp, |sh: &Rc<Shared>, c: &Ctx, m: &VAProbeResp| {
-            sh.probe_board.borrow_mut().write_actual(c, m.tag, (m.hit, m.data));
-            sh.probe_resp.borrow_mut().push(*m);
-        });
         monitor!(self.taps.pl2_load_req, "mon_pl2_load_req", L1DPL2LoadReq, |sh: &Rc<Shared>, _c: &Ctx, m: &L1DPL2LoadReq| {
             sh.note_forwarded(false, m.idx, m.is_frag1);
             sh.pl2_load_req.borrow_mut().push(*m);
@@ -520,7 +505,6 @@ impl Component for Env {
         let sh = &self.handles.shared;
         sh.load_board.borrow_mut().check(ctx);
         sh.store_board.borrow_mut().check(ctx);
-        sh.probe_board.borrow_mut().check(ctx);
         if sh.require_closure.get() {
             let unhit = sh.coverage.borrow().unhit();
             if !unhit.is_empty() {
@@ -569,7 +553,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
     bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
     let load_resp_sink = sim.add_named("load_resp_sink", LoadRespSink::construct());
     let store_resp_sink = sim.add_named("store_resp_sink", StoreRespSink::construct());
-    let probe_resp_sink = sim.add_named("probe_resp_sink", ProbeRespSink::construct());
     let pl2_load_sink = sim.add_named("pl2_load_sink", Pl2LoadSink::construct());
     let pl2_store_sink = sim.add_named("pl2_store_sink", Pl2StoreSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
@@ -585,7 +568,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
         bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
         bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
         bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
-        bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());
         bind(&mut d.l1d_pl2_load_req, &pl2_load_sink, Pl2LoadSink::recv_ref());
         bind(&mut d.l1d_pl2_store_req, &pl2_store_sink, Pl2StoreSink::recv_ref());
         bind(&mut d.cache_ctrl_ack, &ack_sink, AckSink::recv_ref());
@@ -597,7 +579,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
         store_req: None,
         load_resp: Some(sim.tap(&dut.borrow().lsq_dcache_load_resp.clone(), "load_resp")),
         store_resp: Some(sim.tap(&dut.borrow().lsq_dcache_store_resp.clone(), "store_resp")),
-        probe_resp: Some(sim.tap(&dut.borrow().lsq_dcache_va_probe_resp.clone(), "probe_resp")),
         pl2_load_req: Some(sim.tap(&dut.borrow().l1d_pl2_load_req.clone(), "pl2_load_req")),
         pl2_store_req: Some(sim.tap(&dut.borrow().l1d_pl2_store_req.clone(), "pl2_store_req")),
         ack: Some(sim.tap(&dut.borrow().cache_ctrl_ack.clone(), "ack")),
@@ -617,10 +598,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
     }
     let (load_seqr, a1, tap_load_req) = agent!("load_driver", LoadToDCacheReq, lsq_dcache_load_pa_req_ref);
     let (store_seqr, a2, tap_store_req) = agent!("store_driver", StoreToDCacheReq, lsq_dcache_store_pa_req_ref);
-    let (probe_req_seqr, a3, _tap_a3) = agent!("probe_req_driver", VAProbeReq, lsq_dcache_va_probe_req_ref);
-    let (probe_pa_seqr, a4, _tap_a4) = agent!("probe_pa_driver", VAProbePA, lsq_dcache_va_probe_pa_ref);
-    let (probe_cancel_seqr, a5, _tap_a5) =
-        agent!("probe_cancel_driver", VAProbeCancel, lsq_dcache_va_probe_cancel_ref);
     let (pl2_load_resp_seqr, a6, _tap_a6) =
         agent!("pl2_load_resp_driver", L1DPL2LoadResp, l1d_pl2_load_resp_ref);
     let (pl2_store_resp_seqr, a7, _tap_a7) =
@@ -640,9 +617,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
         shared: shared.clone(),
         load_seqr,
         store_seqr,
-        probe_req_seqr,
-        probe_pa_seqr,
-        probe_cancel_seqr,
         pl2_load_resp_seqr,
         pl2_store_resp_seqr,
         refill_seqr,
@@ -650,7 +624,6 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
         pl2_store_sink,
         load_resp_sink,
         store_resp_sink,
-        probe_resp_sink,
         pl2_load_sink,
         ack_sink,
         evict_sink,
@@ -658,7 +631,7 @@ fn run_scenario(name: &str, seed: u64, scenario: Scenario) -> (TestResult, Rc<Sh
         sbuf_empty,
     };
     let env = Env {
-        agents: vec![a1, a2, a3, a4, a5, a6, a7, a8, a9],
+        agents: vec![a1, a2, a6, a7, a8, a9],
         taps,
         handles,
         scenario,
@@ -1097,28 +1070,26 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         }).await;
         wait_load_resp(&ctx, &h, 14).await;
 
-        // J. Legacy VA probe hit/miss/cancel.
+        // J. Independent PA read hit/miss (spec 1.4 second form;
+        // no separate probe port exists).
         send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2640, line_data: line_seed(0x2640) }).await;
         ctx.wait_cycles(3).await;
-        sh.probe_board.borrow_mut().write_expected(&ctx, 1, (true, extract(&line_seed(0x2640), 0, 8)));
-        sh.op("probe_hit");
-        send(&ctx, h.probe_req_seqr.clone(), VAProbeReq { tag: 1, vaddr: 0x2640, memory_type: 0 }).await;
-        ctx.wait_cycles(2).await;
-        send(&ctx, h.probe_pa_seqr.clone(),
-            VAProbePA { tag: 1, paddr: 0x2640, memory_type: MEM_TYPE_CACHEABLE }).await;
-        sh.probe_board.borrow_mut().write_expected(&ctx, 2, (false, 0));
-        sh.op("probe_cancel");
-        send(&ctx, h.probe_req_seqr.clone(), VAProbeReq { tag: 2, vaddr: 0x2680, memory_type: 0 }).await;
-        ctx.wait_cycles(2).await;
-        send(&ctx, h.probe_cancel_seqr.clone(), VAProbeCancel { tag: 2 }).await;
-        sh.probe_board.borrow_mut().write_expected(&ctx, 3, (false, 0));
-        sh.op("probe_miss");
-        send(&ctx, h.probe_req_seqr.clone(), VAProbeReq { tag: 3, vaddr: 0x2680, memory_type: 0 }).await;
-        ctx.wait_cycles(2).await;
-        send(&ctx, h.probe_pa_seqr.clone(),
-            VAProbePA { tag: 3, paddr: 0x2680, memory_type: MEM_TYPE_CACHEABLE }).await;
-        let sh2 = sh.clone();
-        wait_until(&ctx, "probe resps", 100, move || sh2.probe_resp.borrow().len() >= 3).await;
+        expect_load(&ctx, &h, 51, false,
+            (extract(&line_seed(0x2640), 0, 8), 0, false, DCACHE_BEAT_ZERO));
+        sh.op("load_hit");
+        send(&ctx, h.load_seqr.clone(), load_req(0x2640, 8, 51)).await;
+        wait_load_resp(&ctx, &h, 15).await;
+        expect_load(&ctx, &h, 52, false,
+            (extract(&line_seed(0x2680), 0, 8), 0, false, DCACHE_BEAT_ZERO));
+        sh.op("load_miss");
+        let before = sh.pl2_load_req.borrow().len();
+        send(&ctx, h.load_seqr.clone(), load_req(0x2680, 8, 52)).await;
+        wait_pl2_load_req(&ctx, &h, before + 1).await;
+        send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            idx: 52, data: extract(&line_seed(0x2680), 0, 8), phys_addr: 0x2680, size: 8,
+            cflow_hint: 52, ..L1DPL2LoadResp::default()
+        }).await;
+        wait_load_resp(&ctx, &h, 16).await;
 
         // K. Full-block CBO.ZERO absorb + zero load + full-mask drain.
         h.pl2_store_sink.borrow_mut().stall = true;
@@ -1130,7 +1101,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         wait_store_resp(&ctx, &h, 11).await;
         expect_load(&ctx, &h, 61, false, (0, 0, false, DCACHE_BEAT_ZERO));
         send(&ctx, h.load_seqr.clone(), load_req(0x2700, 8, 61)).await;
-        wait_load_resp(&ctx, &h, 15).await;
+        wait_load_resp(&ctx, &h, 17).await;
         h.pl2_store_sink.borrow_mut().stall = false;
         ctx.wait_cycles(6).await;
 
@@ -1155,7 +1126,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             idx: 62, data: extract(&line_seed(0x2740), 0, 4), phys_addr: 0x2740, size: 4,
             cflow_hint: 62, ..L1DPL2LoadResp::default()
         }).await;
-        wait_load_resp(&ctx, &h, 16).await;
+        wait_load_resp(&ctx, &h, 18).await;
         ctx.wait_cycles(6).await;
     })
 }
@@ -1271,7 +1242,7 @@ fn sbuffer_order(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
     })
 }
 
-// ---------------------------------------------------------------- spec divergence probes
+// ---------------------------------------------------------------- spec scenarios
 // Each asserts the spec text; a failure is a DUT/spec finding, not a
 // test bug. See the test plan record for file/line evidence.
 
@@ -1320,30 +1291,6 @@ fn spec_partial_zero_supplies_zero_bytes(ctx: Ctx, h: Handles) -> Pin<Box<dyn Fu
         send(&ctx, h.load_seqr.clone(), load_req(0x2004, 4, 2)).await;
         wait_load_resp(&ctx, &h, 1).await;
         h.shared.op("spec_partial_zero");
-        h.pl2_store_sink.borrow_mut().stall = false;
-        ctx.wait_cycles(6).await;
-    })
-}
-
-/// Spec 1.3/3.1: probe `hit` reports the verified line lookup;
-/// Sbuffer coverage alone does not set `hit`, and the status carries
-/// no load data.
-fn spec_probe_hit_excludes_sbuf_coverage(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
-    Box::pin(async move {
-        ctx.wait_cycles(2).await;
-        h.pl2_store_sink.borrow_mut().stall = true;
-        expect_store(&ctx, &h, 1, false, (0, false));
-        send(&ctx, h.store_seqr.clone(), store_req(0x2000, 8, 0x1122_3344_5566_7788, 1)).await;
-        wait_store_resp(&ctx, &h, 1).await;
-        h.shared.probe_board.borrow_mut().write_expected(&ctx, 1, (false, 0));
-        send(&ctx, h.probe_req_seqr.clone(), VAProbeReq { tag: 1, vaddr: 0x2000, memory_type: 0 }).await;
-        ctx.wait_cycles(2).await;
-        send(&ctx, h.probe_pa_seqr.clone(),
-            VAProbePA { tag: 1, paddr: 0x2000, memory_type: MEM_TYPE_CACHEABLE }).await;
-        let sh = h.shared.clone();
-        let sh2 = sh.clone();
-        wait_until(&ctx, "probe resp", 100, move || sh2.probe_resp.borrow().len() >= 1).await;
-        sh.op("spec_probe_excl_sbuf");
         h.pl2_store_sink.borrow_mut().stall = false;
         ctx.wait_cycles(6).await;
     })
@@ -1917,7 +1864,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
 
 // ---------------------------------------------------------------- V2 random breadth
 // Evicting pool (24 lines, 6 per set vs 2 ways), unaligned sizes
-// 1..=8 at arbitrary in-line offsets, excl/NC/IO/ZERO/probe/bank-map
+// 1..=8 at arbitrary in-line offsets, excl/NC/IO/ZERO/bank-map
 // in the mix, PL2 fault injection, concurrent bursts, and sink
 // stalls on every output. The model tracks residency exactly via
 // observed evict notices, so eviction is modeled, not assumed away.
@@ -1936,7 +1883,6 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         let mut idx = 5000usize;
         let mut load_resps = 0usize;
         let mut store_resps = 0usize;
-        let mut probe_resps = 0usize;
         let mut acks = 0usize;
         let mut tag = 100u16;
         // Fault injection is counter-guaranteed (every 3rd bypass
@@ -2222,34 +2168,23 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         format!("breadth departure mismatch op {op} resident {was_resident}"));
                 }
                 6 => {
-                    // VA probe hit/miss/cancel (no Sbuffer line: hit
-                    // semantics there are the spec_probe scenario).
+                    // Independent PA read hit/miss (spec 1.4
+                    // second form; no Sbuffer line, so the
+                    // expected word is the resident or PL2 line).
+                    // Same op slot and tag consumption as the
+                    // retired probe arm, preserving op numbering.
                     if sbuf.contains_key(&la) { continue; }
                     tag += 1;
-                    let ptag = tag as usize;
-                    if rng.bool_pct(25) {
-                        sh.probe_board.borrow_mut().write_expected(&ctx, ptag, (false, 0));
-                        sh.op("probe_cancel");
-                        send(&ctx, h.probe_req_seqr.clone(),
-                            VAProbeReq { tag: ptag, vaddr: la, memory_type: 0 }).await;
-                        ctx.wait_cycles(2).await;
-                        send(&ctx, h.probe_cancel_seqr.clone(), VAProbeCancel { tag: ptag }).await;
-                    } else {
-                        let hit = resident.contains_key(&la);
-                        let data = if hit { extract(&resident[&la], 0, 8) } else { 0 };
-                        sh.probe_board.borrow_mut().write_expected(&ctx, ptag, (hit, data));
-                        sh.op(if hit { "probe_hit" } else { "probe_miss" });
-                        send(&ctx, h.probe_req_seqr.clone(),
-                            VAProbeReq { tag: ptag, vaddr: la, memory_type: 0 }).await;
-                        ctx.wait_cycles(2).await;
-                        send(&ctx, h.probe_pa_seqr.clone(),
-                            VAProbePA { tag: ptag, paddr: la, memory_type: MEM_TYPE_CACHEABLE }).await;
-                    }
-                    probe_resps += 1;
-                    let sh2 = sh.clone();
-                    let want = probe_resps;
-                    wait_until(&ctx, "breadth probe resp", 200,
-                        move || sh2.probe_resp.borrow().len() >= want).await;
+                    let hit = resident.contains_key(&la);
+                    let base = resident.get(&la).copied().unwrap_or(mem[&la]);
+                    let _cancel_form = rng.bool_pct(25);
+                    expect_load(&ctx, &h, idx, false,
+                        (extract(&base, 0, 8), 0, false, DCACHE_BEAT_ZERO));
+                    sh.op(if hit { "load_hit" } else { "load_miss" });
+                    do_load!(load_req(la, 8, idx), L1DPL2LoadResp {
+                        idx, data: extract(&mem[&la], 0, 8), phys_addr: la, size: 8,
+                        cflow_hint: idx, ..L1DPL2LoadResp::default()
+                    });
                 }
                 7 => {
                     // Bank-mapped load with random lane selection.
@@ -2276,7 +2211,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                 }
                 _ => {
                     // Sink-stall rotation: load resp / store resp /
-                    // PL2 load req / probe resp / evict sinks.
+                    // PL2 load req / load resp / evict sinks.
                     settle!();
                     match rng.range_u64(0, 4) {
                         0 => {
@@ -2335,27 +2270,34 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                             wait_load_resp(&ctx, &h, load_resps).await;
                         }
                         3 => {
-                            h.probe_resp_sink.borrow_mut().stall = true;
+                            // Independent load behind a stalled
+                            // load-response sink (same stall slot
+                            // and tag consumption as the retired
+                            // probe-response stall).
                             tag += 1;
-                            let ptag = tag as usize;
-                            let hit = resident.contains_key(&la) && !sbuf.contains_key(&la);
-                            let data = if hit { extract(&resident[&la], 0, 8) } else { 0 };
-                            sh.probe_board.borrow_mut().write_expected(&ctx, ptag, (hit, data));
-                            let before = sh.probe_resp.borrow().len();
-                            send(&ctx, h.probe_req_seqr.clone(),
-                                VAProbeReq { tag: ptag, vaddr: la, memory_type: 0 }).await;
-                            ctx.wait_cycles(2).await;
-                            send(&ctx, h.probe_pa_seqr.clone(),
-                                VAProbePA { tag: ptag, paddr: la, memory_type: MEM_TYPE_CACHEABLE }).await;
+                            let (fd, fm) = sbuf.get(&la).copied().unwrap_or((CACHE_LINE_ZERO, 0));
+                            let base = resident.get(&la).copied().unwrap_or(mem[&la]);
+                            let expected = extract(&overlay(&base, &fd, fm), 0, 8);
+                            h.load_resp_sink.borrow_mut().stall = true;
+                            expect_load(&ctx, &h, idx, false,
+                                (expected, 0, false, DCACHE_BEAT_ZERO));
+                            let before = sh.load_resp.borrow().len();
+                            let reqs_before = sh.pl2_load_req.borrow().len();
+                            send(&ctx, h.load_seqr.clone(), load_req(la, 8, idx)).await;
                             ctx.wait_cycles(6).await;
-                            check(&ctx, sh.probe_resp.borrow().len() == before,
-                                "stalled probe resp sink must see no transfer".into());
-                            h.probe_resp_sink.borrow_mut().stall = false;
-                            probe_resps += 1;
-                            let sh2 = sh.clone();
-                            let want = probe_resps;
-                            wait_until(&ctx, "breadth probe resp after stall", 200,
-                                move || sh2.probe_resp.borrow().len() >= want).await;
+                            if sh.pl2_load_req.borrow().len() > reqs_before {
+                                send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                                    idx, data: extract(&mem[&la], 0, 8), phys_addr: la,
+                                    size: 8, cflow_hint: idx,
+                                    ..L1DPL2LoadResp::default()
+                                }).await;
+                                ctx.wait_cycles(6).await;
+                            }
+                            check(&ctx, sh.load_resp.borrow().len() == before,
+                                "stalled load resp sink must see no transfer".into());
+                            h.load_resp_sink.borrow_mut().stall = false;
+                            load_resps += 1;
+                            wait_load_resp(&ctx, &h, load_resps).await;
                         }
                         _ => {
                             // Evict sink stall across a flush departure.
@@ -2400,13 +2342,13 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, h.sbuf_empty.call(()), "breadth DUT sbuffer must be empty at end".into());
         // Exactly-once totals, stable across idle cycles (V3).
         let totals = (sh.load_resp.borrow().len(), sh.store_resp.borrow().len(),
-                      sh.probe_resp.borrow().len(), sh.ack.borrow().len(), sh.evict.borrow().len());
+                      sh.ack.borrow().len(), sh.evict.borrow().len());
         check(&ctx, totals.0 == load_resps && totals.1 == store_resps
-            && totals.2 == probe_resps && totals.3 == acks,
-            format!("breadth exactly-once totals {totals:?} vs ({load_resps},{store_resps},{probe_resps},{acks})"));
+            && totals.2 == acks,
+            format!("breadth exactly-once totals {totals:?} vs ({load_resps},{store_resps},{acks})"));
         ctx.wait_cycles(12).await;
         let totals2 = (sh.load_resp.borrow().len(), sh.store_resp.borrow().len(),
-                       sh.probe_resp.borrow().len(), sh.ack.borrow().len(), sh.evict.borrow().len());
+                       sh.ack.borrow().len(), sh.evict.borrow().len());
         check(&ctx, totals == totals2, "no spurious transfers after quiescence".into());
     })
 }
@@ -2503,7 +2445,7 @@ fn reset_initial(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         let sh = h.shared.clone();
         ctx.wait_cycles(10).await;
         check(&ctx, sh.load_resp.borrow().is_empty() && sh.store_resp.borrow().is_empty()
-            && sh.probe_resp.borrow().is_empty() && sh.ack.borrow().is_empty()
+            && sh.ack.borrow().is_empty()
             && sh.evict.borrow().is_empty() && sh.pl2_load_req.borrow().is_empty()
             && sh.pl2_store_req.borrow().is_empty(),
             "reset must produce no response or departure (6.3)".into());
@@ -2564,13 +2506,12 @@ fn uvm_coverage_closure() {
     let (r2, s2) = run_scenario("l1d_uvm_sbuffer_order", 2, sbuffer_order);
     assert!(r2.passed, "{}", r2.report);
     absorb(&s2);
-    // V1: fault/class matrix (crosses + transitions) and spec probes
-    // (spec-probe bins) are part of the closure set.
+    // V1: fault/class matrix (crosses + transitions) and spec
+    // scenarios (spec bins) are part of the closure set.
     for (name, seed, scenario) in [
         ("l1d_uvm_fault_matrix", 11, fault_matrix as Scenario),
         ("spec_nc_relay", 3, spec_nc_relay_no_sbuf_overlay as Scenario),
         ("spec_partial_zero", 4, spec_partial_zero_supplies_zero_bytes as Scenario),
-        ("spec_probe_hit", 5, spec_probe_hit_excludes_sbuf_coverage as Scenario),
         ("uvm_barrier_drain", 6, spec_younger_store_no_drain_before_barrier as Scenario),
         ("spec_ordered_store_f4", 14, spec_ordered_store_carries_fields_and_exok as Scenario),
         ("l1d_uvm_stall_stability", 12, stall_stability as Scenario),
@@ -2608,12 +2549,6 @@ fn spec_nc_relay_must_not_overlay_sbuffer() {
 #[test]
 fn spec_partial_cbo_zero_must_supply_zero_bytes() {
     let (result, _s) = run_scenario("spec_partial_zero", 4, spec_partial_zero_supplies_zero_bytes);
-    assert!(result.passed, "{}", result.report);
-}
-
-#[test]
-fn spec_probe_hit_must_exclude_sbuffer_coverage() {
-    let (result, _s) = run_scenario("spec_probe_hit", 5, spec_probe_hit_excludes_sbuf_coverage);
     assert!(result.passed, "{}", result.report);
 }
 
@@ -2668,8 +2603,7 @@ macro_rules! mini_env {
         bind_l1d_snoop_ack_sink(&dut, &snoop_ack_sink);
         let load_resp_sink = sim.add_named("load_resp_sink", LoadRespSink::construct());
         let store_resp_sink = sim.add_named("store_resp_sink", StoreRespSink::construct());
-        let probe_resp_sink = sim.add_named("probe_resp_sink", ProbeRespSink::construct());
-        let pl2_load_sink = sim.add_named("pl2_load_sink", Pl2LoadSink::construct());
+            let pl2_load_sink = sim.add_named("pl2_load_sink", Pl2LoadSink::construct());
         let pl2_store_sink = sim.add_named("pl2_store_sink", Pl2StoreSink::construct());
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
         let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
@@ -2684,8 +2618,7 @@ macro_rules! mini_env {
             bind(&mut d.pl2_resolve, &spec_sink, SpecLookupSinkCL::pl2_resolve_in_ref());
             bind(&mut d.lsq_dcache_load_resp, &load_resp_sink, LoadRespSink::recv_ref());
             bind(&mut d.lsq_dcache_store_resp, &store_resp_sink, StoreRespSink::recv_ref());
-            bind(&mut d.lsq_dcache_va_probe_resp, &probe_resp_sink, ProbeRespSink::recv_ref());
-            bind(&mut d.l1d_pl2_load_req, &pl2_load_sink, Pl2LoadSink::recv_ref());
+                bind(&mut d.l1d_pl2_load_req, &pl2_load_sink, Pl2LoadSink::recv_ref());
             bind(&mut d.l1d_pl2_store_req, &pl2_store_sink, Pl2StoreSink::recv_ref());
             bind(&mut d.cache_ctrl_ack, &ack_sink, AckSink::recv_ref());
             bind(&mut d.evict_notify, &evict_sink, EvictSink::recv_ref());

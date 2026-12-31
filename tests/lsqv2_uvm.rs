@@ -4253,6 +4253,7 @@ impl AdapterEnv {
                             cflow_hint: 0,
                             beat_data: [0x5A; 16],
                             exok: true,
+                            retry: false,
                         });
                     }
                 }),

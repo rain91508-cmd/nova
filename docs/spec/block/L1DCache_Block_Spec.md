@@ -171,9 +171,11 @@ L1DCache returns the command tag once after the local operation in §3.6.
 
 ### 1.15 CacheCtrl output `evict_notify`
 
-`(line_addr)`
+`(line_addr, snoop_id)`
 
 CacheCtrl routes each physical departure to the LSQ release path. The event follows §3.7.
+The `snoop_id` field identifies a departure that a snoop caused. A plain departure carries the no-acknowledgment identity.
+CacheCtrl uses the identity to return the LSQ acceptance acknowledgment to PL2 for a snoop departure.
 
 ### 1.16 Observation method `peek_line`
 
@@ -191,11 +193,13 @@ The LSQ includes the complement of this bit in `has_stores_to_wb`.
 
 | Port | Payload |
 |---|---|
-| `snoop_inv_req` | `(line_addr, snoop_id)` |
+| `snoop_inv_req` | `(line_addr, snoop_id, event)` |
 | `snoop_inv_ack` | `(snoop_id, departed)` |
 
 PL2 requests invalidation at the physical line address. PL2 supplies any external data response.
 The acknowledgment carries no line data. The order follows §3.10.
+The `event` field is one when PL2 waits for the LSQ acceptance acknowledgment of the departure event.
+A downgrade departure with `event = 0` carries the no-acknowledgment identity on its notice.
 
 ## 2. Internal data structures
 

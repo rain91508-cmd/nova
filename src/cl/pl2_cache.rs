@@ -869,6 +869,15 @@ pub struct SnoopSlot {
     pub departed_d: bool,
     pub release_needed: bool,
     pub release_sent: bool,
+    /// The LSQ release event is the L1D departure notice
+    /// itself (resident line, L1DCache spec 3.10): PL2 sends
+    /// no second `release_event` and waits for the acceptance
+    /// acknowledgment routed back through CacheCtrl.
+    pub release_via_notice: bool,
+    /// LSQ acceptance already returned before the snoop ack
+    /// completed the slot (the notice path can overtake a
+    /// backpressured snoop acknowledgment).
+    pub release_acked: bool,
     pub resident_state: CohState,
     pub final_state: CohState,
     pub final_invalid: bool,
@@ -898,6 +907,8 @@ pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
     departed_d: false,
     release_needed: false,
     release_sent: false,
+    release_via_notice: false,
+    release_acked: false,
     resident_state: CohState::Invalid,
     final_state: CohState::Invalid,
     final_invalid: false,
@@ -11770,6 +11781,19 @@ impl<
                     found = true;
                     break;
                 }
+                if snoops[i].valid
+                    && snoops[i].snoop_id == ack.snoop_id
+                    && snoops[i].stage == SNOOP_STAGE_WAIT_ACK
+                    && snoops[i].sent_d
+                    && !snoops[i].release_acked
+                {
+                    // The departure-notice acceptance overtook
+                    // the snoop acknowledgment; latch it so the
+                    // completion below does not wait again.
+                    snoops[i].release_acked = true;
+                    found = true;
+                    break;
+                }
                 i += 1;
             }
             assert!(found, "PL2CacheCL: unmatched release acknowledgment");
@@ -12063,6 +12087,14 @@ impl<
                         self.snoop_inv_req.call(SnoopInvReq {
                             line_addr: la,
                             snoop_id: snoops[sidx].snoop_id,
+                            // Acknowledgment owed when an
+                            // external invalidation event is
+                            // needed, or for any internal
+                            // withdrawal that departs. A
+                            // downgrade departure stamps the
+                            // plain identity on its notice.
+                            event: snoops[sidx].kind != SNOOP_KIND_EXT
+                                || snoops[sidx].release_needed,
                         });
                         snoops[sidx].sent_d = true;
                         snoop_inv_budget = snoop_inv_budget.wrapping_sub(1);
@@ -12220,7 +12252,35 @@ impl<
                                 }
                             }
                         } else {
-                            snoops[sidx].release_needed = snoops[sidx].departed_d;
+                            // Victim/maintenance withdrawal: a
+                            // resident line's departure notice
+                            // (L1DCache spec 3.7) is the LSQ
+                            // release event; an absent copy
+                            // creates no synthetic event for a
+                            // local withdrawal (PL2 spec 3.10).
+                            snoops[sidx].release_needed =
+                                snoops[sidx].departed_d;
+                        }
+                        if snoops[sidx].departed_d
+                            && snoops[sidx].release_needed
+                        {
+                            // Resident line with a release-event
+                            // obligation: the departure notice
+                            // carries the snoop identity and is
+                            // the one LSQ event (PL2 spec 3.10).
+                            // PL2 sends no second release event;
+                            // it waits for the LSQ acceptance
+                            // acknowledgment routed back through
+                            // CacheCtrl, unless that acknowledgment
+                            // already overtook the snoop ack. An
+                            // absent line keeps the PL2-supplied
+                            // event form; a downgrade departure
+                            // (no obligation) stamped the plain
+                            // identity and owes no acknowledgment.
+                            snoops[sidx].release_via_notice = true;
+                            if snoops[sidx].release_acked {
+                                snoops[sidx].release_needed = false;
+                            }
                         }
                         if snoops[sidx].release_needed {
                             snoops[sidx].stage = SNOOP_STAGE_WAIT_RELEASE;
@@ -12230,6 +12290,16 @@ impl<
                             snoops[sidx] = SNOOP_SLOT_EMPTY;
                         }
                     }
+                }
+                if snoops[sidx].valid
+                    && snoops[sidx].stage == SNOOP_STAGE_WAIT_RELEASE
+                    && !snoops[sidx].release_sent
+                    && snoops[sidx].release_via_notice
+                {
+                    // The departure notice already carries the
+                    // event; only the acceptance acknowledgment
+                    // is outstanding.
+                    snoops[sidx].release_sent = true;
                 }
                 if snoops[sidx].valid
                     && snoops[sidx].stage == SNOOP_STAGE_WAIT_RELEASE

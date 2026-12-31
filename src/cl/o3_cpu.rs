@@ -87,7 +87,7 @@ use crate::cl::types::{
     LoadDCacheResp, LoadToDCacheReq, MMUADResp, MMUPL2Resp, PL2MemReq, PL2RefillPush,
     PairedLoadResp, PairedLoadStatus, ReleaseAck, ReleaseEvent, SQStoreCompleteReq, SnoopInvAck,
     SnoopInvReq, StoreDCacheResp, StoreToDCacheReq, TranslateReq, TranslateResult,
-    UndrainedProbeResp, VAProbeResp, WBFaultEvent, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO,
+    UndrainedProbeResp, WBFaultEvent, CACHE_LINE_ZERO, CBO_NONE, CBO_ZERO,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, ICACHE_FLUSH_REQ_EMPTY, ICACHE_MEM_RESP_EMPTY,
     ICACHE_TO_FETCH_RESP_EMPTY, IC_INV_ACK_EMPTY, IC_INV_REQ_EMPTY, ITLB_RESP_EMPTY,
     MEM_TYPE_CACHEABLE, PL2_REFILL_PUSH_EMPTY, RELEASE_EVENT_EMPTY, RELEASE_ID_NONE,
@@ -209,6 +209,7 @@ pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRA
         cflow_hint: 0,
         beat_data: DCACHE_BEAT_ZERO,
         exok: false,
+        retry: false,
     }; BRIDGE_Q])]
     st_ld_resp: [LoadDCacheResp; BRIDGE_Q],
     #[state(default = 0)]
@@ -377,8 +378,6 @@ pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRA
     q_refill: PendingBatch<PL2RefillPush, 8>,
     #[pending]
     q_flush_ack: PendingBatch<ICacheFlushAck, 4>,
-    #[pending]
-    q_va_probe: PendingBatch<VAProbeResp, 8>,
     // Paired VA/PA load outputs (I2): bound so the composed path
     // elaborates; the LSQ cutover (Q1) replaces this sink with
     // the Parent/LoadUnit status and echo consumers.
@@ -548,11 +547,6 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
     #[callee]
     pub fn icache_flush_ack(&mut self, ack: ICacheFlushAck) {
         self.q_flush_ack.push(ack);
-    }
-
-    #[callee]
-    pub fn l1d_va_probe_resp(&mut self, resp: VAProbeResp) {
-        self.q_va_probe.push(resp);
     }
 
     #[callee]
@@ -813,6 +807,7 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
             }
             self.lsq_snoop_inv.call(EvictNotify {
                 line_addr: ev.line_addr,
+                snoop_id: ev.snoop_id,
             });
             if ev.snoop_id != RELEASE_ID_NONE {
                 self.release_ack_out.call(ReleaseAck {
@@ -1063,7 +1058,6 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
         for _ in self.q_flush_ack.drain() {
             probe!(self.state_flush_acks += 1);
         }
-        for _ in self.q_va_probe.drain() {}
         for _ in self.q_paired_status.drain() {}
         for _ in self.q_paired_resp.drain() {}
 
@@ -3541,11 +3535,6 @@ impl<
         );
         {
             let mut d = l1d.borrow_mut();
-            bind(
-                &mut d.lsq_dcache_va_probe_resp,
-                &bridge,
-                BrT::<LANES, TRACE_ENABLE>::l1d_va_probe_resp_ref(),
-            );
             bind(
                 &mut d.lsq_dcache_load_resp,
                 &bridge,

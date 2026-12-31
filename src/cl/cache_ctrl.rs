@@ -248,9 +248,14 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
         }
         if let Some(pe) = self.pending_evict.try_consume() {
             let slot = (self.state_release_head + self.state_release_count) % RELEASE_Q_DEPTH;
+            // A snoop departure notice carries its snoop
+            // identity: it is the one LSQ release event for a
+            // resident line (L1DCache spec 3.10), so the LSQ
+            // acceptance acknowledgment returns to PL2. Plain
+            // departures carry `RELEASE_ID_NONE`.
             self.state_release_data[slot] = ReleaseEvent {
                 line_addr: pe.line_addr,
-                snoop_id: RELEASE_ID_NONE,
+                snoop_id: pe.snoop_id,
             };
             self.state_release_count += 1;
         }

@@ -1097,6 +1097,7 @@ impl<
                     cflow_hint: req.cflow_hint,
                     beat_data,
                     exok: req.excl,
+                    retry: false,
                 },
                 mem_ready,
             ));

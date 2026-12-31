@@ -1,12 +1,15 @@
 //! L1DCacheCL: VIPT, buffered write-through, never-dirty L1 data cache with
-//! Sbuffer (ADR 0045), two-phase VIPT VA-probe + ADR 0059 cancel leg, dual-
-//! trigger CBO maintenance, and push-only PL2 refills, converted from
-//! `l1dcache_cl.py` (`L1DCache_Block_Spec.md`).
+//! Sbuffer (ADR 0045), dual-trigger CBO maintenance, and push-only
+//! PL2 refills, converted from `l1dcache_cl.py`
+//! (`L1DCache_Block_Spec.md`).
 //!
-//! Slice I2 adds the paired VA/PA load path of the target spec
-//! (1.1/1.3/1.4/1.6, 2.4/2.5/2.9, 3.3, 4.2; ADR-0005) beside the
-//! legacy probe trio and independent PA read, which stay live for
-//! the composed path until the LSQ/DTLB cutover. The paired lane
+//! The paired VA/PA load path of the spec (1.1/1.3/1.4/1.6,
+//! 2.4/2.5/2.9, 3.3, 4.2; ADR-0005) is the only probe form:
+//! the 1.1 prologue and 1.3 status slot are the spec ports the
+//! LSQ names for the probe request/response, and no separate
+//! PA-probe or probe-cancellation port exists (1.4). The
+//! independent PA read (1.4 second form) stays live for resolved
+//! retries and NC/exclusive/ordered accesses. The paired lane
 //! pipeline is a fixed C0-C4 shift register: prologue acceptance
 //! (joint-acceptance refusal is the callee ready condition),
 //! C1 LSQ-driven PA continuation (ADR-0010; no direct DTLB port),
@@ -47,7 +50,12 @@
 //! stores are never discarded, the matching way and prediction
 //! validity clear, older fills for the line are suppressed, and
 //! the acknowledgment reports `departed` exactly when a valid
-//! line was removed. Demands that lose their copy retry locally.
+//! line was removed. A resident departure queues one
+//! `evict_notify` notice (spec 3.7, deduplicated against a
+//! same-cycle second cause) and the acknowledgment waits until
+//! CacheCtrl accepts that notice (3.10); an absent line queues
+//! no notice and PL2 supplies the LSQ event. Demands that lose
+//! their copy retry locally.
 //! Demands that cannot return fast (wrong/no prediction,
 //! multi-sector, bank conflict, Sbuffer cover, hazard retry,
 //! miss) hold a response-pool reservation until their single
@@ -70,8 +78,8 @@ use crate::cl::types::{
     Pl2Resolve,
     PL2RefillPush, PairedLoadContinuation, PairedLoadPrologue, PairedLoadResp, PairedLoadStatus,
     SnoopInvAck, SnoopInvReq, StoreDCacheResp, StoreToDCacheReq, UndrainedProbeResp,
-    VAProbeCancel, VAProbePA, VAProbeReq, VAProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH,
-    CBO_INVAL, CBO_NONE, CBO_ZERO, SNOOP_INV_ACK_EMPTY,
+    CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH,
+    CBO_INVAL, CBO_NONE, CBO_ZERO, RELEASE_ID_NONE, SNOOP_INV_ACK_EMPTY,
     DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, MEM_TYPE_CACHEABLE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending, PendingBatch};
@@ -446,39 +454,13 @@ struct LookupRes {
     fresh_mask: u64,
 }
 
+/// Response-channel tags. Value 0 was the retired legacy probe
+/// channel; it stays reserved so load/store values do not
+/// renumber.
+#[allow(dead_code)]
 const CHAN_PROBE: u8 = 0;
 const CHAN_LOAD: u8 = 1;
 const CHAN_STORE: u8 = 2;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
-pub struct ProbeEntry {
-    pub valid: bool,
-    pub tag: usize,
-    pub index: usize,
-}
-
-/// One accepted legacy probe PA/cancel leg held until its
-/// response can enter the response FIFO (H21). At most one
-/// leg per probe track entry exists, so `N_RD` entries bound
-/// the queue; the track entry frees only when the response
-/// is queued, which makes the leg exactly-once even when the
-/// FIFO fills between intake acceptance and the drain phase.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
-pub struct ProbeLeg {
-    pub valid: bool,
-    pub cancel: bool,
-    pub tag: usize,
-    pub paddr: u64,
-    pub memory_type: u8,
-}
-
-pub const PROBE_LEG_EMPTY: ProbeLeg = ProbeLeg {
-    valid: false,
-    cancel: false,
-    tag: 0,
-    paddr: 0,
-    memory_type: 0,
-};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 struct RespEntry {
@@ -489,10 +471,22 @@ struct RespEntry {
     data: u64,
     beat_data: [u8; 16],
     exok: bool,
-    hit: bool,
     fault: u16,
     cflow_hint: usize,
+    /// Spec 1.6 retry echo for the load channel; the
+    /// independent path always clears it (local retry, 3.10).
+    retry: bool,
+    /// Cycles this load result has waited in response
+    /// storage; at `L1D_MAX_DEFERRALS` it reserves one slot
+    /// of the shared load-response width against paired
+    /// presentations (spec 1.6 width R in total).
+    age: u8,
 }
+
+/// Independent store-result storage depth (spec 2.5): two
+/// pushes per cycle at most (absorbed store, PL2 store
+/// relay) against one emission per cycle (spec 1.7).
+const L1D_STORE_RESP_DEPTH: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct SbufEntry {
@@ -563,12 +557,17 @@ pub struct SnoopSlot {
     pub valid: bool,
     pub line_addr: u64,
     pub snoop_id: u16,
+    /// Release-event acknowledgment owed to PL2 for this
+    /// snoop (spec 1.18 encoding); clear for a downgrade
+    /// departure, whose notice carries the plain identity.
+    pub event: bool,
 }
 
 pub const SNOOP_SLOT_EMPTY: SnoopSlot = SnoopSlot {
     valid: false,
     line_addr: 0,
     snoop_id: 0,
+    event: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -585,9 +584,12 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     /// pushes, compacted to index 0.
     next_fifo_data: [RespEntry; RESP_DEPTH],
     next_fifo_count: usize,
+    next_store_fifo_data: [RespEntry; L1D_STORE_RESP_DEPTH],
+    next_store_fifo_count: usize,
     evict_pop_count: usize,
     evict_push_count: usize,
     evict_push: [u64; L1D_EVICT_STAGE_CAP],
+    evict_push_id: [u16; L1D_EVICT_STAGE_CAP],
     ack_pop_count: usize,
     ack_push_count: usize,
     ack_push: [u16; L1D_ACK_Q_DEPTH],
@@ -597,6 +599,9 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     next_sbuf_attempted: [bool; NUM_SBUF],
     snoop_ack_pop: bool,
     snoop_ack_push: Option<SnoopInvAck>,
+    /// Evict-notice transfers still owed before the pushed
+    /// snoop ack may emit (spec 3.10); zero for an absent line.
+    snoop_ack_push_wait: usize,
     sbuf_absorb: Option<SbufAbsorb>,
     sbuf_drop_idx: [Option<usize>; 2],
     sbuf_drain: Option<DrainOp>,
@@ -607,11 +612,9 @@ struct L1DStepDelta<const N_RD: usize, const RESP_DEPTH: usize, const NUM_SBUF: 
     next_held_load_defer: [u8; N_RD],
     next_sbuf_defer: [u8; NUM_SBUF],
     next_held_store: Option<StoreToDCacheReq>,
-    next_held_pl2_load_resp: Option<L1DPL2LoadResp>,
+    next_held_pl2_load_resp: [Option<L1DPL2LoadResp>; N_RD],
     next_held_pl2_store_resp: Option<L1DPL2StoreResp>,
     next_held_ctrl_cmd: Option<CacheCtrlCmd>,
-    next_probe_track: [ProbeEntry; N_RD],
-    next_held_probe_leg: [ProbeLeg; N_RD],
     next_bypass: [BypassEntry; L1D_BYPASS_DEPTH],
     next_relay_snap: [RelaySnapEntry; L1D_RELAY_SNAP_DEPTH],
     next_paired_pipe: [[PairedSlot; L1D_PAIRED_STAGES]; N_RD],
@@ -1487,15 +1490,28 @@ pub struct L1DCacheCL<
     pub state_sbuf_sel: u32,
 
     // Response FIFO + evict_notify / cache_ctrl_ack staging queues.
-    #[state(default = [RespEntry { chan: 0, tid: 0, key: 0, is_frag1: false, data: 0, beat_data: DCACHE_BEAT_ZERO, exok: false, hit: false, fault: 0, cflow_hint: 0 }; RESP_DEPTH])]
+    #[state(default = [RespEntry { chan: 0, tid: 0, key: 0, is_frag1: false, data: 0, beat_data: DCACHE_BEAT_ZERO, exok: false, fault: 0, cflow_hint: 0, retry: false, age: 0 }; RESP_DEPTH])]
     state_fifo_data: [RespEntry; RESP_DEPTH],
     #[state(default = 0)]
     pub state_fifo_head: usize,
     #[state(default = 0)]
     pub state_fifo_count: usize,
+    /// Independent store-result storage (spec 2.5): store
+    /// results never share load-result storage, so a stalled
+    /// store channel cannot consume load capacity and a full
+    /// load pool cannot refuse a store result.
+    #[state(default = [RespEntry { chan: 0, tid: 0, key: 0, is_frag1: false, data: 0, beat_data: DCACHE_BEAT_ZERO, exok: false, fault: 0, cflow_hint: 0, retry: false, age: 0 }; L1D_STORE_RESP_DEPTH])]
+    state_store_fifo_data: [RespEntry; L1D_STORE_RESP_DEPTH],
+    #[state(default = 0)]
+    pub state_store_fifo_count: usize,
 
     #[state(default = [0; L1D_EVICT_Q_DEPTH])]
     state_evict_data: [u64; L1D_EVICT_Q_DEPTH],
+    /// Snoop identity per queued notice (parallel to
+    /// `state_evict_data`); `RELEASE_ID_NONE` for a plain
+    /// departure.
+    #[state(default = [RELEASE_ID_NONE; L1D_EVICT_Q_DEPTH])]
+    state_evict_id: [u16; L1D_EVICT_Q_DEPTH],
     #[state(default = 0)]
     pub state_evict_head: usize,
     #[state(default = 0)]
@@ -1508,13 +1524,7 @@ pub struct L1DCacheCL<
     #[state(default = 0)]
     pub state_ack_count: usize,
 
-    // Multi-cycle parked probes & backpressured intake holds (I10 zero-drop).
-    #[state(default = [ProbeEntry { valid: false, tag: 0, index: 0 }; N_RD])]
-    pub state_probe_track: [ProbeEntry; N_RD],
-    /// Held legacy probe legs (H21), oldest first, compacted
-    /// to index 0 each cycle.
-    #[state(default = [PROBE_LEG_EMPTY; N_RD])]
-    pub state_held_probe_leg: [ProbeLeg; N_RD],
+    // Backpressured intake holds (I10 zero-drop).
     #[state(default = [BypassEntry { valid: false, tid: 0, idx: 0, is_frag1: false }; L1D_BYPASS_DEPTH])]
     state_bypass: [BypassEntry; L1D_BYPASS_DEPTH],
     #[state(default = [RELAY_SNAP_EMPTY; L1D_RELAY_SNAP_DEPTH])]
@@ -1565,8 +1575,10 @@ pub struct L1DCacheCL<
     pub state_sbuf_attempted: [bool; NUM_SBUF],
     #[state(default = None)]
     state_held_store: Option<StoreToDCacheReq>,
-    #[state(default = None)]
-    state_held_pl2_load_resp: Option<L1DPL2LoadResp>,
+    /// Held PL2 load responses, up to the spec 1.10 intake
+    /// width R per cycle; relayed in arrival order.
+    #[state(default = [None; N_RD])]
+    state_held_pl2_load_resp: [Option<L1DPL2LoadResp>; N_RD],
     #[state(default = None)]
     state_held_pl2_store_resp: Option<L1DPL2StoreResp>,
     #[state(default = None)]
@@ -1581,6 +1593,13 @@ pub struct L1DCacheCL<
     state_snoop_ack_head: usize,
     #[state(default = 0)]
     pub state_snoop_ack_count: usize,
+    /// Per-ack count of `evict_notify` transfers still owed
+    /// before that ack may emit (spec 3.10: a resident snoop
+    /// ack waits for CacheCtrl to accept its departure
+    /// notice). Parallel to the ack queue, same head/count;
+    /// each notice transfer decrements every queued wait.
+    #[state(default = [0; L1D_SNOOP_ACK_Q_DEPTH])]
+    state_snoop_ack_wait: [usize; L1D_SNOOP_ACK_Q_DEPTH],
 
     // Layer-1 intake pending buffers (`vis = bypass` -> visible in `up_process`).
     #[pending(vis = bypass)]
@@ -1588,13 +1607,7 @@ pub struct L1DCacheCL<
     #[pending(vis = bypass)]
     pending_store_req: Pending<StoreToDCacheReq>,
     #[pending(vis = bypass)]
-    pending_probe_req: PendingBatch<VAProbeReq, N_RD>,
-    #[pending(vis = bypass)]
-    pending_probe_pa: PendingBatch<VAProbePA, N_RD>,
-    #[pending(vis = bypass)]
-    pending_probe_cancel: PendingBatch<VAProbeCancel, N_RD>,
-    #[pending(vis = bypass)]
-    pending_pl2_load_resp: Pending<L1DPL2LoadResp>,
+    pending_pl2_load_resp: PendingBatch<L1DPL2LoadResp, N_RD>,
     #[pending(vis = bypass)]
     pending_pl2_store_resp: Pending<L1DPL2StoreResp>,
     #[pending(vis = bypass)]
@@ -1614,8 +1627,6 @@ pub struct L1DCacheCL<
 
     // Caller outputs.
     #[caller]
-    pub lsq_dcache_va_probe_resp: Caller<VAProbeResp, ()>,
-    #[caller]
     pub lsq_dcache_load_resp: Caller<LoadDCacheResp, ()>,
     #[caller]
     pub lsq_dcache_store_resp: Caller<StoreDCacheResp, ()>,
@@ -1634,8 +1645,8 @@ pub struct L1DCacheCL<
     pub cache_ctrl_ack: Caller<CacheCtrlAck, ()>,
     #[caller]
     pub evict_notify: Caller<EvictNotify, ()>,
-    /// Spec 1.3 status slot (paired form; legacy probe response
-    /// above keeps the composed path until cutover).
+    /// Spec 1.3 status slot (paired form of the probe
+    /// response port).
     #[caller]
     pub lsq_dcache_paired_status: Caller<PairedLoadStatus, ()>,
     /// Spec 1.6 load response echo (paired form, tid/cflow key).
@@ -1791,28 +1802,19 @@ impl<
         free
     }
 
-    fn probe_track_free_slots(&self) -> usize {
+    /// Free held slots for PL2 load responses (spec 1.10
+    /// intake width R): intake refuses beyond held capacity,
+    /// so an accepted response is never dropped.
+    fn held_pl2_load_free_slots(&self) -> usize {
         let mut free = 0usize;
         let mut i = 0;
         while i < N_RD {
-            if !self.state_probe_track[i].valid {
+            if self.state_held_pl2_load_resp[i].is_none() {
                 free = free.wrapping_add(1);
             }
             i += 1;
         }
         free
-    }
-
-    fn held_probe_leg_count(&self) -> usize {
-        let mut n = 0usize;
-        let mut i = 0;
-        while i < N_RD {
-            if self.state_held_probe_leg[i].valid {
-                n = n.wrapping_add(1);
-            }
-            i += 1;
-        }
-        n
     }
 
     /// Live paired response-pool reservations (spec 2.5): pipeline
@@ -2084,7 +2086,7 @@ impl<
         self.pending_load_req.push(msg);
     }
 
-    #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_fifo_count < RESP_DEPTH && self.evict_room(2), vis = bypass)]
+    #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_store_fifo_count + 1 < L1D_STORE_RESP_DEPTH && self.evict_room(2), vis = bypass)]
     pub fn lsq_dcache_store_pa_req(&mut self, msg: StoreToDCacheReq) {
         self.pending_store_req.set(msg);
     }
@@ -2108,29 +2110,6 @@ impl<
             cover |= m2;
         }
         UndrainedProbeResp { data, cover }
-    }
-
-    #[callee(rdy = self.pending_probe_req.len() < self.probe_track_free_slots(), vis = bypass)]
-    pub fn lsq_dcache_va_probe_req(&mut self, msg: VAProbeReq) {
-        self.pending_probe_req.push(msg);
-    }
-
-    // H21: a leg is accepted into the held-leg queue, not
-    // gated on the registered FIFO count (which same-cycle
-    // pushes can fill after acceptance). Ready only bounds
-    // the total legs in flight across both leg ports to the
-    // track capacity (each port counts its own pending
-    // batch; cross-port totals are bounded by live tracks,
-    // excess legs raise as duplicate/unmatched). A full
-    // queue backpressures the sender.
-    #[callee(rdy = self.held_probe_leg_count().wrapping_add(self.pending_probe_pa.len()) < N_RD, vis = bypass)]
-    pub fn lsq_dcache_va_probe_pa(&mut self, msg: VAProbePA) {
-        self.pending_probe_pa.push(msg);
-    }
-
-    #[callee(rdy = self.held_probe_leg_count().wrapping_add(self.pending_probe_cancel.len()) < N_RD, vis = bypass)]
-    pub fn lsq_dcache_va_probe_cancel(&mut self, msg: VAProbeCancel) {
-        self.pending_probe_cancel.push(msg);
     }
 
     /// Spec 1.1 paired VA prologue (C0). One prologue per lane
@@ -2162,12 +2141,12 @@ impl<
         self.pending_paired_cont.push(msg);
     }
 
-    #[callee(rdy = !self.pending_pl2_load_resp.valid() && self.state_held_pl2_load_resp.is_none() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
+    #[callee(rdy = self.pending_pl2_load_resp.len() < self.held_pl2_load_free_slots() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
     pub fn l1d_pl2_load_resp(&mut self, msg: L1DPL2LoadResp) {
-        self.pending_pl2_load_resp.set(msg);
+        self.pending_pl2_load_resp.push(msg);
     }
 
-    #[callee(rdy = !self.pending_pl2_store_resp.valid() && self.state_held_pl2_store_resp.is_none() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
+    #[callee(rdy = !self.pending_pl2_store_resp.valid() && self.state_held_pl2_store_resp.is_none() && self.state_store_fifo_count < L1D_STORE_RESP_DEPTH, vis = bypass)]
     pub fn l1d_pl2_store_resp(&mut self, msg: L1DPL2StoreResp) {
         self.pending_pl2_store_resp.set(msg);
     }
@@ -2207,13 +2186,31 @@ impl<
             data: 0,
             beat_data: DCACHE_BEAT_ZERO,
             exok: false,
-            hit: false,
             fault: 0,
             cflow_hint: 0,
+            retry: false,
+            age: 0,
         }; RESP_DEPTH];
         let mut fifo_push_count = 0usize;
+        // Independent store-result pushes (spec 2.5): absorbed
+        // store and PL2 store relay, at most two per cycle.
+        let mut store_push = [RespEntry {
+            chan: 0,
+            tid: 0,
+            key: 0,
+            is_frag1: false,
+            data: 0,
+            beat_data: DCACHE_BEAT_ZERO,
+            exok: false,
+            fault: 0,
+            cflow_hint: 0,
+            retry: false,
+            age: 0,
+        }; 2];
+        let mut store_push_count = 0usize;
 
         let mut evict_push = [0u64; L1D_EVICT_STAGE_CAP];
+        let mut evict_push_id = [RELEASE_ID_NONE; L1D_EVICT_STAGE_CAP];
         let mut evict_push_count = 0usize;
 
         let mut ack_push = [0u16; L1D_ACK_Q_DEPTH];
@@ -2246,10 +2243,17 @@ impl<
             Some(s) => Some(s),
             None => self.pending_store_req.try_consume(),
         };
-        let mut work_pl2_load = match self.state_held_pl2_load_resp {
-            Some(r) => Some(r),
-            None => self.pending_pl2_load_resp.try_consume(),
-        };
+        let mut work_pl2_loads = self.state_held_pl2_load_resp;
+        for resp in self.pending_pl2_load_resp.drain() {
+            let mut i = 0;
+            while i < N_RD {
+                if work_pl2_loads[i].is_none() {
+                    work_pl2_loads[i] = Some(resp);
+                    break;
+                }
+                i += 1;
+            }
+        }
         let mut work_pl2_store = match self.state_held_pl2_store_resp {
             Some(r) => Some(r),
             None => self.pending_pl2_store_resp.try_consume(),
@@ -2269,6 +2273,7 @@ impl<
                     valid: true,
                     line_addr: pure::line_addr_of(sr.line_addr),
                     snoop_id: sr.snoop_id,
+                    event: sr.event,
                 };
             }
         }
@@ -2297,22 +2302,6 @@ impl<
             None => false,
         };
         let mut work_sbuf_attempted = self.state_sbuf_attempted;
-        let mut work_probes = self.state_probe_track;
-        for pr in self.pending_probe_req.drain() {
-            let mut i = 0;
-            while i < N_RD {
-                if !work_probes[i].valid {
-                    work_probes[i] = ProbeEntry {
-                        valid: true,
-                        tag: pr.tag,
-                        index: pure::extract_index(pr.vaddr, NUM_SETS),
-                    };
-                    break;
-                }
-                i += 1;
-            }
-        }
-
         // §3.1/§3.5 bypass-key table: issue allocates in the work copy,
         // the relay matches the committed snapshot (a response cannot
         // return in its issue cycle, and keys are not reused before
@@ -2950,9 +2939,10 @@ impl<
                                         data: val,
                                         beat_data: beat,
                                         exok: false,
-                                        hit: false,
                                         fault: 0,
                                         cflow_hint: req.cflow_hint,
+                                        retry: false,
+                                        age: 0,
                                     };
                                     fifo_push_count = fifo_push_count.wrapping_add(1);
                                     if let Some(aw) = hit_array_way {
@@ -3217,7 +3207,8 @@ impl<
                 // Blocked absorbs (full/barrier/ordered/INVAL-serialize) hold
                 // in `work_store` with no response until eligible (§3.9).
                 if intake_absorbs
-                    && self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH
+                    && self.state_store_fifo_count.wrapping_add(store_push_count)
+                        < L1D_STORE_RESP_DEPTH
                 {
                     let la = pure::line_addr_of(st.phys_addr);
                     let mut eidx_opt: Option<usize> = None;
@@ -3267,7 +3258,7 @@ impl<
                         bank_map: st.bank_map,
                         ordered: st.barrier,
                     });
-                    fifo_push[fifo_push_count] = RespEntry {
+                    store_push[store_push_count] = RespEntry {
                         chan: CHAN_STORE,
                         tid: st.tid,
                         key: st.idx,
@@ -3275,189 +3266,14 @@ impl<
                         data: 0,
                         beat_data: DCACHE_BEAT_ZERO,
                         exok: false,
-                        hit: false,
                         fault: 0,
                         cflow_hint: 0,
+                        retry: false,
+                        age: 0,
                     };
-                    fifo_push_count = fifo_push_count.wrapping_add(1);
+                    store_push_count = store_push_count.wrapping_add(1);
                     work_store = None;
                 }
-            }
-        }
-
-        // ---- Phase B.3/B.4: Legacy probe PA/cancel legs (H21) ----
-        // Held legs retry oldest-first ahead of this cycle's
-        // intake (PA before cancel within the cycle, the
-        // pre-existing phase order). A leg whose response
-        // cannot enter the FIFO this cycle stays held with
-        // its track entry live and retries next cycle; the
-        // lookup recomputes at retry, so a snoop/invalidation
-        // landing while held is reflected, never stale data.
-        // The track frees only when the response queues:
-        // exactly one response per accepted leg. An unmatched
-        // or duplicate leg is a protocol error (the source
-        // raises), never silently dropped.
-        // Capacity: held (<= N_RD) plus both leg ports'
-        // pending batches (<= N_RD each); construct bounds
-        // N_RD <= 4 via the touch staging cap.
-        let mut probe_legs = [PROBE_LEG_EMPTY; 12];
-        let mut probe_leg_count = 0usize;
-        {
-            let mut i = 0;
-            while i < N_RD {
-                if self.state_held_probe_leg[i].valid {
-                    probe_legs[probe_leg_count] = self.state_held_probe_leg[i];
-                    probe_leg_count += 1;
-                }
-                i += 1;
-            }
-        }
-        let held_leg_count = probe_leg_count;
-        for pa in self.pending_probe_pa.drain() {
-            assert!(
-                probe_leg_count < probe_legs.len(),
-                "L1DCacheCL: probe leg intake exceeds held-leg capacity (ready ignored)"
-            );
-            probe_legs[probe_leg_count] = ProbeLeg {
-                valid: true,
-                cancel: false,
-                tag: pa.tag,
-                paddr: pa.paddr,
-                memory_type: pa.memory_type,
-            };
-            probe_leg_count += 1;
-        }
-        for cc in self.pending_probe_cancel.drain() {
-            assert!(
-                probe_leg_count < probe_legs.len(),
-                "L1DCacheCL: probe leg intake exceeds held-leg capacity (ready ignored)"
-            );
-            probe_legs[probe_leg_count] = ProbeLeg {
-                valid: true,
-                cancel: true,
-                tag: cc.tag,
-                paddr: 0,
-                memory_type: 0,
-            };
-            probe_leg_count += 1;
-        }
-        // Validate new legs before any completes: each must
-        // match a live track and no earlier leg (held or new)
-        // may already own that tag.
-        {
-            let mut li = held_leg_count;
-            while li < probe_leg_count {
-                let leg = probe_legs[li];
-                let mut dup = false;
-                let mut ej = 0;
-                while ej < li {
-                    if probe_legs[ej].tag == leg.tag {
-                        dup = true;
-                    }
-                    ej += 1;
-                }
-                assert!(
-                    !dup,
-                    "L1DCacheCL: duplicate legacy probe leg for tag {}",
-                    leg.tag
-                );
-                let mut matched = false;
-                let mut i = 0;
-                while i < N_RD {
-                    if work_probes[i].valid && work_probes[i].tag == leg.tag {
-                        matched = true;
-                    }
-                    i += 1;
-                }
-                assert!(
-                    matched,
-                    "L1DCacheCL: legacy probe leg with unmatched tag {}",
-                    leg.tag
-                );
-                li += 1;
-            }
-        }
-        let mut next_held_probe_leg = [PROBE_LEG_EMPTY; N_RD];
-        let mut next_held_probe_leg_count = 0usize;
-        {
-            let mut li = 0;
-            while li < probe_leg_count {
-                let leg = probe_legs[li];
-                let mut matched: Option<usize> = None;
-                let mut i = 0;
-                while i < N_RD {
-                    if work_probes[i].valid && work_probes[i].tag == leg.tag {
-                        matched = Some(i);
-                        break;
-                    }
-                    i += 1;
-                }
-                let pi = matched.expect("L1DCacheCL: held probe leg lost its track entry");
-                let mut hit = false;
-                let mut word = 0u64;
-                if !leg.cancel
-                    && leg.memory_type == MEM_TYPE_CACHEABLE
-                    && snoop_line != Some(pure::line_addr_of(leg.paddr))
-                {
-                    let la = pure::line_addr_of(leg.paddr);
-                    let mut a_hit = false;
-                    let mut base_line = CACHE_LINE_ZERO;
-                    if let Some(rf) = refill_opt {
-                        if !refill_suppress && pure::line_addr_of(rf.line_addr) == la {
-                            a_hit = true;
-                            base_line = rf.line_data;
-                        }
-                    }
-                    if !a_hit {
-                        let idx = pure::extract_index(leg.paddr, NUM_SETS);
-                        let tg = pure::extract_tag(leg.paddr, idx_bits);
-                        let mut w = 0;
-                        while w < ASSOC {
-                            if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
-                                a_hit = true;
-                                base_line = self.state_data[idx][w];
-                                break;
-                            }
-                            w += 1;
-                        }
-                    }
-                    // `hit` is the verified line lookup only;
-                    // Sbuffer coverage alone does not set `hit`
-                    // and supplies no probe data. On a verified
-                    // hit the legacy data word carries the
-                    // freshest bytes (Sbuffer overlay over the
-                    // resident/staged line).
-                    if a_hit {
-                        let (fd, fm) = pure::sbuf_fresh(la, &self.state_recent_drain, &self.state_sbuf, intake_store_snap);
-                        let fresh = pure::overlay_lines(&base_line, &fd, fm);
-                        hit = true;
-                        word = pure::extract_word(&fresh, leg.paddr);
-                    }
-                }
-                if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
-                    fifo_push[fifo_push_count] = RespEntry {
-                        chan: CHAN_PROBE,
-                        tid: 0,
-                        key: leg.tag,
-                        is_frag1: false,
-                        data: word,
-                        beat_data: DCACHE_BEAT_ZERO,
-                        exok: false,
-                        hit,
-                        fault: 0,
-                        cflow_hint: 0,
-                    };
-                    fifo_push_count = fifo_push_count.wrapping_add(1);
-                    work_probes[pi].valid = false;
-                } else {
-                    assert!(
-                        next_held_probe_leg_count < N_RD,
-                        "L1DCacheCL: held probe leg queue overflow"
-                    );
-                    next_held_probe_leg[next_held_probe_leg_count] = leg;
-                    next_held_probe_leg_count += 1;
-                }
-                li += 1;
             }
         }
 
@@ -3471,68 +3287,174 @@ impl<
         // patch since capture, echo fields that do not match
         // the demand's selection, or a full independent
         // snapshot table at issue.
-        if let Some(lr) = work_pl2_load {
-            // A paired demand waiting on PL2 consumes its reserved
-            // pool entry first (spec 2.5/3.5); the key is
-            // (idx, is_frag1, cflow_hint) and the pool entry holds
-            // the tid the PL2 port does not carry yet.
-            let mut paired_at: Option<usize> = None;
-            let mut pi = 0usize;
-            while pi < RESP_DEPTH {
-                let e = work_paired_pool[pi];
-                if e.valid
-                    && e.state == DEMAND_WAIT_PL2
-                    && e.idx == lr.idx
-                    && e.is_frag1 == lr.is_frag1
-                    && e.cflow_hint == lr.cflow_hint
-                {
-                    paired_at = Some(pi);
-                    break;
+        // Relay up to R PL2 load responses in arrival order
+        // (spec 1.10 intake width R); a response that cannot
+        // relay this cycle stays held, never dropped.
+        let mut pl2i = 0usize;
+        while pl2i < N_RD {
+            if let Some(lr) = work_pl2_loads[pl2i] {
+                // A paired demand waiting on PL2 consumes its reserved
+                // pool entry first (spec 2.5/3.5); the key is
+                // (idx, is_frag1, cflow_hint) and the pool entry holds
+                // the tid the PL2 port does not carry yet.
+                let mut paired_at: Option<usize> = None;
+                let mut pi = 0usize;
+                while pi < RESP_DEPTH {
+                    let e = work_paired_pool[pi];
+                    if e.valid
+                        && e.state == DEMAND_WAIT_PL2
+                        && e.idx == lr.idx
+                        && e.is_frag1 == lr.is_frag1
+                        && e.cflow_hint == lr.cflow_hint
+                    {
+                        paired_at = Some(pi);
+                        break;
+                    }
+                    pi += 1;
                 }
-                pi += 1;
-            }
-            if let Some(at) = paired_at {
-                if snoop_line == Some(pure::line_addr_of(lr.phys_addr)) && lr.fault == 0 {
-                    // Spec 3.10: a demand that loses its copy
-                    // before result selection discards the stale
-                    // data and retries locally after release.
-                    let mut dem = work_paired_pool[at];
-                    dem.state = DEMAND_LOCAL;
-                    dem.due_in = 2;
-                    dem.fast = false;
-                    dem.payload_valid = false;
-                    dem.relay_valid = false;
-                    work_paired_pool[at] = dem;
-                    work_pl2_load = None;
-                } else {
-                    let mut dem = work_paired_pool[at];
-                    let snap_ok = dem.relay_valid
-                        && dem.payload_patch_gen == self.state_patch_gen
-                        && lr.phys_addr == dem.paddr
-                        && lr.size == dem.size
-                        && lr.use_bank_map == dem.use_bank_map
-                        && (!lr.use_bank_map || lr.bank_map == dem.bank_map);
+                if let Some(at) = paired_at {
+                    if snoop_line == Some(pure::line_addr_of(lr.phys_addr)) && lr.fault == 0 {
+                        // Spec 3.10: a demand that loses its copy
+                        // before result selection discards the stale
+                        // data and retries locally after release.
+                        let mut dem = work_paired_pool[at];
+                        dem.state = DEMAND_LOCAL;
+                        dem.due_in = 2;
+                        dem.fast = false;
+                        dem.payload_valid = false;
+                        dem.relay_valid = false;
+                        work_paired_pool[at] = dem;
+                        work_pl2_loads[pl2i] = None;
+                    } else {
+                        let mut dem = work_paired_pool[at];
+                        let snap_ok = dem.relay_valid
+                            && dem.payload_patch_gen == self.state_patch_gen
+                            && lr.phys_addr == dem.paddr
+                            && lr.size == dem.size
+                            && lr.use_bank_map == dem.use_bank_map
+                            && (!lr.use_bank_map || lr.bank_map == dem.bank_map);
+                        let (data, beat_data) = if lr.fault != 0 {
+                            (0, DCACHE_BEAT_ZERO)
+                        } else if snap_ok {
+                            let (sd, sb, sc, bc, _) = pure::relay_merge_store(
+                                dem.data,
+                                dem.beat_data,
+                                dem.relay_scalar_cover,
+                                dem.payload_cover,
+                                dem.relay_ttl,
+                                dem.paddr,
+                                dem.size,
+                                dem.use_bank_map,
+                                &dem.bank_map,
+                                intake_store_snap,
+                                3,
+                            );
+                            pure::relay_overlay(
+                                lr.data,
+                                lr.beat_data,
+                                dem.size,
+                                dem.use_bank_map,
+                                sd,
+                                sb,
+                                sc,
+                                bc,
+                            )
+                        } else {
+                            let (fd, fm) = pure::sbuf_fresh(
+                                pure::line_addr_of(lr.phys_addr),
+                                &self.state_recent_drain,
+                                &self.state_sbuf,
+                                intake_store_snap,
+                            );
+                            (
+                                pure::overlay_payload(lr.data, lr.phys_addr, lr.size as usize, &fd, fm),
+                                if lr.use_bank_map {
+                                    pure::overlay_beat_bytes(lr.beat_data, &lr.bank_map, &fd, fm)
+                                } else {
+                                    DCACHE_BEAT_ZERO
+                                },
+                            )
+                        };
+                        dem.state = DEMAND_RESULT;
+                        dem.due_in = 2;
+                        dem.fast = false;
+                        dem.payload_valid = false;
+                        dem.relay_valid = false;
+                        dem.data = data;
+                        dem.beat_data = beat_data;
+                        dem.fault = lr.fault;
+                        dem.exok = lr.exok;
+                        work_paired_pool[at] = dem;
+                        work_pl2_loads[pl2i] = None;
+                    }
+                } else if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
+                    // §3.5: the Sbuffer overlay applies to a successful
+                    // cacheable load. An NC/IO/exclusive response (§3.1
+                    // bypass class, matched by issued key) relays the
+                    // system bytes unmodified.
+                    let mut bypass_at: Option<usize> = None;
+                    let mut bi = 0;
+                    while bi < L1D_BYPASS_DEPTH {
+                        let be = bypass_snapshot[bi];
+                        if be.valid && be.tid == lr.tid && be.idx == lr.idx && be.is_frag1 == lr.is_frag1 {
+                            bypass_at = Some(bi);
+                            break;
+                        }
+                        bi += 1;
+                    }
+                    let mut snap_at: Option<usize> = None;
+                    let mut si2 = 0;
+                    while si2 < L1D_RELAY_SNAP_DEPTH {
+                        let se = self.state_relay_snap[si2];
+                        if se.valid && se.tid == lr.tid && se.idx == lr.idx && se.is_frag1 == lr.is_frag1 {
+                            snap_at = Some(si2);
+                            break;
+                        }
+                        si2 += 1;
+                    }
+                    let overlay = lr.fault == 0 && bypass_at.is_none();
+                    let snap_ok = match snap_at {
+                        Some(sa) => {
+                            let se = self.state_relay_snap[sa];
+                            se.patch_gen == self.state_patch_gen
+                                && lr.phys_addr == se.paddr
+                                && lr.size == se.size
+                                && lr.use_bank_map == se.use_bank_map
+                                && (!lr.use_bank_map || lr.bank_map == se.bank_map)
+                        }
+                        None => false,
+                    };
                     let (data, beat_data) = if lr.fault != 0 {
                         (0, DCACHE_BEAT_ZERO)
+                    } else if !overlay {
+                        (
+                            lr.data,
+                            if lr.use_bank_map {
+                                lr.beat_data
+                            } else {
+                                DCACHE_BEAT_ZERO
+                            },
+                        )
                     } else if snap_ok {
+                        let se = self.state_relay_snap[snap_at.unwrap_or(0)];
                         let (sd, sb, sc, bc, _) = pure::relay_merge_store(
-                            dem.data,
-                            dem.beat_data,
-                            dem.relay_scalar_cover,
-                            dem.payload_cover,
-                            dem.relay_ttl,
-                            dem.paddr,
-                            dem.size,
-                            dem.use_bank_map,
-                            &dem.bank_map,
+                            se.data,
+                            se.beat_data,
+                            se.scalar_cover,
+                            se.beat_cover,
+                            se.relay_ttl,
+                            se.paddr,
+                            se.size,
+                            se.use_bank_map,
+                            &se.bank_map,
                             intake_store_snap,
                             3,
                         );
                         pure::relay_overlay(
                             lr.data,
                             lr.beat_data,
-                            dem.size,
-                            dem.use_bank_map,
+                            se.size,
+                            se.use_bank_map,
                             sd,
                             sb,
                             sc,
@@ -3554,132 +3476,34 @@ impl<
                             },
                         )
                     };
-                    dem.state = DEMAND_RESULT;
-                    dem.due_in = 2;
-                    dem.fast = false;
-                    dem.payload_valid = false;
-                    dem.relay_valid = false;
-                    dem.data = data;
-                    dem.beat_data = beat_data;
-                    dem.fault = lr.fault;
-                    dem.exok = lr.exok;
-                    work_paired_pool[at] = dem;
-                    work_pl2_load = None;
-                }
-            } else if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
-                // §3.5: the Sbuffer overlay applies to a successful
-                // cacheable load. An NC/IO/exclusive response (§3.1
-                // bypass class, matched by issued key) relays the
-                // system bytes unmodified.
-                let mut bypass_at: Option<usize> = None;
-                let mut bi = 0;
-                while bi < L1D_BYPASS_DEPTH {
-                    let be = bypass_snapshot[bi];
-                    if be.valid && be.tid == lr.tid && be.idx == lr.idx && be.is_frag1 == lr.is_frag1 {
-                        bypass_at = Some(bi);
-                        break;
+                    if let Some(bs) = bypass_at {
+                        work_bypass[bs].valid = false;
                     }
-                    bi += 1;
-                }
-                let mut snap_at: Option<usize> = None;
-                let mut si2 = 0;
-                while si2 < L1D_RELAY_SNAP_DEPTH {
-                    let se = self.state_relay_snap[si2];
-                    if se.valid && se.tid == lr.tid && se.idx == lr.idx && se.is_frag1 == lr.is_frag1 {
-                        snap_at = Some(si2);
-                        break;
+                    if let Some(sa) = snap_at {
+                        work_relay_snap[sa].valid = false;
                     }
-                    si2 += 1;
+                    fifo_push[fifo_push_count] = RespEntry {
+                        chan: CHAN_LOAD,
+                                            tid: lr.tid,
+                        key: lr.idx,
+                        is_frag1: lr.is_frag1,
+                        data,
+                        beat_data,
+                        exok: lr.exok,
+                        fault: lr.fault,
+                        cflow_hint: lr.cflow_hint,
+                        retry: false,
+                        age: 0,
+                    };
+                    fifo_push_count = fifo_push_count.wrapping_add(1);
+                    work_pl2_loads[pl2i] = None;
                 }
-                let overlay = lr.fault == 0 && bypass_at.is_none();
-                let snap_ok = match snap_at {
-                    Some(sa) => {
-                        let se = self.state_relay_snap[sa];
-                        se.patch_gen == self.state_patch_gen
-                            && lr.phys_addr == se.paddr
-                            && lr.size == se.size
-                            && lr.use_bank_map == se.use_bank_map
-                            && (!lr.use_bank_map || lr.bank_map == se.bank_map)
-                    }
-                    None => false,
-                };
-                let (data, beat_data) = if lr.fault != 0 {
-                    (0, DCACHE_BEAT_ZERO)
-                } else if !overlay {
-                    (
-                        lr.data,
-                        if lr.use_bank_map {
-                            lr.beat_data
-                        } else {
-                            DCACHE_BEAT_ZERO
-                        },
-                    )
-                } else if snap_ok {
-                    let se = self.state_relay_snap[snap_at.unwrap_or(0)];
-                    let (sd, sb, sc, bc, _) = pure::relay_merge_store(
-                        se.data,
-                        se.beat_data,
-                        se.scalar_cover,
-                        se.beat_cover,
-                        se.relay_ttl,
-                        se.paddr,
-                        se.size,
-                        se.use_bank_map,
-                        &se.bank_map,
-                        intake_store_snap,
-                        3,
-                    );
-                    pure::relay_overlay(
-                        lr.data,
-                        lr.beat_data,
-                        se.size,
-                        se.use_bank_map,
-                        sd,
-                        sb,
-                        sc,
-                        bc,
-                    )
-                } else {
-                    let (fd, fm) = pure::sbuf_fresh(
-                        pure::line_addr_of(lr.phys_addr),
-                        &self.state_recent_drain,
-                        &self.state_sbuf,
-                        intake_store_snap,
-                    );
-                    (
-                        pure::overlay_payload(lr.data, lr.phys_addr, lr.size as usize, &fd, fm),
-                        if lr.use_bank_map {
-                            pure::overlay_beat_bytes(lr.beat_data, &lr.bank_map, &fd, fm)
-                        } else {
-                            DCACHE_BEAT_ZERO
-                        },
-                    )
-                };
-                if let Some(bs) = bypass_at {
-                    work_bypass[bs].valid = false;
-                }
-                if let Some(sa) = snap_at {
-                    work_relay_snap[sa].valid = false;
-                }
-                fifo_push[fifo_push_count] = RespEntry {
-                    chan: CHAN_LOAD,
-                                        tid: lr.tid,
-                    key: lr.idx,
-                    is_frag1: lr.is_frag1,
-                    data,
-                    beat_data,
-                    exok: lr.exok,
-                    hit: false,
-                    fault: lr.fault,
-                    cflow_hint: lr.cflow_hint,
-                };
-                fifo_push_count = fifo_push_count.wrapping_add(1);
-                work_pl2_load = None;
             }
+            pl2i += 1;
         }
         if let Some(sr) = work_pl2_store {
-            if self.state_fifo_count.wrapping_add(fifo_push_count) < RESP_DEPTH {
-                fifo_push[fifo_push_count] = RespEntry {
+            if self.state_store_fifo_count.wrapping_add(store_push_count) < L1D_STORE_RESP_DEPTH {
+                store_push[store_push_count] = RespEntry {
                     chan: CHAN_STORE,
                         tid: sr.tid,
                     key: sr.idx,
@@ -3689,11 +3513,12 @@ impl<
                     // Spec 3.5: pass the PL2 exclusive verdict
                     // through unmodified.
                     exok: sr.exok,
-                    hit: false,
                     fault: sr.fault,
                     cflow_hint: 0,
+                    retry: false,
+                    age: 0,
                 };
-                fifo_push_count = fifo_push_count.wrapping_add(1);
+                store_push_count = store_push_count.wrapping_add(1);
                 work_pl2_store = None;
             }
         }
@@ -4010,6 +3835,7 @@ impl<
         // ordinary drain order before a stalled entry can be
         // selected.
         let mut snoop_ack_push: Option<SnoopInvAck> = None;
+        let mut snoop_ack_push_wait = 0usize;
         if work_snoop.valid {
             let sla = work_snoop.line_addr;
             let drain_issued_here = match (snoop_sbuf_idx, sbuf_drain) {
@@ -4027,31 +3853,136 @@ impl<
             if !prerequisite_stalled || entry_dropped_here {
                 let idx = pure::extract_index(sla, NUM_SETS);
                 let tg = pure::extract_tag(sla, idx_bits);
-                let mut departed = false;
+                let mut departed_way: Option<usize> = None;
                 let mut w = 0;
                 while w < ASSOC {
                     if self.state_tag_valid[idx][w] && self.state_tag_tag[idx][w] == tg {
-                        departed = true;
-                        if inval_count < 4 {
-                            invals[inval_count] = InvalOp { index: idx, way: w };
-                            inval_count = inval_count.wrapping_add(1);
-                        }
+                        departed_way = Some(w);
                         break;
                     }
                     w += 1;
                 }
-                // A staged fill for the line was suppressed in
-                // Phase A; prediction validity clears with the
-                // way in commit. `departed` is exact: set only
-                // when a valid resident line was removed.
-                snoop_ack_push = Some(SnoopInvAck {
-                    snoop_id: work_snoop.snoop_id,
-                    departed,
-                });
-                work_snoop = SNOOP_SLOT_EMPTY;
+                // Spec 3.7/3.10 departure notice: a resident
+                // line leaves exactly once, so exactly one
+                // notice queues for it. A same-cycle second
+                // cause (a refill replacing the snoop line)
+                // already staged that notice in `evict_push`;
+                // the snoop shares it instead of duplicating.
+                // Only this cycle's staging deduplicates: an
+                // older queued notice for the same address is
+                // a distinct earlier departure. With no room
+                // in the staging cap or the notice queue the
+                // invalidation itself defers (slot held, line
+                // still blocked, ack not queued) rather than
+                // dropping the notice; the queue drains
+                // independently, so completion backpressures.
+                let mut notice_at: Option<usize> = None;
+                if departed_way.is_some() {
+                    let mut ei = 0;
+                    while ei < evict_push_count {
+                        if evict_push[ei] == sla {
+                            notice_at = Some(ei);
+                            break;
+                        }
+                        ei += 1;
+                    }
+                }
+                // Notice transfers ahead of this ack: the
+                // queued notices (less this cycle's Phase C
+                // pop, which cannot carry a notice staged
+                // this cycle) plus this cycle's staging ahead
+                // of the shared/new notice, plus the notice
+                // itself. The ack emits only after that many
+                // transfers, i.e. after CacheCtrl accepts the
+                // notice (3.10). An absent line owes no notice
+                // and its ack is ungated; PL2 supplies its LSQ
+                // event through CacheCtrl.
+                let evict_pop_here =
+                    self.state_evict_count > 0 && self.evict_notify.rdy();
+                let queued_ahead = self
+                    .state_evict_count
+                    .wrapping_sub(if evict_pop_here { 1 } else { 0 });
+                let notice_room = match (departed_way, notice_at) {
+                    (None, _) => true,
+                    (Some(_), Some(_)) => true,
+                    (Some(_), None) => {
+                        evict_push_count < L1D_EVICT_STAGE_CAP
+                            && queued_ahead.wrapping_add(evict_push_count)
+                                < L1D_EVICT_Q_DEPTH
+                            && inval_count < 4
+                    }
+                };
+                if notice_room {
+                    let departed = departed_way.is_some();
+                    if let Some(dw) = departed_way {
+                        if inval_count < 4 {
+                            invals[inval_count] = InvalOp { index: idx, way: dw };
+                            inval_count = inval_count.wrapping_add(1);
+                        }
+                        // A full invalidation staging with a
+                        // shared notice is the refill-replacement
+                        // form: the refill commit overwrites the
+                        // way, so the line still leaves exactly
+                        // once and `departed` stays exact.
+                        let at = match notice_at {
+                            Some(ei) => ei,
+                            None => {
+                                evict_push[evict_push_count] = sla;
+                                let at = evict_push_count;
+                                evict_push_count = evict_push_count.wrapping_add(1);
+                                at
+                            }
+                        };
+                        // The notice carries the snoop identity
+                        // so the LSQ acceptance acknowledgment
+                        // routes back to PL2 (3.10); a shared
+                        // staged notice upgrades from the plain
+                        // identity to this snoop's.
+                        evict_push_id[at] = if work_snoop.event {
+                            work_snoop.snoop_id
+                        } else {
+                            RELEASE_ID_NONE
+                        };
+                        snoop_ack_push_wait =
+                            queued_ahead.wrapping_add(at).wrapping_add(1);
+                    }
+                    // A staged fill for the line was suppressed
+                    // in Phase A; prediction validity clears
+                    // with the way in commit. `departed` is
+                    // exact: set only when a valid resident
+                    // line was removed.
+                    snoop_ack_push = Some(SnoopInvAck {
+                        snoop_id: work_snoop.snoop_id,
+                        departed,
+                    });
+                    work_snoop = SNOOP_SLOT_EMPTY;
+                }
             }
         }
 
+        // Shared load-response width (spec 1.6): paired
+        // presentations and independent FIFO emissions together
+        // transfer at most R load results per cycle. Paired
+        // demands present first; an independent result aged to
+        // `L1D_MAX_DEFERRALS` reserves one slot against them so
+        // paired traffic cannot starve it.
+        let mut paired_resp_count = 0usize;
+        let paired_resp_budget = {
+            let mut aged = false;
+            let mut k = 0usize;
+            while k < self.state_fifo_count {
+                let e = self.state_fifo_data[self.state_fifo_head.wrapping_add(k) % RESP_DEPTH];
+                if e.chan == CHAN_LOAD && e.age >= L1D_MAX_DEFERRALS {
+                    aged = true;
+                }
+                k += 1;
+            }
+            if aged && N_RD > 1 {
+                N_RD - 1
+            } else {
+                N_RD
+            }
+        };
         // ---- Phase P: Paired VA/PA load pipeline (spec 3.3/4.2) ----
         // Pool service first (entries in state at cycle start),
         // then C3 status, C2 arbitration, C1 continuation and C0
@@ -4231,7 +4162,7 @@ impl<
                     if lane_presented[dem.lane] {
                         continue;
                     }
-                    if self.lsq_dcache_paired_load_resp.rdy() {
+                    if paired_resp_count < paired_resp_budget && self.lsq_dcache_paired_load_resp.rdy() {
                         self.lsq_dcache_paired_load_resp.call(PairedLoadResp {
                             lane: dem.lane,
                             tid: dem.tid,
@@ -4245,6 +4176,7 @@ impl<
                             retry: false,
                         });
                         lane_presented[dem.lane] = true;
+                        paired_resp_count += 1;
                         work_paired_pool[pi] = PAIRED_DEMAND_EMPTY;
                     }
                     continue;
@@ -4446,7 +4378,7 @@ impl<
                         work_paired_pool[pi] = dem;
                         continue;
                     }
-                    if self.lsq_dcache_paired_load_resp.rdy() {
+                    if paired_resp_count < paired_resp_budget && self.lsq_dcache_paired_load_resp.rdy() {
                         self.lsq_dcache_paired_load_resp.call(PairedLoadResp {
                             lane: dem.lane,
                             tid: dem.tid,
@@ -4460,6 +4392,7 @@ impl<
                             retry: false,
                         });
                         lane_presented[dem.lane] = true;
+                        paired_resp_count += 1;
                         work_paired_pool[pi] = PAIRED_DEMAND_EMPTY;
                     } else {
                         // Blocked output retains its payload (3.8):
@@ -5504,9 +5437,16 @@ impl<
 
         // ---- Phase C (§2.5/§2.6): Drain committed notifications & response FIFO ----
         // Snoop acknowledgment (1.18): one transfer, payload
-        // stable under backpressure, exactly once.
+        // stable under backpressure, exactly once. A resident
+        // ack additionally waits until its departure notice
+        // has transferred to CacheCtrl (spec 3.10); the wait
+        // count reaches zero in the commit of that transfer,
+        // so the ack emits in a later cycle than the notice.
         let mut snoop_ack_pop = false;
-        if self.state_snoop_ack_count > 0 && self.snoop_inv_ack.rdy() {
+        if self.state_snoop_ack_count > 0
+            && self.state_snoop_ack_wait[self.state_snoop_ack_head] == 0
+            && self.snoop_inv_ack.rdy()
+        {
             self.snoop_inv_ack
                 .call(self.state_snoop_ack_data[self.state_snoop_ack_head]);
             snoop_ack_pop = true;
@@ -5523,16 +5463,20 @@ impl<
         if self.state_evict_count > 0 && self.evict_notify.rdy() {
             self.evict_notify.call(EvictNotify {
                 line_addr: self.state_evict_data[self.state_evict_head],
+                snoop_id: self.state_evict_id[self.state_evict_head],
             });
             evict_pop_count = 1;
         }
 
-        // Per-channel emission widths (spec 1.6 load R, 1.7
-        // store 1, legacy probe 1) with independent store
-        // storage (2.5): a stalled or budget-exhausted channel
-        // retains its entries in order and never blocks another
-        // channel (4.3 same-cycle load/store transfer). Order
-        // within each channel is FIFO order.
+        // Per-channel emission widths (spec 1.6 load R in
+        // total with paired presentations, 1.7 store 1) over
+        // independent load/store storage (2.5): a stalled or
+        // budget-exhausted channel retains its entries in
+        // order and never blocks the other channel (4.3
+        // same-cycle load/store transfer). Order within each
+        // channel is FIFO order. A retained load result ages
+        // toward its reserved shared-width slot.
+        let load_budget = N_RD - paired_resp_count;
         let mut next_fifo_data = [RespEntry {
             chan: 0,
             tid: 0,
@@ -5541,43 +5485,66 @@ impl<
             data: 0,
             beat_data: DCACHE_BEAT_ZERO,
             exok: false,
-            hit: false,
             fault: 0,
             cflow_hint: 0,
+            retry: false,
+            age: 0,
         }; RESP_DEPTH];
         let mut next_fifo_count = 0usize;
         let mut n_load = 0usize;
-        let mut n_store = 0usize;
-        let mut n_probe = 0usize;
         let mut k = 0;
         while k < self.state_fifo_count {
-            let e = self.state_fifo_data[self.state_fifo_head.wrapping_add(k) % RESP_DEPTH];
+            let mut e = self.state_fifo_data[self.state_fifo_head.wrapping_add(k) % RESP_DEPTH];
             let mut emitted = false;
-            if e.chan == CHAN_PROBE {
-                if n_probe < 1 && self.lsq_dcache_va_probe_resp.rdy() {
-                    self.lsq_dcache_va_probe_resp.call(VAProbeResp {
-                        tag: e.key,
-                        hit: e.hit,
-                        data: e.data,
-                    });
-                    n_probe = n_probe.wrapping_add(1);
-                    emitted = true;
+            if e.chan == CHAN_LOAD && n_load < load_budget && self.lsq_dcache_load_resp.rdy() {
+                self.lsq_dcache_load_resp.call(LoadDCacheResp {tid: e.tid,
+                    idx: e.key,
+                    is_frag1: e.is_frag1,
+                    data: e.data,
+                    fault: e.fault,
+                    cflow_hint: e.cflow_hint,
+                    beat_data: e.beat_data,
+                    exok: e.exok,
+                    retry: e.retry,
+                });
+                n_load = n_load.wrapping_add(1);
+                emitted = true;
+            }
+            if !emitted {
+                if e.age < L1D_MAX_DEFERRALS {
+                    e.age = e.age.wrapping_add(1);
                 }
-            } else if e.chan == CHAN_LOAD {
-                if n_load < N_RD && self.lsq_dcache_load_resp.rdy() {
-                    self.lsq_dcache_load_resp.call(LoadDCacheResp {tid: e.tid,
-                        idx: e.key,
-                        is_frag1: e.is_frag1,
-                        data: e.data,
-                        fault: e.fault,
-                        cflow_hint: e.cflow_hint,
-                        beat_data: e.beat_data,
-                        exok: e.exok,
-                    });
-                    n_load = n_load.wrapping_add(1);
-                    emitted = true;
-                }
-            } else if n_store < 1 && self.lsq_dcache_store_resp.rdy() {
+                next_fifo_data[next_fifo_count] = e;
+                next_fifo_count = next_fifo_count.wrapping_add(1);
+            }
+            k += 1;
+        }
+        let mut fi = 0usize;
+        while fi < fifo_push_count {
+            next_fifo_data[next_fifo_count] = fifo_push[fi];
+            next_fifo_count = next_fifo_count.wrapping_add(1);
+            fi += 1;
+        }
+        let mut next_store_fifo_data = [RespEntry {
+            chan: 0,
+            tid: 0,
+            key: 0,
+            is_frag1: false,
+            data: 0,
+            beat_data: DCACHE_BEAT_ZERO,
+            exok: false,
+            fault: 0,
+            cflow_hint: 0,
+            retry: false,
+            age: 0,
+        }; L1D_STORE_RESP_DEPTH];
+        let mut next_store_fifo_count = 0usize;
+        let mut n_store = 0usize;
+        let mut k = 0;
+        while k < self.state_store_fifo_count {
+            let e = self.state_store_fifo_data[k];
+            let mut emitted = false;
+            if n_store < 1 && self.lsq_dcache_store_resp.rdy() {
                 self.lsq_dcache_store_resp.call(StoreDCacheResp {tid: e.tid,
                     idx: e.key,
                     is_frag1: e.is_frag1,
@@ -5588,15 +5555,15 @@ impl<
                 emitted = true;
             }
             if !emitted {
-                next_fifo_data[next_fifo_count] = e;
-                next_fifo_count = next_fifo_count.wrapping_add(1);
+                next_store_fifo_data[next_store_fifo_count] = e;
+                next_store_fifo_count = next_store_fifo_count.wrapping_add(1);
             }
             k += 1;
         }
         let mut fi = 0usize;
-        while fi < fifo_push_count {
-            next_fifo_data[next_fifo_count] = fifo_push[fi];
-            next_fifo_count = next_fifo_count.wrapping_add(1);
+        while fi < store_push_count {
+            next_store_fifo_data[next_store_fifo_count] = store_push[fi];
+            next_store_fifo_count = next_store_fifo_count.wrapping_add(1);
             fi += 1;
         }
 
@@ -5755,9 +5722,12 @@ impl<
         self.next_step.set(L1DStepDelta {
             next_fifo_data,
             next_fifo_count,
+            next_store_fifo_data,
+            next_store_fifo_count,
             evict_pop_count,
             evict_push_count,
             evict_push,
+            evict_push_id,
             ack_pop_count,
             ack_push_count,
             ack_push,
@@ -5767,6 +5737,7 @@ impl<
             next_sbuf_attempted: work_sbuf_attempted,
             snoop_ack_pop,
             snoop_ack_push,
+            snoop_ack_push_wait,
             sbuf_absorb,
             sbuf_drop_idx,
             sbuf_drain,
@@ -5777,11 +5748,9 @@ impl<
             next_held_load_defer: work_held_load_defer,
             next_sbuf_defer,
             next_held_store: work_store,
-            next_held_pl2_load_resp: work_pl2_load,
+            next_held_pl2_load_resp: work_pl2_loads,
             next_held_pl2_store_resp: work_pl2_store,
             next_held_ctrl_cmd: work_ctrl,
-            next_probe_track: work_probes,
-            next_held_probe_leg,
             next_bypass: work_bypass,
             next_relay_snap: work_relay_snap,
             next_paired_pipe: work_paired_pipe,
@@ -5804,6 +5773,8 @@ impl<
             self.state_fifo_data = d.next_fifo_data;
             self.state_fifo_head = 0;
             self.state_fifo_count = d.next_fifo_count;
+            self.state_store_fifo_data = d.next_store_fifo_data;
+            self.state_store_fifo_count = d.next_store_fifo_count;
             self.state_held_load_defer = d.next_held_load_defer;
             self.state_sbuf_defer = d.next_sbuf_defer;
 
@@ -5818,6 +5789,7 @@ impl<
                 let dst =
                     self.state_evict_head.wrapping_add(self.state_evict_count) % L1D_EVICT_Q_DEPTH;
                 self.state_evict_data[dst] = d.evict_push[ei];
+                self.state_evict_id[dst] = d.evict_push_id[ei];
                 self.state_evict_count = self.state_evict_count.wrapping_add(1);
                 ei += 1;
             }
@@ -5843,12 +5815,28 @@ impl<
                     self.state_snoop_ack_head.wrapping_add(1) % L1D_SNOOP_ACK_Q_DEPTH;
                 self.state_snoop_ack_count = self.state_snoop_ack_count.wrapping_sub(1);
             }
+            // Each departure-notice transfer this cycle counts
+            // toward every ack queued before it (spec 3.10).
+            // An ack pushed this cycle already accounted for
+            // this cycle's pop in its wait, so it is stored
+            // after the decrement and never double-counts.
+            if d.evict_pop_count > 0 {
+                let mut wi = 0;
+                while wi < self.state_snoop_ack_count {
+                    let at = self.state_snoop_ack_head.wrapping_add(wi)
+                        % L1D_SNOOP_ACK_Q_DEPTH;
+                    self.state_snoop_ack_wait[at] =
+                        self.state_snoop_ack_wait[at].saturating_sub(d.evict_pop_count);
+                    wi += 1;
+                }
+            }
             if let Some(ack) = d.snoop_ack_push {
                 let dst = self
                     .state_snoop_ack_head
                     .wrapping_add(self.state_snoop_ack_count)
                     % L1D_SNOOP_ACK_Q_DEPTH;
                 self.state_snoop_ack_data[dst] = ack;
+                self.state_snoop_ack_wait[dst] = d.snoop_ack_push_wait;
                 self.state_snoop_ack_count = self.state_snoop_ack_count.wrapping_add(1);
             }
 
@@ -5972,14 +5960,12 @@ impl<
                     pure::plru_touch_bits(self.state_repl_bits[index], way, a_lvls);
             }
 
-            // 7. Held requests & probe track.
+            // 7. Held requests.
             self.state_held_load = d.next_held_load;
             self.state_held_store = d.next_held_store;
             self.state_held_pl2_load_resp = d.next_held_pl2_load_resp;
             self.state_held_pl2_store_resp = d.next_held_pl2_store_resp;
             self.state_held_ctrl_cmd = d.next_held_ctrl_cmd;
-            self.state_probe_track = d.next_probe_track;
-            self.state_held_probe_leg = d.next_held_probe_leg;
             self.state_bypass = d.next_bypass;
             self.state_relay_snap = d.next_relay_snap;
             self.state_paired_pipe = d.next_paired_pipe;

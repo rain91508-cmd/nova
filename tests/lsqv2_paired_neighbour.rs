@@ -37,7 +37,7 @@ use nova::cl::types::{
     CacheCtrlAck, CacheLineBytes, DcacheBankByte, DirectDtlbReq, DirectDtlbResp, EvictNotify,
     FaultInfo, L1DPL2LoadReq, L1DPL2LoadResp, L1DPL2StoreReq, LoadDCacheResp, LoadToDCacheReq,
     PL2RefillPush, PairedLoadContinuation, PairedLoadPrologue, PairedLoadResp, PairedLoadStatus,
-    StoreDCacheResp, VAProbeResp, CACHE_LINE_ZERO, DCACHE_BANK_MAP_EMPTY, DIRECT_DTLB_FAST_MISS,
+    StoreDCacheResp, CACHE_LINE_ZERO, DCACHE_BANK_MAP_EMPTY, DIRECT_DTLB_FAST_MISS,
     DIRECT_DTLB_FAULT, DIRECT_DTLB_HIT, FAULT_NONE, MEM_TYPE_CACHEABLE, MEM_TYPE_NC,
 };
 use ratchet::{
@@ -101,7 +101,6 @@ sink!(ViolSink, ParentViolationSignal);
 sink!(StorePaSink, PsqDrainPaReq);
 sink!(AsyncFaultSink, PsqAsyncFaultOut);
 sink!(StoreRespSink, StoreDCacheResp);
-sink!(ProbeRespSink, VAProbeResp);
 sink!(Pl2StoreSink, L1DPL2StoreReq);
 sink!(AckSink, CacheCtrlAck);
 sink!(EvictSink, EvictNotify);
@@ -507,6 +506,7 @@ const DC_RESP_EMPTY: LoadDCacheResp = LoadDCacheResp {tid: 0,
     cflow_hint: 0,
     beat_data: [0; 16],
     exok: false,
+    retry: false,
 };
 
 #[cl_component]
@@ -851,7 +851,6 @@ impl Harness {
         let store_pa_sink = sim.add_named("store_pa_sink", StorePaSink::construct());
         let afault_sink = sim.add_named("afault_sink", AsyncFaultSink::construct());
         let store_resp_sink = sim.add_named("store_resp_sink", StoreRespSink::construct());
-        let probe_resp_sink = sim.add_named("probe_resp_sink", ProbeRespSink::construct());
         let pl2_store_sink = sim.add_named("pl2_store_sink", Pl2StoreSink::construct());
         let ack_sink = sim.add_named("ack_sink", AckSink::construct());
         let evict_sink = sim.add_named("evict_sink", EvictSink::construct());
@@ -926,11 +925,6 @@ impl Harness {
                 &mut d.lsq_dcache_store_resp,
                 &store_resp_sink,
                 StoreRespSink::recv_ref(),
-            );
-            bind(
-                &mut d.lsq_dcache_va_probe_resp,
-                &probe_resp_sink,
-                ProbeRespSink::recv_ref(),
             );
             bind(
                 &mut d.l1d_pl2_store_req,

@@ -3,6 +3,7 @@
 
 use nova::cl::cache_ctrl::{bind_release_ack_sink, CacheCtrlCL, ReleaseAckSinkCL};
 use nova::cl::types::{
+    RELEASE_ID_NONE,
     CacheCtrlAck, CacheCtrlCmd, EvictNotify, ReleaseEvent, CACHE_CTRL_ACK_EMPTY,
     CACHE_CTRL_CMD_EMPTY, CBO_CLEAN, CBO_FLUSH, CBO_INVAL, RELEASE_EVENT_EMPTY,
 };
@@ -211,7 +212,7 @@ fn test_cc1_release_fifo_order_rate_and_backpressure() {
 
     for la in [0x40u64, 0x80, 0xC0, 0x100] {
         let ev = h.evict_in.clone();
-        h.sim.tick_with(|| ev.call(EvictNotify { line_addr: la }));
+        h.sim.tick_with(|| ev.call(EvictNotify { line_addr: la, snoop_id: RELEASE_ID_NONE }));
     }
     h.tick();
     assert_eq!(h.dut.borrow().state_release_count, 4);
@@ -276,7 +277,7 @@ fn test_cc4_reset_and_independent_paths() {
     let ev = h.evict_in.clone();
     let cm = h.cmd_in.clone();
     h.sim.tick_with(|| {
-        ev.call(EvictNotify { line_addr: 0x40 });
+        ev.call(EvictNotify { line_addr: 0x40, snoop_id: RELEASE_ID_NONE });
         cm.call(CacheCtrlCmd {
             op: CBO_INVAL,
             line_addr: 0x80,
@@ -335,7 +336,7 @@ fn test_cc306_wrong_tag_ack_panics() {
 fn test_cc108_unaligned_evict_panics() {
     let mut h = Harness::<8>::new(None);
     let ev = h.evict_in.clone();
-    h.sim.tick_with(|| ev.call(EvictNotify { line_addr: 0x41 }));
+    h.sim.tick_with(|| ev.call(EvictNotify { line_addr: 0x41, snoop_id: RELEASE_ID_NONE }));
 }
 
 #[test]
@@ -345,7 +346,7 @@ fn test_schedule_seed_invariance_and_fst_trace() {
         let ev = h.evict_in.clone();
         let cm = h.cmd_in.clone();
         h.sim.tick_with(|| {
-            ev.call(EvictNotify { line_addr: 0x40 });
+            ev.call(EvictNotify { line_addr: 0x40, snoop_id: RELEASE_ID_NONE });
             cm.call(CacheCtrlCmd {
                 op: CBO_INVAL,
                 line_addr: 0x80,
@@ -369,7 +370,7 @@ fn test_schedule_seed_invariance_and_fst_trace() {
     let path = std::env::temp_dir().join("nova_cache_ctrl_trace.fst");
     h.sim.trace_fst(&path).expect("trace starts");
     let ev = h.evict_in.clone();
-    h.sim.tick_with(|| ev.call(EvictNotify { line_addr: 0x40 }));
+    h.sim.tick_with(|| ev.call(EvictNotify { line_addr: 0x40, snoop_id: RELEASE_ID_NONE }));
     h.tick();
     h.sim.trace_finish().expect("trace finish");
     let bytes = std::fs::read(&path).expect("fst readable");
