@@ -116,6 +116,77 @@ impl PmaTable {
 /// take value construction, not a call.
 pub const PMA_TABLE_DEFAULT: PmaTable = PmaTable::default_all_cacheable();
 
+impl PmaTable {
+    /// Platform table (Block section 2.5): the composed
+    /// core injects this table at construction. The region
+    /// list is the Sail platform map, single source
+    /// `config/nova_rv64.sail.json` (`memory.regions`):
+    /// `is_device_region` transcribes `mem_type`
+    /// `IOMemory`, `cacheable` transcribes the Sail
+    /// `cacheable` attribute.
+    ///
+    /// Order is last-match-wins, so the full-space entry
+    /// stands first. It is the coverage tail: an address
+    /// outside each platform region classifies cacheable
+    /// Memory, the composed behaviour before this table
+    /// existed. A device tail would make each stray
+    /// address side-effecting and commit-gated. The
+    /// access-check map (`pma_check_en`, MMU spec
+    /// section 2) still faults outside the platform
+    /// regions when a testbench enables it, so the tail
+    /// grants no access by itself.
+    pub const fn platform() -> Self {
+        let mut regions = [PMA_REGION_EMPTY; MAX_PMA_REGIONS];
+        // Coverage tail: all physical memory, cacheable
+        // Memory. Later entries override it.
+        regions[0] = PmaRegion {
+            valid: true,
+            base: 0,
+            size: 0, // 0 means full 64-bit address space
+            is_device_region: false,
+            cacheable: true,
+        };
+        // Device tree: 0x1000 + 4 KiB, IOMemory, read-only,
+        // cacheable in the Sail map. The device arm of
+        // classify() ignores `cacheable`, so the range
+        // classifies deviceIo (7).
+        regions[1] = PmaRegion {
+            valid: true,
+            base: 0x1000,
+            size: 0x1000,
+            is_device_region: true,
+            cacheable: true,
+        };
+        // MMIO: 0x0200_0000 + 256 MiB, IOMemory,
+        // non-cacheable. The range holds the CLINT at
+        // 0x0200_0000 and the interrupt generator at
+        // 0x0c00_0000. It classifies deviceIo (7).
+        regions[2] = PmaRegion {
+            valid: true,
+            base: 0x0200_0000,
+            size: 0x1000_0000,
+            is_device_region: true,
+            cacheable: false,
+        };
+        // Main memory: 0x8000_0000 + 2 GiB, MainMemory,
+        // cacheable and executable. It classifies
+        // cacheable Memory (0). The entry is explicit
+        // although the tail agrees today: a tail change
+        // must not move main memory with it.
+        regions[3] = PmaRegion {
+            valid: true,
+            base: 0x8000_0000,
+            size: 0x8000_0000,
+            is_device_region: false,
+            cacheable: true,
+        };
+        Self { regions, len: 4 }
+    }
+}
+
+/// Platform table as a constant, for composed injection.
+pub const PMA_TABLE_PLATFORM: PmaTable = PmaTable::platform();
+
 /// Data TLB translation command class (Block §3.1, MMU spec section 3.1).
 pub const CMD_LD: u8 = 0;
 pub const CMD_ST: u8 = 1;

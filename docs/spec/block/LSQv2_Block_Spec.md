@@ -319,7 +319,24 @@ Each set is also bounded by the configuration's own stated `MaxThreads`. The ROB
 
 ### 2.5 PMA injection surface
 
-`PMA_REGIONS`: a construction-time / testbench-injected ordered list of `{base, size, is_device_region, cacheable}` entries. The last match wins. The default table covers all of physical memory as cacheable Memory. Each test declares its own device/NC ranges. A test-supplied table that does not cover an address has no default. Classification of an unmatched address is a test defect. The classification function asserts on no match. Only the classification function (§5) consumes the list. Out of scope: PMP, `memBackTypeMM` as a separate signal (the signal is folded into `is_device_region`), YAML/CSR reconfiguration at runtime.
+`PMA_REGIONS`: a construction-time ordered list of `{base, size, is_device_region, cacheable}` entries. The last match wins. Only the classification function (§5) consumes the list.
+
+The composed core injects the platform table at construction. The platform table is the Sail region list, single source `config/nova_rv64.sail.json` (`memory.regions`). `is_device_region` transcribes `mem_type` `IOMemory`. `cacheable` transcribes the Sail `cacheable` attribute. The entries, in order:
+
+| Base | Size | `is_device_region` | `cacheable` | Region |
+|---|---|---|---|---|
+| `0` | full space | false | true | Coverage tail |
+| `0x1000` | `0x1000` | true | true | Device tree, read-only |
+| `0x0200_0000` | `0x1000_0000` | true | false | MMIO, CLINT and interrupt generator |
+| `0x8000_0000` | `0x8000_0000` | false | true | Main memory, executable |
+
+The full-space entry stands first. The last match wins, so each platform entry overrides the tail. The tail is cacheable Memory: an address outside each platform region classifies as it did before the platform table existed. A device tail makes each stray address side-effecting and commit-gated. The tail grants no access by itself: the access check (MMU §2, §3.2) faults outside the platform regions when a testbench enables it. The main-memory entry is explicit although the tail agrees today. A tail change must not move main memory with it.
+
+The standalone construction default is one full-space cacheable Memory entry. A testbench can replace the table after construction, composed or standalone. Each test declares its own device/NC ranges that way. Reset restores the construction default, so a testbench that resets re-injects (MMU §4.17). A test-supplied table that does not cover an address has no default. Classification of an unmatched address is a test defect. The classification function asserts on no match.
+
+`pma_check_en` is the access-check enable beside the table. Its contract stands at MMU §2 and §3.2: construction state, default off, on in the Sail cosimulation testbench, check map equal to the platform regions above. The check map is fixed. A replaced table does not move the check map.
+
+Out of scope: PMP, `memBackTypeMM` as a separate signal (the signal is folded into `is_device_region`), YAML/CSR reconfiguration at runtime.
 
 ### 2.6 Validation constraints (machine-checkable)
 

@@ -109,8 +109,8 @@ and 4.14.
 
 Fix slices on the same base, uncommitted. Ranked gaps
 1, 2, and 5 are closed. Defects 3 and 4 are fixed.
-Ranked gap 3 is closed below. Ranked gaps 4 and 6 stand
-as written.
+Ranked gap 3 is closed below. Ranked gap 4 is closed
+below. Ranked gap 6 stands as written.
 
 1. Combined hit fault taxonomy: fixed. The combined
    entry and the L2 row carry the virtual-supervisor
@@ -146,3 +146,22 @@ census row changes here.
    contract now stands at MMU spec section 3.8. The LSQ
    stale producer text is corrected. L1D-1 residue is
    spec conformance and echo/wakeup tables only.
+
+6. PMA table injection and `pma_check_en` spec silence:
+   closed 2026-12-31 by user ruling, option A. The
+   composed core injects the platform table at
+   construction. The table is the Sail region list
+   `config/nova_rv64.sail.json` (`memory.regions`) plus
+   a full-space cacheable coverage entry first, so an
+   address outside the platform regions classifies as
+   before. The device tree range and the MMIO range
+   classify device. Main memory classifies cacheable.
+   The standalone default stays all-cacheable. A
+   testbench can replace the table. `pma_check_en` now
+   stands in MMU spec sections 2, 3.2, 4.11, and 4.17
+   and LSQ Block section 2.5: construction state,
+   default off, on in the Sail cosimulation testbench,
+   check map equal to the platform regions. The check
+   map stays a fixed predicate. No derivation from the
+   table stands in this slice. Record:
+   landing_2026-12-31-mmu-pma-platform-injection.md.

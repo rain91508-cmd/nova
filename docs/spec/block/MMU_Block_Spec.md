@@ -123,6 +123,27 @@ No dead parameter exists. No parameter names unused state.
 Every structure in this spec has a read path. No write-only
 state exists.
 
+Two construction values stand beside the parameters. The
+first value is `pma_regions`, the region table for memory
+type classification. The table form and the platform table
+stand at LSQ Block §2.5. The construction default covers
+all physical memory as cacheable Memory. The composed core
+injects the platform table at construction. A testbench
+can replace the table after construction.
+
+The second value is `pma_check_en`, the platform access
+check enable. The default is off. The Sail cosimulation
+testbench turns the check on. No other composed form turns
+the check on. With the check on, MMU tests each access
+against the platform map. Main memory at `0x8000_0000`,
+size `0x8000_0000`, takes read, write, and fetch. The MMIO
+range at `0x0200_0000`, size `0x1000_0000`, takes read and
+write. The device tree range at `0x1000`, size `0x1000`,
+takes read only. Each other access answers an access
+fault (§4.11). The check map is fixed. A replaced region
+table does not move the check map. With the check off, the
+map makes no fault. Classification still runs.
+
 ## 3. Interfaces
 
 ### 3.1 Data request port
@@ -204,7 +225,17 @@ takes the leaf page-based memory type as its second input
 (§4.8, §4.9). The classification function and the region
 table stand at the LSQ Block spec, sections 2.5 and 5.2.
 The identity path has no page table entry. The identity
-path classifies with the PMA value alone.
+path classifies with the PMA value alone. The composed
+core injects the platform table at construction (LSQ
+Block §2.5). An MMIO address then classifies as a device
+type. A main memory address classifies as cacheable. A
+testbench can replace the table. The standalone default
+stays all-cacheable.
+
+The platform access check stands at §2. `pma_check_en`
+gates the check. The default is off. The Sail cosimulation
+testbench turns the check on. The check map is the
+platform region list.
 
 ### 3.3 Instruction ports
 
@@ -807,6 +838,14 @@ requester takes the fault at its normal point. The walker
 does not re-read the leaf. The fault answer needs no second
 response.
 
+The platform access check makes an access fault. The check
+is §2 `pma_check_en`. The fault code follows the access
+class in the table above. A fetch outside main memory
+faults with code 1. A load outside the map faults with
+code 5. A store class access outside the map faults with
+code 7. The check is off by default, so the map makes no
+fault in the composed form.
+
 ### 4.12 Fill and replacement
 
 A walk fill writes the requesting L1 array. The fill writes
@@ -965,6 +1004,12 @@ queue. Reset empties each response queue.
 
 Reset idles each walker. Reset clears the fence generation. Reset clears
 each barrier state. No entry is pre-filled.
+
+Reset restores each construction value (§2). The region
+table returns to the all-cacheable default. The access
+check returns to off. A testbench that resets after
+construction injects the table again. A testbench that
+resets sets `pma_check_en` again.
 
 ## 5. Timing and Flows
 

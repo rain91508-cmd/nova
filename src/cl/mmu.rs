@@ -1558,13 +1558,23 @@ pub struct MMUCL<
 
     #[state(default = 0)]
     pub state_fence_gen: u64,
+    /// Platform access check enable (MMU spec sections 2
+    /// and 3.2). Construction-time state, default off.
+    /// When on, an access outside the platform map
+    /// answers an access fault: main memory read, write,
+    /// and fetch; the MMIO range read and write; the
+    /// device-tree range read only. The Sail cosimulation
+    /// testbench turns it on. Reset restores off.
     #[state(default = false)]
     pub pma_check_en: bool,
     /// PMA region table for `memory_type` classification
     /// (LSQ Block sections 2.5 and 5.2). Construction-time
-    /// state like `pma_check_en`: the testbench injects the
-    /// table; the default covers all physical memory as
-    /// cacheable Memory. The step delta does not carry it.
+    /// state like `pma_check_en`. The construction
+    /// default covers all physical memory as cacheable
+    /// Memory. The composed core injects the platform
+    /// table at build. A testbench can replace the table
+    /// after construction. Reset restores the default.
+    /// The step delta does not carry it.
     #[state(default = PMA_TABLE_DEFAULT)]
     pub pma_regions: PmaTable,
     #[state(default = false)]

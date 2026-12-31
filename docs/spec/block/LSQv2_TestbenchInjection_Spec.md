@@ -8,7 +8,7 @@ All statements in this file are requirements. Words in the prose of this file ha
 > **Sibling specs:** the sub-blocks' test obligations (their tests consume these injectors)
 > **Implementation:** `pymtl3/o3-block-tests/LSQv2_TestbenchInjection/` (injector fixtures and tests)
 
-Three behaviors have no producer in the model. Nothing snoops this core, so no RAR release marking exists. No attribute source exists, so no per-test PMA regions exist. The decode/rename split does not exist yet, so no vector uops exist. This spec defines the testbench-side injection surface that makes those behaviors testable from day one. It also defines the responder-side assertions that every `memoryType` test relies on.
+Three behaviors have no producer in the model. Nothing snoops this core, so no RAR release marking exists. The composed core injects the platform PMA table (Block §2.5), so per-test PMA regions exist only as a testbench replacement. The decode/rename split does not exist yet, so no vector uops exist. This spec defines the testbench-side injection surface that makes those behaviors testable from day one. It also defines the responder-side assertions that every `memoryType` test relies on.
 
 The dcache responder serves cflow beats: VLEN-bank-parallel, one beat for each cflow. The vector uop stub emits the instruction-to-uops decomposition with the E4a operand set. Translate responses carry the tag. A maintenance-action responder serves CBO drains. This spec specifies the harness, not LSQ behavior. Every injector drives an already-specified LSQ port (Block §3). No injector adds LSQ-internal reach.
 
@@ -17,7 +17,7 @@ The dcache responder serves cflow beats: VLEN-bank-parallel, one beat for each c
 The LSQv2 variant is declared at Block §0. This file follows that declaration. Sections 1 to 4 are the harness surfaces. Section 1 is the RAR release injector. Section 2 is the PMA injection. Section 3 is the vector uop stub and the other producers. Section 4 is the responder obligations. The four sections are not the template's Interfaces, State, Functionalities, and Timing sections.
 
 - **The RAR release injector is mandatory.** A structure that exists but is never driven validates no behavior. The injector of §1 is a required surface, not an optional one.
-- **The PMA table is injected.** A test injects the PMA table at construction or per test (§2). The classification semantics are Block §5. This spec only injects the table. Module-level truth-table tests use a hand-written oracle. A test never imports the model's own classifier as its oracle.
+- **The PMA table is injected.** The composed core injects the platform table at construction (Block §2.5). A test can replace the table at construction or per test (§2). The classification semantics are Block §5. This spec only injects the table. Module-level truth-table tests use a hand-written oracle. A test never imports the model's own classifier as its oracle.
 - **The vector uop stub emits synthetic uops.** The stub (§3) emits synthetic VLEN-sized uops. The LSQ vector block tests run on the stub before the real decode/rename split exists. The real split proceeds against the same port shape (Block §3.5(a)).
 - **The three memory interfaces stay testbench-served.** The responders of §4 serve them through the monkey-patch surface.
 - **Rate and determinism.** Injectors call LSQ ports at most one call per port per cycle. Every test runs with det=1. The injection API must not perturb scheduling.
@@ -63,9 +63,10 @@ Releases are queued and fired from the testbench tick. The DUT sees at most one 
 
 | Item | Contract |
 |---|---|
-| API | `pma_regions(list_of_{base, size, is_device_region, cacheable})` replaces the default all-cacheable table for the constructed DUT. The replacement happens at construction time. The table is not runtime-mutable. |
+| API | `pma_regions(list_of_{base, size, is_device_region, cacheable})` replaces the table of the constructed DUT. The replaced table is the standalone all-cacheable default or the composed platform table (Block §2.5). The replacement happens at construction time. The table is not runtime-mutable. Reset restores the construction default, so a test that resets injects again (MMU §4.17). |
 | PBMT override | `pbmt_map(list_of_{vaddr, pbmt})` declares per-page PBMT values. An entry matches a translation if and only if the entry's `vaddr` and the request's `vaddr` lie in the same 4 K page. PBMT is a per-page value: Block §5.2 takes it from the PTE, so one page carries one PBMT. The map is read for each `translate_req`, on the request's own `vaddr`. The matched entry's `pbmt` reaches the response only through `classify(paddr, pbmt)` at the E2 responder (§4 #3). The `translate_result` carries the `memory_type` that the call returns. It has no `pbmt` field of its own. The map drives the "PBMT ≠ 0 overrides PMA" truth-table cases (Block §5.2). Overlapping entries: the last match wins. List order is priority: a later entry shadows an earlier one for every translation that both entries match. |
-| Default | With no injection, one region covers all of physical memory as `{is_device_region=False, cacheable=True}`. The `pbmt` is PMA everywhere. |
+| Default | With no injection, the standalone form has one region over all of physical memory as `{is_device_region=False, cacheable=True}`. The composed form has the platform table of Block §2.5. The `pbmt` is PMA everywhere. |
+| Access check | `pma_check_en` is construction state beside the table (MMU §2, §3.2). The default is off. The Sail cosimulation testbench turns it on. The check map is the platform region list. A replaced table does not move the check map. |
 | Feeds | The table feeds the Block §5 tests: the truth table for each region and PBMT pair. It feeds the LoadUnit probe-fires-regardless tests. It feeds the PSQ memoryType-on-request tests. |
 | Constraint | Regions may overlap: the last match wins (Block §2.5). Entries of `pbmt_map` may overlap under the same rule. The injector does not merge regions. The injector does not validate semantics beyond the Block §2.6 constraints. |
 

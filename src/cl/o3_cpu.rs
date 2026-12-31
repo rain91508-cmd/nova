@@ -58,6 +58,7 @@ use crate::cl::frontend::FrontendBridgeCL;
 use crate::cl::icache_v2::ICacheV2CL;
 use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
+use crate::cl::lsq_v2::types::PMA_TABLE_PLATFORM;
 use crate::cl::lsq_v2::psq::{PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY};
 use crate::cl::mmu::MMUCL;
 use crate::cl::o3_core::O3Core;
@@ -3392,6 +3393,15 @@ impl<
         }
         let icache = sim.add_named(&format!("{prefix}_icache"), ic_comp);
         let mmu = sim.add_named(&format!("{prefix}_mmu"), MmuT::<NT, LANES>::construct());
+        // Platform PMA injection (LSQ Block section 2.5,
+        // MMU spec section 3.2): the composed core
+        // classifies against the Sail platform map, not
+        // the all-cacheable construction default. A
+        // testbench can replace `pma_regions` after build;
+        // reset restores the construction default, so a
+        // testbench that resets re-injects (MMU spec
+        // section 4.17).
+        mmu.borrow_mut().pma_regions = PMA_TABLE_PLATFORM;
         let l1d = sim.add_named(&format!("{prefix}_l1d"), L1dT::construct());
         let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct_demand_wire());
         let cache_ctrl = sim.add_named(&format!("{prefix}_cctrl"), CcT::construct());

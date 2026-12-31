@@ -16,7 +16,8 @@
 //! answers; the repeat case names the same virtual page, so
 //! the last-page entry or the data TLB answers.
 
-use nova::cl::lsq_v2::types::{pure as lsq_pure, PmaRegion, PmaTable};
+use nova::cl::lsq_v2::types::{pure as lsq_pure, PmaRegion, PmaTable, PMA_TABLE_PLATFORM};
+use nova::cl::o3_cpu::O3Cpu;
 use nova::cl::mmu::MMUCL;
 use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
@@ -626,3 +627,72 @@ fn pbmte_fetch_leaf_and_hit() {
     assert_eq!(refused_hit.fault, 12, "fetch hit under clear faults");
 }
 
+
+/// Platform table (Block section 2.5): the Sail region
+/// list `config/nova_rv64.sail.json` (`memory.regions`)
+/// plus the full-space cacheable coverage tail first.
+/// Expected values are the Block section 5.1 encodings:
+/// device ranges classify 7, main memory and each
+/// address outside the platform regions classify 0.
+#[test]
+fn platform_table_classifies_sail_regions() {
+    let t = PMA_TABLE_PLATFORM;
+    let cases = [
+        (0x0, MEM_CACHEABLE, "tail below the device tree"),
+        (0x0ffc, MEM_CACHEABLE, "tail below the device tree"),
+        (0x1000, MEM_DEVICE, "device tree base"),
+        (0x1ffc, MEM_DEVICE, "device tree end"),
+        (0x2000, MEM_CACHEABLE, "tail past the device tree"),
+        (0x01ff_ffff, MEM_CACHEABLE, "tail below MMIO"),
+        (0x0200_0000, MEM_DEVICE, "MMIO base, CLINT"),
+        (0x0c00_0000, MEM_DEVICE, "interrupt generator"),
+        (0x11ff_ffff, MEM_DEVICE, "MMIO end"),
+        (0x1200_0000, MEM_CACHEABLE, "tail past MMIO"),
+        (0x7fff_ffff, MEM_CACHEABLE, "tail below main memory"),
+        (0x8000_0000, MEM_CACHEABLE, "main memory base"),
+        (0xffff_ffff, MEM_CACHEABLE, "main memory end"),
+        (0x1_0000_0000, MEM_CACHEABLE, "tail past main memory"),
+    ];
+    for (pa, expected, what) in cases {
+        assert_eq!(
+            lsq_pure::classify_mem_type(&t, pa, 0),
+            expected,
+            "{what} at {pa:#x}"
+        );
+    }
+}
+
+/// Composed injection (Block section 2.5, MMU spec
+/// section 3.2): `O3Cpu::build` installs the platform
+/// table in the composed MMU, so an MMIO address
+/// classifies device and a main-memory address
+/// classifies cacheable with no testbench injection.
+/// The standalone construction default stays
+/// all-cacheable (`default_table_is_all_cacheable`).
+#[test]
+fn composed_build_injects_platform_table() {
+    let handle = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut sim = Sim::new();
+            let cpu: O3Cpu<1, 32, 16, 16> = O3Cpu::build(&mut sim, "pma_cpu", 1, false);
+            let table = cpu.mmu.borrow().pma_regions;
+            assert_eq!(table, PMA_TABLE_PLATFORM, "composed table");
+            assert_eq!(
+                lsq_pure::classify_mem_type(&table, 0x0200_0000, 0),
+                MEM_DEVICE,
+                "composed MMIO classifies device"
+            );
+            assert_eq!(
+                lsq_pure::classify_mem_type(&table, 0x8000_0000, 0),
+                MEM_CACHEABLE,
+                "composed main memory classifies cacheable"
+            );
+            assert!(
+                !cpu.mmu.borrow().pma_check_en,
+                "access check stays off composed"
+            );
+        })
+        .expect("spawn composed PMA test thread");
+    handle.join().expect("composed PMA test thread panicked");
+}
