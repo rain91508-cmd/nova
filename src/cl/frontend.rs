@@ -16,6 +16,8 @@
 //!   `csr_vm_read`) to be bound by the parent (`O3Core` or testbench).
 
 use crate::cl::bac_v2::BACV2;
+use crate::cl::btb_v2::LookaheadPairedBtbCL;
+use crate::cl::pair_predict::PairPredictCL;
 use crate::cl::bpred_unit_v2::transport::WindowTransport;
 use crate::cl::bimodal_v2::{BimodalV2CL, CPredPerfCensus};
 use crate::cl::bpred_unit_v2::{
@@ -350,6 +352,8 @@ pub struct FrontendV2<
     pub l1_cpred: L1CPredHandle<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>,
     pub transport: Option<CompHandle<WindowTransport<NT, LATENCY>>>,
     pub btb_l2: Option<CompHandle<BtbL2T<64>>>,
+    pub pair_btb: Option<CompHandle<LookaheadPairedBtbCL<64, 2>>>,
+    pub pair_pred: Option<CompHandle<PairPredictCL<NT>>>,
     pub clear_pair: Option<CompHandle<BTBTargetedClearPair>>,
     pub l2_cpred: Option<L2CPredHandle<CPRED_L2_COUNTERS, GHR_WIDTH, HIST_DEPTH>>,
     pub ras: CompHandle<RAS<RAS_DEPTH, NT, HIST_DEPTH>>,
@@ -515,7 +519,7 @@ impl<
             _ => unreachable!(),
         };
 
-        let (transport, btb_l2, clear_pair, l2_cpred) = if L2_ENABLE {
+        let (transport, btb_l2, clear_pair, l2_cpred, pair_btb, pair_pred) = if L2_ENABLE {
             let tr = sim.add_named(
                 &format!("{prefix}_transport"),
                 TransportT::<NT, LATENCY>::construct(),
@@ -549,9 +553,22 @@ impl<
                 },
                 _ => unreachable!(),
             };
-            (Some(tr), Some(bl2), Some(cp), Some(c2))
+            let (pbtb, ppred) = if PAIR_ENABLE {
+                let pb = sim.add_named(
+                    &format!("{prefix}_pair_btb"),
+                    LookaheadPairedBtbCL::<64, 2>::construct(),
+                );
+                let pp = sim.add_named(
+                    &format!("{prefix}_pair_pred"),
+                    PairPredictCL::<NT>::construct(),
+                );
+                (Some(pb), Some(pp))
+            } else {
+                (None, None)
+            };
+            (Some(tr), Some(bl2), Some(cp), Some(c2), pbtb, ppred)
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None, None)
         };
 
         let ras = sim.add_named(&format!("{prefix}_ras"), RasT::<HIST_DEPTH, NT>::construct());
@@ -656,9 +673,6 @@ impl<
                             bind(&mut p.cpred_chkpt_write[0], gsh, G1::<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>::chkpt_write_ref());
                             bind(&mut p.cpred_chkpt_payload[0], gsh, G1::<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>::chkpt_payload_at_ref());
                         }
-                        if PAIR_ENABLE {
-                            bind(&mut p.cpred_batch_lookup_at_ghr[0], gsh, G1::<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>::batch_lookup_at_ghr_ref());
-                        }
                     }
                 }
                 L1CPredHandle::Bimodal(bim) => {
@@ -679,9 +693,6 @@ impl<
                         if L2_CPRED == CPRED_TAGE {
                             bind(&mut p.cpred_chkpt_write[0], bim, B1::<GSH_CTRS, HIST_DEPTH>::chkpt_write_ref());
                             bind(&mut p.cpred_chkpt_payload[0], bim, B1::<GSH_CTRS, HIST_DEPTH>::chkpt_payload_at_ref());
-                        }
-                        if PAIR_ENABLE {
-                            bind(&mut p.cpred_batch_lookup_at_ghr[0], bim, B1::<GSH_CTRS, HIST_DEPTH>::batch_lookup_at_ghr_ref());
                         }
                     }
                 }
@@ -722,8 +733,15 @@ impl<
                     bind(&mut p.l2_transport_due_b[0], tr, TransportT::<NT, LATENCY>::due_head_b_ref());
                     bind(&mut p.l2_transport_finalize_pair[0], tr, TransportT::<NT, LATENCY>::finalize_pair_ref());
                     bind(&mut p.l2_transport_finalize_a_retry_b[0], tr, TransportT::<NT, LATENCY>::finalize_a_retry_b_ref());
-                    bind(&mut p.btb_window_peek[0], &btb, BtbL1T::fixed_window_peek_ref());
                     bind(&mut p.btb_l2_window_peek[0], bl2, BtbL2T::<64>::committed_window_ref());
+                    let pbtb = pair_btb.as_ref().unwrap();
+                    let ppred = pair_pred.as_ref().unwrap();
+                    bind(&mut p.pair_btb_check[0], pbtb, LookaheadPairedBtbCL::<64, 2>::check_candidate_ref());
+                    bind(&mut p.pair_btb_stage[0], pbtb, LookaheadPairedBtbCL::<64, 2>::read_leader_for_next_ref());
+                    bind(&mut p.pair_btb_invalidate[0], pbtb, LookaheadPairedBtbCL::<64, 2>::invalidate_candidate_ref());
+                    bind(&mut p.pair_btb_learn[0], pbtb, LookaheadPairedBtbCL::<64, 2>::learn_descriptor_ref());
+                    bind(&mut p.pair_pred_query[0], ppred, PairPredictCL::<NT>::query_ref());
+                    bind(&mut p.pair_pred_train[0], ppred, PairPredictCL::<NT>::train_ref());
                 }
 
                 match l2_cpred.as_ref().unwrap() {
@@ -811,6 +829,8 @@ impl<
             l1_cpred,
             transport,
             btb_l2,
+            pair_btb,
+            pair_pred,
             clear_pair,
             l2_cpred,
             ras,

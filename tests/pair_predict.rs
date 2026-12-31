@@ -1,7 +1,7 @@
 //! Phase 1C standalone acceptance tests for `PairPredictCL` (BPredUnitv2 §6.6b).
 
 use nova::cl::pair_predict::{
-    PairDescriptor, PairPredictCL, PairPredictQuery, PairTrainFeedback,
+    PairDescriptor, PairPredictCL, PairPredictQuery, PairTrainFeedback, PAIR_DESCRIPTOR_EMPTY,
 };
 use nova::cl::types::BtbOwnerRef;
 use ratchet::Sim;
@@ -26,6 +26,7 @@ fn make_desc() -> PairDescriptor {
         b_has_direct_call: false,
         b_has_forbidden_ctrl: false,
         group_inst_count: 4,
+        ..PAIR_DESCRIPTOR_EMPTY
     }
 }
 

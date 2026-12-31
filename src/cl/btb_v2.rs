@@ -549,19 +549,23 @@ impl<const SETS: usize, const WAYS: usize> LookaheadPairedBtbCL<SETS, WAYS> {
     /// Stage the next candidate from the current group leader PC (held if not replaced/invalidated).
     #[callee(vis = bypass)]
     pub fn read_leader_for_next(&mut self, leader_pc: u64) {
-        self.pending_stage_leader.set(leader_pc);
+        if !self.pending_stage_leader.valid() {
+            self.pending_stage_leader.set(leader_pc);
+        }
     }
 
     /// Invalidate registered candidate on redirect, correction, context change, or code invalidation.
     #[callee(vis = bypass)]
     pub fn invalidate_candidate(&mut self) {
-        self.pending_invalidate_cand.set(true);
+        if !self.pending_invalidate_cand.valid() {
+            self.pending_invalidate_cand.set(true);
+        }
     }
 
     /// Learn or update a pair descriptor (validates owner if `expected_owner.valid`).
     #[callee(vis = bypass)]
     pub fn learn_descriptor(&mut self, req: PairedBtbLearnReq) {
-        if req.valid {
+        if req.valid && !self.pending_learn.valid() {
             self.pending_learn.set(req);
         }
     }

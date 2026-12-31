@@ -12,7 +12,7 @@
 //!   survives), rejecting stale owner/generation and squashed feedback.
 
 use crate::cl::params::MAX_THREADS;
-use crate::cl::types::{BtbOwnerRef, BTB_OWNER_REF_EMPTY};
+use crate::cl::types::{BranchType, BtbOwnerRef, BTB_OWNER_REF_EMPTY};
 use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
 
 pub const PAIR_CONF_ENTRIES: usize = 512;
@@ -42,6 +42,12 @@ pub struct PairDescriptor {
     pub b_has_direct_call: bool,
     pub b_has_forbidden_ctrl: bool, // return, indirect, split, or replay
     pub group_inst_count: u8,
+    pub b_term_slot: i8,
+    pub b_end_pc: u64,
+    pub b_slots_valid: u16,
+    pub b_member_prefix: u16,
+    pub b_conditional_mask: u16,
+    pub b_br_type: BranchType,
 }
 
 pub const PAIR_DESCRIPTOR_EMPTY: PairDescriptor = PairDescriptor {
@@ -63,6 +69,12 @@ pub const PAIR_DESCRIPTOR_EMPTY: PairDescriptor = PairDescriptor {
     b_has_direct_call: false,
     b_has_forbidden_ctrl: false,
     group_inst_count: 0,
+    b_term_slot: -1,
+    b_end_pc: 0,
+    b_slots_valid: 0,
+    b_member_prefix: 0,
+    b_conditional_mask: 0,
+    b_br_type: BranchType::NoBranch,
 };
 
 /// S1 pair query combining live A facts, pre-A GHR, and candidate descriptor.

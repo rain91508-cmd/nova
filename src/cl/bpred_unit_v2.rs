@@ -16,6 +16,10 @@
 use crate::cl::bpred_unit_v2::transport::{
     DueWindow, Provisional, ProvisionalPair, StageOneWindow, TerminalTriple,
 };
+use crate::cl::btb_v2::{PairedBtbLearnReq, PairedBtbLookupReq, PairedBtbLookupResp};
+use crate::cl::pair_predict::{
+    PairDescriptor, PairPredictDecision, PairPredictQuery, PairTrainFeedback,
+};
 use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::ras::{
     RasForwardResp, RasPendingCancelReq, RasPendingEffect, RasPendingFinalizeReq, RasPendingKind,
@@ -204,6 +208,33 @@ pub const ANB_ROW_EMPTY: ANBRow = ANBRow {
     next: None,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairFinHist {
+    valid: bool,
+    leader_pc: u64,
+    start_pc: u64,
+    next_pc: u64,
+    member_prefix: u16,
+    cond_mask: u16,
+    taken_mask: u16,
+    pre_ghr: u64,
+    is_direct_call: bool,
+    forbidden: bool,
+}
+
+const PAIR_FIN_HIST_EMPTY: PairFinHist = PairFinHist {
+    valid: false,
+    leader_pc: 0,
+    start_pc: 0,
+    next_pc: 0,
+    member_prefix: 0,
+    cond_mask: 0,
+    taken_mask: 0,
+    pre_ghr: 0,
+    is_direct_call: false,
+    forbidden: false,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct BPUStepDelta<const HIST_DEPTH: usize, const NT: usize> {
     rows: [ANBRow; HIST_DEPTH],
@@ -218,6 +249,7 @@ struct BPUStepDelta<const HIST_DEPTH: usize, const NT: usize> {
     ftq_full: [bool; NT],
     l2_inflight: [usize; NT],
     l2_stalled: [bool; NT],
+    pair_hist: [PairFinHist; NT],
     perf_predicts: u64,
     perf_squashes: u64,
     perf_updates: u64,
@@ -527,6 +559,212 @@ pub mod pure {
             z_key,
         }
     }
+
+    pub fn pack_cond_taken_bits(cond_mask: u16, taken_mask: u16) -> (u8, u16) {
+        let mut cm = cond_mask;
+        let mut cnt = 0u8;
+        let mut bits = 0u16;
+        while cm != 0 && cnt < 16 {
+            let slot = cm.trailing_zeros();
+            let tk = (taken_mask.wrapping_shr(slot)) & 1;
+            bits |= tk.wrapping_shl(cnt as u32);
+            cnt = cnt.wrapping_add(1);
+            cm &= cm.wrapping_sub(1);
+        }
+        (cnt, bits)
+    }
+
+    pub fn pair_fin_from_window(
+        leader_pc: u64,
+        w: &crate::cl::bpred_unit_v2::transport::StageOneWindow,
+    ) -> super::PairFinHist {
+        let is_direct_call = w.terminal_is_call
+            && !w.selected_indirect
+            && w.terminal_br_type == crate::cl::types::BranchType::CallDirect;
+        let forbidden = w.suppress_start
+            || w.terminal_is_return
+            || w.selected_indirect
+            || (w.terminal_is_call && !is_direct_call);
+        super::PairFinHist {
+            valid: true,
+            leader_pc,
+            start_pc: w.start_pc,
+            next_pc: next_window_pc(w.provisional),
+            member_prefix: w.member_prefix,
+            cond_mask: w.conditional_mask,
+            taken_mask: w.taken_mask,
+            pre_ghr: w.history_image,
+            is_direct_call,
+            forbidden,
+        }
+    }
+
+    pub fn build_pair_learn_and_train(
+        tid: usize,
+        prev: super::PairFinHist,
+        curr: &crate::cl::bpred_unit_v2::transport::StageOneWindow,
+        correct: bool,
+    ) -> (Option<super::PairedBtbLearnReq>, super::PairTrainFeedback) {
+        let b_is_direct_call = curr.terminal_is_call
+            && !curr.selected_indirect
+            && curr.terminal_br_type == crate::cl::types::BranchType::CallDirect;
+        let b_cond_cnt = curr.conditional_mask.count_ones();
+        let b_forbidden = curr.suppress_start
+            || curr.terminal_is_return
+            || curr.selected_indirect
+            || (curr.terminal_is_call && !b_is_direct_call)
+            || b_cond_cnt > 1;
+        let bank_sep = ((prev.start_pc ^ curr.start_pc) & 0x20) != 0;
+        let eligible = prev.valid
+            && !prev.forbidden
+            && !b_forbidden
+            && prev.next_pc == curr.start_pc
+            && bank_sep
+            && !(prev.is_direct_call && b_is_direct_call);
+        let (a_cond_count, a_cond_taken_bits) =
+            pack_cond_taken_bits(prev.cond_mask, prev.taken_mask);
+        let b_has_cond = b_cond_cnt == 1;
+        let b_cond_slot = if b_has_cond {
+            curr.conditional_mask.trailing_zeros()
+        } else {
+            0
+        };
+        let b_cond_key = if b_has_cond {
+            curr.window_base.wrapping_add((b_cond_slot as u64).wrapping_mul(2))
+        } else {
+            0
+        };
+        let b_actual_taken = if b_has_cond {
+            ((curr.taken_mask.wrapping_shr(b_cond_slot)) & 1) != 0
+        } else {
+            curr.provisional.target.is_some()
+        };
+        let p_idx = crate::cl::pair_predict::pure::pair_conf_index(prev.start_pc, prev.pre_ghr);
+        let post_ghr = crate::cl::pair_predict::pure::build_post_a_ghr(
+            prev.pre_ghr,
+            a_cond_count,
+            a_cond_taken_bits,
+        );
+        let b_idx = crate::cl::pair_predict::pure::b_dir_index(b_cond_key, post_ghr);
+        let fb = super::PairTrainFeedback {
+            valid: eligible,
+            tid,
+            squashed: false,
+            a_survived: true,
+            owner_live: true,
+            had_descriptor: false,
+            suppressed_attempt: true,
+            pair_conf_idx: p_idx as u16,
+            b_dir_idx: b_idx as u16,
+            b_had_cond: b_has_cond,
+            b_actual_taken,
+            candidate_correct: correct,
+        };
+        let learn = if eligible && correct && prev.leader_pc != 0 {
+            let (b_tgt, b_tgt_valid) = match curr.provisional.target {
+                Some(t) if t != 0 => (t, true),
+                _ => (0, false),
+            };
+            let desc = super::PairDescriptor {
+                valid: true,
+                tid,
+                owner: crate::cl::types::BTB_OWNER_REF_EMPTY,
+                expected_a_start: prev.start_pc,
+                expected_a_target: prev.next_pc,
+                a_member_mask: prev.member_prefix,
+                a_cond_count,
+                a_cond_taken_bits,
+                a_has_direct_call: prev.is_direct_call,
+                b_start: curr.start_pc,
+                b_has_cond,
+                b_cond_key,
+                b_taken_target: b_tgt,
+                b_taken_target_valid: b_tgt_valid,
+                b_nontaken_tail_complete: true,
+                b_has_direct_call: b_is_direct_call,
+                b_has_forbidden_ctrl: false,
+                group_inst_count: 2,
+                b_term_slot: curr.provisional.terminal_idx,
+                b_end_pc: curr.provisional.end_pc,
+                b_slots_valid: curr.slots_valid,
+                b_member_prefix: curr.member_prefix,
+                b_conditional_mask: curr.conditional_mask,
+                b_br_type: curr.terminal_br_type,
+            };
+            Some(super::PairedBtbLearnReq {
+                valid: true,
+                leader_pc: prev.leader_pc,
+                expected_owner: crate::cl::types::BTB_OWNER_REF_EMPTY,
+                desc,
+            })
+        } else {
+            None
+        };
+        (learn, fb)
+    }
+
+    pub fn build_stage1_b_from_pair(
+        tid: usize,
+        desc: super::PairDescriptor,
+        dec: super::PairPredictDecision,
+        ghr_after_a: u64,
+        saved_tos: Option<u64>,
+        l2_win_b: crate::cl::types::BTBWindowResp<FT_SIZE_SLOTS>,
+    ) -> crate::cl::bpred_unit_v2::transport::StageOneWindow {
+        let wbase_b = align_down_ft(desc.b_start);
+        let b_cond_slot = if desc.b_has_cond {
+            ((desc.b_cond_key.wrapping_sub(wbase_b).wrapping_shr(1)) as u32) & 15
+        } else {
+            0
+        };
+        let b_taken_mask = if desc.b_has_cond && dec.b_pred_taken {
+            1u16.wrapping_shl(b_cond_slot)
+        } else {
+            0
+        };
+        let prov_b = if dec.b_pred_taken && dec.b_target != 0 {
+            crate::cl::bpred_unit_v2::transport::TerminalTriple {
+                terminal_idx: desc.b_term_slot,
+                end_pc: if desc.b_end_pc != 0 {
+                    desc.b_end_pc
+                } else {
+                    wbase_b.wrapping_add(FT_SIZE as u64)
+                },
+                target: Some(dec.b_target),
+            }
+        } else {
+            crate::cl::bpred_unit_v2::transport::TerminalTriple {
+                terminal_idx: -1,
+                end_pc: wbase_b.wrapping_add(FT_SIZE as u64),
+                target: None,
+            }
+        };
+        crate::cl::bpred_unit_v2::transport::StageOneWindow {
+            tid,
+            start_pc: desc.b_start,
+            window_base: wbase_b,
+            suppress_start: false,
+            history_image: ghr_after_a,
+            saved_tos,
+            selected_slot: prov_b.terminal_idx,
+            selected_indirect: false,
+            provisional: prov_b,
+            l1_hit: true,
+            slots_valid: desc.b_slots_valid,
+            member_prefix: desc.b_member_prefix,
+            conditional_mask: desc.b_conditional_mask,
+            taken_mask: b_taken_mask,
+            sat_bitmap: 0,
+            terminal_is_call: desc.b_has_direct_call && dec.b_pred_taken,
+            terminal_is_return: false,
+            terminal_br_type: if dec.b_pred_taken {
+                desc.b_br_type
+            } else {
+                crate::cl::types::BranchType::NoBranch
+            },
+            l2_window: l2_win_b,
+        }
+    }
 }
 
 #[cl_component]
@@ -565,6 +803,8 @@ pub struct BPredUnitV2CL<
     pub state_l2_inflight: [usize; NT],
     #[state(default = [false; NT])]
     pub state_l2_stalled: [bool; NT],
+    #[state(default = [PAIR_FIN_HIST_EMPTY; NT])]
+    state_pair_hist: [PairFinHist; NT],
 
     // Perf counters.
     #[probe(state, layer = "perf", default = 0)]
@@ -742,11 +982,19 @@ pub struct BPredUnitV2CL<
     #[caller]
     pub l2_transport_finalize_a_retry_b: Vec<Caller<(usize, usize, usize, Option<TerminalTriple>, TerminalTriple), ()>>,
     #[caller]
-    pub btb_window_peek: Vec<Caller<BTBFixedWindowReq, BTBFixedWindowResp<FT_SIZE_SLOTS>>>,
-    #[caller]
     pub btb_l2_window_peek: Vec<Caller<u64, BTBWindowResp<FT_SIZE_SLOTS>>>,
     #[caller]
-    pub cpred_batch_lookup_at_ghr: Vec<Caller<(CPredBatchLookupReq, u64), CPredBatchLookupResp>>,
+    pub pair_btb_check: Vec<Caller<PairedBtbLookupReq, PairedBtbLookupResp>>,
+    #[caller]
+    pub pair_btb_stage: Vec<Caller<u64, ()>>,
+    #[caller]
+    pub pair_btb_invalidate: Vec<Caller<(), ()>>,
+    #[caller]
+    pub pair_btb_learn: Vec<Caller<PairedBtbLearnReq, ()>>,
+    #[caller]
+    pub pair_pred_query: Vec<Caller<PairPredictQuery, PairPredictDecision>>,
+    #[caller]
+    pub pair_pred_train: Vec<Caller<PairTrainFeedback, ()>>,
     #[caller]
     pub tage_window_result_b: Vec<Caller<(), Option<TageWindowResult>>>,
 
@@ -833,9 +1081,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                 predictor.l2_transport_due_b = vec![Caller::unbound()];
                 predictor.l2_transport_finalize_pair = vec![Caller::unbound()];
                 predictor.l2_transport_finalize_a_retry_b = vec![Caller::unbound()];
-                predictor.btb_window_peek = vec![Caller::unbound()];
                 predictor.btb_l2_window_peek = vec![Caller::unbound()];
-                predictor.cpred_batch_lookup_at_ghr = vec![Caller::unbound()];
+                predictor.pair_btb_check = vec![Caller::unbound()];
+                predictor.pair_btb_stage = vec![Caller::unbound()];
+                predictor.pair_btb_invalidate = vec![Caller::unbound()];
+                predictor.pair_btb_learn = vec![Caller::unbound()];
+                predictor.pair_pred_query = vec![Caller::unbound()];
+                predictor.pair_pred_train = vec![Caller::unbound()];
                 if cfg.cpred_l2_type == CPredEngine::Tage {
                     predictor.tage_window_result_b = vec![Caller::unbound()];
                 }
@@ -963,6 +1215,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
         let mut ftq_full = self.state_ftq_full;
         let mut l2_inflight = self.state_l2_inflight;
         let mut l2_stalled = self.state_l2_stalled;
+        let mut pair_hist = self.state_pair_hist;
         let mut perf_pred = 0u64; // probe delta (commit folds via probe!)
         let mut perf_sq = 0u64; // probe delta (commit folds via probe!)
         let mut perf_upd = 0u64; // probe delta (commit folds via probe!)
@@ -999,6 +1252,12 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                             token: FT_TOKEN_EMPTY,
                             inclusive: true,
                         });
+                    }
+                    if PAIR_ENABLE {
+                        pair_hist[vtid] = PAIR_FIN_HIST_EMPTY;
+                        if self.pair_btb_invalidate[l2_port].rdy() {
+                            self.pair_btb_invalidate[l2_port].call(());
+                        }
                     }
                     l2_inflight[vtid] = 0;
                     l2_stalled[vtid] = false;
@@ -1472,6 +1731,9 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 inclusive: true,
                             });
                         }
+                        if self.pair_btb_invalidate[l2_port].rdy() {
+                            self.pair_btb_invalidate[l2_port].call(());
+                        }
                         self.l2_transport_retry[l2_port].call((tid, due.in_flight_id, va.triple));
                         l2_inflight[tid] = 0;
                         l2_stalled[tid] = false;
@@ -1636,6 +1898,15 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 inclusive: true,
                             });
                         }
+                        let a_hist = pure::pair_fin_from_window(pair_hist[tid].start_pc, &w);
+                        let (_, fb_bad) = pure::build_pair_learn_and_train(tid, a_hist, &wb, false);
+                        if fb_bad.valid && self.pair_pred_train[l2_port].rdy() {
+                            self.pair_pred_train[l2_port].call(fb_bad);
+                        }
+                        if self.pair_btb_invalidate[l2_port].rdy() {
+                            self.pair_btb_invalidate[l2_port].call(());
+                        }
+                        pair_hist[tid] = a_hist;
                         self.l2_transport_finalize_a_retry_b[l2_port]
                             .call((tid, due.in_flight_id, row_idx_a, l2_a_triple, vb.triple));
                         l2_inflight[tid] = 0;
@@ -1741,6 +2012,26 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 wb.conditional_mask,
                             ));
                         }
+                        let (learn_a, fb_a) = pure::build_pair_learn_and_train(tid, pair_hist[tid], &w, true);
+                        if let Some(la) = learn_a {
+                            if self.pair_btb_learn[l2_port].rdy() {
+                                self.pair_btb_learn[l2_port].call(la);
+                            }
+                        }
+                        if fb_a.valid && self.pair_pred_train[l2_port].rdy() {
+                            self.pair_pred_train[l2_port].call(fb_a);
+                        }
+                        let a_hist = pure::pair_fin_from_window(pair_hist[tid].start_pc, &w);
+                        let (learn_b, fb_b) = pure::build_pair_learn_and_train(tid, a_hist, &wb, true);
+                        if let Some(lb) = learn_b {
+                            if self.pair_btb_learn[l2_port].rdy() {
+                                self.pair_btb_learn[l2_port].call(lb);
+                            }
+                        }
+                        if fb_b.valid && self.pair_pred_train[l2_port].rdy() {
+                            self.pair_pred_train[l2_port].call(fb_b);
+                        }
+                        pair_hist[tid] = pure::pair_fin_from_window(a_hist.start_pc, &wb);
                         let l2_b_triple = vet_b_opt.map(|v| v.triple);
                         self.l2_transport_finalize_pair[l2_port]
                             .call((tid, due.in_flight_id, row_idx_a, l2_a_triple, row_idx_b, l2_b_triple));
@@ -1937,6 +2228,18 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                             w.window_base,
                             w.conditional_mask,
                         ));
+                    }
+                    if PAIR_ENABLE {
+                        let (learn_s, fb_s) = pure::build_pair_learn_and_train(tid, pair_hist[tid], &w, true);
+                        if let Some(ls) = learn_s {
+                            if self.pair_btb_learn[l2_port].rdy() {
+                                self.pair_btb_learn[l2_port].call(ls);
+                            }
+                        }
+                        if fb_s.valid && self.pair_pred_train[l2_port].rdy() {
+                            self.pair_pred_train[l2_port].call(fb_s);
+                        }
+                        pair_hist[tid] = pure::pair_fin_from_window(pair_hist[tid].start_pc, &w);
                     }
                     self.l2_transport_finalize[l2_port]
                         .call((tid, due.in_flight_id, row_idx, None));
@@ -2136,6 +2439,18 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 w.conditional_mask,
                             ));
                         }
+                    if PAIR_ENABLE {
+                        let (learn_s, fb_s) = pure::build_pair_learn_and_train(tid, pair_hist[tid], &w, true);
+                        if let Some(ls) = learn_s {
+                            if self.pair_btb_learn[l2_port].rdy() {
+                                self.pair_btb_learn[l2_port].call(ls);
+                            }
+                        }
+                        if fb_s.valid && self.pair_pred_train[l2_port].rdy() {
+                            self.pair_pred_train[l2_port].call(fb_s);
+                        }
+                        pair_hist[tid] = pure::pair_fin_from_window(pair_hist[tid].start_pc, &w);
+                    }
                         self.l2_transport_finalize[l2_port]
                             .call((tid, due.in_flight_id, row_idx, Some(vet.triple)));
                         l2_inflight[tid] = l2_inflight[tid].wrapping_sub(1);
@@ -2177,6 +2492,9 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 token: FT_TOKEN_EMPTY,
                                 inclusive: true,
                             });
+                        }
+                        if PAIR_ENABLE && self.pair_btb_invalidate[l2_port].rdy() {
+                            self.pair_btb_invalidate[l2_port].call(());
                         }
                         self.l2_transport_retry[l2_port]
                             .call((tid, due.in_flight_id, vet.triple));
@@ -2324,94 +2642,59 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                             && (!terminal_is_call || a_is_direct_call);
                         let mut stage1_b_opt: Option<StageOneWindow> = None;
                         if can_pair_b {
-                            let start_pc_b = pure::next_window_pc(provisional);
-                            let wbase_b = pure::align_down_ft(start_pc_b);
-                            let l1_win_b = self.btb_window_peek[l2_port].call(BTBFixedWindowReq {
-                                start_pc: start_pc_b,
-                                suppress_start: false,
+                            let next_pc_a = pure::next_window_pc(provisional);
+                            let btb_cand = self.pair_btb_check[l2_port].call(PairedBtbLookupReq {
+                                valid: true,
+                                tid,
+                                a_start: req.start_pc,
+                                a_target: next_pc_a,
+                                a_member_mask: selection.member_prefix,
+                                is_split: false,
                             });
-                            let l2_win_b = self.btb_l2_window_peek[l2_port].call(start_pc_b);
-                            let lookup_resp_b = self.cpred_batch_lookup_at_ghr[l2_port]
-                                .call((pure::build_cpred_lookup(wbase_b), ghr_after_a));
-                            let selection_b = pure::select_slots(&l1_win_b, lookup_resp_b);
-                            let term_b = selection_b.terminal_idx;
-                            let mut prov_b = TerminalTriple {
-                                terminal_idx: -1,
-                                end_pc: wbase_b.wrapping_add(FT_SIZE as u64),
-                                target: None,
-                            };
-                            let mut b_needs_scalar = false;
-                            let mut b_is_direct_call = false;
-                            let mut b_br_type = BranchType::NoBranch;
-                            if term_b >= 0 {
-                                let slot_b = term_b as usize;
-                                let rec_b = l1_win_b.records[slot_b];
-                                let key_b = wbase_b.wrapping_add((slot_b as u64).wrapping_mul(2));
-                                let is_ret_b = rec_b.is_return || rec_b.br_type == BranchType::Return;
-                                let is_ind_b = rec_b.is_indirect || pure::is_indirect_class(rec_b.br_type);
-                                let is_call_b = rec_b.is_call
-                                    || rec_b.br_type == BranchType::CallDirect
-                                    || rec_b.br_type == BranchType::CallIndirect;
-                                let is_direct_call_b = is_call_b
-                                    && !is_ind_b
-                                    && rec_b.br_type == BranchType::CallDirect;
-                                // FE-3 / RAS §4.1a: allow one direct call in either A or B;
-                                // serialize two calls, returns, indirects, and indirect calls.
-                                if is_ret_b
-                                    || is_ind_b
-                                    || (is_call_b && (!is_direct_call_b || a_is_direct_call))
-                                {
-                                    b_needs_scalar = true;
-                                } else if crate::cl::btb_bank_v2::pure::wants_slot(
-                                    rec_b.br_type,
-                                    rec_b.is_call,
-                                    rec_b.is_return,
-                                    rec_b.is_indirect,
-                                ) {
-                                    prov_b = TerminalTriple {
-                                        terminal_idx: term_b,
-                                        end_pc: key_b.wrapping_add(2),
-                                        target: Some(rec_b.target),
-                                    };
-                                    b_is_direct_call = is_direct_call_b;
-                                    b_br_type = rec_b.br_type;
-                                }
-                            }
-                            if !b_needs_scalar {
-                                if !voided[tid] && !retried[tid] {
-                                    let mut cond_b = selection_b.conditional_mask;
-                                    while cond_b != 0 {
-                                        let slot = cond_b.trailing_zeros();
-                                        if self.cpred_update_hist.rdy() {
-                                            self.cpred_update_hist.call(CPredUpdateHistReqV2 {
-                                                taken_bit: selection_b.taken_mask.wrapping_shr(slot) & 1 != 0,
-                                            });
-                                        }
-                                        cond_b &= cond_b.wrapping_sub(1);
-                                    }
-                                }
-                                stage1_b_opt = Some(StageOneWindow {
+                            if btb_cand.candidate_hit {
+                                let pp_dec = self.pair_pred_query[l2_port].call(PairPredictQuery {
+                                    valid: true,
                                     tid,
-                                    start_pc: start_pc_b,
-                                    window_base: wbase_b,
-                                    suppress_start: false,
-                                    history_image: ghr_after_a,
-                                    saved_tos,
-                                    selected_slot: prov_b.terminal_idx,
-                                    selected_indirect: false,
-                                    provisional: prov_b,
-                                    l1_hit: l1_win_b.hit,
-                                    slots_valid: l1_win_b.slots_valid,
-                                    member_prefix: selection_b.member_prefix,
-                                    conditional_mask: selection_b.conditional_mask,
-                                    taken_mask: selection_b.taken_mask,
-                                    sat_bitmap: selection_b.sat_bitmap,
-                                    terminal_is_call: b_is_direct_call,
-                                    terminal_is_return: false,
-                                    terminal_br_type: b_br_type,
-                                    l2_window: l2_win_b,
+                                    a_start: req.start_pc,
+                                    a_target: next_pc_a,
+                                    a_target_valid: true,
+                                    a_member_mask: selection.member_prefix,
+                                    pre_a_ghr: history_image,
+                                    is_replay: req.suppress_start,
+                                    desc: btb_cand.desc,
                                 });
+                                if pp_dec.admit_b {
+                                    let l2_win_b = self.btb_l2_window_peek[l2_port].call(btb_cand.desc.b_start);
+                                    let sb = pure::build_stage1_b_from_pair(
+                                        tid,
+                                        btb_cand.desc,
+                                        pp_dec,
+                                        ghr_after_a,
+                                        saved_tos,
+                                        l2_win_b,
+                                    );
+                                    if !voided[tid] && !retried[tid] {
+                                        let mut cond_b = sb.conditional_mask;
+                                        while cond_b != 0 {
+                                            let slot = cond_b.trailing_zeros();
+                                            if self.cpred_update_hist.rdy() {
+                                                self.cpred_update_hist.call(CPredUpdateHistReqV2 {
+                                                    taken_bit: sb.taken_mask.wrapping_shr(slot) & 1 != 0,
+                                                });
+                                            }
+                                            cond_b &= cond_b.wrapping_sub(1);
+                                        }
+                                    }
+                                    stage1_b_opt = Some(sb);
+                                }
                             }
+                        }
+                        if !voided[tid] && !retried[tid] && self.pair_btb_stage[l2_port].rdy() {
+                            let next_leader = match stage1_b_opt {
+                                Some(sb) => sb.start_pc,
+                                None => req.start_pc,
+                            };
+                            self.pair_btb_stage[l2_port].call(next_leader);
                         }
                         if tage_enabled && !voided[tid] && !retried[tid]
                             && self.tage_window_at[l2_port].rdy()
@@ -2732,6 +3015,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
             ftq_full,
             l2_inflight,
             l2_stalled,
+            pair_hist,
             perf_predicts: perf_pred,
             perf_squashes: perf_sq,
             perf_updates: perf_upd,
@@ -2760,6 +3044,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
             self.state_ftq_full = d.ftq_full;
             self.state_l2_inflight = d.l2_inflight;
             self.state_l2_stalled = d.l2_stalled;
+            self.state_pair_hist = d.pair_hist;
             probe!(self.state_perf_predicts += d.perf_predicts);
             probe!(self.state_perf_squashes += d.perf_squashes);
             probe!(self.state_perf_updates += d.perf_updates);
