@@ -386,8 +386,6 @@ impl<const NT: usize> TraceCacheCL<NT> {
 
 // ---- Cutover 6 (T8): Live Window Trace Cache + TCT Confidence Gating ----
 
-pub const LIVE_TCT_ENTRIES: usize = 512;
-pub const LIVE_TCT_THRESHOLD: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LiveTraceLookupReq {
@@ -433,8 +431,6 @@ pub struct LiveTraceCacheCL<const SETS: usize = 32, const WAYS: usize = 4> {
     pub entries: [[LiveTraceEntry; WAYS]; SETS],
     #[state(default = [0; SETS])]
     pub rr_way: [u8; SETS],
-    #[state(default = [0; LIVE_TCT_ENTRIES])]
-    pub tct_cnt: [u8; LIVE_TCT_ENTRIES],
 
     #[probe(state, layer = "perf", default = 0)]
     pub perf_installs: ProbeState<u64>,
@@ -467,11 +463,6 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
 impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
     fn set_of(&self, vaddr: u64) -> usize {
         ((vaddr.wrapping_shr(5)) as usize) & (SETS - 1)
-    }
-
-    fn tct_idx(&self, vaddr: u64) -> usize {
-        let h = vaddr.wrapping_shr(5) ^ vaddr.wrapping_shr(14);
-        (h as usize) & (LIVE_TCT_ENTRIES - 1)
     }
 
     #[callee]
@@ -592,13 +583,6 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
                 }
             }
             if killed {
-                continue;
-            }
-            let tidx = self.tct_idx(req.vaddr);
-            if self.tct_cnt[tidx] < 15 {
-                self.tct_cnt[tidx] = self.tct_cnt[tidx].wrapping_add(1);
-            }
-            if self.tct_cnt[tidx] < LIVE_TCT_THRESHOLD {
                 continue;
             }
             let set = self.set_of(req.vaddr);

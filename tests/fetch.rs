@@ -1132,7 +1132,7 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         line_ref: lref,
     };
 
-    // 1. Insert FT at 0x1000: FetchCL must issue check_only == true.
+    // 1. Cold entry into trace mode (C12): first trace hit issues check_only == false and enters trace mode.
     let ft_req = FTQInsertReq {
         tid: 0,
         bb_idx: Some(1),
@@ -1151,10 +1151,34 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         sim.tick();
     }
     assert_eq!(ic_sink.borrow().len, 1);
-    let req0 = ic_sink.borrow().items[0];
-    assert!(req0.check_only, "FetchCL must issue check_only=true on LiveTraceCacheCL hit");
+    let req_cold = ic_sink.borrow().items[0];
+    assert!(!req_cold.check_only, "cold-entry trace hit must issue check_only=false");
+    assert!(dut.borrow().state_in_trace_mode[0], "cold-entry trace hit must enter trace mode");
 
-    // Reply with CheckHit + matching line_ref and zero data -> staged trace data is promoted!
+    let mut r_cold = ICACHE_TO_FETCH_RESP_EMPTY;
+    r_cold.valid = true;
+    r_cold.txn_id = req_cold.txn_id;
+    r_cold.check_status = ICacheCheckStatus::Data;
+    r_cold.line_ref = lref;
+    r_cold.data = win_data;
+    sim.tick_with(|| ic_resp_in.call(r_cold));
+    for _ in 0..4 {
+        sim.tick();
+    }
+    sim.tick_with(|| drain_in.call(DecodeDrainSelReq { tid_sel: 0, tid_sel_valid: true }));
+    sim.tick();
+    assert_eq!(dec_sink.borrow().len, 1);
+    assert_eq!(dec_sink.borrow().items[0].insts[0].static_opcode, 0x0010_0093);
+
+    // 2. Established trace mode: next FT at 0x1000 issues check_only == true; CheckHit promotes staged data.
+    sim.tick_with(|| ftq_in.call(ft_req));
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(ic_sink.borrow().len, 2);
+    let req0 = ic_sink.borrow().items[1];
+    assert!(req0.check_only, "established trace mode must issue check_only=true on LiveTraceCacheCL hit");
+
     let mut r_hit = ICACHE_TO_FETCH_RESP_EMPTY;
     r_hit.valid = true;
     r_hit.txn_id = req0.txn_id;
@@ -1167,17 +1191,17 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     }
     sim.tick_with(|| drain_in.call(DecodeDrainSelReq { tid_sel: 0, tid_sel_valid: true }));
     sim.tick();
-    assert_eq!(dec_sink.borrow().len, 1);
-    assert_eq!(dec_sink.borrow().items[0].insts[0].static_opcode, 0x0010_0093);
+    assert_eq!(dec_sink.borrow().len, 2);
+    assert_eq!(dec_sink.borrow().items[1].insts[0].static_opcode, 0x0010_0093);
 
-    // 2. Insert a second FT at 0x1000, reply CheckMiss -> must revoke line_ref and reissue check_only == false.
+    // 3. Third FT at 0x1000, reply CheckMiss -> must revoke line_ref, exit trace mode, and reissue check_only == false.
     sim.tick_with(|| ftq_in.call(ft_req));
     for _ in 0..3 {
         sim.tick();
     }
-    assert_eq!(ic_sink.borrow().len, 2);
-    let req1 = ic_sink.borrow().items[1];
-    assert!(req1.check_only, "second trace hit must issue check_only=true");
+    assert_eq!(ic_sink.borrow().len, 3);
+    let req1 = ic_sink.borrow().items[2];
+    assert!(req1.check_only, "established trace hit must issue check_only=true");
 
     let mut r_miss = ICACHE_TO_FETCH_RESP_EMPTY;
     r_miss.valid = true;
@@ -1188,13 +1212,13 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         sim.tick();
     }
 
-    // Verify LiveTraceCacheCL entry was revoked AND FetchCL reissued an ordinary data request.
+    assert!(!dut.borrow().state_in_trace_mode[0], "CheckMiss must exit trace mode");
     assert!(
         !lt.borrow().entries[lt_set][0].valid,
         "CheckMiss must revoke stale line_ref in LiveTraceCacheCL"
     );
-    assert_eq!(ic_sink.borrow().len, 3, "CheckMiss must trigger ordinary data reissue");
-    let req2 = ic_sink.borrow().items[2];
+    assert_eq!(ic_sink.borrow().len, 4, "CheckMiss must trigger ordinary data reissue");
+    let req2 = ic_sink.borrow().items[3];
     assert!(!req2.check_only, "reissued data request must have check_only=false");
     assert_eq!(req2.txn_id, req1.txn_id, "reissued data request must reuse the PDB slot txn_id");
 }

@@ -969,7 +969,10 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
                         self.entries[slot_idx].fts[lane_h].term_kind = ov.term_kind;
                         self.entries[slot_idx].fts[lane_h].term_slot = ov.term_slot;
                         self.entries[slot_idx].fts[lane_h].slots_valid = ov.slots_valid;
-                        self.entries[slot_idx].hints[lane_h] = TCT_HINT_BUNDLE_EMPTY;
+                        // BACv2 §6.2b: override clears hint validity & trace preference
+                        // while preserving original token and TCT index.
+                        self.entries[slot_idx].hints[lane_h].valid = false;
+                        self.entries[slot_idx].hints[lane_h].prefer_trace = false;
                     }
 
                     // Cancel lanes in `slot_idx` starting at `start_h`.

@@ -275,6 +275,9 @@ fn provisional_override_and_retry_cuts_preserve_surviving_lane_and_clear_hints()
     assert_eq!(p.tokens[0], g0.tokens[0]);
     assert_eq!(p.fts[0].unwrap().pred_target, 0x4000);
     assert!(!p.hints[0].valid, "override must clear affected hint");
+    assert!(!p.hints[0].prefer_trace, "override must clear trace preference");
+    assert_eq!(p.hints[0].token, g0.tokens[0], "override must preserve original FT token");
+    assert_eq!(p.hints[0].index, 5, "override must preserve original TCT index");
 
     // Retry g0[0]: removes g0[0] too -> queue becomes empty, free_count restored.
     ftq.borrow_mut().retry_ft(FtRetryBundle {

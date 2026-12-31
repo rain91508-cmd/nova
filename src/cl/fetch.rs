@@ -133,6 +133,7 @@ struct FetchStepDelta<const NT: usize, const FQ_CAP: usize, const PDB_CAP: usize
     ptr: [i32; NT],
     assembly_sealed: [bool; NT],
     peek_rearm: [bool; NT],
+    in_trace_mode: [bool; NT],
     interrupt_pending: [bool; NT],
     trap_pending: [bool; NT],
     stages: [[AssembleStage; 2]; NT],
@@ -528,6 +529,9 @@ pub struct FetchCL<
     pub state_assembly_sealed: [bool; NT],
     #[state(default = [false; NT])]
     pub state_peek_rearm: [bool; NT],
+    /// FE-7 (C12): only requests issued after entering trace mode may set `check_only`.
+    #[state(default = [false; NT])]
+    pub state_in_trace_mode: [bool; NT],
     #[state(default = [false; NT])]
     pub state_interrupt_pending: [bool; NT],
     #[state(default = [false; NT])]
@@ -762,6 +766,7 @@ impl<
         let mut ptr = self.state_ptr;
         let mut sealed = self.state_assembly_sealed;
         let mut peek_rearm = self.state_peek_rearm;
+        let mut in_trace_mode = self.state_in_trace_mode;
         let mut int_pend = self.state_interrupt_pending;
         let mut trap_pend = self.state_trap_pending;
         let mut stages = self.state_stages;
@@ -803,6 +808,7 @@ impl<
                     squashed_tid[t] = true;
                 }
                 if ci.icache_flush && TRACE_ENABLE {
+                    in_trace_mode[t] = false;
                     let tc_port = 0usize;
                     if self.trace_flush[tc_port].rdy() {
                         self.trace_flush[tc_port].call(());
@@ -870,6 +876,7 @@ impl<
                 }
                 sealed[tid] = false;
                 peek_rearm[tid] = true;
+                in_trace_mode[tid] = false;
                 stages[tid] = [ASSEMBLE_STAGE_EMPTY; 2];
                 if squashed_tid[tid] {
                     fq_head[tid] = 0;
@@ -931,6 +938,7 @@ impl<
             let slot = index % PDB_CAP;
             if pdb[rtid][slot].state == PDB_ALLOCATED {
                 if resp.fault != 0 || resp.check_status == ICacheCheckStatus::Fault {
+                    in_trace_mode[rtid] = false;
                     pdb[rtid][slot].state = PDB_DATA_VALID;
                     pdb[rtid][slot].trace_hit = false;
                     pdb[rtid][slot].data = resp.data;
@@ -974,6 +982,7 @@ impl<
                                 clear_retry: false,
                             });
                         }
+                        in_trace_mode[rtid] = false;
                         pdb[rtid][slot].state = PDB_REISSUE_DATA;
                         pdb[rtid][slot].trace_hit = false;
                     }
@@ -995,6 +1004,7 @@ impl<
                             clear_retry: false,
                         });
                     }
+                    in_trace_mode[rtid] = false;
                     pdb[rtid][slot].state = PDB_REISSUE_DATA;
                     pdb[rtid][slot].trace_hit = false;
                 } else {
@@ -1495,6 +1505,8 @@ impl<
             let mut trace_data = [Bits::<512>::ZERO; 2];
             let mut trace_lref = [ICACHE_LINE_REF_EMPTY; 2];
             let mut tct_hints = [TCT_HINT_BUNDLE_EMPTY; 2];
+            let mut lane_trace_enter = [false; 2];
+            let mut lane_trace_exit = [false; 2];
             let mut li = 0;
             while li < candidate {
                 let entry = presentation.fts[li].expect("presented FT");
@@ -1508,29 +1520,44 @@ impl<
                     let tc_port = 0usize;
                     let hint = presentation.hints[li];
                     tct_hints[li] = hint;
-                    if !hint.valid || hint.prefer_trace {
+                    let overridden_hint = !hint.valid && hint.token.valid;
+                    if !overridden_hint && (!hint.valid || hint.prefer_trace) {
                         let tr = self.trace_lookup[tc_port].call(LiveTraceLookupReq { vaddr, ctx_sig });
                         if tr.hit {
-                            // FE-7: issue access-only check_only probe to ICacheV2CL (no data read, no MSHR alloc).
-                            req.check_only = true;
-                            trace_hit[li] = true;
-                            trace_data[li] = tr.data;
-                            trace_lref[li] = tr.line_ref;
-                        } else if hint.valid && self.tct_feedback[tc_port].rdy() {
-                            self.tct_feedback[tc_port].call(TctFeedbackBundle {
+                            if in_trace_mode[tid] {
+                                // FE-7: established trace mode issues access-only check_only probe.
+                                req.check_only = true;
+                                trace_hit[li] = true;
+                                trace_data[li] = tr.data;
+                                trace_lref[li] = tr.line_ref;
+                            } else {
+                                // C12 (Fetch §4.4a): cold entry into trace mode keeps check_only=false
+                                // on the entering request and enables check_only for subsequent hits.
+                                lane_trace_enter[li] = true;
+                            }
+                        } else {
+                            lane_trace_exit[li] = true;
+                            if hint.valid && self.tct_feedback[tc_port].rdy() {
+                                self.tct_feedback[tc_port].call(TctFeedbackBundle {
+                                    valid: true,
+                                    tid: tid as u8,
+                                    index: hint.index,
+                                    reward: false,
+                                    clear_retry: false,
+                                });
+                            }
+                        }
+                    } else if overridden_hint {
+                        lane_trace_exit[li] = true;
+                    } else {
+                        lane_trace_exit[li] = true;
+                        if self.tct_retry_inc[tc_port].rdy() {
+                            self.tct_retry_inc[tc_port].call(TctRetryIncReq {
                                 valid: true,
-                                tid: tid as u8,
+                                tid,
                                 index: hint.index,
-                                reward: false,
-                                clear_retry: false,
                             });
                         }
-                    } else if self.tct_retry_inc[tc_port].rdy() {
-                        self.tct_retry_inc[tc_port].call(TctRetryIncReq {
-                            valid: true,
-                            tid,
-                            index: hint.index,
-                        });
                     }
                 }
                 lanes.reqs[lanes.count] = req;
@@ -1554,6 +1581,11 @@ impl<
             self.ftq_peek_advance.call((tid, accepted));
             let mut li = 0;
             while li < accepted {
+                if lane_trace_exit[li] {
+                    in_trace_mode[tid] = false;
+                } else if lane_trace_enter[li] {
+                    in_trace_mode[tid] = true;
+                }
                 if trace_hit[li] {
                     perf_check_only_sent = perf_check_only_sent.wrapping_add(1);
                 }
@@ -1798,6 +1830,7 @@ impl<
             ptr,
             assembly_sealed: sealed,
             peek_rearm,
+            in_trace_mode,
             interrupt_pending: int_pend,
             trap_pending: trap_pend,
             stages,
@@ -1836,6 +1869,7 @@ impl<
             self.state_ptr = d.ptr;
             self.state_assembly_sealed = d.assembly_sealed;
             self.state_peek_rearm = d.peek_rearm;
+            self.state_in_trace_mode = d.in_trace_mode;
             self.state_interrupt_pending = d.interrupt_pending;
             self.state_trap_pending = d.trap_pending;
             self.state_stages = d.stages;
