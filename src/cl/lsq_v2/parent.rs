@@ -408,7 +408,13 @@ pub struct ViolationHold {
     pub raw_pending: bool,
     pub rar_pending: bool,
     pub raw_held: ParentViolationSignal,
+    /// StoreSet training operand for the held RAW loser,
+    /// trained when it presents (Parent §3.5 rule 4).
+    pub raw_held_store_vsq_id: u32,
     pub rar_held: ParentViolationSignal,
+    /// DEV2-S3: breaker queues behind the active payload,
+    /// never overwrites it.
+    pub breaker_held: ParentViolationSignal,
 }
 
 pub const VIOLATION_HOLD_EMPTY: ViolationHold = ViolationHold {
@@ -417,8 +423,29 @@ pub const VIOLATION_HOLD_EMPTY: ViolationHold = ViolationHold {
     raw_pending: false,
     rar_pending: false,
     raw_held: PARENT_VIOLATION_EMPTY,
+    raw_held_store_vsq_id: 0,
     rar_held: PARENT_VIOLATION_EMPTY,
+    breaker_held: PARENT_VIOLATION_EMPTY,
 };
+
+/// DEV2-S3 Parent staged skid queues (depth 4).
+macro_rules! parent_staged_queue {
+    ($name:ident, $empty:ident, $item:ty, $item_empty:expr) => {
+        #[derive(Clone, Copy, Debug, ClTrace)]
+        pub struct $name {
+            pub len: usize,
+            pub items: [$item; 4],
+        }
+        pub const $empty: $name = $name {
+            len: 0,
+            items: [$item_empty; 4],
+        };
+    };
+}
+parent_staged_queue!(ParentStorePaQueue, PARENT_STORE_PA_QUEUE_EMPTY, PsqDrainPaReq, PSQ_DRAIN_PA_REQ_EMPTY);
+parent_staged_queue!(ParentVecRespQueue, PARENT_VEC_RESP_QUEUE_EMPTY, MbCreateVecLoadOut, MB_CREATE_VEC_LOAD_EMPTY);
+parent_staged_queue!(ParentVrfWriteQueue, PARENT_VRF_WRITE_QUEUE_EMPTY, MbVrfWriteBatch, MB_VRF_WRITE_BATCH_EMPTY);
+parent_staged_queue!(ParentAsyncFaultQueue, PARENT_ASYNC_FAULT_QUEUE_EMPTY, PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY);
 
 /// Owed StoreSet W7 training carrier (Parent §2, §3.5 rule 4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -910,8 +937,15 @@ pub struct LsqV2ParentCL<
 
     #[state(default = [VIOLATION_HOLD_EMPTY; NT])]
     pub state_violation_hold: [ViolationHold; NT],
-    #[state(default = [TRAIN_HOLD_EMPTY; NT])]
-    pub state_train_hold: [TrainHold; NT],
+    /// Owed W7 training queue per thread (DEV2-S3): a
+    /// presentation while a prior training call is still
+    /// owed queues, never overwrites. Depth 4 bounds the
+    /// ack-rate presentation burst against the shared
+    /// 1/cycle training call.
+    #[state(default = [[TRAIN_HOLD_EMPTY; 4]; NT])]
+    pub state_train_hold: [[TrainHold; 4]; NT],
+    #[state(default = [0; NT])]
+    pub state_train_len: [usize; NT],
     #[state(default = 0)]
     pub state_train_turn: usize,
 
@@ -1009,25 +1043,27 @@ pub struct LsqV2ParentCL<
     #[next]
     staged_load_pa_next: Next<[LoadPaReq; LOAD_PORTS]>,
 
-    #[state(default = PSQ_DRAIN_PA_REQ_EMPTY)]
-    staged_store_pa: PsqDrainPaReq,
+    /// DEV2-S3 staged skid queues (depth 4): an unsent
+    /// payload holds the head, producers queue behind it.
+    #[state(default = PARENT_STORE_PA_QUEUE_EMPTY)]
+    staged_store_pa: ParentStorePaQueue,
     #[next]
-    staged_store_pa_next: Next<PsqDrainPaReq>,
+    staged_store_pa_next: Next<ParentStorePaQueue>,
 
-    #[state(default = MB_CREATE_VEC_LOAD_EMPTY)]
-    staged_vec_resp: MbCreateVecLoadOut,
+    #[state(default = PARENT_VEC_RESP_QUEUE_EMPTY)]
+    staged_vec_resp: ParentVecRespQueue,
     #[next]
-    staged_vec_resp_next: Next<MbCreateVecLoadOut>,
+    staged_vec_resp_next: Next<ParentVecRespQueue>,
 
-    #[state(default = MB_VRF_WRITE_BATCH_EMPTY)]
-    staged_vrf_write: MbVrfWriteBatch,
+    #[state(default = PARENT_VRF_WRITE_QUEUE_EMPTY)]
+    staged_vrf_write: ParentVrfWriteQueue,
     #[next]
-    staged_vrf_write_next: Next<MbVrfWriteBatch>,
+    staged_vrf_write_next: Next<ParentVrfWriteQueue>,
 
     #[state(default = [MB_FS_IDX_NONE; NT])]
-    state_fs_idx_latch: [u32; NT],
+    pub state_fs_idx_latch: [u32; NT],
     #[state(default = [0; NT])]
-    state_fs_base_rob_latch: [u32; NT],
+    pub state_fs_base_rob_latch: [u32; NT],
     #[pending]
     next_ins_vec_meta: Pending<InsVecMeta>,
     #[pending]
@@ -1061,10 +1097,20 @@ pub struct LsqV2ParentCL<
     #[pending]
     next_excl_lu_sent: PendingBatch<usize, 4>,
 
-    #[state(default = PSQ_ASYNC_FAULT_EMPTY)]
-    staged_async_fault: PsqAsyncFaultOut,
+    #[state(default = PARENT_ASYNC_FAULT_QUEUE_EMPTY)]
+    staged_async_fault: ParentAsyncFaultQueue,
     #[next]
-    staged_async_fault_next: Next<PsqAsyncFaultOut>,
+    staged_async_fault_next: Next<ParentAsyncFaultQueue>,
+
+    /// DEV2-S3 deferred RAW excess queue: site-3 items
+    /// that did not fit the merged c_raw_wb call wait here
+    /// oldest-first, never dropped.
+    #[state(default = [PsqDeferredRawOut { valid: false, tid: 0, vsq_id: 0, line_paddr: 0, byte_present: 0 }; 8])]
+    state_def_q: [PsqDeferredRawOut; 8],
+    #[state(default = 0)]
+    state_def_len: usize,
+    #[pending]
+    next_def_excess: Pending<([PsqDeferredRawOut; 8], usize)>,
 
     // DEV-S5c lane skid (H2): one held vector exec per vector
     // lane at the LSQ entry, forwarded to LoadUnit/StoreUnit
@@ -1101,7 +1147,7 @@ pub struct LsqV2ParentCL<
     #[pending(vis = bypass)]
     pending_cmt_loads: PendingBatch<ParentCommitLoadsReq, 4>,
     #[pending(vis = bypass)]
-    pending_cmt_stores: Pending<ParentCommitStoresReq>,
+    pending_cmt_stores: PendingBatch<ParentCommitStoresReq, 4>,
     #[pending(vis = bypass)]
     pending_non_spec: PendingBatch<(usize, u32), 4>,
     #[pending(vis = bypass)]
@@ -1114,7 +1160,7 @@ pub struct LsqV2ParentCL<
     #[pending]
     pending_viol_ack: PendingBatch<usize, 4>,
     #[pending]
-    pending_tlbi: PendingBatch<usize, 4>,
+    pending_tlbi: Pending<usize>,
     #[pending(vis = bypass)]
     pending_snoop: Pending<u64>,
     #[pending(vis = bypass)]
@@ -1825,7 +1871,7 @@ impl<
 
     #[callee]
     pub fn commit_stores(&mut self, req: ParentCommitStoresReq) {
-        self.pending_cmt_stores.set(req);
+        self.pending_cmt_stores.push(req);
     }
 
     #[callee]
@@ -1845,10 +1891,10 @@ impl<
         self.pending_viol_ack.push(tid);
     }
 
-    #[callee]
+    #[callee(rdy = !self.pending_tlbi.valid())]
     pub fn tlbi_inv(&mut self, tid: usize) {
         assert!(tid < NT, "LSQv2Parent::tlbi_inv tid out of range");
-        self.pending_tlbi.push(tid);
+        self.pending_tlbi.set(tid);
     }
 
     /// E1 snoop/release input with same-cycle combinational `snoop_resp = true` (Block §3.1, §3.2).
@@ -2186,15 +2232,15 @@ impl<
                     pos: rp.vsq_pos,
                 };
                 if rp.set {
-                    let _ = self.c_vsq_resp_set.try_call(req);
+                    assert!(self.c_vsq_resp_set.try_call(req).is_some(), "DEV2-S3 exactly-once: c_vsq_resp_set refused a payload (callee capacity below producer rate)");
                 } else {
-                    let _ = self.c_vsq_resp_clr.try_call(req);
+                    assert!(self.c_vsq_resp_clr.try_call(req).is_some(), "DEV2-S3 exactly-once: c_vsq_resp_clr refused a payload (callee capacity below producer rate)");
                 }
             }
         }
         // W47 dest-release marks Commit -> VSQ.
         for dr in self.pending_dest_rel_mark.iter() {
-            let _ = self.c_vsq_dest_rel.try_call(*dr);
+            assert!(self.c_vsq_dest_rel.try_call(*dr).is_some(), "DEV2-S3 exactly-once: c_vsq_dest_rel refused a payload (callee capacity below producer rate)");
         }
         // Order allocator working copy; committed via Next
         // at the end of this route pass. The effective live
@@ -2259,7 +2305,7 @@ impl<
                     acct.txns[ti].walk_awaiting = true;
                     acct.deadline_miss += 1;
                     let txn = acct.txns[ti];
-                    let _ = self.c_lu_direct_outcome.try_call(PairedDirectOutcome {
+                    assert!(self.c_lu_direct_outcome.try_call(PairedDirectOutcome {
                         lane: txn.lane,
                         tid: txn.tid,
                         cflow_hint: txn.cflow_hint,
@@ -2269,7 +2315,7 @@ impl<
                         fault: FAULT_NONE,
                         demand: false,
                         squashed: false,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: c_lu_direct_outcome refused a payload (callee capacity below producer rate)");
                 }
             }
             ti += 1;
@@ -2346,7 +2392,7 @@ impl<
                         );
                     }
                 }
-                let _ = self.c_lu_direct_outcome.try_call(PairedDirectOutcome {
+                assert!(self.c_lu_direct_outcome.try_call(PairedDirectOutcome {
                     lane: txn.lane,
                     tid: resp.tid,
                     cflow_hint: resp.cflow_hint,
@@ -2356,7 +2402,7 @@ impl<
                     fault: resp.fault,
                     demand,
                     squashed,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_lu_direct_outcome refused a payload (callee capacity below producer rate)");
             } else if acct.txns[idx].walk_awaiting && resp.outcome != DIRECT_DTLB_FAST_MISS {
                 acct.txns[idx].walk_awaiting = false;
                 acct.txns[idx].tlb_landed = true;
@@ -2416,21 +2462,21 @@ impl<
                     acct.txns[idx].nack_fired = true;
                     acct.wake_nack += 1;
                     let txn = acct.txns[idx];
-                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                    assert!(self.ext_wakeup.try_call(ParentWakeupOut {
                         valid: true,
                         kind: WAKE_NACK,
                         tid: txn.tid,
                         rob_idx: txn.rob_idx,
                         cluster_id: txn.cluster_id,
                         iq_local_id: txn.iq_local_id,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: ext_wakeup refused a payload (callee capacity below producer rate)");
                 } else if !acct.txns[idx].early_fired {
                     acct.txns[idx].wake_cancelled = true;
                     acct.wake_cancelled += 1;
                 }
             }
             if !acct.txns[idx].fate_done {
-                let _ = self.c_lu_paired_status.try_call(*st);
+                assert!(self.c_lu_paired_status.try_call(*st).is_some(), "DEV2-S3 exactly-once: c_lu_paired_status refused a payload (callee capacity below producer rate)");
             }
         }
 
@@ -2451,7 +2497,7 @@ impl<
             acct.echo_landed += 1;
             self.acct_dc_landed(&mut acct, resp.tid, resp.cflow_hint);
             if !acct.txns[idx].fate_done {
-                let _ = self.c_lu_paired_resp.try_call(*resp);
+                assert!(self.c_lu_paired_resp.try_call(*resp).is_some(), "DEV2-S3 exactly-once: c_lu_paired_resp refused a payload (callee capacity below producer rate)");
             }
         }
 
@@ -2473,7 +2519,7 @@ impl<
         let mut any_sc = false;
         while l < LOAD_PORTS {
             if self.staged_scalar_resp[l].valid {
-                let _ = self.ext_scalar_resp.try_call(self.staged_scalar_resp[l]);
+                assert!(self.ext_scalar_resp.try_call(self.staged_scalar_resp[l]).is_some(), "DEV2-S3 exactly-once: ext_scalar_resp refused a payload (callee capacity below producer rate)");
                 any_sc = true;
             }
             l += 1;
@@ -2493,7 +2539,7 @@ impl<
                     req.order = ord_next[req.tid];
                     ord_next[req.tid] = ord_next[req.tid].wrapping_add(1);
                 }
-                let _ = self.ext_dcache_load_pa.try_call(req);
+                assert!(self.ext_dcache_load_pa.try_call(req).is_some(), "DEV2-S3 exactly-once: ext_dcache_load_pa refused a payload (callee capacity below producer rate)");
                 any_lp = true;
             }
             lp += 1;
@@ -2503,26 +2549,28 @@ impl<
                 .set([LOAD_PA_REQ_EMPTY; LOAD_PORTS]);
         }
 
-        if self.staged_store_pa.valid {
-            let mut req = self.staged_store_pa;
+        // DEV2-S3: store PA emits oldest-first from the
+        // skid queue fed by fb_psq_drain; the poll path is
+        // gone, so an unready consumer holds the beat.
+        if self.staged_store_pa.len > 0 {
+            let mut req = self.staged_store_pa.items[0];
             if req.tid < NT && self.ext_dcache_store_pa.rdy() {
                 req.order = ord_next[req.tid];
                 ord_next[req.tid] = ord_next[req.tid].wrapping_add(1);
             }
             if self.ext_dcache_store_pa.try_call(req).is_some() {
-                self.staged_store_pa_next.set(PSQ_DRAIN_PA_REQ_EMPTY);
+                let mut rest = PARENT_STORE_PA_QUEUE_EMPTY;
+                let mut i = 1usize;
+                while i < self.staged_store_pa.len {
+                    rest.items[i - 1] = self.staged_store_pa.items[i];
+                    i += 1;
+                }
+                rest.len = self.staged_store_pa.len - 1;
+                self.staged_store_pa_next.set(rest);
             }
         }
-        let mut drain_pa = self.c_psq_drain_pa.call(());
-        if drain_pa.valid {
-            if drain_pa.tid < NT && self.ext_dcache_store_pa.rdy() {
-                drain_pa.order = ord_next[drain_pa.tid];
-                ord_next[drain_pa.tid] = ord_next[drain_pa.tid].wrapping_add(1);
-            }
-            let _ = self.ext_dcache_store_pa.try_call(drain_pa);
-        }
-        if self.staged_vec_resp.valid {
-            let vr = self.staged_vec_resp;
+        if self.staged_vec_resp.len > 0 {
+            let vr = self.staged_vec_resp.items[0];
             let mut live_in_lq = false;
             let mut pj = 0usize;
             while pj < VLQ_SZ {
@@ -2538,7 +2586,16 @@ impl<
                 && vr.lq_pos >= self.pending_squash.peek().lq_snap_pos;
             if !live_in_lq || sq_now {
                 // Note: if live_in_lq && sq_now, the pending_squash loop below emits the single CA-1 ext_kill_rc.
-                self.staged_vec_resp_next.set(MB_CREATE_VEC_LOAD_EMPTY);
+                {
+                    let mut rest = PARENT_VEC_RESP_QUEUE_EMPTY;
+                    let mut i = 1usize;
+                    while i < self.staged_vec_resp.len {
+                        rest.items[i - 1] = self.staged_vec_resp.items[i];
+                        i += 1;
+                    }
+                    rest.len = self.staged_vec_resp.len - 1;
+                    self.staged_vec_resp_next.set(rest);
+                }
             } else if self.ext_vec_resp.try_call(vr).is_some() {
                 let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
                 marks[0] = VlqMarkItem {
@@ -2548,31 +2605,57 @@ impl<
                     fault_echo_hold: false,
                     debug_paddr: 0,
                 };
-                let _ = self.c_vlq_mark.try_call(VlqMarkCommittedReq {
+                assert!(self.c_vlq_mark.try_call(VlqMarkCommittedReq {
                     tid: vr.tid,
                     len: 1,
                     marks,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_vlq_mark refused a payload (callee capacity below producer rate)");
                 self.next_completed_lq.push((vr.tid, vr.lq_pos));
-                self.staged_vec_resp_next.set(MB_CREATE_VEC_LOAD_EMPTY);
+                {
+                    let mut rest = PARENT_VEC_RESP_QUEUE_EMPTY;
+                    let mut i = 1usize;
+                    while i < self.staged_vec_resp.len {
+                        rest.items[i - 1] = self.staged_vec_resp.items[i];
+                        i += 1;
+                    }
+                    rest.len = self.staged_vec_resp.len - 1;
+                    self.staged_vec_resp_next.set(rest);
+                }
             }
         }
         if self.staged_vrf_write.len > 0 {
-            if self.ext_vrf_write.try_call(self.staged_vrf_write).is_some() {
-                self.staged_vrf_write_next.set(MB_VRF_WRITE_BATCH_EMPTY);
+            if self.ext_vrf_write.try_call(self.staged_vrf_write.items[0]).is_some() {
+                let mut rest = PARENT_VRF_WRITE_QUEUE_EMPTY;
+                let mut i = 1usize;
+                while i < self.staged_vrf_write.len {
+                    rest.items[i - 1] = self.staged_vrf_write.items[i];
+                    i += 1;
+                }
+                rest.len = self.staged_vrf_write.len - 1;
+                self.staged_vrf_write_next.set(rest);
             }
         }
-        if self.staged_async_fault.valid {
+        if self.staged_async_fault.len > 0 {
             if self
                 .ext_async_fault
-                .try_call(self.staged_async_fault)
+                .try_call(self.staged_async_fault.items[0])
                 .is_some()
             {
-                self.staged_async_fault_next.set(PSQ_ASYNC_FAULT_EMPTY);
+                let mut rest = PARENT_ASYNC_FAULT_QUEUE_EMPTY;
+                let mut i = 1usize;
+                while i < self.staged_async_fault.len {
+                    rest.items[i - 1] = self.staged_async_fault.items[i];
+                    i += 1;
+                }
+                rest.len = self.staged_async_fault.len - 1;
+                self.staged_async_fault_next.set(rest);
             }
         }
 
-        // Emit sticky violation signals per thread.
+        // Emit sticky violation signals per thread. The
+        // payload re-presents every cycle until ack, so a
+        // not-ready consumer loses nothing (DEV2-S3
+        // disposition: sticky re-presentation).
         let mut t = 0;
         while t < NT {
             if self.state_violation_hold[t].active {
@@ -2638,14 +2721,14 @@ impl<
                     acct.txns[hwi].nack_fired = false;
                     acct.wake_early += 1;
                     acct.hint_fired += 1;
-                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                    assert!(self.ext_wakeup.try_call(ParentWakeupOut {
                         valid: true,
                         kind: WAKE_EARLY,
                         tid: txn.tid,
                         rob_idx: txn.rob_idx,
                         cluster_id: txn.cluster_id,
                         iq_local_id: txn.iq_local_id,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: ext_wakeup refused a payload (callee capacity below producer rate)");
                 }
             } else if txn.valid
                 && txn.pl2_hint_fired
@@ -2658,14 +2741,14 @@ impl<
                 acct.txns[hwi].nack_fired = true;
                 acct.wake_nack += 1;
                 acct.hint_slip += 1;
-                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                assert!(self.ext_wakeup.try_call(ParentWakeupOut {
                     valid: true,
                     kind: WAKE_NACK,
                     tid: txn.tid,
                     rob_idx: txn.rob_idx,
                     cluster_id: txn.cluster_id,
                     iq_local_id: txn.iq_local_id,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: ext_wakeup refused a payload (callee capacity below producer rate)");
             }
             hwi += 1;
         }
@@ -2689,14 +2772,14 @@ impl<
                     acct.txns[wi].early_fired = true;
                     acct.wake_early += 1;
                     let txn = acct.txns[wi];
-                    let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                    assert!(self.ext_wakeup.try_call(ParentWakeupOut {
                         valid: true,
                         kind: WAKE_EARLY,
                         tid: txn.tid,
                         rob_idx: txn.rob_idx,
                         cluster_id: txn.cluster_id,
                         iq_local_id: txn.iq_local_id,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: ext_wakeup refused a payload (callee capacity below producer rate)");
                 }
             }
             wi += 1;
@@ -2715,30 +2798,63 @@ impl<
                 let resp = self.c_psq_fwd_resp.call(fl);
                 if resp.valid {
                     acct.fwd_resps += 1;
-                    let _ = self.c_lu_fwd_resp.try_call((fl, resp));
+                    assert!(self.c_lu_fwd_resp.try_call((fl, resp)).is_some(), "DEV2-S3 exactly-once: c_lu_fwd_resp refused a payload (callee capacity below producer rate)");
                 }
             }
             fl += 1;
         }
         let mut fwd_reqs = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
         let mut fwd_len = 0usize;
+        // Visibility frontier stamp per tid, computed once
+        // per cycle on first query (same fold as `vis_f`
+        // below: PSQ visibility hold min barrier/fence arm,
+        // published min-1, tip when no holder). PSQ §3.3
+        // rule 1 exception consumes it at query evaluation.
+        let mut vis_stamp = [0u32; NT];
+        let mut vis_stamp_valid = [false; NT];
         let mut ql = 0usize;
         while ql < LOAD_PORTS {
-            let item = self.c_lu_fwd_query.call(ql);
+            let mut item = self.c_lu_fwd_query.call(ql);
             if item.valid {
+                if !vis_stamp_valid[item.tid] {
+                    let resp_pos = self.c_vsq_resp_frontier.call(item.tid);
+                    let pf = self
+                        .c_psq_frontiers
+                        .call((item.tid, self.state_vsq_enq_ptr[item.tid]));
+                    let bh = self
+                        .c_vsq_barrier_hold
+                        .call((item.tid, resp_pos));
+                    let vis_arm = if bh.bp_pos < bh.fence_resp_pos {
+                        bh.bp_pos
+                    } else {
+                        bh.fence_resp_pos
+                    };
+                    let h = if vis_arm < pf.visibility_pos {
+                        vis_arm
+                    } else {
+                        pf.visibility_pos
+                    };
+                    vis_stamp[item.tid] = if h >= pf.tip_pos {
+                        types::pure::age_key(pf.tip_pos, self.vsq_id_w)
+                    } else {
+                        types::pure::age_key(h.wrapping_sub(1), self.vsq_id_w)
+                    };
+                    vis_stamp_valid[item.tid] = true;
+                }
+                item.visibility = vis_stamp[item.tid];
                 fwd_reqs[fwd_len] = item;
                 fwd_len += 1;
                 fwd_pending_next[ql] = true;
                 acct.fwd_queries += 1;
-                let _ = self.c_lu_fwd_issued.try_call(ql);
+                assert!(self.c_lu_fwd_issued.try_call(ql).is_some(), "DEV2-S3 exactly-once: c_lu_fwd_issued refused a payload (callee capacity below producer rate)");
             }
             ql += 1;
         }
         if fwd_len > 0 {
-            let _ = self.c_psq_fwd_query.try_call(PsqForwardQueryReq {
+            assert!(self.c_psq_fwd_query.try_call(PsqForwardQueryReq {
                 len: fwd_len,
                 reqs: fwd_reqs,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_psq_fwd_query refused a payload (callee capacity below producer rate)");
         }
         self.fwd_resp_pending_next.set(fwd_pending_next);
 
@@ -2794,11 +2910,11 @@ impl<
             }
             let rr = self.c_rar_resp.call(lane);
             if rr.valid {
-                let _ = self.c_lu_rar_resp.try_call((lane, rr));
+                assert!(self.c_lu_rar_resp.try_call((lane, rr)).is_some(), "DEV2-S3 exactly-once: c_lu_rar_resp refused a payload (callee capacity below producer rate)");
             }
             let wr = self.c_raw_resp.call(lane);
             if wr.valid {
-                let _ = self.c_lu_raw_resp.try_call((lane, wr));
+                assert!(self.c_lu_raw_resp.try_call((lane, wr)).is_some(), "DEV2-S3 exactly-once: c_lu_raw_resp refused a payload (callee capacity below producer rate)");
             }
             let mut pa_req = self.c_lu_pa_out.call(lane);
             if pa_req.valid {
@@ -2894,24 +3010,24 @@ impl<
                                 acct.txns[idx].nack_fired = true;
                                 acct.wake_nack += 1;
                                 let txn = acct.txns[idx];
-                                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                                assert!(self.ext_wakeup.try_call(ParentWakeupOut {
                                     valid: true,
                                     kind: WAKE_NACK,
                                     tid: txn.tid,
                                     rob_idx: txn.rob_idx,
                                     cluster_id: txn.cluster_id,
                                     iq_local_id: txn.iq_local_id,
-                                });
+                                }).is_some(), "DEV2-S3 exactly-once: ext_wakeup refused a payload (callee capacity below producer rate)");
                             } else if s3.dropped {
                                 let txn = acct.txns[idx];
-                                let _ = self.ext_wakeup.try_call(ParentWakeupOut {
+                                assert!(self.ext_wakeup.try_call(ParentWakeupOut {
                                     valid: true,
                                     kind: WAKE_REAL,
                                     tid: txn.tid,
                                     rob_idx: txn.rob_idx,
                                     cluster_id: txn.cluster_id,
                                     iq_local_id: txn.iq_local_id,
-                                });
+                                }).is_some(), "DEV2-S3 exactly-once: ext_wakeup refused a payload (callee capacity below producer rate)");
                             }
                         }
                     }
@@ -2969,7 +3085,18 @@ impl<
                     raw_rev_len = raw_rev_len.wrapping_add(1);
                 }
             }
-            if s3.valid && !s3.dropped && s3_live && s3.rar_violation && !rar_viol_out.valid {
+            if s3.valid
+                && !s3.dropped
+                && s3_live
+                && s3.rar_violation
+                && (!rar_viol_out.valid
+                    || (s3.tid == rar_viol_out.tid
+                        && types::pure::is_before(
+                            s3.rob_idx,
+                            rar_viol_out.load_rob_idx,
+                            self.rob_id_w,
+                        )))
+            {
                 rar_viol_out = ParentViolationSignal {
                     valid: true,
                     tid: s3.tid,
@@ -2985,7 +3112,7 @@ impl<
             if s3.valid && s3.completed && !s3.dropped {
                 if s3_live {
                     if !s3.isvec {
-                        let _ = self.ext_scalar_resp.try_call(ParentScalarRespOut {
+                        assert!(self.ext_scalar_resp.try_call(ParentScalarRespOut {
                             valid: true,
                             tid: s3.tid,
                             rob_idx: s3.rob_idx,
@@ -2996,12 +3123,12 @@ impl<
                             iq_local_id: s3.iq_local_id,
                             is_store: false,
                             is_sc: false,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: ext_scalar_resp refused a payload (callee capacity below producer rate)");
                         if s3.fire_amo_old_value || s3.fault.fault_valid {
-                            let _ = self.c_vlq_amo.try_call(VlqEntryRef {
+                            assert!(self.c_vlq_amo.try_call(VlqEntryRef {
                                 tid: s3.tid,
                                 pos: s3.lq_pos,
-                            });
+                            }).is_some(), "DEV2-S3 exactly-once: c_vlq_amo refused a payload (callee capacity below producer rate)");
                         }
                         let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
                         marks[0] = VlqMarkItem {
@@ -3011,18 +3138,18 @@ impl<
                             fault_echo_hold: false,
                             debug_paddr: 0,
                         };
-                        let _ = self.c_vlq_mark.try_call(VlqMarkCommittedReq {
+                        assert!(self.c_vlq_mark.try_call(VlqMarkCommittedReq {
                             tid: s3.tid,
                             len: 1,
                             marks,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_vlq_mark refused a payload (callee capacity below producer rate)");
                         self.next_completed_lq.push((s3.tid, s3.lq_pos));
                         if settled_len < LOAD_PORTS {
                             settled_this_pass[settled_len] = (s3.tid, s3.lq_pos);
                             settled_len += 1;
                         }
                     } else if s3.fault.fault_valid {
-                        let _ = self.c_mb_fault.try_call(MbCflowFaultItem {
+                        assert!(self.c_mb_fault.try_call(MbCflowFaultItem {
                             valid: true,
                             mb_index: s3.mb_index,
                             rob_idx: s3.rob_idx,
@@ -3030,9 +3157,9 @@ impl<
                             entry_id: s3.lq_idx,
                             fault_elem: 0,
                             fault_info: s3.fault,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_mb_fault refused a payload (callee capacity below producer rate)");
                     } else {
-                        let _ = self.c_mb_beat.try_call(MbCflowBeatItem {
+                        assert!(self.c_mb_beat.try_call(MbCflowBeatItem {
                             valid: true,
                             mb_index: s3.mb_index,
                             rob_idx: s3.rob_idx,
@@ -3040,15 +3167,15 @@ impl<
                             entry_id: s3.lq_idx,
                             dst_byte_mask: s3.vec_dst_byte_mask,
                             data: s3.vec_beat_data,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_mb_beat refused a payload (callee capacity below producer rate)");
                     }
                     if s3.fire_set_reservation {
-                        let _ = self.c_su_set_rsv.try_call(SetReservationReq {
+                        assert!(self.c_su_set_rsv.try_call(SetReservationReq {
                             tid: s3.tid,
                             paddr: s3.rsv_paddr,
                             size: s3.rsv_size,
                             rob_idx: s3.rob_idx,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_su_set_rsv refused a payload (callee capacity below producer rate)");
                     }
                     if s3.fire_amo_old_value {
                         // W18: deliver AMO old value to StoreUnit to compute RMW (S2 / G3-AMO).
@@ -3056,7 +3183,7 @@ impl<
                         if vq.found {
                             let pi = self.c_psq_uop_info.call((s3.tid, vq.pos));
                             if pi.valid {
-                                let _ = self.c_su_amo.try_call(AmoOldValueReq {
+                                assert!(self.c_su_amo.try_call(AmoOldValueReq {
                                     tid: s3.tid,
                                     sq_phys_idx: vq.vsq_id,
                                     vsq_pos: vq.pos,
@@ -3067,7 +3194,7 @@ impl<
                                     rs2_data: pi.rs2_data,
                                     amo_op: vq.amo_op,
                                     size: s3.amo_size,
-                                });
+                                }).is_some(), "DEV2-S3 exactly-once: c_su_amo refused a payload (callee capacity below producer rate)");
                             }
                         }
                     }
@@ -3090,13 +3217,13 @@ impl<
                         self.next_excl_landed.push(s3.tid);
                     }
                     if s3.fire_async_fault {
-                        let _ = self.ext_async_fault.try_call(PsqAsyncFaultOut {
+                        assert!(self.ext_async_fault.try_call(PsqAsyncFaultOut {
                             valid: true,
                             tid: s3.tid,
                             fault_type: s3.async_fault_type,
                             addr: s3.async_fault_addr,
                             priv_mode: s3.async_fault_priv,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: ext_async_fault refused a payload (callee capacity below producer rate)");
                     }
                 }
             }
@@ -3227,7 +3354,7 @@ impl<
         }
         self.published_next.set(pub_next);
         self.next_held_dests.set(held_next);
-        let _ = self.ext_bc_contribution.try_call(bc);
+        assert!(self.ext_bc_contribution.try_call(bc).is_some(), "DEV2-S3 exactly-once: ext_bc_contribution refused a payload (callee capacity below producer rate)");
         // Stale-target liveness masks (LRQ §3.2, RAR
         // §3.3 #4): probe each waiter's target identity,
         // reconstruct its queue position from the age key
@@ -3270,40 +3397,40 @@ impl<
             }
             ri += 1;
         }
-        let _ = self.c_rar_frontier.try_call(RarFrontierTick {
+        assert!(self.c_rar_frontier.try_call(RarFrontierTick {
             ld_wb_ptr: ld_wb,
             stale_mask: rar_stale,
-        });
-        let _ = self.c_raw_frontier.try_call(RawFrontierTick {
+        }).is_some(), "DEV2-S3 exactly-once: c_rar_frontier refused a payload (callee capacity below producer rate)");
+        assert!(self.c_raw_frontier.try_call(RawFrontierTick {
             visibility_frontier: vis_f,
-        });
+        }).is_some(), "DEV2-S3 exactly-once: c_raw_frontier refused a payload (callee capacity below producer rate)");
         if rar_rev_len > 0 {
-            let _ = self.c_rar_revoke.try_call(RarRevokeReq {
+            assert!(self.c_rar_revoke.try_call(RarRevokeReq {
                 len: rar_rev_len,
                 items: rar_rev_items,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_rar_revoke refused a payload (callee capacity below producer rate)");
         }
         if raw_rev_len > 0 {
-            let _ = self.c_raw_revoke.try_call(RawRevokeReq {
+            assert!(self.c_raw_revoke.try_call(RawRevokeReq {
                 len: raw_rev_len,
                 items: raw_rev_items,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_raw_revoke refused a payload (callee capacity below producer rate)");
         }
         if rar_len > 0 {
-            let _ = self.c_rar_alloc.try_call(RarAllocAndQueryReq {
+            assert!(self.c_rar_alloc.try_call(RarAllocAndQueryReq {
                 len: rar_len,
                 reqs: rar_items,
                 ld_wb_ptr: ld_wb,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_rar_alloc refused a payload (callee capacity below producer rate)");
         }
         if raw_len > 0 {
-            let _ = self.c_raw_reg.try_call(RawRegisterReq {
+            assert!(self.c_raw_reg.try_call(RawRegisterReq {
                 len: raw_len,
                 reqs: raw_items,
                 visibility_frontier: vis_f,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_raw_reg refused a payload (callee capacity below producer rate)");
         }
-        let _ = self.c_lrq_status.try_call(LrqStatusTick {
+        assert!(self.c_lrq_status.try_call(LrqStatusTick {
             st_addr_ready: st_ar,
             drain: dr_f,
             visibility: vis_f,
@@ -3318,7 +3445,7 @@ impl<
             // C_DM ready (LRQ §1.2 port-ready form).
             dcache_load_pa_rdy: [self.ext_dcache_load_pa.rdy(); LOAD_PORTS],
             stale_block_ref_mask: lrq_stale,
-        });
+        }).is_some(), "DEV2-S3 exactly-once: c_lrq_status refused a payload (callee capacity below producer rate)");
         if rar_viol_out.valid {
             self.next_rar_viol.set(rar_viol_out);
         }
@@ -3346,7 +3473,7 @@ impl<
                     str_req.tlb_hint = hint;
                     dtlb_delta.enq[dtlb_delta.enq_len] = str_req;
                     dtlb_delta.enq_len += 1;
-                    let _ = self.c_su_tlb_sent.try_call((sl, hint));
+                    assert!(self.c_su_tlb_sent.try_call((sl, hint)).is_some(), "DEV2-S3 exactly-once: c_su_tlb_sent refused a payload (callee capacity below producer rate)");
                 }
             }
             sl = sl.wrapping_add(1);
@@ -3563,12 +3690,12 @@ impl<
                                         lrq_idx,
                                     },
                                 );
-                                let _ = self.c_lu_paired_accepted.try_call(PairedAccepted {
+                                assert!(self.c_lu_paired_accepted.try_call(PairedAccepted {
                                     lane: cand.lane,
                                     tid: cand.tid,
                                     lq_idx: cand.uop.lq_idx,
                                     lrq_idx,
-                                });
+                                }).is_some(), "DEV2-S3 exactly-once: c_lu_paired_accepted refused a payload (callee capacity below producer rate)");
                             } else {
                                 // Neighbour ready dropped after key
                                 // reservation: free the key, no
@@ -3645,7 +3772,7 @@ impl<
                 if self.dtlb_admit_ok(&dtlb_delta, tr, self.fb_psq_reissue_tlb.len()) {
                     dtlb_delta.enq[dtlb_delta.enq_len] = tr;
                     dtlb_delta.enq_len += 1;
-                    let _ = self.c_lu_tlb_ack.try_call(tl);
+                    assert!(self.c_lu_tlb_ack.try_call(tl).is_some(), "DEV2-S3 exactly-once: c_lu_tlb_ack refused a payload (callee capacity below producer rate)");
                 }
             }
             tl += 1;
@@ -3655,8 +3782,8 @@ impl<
         // Note: all child callees are Layer-1 buffered, so calling them in #[once] is cycle-free.
         if self.pending_snoop.valid() {
             let pa = self.pending_snoop.peek();
-            let _ = self.c_rar_release.try_call(pa);
-            let _ = self.c_su_snoop.try_call(pa);
+            assert!(self.c_rar_release.try_call(pa).is_some(), "DEV2-S3 exactly-once: c_rar_release refused a payload (callee capacity below producer rate)");
+            assert!(self.c_su_snoop.try_call(pa).is_some(), "DEV2-S3 exactly-once: c_su_snoop refused a payload (callee capacity below producer rate)");
         }
         if self.pending_squash.valid() {
             let sq = self.pending_squash.peek();
@@ -3669,78 +3796,78 @@ impl<
                 r_rob[sq.tid] = sq.boundary_rob_idx;
                 r_inc[sq.tid] = sq.include_inst;
             }
-            let _ = self.c_lu_redir.try_call(LoadRedirectFilter {
+            assert!(self.c_lu_redir.try_call(LoadRedirectFilter {
                 active: r_act,
                 rob_idx: r_rob,
                 include_inst: r_inc,
-            });
-            let _ = self.c_vlq_cancel.try_call(VlqCancelAfterReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_lu_redir refused a payload (callee capacity below producer rate)");
+            assert!(self.c_vlq_cancel.try_call(VlqCancelAfterReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
                 boundary_pos: sq.lq_snap_pos,
                 include_inst: sq.include_inst,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_vlq_cancel refused a payload (callee capacity below producer rate)");
             let mut pj = 0usize;
             while pj < VLQ_SZ {
                 let rec = self.state_pending_lq[pj];
                 if rec.valid && rec.tid == sq.tid && rec.lq_pos >= sq.lq_snap_pos {
-                    let _ = self.c_vlq_fe.try_call(VlqEntryRef {
+                    assert!(self.c_vlq_fe.try_call(VlqEntryRef {
                         tid: rec.tid,
                         pos: rec.lq_pos,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: c_vlq_fe refused a payload (callee capacity below producer rate)");
                     // CA-1: Unconditional MemIQ kill compensation for squashed in-flight loads.
                     if rec.executed && !rec.completed {
-                        let _ = self.ext_kill_rc.try_call((rec.cluster_id, rec.iq_local_id));
+                        assert!(self.ext_kill_rc.try_call((rec.cluster_id, rec.iq_local_id)).is_some(), "DEV2-S3 exactly-once: ext_kill_rc refused a payload (callee capacity below producer rate)");
                     }
                 }
                 pj = pj.wrapping_add(1);
             }
-            let _ = self.c_vsq_cancel.try_call(VsqCancelAfterReq {
+            assert!(self.c_vsq_cancel.try_call(VsqCancelAfterReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
                 vsq_snap: sq.vsq_snap_pos,
                 include: sq.include_inst,
-            });
-            let _ = self.c_psq_redirect.try_call(PsqRedirectCleanReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_vsq_cancel refused a payload (callee capacity below producer rate)");
+            assert!(self.c_psq_redirect.try_call(PsqRedirectCleanReq {
                 tid: sq.tid,
                 vsq_snap_pos: sq.vsq_snap_pos,
-            });
-            let _ = self.c_rar_squash.try_call(RarSquashReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_psq_redirect refused a payload (callee capacity below producer rate)");
+            assert!(self.c_rar_squash.try_call(RarSquashReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
                 include_inst: sq.include_inst,
-            });
-            let _ = self.c_raw_squash.try_call(RawSquashReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_rar_squash refused a payload (callee capacity below producer rate)");
+            assert!(self.c_raw_squash.try_call(RawSquashReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
                 include_inst: sq.include_inst,
-            });
-            let _ = self.c_lrq_squash.try_call(LrqSquashReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_raw_squash refused a payload (callee capacity below producer rate)");
+            assert!(self.c_lrq_squash.try_call(LrqSquashReq {
                 tid: sq.tid,
                 lq_snap: types::pure::age_key(sq.lq_snap_pos, self.lq_id_w),
                 include_inst: sq.include_inst,
-            });
-            let _ = self.c_mb_squash.try_call(MbSquashReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_lrq_squash refused a payload (callee capacity below producer rate)");
+            assert!(self.c_mb_squash.try_call(MbSquashReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
                 include_inst: sq.include_inst,
-            });
-            let _ = self.c_vlsq_squash.try_call(VecSquashReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_mb_squash refused a payload (callee capacity below producer rate)");
+            assert!(self.c_vlsq_squash.try_call(VecSquashReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
                 include_inst: sq.include_inst,
-            });
-            let _ = self.c_ss_squash.try_call(SsSquashReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_vlsq_squash refused a payload (callee capacity below producer rate)");
+            assert!(self.c_ss_squash.try_call(SsSquashReq {
                 tid: sq.tid,
                 squashed_sq_idx: types::pure::age_key(sq.vsq_snap_pos, self.vsq_id_w),
                 include: sq.include_inst,
-            });
-            let _ = self.c_su_squash.try_call(StoreSquashReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_ss_squash refused a payload (callee capacity below producer rate)");
+            assert!(self.c_su_squash.try_call(StoreSquashReq {
                 tid: sq.tid,
                 boundary_rob_idx: sq.boundary_rob_idx,
                 vsq_snap_pos: sq.vsq_snap_pos,
                 include_inst: sq.include_inst,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_su_squash refused a payload (callee capacity below producer rate)");
         }
 
         // Forward child feedback notifications to their sibling targets.
@@ -3751,11 +3878,11 @@ impl<
                 pos[k] = cw.positions[k];
                 k += 1;
             }
-            let _ = self.c_psq_can_wb.try_call(PsqSetCanWbReq {
+            assert!(self.c_psq_can_wb.try_call(PsqSetCanWbReq {
                 tid: cw.tid,
                 len: cw.len,
                 positions: pos,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_psq_can_wb refused a payload (callee capacity below producer rate)");
         }
         for fr in self.fb_vsq_free.iter() {
             let mut k = 0;
@@ -3790,10 +3917,10 @@ impl<
         for dr in self.fb_psq_uop_drained.iter() {
             let mut k = 0;
             while k < dr.len {
-                let _ = self.c_vsq_drained.try_call(VsqEntryRef {
+                assert!(self.c_vsq_drained.try_call(VsqEntryRef {
                     tid: dr.items[k].tid,
                     pos: dr.items[k].vsq_pos,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_vsq_drained refused a payload (callee capacity below producer rate)");
                 k += 1;
             }
         }
@@ -3808,28 +3935,10 @@ impl<
             }
         }
         if any_sta_p || any_def_p {
-            let _ = self.c_psq_settle.try_call(PsqSettlePulsesIn {
+            assert!(self.c_psq_settle.try_call(PsqSettlePulsesIn {
                 sta_pulse: any_sta_p,
                 deferred_pulse: any_def_p,
-            });
-        }
-        for def in self.fb_psq_def_raw.iter() {
-            if def.valid {
-                let mut slots = [RAW_STORE_SLOT_EMPTY; P0_SLOTS];
-                slots[0] = RawStoreSlot {
-                    valid: true,
-                    tid: def.tid,
-                    rob_idx: 0,
-                    vsq_id: def.vsq_id,
-                    paddr: def.line_paddr,
-                    byte_present: def.byte_present,
-                    channel: RAW_CHAN_DEFERRED,
-                };
-                let _ = self.c_raw_wb.try_call(RawStoreWritebackReq {
-                    len: 1,
-                    stores: slots,
-                });
-            }
+            }).is_some(), "DEV2-S3 exactly-once: c_psq_settle refused a payload (callee capacity below producer rate)");
         }
         for rt in self.fb_psq_reissue_tlb.iter() {
             if rt.valid {
@@ -3866,38 +3975,38 @@ impl<
             let mut b = 0;
             while b < LOAD_PORTS {
                 if ri.items[b].valid {
-                    let _ = self.c_lu_reissue.try_call(ri.items[b]);
+                    assert!(self.c_lu_reissue.try_call(ri.items[b]).is_some(), "DEV2-S3 exactly-once: c_lu_reissue refused a payload (callee capacity below producer rate)");
                 }
                 b += 1;
             }
         }
         for kl in self.fb_lrq_kill.iter() {
             if kl.len > 0 {
-                let _ = self.c_lu_kill.try_call(*kl);
+                assert!(self.c_lu_kill.try_call(*kl).is_some(), "DEV2-S3 exactly-once: c_lu_kill refused a payload (callee capacity below producer rate)");
             }
         }
         for fe in self.fb_lrq_fe.iter() {
             let mut k = 0;
             while k < fe.len {
-                let _ = self.c_vlq_fe.try_call(VlqEntryRef {
+                assert!(self.c_vlq_fe.try_call(VlqEntryRef {
                     tid: fe.items[k].tid,
                     pos: fe.items[k].lq_pos,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_vlq_fe refused a payload (callee capacity below producer rate)");
                 k += 1;
             }
         }
         for di in self.fb_mb_dst_init.iter() {
             let mut k = 0;
             while k < di.len {
-                let _ = self.c_vlq_dst_init.try_call(VlqEntryRef {
+                assert!(self.c_vlq_dst_init.try_call(VlqEntryRef {
                     tid: di.items[k].tid,
                     pos: di.items[k].lq_pos,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_vlq_dst_init refused a payload (callee capacity below producer rate)");
                 k += 1;
             }
         }
         for wk in self.fb_ss_wakeup.iter() {
-            let _ = self.c_lrq_mdp.try_call(*wk);
+            assert!(self.c_lrq_mdp.try_call(*wk).is_some(), "DEV2-S3 exactly-once: c_lrq_mdp refused a payload (callee capacity below producer rate)");
         }
         for tr in self.fb_dtlb_res.iter() {
             if dtlb_delta.res_len < DTLB_PORTS {
@@ -3905,7 +4014,7 @@ impl<
                 dtlb_delta.res_len += 1;
             }
             if !tr.is_sq {
-                let _ = self.c_lu_tlb_res.try_call(*tr);
+                assert!(self.c_lu_tlb_res.try_call(*tr).is_some(), "DEV2-S3 exactly-once: c_lu_tlb_res refused a payload (callee capacity below producer rate)");
                 // A direct-lane result is always final (no miss
                 // arm: a walk answers in the same result, fault
                 // included), so every load result wakes its LRQ
@@ -3921,14 +4030,14 @@ impl<
                 };
                 self.acct_push_wake(&mut acct, wake_hint, tr.fault);
             } else {
-                let _ = self.c_su_tlb_res.try_call(*tr);
-                let _ = self.c_psq_tlb_resp.try_call(PsqTlbRespIn {
+                assert!(self.c_su_tlb_res.try_call(*tr).is_some(), "DEV2-S3 exactly-once: c_su_tlb_res refused a payload (callee capacity below producer rate)");
+                assert!(self.c_psq_tlb_resp.try_call(PsqTlbRespIn {
                     tlb_hint: tr.tlb_hint,
                     line_paddr: tr.paddr,
                     memory_type: tr.memory_type,
                     fault: tr.fault.fault_valid,
                     nack: false,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_psq_tlb_resp refused a payload (callee capacity below producer rate)");
             }
         }
 
@@ -3953,7 +4062,7 @@ impl<
                     pj = pj.wrapping_add(1);
                 }
             }
-            let _ = self.c_lu_exec.try_call(ex_fwd);
+            assert!(self.c_lu_exec.try_call(ex_fwd).is_some(), "DEV2-S3 exactly-once: c_lu_exec refused a payload (callee capacity below producer rate)");
         }
         // W46 delivery: drain the retention queue at the
         // MergeBuffer batch rate (4/cycle). Only successful
@@ -4021,24 +4130,24 @@ impl<
                     && v.mb_index != MB_IDX_NONE
                     && self.c_lu_exec_vec.try_call(v).is_some()
                 {
-                    let _ = self.c_mb_ctx.try_call(MbExecContextReq {
+                    assert!(self.c_mb_ctx.try_call(MbExecContextReq {
                         tid: v.tid,
                         mb_index: v.mb_index,
                         vma_mask: v.vma_mask,
                         old_vd: v.old_vd,
-                    });
-                    let _ = self.c_vlsq_fl.try_call(VecFreeLoadReq {
+                    }).is_some(), "DEV2-S3 exactly-once: c_mb_ctx refused a payload (callee capacity below producer rate)");
+                    assert!(self.c_vlsq_fl.try_call(VecFreeLoadReq {
                         tid: v.tid,
                         entry_id: v.lq_idx,
                         uop_idx: v.uop_idx,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: c_vlsq_fl refused a payload (callee capacity below producer rate)");
                     self.next_vec_ld_forwarded
                         .set((from_skid, v.tid, v.lq_pos, v.cluster_id, v.iq_local_id));
                 }
             }
         }
         for sta in self.pending_exec_sta.iter() {
-            let _ = self.c_su_sta.try_call(*sta);
+            assert!(self.c_su_sta.try_call(*sta).is_some(), "DEV2-S3 exactly-once: c_su_sta refused a payload (callee capacity below producer rate)");
         }
         // DEV-S5c: vector store lane skid, same form as load.
         {
@@ -4076,7 +4185,7 @@ impl<
         }
         let mut replay_search_fired = false;
         for std in self.pending_exec_std.iter() {
-            let _ = self.c_su_std.try_call(*std);
+            assert!(self.c_su_std.try_call(*std).is_some(), "DEV2-S3 exactly-once: c_su_std refused a payload (callee capacity below producer rate)");
             if std.valid && std.is_vec {
                 // Park-first on a null/partial chain (StoreUnit
                 // §3.5 #2): completeness, not sta_done alone.
@@ -4108,14 +4217,14 @@ impl<
                     if !n {
                         // Accepted park/scatter is the delivery;
                         // a Nacked park sets nothing (section 3.5 #4).
-                        let _ = self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
+                        assert!(self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
                             tid: std.tid,
                             vsq_id: std.vsq_id,
                             uop_idx: std.uop_idx,
                             vsq_pos: std.vsq_pos,
                             mask: 0xFFFF,
                             sta_done: chain_complete,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }
                     n
                 };
@@ -4130,20 +4239,20 @@ impl<
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { std.vsq_pos };
                     self.next_nsq_park.push((std.tid, target_pos));
                     if rsr.found {
-                        let _ = self.ext_store_replay.try_call((std.tid, std.vsq_pos, false));
+                        assert!(self.ext_store_replay.try_call((std.tid, std.vsq_pos, false)).is_some(), "DEV2-S3 exactly-once: ext_store_replay refused a payload (callee capacity below producer rate)");
                     }
                 }
                 // Delivery-done needs sta_acked (VectorLSQ §3.3
                 // #3); on a partial chain the last-cflow STA arm
                 // below fires it when the VStd record is present.
                 if chain_complete {
-                    let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                    assert!(self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
                         tid: std.tid,
                         uop_id: UopId {
                             entry_id: std.vsq_id,
                             uop_idx: std.uop_idx,
                         },
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: c_vlsq_sdd refused a payload (callee capacity below producer rate)");
                 }
             } else if std.valid && !std.is_vec {
                 // Scalar STD -> PSQ scatter on a complete chain, or
@@ -4188,7 +4297,7 @@ impl<
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { std.vsq_pos };
                     self.next_nsq_park.push((std.tid, target_pos));
                     if rsr.found {
-                        let _ = self.ext_store_replay.try_call((std.tid, std.vsq_pos, false));
+                        assert!(self.ext_store_replay.try_call((std.tid, std.vsq_pos, false)).is_some(), "DEV2-S3 exactly-once: ext_store_replay refused a payload (callee capacity below producer rate)");
                     }
                 }
             }
@@ -4201,19 +4310,19 @@ impl<
 
         // S2: Non-speculative release (Parent §3.3): route ROB-head release to VSQ placeholder / SC / LoadUnit.
         for (ns_tid, ns_rob) in self.pending_non_spec.iter() {
-            let _ = self.c_lu_non_spec.try_call((*ns_tid, *ns_rob));
+            assert!(self.c_lu_non_spec.try_call((*ns_tid, *ns_rob)).is_some(), "DEV2-S3 exactly-once: c_lu_non_spec refused a payload (callee capacity below producer rate)");
             let vq = self.c_vsq_find_rob.call((*ns_tid, *ns_rob));
             if vq.found {
                 if vq.barrier && !vq.barrier_processed {
-                    let _ = self.c_vsq_barrier_proc.try_call(VsqEntryRef {
+                    assert!(self.c_vsq_barrier_proc.try_call(VsqEntryRef {
                         tid: *ns_tid,
                         pos: vq.pos,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: c_vsq_barrier_proc refused a payload (callee capacity below producer rate)");
                 } else if vq.is_sc && !vq.sc_verdict_pending && !vq.executed {
-                    let _ = self.c_vsq_sc_pend_set.try_call(VsqEntryRef {
+                    assert!(self.c_vsq_sc_pend_set.try_call(VsqEntryRef {
                         tid: *ns_tid,
                         pos: vq.pos,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: c_vsq_sc_pend_set refused a payload (callee capacity below producer rate)");
                 }
             }
         }
@@ -4231,7 +4340,7 @@ impl<
                 blanes |= 1u16.wrapping_shl(bk as u32);
                 bi = bi.wrapping_add(1);
             }
-            let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
+            assert!(self.c_psq_wdata.try_call(PsqWriteDataReq {
                 tid: amo_r.tid,
                 form: WD_FORM_CFLOW,
                 entry_or_vsq: amo_r.ps_idx,
@@ -4243,7 +4352,7 @@ impl<
                 sc_outcome: 0,
                 amo_is_capture: false,
                 cbo_zero: false,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_psq_wdata refused a payload (callee capacity below producer rate)");
             if vsq_exec_cnt < VSQ_EXEC_MAX {
                 vsq_exec_tid = amo_r.tid;
                 vsq_exec_items[vsq_exec_cnt] = VsqExecItem {
@@ -4271,7 +4380,7 @@ impl<
                         rob_idx: sc.rob_idx,
                     });
                     if ev.is_cacheable {
-                        let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
+                        assert!(self.c_psq_wdata.try_call(PsqWriteDataReq {
                             tid: sc_t,
                             form: WD_FORM_RESOLVE,
                             entry_or_vsq: pi.ps_idx,
@@ -4283,12 +4392,12 @@ impl<
                             sc_outcome: ev.sc_outcome,
                             amo_is_capture: false,
                             cbo_zero: false,
-                        });
-                        let _ = self.c_su_clear_rsv.try_call(sc_t);
-                        let _ = self.c_vsq_sc_pend_clr.try_call(VsqEntryRef {
+                        }).is_some(), "DEV2-S3 exactly-once: c_psq_wdata refused a payload (callee capacity below producer rate)");
+                        assert!(self.c_su_clear_rsv.try_call(sc_t).is_some(), "DEV2-S3 exactly-once: c_su_clear_rsv refused a payload (callee capacity below producer rate)");
+                        assert!(self.c_vsq_sc_pend_clr.try_call(VsqEntryRef {
                             tid: sc_t,
                             pos: sc.pos,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_vsq_sc_pend_clr refused a payload (callee capacity below producer rate)");
                         if vsq_exec_cnt < VSQ_EXEC_MAX {
                             vsq_exec_tid = sc_t;
                             vsq_exec_items[vsq_exec_cnt] = VsqExecItem {
@@ -4300,7 +4409,7 @@ impl<
                             };
                             vsq_exec_cnt = vsq_exec_cnt.wrapping_add(1);
                         }
-                        let _ = self.ext_scalar_resp.try_call(ParentScalarRespOut {
+                        assert!(self.ext_scalar_resp.try_call(ParentScalarRespOut {
                             valid: true,
                             tid: sc_t,
                             rob_idx: sc.rob_idx,
@@ -4311,7 +4420,7 @@ impl<
                             iq_local_id: sc.iq_local_id,
                             is_store: true,
                             is_sc: true,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: ext_scalar_resp refused a payload (callee capacity below producer rate)");
                     } else if !sc.executed && vsq_exec_cnt < VSQ_EXEC_MAX {
                         // NC SC: fire set_executed once; verdict lands asynchronously on fb_psq_ncsc.
                         vsq_exec_tid = sc_t;
@@ -4338,11 +4447,11 @@ impl<
                 }
                 let sc = self.c_vsq_sc_pend.call(nc.tid);
                 if sc.found && sc.pos == nc.vsq_pos {
-                    let _ = self.c_vsq_sc_pend_clr.try_call(VsqEntryRef {
+                    assert!(self.c_vsq_sc_pend_clr.try_call(VsqEntryRef {
                         tid: nc.tid,
                         pos: nc.vsq_pos,
-                    });
-                    let _ = self.ext_scalar_resp.try_call(ParentScalarRespOut {
+                    }).is_some(), "DEV2-S3 exactly-once: c_vsq_sc_pend_clr refused a payload (callee capacity below producer rate)");
+                    assert!(self.ext_scalar_resp.try_call(ParentScalarRespOut {
                         valid: true,
                         tid: nc.tid,
                         rob_idx: sc.rob_idx,
@@ -4353,7 +4462,7 @@ impl<
                         iq_local_id: sc.iq_local_id,
                         is_store: true,
                         is_sc: true,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: ext_scalar_resp refused a payload (callee capacity below producer rate)");
                 }
             }
         }
@@ -4361,10 +4470,10 @@ impl<
         // Poll StoreUnit zero-participation vector store completions (StoreUnit §3.1a, W19b).
         let zp = self.c_su_zero_part.call(());
         if zp.valid {
-            let _ = self.c_psq_zero_part.try_call(PsqUopKey {
+            assert!(self.c_psq_zero_part.try_call(PsqUopKey {
                 tid: zp.tid,
                 vsq_pos: zp.vsq_pos,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_psq_zero_part refused a payload (callee capacity below producer rate)");
             if vsq_exec_cnt < VSQ_EXEC_MAX {
                 vsq_exec_tid = zp.tid;
                 vsq_exec_items[vsq_exec_cnt] = VsqExecItem {
@@ -4376,10 +4485,10 @@ impl<
                 };
                 vsq_exec_cnt = vsq_exec_cnt.wrapping_add(1);
             }
-            let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+            assert!(self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
                 tid: zp.tid,
                 uop_id: zp.uop_id,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_vlsq_sdd refused a payload (callee capacity below producer rate)");
         }
 
         // Poll StoreUnit STA s1 lanes -> PSQ write_addr + W4 site-1 RAW / StoreSet (+ VStd / VSQ set_executed).
@@ -4424,7 +4533,7 @@ impl<
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { st.vsq_pos };
                     self.next_nsq_park.push((st.tid, target_pos));
                     if rsr.found {
-                        let _ = self.ext_store_replay.try_call((st.tid, st.vsq_pos, false));
+                        assert!(self.ext_store_replay.try_call((st.tid, st.vsq_pos, false)).is_some(), "DEV2-S3 exactly-once: ext_store_replay refused a payload (callee capacity below producer rate)");
                     }
                 }
                 if wr.ok && !st.fault.fault_valid && !st.nack {
@@ -4472,7 +4581,7 @@ impl<
                                 };
                                 vsq_exec_cnt = vsq_exec_cnt.wrapping_add(1);
                             }
-                            let _ = self.ext_scalar_resp.try_call(ParentScalarRespOut {
+                            assert!(self.ext_scalar_resp.try_call(ParentScalarRespOut {
                                 valid: true,
                                 tid: st.tid,
                                 rob_idx: st.rob_idx,
@@ -4483,7 +4592,7 @@ impl<
                                 iq_local_id: st.iq_local_id,
                                 is_store: true,
                                 is_sc: st.is_sc,
-                            });
+                            }).is_some(), "DEV2-S3 exactly-once: ext_scalar_resp refused a payload (callee capacity below producer rate)");
                         }
                     }
                 } else if st.is_vec && wr.ok {
@@ -4503,7 +4612,7 @@ impl<
                             }
                             b = b.wrapping_add(1);
                         }
-                        let _ = self.c_psq_wdata.try_call(PsqWriteDataReq {
+                        assert!(self.c_psq_wdata.try_call(PsqWriteDataReq {
                             tid: st.tid,
                             form: WD_FORM_CFLOW,
                             entry_or_vsq: wr.ps_idx as usize,
@@ -4515,15 +4624,15 @@ impl<
                             sc_outcome: 0,
                             amo_is_capture: false,
                             cbo_zero: false,
-                        });
-                        let _ = self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
+                        }).is_some(), "DEV2-S3 exactly-once: c_psq_wdata refused a payload (callee capacity below producer rate)");
+                        assert!(self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
                             tid: st.tid,
                             vsq_id: st.vsq_id,
                             uop_idx: st.uop_idx,
                             vsq_pos: st.vsq_pos,
                             mask: cflow_bit,
                             sta_done: false,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }
                     if st.is_last_cflow {
                         if vsq_exec_cnt < VSQ_EXEC_MAX {
@@ -4542,37 +4651,106 @@ impl<
                             vsq_exec_cnt = vsq_exec_cnt.wrapping_add(1);
                         }
                         if has_vstd {
-                            let _ = self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
+                            assert!(self.c_vlsq_sdd.try_call(VecStoreDeliveryDoneReq {
                                 tid: st.tid,
                                 uop_id: UopId {
                                     entry_id: st.vsq_id,
                                     uop_idx: st.uop_idx,
                                 },
-                            });
+                            }).is_some(), "DEV2-S3 exactly-once: c_vlsq_sdd refused a payload (callee capacity below producer rate)");
                         }
                     }
                 }
             }
             s_lane = s_lane.wrapping_add(1);
         }
-        if sta_raw_cnt > 0 {
-            let _ = self.c_raw_wb.try_call(RawStoreWritebackReq {
-                len: sta_raw_cnt,
-                stores: sta_raw_slots,
-            });
+        {
+            // DEV2-S3 merged site-1/site-3 call (Parent
+            // W4b): STA slots first, deferred oldest-first
+            // fills the rest of P0; excess deferred queues
+            // in state, never dropped. One call per cycle.
+            assert!(
+                sta_raw_cnt <= P0_SLOTS,
+                "LSQv2Parent: STA slots exceed P0 width"
+            );
+            let mut def_cand = [PsqDeferredRawOut {
+                valid: false,
+                tid: 0,
+                vsq_id: 0,
+                line_paddr: 0,
+                byte_present: 0,
+            }; 12];
+            let mut def_len = 0usize;
+            let mut qi = 0usize;
+            while qi < self.state_def_len {
+                def_cand[def_len] = self.state_def_q[qi];
+                def_len += 1;
+                qi += 1;
+            }
+            for def in self.fb_psq_def_raw.iter() {
+                if def.valid && def_len < 12 {
+                    def_cand[def_len] = *def;
+                    def_len += 1;
+                }
+            }
+            let mut merged_cnt = sta_raw_cnt;
+            let mut di = 0usize;
+            while di < def_len && merged_cnt < P0_SLOTS {
+                let def = def_cand[di];
+                sta_raw_slots[merged_cnt] = RawStoreSlot {
+                    valid: true,
+                    tid: def.tid,
+                    rob_idx: 0,
+                    vsq_id: def.vsq_id,
+                    paddr: def.line_paddr,
+                    byte_present: def.byte_present,
+                    channel: RAW_CHAN_DEFERRED,
+                };
+                merged_cnt += 1;
+                di += 1;
+            }
+            if merged_cnt > 0 {
+                assert!(
+                    self.c_raw_wb
+                        .try_call(RawStoreWritebackReq {
+                            len: merged_cnt,
+                            stores: sta_raw_slots,
+                        })
+                        .is_some(),
+                    "LSQv2Parent: merged c_raw_wb refused: RAW pending slot occupied"
+                );
+            }
+            let mut excess = [PsqDeferredRawOut {
+                valid: false,
+                tid: 0,
+                vsq_id: 0,
+                line_paddr: 0,
+                byte_present: 0,
+            }; 8];
+            let mut excess_len = 0usize;
+            while di < def_len {
+                assert!(
+                    excess_len < 8,
+                    "LSQv2Parent: deferred excess queue overflow"
+                );
+                excess[excess_len] = def_cand[di];
+                excess_len += 1;
+                di += 1;
+            }
+            self.next_def_excess.set((excess, excess_len));
         }
         if ss_ready_cnt > 0 {
-            let _ = self.c_ss_addr_ready.try_call(SsMarkAddrReadyReq {
+            assert!(self.c_ss_addr_ready.try_call(SsMarkAddrReadyReq {
                 len: ss_ready_cnt,
                 marks: ss_ready_marks,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_ss_addr_ready refused a payload (callee capacity below producer rate)");
         }
         if vsq_exec_cnt > 0 {
-            let _ = self.c_vsq_exec.try_call(VsqSetExecutedReq {
+            assert!(self.c_vsq_exec.try_call(VsqSetExecutedReq {
                 tid: vsq_exec_tid,
                 len: vsq_exec_cnt,
                 items: vsq_exec_items,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_vsq_exec refused a payload (callee capacity below producer rate)");
         }
         for dlr in self.pending_dc_load_resp.iter() {
             // Independent-PA echo landed, exactly once against
@@ -4604,22 +4782,22 @@ impl<
                     acct.echo_landed += 1;
                 }
             }
-            let _ = self.c_lu_dc_resp.try_call(*dlr);
+            assert!(self.c_lu_dc_resp.try_call(*dlr).is_some(), "DEV2-S3 exactly-once: c_lu_dc_resp refused a payload (callee capacity below producer rate)");
         }
         for dsr in self.pending_dc_store_resp.iter() {
-            let _ = self.c_psq_dc_resp.try_call(*dsr);
+            assert!(self.c_psq_dc_resp.try_call(*dsr).is_some(), "DEV2-S3 exactly-once: c_psq_dc_resp refused a payload (callee capacity below producer rate)");
         }
         for cl in self.pending_cmt_loads.iter() {
-            let _ = self.c_vlq_retire.try_call(VlqRetirePosReq {
+            assert!(self.c_vlq_retire.try_call(VlqRetirePosReq {
                 tid: cl.tid,
                 youngest_seqnum: cl.youngest_seqnum,
                 retire_pos: cl.retire_pos,
-            });
-            let _ = self.c_lrq_cmt.try_call(LrqCommitRetireReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_vlq_retire refused a payload (callee capacity below producer rate)");
+            assert!(self.c_lrq_cmt.try_call(LrqCommitRetireReq {
                 tid: cl.tid,
                 rob_idx: cl.rob_idx,
                 commit_priv: cl.commit_priv,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_lrq_cmt refused a payload (callee capacity below producer rate)");
         }
         // Retire walk re-runs every cycle from the latched
         // commit heads against the current retire/resp
@@ -4646,7 +4824,7 @@ impl<
                     }
                     ni = ni.wrapping_add(1);
                 }
-                let _ = self.c_vsq_retire.try_call(VsqRetireWalkReq {
+                assert!(self.c_vsq_retire.try_call(VsqRetireWalkReq {
                     tid: cw_tid,
                     youngest_seqnum: cs.youngest_seqnum,
                     retire_pos: if self.state_cmt_valid[cw_tid] {
@@ -4665,7 +4843,7 @@ impl<
                     rob_head: self.state_rob_head[cw_tid],
                     blocked_pos,
                     data_ready_pos: data_ready_pos[cw_tid],
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_vsq_retire refused a payload (callee capacity below producer rate)");
                 cw_tid += 1;
             }
         }
@@ -4705,12 +4883,16 @@ impl<
                     let in_fs = if il.vec_uop.uop_idx == 0 {
                         MB_FS_IDX_NONE
                     } else if cur_fs[il.tid] != MB_FS_IDX_NONE
-                        && il.rob_idx
-                            == types::pure::age_key(
-                                cur_fs_rob[il.tid] as u64 + il.vec_uop.uop_idx as u64,
-                                self.rob_id_w,
-                            )
+                        && types::pure::age_key(
+                            (il.rob_idx as u64)
+                                .wrapping_sub(cur_fs_rob[il.tid] as u64),
+                            self.rob_id_w,
+                        ) == il.vec_uop.uop_idx as u32
                     {
+                        // Ring-distance form: base + uop_idx
+                        // in extended-key space mismatches
+                        // when the sibling straddles the
+                        // 2-bit rob_gen wrap.
                         cur_fs[il.tid]
                     } else {
                         MB_FS_IDX_NONE
@@ -4751,7 +4933,7 @@ impl<
                             cur_fs[il.tid] = fs_idx;
                             cur_fs_rob[il.tid] = il.rob_idx;
                         }
-                        let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
+                        assert!(self.c_vlsq_acc.try_call(VecAcceptUopReq {
                             tid: il.tid,
                             rob_idx: il.rob_idx,
                             is_load: true,
@@ -4759,7 +4941,7 @@ impl<
                             iq_local_id: il.iq_local_id,
                             uop: stamped_uop,
                             fs_idx,
-                        });
+                        }).is_some(), "DEV2-S3 exactly-once: c_vlsq_acc refused a payload (callee capacity below producer rate)");
                     }
                 }
                 if cnt < LOAD_INSERT_PORTS {
@@ -4780,11 +4962,11 @@ impl<
             }
             vec_meta.len = cnt;
             self.next_ins_vec_meta.set(vec_meta);
-            let _ = self.c_vlq_enq.try_call(VlqEnqAllocReq {
+            assert!(self.c_vlq_enq.try_call(VlqEnqAllocReq {
                 tid: tid0,
                 len: cnt,
                 items: vlq_items,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_vlq_enq refused a payload (callee capacity below producer rate)");
         }
 
         let mut avail = self.c_psq_free_credits.call(());
@@ -4871,7 +5053,7 @@ impl<
                 if is.vec_uop.isvec {
                     let mut stamped_uop = is.vec_uop;
                     stamped_uop.entry_id = vsq_id;
-                    let _ = self.c_vlsq_acc.try_call(VecAcceptUopReq {
+                    assert!(self.c_vlsq_acc.try_call(VecAcceptUopReq {
                         tid: is.tid,
                         rob_idx: is.rob_idx,
                         is_load: false,
@@ -4879,26 +5061,26 @@ impl<
                         iq_local_id: is.iq_local_id,
                         uop: stamped_uop,
                         fs_idx: VLSQ_FS_IDX_NONE,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: c_vlsq_acc refused a payload (callee capacity below producer rate)");
                 }
                 cnt += 1;
             }
-            let _ = self.c_vsq_enq.try_call(VsqEnqAllocReq {
+            assert!(self.c_vsq_enq.try_call(VsqEnqAllocReq {
                 tid: tid0,
                 len: cnt,
                 items: vsq_items,
-            });
-            let _ = self.c_ss_alloc.try_call(SsAllocStoreReq {
+            }).is_some(), "DEV2-S3 exactly-once: c_vsq_enq refused a payload (callee capacity below producer rate)");
+            assert!(self.c_ss_alloc.try_call(SsAllocStoreReq {
                 tid: tid0,
                 len: cnt,
                 items: ss_items,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_ss_alloc refused a payload (callee capacity below producer rate)");
             if resv_cnt > 0 {
-                let _ = self.c_psq_resv.try_call(PsqReserveCreditsReq {
+                assert!(self.c_psq_resv.try_call(PsqReserveCreditsReq {
                     tid: tid0,
                     len: resv_cnt,
                     items: resv_items,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_psq_resv refused a payload (callee capacity below producer rate)");
             }
         }
 
@@ -4937,13 +5119,13 @@ impl<
                                 ordered: n.ordered,
                                 barrier: n.barrier,
                             };
-                            let _ = self.c_psq_resv.try_call(PsqReserveCreditsReq {
+                            assert!(self.c_psq_resv.try_call(PsqReserveCreditsReq {
                                 tid: t_cand,
                                 len: 1,
                                 items: p_items,
-                            });
+                            }).is_some(), "DEV2-S3 exactly-once: c_psq_resv refused a payload (callee capacity below producer rate)");
                             self.next_nsq_promote.push((best_slot, t_cand));
-                            let _ = self.ext_store_replay.try_call((t_cand, n.vsq_pos, true));
+                            assert!(self.ext_store_replay.try_call((t_cand, n.vsq_pos, true)).is_some(), "DEV2-S3 exactly-once: ext_store_replay refused a payload (callee capacity below producer rate)");
                             break;
                         }
                     }
@@ -4956,13 +5138,13 @@ impl<
         let mut step = 1;
         while step <= NT {
             let t_cand = (self.state_train_turn + step) % NT;
-            if self.state_train_hold[t_cand].owed {
-                let th = self.state_train_hold[t_cand];
-                let _ = self.c_ss_viol.try_call(SsViolationReq {
+            if self.state_train_len[t_cand] > 0 && self.state_train_hold[t_cand][0].owed {
+                let th = self.state_train_hold[t_cand][0];
+                assert!(self.c_ss_viol.try_call(SsViolationReq {
                     tid: t_cand,
                     store_vsq_id: th.store_vsq_id,
                     load_pc: th.load_pc,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: c_ss_viol refused a payload (callee capacity below producer rate)");
                 break;
             }
             step += 1;
@@ -5003,16 +5185,16 @@ impl<
                 };
                 i += 1;
             }
-            let _ = self.c_lrq_enq.try_call(LrqEnqueueReq {
+            assert!(self.c_lrq_enq.try_call(LrqEnqueueReq {
                 len: enqueue_send_len,
                 items,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_lrq_enq refused a payload (callee capacity below producer rate)");
         }
         if tlb_iss_send_len > 0 {
-            let _ = self.c_lrq_tlb_echo_issued.try_call(LrqEchoBatch {
+            assert!(self.c_lrq_tlb_echo_issued.try_call(LrqEchoBatch {
                 len: tlb_iss_send_len,
                 items: tlb_iss_send,
-            });
+            }).is_some(), "DEV2-S3 exactly-once: c_lrq_tlb_echo_issued refused a payload (callee capacity below producer rate)");
         }
         // dcache echo issued, then landed (blocked keys carry).
         {
@@ -5364,17 +5546,35 @@ impl<
                 }
                 h.active = false;
                 h.payload = PARENT_VIOLATION_EMPTY;
-                // Promote held RAW (priority) or RAR loser if present.
+                // Promote held loser: RAW, then RAR, then
+                // breaker (DEV2-S3 queue behind active).
                 if h.raw_held.valid {
                     h.active = true;
                     h.payload = h.raw_held;
                     h.raw_pending = true;
                     h.raw_held = PARENT_VIOLATION_EMPTY;
+                    // Held RAW trains on presentation
+                    // (Parent §3.5 rule 4).
+                    assert!(
+                        self.state_train_len[tid] < 4,
+                        "LSQv2Parent: W7 training queue overflow"
+                    );
+                    let ti = self.state_train_len[tid];
+                    self.state_train_hold[tid][ti] = TrainHold {
+                        owed: true,
+                        store_vsq_id: h.raw_held_store_vsq_id,
+                        load_pc: h.payload.load_pc,
+                    };
+                    self.state_train_len[tid] += 1;
                 } else if h.rar_held.valid {
                     h.active = true;
                     h.payload = h.rar_held;
                     h.rar_pending = true;
                     h.rar_held = PARENT_VIOLATION_EMPTY;
+                } else if h.breaker_held.valid {
+                    h.active = true;
+                    h.payload = h.breaker_held;
+                    h.breaker_held = PARENT_VIOLATION_EMPTY;
                 }
                 self.state_violation_hold[tid] = h;
             }
@@ -5384,8 +5584,13 @@ impl<
         let mut step_tr = 1;
         while step_tr <= NT {
             let tc = (self.state_train_turn + step_tr) % NT;
-            if self.state_train_hold[tc].owed {
-                self.state_train_hold[tc] = TRAIN_HOLD_EMPTY;
+            if self.state_train_len[tc] > 0 && self.state_train_hold[tc][0].owed {
+                let mut qi = 1usize;
+                while qi < self.state_train_len[tc] {
+                    self.state_train_hold[tc][qi - 1] = self.state_train_hold[tc][qi];
+                    qi += 1;
+                }
+                self.state_train_len[tc] -= 1;
                 self.state_train_turn = tc;
                 break;
             }
@@ -5398,8 +5603,29 @@ impl<
                 self.tlbi_squash_seen[sq.tid] = true;
             }
             self.state_recovery[sq.tid] = true;
-            self.state_fs_idx_latch[sq.tid] = MB_FS_IDX_NONE;
-            self.state_fs_base_rob_latch[sq.tid] = 0;
+            // Clear the fs_idx dispatch latch only when
+            // sibling 0 itself is squashed (the instruction
+            // refetches from sibling 0). A squash younger
+            // than sibling 0 leaves surviving siblings to
+            // dispatch against the latch; clearing it
+            // strands them with an invalid fs_idx.
+            let fs_base_squashed = if sq.include_inst {
+                types::pure::is_not_before(
+                    self.state_fs_base_rob_latch[sq.tid],
+                    sq.boundary_rob_idx,
+                    self.rob_id_w,
+                )
+            } else {
+                types::pure::is_after(
+                    self.state_fs_base_rob_latch[sq.tid],
+                    sq.boundary_rob_idx,
+                    self.rob_id_w,
+                )
+            };
+            if fs_base_squashed {
+                self.state_fs_idx_latch[sq.tid] = MB_FS_IDX_NONE;
+                self.state_fs_base_rob_latch[sq.tid] = 0;
+            }
             if sq.tid < NT && self.excl_in_flight[sq.tid] {
                 let lr_rob = self.excl_lr_rob_idx[sq.tid];
                 let squashed = if sq.include_inst {
@@ -5542,11 +5768,18 @@ impl<
                 }
                 j += 1;
             }
-            if self.staged_vec_resp.valid
-                && self.staged_vec_resp.tid == sq.tid
-                && self.staged_vec_resp.lq_pos >= sq.lq_snap_pos
             {
-                self.staged_vec_resp = MB_CREATE_VEC_LOAD_EMPTY;
+                let mut w = 0usize;
+                let mut r = 0usize;
+                while r < self.staged_vec_resp.len {
+                    let v = self.staged_vec_resp.items[r];
+                    if !(v.valid && v.tid == sq.tid && v.lq_pos >= sq.lq_snap_pos) {
+                        self.staged_vec_resp.items[w] = v;
+                        w += 1;
+                    }
+                    r += 1;
+                }
+                self.staged_vec_resp.len = w;
             }
             // DEV-S5c: squash kills held lane skid valids (and a
             // same-cycle arrival), releasing the lane.
@@ -5642,11 +5875,17 @@ impl<
                         h.active = true;
                         h.payload = sig;
                         h.raw_pending = true;
-                        self.state_train_hold[t] = TrainHold {
+                        assert!(
+                            self.state_train_len[t] < 4,
+                            "LSQv2Parent: W7 training queue overflow"
+                        );
+                        let ti = self.state_train_len[t];
+                        self.state_train_hold[t][ti] = TrainHold {
                             owed: true,
                             store_vsq_id: nk.store_vsq_id,
                             load_pc: nk.load_pc,
                         };
+                        self.state_train_len[t] += 1;
                     } else if h.payload.kind == VIOL_RAW_NUKE {
                         // Drop if covered (pending anchor older-or-equal), else hold oldest-wins.
                         let covered = !types::pure::is_before(
@@ -5663,12 +5902,45 @@ impl<
                                 ))
                         {
                             h.raw_held = sig;
+                            h.raw_held_store_vsq_id = nk.store_vsq_id;
                         }
-                    } else {
+                    } else if h.payload.kind == VIOL_RAR_FLUSH_AFTER {
                         // RAW beats RAR: preempt RAR into rar_held (never dropped!).
-                        h.rar_held = h.payload;
+                        if !h.rar_held.valid
+                            || types::pure::is_before(
+                                h.payload.load_rob_idx,
+                                h.rar_held.load_rob_idx,
+                                self.rob_id_w,
+                            )
+                        {
+                            h.rar_held = h.payload;
+                        }
                         h.payload = sig;
                         h.raw_pending = true;
+                        assert!(
+                            self.state_train_len[t] < 4,
+                            "LSQv2Parent: W7 training queue overflow"
+                        );
+                        let ti = self.state_train_len[t];
+                        self.state_train_hold[t][ti] = TrainHold {
+                            owed: true,
+                            store_vsq_id: nk.store_vsq_id,
+                            load_pc: nk.load_pc,
+                        };
+                        self.state_train_len[t] += 1;
+                    } else {
+                        // Breaker active: RAW queues behind
+                        // it (DEV2-S3), oldest-wins.
+                        if !h.raw_held.valid
+                            || types::pure::is_before(
+                                nk.load_rob_idx,
+                                h.raw_held.load_rob_idx,
+                                self.rob_id_w,
+                            )
+                        {
+                            h.raw_held = sig;
+                            h.raw_held_store_vsq_id = nk.store_vsq_id;
+                        }
                     }
                     self.state_violation_hold[t] = h;
                 }
@@ -5683,8 +5955,35 @@ impl<
                 if !h.active {
                     h.active = true;
                     h.payload = rv;
-                } else if h.payload.kind == VIOL_RAW_NUKE {
-                    if !h.rar_held.valid {
+                    h.rar_pending = true;
+                } else if h.payload.kind == VIOL_RAR_FLUSH_AFTER {
+                    // Covered by older-or-equal anchor drops;
+                    // uncovered older holds (Parent §3.5).
+                    let covered = !types::pure::is_before(
+                        rv.load_rob_idx,
+                        h.payload.load_rob_idx,
+                        self.rob_id_w,
+                    );
+                    if !covered
+                        && (!h.rar_held.valid
+                            || types::pure::is_before(
+                                rv.load_rob_idx,
+                                h.rar_held.load_rob_idx,
+                                self.rob_id_w,
+                            ))
+                    {
+                        h.rar_held = rv;
+                    }
+                } else {
+                    // RAW or breaker active: RAR holds,
+                    // oldest-wins, never dropped.
+                    if !h.rar_held.valid
+                        || types::pure::is_before(
+                            rv.load_rob_idx,
+                            h.rar_held.load_rob_idx,
+                            self.rob_id_w,
+                        )
+                    {
                         h.rar_held = rv;
                     }
                 }
@@ -5707,9 +6006,8 @@ impl<
 
         // Process LRQ breaker feedback (exempt from violation class-pending & non-training, §3.5 rule 6).
         for br in self.fb_lrq_breaker.drain() {
-            if br.valid {
-                self.state_violation_hold[br.tid].active = true;
-                self.state_violation_hold[br.tid].payload = ParentViolationSignal {
+            if br.valid && br.tid < NT {
+                let sig = ParentViolationSignal {
                     valid: true,
                     tid: br.tid,
                     kind: VIOL_BREAKER,
@@ -5718,14 +6016,45 @@ impl<
                     load_pc: 0,
                     boundary_prev: true,
                 };
+                let mut h = self.state_violation_hold[br.tid];
+                if !h.active {
+                    h.active = true;
+                    h.payload = sig;
+                } else if !h.breaker_held.valid
+                    || types::pure::is_before(
+                        sig.load_rob_idx,
+                        h.breaker_held.load_rob_idx,
+                        self.rob_id_w,
+                    )
+                {
+                    // Queues behind the active payload,
+                    // oldest-wins (DEV2-S3).
+                    h.breaker_held = sig;
+                }
+                self.state_violation_hold[br.tid] = h;
             }
         }
 
-        // Drain already-forwarded PSQ drain PA, and stage async fault & MergeBuffer outputs.
-        for _dp in self.fb_psq_drain.drain() {}
+        // Stage PSQ drain PA / async fault & MergeBuffer
+        // outputs into skid queues (DEV2-S3).
+        for dp in self.fb_psq_drain.drain() {
+            if dp.valid {
+                assert!(
+                    self.staged_store_pa.len < 4,
+                    "LSQv2Parent: store PA skid overflow: drain beat would be lost"
+                );
+                self.staged_store_pa.items[self.staged_store_pa.len] = dp;
+                self.staged_store_pa.len += 1;
+            }
+        }
         for af in self.fb_psq_afault.drain() {
             if af.valid {
-                self.staged_async_fault = af;
+                assert!(
+                    self.staged_async_fault.len < 4,
+                    "LSQv2Parent: async fault skid overflow"
+                );
+                self.staged_async_fault.items[self.staged_async_fault.len] = af;
+                self.staged_async_fault.len += 1;
             }
         }
         for mc in self.fb_mb_create.drain() {
@@ -5746,16 +6075,30 @@ impl<
                     pj = pj.wrapping_add(1);
                 }
                 if live {
-                    self.staged_vec_resp = mc;
+                    assert!(
+                        self.staged_vec_resp.len < 4,
+                        "LSQv2Parent: vec resp skid overflow"
+                    );
+                    self.staged_vec_resp.items[self.staged_vec_resp.len] = mc;
+                    self.staged_vec_resp.len += 1;
                 }
             }
         }
         for mv in self.fb_mb_vrf.drain() {
             if mv.len > 0 {
-                self.staged_vrf_write = mv;
+                assert!(
+                    self.staged_vrf_write.len < 4,
+                    "LSQv2Parent: VRF write skid overflow"
+                );
+                self.staged_vrf_write.items[self.staged_vrf_write.len] = mv;
+                self.staged_vrf_write.len += 1;
             }
         }
 
+        if let Some((excess, excess_len)) = self.next_def_excess.try_consume() {
+            self.state_def_q = excess;
+            self.state_def_len = excess_len;
+        }
         // Drain remaining feedback queues.
         for _ in self.fb_vsq_can_wb.drain() {}
         for _ in self.fb_vsq_redirect.drain() {}
@@ -6053,16 +6396,34 @@ impl<
                 }
             }
         }
-        if let Some(cs) = self.pending_cmt_stores.try_consume() {
+        for cs in self.pending_cmt_stores.drain() {
             if cs.tid < NT {
-                // Latest batch replaces the latch (VSQ 3.2 1b:
-                // one call per cycle carries every retiring
-                // head). Merging batches into the fixed-width
-                // latch drops every head past the width once
-                // it fills; the producer re-presents unretired
-                // heads each cycle, so no head is lost.
-                self.state_cmt_heads[cs.tid] = cs;
-                self.state_cmt_valid[cs.tid] = cs.rob_head_len > 0;
+                // DEV2-S3: same-cycle batches union into the
+                // latch; no head is overwritten. Past the
+                // latch width the newest batch replaces and
+                // the producer re-presents unretired heads
+                // next cycle (commit-head backpressure).
+                let cur = self.state_cmt_heads[cs.tid];
+                let mut merged = cs;
+                let mut k = 0usize;
+                while k < cur.rob_head_len {
+                    let h = cur.rob_heads[k];
+                    let mut present = false;
+                    let mut j = 0usize;
+                    while j < merged.rob_head_len {
+                        if merged.rob_heads[j] == h {
+                            present = true;
+                        }
+                        j += 1;
+                    }
+                    if !present && merged.rob_head_len < VSQ_RETIRE_HEADS_MAX {
+                        merged.rob_heads[merged.rob_head_len] = h;
+                        merged.rob_head_len += 1;
+                    }
+                    k += 1;
+                }
+                self.state_cmt_heads[cs.tid] = merged;
+                self.state_cmt_valid[cs.tid] = merged.rob_head_len > 0;
             }
         }
         for (tid, rob_idx) in self.pending_non_spec.drain() {
@@ -6070,13 +6431,17 @@ impl<
                 self.state_rob_head[tid] = rob_idx;
             }
         }
-        for tid in self.pending_tlbi.drain() {
+        if let Some(tid) = self.pending_tlbi.try_consume() {
             // Notice only: sync never asserts here. It asserts
             // below when the squash has been seen and the queue
             // holds no entry for the thread (MMU spec 4.14).
-            self.tlbi_pending[tid] = true;
-            self.tlbi_sync_comp_out[tid] = false;
-            self.tlbi_squash_seen[tid] = false;
+            // A duplicate notice while one is pending
+            // coalesces: it never resets squash-seen (DEV2-S3).
+            if !self.tlbi_pending[tid] {
+                self.tlbi_pending[tid] = true;
+                self.tlbi_sync_comp_out[tid] = false;
+                self.tlbi_squash_seen[tid] = false;
+            }
         }
         {
             let mut t = 0;

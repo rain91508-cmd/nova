@@ -197,7 +197,7 @@ pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
     #[pending]
     pending_free_edge: PendingBatch<VlqEntryRef, 160>,
     #[pending]
-    pending_retire: Pending<VlqRetirePosReq>,
+    pending_retire: PendingBatch<VlqRetirePosReq, 4>,
     #[pending]
     pending_recovering: PendingBatch<VlqRecoveringReq, 4>,
     #[pending]
@@ -323,7 +323,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
     #[callee]
     pub fn pop_by_retire_pos(&mut self, req: VlqRetirePosReq) {
         assert!(req.tid < NT, "VLQ::pop_by_retire_pos tid out of range");
-        self.pending_retire.set(req);
+        self.pending_retire.push(req);
     }
 
     #[callee]
@@ -475,7 +475,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
         }
 
         // Step 3: Apply pending_pop_by_retire_pos against deq_ptr_next (VLQ §3.5).
-        if let Some(r) = self.pending_retire.try_consume() {
+        for r in self.pending_retire.drain() {
             let tid = r.tid;
             let old_wm = self.retire_pos[tid];
             assert!(

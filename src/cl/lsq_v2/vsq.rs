@@ -226,6 +226,19 @@ pub struct VsqRetireWalkReq {
     pub data_ready_pos: u64,
 }
 
+pub const VSQ_RETIRE_WALK_EMPTY: VsqRetireWalkReq = VsqRetireWalkReq {
+    tid: 0,
+    youngest_seqnum: ProbeVal::new(0),
+    retire_pos: 0,
+    rob_head_len: 0,
+    rob_heads: [0; VSQ_RETIRE_HEADS_MAX],
+    retire_ready_pos: 0,
+    resp_frontier_pos: 0,
+    rob_head: 0,
+    blocked_pos: u64::MAX,
+    data_ready_pos: 0,
+};
+
 /// Barrier hold positions for the Parent frontier fold
 /// (PSQ §3.8): oldest live unmarked entry in each arm,
 /// or `u64::MAX` when the arm holds nothing.
@@ -481,7 +494,7 @@ pub struct VirtualStoreQueueCL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     #[pending]
     pending_enq: Pending<VsqEnqAllocReq>,
     #[pending]
-    pending_retire: Pending<VsqRetireWalkReq>,
+    pending_retire: PendingBatch<VsqRetireWalkReq, 2>,
     #[pending]
     pending_cancel: Pending<VsqCancelAfterReq>,
     #[pending]
@@ -595,7 +608,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
     pub fn retire_walk(&mut self, req: VsqRetireWalkReq) {
         assert!(req.tid < NT, "VSQ::retire_walk tid out of range");
         assert!(req.retire_pos >= 0, "VSQ::retire_walk retire_pos == -1 is a hard raise");
-        self.pending_retire.set(req);
+        self.pending_retire.push(req);
     }
 
     #[callee]
@@ -1131,11 +1144,27 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     if self.entries[idx].allocated && !self.entries[idx].marked {
                         self.entries[idx].can_wb = true;
                         self.entries[idx].retired = true;
-                        if can_wb_batch.len < VSQ_CAN_WB_MAX {
-                            can_wb_batch.vsq_ids[can_wb_batch.len] = types::pure::age_key(p, w);
-                            can_wb_batch.positions[can_wb_batch.len] = p;
-                            can_wb_batch.len += 1;
+                        // DEV2-S3: a grant wider than the
+                        // batch flushes into the skid and
+                        // drains multi-cycle; positions past
+                        // 16 are never dropped.
+                        if can_wb_batch.len >= VSQ_CAN_WB_MAX {
+                            if self.staged_can_wb.len == 0 && self.skid_can_wb_len == 0 {
+                                self.staged_can_wb = can_wb_batch;
+                            } else {
+                                assert!(
+                                    self.skid_can_wb_len < 4,
+                                    "VSQ::set_can_wb skid overflow: canWB batch would be lost"
+                                );
+                                self.skid_can_wb[self.skid_can_wb_len] = can_wb_batch;
+                                self.skid_can_wb_len += 1;
+                            }
+                            can_wb_batch = VSQ_SET_CAN_WB_EMPTY;
+                            can_wb_batch.tid = tid;
                         }
+                        can_wb_batch.vsq_ids[can_wb_batch.len] = types::pure::age_key(p, w);
+                        can_wb_batch.positions[can_wb_batch.len] = p;
+                        can_wb_batch.len += 1;
                         if p == self.retire_ptr[tid] {
                             self.retire_ptr[tid] += 1;
                         }
@@ -1152,8 +1181,22 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         // sibling of the ROB-head instruction (head) take
         // canWB early through the same batch apply_grant
         // feeds. An unprocessed placeholder stops the scan.
-        if self.pending_retire.valid() {
-            let rw = self.pending_retire.peek();
+        // DEV2-S3: one retire walk per thread per cycle;
+        // every presented walk processes, none collapses
+        // on a single pending slot.
+        let mut walks = [VSQ_RETIRE_WALK_EMPTY; 2];
+        let mut walk_len = 0usize;
+        for rw in self.pending_retire.drain() {
+            if walk_len < 2 {
+                walks[walk_len] = rw;
+                walk_len += 1;
+            }
+        }
+        let mut walk_i = 0usize;
+        while walk_i < walk_len {
+            let rw = walks[walk_i];
+            walk_i += 1;
+            {
             let tid = rw.tid;
             if tid < NT {
                 let mut grant_pos = [0u64; UOP_NUM_MAX];
@@ -1244,12 +1287,24 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         let idx = tid * pt + ((gp as usize) % pt);
                         self.entries[idx].can_wb = true;
                         self.entries[idx].retired = true;
-                        if can_wb_batch.len < VSQ_CAN_WB_MAX {
-                            can_wb_batch.vsq_ids[can_wb_batch.len] =
-                                types::pure::age_key(gp, w);
-                            can_wb_batch.positions[can_wb_batch.len] = gp;
-                            can_wb_batch.len += 1;
+                        if can_wb_batch.len >= VSQ_CAN_WB_MAX {
+                            if self.staged_can_wb.len == 0 && self.skid_can_wb_len == 0 {
+                                self.staged_can_wb = can_wb_batch;
+                            } else {
+                                assert!(
+                                    self.skid_can_wb_len < 4,
+                                    "VSQ::set_can_wb skid overflow: canWB batch would be lost"
+                                );
+                                self.skid_can_wb[self.skid_can_wb_len] = can_wb_batch;
+                                self.skid_can_wb_len += 1;
+                            }
+                            can_wb_batch = VSQ_SET_CAN_WB_EMPTY;
+                            can_wb_batch.tid = tid;
                         }
+                        can_wb_batch.vsq_ids[can_wb_batch.len] =
+                            types::pure::age_key(gp, w);
+                        can_wb_batch.positions[can_wb_batch.len] = gp;
+                        can_wb_batch.len += 1;
                         i += 1;
                     }
                     // Advance retire_ptr over granted prefix
@@ -1261,7 +1316,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
             }
         }
 
-        if let Some(rw) = self.pending_retire.try_consume() {
+            {
             let tid = rw.tid;
             self.last_resp_frontier[tid] = rw.resp_frontier_pos;
             if can_wb_batch.len > 0 && can_wb_batch.tid != tid {
@@ -1354,6 +1409,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 self.retire_per_cycle =
                     pure::arr_set_usize(self.retire_per_cycle, tid, retired_cnt)
             );
+        }
         }
 
         {

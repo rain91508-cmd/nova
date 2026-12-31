@@ -3906,6 +3906,14 @@ pub struct BridgeSinkCL {
     pub dc_st_reqs: [(u64, u64, usize); 32],
     #[state(default = 0)]
     pub dc_st_cnt: usize,
+    /// Sticky violation presentations (rob_idx, sre_id),
+    /// repeats included; tests dedup consecutive repeats.
+    #[state(default = [(0usize, 0i64); 32])]
+    pub viol_log: [(usize, i64); 32],
+    #[state(default = 0)]
+    pub viol_cnt: usize,
+    #[pending]
+    p_viol: PendingBatch<IEWCommitLsqSquash, 4>,
     #[pending]
     p_xlate: PendingBatch<TranslateReq, 8>,
     #[pending]
@@ -3945,7 +3953,9 @@ impl BridgeSinkCL {
     #[callee]
     pub fn recv_usize(&mut self, _r: usize) {}
     #[callee]
-    pub fn recv_viol(&mut self, _r: IEWCommitLsqSquash) {}
+    pub fn recv_viol(&mut self, r: IEWCommitLsqSquash) {
+        self.p_viol.push(r);
+    }
     #[callee]
     pub fn recv_afault(&mut self, _r: PsqAsyncFaultOut) {}
     #[callee]
@@ -3972,6 +3982,12 @@ impl BridgeSinkCL {
             if self.dc_st_cnt < 32 {
                 self.dc_st_reqs[self.dc_st_cnt] = (r.phys_addr, r.data, r.idx);
                 self.dc_st_cnt += 1;
+            }
+        }
+        for r in self.p_viol.drain() {
+            if r.valid && self.viol_cnt < 32 {
+                self.viol_log[self.viol_cnt] = (r.rob_idx, r.sre_id as i64);
+                self.viol_cnt += 1;
             }
         }
     }
@@ -4008,6 +4024,8 @@ struct AdapterEnv {
     dc_st_resp: (ExternalId, Caller<SQStoreCompleteReq, ()>),
     mb_free_rd: (ExternalId, Caller<(), usize>),
     psq_free_rd: (ExternalId, Caller<(), usize>),
+    snoop: (ExternalId, Caller<nova::cl::types::EvictNotify, ()>),
+    viol_ack: (ExternalId, Caller<usize, ()>),
 }
 
 impl AdapterEnv {
@@ -4070,6 +4088,8 @@ impl AdapterEnv {
         let ex_std = ext!(SQSetStoreDataReq, (), execute_store_data_ref);
         let cmt_st = ext!(SQCommitStoresReq, (), commit_stores_ref);
         let non_spec = ext!(usize, (), non_spec_release_ref);
+        let snoop = ext!(nova::cl::types::EvictNotify, (), snoop_inv_ref);
+        let viol_ack = ext!(usize, (), violation_ack_ref);
         let xlate_resp = ext!(TranslateResult, (), translate_result_ref);
         let dc_ld_resp = ext!(LoadDCacheResp, (), dcache_load_resp_ref);
         let dc_st_resp = ext!(SQStoreCompleteReq, (), dcache_store_complete_ref);
@@ -4127,6 +4147,8 @@ impl AdapterEnv {
             dc_st_resp,
             mb_free_rd,
             psq_free_rd,
+            snoop,
+            viol_ack,
         }
     }
     /// Dispatch free-count reads for this cycle (DEV-S6): the
@@ -5945,6 +5967,8 @@ struct CensusEnv {
     dtlb_r: (ExternalId, Caller<DtlbTranslateResult, ()>),
     dc_r: (ExternalId, Caller<LoadPaResp, ()>),
     dc_st_r: (ExternalId, Caller<nova::cl::lsq_v2::psq::PsqDcacheRespIn, ()>),
+    viol_ack: (ExternalId, Caller<usize, ()>),
+    tlbi: (ExternalId, Caller<usize, ()>),
     mmu_answered: usize,
     load_pa_answered: usize,
     store_pa_answered: usize,
@@ -5988,6 +6012,8 @@ impl CensusEnv {
         let dtlb_r = ext!(DtlbTranslateResult, (), dtlb_result_ref);
         let dc_r = ext!(LoadPaResp, (), dcache_load_resp_ref);
         let dc_st_r = ext!(nova::cl::lsq_v2::psq::PsqDcacheRespIn, (), dcache_store_resp_ref);
+        let viol_ack = ext!(usize, (), violation_ack_ref);
+        let tlbi = ext!(usize, (), tlbi_inv_ref);
         sim.elaborate().expect("elaborate census1 env");
         CensusEnv {
             sim,
@@ -6004,6 +6030,8 @@ impl CensusEnv {
             dtlb_r,
             dc_r,
             dc_st_r,
+            viol_ack,
+            tlbi,
             mmu_answered: 0,
             load_pa_answered: 0,
             store_pa_answered: 0,
@@ -6849,13 +6877,15 @@ fn lsqv2_uvm_pyo3ci_top_line_cross_wrap() {
 //   complete, not at last-cflow STA departure alone.
 // ============================================================================
 mod dev2 {
-    use nova::cl::lsq_v2::config::{MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
+    use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
     use nova::cl::lsq_v2::psq::{
         PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut,
-        PsqDrainPaReq, PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut,
-        PsqReserveCreditsReq, PsqRespPendingOut, PsqSetCanWbReq,
+        PsqDrainPaReq, PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem,
+        PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut,
+        PsqReserveCreditsReq, PsqRespPendingOut, PsqSetCanWbReq, PsqTlbRespIn,
         PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
-        PsqWriteDataReq, PSQ_IDX_NONE, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
+        PsqWriteDataReq, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, FWD_OUT_MISS, PSQ_FWD_QUERY_ITEM_EMPTY,
+        PSQ_IDX_NONE, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
         WD_FORM_RESOLVE,
         WD_FORM_VEC_UOP,
     };
@@ -6894,6 +6924,18 @@ mod dev2 {
 
     #[cl_component]
     pub struct Dev2PsqSinkCL {
+        #[state(default = true)]
+        pub ready: bool,
+        #[state(default = [0u32; 8])]
+        pub reissue_log: [u32; 8],
+        #[state(default = 0)]
+        pub reissue_cnt: usize,
+        #[state(default = [0u32; 8])]
+        pub def_log: [u32; 8],
+        #[state(default = 0)]
+        pub def_cnt: usize,
+        #[pending]
+        p_ready: Pending<bool>,
         #[state(default = 0)]
         pub cnt: usize,
         #[pending]
@@ -6922,27 +6964,27 @@ mod dev2 {
     }
     #[cl_impl]
     impl Dev2PsqSinkCL {
-        #[callee]
+        #[callee(rdy = self.ready)]
         pub fn recv_drain(&mut self, r: PsqDrainPaReq) {
             self.p_drain.push(r);
         }
-        #[callee]
+        #[callee(rdy = self.ready)]
         pub fn recv_drained(&mut self, r: PsqUopDrainedOut<1>) {
             self.p_drained.push(r);
         }
-        #[callee]
+        #[callee(rdy = self.ready)]
         pub fn recv_reissue(&mut self, r: PsqReissueTlbOut) {
             self.p_reissue.push(r);
         }
-        #[callee]
+        #[callee(rdy = self.ready)]
         pub fn recv_def(&mut self, r: PsqDeferredRawOut) {
             self.p_def.push(r);
         }
-        #[callee]
+        #[callee(rdy = self.ready)]
         pub fn recv_afault(&mut self, r: PsqAsyncFaultOut) {
             self.p_afault.push(r);
         }
-        #[callee]
+        #[callee(rdy = self.ready)]
         pub fn recv_ncsc(&mut self, r: PsqNcScVerdictOut) {
             self.p_ncsc.push(r);
         }
@@ -6950,14 +6992,31 @@ mod dev2 {
         pub fn recv_resp_pending(&mut self, r: PsqRespPendingOut) {
             self.p_resp.push(r);
         }
+        #[callee]
+        pub fn set_ready(&mut self, r: bool) {
+            self.p_ready.set(r);
+        }
         #[commit]
         pub fn commit_logs(&mut self) {
             for _ in self.p_drain.drain() {
                 self.cnt += 1;
             }
             for _ in self.p_drained.drain() {}
-            for _ in self.p_reissue.drain() {}
-            for _ in self.p_def.drain() {}
+            for r in self.p_reissue.drain() {
+                if self.reissue_cnt < 8 {
+                    self.reissue_log[self.reissue_cnt] = r.vsq_id;
+                    self.reissue_cnt += 1;
+                }
+            }
+            for r in self.p_def.drain() {
+                if self.def_cnt < 8 {
+                    self.def_log[self.def_cnt] = r.vsq_id;
+                    self.def_cnt += 1;
+                }
+            }
+            if let Some(r) = self.p_ready.try_consume() {
+                self.ready = r;
+            }
             for _ in self.p_afault.drain() {}
             for _ in self.p_ncsc.drain() {}
             for r in self.p_resp.drain() {
@@ -6975,8 +7034,12 @@ mod dev2 {
         sink: CompHandle<Dev2PsqSinkCL>,
         can_wb: Caller<PsqSetCanWbReq, ()>,
         dc_resp: Caller<PsqDcacheRespIn, ()>,
+        tlb_resp: Caller<PsqTlbRespIn, ()>,
+        sink_ready: Caller<bool, ()>,
         id_can_wb: ExternalId,
         id_dc_resp: ExternalId,
+        id_tlb_resp: ExternalId,
+        id_sink_ready: ExternalId,
         resv: Caller<PsqReserveCreditsReq, ()>,
         waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp>,
         wdata: Caller<PsqWriteDataReq, bool>,
@@ -6984,6 +7047,8 @@ mod dev2 {
         cancel_ret: Caller<PsqUopKey, ()>,
         w1a: Caller<PsqUopKey, ()>,
         zero_part: Caller<PsqUopKey, ()>,
+        fwd: Caller<PsqForwardQueryReq, ()>,
+        id_fwd: ExternalId,
         id_resv: ExternalId,
         id_wa: ExternalId,
         id_wd: ExternalId,
@@ -7030,6 +7095,9 @@ mod dev2 {
                 &psq,
                 PsqSmall::zero_participation_release_ref(),
             );
+            let mut fwd: Caller<PsqForwardQueryReq, ()> = Caller::unbound();
+            bind(&mut fwd, &psq, PsqSmall::forward_query_ref());
+            let id_fwd = sim.declare_external(&fwd);
             let id_resv = sim.declare_external(&resv);
             let id_wa = sim.declare_external(&waddr);
             let id_wd = sim.declare_external(&wdata);
@@ -7041,8 +7109,14 @@ mod dev2 {
             let mut dc_resp: Caller<PsqDcacheRespIn, ()> = Caller::unbound();
             bind(&mut can_wb, &psq, PsqSmall::set_can_wb_ref());
             bind(&mut dc_resp, &psq, PsqSmall::dcache_store_resp_ref());
+            let mut tlb_resp: Caller<PsqTlbRespIn, ()> = Caller::unbound();
+            let mut sink_ready: Caller<bool, ()> = Caller::unbound();
+            bind(&mut tlb_resp, &psq, PsqSmall::tlb_resp_ref());
+            bind(&mut sink_ready, &sink, Dev2PsqSinkCL::set_ready_ref());
             let id_can_wb = sim.declare_external(&can_wb);
             let id_dc_resp = sim.declare_external(&dc_resp);
+            let id_tlb_resp = sim.declare_external(&tlb_resp);
+            let id_sink_ready = sim.declare_external(&sink_ready);
             sim.elaborate().expect("elaborate dev2 PSQ");
             Self {
                 sim,
@@ -7050,8 +7124,12 @@ mod dev2 {
                 sink,
                 can_wb,
                 dc_resp,
+                tlb_resp,
+                sink_ready,
                 id_can_wb,
                 id_dc_resp,
+                id_tlb_resp,
+                id_sink_ready,
                 resv,
                 waddr,
                 wdata,
@@ -7059,6 +7137,8 @@ mod dev2 {
                 cancel_ret,
                 w1a,
                 zero_part,
+                fwd,
+                id_fwd,
                 id_resv,
                 id_wa,
                 id_wd,
@@ -7182,6 +7262,16 @@ mod dev2 {
                 .entries
                 .iter()
                 .position(|e| e.allocated && e.data_only == data_only && e.vsq_pos == pos)
+        }
+
+        fn tick_fwd(&mut self, item: PsqFwdQueryItem) -> PsqForwardResp {
+            let mut reqs = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
+            reqs[0] = item;
+            let req = PsqForwardQueryReq { len: 1, reqs };
+            let (sim, fwd, id) = (&mut self.sim, &mut self.fwd, self.id_fwd);
+            sim.tick_parts(&mut [(id, &mut || fwd.call(req))]);
+            sim.tick();
+            self.psq.borrow().fwd_resp_buf[item.slot]
         }
     }
 
@@ -8389,5 +8479,536 @@ mod dev2 {
             "insert_load accepted {accepted} past VLQ room 24"
         );
         assert!(accepted >= 20, "insert room rejected early at {accepted}");
+    }
+
+    // ---- DEV2-S3 loss paths: pacing / holds / exactly-once ----
+
+    #[test]
+    fn dev2_s3_psq_staged_reissue_deferred_burst_not_overwritten() {
+        // PSQ §3.9: TLB reissue and deferred RAW fire are
+        // exactly-once staged outputs. An unsent staged reissue
+        // must not be overwritten by the next entry's reissue,
+        // and two fresh results landing in one cycle must both
+        // fire deferred (1/cycle), never collapse to the first.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1)]);
+        let (sim, ready, id_r) = (&mut env.sim, &mut env.sink_ready, env.id_sink_ready);
+        sim.tick_parts(&mut [(id_r, &mut || ready.call(false))]);
+        sim.tick();
+        // Two Nacked STAs: entries marked no_valid_translation.
+        let mut wa0 = PsqEnv::wa_req(0, 0);
+        wa0.nack = true;
+        let mut wa1 = PsqEnv::wa_req(1, 1);
+        wa1.nack = true;
+        env.tick_wa(&[wa0, wa1]);
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        assert_eq!(env.sink.borrow().reissue_cnt, 0, "sink not ready");
+        let (sim, ready, id_r) = (&mut env.sim, &mut env.sink_ready, env.id_sink_ready);
+        sim.tick_parts(&mut [(id_r, &mut || ready.call(true))]);
+        for _ in 0..6 {
+            env.sim.tick();
+        }
+        {
+            let s = env.sink.borrow();
+            assert_eq!(
+                &s.reissue_log[..s.reissue_cnt],
+                &[0, 1],
+                "unsent staged reissue overwritten, delivered {:?}",
+                &s.reissue_log[..s.reissue_cnt]
+            );
+        }
+        // Both fresh results land in one cycle (hints are the
+        // tlb_txn slots the reissues allocated, in order).
+        let hints: Vec<u32> = {
+            let psq = env.psq.borrow();
+            (0..psq.tlb_txn.len())
+                .filter(|&i| psq.tlb_txn[i].pending)
+                .map(|i| i as u32)
+                .collect()
+        };
+        assert_eq!(hints.len(), 2, "two entry-driven txns pending");
+        let (sim, tr, id_tr) = (&mut env.sim, &mut env.tlb_resp, env.id_tlb_resp);
+        sim.tick_parts(&mut [(id_tr, &mut || {
+            for h in &hints {
+                tr.call(PsqTlbRespIn {
+                    tlb_hint: *h,
+                    line_paddr: 0x8000_1000,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                    fault: false,
+                    nack: false,
+                });
+            }
+        })]);
+        for _ in 0..8 {
+            env.sim.tick();
+        }
+        let s = env.sink.borrow();
+        assert_eq!(
+            &s.def_log[..s.def_cnt],
+            &[0, 1],
+            "deferred fire burst collapsed, delivered {:?}",
+            &s.def_log[..s.def_cnt]
+        );
+    }
+
+    #[test]
+    fn dev2_s3_violation_breaker_queues_behind_active_rar_held() {
+        // Parent §3.5: 1-deep sticky hold per thread. A breaker
+        // queues behind an active payload, never overwrites it;
+        // it presents after the consumer ack. Stimulus pokes the
+        // child staged outputs (RAW pipe_p2, LRQ staged_breaker)
+        // because the feedback callees have a unique call site.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let ack = env.viol_ack.1.clone();
+        let id_ack = env.viol_ack.0;
+        env.sub.raw.borrow_mut().pipe_p1[0] = nova::cl::lsq_v2::raw::RawNukeOut {
+            valid: true,
+            tid: 0,
+            load_rob_idx: 10,
+            load_uop_idx: 0,
+            load_sre_id: 10,
+            load_pc: 0x8000_3028,
+            store_vsq_id: 0,
+        };
+        env.service(3);
+        assert_eq!(
+            env.sub.parent.borrow().state_violation_hold[0].payload.load_rob_idx,
+            10,
+            "RAW payload active"
+        );
+        env.sub.lrq.borrow_mut().staged_breaker =
+            nova::cl::lsq_v2::lrq::LrqBreakerOut {
+                valid: true,
+                tid: 0,
+                rob_idx: 20,
+                sre_id: 20,
+                lq_idx: 0,
+            };
+        env.service(3);
+        {
+            let h = env.sub.parent.borrow().state_violation_hold[0];
+            assert_eq!(
+                h.payload.load_rob_idx, 10,
+                "breaker overwrote active violation payload"
+            );
+        }
+        env.tick(vec![(id_ack, Box::new(move || ack.call(0usize)))]);
+        env.service(3);
+        let h = env.sub.parent.borrow().state_violation_hold[0];
+        assert!(
+            h.active && h.payload.load_rob_idx == 20,
+            "queued breaker did not present after ack: active={} rob={}",
+            h.active,
+            h.payload.load_rob_idx
+        );
+    }
+
+    #[test]
+    fn dev2_s3_raw_deferred_burst_merged_not_dropped() {
+        // RAW §3.3 + PSQ §3.9: two fresh TLB results landing in
+        // one cycle both fire deferred into the merged
+        // c_raw_wb call stream (1 slot/cycle site-3), never
+        // collapse to the first. Stimulus pokes two PSQ entries
+        // into the Nacked state with entry-driven txns, then
+        // delivers both results through the Parent DTLB port.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        {
+            let mut psq = env.sub.psq.borrow_mut();
+            for i in 0..2usize {
+                psq.entries[i].allocated = true;
+                psq.entries[i].tid = 0;
+                psq.entries[i].vsq_id = 3 + i as u32;
+                psq.entries[i].vsq_pos = 3 + i as u64;
+                psq.entries[i].no_valid_translation = true;
+                psq.entries[i].byte_present = 0xF;
+                psq.tlb_txn[i].pending = true;
+                psq.tlb_txn[i].entry_driven = true;
+                psq.tlb_txn[i].tid = 0;
+                psq.tlb_txn[i].vsq_id = 3 + i as u32;
+                psq.tlb_txn[i].ps_idx = i;
+            }
+        }
+        let caller = env.dtlb_r.1.clone();
+        env.tick(vec![(
+            env.dtlb_r.0,
+            Box::new(move || {
+                for h in 0..2u32 {
+                    caller.call(DtlbTranslateResult {
+                        tag: 0,
+                        is_sq: true,
+                        tlb_hint: h,
+                        paddr: 0x8000_1000 + 0x40 * h as u64,
+                        fault: FAULT_NONE,
+                        l1_hit: false,
+                        l1_data: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                    });
+                }
+            }),
+        )]);
+        let mut seen: Vec<u32> = Vec::new();
+        for _ in 0..10 {
+            env.service_tick();
+            for s in env.sub.raw.borrow().pipe_p0.iter() {
+                if s.valid && !seen.contains(&s.vsq_id) {
+                    seen.push(s.vsq_id);
+                }
+            }
+        }
+        assert!(
+            seen.contains(&3) && seen.contains(&4),
+            "deferred burst dropped a fire: RAW P0 saw vsq_ids {seen:?}"
+        );
+    }
+
+    #[test]
+    fn dev2_s3_release_serialized_one_per_cycle_backpressure() {
+        // RAR §1.1 release port: 1 call/cycle, producer
+        // serializes, exactly-once. The adapter batch-4 path
+        // must not accept a burst it then collapses in Parent:
+        // after one accepted release the port backpressures.
+        use super::*;
+        let mut env = AdapterEnv::new();
+        env.ticks(2);
+        let snoop = env.snoop.1.clone();
+        let id_sn = env.snoop.0;
+        let ev = nova::cl::types::EvictNotify {
+            line_addr: 0x8000_1000,
+            space: 0,
+            snoop_id: 0,
+        };
+        let snoop2 = snoop.clone();
+        let rdy_after = Rc::new(Cell::new(true));
+        let r2 = rdy_after.clone();
+        env.tick(vec![(
+            id_sn,
+            Box::new(move || {
+                assert!(snoop.rdy(), "release port ready when idle");
+                snoop.call(ev);
+                r2.set(snoop.rdy());
+            }),
+        )]);
+        assert!(
+            !rdy_after.get(),
+            "release port accepted a same-cycle burst (batch-4 collapse)"
+        );
+        env.ticks(3);
+        let rdy_later = Rc::new(Cell::new(false));
+        let r3 = rdy_later.clone();
+        env.tick(vec![(
+            id_sn,
+            Box::new(move || {
+                r3.set(snoop2.rdy());
+            }),
+        )]);
+        assert!(rdy_later.get(), "release port never re-ready");
+    }
+
+    #[test]
+    fn dev2_s3_tlbi_single_pending_and_commit_heads_merged() {
+        // TLBI forwards at most 1/cycle into the Parent pending
+        // slot (second same-cycle notice backpressures, never
+        // resets squash_seen); commit-head batches in one cycle
+        // merge, no head dropped past the cap.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let tlbi = env.tlbi.1.clone();
+        let id_tlbi = env.tlbi.0;
+        let rdy_after = Rc::new(Cell::new(true));
+        let r2 = rdy_after.clone();
+        env.tick(vec![(
+            id_tlbi,
+            Box::new(move || {
+                tlbi.call(0usize);
+                r2.set(tlbi.rdy());
+            }),
+        )]);
+        assert!(
+            !rdy_after.get(),
+            "TLBI pending slot accepted a same-cycle second notice"
+        );
+        env.service(3);
+        // Two commit-head batches in one cycle: both heads latch.
+        let caller = env.commit_st.1.clone();
+        env.tick(vec![(
+            env.commit_st.0,
+            Box::new(move || {
+                for rob in [10u32, 11] {
+                    let mut rh = [0u32; 8];
+                    rh[0] = rob;
+                    caller.call(ParentCommitStoresReq {
+                        tid: 0,
+                        youngest_seqnum: ProbeVal::new(2000 + rob as u64),
+                        retire_pos: 10,
+                        rob_head_len: 1,
+                        rob_heads: rh,
+                    });
+                }
+            }),
+        )]);
+        env.service(2);
+        let heads = env.sub.parent.borrow().state_cmt_heads[0];
+        let got: Vec<u32> = heads.rob_heads[..heads.rob_head_len].to_vec();
+        assert!(
+            got.contains(&10) && got.contains(&11),
+            "commit-head batch dropped a head: latched {got:?}"
+        );
+    }
+
+    #[test]
+    fn dev2_s3_psq_fwd_incomplete_when_visibility_before_snap_no_candidate() {
+        // PSQ §3.3 rule 1 exception (vse32 load-back): no
+        // candidate and no outstanding beat is not a miss
+        // while the visibility frontier is still before the
+        // load's sq_snap and a drained store sits in the
+        // window. An older store may have drained
+        // and left the PSQ before its beat is visible to
+        // the PA read; the query returns incomplete
+        // (LRQ C_SMF) with block_ref = the visibility
+        // frontier holder key (published frontier is the
+        // min-1 form, holder = visibility + 1), so the
+        // load replays after the frontier passes the
+        // holder and re-queries. Once the frontier reaches
+        // sq_snap the same query is a plain miss. A
+        // resident candidate still forwards on the common
+        // path even while the frontier lags.
+        let mut env = PsqEnv::new();
+        env.sim.tick();
+        // Drained store vsq_id 2 in (visibility=1,
+        // sq_snap=3): sta_done, link list empty, no
+        // candidate entry, no outstanding beat.
+        {
+            let mut psq = env.psq.borrow_mut();
+            psq.uop_meta[2].live = true;
+            psq.uop_meta[2].vsq_id = 2;
+            psq.uop_meta[2].vsq_pos = 2;
+            psq.uop_meta[2].sta_done = true;
+            psq.uop_meta[2].link_head = PSQ_IDX_NONE;
+        }
+        let item = PsqFwdQueryItem {
+            valid: true,
+            tid: 0,
+            slot: 0,
+            line_paddr: 0x8000_1000,
+            byte_set: 0x0F,
+            sq_snap: 3,
+            visibility: 1,
+            memory_type: MEM_TYPE_CACHEABLE,
+            pair_vsq_ref_valid: false,
+            pair_vsq_ref: 0,
+        };
+        let r = env.tick_fwd(item);
+        assert_eq!(
+            r.outcome, FWD_OUT_INCOMPLETE,
+            "no candidate with visibility before sq_snap must not miss (stale PA read)"
+        );
+        assert_eq!(
+            r.block_ref, 2,
+            "block_ref is the visibility frontier holder key (visibility + 1)"
+        );
+        // Frontier reaches sq_snap: plain miss, PA path proceeds.
+        let mut item2 = item;
+        item2.visibility = 3;
+        let r2 = env.tick_fwd(item2);
+        assert_eq!(
+            r2.outcome, FWD_OUT_MISS,
+            "frontier at sq_snap with no candidate is a miss"
+        );
+        // No drained store in the window (older store
+        // merely pre-STA): speculative miss stands, RAW
+        // registration protects the load.
+        env.psq.borrow_mut().uop_meta[2].live = false;
+        let r2b = env.tick_fwd(item);
+        assert_eq!(
+            r2b.outcome, FWD_OUT_MISS,
+            "pre-STA older store only: speculative miss, RAW catches the STA fire"
+        );
+        // Resident supplier candidate: hit path unchanged
+        // even while the frontier lags sq_snap.
+        {
+            let mut psq = env.psq.borrow_mut();
+            psq.entries[0].allocated = true;
+            psq.entries[0].tid = 0;
+            psq.entries[0].vsq_id = 2;
+            psq.entries[0].vsq_pos = 2;
+            psq.entries[0].line_paddr = 0x8000_1000;
+            psq.entries[0].byte_present = 0x0F;
+            psq.entries[0].data = [0xAB; VLENB];
+            psq.entries[0].addr_valid = true;
+            psq.entries[0].data_valid = true;
+        }
+        let r3 = env.tick_fwd(item);
+        assert_eq!(
+            r3.outcome, FWD_OUT_HIT,
+            "resident candidate forwards despite lagging frontier"
+        );
+        assert_eq!(r3.data[0], 0xAB);
+    }
+
+    #[test]
+    fn dev2_s3_adapter_second_violation_queued_exactly_once() {
+        // Adapter violation hold: a second distinct payload
+        // presented while the first hold is active queues
+        // oldest-first and presents exactly once after the
+        // consumer ack, never assert/drop. Sticky
+        // re-presentations of the held/queued payload dedup
+        // by identity; each payload acks Parent exactly
+        // once when its hold clears. Stimulus pokes the
+        // Parent sticky hold (unique call site), as in the
+        // breaker scenario above.
+        use super::*;
+        let mut env = AdapterEnv::new();
+        env.ticks(2);
+        // Two scalar load anchors (rob/sre/pc identity).
+        for (rob, pc) in [(10usize, 0x8000_3000u64), (11usize, 0x8000_3004u64)] {
+            let caller = env.ins_ld.1.clone();
+            env.tick(vec![(
+                env.ins_ld.0,
+                Box::new(move || {
+                    caller.call(LSQInsertLoadReq {
+                        seqnum: ProbeVal::new(900 + rob as u64),
+                        tid: 0,
+                        pc,
+                        rob_idx: rob,
+                        rob_gen: 0,
+                        alloc_no: rob as i64,
+                        dispatch_slot: 0,
+                        sre_id: Some(rob),
+                        mem_size: 4,
+                        is_lr: false,
+                        is_atomic: false,
+                        dest_phys_reg: 40 + rob,
+                        dest_valid: true,
+                        is_signed: false,
+                        is_acquire: false,
+                        strictly_ordered: false,
+                        sq_idx: None,
+                        force_virt: false,
+                        load_execute: false,
+                        vec_uop: VEC_LSQ_UOP_EMPTY,
+                        sib_total: 1,
+                        cluster_id: 4,
+                        iq_local_id: 1,
+                    });
+                }),
+            )]);
+        }
+        env.ticks(2);
+        let sig = |rob: u32, pc: u64| ParentViolationSignal {
+            valid: true,
+            tid: 0,
+            kind: VIOL_RAW_NUKE,
+            load_rob_idx: rob,
+            load_sre_id: rob,
+            load_pc: pc,
+            boundary_prev: true,
+        };
+        let distinct = |env: &AdapterEnv| -> Vec<usize> {
+            let s = env.sink.borrow();
+            let mut out: Vec<usize> = Vec::new();
+            for i in 0..s.viol_cnt {
+                let rob = s.viol_log[i].0;
+                if out.last() != Some(&rob) {
+                    out.push(rob);
+                }
+            }
+            out
+        };
+        // First payload presents and holds.
+        {
+            let mut par = env.core.sub.parent.borrow_mut();
+            par.state_violation_hold[0].active = true;
+            par.state_violation_hold[0].payload = sig(10, 0x8000_3000);
+        }
+        env.ticks(3);
+        assert_eq!(distinct(&env), vec![10], "first violation presents");
+        // Second distinct payload while hold active: queue.
+        {
+            let mut par = env.core.sub.parent.borrow_mut();
+            par.state_violation_hold[0].payload = sig(11, 0x8000_3004);
+        }
+        env.ticks(3);
+        assert_eq!(
+            distinct(&env),
+            vec![10],
+            "second violation queued behind active hold, not presented early"
+        );
+        // Consumer ack: queued payload promotes, presents once.
+        let ack = env.viol_ack.1.clone();
+        env.tick(vec![(env.viol_ack.0, Box::new(move || ack.call(0usize)))]);
+        env.ticks(4);
+        assert_eq!(
+            distinct(&env),
+            vec![10, 11],
+            "queued second violation presents exactly once after ack"
+        );
+        // Ack the second: hold clears, Parent acked, no
+        // third presentation of either payload.
+        let ack = env.viol_ack.1.clone();
+        env.tick(vec![(env.viol_ack.0, Box::new(move || ack.call(0usize)))]);
+        env.ticks(4);
+        assert_eq!(
+            distinct(&env),
+            vec![10, 11],
+            "no duplicate violation presentation after final ack"
+        );
+        assert!(
+            !env.core.sub.parent.borrow().state_violation_hold[0].active,
+            "Parent hold acked exactly once per payload and cleared"
+        );
+    }
+
+    #[test]
+    fn dev2_s3_fs_latch_survives_younger_squash() {
+        // Parent W31 fs_idx dispatch latch: a squash
+        // younger than sibling 0 must not clear the latch
+        // surviving siblings dispatch against; a squash
+        // covering sibling 0 clears it (refetch from
+        // sibling 0). Clearing unconditionally strands a
+        // surviving sibling with an invalid fs_idx at
+        // MergeBuffer alloc_slot.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        {
+            let mut par = env.sub.parent.borrow_mut();
+            par.state_fs_idx_latch[0] = 7;
+            par.state_fs_base_rob_latch[0] = 10;
+        }
+        let squash = |env: &mut CensusEnv, boundary: u32| {
+            let caller = env.squash.1.clone();
+            env.tick(vec![(
+                env.squash.0,
+                Box::new(move || {
+                    caller.call(ParentSquashReq {
+                        tid: 0,
+                        boundary_rob_idx: boundary,
+                        vsq_snap_pos: 0,
+                        lq_snap_pos: 0,
+                        include_inst: true,
+                    });
+                }),
+            )]);
+            env.service(2);
+        };
+        squash(&mut env, 12);
+        assert_eq!(
+            env.sub.parent.borrow().state_fs_idx_latch[0],
+            7,
+            "younger squash cleared fs latch surviving siblings need"
+        );
+        squash(&mut env, 10);
+        assert_eq!(
+            env.sub.parent.borrow().state_fs_idx_latch[0],
+            nova::cl::lsq_v2::merge_buffer::MB_FS_IDX_NONE,
+            "squash covering sibling 0 clears fs latch"
+        );
     }
 }

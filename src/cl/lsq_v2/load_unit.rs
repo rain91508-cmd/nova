@@ -989,7 +989,7 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     #[pending]
     pending_redirect: Pending<LoadRedirectFilter<NT>>,
     #[pending]
-    pending_kill: Pending<LrqKillCflowReq<32>>,
+    pending_kill: PendingBatch<LrqKillCflowReq<32>, 4>,
     #[pending]
     pending_paired_accepted: PendingBatch<PairedAccepted, LOAD_PORTS>,
     #[pending]
@@ -1095,6 +1095,9 @@ impl<const NT: usize> LoadUnitCL<NT> {
             line_paddr: p.line_paddr & !0x3F,
             byte_set: p.byte_present,
             sq_snap: p.uop.sq_snap,
+            // Parent stamps the visibility frontier at
+            // query issue (PSQ §3.3 rule 1 exception).
+            visibility: 0,
             memory_type: p.memory_type,
             pair_vsq_ref_valid: false,
             pair_vsq_ref: 0,
@@ -1195,7 +1198,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
 
     #[callee]
     pub fn kill_cflow(&mut self, req: LrqKillCflowReq<32>) {
-        self.pending_kill.set(req);
+        self.pending_kill.push(req);
     }
 
     #[callee]
@@ -1345,7 +1348,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 rob_idx: [0; NT],
                 include_inst: [false; NT],
             });
-        let _kill_opt = self.pending_kill.try_consume();
+        for _kill in self.pending_kill.drain() {}
         // Clear any split-load records or pending high-side injections killed by redirect (B-1/B-3).
         let mut sh = 0usize;
         while sh < LOAD_PORTS {

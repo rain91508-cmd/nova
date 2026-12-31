@@ -68,6 +68,7 @@ pub struct PsqEntry {
     pub fault_priv: u8,
     pub cbo_class: u8,
     pub deferred_fired: bool,
+    pub deferred_pending: bool,
     pub addr_valid: bool,
     pub no_valid_translation: bool,
     pub data_valid: bool,
@@ -103,6 +104,7 @@ pub const PSQ_ENTRY_EMPTY: PsqEntry = PsqEntry {
     fault_priv: 0,
     cbo_class: CBO_NONE,
     deferred_fired: false,
+    deferred_pending: false,
     addr_valid: false,
     no_valid_translation: false,
     data_valid: false,
@@ -334,6 +336,11 @@ pub struct PsqFwdQueryItem {
     pub line_paddr: u64,
     pub byte_set: u64,
     pub sq_snap: u32,
+    /// Published visibility frontier key for `tid` at query
+    /// issue (Parent stamps it; PSQ §3.3 rule 1 exception).
+    /// Min-1 form: the holding entry key is `visibility + 1`
+    /// in ring age-key space.
+    pub visibility: u32,
     pub memory_type: u8,
     pub pair_vsq_ref_valid: bool,
     pub pair_vsq_ref: u32,
@@ -346,6 +353,7 @@ pub const PSQ_FWD_QUERY_ITEM_EMPTY: PsqFwdQueryItem = PsqFwdQueryItem {
     line_paddr: 0,
     byte_set: 0,
     sq_snap: 0,
+    visibility: 0,
     memory_type: MEM_TYPE_CACHEABLE,
     pair_vsq_ref_valid: false,
     pair_vsq_ref: 0,
@@ -494,6 +502,38 @@ pub const PSQ_RESP_PENDING_QUEUE_EMPTY: PsqRespPendingQueue = PsqRespPendingQueu
     len: 0,
     items: [PSQ_RESP_PENDING_EMPTY; 8],
 };
+
+/// DEV2-S3 staged-output skid depth: producer rate is
+/// 1/cycle per channel and the emit rate is 1/cycle, so the
+/// queue absorbs a downstream stall burst; producers block
+/// (reissue/drain) or assert (fault/verdict) at full, never
+/// overwrite an unsent payload.
+pub const PSQ_STAGED_Q_DEPTH: usize = 8;
+
+macro_rules! psq_staged_queue {
+    ($name:ident, $empty:ident, $item:ty, $item_empty:expr) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+        pub struct $name {
+            pub len: usize,
+            pub items: [$item; PSQ_STAGED_Q_DEPTH],
+        }
+        pub const $empty: $name = $name {
+            len: 0,
+            items: [$item_empty; PSQ_STAGED_Q_DEPTH],
+        };
+    };
+}
+psq_staged_queue!(PsqDrainPaQueue, PSQ_DRAIN_PA_QUEUE_EMPTY, PsqDrainPaReq, PSQ_DRAIN_PA_REQ_EMPTY);
+psq_staged_queue!(PsqReissueQueue, PSQ_REISSUE_QUEUE_EMPTY, PsqReissueTlbOut, PSQ_REISSUE_TLB_EMPTY);
+psq_staged_queue!(PsqDeferredQueue, PSQ_DEFERRED_QUEUE_EMPTY, PsqDeferredRawOut, PSQ_DEFERRED_RAW_EMPTY);
+psq_staged_queue!(PsqAsyncFaultQueue, PSQ_ASYNC_FAULT_QUEUE_EMPTY, PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY);
+psq_staged_queue!(PsqNcScQueue, PSQ_NC_SC_QUEUE_EMPTY, PsqNcScVerdictOut, PSQ_NC_SC_VERDICT_EMPTY);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PsqUopDrainedQueue<const NT: usize = 1> {
+    pub len: usize,
+    pub items: [PsqUopDrainedOut<NT>; 4],
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PsqReissueTlbOut {
@@ -686,8 +726,14 @@ pub struct PhysicalStoreQueueCL<
     // and Deferred RAW (4 hops: staged_deferred_raw->P0->P1->P2->up_emit) channels.
     #[state(default = [[SETTLE_PAIR_EMPTY; PSQ_STA_PORTS]; 3])]
     pub settle_sta_pipe: [[SettlePair; PSQ_STA_PORTS]; 3],
-    #[state(default = [[SETTLE_PAIR_EMPTY; DEFERRED_FIRE_PORTS]; 4])]
-    pub settle_def_pipe: [[SettlePair; DEFERRED_FIRE_PORTS]; 4],
+    /// Deferred settle pairs held FIFO until the RAW
+    /// deferred pulse (DEV2-S3): the merged presentation may
+    /// queue in Parent, so a fixed delay line would settle
+    /// the wrong pair; pulses arrive in presentation order.
+    #[state(default = [SETTLE_PAIR_EMPTY; 8])]
+    pub settle_def_q: [SettlePair; 8],
+    #[state(default = 0)]
+    pub settle_def_q_len: usize,
 
     // Forwarding response buffer (s2 -> s3) & drain RR state.
     #[state(default = [PSQ_FWD_RESP_EMPTY; LOAD_PORTS])]
@@ -697,36 +743,37 @@ pub struct PhysicalStoreQueueCL<
     #[state(default = 0)]
     pub stores_in_flight: usize,
 
-    // Staged outbound notifications emitted in #[once].
-    #[state(default = PSQ_DRAIN_PA_REQ_EMPTY)]
-    staged_drain_pa: PsqDrainPaReq,
+    // Staged outbound notifications emitted in #[once]
+    // (DEV2-S3 skid queues: never overwrite unsent).
+    #[state(default = PSQ_DRAIN_PA_QUEUE_EMPTY)]
+    staged_drain_pa: PsqDrainPaQueue,
     #[next]
-    staged_drain_pa_next: Next<PsqDrainPaReq>,
+    staged_drain_pa_next: Next<PsqDrainPaQueue>,
 
-    #[state(default = PsqUopDrainedOut { len: 0, items: [PsqUopKey { tid: 0, vsq_pos: 0 }; NT] })]
-    staged_uop_drained: PsqUopDrainedOut<NT>,
+    #[state(default = PsqUopDrainedQueue { len: 0, items: [PsqUopDrainedOut { len: 0, items: [PsqUopKey { tid: 0, vsq_pos: 0 }; NT] }; 4] })]
+    staged_uop_drained: PsqUopDrainedQueue<NT>,
     #[next]
-    staged_uop_drained_next: Next<PsqUopDrainedOut<NT>>,
+    staged_uop_drained_next: Next<PsqUopDrainedQueue<NT>>,
 
-    #[state(default = PSQ_REISSUE_TLB_EMPTY)]
-    staged_reissue_tlb: PsqReissueTlbOut,
+    #[state(default = PSQ_REISSUE_QUEUE_EMPTY)]
+    staged_reissue_tlb: PsqReissueQueue,
     #[next]
-    staged_reissue_tlb_next: Next<PsqReissueTlbOut>,
+    staged_reissue_tlb_next: Next<PsqReissueQueue>,
 
-    #[state(default = PSQ_DEFERRED_RAW_EMPTY)]
-    staged_deferred_raw: PsqDeferredRawOut,
+    #[state(default = PSQ_DEFERRED_QUEUE_EMPTY)]
+    staged_deferred_raw: PsqDeferredQueue,
     #[next]
-    staged_deferred_raw_next: Next<PsqDeferredRawOut>,
+    staged_deferred_raw_next: Next<PsqDeferredQueue>,
 
-    #[state(default = PSQ_ASYNC_FAULT_EMPTY)]
-    staged_async_fault: PsqAsyncFaultOut,
+    #[state(default = PSQ_ASYNC_FAULT_QUEUE_EMPTY)]
+    staged_async_fault: PsqAsyncFaultQueue,
     #[next]
-    staged_async_fault_next: Next<PsqAsyncFaultOut>,
+    staged_async_fault_next: Next<PsqAsyncFaultQueue>,
 
-    #[state(default = PSQ_NC_SC_VERDICT_EMPTY)]
-    staged_nc_sc_verdict: PsqNcScVerdictOut,
+    #[state(default = PSQ_NC_SC_QUEUE_EMPTY)]
+    staged_nc_sc_verdict: PsqNcScQueue,
     #[next]
-    staged_nc_sc_verdict_next: Next<PsqNcScVerdictOut>,
+    staged_nc_sc_verdict_next: Next<PsqNcScQueue>,
 
     /// Queued W36/W37 events, emitted in order in `#[once]`
     /// (never overwritten unsent; drain rate bounds fill).
@@ -1103,7 +1150,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
     #[callee]
     pub fn peek_drain_pa(&self) -> PsqDrainPaReq {
-        self.staged_drain_pa
+        if self.staged_drain_pa.len > 0 {
+            self.staged_drain_pa.items[0]
+        } else {
+            PSQ_DRAIN_PA_REQ_EMPTY
+        }
     }
 
     #[callee]
@@ -1505,52 +1556,86 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
     #[once]
     pub fn up_emit(&mut self) {
-        if self.staged_drain_pa.valid && self.out_drain_pa.try_call(self.staged_drain_pa).is_some()
+        // DEV2-S3: each staged channel emits its oldest
+        // queued payload; an unsent payload holds its slot
+        // and producers queue behind it, never overwrite.
+        if self.staged_drain_pa.len > 0
+            && self.out_drain_pa.try_call(self.staged_drain_pa.items[0]).is_some()
         {
-            self.staged_drain_pa_next.set(PSQ_DRAIN_PA_REQ_EMPTY);
+            let mut rest = PSQ_DRAIN_PA_QUEUE_EMPTY;
+            let mut i = 1usize;
+            while i < self.staged_drain_pa.len {
+                rest.items[i - 1] = self.staged_drain_pa.items[i];
+                i += 1;
+            }
+            rest.len = self.staged_drain_pa.len - 1;
+            self.staged_drain_pa_next.set(rest);
         }
         if self.staged_uop_drained.len > 0
-            && self
-                .out_uop_drained
-                .try_call(self.staged_uop_drained)
-                .is_some()
+            && self.out_uop_drained.try_call(self.staged_uop_drained.items[0]).is_some()
         {
-            self.staged_uop_drained_next.set(PsqUopDrainedOut {
+            let mut rest = PsqUopDrainedQueue {
                 len: 0,
-                items: [PsqUopKey { tid: 0, vsq_pos: 0 }; NT],
-            });
+                items: [PsqUopDrainedOut {
+                    len: 0,
+                    items: [PsqUopKey { tid: 0, vsq_pos: 0 }; NT],
+                }; 4],
+            };
+            let mut i = 1usize;
+            while i < self.staged_uop_drained.len {
+                rest.items[i - 1] = self.staged_uop_drained.items[i];
+                i += 1;
+            }
+            rest.len = self.staged_uop_drained.len - 1;
+            self.staged_uop_drained_next.set(rest);
         }
-        if self.staged_reissue_tlb.valid
-            && self
-                .out_reissue_tlb
-                .try_call(self.staged_reissue_tlb)
-                .is_some()
+        if self.staged_reissue_tlb.len > 0
+            && self.out_reissue_tlb.try_call(self.staged_reissue_tlb.items[0]).is_some()
         {
-            self.staged_reissue_tlb_next.set(PSQ_REISSUE_TLB_EMPTY);
+            let mut rest = PSQ_REISSUE_QUEUE_EMPTY;
+            let mut i = 1usize;
+            while i < self.staged_reissue_tlb.len {
+                rest.items[i - 1] = self.staged_reissue_tlb.items[i];
+                i += 1;
+            }
+            rest.len = self.staged_reissue_tlb.len - 1;
+            self.staged_reissue_tlb_next.set(rest);
         }
-        if self.staged_deferred_raw.valid
-            && self
-                .out_deferred_raw
-                .try_call(self.staged_deferred_raw)
-                .is_some()
+        if self.staged_deferred_raw.len > 0
+            && self.out_deferred_raw.try_call(self.staged_deferred_raw.items[0]).is_some()
         {
-            self.staged_deferred_raw_next.set(PSQ_DEFERRED_RAW_EMPTY);
+            let mut rest = PSQ_DEFERRED_QUEUE_EMPTY;
+            let mut i = 1usize;
+            while i < self.staged_deferred_raw.len {
+                rest.items[i - 1] = self.staged_deferred_raw.items[i];
+                i += 1;
+            }
+            rest.len = self.staged_deferred_raw.len - 1;
+            self.staged_deferred_raw_next.set(rest);
         }
-        if self.staged_async_fault.valid
-            && self
-                .out_async_fault
-                .try_call(self.staged_async_fault)
-                .is_some()
+        if self.staged_async_fault.len > 0
+            && self.out_async_fault.try_call(self.staged_async_fault.items[0]).is_some()
         {
-            self.staged_async_fault_next.set(PSQ_ASYNC_FAULT_EMPTY);
+            let mut rest = PSQ_ASYNC_FAULT_QUEUE_EMPTY;
+            let mut i = 1usize;
+            while i < self.staged_async_fault.len {
+                rest.items[i - 1] = self.staged_async_fault.items[i];
+                i += 1;
+            }
+            rest.len = self.staged_async_fault.len - 1;
+            self.staged_async_fault_next.set(rest);
         }
-        if self.staged_nc_sc_verdict.valid
-            && self
-                .out_nc_sc_verdict
-                .try_call(self.staged_nc_sc_verdict)
-                .is_some()
+        if self.staged_nc_sc_verdict.len > 0
+            && self.out_nc_sc_verdict.try_call(self.staged_nc_sc_verdict.items[0]).is_some()
         {
-            self.staged_nc_sc_verdict_next.set(PSQ_NC_SC_VERDICT_EMPTY);
+            let mut rest = PSQ_NC_SC_QUEUE_EMPTY;
+            let mut i = 1usize;
+            while i < self.staged_nc_sc_verdict.len {
+                rest.items[i - 1] = self.staged_nc_sc_verdict.items[i];
+                i += 1;
+            }
+            rest.len = self.staged_nc_sc_verdict.len - 1;
+            self.staged_nc_sc_verdict_next.set(rest);
         }
         if self.staged_resp_pending.len > 0 {
             let mut sent = 0usize;
@@ -1603,14 +1688,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             deferred_pulse: false,
         });
         let sta_leaving = self.settle_sta_pipe[2];
-        let def_leaving = self.settle_def_pipe[3];
         self.settle_sta_pipe[2] = self.settle_sta_pipe[1];
         self.settle_sta_pipe[1] = self.settle_sta_pipe[0];
         self.settle_sta_pipe[0] = [SETTLE_PAIR_EMPTY; PSQ_STA_PORTS];
-        self.settle_def_pipe[3] = self.settle_def_pipe[2];
-        self.settle_def_pipe[2] = self.settle_def_pipe[1];
-        self.settle_def_pipe[1] = self.settle_def_pipe[0];
-        self.settle_def_pipe[0] = [SETTLE_PAIR_EMPTY; DEFERRED_FIRE_PORTS];
 
         if settle_in.sta_pulse {
             let mut k = 0;
@@ -1627,19 +1707,22 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 k += 1;
             }
         }
-        if settle_in.deferred_pulse {
-            let mut k = 0;
-            while k < DEFERRED_FIRE_PORTS {
-                let sp = def_leaving[k];
-                if sp.valid
-                    && sp.slot < PSQ_SZ
-                    && self.entries[sp.slot].allocated
-                    && !self.entries[sp.slot].cancel_marked
-                    && self.entries[sp.slot].alloc_gen == sp.alloc_gen
-                {
-                    self.entries[sp.slot].raw_check_settled = true;
-                }
-                k += 1;
+        if settle_in.deferred_pulse && self.settle_def_q_len > 0 {
+            // Oldest held pair settles (DEV2-S3 FIFO form).
+            let sp = self.settle_def_q[0];
+            let mut qi = 1usize;
+            while qi < self.settle_def_q_len {
+                self.settle_def_q[qi - 1] = self.settle_def_q[qi];
+                qi += 1;
+            }
+            self.settle_def_q_len -= 1;
+            if sp.valid
+                && sp.slot < PSQ_SZ
+                && self.entries[sp.slot].allocated
+                && !self.entries[sp.slot].cancel_marked
+                && self.entries[sp.slot].alloc_gen == sp.alloc_gen
+            {
+                self.entries[sp.slot].raw_check_settled = true;
             }
         }
 
@@ -1707,19 +1790,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         }
                         stg += 1;
                     }
-                    let mut dstg = 0;
-                    while dstg < 4 {
-                        let mut d = 0;
-                        while d < DEFERRED_FIRE_PORTS {
-                            if self.settle_def_pipe[dstg][d].valid
-                                && self.settle_def_pipe[dstg][d].slot == i
-                            {
-                                self.settle_def_pipe[dstg][d] = SETTLE_PAIR_EMPTY;
-                            }
-                            d += 1;
-                        }
-                        dstg += 1;
-                    }
+                    // Held deferred settle pairs for this
+                    // slot stay in the FIFO: the RAW pulse
+                    // still arrives and the apply arm drops
+                    // it on cancel_marked/alloc_gen, keeping
+                    // pulse-to-pair order exact.
+                    self.entries[i].deferred_pending = false;
                 }
                 i += 1;
             }
@@ -1826,6 +1902,41 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         }
                     }
 
+                    // Rule 1 exception guard (PSQ §3.3): a
+                    // drained store in (visibility, sq_snap)
+                    // whose beat is no longer outstanding.
+                    // Its RAW fire already passed, so no
+                    // future fire protects this load, and
+                    // its beat may not be visible to the PA
+                    // read yet. A merely pre-STA older store
+                    // does not guard: the load completes
+                    // speculatively and RAW registration
+                    // (visibility before sq_snap) catches
+                    // its future STA fire.
+                    let mut drained_in_window = false;
+                    if !best_found
+                        && !ob_found
+                        && types::pure::is_before(q.visibility, q.sq_snap, self.vsq_id_w)
+                    {
+                        let mut mi = q.tid * pt;
+                        while mi < (q.tid + 1) * pt {
+                            let m = self.uop_meta[mi];
+                            if m.live
+                                && m.sta_done
+                                && !m.zero_part
+                                && !m.cancelled
+                                && m.link_head == PSQ_IDX_NONE
+                                && types::pure::is_after(m.vsq_id, q.visibility, self.vsq_id_w)
+                                && types::pure::is_before(m.vsq_id, q.sq_snap, self.vsq_id_w)
+                                && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == m.vsq_id)
+                            {
+                                drained_in_window = true;
+                                break;
+                            }
+                            mi += 1;
+                        }
+                    }
+
                     self.fwd_resp_buf[q.slot] = if !best_found && ob_found {
                         PsqForwardResp {
                             valid: true,
@@ -1833,6 +1944,35 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             data: [0; VLENB],
                             mask: 0,
                             block_ref: ob_block_ref,
+                        }
+                    } else if !best_found && drained_in_window {
+                        // Rule 1 exception (PSQ §3.3): no
+                        // candidate, no outstanding beat, a
+                        // drained store in the window, and
+                        // the visibility frontier still lags
+                        // sq_snap. The drained store left the
+                        // PSQ before its beat is visible to
+                        // the PA read (committed fast drain
+                        // breaks the RAW N-1 residence
+                        // assumption); a miss would read
+                        // stale. Incomplete (LRQ C_SMF) with
+                        // block_ref = the frontier holder key
+                        // (published frontier is min-1 form,
+                        // holder = visibility + 1 in ring
+                        // space): the load replays after the
+                        // frontier passes the holder and
+                        // re-queries. Frontier compare plus
+                        // meta scan, off the candidate/hit
+                        // path.
+                        PsqForwardResp {
+                            valid: true,
+                            outcome: FWD_OUT_INCOMPLETE,
+                            data: [0; VLENB],
+                            mask: 0,
+                            block_ref: q.visibility.wrapping_add(1)
+                                & 1u32
+                                    .wrapping_shl(self.vsq_id_w)
+                                    .wrapping_sub(1),
                         }
                     } else if !best_found {
                         PsqForwardResp {
@@ -1924,21 +2064,33 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 let ob = self.outstanding_beats[dr.tag_idx];
                 self.outstanding_beats[dr.tag_idx] = OUTSTANDING_BEAT_EMPTY;
                 if dr.fault != 0 {
-                    self.staged_async_fault = PsqAsyncFaultOut {
+                    assert!(
+                        self.staged_async_fault.len < PSQ_STAGED_Q_DEPTH,
+                        "PSQ async_fault skid overflow: fault would be lost"
+                    );
+                    let qi = self.staged_async_fault.len;
+                    self.staged_async_fault.items[qi] = PsqAsyncFaultOut {
                         valid: true,
                         tid: ob.tid,
                         fault_type: ASYNC_FAULT_NC_STORE_COMP,
                         addr: ob.paddr,
                         priv_mode: ob.fault_priv,
                     };
+                    self.staged_async_fault.len += 1;
                 }
                 if ob.nc_sc {
-                    self.staged_nc_sc_verdict = PsqNcScVerdictOut {
+                    assert!(
+                        self.staged_nc_sc_verdict.len < PSQ_STAGED_Q_DEPTH,
+                        "PSQ nc_sc_verdict skid overflow: verdict would be lost"
+                    );
+                    let qi = self.staged_nc_sc_verdict.len;
+                    self.staged_nc_sc_verdict.items[qi] = PsqNcScVerdictOut {
                         valid: true,
                         tid: ob.tid,
                         vsq_pos: ob.vsq_pos,
                         exok: dr.exok,
                     };
+                    self.staged_nc_sc_verdict.len += 1;
                 }
                 // W37: clear resp_pending at the entry's
                 // last outstanding response.
@@ -1959,7 +2111,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         }
 
         // 5. Consume TLB responses (match-and-drop tlb_txn slot, §3.9 deferred RAW fire).
-        let mut def_pipe_idx = 0usize;
         for tr in self.pending_tlb_resp.drain() {
             let h = tr.tlb_hint as usize;
             if h < TLB_TXN_SLOTS && self.tlb_txn[h].pending {
@@ -1977,25 +2128,68 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             self.entries[txn.ps_idx].line_paddr = tr.line_paddr;
                             self.entries[txn.ps_idx].memory_type = tr.memory_type;
                             self.entries[txn.ps_idx].addr_valid = true;
-                            if !e.deferred_fired && def_pipe_idx < DEFERRED_FIRE_PORTS {
-                                self.entries[txn.ps_idx].deferred_fired = true;
-                                self.staged_deferred_raw = PsqDeferredRawOut {
-                                    valid: true,
-                                    tid: e.tid,
-                                    vsq_id: e.vsq_id,
-                                    line_paddr: tr.line_paddr,
-                                    byte_present: e.byte_present,
-                                };
-                                self.settle_def_pipe[0][def_pipe_idx] = SettlePair {
-                                    valid: true,
-                                    slot: txn.ps_idx,
-                                    alloc_gen: e.alloc_gen,
-                                };
-                                def_pipe_idx += 1;
+                            if !e.deferred_fired {
+                                // Pending-fire membership
+                                // (PSQ §3.9): arbitration below
+                                // fires at most
+                                // DeferredFirePorts per cycle;
+                                // a burst drains multi-cycle,
+                                // never collapses.
+                                self.entries[txn.ps_idx].deferred_pending = true;
                             }
                         }
                     }
                 }
+            }
+        }
+
+        // 5b. Deferred RAW fire arbitration (PSQ §3.9):
+        // oldest pending fire (VSQ position age) fires at
+        // most DeferredFirePorts per cycle into the staged
+        // skid; a full skid holds the fire pending.
+        {
+            let mut fired = 0usize;
+            while fired < DEFERRED_FIRE_PORTS
+                && self.staged_deferred_raw.len < PSQ_STAGED_Q_DEPTH
+                && self.settle_def_q_len < 8
+            {
+                let mut best = PSQ_SZ;
+                let mut best_pos = u64::MAX;
+                let mut i = 0usize;
+                while i < PSQ_SZ {
+                    let e = self.entries[i];
+                    if e.allocated
+                        && !e.cancel_marked
+                        && e.deferred_pending
+                        && e.vsq_pos < best_pos
+                    {
+                        best = i;
+                        best_pos = e.vsq_pos;
+                    }
+                    i += 1;
+                }
+                if best >= PSQ_SZ {
+                    break;
+                }
+                let e = self.entries[best];
+                self.entries[best].deferred_pending = false;
+                self.entries[best].deferred_fired = true;
+                let qi = self.staged_deferred_raw.len;
+                self.staged_deferred_raw.items[qi] = PsqDeferredRawOut {
+                    valid: true,
+                    tid: e.tid,
+                    vsq_id: e.vsq_id,
+                    line_paddr: e.line_paddr,
+                    byte_present: e.byte_present,
+                };
+                self.staged_deferred_raw.len += 1;
+                self.settle_def_q[self.settle_def_q_len] = SettlePair {
+                    valid: true,
+                    slot: best,
+                    alloc_gen: e.alloc_gen,
+                };
+                self.settle_def_q_len += 1;
+                fired += 1;
             }
         }
 
@@ -2017,7 +2211,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     }
                     t_i += 1;
                 }
-                if !already_pend {
+                if !already_pend && self.staged_reissue_tlb.len < PSQ_STAGED_Q_DEPTH {
                     if let Some(slot) = self.find_free_tlb_txn(0) {
                         self.tlb_txn[slot] = TlbTxnSlot {
                             pending: true,
@@ -2026,7 +2220,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             vsq_id: e.vsq_id,
                             ps_idx: e_i,
                         };
-                        self.staged_reissue_tlb = PsqReissueTlbOut {
+                        let qi = self.staged_reissue_tlb.len;
+                        self.staged_reissue_tlb.items[qi] = PsqReissueTlbOut {
                             valid: true,
                             tid: e.tid,
                             vsq_id: e.vsq_id,
@@ -2041,6 +2236,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             tlb_hint: slot as u32,
                             force_virt: e.force_virt,
                         };
+                        self.staged_reissue_tlb.len += 1;
                         break; // 1 re-issue per cycle (+1 DTLBPorts lane)
                     }
                 }
@@ -2113,11 +2309,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     && (all_valid || e.has_exception || sc_failed || nc_sc_ready);
                 if eligible {
                     let is_noop_pop = e.has_exception || sc_failed;
-                    let can_issue = if is_noop_pop {
-                        true
-                    } else {
-                        self.find_free_beat_tag().is_some()
-                    };
+                    // DEV2-S3 pacing: a full staged skid
+                    // holds the drain pop (queue wait, no
+                    // overwrite of an unsent beat).
+                    let can_issue = self.staged_drain_pa.len < PSQ_STAGED_Q_DEPTH
+                        && self.staged_uop_drained.len < 4
+                        && (is_noop_pop || self.find_free_beat_tag().is_some());
                     if can_issue {
                         if !is_noop_pop {
                             let tag = self.find_free_beat_tag().expect("beat tag");
@@ -2138,7 +2335,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             // W36: set resp_pending on the
                             // accepted drain beat.
                             self.push_resp_pending(t, e.vsq_pos, true);
-                            self.staged_drain_pa = PsqDrainPaReq {
+                            let qi = self.staged_drain_pa.len;
+                            self.staged_drain_pa.items[qi] = PsqDrainPaReq {
                                 valid: true,
                                 tid: t,
                                 vsq_pos: e.vsq_pos,
@@ -2161,6 +2359,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 barrier: self.uop_meta[best_mi].barrier,
                                 order: 0,
                             };
+                            self.staged_drain_pa.len += 1;
                         }
 
                         // Accept-pop: advance link_head, free slot, return 1 credit + increment eorn (§3.0, §3.5).
@@ -2202,7 +2401,13 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             step += 1;
         }
         if uop_drained_out.len > 0 {
-            self.staged_uop_drained = uop_drained_out;
+            assert!(
+                self.staged_uop_drained.len < 4,
+                "PSQ uop_drained skid overflow: drained edge would be lost"
+            );
+            let qi = self.staged_uop_drained.len;
+            self.staged_uop_drained.items[qi] = uop_drained_out;
+            self.staged_uop_drained.len += 1;
         }
 
         // 9. Zero-participation W19 release & cancel_return remainder payment (§3.0, §3.7).
@@ -2470,6 +2675,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 fault_priv: wa.priv_mode,
                 cbo_class: wa.cbo_class,
                 deferred_fired: false,
+    deferred_pending: false,
                 addr_valid: !wa.nack && !wa.has_exception,
                 no_valid_translation: wa.nack,
                 data_valid: init_data_valid,

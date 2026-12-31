@@ -503,7 +503,7 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     staged_kill_next: Next<LrqKillCflowReq<32>>,
 
     #[state(default = LRQ_BREAKER_OUT_EMPTY)]
-    staged_breaker: LrqBreakerOut,
+    pub staged_breaker: LrqBreakerOut,
     #[next]
     staged_breaker_next: Next<LrqBreakerOut>,
 
@@ -541,7 +541,7 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     #[pending]
     pending_tlb_wake: Pending<LrqTlbWakeReq>,
     #[pending]
-    pending_mdp_wake: Pending<MdpWakeupReq>,
+    pending_mdp_wake: PendingBatch<MdpWakeupReq, 4>,
     #[pending]
     pending_squash: Pending<LrqSquashReq>,
     #[pending]
@@ -728,7 +728,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
 
     #[callee]
     pub fn mdp_wakeup(&mut self, req: MdpWakeupReq) {
-        self.pending_mdp_wake.set(req);
+        self.pending_mdp_wake.push(req);
     }
 
     #[callee]
@@ -934,7 +934,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 k += 1;
             }
         }
-        if let Some(mw) = self.pending_mdp_wake.try_consume() {
+        for mw in self.pending_mdp_wake.drain() {
             let mut k = 0;
             while k < mw.len {
                 let it = mw.items[k];

@@ -30,7 +30,8 @@ use crate::cl::lsq_v2::parent::{
     ParentCommitStoresReq,
     ParentBcContribution, ParentInsertLoadReq, ParentInsertStoreReq, ParentScalarRespOut,
     ParentSquashReq,
-    ParentViolationSignal, ParentWakeupOut, PARENT_SCALAR_RESP_EMPTY, PARENT_WAKEUP_EMPTY,
+    ParentViolationSignal, ParentWakeupOut, PARENT_SCALAR_RESP_EMPTY, PARENT_VIOLATION_EMPTY,
+    PARENT_WAKEUP_EMPTY,
     WAKE_EARLY, WAKE_NACK,
 };
 use crate::cl::lsq_v2::psq::{
@@ -313,6 +314,8 @@ struct CoreIssueDelta<const NT: usize> {
     order_release_sent: [bool; NT],
     order_cut_sent_cnt: usize,
     order_cut_sent: [usize; NT],
+    viol_ack_sent: [bool; NT],
+    tlbi_fwd_sent: bool,
 }
 
 impl<const NT: usize> CoreIssueDelta<NT> {
@@ -364,6 +367,8 @@ impl<const NT: usize> CoreIssueDelta<NT> {
     order_release_sent: [false; NT],
     order_cut_sent_cnt: 0,
     order_cut_sent: [0; NT],
+    viol_ack_sent: [false; NT],
+    tlbi_fwd_sent: false,
     };
 }
 
@@ -651,6 +656,35 @@ pub struct LsqV2CoreBridgeCL<
     tlbi_cmt_alloc: [i64; NT],
     #[state(default = [IEW_CMT_LSQ_SQ_EMPTY; NT])]
     state_viol_hold: [IEWCommitLsqSquash; NT],
+    /// DEV2-S3: acks owed to Parent after a hold clears
+    /// (consumer ack, squash clear, or absent anchor);
+    /// forwarded 1/cycle until Parent accepts, exactly
+    /// once per payload. Count form: a queued second
+    /// payload can clear while a prior ack is still owed.
+    #[state(default = [0; NT])]
+    state_viol_ack_owed: [usize; NT],
+    /// Distinct violation payloads presented while the
+    /// hold is active, oldest-first (depth 4/thread:
+    /// Parent presents 1 distinct payload/cycle/thread
+    /// and advances only on ack, so 4 bounds the ack-rate
+    /// burst; overflow fails loud, never drops).
+    #[state(default = [[PARENT_VIOLATION_EMPTY; 4]; NT])]
+    state_viol_q: [[ParentViolationSignal; 4]; NT],
+    #[state(default = [0; NT])]
+    state_viol_q_len: [usize; NT],
+    /// Identity (valid, sre_id, extended rob key) of the
+    /// last acked payload: Parent re-presents sticky
+    /// until the ack lands, and a re-presentation must
+    /// not re-latch the hold or re-arm the ack. Clears
+    /// after a commit cycle with no presentation.
+    #[state(default = [(false, 0i8, 0u32); NT])]
+    state_viol_acked: [(bool, i8, u32); NT],
+    /// DEV2-S3 TLBI forward queue: at most 1/cycle into
+    /// the Parent pending slot.
+    #[state(default = [0; 4])]
+    state_tlbi_fwd_q: [usize; 4],
+    #[state(default = 0)]
+    state_tlbi_fwd_len: usize,
     #[state(default = [(0, 0); 32])]
     state_kill_rc: [(usize, usize); 32],
     #[state(default = 0)]
@@ -744,7 +778,7 @@ pub struct LsqV2CoreBridgeCL<
     #[pending(vis = bypass)]
     pending_squash: Pending<LSQSquashReq>,
     #[pending(vis = bypass)]
-    pending_snoop: PendingBatch<EvictNotify, 4>,
+    pending_snoop: Pending<EvictNotify>,
     #[pending(vis = bypass)]
     pending_tlbi_inv: PendingBatch<usize, 4>,
     #[pending]
@@ -1077,9 +1111,11 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         self.pending_tlbi_inv.push(tid);
     }
 
-    #[callee(vis = bypass)]
+    /// Release serialization (RAR §1.1): one pending
+    /// release, producer backpressures on ready.
+    #[callee(rdy = !self.pending_snoop.valid(), vis = bypass)]
     pub fn snoop_inv(&mut self, ev: EvictNotify) {
-        self.pending_snoop.push(ev);
+        self.pending_snoop.set(ev);
     }
 
     /// Direct data TLB lane request from the parent. Ready only
@@ -1196,23 +1232,38 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
             vt = vt.wrapping_add(1);
         }
-        for vtid in self.pending_viol_ack.iter() {
-            let _ = self.v2_violation_ack.try_call(*vtid);
+        {
+            let mut at = 0usize;
+            while at < NT {
+                if self.state_viol_ack_owed[at] > 0
+                    && self.v2_violation_ack.try_call(at).is_some()
+                {
+                    delta.viol_ack_sent[at] = true;
+                }
+                at = at.wrapping_add(1);
+            }
         }
 
-        // 1. Forward E1 snoop_inv into LsqV2ParentCL.
-        for ev in self.pending_snoop.iter() {
-            let _ = self
-                .v2_snoop
-                .try_call(ev.line_addr | ((ev.space as u64 & 1) << 63));
+        // 1. Forward E1 snoop_inv into LsqV2ParentCL:
+        // exactly one release per cycle (DEV2-S3).
+        if self.pending_snoop.valid() {
+            let ev = self.pending_snoop.peek();
+            assert!(
+                self.v2_snoop
+                    .try_call(ev.line_addr | ((ev.space as u64 & 1) << 63))
+                    .is_some(),
+                "LsqV2CoreBridge: Parent snoop slot refused a serialized release"
+            );
         }
 
         // TLBI notice mirrors into the parent; the sync
         // report fires only when the squash epoch has advanced
         // past the notice, the queue holds no uncommitted entry
         // for the thread, and no pre-squash response echo stands.
-        for tid in self.pending_tlbi_inv.iter() {
-            let _ = self.v2_tlbi_inv.try_call(*tid);
+        if self.state_tlbi_fwd_len > 0
+            && self.v2_tlbi_inv.try_call(self.state_tlbi_fwd_q[0]).is_some()
+        {
+            delta.tlbi_fwd_sent = true;
         }
         {
             let mut t = 0;
@@ -1615,8 +1666,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && self.v2_exec_store_data.rdy()
                 && self.v2_exec_vec_store.rdy()
             {
-                let _ = self.v2_exec_store_data.try_call(self.sq[best_si].v2_std_req);
-                let _ = self.v2_exec_vec_store.try_call(self.sq[best_si].v2_exec_req);
+                assert!(self.v2_exec_store_data.try_call(self.sq[best_si].v2_std_req).is_some(), "DEV2-S3 exactly-once: v2_exec_store_data refused a payload (callee capacity below producer rate)");
+                assert!(self.v2_exec_vec_store.try_call(self.sq[best_si].v2_exec_req).is_some(), "DEV2-S3 exactly-once: v2_exec_vec_store refused a payload (callee capacity below producer rate)");
                 delta.v2_vec_st_exec_valid = true;
                 delta.v2_vec_st_exec_slot = best_si;
             }
@@ -1631,7 +1682,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let s = self.sq[sj];
                 if s.valid && s.rob_idx == ridx {
                     if !s.is_sc || (s.data_valid && s.v2_std_sent) {
-                        let _ = self.v2_non_spec.try_call((s.tid, s.v2_rob_idx));
+                        assert!(self.v2_non_spec.try_call((s.tid, s.v2_rob_idx)).is_some(), "DEV2-S3 exactly-once: v2_non_spec refused a payload (callee capacity below producer rate)");
                         if delta.v2_non_spec_sq_cnt < 4 {
                             delta.v2_non_spec_sq[delta.v2_non_spec_sq_cnt] = sj;
                             delta.v2_non_spec_sq_cnt = delta.v2_non_spec_sq_cnt.wrapping_add(1);
@@ -1647,7 +1698,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 while lj < LQ_SZ {
                     let e = self.lq[lj];
                     if e.valid && e.rob_idx == ridx {
-                        let _ = self.v2_non_spec.try_call((e.tid, e.v2_rob_idx));
+                        assert!(self.v2_non_spec.try_call((e.tid, e.v2_rob_idx)).is_some(), "DEV2-S3 exactly-once: v2_non_spec refused a payload (callee capacity below producer rate)");
                         break;
                     }
                     lj = lj.wrapping_add(1);
@@ -1665,7 +1716,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 && s.data_valid
                 && s.v2_std_sent
             {
-                let _ = self.v2_non_spec.try_call((s.tid, s.v2_rob_idx));
+                assert!(self.v2_non_spec.try_call((s.tid, s.v2_rob_idx)).is_some(), "DEV2-S3 exactly-once: v2_non_spec refused a payload (callee capacity below producer rate)");
                 delta.v2_non_spec_sq[delta.v2_non_spec_sq_cnt] = sj;
                 delta.v2_non_spec_sq_cnt = delta.v2_non_spec_sq_cnt.wrapping_add(1);
             }
@@ -1774,7 +1825,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let raw_tag = tr.tag & 0x7FFF;
                 let is_sq =
                     (raw_tag.wrapping_shr((self.req_tag_idx_w + 1) as u32) & 1) != 0;
-                let _ = self.v2_dtlb_resp.try_call(DtlbTranslateResult {
+                assert!(self.v2_dtlb_resp.try_call(DtlbTranslateResult {
                     tag: raw_tag,
                     paddr: tr.paddr,
                     fault: tr.fault,
@@ -1783,14 +1834,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     memory_type: tr.memory_type,
                     tlb_hint: tr.tlb_hint as u32,
                     is_sq,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: v2_dtlb_resp refused a payload (callee capacity below producer rate)");
             }
         }
         for resp in self.pending_dc_load_resp.iter() {
             if (resp.idx & V2_DC_IDX_BIT) != 0 {
                 let mut beat = CFLOW_BEAT_EMPTY;
                 beat.data = resp.beat_data;
-                let _ = self.v2_dc_load_resp.try_call(LoadPaResp {
+                assert!(self.v2_dc_load_resp.try_call(LoadPaResp {
                     valid: true,
                     idx: resp.idx & 0x7FFF,
                     is_frag1: resp.is_frag1,
@@ -1798,16 +1849,16 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     fault: resp.fault,
                     cflow_hint: resp.cflow_hint,
                     exok: resp.exok,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: v2_dc_load_resp refused a payload (callee capacity below producer rate)");
             }
         }
         for sc in self.pending_dc_store_comp.iter() {
             if (sc.idx & V2_DC_IDX_BIT) != 0 {
-                let _ = self.v2_dc_store_resp.try_call(PsqDcacheRespIn {
+                assert!(self.v2_dc_store_resp.try_call(PsqDcacheRespIn {
                     tag_idx: sc.idx & 0x7FFF,
                     fault: sc.fault,
                     exok: sc.fault == 0,
-                });
+                }).is_some(), "DEV2-S3 exactly-once: v2_dc_store_resp refused a payload (callee capacity below producer rate)");
             }
         }
 
@@ -2053,12 +2104,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                                                 && se.v2_vsq_pos == hd.pos
                                                 && se.alloc_no < e.alloc_no
                                             {
-                                                let _ = self.v2_dest_rel.try_call(
+                                                assert!(self.v2_dest_rel.try_call(
                                                     VsqEntryRef {
                                                         tid: cl.tid,
                                                         pos: hd.pos,
                                                     },
-                                                );
+                                                ).is_some(), "DEV2-S3 exactly-once: v2_dest_rel refused a payload (callee capacity below producer rate)");
                                             }
                                             si = si.wrapping_add(1);
                                         }
@@ -2072,13 +2123,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
                 if found {
                     let vctx = self.csr_vm_read.call(cl.tid);
-                    let _ = self.v2_commit_loads.try_call(ParentCommitLoadsReq {
+                    assert!(self.v2_commit_loads.try_call(ParentCommitLoadsReq {
                         tid: cl.tid,
                         youngest_seqnum: max_seq,
                         retire_pos: max_pos as i64,
                         rob_idx: last_rob,
                         commit_priv: vctx.cur_priv,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: v2_commit_loads refused a payload (callee capacity below producer rate)");
                 }
             }
         }
@@ -2094,6 +2145,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         while t < NT {
             let base = t.wrapping_mul(self.sq_pt);
             let mut scanned = 0usize;
+            let cmt_delta_start = delta.v2_st_cmt_cnt;
             let mut rh = [0u32; 8];
             let mut rh_len = 0usize;
             let mut rh_max_pos = 0u64;
@@ -2118,7 +2170,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     pos: s.v2_vsq_pos,
                 });
                 if s.is_fence_store && !ve.barrier_processed && !s.non_spec_sent && delta.v2_non_spec_sq_cnt < 4 {
-                    let _ = self.v2_non_spec.try_call((t, s.v2_rob_idx));
+                    assert!(self.v2_non_spec.try_call((t, s.v2_rob_idx)).is_some(), "DEV2-S3 exactly-once: v2_non_spec refused a payload (callee capacity below producer rate)");
                     delta.v2_non_spec_sq[delta.v2_non_spec_sq_cnt] = hidx;
                     delta.v2_non_spec_sq_cnt = delta.v2_non_spec_sq_cnt.wrapping_add(1);
                     break;
@@ -2216,10 +2268,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                                             && se.v2_vsq_pos == hd.pos
                                             && se.alloc_no < e.alloc_no
                                         {
-                                            let _ = self.v2_dest_rel.try_call(VsqEntryRef {
+                                            assert!(self.v2_dest_rel.try_call(VsqEntryRef {
                                                 tid: t,
                                                 pos: hd.pos,
-                                            });
+                                            }).is_some(), "DEV2-S3 exactly-once: v2_dest_rel refused a payload (callee capacity below producer rate)");
                                         }
                                         si = si.wrapping_add(1);
                                     }
@@ -2231,14 +2283,21 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     }
                 }
             }
-            if rh_len > 0 {
-                let _ = self.v2_commit_stores.try_call(ParentCommitStoresReq {
-                    tid: t,
-                    youngest_seqnum: rh_max_seq,
-                    retire_pos: rh_max_pos as i64,
-                    rob_head_len: rh_len,
-                    rob_heads: rh,
-                });
+            if rh_len > 0
+                && self
+                    .v2_commit_stores
+                    .try_call(ParentCommitStoresReq {
+                        tid: t,
+                        youngest_seqnum: rh_max_seq,
+                        retire_pos: rh_max_pos as i64,
+                        rob_head_len: rh_len,
+                        rob_heads: rh,
+                    })
+                    .is_none()
+            {
+                // Not accepted: heads stay unmarked and
+                // re-present next cycle (DEV2-S3).
+                delta.v2_st_cmt_cnt = cmt_delta_start;
             }
             t = t.wrapping_add(1);
         }
@@ -2288,13 +2347,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
 
                 if any_v2_sq {
-                    let _ = self.v2_squash.try_call(ParentSquashReq {
+                    assert!(self.v2_squash.try_call(ParentSquashReq {
                         tid,
                         boundary_rob_idx: boundary_rob,
                         vsq_snap_pos: vsq_snap,
                         lq_snap_pos: lq_snap,
                         include_inst: true,
-                    });
+                    }).is_some(), "DEV2-S3 exactly-once: v2_squash refused a payload (callee capacity below producer rate)");
                     delta.v2_squash_sent[tid] = true;
                 }
             }
@@ -2332,11 +2391,18 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // 0. Violation acks & snoop drain.
         for tid in self.pending_viol_ack.drain() {
-            if tid < NT {
+            if tid < NT && self.state_viol_hold[tid].valid {
+                let h = self.state_viol_hold[tid];
+                self.state_viol_acked[tid] = (
+                    true,
+                    h.sre_id,
+                    pure::rob_extended_key(h.rob_gen, h.rob_idx),
+                );
                 self.state_viol_hold[tid] = IEW_CMT_LSQ_SQ_EMPTY;
+                self.state_viol_ack_owed[tid] += 1;
             }
         }
-        for _ in self.pending_snoop.drain() {}
+        let _ = self.pending_snoop.try_consume();
 
         // 1. Squash (rolls back LQ tail and non-can_wb SQ tail, increments epoch).
         let sq_commit_opt = self.pending_squash.try_consume();
@@ -2345,7 +2411,17 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             if tid < NT {
                 self.state_epoch[tid] = self.state_epoch[tid].wrapping_add(1);
                 if self.state_viol_hold[tid].valid {
+                    let h = self.state_viol_hold[tid];
+                    self.state_viol_acked[tid] = (
+                        true,
+                        h.sre_id,
+                        pure::rob_extended_key(h.rob_gen, h.rob_idx),
+                    );
                     self.state_viol_hold[tid] = IEW_CMT_LSQ_SQ_EMPTY;
+                    // Squash clearing a hold acks Parent
+                    // (DEV2-S3), else Parent re-presents
+                    // forever and blocks later violations.
+                    self.state_viol_ack_owed[tid] += 1;
                 }
 
                 // Squash LQ entries with alloc_no > boundary_alloc_no.
@@ -2503,6 +2579,23 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // 3. Apply issue_delta from up_process (v2_lq_idx/pos, v2_vsq_id/pos, sent flags, queues).
         if let Some(d) = issue_delta {
+            {
+                let mut at = 0usize;
+                while at < NT {
+                    if d.viol_ack_sent[at] && self.state_viol_ack_owed[at] > 0 {
+                        self.state_viol_ack_owed[at] -= 1;
+                    }
+                    at = at.wrapping_add(1);
+                }
+                if d.tlbi_fwd_sent && self.state_tlbi_fwd_len > 0 {
+                    let mut qi = 1usize;
+                    while qi < self.state_tlbi_fwd_len {
+                        self.state_tlbi_fwd_q[qi - 1] = self.state_tlbi_fwd_q[qi];
+                        qi = qi.wrapping_add(1);
+                    }
+                    self.state_tlbi_fwd_len -= 1;
+                }
+            }
             {
                 let mut t = 0usize;
                 while t < NT {
@@ -3027,34 +3120,127 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 self.v2_vec_resp_len = self.v2_vec_resp_len.wrapping_add(1);
             }
         }
+        // Violation intake: distinct payloads queue
+        // oldest-first behind the active hold and present
+        // exactly once on promotion; sticky
+        // re-presentations of the held, queued, or
+        // just-acked payload dedup by (sre_id, extended
+        // rob key) identity. A second distinct payload
+        // while the hold is active is queued, never an
+        // assert or a drop.
+        let viol_acked_at_start = self.state_viol_acked;
+        let mut viol_presented = [false; NT];
         for v in self.pending_v2_viol.drain() {
-            if v.valid && v.tid < NT && !self.state_viol_hold[v.tid].valid {
+            if v.valid && v.tid < NT {
+                viol_presented[v.tid] = true;
+                let h = self.state_viol_hold[v.tid];
+                let same_hold = h.valid
+                    && h.sre_id == v.load_sre_id as i8
+                    && pure::rob_extended_key(h.rob_gen, h.rob_idx) == v.load_rob_idx;
+                let acked = self.state_viol_acked[v.tid];
+                let same_acked = acked.0
+                    && acked.1 == v.load_sre_id as i8
+                    && acked.2 == v.load_rob_idx;
+                let mut same_queued = false;
+                let mut qi = 0usize;
+                while qi < self.state_viol_q_len[v.tid] {
+                    let q = self.state_viol_q[v.tid][qi];
+                    if q.load_sre_id as i8 == v.load_sre_id as i8
+                        && q.load_rob_idx == v.load_rob_idx
+                    {
+                        same_queued = true;
+                    }
+                    qi += 1;
+                }
+                if !same_hold && !same_acked && !same_queued {
+                    assert!(
+                        self.state_viol_q_len[v.tid] < 4,
+                        "LsqV2CoreBridge: violation queue overflow, payload would be lost"
+                    );
+                    let qi = self.state_viol_q_len[v.tid];
+                    self.state_viol_q[v.tid][qi] = v;
+                    self.state_viol_q_len[v.tid] += 1;
+                }
+            }
+        }
+        // Promotion: oldest queued payload latches the
+        // hold when it is empty. Anchor by sre_id/pc
+        // identity, extended rob key as corroboration
+        // (DEV2-S3). An absent anchor (squashed or
+        // retired) acks Parent exactly once and promotes
+        // the next queued payload, so the sticky channel
+        // cannot block.
+        let mut vt2 = 0usize;
+        while vt2 < NT {
+            while !self.state_viol_hold[vt2].valid && self.state_viol_q_len[vt2] > 0 {
+                let v = self.state_viol_q[vt2][0];
+                let mut qi = 1usize;
+                while qi < self.state_viol_q_len[vt2] {
+                    self.state_viol_q[vt2][qi - 1] = self.state_viol_q[vt2][qi];
+                    qi += 1;
+                }
+                self.state_viol_q_len[vt2] -= 1;
+                let mut found = LQ_SZ;
                 let mut lj = 0usize;
                 while lj < LQ_SZ {
                     let l = self.lq[lj];
-                    if l.valid && l.tid == v.tid && l.v2_rob_idx == v.load_rob_idx {
-                        self.state_viol_hold[v.tid] = IEWCommitLsqSquash {
-                            valid: true,
-                            seqnum: l.seqnum,
-                            tid: v.tid,
-                            // Inclusive boundary re-executes the
-                            // anchor; exclusive flushAfter resumes
-                            // at its successor.
-                            next_pc: if v.boundary_prev {
-                                l.pc
-                            } else {
-                                l.pc.wrapping_add(4)
-                            },
-                            rob_idx: l.rob_idx,
-                            rob_gen: l.rob_gen,
-                            sre_id: l.sre_id,
-                            boundary_prev: v.boundary_prev,
-                        };
+                    if l.valid
+                        && l.tid == v.tid
+                        && l.sre_id == v.load_sre_id as i8
+                        && (v.load_pc == 0 || l.pc == v.load_pc)
+                    {
+                        found = lj;
                         break;
                     }
                     lj = lj.wrapping_add(1);
                 }
+                if found >= LQ_SZ {
+                    let mut lj = 0usize;
+                    while lj < LQ_SZ {
+                        let l = self.lq[lj];
+                        if l.valid && l.tid == v.tid && l.v2_rob_idx == v.load_rob_idx {
+                            found = lj;
+                            break;
+                        }
+                        lj = lj.wrapping_add(1);
+                    }
+                }
+                if found < LQ_SZ {
+                    let l = self.lq[found];
+                    self.state_viol_hold[vt2] = IEWCommitLsqSquash {
+                        valid: true,
+                        seqnum: l.seqnum,
+                        tid: v.tid,
+                        next_pc: if v.boundary_prev {
+                            l.pc
+                        } else {
+                            l.pc.wrapping_add(4)
+                        },
+                        rob_idx: l.rob_idx,
+                        rob_gen: l.rob_gen,
+                        sre_id: l.sre_id,
+                        boundary_prev: v.boundary_prev,
+                    };
+                } else {
+                    self.state_viol_acked[vt2] = (
+                        true,
+                        v.load_sre_id as i8,
+                        v.load_rob_idx,
+                    );
+                    self.state_viol_ack_owed[vt2] += 1;
+                }
             }
+            // Acked-identity dedup expires after a commit
+            // cycle with no presentation for the thread,
+            // unless it was recorded this cycle (the ack
+            // has not reached Parent yet, so the sticky
+            // re-presentation is still in flight).
+            if !viol_presented[vt2]
+                && self.state_viol_acked[vt2] == viol_acked_at_start[vt2]
+            {
+                self.state_viol_acked[vt2] = (false, 0, 0);
+            }
+            vt2 += 1;
         }
         for af in self.pending_v2_afault.drain() {
             if af.valid && self.v2_afault_len < 8 {
@@ -3122,8 +3308,16 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         for tid in self.pending_tlbi_inv.drain() {
             if tid < NT {
-                self.tlbi_pending[tid] = true;
-                self.tlbi_epoch_at_inv[tid] = self.state_epoch[tid];
+                if !self.tlbi_pending[tid] {
+                    self.tlbi_pending[tid] = true;
+                    self.tlbi_epoch_at_inv[tid] = self.state_epoch[tid];
+                    assert!(
+                        self.state_tlbi_fwd_len < 4,
+                        "LsqV2CoreBridge: TLBI forward queue overflow"
+                    );
+                    self.state_tlbi_fwd_q[self.state_tlbi_fwd_len] = tid;
+                    self.state_tlbi_fwd_len += 1;
+                }
             }
         }
         for tid in self.pending_tlbi_sync_sent.drain() {

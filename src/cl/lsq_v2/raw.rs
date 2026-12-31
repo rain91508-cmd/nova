@@ -373,7 +373,7 @@ impl<const RAW_SZ: usize, const NT: usize> LoadQueueRawCL<RAW_SZ, NT> {
             t += 1;
         }
         if any {
-            let _ = self.out_p3.try_call(p3);
+            assert!(self.out_p3.try_call(p3).is_some(), "DEV2-S3 exactly-once: out_p3 refused a payload (callee capacity below producer rate)");
         }
     }
 
