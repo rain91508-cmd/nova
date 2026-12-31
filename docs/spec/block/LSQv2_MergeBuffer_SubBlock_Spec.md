@@ -4,9 +4,9 @@ All statements in this file are requirements. Words in the prose of this file ha
 
 **Contents:** 0. Decisions in Force. 1. Interfaces (1.0 Contract. 1.1 CalleeIfcCL. 1.2 CallerIfcCL outputs). 2. Slot State. 3. Functionalities (3.1 Cflow return beat arrival. 3.2 Completion. 3.3 Squash. 3.4 First-fault. 3.5 vstart-resume re-issue). 4. Timing. 5. Simplifications / Out of Scope.
 
-> **Parent spec:** Block §0 (merge-buffer slot), Block §2 (`MergeBufferSize`, `MaxFlowNum`, `BytePresentW`, `BankAddrW`), Block §3.5(b) (`vldout` channel), Block §3.6 (`vec_exec_context`, `mb_free_count`), Block §6.4 (vector walk #2–#4)
+> **Parent spec:** Block §0 (merge-buffer slot). Block §2 (`MergeBufferSize`, `MaxFlowNum`, `BytePresentW`, `BankAddrW`). Block §3.5(b) (`vldout` channel). Block §3.6 (`vec_exec_context`, `mb_free_count`). Block §6.4 (vector walk #2–#4).
 > **Wiring parent:** Parent §1.2b rows W2a (`vec_exec_context`), W5, W13, W22 (`dst_initialised_set`), W46 (`fault_state_free`)
-> **Consumes:** Parent (`alloc_slot`, Parent W31), Parent §1.2b W2a (`vec_exec_context`), LoadUnit s3 (`cflow_return_beat` and `cflow_return_fault`, each carrying `entry_id`), squash fan-out (Parent §1.2b W13), Parent (`fault_state_free`, Parent §1.2b W46)
+> **Consumes:** Parent (`alloc_slot`, Parent W31). Parent §1.2b W2a (`vec_exec_context`). LoadUnit s3 (`cflow_return_beat` and `cflow_return_fault`, each carrying `entry_id`). Squash fan-out (Parent §1.2b W13). Parent (`fault_state_free`, Parent §1.2b W46).
 > **Produces:** `create_vec_load` (one per load uop), `vrf_partial_write`, VLQ uop completion mark (Parent §1.2b W5), `dst_initialised_set` (Parent §1.2b W22), truncation squash request, LoadUnit drop naming
 > **Implementation:** `pymtl3/o3/lsq_v2/merge_buffer_cl.py`
 

@@ -6,7 +6,7 @@ All statements in this file are requirements. Words in the prose of this file ha
 
 > **Parent spec:** Block §2 (sizes), Block §6.3 (the LR/SC walk)
 > **Wiring parent:** Parent §1.2b rows W1, W4, W7, W9, W13 (order 8), W14, W13 order 8b (`free_store`), and W20 (`uop_drained`)
-> **Consumes:** the dispatch router (`check_inst` and `alloc_store`, W1), StoreUnit STA s1 (`mark_store_addr_ready`, W4), RAW (per-presented-payload `violation` training, W7), the parent squash fan-out (W13, order 8), the parent removal fan-out (W13 order 8b, `free_store`), and PSQ replay-free (W34, `replay_free`)
+> **Consumes:** the dispatch router (`check_inst` and `alloc_store`, W1). StoreUnit STA s1 (`mark_store_addr_ready`, W4). RAW (per-presented-payload `violation` training, W7). The parent squash fan-out (W13, order 8). The parent removal fan-out (W13 order 8b, `free_store`). PSQ replay-free (W34, `replay_free`).
 > **Produces:** `mdp_wakeup` → LRQ `C_MA` waiters (W14)
 > **Implementation:** `pymtl3/o3/lsq_v2/store_set_cl.py`
 

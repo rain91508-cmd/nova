@@ -4,7 +4,7 @@ All statements in this file are requirements. Words in the prose of this file ha
 
 **Contents:** 0. Decisions in Force. 1. Interfaces (1.0 Stage contract. 1.1 CalleeIfcCL. 1.2 CallerIfcCL outputs. 1.3 Combinational reads). 2. Internal State. 3. Functionalities (3.1a Vector-LDU coalesce stage. 3.1 s0. 3.2 s1. 3.3 s2. 3.4 s3. 3.5 Park at s3. 3.6 Scalar misaligned path. 3.7 Vector cflow pass. 3.8 Signal discipline. 3.9 LR / AMO). 4. Timing. 5. Simplifications and Explicitly Out of Scope.
 
-> **Parent spec:** Block §2 (ports and sizes), Block §3.3, Block §3.4 (E2/E3 memoryType), Block §5 (memoryType authority), Block §3.5 (vector uop), Block §3.6 (publication table, internal interfaces)
+> **Parent spec:** Block §2 (ports and sizes). Block §3.3. Block §3.4 (E2/E3 memoryType). Block §5 (memoryType authority). Block §3.5 (vector uop). Block §3.6 (publication table, internal interfaces).
 > **Wiring parent:** Parent §1.2b rows W2, W3, W5, W6a, W6b, W7, W8, W9, W11, W13, W14, W18b, W35, W39, W40, W41, W42, W43, W44, W48
 > **Consumes:** VLQ (`mark_committed`), RAR (`alloc_and_query`, `revoke`), RAW (`register`, `revoke`), LRQ (`enqueue`, `reissue_out`), PSQ (`forward_query`, VSQ-id frontiers), StoreSetCL (dispatch dependency mark), MergeBuffer (cflow return beat)
 > **Implementation:** `pymtl3/o3/lsq_v2/load_unit_cl.py`

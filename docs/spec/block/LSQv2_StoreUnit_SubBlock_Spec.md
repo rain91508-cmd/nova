@@ -4,7 +4,7 @@ All statements in this file are requirements. Words in the prose of this file ha
 
 **Contents:** 0. Decisions in Force. 1. Interfaces (1.0 Stage contract. 1.1 CalleeIfcCL. 1.2 CallerIfcCL outputs. 1.3 Combinational reads). 2. Internal State. 3. Functionalities (3.1 STA s0. 3.1a Vector-STA cflow computation. 3.2 STA s1. 3.3 STD and the AMO package. 3.4 SC. 3.5 VStd. 3.6 Scalar misaligned store. 3.7 Ordering rules. 3.8 Translate Nack. 3.9 Kill / redirect discipline). 4. Timing. 5. Simplifications / Out of Scope.
 
-> **Parent spec:** Block §0 (cflow concept), Block §2 (ports and sizes), Block §3.3, Block §3.4 (E2/E3 memoryType), Block §3.5(c) (STD routing), Block §5 (memoryType authority), Block §6.3 (LR/SC walk), Block §6.4a (vector store walk)
+> **Parent spec:** Block §0 (cflow concept). Block §2 (ports and sizes). Block §3.3. Block §3.4 (E2/E3 memoryType). Block §3.5(c) (STD routing). Block §5 (memoryType authority). Block §6.3 (LR/SC walk). Block §6.4a (vector store walk).
 > **Wiring parent:** Parent §1.2b rows W2, W4, W4a, W4b, W13, W14, W16, W19, W19b, W27, W42, W45, W47, W48, Parent §3.3 (`nonSpecInstReady` SC branch sets `sc_verdict_pending` on the VSQ entry)
 > **Consumes:** PSQ (`write_addr` one cflow slot per call, `write_data`, entry ids), RAW (`store_addr_writeback`), StoreSetCL (`mark_store_addr_ready`, ready events), LoadUnit (`set_reservation`, `amo_old_value`), VSQ (VSQ-id age key)
 > **Implementation:** `pymtl3/o3/lsq_v2/store_unit_cl.py`

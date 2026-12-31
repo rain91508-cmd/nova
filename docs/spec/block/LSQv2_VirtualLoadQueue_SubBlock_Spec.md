@@ -6,7 +6,7 @@ All statements in this file are requirements. Words in the prose of this file ha
 
 > **Parent spec:** Block §2 (sizes), Block §3 (call discipline), Block §4 (sub-block map)
 > **Wiring parent:** Parent §1.2b rows W1, W5, W12, W13, W17, W22 (MergeBuffer → VLQ `dst_initialised_set`), W38 (`release_amo_hold`)
-> **Consumes:** dispatch router `enq_alloc` (W1), LoadUnit and MergeBuffer `mark_committed` (W5), MergeBuffer `dst_initialised_set` (Parent §1.2b W22), squash fan-out `cancel_after` (W13), Parent `release_amo_hold` (W38), Commit router `pop_by_retire_pos` (W12)
+> **Consumes:** dispatch router `enq_alloc` (W1). LoadUnit and MergeBuffer `mark_committed` (W5). MergeBuffer `dst_initialised_set` (Parent §1.2b W22). Squash fan-out `cancel_after` (W13). Parent `release_amo_hold` (W38). Commit router `pop_by_retire_pos` (W12).
 > **Produces:** no calls — the combinational reads of §1.2 only
 > **Implementation:** `pymtl3/o3/lsq_v2/virtual_load_queue_cl.py`
 
